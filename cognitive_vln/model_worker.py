@@ -53,19 +53,35 @@ class Qwen:
             raise ValueError("candidate letter is not a single token")
         torch.cuda.reset_peak_memory_stats()
         start = perf_counter()
-        messages = [{"role": "system", "content": request["system"]},
-                    {"role": "user", "content": request["prompt"]}]
+        image = request.get("image")
+        content = ([{"type": "image", "image": image}, {"type": "text", "text": request["prompt"]}]
+                   if image else request["prompt"])
+        system = [{"type": "text", "text": request["system"]}] if image else request["system"]
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
         # Place the candidate letter immediately after the assistant prefix.
-        prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
-                                               enable_thinking=False)
-        inputs = tokenizer(prompt, add_special_tokens=False, return_tensors="pt").to("cuda")
+        vision = {}
+        if image:
+            inputs = self.processor.apply_chat_template(messages, tokenize=True, add_generation_prompt=True,
+                                                        enable_thinking=False, return_dict=True, return_tensors="pt")
+            if "pixel_values" not in inputs:
+                raise ValueError("the visual decision is missing its image tensor")
+            token = tokenizer.convert_tokens_to_ids(self.processor.image_token)
+            vision = {"image_tokens": int((inputs["input_ids"] == token).sum()),
+                      "image_grid_thw": inputs["image_grid_thw"].tolist()}
+            if not vision["image_tokens"]:
+                raise ValueError("the visual decision is missing its image tokens")
+        else:
+            prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
+                                                   enable_thinking=False)
+            inputs = tokenizer(prompt, add_special_tokens=False, return_tensors="pt")
+        inputs = inputs.to("cuda")
         with torch.inference_mode():
             output = self.model(**inputs, use_cache=False, logits_to_keep=1)
             logits = output.logits[0, -1, [token[0] for token in tokens]].float().cpu().tolist()
         return {"scores": dict(zip(identifiers, logits)), "input_tokens": inputs["input_ids"].shape[-1],
                 "output_tokens": 0, "seconds": perf_counter() - start,
                 "peak_gpu_mib": torch.cuda.max_memory_allocated() / 2**20,
-                "peak_rss_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024}
+                "peak_rss_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, **vision}
 
 class Detector:
     def __init__(self, weights):
