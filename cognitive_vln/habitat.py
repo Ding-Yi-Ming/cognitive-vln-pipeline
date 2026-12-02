@@ -1,3 +1,5 @@
+from math import radians
+
 import numpy as np
 
 from .scene_assets import resolve_scene_assets
@@ -59,18 +61,27 @@ class Habitat:
         hfov = settings.get("hfov_deg", 90.)
         height = settings.get("height_m", CAMERA_HEIGHT)
         self.radius = settings.get("radius_m", .1)
-        self.depth_resolution = settings.get("depth_resolution", 256)
-        self.depth_focal = self.depth_resolution / (2 * np.tan(np.radians(hfov) / 2))
+        self.views = {"front": 0.}
+        if settings.get("panoramic", False):
+            self.views.update(left=90., back=180., right=-90.)
+        dimensions = {}
+        for name, default in (("rgb", 224), ("depth", 256)):
+            res = settings.get(f"{name}_resolution", default)
+            dimensions[name] = (res, res) if isinstance(res, int) else tuple(res)
+        self.depth_width, self.depth_height = dimensions["depth"]
+        self.depth_focal = self.depth_width / (2 * np.tan(np.radians(hfov) / 2))
         sensor_specs = []
-        for name, res in (("rgb", settings.get("rgb_resolution", 224)), ("depth", self.depth_resolution)):
-            spec = hs.CameraSensorSpec()
-            spec.uuid = name
-            spec.sensor_type = hs.SensorType.COLOR if name == "rgb" else hs.SensorType.DEPTH
-            spec.sensor_subtype = hs.SensorSubType.PINHOLE
-            spec.hfov = mn.Deg(hfov)
-            spec.resolution = mn.Vector2i(res, res)
-            spec.position = mn.Vector3(0, height, 0)
-            sensor_specs.append(spec)
+        for view, yaw in self.views.items():
+            for name, (width, rows) in dimensions.items():
+                spec = hs.CameraSensorSpec()
+                spec.uuid = self.sensor_name(name, view)
+                spec.sensor_type = hs.SensorType.COLOR if name == "rgb" else hs.SensorType.DEPTH
+                spec.sensor_subtype = hs.SensorSubType.PINHOLE
+                spec.hfov = mn.Deg(hfov)
+                spec.resolution = mn.Vector2i(rows, width)
+                spec.position = mn.Vector3(0, height, 0)
+                spec.orientation = mn.Vector3(0, radians(yaw), 0)
+                sensor_specs.append(spec)
         agent = hs.agent.AgentConfiguration()
         agent.height = 1.5
         agent.radius = self.radius
@@ -125,17 +136,27 @@ class Habitat:
     def forward(self):
         return self.rotate(self.agent.get_state().rotation, np.array([0., 0., -1.]))
 
-    def camera(self):
-        state = self.agent.get_state().sensor_states["depth"]
-        size = self.depth_resolution
+    @staticmethod
+    def sensor_name(name, view):
+        return name if view == "front" else f"{name}_{view}"
+
+    def camera(self, view="front"):
+        state = self.agent.get_state().sensor_states[self.sensor_name("depth", view)]
+        width, height = self.depth_width, self.depth_height
         return {"position": state.position.tolist(), "rotation_xyzw": self.to_coeffs(state.rotation).tolist(),
-                "fx": self.depth_focal, "fy": self.depth_focal, "cx": (size - 1) / 2, "cy": (size - 1) / 2,
-                "width": size, "height": size,
+                "fx": self.depth_focal, "fy": self.depth_focal, "cx": (width - 1) / 2, "cy": (height - 1) / 2,
+                "width": width, "height": height,
                 "coordinate_system": "habitat_x_right_y_up_z_back", "depth_units": "m"}
 
-    @staticmethod
-    def unpack(raw):
-        return {"rgb": raw["rgb"][..., :3].copy(), "depth": raw["depth"].copy()}
+    def unpack(self, raw):
+        front = {"rgb": raw["rgb"][..., :3].copy(), "depth": raw["depth"].copy()}
+        if len(self.views) > 1:
+            front["views"] = {"front": dict(front)}
+            for view in self.views:
+                if view != "front":
+                    front["views"][view] = {"rgb": raw[self.sensor_name("rgb", view)][..., :3].copy(),
+                                            "depth": raw[self.sensor_name("depth", view)].copy()}
+        return front
 
     def observe(self):
         return self.unpack(self.sim.get_sensor_observations())

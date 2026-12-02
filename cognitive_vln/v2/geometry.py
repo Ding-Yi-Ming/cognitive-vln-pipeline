@@ -1,0 +1,279 @@
+"""Sensor-only occupancy fusion and adaptive, clearance-checked geometric topology."""
+from collections import Counter, defaultdict
+from heapq import heappop, heappush
+from itertools import product
+from math import hypot
+
+import numpy as np
+from scipy.ndimage import distance_transform_edt, label
+
+from ..habitat import camera_points
+
+
+NEIGHBORS = [(dx, dz, hypot(dx, dz)) for dx, dz in product((-1, 0, 1), repeat=2) if dx or dz]
+
+
+class Fusion:
+    def __init__(self, cell=.10, radius=.10, margin=.05, max_depth=5.):
+        self.cell, self.safety, self.max_depth = cell, radius + margin, max_depth
+        self.floors = []
+
+    def floor(self, y):
+        for row in self.floors:
+            if abs(y - row["y"]) < .48:
+                return row
+        row = {"y": y, "ray": Counter(), "hit": Counter(), "floor": Counter(), "walk": set()}
+        self.floors.append(row)
+        return row
+
+    def cells(self, xyz):
+        return set(map(tuple, np.unique(np.floor(xyz[:, [0, 2]] / self.cell).astype(int), axis=0)))
+
+    def observe(self, depth, camera, foot):
+        floor = self.floor(foot[1])
+        depth = np.asarray(depth).squeeze()
+        rows, cols = depth.shape
+        u, v = np.meshgrid(np.linspace(2, cols-3, 78).astype(int), np.linspace(max(2, rows//6), rows-3, 56).astype(int))
+        values = depth[v, u]
+        good = (values > .10) & np.isfinite(values)
+        if not good.any():
+            return
+        raw = values[good]
+        points = camera_points(u[good], v[good], np.minimum(raw, self.max_depth), camera)
+        origin = np.asarray(camera["position"])
+        relative = points - origin
+        body = points[:, 1] - floor["y"]
+        returned = raw <= self.max_depth
+        hit = self.cells(points[returned & (body >= .13) & (body <= 1.55)])
+        ground = self.cells(points[returned & (np.abs(body) <= .105)])
+        planar = np.linalg.norm(relative[:, [0, 2]], axis=1)
+        mileage = np.arange(.05, self.max_depth * 1.42, self.cell * .85)
+        supported = (mileage[None, :] < planar[:, None] - self.cell*.65)
+        f = mileage[None, :] / np.maximum(planar[:, None], .001)
+        height = origin[1] + f * relative[:, 1, None] - floor["y"]
+        brow, col = np.nonzero(supported & (height > .16) & (height < 1.5))
+        seen = self.cells(origin + relative[brow] * f[brow, col, None])
+        floor["hit"].update(hit)
+        floor["ray"].update(seen - hit)
+        floor["floor"].update(ground)
+
+    def motion(self, steps):
+        for before, step in zip(steps, steps[1:]):
+            if step.get("action") != "move_forward" or step.get("collided"):
+                continue
+            a, b = np.asarray(before["position"]), np.asarray(step["position"])
+            if np.linalg.norm(b-a) < .05:
+                continue
+            for p in np.linspace(a, b, 7):
+                self.floor(p[1])["walk"].update(self.cells(np.array([p])))
+
+    def finalize(self):
+        out = []
+        for floor in sorted(self.floors, key=lambda row: row["y"]):
+            votes = set(floor["ray"]) | set(floor["hit"]) | set(floor["floor"]) | floor["walk"]
+            if not votes:
+                continue
+            cells = np.asarray(list(votes))
+            offset = cells.min(axis=0) - 2
+            size = tuple(cells.max(axis=0) - offset + 3)
+            rays, hit, ground = (np.zeros(size, dtype=np.int32) for _ in range(3))
+            walk = np.zeros(size, dtype=bool)
+            for key, value in floor["ray"].items():
+                rays[tuple(key - offset)] = value
+            for key, value in floor["hit"].items():
+                hit[tuple(key - offset)] = value
+            for key, value in floor["floor"].items():
+                ground[tuple(key - offset)] = value
+            for key in floor["walk"]:
+                walk[tuple(key - offset)] = True
+            free_support = distance_transform_edt(~((ground > 0) | walk)) <= max(1., .26 / self.cell)
+            # Conflicting surface returns remain occupied unless repeatedly contradicted by ray visibility.
+            occupied = (hit > 0) & ((hit >= 2) | (rays <= 3)) & (hit * 5 >= rays)
+            occupied &= ~walk
+            free = ((rays > 0) | (ground > 0) | walk) & free_support & ~occupied
+            # Robot center is confined to known free space, including around occlusion edges.
+            clear = distance_transform_edt(free)*self.cell - self.cell*.5
+            nav = free & (clear + 1e-8 >= self.safety)
+            out.append(Floor(len(out), floor["y"], self.cell, offset.tolist(), free, occupied, clear, nav))
+        return out
+
+
+class Floor:
+    def __init__(self, ident, y, cell, origin, free, occupied, clearance, nav):
+        self.id, self.y, self.cell, self.origin = ident, y, cell, np.array(origin)
+        self.free, self.occupied, self.clearance, self.nav = free, occupied, clearance, nav
+
+    def index(self, xyz):
+        return tuple(np.floor(np.asarray(xyz)[[0, 2]] / self.cell).astype(int) - self.origin)
+
+    def xyz(self, cell):
+        x, z = (np.asarray(cell) + self.origin + .5)*self.cell
+        return [float(x), self.y, float(z)]
+
+    def contains(self, cell, mask=None):
+        x, z = cell
+        values = self.nav if mask is None else mask
+        return 0 <= x < values.shape[0] and 0 <= z < values.shape[1] and bool(values[cell])
+
+    def neighbors(self, cell):
+        x, z = cell
+        for dx, dz, cost in NEIGHBORS:
+            other = x+dx, z+dz
+            if self.contains(other) and (not dx or not dz or
+                                          self.contains((x+dx, z)) and self.contains((x, z+dz))):
+                yield other, cost*self.cell
+
+    def dictionary(self):
+        return {"id":self.id, "y_m":self.y, "cell_m":self.cell, "origin_xz_cell":self.origin.tolist(),
+                "shape":list(self.free.shape), "free":np.argwhere(self.free).tolist(),
+                "occupied":np.argwhere(self.occupied).tolist(), "traversable":np.argwhere(self.nav).tolist(),
+                "clearance_m":self.clearance.round(4).tolist()}
+
+    @classmethod
+    def load(cls, source):
+        arrays = []
+        for key in ("free","occupied","traversable"):
+            mask = np.zeros(source["shape"],dtype=bool)
+            if source[key]:
+                mask[tuple(np.asarray(source[key]).T)] = True
+            arrays.append(mask)
+        return cls(source["id"],source["y_m"],source["cell_m"],source["origin_xz_cell"],
+                   arrays[0],arrays[1],np.asarray(source["clearance_m"]),arrays[2])
+
+
+def component_sets(floor):
+    # No diagonal admission without both orthogonal cells, so cardinal components are exact.
+    labels, count = label(floor.nav)
+    return [np.argwhere(labels == ident) for ident in range(1, count+1)]
+
+
+def samples(floor, spacing=.85, dense=.55):
+    """Regular coverage, with bounded densification at locally constricted corridors."""
+    all_seeds = []
+    regular_size, narrow_size = [max(2, round(x/floor.cell)) for x in (spacing,dense)]
+    for points in component_sets(floor):
+        count = len(points)
+        bins = defaultdict(list)
+        for p in points:
+            bins[tuple((p + floor.origin)//regular_size)].append(tuple(p))
+        seeds = []
+        for tile, group in sorted(bins.items()):
+            center = (np.asarray(tile) + .5)*regular_size - floor.origin
+            cell = min(group,key=lambda p:(float(np.linalg.norm(np.subtract(p,center))) -
+                                            min(float(floor.clearance[p]), .55), p))
+            if not seeds or min(hypot(cell[0]-s[0],cell[1]-s[1]) for s in seeds)*floor.cell >= .39:
+                seeds.append(cell)
+        narrow = defaultdict(list)
+        for row in points:
+            p = tuple(row)
+            if floor.clearance[p] < .39:
+                narrow[tuple((row+floor.origin)//narrow_size)].append(p)
+        for tile, cluster in sorted(narrow.items()):
+            if len(cluster) < 3:
+                continue
+            center = (np.asarray(tile)+.5)*narrow_size - floor.origin
+            p = min(cluster, key=lambda c:(float(np.linalg.norm(np.subtract(c,center))),-floor.clearance[c],c))
+            if min(hypot(p[0]-s[0],p[1]-s[1]) for s in seeds)*floor.cell > dense:
+                seeds.append(p)
+        # Bound gaps in every component, including the sliver of a partially observed tile.
+        positions = np.asarray(seeds)
+        nearest = ((points[:,None,:]-positions[None,:,:])**2).sum(2).min(1)
+        while nearest.max() * floor.cell**2 > .69**2:
+            i = int(nearest.argmax())
+            p = points[i]
+            seeds.append(tuple(p))
+            nearest = np.minimum(nearest,((points-p)**2).sum(1))
+        all_seeds.extend(seeds)
+    return all_seeds
+
+
+def polyline_cells(cells):
+    if len(cells) < 3:
+        return cells
+    keep = [cells[0]]
+    for a,b,c in zip(cells,cells[1:],cells[2:]):
+        if (b[0]-a[0], b[1]-a[1]) != (c[0]-b[0], c[1]-b[1]):
+            keep.append(b)
+    return [*keep, cells[-1]]
+
+
+def geometry(floors):
+    nodes, edges = {}, {}
+    for floor in floors:
+        index = {}
+        owners, dists, parents = {}, {}, {}
+        queue = []
+        for cell in samples(floor):
+            ident = f"g{len(nodes):05}"
+            index[ident] = cell
+            nodes[ident] = {"position":floor.xyz(cell), "floor":floor.id, "cell":[int(v) for v in cell],
+                            "clearance_m":float(floor.clearance[cell]),"adjacent":[]}
+            owners[cell], dists[cell] = ident, 0.
+            heappush(queue,(0.,ident,cell))
+        while queue:
+            cost, ident, here = heappop(queue)
+            if (cost,ident) != (dists[here],owners[here]):
+                continue
+            for neighbor, increment in floor.neighbors(here):
+                total = cost+increment
+                if (total,ident) < (dists.get(neighbor,float("inf")),owners.get(neighbor,"")):
+                    dists[neighbor],owners[neighbor],parents[neighbor] = total,ident,here
+                    heappush(queue,(total,ident,neighbor))
+        bridges = {}
+        for here, a in owners.items():
+            for other, extra in floor.neighbors(here):
+                b = owners.get(other)
+                if not b or a >= b:
+                    continue
+                row = (dists[here]+extra+dists[other],here,other)
+                if (a,b) not in bridges or row < bridges[a,b]:
+                    bridges[a,b] = row
+
+        def ancestors(cell):
+            chain = [cell]
+            while cell in parents:
+                cell = parents[cell]
+                chain.append(cell)
+            return chain
+
+        for (a,b),(distance,entry,exit_) in sorted(bridges.items()):
+            cells = ancestors(entry)[::-1]+ancestors(exit_)
+            # Parent chains stay inside their owner region by construction.
+            assert cells[0] == index[a] and cells[-1] == index[b]
+            points = [floor.xyz(p) for p in polyline_cells(cells)]
+            radius = float(min(floor.clearance[cell] for cell in cells))
+            for start,end,path,ordered in ((a,b,points,cells),(b,a,points[::-1],cells[::-1])):
+                ident = f"{start}>{end}"
+                edges[ident] = {"from":start,"to":end,"path":path,"cells":[[int(v) for v in p] for p in ordered],
+                                "length_m":distance,"clearance_m":radius,"width_estimate_m":2*radius,
+                                "status":"geometry_verified","evidence":"observed clearance-constrained floor cells"}
+                nodes[start]["adjacent"].append(ident)
+    return nodes,edges
+
+
+def graph_distances(nodes,edges,start,blocked=()):
+    costs, parents, queue = {start:0.}, {}, [(0.,start)]
+    while queue:
+        cost,node = heappop(queue)
+        if cost != costs[node]:
+            continue
+        for ident in nodes[node]["adjacent"]:
+            if ident in blocked:
+                continue
+            edge = edges[ident]
+            destination = edge["to"]
+            total = cost + edge["length_m"]
+            if total < costs.get(destination,float("inf")):
+                costs[destination] = total
+                parents[destination] = ident
+                heappush(queue,(total,destination))
+    return costs,parents
+
+
+def edge_route(edges, parents, target):
+    parts = []
+    while target in parents:
+        ident = parents[target]
+        parts.append(ident)
+        target = edges[ident]["from"]
+    return parts[::-1]

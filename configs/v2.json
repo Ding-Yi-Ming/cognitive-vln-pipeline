@@ -1,0 +1,78 @@
+{
+  "seed": 173,
+  "scene_root": "data/mp3d_example/scenes",
+  "scene": "mp3d/17DRP5sb8fy/17DRP5sb8fy.glb",
+  "annotation": "data/r2r/R2R_VLNCE_v1-3/train/train.json.gz",
+  "reference": "data/r2r/R2R_VLNCE_v1-3_preprocessed/train/train_gt.json.gz",
+  "dataset_split": "train",
+  "mapping_tasks": 5,
+  "evaluation_tasks": 20,
+  "success_distance_m": 3.0,
+  "gpu": 0,
+  "sensors": {
+    "rgb_resolution": [
+      640,
+      480
+    ],
+    "depth_resolution": [
+      640,
+      480
+    ],
+    "hfov_deg": 90,
+    "height_m": 1.25,
+    "radius_m": 0.1,
+    "panoramic": true
+  },
+  "mapping": {
+    "cell_m": 0.1,
+    "floor_bin_m": 0.7,
+    "max_depth_m": 5.0,
+    "node_spacing_m": 0.85,
+    "max_background_fraction": 0.6,
+    "min_depth_fraction": 0.15,
+    "detector_interval": 2,
+    "detector_weights": "models/yoloe-11s-seg-pf.pt",
+    "safety_margin_m": 0.05
+  },
+  "planning": {
+    "candidates": 10,
+    "beam_width": 32,
+    "lookahead": 3,
+    "max_candidate_m": 4.0,
+    "local_step_m": 1.0,
+    "max_event_evidence": 8
+  },
+  "execution": {
+    "max_actions": 140,
+    "max_decisions": 24,
+    "max_travel_m": 26.0,
+    "macro_actions": 24,
+    "waypoint_tolerance_m": 0.14,
+    "steer_tolerance_deg": 11,
+    "scan_deg": 60,
+    "max_scans_without_motion": 5
+  },
+  "teacher": {
+    "model": null,
+    "max_calls_total": 0,
+    "max_output_tokens": 650,
+    "timeout_s": 45,
+    "retries": 1,
+    "min_confidence": 0.6
+  },
+  "student": {
+    "model_python": ".model/bin/python",
+    "weights": "models/Qwen3.5-0.8B",
+    "bypass_exact_motion": true,
+    "qwen_weight": 0.85,
+    "logit_clip": 2.0
+  },
+  "decision": {
+    "target_count": 6,
+    "events_per_route": 3,
+    "details_char_budget": 2400,
+    "global_targets": 3,
+    "local_target_m": 1.65,
+    "max_decisions": 12
+  }
+}

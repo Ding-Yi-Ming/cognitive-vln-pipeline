@@ -8,7 +8,7 @@ version = "0.1.0"
 requires-python = ">=3.9"
 description = "Persistent RGB-D mapping and constrained visual-language navigation"
 readme = "README.md"
-dependencies = ["numpy>=1.26.4,<2", "Pillow>=11.3,<13", "pydantic>=2.12,<3"]
+dependencies = ["numpy>=1.26.4,<2", "Pillow>=11.3,<13", "pydantic>=2.12,<3", "scipy>=1.13,<2"]
 
 [project.optional-dependencies]
 test = ["pytest==8.4.2"]
