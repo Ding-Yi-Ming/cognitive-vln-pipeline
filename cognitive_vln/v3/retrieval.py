@@ -1,0 +1,185 @@
+"""Five-part evidence input for a small frozen language ranker."""
+from collections import Counter
+from math import dist
+import re
+
+import numpy as np
+
+from ..habitat import direction, signed_turn
+from ..pipeline.world import vector
+from ..v2.semantic import concepts
+
+
+IGNORED=set(("a an the and or of with next near to into in on go walk move head stop wait turn right left there "
+             "continue until for your you room at from then along past after before is end pass through").split())
+
+
+def keywords(text):
+    return {w for w in concepts(text) if w not in IGNORED}
+
+
+def concise_events(events,instruction,other_candidates):
+    terms=keywords(instruction)
+    structural={"cross_portal","enter_region","turn"}
+    ranked=[]
+    for e in events:
+        signature=(e["type"],e["label"])
+        topical=len(keywords(e["label"]) & terms)
+        different=other_candidates[signature]<=1
+        if topical or e["type"] in structural or different and e["type"]=="approach_landmark":
+            ranked.append(e)
+    # Preserve the shortest distinct discriminator when no instruction-specific event exists.
+    if not ranked and events:
+        ranked=[events[0]]
+    return ranked
+
+
+def direction_to(point,forward,target):
+    if dist(point,target)<.15:
+        return "here"
+    return direction(signed_turn(forward,vector(point,target)))
+
+
+def local_map(planner,anchor,point,forward,compact):
+    if anchor is None:
+        return []
+    output=[]
+    for eid in planner.nodes[anchor]["adjacent"]:
+        if eid in planner.blocked:
+            continue
+        edge=planner.edges[eid]
+        end=edge["to"]
+        place=planner.place(end)
+        nxt=next((q for q in edge["path"][1:] if dist(point,q)>.27),edge["path"][-1])
+        exits=planner.access(end)
+        output.append({"node":end,"direction":direction_to(point,forward,nxt),"m":round(edge["length_m"],2),
+                       "region":[planner.regions[r]["label"] for r in place["regions"]],
+                       "nearby_targets":place["targets"],
+                       "nearby_doors":[planner.entities[e]["name"] for e in planner.adjoining.get(end,[])],
+                       "onward":exits[:2] if compact else exits})
+    return output
+
+
+def environment(planner,anchor,point,forward,instruction,compact):
+    if not anchor:
+        return {"node":None,"region":"unmapped","nearby":[],"map_visibility":[],"doors":[],"relations":[]}
+    current=planner.nodes[anchor]
+    associated=set(current["entities"])
+    terms=keywords(instruction)
+    close,visible,doors=[],[],[]
+    for eid,obj in planner.entities.items():
+        p=obj["position"]
+        if p is None:
+            continue
+        ground=[p[0],point[1],p[2]]
+        distance=dist(point,ground)
+        if distance>3. or abs(p[1]-point[1])>2.:
+            continue
+        item={"id":eid,"label":obj["name"],"side":direction_to(point,forward,ground),"m":round(distance,2)}
+        targets=obj["targets"]
+        approachable=any(dist(point,planner.nodes[t["node"]]["position"])<=.95 for t in targets)
+        if approachable:
+            close.append(dict(item,relation="near_verified_approach"))
+        views=any(x["node"]==anchor for x in obj["views"])
+        if eid in associated and views:
+            visible.append(dict(item,relation="seen_from_map_viewpoint"))
+        if obj["threshold"] and dist(point,planner.nodes[obj["threshold"]]["position"])<=3.:
+            doors.append(dict(item,to=[planner.regions[r]["label"] for r in obj["connections"]]))
+    order=lambda row:(-len(keywords(row["label"])&terms),row["m"],row["id"])
+    close.sort(key=order); visible.sort(key=order); doors.sort(key=order)
+    if compact:
+        close,visible,doors=close[:4],visible[:3],doors[:4]
+    included={row["id"] for row in close+visible+doors}|set(current["regions"])
+    relations=[]
+    for rel in planner.data["semantic"]["relations"].values():
+        if rel["subject"] in included or rel["object"] in included:
+            names=lambda k:planner.entities.get(k,planner.regions.get(k,{})).get("name",
+                      planner.regions.get(k,{}).get("label",k))
+            bracket={"subject":names(rel["subject"]),"relation":rel["type"],"object":names(rel["object"])}
+            if rel.get("towards"):
+                bracket["towards"]=names(rel["towards"])
+            relations.append(bracket)
+    return {"node":anchor,"region":[planner.regions[r]["label"] for r in current["regions"]] or ["unknown"],
+            "nearby":close,"map_visibility":visible,"doors":doors,"relations":relations[:4] if compact else relations}
+
+
+def local_offset(point,forward,other):
+    left=np.array([forward[2],0.,-forward[0]])
+    delta=vector(point,other)
+    return {"forward_m":round(float(np.dot(delta,forward)),2),
+            "left_m":round(float(np.dot(delta,left)),2)}
+
+
+def decision_input(planner,anchor,point,forward,candidates,history,instruction,mode,level):
+    if mode not in {"full","compact"}:
+        raise ValueError("unsupported evidence representation")
+    compact=mode=="compact"
+    terms=keywords(instruction)
+    index=Counter((e["type"],e["label"]) for r in candidates for e in r["evidence"])
+    all_options=[]
+    for option in candidates:
+        row={"id":option["id"],"action":option["kind"],"goal":option["goal"]}
+        if option["kind"]=="stop":
+            row["evidence"]=option["stop_evidence"]
+        elif option["kind"]=="replan":
+            row["meaning"]="Reject these choices and regenerate alternatives"
+        else:
+            events=option["evidence"]
+            if level=="region_topology":
+                events=[e for e in events if e["type"] in {"enter_region","cross_portal","turn"} or
+                        bool(keywords(e["label"])&terms)]
+            if compact:
+                events=concise_events(events,instruction,index)
+            dest=option["destination"]
+            row.update(start_heading=option["direction"],distance_m=round(option["distance_m"],2),
+                       region=[planner.regions[r]["label"] for r in option["regions"]],
+                       at_destination=dest["targets"], events=events,
+                       onward=option["onward"][:2] if compact else option["onward"])
+            if option.get("region_goal"):
+                row["region_gateway"]=True
+            distinctions=[e["label"] for e in events if index[e["type"],e["label"]]==1]
+            if distinctions:
+                row["distinctive_cues"]=list(dict.fromkeys(distinctions))[:3 if compact else 7]
+            if level=="fine":
+                row["destination_offset"]=local_offset(point,forward,option["path"][-1])
+        all_options.append(row)
+    live_history=[]
+    count=planner.cfg["history_compact"] if compact else planner.cfg["history_full"]
+    for row in history["movements"][-count:]:
+        events=row["events"]
+        if compact:
+            events=[e for e in events if e["type"] in {"cross_portal","enter_region","turn"} or
+                    bool(keywords(e["label"])&keywords(instruction))]
+        live_history.append({"nodes":row["nodes"] if not compact or len(row["nodes"])<=2 else
+                             [row["nodes"][0],row["nodes"][-1]],
+                             "regions":[planner.regions[r]["label"] for r in row["regions"]],
+                             "events":events,"result":row["result"],"target":row["target"],"moved_m":row["moved_m"]})
+    now=environment(planner,anchor,point,forward,instruction,compact or level=="region_topology")
+    now["decision_resolution"]=level
+    network=local_map(planner,anchor,point,forward,compact or level=="region_topology")
+    if level=="region_topology":
+        regions=set(r for o in candidates for r in o.get("regions",[]))
+        if anchor:
+            regions.update(planner.nodes[anchor]["regions"])
+        connections=[r for r in planner.data["semantic"]["relations"].values() if r["type"]=="connected_by_door"]
+        relevant=[r for r in connections if r["subject"] in regions or r["object"] in regions]
+        now["region_network"]=[
+            {"from":planner.regions[r["subject"]]["label"],"to":planner.regions[r["object"]]["label"],
+             "door":planner.entities[r["via"]]["name"]}
+            for r in relevant or connections]
+        if not relevant:
+            now["region_network_scope"]="map context; connection from this position is unverified"
+        if not network:
+            network=[
+                {"node":r["goal"],"direction":r["direction"],"m":round(r["distance_m"],2),
+                 "source":"verified short segment from live depth" if r["kind"]=="local" else "mapped route",
+                 "region":[planner.regions[k]["label"] for k in r["regions"]]}
+                for r in candidates if r["kind"] in {"local","known"}]
+    elif level=="fine":
+        for row in now["nearby"]:
+            row["object_offset"]=local_offset(point,forward,planner.entities[row["id"]]["position"])
+        for edge in network:
+            edge["node_offset"]=local_offset(point,forward,planner.nodes[edge["node"]]["position"])
+    return {"instruction":instruction,"environment":now,
+            "history":live_history,"local_topology":network,
+            "candidates":all_options}

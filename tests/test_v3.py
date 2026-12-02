@@ -1,0 +1,151 @@
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from cognitive_vln.io import read_json
+from cognitive_vln.v2.geometry import Floor
+from cognitive_vln.v3.map import route_evidence, summarize
+from cognitive_vln.v3.navigation import Planner, record_history, resolution
+from cognitive_vln.v3.retrieval import decision_input, local_offset
+
+
+def simple_map():
+    entities={"lamp":{"position":[-.6,0.,-1.],"name":"lamp","category":"lamp","aliases":[],"region":None,
+                      "views":[],"threshold":None,"targets":[],"connections":[]}}
+    return {"geometry":{"nodes":{},"edges":{}},"semantic":{"entities":entities,"regions":{},"relations":{}},
+            "decision_graph":{"nodes":[],"edges":{}},"settings":{"robot_clearance_m":.15}}
+
+
+def test_exact_polyline_clipping_and_reverse_events():
+    data=simple_map()
+    data["semantic"]["entities"]["far"]={"position":[.4,0.,-3.],"name":"poster","category":"art",
+                                           "views":[],"threshold":None}
+    a,b,c=[0.,0.,0.],[0.,0.,-1.75],[0.,0.,-4.]
+    forward=route_evidence(data,[a,c],[])
+    backwards=route_evidence(data,[c,a],[])
+    trimmed=route_evidence(data,[a,b],[])
+    assert [e["entity"] for e in forward]==["lamp","far"]
+    assert [e["entity"] for e in backwards]==["far","lamp"]
+    assert [e["side"] for e in forward]==["left","right"]
+    assert [e["side"] for e in backwards]==["left","right"]
+    assert [(e["entity"],e["s_m"]) for e in trimmed]==[("lamp",1.)]
+
+
+def test_history_uses_executed_turns_and_movement():
+    data=simple_map()
+    steps=[{"position":[0,0,0]},
+           {"position":[0,0,0],"action":"turn_right"},
+           {"position":[0,0,0],"action":"turn_right"},
+           {"position":[0,0,-.25],"action":"move_forward"},
+           {"position":[0,0,-.50],"action":"move_forward"},
+           {"position":[0,0,-.50],"action":"move_forward","collided":True}]
+    entry=record_history(data,steps,"collision","x")
+    assert entry["moved_m"]==.5 and entry["result"]=="collision"
+    assert entry["events"][0]=={"type":"turn","label":"right","s_m":0.,"confidence":"executed_actions"}
+    assert all(e["s_m"]<=.5 for e in entry["events"])
+
+
+def test_resolution_is_reversible_and_far_keeps_both_layers():
+    assert resolution(8.,True)=="region_topology"
+    assert resolution(3.,True)=="topology"
+    assert resolution(1.2,True)=="fine"
+    assert resolution(1.2,True,True)=="region_topology"
+    assert resolution(12.,False)=="topology"
+    assert local_offset([0,0,0],[0,0,-1],[-.4,0,-.2])=={"left_m":.4,"forward_m":.2}
+
+
+def test_no_movement_does_not_offer_stop(monkeypatch):
+    data=simple_map()
+    cfg={"evidence":{"max_route_m":18.,"low_step_m":.7,"max_moves":8,"replan_limit":2}}
+    planner=Planner(data,[],cfg)
+    monkeypatch.setattr(planner,"anchor_list",lambda p,local:[])
+    monkeypatch.setattr(planner,"steerable",lambda *a:False)
+    monkeypatch.setattr(planner,"stop_evidence",lambda *a:pytest.fail("stop cannot be inferred from empty options"))
+    _,choices,_=planner.options([0,0,0],[0,0,-1],None,"Walk to the lamp.",{"movements":[],"replans":0},set())
+    assert choices==[]
+
+
+def test_visibility_alone_is_insufficient_for_stop():
+    data=simple_map()
+    data["geometry"]["nodes"]={"n":{"regions":[],"position":[-.6,0,-1.]}}
+    data["semantic"]["entities"]["lamp"]["views"]=[{"node":"n","bearing_deg":0.,"frame":"f:front"}]
+    planner=Planner(data,[],{"evidence":{"stop_anchor_m":.85}})
+    assert not planner.stop_evidence([-.6,0,-1.],"n","Stop by the lamp.",{"movements":[{"moved_m":1.}]})
+
+
+def test_full_and_compact_keep_five_context_sections_and_identical_choices():
+    data=simple_map()
+    planner=Planner(data,[],{"evidence":{"history_full":12,"history_compact":4}})
+    empty={"targets":[]}
+    options=[{"id":"A","goal":"m","kind":"local","path":[[0,0,0],[0,0,-2]],"distance_m":2,
+              "direction":"straight","regions":[],"onward":[],"destination":empty,
+              "evidence":[{"type":"turn","label":"left","s_m":.7},{"type":"pass_landmark","label":"rug","s_m":1.2}]},
+             {"id":"B","goal":"REPLAN","kind":"replan","regions":[],"evidence":[]}]
+    input_=lambda mode:decision_input(planner,None,[0,0,0],[0,0,-1],options,{"movements":[]},"Turn at the counter.",mode,
+                                     "region_topology")
+    full,compact=input_("full"),input_("compact")
+    assert list(full)==list(compact)==["instruction","environment","history","local_topology","candidates"]
+    assert [r["id"] for r in full["candidates"]]==[r["id"] for r in compact["candidates"]]==["A","B"]
+    assert full["environment"]["decision_resolution"]=="region_topology"
+    assert full["candidates"][0]["events"][0]["type"]=="turn"
+
+
+def test_frozen_map_preserves_geometry_and_grounded_bathrooms():
+    old_path=Path("artifacts/v2-five/map/map.json")
+    v3_path=Path("artifacts/v3-run/map/map.json")
+    if not old_path.exists() or not v3_path.exists():
+        pytest.skip("sensor-grounded collection is optional for offline tests")
+    old,new=read_json(old_path),read_json(v3_path)
+    assert old["floor_maps"]==new["floor_maps"]
+    assert old["geometry"]["edges"]==new["geometry"]["edges"]
+    assert {k:v["position"] for k,v in old["geometry"]["nodes"].items()}=={
+        k:v["position"] for k,v in new["geometry"]["nodes"].items()}
+    assert len(summarize(new)["regions"])>=7
+    assert all(new["semantic"]["regions"][r]["anchors"] for r in ("bathroom_01","bathroom_02"))
+    assert new["semantic"]["entities"]["table_01"]["targets"]
+    assert all(0<=e["s_m"]<=branch["length_m"]+.001 for branch in new["decision_graph"]["edges"].values()
+               for e in branch["events"])
+    node="g00103"
+    assert node in new["geometry"]["nodes"]
+    planner=Planner(new,[Floor.load(f) for f in new["floor_maps"]],{"evidence":{"history_full":12,"history_compact":4}})
+    payload=decision_input(planner,node,new["geometry"]["nodes"][node]["position"],[0,0,-1],
+        [{"id":"A","goal":"g00114","kind":"known","direction":"right","distance_m":2.3,"regions":["bathroom_01"],
+          "path":[[2.1,0.,-.25],[3.6,0.,.45]],"region_goal":["bathroom_01"],"destination":{"targets":[]},
+          "onward":[],"evidence":[{"type":"cross_portal","label":"guest bathroom doorway","s_m":.75}]}],
+        {"movements":[]},"Go to the bathroom and stop by the sink.","compact","region_topology")
+    assert payload["environment"]["region_network"] and payload["local_topology"]
+    assert payload["candidates"][0]["region_gateway"]
+    outside=decision_input(planner,None,[10.,0.,10.],[0,0,-1],
+        [{"id":"A","goal":"local:100,0,99","kind":"local","direction":"straight","distance_m":.25,
+          "regions":[],"path":[[10.,0.,10.],[10.,0.,9.75]],"destination":{"targets":[]},"onward":[],"evidence":[]}],
+        {"movements":[]},"Go to the bathroom and stop by the sink.","full","region_topology")
+    assert outside["environment"]["region"]=="unmapped"
+    assert outside["environment"]["region_network"]
+    assert "unverified" in outside["environment"]["region_network_scope"]
+    assert outside["local_topology"][0]["source"]=="verified short segment from live depth"
+
+
+def test_quarter_meter_candidate_executes_motion(monkeypatch):
+    from types import SimpleNamespace
+    from cognitive_vln.v3.navigation import Motor
+    from cognitive_vln.io import read_json
+
+    class Sim:
+        def __init__(self):
+            self.steps=[{"position":[0.,0.,0.]}]
+        def pose(self):
+            return self.steps[-1]
+        def forward(self):
+            return np.asarray([0.,0.,-1.])
+        def step(self,action):
+            assert action=="move_forward"
+            self.steps.append({"position":[0.,0.,-.25],"action":action,"collided":False})
+            return {}
+    sim=Sim()
+    planner=SimpleNamespace(steerable=lambda *args:True)
+    live=SimpleNamespace(local=None,capture=lambda *args:True)
+    motor=Motor(sim,planner,live,read_json("configs/v3.json"))
+    motor.steps=list(sim.steps)
+    assert motor.execute({"path":[[0.,0.,0.],[0.,0.,-.25]]})=="arrived"
+    assert motor.distance==.25 and len(motor.steps)==2
