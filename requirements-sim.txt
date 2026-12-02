@@ -1,0 +1,4 @@
+# Habitat-Sim 0.3.3 (headless, aihabitat), Python 3.9, NumPy 1.26.4 via conda
+pillow==11.3.0
+pydantic==2.12.5
+pytest==8.4.2

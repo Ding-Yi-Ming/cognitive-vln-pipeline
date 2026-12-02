@@ -1,0 +1,116 @@
+"""Local inference process. Standard output contains only protocol responses."""
+import json
+import os
+import resource
+import sys
+from contextlib import redirect_stdout
+from pathlib import Path
+from time import perf_counter
+
+from .io import file_digest
+
+
+class Qwen:
+    def __init__(self, model_path):
+        import torch
+        import transformers
+        from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
+
+        self.torch = torch
+        torch.manual_seed(173)
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA is required for this frozen-model experiment")
+        self.dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        self.processor = AutoProcessor.from_pretrained(model_path, local_files_only=True)
+        self.model = Qwen3_5ForConditionalGeneration.from_pretrained(
+            model_path, dtype=self.dtype, local_files_only=True,
+        ).to("cuda").eval()
+        torch.cuda.synchronize()
+        weights = sorted(Path(model_path).glob("*.safetensors"))
+        self.meta = {"model": Path(model_path).name, "model_path": str(Path(model_path).resolve()),
+                     "parameters": sum(p.numel() for p in self.model.parameters()),
+                     "cuda": torch.version.cuda, "torch": torch.__version__, "transformers": transformers.__version__,
+                     "device": torch.cuda.get_device_name(), "dtype": str(self.dtype),
+                     "weight_bytes": sum(w.stat().st_size for w in weights),
+                     "file_hashes": {w.name: file_digest(w) for w in weights},
+                     "weights_allocated_mib": torch.cuda.memory_allocated() / 2**20,
+                     "gpu_memory_scope": "PyTorch allocated bytes in worker; CUDA/driver memory excluded",
+                     "rss_scope": "worker high-water resident set including loading and previous requests",
+                     "generation": "non-thinking, single forward pass over fixed letter IDs; zero generated tokens", "batch_size": 1,
+                     "torch_cpu_threads": torch.get_num_threads()}
+        self.meta["vision_parameters"] = sum(p.numel() for p in self.model.model.visual.parameters())
+        self.meta["text_parameters"] = self.meta["parameters"] - self.meta["vision_parameters"]
+
+    def rank(self, request):
+        torch = self.torch
+        tokenizer = self.processor.tokenizer
+        identifiers = request["ids"]
+        if not identifiers or len(set(identifiers)) != len(identifiers) or any(
+                len(label) != 1 or label not in "ABCDEFGHIJKLMNOP" for label in identifiers):
+            raise ValueError("expected unique candidate letters from A to P")
+        tokens = [tokenizer.encode(label, add_special_tokens=False) for label in identifiers]
+        if any(len(token) != 1 for token in tokens):
+            raise ValueError("candidate letter is not a single token")
+        torch.cuda.reset_peak_memory_stats()
+        start = perf_counter()
+        messages = [{"role": "system", "content": request["system"]},
+                    {"role": "user", "content": request["prompt"]}]
+        # Place the candidate letter immediately after the assistant prefix.
+        prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
+                                               enable_thinking=False)
+        inputs = tokenizer(prompt, add_special_tokens=False, return_tensors="pt").to("cuda")
+        with torch.inference_mode():
+            output = self.model(**inputs, use_cache=False, logits_to_keep=1)
+            logits = output.logits[0, -1, [token[0] for token in tokens]].float().cpu().tolist()
+        return {"scores": dict(zip(identifiers, logits)), "input_tokens": inputs["input_ids"].shape[-1],
+                "output_tokens": 0, "seconds": perf_counter() - start,
+                "peak_gpu_mib": torch.cuda.max_memory_allocated() / 2**20,
+                "peak_rss_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024}
+
+class Detector:
+    def __init__(self, weights):
+        from ultralytics import YOLOE
+
+        path = Path(weights).resolve()
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        self.model = YOLOE(str(path))
+        self.meta = {"weights_sha256": file_digest(path)}
+
+    def infer(self, request):
+        image = self.model.predict(source=request["image"], device=0, conf=.20, imgsz=480, max_det=45, verbose=False)[0]
+        polygons = [] if image.masks is None else image.masks.xyn
+        return {"detections": [
+            {"category": image.names[int(box.cls.item())], "confidence": float(box.conf.item()), "polygon": poly.tolist()}
+            for box, poly in zip(image.boxes, polygons)]}
+
+
+def main():
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+    os.environ.setdefault("YOLO_CONFIG_DIR", str(Path(".bootstrap/ultralytics").resolve()))
+    protocol = sys.stdout
+    with redirect_stdout(sys.stderr):
+        try:
+            mode, model = sys.argv[1:]
+            if mode == "qwen-rank":
+                worker = Qwen(model)
+            elif mode == "detector":
+                worker = Detector(model)
+            else:
+                raise ValueError(f"unsupported model worker mode: {mode}")
+            print(json.dumps({"ready": True, "meta": worker.meta}), file=protocol, flush=True)
+        except Exception as error:
+            print(json.dumps({"error": type(error).__name__ + ": " + str(error)}), file=protocol, flush=True)
+            raise
+        for line in sys.stdin:
+            try:
+                request = json.loads(line)
+                result = worker.rank(request) if mode == "qwen-rank" else worker.infer(request)
+            except Exception as error:
+                result = {"error": type(error).__name__ + ": " + str(error)}
+            print(json.dumps(result, allow_nan=False), file=protocol, flush=True)
+
+
+if __name__ == "__main__":
+    main()

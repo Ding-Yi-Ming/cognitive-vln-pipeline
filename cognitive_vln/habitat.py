@@ -1,0 +1,156 @@
+import numpy as np
+
+from .scene_assets import resolve_scene_assets
+
+
+MOVES = {"move_forward": 0.25, "turn_left": 15.0, "turn_right": 15.0}
+CAMERA_HEIGHT = 1.25
+
+
+def heading_vector(degrees):
+    yaw = np.radians(degrees)
+    return np.array([-np.sin(yaw), 0, -np.cos(yaw)])
+
+
+def camera_points(u, v, depth, camera):
+    local = np.column_stack(((u - camera["cx"]) * depth / camera["fx"],
+                             (camera["cy"] - v) * depth / camera["fy"], -depth))
+    x, y, z, w = camera["rotation_xyzw"]
+    axis = np.array([x, y, z])
+    rotated = local + 2 * np.cross(axis, np.cross(axis, local) + w * local)
+    return rotated + camera["position"]
+
+
+def signed_turn(incoming, outgoing):
+    a, b = np.asarray(incoming), np.asarray(outgoing)
+    return float(np.degrees(np.arctan2(a[2] * b[0] - a[0] * b[2], np.dot(a[[0, 2]], b[[0, 2]]))))
+
+
+def direction(angle):
+    if abs(angle) > 150:
+        return "back"
+    if abs(angle) < 25:
+        return "straight"
+    return "left" if angle > 0 else "right"
+
+
+class Habitat:
+    def __init__(self, scene, seed, gpu=0, *, sensors=None):
+        import habitat_sim as hs
+        import magnum as mn
+        from habitat_sim.utils.common import quat_from_coeffs, quat_to_coeffs, quat_rotate_vector
+
+        self.assets = resolve_scene_assets(scene)
+        self.hs = hs
+        self.to_coeffs, self.from_coeffs, self.rotate = quat_to_coeffs, quat_from_coeffs, quat_rotate_vector
+        sim = hs.SimulatorConfiguration()
+        sim.scene_id = str(self.assets.path)
+        sim.gpu_device_id = gpu
+        sim.enable_physics = False
+        sim.allow_sliding = False
+        sim.load_semantic_mesh = False
+        if self.assets.dataset:
+            sim.scene_dataset_config_file = str(self.assets.dataset)
+        if self.assets.articulated:
+            if not hs.built_with_bullet:
+                raise RuntimeError("ReplicaCAD scene instances require the Habitat-Sim headless Bullet build")
+            sim.enable_physics = True
+        settings = sensors or {}
+        hfov = settings.get("hfov_deg", 90.)
+        height = settings.get("height_m", CAMERA_HEIGHT)
+        self.radius = settings.get("radius_m", .1)
+        self.depth_resolution = settings.get("depth_resolution", 256)
+        self.depth_focal = self.depth_resolution / (2 * np.tan(np.radians(hfov) / 2))
+        sensor_specs = []
+        for name, res in (("rgb", settings.get("rgb_resolution", 224)), ("depth", self.depth_resolution)):
+            spec = hs.CameraSensorSpec()
+            spec.uuid = name
+            spec.sensor_type = hs.SensorType.COLOR if name == "rgb" else hs.SensorType.DEPTH
+            spec.sensor_subtype = hs.SensorSubType.PINHOLE
+            spec.hfov = mn.Deg(hfov)
+            spec.resolution = mn.Vector2i(res, res)
+            spec.position = mn.Vector3(0, height, 0)
+            sensor_specs.append(spec)
+        agent = hs.agent.AgentConfiguration()
+        agent.height = 1.5
+        agent.radius = self.radius
+        agent.sensor_specifications = sensor_specs
+        agent.action_space = {
+            name: hs.agent.ActionSpec(name, hs.agent.ActuationSpec(amount))
+            for name, amount in MOVES.items()
+        }
+        self.sim = hs.Simulator(hs.Configuration(sim, [agent]))
+        self.pathfinder = self.sim.pathfinder
+        if self.assets.articulated:
+            if not self.pathfinder.load_nav_mesh(str(self.assets.navmesh)):
+                self.close()
+                raise RuntimeError(f"Habitat could not load {self.assets.navmesh}")
+            # Navigation uses the authored initial configuration of the furnished apartment.
+            for manager in (self.sim.get_rigid_object_manager(), self.sim.get_articulated_object_manager()):
+                for obj in manager.get_objects_by_handle_substring("").values():
+                    obj.motion_type = hs.physics.MotionType.STATIC
+        if not self.pathfinder.is_loaded:
+            self.close()
+            raise RuntimeError("Habitat did not load a navmesh")
+        self.sim.seed(seed)
+        self.pathfinder.seed(seed)
+        self.agent = self.sim.get_agent(0)
+        self.steps = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        self.sim.close()
+
+    def reset(self, position, rotation_xyzw):
+        position = np.asarray(position, dtype=np.float32)
+        snap = self.pathfinder.snap_point(position)
+        if not np.isfinite(snap).all() or np.linalg.norm(snap - position) > 0.15:
+            raise ValueError("initial pose is outside the navmesh")
+        state = self.hs.AgentState()
+        state.position = position
+        state.rotation = self.from_coeffs(np.array(rotation_xyzw))
+        self.agent.set_state(state, is_initial=True)
+        self.steps = [self.pose()]
+        return self.observe()
+
+    def pose(self):
+        state = self.agent.get_state()
+        return {"position": state.position.tolist(), "rotation_xyzw": self.to_coeffs(state.rotation).tolist()}
+
+    def forward(self):
+        return self.rotate(self.agent.get_state().rotation, np.array([0., 0., -1.]))
+
+    def camera(self):
+        state = self.agent.get_state().sensor_states["depth"]
+        size = self.depth_resolution
+        return {"position": state.position.tolist(), "rotation_xyzw": self.to_coeffs(state.rotation).tolist(),
+                "fx": self.depth_focal, "fy": self.depth_focal, "cx": (size - 1) / 2, "cy": (size - 1) / 2,
+                "width": size, "height": size,
+                "coordinate_system": "habitat_x_right_y_up_z_back", "depth_units": "m"}
+
+    @staticmethod
+    def unpack(raw):
+        return {"rgb": raw["rgb"][..., :3].copy(), "depth": raw["depth"].copy()}
+
+    def observe(self):
+        return self.unpack(self.sim.get_sensor_observations())
+
+    def step(self, action):
+        raw = self.sim.step(action)
+        pose = self.pose()
+        collided = bool(raw.get("collided", False))
+        self.steps.append(dict(pose, action=action, collided=collided))
+        return self.unpack(raw)
+
+    def path(self, start, end):
+        path = self.hs.ShortestPath()
+        path.requested_start = np.asarray(start, dtype=np.float32)
+        path.requested_end = np.asarray(end, dtype=np.float32)
+        if not self.pathfinder.find_path(path):
+            return float("inf"), []
+        return float(path.geodesic_distance), [np.asarray(p).tolist() for p in path.points]

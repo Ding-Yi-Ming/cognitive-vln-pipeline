@@ -1,0 +1,16 @@
+/.bootstrap/
+/.sim
+/.sim-bullet
+/.model
+/data
+/models
+/artifacts
+/.env
+/.env.*
+!/.env.example
+__pycache__/
+*.egg-info/
+.pytest_cache/
+/build/
+/dist/
+*.whl
