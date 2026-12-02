@@ -1,5 +1,6 @@
-"""V3 closed-loop planner, objective history, and reachable-goal scoring."""
+"""V3 closed-loop planner, objective history, and Qwen goal selection."""
 from collections import Counter
+from itertools import zip_longest
 import json
 from math import dist, isfinite
 import re
@@ -18,14 +19,8 @@ from .map import horizontal, nearest, project_on_path, route_evidence
 from .retrieval import decision_input, keywords
 
 
-def similarity(text, label):
-    query=keywords(text)
-    words=keywords(label)
-    special={"shower":"bathroom","restroom":"bathroom","arch":"sofa","counter":"counter","bar":"counter",
-             "stool":"chair","archway":"door","doorway":"door","picture":"painting","vanity":"sink"}
-    query|={special[k] for k in query if k in special}
-    words|={special[k] for k in words if k in special}
-    return len(query & words)
+def shares_concept(text, label):
+    return bool(keywords(text) & keywords(label))
 
 
 def terminal_phrase(text):
@@ -99,9 +94,6 @@ class Planner:
         self.live_free,self.live_occupied=set(),set()
         self.collisions=set()
         self.blocked=set()
-        self.visits=Counter()
-        self.goals=Counter()
-        self.recent_positions=[]
         self.targets={}
         for eid,e in self.entities.items():
             for target in e["targets"]:
@@ -159,189 +151,154 @@ class Planner:
                                "via_doors":list(dict.fromkeys(ev))})
         return result
 
-    def goal_cues(self,n):
-        cues=[]
-        for eid,kind in self.targets.get(n,[]):
-            obj=self.entities[eid]
-            cues.append(" ".join([obj["name"]," ".join(obj["aliases"]),kind.replace("_"," ")]))
-        cues.extend(self.regions[r]["label"]+" "+self.regions[r]["category"] for r in self.nodes[n]["regions"])
-        return cues
+    def candidate(self, p, forward, goal, path, geometry_edges, via, kind):
+        start = next((q for q in path[1:] if horizontal(p, q) > .24), path[-1])
+        angle = signed_turn(forward, vector(p, start))
+        info = self.place(goal) if goal in self.nodes else {"node": None, "roles": [], "regions": [], "targets": []}
+        return {"goal": goal, "kind": kind, "path": path, "edges": geometry_edges, "distance_m": length(path),
+                "direction": direction(angle), "angle_deg": angle, "destination": info,
+                "evidence": route_evidence(self.data, path, via),
+                "onward": self.access(goal) if goal in self.nodes else [], "regions": info["regions"]}
 
-    def candidate(self,p,forward,goal,path,geometry_edges,via,kind,prior):
-        start=next((q for q in path[1:] if horizontal(p,q)>.24),path[-1])
-        angle=signed_turn(forward,vector(p,start))
-        info=self.place(goal) if goal in self.nodes else {"node":None,"roles":[],"regions":[],"targets":[]}
-        return {"goal":goal,"kind":kind,"path":path,"edges":geometry_edges,"distance_m":length(path),
-                "direction":direction(angle),"angle_deg":angle,"prior":prior,"destination":info,
-                "evidence":route_evidence(self.data,path,via),"onward":self.access(goal) if goal in self.nodes else [],
-                "visits":self.visits[goal],"regions":info["regions"]}
-
-    def stop_evidence(self,p,anchor,text,history):
-        if not anchor or not history["movements"]:
+    def nearby_approaches(self, p, anchor):
+        if anchor is None:
             return []
-        target=terminal_phrase(text)
-        near=[]
-        for ident,obj in self.entities.items():
-            name=" ".join([obj["name"],*obj["aliases"]])
-            if not similarity(target,name):
-                continue
-            for mark in obj["targets"]:
-                pose=self.nodes[mark["node"]]["position"]
-                compatible=not obj["region"] or obj["region"] in self.nodes[anchor]["regions"] or mark["node"]==anchor
-                # Reachable approach anchors are required, with the observer separate.
-                if mark["kind"]!="near_landmark" and any(w in target.lower() for w in ("foot","head","inside","outside")):
-                    compatible &= any(w in mark["kind"] for w in ("foot","head","inside","outside"))
-                if compatible and dist(p,pose)<=self.cfg["stop_anchor_m"]:
-                    near.append({"entity":ident,"name":obj["name"],"near":mark["kind"],"node":mark["node"],
-                                 "distance_m":round(dist(p,pose),2)})
-        if near:
-            return sorted(near,key=lambda r:r["distance_m"])[:4]
-        # Region-only completions are permitted when the final clause names the room rather than an object.
-        regions=self.nodes[anchor]["regions"]
-        if any(k in target.lower().split() for k in ("enter","into","inside","in")) and not any(
-                similarity(target,e["name"]) for e in self.entities.values() if e["category"]!="door"):
-            for r in regions:
-                if similarity(target,self.regions[r]["category"]):
-                    return [{"current_region":r,"name":self.regions[r]["label"]}]
-        return []
+        current = self.nodes[anchor]
+        walked, _ = graph_distances(self.nodes, self.edges, anchor, self.blocked)
+        arrival_distance = dist(p, current["position"])
+        limit = self.cfg["nearby_approach_m"]
+        facts = [{"current_region": r, "name": self.regions[r]["label"]} for r in current["regions"]]
+        targets = []
+        for node, approaches in self.targets.items():
+            route_distance = arrival_distance + walked.get(node, float("inf"))
+            if route_distance <= limit:
+                for eid, kind in approaches:
+                    targets.append({"entity": eid, "name": self.entities[eid]["name"], "near": kind,
+                                    "node": node, "distance_m": round(route_distance, 2)})
+        return facts + sorted(targets, key=lambda item: (item["distance_m"], item["entity"], item["near"]))
 
-    def options(self,p,forward,local,instruction,history,rejections):
-        anchors=self.anchor_list(p,local)
-        current=anchors[0][1] if anchors else None
-        goals={}
-        for initial,anchor in anchors:
-            costs,parents=graph_distances(self.nodes,self.edges,anchor,self.blocked)
-            for n,cost in costs.items():
-                actual=initial+cost
-                if not .60<=actual<=self.cfg["max_route_m"]:
+    def query_anchors(self, instruction):
+        """Find map facts referred to by the text for granularity and candidate coverage."""
+        phrase = terminal_phrase(instruction)
+        regions = {rid for rid, region in self.regions.items() if shares_concept(phrase, region["category"])}
+        objects = [entity for entity in self.entities.values()
+                   if shares_concept(phrase, " ".join([entity["name"], *entity["aliases"]])) and entity["targets"]]
+        nodes = {t["node"] for obj in objects for t in obj["targets"]}
+        regions.update(obj["region"] for obj in objects if obj["region"])
+        if not nodes:
+            nodes.update(n for rid in regions for n in self.regions[rid]["anchors"])
+        return regions, nodes
+
+    def mapped_routes(self, p, forward, local, current, goals, objective_nodes, level):
+        by_distance = sorted(goals, key=lambda n: (goals[n][0], n))
+        topology = [n for n in by_distance if n in self.high]
+        landmarks = [n for n in by_distance if n in self.targets]
+        matched = [n for n in by_distance if n in objective_nodes]
+        fine = by_distance if level == "fine" else []
+        proposals = {}
+        for node in by_distance:
+            distance, anchor, parents = goals[node]
+            other_region = self.nodes[node]["regions"] and (
+                not current or self.nodes[node]["regions"] != self.nodes[current]["regions"])
+            gateway = level == "region_topology" and other_region
+            if node not in self.high and node not in self.targets and node not in objective_nodes and not gateway:
+                if level != "fine" or distance > 4.1:
                     continue
-                if actual < goals.get(n,(float("inf"),None,None))[0]:
-                    goals[n]=(actual,anchor,parents)
-        end_phrase=terminal_phrase(instruction)
-        objective_regions=set()
-        objective_nodes=set()
-        for rid, region in self.regions.items():
-            if similarity(end_phrase,region["category"]):
-                objective_regions.add(rid)
-        named_targets=[]
-        for eid,obj in self.entities.items():
-            match=similarity(end_phrase," ".join([obj["name"],*obj["aliases"]]))
-            if match and obj["targets"]:
-                named_targets.append((match,eid,obj))
-        if named_targets:
-            strength=max(row[0] for row in named_targets)
-            for match,eid,obj in named_targets:
-                if match==strength:
-                    objective_nodes.update(t["node"] for t in obj["targets"])
-                    if obj["region"]:
-                        objective_regions.add(obj["region"])
-        if not objective_nodes:
-            objective_nodes.update(n for rid in objective_regions for n in self.regions[rid]["anchors"])
-        aligned=[goals[n][0] for n in objective_nodes if n in goals]
-        aligned.extend(dist(p,self.nodes[n]["position"]) for n in objective_nodes if
-                       n==current or n not in goals and dist(p,self.nodes[n]["position"])<.60)
-        last=history["movements"][-2:]
-        recover=bool(rejections) or bool(len(last)==2 and all(x["result"]!="arrived" for x in last))
-        level=resolution(min(aligned,default=float("inf")),bool(objective_regions),recover)
-        ranked=[]
-        for n,(distance,anchor,parents) in goals.items():
-            cues=self.goal_cues(n)
-            relevance=max((similarity(instruction,l) for l in cues),default=0)
-            target=max((similarity(end_phrase,l) for l in cues),default=0)
-            if n not in self.high and n not in self.targets and not relevance and level!="fine":
+            route = edge_route(self.edges, parents, node)
+            path = route_points(self.edges, route, p)
+            if not route or len(path) < 2 or not self.steerable(p, path[1], local):
                 continue
-            importance=min(2.2,self.nodes[n]["importance"])
-            prior=.32*min(relevance,3)+.30*min(target,3)+.10*importance-.095*distance-.33*self.goals[n]
-            prior-=.13*min(self.visits[n],3)
-            if level=="fine" and n in objective_nodes:
-                prior+=.42
-            if level=="region_topology" and objective_regions.intersection(self.nodes[n]["regions"]):
-                prior+=.26
-            if n in rejections:
-                prior-=1.5
-            ranked.append((prior,n,relevance+target,distance))
-        ranked.sort(reverse=True)
-        proposals=[]
-        entrances=[]
-        if level=="region_topology":
-            by_region={}
-            for row in sorted(ranked,key=lambda item:item[3]):
-                for rid in self.nodes[row[1]]["regions"]:
-                    if (not current or rid not in self.nodes[current]["regions"]) and rid not in by_region:
-                        by_region[rid]=row
-            entrances=[by_region[r] for r in sorted(by_region,key=lambda rid:(rid not in objective_regions,by_region[rid][3]))]
-        shortlist=list(dict.fromkeys([*entrances,*ranked[:9],*sorted(ranked,key=lambda row:row[3])[:9]]))
-        for prior,n,_,_ in shortlist:
-            _,anchor,parents=goals[n]
-            route=edge_route(self.edges,parents,n)
-            path=route_points(self.edges,route,p)
-            if not route or len(path)<2 or not self.steerable(p,path[1],local):
+            if horizontal(p, path[-1]) < .34 or length(path) < .38:
                 continue
-            path=smooth_path(self.floor(p),path)
-            if horizontal(p,path[-1])<.34 or length(path)<.38:
-                continue
-            row=self.candidate(p,forward,n,path,route,[anchor,*[self.edges[e]["to"] for e in route]],"known",prior)
-            if level=="region_topology" and any(n==entry[1] for entry in entrances):
-                row["region_goal"]=row["regions"]
-                row["prior"]+=.22
-            proposals.append(row)
-        yaw=yaw_from_forward(forward)
-        short=[]
-        for angle in (0,-30,30,-60,60,-90,90,180):
-            for distance in (self.cfg["low_step_m"],.50,.25):
-                end=(np.asarray(p)+heading_vector(yaw+angle)*distance).tolist()
-                if self.steerable(p,end,local):
-                    key="local:"+",".join(map(str,local.key(end)))
-                    if self.goals[key]<2 and key not in rejections:
-                        nd=nearest(self.nodes,end,.29)
-                        repeat=sum(horizontal(old,end)<.24 for old in self.recent_positions[-6:])
-                        item=self.candidate(p,forward,key,[p,end],[],[x for x in (current,nd) if x],
-                                            "local",.14-.0015*abs(angle)-.28*self.goals[key]-.24*repeat)
-                        if nd:
-                            item["destination"]=self.place(nd)
-                            item["regions"]=item["destination"]["regions"]
-                        short.append(item)
+            row = {"node": node, "anchor": anchor, "route": route, "path": path, "gateway": gateway}
+            start = next((q for q in path[1:] if horizontal(p, q) > .24), path[-1])
+            row["direction"] = direction(signed_turn(forward, vector(p, start)))
+            proposals[node] = row
+
+        gateways = {}
+        for node, route in proposals.items():
+            if route["gateway"]:
+                for region in self.nodes[node]["regions"]:
+                    gateways.setdefault(region, node)
+        group_nodes = [list(dict.fromkeys(gateways.values())), topology, matched, landmarks, fine, list(proposals)]
+        return proposals, [[proposals[n] for n in nodes if n in proposals] for nodes in group_nodes]
+
+    def options(self, p, forward, local, instruction, history, previous_options):
+        anchors = self.anchor_list(p, local)
+        current = anchors[0][1] if anchors else None
+        goals = {}
+        for initial, anchor in anchors:
+            costs, parents = graph_distances(self.nodes, self.edges, anchor, self.blocked)
+            for n, cost in costs.items():
+                distance = initial + cost
+                if .60 <= distance <= self.cfg["max_route_m"] and distance < goals.get(n, (float("inf"),))[0]:
+                    goals[n] = (distance, anchor, parents)
+        objective_regions, objective_nodes = self.query_anchors(instruction)
+        aligned = [goals[n][0] for n in objective_nodes if n in goals]
+        aligned.extend(dist(p, self.nodes[n]["position"]) for n in objective_nodes
+                       if n == current or n not in goals and dist(p, self.nodes[n]["position"]) < .60)
+        last = history["movements"][-2:]
+        recover = bool(previous_options) or bool(len(last) == 2 and all(x["result"] != "arrived" for x in last))
+        level = resolution(min(aligned, default=float("inf")), bool(objective_regions), recover)
+        proposals, groups = self.mapped_routes(p, forward, local, current, goals, objective_nodes, level)
+
+        short = []
+        yaw = yaw_from_forward(forward)
+        for angle in (0, -30, 30, -60, 60, -90, 90, 180):
+            for distance in (self.cfg["low_step_m"], .50, .25):
+                end = (np.asarray(p)+heading_vector(yaw+angle)*distance).tolist()
+                if self.steerable(p, end, local):
+                    key = "local:"+",".join(map(str, local.key(end)))
+                    short.append({"node": key, "path": [p, end], "direction": direction(angle)})
                     break
-        # A short feasible action in each nearby heading is represented before long goals consume the budget.
-        kept=[]
-        for sector in ("straight","left","right"):
-            item=next((r for r in short if r["direction"]==sector),None)
-            if item:
-                kept.append(item)
-        if level=="region_topology":
-            gateway=next((r for r in sorted(proposals,key=lambda v:-v["prior"]) if r.get("region_goal")),None)
-            topology=next((r for r in sorted(proposals,key=lambda v:-v["prior"])
-                           if r["goal"] in self.high and r is not gateway),None)
-            for item in (gateway,topology):
-                if item and len(kept)<self.cfg["max_moves"] and not any(
-                        horizontal(r["path"][-1],item["path"][-1])<.25 for r in kept):
-                    kept.append(item)
-        shortest_branch={}
-        for r in kept:
-            shortest_branch[r["direction"]]=1
-        for row in sorted(proposals+short,key=lambda r:(-r["prior"],r["distance_m"],r["goal"])):
-            if row in kept or len(kept)>=self.cfg["max_moves"]:
-                continue
-            if shortest_branch.get(row["direction"],0)>=3:
-                continue
-            if any(horizontal(r["path"][-1],row["path"][-1])<.31 for r in kept):
-                continue
-            kept.append(row)
-            shortest_branch[row["direction"]]=shortest_branch.get(row["direction"],0)+1
-        if kept:
-            stop=self.stop_evidence(p,current,instruction,history)
-            if stop:
-                proximity=min((r.get("distance_m",.70) for r in stop),default=.70)
-                stop_prior=.57+1.1*max(0.,.74-proximity)
-                kept.append({"goal":"STOP","kind":"stop","direction":None,"distance_m":0.,"path":[p],
-                             "edges":[],"evidence":[],"onward":[],"prior":stop_prior,"regions":[],
-                             "destination":{},"stop_evidence":stop})
-            if history["replans"]<self.cfg["replan_limit"] and len(kept)>1:
-                kept.append({"goal":"REPLAN","kind":"replan","direction":None,"distance_m":0.,"path":[p],
-                             "edges":[],"evidence":[],"onward":[],"prior":-.88,"regions":[],"destination":{}})
-        for i,row in enumerate(kept):
-            row["id"]=chr(65+i)
-        return current,kept,level
+        # Cover reachable directions, distinct regions and topology, and task-referred approaches.
+        # Breadth-limited retrieval preserves multiple kinds of information without ranking their desirability.
+        local_groups = [[r for r in short if r["direction"] == sector]
+                        for sector in ("straight", "left", "right", "back")]
+        groups = [*groups[:3], *local_groups, *groups[3:]]
+        fresh = [[r for r in group if r["node"] not in previous_options] for group in groups]
+        kept, sectors = [], Counter()
+        for group_set in (fresh, groups):
+            for round_ in zip_longest(*group_set):
+                for row in round_:
+                    if row is None or len(kept) >= self.cfg["max_moves"]:
+                        continue
+                    sector = row["direction"]
+                    if sectors[sector] >= 3 or any(horizontal(r["path"][-1], row["path"][-1]) < .31 for r in kept):
+                        continue
+                    kept.append(row)
+                    sectors[sector] += 1
+                if len(kept) >= self.cfg["max_moves"]:
+                    break
+            if not previous_options or len(kept) >= self.cfg["max_moves"]:
+                break
+
+        options = []
+        for row in kept:
+            node, path = row["node"], row["path"]
+            if node in proposals:
+                route = row["route"]
+                path = smooth_path(self.floor(p), path)
+                via = [row["anchor"], *[self.edges[e]["to"] for e in route]]
+                option = self.candidate(p, forward, node, path, route, via, "known")
+                if row["gateway"]:
+                    option["region_goal"] = option["regions"]
+            else:
+                nd = nearest(self.nodes, path[-1], .29)
+                option = self.candidate(p, forward, node, path, [], [n for n in (current, nd) if n], "local")
+                if nd:
+                    option["destination"] = self.place(nd)
+                    option["regions"] = option["destination"]["regions"]
+            options.append(option)
+        for kind in ("stop", "replan"):
+            choice = {"goal": kind.upper(), "kind": kind, "distance_m": 0., "path": [p],
+                      "edges": [], "evidence": [], "onward": [], "regions": [], "destination": {}}
+            if kind == "stop":
+                choice["stop_evidence"] = self.nearby_approaches(p, current)
+            options.append(choice)
+        for i, row in enumerate(options):
+            row["id"] = chr(65+i)
+        return current, options, level
 
     def block(self,selected,point):
         edges=selected["edges"]
@@ -424,22 +381,21 @@ class Motor:
         return "budget"
 
 
-def rank(worker,payload,options,cfg):
-    priors={row["id"]:row["prior"] for row in options}
-    request={"ids":list(priors),"system":"Select one letter to advance the indoor instruction. Read current context, "
-             "executed history and local topology. STOP requires evidence of being at the target. "
-             "REPLAN means the provided routes do not fit; it never completes the episode.",
-             "prompt":json.dumps(payload,ensure_ascii=False,separators=(",",":"))+"\nBest letter:"}
-    if len(options)==1:
-        return priors,{"mode":"deterministic_bypass","input":None}
-    out=worker.call(request)
-    logits=out["scores"]
-    if set(logits)!=set(priors) or not all(isfinite(x) for x in logits.values()):
+def rank(worker, payload, options):
+    ids = [row["id"] for row in options]
+    request = {
+        "ids": ids,
+        "system": ("Select one action letter to follow the indoor instruction. Use the current context, "
+                   "executed history, and routes. Choose STOP if you judge that the instruction is complete "
+                   "at the current position, or REPLAN to request different executable options."),
+        "prompt": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))+"\nBest letter:",
+    }
+    out = worker.call(request)
+    logits = out["scores"]
+    if set(logits) != set(ids) or not all(map(isfinite, logits.values())):
         raise ValueError("invalid Qwen response")
-    top=max(logits.values())
-    weights=cfg["student"]
-    combined={k:priors[k]+weights["qwen_weight"]*max(-weights["logit_clip"],logit-top) for k,logit in logits.items()}
-    return combined,{"mode":"qwen_logits","input":request,**out}
+    selected = max(ids, key=logits.__getitem__)
+    return selected, {"mode": "qwen_logits", "input": request, "rule": "raw_logit_argmax", **out}
 
 
 def navigate(sim,task,data,floors,cfg,worker,mode):
@@ -449,7 +405,7 @@ def navigate(sim,task,data,floors,cfg,worker,mode):
     motor=Motor(sim,planner,live,cfg)
     ready=motor.reset(task)
     history={"movements":[],"replans":0}
-    rejected=set()
+    previous_options=set()
     logs=[]
     stopped=False
     terminal="decision_budget" if ready else "invalid_observation"
@@ -458,21 +414,19 @@ def navigate(sim,task,data,floors,cfg,worker,mode):
             terminal="action_or_distance_budget"
             break
         pose=sim.pose()
-        anchor,options,level=planner.options(pose["position"],sim.forward(),live.local,task.instruction,history,rejected)
-        if not options:
-            terminal="no_safe_candidate"
-            break
+        anchor,options,level=planner.options(pose["position"],sim.forward(),live.local,task.instruction,
+                                             history,previous_options)
         payload=decision_input(planner,anchor,pose["position"],sim.forward(),options,history,task.instruction,mode,level)
         try:
-            scores,scoring=rank(worker,payload,options,cfg)
+            selected,scoring=rank(worker,payload,options)
         except (RuntimeError,TimeoutError,OSError,ValueError) as error:
             terminal="model_error"
             logs.append({"index":index,"position":pose["position"],"decision_input":payload,"candidates":options,
                          "masked_ids":[],"selected_id":None,"result":terminal,"scoring":{"mode":"error","error":type(error).__name__}})
             break
-        chosen=next(r for r in options if r["id"]==max(scores,key=scores.get))
+        chosen=next(r for r in options if r["id"]==selected)
         log={"index":index,"position":pose["position"],"decision_input":payload,"candidates":options,"resolution":level,
-             "masked_ids":[],"selected_id":chosen["id"],"scoring":scoring,"scores":scores,
+             "masked_ids":[],"selected_id":chosen["id"],"scoring":scoring,"scores":scoring["scores"],
              "action_index_start":len(motor.steps)-1}
         logs.append(log)
         if chosen["kind"]=="stop":
@@ -481,22 +435,18 @@ def navigate(sim,task,data,floors,cfg,worker,mode):
             log["action_index_end"]=len(motor.steps)-1
             break
         if chosen["kind"]=="replan":
-            recent=sorted((o for o in options if o["kind"]=="known"),key=lambda o:-o["prior"])
-            rejected.update(r["goal"] for r in recent[:2])
+            previous_options.update(o["goal"] for o in options if o["kind"] in {"known","local"})
             history["replans"]+=1
             history["movements"].append({"result":"requested_replan","nodes":[],"regions":[],"events":[],
                                          "target":"REPLAN","moved_m":0.})
             log["result"]="replan"
             log["action_index_end"]=len(motor.steps)-1
             continue
-        planner.goals[chosen["goal"]]+=1
         result=motor.execute(chosen)
         log["result"]=result
         log["action_index_end"]=len(motor.steps)-1
         receipt=record_history(data,motor.steps[log["action_index_start"]:],result,chosen["goal"])
         history["movements"].append(receipt)
-        planner.visits.update(dict.fromkeys(receipt["nodes"]).keys())
-        planner.recent_positions.append(sim.pose()["position"])
         log["executed"]=receipt
         if result=="budget":
             terminal="action_or_distance_budget"
@@ -506,12 +456,12 @@ def navigate(sim,task,data,floors,cfg,worker,mode):
             break
         if result!="arrived":
             planner.block(chosen,sim.pose()["position"])
-        elif receipt["moved_m"]>.24:
-            rejected.clear()
+        if receipt["moved_m"]>.24:
+            previous_options.clear()
     calls=[r["scoring"] for r in logs if r["scoring"]["mode"]=="qwen_logits"]
     values={"calls":len(calls),"input_tokens":sum(x["input_tokens"] for x in calls),
             "output_tokens":sum(x["output_tokens"] for x in calls),"compute_seconds":sum(x["seconds"] for x in calls),
-            "bypasses":sum(r["scoring"]["mode"]=="deterministic_bypass" for r in logs)}
+            "bypasses":0}
     fails=Counter(r["result"] for r in logs if r["result"] not in {"arrived","stop","replan","budget"})
     return {"terminal":terminal,"stopped":stopped,"decisions":logs,"steps":motor.steps,"history":history,"gpt_calls":0,
             "llm":values,"execution_failures":dict(fails),"replans_after_failure":sum(fails.values()),

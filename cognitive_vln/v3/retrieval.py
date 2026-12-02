@@ -60,12 +60,11 @@ def local_map(planner,anchor,point,forward,compact):
     return output
 
 
-def environment(planner,anchor,point,forward,instruction,compact):
+def environment(planner,anchor,point,forward,compact):
     if not anchor:
         return {"node":None,"region":"unmapped","nearby":[],"map_visibility":[],"doors":[],"relations":[]}
     current=planner.nodes[anchor]
     associated=set(current["entities"])
-    terms=keywords(instruction)
     close,visible,doors=[],[],[]
     for eid,obj in planner.entities.items():
         p=obj["position"]
@@ -85,7 +84,7 @@ def environment(planner,anchor,point,forward,instruction,compact):
             visible.append(dict(item,relation="seen_from_map_viewpoint"))
         if obj["threshold"] and dist(point,planner.nodes[obj["threshold"]]["position"])<=3.:
             doors.append(dict(item,to=[planner.regions[r]["label"] for r in obj["connections"]]))
-    order=lambda row:(-len(keywords(row["label"])&terms),row["m"],row["id"])
+    order=lambda row:(row["m"],row["id"])
     close.sort(key=order); visible.sort(key=order); doors.sort(key=order)
     if compact:
         close,visible,doors=close[:4],visible[:3],doors[:4]
@@ -120,7 +119,8 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
     for option in candidates:
         row={"id":option["id"],"action":option["kind"],"goal":option["goal"]}
         if option["kind"]=="stop":
-            row["evidence"]=option["stop_evidence"]
+            row["meaning"]="Finish at the current position if the instruction is complete"
+            row["current_position_observations"]=option["stop_evidence"]
         elif option["kind"]=="replan":
             row["meaning"]="Reject these choices and regenerate alternatives"
         else:
@@ -133,7 +133,7 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
             dest=option["destination"]
             row.update(start_heading=option["direction"],distance_m=round(option["distance_m"],2),
                        region=[planner.regions[r]["label"] for r in option["regions"]],
-                       at_destination=dest["targets"], events=events,
+                       node_roles=dest.get("roles", []), at_destination=dest["targets"], events=events,
                        onward=option["onward"][:2] if compact else option["onward"])
             if option.get("region_goal"):
                 row["region_gateway"]=True
@@ -154,8 +154,10 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
                              [row["nodes"][0],row["nodes"][-1]],
                              "regions":[planner.regions[r]["label"] for r in row["regions"]],
                              "events":events,"result":row["result"],"target":row["target"],"moved_m":row["moved_m"]})
-    now=environment(planner,anchor,point,forward,instruction,compact or level=="region_topology")
+    now=environment(planner,anchor,point,forward,compact or level=="region_topology")
     now["decision_resolution"]=level
+    if not any(o["kind"] in {"known","local"} for o in candidates):
+        now["movement_options"]="No movement is currently verified. REPLAN can request a wider search."
     network=local_map(planner,anchor,point,forward,compact or level=="region_topology")
     if level=="region_topology":
         regions=set(r for o in candidates for r in o.get("regions",[]))

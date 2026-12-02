@@ -6,7 +6,7 @@ import pytest
 from cognitive_vln.io import read_json
 from cognitive_vln.v2.geometry import Floor
 from cognitive_vln.v3.map import route_evidence, summarize
-from cognitive_vln.v3.navigation import Planner, record_history, resolution
+from cognitive_vln.v3.navigation import Planner, rank, record_history, resolution
 from cognitive_vln.v3.retrieval import decision_input, local_offset
 
 
@@ -55,23 +55,39 @@ def test_resolution_is_reversible_and_far_keeps_both_layers():
     assert local_offset([0,0,0],[0,0,-1],[-.4,0,-.2])=={"left_m":.4,"forward_m":.2}
 
 
-def test_no_movement_does_not_offer_stop(monkeypatch):
-    data=simple_map()
-    cfg={"evidence":{"max_route_m":18.,"low_step_m":.7,"max_moves":8,"replan_limit":2}}
-    planner=Planner(data,[],cfg)
-    monkeypatch.setattr(planner,"anchor_list",lambda p,local:[])
-    monkeypatch.setattr(planner,"steerable",lambda *a:False)
-    monkeypatch.setattr(planner,"stop_evidence",lambda *a:pytest.fail("stop cannot be inferred from empty options"))
-    _,choices,_=planner.options([0,0,0],[0,0,-1],None,"Walk to the lamp.",{"movements":[],"replans":0},set())
-    assert choices==[]
+def test_qwen_receives_stop_and_replan_even_without_verified_movement(monkeypatch):
+    data = simple_map()
+    cfg = {"evidence": {"max_route_m": 18., "low_step_m": .7, "max_moves": 8}}
+    planner = Planner(data, [], cfg)
+    monkeypatch.setattr(planner, "anchor_list", lambda p, local: [])
+    monkeypatch.setattr(planner, "steerable", lambda *a: False)
+    _, choices, _ = planner.options([0, 0, 0], [0, 0, -1], None, "Walk to the lamp.",
+                                     {"movements": []}, set())
+    assert [r["goal"] for r in choices] == ["STOP", "REPLAN"]
+    assert choices[0]["stop_evidence"] == []
 
 
-def test_visibility_alone_is_insufficient_for_stop():
-    data=simple_map()
-    data["geometry"]["nodes"]={"n":{"regions":[],"position":[-.6,0,-1.]}}
-    data["semantic"]["entities"]["lamp"]["views"]=[{"node":"n","bearing_deg":0.,"frame":"f:front"}]
-    planner=Planner(data,[],{"evidence":{"stop_anchor_m":.85}})
-    assert not planner.stop_evidence([-.6,0,-1.],"n","Stop by the lamp.",{"movements":[{"moved_m":1.}]})
+def test_visibility_does_not_turn_into_an_approach_fact():
+    data = simple_map()
+    data["geometry"]["nodes"] = {"n": {"regions": [], "position": [-.6, 0, -1.], "adjacent": []}}
+    data["semantic"]["entities"]["lamp"]["views"] = [{"node": "n", "bearing_deg": 0., "frame": "f:front"}]
+    planner = Planner(data, [], {"evidence": {"nearby_approach_m": .85}})
+    assert planner.nearby_approaches([-.6, 0, -1.], "n") == []
+
+
+@pytest.mark.parametrize("winner", ["A", "B", "C"])
+def test_qwen_raw_winner_is_used_for_movement_stop_and_replan(winner):
+    options = [{"id": k, "kind": kind} for k, kind in (("A", "known"), ("B", "stop"), ("C", "replan"))]
+    scores = {item["id"]: -20. if item["id"] != winner else -19.875 for item in options}
+
+    class Worker:
+        def call(self, request):
+            assert request["ids"] == ["A", "B", "C"]
+            return {"scores": scores}
+
+    selected, scoring = rank(Worker(), {"instruction": "walk to the lamp"}, options)
+    assert selected == winner
+    assert scoring["scores"] == scores and scoring["rule"] == "raw_logit_argmax"
 
 
 def test_full_and_compact_keep_five_context_sections_and_identical_choices():

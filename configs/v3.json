@@ -62,10 +62,7 @@
   },
   "student": {
     "model_python": ".model/bin/python",
-    "weights": "models/Qwen3.5-0.8B",
-    "bypass_exact_motion": true,
-    "qwen_weight": 0.85,
-    "logit_clip": 2.0
+    "weights": "models/Qwen3.5-0.8B"
   },
   "decision": {
     "target_count": 6,
@@ -80,9 +77,8 @@
     "history_full": 12,
     "history_compact": 4,
     "max_route_m": 18.0,
-    "replan_limit": 2,
     "arrival_m": 0.26,
-    "stop_anchor_m": 0.85,
+    "nearby_approach_m": 0.85,
     "low_step_m": 0.75
   }
 }

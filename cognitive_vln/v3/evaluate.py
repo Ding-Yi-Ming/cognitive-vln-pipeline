@@ -127,13 +127,19 @@ def main():
     split=read_json(Path(data["capture_root"])/"split.json")
     baseline=Path(args.baseline)
     original=read_json(baseline/"run_config.json")
-    assert {k:v for k,v in cfg.items() if k!="evidence"}==original["settings"]
+    baseline_settings = original["settings"]
+    # The recorded V2 runs used these rank/override controls. They are absent in V3.
+    legacy_rank_settings = {"bypass_exact_motion", "qwen_weight", "logit_clip"}
+    baseline_settings["student"] = {k:v for k,v in baseline_settings["student"].items()
+                                      if k not in legacy_rank_settings}
+    assert {k:v for k,v in cfg.items() if k!="evidence"}==baseline_settings
     assert split==original["split"] and len(split["evaluation"])==20
     assert data["source"]["v2_map_sha256"]==original["map_sha256"]
     assert data["source"]["scene_identity"]==assets.identity()
     old={r["episode_id"]:r for r in read_traces(baseline/"student_trajectories.jsonl")}
     immutable(root/"protocol.json",{"settings":cfg,"source":runtime(),"map_sha256":file_digest(args.map),
-                                    "baseline_map_sha256":original["map_sha256"],"split":split,"radii_m":list(RADII)})
+                                    "baseline_map_sha256":original["map_sha256"],"split":split,"radii_m":list(RADII),
+                                    "v3_high_level_selection":"raw_logit_argmax"})
     goals={str(r["episode_id"]):r for r in annotation(cfg["annotation"])["episodes"]}
     references=annotation(cfg["reference"])
     with ModelWorker(cfg["student"]["model_python"],"qwen-rank",cfg["student"]["weights"],root/"worker.log",
