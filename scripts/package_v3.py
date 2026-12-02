@@ -3,6 +3,7 @@ import argparse
 from collections import Counter
 from hashlib import sha256
 from html import escape
+from io import BytesIO
 import json
 from pathlib import Path
 import shutil
@@ -297,11 +298,27 @@ def results_report(out, summaries, episodes, cases):
             note = f'{label}（{distances}，{e["terminal"]}，0.75 m SR {m["sr"]}）'
             notes.append(note)
         lines.append(f'- [{eid} 完整案例](cases/{eid}/index.html) · '+"，".join(notes)+"。")
+    for eid in cases:
+        compact, full_run = (episodes[mode][eid] for mode in ("compact", "full"))
+        for mode, r in (("Compact", compact), ("Full", full_run)):
+            a = r["arrivals"]
+            last = next((d for d in reversed(r["decisions"]) if d["result"]=="stop"), None)
+            if last:
+                choice = next((c for c in last["candidates"] if c["id"]==last["selected_id"]), {})
+                cues = list(dict.fromkeys(e.get("label") or e.get("name") or e.get("region") or ""
+                                         for e in choice.get("stop_evidence", [])))
+                evidence = "、".join(c for c in cues if isinstance(c,str) and c)
+                finish = f"停止处依据为 {evidence}。" if evidence else "停止证据见日志。"
+            elif r["threshold_metrics"]["0.75"]["osr"]:
+                finish = "途中已进入 0.75 m，最终没有在目标处停止。"
+            else:
+                finish = "全程未进入 0.75 m。"
+            lines.append(f'- {eid} {mode} 实际到达 {a["arrived_movement"]}/{a["attempted_movement"]} 个所选移动目标。{finish}')
     for mode, label in MODES.items():
         reached = [eid for eid, r in episodes[mode].items()
                    if r["threshold_metrics"]["0.75"]["osr"] and not r["threshold_metrics"]["0.75"]["sr"]]
         wrong = [eid for eid, r in episodes[mode].items() if r["threshold_metrics"]["0.75"]["wrong_stop"]]
-        lines.append(f'- {label} 进入 0.75 m 但未按条件完成的任务为 {", ".join(reached) or "无"}；'
+        lines.append(f'- {label} 进入 0.75 m 但未按条件完成的任务为 {", ".join(reached) or "无"}。'
                      f'0.75 m 错误停止为 {", ".join(wrong) or "无"}。')
     lines.extend(["", "5152 的逐步记录用于区分候选方向选择错误与动作执行失败。"
                   "已到达候选节点仍可能偏离任务方向。进入评测半径后继续沿候选路线移动，或在与指令相关的相邻位置停止，都会让 OSR 和 SR 分离。",
@@ -364,9 +381,9 @@ def main():
     copy_capture(Path(data["capture_root"]), out/"capture")
     git_info = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     (out/"provenance"/"source-commit.txt").write_text(git_info+"\n", encoding="utf-8")
-    shutil.copytree("cognitive_vln", out/"code"/"cognitive_vln", ignore=shutil.ignore_patterns("__pycache__"))
-    for source in (Path("pyproject.toml"), Path(__file__)):
-        shutil.copy2(source, out/"code")
+    source = subprocess.check_output(["git", "archive", "--format=zip", git_info])
+    with zipfile.ZipFile(BytesIO(source)) as committed_code:
+        committed_code.extractall(out/"code")
     plot_maps(out/"figures", old, data)
     comparisons(out, summaries)
     cases = select_cases(episodes)
@@ -386,7 +403,7 @@ def main():
     body += '<h2>完整轨迹和模型输入</h2><ul>'+''.join(
         f'<li>{label} <a href="evaluation/{mode}/student_trajectories.jsonl">完整日志</a> · <a href="evaluation/{mode}/summary.json">评测汇总</a></li>'
         for mode, label in MODES.items())+'</ul>'
-    body += '<p><a href="capture/frames-rgb.json">RGB 取证索引</a> · <a href="capture/teacher_trajectories.jsonl">Teacher 记录</a> · <a href="provenance/resolution-audit.json">决策粒度核验</a></p>'
+    body += '<p><a href="capture/frames-rgb.json">RGB 取证索引</a> · <a href="capture/teacher_trajectories.jsonl">Teacher 记录</a> · <a href="provenance/resolution-audit.json">决策粒度核验</a> · <a href="code/docs/v3.md">代码和复现说明</a></p>'
     page(out/"index.html", "Cognitive-VLN V3 · 统一证据地图", body)
     paths = sorted(path for path in out.rglob("*") if path.is_file())
     prohibited = [path for path in paths if path.suffix.lower() in {".npz", ".npy", ".exr"}
