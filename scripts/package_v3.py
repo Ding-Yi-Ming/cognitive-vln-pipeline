@@ -187,7 +187,7 @@ def comparisons(out, summaries):
     return rows
 
 
-def select_cases(rows):
+def select_report_cases(rows):
     ids = list(rows["full"])
     def rank(eid):
         return [rows[m][eid]["threshold_metrics"]["0.75"]["sr"] for m in MODES]
@@ -289,7 +289,8 @@ def results_report(out, summaries, episodes, cases):
     compact = summaries["compact"]["input_tokens_per_model_decision"]
     lines.extend(["", f"Compact 每次输入相比 Full 减少 {(1-compact/full):.1%}。候选指标为离线参考方向代理，包含可评估决策计数。"
                   "执行到达按真实位移和候选终点距离定义。相同预算的对比包含 V3 语义、检索及执行改动，无法从三组数据单独确定每项改动的因果效应。",
-                  "", "## 真实案例与失败分析", ""])
+                  "", "## 代表案例与失败分析", "",
+                  "[查看全部 20 条测试案例](index.html#cases)", ""])
     for eid in cases:
         notes = []
         for mode, label in MODES.items():
@@ -395,18 +396,18 @@ def main():
         committed_code.extractall(out/"code")
     plot_maps(out/"figures", old, data)
     comparisons(out, summaries)
-    cases = select_cases(episodes)
     refs = annotation(config["reference"])
     floor = Floor.load(data["floor_maps"][0])
     with Habitat(scene(config).path, config["seed"], config["gpu"], sensors=config["sensors"]) as sim:
-        for eid in cases:
-            print(f"Rendering {eid}", flush=True)
+        for index, eid in enumerate(expected_ids, start=1):
+            print(f"Rendering {index}/{len(expected_ids)}: {eid}", flush=True)
             make_case(out, eid, episodes, refs[eid]["locations"], floor, sim)
-    results_report(out, summaries, episodes, cases)
+    results_report(out, summaries, episodes, select_report_cases(episodes))
     body = '<p>场景 17DRP5sb8fy · 5 条建图任务 · 20 条留出任务 · Qwen3.5-0.8B</p>'
     body += '<p><a href="REPORT.md">结果与失败分析</a> · <a href="comparison.csv">完整指标</a> · <a href="map/map.json">V3 完整地图</a> · <a href="map/semantic-comparison.json">语义统计对照</a></p>'
-    body += '<h2>真实导航案例</h2><ul>'+''.join(
-        f'<li><a href="cases/{eid}/index.html">{eid}</a> {escape(episodes["full"][eid]["instruction"])}</li>' for eid in cases)+'</ul>'
+    body += f'<h2 id="cases">全部 {len(expected_ids)} 条测试案例</h2><ul>'+''.join(
+        f'<li><a href="cases/{eid}/index.html">{eid}</a> {escape(episodes["full"][eid]["instruction"])}</li>'
+        for eid in expected_ids)+'</ul>'
     body += '<h2>地图和结果图</h2><ul>'+''.join(
         f'<li><a href="figures/{file.name}">{file.stem}</a></li>' for file in sorted((out/"figures").glob("*.png")))+'</ul>'
     body += '<h2>完整轨迹和模型输入</h2><ul>'+''.join(
