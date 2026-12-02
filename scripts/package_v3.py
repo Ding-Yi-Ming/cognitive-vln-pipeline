@@ -134,7 +134,7 @@ def copy_capture(capture, destination):
             shutil.copy2(capture/image, path)
             view.pop("depth", None)
     write_json(destination/"frames-rgb.json", frames)
-    for pattern in ("teacher_trajectories.jsonl", "split.json", "action-*.json", "view-*.jpg"):
+    for pattern in ("teacher_trajectories.jsonl", "split.json", "capture.json", "config.json", "action-*.json", "view-*.jpg"):
         for source in sorted(capture.glob(pattern)):
             shutil.copy2(source, destination/source.name)
 
@@ -192,8 +192,9 @@ def select_cases(rows):
     def rank(eid):
         return [rows[m][eid]["threshold_metrics"]["0.75"]["sr"] for m in MODES]
     success = next((e for e in ids if rank(e)==[0, 1, 1]), "2889")
-    disagreement = next((e for e in ids if e!=success and rank(e)[1]!=rank(e)[2]), "3716")
-    cases = dict.fromkeys((success, disagreement, "5152"))
+    full_only = next((e for e in ids if rank(e)[1:]==[1, 0]), None)
+    compact_only = next((e for e in ids if rank(e)[1:]==[0, 1]), None)
+    cases = dict.fromkeys(e for e in (success, full_only, compact_only, "5152") if e)
     for e in ids:
         if len(cases) >= 3:
             break
@@ -356,10 +357,18 @@ def main():
     for mode in ("full", "compact"):
         decisions = [d for r in episodes[mode].values() for d in r["decisions"]]
         far = [d for d in decisions if d["resolution"] == "region_topology" and d["scoring"].get("input")]
-        if not far or any(not d["decision_input"]["environment"].get("region_network")
-                          or not d["decision_input"]["local_topology"] for d in far):
-            raise ValueError(f"Missing region or topology in a far prompt for {mode}")
-        audit[mode] = dict(Counter(d["resolution"] for d in decisions if d["scoring"].get("input")))
+        if not far:
+            raise ValueError(f"No far prompts for {mode}")
+        scope_unverified = 0
+        for d in far:
+            actual, _ = json.JSONDecoder().raw_decode(d["scoring"]["input"]["prompt"])
+            if actual != d["decision_input"] or not actual["environment"].get("region_network") or not actual["local_topology"]:
+                raise ValueError(f"Missing region or topology in a far prompt for {mode}")
+            scope_unverified += bool(actual["environment"].get("region_network_scope"))
+        audit[mode] = {"actual_prompts_by_resolution": dict(Counter(
+            d["resolution"] for d in decisions if d["scoring"].get("input"))),
+            "far_prompts_with_both_region_and_topology": len(far),
+            "region_connections_unverified_from_current_position": scope_unverified}
     for folder in ("map", "figures", "evaluation", "provenance"):
         (out/folder).mkdir(parents=True, exist_ok=False)
     for p in sorted(evaluation.glob("*")):
