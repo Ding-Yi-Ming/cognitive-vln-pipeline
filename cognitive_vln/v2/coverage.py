@@ -8,31 +8,28 @@ import numpy as np
 from scipy.ndimage import binary_dilation, label
 
 from ..io import digest
-from .geometry import Floor, component_sets, graph_distances
+from .geometry import Floor, MAX_UNVERIFIED_STEP_M, component_sets, graph_distances
 
 CARDINAL=((-1,0),(1,0),(0,-1),(0,1))
 
 
-def connected_floor(source,start,*,radius,frontier_min_width_m=.2,frontier_approach_m=.5):
-    """Keep the start-connected sensor-supported graph, never bridge gaps.
-
-    Successful actual motion protects traversed cells against clearance erosion.
-    Unconnected observations are retained as evidence, not activated as nodes.
-    """
+def candidate_floor(source,radius):
+    """Build evidence-constrained intra-layer links, before reachability filtering."""
     walk=getattr(source,"walk",np.zeros_like(source.nav)) & ~source.occupied
     base=source.nav & source.free & ~source.occupied
     candidates=base|walk
     clear=source.clearance.copy(); clear[walk]=np.maximum(clear[walk],radius)
     offsets=np.zeros((*source.nav.shape,2),dtype=float)
-    heights=np.full(source.nav.shape,source.y,dtype=float)
+    heights=source.heights.copy() if source.heights is not None else np.full(source.nav.shape,source.y,dtype=float)
     for key,p in getattr(source,"walk_points",{}).items():
-        if not base[key] and walk[key]:
+        if walk[key]:
             offsets[key]=np.asarray(p)[[0,2]]-(np.asarray(key)+source.origin+.5)*source.cell
             heights[key]=p[1]
     links=set()
     traversed=getattr(source,"walk_links",set())
     f=Floor(source.id,source.y,source.cell,source.origin,source.free,source.occupied,clear,candidates,
             links=links,heights=heights,offsets=offsets)
+    f.cross_links=set(source.cross_links)
     for x,z in np.argwhere(candidates):
         a=(int(x),int(z))
         for dx,dz in ((1,0),(0,1),(1,1),(1,-1)):
@@ -41,28 +38,50 @@ def connected_floor(source,start,*,radius,frontier_min_width_m=.2,frontier_appro
             edge=tuple(sorted((a,b)))
             if edge in traversed:
                 links.add(edge);continue
-            # A separately observed free island is NOT connected merely by proximity.
+            # Clearance alone does not prove a traversable height discontinuity.
+            if abs(heights[a]-heights[b])>MAX_UNVERIFIED_STEP_M:
+                continue
             if base[a] and base[b] and (not dx or not dz or base[a[0]+dx,a[1]] and base[a[0],a[1]+dz]):
                 links.add(edge);continue
-            # A genuine visited center can attach to adjacent clearance-proven free space,
-            # only via an observed unobstructed center segment; not across an unknown corner.
             if (walk[a] and base[b] or walk[b] and base[a]) and (not dx or not dz or
                     source.free[a[0]+dx,a[1]] and source.free[a[0],a[1]+dz]):
                 samples=[f.index(p) for p in np.linspace(f.xyz(a),f.xyz(b),5)]
                 if all(f.contains(q) and source.free[q] and not source.occupied[q] for q in samples):
                     links.add(edge)
+    return f,walk,base
+
+
+def pose_floor(floors,position):
+    """Select the observed layer at this XYZ, never by XZ overlap alone."""
+    candidates=[f for f in floors if f.contains(f.index(position))]
+    return min(candidates,key=lambda f:abs(f.xyz(f.index(position))[1]-position[1]),default=None)
+
+
+def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_approach_m=.5):
     parts=component_sets(f)
-    root=f.index(start)
-    active=next((part for part in parts if any(tuple(p)==root for p in part)),None)
+    candidates=f.nav.copy()
     nav=np.zeros_like(candidates)
-    if active is not None: nav[tuple(active.T)]=True
+    for i,part in enumerate(parts):
+        if i in active: nav[tuple(part.T)]=True
     f.nav=nav
-    f.links={e for e in links if nav[e[0]] and nav[e[1]]}
+    f.links={e for e in f.links if nav[e[0]] and nav[e[1]]}
     # Unknown is never relabelled as occupied or navigable. Only interfaces approached
     # via observed free evidence within the configured distance are actionable frontiers.
     unknown=~(source.free|source.occupied)
     # Outside the currently acquired raster is also unknown, not a wall.
-    border=binary_dilation(unknown) & source.free
+    # Cardinal contact avoids artificial frontiers diagonal to known wall corners.
+    # An enclosed unknown sliver narrower than the robot's minimum passage is
+    # retained as unknown evidence, but is not a reachable opening to navigate into.
+    unknown_labels,unknown_count=label(unknown)
+    exterior=set(unknown_labels[0,:])|set(unknown_labels[-1,:])|set(unknown_labels[:,0])|set(unknown_labels[:,-1])
+    small_holes=np.zeros_like(unknown)
+    min_cells=max(1,int(np.ceil(frontier_min_width_m/source.cell-1e-8)))
+    for i in range(1,unknown_count+1):
+        if i not in exterior:
+            mask=unknown_labels==i
+            if int(mask.sum())<min_cells:
+                small_holes|=mask
+    border=binary_dilation(unknown&~small_holes)&source.free
     border[0,:]|=source.free[0,:];border[-1,:]|=source.free[-1,:]
     border[:,0]|=source.free[:,0];border[:,-1]|=source.free[:,-1]
     depth={tuple(p):0 for p in np.argwhere(nav)}
@@ -73,7 +92,7 @@ def connected_floor(source,start,*,radius,frontier_min_width_m=.2,frontier_appro
         if depth[p]>=max_steps: continue
         for dx,dz in CARDINAL:
             q=(p[0]+dx,p[1]+dz)
-            if q not in depth and f.contains(q,source.free):
+            if q not in depth and f.contains(q,source.free) and abs(f.heights[p]-f.heights[q])<=MAX_UNVERIFIED_STEP_M:
                 depth[q]=depth[p]+1;approach[q]=approach[p];queue.append(q)
     eligible=np.zeros_like(border)
     for p in depth:
@@ -89,23 +108,35 @@ def connected_floor(source,start,*,radius,frontier_min_width_m=.2,frontier_appro
         p=tuple(min(cells,key=lambda q:(float(np.linalg.norm(q-center)),tuple(q))))
         q=approach[p]
         frontier.append({"frontier_position":f.xyz(p),"approach_position":f.xyz(q),
-                         "boundary_cells":len(cells),"approach_distance_m":depth[p]*source.cell})
+                         "floor_id":source.id,
+                         "boundary_xz_cells":[[int(v) for v in cell+source.origin] for cell in cells],
+                         "boundary_cells":len(cells),"approach_distance_m":depth[p]*source.cell,
+                         "classification":"unconfirmed_open_boundary"})
     # Keep per-state evidence separate so a newly measured occupied cell or changed classification
     # cannot be hidden by a net-area delta. Coordinates are globally aligned within this floor.
-    observed={(int(x+source.origin[0]),int(z+source.origin[1]),kind)
+    observed={(int(x+source.origin[0]),int(z+source.origin[1]),kind,source.id)
               for mask,kind in ((source.free,"free"),(source.occupied,"occupied")) for x,z in np.argwhere(mask)}
     audit={"geometry_mode":"sensor_connected","true_coverage":None,
            "reference_used":False,"known_free_cells":int(source.free.sum()),"known_occupied_cells":int(source.occupied.sum()),
            "observed_free_beyond_path_cells":int((source.free&~walk).sum()),
            "active_cells":int(nav.sum()),"components":int(bool(nav.any())),
            "unattached_candidate_cells":int((candidates&~nav).sum()),
-           "unattached_observed_components":len(parts)-int(active is not None),
+           "unattached_observed_components":len(parts)-len(active),
            "unattached_visited_cells":int((walk&~nav).sum()),
            "visited_cells_recovered_from_clearance":int((walk&~base&nav).sum()),
            "actionable_frontier_groups":len(frontier),"actionable_frontiers":frontier,
-           "minor_frontier_cells":minor,"other_unconfirmed_boundary_cells":int((border&~eligible).sum()),
+           "minor_frontier_cells":minor,"enclosed_subwidth_unknown_cells":int(small_holes.sum()),"other_unconfirmed_boundary_cells":int((border&~eligible).sum()),
            "observed_evidence_digest":digest(sorted(observed)),"cell_m":source.cell}
     return f,audit,observed
+
+
+def connected_floor(source,start,*,radius,frontier_min_width_m=.2,frontier_approach_m=.5):
+    """Compatibility helper for a single-layer map."""
+    f,walk,base=candidate_floor(source,radius)
+    root=f.index(start)
+    active={i for i,part in enumerate(component_sets(f)) if any(tuple(p)==root for p in part)}
+    return audit_floor(source,f,walk,base,active,frontier_min_width_m=frontier_min_width_m,
+                       frontier_approach_m=frontier_approach_m)
 
 
 def validate_task_traces(traces,mapping_task_budget=None):
@@ -232,10 +263,60 @@ def completion_status(audit,history,traces,mapping_task_budget=None):
 
 
 def assess(floors,start,mapping):
-    if len(floors)!=1: raise ValueError("sensor-connected protocol currently supports one observed floor")
-    return connected_floor(floors[0],start,radius=mapping["robot_clearance_m"],
-                           frontier_min_width_m=mapping.get("frontier",{}).get("frontier_min_width_m",.2),
-                           frontier_approach_m=mapping.get("frontier",{}).get("frontier_approach_m",.5))
+    """Activate all layers connected to the original start through actual motion."""
+    candidates={source.id:candidate_floor(source,mapping["robot_clearance_m"]) for source in floors}
+    by_id={source.id:source for source in floors}
+    # Each layer can contain multiple disconnected islands. Cross-layer links
+    # join only the components containing their two actual traversed endpoints.
+    owners={}
+    for fid,(f,_,_) in candidates.items():
+        owners[fid]={tuple(p):i for i,part in enumerate(component_sets(f)) for p in part}
+    adjacency={}
+    for fid,(f,_,_) in candidates.items():
+        for a,other,b in f.cross_links:
+            if other not in candidates: continue
+            dest=candidates[other][0]
+            u=owners[fid].get(tuple(np.asarray(a)-f.origin))
+            v=owners[other].get(tuple(np.asarray(b)-dest.origin))
+            if u is not None and v is not None and (b,fid,a) in dest.cross_links:
+                adjacency.setdefault((fid,u),set()).add((other,v))
+    root=pose_floor([row[0] for row in candidates.values()],start)
+    active=set()
+    if root is not None and abs(root.xyz(root.index(start))[1]-start[1])<=.24:
+        key=(root.id,owners[root.id][root.index(start)])
+        pending=[key];active.add(key)
+        while pending:
+            for q in adjacency.get(pending.pop(),()):
+                if q not in active:
+                    active.add(q);pending.append(q)
+    results=[];audits=[];observed=set()
+    for fid,(f,walk,base) in sorted(candidates.items()):
+        f,audit,evidence=audit_floor(by_id[fid],f,walk,base,{i for layer,i in active if layer==fid},
+            frontier_min_width_m=mapping.get("frontier",{}).get("frontier_min_width_m",.2),
+            frontier_approach_m=mapping.get("frontier",{}).get("frontier_approach_m",.5))
+        results.append(f);audits.append(audit);observed.update(evidence)
+    # Omit cross-links with inactive endpoints, but retain all observed layers
+    # as evidence. Unknown or disconnected observations cannot become graph nodes.
+    active_floors={f.id:f for f in results}
+    for f in results:
+        f.cross_links={(a,i,b) for a,i,b in f.cross_links if i in active_floors
+                       and f.contains(tuple(np.asarray(a)-f.origin))
+                       and active_floors[i].contains(tuple(np.asarray(b)-active_floors[i].origin))
+                       and (b,f.id,a) in active_floors[i].cross_links}
+    additive=("known_free_cells","known_occupied_cells","observed_free_beyond_path_cells","active_cells",
+              "unattached_candidate_cells","unattached_observed_components","unattached_visited_cells",
+              "visited_cells_recovered_from_clearance","minor_frontier_cells","other_unconfirmed_boundary_cells",
+              "enclosed_subwidth_unknown_cells")
+    frontiers=[row for a in audits for row in a["actionable_frontiers"]]
+    audit={**{k:sum(a[k] for a in audits) for k in additive},
+           "geometry_mode":"sensor_connected","true_coverage":None,"reference_used":False,
+           "components":int(bool(active)),"observed_layers":len(results),
+           "connected_layers":sum(bool(f.nav.any()) for f in results),
+           "verified_cross_layer_links":sum(len(f.cross_links) for f in results)//2,
+           "layer_audits":[{"floor_id":f.id,"height_m":f.y,**{k:v for k,v in a.items() if k!="actionable_frontiers"}} for f,a in zip(results,audits)],
+           "actionable_frontier_groups":len(frontiers),"actionable_frontiers":frontiers,
+           "observed_evidence_digest":digest(sorted(observed)),"cell_m":mapping.get("cell_m",floors[0].cell if floors else .1)}
+    return results,audit,observed
 
 
 class TaskMapMonitor:

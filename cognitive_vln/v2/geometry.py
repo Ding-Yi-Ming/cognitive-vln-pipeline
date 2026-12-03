@@ -10,6 +10,10 @@ from scipy.ndimage import distance_transform_edt, label
 from ..habitat import camera_points
 
 
+LAYER_HEIGHT_M = .48
+MAX_UNVERIFIED_STEP_M = .18
+
+
 NEIGHBORS = [(dx, dz, hypot(dx, dz)) for dx, dz in product((-1, 0, 1), repeat=2) if dx or dz]
 
 
@@ -19,10 +23,15 @@ class Fusion:
         self.floors = []
 
     def floor(self, y):
+        # Fixed world-height bands make identities independent of capture/replay order.
+        # These are geometric layers, not inferred rooms or architectural storeys.
+        ident = int(np.floor(float(y)/LAYER_HEIGHT_M+.5))
         for row in self.floors:
-            if abs(y - row["y"]) < .48:
+            if row["id"] == ident:
                 return row
-        row = {"y": y, "ray": Counter(), "hit": Counter(), "floor": Counter(), "walk": set(), "walk_links": set(), "walk_points": {}}
+        row = {"id": ident, "y": ident*LAYER_HEIGHT_M, "ray": Counter(), "hit": Counter(),
+               "floor": Counter(), "ground_heights": defaultdict(list), "walk": set(),
+               "walk_links": set(), "walk_points": {}, "cross_links": set()}
         self.floors.append(row)
         return row
 
@@ -42,15 +51,30 @@ class Fusion:
         points = camera_points(u[good], v[good], np.minimum(raw, self.max_depth), camera)
         origin = np.asarray(camera["position"])
         relative = points - origin
-        body = points[:, 1] - floor["y"]
+        body = points[:, 1] - foot[1]
         returned = raw < self.max_depth
         hit = self.cells(points[returned & (body >= .13) & (body <= 1.55)])
-        ground = self.cells(points[returned & (np.abs(body) <= .105)])
+        ground_points = points[returned & (np.abs(body) <= .105)]
+        ground = self.cells(ground_points)
+        # One robust height estimate per observed cell and frame; avoid oversampling
+        # a textured pixel cluster or treating the entire band as a level plane.
+        by_cell = defaultdict(list)
+        for p in ground_points:
+            key = tuple(np.floor(p[[0,2]]/self.cell).astype(int))
+            by_cell[key].append(float(p[1]))
+        for key, values in by_cell.items():
+            # Adjacent bands may be visible from the current foot height. Do not
+            # project their surfaces into the current layer.
+            y = float(np.median(values))
+            if int(np.floor(y/LAYER_HEIGHT_M+.5)) == floor["id"]:
+                floor["ground_heights"][key].append(y)
+            else:
+                ground.discard(key)
         planar = np.linalg.norm(relative[:, [0, 2]], axis=1)
         mileage = np.arange(.05, self.max_depth * 1.42, self.cell * .85)
         supported = (mileage[None, :] < planar[:, None] - self.cell*.65)
         f = mileage[None, :] / np.maximum(planar[:, None], .001)
-        height = origin[1] + f * relative[:, 1, None] - floor["y"]
+        height = origin[1] + f * relative[:, 1, None] - foot[1]
         brow, col = np.nonzero(supported & (height > .16) & (height < 1.5))
         seen = self.cells(origin + relative[brow] * f[brow, col, None])
         floor["hit"].update(hit)
@@ -73,13 +97,21 @@ class Fusion:
             if step.get("action") != "move_forward" or step.get("collided"):
                 continue
             a,b=np.asarray(before["position"]),np.asarray(step["position"])
-            if np.linalg.norm(b-a)<.05:
+            # A reset/teleport or malformed trace must not certify a long bridge.
+            if np.linalg.norm(b-a)<.05 or np.linalg.norm(b-a)>.50:
                 continue
             prior=None
             for p in np.linspace(a,b,max(7,int(np.ceil(np.linalg.norm(b-a)/(self.cell*.25)))+1)):
                 row,key=self.visit(p)
-                if prior and prior[0] is row and prior[1]!=key:
-                    row["walk_links"].add(tuple(sorted((prior[1],key))))
+                if prior:
+                    old, old_key = prior
+                    if old is row and old_key != key:
+                        row["walk_links"].add(tuple(sorted((old_key,key))))
+                    elif old is not row:
+                        # Only continuous, successful simulator actions can establish
+                        # a transition. Episode resets never enter this method.
+                        old["cross_links"].add((old_key,row["id"],key))
+                        row["cross_links"].add((key,old["id"],old_key))
                 prior=(row,key)
 
     def finalize(self):
@@ -101,7 +133,20 @@ class Fusion:
                 ground[tuple(key - offset)] = value
             for key in floor["walk"]:
                 walk[tuple(key - offset)] = True
-            free_support = distance_transform_edt(~((ground > 0) | walk)) <= max(1., .26 / self.cell)
+            support=(ground > 0)|walk
+            # Nearest measured support carries the local elevation through short
+            # ray-supported gaps, not an arbitrary story-wide plane.
+            heights=np.full(size,floor["y"],dtype=float)
+            for key, values in floor["ground_heights"].items():
+                heights[tuple(np.asarray(key)-offset)]=float(np.median(values))
+            for key,value in floor["walk_points"].items():
+                heights[tuple(np.asarray(key)-offset)]=value[1][1]
+            if support.any():
+                distances, nearest=distance_transform_edt(~support,return_indices=True)
+                heights=heights[tuple(nearest)]
+                free_support=distances<=max(1.,.26/self.cell)
+            else:
+                free_support=np.zeros(size,dtype=bool)
             # Conflicting surface returns remain occupied unless repeatedly contradicted by ray visibility.
             occupied = (hit > 0) & ((hit >= 2) | (rays <= 3)) & (hit * 5 >= rays)
             occupied &= ~walk
@@ -109,11 +154,14 @@ class Fusion:
             # Robot center is confined to known free space, including around occlusion edges.
             clear = distance_transform_edt(free)*self.cell - self.cell*.5
             nav = free & (clear + 1e-8 >= self.safety)
-            f=Floor(len(out),floor["y"],self.cell,offset.tolist(),free,occupied,clear,nav)
+            f=Floor(floor["id"],floor["y"],self.cell,offset.tolist(),free,occupied,clear,nav,heights=heights)
             f.walk=walk
             f.walk_links={tuple(sorted((tuple(np.asarray(a)-offset),tuple(np.asarray(b)-offset))))
                           for a,b in floor["walk_links"]}
             f.walk_points={tuple(np.asarray(k)-offset):v[1] for k,v in floor["walk_points"].items()}
+            # Cross-layer endpoints use absolute x/z cell identities so growing
+            # raster origins cannot invalidate them.
+            f.cross_links=set(floor["cross_links"])
             out.append(f)
         return out
 
@@ -124,6 +172,7 @@ class Floor:
         self.free, self.occupied, self.clearance, self.nav = free, occupied, clearance, nav
         self.heights, self.links, self.reference = heights, links, None
         self.offsets=offsets
+        self.cross_links=set()
 
     def index(self, xyz):
         return tuple(np.floor(np.asarray(xyz)[[0, 2]] / self.cell).astype(int) - self.origin)
@@ -132,7 +181,7 @@ class Floor:
         x, z = (np.asarray(cell) + self.origin + .5)*self.cell
         if self.offsets is not None and self.contains(cell):
             x,z=np.asarray([x,z])+self.offsets[cell]
-        return [float(x), float(self.heights[cell]) if self.heights is not None and self.contains(cell) else self.y, float(z)]
+        return [float(x), float(self.heights[cell]) if self.heights is not None and self.contains(cell,self.free) else self.y, float(z)]
 
     def contains(self, cell, mask=None):
         x, z = cell
@@ -162,6 +211,8 @@ class Floor:
             result["heights_m"] = self.heights.round(6).tolist()
         if self.offsets is not None:
             result["center_snap_offsets_m"]=self.offsets.round(6).tolist()
+        if self.cross_links:
+            result["cross_layer_links"]=[[[int(v) for v in a],int(i),[int(v) for v in b]] for a,i,b in sorted(self.cross_links)]
         if self.reference is not None:
             result["reference"] = self.reference
         return result
@@ -180,6 +231,7 @@ class Floor:
                    links={tuple(sorted((tuple(a),tuple(b)))) for a,b in source["verified_links"]}
                          if "verified_links" in source else None,
                    offsets=np.asarray(source["center_snap_offsets_m"]) if "center_snap_offsets_m" in source else None)
+        obj.cross_links={(tuple(a),i,tuple(b)) for a,i,b in source.get("cross_layer_links",[])}
         obj.reference=source.get("reference")
         return obj
 
@@ -325,18 +377,40 @@ def extend_floor(floor, known_free, known_occupied, safety):
 
 
 def geometry(floors):
-    nodes, edges = {}, {}
+    nodes, edges, endpoints = {}, {}, {}
+    by_id={f.id:f for f in floors}
     for floor in floors:
         index = {}
-        for cell in samples(floor):
+        seeds=set(samples(floor))
+        for a,other,b in floor.cross_links:
+            here=tuple(np.asarray(a)-floor.origin)
+            target=by_id.get(other)
+            if target is not None and floor.contains(here) and target.contains(tuple(np.asarray(b)-target.origin)):
+                seeds.add(here)
+        for cell in sorted(seeds):
             ident = f"g{len(nodes):05}"
             index[ident] = cell
+            endpoints[(floor.id,tuple(np.asarray(cell)+floor.origin))]=ident
             nodes[ident] = {"position":floor.xyz(cell), "floor":floor.id, "cell":[int(v) for v in cell],
                             "clearance_m":float(floor.clearance[cell]),"adjacent":[]}
         links = floor_edges(floor,index)
         for eid, edge in links.items():
             nodes[edge["from"]]["adjacent"].append(eid)
         edges.update(links)
+    for floor in floors:
+        for a,other,b in sorted(floor.cross_links):
+            start,end=endpoints.get((floor.id,a)),endpoints.get((other,b))
+            if start is None or end is None: continue
+            path=[nodes[start]["position"],nodes[end]["position"]]
+            radius=min(nodes[start]["clearance_m"],nodes[end]["clearance_m"])
+            eid=f"{start}>{end}"
+            edges[eid]={"from":start,"to":end,"path":path,
+                        "cells":[nodes[start]["cell"],nodes[end]["cell"]],
+                        "from_floor":floor.id,"to_floor":other,
+                        "length_m":float(np.linalg.norm(np.subtract(*path))),
+                        "clearance_m":radius,"width_estimate_m":2*radius,
+                        "status":"geometry_verified","evidence":"executed continuous motion across height layers"}
+            nodes[start]["adjacent"].append(eid)
     return nodes,edges
 
 

@@ -128,30 +128,48 @@ def validate_review(row,data,traces,allowed_refs=None):
 
 
 def map_image(data, path):
-    """Render the real serialized grid, geometry edges, and identified nodes."""
-    f = Floor.load(data["floor_maps"][0]); scale = max(4, min(12, 1100 // max(f.nav.shape)))
-    rgb = np.full((*f.nav.shape, 3), [224, 227, 232], dtype=np.uint8)
-    rgb[f.free] = [183, 212, 226]; rgb[f.occupied] = [55, 59, 67]; rgb[f.nav] = [66, 174, 139]
+    """Render separate real evidence layers. Never flatten overlapping levels."""
+    panels=[]
+    nodes=data["geometry"]["nodes"]
     palette=[(66,174,139),(111,171,216),(225,186,102),(169,144,215),(228,145,137),(127,191,182)]
-    for i,region in enumerate(data["semantic"]["regions"].values()):
-        if region.get("floor")==f.id and region.get("cells"):
-            coords=np.asarray(region["cells"]);rgb[coords[:,0],coords[:,1]]=palette[i%len(palette)]
-    canvas = Image.fromarray(rgb.transpose(1,0,2)).resize((f.nav.shape[0]*scale, f.nav.shape[1]*scale), Image.Resampling.NEAREST)
-    draw = ImageDraw.Draw(canvas)
-    def pix(p):
-        x,z=f.index(p); return ((x+.5)*scale,(z+.5)*scale)
-    for edge in data["geometry"]["edges"].values():
-        if len(edge["path"])>1:
-            draw.line([pix(p) for p in edge["path"]],fill="#187968",width=1)
-    for ident,node in data["geometry"]["nodes"].items():
-        x,y=pix(node["position"])
-        draw.ellipse((x-2,y-2,x+2,y+2), fill="#15355b")
-        draw.text((x+3,y-6),ident,fill="#142843")
-    for rid,region in data["semantic"]["regions"].items():
-        if region.get("floor")==f.id and region.get("anchors"):
-            x,y=pix(data["geometry"]["nodes"][region["anchors"][0]]["position"])
-            draw.text((x+3,y+7),rid,fill="#40204b",stroke_width=1,stroke_fill="white")
-    return save_jpeg(canvas,path)
+    for record in data["floor_maps"]:
+        f=Floor.load(record); scale=max(2,min(12,1100//max(f.nav.shape)))
+        rgb=np.full((*f.nav.shape,3),[224,227,232],dtype=np.uint8)
+        rgb[f.free]=[183,212,226];rgb[f.occupied]=[55,59,67];rgb[f.nav]=[66,174,139]
+        for i,region in enumerate(data["semantic"]["regions"].values()):
+            if region.get("floor")==f.id and region.get("cells"):
+                coords=np.asarray(region["cells"]);rgb[coords[:,0],coords[:,1]]=palette[i%len(palette)]
+        body=Image.fromarray(rgb.transpose(1,0,2)).resize((f.nav.shape[0]*scale,f.nav.shape[1]*scale),Image.Resampling.NEAREST)
+        canvas=Image.new("RGB",(max(body.width,290),body.height+32),"#e0e3e8")
+        canvas.paste(body,(0,32));draw=ImageDraw.Draw(canvas)
+        draw.text((5,6),f"Layer {f.id} | y~{f.y:.2f}m | XZ slice",fill="#142843")
+        def pix(p):
+            x,z=f.index(p);return ((x+.5)*scale,(z+.5)*scale+32)
+        for edge in data["geometry"]["edges"].values():
+            if nodes[edge["from"]]["floor"]!=f.id: continue
+            other=nodes[edge["to"]]["floor"]
+            if other==f.id and len(edge["path"])>1:
+                draw.line([pix(p) for p in edge["path"]],fill="#187968",width=1)
+            elif other!=f.id:
+                x,y=pix(nodes[edge["from"]]["position"])
+                draw.ellipse((x-5,y-5,x+5,y+5),outline="#b51c90",width=2)
+                draw.text((x+6,y+4),f"to L{other}",fill="#891676",stroke_width=1,stroke_fill="white")
+        for ident,node in nodes.items():
+            if node["floor"]!=f.id: continue
+            x,y=pix(node["position"])
+            draw.ellipse((x-2,y-2,x+2,y+2),fill="#15355b")
+            draw.text((x+3,y-6),ident,fill="#142843")
+        for rid,region in data["semantic"]["regions"].items():
+            if region.get("floor")==f.id and region.get("anchors"):
+                x,y=pix(nodes[region["anchors"][0]]["position"])
+                draw.text((x+3,y+7),rid,fill="#40204b",stroke_width=1,stroke_fill="white")
+        panels.append(canvas)
+    width=max(p.width for p in panels)
+    combined=Image.new("RGB",(width,sum(p.height+8 for p in panels)-8),"#141820")
+    y=0
+    for panel in panels:
+        combined.paste(panel,(0,y));y+=panel.height+8
+    return save_jpeg(combined,path)
 
 
 def save_jpeg(image,path):
@@ -235,7 +253,7 @@ def prepare(data,capture,traces,dest,cfg=None):
     ref_set=set(selected)
     context={"scene":data["source"]["scene"],"output_schema_example":SCHEMA,
         "note":"Review every region with a supplied view. Output structured facts only. Geometry, region partitions, positions and connectivity already exist. Never infer hidden objects or claim semantic completeness. Pins are normalized in the individual selected view.",
-        "map_legend":"colored geometric region basins=verified navigation, pale blue=other sensor free, gray=unknown, dark=observed occupied; identical colors need not be same region",
+        "map_legend":"colored geometric region basins=verified navigation, pale blue=other sensor free, gray=unknown, dark=observed occupied; identical colors need not be same region; purple rings mark verified transitions to labelled height layers",
         "sensor_exploration_audit":data.get("exploration_audit") or {},
         "regions":{rid:{"label":r["label"],"category":r["category"],"features":r.get("features",[]),"anchors":r["anchors"],
             "area_m2":r["area_m2"],"views":[v for v in r["evidence_refs"] if v in ref_set]}

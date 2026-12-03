@@ -24,7 +24,7 @@
   },
   "mapping": {
     "cell_m": 0.1,
-    "floor_bin_m": 0.7,
+    "floor_bin_m": 0.48,
     "max_depth_m": 10.0,
     "node_spacing_m": 0.85,
     "max_background_fraction": 0.6,

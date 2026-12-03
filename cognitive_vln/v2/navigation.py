@@ -7,10 +7,27 @@ from .manual import panorama
 
 def line_checked(floor,a,b,skip=0.):
     n=max(2,round(dist(a,b)/(.4*floor.cell))+1)
-    cells=[floor.index(p) for p in np.linspace(a,b,n) if dist(a,p)>=skip]
+    points=[p for p in np.linspace(a,b,n) if dist(a,p)>=skip]
+    cells=[floor.index(p) for p in points]
     if not all(floor.contains(p) for p in cells):
         return False
+    if floor.heights is not None and any(abs(floor.xyz(c)[1]-p[1])>.24 for c,p in zip(cells,points)):
+        return False
     return all(p==q or q in dict(floor.neighbors(p)) for p,q in zip(cells,cells[1:]))
+
+
+def cross_layer_checked(f,g,a,b):
+    """Permit a short transition only via an explicitly walked layer link."""
+    for src,other,dst in f.cross_links:
+        if other!=g.id or (dst,f.id,src) not in g.cross_links:
+            continue
+        p,q=tuple(np.asarray(src)-f.origin),tuple(np.asarray(dst)-g.origin)
+        if not f.contains(p) or not g.contains(q): continue
+        u,v=f.xyz(p),g.xyz(q)
+        if (dist(a,u)+dist(u,v)+dist(v,b)<=dist(a,b)+.14
+                and line_checked(f,a,u) and line_checked(g,v,b)):
+            return True
+    return False
 
 
 def smooth_path(floor,points):

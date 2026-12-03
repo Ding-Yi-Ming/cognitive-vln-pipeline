@@ -13,7 +13,8 @@ from ..pipeline.planning import yaw_from_forward
 from ..pipeline.world import clearance, length, vector
 from ..v2.geometry import edge_route, extend_floor, floor_edges, graph_distances
 from ..v2.manual import safe
-from ..v2.navigation import Live, line_checked, smooth_path
+from ..v2.navigation import Live, line_checked, smooth_path, cross_layer_checked
+from ..v2.coverage import pose_floor
 from ..v2.semantic import describe_topology, route_points
 from .map import horizontal, nearest, project_on_path, route_evidence
 from .retrieval import decision_input
@@ -109,6 +110,9 @@ class Planner:
                 self.adjoining.setdefault(e["threshold"],[]).append(eid)
 
     def floor(self,p):
+        measured=pose_floor(self.floors,p)
+        if measured is not None and abs(measured.xyz(measured.index(p))[1]-p[1])<=.24:
+            return measured
         f=min(self.floors,key=lambda row:abs(p[1]-row.y),default=None)
         return f if f is not None and abs(p[1]-f.y)<.48 else None
 
@@ -118,12 +122,16 @@ class Planner:
         f=self.floor(a)
         swept=clearance(a,b,self.safety)
         beyond=[p for p in swept if horizontal(p,a)>(0 if strict_start else .17)]
-        if f and any(f.contains(f.index(p),f.occupied) for p in beyond):
+        g=self.floor(b)
+        if f and any((row:=self.floor(p)) is not None and row.contains(row.index(p),row.occupied)
+                     for p in beyond):
             return False
         if any(local.key(p) in self.live_occupied for p in beyond):
             return False
         if f is not None and f.links is not None:
             # Never let local-only candidates reinstate an unconnected observed patch or an unverified crossing.
+            if g is not None and g.id!=f.id:
+                return cross_layer_checked(f,g,a,b)
             return line_checked(f,a,b)
         if any(row.links is not None for row in self.floors):
             return False
@@ -392,7 +400,7 @@ class Planner:
             path = route_points(self.edges, route, p)
             if not route or len(path) < 2 or not self.steerable(p, path[1], local):
                 continue
-            if horizontal(p, path[-1]) < .34 or length(path) < .38:
+            if dist(p, path[-1]) < .34 or length(path) < .38:
                 continue
             row = {"node": node, "anchor": anchor, "route": route, "path": path, "gateway": gateway}
             start = next((q for q in path[1:] if horizontal(p, q) > .24), path[-1])
@@ -448,7 +456,7 @@ class Planner:
                     if row is None or len(kept) >= self.cfg["max_moves"]:
                         continue
                     sector = row["direction"]
-                    if sectors[sector] >= 3 or any(horizontal(r["path"][-1], row["path"][-1]) < .31 for r in kept):
+                    if sectors[sector] >= 3 or any(dist(r["path"][-1], row["path"][-1]) < .31 for r in kept):
                         continue
                     kept.append(row)
                     sectors[sector] += 1
@@ -534,14 +542,14 @@ class Motor:
     def execute(self,route):
         path=route["path"]
         best=0.
-        initial=horizontal(self.sim.pose()["position"],path[-1])
+        initial=dist(self.sim.pose()["position"],path[-1])
         tolerance=min(self.arrival,max(.10,initial*.40))
         while self.available():
             p=self.sim.pose()["position"]
-            remaining=horizontal(p,path[-1])
+            remaining=dist(p,path[-1])
             if remaining<=tolerance and dist(p,path[-1])<=tolerance+.12:
                 return "arrived"
-            projection=project_on_path(path,p)
+            projection=project_on_path(path,p,height_aware=True)
             if projection is None or projection[0]>.65:
                 return "left_route"
             best=max(best,projection[1])
@@ -550,8 +558,12 @@ class Motor:
             options=[]
             for i in range(-11,13):
                 point=(np.asarray(p)+heading_vector(yaw+i*15)*MOVES["move_forward"]).tolist()
-                where=project_on_path(path,point)
-                end=horizontal(point,path[-1])
+                where=project_on_path(path,point,height_aware=True)
+                if where is None: continue
+                # The simulator still executes the same horizontal action; the
+                # expected route elevation is used only for geometry validation.
+                point[1]=where[2][1]
+                end=dist(point,path[-1])
                 advance=where[1]-best
                 if where[0]<=max(.29,projection[0]+.04) and (advance>.045 or end<remaining-.085):
                     priority=1.75*advance-1.5*where[0]+.65*(remaining-end)-.026*abs(i)

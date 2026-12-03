@@ -65,12 +65,19 @@ def topology_audit(floors,nodes,edges):
                       "largest_graph_component_fraction":max(components,default=0)/max(1,graph[floor.id]),
                       "max_node_coverage_gap_m":float(gaps.max()) if gaps.size else None,
                       "p95_node_coverage_gap_m":float(np.quantile(gaps,.95)) if gaps.size else None})
+    by_id={f.id:f for f in floors}
     for edge in edges.values():
-        f=floors[nodes[edge["from"]]["floor"]]
+        f=by_id[nodes[edge["from"]]["floor"]]
+        g=by_id[nodes[edge["to"]]["floor"]]
         pts=[tuple(p) for p in edge["cells"]]
         assert pts[0]==tuple(nodes[edge["from"]]["cell"]) and pts[-1]==tuple(nodes[edge["to"]]["cell"])
-        assert all(f.contains(p) for p in pts)
-        assert all(b in dict(f.neighbors(a)) for a,b in zip(pts,pts[1:]))
+        if f.id!=g.id:
+            a,b=tuple(np.asarray(pts[0])+f.origin),tuple(np.asarray(pts[-1])+g.origin)
+            assert len(pts)==2 and f.contains(pts[0]) and g.contains(pts[-1])
+            assert (a,g.id,b) in f.cross_links and (b,f.id,a) in g.cross_links
+        else:
+            assert all(f.contains(p) for p in pts)
+            assert all(b in dict(f.neighbors(a)) for a,b in zip(pts,pts[1:]))
     return covers
 
 
@@ -93,7 +100,8 @@ def build(args,cfg):
             raise ValueError("only the current official sensor-connected mapping protocol is supported")
         if (meta.get("uses_reference_geometry") is not False
             or meta.get("mapping_geometry_validation")!=mode
-            or meta.get("task_mapping_protocol")!="random_task_semantic_local_then_global"):
+            or meta.get("task_mapping_protocol")!="random_task_semantic_local_then_global"
+            or meta.get("mapping_evidence_protocol")!="height_layers_frontier_v1"):
             raise ValueError("a fresh capture from the current semantic exploration protocol is required")
         validate_task_traces(traces,cfg["mapping_tasks"])
         for t in traces:
@@ -155,13 +163,12 @@ def build(args,cfg):
             fusion.motion(trace["steps"])
         floors=fusion.finalize()
         settings={**mapping,"robot_clearance_m":fusion.safety}
-        floor,validation,_=assess(floors,traces[0]["steps"][0]["position"],settings)
+        floors,validation,_=assess(floors,traces[0]["steps"][0]["position"],settings)
         progress=read_json(capture/"coverage_progress.json")
         validation.update(completion_status(validation,progress,traces,cfg["mapping_tasks"]))
         write_json(root/"exploration_audit.json",validation)
         if not validation["ready"]:
             raise ValueError("final global sensor evidence unresolved: inspect exploration_audit.json; no frozen map written")
-        floors=[floor]
         nodes,edges=geometry(floors)
         if not nodes:
             raise ValueError("observations yielded no clearance-checked traversable cells")

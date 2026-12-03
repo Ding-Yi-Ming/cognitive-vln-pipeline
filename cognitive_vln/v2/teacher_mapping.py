@@ -12,6 +12,15 @@ MAPPING_PROMPT = """You are a navigation Teacher building a reusable indoor evid
 a fixed sequence of randomly assigned navigation tasks. Do not select, replace or reorder tasks.
 You receive the instruction, actual pose/history, RGB-D-derived safe options, acquired map and
 frontier hints. Never use benchmark goals, reference routes or the official map.
+HEIGHT-AWARE GEOMETRY: the map is partitioned into measured height layers, not
+necessarily whole architectural floors. Read the current XYZ and layer ID. Two
+areas at identical XZ but different elevations are different locations. A visible
+upper landing or lower floor is not reachable just because its projection overlaps
+the current map. Only measured floor support and real successful movement certify
+connections; stairs/slopes may span several layers. Observe an actual staircase
+and its landing from safe viewpoints. Explore only when the controller offers a
+safe action; never leap, assume a step is safe, or invent a cross-layer shortcut.
+Treat sensor dropouts as UNKNOWN, not as walls or new walkable floor.
 TASK: complete the instruction while acquiring useful observations of the route, its rooms,
 corridors, side views and openings. Prefer equally suitable routes revealing new evidence.
 Do not deliberately repeat well-observed viewpoints. The controller proposes evidence-driven
@@ -65,9 +74,33 @@ LAST task: finish the navigation instruction normally. The controller then start
 separate global_completion pass from the actual endpoint even if the task failed or you
 did not request exploration. In POST_TASK with exploration_scope=global_completion, no
 local semantic boundary applies. Review the accumulated map and deferred openings from all tasks;
-return through known connected space to every remaining reachable unexplored opening,
+return through known connected space to remaining reachable unexplored openings,
 resolve ambiguous gaps, and connect genuinely traversable regions. Newly revealed gaps are
 also targets. Do not stop merely because the last task's local region is complete.
+GLOBAL FRONTIER WORKFLOW:
+1. Choose one stable frontier ID. Prefer uninspected/well-supported openings, stairs,
+   and nearby informative boundaries over repeated inspection of the same wall.
+   F1/F2 are present-image labels only; the ID, floor_id and history persist.
+2. Use known_frontier_routes: if a target has a next_action and is not at_approach,
+   output frontier_id:<its supplied ID>, follow_frontier_route:true. The controller
+   executes just the next depth-guarded step and recalculates the route. Continue
+   with that target until its approach is reached, evidence changes, or it is blocked.
+   Do not steer directly toward a distant center through walls or across floors.
+3. At the known approach, inspect actual RGB and the available survey/scan directions.
+   Associate each inspection or exploratory yaw/steps with frontier_id. Prefer a
+   genuinely different viewpoint when recent_attempts show the same pose/direction
+   failed. A collision or depth_guard means that particular approach is unsafe,
+   not that the unexplored region is a wall. Reassess and try another supported
+   approach or select a different unresolved target; do not endlessly retry.
+4. Distinguish observed portals/staircases, occluded interior gaps, solid physical
+   barriers, and sensor dropout in reason using short factual language. An enclosed
+   subwidth unknown cell is not a navigable doorway, but remains unknown evidence.
+   GPT cannot delete, close, relabel or certify a frontier. If a remote layer has
+   no known route, do not assume connection or teleport; investigate a genuine
+   intervening opening. Disconnected visited locations remain a global blocker.
+5. If all safe candidate actions are exhausted without resolving gaps, report
+   blocked:true with specific frontier IDs, layer and evidence limitations; never
+   mark a map complete merely to meet an action or call budget.
 End:true is permitted only when global_geometry_ready is true AND you find no further
 unresolved reachable or visually indicated area. If evidence remains incomplete but you
 cannot safely progress, output end:true, blocked:true and a specific reason (this is NOT
@@ -78,13 +111,20 @@ No teleportation or official pathfinder queries. Use safe listed yaw/step or sca
 options, and controller-valid survey:true. Optional deferred_frontiers and semantic cues
 must refer to the supplied current evidence. Output one JSON object: yaw, steps, room, optional room_features,
 cues, reason, uncertainty, optional survey_cues/deferred_frontiers/local_intent;
-or survey:true; or stop:true (TASK), explore_after_stop:true/false; or end:true (unresolved
-TASK / finish LOCAL / finish GLOBAL), with blocked:true and a reason if GLOBAL is incomplete."""
+or survey:true; or frontier_id with follow_frontier_route:true (GLOBAL POST_TASK only,
+no manually supplied yaw/steps); or stop:true (TASK), explore_after_stop:true/false;
+or end:true (unresolved TASK / finish LOCAL / finish GLOBAL), with blocked:true and a
+reason if GLOBAL is incomplete. Optional frontier_id associates an actual survey, scan
+or movement with a supplied unresolved boundary. Keep room and object semantics atomic:
+"stairs", "landing", "corridor", "room" are types, not directional descriptions."""
 
 REVIEW_PROMPT = """You are an evidence-grounded semantic reviewer of a reusable indoor map.
 Geometry, topology, region partitions, detector instances and reachable approaches have already
 been calculated by programs. Never redraw occupancy, change positions, or infer connections.
 Use the complete sensor map/audit and selected representative real images with their view IDs.
+Height-layer panels are separate slices of the actual acquired 3-D evidence. Do not
+merge regions merely because they overlap in XZ or share a category. Label recognizable
+stairs and landings individually; physical cross-layer links are program-derived.
 Return structured semantic facts in the supplied schema. Review EVERY region with a supplied
 view, even if its provisional label seems correct. Use a short conventional room category
 based on actual visual evidence (e.g. theater room, bathroom, living room). Never use the
@@ -123,13 +163,26 @@ def validate_action(choice, request):
         raise ValueError("invalid mapping phase")
     if not isinstance(choice,dict):
         raise ValueError("teacher choice must be an object")
-    if any(k in choice and type(choice[k]) is not bool for k in ("stop","end","survey","explore_after_stop","blocked","local_blocked")):
+    if any(k in choice and type(choice[k]) is not bool for k in ("stop","end","survey","explore_after_stop","blocked","local_blocked","follow_frontier_route")):
         raise ValueError("phase/action flags must be JSON booleans")
     if sum(bool(choice.get(k)) for k in ("stop","end","survey"))>1:
         raise ValueError("choose just one of STOP, END or SURVEY")
     if "explore_after_stop" in choice and not choice.get("stop"):
         raise ValueError("post-task exploration can only be requested with task STOP")
     scope=request.get("exploration_scope")
+    if "frontier_id" in choice:
+        if not isinstance(choice["frontier_id"],str) or choice["frontier_id"] not in {
+                row["id"] for row in request.get("frontier_catalog",[])}:
+            raise ValueError("frontier_id must name a currently offered boundary")
+    if choice.get("follow_frontier_route"):
+        if request["phase"]!="POST_TASK" or scope!="global_completion" or any(
+                k in choice for k in ("yaw","steps")) or any(choice.get(k) for k in ("stop","end","survey")):
+            raise ValueError("follow_frontier_route is a separate global route action")
+        route=next((r for r in request.get("known_frontier_routes",[])
+                    if r["id"]==choice.get("frontier_id")),None)
+        if not route or not route.get("next_action"):
+            raise ValueError("no safe next known-path action for this frontier; inspect or choose another")
+        choice={**choice,**route["next_action"]}
     if choice.get("blocked") and (scope!="global_completion" or request["phase"]!="POST_TASK" or not choice.get("end")):
         raise ValueError("blocked is reserved for ending an incomplete global pass")
     if request["phase"]=="POST_TASK" and scope=="global_completion" and choice.get("end"):

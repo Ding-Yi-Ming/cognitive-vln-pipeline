@@ -2,10 +2,11 @@
 import argparse
 from collections import Counter, deque
 from pathlib import Path
-from .geometry import Fusion
+from .geometry import Fusion, LAYER_HEIGHT_M
+from .frontier import FrontierHistory, frontier_routes
 from .teacher_mapping import MAPPING_PROMPT, MappingTeacher, validate_action
 from ..pipeline.teacher import TeacherError
-from .coverage import TaskMapMonitor, validate_task_traces, assess, geometry_completion_reasons
+from .coverage import TaskMapMonitor, validate_task_traces, assess, pose_floor, geometry_completion_reasons
 from .task_selection import next_random_task
 from .build import load_depth, read_traces
 from ..habitat import MOVES
@@ -37,7 +38,7 @@ class Recorder:
         self.root = root
         self.sim = sim
         self.cfg = cfg
-        self.grid = Grid(cfg["mapping"]["cell_m"], cfg["mapping"]["floor_bin_m"],
+        self.grid = Grid(cfg["mapping"]["cell_m"], LAYER_HEIGHT_M,
                          cfg["sensors"]["radius_m"] + cfg["mapping"]["safety_margin_m"])
         self.frames = []
         self.traces = []
@@ -46,6 +47,7 @@ class Recorder:
         self.visits=Counter()
         self.scans=Counter()
         self.observed_views={}
+        self.frontier_history=FrontierHistory()
         self.attempted_views=set()
         self.phase="TASK"
         self.post_scope="local_region"
@@ -104,12 +106,13 @@ class Recorder:
         """Distance is advisory only; GPT decides room/corridor membership from evidence."""
         route=np.asarray(self.task_route())
         rows=[]
-        for i,f in enumerate(frontiers):
+        for f in frontiers:
             key=self.grid.key(f["frontier_position"])
-            distance=float(np.min(np.linalg.norm(route[:,[0,2]]-np.asarray(f["approach_position"])[[0,2]],axis=1)))
-            rows.append({**f,"id":"frontier:"+":".join(str(int(v)) for v in key),
-                         "map_label":f"F{i+1}","distance_to_original_task_route_m":round(distance,2)})
-        return rows
+            distance=float(np.min(np.linalg.norm(route-np.asarray(f["approach_position"]),axis=1)))
+            rows.append({**f,"floor_id":f.get("floor_id",int(key[1])),
+                         "distance_to_original_task_route_m":round(distance,2)})
+        tracked=self.frontier_history.update(rows)
+        return [{**f,"map_label":f"F{i+1}"} for i,f in enumerate(tracked)]
 
     def options(self):
         point = self.sim.pose()["position"]
@@ -414,11 +417,17 @@ def preview(path, obs, options, position, instruction):
     canvas.save(path)
 
 
-def observed_map_preview(rec, path, catalog=()):
+def observed_map_preview(rec, path, catalog=(), floors=()):
     """Use only acquired live sensor evidence; never render reference-only cells."""
     at=rec.grid.key(rec.sim.pose()["position"]); y=at[1]
-    cells={p:v for p,v in rec.grid.cells.items() if p[1]==y}
-    cells.update({p:-5 for p in rec.grid.traversed if p[1]==y})
+    floor=next((f for f in floors if f.id==y),None)
+    if floor is None:
+        cells={p:v for p,v in rec.grid.cells.items() if p[1]==y}
+        cells.update({p:-5 for p in rec.grid.traversed if p[1]==y})
+    else:
+        cells={(int(x+floor.origin[0]),y,int(z+floor.origin[1])):v
+               for mask,v in ((floor.free,-1),(floor.occupied,1),(floor.nav,-5))
+               for x,z in np.argwhere(mask)}
     cells.setdefault(at,-5)
     landmarks=[rec.grid.key(f["frontier_position"]) for f in catalog]
     extent=set(cells)|{p for p in landmarks if p[1]==y}
@@ -429,29 +438,33 @@ def observed_map_preview(rec, path, catalog=()):
     draw=ImageDraw.Draw(image)
     for (x,_,z),v in cells.items():
         a,b=(x-lo[0])*scale,(z-lo[1])*scale
-        color="#70bba2" if v<0 else "#39424b" if v>0 else "#d8dce3"
+        color="#70bba2" if v==-5 else "#b7d4e2" if v<0 else "#39424b" if v>0 else "#d8dce3"
         if rec.visits[(x,y,z)]: color="#3286ab"
         draw.rectangle((a,b,a+scale-1,b+scale-1),fill=color)
     def pixel(position):
         x,_,z=rec.grid.key(position)
         return ((x-lo[0]+.5)*scale,(z-lo[1]+.5)*scale)
-    task_route=[pixel(p) for p in rec.task_route() if rec.grid.key(p)[1]==y]
-    if len(task_route)>1: draw.line(task_route,fill="#efad22",width=max(2,scale//2))
+    for a,b in zip(rec.task_route(),rec.task_route()[1:]):
+        if rec.grid.key(a)[1]==y==rec.grid.key(b)[1]:
+            draw.line([pixel(a),pixel(b)],fill="#efad22",width=max(2,scale//2))
     for f in catalog:
-        if rec.grid.key(f["frontier_position"])[1]!=y: continue
+        if f.get("floor_id",rec.grid.key(f["frontier_position"])[1])!=y: continue
         u,v=pixel(f["frontier_position"])
         draw.ellipse((u-3,v-3,u+3,v+3),fill="#8814ad")
         draw.text((u+4,v-9),f["map_label"],fill="#5c087d",stroke_width=1,stroke_fill="white")
     a,b=(at[0]-lo[0]+.5)*scale,(at[2]-lo[1]+.5)*scale
     draw.ellipse((a-4,b-4,a+4,b+4),fill="#d52b31")
     fx,_,fz=rec.sim.forward();draw.line((a,b,a+fx*scale*4,b+fz*scale*4),fill="#b82024",width=2)
-    draw.text((2,image.height-22),"green=free; dark=hit; gray=unknown; blue=visited; yellow=task route; purple=frontier",fill="#17212a")
+    draw.text((2,2),f"Height layer {y} | y={rec.sim.pose()['position'][1]:.2f} m",fill="#17212a",stroke_width=1,stroke_fill="white")
+    draw.text((2,image.height-22),"green=connected; pale=observed free; dark=hit; gray=unknown; blue=visited; yellow=route; purple=frontier",fill="#17212a")
     image.save(path,quality=90)
 
 
 def restore(rec):
     rec.frames=read_json(rec.root/"frames.json")
     rec.traces=read_traces(rec.root/"teacher_trajectories.jsonl")
+    if (rec.root/"frontier_history.json").exists():
+        rec.frontier_history=FrontierHistory(read_json(rec.root/"frontier_history.json"))
     for frame in rec.frames:
         pose=frame["pose"]["position"]
         rec.visits[rec.grid.key(pose)]+=1
@@ -485,7 +498,8 @@ def collect(args, cfg):
         if args.resume:
             if not existing or read_json(root/"config.json")!=cfg:
                 raise ValueError("resume requires an existing capture and identical active mapping config")
-            if read_json(root/"capture.json").get("task_mapping_protocol")!="random_task_semantic_local_then_global":
+            if (read_json(root/"capture.json").get("task_mapping_protocol")!="random_task_semantic_local_then_global"
+                    or read_json(root/"capture.json").get("mapping_evidence_protocol")!="height_layers_frontier_v1"):
                 raise ValueError("old captures must be recollected with the random-task adaptive mapping protocol")
             split=read_json(root/"split.json")
             if split!=select(cfg):
@@ -537,6 +551,7 @@ def collect(args, cfg):
                 write_json(root/"frames.json",rec.frames)
                 write_json(root/"coverage_progress.json",coverage)
                 write_json(root/"exploration_seen.json",sorted(monitor.seen))
+                write_json(root/"frontier_history.json",rec.frontier_history.state())
                 write_json(root/"mapping_task_selection.json",selection)
                 write_json(root/"capture.json",{"scene":cfg["scene"],"scene_identity":asset_identity,
                     "teacher":"GPT mapping Teacher",
@@ -546,6 +561,7 @@ def collect(args, cfg):
                     "mapping_coverage_ready":coverage[-1]["ready"] if coverage else None,
                     "uses_reference_geometry":False,"true_coverage":None,
                     "task_mapping_protocol":"random_task_semantic_local_then_global",
+                    "mapping_evidence_protocol":"height_layers_frontier_v1",
                     "mapping_task_budget":cfg["mapping_tasks"]})
 
             while len(rec.traces)<cfg["mapping_tasks"]:
@@ -591,10 +607,21 @@ def collect(args, cfg):
                         connected,live_audit,_=assess(floors,initial,mapping)
                         current=sim.pose()["position"]
                         local_frontiers=live_audit["actionable_frontiers"]
-                        if not connected.contains(connected.index(current)):
-                            _,local_audit,_=assess(floors,current,mapping)
-                            local_frontiers=local_audit["actionable_frontiers"]
+                        at=pose_floor(connected,current)
+                        current_attached=at is not None and abs(at.xyz(at.index(current))[1]-current[1])<=.24
+                        current_layers=connected
+                        if not current_attached:
+                            current_layers,local_audit,_=assess(floors,current,mapping)
+                            # Retain the original connected area's unresolved targets
+                            # as well as those available from this disconnected reset.
+                            local_frontiers=local_frontiers+local_audit["actionable_frontiers"]
                         catalog=rec.frontier_catalog(local_frontiers)
+                        routes=frontier_routes(current_layers,current,sim.forward(),options,catalog) if phase=="POST_TASK" and final_task else []
+                        route_map={r["id"]:r for r in routes}
+                        # Boundary coordinates are for matching and planning, not GPT
+                        # tokens; the labelled raster and compact history are sufficient.
+                        catalog=[{**{k:v for k,v in f.items() if k!="boundary_xz_cells"},
+                                  "known_route_from_current":route_map.get(f["id"])} for f in catalog]
                         deferred_ids={f["id"] for f in task_deferred}
                         local_catalog=[f for f in catalog if f["id"] not in deferred_ids]
                         targets=local_catalog if rec.post_scope=="local_region" else catalog
@@ -612,7 +639,7 @@ def collect(args, cfg):
                             "FINAL GLOBAL MAPPING: resolve remaining reachable gaps." if final_task else
                             "LOCAL MAPPING: fill nearby gaps, defer visible onward areas.")
                         preview(image,obs,options,sim.pose()["position"],instruction)
-                        observed_map_preview(rec,grid_image,catalog)
+                        observed_map_preview(rec,grid_image,catalog,current_layers)
                         request={"seq":serial,"task":ident,"instruction":task["instruction"],"phase":phase,
                                  "task_completed":phase=="POST_TASK" and terminal=="teacher_stop","task_end_step":task_end,
                                  "mapping_task_index":len(rec.traces)+1,"mapping_task_count":cfg["mapping_tasks"],
@@ -620,6 +647,9 @@ def collect(args, cfg):
                                  "global_geometry_ready":global_geometry_ready,
                                  "global_geometry_blockers":geometry_completion_reasons(live_audit) if live_audit else [],
                                  "frontier_catalog":catalog,"local_frontier_candidates":local_catalog,
+                                 "known_frontier_routes":routes,"current_attached_to_start":current_attached,
+                                 "current_height_layer":int(rec.grid.key(current)[1]),
+                                 "observed_height_layers":[{"id":f.id,"y_m":f.y,"active_cells":int(f.nav.sum())} for f in connected],
                                  "local_frontier_candidates_note":"Unclassified sensor frontiers; GPT decides which are in the task region.",
                                  "previous_deferred_frontiers":deferred+task_deferred,
                                  "local_scope_policy":"GPT determines original task rooms/corridors from map and observations; no distance cutoff",
@@ -636,7 +666,7 @@ def collect(args, cfg):
                                  "current_connected_actionable_frontiers":targets,"survey_turn_actions":rec.survey_turns,
                                  "remaining_action_budget":remaining,"action_budget_exhausted":exhausted,
                                  "distance_since_last_survey_check_m":rec.survey_distance,
-                                 "sensor_frontier_audit":({k:v for k,v in live_audit.items() if k!="observed_evidence_digest"} if live_audit else None)}
+                                 "sensor_frontier_audit":({k:v for k,v in live_audit.items() if k not in {"observed_evidence_digest","actionable_frontiers"}} if live_audit else None)}
                         images=[image,grid_image]
                         if current_survey:
                             survey_image=root/f"survey-{serial:03}.jpg"
@@ -685,6 +715,11 @@ def collect(args, cfg):
                         else:
                             obs,motion=rec.execute(choice["yaw"],choice["steps"],ident,obs)
                             note["motion"]=motion
+                        if choice.get("frontier_id"):
+                            motion=note["motion"]
+                            outcome=motion.get("failure") or ("advanced" if motion.get("moves") else "view_inspected")
+                            rec.frontier_history.record(choice["frontier_id"],frame,current,choice.get("yaw"),outcome,
+                                                        heading=float(yaw_from_forward(sim.forward())))
                     if phase=="TASK":
                         terminal=phase_terminal
                         task_end=len(sim.steps)-1

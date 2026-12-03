@@ -15,7 +15,7 @@ from ..v2.geometry import Floor, edge_route, graph_distances
 from ..v2.semantic import route_points, decision_graph, refresh_dimensions
 from .semantic_atoms import region_fields, atom, GENERIC
 from .annotation import partition_regions, approach_nodes, approach_fact, bind_automatic_relations
-from ..v2.coverage import assert_connected_graph
+from ..v2.coverage import assert_connected_graph, pose_floor
 from ..v2.navigation import line_checked
 from .review import run_review, representative_refs
 
@@ -63,12 +63,16 @@ class Observations:
 
     def floor_anchor(self, mark, maximum=.50):
         p=self.pose(mark) if isinstance(mark,str) else self.project(mark)
-        if p is None or min(abs(p[1]-f.y) for f in self.floors)>.22:
+        if p is None:
             return None
         if any(f.links is not None for f in self.floors):
-            f=min(self.floors,key=lambda f:abs(f.y-p[1]))
+            f=pose_floor(self.floors,p)
+            if f is None or abs(f.xyz(f.index(p))[1]-p[1])>.22:
+                return None
             candidates=sorted((dist(p,row["position"]),n) for n,row in self.nodes.items() if row["floor"]==f.id)
             return next((n for d,n in candidates if d<=maximum and line_checked(f,p,self.nodes[n]["position"])),None)
+        if not self.floors or min(abs(p[1]-f.y) for f in self.floors)>.22:
+            return None
         return nearest(self.nodes,p,maximum)
 
     def viewpoint(self, ref, location=None):
@@ -91,9 +95,9 @@ def best_position(points):
     return np.median(consistent,axis=0).tolist()
 
 
-def project_on_path(path, point):
+def project_on_path(path, point, *, height_aware=False):
     """Measure x/z projection onto the active polyline, with arc lengths in meters."""
-    best=None
+    best=None;best_rank=None
     offset=0.
     for a,b in zip(path,path[1:]):
         ab=vector(a,b)
@@ -105,8 +109,9 @@ def project_on_path(path, point):
             projected=(np.asarray(a)+t*ab).tolist()
             gap=horizontal(projected,point)
             candidate=(gap,offset+t*segment,projected,a,b)
-            if best is None or candidate[:2]<best[:2]:
-                best=candidate
+            rank=(dist(projected,point),candidate[1]) if height_aware else candidate[:2]
+            if best_rank is None or rank<best_rank:
+                best=candidate;best_rank=rank
         offset+=segment
     return best
 

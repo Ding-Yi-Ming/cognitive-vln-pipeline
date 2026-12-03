@@ -3,7 +3,7 @@ import argparse
 from pathlib import Path
 import numpy as np
 from ..io import read_json, write_json, file_digest
-from .geometry import Floor
+from .geometry import Floor, LAYER_HEIGHT_M
 
 def open_pathfinder(path):
     import habitat_sim
@@ -15,8 +15,10 @@ def open_pathfinder(path):
 
 def audit_map(data,pf,start):
     """Compare a frozen graph raster with GT. No geometry or navigation outputs."""
-    if data.get("schema_version") not in {5,6,7} or len(data["floor_maps"])!=1:
-        raise ValueError("audit expects a current frozen single-floor evidence map")
+    if data.get("schema_version") not in {5,6,7} or not data["floor_maps"]:
+        raise ValueError("audit expects a current frozen evidence map")
+    if data.get("source",{}).get("mapping_evidence_protocol")=="height_layers_frontier_v1" or len(data["floor_maps"])>1:
+        return audit_layers(data,pf,start)
     floor=Floor.load(data["floor_maps"][0]); cell=floor.cell
     start=np.asarray(start,dtype=np.float32)
     if not pf.is_navigable(start): raise ValueError("specified mapping start not in reference domain")
@@ -48,6 +50,58 @@ def audit_map(data,pf,start):
             "unobserved_reference_cells":int((reference&~nav&~free&~occ).sum()),
             "occupied_mismatch_cells":int((reference&~nav&occ).sum()),
             "wrong_island_navigation_cells":int((nav&other).sum())}
+
+
+def audit_layers(data,pf,start):
+    """Post-freeze only: compare matching world-height bins, including missing layers."""
+    floors={f.id:f for f in map(Floor.load,data["floor_maps"])}
+    cell=next(iter(floors.values())).cell
+    if any(abs(f.cell-cell)>1e-8 for f in floors.values()):
+        raise ValueError("inconsistent frozen map cell sizes")
+    start=np.asarray(start,dtype=np.float32)
+    if not pf.is_navigable(start): raise ValueError("specified mapping start not in reference domain")
+    island=int(pf.get_island(start))
+    lo,hi=(np.asarray(p) for p in pf.get_bounds())
+    origin=np.min([np.floor(lo[[0,2]]/cell).astype(int),*[f.origin for f in floors.values()]],axis=0)
+    end=np.max([np.ceil(hi[[0,2]]/cell).astype(int),*[f.origin+f.nav.shape for f in floors.values()]],axis=0)
+    shape=tuple(end-origin)
+    lower,upper=(int(np.floor(y/LAYER_HEIGHT_M+.5)) for y in (lo[1],hi[1]))
+    stats=[]
+    for ident in sorted(set(range(lower,upper+1))|floors.keys()):
+        reference=np.zeros(shape,dtype=bool);other=reference.copy()
+        for x,z in np.ndindex(shape):
+            xc,zc=(np.asarray([x,z])+origin+.5)*cell
+            p=np.asarray([xc,ident*LAYER_HEIGHT_M,zc],dtype=np.float32)
+            if not pf.is_navigable(p,.5): continue
+            snap=np.asarray(pf.snap_point(p))
+            if not np.isfinite(snap).all(): continue
+            if np.linalg.norm(snap[[0,2]]-p[[0,2]])>.01001: continue
+            if int(np.floor(snap[1]/LAYER_HEIGHT_M+.5))!=ident: continue
+            (reference if int(pf.get_island(snap))==island else other)[x,z]=True
+        nav=np.zeros(shape,dtype=bool);free=nav.copy();occ=nav.copy()
+        if ident in floors:
+            f=floors[ident]
+            sl=tuple(slice(i,i+n) for i,n in zip(f.origin-origin,f.nav.shape))
+            nav[sl]=f.nav;free[sl]=f.free;occ[sl]=f.occupied
+        if not (reference.any() or other.any() or ident in floors): continue
+        stats.append({"floor_id":ident,"height_m":ident*LAYER_HEIGHT_M,
+                      "reference_main_cells":int(reference.sum()),"reference_other_island_cells":int(other.sum()),
+                      "true_positive_cells":int((nav&reference).sum()),"false_positive_cells":int((nav&~reference).sum()),
+                      "false_negative_cells":int((~nav&reference).sum()),
+                      "sensor_free_but_not_navigation_cells":int((reference&free&~nav).sum()),
+                      "unobserved_reference_cells":int((reference&~nav&~free&~occ).sum()),
+                      "occupied_mismatch_cells":int((reference&~nav&occ).sum()),
+                      "wrong_island_navigation_cells":int((nav&other).sum())})
+    keys=("reference_main_cells","reference_other_island_cells","true_positive_cells","false_positive_cells",
+          "false_negative_cells","sensor_free_but_not_navigation_cells","unobserved_reference_cells",
+          "occupied_mismatch_cells","wrong_island_navigation_cells")
+    totals={k:sum(row[k] for row in stats) for k in keys}
+    if not totals["reference_main_cells"]: raise ValueError("no reference cells in sampled height layers")
+    tp,fp,fn=(totals[k] for k in ("true_positive_cells","false_positive_cells","false_negative_cells"))
+    return {"purpose":"post_freeze_evaluation_only","policy_geometry_mode":data["settings"].get("geometry_mode","sensor_legacy"),
+            "cell_m":cell,"height_bin_m":LAYER_HEIGHT_M,"sampling_scope":"all reference height bins; nearest surface per XZ cell and bin",
+            **totals,"reference_coverage":tp/totals["reference_main_cells"],"precision":tp/max(1,tp+fp),
+            "iou":tp/max(1,tp+fp+fn),"layer_metrics":stats}
 
 
 def main(argv=None):
