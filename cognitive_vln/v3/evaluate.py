@@ -116,8 +116,11 @@ def main():
     p.add_argument("--map",required=True)
     p.add_argument("--baseline",required=True)
     p.add_argument("--output",required=True)
+    p.add_argument("--weights", help="Use new Qwen weights for V3 without replaying a V2 baseline")
     p.add_argument("--modes",nargs="+",choices=["baseline","full","compact"],default=["baseline","compact","full"])
     args=p.parse_args()
+    if args.weights and "baseline" in args.modes:
+        p.error("--weights requires V3-only modes")
     cfg=read_json(args.config)
     root=Path(args.output)
     root.mkdir(parents=True,exist_ok=True)
@@ -136,7 +139,11 @@ def main():
     assert split==original["split"] and len(split["evaluation"])==20
     assert data["source"]["v2_map_sha256"]==original["map_sha256"]
     assert data["source"]["scene_identity"]==assets.identity()
-    old={r["episode_id"]:r for r in read_traces(baseline/"student_trajectories.jsonl")}
+    old={}
+    if "baseline" in args.modes:
+        old={r["episode_id"]:r for r in read_traces(baseline/"student_trajectories.jsonl")}
+    if args.weights:
+        cfg["student"]["weights"] = args.weights
     immutable(root/"protocol.json",{"settings":cfg,"source":runtime(),"map_sha256":file_digest(args.map),
                                     "baseline_map_sha256":original["map_sha256"],"split":split,"radii_m":list(RADII),
                                     "v3_high_level_selection":"raw_logit_argmax"})
@@ -144,8 +151,11 @@ def main():
     references=annotation(cfg["reference"])
     with ModelWorker(cfg["student"]["model_python"],"qwen-rank",cfg["student"]["weights"],root/"worker.log",
                      timeout=180) as worker, Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=cfg["sensors"]) as sim:
-        assert worker.meta["file_hashes"]==original["model"]["file_hashes"]
-        write_json(root/"model.json",worker.meta)
+        if args.weights:
+            immutable(root/"model.json", worker.meta)
+        else:
+            assert worker.meta["file_hashes"]==original["model"]["file_hashes"]
+            write_json(root/"model.json",worker.meta)
         for mode in args.modes:
             out=root/mode
             with locked(out):
