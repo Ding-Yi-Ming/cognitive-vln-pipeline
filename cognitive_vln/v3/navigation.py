@@ -18,7 +18,7 @@ from ..v2.semantic import describe_topology, route_points
 from .map import horizontal, nearest, project_on_path, route_evidence
 from .retrieval import decision_input
 from .live_semantics import LiveSemantic
-from .task_query import parse_instruction, region_matches, matches_target, target_approaches
+from .task_query import region_matches, matches_target, target_approaches
 from .visual_evidence import save_current, decision_visual
 
 
@@ -522,15 +522,16 @@ def rank(worker, payload, options, image=None):
     return selected, {"mode": "qwen_logits", "input": request, "rule": "raw_logit_argmax", **out}
 
 
-def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None):
+def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,search):
     started=perf_counter()
     planner=Planner(data,floors,cfg)
     live=Live(sim,planner,cfg)
     motor=Motor(sim,planner,live,cfg)
-    supplement=LiveSemantic(planner,cfg,detector,live_dir)
+    supplement=LiveSemantic(planner,cfg,detector,live_dir,search=search)
     from pathlib import Path
     visual_dir=Path(live_dir).parent.parent/"rgb"/Path(live_dir).name if live_dir else None
     query_log=None
+    encoder_start=(search.calls, search.tokens, search.model_seconds)
     motor.supplement=supplement
     ready=motor.reset(task)
     if ready:
@@ -550,9 +551,9 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None):
         current_image=save_current(live,visual_dir,index) if visual_dir else None
         if query_log is None:
             try:
-                planner.task_queries,query_log=parse_instruction(worker,task.instruction)
+                planner.task_queries,query_log=search.search(task.instruction)
             except (RuntimeError,TimeoutError,OSError,ValueError) as error:
-                terminal="model_error"
+                terminal="embedding_error"
                 query_log={"status":"error","error":str(error)}
                 break
             supplement.set_goal(planner.task_queries["goal_targets"])
@@ -624,14 +625,14 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None):
         if receipt["moved_m"]>.24:
             previous_options.clear()
     calls=[r["scoring"] for r in logs if r["scoring"]["mode"]=="qwen_logits"]
-    if query_log and "input_tokens" in query_log:
-        calls.append(query_log)
     values={"calls":len(calls),"input_tokens":sum(x["input_tokens"] for x in calls),
             "output_tokens":sum(x["output_tokens"] for x in calls),"compute_seconds":sum(x["seconds"] for x in calls),
             "bypasses":0}
     fails=Counter(r["result"] for r in logs if r["result"] not in {"arrived","stop","replan","budget","scanned","target_observed"})
     return {"terminal":terminal,"stopped":stopped,"decisions":logs,"steps":motor.steps,"history":history,"gpt_calls":0,
             "start_attachment":planner.start_attachment,"live_semantics":supplement.report(),
-             "task_query_call":query_log,"task_queries":planner.task_queries,
+             "semantic_retrieval":query_log,"task_queries":planner.task_queries,
+             "embedding":{"calls":search.calls-encoder_start[0], "input_tokens":search.tokens-encoder_start[1],
+                          "compute_seconds":search.model_seconds-encoder_start[2], "output_tokens":0},
             "llm":values,"execution_failures":dict(fails),"replans_after_failure":sum(fails.values()),
             "seconds":perf_counter()-started}

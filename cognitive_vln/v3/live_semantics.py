@@ -12,10 +12,11 @@ from .annotation import approach_nodes, approach_fact
 
 
 class LiveSemantic:
-    def __init__(self, planner, cfg, detector, root):
+    def __init__(self, planner, cfg, detector, root, *, search=None):
         self.planner, self.cfg, self.detector = planner, cfg, detector
         self.root = Path(root) if root is not None else None
         self.query = None
+        self.search = search
         self.settings = cfg.get("live_semantics", {})
         self.enabled = self.settings.get("enabled", True) and detector is not None and self.root is not None
         self.views = []
@@ -25,7 +26,7 @@ class LiveSemantic:
         self.new_ids = set()
 
     def set_goal(self, queries):
-        # Keep the existing missing-final-target-only trigger; this is not continuous detection.
+        # Keep the existing missing-destination-hint trigger; this is not continuous detection.
         self.query=next((q for q in queries if q["kind"]=="object"),None)
 
     def grounded(self):
@@ -39,7 +40,7 @@ class LiveSemantic:
         return {"query": self.query, "state": "mapped_or_live_approach" if found else "not_yet_grounded",
                 "matching_entities": found, "live_visible": self.visible,
                 "detector": "error" if self.error else "available" if self.enabled else "unavailable_or_disabled",
-                "guidance": "Missing label is not evidence of absence. Navigate to relevant mapped regions and inspect actual views; only stop when the full instruction is satisfied."}
+                "guidance": "This is a retrieved destination hint, not a confirmed goal. Missing label is not evidence of absence. Navigate to relevant mapped regions and inspect actual views; only stop when the full instruction is satisfied."}
 
     def can_scan(self, point):
         return bool(self.query and self.enabled and not self.error and not self.grounded() and
@@ -79,15 +80,24 @@ class LiveSemantic:
                 receipt["detections"] = response["detections"]
                 world = World("live", self.cfg["mapping"], self.cfg["sensors"])
                 world.detect(response, ref, item["depth"], camera, anchors[0])
+                labels = sorted({obj["category"] for obj in world.entities.values()})
+                scores = self.search.label_similarity(self.query, labels) if self.search is not None else {}
+                receipt["label_similarity"] = scores
                 for obj in world.entities.values():
                     label, pos = obj["category"], obj["position"]
                     # Detector observations without the requested attributes are only category evidence.
                     if self.settings.get("text_prompt_weights") and label.casefold()==prompt.casefold():
                         label=self.query["category"]
-                    if not matches_target(self.query, {"name": label, "category": label}, relaxed=True):
+                    exact = matches_target(self.query, {"name": label, "category": label}, relaxed=True)
+                    similarity = scores.get(obj["category"])
+                    semantic_match = (not exact and similarity is not None and
+                                      similarity >= self.settings.get("min_label_similarity", .82))
+                    if not exact and not semantic_match:
                         continue
                     current_visible.append({"name": label, "evidence_ref": ref, "confidence": obj["confidence"],
-                                         "depth_localized": pos is not None})
+                                         "depth_localized": pos is not None,
+                                         "label_match": "category" if exact else "embedding_hint",
+                                         "semantic_similarity": similarity})
                     if pos is None or dist((pos[0],pos[2]),(point[0],point[2])) > self.settings.get("max_object_range_m", 2.5):
                         continue
                     # Only the already connected map can provide landing points.
@@ -100,7 +110,8 @@ class LiveSemantic:
                         continue
                     eid = f"live_entity_{len(self.new_ids):04d}"
                     region = next(iter(self.planner.nodes[targets[0]]["regions"]), None)
-                    self.planner.entities[eid] = {"name":label, "category":label, "aliases":[], "region":region,
+                    self.planner.entities[eid] = {"name":label, "category":label, "aliases":[self.query["category"]] if semantic_match else [], "region":region,
+                        "label_match":"category" if exact else "embedding_hint", "semantic_similarity":similarity,
                         "position":pos, "anchor":targets[0], "views":[{"node":anchors[0],"frame":ref}],
                         "targets":[approach_fact(self.planner.nodes,pos,n,"near_live_landmark") for n in targets],
                         "threshold":None,"connections":[],"evidence_refs":[ref],"source":"live_rgbd_detector",

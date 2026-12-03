@@ -91,3 +91,38 @@ def test_four_dimensions_and_selective_review():
     assert 'isolated' in isolated['roles'] and 'endpoint' not in isolated['roles']
     data={'frames':{str(i):{'views':{'front':{}}} for i in range(9)},'semantic':{'entities':{},'regions':{'r':{'evidence_refs':['0:front','1:front','2:front']}}}}
     assert len(select_review_views(data,max_views=1,required_refs=['8:front']))==2
+
+
+def test_embedding_synonym_detector_retrieval_and_depth(tmp_path):
+    from cognitive_vln.v3.embedding_search import EmbeddingSearch
+    from test_task_query_visual import FakeEncoder
+    cfg,floor,data=fixture()
+    original=deepcopy(data)
+    encoder=EmbeddingSearch(FakeEncoder(),data,["tissue box","toilet"],cfg["embedding"])
+    queries,log=encoder.search("Stop beside the paper tissues.")
+    assert queries["goal_targets"][0]["category"]=="tissue box"
+    assert log["matches"][-1]["source"]=="detector_vocabulary"
+    class Detector:
+        def call(self,request):
+            polygon=[[.43,.43],[.57,.43],[.57,.57],[.43,.57]]
+            return {"detections":[{"category":"box of tissues","confidence":.77,"polygon":polygon},
+                                  {"category":"toilet","confidence":.99,"polygon":polygon}]}
+    planner=Planner(data,[floor],cfg)
+    live=SimpleNamespace(position=[1.55,0,2.05],local=Grid(.1,.7,.1),
+        last_views={"front":{"rgb":np.zeros((24,24,3),dtype=np.uint8),"depth":np.ones((24,24)),
+        "camera":{"position":[1.55,1.25,2.05],"rotation_xyzw":[0,0,0,1],
+                  "cx":11.5,"cy":11.5,"fx":12,"fy":12}}})
+    supplement=LiveSemantic(planner,cfg,Detector(),tmp_path,search=encoder)
+    supplement.set_goal(queries["goal_targets"])
+    assert supplement.can_scan(live.position)
+    assert supplement.inspect(live)
+    report=supplement.report()
+    assert len(report["entities"])==1
+    entity=next(iter(report["entities"].values()))
+    assert entity["category"]=="box of tissues" and entity["aliases"]==["tissue box"]
+    assert entity["label_match"]=="embedding_hint" and entity["semantic_similarity"]==1.
+    assert entity["status"]=="live_single_view_unconfirmed"
+    assert entity["targets"] and entity["attributes"]=={}
+    assert report["scans"][0]["label_similarity"]["toilet"]==0.
+    assert not supplement.can_scan(live.position)
+    assert data==original

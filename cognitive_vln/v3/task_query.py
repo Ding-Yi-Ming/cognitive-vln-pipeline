@@ -1,5 +1,4 @@
-"""One-time instruction-to-map query extraction, never a task progress or action policy."""
-import json
+"""Atomic map retrieval facts, not an instruction parser or action policy."""
 from .semantic_atoms import atom
 from ..v2.semantic import ALIASES
 
@@ -20,27 +19,6 @@ def canonical(text):
 
 RELATIONS = {"near", "inside", "outside", "threshold", "front", "behind", "left_side",
              "right_side", "foot_of_bed", "head_of_bed", "middle", "between"}
-QUERY_EXAMPLE = {"kind":"object", "category":"sofa", "attributes":{"shape":"curved"},
-                 "region":"living room", "relation":"near", "references":[]}
-SYSTEM = """Extract reusable map search terms from the navigation instruction ONLY.
-Return one compact JSON object with route_targets (up to 6 distinct landmark/region
-queries mentioned anywhere along the route) and goal_targets (up to 3 queries describing
-the final destination). Do not report task progress, stages, actions, or completion.
-Keep relevant attributes for distinguishing instances. Do not repeat goal queries in route_targets.
-Each query: kind object or region, category one short noun phrase, attributes optional object of
-short factual discriminators (shape, color, material, size, content), region optional room category,
-relation one of near, inside, outside, threshold, front, behind, left_side, right_side, foot_of_bed,
-head_of_bed, middle, between, references optional list of up to 2 short object categories.
-Do not embed attributes/relations in category. Examples: arching couch -> category sofa,
-attributes shape curved; stop at foot of bed -> category bed, relation foot_of_bed;
-tables by couch -> category table, references [sofa]; middle island chair -> category stool or chair,
-relation middle, references [kitchen island]; doorway to toilet -> category toilet, region bathroom,
-relation threshold. A theater is a theater room, not a long description.
-If no landmark is relevant, return an empty list. A query is not an observed object.
-Return JSON only."""
-MAX_QUERY_TOKENS = 512
-
-
 def query(value):
     if not isinstance(value, dict) or value.get("kind") not in {"object", "region"}:
         raise ValueError("invalid query kind")
@@ -64,43 +42,6 @@ def query(value):
             {canonical(k):canonical(v) for k,v in attributes.items()},
             "region":canonical(region) if region else "", "relation":relation,
             "references":[canonical(x) for x in refs]}
-
-
-def validate_queries(value):
-    if not isinstance(value, dict) or set(value)!={"route_targets","goal_targets"}:
-        raise ValueError("expected only route_targets and goal_targets")
-    result={}
-    for key, limit in (("route_targets",6),("goal_targets",3)):
-        rows=value[key]
-        if not isinstance(rows,list) or len(rows)>limit:
-            raise ValueError("too many retrieval queries")
-        result[key]=[]
-        for row in rows:
-            normalized=query(row)
-            if normalized not in result[key]:
-                result[key].append(normalized)
-    result["route_targets"]=[row for row in result["route_targets"] if row not in result["goal_targets"]]
-    return result
-
-
-def parse_instruction(worker, instruction):
-    """One text-only setup call per episode. No live observations or progress estimation."""
-    context={"instruction":instruction,"query_example":QUERY_EXAMPLE}
-    request={"operation":"task_query","system":SYSTEM,
-             "prompt":json.dumps(context,ensure_ascii=False,separators=(",",":")),
-             "max_new_tokens":MAX_QUERY_TOKENS}
-    response=worker.call(request)
-    try:
-        raw=response["text"].strip()
-        lines=raw.splitlines()
-        if len(lines)>=3 and lines[0].lower() in {"```json","```"} and lines[-1]=="```":
-            raw="\n".join(lines[1:-1])
-        queries=validate_queries(json.loads(raw))
-        return queries,{"status":"ok","input":request,**response}
-    except (KeyError,TypeError,ValueError,AttributeError) as error:
-        # A malformed query never prevents the ordinary ranker from seeing the full
-        # instruction, current RGB and actual execution history. No retry per decision.
-        return {"route_targets":[],"goal_targets":[]},{"status":"invalid","error":str(error),"input":request,**response}
 
 
 def region_matches(category, region):
@@ -155,7 +96,9 @@ def retrieve(planner, queries):
                 region=planner.regions.get(e.get("region"),{})
                 row={"entity":eid,"category":e["category"],"attributes":e.get("attributes",{}),
                      "region":region.get("label"),"position":e.get("position"),
-                     "match":"attribute_and_region_match" if matches_target(target,e,planner.regions) else "category_only",
+                     "match":("semantic_label_hint" if e.get("label_match")=="embedding_hint" else
+                              "attribute_and_region_match" if matches_target(target,e,planner.regions) else "category_only"),
+                     "semantic_similarity":e.get("semantic_similarity"),
                      "approaches":target_approaches(target,e),"relation_verified":bool(target_approaches(target,e,strict_relation=True)) if target["relation"]!="inside" else any(t["kind"]=="inside" for t in e.get("targets",[])),"status":e.get("status","mapped")}
                 # Spatial relationships are evidence, not invented labels or hard filters.
                 related=[]

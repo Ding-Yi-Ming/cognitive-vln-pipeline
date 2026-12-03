@@ -36,7 +36,7 @@ class Qwen:
                      "weights_allocated_mib": torch.cuda.memory_allocated() / 2**20,
                      "gpu_memory_scope": "PyTorch allocated bytes in worker; CUDA/driver memory excluded",
                      "rss_scope": "worker high-water resident set including loading and previous requests",
-                     "generation": "one-time text-only instruction query and fixed-letter visual action scoring", "batch_size": 1,
+                     "generation": "fixed-letter visual action scoring only; zero generated tokens", "batch_size": 1,
                      "torch_cpu_threads": torch.get_num_threads()}
         self.meta["vision_parameters"] = sum(p.numel() for p in self.model.model.visual.parameters())
         self.meta["text_parameters"] = self.meta["parameters"] - self.meta["vision_parameters"]
@@ -83,22 +83,40 @@ class Qwen:
                 "peak_gpu_mib": torch.cuda.max_memory_allocated() / 2**20,
                 "peak_rss_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, **vision}
 
-    def task_query(self, request):
+class TextEncoder:
+    """Frozen, local MiniLM sentence embeddings; no generation and no GPU."""
+    def __init__(self, model_path):
+        import torch
+        from transformers import AutoTokenizer, AutoModel
+
+        self.torch = torch
+        torch.set_num_threads(min(4, os.cpu_count() or 1))
+        self.tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
+        self.model = AutoModel.from_pretrained(model_path, local_files_only=True,
+                                               use_safetensors=True).cpu().eval()
+        weights = sorted(Path(model_path).glob("*.safetensors"))
+        self.meta = {"model": Path(model_path).name, "device": "cpu",
+                     "parameters": sum(p.numel() for p in self.model.parameters()),
+                     "dimensions": self.model.config.hidden_size,
+                     "pooling": "attention-mask mean, L2 normalized",
+                     "file_hashes": {w.name: file_digest(w) for w in weights}}
+
+    def infer(self, request):
+        texts = request["texts"]
+        if not isinstance(texts, list) or not 0 < len(texts) <= 128 or any(
+                not isinstance(t, str) or not t.strip() for t in texts):
+            raise ValueError("expected 1–128 non-empty texts")
         torch = self.torch
-        tokenizer = self.processor.tokenizer
         start = perf_counter()
-        torch.cuda.reset_peak_memory_stats()
-        messages = [{"role":"system","content":request["system"]},{"role":"user","content":request["prompt"]}]
-        prompt=tokenizer.apply_chat_template(messages,tokenize=False,add_generation_prompt=True,enable_thinking=False)
-        inputs=tokenizer(prompt,add_special_tokens=False,return_tensors="pt").to("cuda")
+        inputs = self.tokenizer(texts, padding=True, truncation=True, max_length=256,
+                                return_tensors="pt")
         with torch.inference_mode():
-            generated=self.model.generate(**inputs,max_new_tokens=min(512,int(request["max_new_tokens"])),do_sample=False)
-        count=inputs["input_ids"].shape[-1]
-        continuation=generated[0,count:]
-        return {"text":tokenizer.decode(continuation,skip_special_tokens=True).strip(),
-                "input_tokens":count,"output_tokens":int(continuation.shape[-1]),
-                "seconds":perf_counter()-start,"peak_gpu_mib":torch.cuda.max_memory_allocated()/2**20,
-                "peak_rss_mib":resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024}
+            hidden = self.model(**inputs).last_hidden_state
+            mask = inputs["attention_mask"].unsqueeze(-1).to(hidden.dtype)
+            pooled = (hidden * mask).sum(1) / mask.sum(1).clamp_min(1)
+            vectors = torch.nn.functional.normalize(pooled, p=2, dim=1)
+        return {"vectors": vectors.tolist(), "seconds": perf_counter() - start,
+                "input_tokens": int(inputs["attention_mask"].sum().item())}
 
 
 class Detector:
@@ -112,6 +130,9 @@ class Detector:
         self.prompt_free = path.name.endswith("-pf.pt")
         self.classes = None
         self.meta = {"weights_sha256": file_digest(path), "prompt_free": self.prompt_free}
+        if self.prompt_free:
+            names = self.model.names
+            self.meta["vocabulary"] = sorted(set(names.values() if isinstance(names, dict) else names))
 
     def infer(self, request):
         classes = request.get("classes")
@@ -135,6 +156,8 @@ def main():
             mode, model = sys.argv[1:]
             if mode == "qwen-rank":
                 worker = Qwen(model)
+            elif mode == "text-embed":
+                worker = TextEncoder(model)
             elif mode == "detector":
                 worker = Detector(model)
             else:
@@ -146,7 +169,7 @@ def main():
         for line in sys.stdin:
             try:
                 request = json.loads(line)
-                result = (worker.task_query(request) if request.get("operation")=="task_query" else worker.rank(request)) if mode == "qwen-rank" else worker.infer(request)
+                result = worker.rank(request) if mode == "qwen-rank" else worker.infer(request)
             except Exception as error:
                 result = {"error": type(error).__name__ + ": " + str(error)}
             print(json.dumps(result, allow_nan=False), file=protocol, flush=True)

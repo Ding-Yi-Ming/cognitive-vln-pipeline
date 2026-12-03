@@ -153,7 +153,7 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
     compact=mode=="compact"
     task_queries=planner.task_queries or {"route_targets":[],"goal_targets":[]}
     queries=[*task_queries["route_targets"],*task_queries["goal_targets"]]
-    # Relevance is based on model-produced atomic terms, not an instruction parser.
+    # Relevance uses indexed atomic facts retrieved by the text encoder.
     query_terms=" ".join(w for q in queries for w in [q["category"],q["region"],*q["references"],*q["attributes"].values()])
     terms=keywords(query_terms)
     def attributes(obj):

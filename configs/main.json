@@ -112,11 +112,17 @@
     "max_visual_review_views": 72,
     "representative_views_per_region": 3
   },
+  "embedding": {
+    "weights": "models/all-MiniLM-L6-v2",
+    "max_phrase_words": 5,
+    "min_similarity": 0.72
+  },
   "live_semantics": {
     "enabled": true,
     "min_translation_m": 0.75,
     "max_object_range_m": 2.5,
     "imgsz": 640,
+    "min_label_similarity": 0.82,
     "text_prompt_weights": null
   }
 }

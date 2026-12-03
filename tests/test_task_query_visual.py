@@ -1,4 +1,4 @@
-"""One-time structured task queries, physical approaches and instance RGB receipts."""
+"""Embedding retrieval, physical approaches and instance RGB receipts."""
 import json
 from types import SimpleNamespace
 
@@ -6,7 +6,8 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from cognitive_vln.v3.task_query import query, parse_instruction, retrieve, matches_target, target_approaches
+from cognitive_vln.v3.task_query import query, retrieve, matches_target, target_approaches
+from cognitive_vln.v3.embedding_search import EmbeddingSearch
 from cognitive_vln.v3.visual_evidence import save_current, decision_visual
 from cognitive_vln.v3.navigation import Planner, rank, navigate
 from cognitive_vln.v3.retrieval import history_window, decision_input
@@ -17,32 +18,45 @@ from cognitive_vln.pipeline.world import Grid
 from test_live_semantics import fixture
 
 
-def test_one_time_query_is_text_only_and_invalid_is_explicit():
-    target={'kind':'object','category':'couch','attributes':{'shape':'curved'}}
-    doorway={'kind':'object','category':'door'}
-    requests=[]
-    class Model:
-        def call(self, request):
-            requests.append(request)
-            return {'text':json.dumps({'route_targets':[doorway,target], 'goal_targets':[target]})}
-    instruction='Enter the doorway then approach the curved sofa.'
-    queries,log=parse_instruction(Model(),instruction)
-    assert len(requests)==1 and requests[0]['operation']=='task_query'
-    assert 'image' not in requests[0]
-    assert set(json.loads(requests[0]['prompt']))=={'instruction','query_example'}
-    assert log['status']=='ok' and queries['goal_targets'][0]['category']=='sofa'
-    assert [q['category'] for q in queries['route_targets']]==['door']
-    assert set(queries)=={'route_targets','goal_targets'}
-    class Malformed:
-        def call(self,request): return {'text':'not JSON'}
-    fallback,report=parse_instruction(Malformed(),instruction)
-    assert report['status']=='invalid' and fallback=={'route_targets':[],'goal_targets':[]}
-    class OldState:
-        def call(self,request): return {'text':json.dumps({'completed':'door','current':'find sofa',
-            'route_targets':[],'goal_targets':[target]})}
-    assert parse_instruction(OldState(),instruction)[1]['status']=='invalid'
+class FakeEncoder:
+    """Deterministic unit vectors; selected synonyms share a direction, unrelated text does not."""
+    def __init__(self):
+        self.calls=[]
+        self.ids={}
+    def call(self, request):
+        self.calls.append(request)
+        vectors=[]
+        for text in request["texts"]:
+            key={"settee":"sofa","paper tissues":"tissue box","box of tissues":"tissue box"}.get(text,text)
+            if key not in self.ids:
+                self.ids[key]=len(self.ids)
+            v=np.zeros(512,dtype=float)
+            v[self.ids[key]]=1
+            vectors.append(v.tolist())
+        return {"vectors":vectors,"input_tokens":len(vectors),"seconds":.01}
+
+
+def test_embedding_search_index_cached_and_missing_detector_label(tmp_path):
+    cfg,floor,data=objects(tmp_path)
+    encoder=FakeEncoder()
+    search=EmbeddingSearch(encoder,data,["tissue box","toilet","sofa"],cfg["embedding"])
+    calls=len(encoder.calls)
+    queries,log=search.search("Pass the long couch then stop beside the curved couch.")
+    assert queries["goal_targets"][0]["attributes"]=={"shape":"curved"}
+    assert queries["route_targets"][0]["attributes"]=={"size":"long"}
+    assert log["matches"][-1]["source"]=="map"
+    assert len(encoder.calls)>calls
+    calls=len(encoder.calls)
+    assert search.search("Pass the long couch then stop beside the curved couch.")[0]==queries
+    assert len(encoder.calls)==calls
+    missing,report=search.search("Enter the bathroom then stop beside the paper tissues.")
+    assert missing["goal_targets"][0]["category"]=="tissue box"
+    assert report["matches"][-1]["source"]=="detector_vocabulary"
+    assert not report["matches"][-1]["exact_text"]
+    assert search.search("Turn left and walk forward.")[0]=={"route_targets":[],"goal_targets":[]}
+    assert all(set(req)=={"texts"} for req in encoder.calls)
     with pytest.raises(ValueError):
-        query({'kind':'object','category':'couch','relation':'past the red door'})
+        query({"kind":"object","category":"couch","relation":"past the red door"})
 
 
 def test_history_window_retains_early_facts_and_recent_order():
@@ -140,8 +154,8 @@ def test_multiple_geometric_sides_are_not_semantic_orientation():
     assert set(approach_nodes(nodes,[floor],center,['0']))==set(nodes)
 
 
-@pytest.mark.parametrize("valid_query",[True,False])
-def test_navigation_parses_once_and_ranks_each_decision(monkeypatch,tmp_path,valid_query):
+@pytest.mark.parametrize("has_match",[True,False])
+def test_navigation_qwen_only_ranks_each_decision(monkeypatch,tmp_path,has_match):
     cfg,floor,data=objects(tmp_path)
     # Use real Planner/decision_input and fake simulator capture, no weights or habitat.
     class FakeLive:
@@ -155,33 +169,33 @@ def test_navigation_parses_once_and_ranks_each_decision(monkeypatch,tmp_path,val
         def pose(self): return {'position':data['geometry']['nodes']['a']['position'],'rotation_xyzw':[0,0,0,1]}
         def forward(self): return np.array([0.,0.,-1.])
     calls=[]
-    target={'kind':'object','category':'sofa','attributes':{'shape':'curved'}}
+    search=EmbeddingSearch(FakeEncoder(),data,[],cfg["embedding"])
+    instruction="Approach the curved couch." if has_match else "Turn left."
     class Model:
         def call(self,req):
             calls.append(req)
             stats={'input_tokens':12,'output_tokens':0,'seconds':.1}
-            if req.get('operation')=='task_query':
-                assert 'image' not in req
-                return {'text':json.dumps({'route_targets':[], 'goal_targets':[target]}) if valid_query else 'malformed',**stats}
+            assert "operation" not in req and "ids" in req
             assert Image.open(req['image'])
             rows=json.loads(req['prompt'].split('\nBest letter:')[0])
             assert 'task_progress' not in rows['environment']
-            assert rows['instruction']=='Approach the curved couch.'
+            assert rows['instruction']==instruction
             assert set(rows)=={'instruction','environment','history','local_topology','candidates'}
             assert any(p['source']=='current_rgb' for p in rows['environment']['visual_evidence'])
-            if valid_query:
+            if has_match:
                 assert rows['environment']['task_landmarks'][0]['query']['category']=='sofa'
-            action='replan' if len(calls)==2 else 'stop'
+            action='replan' if len(calls)==1 else 'stop'
             if action=='stop':
                 assert rows['history'][-1]['result']=='requested_replan'
                 assert rows['history'][-1]['moved_m']==0
             chosen=next(r['id'] for r in rows['candidates'] if r['action']==action)
             return {'scores':{k:1. if k==chosen else 0. for k in req['ids']},**stats}
-    task=SimpleNamespace(start=[1.55,0,2.05],rotation=[0,0,0,1],instruction='Approach the curved couch.')
-    output=navigate(Sim(),task,data,[floor],cfg,Model(),'compact',live_dir=tmp_path/'live_semantics'/'trial')
-    assert output['terminal']=='stop' and len(calls)==3
-    assert sum(c.get('operation')=='task_query' for c in calls)==1
-    assert output['llm']['calls']==3 and output['llm']['input_tokens']==36
-    assert output['task_query_call']['status']==('ok' if valid_query else 'invalid')
+    task=SimpleNamespace(start=[1.55,0,2.05],rotation=[0,0,0,1],instruction=instruction)
+    output=navigate(Sim(),task,data,[floor],cfg,Model(),'compact',live_dir=tmp_path/'live_semantics'/'trial',search=search)
+    assert output['terminal']=='stop' and len(calls)==2
+    assert output['llm']['calls']==2 and output['llm']['input_tokens']==24
+    assert output['llm']['output_tokens']==0
+    assert output['semantic_retrieval']['status']=='ok'
+    assert bool(output['semantic_retrieval']['matches'])==has_match
     assert len(output['decisions'])==2
     assert all(d['scoring']['rule']=='raw_logit_argmax' and 'task_state' not in d for d in output['decisions'])

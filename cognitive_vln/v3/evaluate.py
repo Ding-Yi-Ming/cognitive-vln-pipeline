@@ -14,6 +14,7 @@ from ..pipeline.cli import annotation, immutable, locked, runtime, scene, task_f
 from ..v2.geometry import Floor
 from ..worker import ModelWorker
 from .navigation import navigate
+from .embedding_search import EmbeddingSearch
 
 
 RADII=(3.,.75)
@@ -97,8 +98,7 @@ def write_table(path,rows):
 def summarize(out, rows):
     by_threshold={}
     rank_prompts=[d["scoring"] for r in rows for d in r["decisions"] if d["scoring"]["mode"]=="qwen_logits"]
-    query_prompts=[r["task_query_call"] for r in rows if r["task_query_call"] and "input_tokens" in r["task_query_call"]]
-    prompts=rank_prompts+query_prompts
+    retrievals=[r["semantic_retrieval"] for r in rows if r.get("semantic_retrieval")]
     sums=lambda name, field:sum(r[name][field] for r in rows)
     for radius in ("3","0.75"):
         fields=("sr","spl","ne_m","osr","ndtw","sdtw","path_m","wrong_stop","collision_count")
@@ -113,8 +113,12 @@ def summarize(out, rows):
              "eligible_decisions":eligibility,"offered_decisions":offered,"selected_decisions":selected,
              "arrivals":{k:sums("arrivals",k) for k in ("attempted_movement","attempted_known","arrived_movement","arrived_known")},
              "total_input_tokens":sums("llm","input_tokens"),"total_model_seconds":sums("llm","compute_seconds"),
-             "model_calls":len(prompts),"rank_calls":len(rank_prompts),"task_query_calls":len(query_prompts),
-             "task_query_invalid":sum(bool(r["task_query_call"] and r["task_query_call"]["status"]=="invalid") for r in rows),
+             "model_calls":len(rank_prompts),"rank_calls":len(rank_prompts),
+             "embedding_calls":sums("embedding","calls"),
+             "embedding_input_tokens":sums("embedding","input_tokens"),
+             "embedding_compute_seconds":sums("embedding","compute_seconds"),
+             "retrieval_errors":sum(r["status"]=="error" for r in retrievals),
+             "retrieval_no_matches":sum(r["status"]=="ok" and not r["matches"] for r in retrievals),
              "input_tokens_per_model_decision":mean(x["input_tokens"] for x in rank_prompts) if rank_prompts else 0,
              "seconds_per_model_decision":mean(x["seconds"] for x in rank_prompts) if rank_prompts else 0,
              "gpt_calls":sum(r.get("gpt_calls",0) for r in rows),
@@ -168,7 +172,7 @@ def main(argv=None):
         cfg["student"]["weights"]=args.weights
     immutable(root/"protocol.json",{"settings":cfg,"source":runtime(),"map_sha256":file_digest(args.map),
                                     "split":split,"radii_m":list(RADII),
-                                    "v3_high_level_selection":"raw_logit_argmax","task_query":"once_per_episode_text_only","decision_history":"sampled_earlier_and_recent_executed_facts","visual_decision":"current_rgb_plus_bounded_map_panels","geometry_mode":data["settings"]["geometry_mode"]})
+                                    "v3_high_level_selection":"raw_logit_argmax","semantic_retrieval":"cpu_embedding_map_and_detector_vocabulary_v1","decision_history":"sampled_earlier_and_recent_executed_facts","visual_decision":"current_rgb_plus_bounded_map_panels","geometry_mode":data["settings"]["geometry_mode"]})
     goals={str(r["episode_id"]):r for r in annotation(cfg["annotation"])["episodes"]}
     references=annotation(cfg["reference"])
     with ExitStack() as stack:
@@ -185,6 +189,18 @@ def main(argv=None):
                     print("Live semantic detector weights unavailable",flush=True)
             except (OSError, RuntimeError, TimeoutError, ValueError) as error:
                 print(f"Live semantic detector unavailable: {error}",flush=True)
+        settings=cfg["embedding"]
+        weights=Path(settings["weights"])
+        if not weights.is_dir():
+            raise FileNotFoundError(f"Missing text encoder {weights}; run scripts/download_models.sh")
+        encoder=stack.enter_context(ModelWorker(cfg["student"]["model_python"],"text-embed",weights,root/"embedding-worker.log",timeout=180))
+        vocabulary=detector.meta.get("vocabulary",[]) if detector is not None else []
+        search=EmbeddingSearch(encoder,data,vocabulary,settings)
+        immutable(root/"embedding.json",{**encoder.meta,"index_rows":len(search.rows),
+                                        "detector_vocabulary_size":len(vocabulary),
+                                        "index_calls":search.calls,"index_input_tokens":search.tokens})
+        # Timing is not part of the immutable experiment identity.
+        write_json(root/"embedding-index-timing.json",{"seconds":search.model_seconds})
         immutable(root/"model.json", worker.meta)
         for mode in args.modes:
             out=root/mode
@@ -196,7 +212,7 @@ def main(argv=None):
                     if target.is_file():
                         row=read_json(target)
                     else:
-                        run=navigate(sim,task_from(episode),data,floors,cfg,worker,mode,detector,out/"live_semantics"/eid)
+                        run=navigate(sim,task_from(episode),data,floors,cfg,worker,mode,detector,out/"live_semantics"/eid,search=search)
                         row=per_episode(sim,run,episode,goals,references,cfg)
                         write_json(target,row)
                     rows.append(row)
