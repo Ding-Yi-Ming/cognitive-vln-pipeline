@@ -9,6 +9,7 @@ import numpy as np
 from ..habitat import direction, signed_turn
 from ..pipeline.world import length, projection, vector
 from .geometry import edge_route, graph_distances
+from .stair_graph import elevation_summary
 
 
 ALIASES = {
@@ -23,6 +24,7 @@ ALIASES = {
     "television": {"television","tv"},
     "theater": {"theater","theatre","cinema"},
     "vanity": {"vanity","washbasin","sink"},
+    "stairs": {"stairs","staircase","stairway","steps","upstairs","downstairs"},
 }
 
 
@@ -189,6 +191,10 @@ def describe_topology(row, nodes, adj):
     roles=[r for r in row.get("roles",[]) if r not in
            {"endpoint","junction","corner","constriction","region_transition","isolated"}]
     if "transit" not in roles: roles.insert(0,"transit")
+    if any(nodes[e["to"]].get("floor")!=row.get("floor") for e in adj):
+        roles.append("height_transition")
+    for connection in row.get("elevation_connections",[]):
+        roles.append("lower_elevation_anchor" if connection["direction"]=="up" else "upper_elevation_anchor")
     if changes: roles.append("region_transition")
     if degree==0: roles.append("isolated")
     elif degree==1: roles.append("endpoint")
@@ -203,7 +209,8 @@ def describe_topology(row, nodes, adj):
     row["geometry_attributes"]={"position":row["position"],"floor":row.get("floor"),
                                 "cell":row.get("cell"),"clearance_m":row.get("clearance_m")}
     row["topology_attributes"]={"degree":degree,"exit_bearings_deg":[round(a,1) for a in groups],
-        "roles":[r for r in roles if r in {"transit","isolated","endpoint","junction","corner","constriction","region_transition"}],
+        "roles":[r for r in roles if r in {"transit","isolated","endpoint","junction","corner","constriction","region_transition",
+                                             "height_transition","lower_elevation_anchor","upper_elevation_anchor"}],
         "adjacent_nodes":sorted({p["to"] for p in adj})}
     row["semantic_attributes"]={"regions":list(row.get("regions",[])),"entities":list(row.get("entities",[])),
         "roles":[r for r in roles if r in {"portal","landmark","semantic_goal"}],
@@ -326,9 +333,15 @@ def decision_graph(nodes, edges, entities, events_builder=None):
     # Regional gateway anchors are selected from verified graph crossings.
     cuts=articulation_points(nodes,edges)
     important=set(cuts)
+    # Portal and stair endpoints are mandatory even in loops, when they are
+    # not articulation points. Keep both sides of every height-layer edge.
+    for e in edges.values():
+        if nodes[e["from"]].get("floor")!=nodes[e["to"]].get("floor"):
+            important.update((e["from"],e["to"]))
     for ident,row in nodes.items():
-        if "endpoint" in row["roles"] or "portal" in row["roles"]:
+        if "endpoint" in row["roles"] or "portal" in row["roles"] or row.get("elevation_connections"):
             important.add(ident)
+        important.update(c["to"] for c in row.get("elevation_connections",[]))
     for obj in entities.values():
         important.update(t["node"] for t in obj.get("targets",[]) if t["node"] in nodes)
         if obj.get("threshold") in nodes: important.add(obj["threshold"])
@@ -398,4 +411,25 @@ def decision_graph(nodes, edges, entities, events_builder=None):
             "description":" → ".join(dict.fromkeys([*nodes[start]["regions"],
                 *(e["label"] for e in events if e["type"] in {"turn","enter_region","cross_portal"}),
                 *nodes[end]["regions"]])) or "observed passage"}
+    # Preserve the explicit full stair/ramp pair as a direct high-level
+    # choice even if the Voronoi compression has intermediate decision nodes.
+    def add_elevation_edge(start,end,route,connection=None):
+        points=route_points(edges,route)
+        events=(events_builder(route,points) if events_builder else route_events(nodes,edges,entities,route,points))
+        row={"from":start,"to":end,"geometry_edges":list(route),
+             "length_m":sum(edges[e]["length_m"] for e in route),
+             "from_regions":nodes[start]["regions"],"to_regions":nodes[end]["regions"],
+             "clearance_m":min(edges[e]["clearance_m"] for e in route),"events":events,
+             "description":"observed elevation passage"}
+        if connection is not None:
+            row["elevation_connector"]=connection["id"]
+        info=elevation_summary(points)
+        if info: row["elevation"]=info
+        high_edges[f"{start}>{end}"]=row
+    for eid,e in edges.items():
+        if nodes[e["from"]].get("floor")!=nodes[e["to"]].get("floor"):
+            add_elevation_edge(e["from"],e["to"],[eid])
+    for start,node in nodes.items():
+        for c in node.get("elevation_connections",[]):
+            add_elevation_edge(start,c["to"],c["geometry_edges"],c)
     return {"nodes":sorted(important),"edges":high_edges}

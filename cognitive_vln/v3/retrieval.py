@@ -7,6 +7,7 @@ import numpy as np
 from ..habitat import direction, signed_turn
 from ..pipeline.world import vector
 from ..v2.semantic import concepts
+from ..v2.stair_graph import elevation_summary
 from .semantic_atoms import relevant_features
 from .task_query import retrieve, matches_target, canonical, region_matches
 
@@ -21,7 +22,7 @@ def keywords(text):
 
 def concise_events(events,instruction,other_candidates):
     terms=keywords(instruction)
-    structural={"cross_portal","enter_region","turn"}
+    structural={"cross_portal","enter_region","turn","elevation_transition"}
     ranked=[]
     for e in events:
         signature=(e["type"],e["label"])
@@ -53,11 +54,28 @@ def local_map(planner,anchor,point,forward,compact):
         place=planner.place(end)
         nxt=next((q for q in edge["path"][1:] if dist(point,q)>.27),edge["path"][-1])
         exits=planner.access(end)
-        output.append({"node":end,"direction":direction_to(point,forward,nxt),"m":round(edge["length_m"],2),
-                       "region":[planner.regions[r]["label"] for r in place["regions"]],
-                       "nearby_targets":place["targets"],
-                       "nearby_doors":[planner.entities[e]["name"] for e in planner.adjoining.get(end,[])],
-                       "onward":exits[:2] if compact else exits})
+        entry={"node":end,"direction":direction_to(point,forward,nxt),"m":round(edge["length_m"],2),
+               "region":[planner.regions[r]["label"] for r in place["regions"]],
+               "nearby_targets":place["targets"],
+               "nearby_doors":[planner.entities[e]["name"] for e in planner.adjoining.get(end,[])],
+               "onward":exits[:2] if compact else exits}
+        vertical=elevation_summary(edge["path"])
+        if vertical: entry["elevation"]=vertical
+        elif planner.nodes[anchor].get("floor")!=planner.nodes[end].get("floor"):
+            entry["height_change_m"]=round(planner.nodes[end]["position"][1]-planner.nodes[anchor]["position"][1],3)
+        output.append(entry)
+    for c in planner.nodes[anchor].get("elevation_connections",[]):
+        if any(e in planner.blocked for e in c["geometry_edges"]):
+            continue
+        end=c["to"];path=[p for e in c["geometry_edges"] for p in planner.edges[e]["path"]]
+        entry={"node":end,"direction":direction_to(point,forward,next((q for q in path if dist(point,q)>.27),path[-1])),
+               "m":round(sum(planner.edges[e]["length_m"] for e in c["geometry_edges"]),2),
+               "region":[planner.regions[r]["label"] for r in planner.nodes[end]["regions"]],
+               "elevation":elevation_summary(path),"source":"paired_elevation_connector"}
+        if not any(r["node"]==end for r in output):
+            output.append(entry)
+        else:
+            next(r for r in output if r["node"]==end).update(source="paired_elevation_connector",elevation=entry["elevation"])
     return output
 
 
@@ -99,8 +117,15 @@ def environment(planner,anchor,point,forward,compact):
             if rel.get("towards"):
                 bracket["towards"]=names(rel["towards"])
             relations.append(bracket)
-    return {"node":anchor,"region":[planner.regions[r]["label"] for r in current["regions"]] or ["unknown"],
+    result={"node":anchor,"region":[planner.regions[r]["label"] for r in current["regions"]] or ["unknown"],
             "nearby":close,"map_visibility":visible,"doors":doors,"relations":relations[:4] if compact else relations}
+    connections=current.get("elevation_connections",[])
+    if connections:
+        result["elevation_connections"]=[{k:c[k] for k in ("to","direction","height_change_m","kind")} for c in connections]
+    if len(planner.floors)>1 or connections:
+        result["height_m"]=round(point[1],2)
+        result["height_layer"]=current.get("floor")
+    return result
 
 
 def local_offset(point,forward,other):
@@ -195,7 +220,7 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
         else:
             events=[qualify_event(e) for e in option["evidence"]]
             if level=="region_topology":
-                events=[e for e in events if e["type"] in {"enter_region","cross_portal","turn"} or
+                events=[e for e in events if e["type"] in {"enter_region","cross_portal","turn","elevation_transition"} or
                         bool(keywords(e["label"])&terms) or e.get("attributes") or e.get("features")]
             if compact:
                 events=concise_events(events,query_terms,index)
@@ -209,6 +234,10 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
                 row["region_features"]={rid:f for rid,f in details.items() if f}
             if option.get("region_goal"):
                 row["region_gateway"]=True
+            if option.get("elevation"):
+                row["elevation"]=option["elevation"]
+            if dest.get("elevation_connections"):
+                row["connected_elevation_anchors"]=dest["elevation_connections"]
             distinctions=[e["label"] for e in events if index[e["type"],e["label"]]==1]
             if distinctions:
                 row["distinctive_cues"]=list(dict.fromkeys(distinctions))[:3 if compact else 7]
@@ -220,7 +249,7 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
     for i,row,earlier in history_window(history["movements"],count,4 if compact else 8):
         events=[qualify_event(e) for e in row["events"]]
         if (compact or earlier) and queries:
-            events=[e for e in events if e["type"] in {"cross_portal","enter_region","turn"} or
+            events=[e for e in events if e["type"] in {"cross_portal","enter_region","turn","elevation_transition"} or
                     bool(keywords(e["label"])&terms) or e.get("attributes") or e.get("features")]
         if earlier and len(events)>6:
             events=events[:3]+events[-3:]

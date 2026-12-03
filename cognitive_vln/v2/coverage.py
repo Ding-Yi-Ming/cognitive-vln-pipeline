@@ -380,8 +380,29 @@ def assert_connected_graph(nodes, edges, high=None):
         raise ValueError("geometry graph is not bidirectionally connected")
     if len(nodes)>1 and any(not n["adjacent"] for n in nodes.values()):
         raise ValueError("isolated node in active navigation graph")
+    for start,node in nodes.items():
+        for c in node.get("elevation_connections",[]):
+            end=c["to"];chain=c["geometry_edges"]
+            if (end not in nodes or not chain or any(e not in edges for e in chain)
+                    or edges[chain[0]]["from"]!=start or edges[chain[-1]]["to"]!=end
+                    or any(edges[a]["to"]!=edges[b]["from"] for a,b in zip(chain,chain[1:]))):
+                raise ValueError("elevation anchor pair has no verified continuous route")
+            dy=nodes[end]["position"][1]-node["position"][1]
+            if abs(dy)<.20 or abs(dy-c["height_change_m"])>.001 or c["direction"]!=("up" if dy>0 else "down"):
+                raise ValueError("elevation anchor has inconsistent height or direction")
+            rev=[f'{edges[e]["to"]}>{edges[e]["from"]}' for e in chain[::-1]]
+            if not any(x["id"]==c["id"] and x["to"]==start and x["geometry_edges"]==rev
+                       for x in nodes[end].get("elevation_connections",[])):
+                raise ValueError("missing reciprocal elevation connector")
+            if high is not None and (start not in high["nodes"] or end not in high["nodes"]
+                    or high["edges"].get(f"{start}>{end}",{}).get("geometry_edges")!=chain):
+                raise ValueError("elevation connector missing from decision graph")
     if high is not None:
         hs = set(high["nodes"])
+        for eid,e in edges.items():
+            if nodes[e["from"]].get("floor")!=nodes[e["to"]].get("floor"):
+                if e["from"] not in hs or e["to"] not in hs or eid not in high["edges"]:
+                    raise ValueError("cross-layer endpoint is missing from decision graph")
         if not hs or not hs <= nodes.keys():
             raise ValueError("empty or invalid decision graph")
         for e in high["edges"].values():

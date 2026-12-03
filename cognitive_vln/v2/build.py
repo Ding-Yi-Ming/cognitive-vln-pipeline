@@ -14,6 +14,7 @@ from ..pipeline.cli import locked
 from ..pipeline.world import World
 from ..worker import ModelWorker
 from .geometry import Floor, component_sets, geometry
+from .stair_graph import ELEVATION_CONNECTOR_PROTOCOL, connector_catalog
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion, replay_clouds
 from .hazards import apply_marks, replay_detector_marks
 from .coverage import assert_connected_graph, assess, completion_status, validate_task_traces
@@ -183,24 +184,27 @@ def build(args,cfg):
         write_json(root/"hazard_observations.json",hazard_observations)
         if not validation["ready"]:
             raise ValueError("final global sensor evidence unresolved: inspect exploration_audit.json; no frozen map written")
-        nodes,edges=geometry(floors)
+        nodes,edges=geometry(floors,traces)
         if not nodes:
             raise ValueError("observations yielded no clearance-checked traversable cells")
         rooms,entities,relations=bind(nodes,edges,frames,traces,semantic.entities,advanced=True)
         high=decision_graph(nodes,edges,entities)
         audit=topology_audit(floors,nodes,edges)
         assert_connected_graph(nodes,edges,high)
-        meta={**meta,"instance_fusion_protocol":INSTANCE_FUSION_PROTOCOL,"mapping_start_xyz":traces[0]["steps"][0]["position"],"frames_sha256":file_digest(capture/"frames.json"),
+        connectors=connector_catalog(nodes)
+        validation["verified_elevation_connectors"]=len(connectors)
+        write_json(root/"exploration_audit.json",validation)
+        meta={**meta,"instance_fusion_protocol":INSTANCE_FUSION_PROTOCOL,"elevation_connector_protocol":ELEVATION_CONNECTOR_PROTOCOL,"mapping_start_xyz":traces[0]["steps"][0]["position"],"frames_sha256":file_digest(capture/"frames.json"),
               "teacher_trace_sha256":file_digest(capture/"teacher_trajectories.jsonl")}
         out={"schema_version":2,"source":meta,"capture_root":str(capture),
-             "floor_maps":[f.dictionary() for f in floors],"geometry":{"nodes":nodes,"edges":edges},
+             "floor_maps":[f.dictionary() for f in floors],"geometry":{"nodes":nodes,"edges":edges,"elevation_connectors":connectors},
              "decision_graph":high,"semantic":{"regions":rooms,"entities":entities,"relations":relations},
              "frames":frames,"semantic_observation_audit":{"detector_refs":detector_refs,"acquired_views":sum(len(f["views"]) for f in frames.values()),"detector_errors":errors,"semantic_complete":False},"settings":{"cell_m":fusion.cell,"robot_clearance_m":fusion.safety,
                                          "regular_spacing_m":.85,"narrow_spacing_m":.55,"geometry_mode":mode},
              "exploration_audit":validation,"hazard_observations":hazard_observations}
         write_json(root/"map.json",out)
         stats={"source":meta,"floors":audit,"nodes":len(nodes),"directed_edges":len(edges),
-               "high_nodes":len(high["nodes"]),"high_directed_edges":len(high["edges"]),
+               "elevation_connectors":sum(len(n.get("elevation_connections",[])) for n in nodes.values())//2, "high_nodes":len(high["nodes"]),"high_directed_edges":len(high["edges"]),
                "landmarks":len(entities),"rooms":len(rooms),"region_relations":len(relations),
                "depth_detector_errors":errors,"sha256":file_digest(root/"map.json"),
                "seconds":perf_counter()-start}

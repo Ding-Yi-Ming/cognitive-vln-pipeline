@@ -6,6 +6,7 @@ import sys
 from .io import read_json
 from .v2 import build, manual, reference_audit
 from .v2.range_observations import EVIDENCE_PROTOCOL
+from .v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL
 from .v3 import evaluate, map as review
 
 CONFIG = "configs/main.json"
@@ -40,7 +41,8 @@ def map_scene(argv):
     def compatible(path):
         source=read_json(path).get("source",{})
         return (source.get("instance_fusion_protocol")==build.INSTANCE_FUSION_PROTOCOL
-                and source.get("mapping_evidence_protocol")==EVIDENCE_PROTOCOL)
+                and source.get("mapping_evidence_protocol")==EVIDENCE_PROTOCOL
+                and source.get("elevation_connector_protocol")==ELEVATION_CONNECTOR_PROTOCOL)
     if (geometry/"map.json").exists() and not compatible(geometry/"map.json"):
         # Preserve old intermediate outputs, but never reuse incompatible instance associations.
         geometry=root/"geometry_current"

@@ -13,6 +13,7 @@ from ..pipeline.world import length, vector
 from ..v2.build import load_depth, read_traces, INSTANCE_FUSION_PROTOCOL
 from ..v2.geometry import Floor, edge_route, graph_distances
 from ..v2.semantic import route_points, decision_graph, refresh_dimensions
+from ..v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL, elevation_summary
 from .semantic_atoms import region_fields, atom, GENERIC
 from .annotation import partition_regions, approach_nodes, approach_fact, bind_automatic_relations
 from ..v2.coverage import assert_connected_graph, pose_floor
@@ -100,6 +101,7 @@ def project_on_path(path, point, *, height_aware=False, min_s=0., max_s=float("i
     best=None;best_rank=None
     offset=0.
     for a,b in zip(path,path[1:]):
+        if offset>max_s: break
         ab=vector(a,b)
         normal=float(ab[0]**2+ab[2]**2)
         segment=dist(a,b)
@@ -144,10 +146,16 @@ def route_evidence(data,path,node_ids,geometry_edges=()):
     entities=data["semantic"]["entities"]
     result=[]
     total=length(path)
+    vertical=elevation_summary(path)
+    if vertical:
+        label={"up":"ascend stairs or ramp","down":"descend stairs or ramp",
+               "up_and_down":"ascending and descending passage"}[vertical["direction"]]
+        result.append({"type":"elevation_transition","label":label,"s_m":total,
+                       "confidence":"verified_elevation_geometry",**vertical})
     member_regions=None
     for n in node_ids:
         row=nodes[n]
-        where=project_on_path(path,row["position"])
+        where=project_on_path(path,row["position"],height_aware=True)
         if where is None or where[0]>.39:
             continue
         if member_regions and row["regions"] and member_regions!=row["regions"]:
@@ -161,7 +169,7 @@ def route_evidence(data,path,node_ids,geometry_edges=()):
             continue
         if obj["category"]=="door" and obj.get("threshold"):
             threshold=nodes[obj["threshold"]]["position"]
-            where=project_on_path(path,threshold)
+            where=project_on_path(path,threshold,height_aware=True)
             if where and where[0]<=.28 and .10<where[1]<total-.07:
                 result.append({"type":"cross_portal","label":obj["name"],"entity":eid,"s_m":where[1],
                                "confidence":"projected_threshold","side":direction(signed_turn(
@@ -170,7 +178,7 @@ def route_evidence(data,path,node_ids,geometry_edges=()):
         if obj["position"] is None:
             viewpoints=[x for x in obj["views"] if x["node"] in node_ids]
             if viewpoints:
-                where=project_on_path(path,nodes[viewpoints[0]["node"]]["position"])
+                where=project_on_path(path,nodes[viewpoints[0]["node"]]["position"],height_aware=True)
                 if where and where[0]<.4:
                     result.append({"type":"visible_landmark","label":obj["name"],"entity":eid,"s_m":where[1],
                                    "confidence":"view_only"})
@@ -363,6 +371,7 @@ def summarize(data):
     objects=data["semantic"]["entities"]
     return {"geometry_nodes":len(data["geometry"]["nodes"]),"geometry_edges":len(data["geometry"]["edges"]),
             "decision_nodes":len(data["decision_graph"]["nodes"]),"decision_edges":len(data["decision_graph"]["edges"]),
+            "elevation_connectors":sum(len(n.get("elevation_connections",[])) for n in data["geometry"]["nodes"].values())//2,
             "entities":len(objects),"localized_entities":sum(obj["position"] is not None for obj in objects.values()),
             "observed_viewpoints":sum(len(obj["views"]) for obj in objects.values()),
             "approach_positions":sum(len(obj["targets"]) for obj in objects.values()),
@@ -393,8 +402,9 @@ def main(argv=None):
             or old["source"].get("task_mapping_protocol")!="random_task_semantic_local_then_global"
             or audit.get("completion_claim")!="local_then_global_sensor_evidence_only"):
         raise ValueError("current reference-free geometry must pass the final global sensor evidence gate")
-    if old["source"].get("instance_fusion_protocol")!=INSTANCE_FUSION_PROTOCOL:
-        raise ValueError("rebuild the intermediate map with current multi-view instance fusion")
+    if (old["source"].get("instance_fusion_protocol")!=INSTANCE_FUSION_PROTOCOL
+            or old["source"].get("elevation_connector_protocol")!=ELEVATION_CONNECTOR_PROTOCOL):
+        raise ValueError("rebuild the intermediate map with current instance fusion and paired elevation anchors")
     for key, filename in (("frames_sha256","frames.json"),("teacher_trace_sha256","teacher_trajectories.jsonl")):
         if old["source"].get(key)!=file_digest(capture/filename):
             raise ValueError("capture changed after geometry freeze; rebuild geometry before review")

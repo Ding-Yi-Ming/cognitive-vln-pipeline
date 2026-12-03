@@ -497,12 +497,18 @@ def extend_floor(floor, known_free, known_occupied, safety):
     return Floor(floor.id,floor.y,floor.cell,origin,free,occupied,clear,nav)
 
 
-def geometry(floors):
+def geometry(floors,traces=()):
+    from .stair_graph import traced_cells,segments,register_connectors
     nodes, edges, endpoints = {}, {}, {}
+    runs=traced_cells(floors,traces,LAYER_HEIGHT_M) if floors else []
+    extra=defaultdict(set)
+    for run in runs:
+        for fid,cells in segments(run["chain"]):
+            extra[fid].update((cells[0],cells[-1]))
     by_id={f.id:f for f in floors}
     for floor in floors:
         index = {}
-        seeds=set(samples(floor))
+        seeds=set(samples(floor))|extra[floor.id]
         for a,other,b in floor.cross_links:
             here=tuple(np.asarray(a)-floor.origin)
             target=by_id.get(other)
@@ -532,6 +538,7 @@ def geometry(floors):
                         "clearance_m":radius,"width_estimate_m":2*radius,
                         "status":"geometry_verified","evidence":"executed continuous motion across height layers"}
             nodes[start]["adjacent"].append(eid)
+    register_connectors(floors,nodes,edges,endpoints,runs)
     return nodes,edges
 
 

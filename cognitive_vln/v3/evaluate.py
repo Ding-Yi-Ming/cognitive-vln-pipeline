@@ -12,6 +12,8 @@ from ..io import file_digest, read_json, write_json
 from ..metrics import navigation_metrics
 from ..pipeline.cli import annotation, immutable, locked, runtime, scene, task_from, write_jsonl
 from ..v2.geometry import Floor
+from ..v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL
+from ..v2.coverage import assert_connected_graph
 from ..worker import ModelWorker
 from .navigation import navigate
 from .embedding_search import EmbeddingSearch
@@ -168,9 +170,11 @@ def main(argv=None):
             or data["source"].get("uses_reference_geometry") is not False
             or data["source"].get("task_mapping_protocol")!="random_task_semantic_local_then_global"
             or data["source"].get("whole_map_review_mode")!="gpt"
+            or data["source"].get("elevation_connector_protocol")!=ELEVATION_CONNECTOR_PROTOCOL
             or audit.get("completion_claim")!="local_then_global_sensor_evidence_only"
             or data["settings"].get("geometry_mode")!="sensor_connected"):
-        raise ValueError("evaluation requires a current GPT-reviewed reference-free frozen map")
+        raise ValueError("evaluation requires a current GPT-reviewed reference-free map with paired elevation anchors")
+    assert_connected_graph(data["geometry"]["nodes"],data["geometry"]["edges"],data["decision_graph"])
     if args.weights:
         cfg["student"]["weights"]=args.weights
     immutable(root/"protocol.json",{"settings":cfg,"source":runtime(),"map_sha256":file_digest(args.map),

@@ -171,7 +171,9 @@ Height-layer panels are separate slices of the actual acquired 3-D evidence.
 Dark cells are blocked; only green geometry is confirmed traversable. Gray is not confirmed traversable.
 Do not label blocked or unknown cells as walkable regions or object approach points. Do not
 merge regions merely because they overlap in XZ or share a category. Label recognizable
-stairs and landings individually; physical cross-layer links are program-derived.
+stairs and landings individually; physical cross-layer links and paired lower/upper
+anchors are program-derived from continuous executed motion. Preserve the pairs.
+Do not infer a staircase instead of a ramp unless visible evidence supports it.
 Return structured semantic facts in the supplied schema. Review EVERY region with a supplied
 view, even if its provisional label seems correct. Use a short conventional room category
 based on actual visual evidence (e.g. theater room, bathroom, living room). Never use the

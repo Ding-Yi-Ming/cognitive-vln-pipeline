@@ -16,6 +16,7 @@ from ..v2.manual import safe
 from ..v2.navigation import Live, line_checked, smooth_path, cross_layer_checked
 from ..v2.coverage import pose_floor
 from ..v2.elevation import MAX_STEP_M, walked_transition
+from ..v2.stair_graph import elevation_summary
 from ..v2.semantic import describe_topology, route_points
 from .map import horizontal, nearest, project_on_path, route_evidence
 from .retrieval import decision_input
@@ -73,10 +74,29 @@ def record_history(data, steps, result, goal):
                       "confidence":"executed_actions"})
     ids=traversed_nodes(points,data["geometry"]["nodes"])
     events=[e for e in route_evidence(data,points,ids) if e["type"] not in {"turn","visible_landmark"}]
+    for event in events:
+        if event["type"]=="elevation_transition": event["confidence"]="executed_actions"
     events=sorted([*events,*turns],key=lambda event:event["s_m"])
     regions=list(dict.fromkeys(r for n in ids for r in data["geometry"]["nodes"][n]["regions"]))
     return {"nodes":ids,"regions":regions,"events":events,
             "result":result,"target":goal,"moved_m":round(length(points),3)}
+
+
+def route_step_candidates(path,p,forward,best,projection):
+    """Native 25-cm actions tracking the current 3-D path prefix."""
+    remaining=dist(p,path[-1])
+    yaw=yaw_from_forward(forward)
+    options=[]
+    for i in range(-11,13):
+        point=(np.asarray(p)+heading_vector(yaw+i*15)*MOVES["move_forward"]).tolist()
+        where=project_on_path(path,point,min_s=max(0.,best-.04),max_s=best+.65)
+        if where is None: continue
+        point[1]=where[2][1]  # validation only, never set simulator height
+        end=dist(point,path[-1]);advance=where[1]-best
+        if where[0]<=max(.29,projection[0]+.04) and (advance>.045 or end<remaining-.085):
+            priority=1.75*advance-1.5*where[0]+.65*(remaining-end)-.026*abs(i)
+            options.append((priority,i,point))
+    return sorted(options,key=lambda x:-x[0])
 
 
 class Planner:
@@ -324,7 +344,8 @@ class Planner:
     def place(self,n):
         row=self.nodes[n]
         return {"node":n,"roles":[role for role in row["roles"] if role!="transit"],
-                "regions":row["regions"],"targets":[{"entity":e,"name":self.entities[e]["name"],"kind":k,
+                "regions":row["regions"],"elevation_connections":[{k:c[k] for k in ("to","direction","height_change_m","kind")}
+                    for c in row.get("elevation_connections",[])],"targets":[{"entity":e,"name":self.entities[e]["name"],"kind":k,
                                                        "status":self.entities[e].get("status","mapped"),
                                                        "approach":next((t for t in self.entities[e]["targets"] if t["node"]==n and t["kind"]==k),{})}
                                                       for e,k in self.targets.get(n,[])]}
@@ -343,8 +364,11 @@ class Planner:
                 seen.add(r)
                 route=edge_route(self.edges,parents,end)
                 ev=[name for key in route for name in self.adjoining.get(self.edges[key]["to"],[])]
-                result.append({"region":r,"label":self.regions[r]["label"],"m":round(cost,2),
-                               "via_doors":list(dict.fromkeys(ev))})
+                info={"region":r,"label":self.regions[r]["label"],"m":round(cost,2),
+                      "via_doors":list(dict.fromkeys(ev))}
+                vertical=elevation_summary(route_points(self.edges,route))
+                if vertical: info["elevation"]=vertical
+                result.append(info)
         return result
 
     def candidate(self, p, forward, goal, path, geometry_edges, via, kind):
@@ -354,7 +378,8 @@ class Planner:
         return {"goal": goal, "kind": kind, "path": path, "edges": geometry_edges, "distance_m": length(path),
                 "direction": direction(angle), "angle_deg": angle, "destination": info,
                 "evidence": route_evidence(self.data,path,via,geometry_edges),
-                "onward": self.access(goal) if goal in self.nodes else [], "regions": info["regions"]}
+                "onward": self.access(goal) if goal in self.nodes else [], "regions": info["regions"],
+                "elevation":elevation_summary(path)}
 
     def nearby_approaches(self, p, anchor):
         if anchor is None:
@@ -415,12 +440,35 @@ class Planner:
                 if (level != "fine" and self.cfg.get("allow_local_candidates",True)) or distance > 4.1:
                     continue
             route = edge_route(self.edges, parents, node)
+            # When standing at an end anchor, prefer that exact opposite end
+            # via the verified stair flight, not an unrelated shortcut.
+            direct=next((c["geometry_edges"] for c in self.nodes[anchor].get("elevation_connections",[])
+                         if c["to"]==node and not set(c["geometry_edges"])&self.blocked),None)
+            if direct: route=direct
             path = route_points(self.edges, route, p)
-            if not route or len(path) < 2 or not self.steerable(p, path[1], local):
+            # If this pose is partway up a flight, the destination may itself
+            # be a directly reachable attachment anchor. The graph chain is
+            # empty in that case, but the checked physical approach is real.
+            if not route and anchor==node and self.nodes[node].get("elevation_connections"):
+                path=[list(p),self.nodes[node]["position"]]
+            if len(path)<2:
                 continue
-            if dist(p, path[-1]) < .34 or length(path) < .38:
+            vertical=elevation_summary(path)
+            if not route and not vertical:
                 continue
-            row = {"node": node, "anchor": anchor, "route": route, "path": path, "gateway": gateway}
+            if vertical:
+                # Cross-layer graph edges can be much shorter than a native
+                # action. Validate an executable action, not a tiny seam.
+                projection=project_on_path(path,p,height_aware=True)
+                if projection is None or not any(self.steerable(p,q,local) for _,_,q in
+                        route_step_candidates(path,p,forward,projection[1],projection)):
+                    continue
+            elif not self.steerable(p,path[1],local):
+                continue
+            if dist(p,path[-1]) < (.18 if vertical else .34) or length(path) < (.20 if vertical else .38):
+                continue
+            row = {"node": node, "anchor": anchor, "route": route, "path": path, "gateway": gateway,
+                   "elevation":vertical}
             start = next((q for q in path[1:] if horizontal(p, q) > .24), path[-1])
             row["direction"] = direction(signed_turn(forward, vector(p, start)))
             proposals[node] = row
@@ -430,7 +478,12 @@ class Planner:
             if route["gateway"]:
                 for region in self.nodes[node]["regions"]:
                     gateways.setdefault(region, node)
-        group_nodes = [matched, list(dict.fromkeys(gateways.values())), topology, landmarks, fine, list(proposals)]
+        vertical_groups=[]
+        for direction_ in ("up","down","up_and_down"):
+            candidates=[n for n,row in proposals.items() if row["elevation"] and row["elevation"]["direction"]==direction_]
+            candidates.sort(key=lambda n:(not bool(self.nodes[n].get("elevation_connections")),goals[n][0],n))
+            if candidates: vertical_groups.append(candidates)
+        group_nodes = [matched,*vertical_groups, list(dict.fromkeys(gateways.values())), topology, landmarks, fine, list(proposals)]
         return proposals, [[proposals[n] for n in nodes if n in proposals] for nodes in group_nodes]
 
     def options(self, p, forward, local, instruction, history, previous_options):
@@ -441,7 +494,8 @@ class Planner:
             costs, parents = graph_distances(self.nodes, self.edges, anchor, self.blocked)
             for n, cost in costs.items():
                 distance = initial + cost
-                if .60 <= distance <= self.cfg["max_route_m"] and distance < goals.get(n, (float("inf"),))[0]:
+                minimum=.20 if self.nodes[n].get("elevation_connections") and abs(self.nodes[n]["position"][1]-p[1])>=.12 else .60
+                if minimum <= distance <= self.cfg["max_route_m"] and distance < goals.get(n, (float("inf"),))[0]:
                     goals[n] = (distance, anchor, parents)
         objective_regions, objective_nodes = self.query_anchors()
         aligned = [goals[n][0] for n in objective_nodes if n in goals]
@@ -488,7 +542,8 @@ class Planner:
             node, path = row["node"], row["path"]
             if node in proposals:
                 route = row["route"]
-                path = smooth_path(self.floor(p), path)
+                if not row.get("elevation"):
+                    path = smooth_path(self.floor(p), path)
                 via = [row["anchor"], *[self.edges[e]["to"] for e in route]]
                 option = self.candidate(p, forward, node, path, route, via, "known")
                 if row["gateway"]:
@@ -571,23 +626,8 @@ class Motor:
             if projection is None or projection[0]>.65:
                 return "left_route"
             best=max(best,projection[1])
-            forward=self.sim.forward()
-            yaw=yaw_from_forward(forward)
-            options=[]
-            for i in range(-11,13):
-                point=(np.asarray(p)+heading_vector(yaw+i*15)*MOVES["move_forward"]).tolist()
-                where=project_on_path(path,point,min_s=max(0.,best-.04),max_s=best+.65)
-                if where is None: continue
-                # The simulator still executes the same horizontal action; the
-                # expected route elevation is used only for geometry validation.
-                point[1]=where[2][1]
-                end=dist(point,path[-1])
-                advance=where[1]-best
-                if where[0]<=max(.29,projection[0]+.04) and (advance>.045 or end<remaining-.085):
-                    priority=1.75*advance-1.5*where[0]+.65*(remaining-end)-.026*abs(i)
-                    options.append((priority,i,point))
-            valid=next(((i,q) for _,i,q in sorted(options,key=lambda x:-x[0])
-                        if self.planner.steerable(p,q,self.live.local)),None)
+            options=route_step_candidates(path,p,self.sim.forward(),best,projection)
+            valid=next(((i,q) for _,i,q in options if self.planner.steerable(p,q,self.live.local)),None)
             if not valid:
                 return "local_unverified"
             steps,target=valid

@@ -155,6 +155,10 @@ def map_image(data, path):
             x,y=pix(node["position"])
             draw.ellipse((x-2,y-2,x+2,y+2),fill="#15355b")
             draw.text((x+3,y-6),ident,fill="#142843")
+            for i,c in enumerate(node.get("elevation_connections",[])):
+                draw.ellipse((x-7,y-7,x+7,y+7),outline="#de7900",width=2)
+                tag=("UP" if c["direction"]=="up" else "DN")+"->"+c["to"]
+                draw.text((x+8,y+5+i*12),tag,fill="#995000",stroke_width=1,stroke_fill="white")
         for rid,region in data["semantic"]["regions"].items():
             if region.get("floor")==f.id and region.get("anchors"):
                 x,y=pix(nodes[region["anchors"][0]]["position"])
@@ -249,8 +253,10 @@ def prepare(data,capture,traces,dest,cfg=None):
     ref_set=set(selected)
     context={"scene":data["source"]["scene"],"output_schema_example":SCHEMA,
         "note":"Review every region with a supplied view. Output structured facts only. Geometry, region partitions, positions and connectivity already exist. Never infer hidden objects or claim semantic completeness. Pins are normalized in the individual selected view.",
-        "map_legend":"green=traversable, dark=blocked, gray=not confirmed traversable; purple rings mark measured height transitions",
+        "map_legend":"green=traversable, dark=blocked, gray=not confirmed traversable; purple rings mark measured height transitions; orange rings and UP/DN labels pair walked lower/upper anchors",
         "sensor_exploration_audit":data.get("exploration_audit") or {},
+        "paired_elevation_anchors":[{k:c[k] for k in ("lower_node","upper_node","height_change_m")}
+            for c in data["geometry"].get("elevation_connectors",{}).values()],
         "hazard_observations":data.get("hazard_observations",[]),
         "regions":{rid:{"label":r["label"],"category":r["category"],"features":r.get("features",[]),"anchors":r["anchors"],
             "area_m2":r["area_m2"],"views":[v for v in r["evidence_refs"] if v in ref_set]}
