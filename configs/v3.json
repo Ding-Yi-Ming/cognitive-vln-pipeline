@@ -73,7 +73,7 @@
     "max_decisions": 12
   },
   "evidence": {
-    "start_snap_m": 0.50,
+    "start_snap_m": 0.94,
     "max_moves": 8,
     "history_full": 12,
     "history_compact": 4,

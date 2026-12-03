@@ -11,15 +11,15 @@ import numpy as np
 from ..habitat import MOVES, direction, heading_vector, signed_turn
 from ..pipeline.planning import yaw_from_forward
 from ..pipeline.world import clearance, length, vector
-from ..v2.geometry import edge_route, graph_distances
+from ..v2.geometry import edge_route, extend_floor, floor_edges, graph_distances
 from ..v2.manual import safe
 from ..v2.navigation import Live, line_checked, smooth_path
-from ..v2.semantic import route_points
+from ..v2.semantic import describe_topology, route_points
 from .map import horizontal, nearest, project_on_path, route_evidence
 from .retrieval import decision_input, keywords
 
 
-DEFAULT_START_SNAP_M = .50
+DEFAULT_START_SNAP_M = .94
 ANCHOR_SEARCH_M = .94
 TEMPORARY_START = "temporary:start"
 
@@ -90,7 +90,7 @@ def record_history(data, steps, result, goal):
 
 class Planner:
     def __init__(self,data,floors,cfg):
-        self.floors,self.cfg=floors,cfg["evidence"]
+        self.floors,self.cfg=list(floors),cfg["evidence"]
         geometry = data["geometry"]
         self.mapped_nodes = geometry["nodes"]
         self.nodes, self.edges = dict(self.mapped_nodes), dict(geometry["edges"])
@@ -133,45 +133,93 @@ class Planner:
         return bool(f and line_checked(f,a,b,skip=0 if strict_start else .16)
                     or safe(local,self.live_free,self.live_occupied,a,b))
 
-    def nearby_mapped_nodes(self,p):
+    def nearby_nodes(self,p,nodes):
         floor = self.floor(p)
-        return sorted((dist(p,row["position"]),n) for n,row in self.mapped_nodes.items()
+        return sorted((dist(p,row["position"]),n) for n,row in nodes.items()
                       if floor is not None and row["floor"] == floor.id)
 
     def anchor_list(self,p,local):
-        return [(d,n) for d,n in self.nearby_mapped_nodes(p)[:9] if d<=ANCHOR_SEARCH_M
+        return [(d,n) for d,n in self.nearby_nodes(p,self.nodes)[:9] if d<=ANCHOR_SEARCH_M
                 and (d<=.21 or self.steerable(p,self.nodes[n]["position"],local))][:3]
+
+    def add_start_node(self, point, local):
+        floor = self.floor(point)
+        self.nodes[TEMPORARY_START] = {
+            "position": point, "floor": floor.id if floor else None, "cell": None,
+            "clearance_m": 0., "adjacent": [], "roles": ["transit"], "regions": [],
+            "entities": [], "importance": 0., "evidence_refs": [],
+        }
+        if floor is None:
+            return []
+
+        level = local.key(point)[1]
+
+        def cells(keys):
+            return {(int((x+.5)*local.cell_m//floor.cell), int((z+.5)*local.cell_m//floor.cell))
+                    for x,y,z in keys if y == level}
+
+        merged = extend_floor(floor,cells(self.live_free | local.traversed),cells(self.live_occupied),self.safety)
+        cell = merged.index(point)
+        row = self.nodes[TEMPORARY_START]
+        row["cell"] = [int(v) for v in cell]
+        if not merged.contains(cell):
+            return []
+        row["clearance_m"] = float(merged.clearance[cell])
+        self.floors[self.floors.index(floor)] = merged
+        for n, other in self.mapped_nodes.items():
+            if other["floor"] == floor.id:
+                self.nodes[n] = {**other, "cell": [int(v) for v in merged.index(other["position"])]}
+        index = {n: merged.index(other["position"]) for n,other in self.mapped_nodes.items()
+                 if other["floor"] == floor.id}
+        index = {n: c for n,c in index.items() if merged.contains(c)}
+        if cell in index.values():
+            # A grid cell already has a seed. Splitting it would invent a second geometric location.
+            return []
+        index[TEMPORARY_START] = cell
+        new_edges = floor_edges(merged,index)
+        links = [edge for edge in new_edges.values() if edge["from"] == TEMPORARY_START]
+
+        for edge in links:
+            destination = edge["to"]
+            path = [point, *edge["path"]]
+            cost = length(path)
+            forward = {**edge, "path": path, "length_m": cost}
+            reverse = {**forward, "from": destination, "to": TEMPORARY_START,
+                       "path": path[::-1], "cells": edge["cells"][::-1]}
+            for link in (forward,reverse):
+                eid = f'{link["from"]}>{link["to"]}'
+                self.edges[eid] = link
+                src = self.nodes[link["from"]]
+                self.nodes[link["from"]] = {**src, "adjacent": [*src["adjacent"],eid]}
+        row = self.nodes[TEMPORARY_START]
+        describe_topology(row,self.nodes,[self.edges[e] for e in row["adjacent"]])
+        reachable,_ = graph_distances(self.nodes,self.edges,TEMPORARY_START)
+        if row["importance"] >= .65 and all(dist(point,self.nodes[n]["position"]) >= 1.28
+                                              for n in self.high & reachable.keys()):
+            self.high.add(TEMPORARY_START)
+        return row["adjacent"]
 
     def attach_start(self,p,local):
         point = list(p)
-        connections = []
-        for distance, node in self.nearby_mapped_nodes(point):
-            if distance > max(self.start_snap_m, ANCHOR_SEARCH_M):
+        for distance, node in self.nearby_nodes(point,self.mapped_nodes):
+            if distance > self.start_snap_m:
                 break
             target = self.mapped_nodes[node]["position"]
-            if distance > 1e-6 and not self.steerable(point,target,local,strict_start=True):
-                continue
-            if distance <= self.start_snap_m:
+            if distance <= 1e-6 or self.steerable(point,target,local,strict_start=True):
                 self.start_attachment = {"kind": "mapped", "node": node, "position": point,
                                          "node_position": target, "distance_m": distance}
                 return self.start_attachment
-            connections.append((distance,node))
-            if len(connections) == 3:
-                break
-        floor = self.floor(point)
-        links = []
-        for distance, node in connections:
-            edge = f"{TEMPORARY_START}>{node}"
-            self.edges[edge] = {"from": TEMPORARY_START, "to": node, "length_m": distance,
-                                "path": [point,self.mapped_nodes[node]["position"]],
-                                "status": "verified_start_connector"}
-            links.append(edge)
-        self.nodes[TEMPORARY_START] = {"position": point, "floor": floor.id if floor else None,
-                                       "adjacent": links, "roles": ["temporary_start"],
-                                       "regions": [], "entities": [], "temporary": True}
+        links = self.add_start_node(point,local)
         self.start_attachment = {"kind": "temporary", "node": TEMPORARY_START, "position": point,
                                  "node_position": point, "distance_m": 0., "links": links}
         return self.start_attachment
+
+    def planning_position(self,p,history):
+        start = self.start_attachment
+        if start and dist(p,start["position"]) <= .02 and not any(
+                row.get("moved_m",0.) > .02 for row in history["movements"]):
+            return start["node_position"]
+        return p
 
     def place(self,n):
         row=self.nodes[n]
@@ -241,15 +289,13 @@ class Planner:
         landmarks = [n for n in by_distance if n in self.targets]
         matched = [n for n in by_distance if n in objective_nodes]
         fine = by_distance if level == "fine" else []
-        entry = [self.edges[e]["to"] for e in self.nodes[current]["adjacent"]
-                 if e not in self.blocked] if current == TEMPORARY_START else []
         proposals = {}
         for node in by_distance:
             distance, anchor, parents = goals[node]
             other_region = self.nodes[node]["regions"] and (
                 not current or self.nodes[node]["regions"] != self.nodes[current]["regions"])
             gateway = level == "region_topology" and other_region
-            if node not in self.high and node not in self.targets and node not in objective_nodes and node not in entry and not gateway:
+            if node not in self.high and node not in self.targets and node not in objective_nodes and not gateway:
                 if level != "fine" or distance > 4.1:
                     continue
             route = edge_route(self.edges, parents, node)
@@ -268,24 +314,18 @@ class Planner:
             if route["gateway"]:
                 for region in self.nodes[node]["regions"]:
                     gateways.setdefault(region, node)
-        group_nodes = [list(dict.fromkeys(gateways.values())), topology, matched, entry, landmarks, fine, list(proposals)]
+        group_nodes = [list(dict.fromkeys(gateways.values())), topology, matched, landmarks, fine, list(proposals)]
         return proposals, [[proposals[n] for n in nodes if n in proposals] for nodes in group_nodes]
 
     def options(self, p, forward, local, instruction, history, previous_options):
-        start = self.start_attachment
-        if start and dist(p,start["position"]) <= .02 and not any(
-                row.get("moved_m",0.) > .02 for row in history["movements"]):
-            anchors = [(dist(p,start["node_position"]),start["node"])]
-        else:
-            anchors = self.anchor_list(p, local)
+        anchors = self.anchor_list(p,local)
         current = anchors[0][1] if anchors else None
         goals = {}
         for initial, anchor in anchors:
             costs, parents = graph_distances(self.nodes, self.edges, anchor, self.blocked)
             for n, cost in costs.items():
                 distance = initial + cost
-                minimum = .34 if anchor == TEMPORARY_START else .60
-                if minimum <= distance <= self.cfg["max_route_m"] and distance < goals.get(n, (float("inf"),))[0]:
+                if .60 <= distance <= self.cfg["max_route_m"] and distance < goals.get(n, (float("inf"),))[0]:
                     goals[n] = (distance, anchor, parents)
         objective_regions, objective_nodes = self.query_anchors(instruction)
         aligned = [goals[n][0] for n in objective_nodes if n in goals]
@@ -309,7 +349,7 @@ class Planner:
         # Breadth-limited retrieval preserves multiple kinds of information without ranking their desirability.
         local_groups = [[r for r in short if r["direction"] == sector]
                         for sector in ("straight", "left", "right", "back")]
-        groups = [*groups[:4], *local_groups, *groups[4:]]
+        groups = [*groups[:3], *local_groups, *groups[3:]]
         fresh = [[r for r in group if r["node"] not in previous_options] for group in groups]
         kept, sectors = [], Counter()
         for group_set in (fresh, groups):
@@ -338,7 +378,7 @@ class Planner:
                 if row["gateway"]:
                     option["region_goal"] = option["regions"]
             else:
-                nd = nearest(self.mapped_nodes, path[-1], .29)
+                nd = nearest(self.nodes, path[-1], .29)
                 option = self.candidate(p, forward, node, path, [], [n for n in (current, nd) if n], "local")
                 if nd:
                     option["destination"] = self.place(nd)
@@ -470,9 +510,9 @@ def navigate(sim,task,data,floors,cfg,worker,mode):
             terminal="action_or_distance_budget"
             break
         pose=sim.pose()
-        anchor,options,level=planner.options(pose["position"],sim.forward(),live.local,task.instruction,
-                                             history,previous_options)
-        payload=decision_input(planner,anchor,pose["position"],sim.forward(),options,history,task.instruction,mode,level)
+        point = planner.planning_position(pose["position"],history)
+        anchor,options,level=planner.options(point,sim.forward(),live.local,task.instruction,history,previous_options)
+        payload=decision_input(planner,anchor,point,sim.forward(),options,history,task.instruction,mode,level)
         try:
             selected,scoring=rank(worker,payload,options)
         except (RuntimeError,TimeoutError,OSError,ValueError) as error:
@@ -498,10 +538,15 @@ def navigate(sim,task,data,floors,cfg,worker,mode):
             log["result"]="replan"
             log["action_index_end"]=len(motor.steps)-1
             continue
-        result=motor.execute(chosen)
+        execution = chosen
+        if dist(pose["position"],point) > 1e-6:
+            path = [pose["position"], *chosen["path"]]
+            log["execution_path"] = path
+            execution = {**chosen,"path":path}
+        result=motor.execute(execution)
         log["result"]=result
         log["action_index_end"]=len(motor.steps)-1
-        receipt=record_history(data,motor.steps[log["action_index_start"]:],result,chosen["goal"])
+        receipt=record_history(planner.data,motor.steps[log["action_index_start"]:],result,chosen["goal"])
         history["movements"].append(receipt)
         log["executed"]=receipt
         if result=="budget":

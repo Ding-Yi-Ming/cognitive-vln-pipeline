@@ -197,57 +197,89 @@ def polyline_cells(cells):
     return [*keep, cells[-1]]
 
 
+def floor_edges(floor, index):
+    """Connect seed cells whose clearance-constrained regions touch."""
+    owners, dists, parents = {}, {}, {}
+    queue = []
+    for ident, cell in index.items():
+        owners[cell], dists[cell] = ident, 0.
+        heappush(queue,(0.,ident,cell))
+    while queue:
+        cost, ident, here = heappop(queue)
+        if (cost,ident) != (dists[here],owners[here]):
+            continue
+        for neighbor, increment in floor.neighbors(here):
+            total = cost+increment
+            if (total,ident) < (dists.get(neighbor,float("inf")),owners.get(neighbor,"")):
+                dists[neighbor],owners[neighbor],parents[neighbor] = total,ident,here
+                heappush(queue,(total,ident,neighbor))
+    bridges = {}
+    for here, a in owners.items():
+        for other, extra in floor.neighbors(here):
+            b = owners.get(other)
+            if not b or a >= b:
+                continue
+            row = (dists[here]+extra+dists[other],here,other)
+            if (a,b) not in bridges or row < bridges[a,b]:
+                bridges[a,b] = row
+
+    def ancestors(cell):
+        chain = [cell]
+        while cell in parents:
+            cell = parents[cell]
+            chain.append(cell)
+        return chain
+
+    edges = {}
+    for (a,b),(distance,entry,exit_) in sorted(bridges.items()):
+        cells = ancestors(entry)[::-1]+ancestors(exit_)
+        assert cells[0] == index[a] and cells[-1] == index[b]
+        points = [floor.xyz(p) for p in polyline_cells(cells)]
+        radius = float(min(floor.clearance[cell] for cell in cells))
+        for start,end,path,ordered in ((a,b,points,cells),(b,a,points[::-1],cells[::-1])):
+            edges[f"{start}>{end}"] = {"from":start,"to":end,"path":path,
+                                      "cells":[[int(v) for v in p] for p in ordered],
+                                      "length_m":distance,"clearance_m":radius,"width_estimate_m":2*radius,
+                                      "status":"geometry_verified","evidence":"observed clearance-constrained floor cells"}
+    return edges
+
+
+def extend_floor(floor, known_free, known_occupied, safety):
+    """Return a per-episode floor with current observations in absolute x/z cells."""
+    observed = known_free | known_occupied
+    if not observed:
+        return floor
+    points = np.asarray(sorted(observed))
+    origin = np.minimum(floor.origin, points.min(axis=0)-1)
+    stop = np.maximum(floor.origin+floor.nav.shape, points.max(axis=0)+2)
+    shape = tuple(stop-origin)
+    free, occupied = np.zeros(shape,dtype=bool), np.zeros(shape,dtype=bool)
+    offset = floor.origin-origin
+    previous = tuple(slice(i,i+n) for i,n in zip(offset,floor.nav.shape))
+    free[previous], occupied[previous] = floor.free, floor.occupied
+    for cell in known_free:
+        free[tuple(cell-origin)] = True
+    for cell in known_occupied:
+        occupied[tuple(cell-origin)] = True
+    free &= ~occupied
+    clear = distance_transform_edt(free)*floor.cell-floor.cell*.5
+    nav = free & (clear+1e-8>=safety)
+    return Floor(floor.id,floor.y,floor.cell,origin,free,occupied,clear,nav)
+
+
 def geometry(floors):
     nodes, edges = {}, {}
     for floor in floors:
         index = {}
-        owners, dists, parents = {}, {}, {}
-        queue = []
         for cell in samples(floor):
             ident = f"g{len(nodes):05}"
             index[ident] = cell
             nodes[ident] = {"position":floor.xyz(cell), "floor":floor.id, "cell":[int(v) for v in cell],
                             "clearance_m":float(floor.clearance[cell]),"adjacent":[]}
-            owners[cell], dists[cell] = ident, 0.
-            heappush(queue,(0.,ident,cell))
-        while queue:
-            cost, ident, here = heappop(queue)
-            if (cost,ident) != (dists[here],owners[here]):
-                continue
-            for neighbor, increment in floor.neighbors(here):
-                total = cost+increment
-                if (total,ident) < (dists.get(neighbor,float("inf")),owners.get(neighbor,"")):
-                    dists[neighbor],owners[neighbor],parents[neighbor] = total,ident,here
-                    heappush(queue,(total,ident,neighbor))
-        bridges = {}
-        for here, a in owners.items():
-            for other, extra in floor.neighbors(here):
-                b = owners.get(other)
-                if not b or a >= b:
-                    continue
-                row = (dists[here]+extra+dists[other],here,other)
-                if (a,b) not in bridges or row < bridges[a,b]:
-                    bridges[a,b] = row
-
-        def ancestors(cell):
-            chain = [cell]
-            while cell in parents:
-                cell = parents[cell]
-                chain.append(cell)
-            return chain
-
-        for (a,b),(distance,entry,exit_) in sorted(bridges.items()):
-            cells = ancestors(entry)[::-1]+ancestors(exit_)
-            # Parent chains stay inside their owner region by construction.
-            assert cells[0] == index[a] and cells[-1] == index[b]
-            points = [floor.xyz(p) for p in polyline_cells(cells)]
-            radius = float(min(floor.clearance[cell] for cell in cells))
-            for start,end,path,ordered in ((a,b,points,cells),(b,a,points[::-1],cells[::-1])):
-                ident = f"{start}>{end}"
-                edges[ident] = {"from":start,"to":end,"path":path,"cells":[[int(v) for v in p] for p in ordered],
-                                "length_m":distance,"clearance_m":radius,"width_estimate_m":2*radius,
-                                "status":"geometry_verified","evidence":"observed clearance-constrained floor cells"}
-                nodes[start]["adjacent"].append(ident)
+        links = floor_edges(floor,index)
+        for eid, edge in links.items():
+            nodes[edge["from"]]["adjacent"].append(eid)
+        edges.update(links)
     return nodes,edges
 
 

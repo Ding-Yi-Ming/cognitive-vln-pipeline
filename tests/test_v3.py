@@ -85,46 +85,72 @@ def start_fixture(positions, occupied_cell=None):
 
 def test_start_within_threshold_uses_nearest_reachable_mapped_node():
     start = [1., 0., 1.05]
-    data, planner, grid = start_fixture({"a": [1.50, 0., 1.05], "b": [.49, 0., 1.05]})
-    attachment = planner.attach_start(start, grid)
-    assert attachment == {"kind": "mapped", "node": "a", "position": start,
-                          "node_position": data["geometry"]["nodes"]["a"]["position"], "distance_m": .50}
+    _, planner, grid = start_fixture({"a": [1.94, 0., 1.05], "b": [1., 0., 2.]})
+    attachment = planner.attach_start(start,grid)
+    assert attachment["kind"] == "mapped" and attachment["node"] == "a"
+    assert attachment["position"] == start and attachment["distance_m"] == pytest.approx(.94)
     assert TEMPORARY_START not in planner.nodes
 
 
-def test_start_does_not_snap_through_an_obstacle_even_within_old_shortcut_radius():
+def test_start_does_not_snap_or_connect_through_a_wall():
     start = [.42, 0., 1.05]
-    data, planner, grid = start_fixture({"across_wall": [.61, 0., 1.05]}, occupied_cell=(5, 10))
-    attachment = planner.attach_start(start, grid)
-    assert attachment["kind"] == "temporary"
-    assert attachment["links"] == []
+    data, planner, grid = start_fixture({"across_wall": [.61, 0., 1.05]}, occupied_cell=(5,slice(None)))
+    attachment = planner.attach_start(start,grid)
+    assert attachment["kind"] == "temporary" and attachment["links"] == []
     assert planner.nodes[TEMPORARY_START]["position"] == start
+    assert "transit" in planner.nodes[TEMPORARY_START]["roles"]
     assert set(data["geometry"]["nodes"]) == {"across_wall"}
 
 
 def test_start_tries_next_reachable_node_within_threshold():
     start = [.42, 0., 1.05]
-    _, planner, grid = start_fixture({"across_wall": [.61, 0., 1.05], "same_side": [.18, 0., 1.05]}, (5, 10))
-    assert planner.attach_start(start, grid)["node"] == "same_side"
+    _, planner, grid = start_fixture({"across_wall": [.61, 0., 1.05], "same_side": [.18, 0., 1.05]}, (5,10))
+    assert planner.attach_start(start,grid)["node"] == "same_side"
 
 
-def test_temporary_start_is_an_episode_local_route_origin():
-    start = [1., 0., 1.05]
-    end = [1.54, 0., 1.05]
-    data, planner, grid = start_fixture({"entry": end})
-    attachment = planner.attach_start(start, grid)
-    edge, = attachment["links"]
+def test_snapped_start_produces_the_same_decision_as_the_exact_node_position():
+    actual = [.45, 0., 1.05]
+    node = [1.25, 0., 1.05]
+    positions = {"center": node, "left": [1.25, 0., 1.85]}
+    data, planner, grid = start_fixture(positions)
+    _, normal, normal_grid = start_fixture(positions)
+    assert planner.attach_start(actual,grid)["node"] == "center"
     history = {"movements": []}
-    current, choices, level = planner.options(start, [1., 0., 0.], grid, "Walk forward.", history, set())
-    assert current == TEMPORARY_START
-    planned = next(row for row in choices if row["goal"] == "entry")
-    assert planned["path"] == [start, end] and planned["edges"] == [edge]
+    planning = planner.planning_position(actual,history)
+    assert planning == node
+    facing = [1., 0., 0.]
+    instruction = "Walk forward."
+    actual_choice = planner.options(planning,facing,grid,instruction,history,set())
+    exact_choice = normal.options(node,facing,normal_grid,instruction,history,set())
+    assert actual_choice == exact_choice
+    a, c, scale = actual_choice
+    assert decision_input(planner,a,planning,facing,c,history,instruction,"full",scale) == (
+        decision_input(normal,a,node,facing,c,history,instruction,"full",scale))
+    later = [.7, 0., 1.05]
+    assert planner.planning_position(later,{"movements":[{"moved_m": .25}]}) == later
+
+
+def test_temporary_node_has_all_voronoi_neighbors_and_two_way_links():
+    start = [1.25, 0., 1.25]
+    data, planner, grid = start_fixture({"west": [.25, 0., 1.25], "east": [2.25, 0., 1.25],
+                                         "north": [1.25, 0., .25], "south": [1.25, 0., 2.25]})
+    attachment = planner.attach_start(start,grid)
+    assert attachment["kind"] == "temporary"
+    assert set(attachment["links"]) == {f"{TEMPORARY_START}>{n}" for n in data["geometry"]["nodes"]}
+    assert planner.nodes[TEMPORARY_START]["cell"] == [12,12]
+    for eid in attachment["links"]:
+        edge = planner.edges[eid]
+        neighbor = edge["to"]
+        reverse = f"{neighbor}>{TEMPORARY_START}"
+        assert edge["path"][0] == start and edge["status"] == "geometry_verified"
+        assert planner.edges[reverse]["path"] == edge["path"][::-1]
+        assert reverse in planner.nodes[neighbor]["adjacent"]
+        assert data["geometry"]["nodes"][neighbor]["adjacent"] == []
     assert data["geometry"]["edges"] == {} and TEMPORARY_START not in data["geometry"]["nodes"]
-    payload = decision_input(planner, current, start, [1., 0., 0.], choices, history, "Walk forward.", "full", level)
-    assert payload["environment"]["node"] == TEMPORARY_START and payload["environment"]["region"] == "unmapped"
-    current, _, _ = planner.options(end, [1., 0., 0.], grid, "Walk forward.",
-                                    {"movements": [{"moved_m": .54, "result": "arrived"}]}, set())
-    assert current == "entry"
+    current, choices, level = planner.options(start,[1., 0., 0.],grid,"Walk forward.",{"movements":[]},set())
+    assert current == TEMPORARY_START
+    payload = decision_input(planner,current,start,[1.,0.,0.],choices,{"movements":[]},"Walk forward.","full",level)
+    assert {v["node"] for v in payload["local_topology"]} == set(data["geometry"]["nodes"])
 
 
 def test_visibility_does_not_turn_into_an_approach_fact():

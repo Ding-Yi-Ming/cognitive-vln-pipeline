@@ -158,25 +158,7 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True):
 
     for ident,row in nodes.items():
         adj = [edges[e] for e in row["adjacent"]]
-        directions = [signed_turn([0.,0.,-1.],vector(row["position"],p["path"][1])) for p in adj]
-        spread = len({int(round(a/50))%7 for a in directions})
-        changes = any(row["regions"] != nodes[p["to"]]["regions"] and row["regions"] and nodes[p["to"]]["regions"]
-                      for p in adj)
-        if changes:
-            row["roles"].append("region_transition")
-        if len(adj) <= 1:
-            row["roles"].append("endpoint")
-        if spread >= 3 and row["clearance_m"] < .66:
-            row["roles"].append("junction")
-        if len(adj)==2 and abs((directions[0]-directions[1]+180)%360-180)<143:
-            row["roles"].append("corner")
-        if row["clearance_m"] < .32 and adj and max(p["clearance_m"] for p in adj)>=.20:
-            row["roles"].append("constriction")
-        row["importance"] = round(
-            1.8*("portal" in row["roles"]) + 1.25*changes + .85*("junction" in row["roles"]) +
-            .7*("corner" in row["roles"]) + .65*("constriction" in row["roles"]) +
-            .7*("landmark" in row["roles"]) + .5*("endpoint" in row["roles"]),3)
-        row["evidence_refs"]=sorted(set(row["evidence_refs"]))
+        describe_topology(row,nodes,adj)
         for edge in adj:
             end=nodes[edge["to"]]
             if row["regions"] and end["regions"] and row["regions"] != end["regions"]:
@@ -187,6 +169,29 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True):
                 relation["evidence_refs"]=sorted(set(rooms[relation["from"]]["evidence_refs"]+
                                                         rooms[relation["to"]]["evidence_refs"]))
     return rooms,entities,relations
+
+
+def describe_topology(row, nodes, adj):
+    """Set structural roles and importance for one geometry node."""
+    directions = [signed_turn([0.,0.,-1.],vector(row["position"],p["path"][1])) for p in adj]
+    spread = len({int(round(a/50))%7 for a in directions})
+    changes = any(row["regions"] != nodes[p["to"]]["regions"] and row["regions"] and nodes[p["to"]]["regions"]
+                  for p in adj)
+    if changes:
+        row["roles"].append("region_transition")
+    if len(adj) <= 1:
+        row["roles"].append("endpoint")
+    if spread >= 3 and row["clearance_m"] < .66:
+        row["roles"].append("junction")
+    if len(adj)==2 and abs((directions[0]-directions[1]+180)%360-180)<143:
+        row["roles"].append("corner")
+    if row["clearance_m"] < .32 and adj and max(p["clearance_m"] for p in adj)>=.20:
+        row["roles"].append("constriction")
+    row["importance"] = round(
+        1.8*("portal" in row["roles"]) + 1.25*changes + .85*("junction" in row["roles"]) +
+        .7*("corner" in row["roles"]) + .65*("constriction" in row["roles"]) +
+        .7*("landmark" in row["roles"]) + .5*("endpoint" in row["roles"]),3)
+    row["evidence_refs"]=sorted(set(row["evidence_refs"]))
 
 
 def route_points(edges, ids, start=None):
