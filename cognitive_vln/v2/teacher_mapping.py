@@ -9,37 +9,59 @@ from ..io import append_jsonl, digest, file_digest, write_json, read_json
 from ..pipeline.teacher import Teacher, TeacherError
 
 MAPPING_PROMPT = """You are a navigation Teacher building a reusable indoor evidence map during
-randomly assigned navigation tasks. Do not select, replace or reorder tasks. You receive the
-original instruction, actual pose and history, RGB-D-derived safe options, acquired map, and
-unobserved frontier hints. Never use benchmark goals, reference routes or an official map.
-TASK: complete the instruction. While moving, actively observe surroundings, side passages,
-doorways, intersections and rooms, not just the forward view. Prefer equally suitable routes
-that reveal unobserved areas. Spend observation effort on UNKNOWN or inconsistent evidence;
-do not deliberately re-scan already well-observed viewpoints or closed boundaries. Passing
-known areas and acquiring live safety observations is fine. The controller proposes
-evidence-driven survey_yaws; if useful, request survey:true to observe novel directions using
-real official turns. Do not blindly perform 360-degree scans or repeatedly scan the same view.
-Describe actual landmarks, room layout and door/room connections; survey_cues refer only to the
-labelled actual survey frames and ordinary cues to the current camera views.
-When the instruction is complete, output stop:true immediately; this records the task endpoint.
-Optionally include explore_after_stop:true IF worthwhile reachable gaps remain and budget permits.
-Use false if further exploration would repeat known information, is unsafe, or unnecessary.
-No minimum extra exploration or decision count is required.
-POST_TASK: the navigation task is already finished, and its result cannot change. You may
-continue mapping from the actual current pose, following safe options toward reachable unknown
-frontiers, inspecting a new opening or connecting separately observed regions. Use already
-known space as transit when it leads toward an unexplored area. Never wander through fully
-observed areas solely to collect duplicate frames. At any point output end:true if no useful safe
-new observation is available or you choose to finish. Do not output stop:true again.
-Unknown is neither a wall nor confirmed free; never invent geometry or connect across walls.
-No teleportation or official pathfinder queries. The controller validates actual actions with
-depth and collision checks. Both phases share the finite physical action budget. Prioritize
-navigation progress in TASK; do not needlessly consume its action allowance.
-Output one JSON object: yaw, steps, room, cues (view-name -> visible descriptions), reason,
-uncertainty (list), optional survey_cues; OR survey:true (only when available); OR
-stop:true, explore_after_stop:true/false (TASK complete); OR end:true (unresolved in TASK,
-or finish mapping in POST_TASK). Choose only safe listed yaw/step or scan_yaws options.
-Only acquired evidence establishes the map; never claim total environmental coverage."""
+a fixed sequence of randomly assigned navigation tasks. Do not select, replace or reorder tasks.
+You receive the instruction, actual pose/history, RGB-D-derived safe options, acquired map and
+frontier hints. Never use benchmark goals, reference routes or the official map.
+TASK: complete the instruction while acquiring useful observations of the route, its rooms,
+corridors, side views and openings. Prefer equally suitable routes revealing new evidence.
+Do not deliberately repeat well-observed viewpoints. The controller proposes evidence-driven
+survey_yaws; request survey:true for useful novel directions. No blind 360-degree scans.
+Describe observed room layout, landmarks and connections; survey_cues refer only to actual
+labelled survey frames. Normal live safety observations are always allowed.
+For ALL BUT THE LAST task, aim to complete the LOCAL region covered by this task, not the
+entire environment. Inspect nearby occluded patches and ambiguous boundaries within the
+observed room/corridor. If there is a recognizable OPEN DOOR or passage and its continuation
+is visibly another room/area, record the doorway and visible continuation, but defer entering
+or following it solely for mapping. This is a legitimate boundary of the current task region,
+NOT a wall. When unclear whether a nearby blank patch is a wall, cavity, or opening, inspect it
+from a safe local viewpoint. Do not chase every visible exit into another region.
+On task completion output stop:true immediately; this records the exact task endpoint.
+For a nonfinal task, optionally include explore_after_stop:true ONLY when useful nearby
+interior gaps or ambiguous local boundaries remain. You may end without extra actions
+when there are no remaining local gaps or the remaining frontier is a visible continuation
+that you explicitly defer. If a local gap cannot safely be resolved, say local_blocked:true
+with a specific reason; retain the unresolved evidence for the final global pass.
+POST_TASK with exploration_scope=local_region: finish the current task's local gaps. Do not
+expand the scope as you move. A conservative known-route envelope limits translation; visual
+room/doorway judgment is still necessary inside that envelope. Every movement for local
+mapping must include local_intent: "fill_nearby_gap", "inspect_ambiguous_boundary", or
+"return_to_local_gap". Do not move across a clearly observed portal solely to explore its
+continuation; record its cues and defer the matching frontier where available. Use
+deferred_frontiers: [{"id": one of the supplied frontier IDs, "reason": visual explanation}]
+for legitimate visible boundary/remote frontier deferrals. Include view (a current camera
+label or actual survey label) when the visual cue is available. Do not defer a genuine
+nearby blank patch merely to finish early. This records evidence, never marks unknown as
+complete. End:true when the nearby region is sufficiently observed; local_blocked:true
+and a reason are required to finish with unresolved in-scope gaps that cannot be addressed.
+LAST task: finish the navigation instruction normally. The controller then starts a
+separate global_completion pass from the actual endpoint even if the task failed or you
+did not request exploration. In POST_TASK with exploration_scope=global_completion, no
+local envelope applies. Review the accumulated map and deferred openings from all tasks;
+return through known connected space to every remaining reachable unexplored opening,
+resolve ambiguous gaps, and connect genuinely traversable regions. Newly revealed gaps are
+also targets. Do not stop merely because the last task's local region is complete.
+End:true is permitted only when global_geometry_ready is true AND you find no further
+unresolved reachable or visually indicated area. If evidence remains incomplete but you
+cannot safely progress, output end:true, blocked:true and a specific reason (this is NOT
+completion). Never claim full coverage without evidence. The global sweep has a separate
+finite action cap, and no minimum number of actions; all task metrics stop at task_end_step.
+Unknown is neither a wall nor confirmed free. Never invent geometry or connect across walls.
+No teleportation or official pathfinder queries. Use safe listed yaw/step or scan_yaws
+options, and controller-valid survey:true. Optional deferred_frontiers and semantic cues
+must refer to the supplied current evidence. Output one JSON object: yaw, steps, room,
+cues, reason, uncertainty, optional survey_cues/deferred_frontiers/local_intent;
+or survey:true; or stop:true (TASK), explore_after_stop:true/false; or end:true (unresolved
+TASK / finish LOCAL / finish GLOBAL), with blocked:true and a reason if GLOBAL is incomplete."""
 
 REVIEW_PROMPT = """You are the final indoor evidence-map reviewer. Review the COMPLETE
 sensor-derived map, all indexed observation contact sheets and the supplied geometry audit.
@@ -62,12 +84,46 @@ def validate_action(choice, request):
         raise ValueError("invalid mapping phase")
     if not isinstance(choice,dict):
         raise ValueError("teacher choice must be an object")
-    if any(k in choice and type(choice[k]) is not bool for k in ("stop","end","survey","explore_after_stop")):
+    if any(k in choice and type(choice[k]) is not bool for k in ("stop","end","survey","explore_after_stop","blocked","local_blocked")):
         raise ValueError("phase/action flags must be JSON booleans")
     if sum(bool(choice.get(k)) for k in ("stop","end","survey"))>1:
         raise ValueError("choose just one of STOP, END or SURVEY")
     if "explore_after_stop" in choice and not choice.get("stop"):
         raise ValueError("post-task exploration can only be requested with task STOP")
+    scope=request.get("exploration_scope")
+    if choice.get("blocked") and (scope!="global_completion" or request["phase"]!="POST_TASK" or not choice.get("end")):
+        raise ValueError("blocked is reserved for ending an incomplete global pass")
+    if request["phase"]=="POST_TASK" and scope=="global_completion" and choice.get("end"):
+        if not request.get("global_geometry_ready") and not choice.get("blocked"):
+            raise ValueError("global gaps remain; continue or explicitly report why safe progress is blocked")
+        if choice.get("blocked") and (not isinstance(choice.get("reason"),str) or not choice["reason"].strip()):
+            raise ValueError("blocked global pass requires a specific reason")
+    if choice.get("local_blocked") and (scope!="local_region" or not (
+            choice.get("stop") or request["phase"]=="POST_TASK" and choice.get("end")) or
+            not isinstance(choice.get("reason"),str) or not choice["reason"].strip()):
+        raise ValueError("local_blocked requires a terminal local decision and specific reason")
+    if "deferred_frontiers" in choice:
+        rows=choice["deferred_frontiers"]
+        ids={row["id"] for row in request.get("frontier_catalog",[])}
+        if scope=="global_completion" and request["phase"]=="POST_TASK":
+            raise ValueError("the final global pass cannot defer frontiers to another task")
+        if not isinstance(rows,list) or any(not isinstance(row,dict) or row.get("id") not in ids or
+                not isinstance(row.get("reason"),str) or not row["reason"].strip() for row in rows):
+            raise ValueError("deferred frontiers must refer to offered evidence and explain the boundary")
+        labels=set(request["views"])|set((request.get("route_survey") or {}).get("frames",{}))
+        if any("view" in row and row["view"] not in labels for row in rows):
+            raise ValueError("deferred frontier visual label is not an acquired view")
+    if scope=="local_region":
+        deferred={row["id"] for row in choice.get("deferred_frontiers",[])}
+        pending={row["id"] for row in request.get("local_frontier_candidates",[])}-deferred
+        ending_local=(choice.get("stop") and not choice.get("explore_after_stop")
+                      and request.get("post_task_available") or request["phase"]=="POST_TASK" and choice.get("end"))
+        if pending and ending_local and not choice.get("local_blocked"):
+            raise ValueError("local gaps remain: continue, defer a visibly onward boundary, or report a specific blockage")
+    if (request["phase"]=="POST_TASK" and scope=="local_region" and not any(choice.get(k) for k in ("stop","end","survey"))
+            and choice.get("steps",0)>0 and choice.get("local_intent") not in
+            {"fill_nearby_gap","inspect_ambiguous_boundary","return_to_local_gap"}):
+        raise ValueError("local movement must target a nearby unresolved gap, not a new region")
     if choice.get("stop"):
         if request["phase"]!="TASK":
             raise ValueError("STOP is reserved for the task phase")

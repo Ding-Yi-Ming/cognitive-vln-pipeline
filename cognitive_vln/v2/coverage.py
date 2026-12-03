@@ -108,10 +108,10 @@ def connected_floor(source,start,*,radius,frontier_min_width_m=.2,frontier_appro
     return f,audit,observed
 
 
-def validate_task_traces(traces):
-    """Preserve genuine random task endpoints; only explicit opt-in permits post-task actions."""
+def validate_task_traces(traces,mapping_task_budget=None):
+    """Preserve task endpoints; local extensions are optional, the last global pass is distinct."""
     ids=set()
-    for t in traces:
+    for task_index,t in enumerate(traces,1):
         final=len(t["steps"])-1;boundary=t.get("task_end_step")
         if t["episode_id"] in ids or type(boundary)!=int or not 0<=boundary<=final:
             raise ValueError("invalid task boundary or repeated mapping task")
@@ -137,12 +137,33 @@ def validate_task_traces(traces):
         stopped=bool(task and task[-1]["choice"].get("stop"))
         if stopped!=(t["terminal"]=="teacher_stop"):
             raise ValueError("task stop decision and terminal disagree")
-        request=bool(stopped and task[-1]["choice"].get("explore_after_stop"))
         meta=t.get("post_task",{"requested":False,"termination":None,"actions":0})
+        global_pass=meta.get("scope")=="global_completion"
+        if mapping_task_budget is not None:
+            if task_index>mapping_task_budget or global_pass!=(task_index==mapping_task_budget):
+                raise ValueError("global completion pass must follow the final fixed random task")
+            if meta.get("scope") not in {"local_region","global_completion"}:
+                raise ValueError("missing explicit local/global scope")
+        if global_pass:
+            request=t["terminal"]!="teacher_error"
+            if meta.get("termination")=="global_complete" and (not post or
+                    not post[-1]["choice"].get("end") or post[-1]["choice"].get("blocked")):
+                raise ValueError("global completion requires an explicit final unblocked review decision")
+            if meta.get("termination")=="global_blocked" and (not post or
+                    not post[-1]["choice"].get("end") or not post[-1]["choice"].get("blocked")):
+                raise ValueError("blocked global pass requires an explicit blocked decision")
+        else:
+            request=bool(stopped and task[-1]["choice"].get("explore_after_stop"))
         if meta.get("requested")!=request or meta.get("actions")!=final-boundary:
-            raise ValueError("post-task metadata disagrees with task STOP")
+            raise ValueError("post-task metadata disagrees with the scheduled scope and task boundary")
         if (post or final>boundary) and not request:
-            raise ValueError("post-task exploration requires explicit opt-in at STOP")
+            raise ValueError("unrequested local exploration or invalid global pass")
+        if not global_pass and mapping_task_budget is not None:
+            for d in post:
+                c=d["choice"]
+                if c.get("steps",0)>0 and c.get("local_intent") not in {
+                        "fill_nearby_gap","inspect_ambiguous_boundary","return_to_local_gap"}:
+                    raise ValueError("local mapping motion lacks a local gap intent")
         if any(d["choice"].get("stop") for d in post):
             raise ValueError("optional exploration may not change the recorded task result")
         if final>boundary and not any("motion" in d and d["step_index"]<final for d in post):
@@ -172,25 +193,42 @@ def validate_task_traces(traces):
                 raise ValueError("survey must consist of actual in-place official turns")
 
 
-def completion_status(audit,history,traces):
-    """Readiness on observed evidence only, checked after genuine tasks."""
-    validate_task_traces(traces)
-    ids=[t["episode_id"] for t in traces]
-    current=bool(history and history[-1]["observed_evidence_digest"]==audit["observed_evidence_digest"]
-                 and history[-1].get("task_ids")==ids)
+def geometry_completion_reasons(audit):
+    """Sensor-only global blockers; never interpret an unknown area as a wall."""
     reasons=[]
-    if not any(t["terminal"]=="teacher_stop" for t in traces):
-        reasons.append("no task ended with teacher STOP")
     if audit["components"]!=1: reasons.append("missing start-connected component")
     if not audit["observed_free_beyond_path_cells"]:
         reasons.append("no observed free space beyond the walked trajectory")
     if audit["unattached_visited_cells"]: reasons.append("visited locations still not connected")
     if audit["actionable_frontier_groups"]: reasons.append("unresolved actionable frontiers")
+    return reasons
+
+
+def completion_status(audit,history,traces,mapping_task_budget=None):
+    """A staged capture cannot freeze before the scheduled final global completion pass."""
+    validate_task_traces(traces,mapping_task_budget)
+    ids=[t["episode_id"] for t in traces]
+    current=bool(history and history[-1]["observed_evidence_digest"]==audit["observed_evidence_digest"]
+                 and history[-1].get("task_ids")==ids)
+    reasons=geometry_completion_reasons(audit)
+    if not any(t["terminal"]=="teacher_stop" for t in traces):
+        reasons.append("no task ended with teacher STOP")
+    global_complete=bool(traces and traces[-1].get("post_task",{}).get("scope")=="global_completion"
+                         and traces[-1]["post_task"].get("termination")=="global_complete")
+    if mapping_task_budget is not None:
+        if len(traces)!=mapping_task_budget:
+            reasons.append("fixed random mapping tasks not yet finished")
+        if not global_complete:
+            reasons.append("final global completion pass not accepted")
     if not current: reasons.append("missing current task-boundary evidence check")
     return {"ready":not reasons,"stop_reasons":reasons,"tasks_executed":len(traces),
             "tasks_teacher_stopped":sum(t["terminal"]=="teacher_stop" for t in traces),
-            "optional_exploration_actions":sum(t.get("post_task",{}).get("actions",0) for t in traces),
-            "completion_claim":"random_task_sensor_evidence_only"}
+            "local_exploration_actions":sum(t.get("post_task",{}).get("actions",0) for t in traces
+                                            if t.get("post_task",{}).get("scope")!="global_completion"),
+            "global_exploration_actions":sum(t.get("post_task",{}).get("actions",0) for t in traces
+                                             if t.get("post_task",{}).get("scope")=="global_completion"),
+            "global_pass_accepted":global_complete,
+            "completion_claim":"local_then_global_sensor_evidence_only"}
 
 
 def assess(floors,start,mapping):
@@ -211,7 +249,7 @@ class TaskMapMonitor:
                "new_observed_cells":len(new),"new_free_cells":sum(p[2]=="free" for p in new),
                "new_occupied_cells":sum(p[2]=="occupied" for p in new)}
         self.history.append(entry)
-        entry.update(completion_status(audit,self.history,traces))
+        entry.update(completion_status(audit,self.history,traces,self.mapping.get("mapping_task_budget")))
         return entry
 
 

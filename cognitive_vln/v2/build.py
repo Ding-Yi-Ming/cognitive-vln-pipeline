@@ -104,13 +104,24 @@ def build(args,cfg):
             raise ValueError("reference-assisted geometry is forbidden; use sensor_connected")
         if mode=="sensor_connected" and (args.legacy or meta.get("uses_reference_geometry") is not False
                                          or meta.get("mapping_geometry_validation")!="sensor_connected"
-                                         or meta.get("task_mapping_protocol")!="random_task_adaptive"):
+                                         or meta.get("task_mapping_protocol")!="random_task_local_then_global"):
             raise ValueError("sensor-connected export requires a new reference-free capture")
         if mode=="sensor_connected":
-            validate_task_traces(traces)
-            if any(len(t["steps"])-1>cfg["execution"]["max_actions"] for t in traces):
-                raise ValueError("task plus optional exploration exceeds the captured action budget")
+            validate_task_traces(traces,cfg["mapping_tasks"])
             for t in traces:
+                total=len(t["steps"])-1
+                if t["task_end_step"]>cfg["execution"]["max_actions"]:
+                    raise ValueError("original task exceeded its official action budget")
+                if t["post_task"]["scope"]=="global_completion":
+                    if total-t["task_end_step"]>mapping["post_task_exploration"]["final_global_max_actions"]:
+                        raise ValueError("final map sweep exceeded its separate action budget")
+                elif total>cfg["execution"]["max_actions"]:
+                    raise ValueError("task plus local exploration exceeded its action budget")
+            for t in traces:
+                for deferred in t.get("deferred_frontiers",[]):
+                    ident,view=deferred["evidence_ref"].split(":",1)
+                    if ident not in frames or frames[ident]["episode_id"]!=t["episode_id"] or view not in frames[ident]["views"]:
+                        raise ValueError("deferred frontier lacks an acquired in-task evidence reference")
                 for survey in t.get("route_surveys",[]):
                     for ident in survey["frames"].values():
                         if ident not in frames or frames[ident]["episode_id"]!=t["episode_id"] or "front" not in frames[ident]["views"]:
@@ -155,10 +166,10 @@ def build(args,cfg):
             settings={**mapping,"robot_clearance_m":fusion.safety}
             floor,validation,_=assess(floors,traces[0]["steps"][0]["position"],settings)
             progress=read_json(capture/"coverage_progress.json")
-            validation.update(completion_status(validation,progress,traces))
+            validation.update(completion_status(validation,progress,traces,cfg["mapping_tasks"]))
             write_json(root/"exploration_audit.json",validation)
             if not validation["ready"]:
-                raise ValueError("task-boundary sensor evidence unresolved: inspect exploration_audit.json; obtain another genuine mapping task if within budget; no frozen map written")
+                raise ValueError("final global sensor evidence unresolved: inspect exploration_audit.json; no frozen map written")
             floors=[floor]
         nodes,edges=geometry(floors)
         if not nodes:

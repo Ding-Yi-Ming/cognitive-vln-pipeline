@@ -6,7 +6,7 @@ from time import sleep
 from .geometry import Fusion
 from .teacher_mapping import MAPPING_PROMPT, MappingTeacher, validate_action
 from ..pipeline.teacher import TeacherError
-from .coverage import TaskMapMonitor, validate_task_traces, assess
+from .coverage import TaskMapMonitor, validate_task_traces, assess, geometry_completion_reasons
 from .task_selection import next_random_task
 from .build import load_depth, read_traces
 from ..habitat import MOVES
@@ -48,6 +48,8 @@ class Recorder:
         self.observed_views={}
         self.attempted_views=set()
         self.phase="TASK"
+        self.post_scope="local_region"
+        self.task_boundary=None
         self.survey_history=[]
         self.survey_distance=0.
         self.survey_turns=0
@@ -86,16 +88,56 @@ class Recorder:
                             "views": views})
         return ident
 
+    def action_limit(self, phase=None):
+        phase=phase or self.phase
+        if phase=="POST_TASK" and self.post_scope=="global_completion":
+            start=self.task_boundary if self.task_boundary is not None else len(self.sim.steps)-1
+            return start+self.cfg["mapping"].get("post_task_exploration",{}).get("final_global_max_actions",500)
+        return self.cfg["execution"]["max_actions"]
+
+    def local_scope_cells(self):
+        """Route-anchored known-space envelope; exploration never moves its anchor."""
+        radius=self.cfg["mapping"].get("post_task_exploration",{}).get("local_route_radius_m",2.)
+        horizon=int(np.floor(radius/self.grid.cell_m+1e-6))
+        route=self.sim.steps if self.task_boundary is None else self.sim.steps[:self.task_boundary+1]
+        costs={self.grid.key(s["position"]):0 for s in route}
+        pending=deque(costs)
+        while pending:
+            p=pending.popleft()
+            if costs[p]>=horizon: continue
+            x,y,z=p
+            for q in ((x-1,y,z),(x+1,y,z),(x,y,z-1),(x,y,z+1)):
+                if q in costs or q in self.fresh[1]: continue
+                if q in self.grid.traversed or self.grid.cells.get(q,0)<0:
+                    costs[q]=costs[p]+1;pending.append(q)
+        return set(costs)
+
+    def scope_contains_segment(self,a,b,scope=None):
+        if self.phase!="POST_TASK" or self.post_scope!="local_region": return True
+        if scope is None: scope=self.local_scope_cells()
+        length=float(np.linalg.norm(np.subtract(a,b)))
+        samples=np.linspace(a,b,max(2,int(np.ceil(length/(self.grid.cell_m*.5)))+1))
+        return all(tuple(k) in scope for k in self.grid.keys(samples))
+
+    def frontier_catalog(self,frontiers,scope):
+        rows=[]
+        for f in frontiers:
+            key=self.grid.key(f["frontier_position"])
+            rows.append({**f,"id":"frontier:"+":".join(str(int(v)) for v in key),
+                         "within_local_route_scope":self.grid.key(f["approach_position"]) in scope})
+        return rows
+
     def options(self):
         point = self.sim.pose()["position"]
         yaw = yaw_from_forward(self.sim.forward())
         options = {}
+        scope=self.local_scope_cells() if self.phase=="POST_TASK" and self.post_scope=="local_region" else None
         for angle in (0, 30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180):
             heading = heading_vector(yaw + angle)
             limit = 0
             for step in range(1, 11):
                 target = (point + heading * (.25 * step)).tolist()
-                if not safe(self.grid, *self.fresh, point, target):
+                if not self.scope_contains_segment(point,target,scope) or not safe(self.grid, *self.fresh, point, target):
                     break
                 limit = step
             if limit:
@@ -110,6 +152,7 @@ class Recorder:
             p for p in self.grid.traversed if p[1]==level}
         occupied={p for p,v in self.grid.cells.items() if p[1]==level and v>0 and p not in self.grid.traversed}
         start=self.grid.key(current)
+        allowed=self.local_scope_cells() if self.phase=="POST_TASK" and self.post_scope=="local_region" else None
         def neighbors(p):
             x,y,z=p
             return ((x-1,y,z),(x+1,y,z),(x,y,z-1),(x,y,z+1))
@@ -117,9 +160,13 @@ class Recorder:
         while queue:
             p=queue.popleft()
             for q in neighbors(p):
-                if q in known and q not in costs and q not in occupied:
+                if q in known and q not in costs and q not in occupied and (allowed is None or q in allowed):
                     costs[q]=costs[p]+1; queue.append(q)
         frontier={p for p in costs if any(q not in known and q not in occupied for q in neighbors(p))}
+        # In local mapping use actual nondeferred frontier approach points for the
+        # distance heuristic, not a remote observed opening outside this task's scope.
+        targets={self.grid.key(f["approach_position"]) for f in frontier_groups}&costs.keys()
+        if allowed is not None: frontier=targets
         frontier_cost={p:0 for p in frontier}; pending=deque(frontier)
         while pending:
             p=pending.popleft()
@@ -210,6 +257,8 @@ class Recorder:
 
     def begin_task(self):
         self.phase="TASK"
+        self.post_scope="local_region"
+        self.task_boundary=None
         self.survey_history=[]
         # Check the task start only if it offers useful unseen directions.
         self.survey_distance=self.cfg["mapping"].get("route_survey",{}).get("interval_m",1.5)
@@ -218,8 +267,8 @@ class Recorder:
     def survey_plan(self, phase=None):
         settings=self.cfg["mapping"].get("route_survey",{})
         if not settings.get("enabled"): return []
-        limit=self.cfg["execution"]["max_actions"]
         phase=phase or self.phase
+        limit=self.action_limit(phase)
         reserve=settings.get("reserve_navigation_actions",64) if phase=="TASK" else 0
         remaining=limit-(len(self.sim.steps)-1)-reserve
         if phase=="TASK":
@@ -278,6 +327,30 @@ class Recorder:
         self.survey_history.append(row)
         return obs,row
 
+    def deferred_images(self, rows, serial):
+        """Real earlier observations of deferred frontiers, never a fabricated map."""
+        refs={r["evidence_ref"]:r["id"] for r in rows if r.get("evidence_ref")}
+        frames={f["id"]:f for f in self.frames}
+        items=[]
+        for ref,ident in refs.items():
+            frame,view=ref.split(":",1)
+            if frame in frames and view in frames[frame]["views"]:
+                items.append((ref,ident,frames[frame]["views"][view]["rgb"]))
+        images=[]
+        for offset in range(0,len(items),12):
+            chunk=items[offset:offset+12]
+            canvas=Image.new("RGB",(4*224,((len(chunk)+3)//4)*248),"#141820")
+            draw=ImageDraw.Draw(canvas)
+            for i,(ref,ident,name) in enumerate(chunk):
+                x=(i%4)*224;y=(i//4)*248
+                with Image.open(self.root/name) as original:
+                    pic=original.convert("RGB");pic.thumbnail((224,224))
+                    canvas.paste(pic,(x+(224-pic.width)//2,y))
+                draw.text((x+2,y+225),ref+" "+ident[:20],fill="white")
+            path=self.root/f"global-deferred-{serial:03}-{offset//12:02}.jpg"
+            canvas.save(path,quality=88);images.append(path)
+        return images
+
     def survey_image(self, row, path):
         # Images are real front-camera captures before and during the rotation.
         canvas=Image.new("RGB",(880,510),"#141820");draw=ImageDraw.Draw(canvas)
@@ -296,7 +369,7 @@ class Recorder:
         target_direction = heading_vector(yaw_from_forward(forward) + angle)
         turn = signed_turn(forward, target_direction)
         for _ in range(round(abs(turn) / MOVES["turn_left"])):
-            if len(self.sim.steps)-1>=self.cfg["execution"]["max_actions"]:
+            if len(self.sim.steps)-1>=self.action_limit():
                 return obs,{"moves":0,"failure":"action_budget","start":start,"end":self.sim.pose()["position"]}
             obs = self.sim.step("turn_left" if turn > 0 else "turn_right")
             if self.cfg["mapping"].get("capture_each_action"):
@@ -308,11 +381,14 @@ class Recorder:
         advanced = 0
         failure = None
         for _ in range(count):
-            if len(self.sim.steps)-1>=self.cfg["execution"]["max_actions"]:
+            if len(self.sim.steps)-1>=self.action_limit():
                 failure="action_budget"
                 break
             before = self.sim.pose()["position"]
             target = (before + self.sim.forward() * .25).tolist()
+            if not self.scope_contains_segment(before,target):
+                failure="local_scope_boundary"
+                break
             if not safe(self.grid, *self.fresh, before, target):
                 failure = "depth_guard"
                 break
@@ -415,12 +491,13 @@ def collect(args, cfg):
         if mode not in {"sensor_legacy","sensor_connected"}:
             raise ValueError("reference-assisted mapping modes are forbidden; use sensor_connected")
         active=mode=="sensor_connected"
-        mapping={**mapping,"robot_clearance_m":cfg["sensors"]["radius_m"]+mapping["safety_margin_m"]}
+        mapping={**mapping,"robot_clearance_m":cfg["sensors"]["radius_m"]+mapping["safety_margin_m"],
+                 "mapping_task_budget":cfg["mapping_tasks"]}
         existing=(root/"capture.json").exists()
         if args.resume:
             if not existing or not active or read_json(root/"config.json")!=cfg:
                 raise ValueError("resume requires an existing capture and identical active mapping config")
-            if read_json(root/"capture.json").get("task_mapping_protocol")!="random_task_adaptive":
+            if read_json(root/"capture.json").get("task_mapping_protocol")!="random_task_local_then_global":
                 raise ValueError("old captures must be recollected with the random-task adaptive mapping protocol")
             split=read_json(root/"split.json")
             if split!=select(cfg):
@@ -461,11 +538,8 @@ def collect(args, cfg):
             initial=rec.traces[0]["steps"][0]["position"] if rec.traces else split["mapping"][0]["start"]
             selection=read_json(root/"mapping_task_selection.json") if args.resume and (root/"mapping_task_selection.json").exists() else []
             if args.resume:
-                validate_task_traces(rec.traces)
+                validate_task_traces(rec.traces,cfg["mapping_tasks"])
                 next_random_task(split["mapping"],rec.traces)
-                if coverage and coverage[-1]["ready"] and not revisit:
-                    print("Task-boundary geometry audit already ready; run whole-map review.",flush=True)
-                    return
                 if len(rec.traces)>=cfg["mapping_tasks"]:
                     raise ValueError("random mapping task budget exhausted; report unresolved map")
 
@@ -484,7 +558,7 @@ def collect(args, cfg):
                     "teacher_call_budget":teacher_cfg["max_calls_total"] if teacher else None,
                     "mapping_coverage_ready":coverage[-1]["ready"] if coverage else None,
                     "uses_reference_geometry":False,"true_coverage":None,
-                    "task_mapping_protocol":"random_task_adaptive" if active else "legacy_task_only",
+                    "task_mapping_protocol":"random_task_local_then_global" if active else "legacy_task_only",
                     "mapping_task_budget":cfg["mapping_tasks"]})
 
             while len(rec.traces)<cfg["mapping_tasks"]:
@@ -498,6 +572,10 @@ def collect(args, cfg):
                 rec.grid.traverse(pose,pose)
                 rec.integrate(obs)
                 rec.begin_task()
+                final_task=active and len(rec.traces)+1==cfg["mapping_tasks"]
+                rec.post_scope="global_completion" if final_task else "local_region"
+                deferred=[row for t in rec.traces for row in t.get("deferred_frontiers",[])]
+                task_deferred=[]
                 decisions=[];terminal="decision_budget"
                 task_budget=args.max_decisions if args.max_decisions is not None else (cfg["execution"]["max_actions"] if active else 14)
                 error=None; pending_survey=None
@@ -505,10 +583,12 @@ def collect(args, cfg):
                 for phase in ("TASK","POST_TASK"):
                     if phase=="POST_TASK" and not post_requested: break
                     rec.phase=phase
-                    phase_budget=task_budget if phase=="TASK" else cfg["execution"]["max_actions"]
+                    phase_budget=task_budget if phase=="TASK" else (
+                        mapping["post_task_exploration"]["final_global_max_actions"]+1 if final_task else cfg["execution"]["max_actions"])
                     phase_terminal="decision_budget"
                     for index in range(phase_budget):
-                        if len(sim.steps)-1>=cfg["execution"]["max_actions"]:
+                        exhausted=len(sim.steps)-1>=rec.action_limit()
+                        if exhausted and not (phase=="POST_TASK" and final_task):
                             phase_terminal="action_budget"
                             break
                         current_survey=pending_survey;pending_survey=None
@@ -518,7 +598,7 @@ def collect(args, cfg):
                             obs,current_survey=rec.survey(obs,ident,"new_viewpoint")
                         serial+=1
                         frame=rec.save(obs,ident,"decision")
-                        options=rec.options()
+                        options={} if exhausted else rec.options()
                         live_audit=None; local_frontiers=[]
                         if active:
                             floors=rec.fusion.finalize()
@@ -528,39 +608,67 @@ def collect(args, cfg):
                             if not connected.contains(connected.index(current)):
                                 _,local_audit,_=assess(floors,current,mapping)
                                 local_frontiers=local_audit["actionable_frontiers"]
-                        context=rec.exploration_context(options,local_frontiers)
+                        scope=rec.local_scope_cells() if active else set()
+                        catalog=rec.frontier_catalog(local_frontiers,scope) if active else []
+                        deferred_ids={f["id"] for f in task_deferred}
+                        local_catalog=[f for f in catalog if f["within_local_route_scope"] and f["id"] not in deferred_ids]
+                        targets=local_catalog if rec.post_scope=="local_region" else catalog
+                        context=rec.exploration_context(options,targets)
                         plan=rec.survey_plan() if active else []
-                        remaining=cfg["execution"]["max_actions"]-(len(sim.steps)-1)
+                        remaining=rec.action_limit()-(len(sim.steps)-1)
                         post_plan=rec.survey_plan("POST_TASK") if active and phase=="TASK" and mapping.get("post_task_exploration",{}).get("enabled",False) else []
-                        can_continue=(active and phase=="TASK" and mapping.get("post_task_exploration",{}).get("enabled",False)
-                                      and remaining>0 and bool(options or post_plan)
-                                      and bool(local_frontiers or context["reachable_observed_frontier_cells"] or post_plan or revisit))
+                        can_continue=(active and phase=="TASK" and
+                                      (final_task or (mapping.get("post_task_exploration",{}).get("enabled",False)
+                                       and remaining>0 and bool(options or post_plan)
+                                       and bool(local_catalog or post_plan or revisit))))
+                        global_geometry_ready=bool(live_audit is not None and not geometry_completion_reasons(live_audit))
                         image=root/f"view-{serial:03}.jpg"; grid_image=root/f"grid-{serial:03}.jpg"
-                        instruction=task["instruction"] if phase=="TASK" else "TASK COMPLETE. Optional mapping only; finish at any time."
+                        instruction=task["instruction"] if phase=="TASK" else (
+                            "FINAL GLOBAL MAPPING: resolve remaining reachable gaps." if final_task else
+                            "LOCAL MAPPING: fill nearby gaps, defer visible onward areas.")
                         preview(image,obs,options,sim.pose()["position"],instruction)
                         observed_map_preview(rec,grid_image)
                         request={"seq":serial,"task":ident,"instruction":task["instruction"],"phase":phase,
-                                 "task_completed":phase=="POST_TASK","task_end_step":task_end,
+                                 "task_completed":phase=="POST_TASK" and terminal=="teacher_stop","task_end_step":task_end,
+                                 "mapping_task_index":len(rec.traces)+1,"mapping_task_count":cfg["mapping_tasks"],
+                                 "is_final_mapping_task":final_task,"exploration_scope":rec.post_scope,
+                                 "global_geometry_ready":global_geometry_ready,
+                                 "global_geometry_blockers":geometry_completion_reasons(live_audit) if live_audit else [],
+                                 "frontier_catalog":catalog,"local_frontier_candidates":local_catalog,
+                                 "previous_deferred_frontiers":deferred+task_deferred,
+                                 "local_route_radius_m":mapping.get("post_task_exploration",{}).get("local_route_radius_m",2.),
                                  "frame":frame,"mosaic":image.name,"observed_map":grid_image.name,"pose":sim.pose(),
                                  "views":list(panorama(obs)),"max_forward_steps_by_yaw":options,
                                  "scan_yaws":rec.scan_options() if active else [],"prior":[d["choice"] for d in decisions[-6:]],
                                  "mapping_context":context,"revisit_requests":revisit,
                                  "survey_available":bool(plan),"survey_yaws":plan,"route_survey":current_survey,
                                  "post_task_available":can_continue,"post_task_possible_survey_yaws":post_plan,
-                                 "current_connected_actionable_frontiers":local_frontiers,"survey_turn_actions":rec.survey_turns,
-                                 "remaining_action_budget":remaining,"distance_since_last_survey_check_m":rec.survey_distance,
+                                 "current_connected_actionable_frontiers":targets,"survey_turn_actions":rec.survey_turns,
+                                 "remaining_action_budget":remaining,"action_budget_exhausted":exhausted,
+                                 "distance_since_last_survey_check_m":rec.survey_distance,
                                  "sensor_frontier_audit":({k:v for k,v in live_audit.items() if k!="observed_evidence_digest"} if live_audit else None)}
                         images=[image,grid_image]
                         if current_survey:
                             survey_image=root/f"survey-{serial:03}.jpg"
                             rec.survey_image(current_survey,survey_image);images.append(survey_image)
                             request["survey_image"]=survey_image.name
+                        if phase=="POST_TASK" and final_task and index==0:
+                            deferred_images=rec.deferred_images(deferred+task_deferred,serial)
+                            images.extend(deferred_images)
+                            request["deferred_evidence_images"]=[p.name for p in deferred_images]
                         write_json(root/"request.json",{**request,"teacher_system":MAPPING_PROMPT})
                         print(f"Decision {serial} {phase} {ident}: {options}",flush=True)
                         command=root/f"action-{serial:03}.json"
                         try:
                             if teacher:
-                                choice=validate_action(teacher.json_request(MAPPING_PROMPT,request,images),request)
+                                raw=teacher.json_request(MAPPING_PROMPT,request,images)
+                                try:
+                                    choice=validate_action(raw,request)
+                                except ValueError as exc:
+                                    if not active: raise
+                                    correction={**request,"validation_feedback":str(exc),
+                                                "previous_invalid_response":raw}
+                                    choice=validate_action(teacher.json_request(MAPPING_PROMPT,correction,images),request)
                                 write_json(command,choice)
                             else:
                                 while not command.is_file(): sleep(.15)
@@ -570,9 +678,20 @@ def collect(args, cfg):
                             break
                         note={"frame":frame,"choice":choice,"phase":phase,"route_survey":current_survey,
                               "step_index":len(sim.steps)-1};decisions.append(note)
+                        by_id={f["id"]:f for f in catalog}
+                        for item in choice.get("deferred_frontiers",[]):
+                            label=item.get("view","front")
+                            surveyed=(current_survey or {}).get("frames",{}).get(label)
+                            evidence_ref=f"{surveyed}:front" if surveyed else f"{frame}:{label}"
+                            task_deferred.append({**by_id[item["id"]],"reason":item["reason"],
+                                                  "frame":frame,"evidence_ref":evidence_ref,"task":ident})
+                        note["deferred_frontier_evidence"]=task_deferred[-len(choice["deferred_frontiers"]):] if choice.get("deferred_frontiers") else []
                         if choice.get("stop") or choice.get("end"):
-                            phase_terminal="teacher_stop" if choice.get("stop") else (
-                                "teacher_end" if phase=="POST_TASK" else "teacher_unresolved")
+                            if phase=="POST_TASK" and final_task:
+                                phase_terminal="global_blocked" if choice.get("blocked") else "global_complete"
+                            else:
+                                phase_terminal="teacher_stop" if choice.get("stop") else (
+                                    "teacher_end" if phase=="POST_TASK" else "teacher_unresolved")
                             if phase=="TASK":
                                 post_requested=bool(choice.get("stop") and choice.get("explore_after_stop") and can_continue)
                             break
@@ -585,15 +704,20 @@ def collect(args, cfg):
                     if phase=="TASK":
                         terminal=phase_terminal
                         task_end=len(sim.steps)-1
+                        rec.task_boundary=task_end
                         rec.save(obs,ident,"task_end")
+                        # The final random task always schedules the global completion pass,
+                        # even after task budget exhaustion or a model-declared task failure.
+                        if final_task and error is None: post_requested=True
                         if error is not None: break
                     else:
                         post_terminal=phase_terminal
                         rec.save(obs,ident,"post_task_end")
                 trace={"episode_id":ident,"instruction":task["instruction"],"terminal":terminal,
                        "task_end_step":task_end,"decisions":decisions,"steps":sim.steps,
-                       "post_task":{"requested":post_requested,"termination":post_terminal,
+                       "post_task":{"requested":post_requested,"scope":rec.post_scope,"termination":post_terminal,
                                     "actions":len(sim.steps)-1-task_end},
+                       "deferred_frontiers":task_deferred,
                        "route_surveys":rec.survey_history,"survey_turn_actions":rec.survey_turns,
                        "distance_since_last_survey_check_m":rec.survey_distance}
                 rec.traces.append(trace)
@@ -603,8 +727,7 @@ def collect(args, cfg):
                           f"{audit['new_observed_cells']} new evidence states; ready={audit['ready']} (true coverage unknown)",flush=True)
                 checkpoint()
                 if error is not None: raise error
-                print(f"Completed {ident}: {terminal} ({task_end} task actions; {len(sim.steps)-1-task_end} optional mapping actions)",flush=True)
-                if active and audit["ready"]: break
+                print(f"Completed {ident}: {terminal} ({task_end} task actions; {len(sim.steps)-1-task_end} {rec.post_scope} mapping actions)",flush=True)
             if active and not coverage[-1]["ready"]:
                 print("Task budget exhausted with unresolved evidence; no complete map claimed.",flush=True)
 

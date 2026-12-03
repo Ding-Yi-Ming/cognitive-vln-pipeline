@@ -50,7 +50,9 @@
       "reserve_navigation_actions": 64
     },
     "post_task_exploration": {
-      "enabled": true
+      "enabled": true,
+      "local_route_radius_m": 2.0,
+      "final_global_max_actions": 500
     }
   },
   "planning": {
