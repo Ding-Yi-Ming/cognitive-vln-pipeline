@@ -20,6 +20,13 @@ the current map. Only measured floor support and real successful movement certif
 connections; stairs/slopes may span several layers. Observe an actual staircase
 and its landing from safe viewpoints. Explore only when the controller offers a
 safe action; never leap, assume a step is safe, or invent a cross-layer shortcut.
+R2R-CE uses MOVE_FORWARD (0.25 m) and 15-degree turns on stairs too. The
+observed_elevation_steps entries are program-checked one-step ground transitions
+with predicted rise_m (positive=up, negative=down). If the instruction says to
+go upstairs/downstairs, select the offered waypoint or matching yaw with steps:1.
+Habitat adjusts actual Y during forward motion; never output a climb action or
+a target height. Do not annotate ordinary stair risers as water/drop hazards.
+The controller rechecks the next tread after each step and records actual XYZ.
 Treat sensor dropouts as UNKNOWN, not as walls or new walkable floor.
 BOUNDARIES: the program fuses RGB-D, 360-degree range returns, floor support,
 robot clearance and motion feedback into a single traversability map. Green =
@@ -275,7 +282,8 @@ def validate_action(choice, request):
         if pending and ending_local and not choice.get("local_blocked"):
             raise ValueError("local gaps remain: continue, defer a visibly onward boundary, or report a specific blockage")
         if (choice.get("stop") and choice.get("explore_after_stop") and "route_station_check" in request
-                and not pending and not request.get("post_task_possible_survey_yaws") and not request.get("revisit_requests")):
+                and not pending and not request.get("post_task_possible_survey_yaws") and not request.get("revisit_requests")
+                and not any(x.get("unvisited") for x in request.get("observed_elevation_steps",{}).values())):
             raise ValueError("no remaining local evidence gap: finish without redundant free exploration")
     if (request["phase"]=="POST_TASK" and scope=="local_region" and not any(choice.get(k) for k in ("stop","end","survey"))
             and (choice.get("steps",0)>0 or choice.get("navigate_to")) and choice.get("local_intent") not in

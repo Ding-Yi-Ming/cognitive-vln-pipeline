@@ -2,6 +2,8 @@
 from math import dist
 import numpy as np
 from ..pipeline.world import Grid
+from ..habitat import camera_points
+from .elevation import ElevationEvidence
 from ..render_quality import background_fraction
 from .manual import panorama
 
@@ -61,6 +63,8 @@ class Live:
         free,hit=set(),set()
         usable=False
         self.last_views={}
+        terrain=ElevationEvidence(self.local.cell_m,self.planner.safety,
+                                  self.cfg.get("sensors",{}).get("agent_height_m",1.5))
         for view,item in panorama(obs).items():
             depth=item["depth"]
             if (np.count_nonzero(np.isfinite(depth)&(depth>.04))/depth.size < self.cfg["mapping"]["min_depth_fraction"]
@@ -69,8 +73,21 @@ class Live:
             usable=True
             camera=self.sim.camera(view)
             self.last_views[view]={"rgb":item["rgb"],"depth":depth,"camera":camera}
+            depth_array=np.asarray(depth).squeeze()
+            rows,cols=depth_array.shape
+            # Include the exact samples used by the flat live guard, so a
+            # new body-height hit cannot disappear in elevation-aware checks.
+            uu=np.unique(np.r_[np.linspace(0,cols-1,min(64,cols)).astype(int),
+                               np.linspace(2,cols-3,39).astype(int)])
+            vv=np.unique(np.r_[np.linspace(0,rows-1,min(64,rows)).astype(int),
+                               np.linspace(rows*.43,rows*.91,7).astype(int)])
+            u,v=np.meshgrid(uu,vv)
+            d=depth_array[v,u]
+            valid=np.isfinite(d)&(d>.1)&(d<self.cfg["mapping"]["max_depth_m"])
+            terrain.observe(camera_points(u[valid],v[valid],d[valid],camera))
             a,b=self.local.observe(depth,camera,position,self.cfg["mapping"]["max_depth_m"])
             free.update(a)
             hit.update(b)
         self.planner.live_free,self.planner.live_occupied=free-hit,hit
+        self.planner.live_elevation=terrain
         return usable

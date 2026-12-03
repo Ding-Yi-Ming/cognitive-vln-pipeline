@@ -275,6 +275,11 @@ def automatic_global_choice(request):
         return {"end":True,"reason":"All currently actionable sensor frontiers are resolved."}
     if request.get("action_budget_exhausted"):
         return {"end":True,"blocked":True,"reason":"Action budget exhausted with unresolved sensor evidence."}
+    steps=request.get("max_forward_steps_by_yaw",{})
+    for yaw,row in sorted(request.get("observed_elevation_steps",{}).items(),key=lambda item:abs(int(item[0]))):
+        if row.get("unvisited") and steps.get(yaw,0)>0:
+            return {"yaw":int(yaw),"steps":1,
+                    "reason":"Observe a new supported stair or ramp tread using the native forward action."}
     frontiers={f["id"]:f for f in request.get("frontier_catalog",[])}
     for route in request.get("known_frontier_routes",[]):
         f=frontiers.get(route["id"])

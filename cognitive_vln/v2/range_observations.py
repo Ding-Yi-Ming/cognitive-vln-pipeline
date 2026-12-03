@@ -3,7 +3,7 @@ import numpy as np
 
 from ..io import relpath
 
-EVIDENCE_PROTOCOL = "range_ground_collision_v3"
+EVIDENCE_PROTOCOL = "range_elevation_transitions_v4"
 
 
 def make_fusion(cfg):

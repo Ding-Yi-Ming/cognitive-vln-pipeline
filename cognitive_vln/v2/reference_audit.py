@@ -17,7 +17,7 @@ def audit_map(data,pf,start):
     """Compare a frozen graph raster with GT. No geometry or navigation outputs."""
     if data.get("schema_version") not in {5,6,7} or not data["floor_maps"]:
         raise ValueError("audit expects a current frozen evidence map")
-    if data.get("source",{}).get("mapping_evidence_protocol")in {"height_layers_frontier_v1","height_layers_hazards_v2","range_ground_collision_v3"} or len(data["floor_maps"])>1:
+    if data.get("source",{}).get("mapping_evidence_protocol")in {"height_layers_frontier_v1","height_layers_hazards_v2","range_ground_collision_v3","range_elevation_transitions_v4"} or len(data["floor_maps"])>1:
         return audit_layers(data,pf,start)
     floor=Floor.load(data["floor_maps"][0]); cell=floor.cell
     start=np.asarray(start,dtype=np.float32)

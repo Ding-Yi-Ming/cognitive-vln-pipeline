@@ -15,6 +15,7 @@ from ..v2.geometry import edge_route, extend_floor, floor_edges, graph_distances
 from ..v2.manual import safe
 from ..v2.navigation import Live, line_checked, smooth_path, cross_layer_checked
 from ..v2.coverage import pose_floor
+from ..v2.elevation import MAX_STEP_M, walked_transition
 from ..v2.semantic import describe_topology, route_points
 from .map import horizontal, nearest, project_on_path, route_evidence
 from .retrieval import decision_input
@@ -98,6 +99,7 @@ class Planner:
         self.high=set(data["decision_graph"]["nodes"])
         self.safety=data["settings"]["robot_clearance_m"]
         self.live_free,self.live_occupied=set(),set()
+        self.live_elevation=None
         self.collisions=set()
         self.blocked=set()
         self.targets={}
@@ -120,6 +122,22 @@ class Planner:
         if local.key(b) in self.collisions:
             return False
         f=self.floor(a)
+        transition=walked_transition(self.floors,a,b)
+        if transition is not None and abs(transition[-1][1]-b[1])<=.12:
+            # Walked stair geometry is stronger than old flat raster riser hits.
+            # Keep explicit hazards and fresh body-height obstacles as vetoes.
+            for p,q in zip(transition,transition[1:]):
+                for r in clearance(p,q,self.safety):
+                    layer=self.floor(r)
+                    if layer is not None and layer.contains(layer.index(r),layer.hazard|layer.suspected_hazard):
+                        return False
+                    if local.key(r) in self.collisions:
+                        return False
+                    if self.live_elevation is not None and self.live_elevation.obstructed(r,r[1],MAX_STEP_M):
+                        return False
+                    if self.live_elevation is None and local.key(r) in self.live_occupied:
+                        return False
+            return True
         swept=clearance(a,b,self.safety)
         beyond=[p for p in swept if horizontal(p,a)>(0 if strict_start else .17)]
         g=self.floor(b)
@@ -558,7 +576,7 @@ class Motor:
             options=[]
             for i in range(-11,13):
                 point=(np.asarray(p)+heading_vector(yaw+i*15)*MOVES["move_forward"]).tolist()
-                where=project_on_path(path,point,height_aware=True)
+                where=project_on_path(path,point,min_s=max(0.,best-.04),max_s=best+.65)
                 if where is None: continue
                 # The simulator still executes the same horizontal action; the
                 # expected route elevation is used only for geometry validation.
@@ -572,11 +590,13 @@ class Motor:
                         if self.planner.steerable(p,q,self.live.local)),None)
             if not valid:
                 return "local_unverified"
-            steps,_=valid
+            steps,target=valid
             for _ in range(abs(steps)):
                 status=self.action("turn_left" if steps>0 else "turn_right")
                 if status:
                     return status
+            if not self.planner.steerable(self.sim.pose()["position"],target,self.live.local):
+                return "local_unverified"
             status=self.action("move_forward")
             if status:
                 return status

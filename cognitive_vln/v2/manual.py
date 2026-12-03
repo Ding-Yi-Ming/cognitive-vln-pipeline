@@ -4,6 +4,7 @@ from collections import Counter, deque
 from contextlib import ExitStack
 from pathlib import Path
 from .geometry import LAYER_HEIGHT_M
+from .elevation import walked_transition
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion, capture_clouds, replay_clouds
 from .frontier import (FrontierHistory, frontier_routes, automatic_global_choice, known_routes,
                        navigation_targets, route_points, next_route_angle)
@@ -76,6 +77,8 @@ class Recorder:
         self.fusion=make_fusion(cfg)
         self.detector=None
         self.detector_views=set()
+        self.elevation_options={}
+        self.fused_layers=[]
 
     def integrate(self, obs):
         pose = self.sim.pose()
@@ -87,7 +90,8 @@ class Recorder:
     def sync_grid(self):
         """Use exactly the same fused geometry for online motion and offline export."""
         free,hit=set(),set()
-        for f in self.fusion.finalize():
+        self.fused_layers=self.fusion.finalize()
+        for f in self.fused_layers:
             for mask,target in ((f.free,free),(f.blocked,hit)):
                 target.update((int(x+f.origin[0]),f.id,int(z+f.origin[1]))
                               for x,z in np.argwhere(mask))
@@ -176,15 +180,63 @@ class Recorder:
         centers=set(map(tuple,np.floor(np.linspace(a,b,max(2,int(dist(a,b)/self.fusion.cell*3)+1))[:,[0,2]]/self.fusion.cell).astype(int)))
         return target in blocked or bool((cells-initial)&blocked) or bool(centers&blocked)
 
+    def elevated_step(self,a,b):
+        """Observed steps/ramps may contradict a stale flat-floor obstacle vote."""
+        source=self.grid.key(a)[1]
+        explicit={}
+        for row in self.fusion.floors:
+            explicit[row["id"]]=(self.fusion.hazards.keys(row["id"],row["walk"]) |
+                                 (row["collision"]-row["walk"]))
+        def forbidden(point):
+            x,level,z=self.grid.key(point)
+            return (x,z) in (explicit.get(level,set()) | explicit.get(source,set()))
+        path=self.fusion.elevation.step(a,b,forbidden)
+        if path is not None:
+            return path
+        path=walked_transition(self.fused_layers,a,b)
+        if path is None:
+            return None
+        # Previously executed centres certify the swept body; still veto
+        # hazards, new high returns and failed actions along its width.
+        for p in path:
+            for q in clearance(p,p+(np.asarray(b)-a)*.001,self.grid.radius_m):
+                if forbidden(q) or self.fusion.elevation.obstructed(q,p[1],tolerance=.20):
+                    return None
+        return path
+
+    def forward_guard(self,a,b):
+        # The ordinary planar guard remains unchanged on flat ground. An
+        # elevation exception requires measured full-width support; water,
+        # glass and actual failed motion targets are never bypassed.
+        if self.elevated_step(a,b) is not None:
+            return None
+        if self.hazard_guard(a,b):
+            return "hazard_guard"
+        if not safe(self.grid,*self.fresh,a,b):
+            return "depth_guard"
+        return None
+
     def options(self):
         point = self.sim.pose()["position"]
         yaw = yaw_from_forward(self.sim.forward())
         options = {}
+        self.elevation_options={}
         for angle in (0, 30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180):
             heading = heading_vector(yaw + angle)
             limit = 0
             for step in range(1, 11):
                 target = (point + heading * (.25 * step)).tolist()
+                if step==1:
+                    transition=self.elevated_step(point,target)
+                    if transition is not None:
+                        endpoint=transition[-1].tolist()
+                        row=next((r for r in self.fusion.floors if r["id"]==self.grid.key(endpoint)[1]),None)
+                        key=tuple(np.floor(np.asarray(endpoint)[[0,2]]/self.fusion.cell).astype(int))
+                        self.elevation_options[f"{angle:+d}"]={"position":endpoint,
+                            "rise_m":round(endpoint[1]-point[1],3),
+                            "unvisited":row is None or key not in row["walk"]}
+                        limit=1
+                        break  # measure again after the actual native step
                 if self.hazard_guard(point,target) or not safe(self.grid, *self.fresh, point, target):
                     break
                 limit = step
@@ -226,6 +278,8 @@ class Recorder:
             angle=int(orientation)
             for count in sorted({1,min(limit,3),limit}):
                 target=(np.asarray(current)+heading_vector(yaw+angle)*.25*count).tolist()
+                if count==1 and orientation in self.elevation_options:
+                    target=self.elevation_options[orientation]["position"]
                 p=self.grid.key(target)
                 gain=len({q for heading in (yaw+angle,yaw+angle+90,yaw+angle+180,yaw+angle-90)
                           for q in self.unknown_rays(target,heading)})
@@ -485,11 +539,8 @@ class Recorder:
                 break
             before = self.sim.pose()["position"]
             target = (before + self.sim.forward() * .25).tolist()
-            if self.hazard_guard(before,target):
-                failure="hazard_guard"
-                break
-            if not safe(self.grid, *self.fresh, before, target):
-                failure = "depth_guard"
+            failure=self.forward_guard(before,target)
+            if failure:
                 break
             obs = self.sim.step("move_forward")
             after = self.sim.pose()["position"]
@@ -544,7 +595,7 @@ class Recorder:
                 failure="action_budget";break
             path=route_points(layers,parents,key);replans+=1
             def permitted(a,b):
-                return not self.hazard_guard(a,b) and safe(self.grid,*self.fresh,a,b)
+                return self.forward_guard(a,b) is None
             angle=next_route_angle(current,self.sim.forward(),path,permitted)
             if angle is None:
                 failure="route_blocked";break
@@ -809,7 +860,8 @@ def collect(args, cfg):
                                 current_survey=station_survey
                                 frame=rec.save(obs,ident,"decision_after_survey")
                         exhausted=len(sim.steps)-1>=rec.action_limit()
-                        options={} if exhausted else rec.options()
+                        options=rec.options()
+                        if exhausted: options={}
                         live_audit=None; local_frontiers=[]
                         floors=rec.fusion.finalize()
                         connected,live_audit,_=assess(floors,initial,mapping)
@@ -828,7 +880,7 @@ def collect(args, cfg):
                         routes=frontier_routes(current_layers,current,sim.forward(),options,catalog,graph)
                         waypoints=navigation_targets(current_layers,current,sim.forward(),catalog,routes,graph,
                             mapping.get("waypoint_navigation",{}).get("max_waypoints",18),
-                            permitted=lambda a,b: not rec.hazard_guard(a,b) and safe(rec.grid,*rec.fresh,a,b))
+                            permitted=lambda a,b: rec.forward_guard(a,b) is None)
                         route_map={r["id"]:r for r in routes}
                         # Boundary coordinates are for matching and planning, not GPT
                         # tokens; the labelled raster and compact history are sufficient.
@@ -848,8 +900,9 @@ def collect(args, cfg):
                         can_continue=(phase=="TASK" and
                                       (final_task or (mapping.get("post_task_exploration",{}).get("enabled",False)
                                        and remaining>0 and bool(options or post_plan or waypoints)
-                                       and bool(local_catalog or post_plan or revisit))))
-                        global_geometry_ready=bool(live_audit is not None and not geometry_completion_reasons(live_audit))
+                                       and bool(local_catalog or post_plan or revisit or any(r["unvisited"] for r in rec.elevation_options.values())))))
+                        global_geometry_ready=bool(live_audit is not None and not geometry_completion_reasons(live_audit)
+                            and not any(r["unvisited"] for r in rec.elevation_options.values()))
                         image=root/f"view-{serial:03}.jpg"; grid_image=root/f"grid-{serial:03}.jpg"
                         instruction=task["instruction"] if phase=="TASK" else (
                             "FINAL GLOBAL MAPPING: resolve remaining reachable gaps." if final_task else
@@ -861,10 +914,12 @@ def collect(args, cfg):
                                  "mapping_task_index":len(rec.traces)+1,"mapping_task_count":cfg["mapping_tasks"],
                                  "is_final_mapping_task":final_task,"exploration_scope":rec.post_scope,
                                  "global_geometry_ready":global_geometry_ready,
-                                 "global_geometry_blockers":geometry_completion_reasons(live_audit) if live_audit else [],
+                                 "global_geometry_blockers":(geometry_completion_reasons(live_audit) if live_audit else [])+
+                                     (["unvisited supported elevation transitions"] if any(r["unvisited"] for r in rec.elevation_options.values()) else []),
                                  "frontier_catalog":catalog,"local_frontier_candidates":local_catalog,
                                  "known_frontier_routes":routes,"navigation_targets":waypoints,"current_attached_to_start":current_attached,
                                  "current_height_layer":int(rec.grid.key(current)[1]),
+                                 "observed_elevation_steps":rec.elevation_options,
                                  "observed_height_layers":[{"id":f.id,"y_m":f.y,"active_cells":int(f.nav.sum())} for f in connected],
                                  "blocked_cell_count":sum(int(f.blocked.sum()) for f in current_layers),
                                  "local_frontier_candidates_note":"Unclassified sensor frontiers; GPT decides which are in the task region.",

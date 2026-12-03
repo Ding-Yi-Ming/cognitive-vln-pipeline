@@ -32,6 +32,8 @@ def candidate_floor(source,radius):
             links=links,heights=heights,offsets=offsets,hazard=source.hazard,
             suspected_hazard=source.suspected_hazard,hazard_regions=source.hazard_regions)
     f.cross_links=set(source.cross_links)
+    f.walk=walk.copy()
+    f.walk_links=set(traversed)
     for x,z in np.argwhere(candidates):
         a=(int(x),int(z))
         for dx,dz in ((1,0),(0,1),(1,1),(1,-1)):
@@ -66,6 +68,8 @@ def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_app
     for i,part in enumerate(parts):
         if i in active: nav[tuple(part.T)]=True
     f.nav=nav
+    f.walk &= nav
+    f.walk_links={e for e in f.walk_links if nav[e[0]] and nav[e[1]]}
     f.links={e for e in f.links if nav[e[0]] and nav[e[1]]}
     # Unknown is never relabelled as occupied or navigable. Only interfaces approached
     # via observed free evidence within the configured distance are actionable frontiers.

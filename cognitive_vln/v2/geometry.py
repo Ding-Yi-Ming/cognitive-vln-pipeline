@@ -9,10 +9,11 @@ from scipy.ndimage import distance_transform_edt, label
 
 from ..habitat import camera_points
 from .hazards import HazardEvidence
+from .elevation import ElevationEvidence, MAX_STEP_M
 
 
 LAYER_HEIGHT_M = .48
-MAX_UNVERIFIED_STEP_M = .18
+MAX_UNVERIFIED_STEP_M = MAX_STEP_M
 
 
 NEIGHBORS = [(dx, dz, hypot(dx, dz)) for dx, dz in product((-1, 0, 1), repeat=2) if dx or dz]
@@ -24,6 +25,7 @@ class Fusion:
         self.agent_height = agent_height
         self.floors = []
         self.hazards=HazardEvidence(cell,max_depth)
+        self.elevation=ElevationEvidence(cell,self.safety,agent_height)
 
     def floor(self, y):
         # Fixed world-height bands make identities independent of capture/replay order.
@@ -76,6 +78,7 @@ class Fusion:
         points=points[good]
         if not len(points):
             return
+        self.elevation.observe(points)
         row=self.floor(foot[1])
         body=points[:,1]-foot[1]
         ground_points=points[np.abs(body)<=.105]
@@ -200,7 +203,21 @@ class Fusion:
             lidar=np.zeros(size,dtype=bool)
             for key in floor["lidar_hit"]:
                 lidar[tuple(np.asarray(key)-offset)]=True
-            support=((ground > 0)|walk)&~(hazard|suspected|blocked|lidar)
+            # Old riser votes from a lower viewpoint may now be the actual
+            # tread/landing. Clear only cells with measured support at this
+            # layer's observed elevation and no body-height return above it.
+            # Explicit hazards, failed actions and deep drops remain vetoes.
+            for key,values in floor["ground_heights"].items():
+                idx=tuple(np.asarray(key)-offset)
+                if not (hit[idx] or lidar[idx]) or blocked[idx] or hazard[idx] or suspected[idx]:
+                    continue
+                y=float(np.median(values))
+                x,z=(np.asarray(key)+.5)*self.cell
+                p=[x,y,z]
+                if any(abs(h-y)<=.05 for h in self.elevation.supports(p,y)):
+                    hit[idx]=0
+                    lidar[idx]=False
+            support=((ground > 0)&~(hazard|suspected|blocked|lidar))|walk
             # Nearest measured support carries the local elevation through short
             # ray-supported gaps, not an arbitrary story-wide plane.
             heights=np.full(size,floor["y"],dtype=float)
@@ -249,6 +266,8 @@ class Floor:
         self.heights, self.links, self.reference = heights, links, None
         self.offsets=offsets
         self.cross_links=set()
+        self.walk=np.zeros_like(nav)
+        self.walk_links=set()
         self.hazard=np.zeros_like(nav) if hazard is None else hazard
         self.suspected_hazard=np.zeros_like(nav) if suspected_hazard is None else suspected_hazard
         self.hazard_regions=hazard_regions or []
@@ -294,6 +313,10 @@ class Floor:
             result["non_traversable"]=np.argwhere(self.hazard).tolist()
             result["suspected_non_traversable"]=np.argwhere(self.suspected_hazard).tolist()
             result["hazard_regions"]=self.hazard_regions
+        if self.walk.any():
+            result["walked_centers"]=np.argwhere(self.walk).tolist()
+        if self.walk_links:
+            result["walked_links"]=[[[int(v) for v in a],[int(v) for v in b]] for a,b in sorted(self.walk_links)]
         if self.links is not None:
             result["verified_links"] = [[list(a),list(b)] for a,b in sorted(self.links)]
         if self.heights is not None:
@@ -326,6 +349,9 @@ class Floor:
         obj.hazard_regions=source.get("hazard_regions",[])
         if np.any(obj.nav&(obj.hazard|obj.suspected_hazard)):
             raise ValueError("hazard overlaps traversable map cells")
+        if source.get("walked_centers"):
+            obj.walk[tuple(np.asarray(source["walked_centers"],dtype=int).T)]=True
+        obj.walk_links={tuple(sorted((tuple(a),tuple(b)))) for a,b in source.get("walked_links",[])}
         obj.cross_links={(tuple(a),i,tuple(b)) for a,i,b in source.get("cross_layer_links",[])}
         obj.reference=source.get("reference")
         return obj

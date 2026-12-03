@@ -95,7 +95,7 @@ def best_position(points):
     return np.median(consistent,axis=0).tolist()
 
 
-def project_on_path(path, point, *, height_aware=False):
+def project_on_path(path, point, *, height_aware=False, min_s=0., max_s=float("inf")):
     """Measure x/z projection onto the active polyline, with arc lengths in meters."""
     best=None;best_rank=None
     offset=0.
@@ -103,9 +103,11 @@ def project_on_path(path, point, *, height_aware=False):
         ab=vector(a,b)
         normal=float(ab[0]**2+ab[2]**2)
         segment=dist(a,b)
-        if normal>.000001:
+        if normal>.000001 and offset+segment>=min_s and offset<=max_s:
             delta=vector(a,point)
-            t=float(np.clip((delta[0]*ab[0]+delta[2]*ab[2])/normal,0.,1.))
+            lo=max(0.,(min_s-offset)/segment)
+            hi=min(1.,(max_s-offset)/segment)
+            t=float(np.clip((delta[0]*ab[0]+delta[2]*ab[2])/normal,lo,hi))
             projected=(np.asarray(a)+t*ab).tolist()
             gap=horizontal(projected,point)
             candidate=(gap,offset+t*segment,projected,a,b)
