@@ -1,14 +1,20 @@
-"""Collect five instructed traversals on one scene using a file-based interactive Teacher."""
+"""Collect instructed traversals and active exploration with an interactive or GPT Teacher."""
 import argparse
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
 from time import sleep
+from .geometry import Fusion
+from .teacher_mapping import MAPPING_PROMPT, MappingTeacher, validate_action
+from ..pipeline.teacher import TeacherError
+from .coverage import verified_floor
+from .build import load_depth, read_traces
+from ..habitat import MOVES
 
 import numpy as np
 from PIL import Image, ImageDraw
 
 from ..habitat import Habitat, heading_vector, signed_turn
-from ..io import read_json, write_json
+from ..io import read_json, write_json, relpath
 from ..pipeline.cli import locked, scene, select, write_jsonl
 from ..pipeline.planning import yaw_from_forward
 from ..pipeline.world import Grid, clearance
@@ -30,21 +36,27 @@ class Recorder:
         self.root = root
         self.sim = sim
         self.cfg = cfg
-        self.grid = Grid(.10, cfg["mapping"]["floor_bin_m"],
+        self.grid = Grid(cfg["mapping"]["cell_m"], cfg["mapping"]["floor_bin_m"],
                          cfg["sensors"]["radius_m"] + cfg["mapping"]["safety_margin_m"])
         self.frames = []
         self.traces = []
         self.fresh = set(), set()
         self.failures = Counter()
+        self.visits=Counter()
+        self.scans=Counter()
+        self.fusion=Fusion(cfg["mapping"]["cell_m"],cfg["sensors"]["radius_m"],
+                           cfg["mapping"]["safety_margin_m"],cfg["mapping"]["max_depth_m"])
 
     def integrate(self, obs):
         pose = self.sim.pose()
         free, hit = set(), set()
         for view, item in panorama(obs).items():
-            a, b = self.grid.observe(item["depth"], self.sim.camera(view), pose["position"], 5.)
+            a, b = self.grid.observe(item["depth"], self.sim.camera(view), pose["position"], self.cfg["mapping"]["max_depth_m"])
             free.update(a)
             hit.update(b)
         self.fresh = free - hit, hit
+        self.visits[self.grid.key(pose["position"])]+=1
+        self.fusion.floor(pose["position"][1])["walk"].update(self.fusion.cells(np.asarray([pose["position"]])))
 
     def save(self, obs, episode, event):
         ident = f"f{len(self.frames):05}"
@@ -55,8 +67,11 @@ class Recorder:
             jpg, depth = folder / f"{view}.jpg", folder / f"{view}.npz"
             Image.fromarray(item["rgb"]).save(jpg, quality=91)
             np.savez_compressed(depth, depth=item["depth"])
+            self.fusion.observe(item["depth"],self.sim.camera(view),self.sim.pose()["position"])
             views[view] = {"rgb": str(jpg.relative_to(self.root)), "depth": str(depth.relative_to(self.root)),
                            "camera": self.sim.camera(view)}
+        pose=self.sim.pose()["position"]
+        self.fusion.floor(pose[1])["walk"].update(self.fusion.cells(np.asarray([pose])))
         self.frames.append({"id": ident, "episode_id": episode, "event": event, "pose": self.sim.pose(),
                             "views": views})
         return ident
@@ -77,17 +92,80 @@ class Recorder:
                 options[f"{angle:+d}"] = limit
         return options
 
+    def exploration_context(self, options):
+        """Prioritize reachable unknown boundaries, not imagined free cells."""
+        current=self.sim.pose()["position"]
+        level=self.grid.key(current)[1]
+        known={p for p,v in self.grid.cells.items() if p[1]==level and v<0} | {
+            p for p in self.grid.traversed if p[1]==level}
+        occupied={p for p,v in self.grid.cells.items() if p[1]==level and v>0 and p not in self.grid.traversed}
+        start=self.grid.key(current)
+        def neighbors(p):
+            x,y,z=p
+            return ((x-1,y,z),(x+1,y,z),(x,y,z-1),(x,y,z+1))
+        costs={start:0}; queue=deque([start])
+        while queue:
+            p=queue.popleft()
+            for q in neighbors(p):
+                if q in known and q not in costs and q not in occupied:
+                    costs[q]=costs[p]+1; queue.append(q)
+        frontier={p for p in costs if any(q not in known and q not in occupied for q in neighbors(p))}
+        frontier_cost={p:0 for p in frontier}; pending=deque(frontier)
+        while pending:
+            p=pending.popleft()
+            for q in neighbors(p):
+                if q in costs and q not in frontier_cost:
+                    frontier_cost[q]=frontier_cost[p]+1;pending.append(q)
+        # Avoid giving high frontier score to perspective gaps without a reachable approach.
+        yaw=yaw_from_forward(self.sim.forward())
+        rows=[]
+        for orientation,limit in options.items():
+            angle=int(orientation)
+            for count in sorted({1,min(limit,3),limit}):
+                target=(np.asarray(current)+heading_vector(yaw+angle)*.25*count).tolist()
+                p=self.grid.key(target)
+                x,y,z=p
+                nearby={(x+dx,y,z+dz) for dx in range(-5,6) for dz in range(-5,6) if dx*dx+dz*dz<=25}
+                gain=len(nearby-known-occupied)
+                distance=frontier_cost.get(p)
+                rows.append({"yaw":angle,"steps":count,"frontier_gain_estimate":gain,
+                             "visited_endpoint_count":self.visits[p],"frontier_distance_cells":distance})
+        rows.sort(key=lambda r:(r["visited_endpoint_count"]>0,-r["frontier_gain_estimate"],
+                                r["frontier_distance_cells"] if r["frontier_distance_cells"] is not None else 10**9))
+        return {"known_free_cells":len(known),"occupied_cells":len(occupied),
+                "reachable_observed_frontier_cells":len(frontier),"candidates":rows}
+
+    def coverage(self, start):
+        floors=self.fusion.finalize()
+        if len(floors)!=1:
+            return {"ready":False,"reason":"single-floor validation unavailable"}
+        _,audit=verified_floor(floors[0],self.sim.pathfinder,start,mode="observed_verified",
+            radius=self.cfg["sensors"]["radius_m"],required_coverage=self.cfg["mapping"].get("required_coverage",1.0))
+        return audit
+
+    def scan_options(self):
+        p=self.sim.pose()["position"]
+        yaw=round(yaw_from_forward(self.sim.forward())/15)*15
+        return [a for a in (15,-15,45,-45,90,-90) if not self.scans[(self.grid.key(p),(yaw+a)%360)]]
+
     def execute(self, angle, count, task_id, obs):
         start = self.sim.pose()["position"]
         forward = self.sim.forward()
         target_direction = heading_vector(yaw_from_forward(forward) + angle)
         turn = signed_turn(forward, target_direction)
-        for _ in range(round(abs(turn) / 15)):
+        for _ in range(round(abs(turn) / MOVES["turn_left"])):
+            if len(self.sim.steps)-1>=self.cfg["execution"]["max_actions"]:
+                return obs,{"moves":0,"failure":"action_budget","start":start,"end":self.sim.pose()["position"]}
             obs = self.sim.step("turn_left" if turn > 0 else "turn_right")
         self.integrate(obs)
+        if count==0:
+            self.scans[(self.grid.key(start),round(yaw_from_forward(self.sim.forward())/15)*15%360)]+=1
         advanced = 0
         failure = None
         for _ in range(count):
+            if len(self.sim.steps)-1>=self.cfg["execution"]["max_actions"]:
+                failure="action_budget"
+                break
             before = self.sim.pose()["position"]
             target = (before + self.sim.forward() * .25).tolist()
             if not safe(self.grid, *self.fresh, before, target):
@@ -100,6 +178,7 @@ class Recorder:
                 break
             advanced += 1
             self.grid.traverse(before, after)
+            self.fusion.motion([{"position":before},{"position":after,"action":"move_forward","collided":False}])
             self.integrate(obs)
             if advanced % 3 == 0:
                 self.save(obs, task_id, "forward")
@@ -108,11 +187,18 @@ class Recorder:
 
 
 def preview(path, obs, options, position, instruction):
+    if "views" not in obs:
+        picture=Image.fromarray(obs["rgb"]).resize((440,440),Image.Resampling.NEAREST)
+        canvas=Image.new("RGB",(680,510),"#141820");canvas.paste(picture,(120,0))
+        draw=ImageDraw.Draw(canvas);draw.text((5,445),"FRONT ONLY | 0.25 m steps: "+str(options),fill="white")
+        draw.text((5,464),str([round(p,2) for p in position])+" "+instruction[:95],fill="white")
+        draw.text((5,484),instruction[95:200],fill="white");canvas.save(path);return
     canvas = Image.new("RGB", (880, 735), "#141820")
     draw = ImageDraw.Draw(canvas)
     for i, (name, item) in enumerate(panorama(obs).items()):
         x, y = i % 2 * 440, i // 2 * 330
-        canvas.paste(Image.fromarray(item["rgb"]).resize((440, 330)), (x, y))
+        picture=Image.fromarray(item["rgb"]); picture.thumbnail((440,330))
+        canvas.paste(picture,(x+(440-picture.width)//2,y+(330-picture.height)//2))
         draw.rectangle((x, y, x+91, y+17), fill="#101820")
         draw.text((x+3, y+2), name.upper(), fill="white")
     draw.text((8, 666), "Steps (0.25m) by relative yaw (+ left): " + str(options), fill="white")
@@ -121,68 +207,197 @@ def preview(path, obs, options, position, instruction):
     canvas.save(path)
 
 
+def observed_map_preview(rec, path):
+    """Use only acquired live sensor evidence; never render reference-only cells."""
+    at=rec.grid.key(rec.sim.pose()["position"]); y=at[1]
+    cells={p:v for p,v in rec.grid.cells.items() if p[1]==y}
+    cells.update({p:-5 for p in rec.grid.traversed if p[1]==y})
+    cells.setdefault(at,-5)
+    lo=min(p[0] for p in cells)-3,min(p[2] for p in cells)-3
+    hi=max(p[0] for p in cells)+4,max(p[2] for p in cells)+4
+    scale=max(2,min(9,800//max(hi[0]-lo[0],hi[1]-lo[1])))
+    image=Image.new("RGB",((hi[0]-lo[0])*scale,(hi[1]-lo[1])*scale+28),"#d8dce3")
+    draw=ImageDraw.Draw(image)
+    for (x,_,z),v in cells.items():
+        a,b=(x-lo[0])*scale,(z-lo[1])*scale
+        color="#70bba2" if v<0 else "#39424b" if v>0 else "#d8dce3"
+        if rec.visits[(x,y,z)]: color="#3286ab"
+        draw.rectangle((a,b,a+scale-1,b+scale-1),fill=color)
+    a,b=(at[0]-lo[0]+.5)*scale,(at[2]-lo[1]+.5)*scale
+    draw.ellipse((a-4,b-4,a+4,b+4),fill="#d52b31")
+    fx,_,fz=rec.sim.forward();draw.line((a,b,a+fx*scale*4,b+fz*scale*4),fill="#b82024",width=2)
+    draw.text((2,image.height-22),"green=observed free; dark=hit; gray=unknown; blue=visited; red=current",fill="#17212a")
+    image.save(path,quality=90)
+
+
+def restore(rec):
+    rec.frames=read_json(rec.root/"frames.json")
+    rec.traces=read_traces(rec.root/"teacher_trajectories.jsonl")
+    for frame in rec.frames:
+        pose=frame["pose"]["position"]
+        rec.visits[rec.grid.key(pose)]+=1
+        rec.fusion.floor(pose[1])["walk"].update(rec.fusion.cells(np.asarray([pose])))
+        for item in frame["views"].values():
+            depth=load_depth(relpath(rec.root,item["depth"]))
+            rec.grid.observe(depth,item["camera"],pose,rec.cfg["mapping"]["max_depth_m"])
+            rec.fusion.observe(depth,item["camera"],pose)
+    for t in rec.traces:
+        rec.fusion.motion(t["steps"])
+        for a,b in zip(t["steps"],t["steps"][1:]):
+            if b.get("action")=="move_forward" and not b.get("collided"):
+                rec.grid.traverse(a["position"],b["position"])
+
+
 def collect(args, cfg):
-    root = Path(args.output).resolve()
+    root=Path(args.output).resolve()
     with locked(root):
-        if (root / "capture.json").exists():
-            raise ValueError("this acquisition directory already contains a capture")
-        split = select(cfg)
-        write_json(root / "split.json", split)
-        write_json(root / "config.json", cfg)
-        with Habitat(scene(cfg).path, cfg["seed"], cfg["gpu"], sensors=cfg["sensors"]) as sim:
-            rec = Recorder(root, sim, cfg)
-            serial = 0
-            for task in split["mapping"]:
-                ident = task["id"]
-                obs = sim.reset(task["start"], task["rotation"])
-                rec.grid.traverse(task["start"], task["start"])
+        mapping=cfg["mapping"]
+        active=mapping.get("geometry_mode","sensor_legacy")!="sensor_legacy"
+        existing=(root/"capture.json").exists()
+        if args.resume:
+            if not existing or not active or read_json(root/"config.json")!=cfg:
+                raise ValueError("resume requires an existing capture and identical active mapping config")
+            split=read_json(root/"split.json")
+        else:
+            if existing:
+                raise ValueError("capture already exists; use --resume for additional exploration")
+            split=select(cfg)
+            write_json(root/"split.json",split)
+            write_json(root/"config.json",cfg)
+        revisit=[]
+        if args.revisit:
+            if not args.resume:
+                raise ValueError("--revisit requires --resume")
+            revisit=read_json(args.revisit)["revisit_requests"]
+        sensors={**cfg["sensors"],"panoramic":mapping.get("capture_panoramic",cfg["sensors"].get("panoramic",False))}
+        teacher_cfg={**cfg["teacher"]}
+        if args.teacher_max_calls is not None:
+            if args.teacher_max_calls<=0:
+                raise ValueError("teacher budget must be positive")
+            teacher_cfg["max_calls_total"]=args.teacher_max_calls
+        teacher=MappingTeacher("gpt",teacher_cfg,root) if args.teacher=="gpt" else None
+        write_json(root/"mapping_prompt.json",{"system":MAPPING_PROMPT,"capture_sensors":sensors,
+                   "geometry_validation":"offline mapping-only reference; never included in GPT request"})
+        assets=scene(cfg); asset_identity=assets.identity()
+        if args.resume and read_json(root/"capture.json")["scene_identity"]!=asset_identity:
+            raise ValueError("cannot resume with different scene assets")
+        with Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=sensors) as sim:
+            rec=Recorder(root,sim,cfg)
+            coverage=[]; serial=0
+            if args.resume:
+                restore(rec)
+                coverage=read_json(root/"coverage_progress.json") if (root/"coverage_progress.json").exists() else []
+                serial=max((int(p.stem.split("-")[-1]) for p in root.glob("action-*.json")),default=0)
+            initial=split["mapping"][0]["start"]
+            if args.resume:
+                tasks=[next(t for t in split["mapping"] if t["id"]==rec.traces[-1]["episode_id"])]
+            else:
+                tasks=split["mapping"]
+
+            def checkpoint():
+                write_jsonl(root/"teacher_trajectories.jsonl",rec.traces)
+                write_json(root/"frames.json",rec.frames)
+                write_json(root/"capture.json",{"scene":cfg["scene"],"scene_identity":asset_identity,
+                    "teacher":"GPT mapping Teacher" if teacher else "interactive Codex visual decisions",
+                    "tasks":len(rec.traces),"frames":len(rec.frames),"views":sum(len(f["views"]) for f in rec.frames),
+                    "mapping_geometry_validation":mapping.get("geometry_mode","sensor_legacy"),
+                    "teacher_call_budget":teacher_cfg["max_calls_total"] if teacher else None,
+                    "mapping_coverage_ready":coverage[-1]["ready"] if coverage else None})
+
+            for task in tasks:
+                ident=task["id"]
+                prior=rec.traces[-1] if args.resume else None
+                base_steps=prior["steps"][:] if prior else []
+                pose=base_steps[-1] if base_steps else {"position":task["start"],"rotation_xyzw":task["rotation"]}
+                if active and sim.pathfinder.get_island(np.asarray(pose["position"],dtype=np.float32))!=sim.pathfinder.get_island(np.asarray(initial,dtype=np.float32)):
+                    raise ValueError("selected mapping episode starts on a different physical island")
+                obs=sim.reset(pose["position"],pose["rotation_xyzw"])
+                rec.grid.traverse(pose["position"],pose["position"])
                 rec.integrate(obs)
-                decisions = []
-                terminal = "decision_budget"
-                for _ in range(args.max_decisions):
-                    serial += 1
-                    frame = rec.save(obs, ident, "decision")
-                    options = rec.options()
-                    image = root / f"view-{serial:03}.jpg"
-                    preview(image, obs, options, sim.pose()["position"], task["instruction"])
-                    write_json(root / "request.json", {
-                        "seq": serial, "task": ident, "instruction": task["instruction"], "frame": frame,
-                        "mosaic": image.name, "pose": sim.pose(), "max_forward_steps_by_yaw": options,
-                        "prior": [d["choice"] for d in decisions[-4:]]})
-                    print(f"Decision {serial} task {ident}: {options}", flush=True)
-                    command = root / f"action-{serial:03}.json"
-                    while not command.is_file():
-                        sleep(.15)
-                    choice = read_json(command)
-                    note = {"frame": frame, "choice": choice}
-                    decisions.append(note)
-                    if choice.get("stop"):
-                        terminal = "teacher_stop"
+                decisions=prior["decisions"] if prior else []
+                terminal=prior["terminal"] if prior else "decision_budget"
+                task_end=prior["task_end_step"] if prior else None
+                task_budget=args.max_decisions if args.max_decisions is not None else (cfg["execution"]["max_actions"] if active else 14)
+                phases=[] if prior else [("TASK",task_budget)]
+                if active: phases.append(("EXPLORE",mapping.get("exploration_decisions",80)))
+                error=None
+                for phase,budget in phases:
+                    # Only a coverage pass/fail flag controls early stopping; no reference coordinates enter GPT.
+                    if phase=="EXPLORE" and not revisit and rec.coverage(initial)["ready"]:
                         break
-                    if choice.get("end"):
-                        terminal = "teacher_unresolved"
-                        break
-                    angle, count = choice["yaw"], choice["steps"]
-                    if type(angle) != int or type(count) != int or not 1 <= count <= options.get(f"{angle:+d}", 0):
-                        raise ValueError(f"unsafe or invalid selection at decision {serial}")
-                    obs, motion = rec.execute(angle, count, ident, obs)
-                    note["motion"] = motion
-                rec.traces.append({"episode_id": ident, "instruction": task["instruction"], "terminal": terminal,
-                                   "decisions": decisions, "steps": sim.steps})
-                write_jsonl(root / "teacher_trajectories.jsonl", rec.traces)
-                write_json(root / "frames.json", rec.frames)
-                print(f"Completed {ident}: {terminal} ({len(sim.steps)-1} actions)", flush=True)
-        write_json(root / "capture.json", {"scene": cfg["scene"], "scene_identity": scene(cfg).identity(),
-                                          "teacher": "interactive Codex visual decisions", "tasks":len(rec.traces),
-                                          "frames":len(rec.frames), "views":sum(len(f["views"]) for f in rec.frames)})
+                    for index in range(budget):
+                        if len(sim.steps)-1>=cfg["execution"]["max_actions"]:
+                            break
+                        serial+=1
+                        frame=rec.save(obs,ident,"decision")
+                        options=rec.options()
+                        image=root/f"view-{serial:03}.jpg"; grid_image=root/f"grid-{serial:03}.jpg"
+                        preview(image,obs,options,sim.pose()["position"],task["instruction"] if phase=="TASK" else
+                                "EXPLORE: cover connected unknown frontiers; do not change the task outcome.")
+                        observed_map_preview(rec,grid_image)
+                        request={"seq":serial,"task":ident,"instruction":task["instruction"] if phase=="TASK" else None,
+                                 "phase":phase,"frame":frame,"mosaic":image.name,"observed_map":grid_image.name,"pose":sim.pose(),
+                                 "views":list(panorama(obs)),"max_forward_steps_by_yaw":options,
+                                 "scan_yaws":rec.scan_options() if active else [],"prior":[d["choice"] for d in decisions[-6:]],
+                                 "mapping_context":rec.exploration_context(options),"revisit_requests":revisit}
+                        write_json(root/"request.json",{**request,"teacher_system":MAPPING_PROMPT})
+                        print(f"Decision {serial} {phase} task {ident}: {options}",flush=True)
+                        command=root/f"action-{serial:03}.json"
+                        try:
+                            if teacher:
+                                choice=validate_action(teacher.json_request(MAPPING_PROMPT,request,[image,grid_image]),request)
+                                write_json(command,choice)
+                            else:
+                                while not command.is_file(): sleep(.15)
+                                choice=validate_action(read_json(command),request)
+                        except (TeacherError,ValueError,OSError,KeyError,TypeError) as exc:
+                            # Preserve expensive real observations if an API/budget/schema error interrupts exploration.
+                            error=exc
+                            if phase=="TASK": terminal="teacher_unresolved"
+                            break
+                        note={"frame":frame,"choice":choice,"phase":phase};decisions.append(note)
+                        if choice.get("stop") or choice.get("end"):
+                            if phase=="TASK": terminal="teacher_stop" if choice.get("stop") else "teacher_unresolved"
+                            break
+                        obs,motion=rec.execute(choice["yaw"],choice["steps"],ident,obs)
+                        note["motion"]=motion
+                        if phase=="EXPLORE" and not revisit and (index+1)%10==0:
+                            rec.save(obs,ident,"coverage_checkpoint")
+                            if rec.coverage(initial)["ready"]:
+                                break
+                    if phase=="TASK": task_end=len(sim.steps)-1
+                    rec.save(obs,ident,"phase_end")
+                    if error is not None: break
+                trace={"episode_id":ident,"instruction":task["instruction"],"terminal":terminal,
+                       "task_end_step":task_end,"decisions":decisions,
+                       "steps":base_steps+sim.steps[1:] if prior else sim.steps,
+                       "exploration_sessions":(prior.get("exploration_sessions",1)+1) if prior else int(active)}
+                if prior: rec.traces[-1]=trace
+                else: rec.traces.append(trace)
+                checkpoint()
+                if error is not None:
+                    raise error
+                if active:
+                    audit=rec.coverage(initial);coverage.append({"tasks":len(rec.traces),**audit})
+                    write_json(root/"coverage_progress.json",coverage)
+                    print(f"Coverage after {len(rec.traces)} tasks: {audit.get('coverage',0):.3f}",flush=True)
+                checkpoint()
+                if active and audit["ready"] and len(rec.traces)>=mapping.get("min_mapping_tasks",1): break
+                print(f"Completed {ident}: {terminal} ({len(sim.steps)-1} capture actions)",flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="configs/v2.json")
     parser.add_argument("--output", required=True)
-    parser.add_argument("--max-decisions", type=int, default=14)
+    parser.add_argument("--max-decisions", type=int, help="mapping task decision cap; official profile defaults to action budget")
+    parser.add_argument("--teacher",choices=["interactive","gpt"],default="interactive")
+    parser.add_argument("--teacher-max-calls",type=int,help="explicit total GPT-call cap, including existing ledger when resuming")
+    parser.add_argument("--resume",action="store_true",help="continue exploring from last actual pose, without consuming another task")
+    parser.add_argument("--revisit",help="whole-map review_status.json with known node revisits")
     args = parser.parse_args()
+    if args.max_decisions is not None and args.max_decisions<=0:
+        parser.error("--max-decisions must be positive")
     collect(args, read_json(args.config))
 
 

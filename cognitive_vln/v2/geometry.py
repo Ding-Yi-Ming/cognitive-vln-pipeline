@@ -43,7 +43,7 @@ class Fusion:
         origin = np.asarray(camera["position"])
         relative = points - origin
         body = points[:, 1] - floor["y"]
-        returned = raw <= self.max_depth
+        returned = raw < self.max_depth
         hit = self.cells(points[returned & (body >= .13) & (body <= 1.55)])
         ground = self.cells(points[returned & (np.abs(body) <= .105)])
         planar = np.linalg.norm(relative[:, [0, 2]], axis=1)
@@ -99,16 +99,20 @@ class Fusion:
 
 
 class Floor:
-    def __init__(self, ident, y, cell, origin, free, occupied, clearance, nav):
+    def __init__(self, ident, y, cell, origin, free, occupied, clearance, nav, *, heights=None, links=None, offsets=None):
         self.id, self.y, self.cell, self.origin = ident, y, cell, np.array(origin)
         self.free, self.occupied, self.clearance, self.nav = free, occupied, clearance, nav
+        self.heights, self.links, self.reference = heights, links, None
+        self.offsets=offsets
 
     def index(self, xyz):
         return tuple(np.floor(np.asarray(xyz)[[0, 2]] / self.cell).astype(int) - self.origin)
 
     def xyz(self, cell):
         x, z = (np.asarray(cell) + self.origin + .5)*self.cell
-        return [float(x), self.y, float(z)]
+        if self.offsets is not None and self.contains(cell):
+            x,z=np.asarray([x,z])+self.offsets[cell]
+        return [float(x), float(self.heights[cell]) if self.heights is not None and self.contains(cell) else self.y, float(z)]
 
     def contains(self, cell, mask=None):
         x, z = cell
@@ -119,15 +123,28 @@ class Floor:
         x, z = cell
         for dx, dz, cost in NEIGHBORS:
             other = x+dx, z+dz
-            if self.contains(other) and (not dx or not dz or
-                                          self.contains((x+dx, z)) and self.contains((x, z+dz))):
+            if not self.contains(other):
+                continue
+            if self.links is not None:
+                if tuple(sorted((cell,other))) in self.links:
+                    yield other, float(np.linalg.norm(np.subtract(self.xyz(cell),self.xyz(other))))
+            elif not dx or not dz or self.contains((x+dx,z)) and self.contains((x,z+dz)):
                 yield other, cost*self.cell
 
     def dictionary(self):
-        return {"id":self.id, "y_m":self.y, "cell_m":self.cell, "origin_xz_cell":self.origin.tolist(),
+        result = {"id":self.id, "y_m":self.y, "cell_m":self.cell, "origin_xz_cell":self.origin.tolist(),
                 "shape":list(self.free.shape), "free":np.argwhere(self.free).tolist(),
                 "occupied":np.argwhere(self.occupied).tolist(), "traversable":np.argwhere(self.nav).tolist(),
                 "clearance_m":self.clearance.round(4).tolist()}
+        if self.links is not None:
+            result["verified_links"] = [[list(a),list(b)] for a,b in sorted(self.links)]
+        if self.heights is not None:
+            result["heights_m"] = self.heights.round(6).tolist()
+        if self.offsets is not None:
+            result["center_snap_offsets_m"]=self.offsets.round(6).tolist()
+        if self.reference is not None:
+            result["reference"] = self.reference
+        return result
 
     @classmethod
     def load(cls, source):
@@ -137,11 +154,28 @@ class Floor:
             if source[key]:
                 mask[tuple(np.asarray(source[key]).T)] = True
             arrays.append(mask)
-        return cls(source["id"],source["y_m"],source["cell_m"],source["origin_xz_cell"],
-                   arrays[0],arrays[1],np.asarray(source["clearance_m"]),arrays[2])
+        obj = cls(source["id"],source["y_m"],source["cell_m"],source["origin_xz_cell"],
+                   arrays[0],arrays[1],np.asarray(source["clearance_m"]),arrays[2],
+                   heights=np.asarray(source["heights_m"]) if "heights_m" in source else None,
+                   links={tuple(sorted((tuple(a),tuple(b)))) for a,b in source["verified_links"]}
+                         if "verified_links" in source else None,
+                   offsets=np.asarray(source["center_snap_offsets_m"]) if "center_snap_offsets_m" in source else None)
+        obj.reference=source.get("reference")
+        return obj
 
 
 def component_sets(floor):
+    if floor.links is not None:
+        remaining={tuple(p) for p in np.argwhere(floor.nav)}
+        parts=[]
+        while remaining:
+            seed=min(remaining); remaining.remove(seed); pending=[seed]; part=[seed]
+            while pending:
+                for q,_ in floor.neighbors(pending.pop()):
+                    if q in remaining:
+                        remaining.remove(q); pending.append(q); part.append(q)
+            parts.append(np.asarray(part))
+        return parts
     # No diagonal admission without both orthogonal cells, so cardinal components are exact.
     labels, count = label(floor.nav)
     return [np.argwhere(labels == ident) for ident in range(1, count+1)]
@@ -234,7 +268,7 @@ def floor_edges(floor, index):
     for (a,b),(distance,entry,exit_) in sorted(bridges.items()):
         cells = ancestors(entry)[::-1]+ancestors(exit_)
         assert cells[0] == index[a] and cells[-1] == index[b]
-        points = [floor.xyz(p) for p in polyline_cells(cells)]
+        points = [floor.xyz(p) for p in (cells if floor.links is not None else polyline_cells(cells))]
         radius = float(min(floor.clearance[cell] for cell in cells))
         for start,end,path,ordered in ((a,b,points,cells),(b,a,points[::-1],cells[::-1])):
             edges[f"{start}>{end}"] = {"from":start,"to":end,"path":path,
@@ -246,6 +280,9 @@ def floor_edges(floor, index):
 
 def extend_floor(floor, known_free, known_occupied, safety):
     """Return a per-episode floor with current observations in absolute x/z cells."""
+    if floor.reference is not None:
+        # Do not grow the frozen reference-validated navigation domain with unverified live cells.
+        return floor
     observed = known_free | known_occupied
     if not observed:
         return floor

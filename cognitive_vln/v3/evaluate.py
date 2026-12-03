@@ -114,11 +114,14 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config",default="configs/v3.json")
     p.add_argument("--map",required=True)
-    p.add_argument("--baseline",required=True)
+    p.add_argument("--baseline",help="recorded legacy V2 comparison; omit for the new official profile")
     p.add_argument("--output",required=True)
     p.add_argument("--weights", help="Use new Qwen weights for V3 without replaying a V2 baseline")
-    p.add_argument("--modes",nargs="+",choices=["baseline","full","compact"],default=["baseline","compact","full"])
+    p.add_argument("--modes",nargs="+",choices=["baseline","full","compact"],default=None)
     args=p.parse_args()
+    args.modes=args.modes or (["baseline","compact","full"] if args.baseline else ["compact","full"])
+    if "baseline" in args.modes and not args.baseline:
+        p.error("baseline mode requires --baseline")
     if args.weights and "baseline" in args.modes:
         p.error("--weights requires V3-only modes")
     cfg=read_json(args.config)
@@ -128,30 +131,37 @@ def main():
     floors=[Floor.load(row) for row in data["floor_maps"]]
     assets=scene(cfg)
     split=read_json(Path(data["capture_root"])/"split.json")
-    baseline=Path(args.baseline)
-    original=read_json(baseline/"run_config.json")
-    baseline_settings = original["settings"]
-    # The recorded V2 runs used these rank/override controls. They are absent in V3.
-    legacy_rank_settings = {"bypass_exact_motion", "qwen_weight", "logit_clip"}
-    baseline_settings["student"] = {k:v for k,v in baseline_settings["student"].items()
-                                      if k not in legacy_rank_settings}
-    assert {k:v for k,v in cfg.items() if k!="evidence"}==baseline_settings
-    assert split==original["split"] and len(split["evaluation"])==20
-    assert data["source"]["v2_map_sha256"]==original["map_sha256"]
-    assert data["source"]["scene_identity"]==assets.identity()
+    original=None
     old={}
-    if "baseline" in args.modes:
-        old={r["episode_id"]:r for r in read_traces(baseline/"student_trajectories.jsonl")}
+    if len(split["evaluation"])!=cfg["evaluation_tasks"] or data["source"]["scene_identity"]!=assets.identity():
+        raise ValueError("evaluation split or scene differs from frozen map")
+    if args.baseline:
+        baseline=Path(args.baseline)
+        original=read_json(baseline/"run_config.json")
+        baseline_settings=original["settings"]
+        legacy_rank_settings={"bypass_exact_motion","qwen_weight","logit_clip"}
+        baseline_settings["student"]={k:v for k,v in baseline_settings["student"].items() if k not in legacy_rank_settings}
+        assert {k:v for k,v in cfg.items() if k!="evidence"}==baseline_settings
+        assert split==original["split"]
+        assert data["source"]["v2_map_sha256"]==original["map_sha256"]
+        if "baseline" in args.modes:
+            old={r["episode_id"]:r for r in read_traces(baseline/"student_trajectories.jsonl")}
+    else:
+        capture_config=read_json(Path(data["capture_root"])/"config.json")
+        if capture_config["protocol"]!=cfg.get("protocol") or capture_config["sensors"]!=cfg["sensors"]:
+            raise ValueError("evaluation must use the capture's declared official sensor profile")
+        if not (data.get("coverage_audit") or {}).get("ready"):
+            raise ValueError("standalone official evaluation requires a validated frozen map")
     if args.weights:
-        cfg["student"]["weights"] = args.weights
+        cfg["student"]["weights"]=args.weights
     immutable(root/"protocol.json",{"settings":cfg,"source":runtime(),"map_sha256":file_digest(args.map),
-                                    "baseline_map_sha256":original["map_sha256"],"split":split,"radii_m":list(RADII),
-                                    "v3_high_level_selection":"raw_logit_argmax"})
+                                    "baseline_map_sha256":original["map_sha256"] if original else None,"split":split,"radii_m":list(RADII),
+                                    "v3_high_level_selection":"raw_logit_argmax","geometry_mode":data["settings"].get("geometry_mode","sensor_legacy")})
     goals={str(r["episode_id"]):r for r in annotation(cfg["annotation"])["episodes"]}
     references=annotation(cfg["reference"])
     with ModelWorker(cfg["student"]["model_python"],"qwen-rank",cfg["student"]["weights"],root/"worker.log",
                      timeout=180) as worker, Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=cfg["sensors"]) as sim:
-        if args.weights:
+        if args.weights or original is None:
             immutable(root/"model.json", worker.meta)
         else:
             assert worker.meta["file_hashes"]==original["model"]["file_hashes"]

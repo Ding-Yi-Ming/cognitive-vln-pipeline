@@ -129,6 +129,11 @@ class Planner:
             return False
         if any(local.key(p) in self.live_occupied for p in beyond):
             return False
+        if f is not None and f.links is not None:
+            # Never let local-only candidates reinstate a rejected island or an unverified crossing.
+            return line_checked(f,a,b)
+        if any(row.links is not None for row in self.floors):
+            return False
         # Clearance is baked into navigation cells. Depth can fill a short live-only segment.
         return bool(f and line_checked(f,a,b,skip=0 if strict_start else .16)
                     or safe(local,self.live_free,self.live_occupied,a,b))
@@ -140,7 +145,7 @@ class Planner:
 
     def anchor_list(self,p,local):
         return [(d,n) for d,n in self.nearby_nodes(p,self.nodes)[:9] if d<=ANCHOR_SEARCH_M
-                and (d<=.21 or self.steerable(p,self.nodes[n]["position"],local))][:3]
+                and ((d<=.21 and not any(f.links is not None for f in self.floors)) or self.steerable(p,self.nodes[n]["position"],local))][:3]
 
     def add_start_node(self, point, local):
         floor = self.floor(point)
@@ -181,6 +186,8 @@ class Planner:
 
         for edge in links:
             destination = edge["to"]
+            if merged.links is not None and not line_checked(merged,point,edge["path"][0]):
+                continue
             path = [point, *edge["path"]]
             cost = length(path)
             forward = {**edge, "path": path, "length_m": cost}
@@ -210,6 +217,11 @@ class Planner:
                                          "node_position": target, "distance_m": distance}
                 return self.start_attachment
         links = self.add_start_node(point,local)
+        if not links and any(f.links is not None for f in self.floors):
+            self.nodes.pop(TEMPORARY_START,None)
+            self.start_attachment={"kind":"unattached","node":None,"position":point,"links":[],
+                                   "reason":"no verified route to frozen map"}
+            return self.start_attachment
         self.start_attachment = {"kind": "temporary", "node": TEMPORARY_START, "position": point,
                                  "node_position": point, "distance_m": 0., "links": links}
         return self.start_attachment
@@ -296,7 +308,7 @@ class Planner:
                 not current or self.nodes[node]["regions"] != self.nodes[current]["regions"])
             gateway = level == "region_topology" and other_region
             if node not in self.high and node not in self.targets and node not in objective_nodes and not gateway:
-                if level != "fine" or distance > 4.1:
+                if (level != "fine" and self.cfg.get("allow_local_candidates",True)) or distance > 4.1:
                     continue
             route = edge_route(self.edges, parents, node)
             path = route_points(self.edges, route, p)
@@ -338,7 +350,7 @@ class Planner:
 
         short = []
         yaw = yaw_from_forward(forward)
-        for angle in (0, -30, 30, -60, 60, -90, 90, 180):
+        for angle in (0, -30, 30, -60, 60, -90, 90, 180) if self.cfg.get("allow_local_candidates",True) else ():
             for distance in (self.cfg["low_step_m"], .50, .25):
                 end = (np.asarray(p)+heading_vector(yaw+angle)*distance).tolist()
                 if self.steerable(p, end, local):
@@ -504,8 +516,9 @@ def navigate(sim,task,data,floors,cfg,worker,mode):
     previous_options=set()
     logs=[]
     stopped=False
-    terminal="decision_budget" if ready else "invalid_observation"
-    for index in range(cfg["decision"]["max_decisions"] if ready else 0):
+    unattached=ready and planner.start_attachment["kind"]=="unattached"
+    terminal="start_unattached" if unattached else "decision_budget" if ready else "invalid_observation"
+    for index in range(cfg["decision"]["max_decisions"] if ready and not unattached else 0):
         if not motor.available():
             terminal="action_or_distance_budget"
             break

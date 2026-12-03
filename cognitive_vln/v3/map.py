@@ -12,7 +12,10 @@ from ..io import file_digest, read_json, relpath, write_json
 from ..pipeline.world import length, vector
 from ..v2.build import load_depth, read_traces
 from ..v2.geometry import Floor, edge_route, graph_distances
-from ..v2.semantic import route_points
+from ..v2.semantic import route_points, decision_graph
+from ..v2.coverage import assert_connected_graph
+from ..v2.navigation import line_checked
+from .review import run_review, validate_review
 
 
 def horizontal(a, b):
@@ -60,11 +63,15 @@ class Observations:
         p=self.pose(mark) if isinstance(mark,str) else self.project(mark)
         if p is None or min(abs(p[1]-f.y) for f in self.floors)>.22:
             return None
+        if any(f.links is not None for f in self.floors):
+            f=min(self.floors,key=lambda f:abs(f.y-p[1]))
+            candidates=sorted((dist(p,row["position"]),n) for n,row in self.nodes.items() if row["floor"]==f.id)
+            return next((n for d,n in candidates if d<=maximum and line_checked(f,p,self.nodes[n]["position"])),None)
         return nearest(self.nodes,p,maximum)
 
     def viewpoint(self, ref, location=None):
         p=self.pose(ref)
-        anchor=nearest(self.nodes,p,.95)
+        anchor=self.floor_anchor(ref,.95)
         if not anchor or ":" not in ref:
             return None
         camera=self.panel(ref)["camera"]
@@ -291,6 +298,10 @@ def build_geometry_evidence(old, review, capture, traces):
                                            "object":t["connections"][1],"via":eid,"status":"geometry_and_visual_inferred",
                                            "evidence_refs":t["evidence_refs"],"edges":[]}
     result["semantic"]={"regions":regions,"entities":entities,"relations":relations}
+    if result.get("coverage_audit") is not None:
+        # Re-rank geometry nodes after the final reviewer supplies portals and semantic approach positions.
+        result["decision_graph"]=decision_graph(nodes,edges,entities,lambda route,points: route_evidence(
+            result,points,[edges[route[0]]["from"],*[edges[e]["to"] for e in route]]))
     high=result["decision_graph"]
     for key,row in high["edges"].items():
         route=row["geometry_edges"]
@@ -316,22 +327,63 @@ def summarize(data):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--map",required=True)
-    p.add_argument("--review",default="configs/v3-teacher-evidence.json")
+    p.add_argument("--review",help="evidence-grounded review JSON (legacy default is the original scene-specific review)")
+    p.add_argument("--review-mode",choices=["file","gpt"],default="file")
+    p.add_argument("--config",default="configs/v3.json")
     p.add_argument("--output",required=True)
     args=p.parse_args()
     old=read_json(args.map)
     capture=Path(old["capture_root"])
-    review=read_json(args.review)
-    assert review["scene"]==old["source"]["scene"]
     traces=read_traces(capture/"teacher_trajectories.jsonl")
-    assert len(traces)==5 and sum(len(r["views"]) for r in old["frames"].values())==232
-    result=build_geometry_evidence(old,review,capture,traces)
-    result["source"].update(v2_map_sha256=file_digest(args.map),review_sha256=file_digest(args.review),
-                            teacher_trace_sha256=file_digest(capture/"teacher_trajectories.jsonl"))
     dest=Path(args.output)
     dest.mkdir(parents=True,exist_ok=True)
     if (dest/"map.json").exists():
         raise FileExistsError(dest/"map.json")
+    verified=old.get("coverage_audit") is not None
+    if verified:
+        if not old["coverage_audit"]["ready"]:
+            raise ValueError("geometry has not passed the coverage gate")
+        for key, filename in (("frames_sha256","frames.json"),("teacher_trace_sha256","teacher_trajectories.jsonl")):
+            if old["source"].get(key)!=file_digest(capture/filename):
+                raise ValueError("capture changed after geometry freeze; rebuild geometry before review")
+    if args.review_mode=="gpt":
+        if args.review:
+            p.error("--review-mode gpt cannot be combined with --review")
+        review=run_review(old,capture,traces,dest/"gpt_review",read_json(args.config))
+        review_path=dest/"gpt_review"/"review.json"
+        write_json(review_path,review)
+    else:
+        if verified and not args.review:
+            p.error("verified map needs --review-mode gpt or an explicit evidence review")
+        review_path=Path(args.review or "configs/v3-teacher-evidence.json")
+        review=read_json(review_path)
+        if verified:
+            validate_review(review,old,traces)
+        elif not args.review:
+            assert len(traces)==5 and sum(len(r["views"]) for r in old["frames"].values())==232
+    if review["scene"]!=old["source"]["scene"]:
+        raise ValueError("review scene differs from capture")
+    result=build_geometry_evidence(old,review,capture,traces)
+    if verified:
+        assert_connected_graph(result["geometry"]["nodes"],result["geometry"]["edges"],result["decision_graph"])
+        requests=list(review["revisit_requests"])
+        for n,r in result["geometry"]["nodes"].items():
+            if not r["regions"]:
+                requests.append({"node":n,"reason":"no observed room or passage anchors assigned this node","evidence_refs":[]})
+        for r in requests:
+            r["position"]=result["geometry"]["nodes"][r["node"]]["position"]
+        write_json(dest/"review_status.json",{"ready":not requests,"revisit_requests":requests,
+                   "geometry_mode":old["coverage_audit"]["geometry_mode"],
+                   "unobserved_reference_cells":old["coverage_audit"]["missing_observation_cells"]})
+        if requests:
+            raise ValueError("whole-map review unresolved: revisit requested nodes; no final map written")
+        if args.review_mode=="gpt":
+            for e in result["semantic"]["entities"].values():
+                if e["source"]=="codex_review_and_sensor_depth":
+                    e["source"]="gpt_review_and_sensor_depth"
+    result["source"].update(v2_map_sha256=file_digest(args.map),review_sha256=file_digest(review_path),
+                            teacher_trace_sha256=file_digest(capture/"teacher_trajectories.jsonl"),
+                            whole_map_review_mode=args.review_mode)
     write_json(dest/"map.json",result)
     write_json(dest/"construction.json",summarize(result))
 

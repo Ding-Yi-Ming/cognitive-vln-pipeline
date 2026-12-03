@@ -42,6 +42,9 @@ def motion_labels():
 
 def panorama(observation, destination):
     """Compose the current four camera views without adding semantic annotations."""
+    if "views" not in observation:
+        Image.fromarray(observation["rgb"]).save(destination,quality=92)
+        return
     width, height = 320, 240
     image = Image.new("RGB", (width*2, height*2))
     draw = ImageDraw.Draw(image)
@@ -54,11 +57,13 @@ def panorama(observation, destination):
     image.save(destination, quality=92)
 
 
-def command_request(instruction, history, image, labels):
+def command_request(instruction, history, image, labels, panoramic=True):
     observations = json.dumps(history, ensure_ascii=False, separators=(",", ":"))
     choices = "\n".join(f"{code}. {action}" for code, action in labels.items())
-    prompt = ("The image shows FRONT (upper left), LEFT (upper right), BACK (lower left), "
-              "and RIGHT (lower right), relative to the robot's current facing direction.\n"
+    view = ("The image shows FRONT (upper left), LEFT (upper right), BACK (lower left), "
+              "and RIGHT (lower right), relative to the robot's current facing direction.\n" if panoramic else
+              "The image shows only the robot's current forward RGB camera. Turn to look elsewhere.\n")
+    prompt = (view +
               f"Instruction: {instruction}\n"
               f"Actual previous actions: {observations}\n"
               f"Available actions:\n{choices}\nBest letter:")
@@ -106,7 +111,7 @@ def navigate(sim, task, worker, limits, decisions_limit, images):
             break
         image = images/f"{index:02d}.jpg"
         panorama(observation, image)
-        request = command_request(task.instruction, history, image, labels)
+        request = command_request(task.instruction, history, image, labels, "views" in observation)
         scoring = worker.call(request)
         scores = scoring["scores"]
         if set(scores) != set(labels) or not all(map(isfinite, scores.values())):
@@ -177,7 +182,7 @@ def main():
     protocol = {"source": runtime(), "scene": assets.identity(), "split_sha256": file_digest(args.split),
                 "annotation_sha256": file_digest(cfg["annotation"]), "reference_sha256": file_digest(cfg["reference"]),
                 "episode_ids": [r["id"] for r in tasks], "thresholds_m": [3., .75], "sensor": cfg["sensors"],
-                "online_observation": "current labeled RGB panorama and executed egocentric action history",
+                "online_observation": ("current labeled RGB panorama" if cfg["sensors"].get("panoramic") else "current front RGB")+" and executed egocentric action history",
                 "limits": {**limits, "max_decisions": decision_limit}, "model_choice": "argmax of action letter logits",
                 "moves": motion_labels(), "system": SYSTEM}
     root.mkdir(parents=True, exist_ok=True)

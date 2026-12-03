@@ -118,7 +118,7 @@ def main():
             teacher=[]
             for r in read_traces(cap/"teacher_trajectories.jsonl"):
                 ident=r["episode_id"]
-                run={"steps":r["steps"],"stopped":r["terminal"]=="teacher_stop","decisions":[],
+                run={"steps":r["steps"][:r.get("task_end_step",len(r["steps"])-1)+1],"stopped":r["terminal"]=="teacher_stop","decisions":[],
                      "terminal":r["terminal"],"replans_after_failure":0}
                 metrics=score_episode(sim,official[ident],references[ident]["locations"],cfg["success_distance_m"],run,r)
                 teacher.append({"episode_id":ident,"terminal":r["terminal"],**metrics})

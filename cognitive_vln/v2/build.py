@@ -14,6 +14,7 @@ from ..pipeline.cli import locked
 from ..pipeline.world import World
 from ..worker import ModelWorker
 from .geometry import Floor, Fusion, component_sets, geometry
+from .coverage import assert_connected_graph, open_pathfinder, verified_floor
 from .semantic import bind, decision_graph
 
 
@@ -89,8 +90,9 @@ def build(args,cfg):
         meta,raw=read_json(capture/"capture.json"),read_json(capture/"frames.json")
     frames={r["id"]:r for r in raw}
     traces=read_traces(capture/"teacher_trajectories.jsonl")
-    if not args.legacy and (meta["tasks"]!=5 or len(traces)!=5 or len({t["episode_id"] for t in traces})!=5):
-        raise ValueError("formal V2 requires exactly five completed capture records for this scene")
+    if not args.legacy and (meta["tasks"]!=len(traces) or not 1<=len(traces)<=cfg["mapping_tasks"]
+                            or len({t["episode_id"] for t in traces})!=len(traces)):
+        raise ValueError("capture count and mapping task budget disagree")
     start=perf_counter()
     with locked(root), ExitStack() as stack:
         if (root/"map.json").exists():
@@ -107,6 +109,8 @@ def build(args,cfg):
         errors=[]
         for index,(ident,frame) in enumerate(frames.items()):
             pose=frame["pose"]["position"]
+            if mapping.get("geometry_mode","sensor_legacy")!="sensor_legacy":
+                fusion.floor(pose[1])["walk"].update(fusion.cells(np.asarray([pose])))
             for view,record in frame["views"].items():
                 depth=load_depth(relpath(capture,record["depth"]))
                 fusion.observe(depth,record["camera"],pose)
@@ -121,17 +125,40 @@ def build(args,cfg):
         for trace in traces:
             fusion.motion(trace["steps"])
         floors=fusion.finalize()
+        mode=getattr(args,"geometry_mode",None) or mapping.get("geometry_mode","sensor_legacy")
+        validation=None
+        if mode != "sensor_legacy":
+            from ..pipeline.cli import scene
+            asset=scene(cfg)
+            if meta["scene_identity"]!=asset.identity():
+                raise ValueError("capture and reference navmesh identity differ")
+            if len(floors)!=1:
+                raise ValueError("official single-floor validation requires one observed floor; multi-floor links need separate support")
+            pf=open_pathfinder(asset.navmesh)
+            floor,validation=verified_floor(floors[0],pf,traces[0]["steps"][0]["position"],mode=mode,
+                                            radius=cfg["sensors"]["radius_m"],
+                                            required_coverage=mapping.get("required_coverage",1.0))
+            write_json(root/"coverage_audit.json",validation)
+            if not validation["ready"]:
+                raise ValueError("map not complete or physically connected: inspect coverage_audit.json and collect additional observations; no frozen map written")
+            floors=[floor]
         nodes,edges=geometry(floors)
         if not nodes:
             raise ValueError("observations yielded no clearance-checked traversable cells")
         rooms,entities,relations=bind(nodes,edges,frames,traces,semantic.entities,advanced=not args.legacy)
         high=decision_graph(nodes,edges,entities)
         audit=topology_audit(floors,nodes,edges)
+        if validation is not None:
+            assert_connected_graph(nodes,edges,high)
+        if validation is not None:
+            meta={**meta,"frames_sha256":file_digest(capture/"frames.json"),
+                  "teacher_trace_sha256":file_digest(capture/"teacher_trajectories.jsonl")}
         out={"schema_version":2,"source":meta,"capture_root":str(capture),
              "floor_maps":[f.dictionary() for f in floors],"geometry":{"nodes":nodes,"edges":edges},
              "decision_graph":high,"semantic":{"regions":rooms,"entities":entities,"relations":relations},
              "frames":frames,"settings":{"cell_m":fusion.cell,"robot_clearance_m":fusion.safety,
-                                         "regular_spacing_m":.85,"narrow_spacing_m":.55}}
+                                         "regular_spacing_m":.85,"narrow_spacing_m":.55,"geometry_mode":mode},
+             "coverage_audit":validation}
         write_json(root/"map.json",out)
         stats={"source":meta,"rebuild_only":args.legacy,"floors":audit,"nodes":len(nodes),"directed_edges":len(edges),
                "high_nodes":len(high["nodes"]),"high_directed_edges":len(high["edges"]),
@@ -156,6 +183,8 @@ def main():
     parser.add_argument("--output",required=True)
     parser.add_argument("--legacy",action="store_true")
     parser.add_argument("--no-detector",action="store_true")
+    parser.add_argument("--geometry-mode",choices=["sensor_legacy","observed_verified","oracle_reference"],
+                        help="explicit geometry provenance; official reference is diagnostic only")
     args=parser.parse_args()
     build(args,read_json(args.config))
 

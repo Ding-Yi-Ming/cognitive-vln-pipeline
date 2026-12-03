@@ -105,7 +105,7 @@ class Grid:
         stop = camera_points(u[valid], v[valid], values, camera)
         origin = np.asarray(camera["position"])
         delta = stop - origin
-        obstacle = (raw[valid] <= max_range) & (stop[:, 1] - foot[1] > .15) & (stop[:, 1] - foot[1] < 1.52)
+        obstacle = (raw[valid] < max_range) & (stop[:, 1] - foot[1] > .15) & (stop[:, 1] - foot[1] < 1.52)
         obstacles = stop[obstacle].copy()
         obstacles[:, 1] = foot[1]
         occupied = set(map(tuple, self.keys(obstacles)))

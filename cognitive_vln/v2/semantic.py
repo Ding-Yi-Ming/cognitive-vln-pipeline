@@ -259,7 +259,7 @@ def route_events(nodes, edges, entities, route, path):
     return sorted(out,key=lambda row:row["s_m"])
 
 
-def decision_graph(nodes, edges, entities):
+def decision_graph(nodes, edges, entities, events_builder=None):
     important = set()
     remaining=set(nodes)
     while remaining:
@@ -307,7 +307,7 @@ def decision_graph(nodes, edges, entities):
         reverse=[f"{edges[key]['to']}>{edges[key]['from']}" for key in reversed(tail)]
         route=[*edge_route(edges,parents,a),bridge,*reverse]
         points=route_points(edges,route)
-        events=route_events(nodes,edges,entities,route,points)
+        events=(events_builder(route,points) if events_builder else route_events(nodes,edges,entities,route,points))
         high_edges[f"{start}>{end}"]={"from":start,"to":end,"geometry_edges":route,
             "length_m":cost,"from_regions":nodes[start]["regions"],"to_regions":nodes[end]["regions"],
             "clearance_m":min(edges[e]["clearance_m"] for e in route),"events":events,

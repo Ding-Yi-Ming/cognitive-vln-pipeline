@@ -49,7 +49,7 @@ class Habitat:
         sim.scene_id = str(self.assets.path)
         sim.gpu_device_id = gpu
         sim.enable_physics = False
-        sim.allow_sliding = False
+        sim.allow_sliding = (sensors or {}).get("allow_sliding", False)
         sim.load_semantic_mesh = False
         if self.assets.dataset:
             sim.scene_dataset_config_file = str(self.assets.dataset)
@@ -70,6 +70,8 @@ class Habitat:
             dimensions[name] = (res, res) if isinstance(res, int) else tuple(res)
         self.depth_width, self.depth_height = dimensions["depth"]
         self.depth_focal = self.depth_width / (2 * np.tan(np.radians(hfov) / 2))
+        self.depth_min = settings.get("depth_min_m", 0.)
+        self.depth_max = settings.get("depth_max_m", float("inf"))
         sensor_specs = []
         for view, yaw in self.views.items():
             for name, (width, rows) in dimensions.items():
@@ -83,7 +85,7 @@ class Habitat:
                 spec.orientation = mn.Vector3(0, radians(yaw), 0)
                 sensor_specs.append(spec)
         agent = hs.agent.AgentConfiguration()
-        agent.height = 1.5
+        agent.height = settings.get("agent_height_m", 1.5)
         agent.radius = self.radius
         agent.sensor_specifications = sensor_specs
         agent.action_space = {
@@ -92,10 +94,11 @@ class Habitat:
         }
         self.sim = hs.Simulator(hs.Configuration(sim, [agent]))
         self.pathfinder = self.sim.pathfinder
-        if self.assets.articulated:
+        if settings.get("load_official_navmesh",False) or self.assets.articulated:
             if not self.pathfinder.load_nav_mesh(str(self.assets.navmesh)):
                 self.close()
                 raise RuntimeError(f"Habitat could not load {self.assets.navmesh}")
+        if self.assets.articulated:
             # Navigation uses the authored initial configuration of the furnished apartment.
             for manager in (self.sim.get_rigid_object_manager(), self.sim.get_articulated_object_manager()):
                 for obj in manager.get_objects_by_handle_substring("").values():
@@ -149,13 +152,15 @@ class Habitat:
                 "coordinate_system": "habitat_x_right_y_up_z_back", "depth_units": "m"}
 
     def unpack(self, raw):
-        front = {"rgb": raw["rgb"][..., :3].copy(), "depth": raw["depth"].copy()}
+        def metric_depth(value):
+            return np.clip(value, self.depth_min, self.depth_max).copy()
+        front = {"rgb": raw["rgb"][..., :3].copy(), "depth": metric_depth(raw["depth"])}
         if len(self.views) > 1:
             front["views"] = {"front": dict(front)}
             for view in self.views:
                 if view != "front":
                     front["views"][view] = {"rgb": raw[self.sensor_name("rgb", view)][..., :3].copy(),
-                                            "depth": raw[self.sensor_name("depth", view)].copy()}
+                                            "depth": metric_depth(raw[self.sensor_name("depth", view)])}
         return front
 
     def observe(self):
