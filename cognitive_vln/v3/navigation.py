@@ -19,6 +19,11 @@ from .map import horizontal, nearest, project_on_path, route_evidence
 from .retrieval import decision_input, keywords
 
 
+DEFAULT_START_SNAP_M = .50
+ANCHOR_SEARCH_M = .94
+TEMPORARY_START = "temporary:start"
+
+
 def shares_concept(text, label):
     return bool(keywords(text) & keywords(label))
 
@@ -85,8 +90,15 @@ def record_history(data, steps, result, goal):
 
 class Planner:
     def __init__(self,data,floors,cfg):
-        self.data,self.floors,self.cfg=data,floors,cfg["evidence"]
-        self.nodes,self.edges=data["geometry"]["nodes"],data["geometry"]["edges"]
+        self.floors,self.cfg=floors,cfg["evidence"]
+        geometry = data["geometry"]
+        self.mapped_nodes = geometry["nodes"]
+        self.nodes, self.edges = dict(self.mapped_nodes), dict(geometry["edges"])
+        self.data = {**data, "geometry": {**geometry, "nodes": self.nodes, "edges": self.edges}}
+        self.start_attachment = None
+        self.start_snap_m = self.cfg.get("start_snap_m", DEFAULT_START_SNAP_M)
+        if not isfinite(self.start_snap_m) or self.start_snap_m < 0:
+            raise ValueError("start_snap_m must be a finite nonnegative distance")
         self.entities=data["semantic"]["entities"]
         self.regions=data["semantic"]["regions"]
         self.high=set(data["decision_graph"]["nodes"])
@@ -104,28 +116,62 @@ class Planner:
                 self.adjoining.setdefault(e["threshold"],[]).append(eid)
 
     def floor(self,p):
-        f=min(self.floors,key=lambda row:abs(p[1]-row.y))
-        return f if abs(p[1]-f.y)<.48 else None
+        f=min(self.floors,key=lambda row:abs(p[1]-row.y),default=None)
+        return f if f is not None and abs(p[1]-f.y)<.48 else None
 
-    def steerable(self,a,b,local):
+    def steerable(self,a,b,local,*,strict_start=False):
         if local.key(b) in self.collisions:
             return False
         f=self.floor(a)
         swept=clearance(a,b,self.safety)
-        beyond=[p for p in swept if horizontal(p,a)>.17]
+        beyond=[p for p in swept if horizontal(p,a)>(0 if strict_start else .17)]
         if f and any(f.contains(f.index(p),f.occupied) for p in beyond):
             return False
         if any(local.key(p) in self.live_occupied for p in beyond):
             return False
         # Clearance is baked into navigation cells. Depth can fill a short live-only segment.
-        return bool(f and line_checked(f,a,b,skip=.16) or safe(local,self.live_free,self.live_occupied,a,b))
+        return bool(f and line_checked(f,a,b,skip=0 if strict_start else .16)
+                    or safe(local,self.live_free,self.live_occupied,a,b))
+
+    def nearby_mapped_nodes(self,p):
+        floor = self.floor(p)
+        return sorted((dist(p,row["position"]),n) for n,row in self.mapped_nodes.items()
+                      if floor is not None and row["floor"] == floor.id)
 
     def anchor_list(self,p,local):
-        floor=self.floor(p)
-        if not floor:
-            return []
-        ranked=sorted((dist(p,row["position"]),n) for n,row in self.nodes.items() if row["floor"]==floor.id)
-        return [(d,n) for d,n in ranked[:9] if d<=.94 and (d<=.21 or self.steerable(p,self.nodes[n]["position"],local))][:3]
+        return [(d,n) for d,n in self.nearby_mapped_nodes(p)[:9] if d<=ANCHOR_SEARCH_M
+                and (d<=.21 or self.steerable(p,self.nodes[n]["position"],local))][:3]
+
+    def attach_start(self,p,local):
+        point = list(p)
+        connections = []
+        for distance, node in self.nearby_mapped_nodes(point):
+            if distance > max(self.start_snap_m, ANCHOR_SEARCH_M):
+                break
+            target = self.mapped_nodes[node]["position"]
+            if distance > 1e-6 and not self.steerable(point,target,local,strict_start=True):
+                continue
+            if distance <= self.start_snap_m:
+                self.start_attachment = {"kind": "mapped", "node": node, "position": point,
+                                         "node_position": target, "distance_m": distance}
+                return self.start_attachment
+            connections.append((distance,node))
+            if len(connections) == 3:
+                break
+        floor = self.floor(point)
+        links = []
+        for distance, node in connections:
+            edge = f"{TEMPORARY_START}>{node}"
+            self.edges[edge] = {"from": TEMPORARY_START, "to": node, "length_m": distance,
+                                "path": [point,self.mapped_nodes[node]["position"]],
+                                "status": "verified_start_connector"}
+            links.append(edge)
+        self.nodes[TEMPORARY_START] = {"position": point, "floor": floor.id if floor else None,
+                                       "adjacent": links, "roles": ["temporary_start"],
+                                       "regions": [], "entities": [], "temporary": True}
+        self.start_attachment = {"kind": "temporary", "node": TEMPORARY_START, "position": point,
+                                 "node_position": point, "distance_m": 0., "links": links}
+        return self.start_attachment
 
     def place(self,n):
         row=self.nodes[n]
@@ -195,13 +241,15 @@ class Planner:
         landmarks = [n for n in by_distance if n in self.targets]
         matched = [n for n in by_distance if n in objective_nodes]
         fine = by_distance if level == "fine" else []
+        entry = [self.edges[e]["to"] for e in self.nodes[current]["adjacent"]
+                 if e not in self.blocked] if current == TEMPORARY_START else []
         proposals = {}
         for node in by_distance:
             distance, anchor, parents = goals[node]
             other_region = self.nodes[node]["regions"] and (
                 not current or self.nodes[node]["regions"] != self.nodes[current]["regions"])
             gateway = level == "region_topology" and other_region
-            if node not in self.high and node not in self.targets and node not in objective_nodes and not gateway:
+            if node not in self.high and node not in self.targets and node not in objective_nodes and node not in entry and not gateway:
                 if level != "fine" or distance > 4.1:
                     continue
             route = edge_route(self.edges, parents, node)
@@ -220,18 +268,24 @@ class Planner:
             if route["gateway"]:
                 for region in self.nodes[node]["regions"]:
                     gateways.setdefault(region, node)
-        group_nodes = [list(dict.fromkeys(gateways.values())), topology, matched, landmarks, fine, list(proposals)]
+        group_nodes = [list(dict.fromkeys(gateways.values())), topology, matched, entry, landmarks, fine, list(proposals)]
         return proposals, [[proposals[n] for n in nodes if n in proposals] for nodes in group_nodes]
 
     def options(self, p, forward, local, instruction, history, previous_options):
-        anchors = self.anchor_list(p, local)
+        start = self.start_attachment
+        if start and dist(p,start["position"]) <= .02 and not any(
+                row.get("moved_m",0.) > .02 for row in history["movements"]):
+            anchors = [(dist(p,start["node_position"]),start["node"])]
+        else:
+            anchors = self.anchor_list(p, local)
         current = anchors[0][1] if anchors else None
         goals = {}
         for initial, anchor in anchors:
             costs, parents = graph_distances(self.nodes, self.edges, anchor, self.blocked)
             for n, cost in costs.items():
                 distance = initial + cost
-                if .60 <= distance <= self.cfg["max_route_m"] and distance < goals.get(n, (float("inf"),))[0]:
+                minimum = .34 if anchor == TEMPORARY_START else .60
+                if minimum <= distance <= self.cfg["max_route_m"] and distance < goals.get(n, (float("inf"),))[0]:
                     goals[n] = (distance, anchor, parents)
         objective_regions, objective_nodes = self.query_anchors(instruction)
         aligned = [goals[n][0] for n in objective_nodes if n in goals]
@@ -255,7 +309,7 @@ class Planner:
         # Breadth-limited retrieval preserves multiple kinds of information without ranking their desirability.
         local_groups = [[r for r in short if r["direction"] == sector]
                         for sector in ("straight", "left", "right", "back")]
-        groups = [*groups[:3], *local_groups, *groups[3:]]
+        groups = [*groups[:4], *local_groups, *groups[4:]]
         fresh = [[r for r in group if r["node"] not in previous_options] for group in groups]
         kept, sectors = [], Counter()
         for group_set in (fresh, groups):
@@ -284,7 +338,7 @@ class Planner:
                 if row["gateway"]:
                     option["region_goal"] = option["regions"]
             else:
-                nd = nearest(self.nodes, path[-1], .29)
+                nd = nearest(self.mapped_nodes, path[-1], .29)
                 option = self.candidate(p, forward, node, path, [], [n for n in (current, nd) if n], "local")
                 if nd:
                     option["destination"] = self.place(nd)
@@ -404,6 +458,8 @@ def navigate(sim,task,data,floors,cfg,worker,mode):
     live=Live(sim,planner,cfg)
     motor=Motor(sim,planner,live,cfg)
     ready=motor.reset(task)
+    if ready:
+        planner.attach_start(motor.steps[0]["position"],live.local)
     history={"movements":[],"replans":0}
     previous_options=set()
     logs=[]
@@ -464,5 +520,6 @@ def navigate(sim,task,data,floors,cfg,worker,mode):
             "bypasses":0}
     fails=Counter(r["result"] for r in logs if r["result"] not in {"arrived","stop","replan","budget"})
     return {"terminal":terminal,"stopped":stopped,"decisions":logs,"steps":motor.steps,"history":history,"gpt_calls":0,
+            "start_attachment":planner.start_attachment,
             "llm":values,"execution_failures":dict(fails),"replans_after_failure":sum(fails.values()),
             "seconds":perf_counter()-started}

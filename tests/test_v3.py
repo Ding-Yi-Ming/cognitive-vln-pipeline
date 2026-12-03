@@ -4,9 +4,10 @@ import numpy as np
 import pytest
 
 from cognitive_vln.io import read_json
+from cognitive_vln.pipeline.world import Grid
 from cognitive_vln.v2.geometry import Floor
 from cognitive_vln.v3.map import route_evidence, summarize
-from cognitive_vln.v3.navigation import Planner, rank, record_history, resolution
+from cognitive_vln.v3.navigation import TEMPORARY_START, Planner, rank, record_history, resolution
 from cognitive_vln.v3.retrieval import decision_input, local_offset
 
 
@@ -65,6 +66,65 @@ def test_qwen_receives_stop_and_replan_even_without_verified_movement(monkeypatc
                                      {"movements": []}, set())
     assert [r["goal"] for r in choices] == ["STOP", "REPLAN"]
     assert choices[0]["stop_evidence"] == []
+
+
+def start_fixture(positions, occupied_cell=None):
+    data = simple_map()
+    data["geometry"]["nodes"] = {
+        node: {"position": pos, "floor": 0, "adjacent": [], "roles": [], "regions": [], "entities": []}
+        for node, pos in positions.items()
+    }
+    occupied = np.zeros((25, 25), dtype=bool)
+    if occupied_cell is not None:
+        occupied[occupied_cell] = True
+    free = ~occupied
+    floor = Floor(0, 0., .1, (0, 0), free, occupied, np.ones_like(free, dtype=float), free)
+    cfg = read_json("configs/v3.json")
+    return data, Planner(data, [floor], cfg), Grid(.1, .7, .15)
+
+
+def test_start_within_threshold_uses_nearest_reachable_mapped_node():
+    start = [1., 0., 1.05]
+    data, planner, grid = start_fixture({"a": [1.50, 0., 1.05], "b": [.49, 0., 1.05]})
+    attachment = planner.attach_start(start, grid)
+    assert attachment == {"kind": "mapped", "node": "a", "position": start,
+                          "node_position": data["geometry"]["nodes"]["a"]["position"], "distance_m": .50}
+    assert TEMPORARY_START not in planner.nodes
+
+
+def test_start_does_not_snap_through_an_obstacle_even_within_old_shortcut_radius():
+    start = [.42, 0., 1.05]
+    data, planner, grid = start_fixture({"across_wall": [.61, 0., 1.05]}, occupied_cell=(5, 10))
+    attachment = planner.attach_start(start, grid)
+    assert attachment["kind"] == "temporary"
+    assert attachment["links"] == []
+    assert planner.nodes[TEMPORARY_START]["position"] == start
+    assert set(data["geometry"]["nodes"]) == {"across_wall"}
+
+
+def test_start_tries_next_reachable_node_within_threshold():
+    start = [.42, 0., 1.05]
+    _, planner, grid = start_fixture({"across_wall": [.61, 0., 1.05], "same_side": [.18, 0., 1.05]}, (5, 10))
+    assert planner.attach_start(start, grid)["node"] == "same_side"
+
+
+def test_temporary_start_is_an_episode_local_route_origin():
+    start = [1., 0., 1.05]
+    end = [1.54, 0., 1.05]
+    data, planner, grid = start_fixture({"entry": end})
+    attachment = planner.attach_start(start, grid)
+    edge, = attachment["links"]
+    history = {"movements": []}
+    current, choices, level = planner.options(start, [1., 0., 0.], grid, "Walk forward.", history, set())
+    assert current == TEMPORARY_START
+    planned = next(row for row in choices if row["goal"] == "entry")
+    assert planned["path"] == [start, end] and planned["edges"] == [edge]
+    assert data["geometry"]["edges"] == {} and TEMPORARY_START not in data["geometry"]["nodes"]
+    payload = decision_input(planner, current, start, [1., 0., 0.], choices, history, "Walk forward.", "full", level)
+    assert payload["environment"]["node"] == TEMPORARY_START and payload["environment"]["region"] == "unmapped"
+    current, _, _ = planner.options(end, [1., 0., 0.], grid, "Walk forward.",
+                                    {"movements": [{"moved_m": .54, "result": "arrived"}]}, set())
+    assert current == "entry"
 
 
 def test_visibility_does_not_turn_into_an_approach_fact():

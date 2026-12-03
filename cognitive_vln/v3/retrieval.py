@@ -61,8 +61,8 @@ def local_map(planner,anchor,point,forward,compact):
 
 
 def environment(planner,anchor,point,forward,compact):
-    if not anchor:
-        return {"node":None,"region":"unmapped","nearby":[],"map_visibility":[],"doors":[],"relations":[]}
+    if anchor is None or planner.nodes[anchor].get("temporary"):
+        return {"node":anchor,"region":"unmapped","nearby":[],"map_visibility":[],"doors":[],"relations":[]}
     current=planner.nodes[anchor]
     associated=set(current["entities"])
     close,visible,doors=[],[],[]
