@@ -33,7 +33,20 @@ $SIM -m cognitive_vln.cli reference-audit --map "$ROOT/map/map.json" \
   --output "$ROOT/reference_audit.json"
 ```
 
-新版建图采用实测高度层、实际跨层轨迹和稳定 frontier ID。新增泳池、水面、悬空/落差证据标注；旧采集不可直接续跑，须使用新的输出目录重新采集（新版内部记录 mapping_evidence_protocol=height_layers_hazards_v2）。可用 `map --resume --output "$ROOT"` 继续新版既定任务序列或处理已采集数据的后续建图阶段，不新选任务、不覆盖已冻结地图。旧中间地图若缺少新版实例融合标记，使用同一采集数据在 `geometry_current` 中重建，不覆盖旧产物。若最终全局探索或 GPT 复核仍发现问题，则不输出最终地图。没有 YOLOE 权重时可加 `--no-detector`；评测可通过 `--weights` 指定小模型权重、`--modes full` 或 `--modes compact` 指定当前证据输入格式。官方参数、种子、探索预算等由同一配置管理。
+新版建图默认同时采集前向 RGB-D、四个 90° 仿真距离扇区（近似 MID-360 的 360°视场）和朝下的短距深度，用实际地面支撑、雷达命中、净空、落差和移动反馈统一计算通行性。只有建图额外使用这些传感器，评测仍沿用原前向相机；这是额外传感器的预建图协议，不是标准 RGB-D-only VLN。Habitat 使用仿真真值位姿，不声称运行了真实 SLAM 或模拟了 MID-360 的非重复扫描、IMU 和噪声。最终全图补漏优先运行程序选路，无法继续时才调用 GPT（默认最多 8 次额外请求；语言任务和最终语义复核另计）。复用已有 YOLOE 权重低频识别泳池/玻璃；检测无可用词表或深度时无法保证识别。地图只显示可通行、阻断、未知。旧采集不可直接续跑，须使用新的输出目录重新采集（mapping_evidence_protocol=range_ground_collision_v3）。可用 `map --resume --output "$ROOT"` 继续新版既定任务序列或处理已采集数据的后续建图阶段，不新选任务、不覆盖已冻结地图。旧中间地图若缺少新版实例融合标记，使用同一采集数据在 `geometry_current` 中重建，不覆盖旧产物。若最终全局探索或 GPT 复核仍发现问题，则不输出最终地图。没有 YOLOE 权重时可加 `--no-detector`；评测可通过 `--weights` 指定小模型权重、`--modes full` 或 `--modes compact` 指定当前证据输入格式。官方参数、种子、探索预算等由同一配置管理。
+
+
+## 实机 MID-360 + RGB-D + SLAM
+
+实机采用成熟的 [RTAB-Map ROS2](https://github.com/introlab/rtabmap_ros/tree/ros2)，而非在 Python 中自研 SLAM。已有 Livox MID-360 驱动输出 PointCloud2、RealSense 对齐 RGB-D、时间同步及标定 TF 后，按实际话题设置环境变量，运行 `scripts/rtabmap_mid360.sh`（可选已有 FAST-LIO2 里程计）。另开终端执行：
+
+```bash
+python -m cognitive_vln.v2.ros_slam --base-frame "$BASE_FRAME" \
+  --radius "$ROBOT_RADIUS_WITH_MARGIN_M" --height "$ROBOT_HEIGHT_M" \
+  --output artifacts/robot/traversability.json
+```
+
+程序消费 RTAB-Map 的优化后 `cloud_ground` 和 `cloud_obstacles`、同时间戳的 SLAM TF，重新计算当前楼层机器人中心通行地图并发布 `/cognitive_vln/traversability`（0/100/-1）。ROS 实机接口和仿真采集分别运行；实机不依赖 Habitat/NavMesh。实际雷达话题、TF、机身尺寸需实测配置，ROS2 运行及硬件数据验证仍需在机器人上进行。详见 [当前建图协议](docs/mapping.md#实机-rtab-map)。
 
 冻结地图使用 schema 7：净空分水岭式区域划分、自适应跨视角实例融合、原子化语义（短房间类别、可见特征、物体类别及按需属性）、运行时动态组合路径证据。取消独立 GPT 自由文本语义记忆；已有 schema 5/6 冻结图需重新复核生成新版地图。任务相关实时感知默认启用，按位移/视角低频运行 YOLOE，持续检测完整指令检索出的所有相关物体，不因已有同类实例停止。使用实际 RGB-D 三维支持与冻结地图、任务内已发现实例去重；不同位置的新实例保留独立 ID，优先关联已有可达接近点，否则仅在已验证可通行地面且可安全连入现有图时新增临时接近节点与双向边。冻结地图不变。YOLOE PF 词表有限；需要指定开放文本目标时，可配置已部署的 `live_semantics.text_prompt_weights`。详见上述协议。
 

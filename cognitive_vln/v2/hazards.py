@@ -14,7 +14,7 @@ from scipy.ndimage import label
 from ..habitat import camera_points
 
 
-CATEGORIES={"swimming_pool","water","drop_off","void"}
+CATEGORIES={"swimming_pool","water","drop_off","void","glass"}
 MIN_STATION_SEPARATION_M=.25
 
 
@@ -33,6 +33,56 @@ def validate_hazard_marks(marks,views):
         area=abs(sum(a[0]*b[1]-b[0]*a[1] for a,b in zip(polygon,polygon[1:]+polygon[:1])))/2
         if area<.0001:
             raise ValueError("hazard polygon has no usable image area")
+
+
+def glass_boundary(mask,depth,camera,foot,cell,max_depth):
+    """Recover a finite glass segment from measured supports on BOTH sides.
+
+    Reject unsupported/background-only interpretations. Do not project the
+    glass mask using a possibly transmitted depth image.
+    """
+    h,w=mask.shape
+    sides=[[],[]]
+    valid=np.isfinite(depth)&(depth>.1)&(depth<max_depth)
+    band=max(2,round(w*.035))
+    for v in range(h):
+        cols=np.flatnonzero(mask[v])
+        if len(cols)<3: continue
+        for i,edge in enumerate((cols[0],cols[-1])):
+            a,b=(max(0,edge-band),edge) if i==0 else (edge+1,min(w,edge+1+band))
+            u=np.flatnonzero(valid[v,a:b])+a
+            if len(u):
+                # Closest measured structure near the glass edge.
+                k=u[np.argmin(depth[v,u])]
+                sides[i].append((k,v))
+    anchors=[]
+    for side in sides:
+        if len(side)<6: return set()
+        u,v=np.asarray(side).T
+        pts=camera_points(u,v,depth[v,u],camera)
+        pts=pts[(pts[:,1]>foot[1]+.12)&(pts[:,1]<foot[1]+1.55)]
+        if len(pts)<6: return set()
+        center=np.median(pts[:,[0,2]],axis=0)
+        inliers=np.linalg.norm(pts[:,[0,2]]-center,axis=1)<.13
+        if inliers.mean()<.60: return set()
+        anchors.append(np.median(pts[inliers][:,[0,2]],axis=0))
+    a,b=anchors
+    span=np.linalg.norm(b-a)
+    if not .2<=span<=5.: return set()
+    normal=np.array([-(b-a)[1],(b-a)[0]])/span
+    o=np.asarray(camera["position"])[[0,2]]
+    sign=np.sign((o-a)@normal)
+    if abs((o-a)@normal)<.15: return set()
+    v,u=np.nonzero(mask&valid)
+    if len(u):
+        subs=np.arange(0,len(u),max(1,len(u)//500))
+        pts=camera_points(u[subs],v[subs],depth[v[subs],u[subs]],camera)
+        signed=(pts[:,[0,2]]-a)@normal*sign
+        # Look for transmitted or missing returns. If the interior is a nearer
+        # object or lies on the background plane, do not invent glass geometry.
+        if np.mean(signed>.12)>.15 or (np.mean(signed<-.15)<.25 and
+                                     len(u)>.50*mask.sum()): return set()
+    return {tuple(map(int,p)) for p in np.floor(np.linspace(a,b,max(2,int(span/cell*3)+1))/cell).astype(int)}
 
 
 class HazardEvidence:
@@ -54,7 +104,9 @@ class HazardEvidence:
         # Use real returned pixels only, never ray-plane fill across missing depth.
         valid=np.asarray(mask)&np.isfinite(depth)&(depth>.10)&(depth<self.max_depth)
         v,u=np.nonzero(valid)
-        if len(u):
+        if category=="glass":
+            cells=glass_boundary(np.asarray(mask),depth,camera,foot,self.cell,self.max_depth)
+        elif len(u):
             points=camera_points(u,v,depth[v,u],camera)
             relative=points[:,1]-foot[1]
             # Water may be approximately level with the walking surface; drops
@@ -126,3 +178,31 @@ def apply_marks(fusion,frames,decision,load_depth,root):
         layer=fusion.floor(foot[1])["id"]
         fusion.hazards.observe(layer,foot,load_depth(relpath(root,item["depth"])),
                                item["camera"],f'{actual["id"]}:{actual_view}',mark)
+
+
+def detector_marks(response,view,min_confidence=.55):
+    """Reuse YOLOE segmentation for unusual barriers, no additional model."""
+    names={"swimming pool":"swimming_pool","water surface":"water","water":"water",
+           "glass door":"glass","glass wall":"glass","glass partition":"glass","glass panel":"glass"}
+    marks=[]
+    for row in response.get("detections",[]):
+        category=names.get(str(row.get("category","")).lower().replace("_"," ").strip())
+        if not category or float(row.get("confidence",0))<min_confidence: continue
+        polygon=row.get("polygon",[])
+        if len(polygon)>16:
+            polygon=[polygon[i] for i in np.linspace(0,len(polygon)-1,16).astype(int)]
+        mark={"category":category,"view":view,"polygon":polygon}
+        try:
+            validate_hazard_marks([mark],{view})
+        except ValueError:
+            continue
+        marks.append(mark)
+    return marks[:8]
+
+
+def replay_detector_marks(fusion,frame,load_depth,root):
+    """Apply only archived detector marks to the original measured view."""
+    marks=frame.get("boundary_marks",[])
+    if marks:
+        apply_marks(fusion,{frame["id"]:frame},{"frame":frame["id"],"choice":{"hazards":marks}},
+                    load_depth,root)

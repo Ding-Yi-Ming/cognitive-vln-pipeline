@@ -131,15 +131,10 @@ def map_image(data, path):
     """Render separate real evidence layers. Never flatten overlapping levels."""
     panels=[]
     nodes=data["geometry"]["nodes"]
-    palette=[(66,174,139),(111,171,216),(225,186,102),(169,144,215),(228,145,137),(127,191,182)]
     for record in data["floor_maps"]:
         f=Floor.load(record); scale=max(2,min(12,1100//max(f.nav.shape)))
         rgb=np.full((*f.nav.shape,3),[224,227,232],dtype=np.uint8)
-        rgb[f.free]=[183,212,226];rgb[f.occupied]=[55,59,67];rgb[f.nav]=[66,174,139]
-        for i,region in enumerate(data["semantic"]["regions"].values()):
-            if region.get("floor")==f.id and region.get("cells"):
-                coords=np.asarray(region["cells"]);rgb[coords[:,0],coords[:,1]]=palette[i%len(palette)]
-        rgb[f.hazard]=[225,109,37];rgb[f.suspected_hazard]=[245,195,106]
+        rgb[f.nav]=[66,174,139];rgb[f.blocked]=[55,59,67]
         body=Image.fromarray(rgb.transpose(1,0,2)).resize((f.nav.shape[0]*scale,f.nav.shape[1]*scale),Image.Resampling.NEAREST)
         canvas=Image.new("RGB",(max(body.width,290),body.height+32),"#e0e3e8")
         canvas.paste(body,(0,32));draw=ImageDraw.Draw(canvas)
@@ -155,11 +150,6 @@ def map_image(data, path):
                 x,y=pix(nodes[edge["from"]]["position"])
                 draw.ellipse((x-5,y-5,x+5,y+5),outline="#b51c90",width=2)
                 draw.text((x+6,y+4),f"to L{other}",fill="#891676",stroke_width=1,stroke_fill="white")
-        for region in f.hazard_regions:
-            if region.get("cells"):
-                cell=np.asarray(region["cells"]).mean(axis=0).astype(int)
-                x,y=pix(f.xyz(tuple(cell)))
-                draw.text((x+3,y),region["category"].replace("_"," "),fill="#8b350d",stroke_width=1,stroke_fill="white")
         for ident,node in nodes.items():
             if node["floor"]!=f.id: continue
             x,y=pix(node["position"])
@@ -259,7 +249,7 @@ def prepare(data,capture,traces,dest,cfg=None):
     ref_set=set(selected)
     context={"scene":data["source"]["scene"],"output_schema_example":SCHEMA,
         "note":"Review every region with a supplied view. Output structured facts only. Geometry, region partitions, positions and connectivity already exist. Never infer hidden objects or claim semantic completeness. Pins are normalized in the individual selected view.",
-        "map_legend":"colored geometric region basins=verified navigation, pale blue=other sensor free, gray=unknown, dark=observed occupied, orange=confirmed non-traversable, amber=suspected hazard; identical colors need not be same region; purple rings mark verified transitions to labelled height layers",
+        "map_legend":"green=traversable, dark=blocked, gray=not confirmed traversable; purple rings mark measured height transitions",
         "sensor_exploration_audit":data.get("exploration_audit") or {},
         "hazard_observations":data.get("hazard_observations",[]),
         "regions":{rid:{"label":r["label"],"category":r["category"],"features":r.get("features",[]),"anchors":r["anchors"],

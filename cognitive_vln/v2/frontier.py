@@ -152,3 +152,49 @@ def frontier_routes(floors,position,forward,options,frontiers):
             result["next_action_unavailable"]="no current safe, non-repeated route step; inspect or choose another approach"
         routes.append(result)
     return sorted(routes,key=lambda r:(r["next_action"] is None and not r["at_approach"],r["known_path_distance_m"],r["id"]))
+
+
+def automatic_global_choice(request):
+    """Known-path exploration first, GPT only when geometry cannot progress."""
+    if request.get("phase")!="POST_TASK" or request.get("exploration_scope")!="global_completion":
+        return None
+    if request.get("global_geometry_ready"):
+        return {"end":True,"reason":"All currently actionable sensor frontiers are resolved."}
+    if request.get("action_budget_exhausted"):
+        return {"end":True,"blocked":True,"reason":"Action budget exhausted with unresolved sensor evidence."}
+    frontiers={f["id"]:f for f in request.get("frontier_catalog",[])}
+    for route in request.get("known_frontier_routes",[]):
+        f=frontiers.get(route["id"])
+        if f is None:
+            continue
+        pose=request["pose"]["position"]
+        recent=f.get("recent_attempts",[])
+        # Reconsider a changed boundary, but do not endlessly repeat the same
+        # unsuccessful action or inspected viewpoint with unchanged evidence.
+        stuck=any(a.get("boundary_cells")==f.get("boundary_cells") and
+                  dist(a["position"],pose)<.18 and
+                  a.get("outcome") in {"collision","depth_guard","hazard_guard","view_inspected"}
+                  for a in recent)
+        if stuck:
+            continue
+        if route.get("next_action") and not route.get("at_approach"):
+            return {"frontier_id":route["id"],"follow_frontier_route":True,
+                    "reason":"Follow the precomputed safe route to a sensor frontier."}
+        if route.get("at_approach"):
+            # Only inspect new viewpoints actually offered by the controller.
+            if request.get("survey_available"):
+                return {"frontier_id":route["id"],"survey":True,
+                        "reason":"Acquire a new view from a known safe frontier approach."}
+            rotation=request["pose"]["rotation_xyzw"]
+            axis=np.asarray(rotation[:3]);w=rotation[3]
+            forward=np.array([0.,0.,-1.])
+            forward+=2*np.cross(axis,np.cross(axis,forward)+w*forward)
+            turn=signed_turn(forward,np.subtract(f["frontier_position"],pose))
+            options=request.get("max_forward_steps_by_yaw",{})
+            candidates=[(abs((int(k)-turn+180)%360-180),int(k)) for k,v in options.items() if v>0]
+            if candidates:
+                error,yaw=min(candidates)
+                if error<=31 and dist(f["frontier_position"],pose)>.18:
+                    return {"frontier_id":route["id"],"yaw":yaw,"steps":1,
+                            "reason":"Advance one verified step toward the observed frontier."}
+    return None

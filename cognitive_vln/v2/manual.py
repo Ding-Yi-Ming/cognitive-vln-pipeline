@@ -1,10 +1,13 @@
 """Collect RGB-D with the GPT mapping Teacher during fixed random tasks."""
 import argparse
 from collections import Counter, deque
+from contextlib import ExitStack
 from pathlib import Path
-from .geometry import Fusion, LAYER_HEIGHT_M
-from .frontier import FrontierHistory, frontier_routes
-from .hazards import apply_marks
+from .geometry import LAYER_HEIGHT_M
+from .range_observations import EVIDENCE_PROTOCOL, make_fusion, capture_clouds, replay_clouds
+from .frontier import FrontierHistory, frontier_routes, automatic_global_choice
+from .hazards import apply_marks, detector_marks, replay_detector_marks
+from ..worker import ModelWorker
 from .teacher_mapping import MAPPING_PROMPT, MappingTeacher, validate_action
 from ..pipeline.teacher import TeacherError
 from .coverage import TaskMapMonitor, validate_task_traces, assess, pose_floor, geometry_completion_reasons
@@ -28,10 +31,22 @@ def panorama(obs):
 
 
 def safe(grid, free, hit, a, b):
-    points = clearance(a, b, grid.radius_m)
-    start = grid.key(a)
-    return all(key == start or key not in hit and (key in free or grid.state(point) == "free")
-               for point, key in zip(points, map(tuple, grid.keys(points))))
+    # Check the swept footprint AND the front/back of the target disk.
+    points=clearance(a,b,grid.radius_m)
+    offsets=np.array([[np.cos(t)*grid.radius_m,0,np.sin(t)*grid.radius_m]
+                      for t in np.linspace(0,2*np.pi,12,endpoint=False)])
+    points=np.concatenate((points,np.asarray(b)+offsets))
+    start=grid.key(a)
+    initial=set(map(tuple,grid.keys(np.asarray(a)+offsets)))|{start}
+    for point,key in zip(points,map(tuple,grid.keys(points))):
+        if key in hit and key!=start:
+            return False
+        # We already physically occupy the starting footprint. It is not
+        # evidence of support beyond that footprint or of a new safe center.
+        if key not in initial and key not in free and grid.state(point)!="free":
+            return False
+    target=grid.key(b)
+    return target==start or (target not in hit and (target in free or grid.state(b)=="free"))
 
 
 class Recorder:
@@ -56,20 +71,29 @@ class Recorder:
         self.survey_history=[]
         self.survey_distance=0.
         self.survey_turns=0
-        self.fusion=Fusion(cfg["mapping"]["cell_m"],cfg["sensors"]["radius_m"],
-                           cfg["mapping"]["safety_margin_m"],cfg["mapping"]["max_depth_m"])
+        self.fusion=make_fusion(cfg)
+        self.detector=None
+        self.detector_views=set()
 
     def integrate(self, obs):
         pose = self.sim.pose()
-        free, hit = set(), set()
-        for view, item in panorama(obs).items():
-            a, b = self.grid.observe(item["depth"], self.sim.camera(view), pose["position"], self.cfg["mapping"]["max_depth_m"])
-            free.update(a)
-            hit.update(b)
+        for view,item in panorama(obs).items():
             self.remember_view(pose["position"],self.sim.camera(view),item["depth"])
-        self.fresh = free - hit, hit
         self.visits[self.grid.key(pose["position"])]+=1
         self.fusion.visit(pose["position"])
+
+    def sync_grid(self):
+        """Use exactly the same fused geometry for online motion and offline export."""
+        free,hit=set(),set()
+        for f in self.fusion.finalize():
+            for mask,target in ((f.free,free),(f.blocked,hit)):
+                target.update((int(x+f.origin[0]),f.id,int(z+f.origin[1]))
+                              for x,z in np.argwhere(mask))
+        free-=hit
+        # The old ray grid cannot override the fusion's support decision.
+        self.grid.traversed.intersection_update(free)
+        self.grid.cells={**{key:-5 for key in free},**{key:5 for key in hit}}
+        self.fresh=free,hit
 
     def save(self, obs, episode, event):
         ident = f"f{len(self.frames):05}"
@@ -87,8 +111,28 @@ class Recorder:
             self.remember_view(self.sim.pose()["position"],camera,item["depth"])
         pose=self.sim.pose()["position"]
         self.fusion.visit(pose)
-        self.frames.append({"id": ident, "episode_id": episode, "event": event, "pose": self.sim.pose(),
-                            "views": views})
+        ranges=capture_clouds(self.fusion,obs.get("mapping_clouds",[]),folder,self.root,pose)
+        frame={"id": ident, "episode_id": episode, "event": event, "pose": self.sim.pose(),
+               "views": views,"range_observations":ranges}
+        self.frames.append(frame)
+        if self.detector is not None:
+            marks=[]
+            for name,item in views.items():
+                camera=item["camera"]
+                sig=tuple(round(float(v)/.75) for v in pose)+(int(round(self.camera_yaw(camera)/30))%12,)
+                if sig in self.detector_views: continue
+                try:
+                    result=self.detector.call({"image":str(self.root/item["rgb"]),"imgsz":480})
+                    self.detector_views.add(sig)
+                    frame.setdefault("boundary_detector_signatures",[]).append(list(sig))
+                    marks.extend(detector_marks(result,name))
+                except (OSError,RuntimeError,ValueError,TimeoutError) as error:
+                    frame["boundary_detector_error"]=str(error)
+                    self.detector=None
+                    break
+            frame["boundary_marks"]=marks[:8]
+            replay_detector_marks(self.fusion,frame,load_depth,self.root)
+        self.sync_grid()
         return ident
 
     def action_limit(self, phase=None):
@@ -119,7 +163,9 @@ class Recorder:
         # Actual walked centers override stale visual hypotheses, but never
         # deliberately enter annotated non-walkable cells to test them.
         row=self.fusion.floor(a[1])
-        blocked=self.fusion.hazards.keys(row["id"],row["walk"])
+        blocked=(self.fusion.hazards.keys(row["id"],row["walk"]) |
+                 (row["collision"]-row["walk"]) |
+                 (set(row["drop"])-set(row["floor"])-row["walk"]))
         if not blocked: return False
         swept=clearance(a,b,self.grid.radius_m)
         cells=set(map(tuple,np.floor(np.asarray(swept)[:,[0,2]]/self.fusion.cell).astype(int)))
@@ -370,9 +416,8 @@ class Recorder:
             if len(self.sim.steps)-1>=self.action_limit():
                 return obs,{"moves":0,"failure":"action_budget","start":start,"end":self.sim.pose()["position"]}
             obs = self.sim.step("turn_left" if turn > 0 else "turn_right")
-            if self.cfg["mapping"].get("capture_each_action"):
-                self.integrate(obs)
-                self.save(obs,task_id,"turn")
+            self.integrate(obs)
+            self.save(obs,task_id,"turn")
         self.integrate(obs)
         if count==0:
             self.scans[(self.grid.key(start),round(yaw_from_forward(self.sim.forward())/15)*15%360)]+=1
@@ -396,15 +441,13 @@ class Recorder:
             self.survey_distance+=float(np.linalg.norm(np.subtract(after,before)))
             if self.sim.steps[-1]["collided"] or np.linalg.norm(np.subtract(after, before)) < .10:
                 failure = "collision"
-                if self.cfg["mapping"].get("capture_each_action"):
-                    self.integrate(obs)
-                    self.save(obs,task_id,"collision")
+                self.integrate(obs)
+                self.save(obs,task_id,"collision")
                 break
             advanced += 1
             self.grid.traverse(before, after)
             self.integrate(obs)
-            if self.cfg["mapping"].get("capture_each_action") or advanced % 3 == 0:
-                self.save(obs, task_id, "forward")
+            self.save(obs, task_id, "forward")
             if self.survey_due():
                 # Pause a long macro at an on-route observation station; no extra translation.
                 failure="route_survey_checkpoint" if advanced<count else None
@@ -443,7 +486,7 @@ def observed_map_preview(rec, path, catalog=(), floors=()):
         cells.update({p:-5 for p in rec.grid.traversed if p[1]==y})
     else:
         cells={(int(x+floor.origin[0]),y,int(z+floor.origin[1])):v
-               for mask,v in ((floor.free,-1),(floor.occupied,1),(floor.nav,-5),(floor.hazard,2),(floor.suspected_hazard,3))
+               for mask,v in ((floor.nav,-5),(floor.blocked,1))
                for x,z in np.argwhere(mask)}
     cells.setdefault(at,-5)
     landmarks=[rec.grid.key(f["frontier_position"]) for f in catalog]
@@ -455,8 +498,7 @@ def observed_map_preview(rec, path, catalog=(), floors=()):
     draw=ImageDraw.Draw(image)
     for (x,_,z),v in cells.items():
         a,b=(x-lo[0])*scale,(z-lo[1])*scale
-        color="#e16d25" if v==2 else "#f5c36a" if v==3 else "#70bba2" if v==-5 else "#b7d4e2" if v<0 else "#39424b" if v>0 else "#d8dce3"
-        if rec.visits[(x,y,z)]: color="#3286ab"
+        color="#70bba2" if v<0 else "#39424b" if v>0 else "#d8dce3"
         draw.rectangle((a,b,a+scale-1,b+scale-1),fill=color)
     def pixel(position):
         x,_,z=rec.grid.key(position)
@@ -473,7 +515,7 @@ def observed_map_preview(rec, path, catalog=(), floors=()):
     draw.ellipse((a-4,b-4,a+4,b+4),fill="#d52b31")
     fx,_,fz=rec.sim.forward();draw.line((a,b,a+fx*scale*4,b+fz*scale*4),fill="#b82024",width=2)
     draw.text((2,2),f"Height layer {y} | y={rec.sim.pose()['position'][1]:.2f} m",fill="#17212a",stroke_width=1,stroke_fill="white")
-    draw.text((2,image.height-22),"green=connected; dark=hit; orange=hazard; amber=suspect; gray=unknown; purple=frontier",fill="#17212a")
+    draw.text((2,image.height-22),"green=traversable; dark=blocked; gray=unknown; F=exploration target",fill="#17212a")
     image.save(path,quality=90)
 
 
@@ -488,9 +530,11 @@ def restore(rec):
         rec.fusion.visit(pose)
         for item in frame["views"].values():
             depth=load_depth(relpath(rec.root,item["depth"]))
-            rec.grid.observe(depth,item["camera"],pose,rec.cfg["mapping"]["max_depth_m"])
             rec.fusion.observe(depth,item["camera"],pose)
             rec.remember_view(pose,item["camera"],depth)
+        replay_clouds(rec.fusion,frame,rec.root)
+        replay_detector_marks(rec.fusion,frame,load_depth,rec.root)
+        rec.detector_views.update(tuple(sig) for sig in frame.get("boundary_detector_signatures",[]))
     indexed={frame["id"]:frame for frame in rec.frames}
     for t in rec.traces:
         for decision in t["decisions"]:
@@ -502,8 +546,9 @@ def restore(rec):
             for target in survey.get("targets",[]):
                 rec.attempted_views.add((rec.grid.key(p),int(round((yaw+target["yaw"])/15))%24))
         for a,b in zip(t["steps"],t["steps"][1:]):
-            if b.get("action")=="move_forward" and not b.get("collided"):
+            if b.get("action")=="move_forward" and not b.get("collided") and .10<=dist(a["position"],b["position"])<=.50:
                 rec.grid.traverse(a["position"],b["position"])
+    rec.sync_grid()
 
 
 def collect(args, cfg):
@@ -519,7 +564,7 @@ def collect(args, cfg):
             if not existing or read_json(root/"config.json")!=cfg:
                 raise ValueError("resume requires an existing capture and identical active mapping config")
             if (read_json(root/"capture.json").get("task_mapping_protocol")!="random_task_semantic_local_then_global"
-                    or read_json(root/"capture.json").get("mapping_evidence_protocol")!="height_layers_hazards_v2"):
+                    or read_json(root/"capture.json").get("mapping_evidence_protocol")!=EVIDENCE_PROTOCOL):
                 raise ValueError("old captures must be recollected with the random-task adaptive mapping protocol")
             split=read_json(root/"split.json")
             if split!=select(cfg):
@@ -535,7 +580,8 @@ def collect(args, cfg):
             if not args.resume:
                 raise ValueError("--revisit requires --resume")
             revisit=read_json(args.revisit)["revisit_requests"]
-        sensors={**cfg["sensors"],"panoramic":mapping.get("capture_panoramic",cfg["sensors"].get("panoramic",False))}
+        sensors={**cfg["sensors"],"panoramic":mapping.get("capture_panoramic",cfg["sensors"].get("panoramic",False)),
+                 "mapping_range":mapping.get("range_sensor",{})}
         teacher_cfg={**cfg["teacher"]}
         if args.teacher_max_calls is not None:
             if args.teacher_max_calls<=0:
@@ -543,12 +589,23 @@ def collect(args, cfg):
             teacher_cfg["max_calls_total"]=args.teacher_max_calls
         teacher=MappingTeacher("gpt",teacher_cfg,root)
         write_json(root/"mapping_prompt.json",{"system":MAPPING_PROMPT,"capture_sensors":sensors,
-                   "geometry_validation":"RGB-D and executed motions only; true coverage unknown"})
+                   "geometry_validation":"RGB-D, measured range packets and executed motions only; true coverage unknown"})
         assets=scene(cfg); asset_identity=assets.identity()
         if args.resume and read_json(root/"capture.json")["scene_identity"]!=asset_identity:
             raise ValueError("cannot resume with different scene assets")
-        with Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=sensors) as sim:
+        with Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=sensors) as sim, ExitStack() as stack:
             rec=Recorder(root,sim,cfg)
+            if mapping.get("boundary_detector",True) and not getattr(args,"no_detector",False):
+                weights=Path(mapping["detector_weights"])
+                model_python=Path(cfg["student"]["model_python"])
+                if weights.is_file() and model_python.is_file():
+                    try:
+                        rec.detector=stack.enter_context(ModelWorker(str(model_python.resolve()),"detector",
+                            weights,root/"boundary_detector.log"))
+                    except (OSError,RuntimeError,TimeoutError) as error:
+                        print(f"Boundary detector unavailable: {error}; use geometry and bounded GPT fallback",flush=True)
+                else:
+                    print("Boundary detector weights/environment absent; use geometry and bounded GPT fallback",flush=True)
             coverage=[]; serial=0; seen=[]
             if args.resume:
                 restore(rec)
@@ -582,7 +639,9 @@ def collect(args, cfg):
                     "mapping_coverage_ready":coverage[-1]["ready"] if coverage else None,
                     "uses_reference_geometry":False,"true_coverage":None,
                     "task_mapping_protocol":"random_task_semantic_local_then_global",
-                    "mapping_evidence_protocol":"height_layers_hazards_v2",
+                    "mapping_evidence_protocol":EVIDENCE_PROTOCOL,
+                    "pose_source":"habitat_exact_pose_not_slam",
+                    "range_source":"simulated_metric_depth_sectors" if sensors.get("mapping_range",{}).get("enabled") else "rgbd_only",
                     "mapping_task_budget":cfg["mapping_tasks"]})
 
             while len(rec.traces)<cfg["mapping_tasks"]:
@@ -602,7 +661,7 @@ def collect(args, cfg):
                 task_deferred=[]
                 decisions=[];terminal="decision_budget"
                 task_budget=args.max_decisions if args.max_decisions is not None else cfg["execution"]["max_actions"]
-                error=None; pending_survey=None
+                error=None; pending_survey=None; global_gpt_requests=0
                 task_end=None; post_requested=False; post_terminal=None
                 for phase in ("TASK","POST_TASK"):
                     if phase=="POST_TASK" and not post_requested: break
@@ -671,11 +730,7 @@ def collect(args, cfg):
                                  "known_frontier_routes":routes,"current_attached_to_start":current_attached,
                                  "current_height_layer":int(rec.grid.key(current)[1]),
                                  "observed_height_layers":[{"id":f.id,"y_m":f.y,"active_cells":int(f.nav.sum())} for f in connected],
-                                 "hazard_evidence_summary":[{"floor_id":f.id,"confirmed_cells":int(f.hazard.sum()),
-                                    "suspected_cells":int(f.suspected_hazard.sum()),
-                                    "regions":[{"category":r["category"],"status":r["status"],"cells":len(r["cells"])}
-                                               for r in f.hazard_regions]} for f in current_layers],
-                                 "recent_hazard_observations":rec.fusion.hazards.report()[-8:],
+                                 "blocked_cell_count":sum(int(f.blocked.sum()) for f in current_layers),
                                  "local_frontier_candidates_note":"Unclassified sensor frontiers; GPT decides which are in the task region.",
                                  "previous_deferred_frontiers":deferred+task_deferred,
                                  "local_scope_policy":"GPT determines original task rooms/corridors from map and observations; no distance cutoff",
@@ -706,19 +761,38 @@ def collect(args, cfg):
                         print(f"Decision {serial} {phase} {ident}: {options}",flush=True)
                         command=root/f"action-{serial:03}.json"
                         try:
-                            raw=teacher.json_request(MAPPING_PROMPT,request,images)
+                            auto_cfg=mapping.get("automatic_frontier",{})
+                            automatic=(phase=="POST_TASK" and final_task and auto_cfg.get("enabled")
+                                       and bool(obs.get("mapping_clouds")))
+                            raw=automatic_global_choice(request) if automatic else None
+                            decision_source="geometry" if raw is not None else "gpt"
+                            if raw is None and automatic and global_gpt_requests>=auto_cfg.get("max_gpt_requests",8):
+                                raw={"end":True,"blocked":True,"reason":"No new safe automatic action; ambiguity review budget exhausted."}
+                                decision_source="geometry"
+                            if raw is None:
+                                if automatic: global_gpt_requests+=1
+                                raw=teacher.json_request(MAPPING_PROMPT,request,images)
                             try:
                                 choice=validate_action(raw,request)
                             except ValueError as exc:
-                                correction={**request,"validation_feedback":str(exc),"previous_invalid_response":raw}
-                                choice=validate_action(teacher.json_request(MAPPING_PROMPT,correction,images),request)
+                                if decision_source=="geometry":
+                                    raise
+                                if automatic and global_gpt_requests>=auto_cfg.get("max_gpt_requests",8):
+                                    choice=validate_action({"end":True,"blocked":True,
+                                        "reason":"Ambiguity review budget exhausted after invalid response."},request)
+                                    decision_source="geometry"
+                                else:
+                                    correction={**request,"validation_feedback":str(exc),"previous_invalid_response":raw}
+                                    if automatic: global_gpt_requests+=1
+                                    choice=validate_action(teacher.json_request(MAPPING_PROMPT,correction,images),request)
                             write_json(command,choice)
                         except (TeacherError,ValueError,OSError,KeyError,TypeError) as exc:
                             error=exc;phase_terminal="teacher_error"
                             break
-                        note={"frame":frame,"choice":choice,"phase":phase,"route_survey":current_survey,
+                        note={"frame":frame,"choice":choice,"decision_source":decision_source,"phase":phase,"route_survey":current_survey,
                               "step_index":len(sim.steps)-1};decisions.append(note)
                         apply_marks(rec.fusion,{f["id"]:f for f in rec.frames},note,load_depth,root)
+                        if choice.get("hazards"): rec.sync_grid()
                         by_id={f["id"]:f for f in catalog}
                         for item in choice.get("deferred_frontiers",[]):
                             label=item.get("view","front")
@@ -766,6 +840,8 @@ def collect(args, cfg):
                        "deferred_frontiers":task_deferred,
                        "route_surveys":rec.survey_history,"survey_turn_actions":rec.survey_turns,
                        "distance_since_last_survey_check_m":rec.survey_distance}
+                trace["global_geometry_decisions"]=sum(d.get("decision_source")=="geometry" for d in decisions)
+                trace["global_gpt_requests"]=global_gpt_requests
                 rec.traces.append(trace)
                 audit=rec.coverage(initial,monitor,rec.traces)
                 print(f"After {len(rec.traces)} tasks: {audit['actionable_frontier_groups']} actionable frontiers; "
@@ -784,6 +860,7 @@ def main(argv=None):
     parser.add_argument("--max-decisions", type=int, help="mapping task decision cap; official profile defaults to action budget")
     parser.add_argument("--teacher-max-calls",type=int,help="explicit total GPT-call cap, including existing ledger when resuming")
     parser.add_argument("--resume",action="store_true",help="continue the next pre-sampled random task within the existing task budget")
+    parser.add_argument("--no-detector",action="store_true",help="disable local boundary detection")
     parser.add_argument("--revisit",help="whole-map review_status.json with known node revisits")
     args = parser.parse_args(argv)
     if args.max_decisions is not None and args.max_decisions<=0:

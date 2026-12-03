@@ -5,6 +5,7 @@ import sys
 
 from .io import read_json
 from .v2 import build, manual, reference_audit
+from .v2.range_observations import EVIDENCE_PROTOCOL
 from .v3 import evaluate, map as review
 
 CONFIG = "configs/main.json"
@@ -30,14 +31,20 @@ def map_scene(argv):
             raise ValueError("resume requires identical mapping settings")
         if read_json(capture/"capture.json")["tasks"]<cfg["mapping_tasks"]:
             manual.main(["--config",args.config,"--output",str(capture),"--resume"]+
-                        (["--teacher-max-calls",str(args.teacher_max_calls)] if args.teacher_max_calls is not None else []))
+                        (["--teacher-max-calls",str(args.teacher_max_calls)] if args.teacher_max_calls is not None else [])+
+                        (["--no-detector"] if args.no_detector else []))
     else:
         manual.main(["--config",args.config,"--output",str(capture)]+
-                    (["--teacher-max-calls",str(args.teacher_max_calls)] if args.teacher_max_calls is not None else []))
-    if (geometry/"map.json").exists() and read_json(geometry/"map.json").get("source",{}).get("instance_fusion_protocol")!=build.INSTANCE_FUSION_PROTOCOL:
+                    (["--teacher-max-calls",str(args.teacher_max_calls)] if args.teacher_max_calls is not None else [])+
+                        (["--no-detector"] if args.no_detector else []))
+    def compatible(path):
+        source=read_json(path).get("source",{})
+        return (source.get("instance_fusion_protocol")==build.INSTANCE_FUSION_PROTOCOL
+                and source.get("mapping_evidence_protocol")==EVIDENCE_PROTOCOL)
+    if (geometry/"map.json").exists() and not compatible(geometry/"map.json"):
         # Preserve old intermediate outputs, but never reuse incompatible instance associations.
         geometry=root/"geometry_current"
-        if (geometry/"map.json").exists() and read_json(geometry/"map.json").get("source",{}).get("instance_fusion_protocol")!=build.INSTANCE_FUSION_PROTOCOL:
+        if (geometry/"map.json").exists() and not compatible(geometry/"map.json"):
             raise ValueError("incompatible intermediate map; use a fresh output directory")
     if not (geometry/"map.json").exists():
         build.main(["--config",args.config,"--capture",str(capture),"--output",str(geometry)]+

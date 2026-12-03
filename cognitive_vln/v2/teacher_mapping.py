@@ -21,26 +21,20 @@ connections; stairs/slopes may span several layers. Observe an actual staircase
 and its landing from safe viewpoints. Explore only when the controller offers a
 safe action; never leap, assume a step is safe, or invent a cross-layer shortcut.
 Treat sensor dropouts as UNKNOWN, not as walls or new walkable floor.
-NON-TRAVERSABLE SURFACES: explicitly distinguish a swimming pool, water,
-an abrupt drop-off or a void from walls, ordinary occlusion and unseen rooms.
-A swimming pool interior is not walkable floor even when it looks like an open
-space or the depth ray continues through it. Never enter water or step over a
-drop to investigate it. Observe from safe dry ground; visible pool rims, stairs,
-and surrounding walkways must remain separate. For a genuinely visible hazard,
-include optional hazards:[{"category":"swimming_pool","view":"front",
-"polygon":[[0.23,0.45],[0.72,0.45],[0.78,0.90],[0.18,0.90]]}].
-Allowed categories: swimming_pool, water, drop_off, void. Coordinates must be
-normalized [x,y] inside the actual individual labelled RGB image, excluding
-mosaic text/borders, and the polygon must tightly enclose ONLY visible water or
-the unsafe surface. Do not copy the example coordinates. Do not outline dry
-poolside floor, stairs, doors, railings, or unseen space. If more than one view
-exists, use the exact supplied current or survey view label. Gather confirmation
-from genuinely different safe viewpoints; the program projects valid measured
-RGB-D points and requires independent stations before certifying cells. Invalid
-depth remains unknown; a visual-only hazard report is retained but cannot invent
-map coordinates. Do not label ordinary gaps, missing depth, or stairs as hazards
-merely to remove frontiers. When a confirmed hazard is mapped, do not pursue its
-interior as an opening; continue exploring surrounding walkable boundaries.
+BOUNDARIES: the program fuses RGB-D, 360-degree range returns, floor support,
+robot clearance and motion feedback into a single traversability map. Green =
+traversable, dark = blocked, gray = unknown. Do not classify ordinary walls,
+furniture or steps, or redraw the map. Never enter unknown or blocked cells.
+Only flag visually obvious water/pools/drops or a transparent glass barrier
+that remains unresolved by sensors. Optional hazards are normalized polygons
+tightly covering the visible unsafe surface: [{"category":"swimming_pool",
+"view":"front","polygon":[[0.23,0.45],[0.72,0.45],[0.78,0.90],[0.18,0.90]]}].
+Do not copy the example coordinates. Allowed categories: swimming_pool, water,
+drop_off, void, glass. Use actual current/survey view names. Do not enclose dry
+floor, openings or unseen areas. Program geometry and independent observations
+must support the boundary; no reliable measured structure means unknown.
+If the controller already has a safe route, use it rather than reclassifying
+its boundary. Never deliberately collide or enter a hazard to verify it.
 TASK: complete the instruction while acquiring useful observations of the route, its rooms,
 corridors, side views and openings. Prefer equally suitable routes revealing new evidence.
 Do not deliberately repeat well-observed viewpoints. The controller proposes evidence-driven
@@ -143,9 +137,8 @@ Geometry, topology, region partitions, detector instances and reachable approach
 been calculated by programs. Never redraw occupancy, change positions, or infer connections.
 Use the complete sensor map/audit and selected representative real images with their view IDs.
 Height-layer panels are separate slices of the actual acquired 3-D evidence.
-Orange cells are confirmed non-traversable hazard surfaces (including water and
-drops); amber cells are suspected, not verified. Do not label them as walkable
-regions or object approach points. Visual-only hazards are evidence, not geometry. Do not
+Dark cells are blocked; only green geometry is confirmed traversable. Gray is not confirmed traversable.
+Do not label blocked or unknown cells as walkable regions or object approach points. Do not
 merge regions merely because they overlap in XZ or share a category. Label recognizable
 stairs and landings individually; physical cross-layer links are program-derived.
 Return structured semantic facts in the supplied schema. Review EVERY region with a supplied

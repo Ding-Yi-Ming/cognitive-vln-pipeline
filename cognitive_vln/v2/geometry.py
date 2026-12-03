@@ -19,8 +19,9 @@ NEIGHBORS = [(dx, dz, hypot(dx, dz)) for dx, dz in product((-1, 0, 1), repeat=2)
 
 
 class Fusion:
-    def __init__(self, cell=.10, radius=.10, margin=.05, max_depth=5.):
+    def __init__(self, cell=.10, radius=.10, margin=.05, max_depth=5., agent_height=1.5):
         self.cell, self.safety, self.max_depth = cell, radius + margin, max_depth
+        self.agent_height = agent_height
         self.floors = []
         self.hazards=HazardEvidence(cell,max_depth)
 
@@ -32,7 +33,8 @@ class Fusion:
             if row["id"] == ident:
                 return row
         row = {"id": ident, "y": ident*LAYER_HEIGHT_M, "ray": Counter(), "hit": Counter(),
-               "floor": Counter(), "ground_heights": defaultdict(list), "walk": set(),
+               "floor": Counter(), "ground_heights": defaultdict(list), "drop": Counter(),
+               "collision": set(), "lidar_hit": Counter(), "walk": set(),
                "walk_links": set(), "walk_points": {}, "cross_links": set()}
         self.floors.append(row)
         return row
@@ -50,38 +52,87 @@ class Fusion:
         if not good.any():
             return
         raw = values[good]
-        points = camera_points(u[good], v[good], np.minimum(raw, self.max_depth), camera)
-        origin = np.asarray(camera["position"])
-        relative = points - origin
-        body = points[:, 1] - foot[1]
-        returned = raw < self.max_depth
-        hit = self.cells(points[returned & (body >= .13) & (body <= 1.55)])
-        ground_points = points[returned & (np.abs(body) <= .105)]
-        ground = self.cells(ground_points)
-        # One robust height estimate per observed cell and frame; avoid oversampling
-        # a textured pixel cluster or treating the entire band as a level plane.
-        by_cell = defaultdict(list)
+        # Invalid/no-return measurements do not create obstacles or floor support.
+        valid = raw < self.max_depth
+        if not valid.any():
+            return
+        points = camera_points(u[good][valid], v[good][valid], raw[valid], camera)
+        self.observe_points(points, camera["position"], foot, source="rgbd")
+
+    def observe_points(self, points, origin, foot, *, source="lidar", raycast=True):
+        """Fuse measured metric XYZ returns in the shared Y-up world frame.
+
+        LiDAR and RGB-D use the same floor/support rules. A traversed ray is
+        not ground evidence. Below-floor returns are barriers on this layer,
+        not free space or a guessed second storey. No-return rays stay unknown.
+        """
+        points=np.asarray(points,dtype=float).reshape(-1,3)
+        origin=np.asarray(origin,dtype=float)
+        foot=np.asarray(foot,dtype=float)
+        good=np.isfinite(points).all(axis=1)
+        if raycast:
+            ranges=np.linalg.norm(points-origin,axis=1)
+            good &= (ranges>.04)&(ranges<self.max_depth*1.75)
+        points=points[good]
+        if not len(points):
+            return
+        row=self.floor(foot[1])
+        body=points[:,1]-foot[1]
+        ground_points=points[np.abs(body)<=.105]
+        ground=self.cells(ground_points)
+        by_cell=defaultdict(list)
         for p in ground_points:
-            key = tuple(np.floor(p[[0,2]]/self.cell).astype(int))
+            key=tuple(np.floor(p[[0,2]]/self.cell).astype(int))
             by_cell[key].append(float(p[1]))
         for key, values in by_cell.items():
-            # Adjacent bands may be visible from the current foot height. Do not
-            # project their surfaces into the current layer.
-            y = float(np.median(values))
-            if int(np.floor(y/LAYER_HEIGHT_M+.5)) == floor["id"]:
-                floor["ground_heights"][key].append(y)
+            y=float(np.median(values))
+            if int(np.floor(y/LAYER_HEIGHT_M+.5))==row["id"]:
+                row["ground_heights"][key].append(y)
             else:
                 ground.discard(key)
-        planar = np.linalg.norm(relative[:, [0, 2]], axis=1)
-        mileage = np.arange(.05, self.max_depth * 1.42, self.cell * .85)
-        supported = (mileage[None, :] < planar[:, None] - self.cell*.65)
-        f = mileage[None, :] / np.maximum(planar[:, None], .001)
-        height = origin[1] + f * relative[:, 1, None] - foot[1]
-        brow, col = np.nonzero(supported & (height > .16) & (height < 1.5))
-        seen = self.cells(origin + relative[brow] * f[brow, col, None])
-        floor["hit"].update(hit)
-        floor["ray"].update(seen - hit)
-        floor["floor"].update(ground)
+        hit=self.cells(points[(body>.105)&(body<=self.agent_height+.05)])
+        lower=self.cells(points[body < -MAX_UNVERIFIED_STEP_M])
+        # A nearer supported surface (e.g. a bridge above a lower return) wins.
+        # Otherwise measured lower surfaces must not be filled by 2-D ray dilation.
+        row["drop"].update(lower-ground)
+        row["floor"].update(ground)
+        row["hit"].update(hit)
+        if source=="lidar":
+            row["lidar_hit"].update(hit)
+        if not raycast:
+            return
+        # Bound cost of processing dense external scans; endpoints above are
+        # never discarded. Sample distinct 3-D endpoint voxels for ray tracing.
+        _,indices=np.unique(np.floor(points/(self.cell*.75)).astype(int),axis=0,return_index=True)
+        points=points[np.sort(indices)]
+        if len(points)>1800:
+            points=points[np.linspace(0,len(points)-1,1800).astype(int)]
+        relative=points-origin
+        planar=np.linalg.norm(relative[:,[0,2]],axis=1)
+        mileage=np.arange(.05,self.max_depth*1.42,self.cell*.85)
+        f=mileage[None,:]/np.maximum(planar[:,None],.001)
+        height=origin[1]+f*relative[:,1,None]-foot[1]
+        brow,col=np.nonzero((mileage[None,:]<planar[:,None]-self.cell*.65)&
+                            (height>.10)&(height<self.agent_height))
+        seen=self.cells(origin+relative[brow]*f[brow,col,None])
+        row["ray"].update(seen-hit-lower)
+
+    def collision_target(self,before):
+        """Record the attempted robot centre, not an invented wall polygon."""
+        rotation=before.get("rotation_xyzw")
+        if rotation is None:
+            return
+        a=np.asarray(before["position"],dtype=float)
+        axis=np.asarray(rotation[:3]);w=float(rotation[3])
+        forward=np.array([0.,0.,-1.])
+        forward+=2*np.cross(axis,np.cross(axis,forward)+w*forward)
+        forward[1]=0
+        norm=np.linalg.norm(forward)
+        if norm<.01:
+            return
+        goal=a+.25*forward/norm
+        key=tuple(np.floor(goal[[0,2]]/self.cell).astype(int))
+        self.floor(a[1])["collision"].add(key)
 
     def visit(self, position):
         """Actual robot-center observation, never a guessed free-space center."""
@@ -96,9 +147,12 @@ class Fusion:
 
     def motion(self, steps):
         for before, step in zip(steps, steps[1:]):
-            if step.get("action") != "move_forward" or step.get("collided"):
+            if step.get("action") != "move_forward":
                 continue
             a,b=np.asarray(before["position"]),np.asarray(step["position"])
+            if step.get("collided") or np.linalg.norm(b-a)<.10:
+                self.collision_target(before)
+                continue
             # A reset/teleport or malformed trace must not certify a long bridge.
             if np.linalg.norm(b-a)<.05 or np.linalg.norm(b-a)>.50:
                 continue
@@ -120,7 +174,7 @@ class Fusion:
         out = []
         for floor in sorted(self.floors, key=lambda row: row["y"]):
             hazard_keys=self.hazards.keys(floor["id"],floor["walk"])
-            votes = set(floor["ray"]) | set(floor["hit"]) | set(floor["floor"]) | floor["walk"] | hazard_keys
+            votes = set(floor["ray"]) | set(floor["hit"]) | set(floor["floor"]) | floor["walk"] | hazard_keys | set(floor["drop"]) | floor["collision"]
             if not votes:
                 continue
             cells = np.asarray(list(votes))
@@ -137,7 +191,16 @@ class Fusion:
             for key in floor["walk"]:
                 walk[tuple(key - offset)] = True
             hazard,suspected,hazard_regions=self.hazards.masks(floor["id"],offset,size,walk)
-            support=((ground > 0)|walk)&~(hazard|suspected)
+            # Measured drops and failed action targets are ordinary blocked
+            # cells for planning. Real support/traversal can contradict a drop.
+            blocked=np.zeros(size,dtype=bool)
+            for key in (set(floor["drop"])-set(floor["floor"])) | floor["collision"]:
+                blocked[tuple(np.asarray(key)-offset)]=True
+            blocked &= ~walk
+            lidar=np.zeros(size,dtype=bool)
+            for key in floor["lidar_hit"]:
+                lidar[tuple(np.asarray(key)-offset)]=True
+            support=((ground > 0)|walk)&~(hazard|suspected|blocked|lidar)
             # Nearest measured support carries the local elevation through short
             # ray-supported gaps, not an arbitrary story-wide plane.
             heights=np.full(size,floor["y"],dtype=float)
@@ -148,12 +211,12 @@ class Fusion:
             if support.any():
                 distances, nearest=distance_transform_edt(~support,return_indices=True)
                 heights=heights[tuple(nearest)]
-                free_support=distances<=max(1.,.26/self.cell)
+                free_support=distances<=max(1.,.20/self.cell)
             else:
                 free_support=np.zeros(size,dtype=bool)
             # Conflicting surface returns remain occupied unless repeatedly contradicted by ray visibility.
             occupied = (hit > 0) & ((hit >= 2) | (rays <= 3)) & (hit * 5 >= rays)
-            occupied &= ~(walk|hazard)
+            occupied = (occupied | blocked | lidar) & ~(walk|hazard)
             suspected &= ~occupied
             filtered=[]
             for region in hazard_regions:
@@ -216,10 +279,16 @@ class Floor:
             elif not dx or not dz or self.contains((x+dx,z)) and self.contains((x,z+dz)):
                 yield other, cost*self.cell
 
+    @property
+    def blocked(self):
+        """One non-traversable mask for consumers; unknown remains unobserved."""
+        return self.occupied|self.hazard|self.suspected_hazard
+
     def dictionary(self):
         result = {"id":self.id, "y_m":self.y, "cell_m":self.cell, "origin_xz_cell":self.origin.tolist(),
                 "shape":list(self.free.shape), "free":np.argwhere(self.free).tolist(),
                 "occupied":np.argwhere(self.occupied).tolist(), "traversable":np.argwhere(self.nav).tolist(),
+                "blocked":np.argwhere(self.blocked).tolist(),
                 "clearance_m":self.clearance.round(4).tolist()}
         if self.hazard.any() or self.suspected_hazard.any() or self.hazard_regions:
             result["non_traversable"]=np.argwhere(self.hazard).tolist()

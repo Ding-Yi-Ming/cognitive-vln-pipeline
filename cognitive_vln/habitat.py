@@ -84,6 +84,25 @@ class Habitat:
                 spec.position = mn.Vector3(0, height, 0)
                 spec.orientation = mn.Vector3(0, radians(yaw), 0)
                 sensor_specs.append(spec)
+        # Mapping-only range sensors. These are rendered metric depth sectors,
+        # not a hardware/IMU/non-repetitive MID-360 scan simulator.
+        self.range_specs = {}
+        ranges = settings.get("mapping_range", {})
+        if ranges.get("enabled", False):
+            for name,yaw,pitch,alt,width,rows,source,hf in [
+                    *(("range_"+str(i),yaw,22.5,ranges.get("lidar_height_m",.50),96,64,"lidar",90.)
+                      for i,yaw in enumerate((0.,90.,180.,270.))),
+                    ("ground_depth",0.,-55.,ranges.get("ground_camera_height_m",.60),128,128,"ground_depth",90.)]:
+                spec=hs.CameraSensorSpec()
+                spec.uuid=name
+                spec.sensor_type=hs.SensorType.DEPTH
+                spec.sensor_subtype=hs.SensorSubType.PINHOLE
+                spec.hfov=mn.Deg(hf)
+                spec.resolution=mn.Vector2i(rows,width)
+                spec.position=mn.Vector3(0,alt,0)
+                spec.orientation=mn.Vector3(radians(pitch),radians(yaw),0)
+                sensor_specs.append(spec)
+                self.range_specs[name]=(width,rows,hf,source)
         agent = hs.agent.AgentConfiguration()
         agent.height = settings.get("agent_height_m", 1.5)
         agent.radius = self.radius
@@ -161,6 +180,26 @@ class Habitat:
                 if view != "front":
                     front["views"][view] = {"rgb": raw[self.sensor_name("rgb", view)][..., :3].copy(),
                                             "depth": metric_depth(raw[self.sensor_name("depth", view)])}
+        if self.range_specs:
+            clouds=[]
+            state=self.agent.get_state().sensor_states
+            for name,(width,rows,hf,source) in self.range_specs.items():
+                depth=np.asarray(raw[name]).reshape(rows,width)
+                v,u=np.nonzero(np.isfinite(depth)&(depth>.04)&(depth<self.depth_max))
+                sensor=state[name]
+                origin=np.asarray(sensor.position,dtype=float)
+                focal=width/(2*np.tan(np.radians(hf)/2))
+                camera={"position":origin,"rotation_xyzw":self.to_coeffs(sensor.rotation),
+                        "fx":focal,"fy":focal,"cx":(width-1)/2,"cy":(rows-1)/2}
+                pts=camera_points(u,v,depth[v,u],camera)
+                rel=pts-origin
+                keep=np.linalg.norm(rel,axis=1)<self.depth_max
+                if source=="lidar":
+                    elevation=np.degrees(np.arctan2(rel[:,1],np.linalg.norm(rel[:,[0,2]],axis=1)))
+                    keep &= (elevation>=-7.)&(elevation<=52.)
+                clouds.append({"source":source,"origin":origin.tolist(),
+                               "points":pts[keep].astype(np.float32)})
+            front["mapping_clouds"]=clouds
         return front
 
     def observe(self):

@@ -13,8 +13,9 @@ from ..io import file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
 from ..pipeline.world import World
 from ..worker import ModelWorker
-from .geometry import Floor, Fusion, component_sets, geometry
-from .hazards import apply_marks
+from .geometry import Floor, component_sets, geometry
+from .range_observations import EVIDENCE_PROTOCOL, make_fusion, replay_clouds
+from .hazards import apply_marks, replay_detector_marks
 from .coverage import assert_connected_graph, assess, completion_status, validate_task_traces
 from .task_selection import next_random_task
 from .semantic import bind, decision_graph
@@ -102,7 +103,7 @@ def build(args,cfg):
         if (meta.get("uses_reference_geometry") is not False
             or meta.get("mapping_geometry_validation")!=mode
             or meta.get("task_mapping_protocol")!="random_task_semantic_local_then_global"
-            or meta.get("mapping_evidence_protocol")!="height_layers_hazards_v2"):
+            or meta.get("mapping_evidence_protocol")!=EVIDENCE_PROTOCOL):
             raise ValueError("a fresh capture from the current semantic exploration protocol is required")
         validate_task_traces(traces,cfg["mapping_tasks"])
         for t in traces:
@@ -130,7 +131,7 @@ def build(args,cfg):
         executed={t["episode_id"] for t in traces}
         if not executed<={r["id"] for r in split["mapping"]} or executed&{r["id"] for r in split["evaluation"]}:
             raise ValueError("mapping tasks outside the fixed disjoint random manifest")
-        fusion=Fusion(mapping["cell_m"],cfg["sensors"]["radius_m"],mapping["safety_margin_m"],mapping["max_depth_m"])
+        fusion=make_fusion(cfg)
         semantic=World(meta["scene"],mapping,cfg["sensors"])
         detector=None
         if not args.no_detector:
@@ -158,8 +159,10 @@ def build(args,cfg):
                         seen_views.add(signature)
                     except (RuntimeError,ValueError,OSError,TimeoutError) as error:
                         errors.append({"frame":ident,"view":view,"reason":type(error).__name__})
+            replay_clouds(fusion,frame,capture)
+            replay_detector_marks(fusion,frame,load_depth,capture)
             if (index+1)%50==0:
-                print(f"Integrated {index+1}/{len(frames)} RGB-D poses",flush=True)
+                print(f"Integrated {index+1}/{len(frames)} RGB-D/range poses",flush=True)
         for trace in traces:
             for decision in trace["decisions"]:
                 apply_marks(fusion,frames,decision,load_depth,capture)

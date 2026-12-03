@@ -51,6 +51,15 @@
     "post_task_exploration": {
       "enabled": true,
       "final_global_max_actions": 500
+    },
+    "range_sensor": {
+      "enabled": true,
+      "lidar_height_m": 0.5,
+      "ground_camera_height_m": 0.6
+    },
+    "automatic_frontier": {
+      "enabled": true,
+      "max_gpt_requests": 8
     }
   },
   "planning": {
