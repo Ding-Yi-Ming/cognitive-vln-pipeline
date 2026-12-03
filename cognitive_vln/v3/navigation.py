@@ -130,7 +130,7 @@ class Planner:
         if any(local.key(p) in self.live_occupied for p in beyond):
             return False
         if f is not None and f.links is not None:
-            # Never let local-only candidates reinstate a rejected island or an unverified crossing.
+            # Never let local-only candidates reinstate an unconnected observed patch or an unverified crossing.
             return line_checked(f,a,b)
         if any(row.links is not None for row in self.floors):
             return False

@@ -298,7 +298,7 @@ def build_geometry_evidence(old, review, capture, traces):
                                            "object":t["connections"][1],"via":eid,"status":"geometry_and_visual_inferred",
                                            "evidence_refs":t["evidence_refs"],"edges":[]}
     result["semantic"]={"regions":regions,"entities":entities,"relations":relations}
-    if result.get("coverage_audit") is not None:
+    if result.get("exploration_audit") is not None:
         # Re-rank geometry nodes after the final reviewer supplies portals and semantic approach positions.
         result["decision_graph"]=decision_graph(nodes,edges,entities,lambda route,points: route_evidence(
             result,points,[edges[route[0]]["from"],*[edges[e]["to"] for e in route]]))
@@ -339,10 +339,16 @@ def main():
     dest.mkdir(parents=True,exist_ok=True)
     if (dest/"map.json").exists():
         raise FileExistsError(dest/"map.json")
-    verified=old.get("coverage_audit") is not None
+    if old.get("coverage_audit") is not None or old["settings"].get("geometry_mode") in {"observed_verified","oracle_reference"}:
+        raise ValueError("reference-assisted maps cannot be promoted to the sensor-only V3 protocol")
+    verified=old.get("exploration_audit") is not None
+    if old["settings"].get("geometry_mode")=="sensor_connected" and not verified:
+        raise ValueError("sensor-connected map is missing the exploration audit")
     if verified:
-        if not old["coverage_audit"]["ready"]:
-            raise ValueError("geometry has not passed the coverage gate")
+        if old["exploration_audit"].get("reference_used") is not False or old["source"].get("uses_reference_geometry") is not False:
+            raise ValueError("expected sensor-only mapping provenance")
+        if not old["exploration_audit"]["ready"]:
+            raise ValueError("geometry has not passed the sensor exploration convergence gate")
         for key, filename in (("frames_sha256","frames.json"),("teacher_trace_sha256","teacher_trajectories.jsonl")):
             if old["source"].get(key)!=file_digest(capture/filename):
                 raise ValueError("capture changed after geometry freeze; rebuild geometry before review")
@@ -373,8 +379,9 @@ def main():
         for r in requests:
             r["position"]=result["geometry"]["nodes"][r["node"]]["position"]
         write_json(dest/"review_status.json",{"ready":not requests,"revisit_requests":requests,
-                   "geometry_mode":old["coverage_audit"]["geometry_mode"],
-                   "unobserved_reference_cells":old["coverage_audit"]["missing_observation_cells"]})
+                   "geometry_mode":old["exploration_audit"]["geometry_mode"],
+                   "actionable_frontier_groups":old["exploration_audit"]["actionable_frontier_groups"],
+                   "true_coverage":None,"reference_used":False})
         if requests:
             raise ValueError("whole-map review unresolved: revisit requested nodes; no final map written")
         if args.review_mode=="gpt":

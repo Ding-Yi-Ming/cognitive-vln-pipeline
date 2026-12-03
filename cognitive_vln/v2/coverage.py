@@ -1,131 +1,158 @@
-"""Offline reference-mesh validation, never an online policy or task-answer input.
+"""Sensor-only connected mapping and observable frontier convergence.
 
-The reference domain is the physical island of a *mapping* start. Sensor coverage
-is measured separately from an explicitly oracle-assisted geometry ablation.
-A disconnected island is not a wall; its coordinates stay out of the active graph.
+No map reference, simulator pathfinder, goal, or unobserved region is an input.
+Observed convergence is not a claim of complete real-world coverage.
 """
-from math import dist
+from collections import deque
 import numpy as np
-from scipy.ndimage import distance_transform_edt
+from scipy.ndimage import binary_dilation, label
 
+from ..io import digest
 from .geometry import Floor, component_sets, graph_distances
 
-
-def open_pathfinder(path):
-    import habitat_sim
-    pf = habitat_sim.PathFinder()
-    if not pf.load_nav_mesh(str(path)):
-        raise ValueError(f"unable to load official navmesh {path}")
-    return pf
+CARDINAL=((-1,0),(1,0),(0,-1),(0,1))
 
 
-def point(pf, xyz, island, max_y_delta=.5):
-    p = np.asarray(xyz, dtype=np.float32)
-    if not pf.is_navigable(p, max_y_delta):
-        return None
-    snapped = np.asarray(pf.snap_point(p), dtype=float)
-    if not np.isfinite(snapped).all() or int(pf.get_island(snapped)) != island:
-        return None
-    if np.linalg.norm(snapped[[0, 2]] - p[[0, 2]]) > .01001 or abs(snapped[1] - p[1]) > max_y_delta:
-        return None
-    return snapped.tolist()
+def connected_floor(source,start,*,radius,frontier_min_width_m=.2,frontier_approach_m=.5):
+    """Keep the start-connected sensor-supported graph, never bridge gaps.
 
-
-def verified_floor(floor, pf, start, *, mode, radius=.1, required_coverage=1.0):
-    """Sample the exact official domain on the sensor grid; no second erosion.
-
-    In observed_verified, only measured free cells supported by the official
-    island may become navigable. In oracle_reference, the complete official
-    island is the geometry, separately labeled. Neither silently bridges gaps.
+    Successful actual motion protects traversed cells against clearance erosion.
+    Unconnected observations are retained as evidence, not activated as nodes.
     """
-    if mode not in {"observed_verified", "oracle_reference"}:
-        raise ValueError("invalid reference geometry mode")
-    if not 0 < required_coverage <= 1:
-        raise ValueError("required coverage must be in (0,1]")
-    if not pf.is_navigable(np.asarray(start, dtype=np.float32)):
-        raise ValueError("mapping start is outside official navmesh")
-    island = int(pf.get_island(np.asarray(start, dtype=np.float32)))
-    lo, hi = (np.asarray(p) for p in pf.get_bounds())
-    origin = np.minimum(floor.origin, np.floor(lo[[0, 2]] / floor.cell).astype(int))
-    end = np.maximum(floor.origin + floor.nav.shape, np.ceil(hi[[0, 2]] / floor.cell).astype(int))
-    shape = tuple(end - origin)
-    source = tuple(slice(i, i+n) for i, n in zip(floor.origin-origin, floor.nav.shape))
-    old_free = np.zeros(shape, dtype=bool); old_free[source] = floor.free
-    old_occ = np.zeros(shape, dtype=bool); old_occ[source] = floor.occupied
-    old_nav = np.zeros(shape, dtype=bool); old_nav[source] = floor.nav
-    ref = np.zeros(shape, dtype=bool)
-    other = np.zeros(shape, dtype=bool)
-    height = np.full(shape, floor.y, dtype=float)
-    offsets=np.zeros((*shape,2),dtype=float)
-    for x,z in np.ndindex(shape):
-        xc,zc = (np.asarray([x,z])+origin+.5)*floor.cell
-        p = np.asarray([xc,floor.y,zc], dtype=np.float32)
-        if not pf.is_navigable(p,.5):
-            continue
-        snapped = np.asarray(pf.snap_point(p))
-        if not np.isfinite(snapped).all():
-            continue
-        if int(pf.get_island(snapped)) != island:
-            other[x,z] = True
-            continue
-        q = point(pf,p,island)
-        if q is not None:
-            ref[x,z] = True; height[x,z] = q[1]
-            offsets[x,z]=[q[0]-xc,q[2]-zc]
-    if not ref.any():
-        raise ValueError("mapping island has no navigable cells at this floor height")
-    # free is raw sensor-supported floor, not a twice-eroded center mask.
-    observed = old_free & ref
-    missing = ref & ~observed
-    nav = ref.copy() if mode == "oracle_reference" else observed.copy()
-    # Preserve measurement provenance; oracle-filled cells are explicitly identified.
-    free = old_free | nav
-    occupied = old_occ & ~nav
-    clear = np.maximum(0., distance_transform_edt(nav)*floor.cell-floor.cell*.5)
-    # Navmesh has already incorporated the official cylinder radius.
-    clear[nav] += radius
-    # Verify each grid adjacency against the physical mesh. Center validity
-    # alone does not imply that the line segment avoids a thin wall.
-    links = set()
-    result = Floor(floor.id,floor.y,floor.cell,origin.tolist(),free,occupied,clear,nav,
-                   heights=height, links=links, offsets=offsets)
-    for x,z in np.argwhere(nav):
-        a = (int(x),int(z))
+    walk=getattr(source,"walk",np.zeros_like(source.nav)) & ~source.occupied
+    base=source.nav & source.free & ~source.occupied
+    candidates=base|walk
+    clear=source.clearance.copy(); clear[walk]=np.maximum(clear[walk],radius)
+    offsets=np.zeros((*source.nav.shape,2),dtype=float)
+    heights=np.full(source.nav.shape,source.y,dtype=float)
+    for key,p in getattr(source,"walk_points",{}).items():
+        if not base[key] and walk[key]:
+            offsets[key]=np.asarray(p)[[0,2]]-(np.asarray(key)+source.origin+.5)*source.cell
+            heights[key]=p[1]
+    links=set()
+    traversed=getattr(source,"walk_links",set())
+    f=Floor(source.id,source.y,source.cell,source.origin,source.free,source.occupied,clear,candidates,
+            links=links,heights=heights,offsets=offsets)
+    for x,z in np.argwhere(candidates):
+        a=(int(x),int(z))
         for dx,dz in ((1,0),(0,1),(1,1),(1,-1)):
-            b = (a[0]+dx,a[1]+dz)
-            if not result.contains(b):
-                continue
-            pa,pb = (np.asarray(result.xyz(i),dtype=np.float32) for i in (a,b))
-            # Both directions, no sliding; no artificial bridge.
-            end_ab = np.asarray(pf.try_step_no_sliding(pa,pb))
-            end_ba = np.asarray(pf.try_step_no_sliding(pb,pa))
-            if (np.isfinite(end_ab).all() and np.isfinite(end_ba).all()
-                    and dist(end_ab,pb)<=.003 and dist(end_ba,pa)<=.003):
-                links.add(tuple(sorted((a,b))))
-    parts = component_sets(result)
-    audit = {
-        "geometry_mode":mode, "official_island":island, "reference_cells":int(ref.sum()),
-        "excluded_other_island_cells":int(other.sum()), "observed_reference_cells":int(observed.sum()),
-        "missing_observation_cells":int(missing.sum()),
-        "coverage":float(observed.sum()/ref.sum()), "required_coverage":required_coverage,
-        "legacy_false_positive_cells":int((old_nav & ~ref).sum()),
-        "legacy_reference_excluded_by_clearance":int((old_free & ref & ~old_nav).sum()),
-        "legacy_reference_unknown":int((ref & ~old_free & ~old_occ).sum()),
-        "legacy_reference_occupied":int((ref & old_occ).sum()),
-        "nav_cells":int(nav.sum()), "components":len(parts),
-        "component_sizes":sorted((len(p) for p in parts),reverse=True),
-        "reference_only_cells":np.argwhere(missing).tolist(),
-        "excluded_other_island":np.argwhere(other).tolist(),
-        "origin_xz_cell":origin.tolist(), "cell_m":floor.cell, "height_m":floor.y,
-    }
-    audit["ready"] = (len(parts)==1 and bool(nav.any()) and
-                      (mode=="oracle_reference" or audit["coverage"] >= required_coverage))
-    result.reference = {"mode":mode,"island":island,
-                        "unobserved_reference":audit["reference_only_cells"],
-                        "excluded_other_island":audit["excluded_other_island"]}
-    return result,audit
+            b=(a[0]+dx,a[1]+dz)
+            if not f.contains(b): continue
+            edge=tuple(sorted((a,b)))
+            if edge in traversed:
+                links.add(edge);continue
+            # A separately observed free island is NOT connected merely by proximity.
+            if base[a] and base[b] and (not dx or not dz or base[a[0]+dx,a[1]] and base[a[0],a[1]+dz]):
+                links.add(edge);continue
+            # A genuine visited center can attach to adjacent clearance-proven free space,
+            # only via an observed unobstructed center segment; not across an unknown corner.
+            if (walk[a] and base[b] or walk[b] and base[a]) and (not dx or not dz or
+                    source.free[a[0]+dx,a[1]] and source.free[a[0],a[1]+dz]):
+                samples=[f.index(p) for p in np.linspace(f.xyz(a),f.xyz(b),5)]
+                if all(f.contains(q) and source.free[q] and not source.occupied[q] for q in samples):
+                    links.add(edge)
+    parts=component_sets(f)
+    root=f.index(start)
+    active=next((part for part in parts if any(tuple(p)==root for p in part)),None)
+    nav=np.zeros_like(candidates)
+    if active is not None: nav[tuple(active.T)]=True
+    f.nav=nav
+    f.links={e for e in links if nav[e[0]] and nav[e[1]]}
+    # Unknown is never relabelled as occupied or navigable. Only interfaces approached
+    # via observed free evidence within the configured distance are actionable frontiers.
+    unknown=~(source.free|source.occupied)
+    # Outside the currently acquired raster is also unknown, not a wall.
+    border=binary_dilation(unknown) & source.free
+    border[0,:]|=source.free[0,:];border[-1,:]|=source.free[-1,:]
+    border[:,0]|=source.free[:,0];border[:,-1]|=source.free[:,-1]
+    depth={tuple(p):0 for p in np.argwhere(nav)}
+    approach={p:p for p in depth}; queue=deque(depth)
+    max_steps=max(1,int(np.ceil(frontier_approach_m/source.cell)))
+    while queue:
+        p=queue.popleft()
+        if depth[p]>=max_steps: continue
+        for dx,dz in CARDINAL:
+            q=(p[0]+dx,p[1]+dz)
+            if q not in depth and f.contains(q,source.free):
+                depth[q]=depth[p]+1;approach[q]=approach[p];queue.append(q)
+    eligible=np.zeros_like(border)
+    for p in depth:
+        if border[p]: eligible[p]=True
+    groups,count=label(eligible,structure=np.ones((3,3),dtype=int))
+    frontier=[];minor=0
+    min_cells=max(1,int(np.ceil(frontier_min_width_m/source.cell-1e-8)))
+    for ident in range(1,count+1):
+        cells=np.argwhere(groups==ident)
+        if len(cells)<min_cells:
+            minor+=len(cells);continue
+        center=cells.mean(axis=0)
+        p=tuple(min(cells,key=lambda q:(float(np.linalg.norm(q-center)),tuple(q))))
+        q=approach[p]
+        frontier.append({"frontier_position":f.xyz(p),"approach_position":f.xyz(q),
+                         "boundary_cells":len(cells),"approach_distance_m":depth[p]*source.cell})
+    # Keep per-state evidence separate so a newly measured occupied cell or changed classification
+    # cannot be hidden by a net-area delta. Coordinates are globally aligned within this floor.
+    observed={(int(x+source.origin[0]),int(z+source.origin[1]),kind)
+              for mask,kind in ((source.free,"free"),(source.occupied,"occupied")) for x,z in np.argwhere(mask)}
+    audit={"geometry_mode":"sensor_connected","true_coverage":None,
+           "reference_used":False,"known_free_cells":int(source.free.sum()),"known_occupied_cells":int(source.occupied.sum()),
+           "active_cells":int(nav.sum()),"components":int(bool(nav.any())),
+           "unattached_candidate_cells":int((candidates&~nav).sum()),
+           "unattached_observed_components":len(parts)-int(active is not None),
+           "unattached_visited_cells":int((walk&~nav).sum()),
+           "visited_cells_recovered_from_clearance":int((walk&~base&nav).sum()),
+           "actionable_frontier_groups":len(frontier),"actionable_frontiers":frontier,
+           "minor_frontier_cells":minor,"other_unconfirmed_boundary_cells":int((border&~eligible).sum()),
+           "observed_evidence_digest":digest(sorted(observed)),"cell_m":source.cell}
+    return f,audit,observed
 
 
+def exploration_count(traces):
+    return sum(d.get("phase")=="EXPLORE" and "motion" in d and
+               (d["motion"].get("moves",0)>0 or d["choice"].get("steps")==0 and not d["motion"].get("failure"))
+               for t in traces for d in t["decisions"])
+
+
+def completion_status(audit,history,mapping,decisions):
+    """Heuristic convergence, never 100% physical coverage."""
+    settings=mapping.get("exploration_stop",{})
+    checks=settings.get("stable_checks",3); interval=settings.get("check_every_decisions",5)
+    latest=history[-checks:]
+    stable=(len(latest)==checks and latest[-1]["exploration_decisions"]-latest[0]["exploration_decisions"]>=(checks-1)*interval
+            and all(r["new_observed_cells"]<=settings.get("max_new_cells_per_check",10)
+                    and r["actionable_frontier_groups"]==0 for r in latest))
+    current=bool(history and history[-1]["observed_evidence_digest"]==audit["observed_evidence_digest"]
+                 and history[-1]["exploration_decisions"]==decisions)
+    reasons=[]
+    if audit["components"]!=1: reasons.append("missing start-connected component")
+    if audit["unattached_visited_cells"]: reasons.append("visited locations still not connected")
+    if audit["actionable_frontier_groups"]: reasons.append("unresolved actionable frontiers")
+    if decisions<settings.get("min_exploration_decisions",15): reasons.append("insufficient exploration observations")
+    if not stable or not current: reasons.append("observed evidence has not demonstrated convergence")
+    return {"ready":not reasons,"stop_reasons":reasons,"exploration_decisions":decisions,
+            "evidence_converged":bool(stable and current),"completion_claim":"observable_frontier_convergence_only"}
+
+
+def assess(floors,start,mapping):
+    if len(floors)!=1: raise ValueError("sensor-connected protocol currently supports one observed floor")
+    return connected_floor(floors[0],start,radius=mapping["robot_clearance_m"],
+                           frontier_min_width_m=mapping.get("exploration_stop",{}).get("frontier_min_width_m",.2),
+                           frontier_approach_m=mapping.get("exploration_stop",{}).get("frontier_approach_m",.5))
+
+
+class ExplorationMonitor:
+    def __init__(self,mapping,history=None,seen=None):
+        self.mapping=mapping;self.history=list(history or []);self.seen={tuple(x) for x in (seen or [])}
+
+    def observe(self,floors,start,decisions):
+        _,audit,observed=assess(floors,start,self.mapping)
+        new=len(observed-self.seen);self.seen.update(observed)
+        if self.history and self.history[-1]["exploration_decisions"]==decisions:
+            new+=self.history.pop()["new_observed_cells"]
+        entry={**audit,"exploration_decisions":decisions,"new_observed_cells":new}
+        self.history.append(entry)
+        entry.update(completion_status(audit,self.history,self.mapping,decisions))
+        return entry
 def assert_connected_graph(nodes, edges, high=None):
     """Check actual graph reachability, not only node degrees or 2D proximity."""
     if not nodes:

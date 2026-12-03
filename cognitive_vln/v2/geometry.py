@@ -22,7 +22,7 @@ class Fusion:
         for row in self.floors:
             if abs(y - row["y"]) < .48:
                 return row
-        row = {"y": y, "ray": Counter(), "hit": Counter(), "floor": Counter(), "walk": set()}
+        row = {"y": y, "ray": Counter(), "hit": Counter(), "floor": Counter(), "walk": set(), "walk_links": set(), "walk_points": {}}
         self.floors.append(row)
         return row
 
@@ -57,15 +57,30 @@ class Fusion:
         floor["ray"].update(seen - hit)
         floor["floor"].update(ground)
 
+    def visit(self, position):
+        """Actual robot-center observation, never a guessed free-space center."""
+        p=np.asarray(position,dtype=float)
+        row=self.floor(p[1]); cell=tuple(np.floor(p[[0,2]]/self.cell).astype(int))
+        row["walk"].add(cell)
+        center=(np.asarray(cell)+.5)*self.cell
+        value=(float(np.linalg.norm(p[[0,2]]-center)),tuple(p))
+        if cell not in row["walk_points"] or value<row["walk_points"][cell]:
+            row["walk_points"][cell]=value
+        return row,cell
+
     def motion(self, steps):
         for before, step in zip(steps, steps[1:]):
             if step.get("action") != "move_forward" or step.get("collided"):
                 continue
-            a, b = np.asarray(before["position"]), np.asarray(step["position"])
-            if np.linalg.norm(b-a) < .05:
+            a,b=np.asarray(before["position"]),np.asarray(step["position"])
+            if np.linalg.norm(b-a)<.05:
                 continue
-            for p in np.linspace(a, b, 7):
-                self.floor(p[1])["walk"].update(self.cells(np.array([p])))
+            prior=None
+            for p in np.linspace(a,b,max(7,int(np.ceil(np.linalg.norm(b-a)/(self.cell*.25)))+1)):
+                row,key=self.visit(p)
+                if prior and prior[0] is row and prior[1]!=key:
+                    row["walk_links"].add(tuple(sorted((prior[1],key))))
+                prior=(row,key)
 
     def finalize(self):
         out = []
@@ -94,7 +109,12 @@ class Fusion:
             # Robot center is confined to known free space, including around occlusion edges.
             clear = distance_transform_edt(free)*self.cell - self.cell*.5
             nav = free & (clear + 1e-8 >= self.safety)
-            out.append(Floor(len(out), floor["y"], self.cell, offset.tolist(), free, occupied, clear, nav))
+            f=Floor(len(out),floor["y"],self.cell,offset.tolist(),free,occupied,clear,nav)
+            f.walk=walk
+            f.walk_links={tuple(sorted((tuple(np.asarray(a)-offset),tuple(np.asarray(b)-offset))))
+                          for a,b in floor["walk_links"]}
+            f.walk_points={tuple(np.asarray(k)-offset):v[1] for k,v in floor["walk_points"].items()}
+            out.append(f)
         return out
 
 
@@ -280,8 +300,8 @@ def floor_edges(floor, index):
 
 def extend_floor(floor, known_free, known_occupied, safety):
     """Return a per-episode floor with current observations in absolute x/z cells."""
-    if floor.reference is not None:
-        # Do not grow the frozen reference-validated navigation domain with unverified live cells.
+    if floor.links is not None:
+        # A frozen sensor-evidence map cannot grow through unverified live extensions.
         return floor
     observed = known_free | known_occupied
     if not observed:

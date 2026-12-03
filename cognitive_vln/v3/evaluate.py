@@ -150,8 +150,11 @@ def main():
         capture_config=read_json(Path(data["capture_root"])/"config.json")
         if capture_config["protocol"]!=cfg.get("protocol") or capture_config["sensors"]!=cfg["sensors"]:
             raise ValueError("evaluation must use the capture's declared official sensor profile")
-        if not (data.get("coverage_audit") or {}).get("ready"):
-            raise ValueError("standalone official evaluation requires a validated frozen map")
+        audit=data.get("exploration_audit") or {}
+        if (not audit.get("ready") or audit.get("reference_used") is not False
+                or data["source"].get("uses_reference_geometry") is not False
+                or data["settings"].get("geometry_mode")!="sensor_connected"):
+            raise ValueError("standalone official evaluation requires a reference-free frozen map")
     if args.weights:
         cfg["student"]["weights"]=args.weights
     immutable(root/"protocol.json",{"settings":cfg,"source":runtime(),"map_sha256":file_digest(args.map),

@@ -32,11 +32,18 @@
     "detector_interval": 2,
     "detector_weights": "models/yoloe-11s-seg-pf.pt",
     "safety_margin_m": 0.0,
-    "geometry_mode": "observed_verified",
-    "required_coverage": 1.0,
+    "geometry_mode": "sensor_connected",
     "capture_panoramic": false,
     "exploration_decisions": 80,
-    "min_mapping_tasks": 1
+    "min_mapping_tasks": 1,
+    "exploration_stop": {
+      "frontier_min_width_m": 0.2,
+      "frontier_approach_m": 0.5,
+      "check_every_decisions": 5,
+      "stable_checks": 3,
+      "max_new_cells_per_check": 10,
+      "min_exploration_decisions": 15
+    }
   },
   "planning": {
     "candidates": 10,

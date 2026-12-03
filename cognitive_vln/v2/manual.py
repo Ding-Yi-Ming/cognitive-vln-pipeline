@@ -6,7 +6,7 @@ from time import sleep
 from .geometry import Fusion
 from .teacher_mapping import MAPPING_PROMPT, MappingTeacher, validate_action
 from ..pipeline.teacher import TeacherError
-from .coverage import verified_floor
+from .coverage import ExplorationMonitor, exploration_count
 from .build import load_depth, read_traces
 from ..habitat import MOVES
 
@@ -56,7 +56,7 @@ class Recorder:
             hit.update(b)
         self.fresh = free - hit, hit
         self.visits[self.grid.key(pose["position"])]+=1
-        self.fusion.floor(pose["position"][1])["walk"].update(self.fusion.cells(np.asarray([pose["position"]])))
+        self.fusion.visit(pose["position"])
 
     def save(self, obs, episode, event):
         ident = f"f{len(self.frames):05}"
@@ -71,7 +71,7 @@ class Recorder:
             views[view] = {"rgb": str(jpg.relative_to(self.root)), "depth": str(depth.relative_to(self.root)),
                            "camera": self.sim.camera(view)}
         pose=self.sim.pose()["position"]
-        self.fusion.floor(pose[1])["walk"].update(self.fusion.cells(np.asarray([pose])))
+        self.fusion.visit(pose)
         self.frames.append({"id": ident, "episode_id": episode, "event": event, "pose": self.sim.pose(),
                             "views": views})
         return ident
@@ -135,13 +135,8 @@ class Recorder:
         return {"known_free_cells":len(known),"occupied_cells":len(occupied),
                 "reachable_observed_frontier_cells":len(frontier),"candidates":rows}
 
-    def coverage(self, start):
-        floors=self.fusion.finalize()
-        if len(floors)!=1:
-            return {"ready":False,"reason":"single-floor validation unavailable"}
-        _,audit=verified_floor(floors[0],self.sim.pathfinder,start,mode="observed_verified",
-            radius=self.cfg["sensors"]["radius_m"],required_coverage=self.cfg["mapping"].get("required_coverage",1.0))
-        return audit
+    def coverage(self,start,monitor,decisions):
+        return monitor.observe(self.fusion.finalize(),start,decisions)
 
     def scan_options(self):
         p=self.sim.pose()["position"]
@@ -236,7 +231,7 @@ def restore(rec):
     for frame in rec.frames:
         pose=frame["pose"]["position"]
         rec.visits[rec.grid.key(pose)]+=1
-        rec.fusion.floor(pose[1])["walk"].update(rec.fusion.cells(np.asarray([pose])))
+        rec.fusion.visit(pose)
         for item in frame["views"].values():
             depth=load_depth(relpath(rec.root,item["depth"]))
             rec.grid.observe(depth,item["camera"],pose,rec.cfg["mapping"]["max_depth_m"])
@@ -252,7 +247,11 @@ def collect(args, cfg):
     root=Path(args.output).resolve()
     with locked(root):
         mapping=cfg["mapping"]
-        active=mapping.get("geometry_mode","sensor_legacy")!="sensor_legacy"
+        mode=mapping.get("geometry_mode","sensor_legacy")
+        if mode not in {"sensor_legacy","sensor_connected"}:
+            raise ValueError("reference-assisted mapping modes are forbidden; use sensor_connected")
+        active=mode=="sensor_connected"
+        mapping={**mapping,"robot_clearance_m":cfg["sensors"]["radius_m"]+mapping["safety_margin_m"]}
         existing=(root/"capture.json").exists()
         if args.resume:
             if not existing or not active or read_json(root/"config.json")!=cfg:
@@ -277,17 +276,20 @@ def collect(args, cfg):
             teacher_cfg["max_calls_total"]=args.teacher_max_calls
         teacher=MappingTeacher("gpt",teacher_cfg,root) if args.teacher=="gpt" else None
         write_json(root/"mapping_prompt.json",{"system":MAPPING_PROMPT,"capture_sensors":sensors,
-                   "geometry_validation":"offline mapping-only reference; never included in GPT request"})
+                   "geometry_validation":"RGB-D and executed motions only; true coverage unknown"})
         assets=scene(cfg); asset_identity=assets.identity()
         if args.resume and read_json(root/"capture.json")["scene_identity"]!=asset_identity:
             raise ValueError("cannot resume with different scene assets")
         with Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=sensors) as sim:
             rec=Recorder(root,sim,cfg)
-            coverage=[]; serial=0
+            coverage=[]; serial=0; seen=[]
             if args.resume:
                 restore(rec)
                 coverage=read_json(root/"coverage_progress.json") if (root/"coverage_progress.json").exists() else []
                 serial=max((int(p.stem.split("-")[-1]) for p in root.glob("action-*.json")),default=0)
+                seen=read_json(root/"exploration_seen.json") if (root/"exploration_seen.json").exists() else []
+            monitor=ExplorationMonitor(mapping,coverage,seen)
+            coverage=monitor.history
             initial=split["mapping"][0]["start"]
             if args.resume:
                 tasks=[next(t for t in split["mapping"] if t["id"]==rec.traces[-1]["episode_id"])]
@@ -297,24 +299,31 @@ def collect(args, cfg):
             def checkpoint():
                 write_jsonl(root/"teacher_trajectories.jsonl",rec.traces)
                 write_json(root/"frames.json",rec.frames)
+                if active:
+                    write_json(root/"coverage_progress.json",coverage)
+                    write_json(root/"exploration_seen.json",sorted(monitor.seen))
                 write_json(root/"capture.json",{"scene":cfg["scene"],"scene_identity":asset_identity,
                     "teacher":"GPT mapping Teacher" if teacher else "interactive Codex visual decisions",
                     "tasks":len(rec.traces),"frames":len(rec.frames),"views":sum(len(f["views"]) for f in rec.frames),
                     "mapping_geometry_validation":mapping.get("geometry_mode","sensor_legacy"),
                     "teacher_call_budget":teacher_cfg["max_calls_total"] if teacher else None,
-                    "mapping_coverage_ready":coverage[-1]["ready"] if coverage else None})
+                    "mapping_coverage_ready":coverage[-1]["ready"] if coverage else None,
+                    "uses_reference_geometry":False,"true_coverage":None})
 
             for task in tasks:
                 ident=task["id"]
                 prior=rec.traces[-1] if args.resume else None
                 base_steps=prior["steps"][:] if prior else []
                 pose=base_steps[-1] if base_steps else {"position":task["start"],"rotation_xyzw":task["rotation"]}
-                if active and sim.pathfinder.get_island(np.asarray(pose["position"],dtype=np.float32))!=sim.pathfinder.get_island(np.asarray(initial,dtype=np.float32)):
-                    raise ValueError("selected mapping episode starts on a different physical island")
                 obs=sim.reset(pose["position"],pose["rotation_xyzw"])
                 rec.grid.traverse(pose["position"],pose["position"])
                 rec.integrate(obs)
                 decisions=prior["decisions"] if prior else []
+                def observed_decisions():
+                    existing=rec.traces[:-1] if prior else rec.traces
+                    return exploration_count(existing+[{'decisions':decisions}])
+                def assess_now():
+                    return rec.coverage(initial,monitor,observed_decisions())
                 terminal=prior["terminal"] if prior else "decision_budget"
                 task_end=prior["task_end_step"] if prior else None
                 task_budget=args.max_decisions if args.max_decisions is not None else (cfg["execution"]["max_actions"] if active else 14)
@@ -322,9 +331,9 @@ def collect(args, cfg):
                 if active: phases.append(("EXPLORE",mapping.get("exploration_decisions",80)))
                 error=None
                 for phase,budget in phases:
-                    # Only a coverage pass/fail flag controls early stopping; no reference coordinates enter GPT.
-                    if phase=="EXPLORE" and not revisit and rec.coverage(initial)["ready"]:
-                        break
+                    # Always obtain new evidence after the task; a previous stable snapshot alone is insufficient.
+                    if active and phase=="EXPLORE":
+                        assess_now()
                     for index in range(budget):
                         if len(sim.steps)-1>=cfg["execution"]["max_actions"]:
                             break
@@ -339,7 +348,8 @@ def collect(args, cfg):
                                  "phase":phase,"frame":frame,"mosaic":image.name,"observed_map":grid_image.name,"pose":sim.pose(),
                                  "views":list(panorama(obs)),"max_forward_steps_by_yaw":options,
                                  "scan_yaws":rec.scan_options() if active else [],"prior":[d["choice"] for d in decisions[-6:]],
-                                 "mapping_context":rec.exploration_context(options),"revisit_requests":revisit}
+                                 "mapping_context":rec.exploration_context(options),"revisit_requests":revisit,
+                                 "sensor_frontier_audit":({k:v for k,v in coverage[-1].items() if k!="observed_evidence_digest"} if active and coverage else None)}
                         write_json(root/"request.json",{**request,"teacher_system":MAPPING_PROMPT})
                         print(f"Decision {serial} {phase} task {ident}: {options}",flush=True)
                         command=root/f"action-{serial:03}.json"
@@ -361,9 +371,9 @@ def collect(args, cfg):
                             break
                         obs,motion=rec.execute(choice["yaw"],choice["steps"],ident,obs)
                         note["motion"]=motion
-                        if phase=="EXPLORE" and not revisit and (index+1)%10==0:
+                        if active and phase=="EXPLORE" and (index+1)%mapping.get("exploration_stop",{}).get("check_every_decisions",5)==0:
                             rec.save(obs,ident,"coverage_checkpoint")
-                            if rec.coverage(initial)["ready"]:
+                            if assess_now()["ready"] and not revisit:
                                 break
                     if phase=="TASK": task_end=len(sim.steps)-1
                     rec.save(obs,ident,"phase_end")
@@ -378,9 +388,8 @@ def collect(args, cfg):
                 if error is not None:
                     raise error
                 if active:
-                    audit=rec.coverage(initial);coverage.append({"tasks":len(rec.traces),**audit})
-                    write_json(root/"coverage_progress.json",coverage)
-                    print(f"Coverage after {len(rec.traces)} tasks: {audit.get('coverage',0):.3f}",flush=True)
+                    audit=rec.coverage(initial,monitor,exploration_count(rec.traces))
+                    print(f"Exploration after {len(rec.traces)} tasks: {audit['actionable_frontier_groups']} actionable frontiers; ready={audit['ready']} (true coverage unknown)",flush=True)
                 checkpoint()
                 if active and audit["ready"] and len(rec.traces)>=mapping.get("min_mapping_tasks",1): break
                 print(f"Completed {ident}: {terminal} ({len(sim.steps)-1} capture actions)",flush=True)

@@ -14,7 +14,7 @@ from ..pipeline.cli import locked
 from ..pipeline.world import World
 from ..worker import ModelWorker
 from .geometry import Floor, Fusion, component_sets, geometry
-from .coverage import assert_connected_graph, open_pathfinder, verified_floor
+from .coverage import assert_connected_graph, assess, completion_status, exploration_count
 from .semantic import bind, decision_graph
 
 
@@ -98,6 +98,12 @@ def build(args,cfg):
         if (root/"map.json").exists():
             raise FileExistsError("this export already contains a frozen map")
         mapping=cfg["mapping"]
+        mode=getattr(args,"geometry_mode",None) or mapping.get("geometry_mode","sensor_legacy")
+        if mode not in {"sensor_legacy","sensor_connected"}:
+            raise ValueError("reference-assisted geometry is forbidden; use sensor_connected")
+        if mode=="sensor_connected" and (args.legacy or meta.get("uses_reference_geometry") is not False
+                                         or meta.get("mapping_geometry_validation")!="sensor_connected"):
+            raise ValueError("sensor-connected export requires a new reference-free capture")
         fusion=Fusion(mapping["cell_m"],cfg["sensors"]["radius_m"],mapping["safety_margin_m"],mapping["max_depth_m"])
         semantic=World(meta["scene"],mapping,cfg["sensors"])
         detector=None
@@ -109,8 +115,8 @@ def build(args,cfg):
         errors=[]
         for index,(ident,frame) in enumerate(frames.items()):
             pose=frame["pose"]["position"]
-            if mapping.get("geometry_mode","sensor_legacy")!="sensor_legacy":
-                fusion.floor(pose[1])["walk"].update(fusion.cells(np.asarray([pose])))
+            if mode=="sensor_connected":
+                fusion.visit(pose)
             for view,record in frame["views"].items():
                 depth=load_depth(relpath(capture,record["depth"]))
                 fusion.observe(depth,record["camera"],pose)
@@ -125,22 +131,15 @@ def build(args,cfg):
         for trace in traces:
             fusion.motion(trace["steps"])
         floors=fusion.finalize()
-        mode=getattr(args,"geometry_mode",None) or mapping.get("geometry_mode","sensor_legacy")
         validation=None
-        if mode != "sensor_legacy":
-            from ..pipeline.cli import scene
-            asset=scene(cfg)
-            if meta["scene_identity"]!=asset.identity():
-                raise ValueError("capture and reference navmesh identity differ")
-            if len(floors)!=1:
-                raise ValueError("official single-floor validation requires one observed floor; multi-floor links need separate support")
-            pf=open_pathfinder(asset.navmesh)
-            floor,validation=verified_floor(floors[0],pf,traces[0]["steps"][0]["position"],mode=mode,
-                                            radius=cfg["sensors"]["radius_m"],
-                                            required_coverage=mapping.get("required_coverage",1.0))
-            write_json(root/"coverage_audit.json",validation)
+        if mode=="sensor_connected":
+            settings={**mapping,"robot_clearance_m":fusion.safety}
+            floor,validation,_=assess(floors,traces[0]["steps"][0]["position"],settings)
+            progress=read_json(capture/"coverage_progress.json")
+            validation.update(completion_status(validation,progress,settings,exploration_count(traces)))
+            write_json(root/"exploration_audit.json",validation)
             if not validation["ready"]:
-                raise ValueError("map not complete or physically connected: inspect coverage_audit.json and collect additional observations; no frozen map written")
+                raise ValueError("sensor exploration has not converged: inspect exploration_audit.json and acquire more observations; no frozen map written")
             floors=[floor]
         nodes,edges=geometry(floors)
         if not nodes:
@@ -151,14 +150,14 @@ def build(args,cfg):
         if validation is not None:
             assert_connected_graph(nodes,edges,high)
         if validation is not None:
-            meta={**meta,"frames_sha256":file_digest(capture/"frames.json"),
+            meta={**meta,"mapping_start_xyz":traces[0]["steps"][0]["position"],"frames_sha256":file_digest(capture/"frames.json"),
                   "teacher_trace_sha256":file_digest(capture/"teacher_trajectories.jsonl")}
         out={"schema_version":2,"source":meta,"capture_root":str(capture),
              "floor_maps":[f.dictionary() for f in floors],"geometry":{"nodes":nodes,"edges":edges},
              "decision_graph":high,"semantic":{"regions":rooms,"entities":entities,"relations":relations},
              "frames":frames,"settings":{"cell_m":fusion.cell,"robot_clearance_m":fusion.safety,
                                          "regular_spacing_m":.85,"narrow_spacing_m":.55,"geometry_mode":mode},
-             "coverage_audit":validation}
+             "exploration_audit":validation}
         write_json(root/"map.json",out)
         stats={"source":meta,"rebuild_only":args.legacy,"floors":audit,"nodes":len(nodes),"directed_edges":len(edges),
                "high_nodes":len(high["nodes"]),"high_directed_edges":len(high["edges"]),
@@ -183,8 +182,8 @@ def main():
     parser.add_argument("--output",required=True)
     parser.add_argument("--legacy",action="store_true")
     parser.add_argument("--no-detector",action="store_true")
-    parser.add_argument("--geometry-mode",choices=["sensor_legacy","observed_verified","oracle_reference"],
-                        help="explicit geometry provenance; official reference is diagnostic only")
+    parser.add_argument("--geometry-mode",choices=["sensor_legacy","sensor_connected"],
+                        help="sensor-only geometry; reference comparison is a separate post-freeze command")
     args=parser.parse_args()
     build(args,read_json(args.config))
 

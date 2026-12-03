@@ -129,9 +129,9 @@ def prepare(data, capture, traces, dest):
             draw.text((x+4,y+226),ref,fill="white")
         images.append(save_jpeg(sheet,dest/f"views-{offset//24:03}.jpg"))
     context={"scene":data["source"]["scene"],"output_schema_example":SCHEMA,
-             "note":"threshold/connects/targets are optional; revisit_requests is required. Geometry is immutable. Use multiple grounded region seeds in large rooms, with radius_m <= 3. Unknown labels should result in revisit, not invented labels.",
+             "note":"threshold/connects/targets are optional; revisit_requests is required. True environmental coverage is unknown; identify unresolved visual openings, not ground-truth missing cells. Geometry is immutable. Use multiple grounded region seeds in large rooms, with radius_m <= 3. Unknown labels should result in revisit, not invented labels.",
              "map_legend":"green=verified navigation, pale blue=other sensor free, gray=unknown, dark=observed occupied; labelled blue dots=actual map nodes; x right, z down",
-             "coverage_audit":{k:v for k,v in (data.get("coverage_audit") or {}).items() if not isinstance(v,list)},
+             "sensor_exploration_audit":data.get("exploration_audit") or {},
              "nodes":{n:r["position"] for n,r in data["geometry"]["nodes"].items()},
              "node_adjacency":{n:[data["geometry"]["edges"][e]["to"] for e in r["adjacent"]] for n,r in data["geometry"]["nodes"].items()},
              "frames":{f:{"pose":r["pose"],"views":list(r["views"])} for f,r in data["frames"].items()},

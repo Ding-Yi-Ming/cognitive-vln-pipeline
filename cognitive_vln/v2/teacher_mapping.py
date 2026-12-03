@@ -21,8 +21,9 @@ During EXPLORE: seek unexplored connected rooms, passage ends, corners and viewp
 Prioritize safe moves that expose unknown space and tie it to the current connected map;
 backtrack through observed free space to reach a promising frontier when necessary.
 Do not repeatedly circle the same view. Never enter a closed door, furniture or an unsafe
-candidate. If no safe progress is possible, say why with end=true; the coverage validator,
-not you, decides whether the map is complete. If a doorway is uncertain, look/approach
+candidate. If no safe progress is possible, say why with end=true; the sensor-only frontier/convergence monitor
+checks whether current evidence supports stopping. Actual total environmental coverage is unknown.
+Do not claim all real rooms or all traversable space have been explored. If a doorway is uncertain, look/approach
 from a safe side; do not mark it traversable based on appearance alone.
 At every decision annotate distinctive visible objects, room/doorway, relative position,
 and uncertainty. Use only visible evidence. Select one allowed yaw and integer forward-step
@@ -32,12 +33,12 @@ Do not add unsupported claims. Controller owns all geometry, collision and execu
 
 REVIEW_PROMPT = """You are the final indoor evidence-map reviewer. Review the COMPLETE
 sensor-derived map, all indexed observation contact sheets and the supplied geometry audit.
-This is a reusable scene map, not a task-answer list. Identify missing coverage, questionable
+This is a reusable scene map, not a task-answer list. Identify observed unresolved frontiers, possible unexplored openings, questionable
 room/door connections, duplicated objects, ambiguous landmark names and every isolated
 or unverified region. Use only supplied frame/view references. Unknown is not a wall or free:
 request a real revisit via a known node if evidence is insufficient. Do not redraw walls,
 invent a route, change occupancy, or connect disconnected components. Geometry is enforced
-by the controller and the offline validator. Produce reusable room, portal and landmark
+by the controller and sensor-only graph checks. No reference map is used for building or review. Produce reusable room, portal and landmark
 annotations with coordinate-localization image picks, relationships, and explicit uncertainty.
 Use distinct regions supported by several observed anchors rather than painting a whole floor
 with one large radius. Add seeds in connected passages and transition areas.
