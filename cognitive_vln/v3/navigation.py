@@ -18,6 +18,7 @@ from ..v2.semantic import describe_topology, route_points
 from .map import horizontal, nearest, project_on_path, route_evidence
 from .retrieval import decision_input
 from .live_semantics import LiveSemantic
+from .annotation import approach_clear
 from .task_query import region_matches, matches_target, target_approaches
 from .visual_evidence import save_current, decision_visual
 
@@ -197,6 +198,75 @@ class Planner:
                                               for n in self.high & reachable.keys()):
             self.high.add(TEMPORARY_START)
         return row["adjacent"]
+
+    def add_live_approach(self, position, anchors, local, evidence_ref, limit=1.10):
+        """Add one temporary landing only on verified, connected sensor-map floor.
+
+        The object itself may be on furniture; the node is a safe floor cell.
+        Never extend frozen traversability or mutate frozen nodes/edges.
+        """
+        reachable=set()
+        for anchor in anchors:
+            costs,_=graph_distances(self.nodes,self.edges,anchor,self.blocked)
+            reachable.update(costs)
+        candidates=[]
+        viewed_floors={self.nodes[n]["floor"] for n in anchors}
+        for floor in self.floors:
+            if floor.id not in viewed_floors:
+                continue
+            on_floor=[n for n in reachable if self.nodes[n]["floor"]==floor.id]
+            all_points=np.asarray([n["position"] for n in self.nodes.values() if n["floor"]==floor.id])
+            if not on_floor or abs(position[1]-floor.y)>2.:
+                continue
+            i,j=floor.index(position)
+            radius=int(np.ceil(limit/floor.cell))
+            for x in range(max(0,i-radius),min(floor.nav.shape[0],i+radius+1)):
+                for z in range(max(0,j-radius),min(floor.nav.shape[1],j+radius+1)):
+                    cell=(x,z)
+                    if not floor.contains(cell) or float(floor.clearance[cell])+1e-8<self.safety:
+                        continue
+                    point=floor.xyz(cell)
+                    gap=horizontal(position,point)
+                    if gap<max(.25,self.safety) or not approach_clear(floor,position,point,limit):
+                        continue
+                    if np.any(np.linalg.norm(all_points-np.asarray(point),axis=1)<.30):
+                        continue
+                    if local.key(point) in self.live_occupied or local.key(point) in self.collisions:
+                        continue
+                    candidates.append((gap,-float(floor.clearance[cell]),floor.id,cell,point))
+        for _,neg_clear,fid,cell,point in sorted(candidates,key=lambda c:c[:4]):
+            floor=next(f for f in self.floors if f.id==fid)
+            possible=[(d,n) for d,n in self.nearby_nodes(point,self.nodes)
+                      if n in reachable and .30<=d<=2.5]
+            links=[]
+            for distance,n in possible:
+                src=self.nodes[n]["position"]
+                if line_checked(floor,src,point) and self.steerable(src,point,local,strict_start=True):
+                    links.append((distance,n,src))
+                    if len(links)==2:
+                        break
+            if not links:
+                continue
+            ident=f"temporary:live:{sum(n.startswith('temporary:live:') for n in self.nodes):04d}"
+            regions=self.nodes[links[0][1]]["regions"]
+            if any(self.nodes[n]["regions"]!=regions for _,n,_ in links):
+                regions=[]
+            self.nodes[ident]={"position":point,"floor":fid,"cell":[int(v) for v in cell],
+                               "clearance_m":-neg_clear,"adjacent":[],"roles":["transit"],
+                               "regions":list(regions),"entities":[],"evidence_refs":[evidence_ref],
+                               "source":"live_verified_approach"}
+            for distance,n,src in links:
+                for a,b,path in ((n,ident,[src,point]),(ident,n,[point,src])):
+                    eid=f"{a}>{b}"
+                    self.edges[eid]={"from":a,"to":b,"path":path,"length_m":distance,
+                                     "clearance_m":min(self.nodes[a]["clearance_m"],self.nodes[b]["clearance_m"]),
+                                     "status":"geometry_verified","evidence":"sensor floor links + current collision checks"}
+                    node=self.nodes[a]
+                    self.nodes[a]={**node,"adjacent":[*node["adjacent"],eid]}
+            row=self.nodes[ident]
+            describe_topology(row,self.nodes,[self.edges[e] for e in row["adjacent"]])
+            return ident
+        return None
 
     def attach_start(self,p,local):
         point = list(p)
@@ -457,8 +527,8 @@ class Motor:
                 point=(np.asarray(previous)+self.sim.forward()*MOVES["move_forward"]).tolist()
                 self.planner.collisions.add(self.live.local.key(point))
                 return "collision"
-            if self.supplement and self.supplement.inspect(self.live):
-                return "target_observed"
+        if self.supplement and self.supplement.inspect(self.live):
+            return "target_observed"
         return None
 
     def execute(self,route):
@@ -556,7 +626,8 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
                 terminal="embedding_error"
                 query_log={"status":"error","error":str(error)}
                 break
-            supplement.set_goal(planner.task_queries["goal_targets"])
+            supplement.set_queries([*planner.task_queries["route_targets"],*planner.task_queries["goal_targets"],
+                                    *[hit["query"] for hit in query_log["matches"]]])
         supplement.inspect(live)
         planner.search_state=supplement.state()
         planner.scan_available=supplement.can_scan(pose["position"])
@@ -600,7 +671,7 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
             log["result"]=result
             log["action_index_end"]=len(motor.steps)-1
             history["movements"].append(record_history(planner.data,motor.steps[log["action_index_start"]:],result,"SCAN"))
-            if result!="scanned":
+            if result not in {"scanned","target_observed"}:
                 terminal=result;break
             continue
         execution = chosen

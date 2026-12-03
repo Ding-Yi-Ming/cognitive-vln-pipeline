@@ -124,6 +124,9 @@ def summarize(out, rows):
              "gpt_calls":sum(r.get("gpt_calls",0) for r in rows),
              "live_semantic_scans":sum(len(r.get("live_semantics",{}).get("scans",[])) for r in rows),
              "live_semantic_entities":sum(len(r.get("live_semantics",{}).get("entities",{})) for r in rows),
+             "live_semantic_new_nodes":sum(len(r.get("live_semantics",{}).get("nodes",{})) for r in rows),
+             "live_semantic_matched_observations":sum(len(scan.get("matched",[])) for r in rows for scan in r.get("live_semantics",{}).get("scans",[])),
+             "live_semantic_unanchored_observations":sum(len(scan.get("unanchored",[])) for r in rows for scan in r.get("live_semantics",{}).get("scans",[])),
              "live_semantic_detector_errors":sum(bool(r.get("live_semantics",{}).get("detector_error")) for r in rows),
              "terminal":dict(Counter(r["terminal"] for r in rows)),
              "resolutions":dict(Counter(d.get("resolution","v2") for r in rows for d in r["decisions"])),
@@ -172,7 +175,7 @@ def main(argv=None):
         cfg["student"]["weights"]=args.weights
     immutable(root/"protocol.json",{"settings":cfg,"source":runtime(),"map_sha256":file_digest(args.map),
                                     "split":split,"radii_m":list(RADII),
-                                    "v3_high_level_selection":"raw_logit_argmax","semantic_retrieval":"cpu_embedding_map_and_detector_vocabulary_v1","decision_history":"sampled_earlier_and_recent_executed_facts","visual_decision":"current_rgb_plus_bounded_map_panels","geometry_mode":data["settings"]["geometry_mode"]})
+                                    "v3_high_level_selection":"raw_logit_argmax","semantic_retrieval":"cpu_embedding_map_and_detector_vocabulary_v1","live_perception":"instruction_wide_pose_throttled_instance_overlay_v2","decision_history":"sampled_earlier_and_recent_executed_facts","visual_decision":"current_rgb_plus_bounded_map_panels","geometry_mode":data["settings"]["geometry_mode"]})
     goals={str(r["episode_id"]):r for r in annotation(cfg["annotation"])["episodes"]}
     references=annotation(cfg["reference"])
     with ExitStack() as stack:

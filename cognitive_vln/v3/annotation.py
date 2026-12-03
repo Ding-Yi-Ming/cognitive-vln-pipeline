@@ -73,6 +73,18 @@ def partition_regions(floors, nodes):
     return regions
 
 
+def approach_clear(floor, position, point, limit=1.10):
+    """Navigable landing and observed, unobstructed support toward the object."""
+    gap=dist((point[0],point[2]),(position[0],position[2]))
+    if gap>limit or abs(position[1]-point[1])>2. or not floor.contains(floor.index(point)):
+        return False
+    stop=max(0.,1.-floor.cell/max(gap,.001))
+    pts=np.linspace(point,position,max(2,int(gap/(floor.cell*.5))+1))
+    checked=[q for q in pts if dist((point[0],point[2]),(q[0],q[2]))<=gap*stop]
+    return all(floor.contains(floor.index(q),floor.free) and
+               not floor.contains(floor.index(q),floor.occupied) for q in checked)
+
+
 def approach_nodes(nodes, floors, position, view_anchors, limit=1.10):
     """Select existing, connected landing points, never the occupied object pixel.
 
@@ -94,15 +106,7 @@ def approach_nodes(nodes, floors, position, view_anchors, limit=1.10):
         if ident not in reachable or row.get("floor") not in viewed or not row["adjacent"]: continue
         f=by_floor[row["floor"]];p=row["position"]
         gap=dist((p[0],p[2]),(position[0],position[2]))
-        if gap>limit or abs(position[1]-p[1])>2.: continue
-        if not f.contains(f.index(p)): continue
-        # Geometry rays exclude the terminal object itself, not intervening walls.
-        # Require observed free/clear cells before the final object support.
-        stop=max(0.,1.-f.cell/max(gap,.001))
-        pts=np.linspace(p,position,max(2,int(gap/(f.cell*.5))+1))
-        checked=[q for q in pts if dist((p[0],p[2]),(q[0],q[2]))<=gap*stop]
-        if any(f.contains(f.index(q),f.occupied) or not f.contains(f.index(q),f.free) for q in checked):
-            continue
+        if not approach_clear(f,position,p,limit): continue
         candidates.append((gap,-row.get("clearance_m",0),ident))
     # Preserve different sides of the same object rather than just its closest two
     # nodes. An axis in world coordinates is not a semantic front/back claim.

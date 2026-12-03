@@ -1,4 +1,4 @@
-"""Task-conditioned, online semantic supplements. No archive or oracle access."""
+"""Instruction-wide online semantic observations and per-episode graph supplements."""
 from math import dist
 from pathlib import Path
 
@@ -7,15 +7,39 @@ from PIL import Image
 
 from ..io import write_json
 from ..pipeline.world import World
-from .task_query import matches_target
+from ..v2.geometry import graph_distances
+from ..v2.navigation import line_checked
+from .task_query import matches_target, canonical
 from .annotation import approach_nodes, approach_fact
+
+
+def same_instance(obj, entity, merge_m):
+    """Conservative 3-D association. A shared class or waypoint is not identity."""
+    if obj["position"] is None or entity.get("position") is None:
+        return False
+    gap=dist(obj["position"],entity["position"])
+    now=[a["values"].get("bounds_xyz") for a in obj["attributes"] if a["values"].get("bounds_xyz")]
+    past=[a["values"].get("bounds_xyz") for a in entity.get("detections",[])
+          if a.get("values",{}).get("bounds_xyz")]
+    if not now or not past:
+        return gap<merge_m
+    for bounds in now:
+        lo,hi=np.asarray(bounds)
+        for other in past:
+            a,b=np.asarray(other)
+            size=max(np.linalg.norm(hi-lo),np.linalg.norm(b-a))
+            tolerance=min(.50,max(merge_m,.12+.30*size))
+            separation=np.maximum(np.maximum(a-hi,lo-b),0.)
+            if gap<=tolerance and np.linalg.norm(separation)<=.05:
+                return True
+    return False
 
 
 class LiveSemantic:
     def __init__(self, planner, cfg, detector, root, *, search=None):
         self.planner, self.cfg, self.detector = planner, cfg, detector
         self.root = Path(root) if root is not None else None
-        self.query = None
+        self.queries = []
         self.search = search
         self.settings = cfg.get("live_semantics", {})
         self.enabled = self.settings.get("enabled", True) and detector is not None and self.root is not None
@@ -24,111 +48,183 @@ class LiveSemantic:
         self.visible = []
         self.error = None
         self.new_ids = set()
+        self.new_nodes = set()
+        self.supplemented_ids = set()
 
-    def set_goal(self, queries):
-        # Keep the existing missing-destination-hint trigger; this is not continuous detection.
-        self.query=next((q for q in queries if q["kind"]=="object"),None)
+    def set_queries(self, queries):
+        # Include every instruction-retrieved object, not merely the destination hint.
+        self.queries=[]
+        for q in queries:
+            if q["kind"]=="object" and q not in self.queries:
+                self.queries.append(q)
 
-    def grounded(self):
-        return [eid for eid, e in self.planner.entities.items()
-                if self.query and matches_target(self.query, e, self.planner.regions) and e["targets"]]
+    def grounded(self, query):
+        return [eid for eid,e in self.planner.entities.items()
+                if matches_target(query,e,self.planner.regions) and e["targets"]]
 
     def state(self):
-        if not self.query:
+        if not self.queries:
             return None
-        found = self.grounded()
-        return {"query": self.query, "state": "mapped_or_live_approach" if found else "not_yet_grounded",
-                "matching_entities": found, "live_visible": self.visible,
-                "detector": "error" if self.error else "available" if self.enabled else "unavailable_or_disabled",
-                "guidance": "This is a retrieved destination hint, not a confirmed goal. Missing label is not evidence of absence. Navigate to relevant mapped regions and inspect actual views; only stop when the full instruction is satisfied."}
+        missing=[q for q in self.queries if not self.grounded(q)]
+        return {"state":"not_yet_grounded" if missing else "mapped_or_live_approach",
+                "tracked_categories":list(dict.fromkeys(q["category"] for q in self.queries))[:10],
+                "tracked_query_count":len(self.queries),"missing_query_count":len(missing),
+                "missing_queries":missing[:3],
+                "live_visible":self.visible[:8],
+                "last_scan_ref":self.log[-1]["ref"] if self.log else None,
+                "detector":"error" if self.error else "available" if self.enabled else "unavailable_or_disabled",
+                "guidance":"Last scanned view, not current visibility or task completion. Existing instances do not prove all instances are mapped."}
 
     def can_scan(self, point):
-        return bool(self.query and self.enabled and not self.error and not self.grounded() and
-                    sum(dist(point, p) < .35 for p, _, _ in self.views) < self.cfg["execution"].get("max_scans_without_motion", 5)+1)
+        # Keep explicit extra SCAN options limited to missing cues. Ordinary movement
+        # and view changes are observed even when every class already has a match.
+        return bool(self.queries and self.enabled and not self.error and
+                    any(not self.grounded(q) for q in self.queries) and
+                    sum(dist(point,p)<.35 for p,_,_ in self.views)<self.cfg["execution"].get("max_scans_without_motion",5)+1)
 
     def inspect(self, live):
-        if not self.query or not self.enabled or self.error or self.grounded():
+        if not self.queries or not self.enabled or self.error:
             return False
-        point = live.position
-        anchors = [n for _, n in self.planner.anchor_list(point, live.local)]
+        point=live.position
+        anchors=[n for _,n in self.planner.anchor_list(point,live.local)]
+        # Still sense from mid-edge/unanchored poses. A more distant anchor is
+        # usable only with a directly verified, obstacle-checked connection.
         if not anchors:
-            return False
+            floor=self.planner.floor(point)
+            if floor is not None:
+                anchors=[n for d,n in self.planner.nearby_nodes(point,self.planner.nodes)
+                         if d<=2.5 and line_checked(floor,point,self.planner.nodes[n]["position"]) and
+                         self.planner.steerable(point,self.planner.nodes[n]["position"],live.local)][:3]
         current_visible=[]
-        scanned=False
-        for view, item in live.last_views.items():
-            camera = item["camera"]
-            rotation = np.asarray(camera["rotation_xyzw"])
-            if any(view == old_view and dist(point, past) < self.settings.get("min_translation_m", .75)
-                   and abs(float(np.dot(rotation, previous))) > .9659 for past, previous, old_view in self.views):
+        scanned=changed=False
+        categories=list(dict.fromkeys(q["category"] for q in self.queries))
+        for view,item in live.last_views.items():
+            camera=item["camera"]
+            rotation=np.asarray(camera["rotation_xyzw"])
+            # Low-frequency continuous perception: translation or new view, no
+            # repeat at the same pose. Revisit after intervening observations.
+            previous=next(((p,r) for p,r,v in reversed(self.views) if v==view),None)
+            if previous and dist(point,previous[0])<self.settings.get("min_translation_m",.75) and abs(float(np.dot(rotation,previous[1])))>.9659:
                 continue
             scanned=True
-            serial = len(self.log)
-            ref = f"live:{serial:05d}:{view}"
-            self.root.mkdir(parents=True, exist_ok=True)
-            rgb_path = self.root / f"{serial:05d}_{view}.png"
-            depth_path = self.root / f"{serial:05d}_{view}.npz"
+            serial=len(self.log)
+            ref=f"live:{serial:05d}:{view}"
+            self.root.mkdir(parents=True,exist_ok=True)
+            rgb_path=self.root/f"{serial:05d}_{view}.png"
+            depth_path=self.root/f"{serial:05d}_{view}.npz"
             Image.fromarray(np.asarray(item["rgb"])[...,:3]).convert("RGB").save(rgb_path)
-            np.savez_compressed(depth_path, depth=item["depth"])
-            receipt = {"ref": ref, "position": list(point), "camera": camera, "rgb": str(rgb_path),
-                       "depth": str(depth_path), "query": self.query, "added": []}
+            np.savez_compressed(depth_path,depth=item["depth"])
+            receipt={"ref":ref,"position":list(point),"camera":camera,"rgb":str(rgb_path),"depth":str(depth_path),
+                     "categories":categories,"added":[],"matched":[],"added_nodes":[],"supplemented":[],"unanchored":[]}
             self.log.append(receipt)
-            self.views.append((list(point), rotation, view))
+            self.views.append((list(point),rotation,view))
             try:
-                prompt = " ".join([*self.query["attributes"].values(),self.query["category"]])
-                response = self.detector.call({"image": str(rgb_path), "imgsz": self.settings.get("imgsz", 640),
-                                               "classes": [prompt] if self.settings.get("text_prompt_weights") else None})
-                receipt["detections"] = response["detections"]
-                world = World("live", self.cfg["mapping"], self.cfg["sensors"])
-                world.detect(response, ref, item["depth"], camera, anchors[0])
-                labels = sorted({obj["category"] for obj in world.entities.values()})
-                scores = self.search.label_similarity(self.query, labels) if self.search is not None else {}
-                receipt["label_similarity"] = scores
+                # PF inference detects all categories in one pass. The text-prompt
+                # alternative also receives all categories together, not one call per object.
+                prompts=categories if self.settings.get("text_prompt_weights") else None
+                response=self.detector.call({"image":str(rgb_path),"imgsz":self.settings.get("imgsz",640),"classes":prompts})
+                receipt["detections"]=response["detections"]
+                world=World("live",self.cfg["mapping"],self.cfg["sensors"])
+                world.detect(response,ref,item["depth"],camera,anchors[0] if anchors else None)
+                labels=sorted({obj["category"] for obj in world.entities.values()})
+                scores={cat:self.search.label_similarity({"category":cat},labels) for cat in categories} if self.search is not None else {}
+                receipt["label_similarity"]=scores
+                used=set()
                 for obj in world.entities.values():
-                    label, pos = obj["category"], obj["position"]
-                    # Detector observations without the requested attributes are only category evidence.
-                    if self.settings.get("text_prompt_weights") and label.casefold()==prompt.casefold():
-                        label=self.query["category"]
-                    exact = matches_target(self.query, {"name": label, "category": label}, relaxed=True)
-                    similarity = scores.get(obj["category"])
-                    semantic_match = (not exact and similarity is not None and
-                                      similarity >= self.settings.get("min_label_similarity", .82))
-                    if not exact and not semantic_match:
+                    label,pos=obj["category"],obj["position"]
+                    exact=[q for q in self.queries if matches_target(q,{"name":label,"category":label},relaxed=True)]
+                    semantic=[(scores.get(cat,{}).get(label,0.),cat) for cat in categories]
+                    best,category=max(semantic,default=(0.,label))
+                    if not exact and best<self.settings.get("min_label_similarity",.82):
                         continue
-                    current_visible.append({"name": label, "evidence_ref": ref, "confidence": obj["confidence"],
-                                         "depth_localized": pos is not None,
-                                         "label_match": "category" if exact else "embedding_hint",
-                                         "semantic_similarity": similarity})
-                    if pos is None or dist((pos[0],pos[2]),(point[0],point[2])) > self.settings.get("max_object_range_m", 2.5):
+                    aliases=[] if exact else [category]
+                    matched_categories=list(dict.fromkeys(q["category"] for q in exact)) or aliases
+                    similarity=max((scores.get(cat,{}).get(label,0.) for cat in matched_categories),default=0.) if scores else None
+                    visible={"name":label,"evidence_ref":ref,"confidence":obj["confidence"],
+                             "depth_localized":pos is not None,"label_match":"category" if exact else "embedding_hint",
+                             "semantic_similarity":similarity}
+                    current_visible.append(visible)
+                    if pos is None or dist((pos[0],pos[2]),(point[0],point[2]))>self.settings.get("max_object_range_m",2.5):
                         continue
-                    # Only the already connected map can provide landing points.
-                    targets = approach_nodes(self.planner.nodes, self.planner.floors, pos, anchors)
+                    # Match known map AND earlier live instances, one-to-one per image.
+                    # Do not use semantic similarity alone to merge adjacent distinct objects.
+                    terms={canonical(x) for x in [label,*aliases]}
+                    duplicates=[]
+                    for eid,e in self.planner.entities.items():
+                        if eid in used or e.get("status")=="rejected":
+                            continue
+                        names={canonical(x) for x in [e["category"],e["name"],*e.get("aliases",[])]}
+                        if terms & names and same_instance(obj,e,self.settings.get("instance_merge_m",.15)):
+                            duplicates.append((dist(pos,e["position"]),eid))
+                    matched=min(duplicates,default=(None,None))[1]
+                    if matched:
+                        used.add(matched)
+                        visible["entity"]=matched
+                        receipt["matched"].append({"entity":matched,"label":label,"position":pos})
+                        if self.planner.entities[matched]["targets"]:
+                            continue
+                    if not anchors:
+                        receipt["unanchored"].append({"label":label,"position":pos,"reason":"no verified observation anchor"})
+                        continue
+                    targets=approach_nodes(self.planner.nodes,self.planner.floors,pos,anchors)
+                    # Existing approach must also be reachable without blocked graph edges and
+                    # must not currently be observed occupied.
+                    reachable=set()
+                    for anchor in anchors:
+                        reachable.update(graph_distances(self.planner.nodes,self.planner.edges,anchor,self.planner.blocked)[0])
+                    targets=[n for n in targets if n in reachable and
+                             live.local.key(self.planner.nodes[n]["position"]) not in self.planner.live_occupied and
+                             live.local.key(self.planner.nodes[n]["position"]) not in self.planner.collisions]
                     if not targets:
+                        new_node=self.planner.add_live_approach(pos,anchors,live.local,ref)
+                        if new_node:
+                            targets=[new_node]
+                            self.new_nodes.add(new_node)
+                            receipt["added_nodes"].append(new_node)
+                    if not targets:
+                        receipt["unanchored"].append({"label":label,"position":pos,"reason":"no verified connected landing"})
                         continue
-                    if any(e.get("position") is not None and dist(pos,e["position"])<.20 and
-                           matches_target(self.query,e,self.planner.regions,relaxed=True)
-                           for k,e in self.planner.entities.items() if k in self.new_ids):
-                        continue
-                    eid = f"live_entity_{len(self.new_ids):04d}"
-                    region = next(iter(self.planner.nodes[targets[0]]["regions"]), None)
-                    self.planner.entities[eid] = {"name":label, "category":label, "aliases":[self.query["category"]] if semantic_match else [], "region":region,
-                        "label_match":"category" if exact else "embedding_hint", "semantic_similarity":similarity,
-                        "position":pos, "anchor":targets[0], "views":[{"node":anchors[0],"frame":ref}],
-                        "targets":[approach_fact(self.planner.nodes,pos,n,"near_live_landmark") for n in targets],
-                        "threshold":None,"connections":[],"evidence_refs":[ref],"source":"live_rgbd_detector",
-                        "status":"live_single_view_unconfirmed","confidence":obj["confidence"],"attributes":{},
-                        "detections":obj["attributes"]}
+                    if matched:
+                        e=self.planner.entities[matched]
+                        e["targets"].extend(approach_fact(self.planner.nodes,pos,n,"near_live_landmark",evidence_ref=ref) for n in targets)
+                        e["views"].append({"node":anchors[0],"frame":ref})
+                        e["evidence_refs"].append(ref)
+                        self.supplemented_ids.add(matched)
+                        receipt["supplemented"].append(matched)
+                        eid=matched
+                    else:
+                        eid=f"live_entity_{len(self.new_ids):04d}"
+                        region=next(iter(self.planner.nodes[targets[0]]["regions"]),None)
+                        self.planner.entities[eid]={"name":label,"category":label,"aliases":aliases,"region":region,
+                            "label_match":visible["label_match"],"semantic_similarity":similarity,
+                            "position":pos,"anchor":targets[0],"views":[{"node":anchors[0],"frame":ref}],
+                            "targets":[approach_fact(self.planner.nodes,pos,n,"near_live_landmark",evidence_ref=ref) for n in targets],
+                            "threshold":None,"connections":[],"evidence_refs":[ref],"source":"live_rgbd_detector",
+                            "status":"live_single_view_unconfirmed","confidence":obj["confidence"],"attributes":{},
+                            "detections":obj["attributes"]}
+                        self.new_ids.add(eid)
+                        receipt["added"].append(eid)
+                    used.add(eid)
+                    visible["entity"]=eid
                     for n in targets:
                         self.planner.targets.setdefault(n,[]).append((eid,"near_live_landmark"))
-                    self.new_ids.add(eid)
-                    receipt["added"].append(eid)
-            except (ValueError, RuntimeError, TimeoutError, OSError, KeyError) as error:
-                self.error = str(error)
-                receipt["error"] = self.error
-            write_json(self.root / f"{serial:05d}.json",receipt)
-        if scanned: self.visible=current_visible
-        return bool(self.grounded())
+                    for n in dict.fromkeys([anchors[0],*targets]):
+                        node=self.planner.nodes[n]
+                        if eid not in node["entities"]:
+                            self.planner.nodes[n]={**node,"entities":[*node["entities"],eid]}
+                    changed=True
+            except (ValueError,RuntimeError,TimeoutError,OSError,KeyError) as error:
+                self.error=str(error)
+                receipt["error"]=self.error
+            write_json(self.root/f"{serial:05d}.json",receipt)
+        if scanned:
+            self.visible=current_visible
+        return changed
 
     def report(self):
-        return {"target_query": self.query, "enabled": self.enabled, "detector_error": self.error,
-                "scans": self.log, "entities": {k:self.planner.entities[k] for k in sorted(self.new_ids)},
-                "frozen_map_modified": False}
+        return {"target_queries":self.queries,"enabled":self.enabled,"detector_error":self.error,
+                "scans":self.log,"entities":{k:self.planner.entities[k] for k in sorted(self.new_ids)},
+                "supplemented_entities":{k:self.planner.entities[k] for k in sorted(self.supplemented_ids)},
+                "nodes":{k:self.planner.nodes[k] for k in sorted(self.new_nodes)},
+                "edges":{k:e for k,e in self.planner.edges.items() if e["from"] in self.new_nodes or e["to"] in self.new_nodes},
+                "frozen_map_modified":False}

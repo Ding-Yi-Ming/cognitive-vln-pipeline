@@ -123,6 +123,7 @@
     "max_object_range_m": 2.5,
     "imgsz": 640,
     "min_label_similarity": 0.82,
+    "instance_merge_m": 0.15,
     "text_prompt_weights": null
   }
 }
