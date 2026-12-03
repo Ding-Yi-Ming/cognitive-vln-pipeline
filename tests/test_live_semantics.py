@@ -9,7 +9,8 @@ from cognitive_vln.v2.geometry import Floor
 from cognitive_vln.v2.semantic import describe_topology, bind
 from cognitive_vln.v3.annotation import approach_nodes, partition_regions
 from cognitive_vln.v3.navigation import Planner
-from cognitive_vln.v3.live_semantics import LiveSemantic, target_phrase, matches_target
+from cognitive_vln.v3.live_semantics import LiveSemantic
+from cognitive_vln.v3.task_state import query, matches_target
 from cognitive_vln.v3.review import select_review_views
 
 
@@ -39,7 +40,8 @@ def test_actual_rgbd_adds_missing_small_landmark_without_frozen_mutation(tmp_pat
             return {'detections':[{'category':'tissue box','confidence':.77,'polygon':[[.43,.43],[.57,.43],[.57,.57],[.43,.57]]}]}
     live=SimpleNamespace(position=[1.55,0,2.05],local=Grid(.1,.7,.1),last_views={'front':{'rgb':np.zeros((24,24,3),dtype=np.uint8),'depth':np.ones((24,24)),
         'camera':{'position':[1.55,1.25,2.05],'rotation_xyzw':[0,0,0,1],'cx':11.5,'cy':11.5,'fx':12,'fy':12}}})
-    search=LiveSemantic(planner,cfg,'Walk to the tissue box.',Detector(),tmp_path)
+    search=LiveSemantic(planner,cfg,Detector(),tmp_path)
+    search.set_goal([query({'kind':'object','category':'tissue box'})])
     assert search.state()['state']=='not_yet_grounded'
     assert search.inspect(live)
     entity=next(iter(search.report()['entities'].values()))
@@ -59,17 +61,18 @@ def test_depth_and_wall_prevent_invented_approach(tmp_path):
                 return {'detections':[{'category':'tissue box','confidence':.77,'polygon':[[.4,.4],[.6,.4],[.6,.6],[.4,.6]]}]}
         live=SimpleNamespace(position=[1.55,0,2.05],local=Grid(.1,.7,.1),last_views={'front':{'rgb':np.zeros((24,24,3),dtype=np.uint8),'depth':np.full((24,24),depth,dtype=float),
              'camera':{'position':[1.55,1.25,2.05],'rotation_xyzw':[0,0,0,1],'cx':11.5,'cy':11.5,'fx':12,'fy':12}}})
-        search=LiveSemantic(planner,cfg,'Stop next to the tissue box.',Detector(),tmp_path/str(wall))
+        search=LiveSemantic(planner,cfg,Detector(),tmp_path/str(wall))
+        search.set_goal([query({'kind':'object','category':'tissue box'})])
         assert not search.inspect(live)
         assert search.state()['state']=='not_yet_grounded' and not search.report()['entities']
         assert search.state()['live_visible'][0]['depth_localized']==bool(depth)
 
 
 def test_target_identity_and_open_semantics():
-    assert target_phrase('Go through the bathroom, then stop next to the tissue box.')=='tissue box'
-    assert not matches_target('tissue box',{'name':'box','category':'box'})
-    assert not matches_target('tissue box',{'name':'toilet','category':'toilet'})
-    assert matches_target('tissue box',{'name':'white tissue box','category':'tissue box'})
+    target=query({'kind':'object','category':'tissue box'})
+    assert not matches_target(target,{'name':'box','category':'box'})
+    assert not matches_target(target,{'name':'toilet','category':'toilet'})
+    assert matches_target(target,{'name':'white tissue box','category':'tissue box'})
     cfg,floor,data=fixture();nodes=data['geometry']['nodes'];edges=data['geometry']['edges']
     frames={'f':{'pose':{'position':nodes['a']['position']},'views':{'front':{}}}}
     _,entities,_=bind(nodes,edges,frames,[],{'s':{'category':'tissue box','position':None,'views':['f:front'],'confidence':.29,'attributes':[]}},advanced=False)

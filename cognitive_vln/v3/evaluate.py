@@ -96,7 +96,9 @@ def write_table(path,rows):
 
 def summarize(out, rows):
     by_threshold={}
-    prompts=[d["scoring"] for r in rows for d in r["decisions"] if d["scoring"]["mode"]=="qwen_logits"]
+    rank_prompts=[d["scoring"] for r in rows for d in r["decisions"] if d["scoring"]["mode"]=="qwen_logits"]
+    state_prompts=[c for r in rows for c in r["task_state_calls"] if "input_tokens" in c]
+    prompts=rank_prompts+state_prompts
     sums=lambda name, field:sum(r[name][field] for r in rows)
     for radius in ("3","0.75"):
         fields=("sr","spl","ne_m","osr","ndtw","sdtw","path_m","wrong_stop","collision_count")
@@ -111,7 +113,8 @@ def summarize(out, rows):
              "eligible_decisions":eligibility,"offered_decisions":offered,"selected_decisions":selected,
              "arrivals":{k:sums("arrivals",k) for k in ("attempted_movement","attempted_known","arrived_movement","arrived_known")},
              "total_input_tokens":sums("llm","input_tokens"),"total_model_seconds":sums("llm","compute_seconds"),
-             "model_calls":len(prompts),"input_tokens_per_model_decision":mean(x["input_tokens"] for x in prompts) if prompts else 0,
+             "model_calls":len(prompts),"rank_calls":len(rank_prompts),"task_state_calls":len(state_prompts),
+             "task_state_invalid":sum(c["status"]=="invalid" for r in rows for c in r["task_state_calls"]),"input_tokens_per_model_decision":mean(x["input_tokens"] for x in prompts) if prompts else 0,
              "seconds_per_model_decision":mean(x["seconds"] for x in prompts) if prompts else 0,
              "gpt_calls":sum(r.get("gpt_calls",0) for r in rows),
              "live_semantic_scans":sum(len(r.get("live_semantics",{}).get("scans",[])) for r in rows),
@@ -153,7 +156,7 @@ def main(argv=None):
     if capture_config["protocol"]!=cfg.get("protocol") or capture_config["sensors"]!=cfg["sensors"]:
         raise ValueError("evaluation must use the capture's declared official sensor profile")
     audit=data.get("exploration_audit") or {}
-    if (data.get("schema_version")!=6 or not audit.get("ready") or audit.get("reference_used") is not False
+    if (data.get("schema_version")!=7 or not audit.get("ready") or audit.get("reference_used") is not False
             or data["source"].get("uses_reference_geometry") is not False
             or data["source"].get("task_mapping_protocol")!="random_task_semantic_local_then_global"
             or data["source"].get("whole_map_review_mode")!="gpt"
@@ -164,7 +167,7 @@ def main(argv=None):
         cfg["student"]["weights"]=args.weights
     immutable(root/"protocol.json",{"settings":cfg,"source":runtime(),"map_sha256":file_digest(args.map),
                                     "split":split,"radii_m":list(RADII),
-                                    "v3_high_level_selection":"raw_logit_argmax","geometry_mode":data["settings"]["geometry_mode"]})
+                                    "v3_high_level_selection":"raw_logit_argmax","task_state":"model_structured_json","visual_decision":"current_rgb_plus_bounded_map_panels","geometry_mode":data["settings"]["geometry_mode"]})
     goals={str(r["episode_id"]):r for r in annotation(cfg["annotation"])["episodes"]}
     references=annotation(cfg["reference"])
     with ExitStack() as stack:

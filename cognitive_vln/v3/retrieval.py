@@ -1,14 +1,14 @@
 """Five-part evidence input for a small frozen language ranker."""
 from collections import Counter
 from math import dist
-import re
 
 import numpy as np
 
 from ..habitat import direction, signed_turn
 from ..pipeline.world import vector
 from ..v2.semantic import concepts
-from .semantic_atoms import entity_attributes, relevant_features
+from .semantic_atoms import relevant_features
+from .task_state import retrieve, matches_target, canonical
 
 
 IGNORED=set(("a an the and or of with next near to into in on go walk move head stop wait turn right left there "
@@ -114,15 +114,23 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
     if mode not in {"full","compact"}:
         raise ValueError("unsupported evidence representation")
     compact=mode=="compact"
-    terms=keywords(instruction)
+    state=planner.task_state or {}
+    queries=[*state.get("current_targets",[]),*state.get("goal_targets",[])]
+    # Relevance is based on model-produced atomic terms, not an instruction parser.
+    query_terms=" ".join(w for q in queries for w in [q["category"],q["region"],*q["references"],*q["attributes"].values()])
+    terms=keywords(query_terms)
+    def attributes(obj):
+        relevant=[q for q in queries if matches_target(q,obj,planner.regions,relaxed=True)]
+        keys={k for q in relevant for k in q["attributes"]}
+        return {k:v for k,v in obj.get("attributes",{}).items() if canonical(k) in keys or (relevant and not keys)}
     def qualify_event(event):
         row=dict(event)
         if event.get("entity") in planner.entities:
-            attrs=entity_attributes(planner.entities[event["entity"]],instruction)
+            attrs=attributes(planner.entities[event["entity"]])
             if attrs:
                 row["attributes"]=attrs
         if event.get("region") in planner.regions:
-            features=relevant_features(planner.regions[event["region"]],instruction)
+            features=relevant_features(planner.regions[event["region"]],query_terms)
             if features:
                 row["features"]=features
         return row
@@ -130,7 +138,7 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
         row=dict(target)
         entity=target.get("entity",target.get("id"))
         if entity in planner.entities:
-            attrs=entity_attributes(planner.entities[entity],instruction)
+            attrs=attributes(planner.entities[entity])
             if attrs:
                 row["attributes"]=attrs
         return row
@@ -140,7 +148,7 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
         row={"id":option["id"],"action":option["kind"],"goal":option["goal"]}
         if option["kind"]=="stop":
             row["meaning"]="Finish at the current position if the instruction is complete"
-            row["current_position_observations"]=option["stop_evidence"]
+            row["current_position_observations"]=[qualify_target(t) for t in option["stop_evidence"]]
         elif option["kind"]=="replan":
             row["meaning"]="Reject these choices and regenerate alternatives"
         elif option["kind"]=="scan":
@@ -151,13 +159,13 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
                 events=[e for e in events if e["type"] in {"enter_region","cross_portal","turn"} or
                         bool(keywords(e["label"])&terms) or e.get("attributes") or e.get("features")]
             if compact:
-                events=concise_events(events,instruction,index)
+                events=concise_events(events,query_terms,index)
             dest=option["destination"]
             row.update(start_heading=option["direction"],distance_m=round(option["distance_m"],2),
                        region=[planner.regions[r]["label"] for r in option["regions"]],
                        node_roles=dest.get("roles", []), at_destination=[qualify_target(t) for t in dest["targets"]], events=events,
                        onward=option["onward"][:2] if compact else option["onward"])
-            details={rid:relevant_features(planner.regions[rid],instruction) for rid in option["regions"]}
+            details={rid:relevant_features(planner.regions[rid],query_terms) for rid in option["regions"]}
             if any(details.values()):
                 row["region_features"]={rid:f for rid,f in details.items() if f}
             if option.get("region_goal"):
@@ -174,17 +182,21 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
         events=[qualify_event(e) for e in row["events"]]
         if compact:
             events=[e for e in events if e["type"] in {"cross_portal","enter_region","turn"} or
-                    bool(keywords(e["label"])&keywords(instruction)) or e.get("attributes") or e.get("features")]
+                    bool(keywords(e["label"])&terms) or e.get("attributes") or e.get("features")]
         live_history.append({"nodes":row["nodes"] if not compact or len(row["nodes"])<=2 else
                              [row["nodes"][0],row["nodes"][-1]],
                              "regions":[planner.regions[r]["label"] for r in row["regions"]],
                              "events":events,"result":row["result"],"target":row["target"],"moved_m":row["moved_m"]})
     now=environment(planner,anchor,point,forward,compact or level=="region_topology")
     now["decision_resolution"]=level
+    if planner.task_state is not None:
+        state=planner.task_state
+        now["task_progress"]={"completed":state["completed"],"current":state["current"],"status":state.get("status","ok")}
+        now["task_landmarks"]=retrieve(planner,state["current_targets"])
     for key in ("nearby","map_visibility","doors"):
         now[key]=[qualify_target(t) for t in now[key]]
     if anchor:
-        details={rid:relevant_features(planner.regions[rid],instruction) for rid in planner.nodes[anchor]["regions"]}
+        details={rid:relevant_features(planner.regions[rid],query_terms) for rid in planner.nodes[anchor]["regions"]}
         if any(details.values()):
             now["region_features"]={rid:f for rid,f in details.items() if f}
     if planner.search_state:

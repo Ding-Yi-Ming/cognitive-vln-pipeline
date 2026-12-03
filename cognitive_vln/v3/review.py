@@ -9,6 +9,7 @@ from ..io import relpath, write_json
 from ..v2.geometry import Floor
 from ..v2.teacher_mapping import MappingTeacher, REVIEW_PROMPT
 from .semantic_atoms import atom, region_fields
+from .task_state import RELATIONS
 
 
 SCHEMA = {
@@ -19,9 +20,11 @@ SCHEMA = {
     "entity_updates":{"existing_entity_id":{"status":"confirmed/corrected/rejected/uncertain",
         "category":"optional corrected category",
         "aliases":["optional synonyms"],"attributes":{"color":"observed color","material":"observed material"},
-        "evidence_refs":["frame_id:view"],"threshold":["frame_id:view",.5,.85]}},
+        "evidence_refs":["frame_id:view"],"threshold":["frame_id:view",.5,.85],
+         "approach_pins":[{"kind":"foot_of_bed","pin":["frame_id:view",.5,.85]}]}},
     "new_entities":{"new_unique_id":{"category":"visible object category",
-        "aliases":[],"attributes":{},"pins":[["frame_id:view",.5,.5]]}},
+        "aliases":[],"attributes":{},"pins":[["frame_id:view",.5,.5]],
+         "approach_pins":[{"kind":"front","pin":["frame_id:view",.5,.85]}]}},
     "relations":[{"subject":"existing or new ID","type":"visual relationship",
         "object":"existing or new ID","evidence_refs":["frame_id:view"]}],
     "revisit_requests":[{"node":"existing geometry node", "reason":"unresolved physical geometry", "evidence_refs":["frame_id:view"]}]
@@ -53,6 +56,16 @@ def validate_review(row,data,traces,allowed_refs=None):
         if "attributes" in patch and (not isinstance(patch["attributes"],dict) or
                 len(patch["attributes"])>3 or not all(atom(k,3) and atom(v) for k,v in patch["attributes"].items())):
             raise ValueError("attributes must be factual string values")
+    def approaches(patch, refs):
+        rows=patch.get("approach_pins",[])
+        if not isinstance(rows,list) or len(rows)>6:
+            raise ValueError("invalid number of approach pins")
+        for record in rows:
+            if not isinstance(record,dict) or record.get("kind") not in RELATIONS-{"near","middle","between"}:
+                raise ValueError("invalid semantic approach kind")
+            mark(record.get("pin"))
+            if record["pin"][0] not in refs:
+                raise ValueError("approach pin needs object evidence in the same view")
     for key in ("region_updates","entity_updates","new_entities"):
         if not isinstance(row.get(key),dict): raise ValueError("missing semantic delta object")
     if not set(row["region_updates"])<=regions.keys() or not set(row["entity_updates"])<=entities.keys():
@@ -82,6 +95,7 @@ def validate_review(row,data,traces,allowed_refs=None):
         if patch["status"] not in {"confirmed","corrected","rejected","uncertain"}:
             raise ValueError("invalid review status")
         if patch["status"]=="corrected": label_fields(patch,True)
+        approaches(patch,patch["evidence_refs"])
         if "threshold" in patch:
             mark(patch["threshold"])
             if patch["threshold"][0] not in patch["evidence_refs"] or (
@@ -92,6 +106,7 @@ def validate_review(row,data,traces,allowed_refs=None):
         if not isinstance(patch.get("pins"),list) or not patch["pins"]:
             raise ValueError("new entity requires visible object pins")
         for m in patch["pins"]: mark(m)
+        approaches(patch,{m[0] for m in patch["pins"]})
         if "threshold" in patch:
             mark(patch["threshold"])
             if patch["category"] not in {"door","doorway","opening","passage"} or patch["threshold"][0] not in {m[0] for m in patch["pins"]}:

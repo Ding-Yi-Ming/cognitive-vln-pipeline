@@ -4,7 +4,6 @@ from copy import deepcopy
 from itertools import zip_longest
 import json
 from math import dist, isfinite
-import re
 from time import perf_counter
 
 import numpy as np
@@ -17,29 +16,15 @@ from ..v2.manual import safe
 from ..v2.navigation import Live, line_checked, smooth_path
 from ..v2.semantic import describe_topology, route_points
 from .map import horizontal, nearest, project_on_path, route_evidence
-from .retrieval import decision_input, keywords
-from .semantic_atoms import region_search_text
-from .live_semantics import LiveSemantic, matches_target, target_phrase
+from .retrieval import decision_input
+from .live_semantics import LiveSemantic
+from .task_state import update_state, region_matches, matches_target, target_approaches
+from .visual_evidence import save_current, decision_visual
 
 
 DEFAULT_START_SNAP_M = .94
 ANCHOR_SEARCH_M = .94
 TEMPORARY_START = "temporary:start"
-
-
-def shares_concept(text, label):
-    return bool(keywords(text) & keywords(label))
-
-
-def terminal_phrase(text):
-    parts=[p.strip() for p in re.split(r"[.!?;]|\bthen\b",text,flags=re.I) if p.strip()]
-    if not parts:
-        return text
-    # A trailing "stop" carries no landmark label. Keep the preceding spatial clause.
-    tail=parts[-1]
-    if len(keywords(tail))<1 and len(parts)>1:
-        return parts[-2] + " " + tail
-    return tail
 
 
 def resolution(distance_to_target, has_region_target, recover=False):
@@ -105,6 +90,7 @@ class Planner:
         self.entities=deepcopy(data["semantic"]["entities"])
         self.data["semantic"]={**data["semantic"],"entities":self.entities}
         self.search_state=None
+        self.task_state=None
         self.scan_available=False
         self.regions=data["semantic"]["regions"]
         self.high=set(data["decision_graph"]["nodes"])
@@ -243,7 +229,8 @@ class Planner:
         row=self.nodes[n]
         return {"node":n,"roles":[role for role in row["roles"] if role!="transit"],
                 "regions":row["regions"],"targets":[{"entity":e,"name":self.entities[e]["name"],"kind":k,
-                                                       "status":self.entities[e].get("status","mapped")}
+                                                       "status":self.entities[e].get("status","mapped"),
+                                                       "approach":next((t for t in self.entities[e]["targets"] if t["node"]==n and t["kind"]==k),{})}
                                                       for e,k in self.targets.get(n,[])]}
 
     def access(self,n):
@@ -288,23 +275,33 @@ class Planner:
                 for eid, kind in approaches:
                     targets.append({"entity": eid, "name": self.entities[eid]["name"], "near": kind,
                                     "status":self.entities[eid].get("status","mapped"),
-                                    "node": node, "distance_m": round(route_distance, 2)})
+                                    "node": node, "distance_m": round(route_distance, 2),
+                                     "approach":next((t for t in self.entities[eid]["targets"] if
+                                                      t["node"]==node and t["kind"]==kind),{})})
         return facts + sorted(targets, key=lambda item: (item["distance_m"], item["entity"], item["near"]))
 
-    def query_anchors(self, instruction):
-        """Find map facts referred to by the text for granularity and candidate coverage."""
-        phrase = terminal_phrase(instruction)
-        regions = {rid for rid, region in self.regions.items() if shares_concept(phrase, region_search_text(region))}
-        query = target_phrase(instruction)
-        objects = [entity for entity in self.entities.values()
-                   if entity.get("status") != "rejected" and entity["targets"] and
-                   (matches_target(query, entity) if query else shares_concept(phrase, " ".join([entity["name"], *entity["aliases"]])))]
-        nodes = {t["node"] for obj in objects for t in obj["targets"]}
-        regions.update(obj["region"] for obj in objects if obj["region"])
+    def query_anchors(self):
+        """Retrieve final-destination anchors. Candidate grouping and policy are unchanged."""
+        queries=(self.task_state or {}).get("goal_targets",[])
+        regions=set(); nodes=set()
+        for q in queries:
+            if q["kind"]=="region":
+                regions.update(rid for rid,r in self.regions.items() if region_matches(q["category"],r))
+                continue
+            objects=[e for e in self.entities.values() if e["targets"] and
+                     matches_target(q,e,self.regions,relaxed=True)]
+            exact=[e for e in objects if matches_target(q,e,self.regions)]
+            # Keep category alternatives when attributes are not mapped. Visual decision
+            # evidence can disambiguate them; a missing property is not a negative fact.
+            for obj in exact or objects:
+                nodes.update(t["node"] for t in target_approaches(q,obj))
+                if obj.get("region"):
+                    regions.add(obj["region"])
+            if q["region"]:
+                regions.update(rid for rid,r in self.regions.items() if region_matches(q["region"],r))
         if not nodes:
-            # Region features are retrieval hints, never object approach or STOP evidence.
             nodes.update(n for rid in regions for n in self.regions[rid]["anchors"])
-        return regions, nodes
+        return regions,nodes
 
     def mapped_routes(self, p, forward, local, current, goals, objective_nodes, level):
         by_distance = sorted(goals, key=lambda n: (goals[n][0], n))
@@ -350,7 +347,7 @@ class Planner:
                 distance = initial + cost
                 if .60 <= distance <= self.cfg["max_route_m"] and distance < goals.get(n, (float("inf"),))[0]:
                     goals[n] = (distance, anchor, parents)
-        objective_regions, objective_nodes = self.query_anchors(instruction)
+        objective_regions, objective_nodes = self.query_anchors()
         aligned = [goals[n][0] for n in objective_nodes if n in goals]
         aligned.extend(dist(p, self.nodes[n]["position"]) for n in objective_nodes
                        if n == current or n not in goals and dist(p, self.nodes[n]["position"]) < .60)
@@ -504,15 +501,19 @@ class Motor:
         return "budget"
 
 
-def rank(worker, payload, options):
+def rank(worker, payload, options, image=None):
     ids = [row["id"] for row in options]
     request = {
         "ids": ids,
         "system": ("Select one action letter to follow the indoor instruction. Use the current context, "
-                   "executed history, and routes. Choose STOP if you judge that the instruction is complete "
+                   "executed history, and routes. Use the current RGB and any entity-labeled archived map panels "
+                   "to distinguish object instances; archived images are not current visibility. "
+                   "Choose STOP if you judge that the instruction is complete "
                    "at the current position, REPLAN for alternatives, or SCAN if offered to inspect another real view."),
         "prompt": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))+"\nBest letter:",
     }
+    if image:
+        request["image"]=image
     out = worker.call(request)
     logits = out["scores"]
     if set(logits) != set(ids) or not all(map(isfinite, logits.values())):
@@ -526,7 +527,11 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None):
     planner=Planner(data,floors,cfg)
     live=Live(sim,planner,cfg)
     motor=Motor(sim,planner,live,cfg)
-    supplement=LiveSemantic(planner,cfg,task.instruction,detector,live_dir)
+    supplement=LiveSemantic(planner,cfg,detector,live_dir)
+    from pathlib import Path
+    visual_dir=Path(live_dir).parent.parent/"rgb"/Path(live_dir).name if live_dir else None
+    progress=None
+    task_state_calls=[]
     motor.supplement=supplement
     ready=motor.reset(task)
     if ready:
@@ -542,23 +547,48 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None):
             terminal="action_or_distance_budget"
             break
         pose=sim.pose()
+        point=planner.planning_position(pose["position"],history)
+        current_image=save_current(live,visual_dir,index) if visual_dir else None
+        nearby=planner.anchor_list(point,live.local)
+        recent=[]
+        for movement in history["movements"][-4:]:
+            events=[]
+            for event in movement["events"]:
+                obj=planner.entities.get(event.get("entity"),{})
+                events.append({**event,"mapped_attributes":obj.get("attributes",{})} if obj else event)
+            recent.append({**movement,"events":events,"regions":[planner.regions[k]["label"] for k in movement["regions"]]})
+        try:
+            progress, state_log=update_state(worker,task.instruction,progress,recent,
+                {"region":[planner.regions[r]["label"] for r in planner.nodes[nearby[0][1]]["regions"]]
+                           if nearby else [],
+                 "position":pose["position"],"forward":list(map(float,sim.forward()))},current_image)
+        except (RuntimeError,TimeoutError,OSError,ValueError) as error:
+            terminal="model_error"
+            task_state_calls.append({"status":"error","error":str(error)})
+            break
+        task_state_calls.append(state_log)
+        planner.task_state=progress
+        supplement.set_goal(progress["goal_targets"])
         supplement.inspect(live)
         planner.search_state=supplement.state()
         planner.scan_available=supplement.can_scan(pose["position"])
-        point = planner.planning_position(pose["position"],history)
         anchor,options,level=planner.options(point,sim.forward(),live.local,task.instruction,history,previous_options)
         payload=decision_input(planner,anchor,point,sim.forward(),options,history,task.instruction,mode,level)
+        image,manifest=decision_visual(planner,options,progress,current_image,visual_dir,index) if current_image else (None,[])
+        payload["environment"]["visual_evidence"]=manifest
         try:
-            selected,scoring=rank(worker,payload,options)
+            selected,scoring=rank(worker,payload,options,image)
         except (RuntimeError,TimeoutError,OSError,ValueError) as error:
             terminal="model_error"
             logs.append({"index":index,"position":pose["position"],"decision_input":payload,"candidates":options,
-                         "masked_ids":[],"selected_id":None,"result":terminal,"scoring":{"mode":"error","error":type(error).__name__}})
+                         "masked_ids":[],"selected_id":None,"result":terminal,"task_state":progress,
+                         "rgb_frame_at_decision":current_image,"visual_input":image,"scoring":{"mode":"error","error":type(error).__name__}})
             break
         chosen=next(r for r in options if r["id"]==selected)
         log={"index":index,"position":pose["position"],"decision_input":payload,"candidates":options,"resolution":level,
              "masked_ids":[],"selected_id":chosen["id"],"scoring":scoring,"scores":scoring["scores"],
-             "action_index_start":len(motor.steps)-1}
+             "action_index_start":len(motor.steps)-1,"task_state":progress,
+             "task_state_scoring":state_log,"rgb_frame_at_decision":current_image,"visual_input":image}
         logs.append(log)
         if chosen["kind"]=="stop":
             terminal,stopped="stop",True
@@ -607,11 +637,13 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None):
         if receipt["moved_m"]>.24:
             previous_options.clear()
     calls=[r["scoring"] for r in logs if r["scoring"]["mode"]=="qwen_logits"]
+    calls.extend(c for c in task_state_calls if "input_tokens" in c)
     values={"calls":len(calls),"input_tokens":sum(x["input_tokens"] for x in calls),
             "output_tokens":sum(x["output_tokens"] for x in calls),"compute_seconds":sum(x["seconds"] for x in calls),
             "bypasses":0}
     fails=Counter(r["result"] for r in logs if r["result"] not in {"arrived","stop","replan","budget","scanned","target_observed"})
     return {"terminal":terminal,"stopped":stopped,"decisions":logs,"steps":motor.steps,"history":history,"gpt_calls":0,
             "start_attachment":planner.start_attachment,"live_semantics":supplement.report(),
+             "task_state_calls":task_state_calls,"final_task_state":progress,
             "llm":values,"execution_failures":dict(fails),"replans_after_failure":sum(fails.values()),
             "seconds":perf_counter()-started}

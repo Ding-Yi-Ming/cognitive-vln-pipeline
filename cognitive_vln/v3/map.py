@@ -14,7 +14,7 @@ from ..v2.build import load_depth, read_traces, INSTANCE_FUSION_PROTOCOL
 from ..v2.geometry import Floor, edge_route, graph_distances
 from ..v2.semantic import route_points, decision_graph, refresh_dimensions
 from .semantic_atoms import region_fields, atom, GENERIC
-from .annotation import partition_regions, approach_nodes, bind_automatic_relations
+from .annotation import partition_regions, approach_nodes, approach_fact, bind_automatic_relations
 from ..v2.coverage import assert_connected_graph
 from ..v2.navigation import line_checked
 from .review import run_review, representative_refs
@@ -232,15 +232,14 @@ def make_entity(eid, name, category, aliases, pos, refs, observer, status, sourc
     near=targets[0] if targets else None
     rid=next((nodes[n]["regions"][0] for n in [*targets,*anchors] if nodes[n]["regions"]),None)
     return {"name":name,"category":category,"aliases":aliases,"region":rid,"position":pos,
-            "anchor":near,"views":views,"targets":[{"kind":"near_landmark","node":n,
-                "status":"verified_landing_near_observed_object"} for n in targets],
+            "anchor":near,"views":views,"targets":[approach_fact(nodes,pos,n) for n in targets],
             "evidence_refs":list(dict.fromkeys(refs)),"threshold":None,"connections":[],
             "source":source,"status":status,"confidence":confidence,"attributes":{}}
 
 
 def build_automatic_evidence(old,capture,traces):
     """Generate complete geometry-derived region IDs and retain all detector instances."""
-    result=deepcopy(old);result["schema_version"]=6
+    result=deepcopy(old);result["schema_version"]=7
     nodes=result["geometry"]["nodes"];floors=[Floor.load(r) for r in result["floor_maps"]]
     regions=partition_regions(floors,nodes)
     observer=Observations(result["frames"],capture,nodes,floors)
@@ -282,6 +281,26 @@ def build_automatic_evidence(old,capture,traces):
     return rebuild_semantics(result,floors)
 
 
+def bind_approach_pins(row, patch, observer, edges):
+    """Attach semantic positions only to observed, connected floor landing points."""
+    for record in patch.get("approach_pins",[]):
+        mark=record["pin"]
+        anchor=observer.floor_anchor(mark,.52)
+        view_node=observer.floor_anchor(mark[0],.95)
+        if not anchor or not view_node:
+            continue
+        reachable,_=graph_distances(observer.nodes,edges,view_node)
+        if anchor not in reachable or observer.nodes[anchor]["floor"]!=observer.nodes[view_node]["floor"]:
+            continue
+        kind=record["kind"]
+        # The floor pixel must also be locally associated with the observed object.
+        if row["position"] is not None and horizontal(row["position"],observer.nodes[anchor]["position"])>2.5:
+            continue
+        if not any(t["node"]==anchor and t["kind"]==kind for t in row["targets"]):
+            row["targets"].append(approach_fact(observer.nodes,row["position"],anchor,kind,
+                status="verified_floor_pin_with_visual_relation",evidence_ref=mark[0],image_pin=mark[1:]))
+
+
 def build_geometry_evidence(auto, review, capture, traces):
     """Apply only GPT's semantic deltas; coordinates and edges are immutable."""
     result=deepcopy(auto);nodes=result["geometry"]["nodes"]
@@ -303,16 +322,20 @@ def build_geometry_evidence(auto, review, capture, traces):
             row["threshold"]=observer.floor_anchor(patch["threshold"],.52)
             if row["threshold"]:
                 row["targets"].append({"kind":"threshold","node":row["threshold"],"status":"verified_floor_pick"})
+        if patch["status"]!="rejected":
+            bind_approach_pins(row,patch,observer,result["geometry"]["edges"])
     for eid,patch in review["new_entities"].items():
         refs=[mark[0] for mark in patch["pins"]]
         pos=best_position([p for mark in patch["pins"] if (p:=observer.project(mark)) is not None])
         row=make_entity(eid,patch["category"],patch["category"],patch.get("aliases",[]),pos,refs,
                         observer,"gpt_observed" if pos is not None else "view_only","gpt_review_and_sensor_depth")
         row["attributes"]=patch.get("attributes",{})
+        row["visual_pins"]=patch["pins"]
         if "threshold" in patch:
             row["threshold"]=observer.floor_anchor(patch["threshold"],.52)
             if row["threshold"]:
                 row["targets"].append({"kind":"threshold","node":row["threshold"],"status":"verified_floor_pick"})
+        bind_approach_pins(row,patch,observer,result["geometry"]["edges"])
         row["instance_observations"]=len(set(row["evidence_refs"]))
         row["representative_views"]=representative_refs(row)
         entities[eid]=row

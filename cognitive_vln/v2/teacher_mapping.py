@@ -97,8 +97,16 @@ For known types, omit redundant features; only add features that distinguish sim
 For objects, verify/correct uncertain detector instances and add actually visible missed
 objects (including small accessories) using exact normalized image pins. Use short object
 category names (program derives name), up to three short synonyms and up to three observed useful distinguishing attributes
-(e.g. color:white, shape:curved, content:mermaid). Do not repeat already well recorded objects.
-For existing objects, cite their supplied evidence. Distances, directions, membership,
+(e.g. color:white, shape:curved, size:long, content:mermaid). When multiple instances share a category,
+review their distinct shapes, lengths, colors and evidence independently (e.g. a long straight sofa
+versus a curved sofa); never copy an attribute from a different instance. Do not repeat already well recorded objects.
+For existing objects, cite their supplied evidence. For navigation-critical objects, optionally
+provide approach_pins: up to six visibly free FLOOR pixels with precise object-relative
+kinds (front, behind, left_side, right_side, foot_of_bed, head_of_bed, threshold, inside,
+outside). Use only if the side or position is distinguishable in the SAME evidence view;
+do not guess, mark furniture pixels, or use task-specific targets. The program checks depth,
+floor and connectivity, and may discard unsupported pins. Do not use labels as geometry.
+Distances, directions, membership,
 reachability and paths are program-derived. Do not output independent semantic memories,
 long scene descriptions, spatial route advice or invented geometry. Semantic uncertainty
 about a room function is allowed, but every visually reviewed room must have a meaningful

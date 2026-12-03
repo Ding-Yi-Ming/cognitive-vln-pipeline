@@ -1,60 +1,21 @@
 """Task-conditioned, online semantic supplements. No archive or oracle access."""
 from math import dist
 from pathlib import Path
-import re
 
 import numpy as np
 from PIL import Image
 
 from ..io import write_json
 from ..pipeline.world import World
-from ..v2.semantic import ALIASES
-from .annotation import approach_nodes
-
-
-def target_phrase(instruction):
-    # Conservative extraction: do not turn an intermediate landmark or a generic
-    # single shared word into a confirmed target. The ranker still sees all text.
-    clauses = re.split(r"[.!?;]|\bthen\b|,", instruction.lower())
-    clauses = [c.strip() for c in clauses if c.strip() and c.strip() not in {"stop", "and stop"}]
-    if not clauses:
-        return None
-    match = re.search(r"\b(?:stop|wait|stand|end up|go|walk|navigate|move|head)\s+(?:next to|in front of|near|beside|by|at|to|towards|into)\s+(?:the |a |an )?(.+)$", clauses[-1])
-    if not match:
-        return None
-    phrase = re.split(r"\s+(?:and stop|on your (?:left|right)|to your (?:left|right))\b", match[1])[0].strip()
-    return phrase if 0 < len(phrase.split()) <= 6 else None
-
-
-def normalized(label):
-    return ' '.join(re.findall(r"[a-z0-9]+", label.lower()))
-
-
-def matches_target(query, entity):
-    if not query or entity.get("status") == "rejected":
-        return False
-    labels=[normalized(label) for label in [entity["name"],entity["category"],*entity.get("aliases",[])]]
-    query=normalized(query)
-    if any(f" {query} " in f" {label} " for label in labels): return True
-    if any(query in synonyms and any(label in synonyms for label in labels) for synonyms in ALIASES.values()):
-        return True
-    # Match qualifiers only in conjunction with the object noun or a synonym.
-    base=list(labels)
-    for synonyms in ALIASES.values():
-        if any(label in synonyms for label in labels):
-            base.extend(synonyms)
-    values=[normalized(v) for v in entity.get("attributes",{}).values()]
-    return any(f" {label} " in f" {query} " and
-               (any(query==f"{value} {label}" for value in values) or
-                query==" ".join([*values,label])) for label in base)
-
+from .task_state import matches_target
+from .annotation import approach_nodes, approach_fact
 
 
 class LiveSemantic:
-    def __init__(self, planner, cfg, instruction, detector, root):
+    def __init__(self, planner, cfg, detector, root):
         self.planner, self.cfg, self.detector = planner, cfg, detector
         self.root = Path(root) if root is not None else None
-        self.query = target_phrase(instruction)
+        self.query = None
         self.settings = cfg.get("live_semantics", {})
         self.enabled = self.settings.get("enabled", True) and detector is not None and self.root is not None
         self.views = []
@@ -63,9 +24,13 @@ class LiveSemantic:
         self.error = None
         self.new_ids = set()
 
+    def set_goal(self, queries):
+        # Keep the existing missing-final-target-only trigger; this is not continuous detection.
+        self.query=next((q for q in queries if q["kind"]=="object"),None)
+
     def grounded(self):
         return [eid for eid, e in self.planner.entities.items()
-                if matches_target(self.query, e) and e.get("targets")]
+                if self.query and matches_target(self.query, e, self.planner.regions) and e["targets"]]
 
     def state(self):
         if not self.query:
@@ -108,14 +73,18 @@ class LiveSemantic:
             self.log.append(receipt)
             self.views.append((list(point), rotation, view))
             try:
+                prompt = " ".join([*self.query["attributes"].values(),self.query["category"]])
                 response = self.detector.call({"image": str(rgb_path), "imgsz": self.settings.get("imgsz", 640),
-                                               "classes": [self.query] if self.settings.get("text_prompt_weights") else None})
+                                               "classes": [prompt] if self.settings.get("text_prompt_weights") else None})
                 receipt["detections"] = response["detections"]
                 world = World("live", self.cfg["mapping"], self.cfg["sensors"])
                 world.detect(response, ref, item["depth"], camera, anchors[0])
                 for obj in world.entities.values():
                     label, pos = obj["category"], obj["position"]
-                    if not matches_target(self.query, {"name": label, "category": label}):
+                    # Detector observations without the requested attributes are only category evidence.
+                    if self.settings.get("text_prompt_weights") and label.casefold()==prompt.casefold():
+                        label=self.query["category"]
+                    if not matches_target(self.query, {"name": label, "category": label}, relaxed=True):
                         continue
                     current_visible.append({"name": label, "evidence_ref": ref, "confidence": obj["confidence"],
                                          "depth_localized": pos is not None})
@@ -125,11 +94,15 @@ class LiveSemantic:
                     targets = approach_nodes(self.planner.nodes, self.planner.floors, pos, anchors)
                     if not targets:
                         continue
+                    if any(e.get("position") is not None and dist(pos,e["position"])<.20 and
+                           matches_target(self.query,e,self.planner.regions,relaxed=True)
+                           for k,e in self.planner.entities.items() if k in self.new_ids):
+                        continue
                     eid = f"live_entity_{len(self.new_ids):04d}"
                     region = next(iter(self.planner.nodes[targets[0]]["regions"]), None)
                     self.planner.entities[eid] = {"name":label, "category":label, "aliases":[], "region":region,
                         "position":pos, "anchor":targets[0], "views":[{"node":anchors[0],"frame":ref}],
-                        "targets":[{"node":n,"kind":"near_live_landmark","status":"verified_landing_near_observed_object"} for n in targets],
+                        "targets":[approach_fact(self.planner.nodes,pos,n,"near_live_landmark") for n in targets],
                         "threshold":None,"connections":[],"evidence_refs":[ref],"source":"live_rgbd_detector",
                         "status":"live_single_view_unconfirmed","confidence":obj["confidence"],"attributes":{},
                         "detections":obj["attributes"]}

@@ -36,7 +36,7 @@ class Qwen:
                      "weights_allocated_mib": torch.cuda.memory_allocated() / 2**20,
                      "gpu_memory_scope": "PyTorch allocated bytes in worker; CUDA/driver memory excluded",
                      "rss_scope": "worker high-water resident set including loading and previous requests",
-                     "generation": "non-thinking, single forward pass over fixed letter IDs; zero generated tokens", "batch_size": 1,
+                     "generation": "non-thinking JSON task-state generation and fixed-letter action scoring", "batch_size": 1,
                      "torch_cpu_threads": torch.get_num_threads()}
         self.meta["vision_parameters"] = sum(p.numel() for p in self.model.model.visual.parameters())
         self.meta["text_parameters"] = self.meta["parameters"] - self.meta["vision_parameters"]
@@ -83,6 +83,39 @@ class Qwen:
                 "peak_gpu_mib": torch.cuda.max_memory_allocated() / 2**20,
                 "peak_rss_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, **vision}
 
+    def task_state(self, request):
+        torch = self.torch
+        tokenizer = self.processor.tokenizer
+        start = perf_counter()
+        torch.cuda.reset_peak_memory_stats()
+        image = request.get("image")
+        user = ([{"type":"image","image":image},{"type":"text","text":request["prompt"]}]
+                if image else request["prompt"])
+        system=[{"type":"text","text":request["system"]}] if image else request["system"]
+        messages = [{"role":"system","content":system},{"role":"user","content":user}]
+        vision={}
+        if image:
+            inputs = self.processor.apply_chat_template(messages, tokenize=True, add_generation_prompt=True,
+                enable_thinking=False, return_dict=True, return_tensors="pt")
+            if "pixel_values" not in inputs:
+                raise ValueError("task-state image was not encoded")
+            token=tokenizer.convert_tokens_to_ids(self.processor.image_token)
+            vision={"image_tokens":int((inputs["input_ids"]==token).sum())}
+            if not vision["image_tokens"]:
+                raise ValueError("task-state image tokens missing")
+        else:
+            prompt=tokenizer.apply_chat_template(messages,tokenize=False,add_generation_prompt=True,enable_thinking=False)
+            inputs=tokenizer(prompt,add_special_tokens=False,return_tensors="pt")
+        inputs=inputs.to("cuda")
+        with torch.inference_mode():
+            generated=self.model.generate(**inputs,max_new_tokens=min(384,int(request["max_new_tokens"])),do_sample=False)
+        count=inputs["input_ids"].shape[-1]
+        continuation=generated[0,count:]
+        return {"text":tokenizer.decode(continuation,skip_special_tokens=True).strip(),
+                "input_tokens":count,"output_tokens":int(continuation.shape[-1]),
+                "seconds":perf_counter()-start,"peak_gpu_mib":torch.cuda.max_memory_allocated()/2**20,
+                "peak_rss_mib":resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,**vision}
+
 class Detector:
     def __init__(self, weights):
         from ultralytics import YOLOE
@@ -128,7 +161,7 @@ def main():
         for line in sys.stdin:
             try:
                 request = json.loads(line)
-                result = worker.rank(request) if mode == "qwen-rank" else worker.infer(request)
+                result = (worker.task_state(request) if request.get("operation")=="task_state" else worker.rank(request)) if mode == "qwen-rank" else worker.infer(request)
             except Exception as error:
                 result = {"error": type(error).__name__ + ": " + str(error)}
             print(json.dumps(result, allow_nan=False), file=protocol, flush=True)

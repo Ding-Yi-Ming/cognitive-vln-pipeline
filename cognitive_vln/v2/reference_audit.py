@@ -15,7 +15,7 @@ def open_pathfinder(path):
 
 def audit_map(data,pf,start):
     """Compare a frozen graph raster with GT. No geometry or navigation outputs."""
-    if data.get("schema_version") not in {5,6} or len(data["floor_maps"])!=1:
+    if data.get("schema_version") not in {5,6,7} or len(data["floor_maps"])!=1:
         raise ValueError("audit expects a current frozen single-floor evidence map")
     floor=Floor.load(data["floor_maps"][0]); cell=floor.cell
     start=np.asarray(start,dtype=np.float32)

@@ -5,7 +5,7 @@ review may name them, but never modify the observed occupancy or navigation grap
 """
 from collections import defaultdict
 from heapq import heappop, heappush
-from math import dist
+from math import dist, atan2, degrees
 import numpy as np
 
 from ..v2.geometry import component_sets
@@ -104,13 +104,27 @@ def approach_nodes(nodes, floors, position, view_anchors, limit=1.10):
         if any(f.contains(f.index(q),f.occupied) or not f.contains(f.index(q),f.free) for q in checked):
             continue
         candidates.append((gap,-row.get("clearance_m",0),ident))
-    # Keep the best anchor and a second distinct approach, not a dense cluster.
-    selected=[]
+    # Preserve different sides of the same object rather than just its closest two
+    # nodes. An axis in world coordinates is not a semantic front/back claim.
+    selected=[]; sectors=set()
     for _,__,ident in sorted(candidates):
-        if not selected or all(dist(nodes[ident]["position"],nodes[n]["position"])>=.55 for n in selected):
-            selected.append(ident)
-        if len(selected)==2: break
+        p=nodes[ident]["position"]
+        angle=degrees(atan2(p[2]-position[2],p[0]-position[0]))
+        sector=int((angle+202.5)//45)%8
+        if sector in sectors or any(dist(p,nodes[n]["position"])<.35 for n in selected):
+            continue
+        selected.append(ident);sectors.add(sector)
+        if len(selected)==6: break
     return selected
+
+
+def approach_fact(nodes, position, node, kind="near_landmark", **evidence):
+    row={"node":node,"kind":kind,"status":"verified_landing_near_observed_object",**evidence}
+    if position is not None:
+        p=nodes[node]["position"]
+        offset=[round(p[0]-position[0],3),round(p[2]-position[2],3)]
+        row.update(object_to_node_xz_m=offset,object_range_m=round(dist(offset,[0,0]),3))
+    return row
 
 
 def bind_automatic_relations(nodes, edges, entities, regions):
