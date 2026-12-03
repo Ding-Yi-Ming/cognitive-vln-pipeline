@@ -91,16 +91,19 @@ def copy_runs(out, root, split, map_path):
     return records
 
 
-def plot_case(folder, eid, rows, reference, floor):
-    fig, axes = plt.subplots(2, 1, figsize=(10, 7.8), layout="constrained", sharex=True, sharey=True)
+def plot_case(folder, eid, rows, reference, floor, models=MODELS, modes=tuple(MODES)):
+    height = 4.5 if len(models) == 1 else 7.8
+    fig, axes = plt.subplots(len(models), 1, figsize=(10, height), layout="constrained",
+                             sharex=True, sharey=True, squeeze=False)
     labels = {"mapless": "Mapless RGB", "full": "Mapped Full", "compact": "Mapped Compact"}
     route = path_xz(reference)
-    for model, ax in zip(MODELS, axes):
+    for model, ax in zip(models, axes[:, 0]):
         ground(ax, floor)
         ax.set_title(f"Qwen3.5-{model}")
         ax.plot(*route.T, "--", color="#575757", lw=1, label="Reference • offline")
         offsets = {"mapless": "o", "full": "s", "compact": "x"}
-        for mode, (_, color) in MODES.items():
+        for mode in modes:
+            _, color = MODES[mode]
             trace = path_xz([s["position"] for s in rows[model, mode][eid]["steps"]])
             ax.plot(*trace.T, color=color, lw=1.65, alpha=.86, label=labels[mode])
             ax.scatter(*trace[-1], color=color, marker=offsets[mode], s=32, zorder=4)
@@ -110,9 +113,9 @@ def plot_case(folder, eid, rows, reference, floor):
     plt.close(fig)
 
 
-def decision_page(out, folder, model, mode, row, sim):
+def decision_page(out, folder, model, mode, row, sim, target=None):
     eid = row["episode_id"]
-    target = out/run_path(model, mode)
+    target = out/run_path(model, mode) if target is None else target
     source_json = relpath(target/"episodes"/f"{eid}.json", folder)
     label = MODES[mode][0]
     title = f"{model} · {label}"
