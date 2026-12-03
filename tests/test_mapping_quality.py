@@ -143,7 +143,7 @@ class MappingQuality(unittest.TestCase):
         with self.assertRaises(ValueError): next_random_task(pool,[self.task(2)])
 
     def test_fixed_random_pool_has_only_requested_tasks_and_preserves_holdout(self):
-        cfg=read_json("configs/v3-r2r-official.json")
+        cfg=read_json("configs/main.json")
         with tempfile.TemporaryDirectory() as folder:
             cfg["annotation"]=str(Path(folder)/"tasks.json.gz")
             episodes=[{"scene_id":cfg["scene"],"trajectory_id":str(i),"episode_id":str(2*i+j),
@@ -178,7 +178,7 @@ class MappingQuality(unittest.TestCase):
         floor,_,_=connected_floor(source(),[.25,0,.35],radius=.1)
         data={"geometry":{"nodes":{},"edges":{}},"semantic":{"entities":{},"regions":{}},
               "decision_graph":{"nodes":[]},"settings":{"robot_clearance_m":.1}}
-        planner=Planner(data,[floor],read_json("configs/v3-r2r-official.json"))
+        planner=Planner(data,[floor],read_json("configs/main.json"))
         grid=Grid(.1,.7,.1);a=[1.05,0,.55];b=[1.65,0,.55]
         grid.traverse(a,b);planner.live_free=set(grid.traversed)
         self.assertFalse(planner.steerable(a,b,grid))
@@ -243,7 +243,7 @@ class MappingQuality(unittest.TestCase):
         return Sim()
 
     def test_survey_skips_enclosed_observed_room_and_reuses_views_across_tasks(self):
-        cfg=read_json("configs/v3-r2r-official.json");sim=self.fake_sim()
+        cfg=read_json("configs/main.json");sim=self.fake_sim()
         pos=[.05,0,.05];sim.reset(pos,[0,0,0,1])
         with tempfile.TemporaryDirectory() as folder:
             rec=manual.Recorder(Path(folder),sim,cfg)
@@ -265,26 +265,32 @@ class MappingQuality(unittest.TestCase):
             self.assertTrue(rec.already_observed(pos,yaw))
             self.assertNotIn(yaw,[r["yaw"] for r in rec.survey_plan()])
 
-    def test_local_scope_is_anchored_to_task_path_not_exploration_path(self):
-        cfg=read_json("configs/v3-r2r-official.json");sim=self.fake_sim()
+    def test_semantic_scope_has_no_distance_cutoff_and_keeps_original_route(self):
+        cfg=read_json("configs/main.json");sim=self.fake_sim()
         pos=[.05,0,.05];sim.reset(pos,[0,0,0,1])
         with tempfile.TemporaryDirectory() as folder:
             rec=manual.Recorder(Path(folder),sim,cfg)
             rec.begin_task();rec.phase="POST_TASK";rec.task_boundary=0
-            for x in range(-40,41):
-                for z in range(-40,41):
+            for x in range(-50,51):
+                for z in range(-50,51):
                     rec.grid.cells[(x,0,z)]=-2
-            self.assertTrue(rec.scope_contains_segment(pos,[1.55,0,.05]))
-            self.assertFalse(rec.scope_contains_segment(pos,[3.05,0,.05]))
-            # Adding a mapping-only step must not expand the original scope.
-            sim.steps.append({"position":[1.55,0,.05],"action":"move_forward","collided":False})
-            self.assertFalse(rec.scope_contains_segment([1.55,0,.05],[3.05,0,.05]))
-            # A wall separates even geometrically nearby free space.
-            for z in range(-40,41): rec.grid.cells[(5,0,z)]=2
-            self.assertFalse(rec.scope_contains_segment(pos,[.85,0,.05]))
-            rec.post_scope="global_completion"
-            self.assertTrue(rec.scope_contains_segment(pos,[3.05,0,.05]))
-            rec.task_boundary=400
+            gap={"frontier_position":[3.55,0,.05],"approach_position":[3.05,0,.05]}
+            door={"frontier_position":[.55,0,.05],"approach_position":[.45,0,.05]}
+            rows=rec.frontier_catalog([gap,door])
+            self.assertEqual(len(rows),2)
+            self.assertGreater(rows[0]["distance_to_original_task_route_m"],2)
+            self.assertLess(rows[1]["distance_to_original_task_route_m"],1)
+            self.assertNotIn("within_local_route_scope",rows[0])
+            # The farther same-room gap stays selectable; even after a mapping detour
+            # its advisory route distance is anchored to the task, not the detour.
+            sim.steps.append({"position":[2.55,0,.05],"action":"move_forward","collided":False})
+            self.assertEqual(rec.frontier_catalog([gap])[0]["distance_to_original_task_route_m"],3.0)
+            self.assertEqual(rec.task_route(),[pos])
+            with patch.object(manual,"safe",return_value=True):
+                self.assertEqual(rec.options()["+0"],10)
+            with patch.object(manual,"safe",return_value=False):
+                self.assertEqual(rec.options(),{})
+            rec.post_scope="global_completion";rec.task_boundary=400
             self.assertEqual(rec.action_limit(),900)
             self.assertEqual(rec.action_limit("TASK"),500)
 
@@ -335,7 +341,7 @@ class MappingQuality(unittest.TestCase):
     def test_collector_local_opt_in_and_mandatory_last_global_pass(self):
         for explore in (False,True):
             with self.subTest(explore=explore):
-                cfg=read_json("configs/v3-r2r-official.json");cfg["mapping_tasks"]=2
+                cfg=read_json("configs/main.json");cfg["mapping_tasks"]=2
                 cfg["mapping"]["route_survey"]["max_targets_per_station"]=1
                 sim=self.fake_sim();calls=[]
                 class GPT:
@@ -360,7 +366,7 @@ class MappingQuality(unittest.TestCase):
                         return {"end":True,"blocked":True,"reason":"simulated sensor has no depth"}
                 tasks=[{"id":str(i),"start":[.25+2*i,0,.35],"rotation":[0,0,0,1],"instruction":"Go forward."} for i in range(2)]
                 # Safety and scope motion are isolated here; separate tests exercise the real guard.
-                with tempfile.TemporaryDirectory() as folder, patch.object(manual,"Habitat",return_value=sim), patch.object(manual,"scene",return_value=SimpleNamespace(path="test",identity=lambda:{"scene":"test"})), patch.object(manual,"select",return_value={"mapping":tasks,"evaluation":[]}), patch.object(manual,"MappingTeacher",GPT), patch.object(manual,"safe",return_value=True), patch.object(manual.Recorder,"scope_contains_segment",return_value=True):
+                with tempfile.TemporaryDirectory() as folder, patch.object(manual,"Habitat",return_value=sim), patch.object(manual,"scene",return_value=SimpleNamespace(path="test",identity=lambda:{"scene":"test"})), patch.object(manual,"select",return_value={"mapping":tasks,"evaluation":[]}), patch.object(manual,"MappingTeacher",GPT), patch.object(manual,"safe",return_value=True):
                     args=SimpleNamespace(output=folder,resume=False,revisit=None,teacher="gpt",teacher_max_calls=None,max_decisions=5)
                     manual.collect(args,cfg)
                     traces=manual.read_traces(Path(folder)/"teacher_trajectories.jsonl")

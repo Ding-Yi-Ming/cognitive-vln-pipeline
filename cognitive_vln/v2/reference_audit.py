@@ -50,20 +50,18 @@ def audit_map(data,pf,start):
             "wrong_island_navigation_cells":int((nav&other).sum())}
 
 
-def main():
+def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--map",required=True);p.add_argument("--navmesh",required=True)
-    p.add_argument("--start",type=float,nargs=3,help="mapping start xyz (optional with new sensor exports)")
     p.add_argument("--output",required=True)
-    args=p.parse_args(); path=Path(args.map).resolve();out=Path(args.output).resolve()
+    args=p.parse_args(argv); path=Path(args.map).resolve();out=Path(args.output).resolve()
     if path==out:raise ValueError("audit cannot overwrite the frozen map")
     before=file_digest(path); data=read_json(path)
-    start=args.start or data.get("source",{}).get("mapping_start_xyz")
-    if start is None:p.error("--start required for legacy exports without stored mapping start")
+    src=data.get("source",{})
+    if src.get("task_mapping_protocol")!="random_task_semantic_local_then_global" or src.get("whole_map_review_mode")!="gpt" or not data.get("exploration_audit",{}).get("ready"):
+        raise ValueError("reference audit requires a current GPT-reviewed frozen map")
+    start=src["mapping_start_xyz"]
     pf=open_pathfinder(args.navmesh);report=audit_map(data,pf,start)
     report.update(map_sha256=before,navmesh_sha256=file_digest(args.navmesh))
     if file_digest(path)!=before:raise ValueError("frozen map changed during audit")
     write_json(out,report)
-
-
-if __name__=="__main__":main()

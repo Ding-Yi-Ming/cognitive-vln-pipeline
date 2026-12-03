@@ -1,4 +1,4 @@
-"""Compare V2's recorded baseline with two frozen V3 evidence representations."""
+"""Evaluate the current frozen map with independent held-out tasks."""
 import argparse
 from collections import Counter
 import csv
@@ -10,14 +10,32 @@ from ..habitat import Habitat
 from ..io import file_digest, read_json, write_json
 from ..metrics import navigation_metrics
 from ..pipeline.cli import annotation, immutable, locked, runtime, scene, task_from, write_jsonl
-from ..v2.build import read_traces
-from ..v2.evaluate import rank_diagnostics
 from ..v2.geometry import Floor
 from ..worker import ModelWorker
 from .navigation import navigate
 
 
 RADII=(3.,.75)
+
+def rank_diagnostics(decisions,reference):
+    index=0
+    seen=offered=picked=0
+    for log in decisions:
+        pos=log["position"]
+        index=min(range(index,len(reference)),key=lambda i:dist(pos,reference[i]))
+        if index==len(reference)-1:
+            continue
+        target=next((p for p in reference[index+1:] if dist(p,reference[index])>=.50),reference[-1])
+        separation=dist(pos,target)
+        if not .24<=separation<=2.:
+            continue
+        seen+=1
+        progressing=[c["id"] for c in log["candidates"] if len(c["path"])>1 and
+                     separation-min(dist(p,target) for p in c["path"][1:])>=min(.24,separation/2)]
+        offered+=bool(progressing)
+        picked+=log["selected_id"] in progressing
+    return {"eligible_decisions":seen,"correct_direction_offered":offered,"correct_direction_selected":picked}
+
 
 
 def evaluate_trajectory(sim, run, goal, reference):
@@ -110,20 +128,14 @@ def summarize(out, rows):
     write_table(out/"metrics.csv",csv_rows)
 
 
-def main():
+def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--config",default="configs/v3.json")
+    p.add_argument("--config",default="configs/main.json")
     p.add_argument("--map",required=True)
-    p.add_argument("--baseline",help="recorded legacy V2 comparison; omit for the new official profile")
     p.add_argument("--output",required=True)
-    p.add_argument("--weights", help="Use new Qwen weights for V3 without replaying a V2 baseline")
-    p.add_argument("--modes",nargs="+",choices=["baseline","full","compact"],default=None)
-    args=p.parse_args()
-    args.modes=args.modes or (["baseline","compact","full"] if args.baseline else ["compact","full"])
-    if "baseline" in args.modes and not args.baseline:
-        p.error("baseline mode requires --baseline")
-    if args.weights and "baseline" in args.modes:
-        p.error("--weights requires V3-only modes")
+    p.add_argument("--weights",help="Override Qwen weights")
+    p.add_argument("--modes",nargs="+",choices=["full","compact"],default=["compact","full"])
+    args=p.parse_args(argv)
     cfg=read_json(args.config)
     root=Path(args.output)
     root.mkdir(parents=True,exist_ok=True)
@@ -131,46 +143,29 @@ def main():
     floors=[Floor.load(row) for row in data["floor_maps"]]
     assets=scene(cfg)
     split=read_json(Path(data["capture_root"])/"split.json")
-    original=None
-    old={}
     if len(split["evaluation"])!=cfg["evaluation_tasks"] or data["source"]["scene_identity"]!=assets.identity():
         raise ValueError("evaluation split or scene differs from frozen map")
-    if args.baseline:
-        baseline=Path(args.baseline)
-        original=read_json(baseline/"run_config.json")
-        baseline_settings=original["settings"]
-        legacy_rank_settings={"bypass_exact_motion","qwen_weight","logit_clip"}
-        baseline_settings["student"]={k:v for k,v in baseline_settings["student"].items() if k not in legacy_rank_settings}
-        assert {k:v for k,v in cfg.items() if k!="evidence"}==baseline_settings
-        assert split==original["split"]
-        assert data["source"]["v2_map_sha256"]==original["map_sha256"]
-        if "baseline" in args.modes:
-            old={r["episode_id"]:r for r in read_traces(baseline/"student_trajectories.jsonl")}
-    else:
-        capture_config=read_json(Path(data["capture_root"])/"config.json")
-        if capture_config["protocol"]!=cfg.get("protocol") or capture_config["sensors"]!=cfg["sensors"]:
-            raise ValueError("evaluation must use the capture's declared official sensor profile")
-        audit=data.get("exploration_audit") or {}
-        if (not audit.get("ready") or audit.get("reference_used") is not False
-                or data["source"].get("uses_reference_geometry") is not False
-                or data["source"].get("task_mapping_protocol")!="random_task_local_then_global"
-                or audit.get("completion_claim")!="local_then_global_sensor_evidence_only"
-                or data["settings"].get("geometry_mode")!="sensor_connected"):
-            raise ValueError("standalone official evaluation requires a reference-free frozen map")
+    capture_config=read_json(Path(data["capture_root"])/"config.json")
+    if capture_config["protocol"]!=cfg.get("protocol") or capture_config["sensors"]!=cfg["sensors"]:
+        raise ValueError("evaluation must use the capture's declared official sensor profile")
+    audit=data.get("exploration_audit") or {}
+    if (not audit.get("ready") or audit.get("reference_used") is not False
+            or data["source"].get("uses_reference_geometry") is not False
+            or data["source"].get("task_mapping_protocol")!="random_task_semantic_local_then_global"
+            or data["source"].get("whole_map_review_mode")!="gpt"
+            or audit.get("completion_claim")!="local_then_global_sensor_evidence_only"
+            or data["settings"].get("geometry_mode")!="sensor_connected"):
+        raise ValueError("evaluation requires a current GPT-reviewed reference-free frozen map")
     if args.weights:
         cfg["student"]["weights"]=args.weights
     immutable(root/"protocol.json",{"settings":cfg,"source":runtime(),"map_sha256":file_digest(args.map),
-                                    "baseline_map_sha256":original["map_sha256"] if original else None,"split":split,"radii_m":list(RADII),
-                                    "v3_high_level_selection":"raw_logit_argmax","geometry_mode":data["settings"].get("geometry_mode","sensor_legacy")})
+                                    "split":split,"radii_m":list(RADII),
+                                    "v3_high_level_selection":"raw_logit_argmax","geometry_mode":data["settings"]["geometry_mode"]})
     goals={str(r["episode_id"]):r for r in annotation(cfg["annotation"])["episodes"]}
     references=annotation(cfg["reference"])
     with ModelWorker(cfg["student"]["model_python"],"qwen-rank",cfg["student"]["weights"],root/"worker.log",
                      timeout=180) as worker, Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=cfg["sensors"]) as sim:
-        if args.weights or original is None:
-            immutable(root/"model.json", worker.meta)
-        else:
-            assert worker.meta["file_hashes"]==original["model"]["file_hashes"]
-            write_json(root/"model.json",worker.meta)
+        immutable(root/"model.json", worker.meta)
         for mode in args.modes:
             out=root/mode
             with locked(out):
@@ -181,16 +176,10 @@ def main():
                     if target.is_file():
                         row=read_json(target)
                     else:
-                        run=old[eid] if mode=="baseline" else navigate(sim,task_from(episode),data,floors,cfg,worker,mode)
+                        run=navigate(sim,task_from(episode),data,floors,cfg,worker,mode)
                         row=per_episode(sim,run,episode,goals,references,cfg)
-                        if mode=="baseline":
-                            assert old[eid]["metrics"]["sr"]==row["metrics"]["sr"]
                         write_json(target,row)
                     rows.append(row)
                     summarize(out,rows)
                     write_jsonl(out/"student_trajectories.jsonl",rows)
                     print(f"{mode:8} {eid} {row['terminal']:24} SR3={row['metrics']['sr']} calls={row['llm']['calls']}",flush=True)
-
-
-if __name__=="__main__":
-    main()

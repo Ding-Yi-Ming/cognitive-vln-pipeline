@@ -79,7 +79,7 @@ def start_fixture(positions, occupied_cell=None):
         occupied[occupied_cell] = True
     free = ~occupied
     floor = Floor(0, 0., .1, (0, 0), free, occupied, np.ones_like(free, dtype=float), free)
-    cfg = read_json("configs/v3.json")
+    cfg = read_json("configs/main.json")
     return data, Planner(data, [floor], cfg), Grid(.1, .7, .15)
 
 
@@ -193,40 +193,22 @@ def test_full_and_compact_keep_five_context_sections_and_identical_choices():
     assert full["candidates"][0]["events"][0]["type"]=="turn"
 
 
-def test_frozen_map_preserves_geometry_and_grounded_bathrooms():
-    old_path=Path("artifacts/v2-five/map/map.json")
-    v3_path=Path("artifacts/v3-run/map/map.json")
-    if not old_path.exists() or not v3_path.exists():
-        pytest.skip("sensor-grounded collection is optional for offline tests")
-    old,new=read_json(old_path),read_json(v3_path)
+def test_frozen_map_preserves_geometry_and_verified_semantics():
+    old_path=Path("artifacts/current/geometry/map.json")
+    map_path=Path("artifacts/current/map/map.json")
+    if not old_path.exists() or not map_path.exists():
+        pytest.skip("real GPT/Habitat mapping output is optional for offline tests")
+    old,new=read_json(old_path),read_json(map_path)
     assert old["floor_maps"]==new["floor_maps"]
     assert old["geometry"]["edges"]==new["geometry"]["edges"]
     assert {k:v["position"] for k,v in old["geometry"]["nodes"].items()}=={
         k:v["position"] for k,v in new["geometry"]["nodes"].items()}
-    assert len(summarize(new)["regions"])>=7
-    assert all(new["semantic"]["regions"][r]["anchors"] for r in ("bathroom_01","bathroom_02"))
-    assert new["semantic"]["entities"]["table_01"]["targets"]
+    assert new["source"]["whole_map_review_mode"]=="gpt"
+    assert new["source"]["task_mapping_protocol"]=="random_task_semantic_local_then_global"
+    assert new["exploration_audit"]["ready"]
+    assert all(n["regions"] for n in new["geometry"]["nodes"].values())
     assert all(0<=e["s_m"]<=branch["length_m"]+.001 for branch in new["decision_graph"]["edges"].values()
                for e in branch["events"])
-    node="g00103"
-    assert node in new["geometry"]["nodes"]
-    planner=Planner(new,[Floor.load(f) for f in new["floor_maps"]],{"evidence":{"history_full":12,"history_compact":4}})
-    payload=decision_input(planner,node,new["geometry"]["nodes"][node]["position"],[0,0,-1],
-        [{"id":"A","goal":"g00114","kind":"known","direction":"right","distance_m":2.3,"regions":["bathroom_01"],
-          "path":[[2.1,0.,-.25],[3.6,0.,.45]],"region_goal":["bathroom_01"],"destination":{"targets":[]},
-          "onward":[],"evidence":[{"type":"cross_portal","label":"guest bathroom doorway","s_m":.75}]}],
-        {"movements":[]},"Go to the bathroom and stop by the sink.","compact","region_topology")
-    assert payload["environment"]["region_network"] and payload["local_topology"]
-    assert payload["candidates"][0]["region_gateway"]
-    outside=decision_input(planner,None,[10.,0.,10.],[0,0,-1],
-        [{"id":"A","goal":"local:100,0,99","kind":"local","direction":"straight","distance_m":.25,
-          "regions":[],"path":[[10.,0.,10.],[10.,0.,9.75]],"destination":{"targets":[]},"onward":[],"evidence":[]}],
-        {"movements":[]},"Go to the bathroom and stop by the sink.","full","region_topology")
-    assert outside["environment"]["region"]=="unmapped"
-    assert outside["environment"]["region_network"]
-    assert "unverified" in outside["environment"]["region_network_scope"]
-    assert outside["local_topology"][0]["source"]=="verified short segment from live depth"
-
 
 def test_quarter_meter_candidate_executes_motion(monkeypatch):
     from types import SimpleNamespace
@@ -247,7 +229,7 @@ def test_quarter_meter_candidate_executes_motion(monkeypatch):
     sim=Sim()
     planner=SimpleNamespace(steerable=lambda *args:True)
     live=SimpleNamespace(local=None,capture=lambda *args:True)
-    motor=Motor(sim,planner,live,read_json("configs/v3.json"))
+    motor=Motor(sim,planner,live,read_json("configs/main.json"))
     motor.steps=list(sim.steps)
     assert motor.execute({"path":[[0.,0.,0.],[0.,0.,-.25]]})=="arrived"
     assert motor.distance==.25 and len(motor.steps)==2

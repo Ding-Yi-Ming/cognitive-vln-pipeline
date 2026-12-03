@@ -18,8 +18,13 @@ Do not deliberately repeat well-observed viewpoints. The controller proposes evi
 survey_yaws; request survey:true for useful novel directions. No blind 360-degree scans.
 Describe observed room layout, landmarks and connections; survey_cues refer only to actual
 labelled survey frames. Normal live safety observations are always allowed.
-For ALL BUT THE LAST task, aim to complete the LOCAL region covered by this task, not the
-entire environment. Inspect nearby occluded patches and ambiguous boundaries within the
+For ALL BUT THE LAST task, determine the LOCAL region yourself from the acquired map,
+yellow original task route, labelled frontier positions, room/corridor observations and real
+RGB-D views. A local region means the rooms, corridors and space actually covered by the
+original navigation task, bounded by observed walls and recognisable portals, NOT a
+fixed distance or area fraction. Distances to the original route are advisory only: a far
+corner of the same room is still local; a nearby gap across a doorway into a separate area
+may be outside the task region. Do not expand the scope merely because you made a mapping detour. Inspect nearby occluded patches and ambiguous boundaries within the
 observed room/corridor. If there is a recognizable OPEN DOOR or passage and its continuation
 is visibly another room/area, record the doorway and visible continuation, but defer entering
 or following it solely for mapping. This is a legitimate boundary of the current task region,
@@ -31,14 +36,19 @@ interior gaps or ambiguous local boundaries remain. You may end without extra ac
 when there are no remaining local gaps or the remaining frontier is a visible continuation
 that you explicitly defer. If a local gap cannot safely be resolved, say local_blocked:true
 with a specific reason; retain the unresolved evidence for the final global pass.
-POST_TASK with exploration_scope=local_region: finish the current task's local gaps. Do not
-expand the scope as you move. A conservative known-route envelope limits translation; visual
-room/doorway judgment is still necessary inside that envelope. Every movement for local
-mapping must include local_intent: "fill_nearby_gap", "inspect_ambiguous_boundary", or
+POST_TASK with exploration_scope=local_region: inspect the original task's rooms/corridors
+until their internal gaps are resolved. You decide spatial membership from the real map
+and observations, not a radius; safe movement is allowed even far from the route. Every
+movement for local mapping must include local_intent: "fill_nearby_gap", "inspect_ambiguous_boundary", or
 "return_to_local_gap". Do not move across a clearly observed portal solely to explore its
 continuation; record its cues and defer the matching frontier where available. Use
 deferred_frontiers: [{"id": one of the supplied frontier IDs, "reason": visual explanation}]
-for legitimate visible boundary/remote frontier deferrals. Include view (a current camera
+for legitimate visible boundary/remote frontier deferrals. Use the complete frontier
+catalog (map labels F1, F2, etc.) to distinguish an internal gap from a different area.
+When ending local exploration, account for each remaining offered frontier: explicitly
+defer only those outside the original task region, explaining which observed portal or
+room/route evidence supports this. Internal gaps require inspection, or a specific
+local_blocked reason if unsafe. Distance alone is never a valid reason to defer. Include view (a current camera
 label or actual survey label) when the visual cue is available. Do not defer a genuine
 nearby blank patch merely to finish early. This records evidence, never marks unknown as
 complete. End:true when the nearby region is sufficiently observed; local_blocked:true
@@ -46,7 +56,7 @@ and a reason are required to finish with unresolved in-scope gaps that cannot be
 LAST task: finish the navigation instruction normally. The controller then starts a
 separate global_completion pass from the actual endpoint even if the task failed or you
 did not request exploration. In POST_TASK with exploration_scope=global_completion, no
-local envelope applies. Review the accumulated map and deferred openings from all tasks;
+local semantic boundary applies. Review the accumulated map and deferred openings from all tasks;
 return through known connected space to every remaining reachable unexplored opening,
 resolve ambiguous gaps, and connect genuinely traversable regions. Newly revealed gaps are
 also targets. Do not stop merely because the last task's local region is complete.

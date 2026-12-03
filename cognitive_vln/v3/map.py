@@ -15,7 +15,7 @@ from ..v2.geometry import Floor, edge_route, graph_distances
 from ..v2.semantic import route_points, decision_graph
 from ..v2.coverage import assert_connected_graph
 from ..v2.navigation import line_checked
-from .review import run_review, validate_review
+from .review import run_review
 
 
 def horizontal(a, b):
@@ -324,14 +324,12 @@ def summarize(data):
                                  for t in sorted({r["type"] for r in data["semantic"]["relations"].values()})}}
 
 
-def main():
+def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--map",required=True)
-    p.add_argument("--review",help="evidence-grounded review JSON (legacy default is the original scene-specific review)")
-    p.add_argument("--review-mode",choices=["file","gpt"],default="file")
-    p.add_argument("--config",default="configs/v3.json")
+    p.add_argument("--config",default="configs/main.json")
     p.add_argument("--output",required=True)
-    args=p.parse_args()
+    args=p.parse_args(argv)
     old=read_json(args.map)
     capture=Path(old["capture_root"])
     traces=read_traces(capture/"teacher_trajectories.jsonl")
@@ -339,64 +337,41 @@ def main():
     dest.mkdir(parents=True,exist_ok=True)
     if (dest/"map.json").exists():
         raise FileExistsError(dest/"map.json")
-    if old.get("coverage_audit") is not None or old["settings"].get("geometry_mode") in {"observed_verified","oracle_reference"}:
-        raise ValueError("reference-assisted maps cannot be promoted to the sensor-only V3 protocol")
-    verified=old.get("exploration_audit") is not None
-    if old["settings"].get("geometry_mode")=="sensor_connected" and not verified:
-        raise ValueError("sensor-connected map is missing the exploration audit")
-    if verified:
-        if (old["exploration_audit"].get("reference_used") is not False
-                or old["source"].get("uses_reference_geometry") is not False
-                or old["source"].get("task_mapping_protocol")!="random_task_local_then_global"
-                or old["exploration_audit"].get("completion_claim")!="local_then_global_sensor_evidence_only"):
-            raise ValueError("expected sensor-only mapping provenance")
-        if not old["exploration_audit"]["ready"]:
-            raise ValueError("geometry has not passed the task-boundary sensor evidence gate")
-        for key, filename in (("frames_sha256","frames.json"),("teacher_trace_sha256","teacher_trajectories.jsonl")):
-            if old["source"].get(key)!=file_digest(capture/filename):
-                raise ValueError("capture changed after geometry freeze; rebuild geometry before review")
-    if args.review_mode=="gpt":
-        if args.review:
-            p.error("--review-mode gpt cannot be combined with --review")
-        review=run_review(old,capture,traces,dest/"gpt_review",read_json(args.config))
-        review_path=dest/"gpt_review"/"review.json"
-        write_json(review_path,review)
-    else:
-        if verified and not args.review:
-            p.error("verified map needs --review-mode gpt or an explicit evidence review")
-        review_path=Path(args.review or "configs/v3-teacher-evidence.json")
-        review=read_json(review_path)
-        if verified:
-            validate_review(review,old,traces)
-        elif not args.review:
-            assert len(traces)==5 and sum(len(r["views"]) for r in old["frames"].values())==232
+    audit=old.get("exploration_audit") or {}
+    if (old["settings"].get("geometry_mode")!="sensor_connected"
+            or audit.get("reference_used") is not False
+            or not audit.get("ready")
+            or old["source"].get("uses_reference_geometry") is not False
+            or old["source"].get("task_mapping_protocol")!="random_task_semantic_local_then_global"
+            or audit.get("completion_claim")!="local_then_global_sensor_evidence_only"):
+        raise ValueError("current reference-free geometry must pass the final global sensor evidence gate")
+    for key, filename in (("frames_sha256","frames.json"),("teacher_trace_sha256","teacher_trajectories.jsonl")):
+        if old["source"].get(key)!=file_digest(capture/filename):
+            raise ValueError("capture changed after geometry freeze; rebuild geometry before review")
+    review=run_review(old,capture,traces,dest/"gpt_review",read_json(args.config))
+    review_path=dest/"gpt_review"/"review.json"
+    write_json(review_path,review)
     if review["scene"]!=old["source"]["scene"]:
         raise ValueError("review scene differs from capture")
     result=build_geometry_evidence(old,review,capture,traces)
-    if verified:
-        assert_connected_graph(result["geometry"]["nodes"],result["geometry"]["edges"],result["decision_graph"])
-        requests=list(review["revisit_requests"])
-        for n,r in result["geometry"]["nodes"].items():
-            if not r["regions"]:
-                requests.append({"node":n,"reason":"no observed room or passage anchors assigned this node","evidence_refs":[]})
-        for r in requests:
-            r["position"]=result["geometry"]["nodes"][r["node"]]["position"]
-        write_json(dest/"review_status.json",{"ready":not requests,"revisit_requests":requests,
-                   "geometry_mode":old["exploration_audit"]["geometry_mode"],
-                   "actionable_frontier_groups":old["exploration_audit"]["actionable_frontier_groups"],
-                   "true_coverage":None,"reference_used":False})
-        if requests:
-            raise ValueError("whole-map review unresolved: revisit requested nodes; no final map written")
-        if args.review_mode=="gpt":
-            for e in result["semantic"]["entities"].values():
-                if e["source"]=="codex_review_and_sensor_depth":
-                    e["source"]="gpt_review_and_sensor_depth"
+    assert_connected_graph(result["geometry"]["nodes"],result["geometry"]["edges"],result["decision_graph"])
+    requests=list(review["revisit_requests"])
+    for n,r in result["geometry"]["nodes"].items():
+        if not r["regions"]:
+            requests.append({"node":n,"reason":"no observed room or passage anchors assigned this node","evidence_refs":[]})
+    for r in requests:
+        r["position"]=result["geometry"]["nodes"][r["node"]]["position"]
+    write_json(dest/"review_status.json",{"ready":not requests,"revisit_requests":requests,
+               "geometry_mode":old["exploration_audit"]["geometry_mode"],
+               "actionable_frontier_groups":old["exploration_audit"]["actionable_frontier_groups"],
+               "true_coverage":None,"reference_used":False})
+    if requests:
+        raise ValueError("whole-map review unresolved: revisit requested nodes; no final map written")
+    for e in result["semantic"]["entities"].values():
+        if e["source"]=="codex_review_and_sensor_depth":
+            e["source"]="gpt_review_and_sensor_depth"
     result["source"].update(v2_map_sha256=file_digest(args.map),review_sha256=file_digest(review_path),
                             teacher_trace_sha256=file_digest(capture/"teacher_trajectories.jsonl"),
-                            whole_map_review_mode=args.review_mode)
+                            whole_map_review_mode="gpt")
     write_json(dest/"map.json",result)
     write_json(dest/"construction.json",summarize(result))
-
-
-if __name__=="__main__":
-    main()
