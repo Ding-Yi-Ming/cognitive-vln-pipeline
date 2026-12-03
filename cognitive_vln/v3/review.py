@@ -139,6 +139,7 @@ def map_image(data, path):
         for i,region in enumerate(data["semantic"]["regions"].values()):
             if region.get("floor")==f.id and region.get("cells"):
                 coords=np.asarray(region["cells"]);rgb[coords[:,0],coords[:,1]]=palette[i%len(palette)]
+        rgb[f.hazard]=[225,109,37];rgb[f.suspected_hazard]=[245,195,106]
         body=Image.fromarray(rgb.transpose(1,0,2)).resize((f.nav.shape[0]*scale,f.nav.shape[1]*scale),Image.Resampling.NEAREST)
         canvas=Image.new("RGB",(max(body.width,290),body.height+32),"#e0e3e8")
         canvas.paste(body,(0,32));draw=ImageDraw.Draw(canvas)
@@ -154,6 +155,11 @@ def map_image(data, path):
                 x,y=pix(nodes[edge["from"]]["position"])
                 draw.ellipse((x-5,y-5,x+5,y+5),outline="#b51c90",width=2)
                 draw.text((x+6,y+4),f"to L{other}",fill="#891676",stroke_width=1,stroke_fill="white")
+        for region in f.hazard_regions:
+            if region.get("cells"):
+                cell=np.asarray(region["cells"]).mean(axis=0).astype(int)
+                x,y=pix(f.xyz(tuple(cell)))
+                draw.text((x+3,y),region["category"].replace("_"," "),fill="#8b350d",stroke_width=1,stroke_fill="white")
         for ident,node in nodes.items():
             if node["floor"]!=f.id: continue
             x,y=pix(node["position"])
@@ -253,8 +259,9 @@ def prepare(data,capture,traces,dest,cfg=None):
     ref_set=set(selected)
     context={"scene":data["source"]["scene"],"output_schema_example":SCHEMA,
         "note":"Review every region with a supplied view. Output structured facts only. Geometry, region partitions, positions and connectivity already exist. Never infer hidden objects or claim semantic completeness. Pins are normalized in the individual selected view.",
-        "map_legend":"colored geometric region basins=verified navigation, pale blue=other sensor free, gray=unknown, dark=observed occupied; identical colors need not be same region; purple rings mark verified transitions to labelled height layers",
+        "map_legend":"colored geometric region basins=verified navigation, pale blue=other sensor free, gray=unknown, dark=observed occupied, orange=confirmed non-traversable, amber=suspected hazard; identical colors need not be same region; purple rings mark verified transitions to labelled height layers",
         "sensor_exploration_audit":data.get("exploration_audit") or {},
+        "hazard_observations":data.get("hazard_observations",[]),
         "regions":{rid:{"label":r["label"],"category":r["category"],"features":r.get("features",[]),"anchors":r["anchors"],
             "area_m2":r["area_m2"],"views":[v for v in r["evidence_refs"] if v in ref_set]}
             for rid,r in regions.items()},

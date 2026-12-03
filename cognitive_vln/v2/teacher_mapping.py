@@ -21,6 +21,26 @@ connections; stairs/slopes may span several layers. Observe an actual staircase
 and its landing from safe viewpoints. Explore only when the controller offers a
 safe action; never leap, assume a step is safe, or invent a cross-layer shortcut.
 Treat sensor dropouts as UNKNOWN, not as walls or new walkable floor.
+NON-TRAVERSABLE SURFACES: explicitly distinguish a swimming pool, water,
+an abrupt drop-off or a void from walls, ordinary occlusion and unseen rooms.
+A swimming pool interior is not walkable floor even when it looks like an open
+space or the depth ray continues through it. Never enter water or step over a
+drop to investigate it. Observe from safe dry ground; visible pool rims, stairs,
+and surrounding walkways must remain separate. For a genuinely visible hazard,
+include optional hazards:[{"category":"swimming_pool","view":"front",
+"polygon":[[0.23,0.45],[0.72,0.45],[0.78,0.90],[0.18,0.90]]}].
+Allowed categories: swimming_pool, water, drop_off, void. Coordinates must be
+normalized [x,y] inside the actual individual labelled RGB image, excluding
+mosaic text/borders, and the polygon must tightly enclose ONLY visible water or
+the unsafe surface. Do not copy the example coordinates. Do not outline dry
+poolside floor, stairs, doors, railings, or unseen space. If more than one view
+exists, use the exact supplied current or survey view label. Gather confirmation
+from genuinely different safe viewpoints; the program projects valid measured
+RGB-D points and requires independent stations before certifying cells. Invalid
+depth remains unknown; a visual-only hazard report is retained but cannot invent
+map coordinates. Do not label ordinary gaps, missing depth, or stairs as hazards
+merely to remove frontiers. When a confirmed hazard is mapped, do not pursue its
+interior as an opening; continue exploring surrounding walkable boundaries.
 TASK: complete the instruction while acquiring useful observations of the route, its rooms,
 corridors, side views and openings. Prefer equally suitable routes revealing new evidence.
 Do not deliberately repeat well-observed viewpoints. The controller proposes evidence-driven
@@ -122,7 +142,10 @@ REVIEW_PROMPT = """You are an evidence-grounded semantic reviewer of a reusable 
 Geometry, topology, region partitions, detector instances and reachable approaches have already
 been calculated by programs. Never redraw occupancy, change positions, or infer connections.
 Use the complete sensor map/audit and selected representative real images with their view IDs.
-Height-layer panels are separate slices of the actual acquired 3-D evidence. Do not
+Height-layer panels are separate slices of the actual acquired 3-D evidence.
+Orange cells are confirmed non-traversable hazard surfaces (including water and
+drops); amber cells are suspected, not verified. Do not label them as walkable
+regions or object approach points. Visual-only hazards are evidence, not geometry. Do not
 merge regions merely because they overlap in XZ or share a category. Label recognizable
 stairs and landings individually; physical cross-layer links are program-derived.
 Return structured semantic facts in the supplied schema. Review EVERY region with a supplied
@@ -169,6 +192,8 @@ def validate_action(choice, request):
         raise ValueError("choose just one of STOP, END or SURVEY")
     if "explore_after_stop" in choice and not choice.get("stop"):
         raise ValueError("post-task exploration can only be requested with task STOP")
+    from .hazards import validate_hazard_marks
+    validate_hazard_marks(choice.get("hazards",[]),set(request["views"])|set((request.get("route_survey") or {}).get("frames",{})))
     scope=request.get("exploration_scope")
     if "frontier_id" in choice:
         if not isinstance(choice["frontier_id"],str) or choice["frontier_id"] not in {

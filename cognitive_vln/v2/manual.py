@@ -4,6 +4,7 @@ from collections import Counter, deque
 from pathlib import Path
 from .geometry import Fusion, LAYER_HEIGHT_M
 from .frontier import FrontierHistory, frontier_routes
+from .hazards import apply_marks
 from .teacher_mapping import MAPPING_PROMPT, MappingTeacher, validate_action
 from ..pipeline.teacher import TeacherError
 from .coverage import TaskMapMonitor, validate_task_traces, assess, pose_floor, geometry_completion_reasons
@@ -114,6 +115,19 @@ class Recorder:
         tracked=self.frontier_history.update(rows)
         return [{**f,"map_label":f"F{i+1}"} for i,f in enumerate(tracked)]
 
+    def hazard_guard(self,a,b):
+        # Actual walked centers override stale visual hypotheses, but never
+        # deliberately enter annotated non-walkable cells to test them.
+        row=self.fusion.floor(a[1])
+        blocked=self.fusion.hazards.keys(row["id"],row["walk"])
+        if not blocked: return False
+        swept=clearance(a,b,self.grid.radius_m)
+        cells=set(map(tuple,np.floor(np.asarray(swept)[:,[0,2]]/self.fusion.cell).astype(int)))
+        initial=set(map(tuple,np.floor(np.asarray(clearance(a,a,self.grid.radius_m))[:,[0,2]]/self.fusion.cell).astype(int)))
+        target=tuple(np.floor(np.asarray(b)[[0,2]]/self.fusion.cell).astype(int))
+        centers=set(map(tuple,np.floor(np.linspace(a,b,max(2,int(dist(a,b)/self.fusion.cell*3)+1))[:,[0,2]]/self.fusion.cell).astype(int)))
+        return target in blocked or bool((cells-initial)&blocked) or bool(centers&blocked)
+
     def options(self):
         point = self.sim.pose()["position"]
         yaw = yaw_from_forward(self.sim.forward())
@@ -123,7 +137,7 @@ class Recorder:
             limit = 0
             for step in range(1, 11):
                 target = (point + heading * (.25 * step)).tolist()
-                if not safe(self.grid, *self.fresh, point, target):
+                if self.hazard_guard(point,target) or not safe(self.grid, *self.fresh, point, target):
                     break
                 limit = step
             if limit:
@@ -370,6 +384,9 @@ class Recorder:
                 break
             before = self.sim.pose()["position"]
             target = (before + self.sim.forward() * .25).tolist()
+            if self.hazard_guard(before,target):
+                failure="hazard_guard"
+                break
             if not safe(self.grid, *self.fresh, before, target):
                 failure = "depth_guard"
                 break
@@ -426,7 +443,7 @@ def observed_map_preview(rec, path, catalog=(), floors=()):
         cells.update({p:-5 for p in rec.grid.traversed if p[1]==y})
     else:
         cells={(int(x+floor.origin[0]),y,int(z+floor.origin[1])):v
-               for mask,v in ((floor.free,-1),(floor.occupied,1),(floor.nav,-5))
+               for mask,v in ((floor.free,-1),(floor.occupied,1),(floor.nav,-5),(floor.hazard,2),(floor.suspected_hazard,3))
                for x,z in np.argwhere(mask)}
     cells.setdefault(at,-5)
     landmarks=[rec.grid.key(f["frontier_position"]) for f in catalog]
@@ -438,7 +455,7 @@ def observed_map_preview(rec, path, catalog=(), floors=()):
     draw=ImageDraw.Draw(image)
     for (x,_,z),v in cells.items():
         a,b=(x-lo[0])*scale,(z-lo[1])*scale
-        color="#70bba2" if v==-5 else "#b7d4e2" if v<0 else "#39424b" if v>0 else "#d8dce3"
+        color="#e16d25" if v==2 else "#f5c36a" if v==3 else "#70bba2" if v==-5 else "#b7d4e2" if v<0 else "#39424b" if v>0 else "#d8dce3"
         if rec.visits[(x,y,z)]: color="#3286ab"
         draw.rectangle((a,b,a+scale-1,b+scale-1),fill=color)
     def pixel(position):
@@ -456,7 +473,7 @@ def observed_map_preview(rec, path, catalog=(), floors=()):
     draw.ellipse((a-4,b-4,a+4,b+4),fill="#d52b31")
     fx,_,fz=rec.sim.forward();draw.line((a,b,a+fx*scale*4,b+fz*scale*4),fill="#b82024",width=2)
     draw.text((2,2),f"Height layer {y} | y={rec.sim.pose()['position'][1]:.2f} m",fill="#17212a",stroke_width=1,stroke_fill="white")
-    draw.text((2,image.height-22),"green=connected; pale=observed free; dark=hit; gray=unknown; blue=visited; yellow=route; purple=frontier",fill="#17212a")
+    draw.text((2,image.height-22),"green=connected; dark=hit; orange=hazard; amber=suspect; gray=unknown; purple=frontier",fill="#17212a")
     image.save(path,quality=90)
 
 
@@ -474,7 +491,10 @@ def restore(rec):
             rec.grid.observe(depth,item["camera"],pose,rec.cfg["mapping"]["max_depth_m"])
             rec.fusion.observe(depth,item["camera"],pose)
             rec.remember_view(pose,item["camera"],depth)
+    indexed={frame["id"]:frame for frame in rec.frames}
     for t in rec.traces:
+        for decision in t["decisions"]:
+            apply_marks(rec.fusion,indexed,decision,load_depth,rec.root)
         rec.fusion.motion(t["steps"])
         for survey in t.get("route_surveys",[]):
             p=survey["pose"]["position"]
@@ -499,7 +519,7 @@ def collect(args, cfg):
             if not existing or read_json(root/"config.json")!=cfg:
                 raise ValueError("resume requires an existing capture and identical active mapping config")
             if (read_json(root/"capture.json").get("task_mapping_protocol")!="random_task_semantic_local_then_global"
-                    or read_json(root/"capture.json").get("mapping_evidence_protocol")!="height_layers_frontier_v1"):
+                    or read_json(root/"capture.json").get("mapping_evidence_protocol")!="height_layers_hazards_v2"):
                 raise ValueError("old captures must be recollected with the random-task adaptive mapping protocol")
             split=read_json(root/"split.json")
             if split!=select(cfg):
@@ -552,6 +572,7 @@ def collect(args, cfg):
                 write_json(root/"coverage_progress.json",coverage)
                 write_json(root/"exploration_seen.json",sorted(monitor.seen))
                 write_json(root/"frontier_history.json",rec.frontier_history.state())
+                write_json(root/"hazard_observations.json",rec.fusion.hazards.report())
                 write_json(root/"mapping_task_selection.json",selection)
                 write_json(root/"capture.json",{"scene":cfg["scene"],"scene_identity":asset_identity,
                     "teacher":"GPT mapping Teacher",
@@ -561,7 +582,7 @@ def collect(args, cfg):
                     "mapping_coverage_ready":coverage[-1]["ready"] if coverage else None,
                     "uses_reference_geometry":False,"true_coverage":None,
                     "task_mapping_protocol":"random_task_semantic_local_then_global",
-                    "mapping_evidence_protocol":"height_layers_frontier_v1",
+                    "mapping_evidence_protocol":"height_layers_hazards_v2",
                     "mapping_task_budget":cfg["mapping_tasks"]})
 
             while len(rec.traces)<cfg["mapping_tasks"]:
@@ -650,6 +671,11 @@ def collect(args, cfg):
                                  "known_frontier_routes":routes,"current_attached_to_start":current_attached,
                                  "current_height_layer":int(rec.grid.key(current)[1]),
                                  "observed_height_layers":[{"id":f.id,"y_m":f.y,"active_cells":int(f.nav.sum())} for f in connected],
+                                 "hazard_evidence_summary":[{"floor_id":f.id,"confirmed_cells":int(f.hazard.sum()),
+                                    "suspected_cells":int(f.suspected_hazard.sum()),
+                                    "regions":[{"category":r["category"],"status":r["status"],"cells":len(r["cells"])}
+                                               for r in f.hazard_regions]} for f in current_layers],
+                                 "recent_hazard_observations":rec.fusion.hazards.report()[-8:],
                                  "local_frontier_candidates_note":"Unclassified sensor frontiers; GPT decides which are in the task region.",
                                  "previous_deferred_frontiers":deferred+task_deferred,
                                  "local_scope_policy":"GPT determines original task rooms/corridors from map and observations; no distance cutoff",
@@ -692,6 +718,7 @@ def collect(args, cfg):
                             break
                         note={"frame":frame,"choice":choice,"phase":phase,"route_survey":current_survey,
                               "step_index":len(sim.steps)-1};decisions.append(note)
+                        apply_marks(rec.fusion,{f["id"]:f for f in rec.frames},note,load_depth,root)
                         by_id={f["id"]:f for f in catalog}
                         for item in choice.get("deferred_frontiers",[]):
                             label=item.get("view","front")

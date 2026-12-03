@@ -8,6 +8,7 @@ import numpy as np
 from scipy.ndimage import distance_transform_edt, label
 
 from ..habitat import camera_points
+from .hazards import HazardEvidence
 
 
 LAYER_HEIGHT_M = .48
@@ -21,6 +22,7 @@ class Fusion:
     def __init__(self, cell=.10, radius=.10, margin=.05, max_depth=5.):
         self.cell, self.safety, self.max_depth = cell, radius + margin, max_depth
         self.floors = []
+        self.hazards=HazardEvidence(cell,max_depth)
 
     def floor(self, y):
         # Fixed world-height bands make identities independent of capture/replay order.
@@ -117,7 +119,8 @@ class Fusion:
     def finalize(self):
         out = []
         for floor in sorted(self.floors, key=lambda row: row["y"]):
-            votes = set(floor["ray"]) | set(floor["hit"]) | set(floor["floor"]) | floor["walk"]
+            hazard_keys=self.hazards.keys(floor["id"],floor["walk"])
+            votes = set(floor["ray"]) | set(floor["hit"]) | set(floor["floor"]) | floor["walk"] | hazard_keys
             if not votes:
                 continue
             cells = np.asarray(list(votes))
@@ -133,7 +136,8 @@ class Fusion:
                 ground[tuple(key - offset)] = value
             for key in floor["walk"]:
                 walk[tuple(key - offset)] = True
-            support=(ground > 0)|walk
+            hazard,suspected,hazard_regions=self.hazards.masks(floor["id"],offset,size,walk)
+            support=((ground > 0)|walk)&~(hazard|suspected)
             # Nearest measured support carries the local elevation through short
             # ray-supported gaps, not an arbitrary story-wide plane.
             heights=np.full(size,floor["y"],dtype=float)
@@ -149,12 +153,20 @@ class Fusion:
                 free_support=np.zeros(size,dtype=bool)
             # Conflicting surface returns remain occupied unless repeatedly contradicted by ray visibility.
             occupied = (hit > 0) & ((hit >= 2) | (rays <= 3)) & (hit * 5 >= rays)
-            occupied &= ~walk
-            free = ((rays > 0) | (ground > 0) | walk) & free_support & ~occupied
+            occupied &= ~(walk|hazard)
+            suspected &= ~occupied
+            filtered=[]
+            for region in hazard_regions:
+                mask=hazard if region["status"]=="confirmed_non_traversable" else suspected
+                kept=[p for p in region["cells"] if mask[tuple(p)]]
+                if kept: filtered.append({**region,"cells":kept})
+            hazard_regions=filtered
+            free = ((rays > 0) | (ground > 0) | walk) & free_support & ~(occupied|hazard|suspected)
             # Robot center is confined to known free space, including around occlusion edges.
             clear = distance_transform_edt(free)*self.cell - self.cell*.5
             nav = free & (clear + 1e-8 >= self.safety)
-            f=Floor(floor["id"],floor["y"],self.cell,offset.tolist(),free,occupied,clear,nav,heights=heights)
+            f=Floor(floor["id"],floor["y"],self.cell,offset.tolist(),free,occupied,clear,nav,heights=heights,
+                    hazard=hazard,suspected_hazard=suspected,hazard_regions=hazard_regions)
             f.walk=walk
             f.walk_links={tuple(sorted((tuple(np.asarray(a)-offset),tuple(np.asarray(b)-offset))))
                           for a,b in floor["walk_links"]}
@@ -167,12 +179,16 @@ class Fusion:
 
 
 class Floor:
-    def __init__(self, ident, y, cell, origin, free, occupied, clearance, nav, *, heights=None, links=None, offsets=None):
+    def __init__(self, ident, y, cell, origin, free, occupied, clearance, nav, *, heights=None, links=None, offsets=None,
+                 hazard=None, suspected_hazard=None, hazard_regions=None):
         self.id, self.y, self.cell, self.origin = ident, y, cell, np.array(origin)
         self.free, self.occupied, self.clearance, self.nav = free, occupied, clearance, nav
         self.heights, self.links, self.reference = heights, links, None
         self.offsets=offsets
         self.cross_links=set()
+        self.hazard=np.zeros_like(nav) if hazard is None else hazard
+        self.suspected_hazard=np.zeros_like(nav) if suspected_hazard is None else suspected_hazard
+        self.hazard_regions=hazard_regions or []
 
     def index(self, xyz):
         return tuple(np.floor(np.asarray(xyz)[[0, 2]] / self.cell).astype(int) - self.origin)
@@ -205,6 +221,10 @@ class Floor:
                 "shape":list(self.free.shape), "free":np.argwhere(self.free).tolist(),
                 "occupied":np.argwhere(self.occupied).tolist(), "traversable":np.argwhere(self.nav).tolist(),
                 "clearance_m":self.clearance.round(4).tolist()}
+        if self.hazard.any() or self.suspected_hazard.any() or self.hazard_regions:
+            result["non_traversable"]=np.argwhere(self.hazard).tolist()
+            result["suspected_non_traversable"]=np.argwhere(self.suspected_hazard).tolist()
+            result["hazard_regions"]=self.hazard_regions
         if self.links is not None:
             result["verified_links"] = [[list(a),list(b)] for a,b in sorted(self.links)]
         if self.heights is not None:
@@ -231,6 +251,12 @@ class Floor:
                    links={tuple(sorted((tuple(a),tuple(b)))) for a,b in source["verified_links"]}
                          if "verified_links" in source else None,
                    offsets=np.asarray(source["center_snap_offsets_m"]) if "center_snap_offsets_m" in source else None)
+        for field,key in (("hazard","non_traversable"),("suspected_hazard","suspected_non_traversable")):
+            values=source.get(key,[])
+            if values: getattr(obj,field)[tuple(np.asarray(values,dtype=int).T)]=True
+        obj.hazard_regions=source.get("hazard_regions",[])
+        if np.any(obj.nav&(obj.hazard|obj.suspected_hazard)):
+            raise ValueError("hazard overlaps traversable map cells")
         obj.cross_links={(tuple(a),i,tuple(b)) for a,i,b in source.get("cross_layer_links",[])}
         obj.reference=source.get("reference")
         return obj

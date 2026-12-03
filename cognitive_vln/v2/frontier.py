@@ -131,7 +131,7 @@ def frontier_routes(floors,position,forward,options,frontiers):
                     heading=yaw_from_forward(forward)+angle
                     # Avoid immediate identical failed approaches. Evidence growth
                     # or a genuinely different viewpoint permits reconsideration.
-                    if any(a.get("outcome") in {"collision","depth_guard"}
+                    if any(a.get("outcome") in {"collision","depth_guard","hazard_guard"}
                            and a.get("heading_deg") is not None
                            and dist(a["position"],position)<=.15
                            and abs((heading-a["heading_deg"]+180)%360-180)<16

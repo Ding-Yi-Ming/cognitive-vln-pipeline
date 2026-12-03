@@ -14,6 +14,7 @@ from ..pipeline.cli import locked
 from ..pipeline.world import World
 from ..worker import ModelWorker
 from .geometry import Floor, Fusion, component_sets, geometry
+from .hazards import apply_marks
 from .coverage import assert_connected_graph, assess, completion_status, validate_task_traces
 from .task_selection import next_random_task
 from .semantic import bind, decision_graph
@@ -101,7 +102,7 @@ def build(args,cfg):
         if (meta.get("uses_reference_geometry") is not False
             or meta.get("mapping_geometry_validation")!=mode
             or meta.get("task_mapping_protocol")!="random_task_semantic_local_then_global"
-            or meta.get("mapping_evidence_protocol")!="height_layers_frontier_v1"):
+            or meta.get("mapping_evidence_protocol")!="height_layers_hazards_v2"):
             raise ValueError("a fresh capture from the current semantic exploration protocol is required")
         validate_task_traces(traces,cfg["mapping_tasks"])
         for t in traces:
@@ -160,6 +161,8 @@ def build(args,cfg):
             if (index+1)%50==0:
                 print(f"Integrated {index+1}/{len(frames)} RGB-D poses",flush=True)
         for trace in traces:
+            for decision in trace["decisions"]:
+                apply_marks(fusion,frames,decision,load_depth,capture)
             fusion.motion(trace["steps"])
         floors=fusion.finalize()
         settings={**mapping,"robot_clearance_m":fusion.safety}
@@ -167,6 +170,8 @@ def build(args,cfg):
         progress=read_json(capture/"coverage_progress.json")
         validation.update(completion_status(validation,progress,traces,cfg["mapping_tasks"]))
         write_json(root/"exploration_audit.json",validation)
+        hazard_observations=fusion.hazards.report()
+        write_json(root/"hazard_observations.json",hazard_observations)
         if not validation["ready"]:
             raise ValueError("final global sensor evidence unresolved: inspect exploration_audit.json; no frozen map written")
         nodes,edges=geometry(floors)
@@ -183,7 +188,7 @@ def build(args,cfg):
              "decision_graph":high,"semantic":{"regions":rooms,"entities":entities,"relations":relations},
              "frames":frames,"semantic_observation_audit":{"detector_refs":detector_refs,"acquired_views":sum(len(f["views"]) for f in frames.values()),"detector_errors":errors,"semantic_complete":False},"settings":{"cell_m":fusion.cell,"robot_clearance_m":fusion.safety,
                                          "regular_spacing_m":.85,"narrow_spacing_m":.55,"geometry_mode":mode},
-             "exploration_audit":validation}
+             "exploration_audit":validation,"hazard_observations":hazard_observations}
         write_json(root/"map.json",out)
         stats={"source":meta,"floors":audit,"nodes":len(nodes),"directed_edges":len(edges),
                "high_nodes":len(high["nodes"]),"high_directed_edges":len(high["edges"]),

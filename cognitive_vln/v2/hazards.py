@@ -1,0 +1,128 @@
+"""View-bound RGB-D evidence for water, drops, and other non-walkable surfaces.
+
+Visual annotations propose a region, not a traversability verdict. Only actual
+depth returns, independently observed from separated camera stations, certify
+cells. Unknown pixels and unseen interiors never acquire guessed coordinates.
+"""
+from collections import defaultdict
+from math import dist, isfinite
+
+import numpy as np
+from PIL import Image, ImageDraw
+from scipy.ndimage import label
+
+from ..habitat import camera_points
+
+
+CATEGORIES={"swimming_pool","water","drop_off","void"}
+MIN_STATION_SEPARATION_M=.25
+
+
+def validate_hazard_marks(marks,views):
+    if not isinstance(marks,list) or len(marks)>8:
+        raise ValueError("hazards must be a list of at most eight visible surface annotations")
+    for mark in marks:
+        if not isinstance(mark,dict) or mark.get("category") not in CATEGORIES or mark.get("view") not in views:
+            raise ValueError("hazard category and view must refer to offered actual evidence")
+        polygon=mark.get("polygon")
+        if not isinstance(polygon,list) or not 3<=len(polygon)<=16:
+            raise ValueError("hazard polygon must contain 3–16 normalized image vertices")
+        if any(not isinstance(p,list) or len(p)!=2 or any(type(v) not in (int,float)
+                       or not isfinite(v) or not 0<=v<=1 for v in p) for p in polygon):
+            raise ValueError("hazard vertices must be normalized coordinates within the actual view")
+        area=abs(sum(a[0]*b[1]-b[0]*a[1] for a,b in zip(polygon,polygon[1:]+polygon[:1])))/2
+        if area<.0001:
+            raise ValueError("hazard polygon has no usable image area")
+
+
+class HazardEvidence:
+    def __init__(self,cell,max_depth):
+        self.cell,self.max_depth=cell,max_depth
+        self.votes=defaultdict(lambda:defaultdict(lambda:defaultdict(dict)))
+        self.observations={}
+        self._confirmed=defaultdict(lambda:defaultdict(set))
+
+    def observe(self,layer,foot,depth,camera,ref,mark):
+        category=mark["category"]
+        signature=(ref,category,tuple(map(tuple,mark["polygon"])))
+        if signature in self.observations:
+            return
+        depth=np.asarray(depth).squeeze()
+        h,w=depth.shape
+        mask=Image.new("1",(w,h))
+        ImageDraw.Draw(mask).polygon([(int(x*(w-1)),int(y*(h-1))) for x,y in mark["polygon"]],fill=1)
+        # Use real returned pixels only, never ray-plane fill across missing depth.
+        valid=np.asarray(mask)&np.isfinite(depth)&(depth>.10)&(depth<self.max_depth)
+        v,u=np.nonzero(valid)
+        if len(u):
+            points=camera_points(u,v,depth[v,u],camera)
+            relative=points[:,1]-foot[1]
+            # Water may be approximately level with the walking surface; drops
+            # need actual lower returns. Above-floor rim/wall pixels are rejected.
+            good=np.isfinite(points).all(axis=1)&(relative<=(-.25 if category in {"drop_off","void"} else .08))
+            coords=np.floor(points[good][:,[0,2]]/self.cell).astype(int)
+            unique,counts=np.unique(coords,axis=0,return_counts=True)
+            cells={tuple(map(int,p)) for p,n in zip(unique,counts) if n>=2}
+        else:
+            cells=set()
+        station=tuple(float(x) for x in camera["position"])
+        for cell in cells:
+            evidence=self.votes[layer][category][cell]
+            if any(dist(station,old)>=MIN_STATION_SEPARATION_M for old in evidence.values()):
+                self._confirmed[layer][category].add(cell)
+            evidence[ref]=station
+        self.observations[signature]={"category":category,"floor_id":layer,"evidence_ref":ref,
+                                      "polygon":mark["polygon"],"camera_position":list(station),
+                                      "depth_supported_cells":len(cells),
+                                      "status":"depth_supported_candidate" if cells else "visual_only_no_depth"}
+
+    def keys(self,layer,walk=()):
+        return set().union(*(set(cells) for cells in self.votes.get(layer,{}).values()))-set(walk)
+
+    def masks(self,layer,origin,shape,walk):
+        confirmed=np.zeros(shape,dtype=bool);suspected=confirmed.copy();regions=[]
+        for category,cells in sorted(self.votes.get(layer,{}).items()):
+            mask=np.zeros(shape,dtype=bool);verified=mask.copy()
+            for cell in cells:
+                idx=tuple(np.asarray(cell)-origin)
+                if walk[idx]: continue
+                mask[idx]=True
+                if cell in self._confirmed[layer][category]:
+                    verified[idx]=True
+            confirmed|=verified
+            suspected|=mask&~verified
+            for status,group in (("confirmed_non_traversable",verified),("suspected_non_traversable",mask&~verified)):
+                labels,n=label(group)
+                for i in range(1,n+1):
+                    local=np.argwhere(labels==i)
+                    refs=sorted({ref for p in local for ref in cells[tuple(p+origin)]})
+                    regions.append({"category":category,"status":status,"cells":local.tolist(),
+                                    "evidence_refs":refs})
+        return confirmed,suspected&~confirmed,regions
+
+    def report(self):
+        return [self.observations[key] for key in sorted(self.observations)]
+
+
+def apply_marks(fusion,frames,decision,load_depth,root):
+    """Same exact archived RGB-D inputs for collection, resume and offline build."""
+    marks=decision.get("choice",{}).get("hazards",[])
+    if not marks: return
+    frame=frames[decision["frame"]]
+    surveyed=(decision.get("route_survey") or {}).get("frames",{})
+    labels=set(frame["views"])|set(surveyed)
+    validate_hazard_marks(marks,labels)
+    from ..io import relpath
+    for mark in marks:
+        view=mark["view"]
+        if view in frame["views"]:
+            actual=frame;actual_view=view
+        else:
+            actual=frames[surveyed[view]];actual_view="front"
+        if actual["episode_id"]!=frame["episode_id"]:
+            raise ValueError("hazard evidence must belong to the actual decision task")
+        item=actual["views"][actual_view]
+        foot=actual["pose"]["position"]
+        layer=fusion.floor(foot[1])["id"]
+        fusion.hazards.observe(layer,foot,load_depth(relpath(root,item["depth"])),
+                               item["camera"],f'{actual["id"]}:{actual_view}',mark)

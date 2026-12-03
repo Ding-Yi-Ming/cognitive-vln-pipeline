@@ -123,7 +123,7 @@ class Planner:
         swept=clearance(a,b,self.safety)
         beyond=[p for p in swept if horizontal(p,a)>(0 if strict_start else .17)]
         g=self.floor(b)
-        if f and any((row:=self.floor(p)) is not None and row.contains(row.index(p),row.occupied)
+        if f and any((row:=self.floor(p)) is not None and row.contains(row.index(p),row.occupied|row.hazard|row.suspected_hazard)
                      for p in beyond):
             return False
         if any(local.key(p) in self.live_occupied for p in beyond):

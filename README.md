@@ -33,7 +33,7 @@ $SIM -m cognitive_vln.cli reference-audit --map "$ROOT/map/map.json" \
   --output "$ROOT/reference_audit.json"
 ```
 
-新版建图采用实测高度层、实际跨层轨迹和稳定 frontier ID。旧单层采集不可直接续跑，须使用新的输出目录重新采集（新版内部记录 mapping_evidence_protocol=height_layers_frontier_v1）。可用 `map --resume --output "$ROOT"` 继续新版既定任务序列或处理已采集数据的后续建图阶段，不新选任务、不覆盖已冻结地图。旧中间地图若缺少新版实例融合标记，使用同一采集数据在 `geometry_current` 中重建，不覆盖旧产物。若最终全局探索或 GPT 复核仍发现问题，则不输出最终地图。没有 YOLOE 权重时可加 `--no-detector`；评测可通过 `--weights` 指定小模型权重、`--modes full` 或 `--modes compact` 指定当前证据输入格式。官方参数、种子、探索预算等由同一配置管理。
+新版建图采用实测高度层、实际跨层轨迹和稳定 frontier ID。新增泳池、水面、悬空/落差证据标注；旧采集不可直接续跑，须使用新的输出目录重新采集（新版内部记录 mapping_evidence_protocol=height_layers_hazards_v2）。可用 `map --resume --output "$ROOT"` 继续新版既定任务序列或处理已采集数据的后续建图阶段，不新选任务、不覆盖已冻结地图。旧中间地图若缺少新版实例融合标记，使用同一采集数据在 `geometry_current` 中重建，不覆盖旧产物。若最终全局探索或 GPT 复核仍发现问题，则不输出最终地图。没有 YOLOE 权重时可加 `--no-detector`；评测可通过 `--weights` 指定小模型权重、`--modes full` 或 `--modes compact` 指定当前证据输入格式。官方参数、种子、探索预算等由同一配置管理。
 
 冻结地图使用 schema 7：净空分水岭式区域划分、自适应跨视角实例融合、原子化语义（短房间类别、可见特征、物体类别及按需属性）、运行时动态组合路径证据。取消独立 GPT 自由文本语义记忆；已有 schema 5/6 冻结图需重新复核生成新版地图。任务相关实时感知默认启用，按位移/视角低频运行 YOLOE，持续检测完整指令检索出的所有相关物体，不因已有同类实例停止。使用实际 RGB-D 三维支持与冻结地图、任务内已发现实例去重；不同位置的新实例保留独立 ID，优先关联已有可达接近点，否则仅在已验证可通行地面且可安全连入现有图时新增临时接近节点与双向边。冻结地图不变。YOLOE PF 词表有限；需要指定开放文本目标时，可配置已部署的 `live_semantics.text_prompt_weights`。详见上述协议。
 
