@@ -101,10 +101,13 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True):
                         if anchor not in room["anchors"]:
                             room["anchors"].append(anchor)
                         room["evidence_refs"].append(evidence)
-                for view, labels in choice.get("cues",{}).items():
-                    if view not in frames[evidence]["views"]:
-                        continue
-                    ref = f"{evidence}:{view}"
+                view_labels=[(f"{evidence}:{view}",labels) for view,labels in choice.get("cues",{}).items()
+                             if view in frames[evidence]["views"]]
+                for view,labels in choice.get("survey_cues",{}).items():
+                    captured=(decision.get("route_survey") or {}).get("frames",{}).get(view)
+                    if captured in frames and "front" in frames[captured]["views"]:
+                        view_labels.append((f"{captured}:front",labels))
+                for ref, labels in view_labels:
                     for text in labels:
                         matches = [e for e in view_to_entities[ref] if relevance(text,entities[e]["category"]) and
                                    (concepts(text) & concepts(entities[e]["category"]) & ALIASES.keys() or

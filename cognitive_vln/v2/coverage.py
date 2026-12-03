@@ -1,4 +1,4 @@
-"""Sensor-only connected mapping and observable frontier convergence.
+"""Sensor-only connected mapping and task-boundary frontier assessment.
 
 No map reference, simulator pathfinder, goal, or unobserved region is an input.
 Observed convergence is not a claim of complete real-world coverage.
@@ -107,52 +107,76 @@ def connected_floor(source,start,*,radius,frontier_min_width_m=.2,frontier_appro
     return f,audit,observed
 
 
-def exploration_count(traces):
-    return sum(d.get("phase")=="EXPLORE" and "motion" in d and
-               (d["motion"].get("moves",0)>0 or d["choice"].get("steps")==0 and not d["motion"].get("failure"))
-               for t in traces for d in t["decisions"])
+def validate_task_traces(traces):
+    """A task ends at STOP/end/budget, never at the end of a second exploration phase."""
+    ids=set()
+    for t in traces:
+        if t["episode_id"] in ids or not t["steps"] or t.get("task_end_step")!=len(t["steps"])-1:
+            raise ValueError("invalid task boundary or repeated mapping task")
+        ids.add(t["episode_id"])
+        previous=-1
+        for i,d in enumerate(t["decisions"]):
+            index=d.get("step_index")
+            if type(index)!=int or not previous<=index<=t["task_end_step"]:
+                raise ValueError("invalid decision action index")
+            previous=index
+            if d.get("phase")!="TASK":
+                raise ValueError("standalone exploration is not part of task-driven mapping")
+            if d["choice"].get("stop") or d["choice"].get("end"):
+                if i!=len(t["decisions"])-1 or "motion" in d or index!=t["task_end_step"]:
+                    raise ValueError("motion after terminal task decision")
+        for survey in t.get("route_surveys",[]):
+            a,b=survey["start_step"],survey["end_step"]
+            if not 0<=a<b<=t["task_end_step"] or b-a!=24 or set(survey["frames"])!={"front","left","back","right"}:
+                raise ValueError("invalid route survey action interval or frame bindings")
+            if any(step.get("action")!="turn_left" or np.linalg.norm(np.subtract(step["position"],t["steps"][a]["position"]))>.001
+                   for step in t["steps"][a+1:b+1]):
+                raise ValueError("route survey must consist of actual in-place official turns")
+        stopped=bool(t["decisions"] and t["decisions"][-1]["choice"].get("stop"))
+        if stopped!=(t["terminal"]=="teacher_stop"):
+            raise ValueError("task stop decision and terminal disagree")
 
 
-def completion_status(audit,history,mapping,decisions):
-    """Heuristic convergence, never 100% physical coverage."""
-    settings=mapping.get("exploration_stop",{})
-    checks=settings.get("stable_checks",3); interval=settings.get("check_every_decisions",5)
-    latest=history[-checks:]
-    stable=(len(latest)==checks and latest[-1]["exploration_decisions"]-latest[0]["exploration_decisions"]>=(checks-1)*interval
-            and all(r["new_observed_cells"]<=settings.get("max_new_cells_per_check",10)
-                    and r["actionable_frontier_groups"]==0 for r in latest))
+def completion_status(audit,history,traces):
+    """Readiness on observed evidence only, checked after genuine tasks."""
+    validate_task_traces(traces)
+    ids=[t["episode_id"] for t in traces]
     current=bool(history and history[-1]["observed_evidence_digest"]==audit["observed_evidence_digest"]
-                 and history[-1]["exploration_decisions"]==decisions)
+                 and history[-1].get("task_ids")==ids)
     reasons=[]
+    if not any(t["terminal"]=="teacher_stop" for t in traces):
+        reasons.append("no task ended with teacher STOP")
     if audit["components"]!=1: reasons.append("missing start-connected component")
     if audit["unattached_visited_cells"]: reasons.append("visited locations still not connected")
     if audit["actionable_frontier_groups"]: reasons.append("unresolved actionable frontiers")
-    if decisions<settings.get("min_exploration_decisions",15): reasons.append("insufficient exploration observations")
-    if not stable or not current: reasons.append("observed evidence has not demonstrated convergence")
-    return {"ready":not reasons,"stop_reasons":reasons,"exploration_decisions":decisions,
-            "evidence_converged":bool(stable and current),"completion_claim":"observable_frontier_convergence_only"}
+    if not current: reasons.append("missing current task-boundary evidence check")
+    return {"ready":not reasons,"stop_reasons":reasons,"tasks_executed":len(traces),
+            "tasks_teacher_stopped":sum(t["terminal"]=="teacher_stop" for t in traces),
+            "completion_claim":"task_boundary_sensor_evidence_only"}
 
 
 def assess(floors,start,mapping):
     if len(floors)!=1: raise ValueError("sensor-connected protocol currently supports one observed floor")
     return connected_floor(floors[0],start,radius=mapping["robot_clearance_m"],
-                           frontier_min_width_m=mapping.get("exploration_stop",{}).get("frontier_min_width_m",.2),
-                           frontier_approach_m=mapping.get("exploration_stop",{}).get("frontier_approach_m",.5))
+                           frontier_min_width_m=mapping.get("frontier",{}).get("frontier_min_width_m",.2),
+                           frontier_approach_m=mapping.get("frontier",{}).get("frontier_approach_m",.5))
 
 
-class ExplorationMonitor:
+class TaskMapMonitor:
     def __init__(self,mapping,history=None,seen=None):
         self.mapping=mapping;self.history=list(history or []);self.seen={tuple(x) for x in (seen or [])}
 
-    def observe(self,floors,start,decisions):
+    def observe(self,floors,start,traces):
         _,audit,observed=assess(floors,start,self.mapping)
-        new=len(observed-self.seen);self.seen.update(observed)
-        if self.history and self.history[-1]["exploration_decisions"]==decisions:
-            new+=self.history.pop()["new_observed_cells"]
-        entry={**audit,"exploration_decisions":decisions,"new_observed_cells":new}
+        new=observed-self.seen;self.seen.update(observed)
+        entry={**audit,"task_ids":[t["episode_id"] for t in traces],
+               "new_observed_cells":len(new),"new_free_cells":sum(p[2]=="free" for p in new),
+               "new_occupied_cells":sum(p[2]=="occupied" for p in new)}
         self.history.append(entry)
-        entry.update(completion_status(audit,self.history,self.mapping,decisions))
+        entry.update(completion_status(audit,self.history,traces))
         return entry
+
+
 def assert_connected_graph(nodes, edges, high=None):
     """Check actual graph reachability, not only node degrees or 2D proximity."""
     if not nodes:

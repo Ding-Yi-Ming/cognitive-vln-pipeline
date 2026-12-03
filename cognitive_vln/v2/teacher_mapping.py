@@ -8,35 +8,40 @@ import urllib.request
 from ..io import append_jsonl, digest, file_digest, write_json, read_json
 from ..pipeline.teacher import Teacher, TeacherError
 
-MAPPING_PROMPT = """You are a mapping Teacher for a reusable indoor navigation evidence map.
-You have the current instruction, actual pose and executed history, four labelled RGB views
-(or front when only one exists), and sensor-verified motion options with estimated unobserved
-frontier gain, and a live sensor-only occupancy preview. Unknown is NOT a wall and is NOT confirmed free. Never invent geometry or
-claim you reached a place that was not observed. Do not use benchmark goals or reference paths.
-During TASK: first follow the instruction; among equally suitable safe routes prefer one that
-reveals a new doorway, side passage, room or unexplored frontier. Avoid gratuitous detours.
-Mark stop=true only when the instruction is completed. The collector then enters EXPLORE;
-this is a separate mapping phase and does not change the recorded task result.
-During EXPLORE: seek unexplored connected rooms, passage ends, corners and viewpoints.
-Prioritize safe moves that expose unknown space and tie it to the current connected map;
-backtrack through observed free space to reach a promising frontier when necessary.
-Do not repeatedly circle the same view. Never enter a closed door, furniture or an unsafe
-candidate. If no safe progress is possible, say why with end=true; the sensor-only frontier/convergence monitor
-checks whether current evidence supports stopping. Actual total environmental coverage is unknown.
-Do not claim all real rooms or all traversable space have been explored. If a doorway is uncertain, look/approach
-from a safe side; do not mark it traversable based on appearance alone.
-At every decision annotate distinctive visible objects, room/doorway, relative position,
-and uncertainty. Use only visible evidence. Select one allowed yaw and integer forward-step
-count. To collect a new observation without translating, select a listed scan_yaws angle and steps=0. Do not scan repeatedly at the same pose. Output a JSON object: yaw, steps, room, cues (view-name -> list of visible descriptions),
-reason, uncertainty (list); or stop:true (TASK only) or end:true (unresolved/no safe progress).
-Do not add unsupported claims. Controller owns all geometry, collision and execution checks."""
+MAPPING_PROMPT = """You are a navigation Teacher building a reusable indoor evidence map incidentally
+while executing the CURRENT original navigation instruction. Completing that instruction is your primary objective.
+You have labelled RGB views, executed history, pose, depth-checked motion options and a sensor-only
+occupancy preview with estimated frontier gain. Never use benchmark goals or reference routes.
+When multiple safe actions make comparable progress toward the instructed goal, prefer the one
+that reveals an unfamiliar doorway, room, side passage or useful viewpoint rather than repeating
+an already well-observed route. Do not navigate with tunnel vision. Observe both sides and behind at the start, and along the
+route, especially at doorways, intersections, turns and room transitions. The controller obtains
+real 360-degree surveys by turning the official forward camera; the four labelled images show
+actual directions from the same survey pose. Use them to identify side doors, passages, room
+layout, and landmarks even if they are not the destination. When survey_available is true,
+request {"survey":true} at an important new viewpoint (e.g. a doorway or junction) that needs
+surrounding evidence. Use survey_cues (front/left/back/right -> visible descriptions) to describe
+the actual labelled survey; regular cues refer only to the current camera views. Do not take
+unrelated translational detours or prolong a completed task. Scans count against the same action
+budget; prioritize task progress when the remaining budget is tight.
+When the instruction is complete, output stop:true immediately. There is no post-STOP exploration.
+If you cannot make safe task progress, report end:true and explain uncertainty.
+Unknown is neither a wall nor confirmed free. Never invent geometry or assert an opening is
+traversable based only on appearance. Never enter a blocked door or furniture. The controller
+checks executed geometry and accumulates RGB-D from your ordinary actions. Give concise
+visible semantic cues, room/passages, relative positions and uncertainty at each decision.
+Output one JSON object with yaw, steps, room, cues (view-name -> visible descriptions), reason,
+uncertainty (list), optional survey_cues; or survey:true (when available), or stop:true (task completed), or end:true (unresolved). Use a listed safe yaw
+and integer forward-step count, or a listed scan_yaws angle with steps=0. Avoid repeated scans.
+Review requests and frontier gain are secondary hints; never override the navigation instruction.
+Do not claim complete environmental coverage; only actual observations establish map evidence."""
 
 REVIEW_PROMPT = """You are the final indoor evidence-map reviewer. Review the COMPLETE
 sensor-derived map, all indexed observation contact sheets and the supplied geometry audit.
 This is a reusable scene map, not a task-answer list. Identify observed unresolved frontiers, possible unexplored openings, questionable
 room/door connections, duplicated objects, ambiguous landmark names and every isolated
 or unverified region. Use only supplied frame/view references. Unknown is not a wall or free:
-request a real revisit via a known node if evidence is insufficient. Do not redraw walls,
+request additional observation near a known node during a later genuine navigation task if evidence is insufficient. Do not redraw walls,
 invent a route, change occupancy, or connect disconnected components. Geometry is enforced
 by the controller and sensor-only graph checks. No reference map is used for building or review. Produce reusable room, portal and landmark
 annotations with coordinate-localization image picks, relationships, and explicit uncertainty.
@@ -48,15 +53,20 @@ Return only the requested JSON schema. All image picks use normalized [0,1] coor
 the labelled individual view (not the entire contact sheet)."""
 
 def validate_action(choice, request):
+    if request.get("phase")!="TASK":
+        raise ValueError("only genuine navigation task decisions are allowed")
     if not isinstance(choice,dict):
         raise ValueError("teacher choice must be an object")
-    if any(k in choice and type(choice[k]) is not bool for k in ("stop","end")):
+    if any(k in choice and type(choice[k]) is not bool for k in ("stop","end","survey")):
         raise ValueError("stop and end must be JSON booleans")
-    if choice.get("stop") and choice.get("end"):
-        raise ValueError("choose stop or end, not both")
+    if sum(bool(choice.get(k)) for k in ("stop","end","survey"))>1:
+        raise ValueError("choose just one of STOP, END or SURVEY")
     if choice.get("stop"):
         if request["phase"]!="TASK":
             raise ValueError("STOP is reserved for the task phase")
+    elif choice.get("survey"):
+        if not request.get("survey_available"):
+            raise ValueError("survey unavailable at this pose or action budget")
     elif not choice.get("end"):
         yaw,count=choice.get("yaw"),choice.get("steps")
         if type(yaw)!=int or type(count)!=int or not ((count==0 and yaw in request.get("scan_yaws",[])) or 1<=count<=request["max_forward_steps_by_yaw"].get(f"{yaw:+d}",0)):
@@ -66,6 +76,11 @@ def validate_action(choice, request):
     for view,values in choice.get("cues",{}).items():
         if view not in request["views"] or not isinstance(values,list) or any(not isinstance(v,str) for v in values):
             raise ValueError("unbound semantic cue")
+    if not isinstance(choice.get("survey_cues",{}),dict):
+        raise ValueError("survey_cues must map actual survey labels to descriptions")
+    for view,values in choice.get("survey_cues",{}).items():
+        if view not in (request.get("route_survey") or {}).get("frames",{}) or not isinstance(values,list) or any(not isinstance(v,str) for v in values):
+            raise ValueError("unbound survey cue")
     if "room" in choice and not isinstance(choice["room"],str):
         raise ValueError("room must be a string")
     return choice

@@ -1,4 +1,4 @@
-"""Collect instructed traversals and active exploration with an interactive or GPT Teacher."""
+"""Collect RGB-D during genuine instructed traversals with an interactive or GPT Teacher."""
 import argparse
 from collections import Counter, deque
 from pathlib import Path
@@ -6,7 +6,8 @@ from time import sleep
 from .geometry import Fusion
 from .teacher_mapping import MAPPING_PROMPT, MappingTeacher, validate_action
 from ..pipeline.teacher import TeacherError
-from .coverage import ExplorationMonitor, exploration_count
+from .coverage import TaskMapMonitor, validate_task_traces
+from .task_selection import choose_mapping_task
 from .build import load_depth, read_traces
 from ..habitat import MOVES
 
@@ -44,6 +45,9 @@ class Recorder:
         self.failures = Counter()
         self.visits=Counter()
         self.scans=Counter()
+        self.survey_history=[]
+        self.survey_distance=0.
+        self.survey_turns=0
         self.fusion=Fusion(cfg["mapping"]["cell_m"],cfg["sensors"]["radius_m"],
                            cfg["mapping"]["safety_margin_m"],cfg["mapping"]["max_depth_m"])
 
@@ -135,13 +139,60 @@ class Recorder:
         return {"known_free_cells":len(known),"occupied_cells":len(occupied),
                 "reachable_observed_frontier_cells":len(frontier),"candidates":rows}
 
-    def coverage(self,start,monitor,decisions):
-        return monitor.observe(self.fusion.finalize(),start,decisions)
+    def coverage(self,start,monitor,traces):
+        return monitor.observe(self.fusion.finalize(),start,traces)
 
     def scan_options(self):
         p=self.sim.pose()["position"]
         yaw=round(yaw_from_forward(self.sim.forward())/15)*15
         return [a for a in (15,-15,45,-45,90,-90) if not self.scans[(self.grid.key(p),(yaw+a)%360)]]
+
+    def begin_task(self):
+        self.survey_history=[]
+        self.survey_distance=0.
+        self.survey_turns=0
+
+    def can_survey(self):
+        settings=self.cfg["mapping"].get("route_survey",{})
+        if not settings.get("enabled"): return False
+        max_actions=self.cfg["execution"]["max_actions"]
+        return (len(self.sim.steps)-1+24+settings.get("reserve_navigation_actions",64)<=max_actions
+                and self.survey_turns+24<=int(max_actions*settings.get("max_turn_fraction",.65))
+                and (not self.survey_history or self.survey_distance>=settings.get("min_request_distance_m",.75)-1e-6))
+
+    def survey_due(self):
+        return self.can_survey() and (not self.survey_history or
+            self.survey_distance>=self.cfg["mapping"]["route_survey"].get("interval_m",1.5)-1e-6)
+
+    def survey(self, obs, task_id, reason):
+        """Collect four actual directions by official turns; return to original heading."""
+        if not self.can_survey(): raise ValueError("route survey unavailable")
+        pose=self.sim.pose()
+        start_step=len(self.sim.steps)-1
+        frames={"front":self.save(obs,task_id,"survey_front")}
+        for i in range(1,25):
+            obs=self.sim.step("turn_left")
+            self.integrate(obs)
+            event={6:"left",12:"back",18:"right",24:"return"}.get(i)
+            frame=self.save(obs,task_id,"survey_"+(event or "turn"))
+            if event and event!="return": frames[event]=frame
+        self.survey_turns+=24
+        self.survey_distance=0.
+        row={"reason":reason,"pose":pose,"start_step":start_step,"end_step":len(self.sim.steps)-1,"frames":frames}
+        self.survey_history.append(row)
+        return obs,row
+
+    def survey_image(self, row, path):
+        # Images are real front-camera captures before and during the rotation.
+        canvas=Image.new("RGB",(880,510),"#141820");draw=ImageDraw.Draw(canvas)
+        for i,(name,ident) in enumerate(row["frames"].items()):
+            frame=next(f for f in reversed(self.frames) if f["id"]==ident)
+            x=i%2*440;y=i//2*255
+            with Image.open(self.root/frame["views"]["front"]["rgb"]) as original:
+                pic=original.convert("RGB");pic.thumbnail((440,224))
+                canvas.paste(pic,(x+(440-pic.width)//2,y))
+            draw.text((x+5,y+226),name.upper()+" | actual "+ident+":front",fill="white")
+        canvas.save(path,quality=90)
 
     def execute(self, angle, count, task_id, obs):
         start = self.sim.pose()["position"]
@@ -152,6 +203,9 @@ class Recorder:
             if len(self.sim.steps)-1>=self.cfg["execution"]["max_actions"]:
                 return obs,{"moves":0,"failure":"action_budget","start":start,"end":self.sim.pose()["position"]}
             obs = self.sim.step("turn_left" if turn > 0 else "turn_right")
+            if self.cfg["mapping"].get("capture_each_action"):
+                self.integrate(obs)
+                self.save(obs,task_id,"turn")
         self.integrate(obs)
         if count==0:
             self.scans[(self.grid.key(start),round(yaw_from_forward(self.sim.forward())/15)*15%360)]+=1
@@ -168,15 +222,23 @@ class Recorder:
                 break
             obs = self.sim.step("move_forward")
             after = self.sim.pose()["position"]
+            self.fusion.motion(self.sim.steps[-2:])
+            self.survey_distance+=float(np.linalg.norm(np.subtract(after,before)))
             if self.sim.steps[-1]["collided"] or np.linalg.norm(np.subtract(after, before)) < .10:
                 failure = "collision"
+                if self.cfg["mapping"].get("capture_each_action"):
+                    self.integrate(obs)
+                    self.save(obs,task_id,"collision")
                 break
             advanced += 1
             self.grid.traverse(before, after)
-            self.fusion.motion([{"position":before},{"position":after,"action":"move_forward","collided":False}])
             self.integrate(obs)
-            if advanced % 3 == 0:
+            if self.cfg["mapping"].get("capture_each_action") or advanced % 3 == 0:
                 self.save(obs, task_id, "forward")
+            if self.survey_due():
+                # Pause a long macro at an on-route observation station; no extra translation.
+                failure="route_survey_checkpoint" if advanced<count else None
+                break
         # The next decision records the endpoint even when a macro is interrupted.
         return obs, {"moves": advanced, "failure": failure, "start": start, "end": self.sim.pose()["position"]}
 
@@ -256,10 +318,12 @@ def collect(args, cfg):
         if args.resume:
             if not existing or not active or read_json(root/"config.json")!=cfg:
                 raise ValueError("resume requires an existing capture and identical active mapping config")
+            if read_json(root/"capture.json").get("task_mapping_protocol")!="task_driven":
+                raise ValueError("old exploration captures must be recollected with the task-driven protocol")
             split=read_json(root/"split.json")
         else:
             if existing:
-                raise ValueError("capture already exists; use --resume for additional exploration")
+                raise ValueError("capture already exists; use --resume for an additional mapping task")
             split=select(cfg)
             write_json(root/"split.json",split)
             write_json(root/"config.json",cfg)
@@ -288,13 +352,18 @@ def collect(args, cfg):
                 coverage=read_json(root/"coverage_progress.json") if (root/"coverage_progress.json").exists() else []
                 serial=max((int(p.stem.split("-")[-1]) for p in root.glob("action-*.json")),default=0)
                 seen=read_json(root/"exploration_seen.json") if (root/"exploration_seen.json").exists() else []
-            monitor=ExplorationMonitor(mapping,coverage,seen)
+            monitor=TaskMapMonitor(mapping,coverage,seen)
             coverage=monitor.history
-            initial=split["mapping"][0]["start"]
+            initial=rec.traces[0]["steps"][0]["position"] if rec.traces else split["mapping"][0]["start"]
+            selection=read_json(root/"mapping_task_selection.json") if args.resume and (root/"mapping_task_selection.json").exists() else []
             if args.resume:
-                tasks=[next(t for t in split["mapping"] if t["id"]==rec.traces[-1]["episode_id"])]
-            else:
-                tasks=split["mapping"]
+                validate_task_traces(rec.traces)
+                if coverage and coverage[-1]["ready"] and not revisit:
+                    print("Task-boundary geometry audit already ready; run whole-map review.",flush=True)
+                    return
+                if len(rec.traces)>=cfg["mapping_tasks"]:
+                    raise ValueError("mapping task budget exhausted; report unresolved map, do not add exploration")
+
 
             def checkpoint():
                 write_jsonl(root/"teacher_trajectories.jsonl",rec.traces)
@@ -302,97 +371,104 @@ def collect(args, cfg):
                 if active:
                     write_json(root/"coverage_progress.json",coverage)
                     write_json(root/"exploration_seen.json",sorted(monitor.seen))
+                    write_json(root/"mapping_task_selection.json",selection)
                 write_json(root/"capture.json",{"scene":cfg["scene"],"scene_identity":asset_identity,
                     "teacher":"GPT mapping Teacher" if teacher else "interactive Codex visual decisions",
                     "tasks":len(rec.traces),"frames":len(rec.frames),"views":sum(len(f["views"]) for f in rec.frames),
                     "mapping_geometry_validation":mapping.get("geometry_mode","sensor_legacy"),
                     "teacher_call_budget":teacher_cfg["max_calls_total"] if teacher else None,
                     "mapping_coverage_ready":coverage[-1]["ready"] if coverage else None,
-                    "uses_reference_geometry":False,"true_coverage":None})
+                    "uses_reference_geometry":False,"true_coverage":None,
+                    "task_mapping_protocol":"task_driven" if active else "legacy_task_only",
+                    "mapping_task_budget":cfg["mapping_tasks"]})
 
-            for task in tasks:
+            while len(rec.traces)<cfg["mapping_tasks"]:
+                if active:
+                    task,ranking=choose_mapping_task(split["mapping"],rec.traces,coverage[-1] if coverage else None,revisit)
+                else:
+                    task=split["mapping"][len(rec.traces)];ranking=[]
+                if task is None: break
                 ident=task["id"]
-                prior=rec.traces[-1] if args.resume else None
-                base_steps=prior["steps"][:] if prior else []
-                pose=base_steps[-1] if base_steps else {"position":task["start"],"rotation_xyzw":task["rotation"]}
-                obs=sim.reset(pose["position"],pose["rotation_xyzw"])
-                rec.grid.traverse(pose["position"],pose["position"])
+                selection.append({"selected_task":ident,"ranking":ranking})
+                obs=sim.reset(task["start"],task["rotation"])
+                pose=sim.pose()["position"]
+                if not rec.traces: initial=pose
+                rec.grid.traverse(pose,pose)
                 rec.integrate(obs)
-                decisions=prior["decisions"] if prior else []
-                def observed_decisions():
-                    existing=rec.traces[:-1] if prior else rec.traces
-                    return exploration_count(existing+[{'decisions':decisions}])
-                def assess_now():
-                    return rec.coverage(initial,monitor,observed_decisions())
-                terminal=prior["terminal"] if prior else "decision_budget"
-                task_end=prior["task_end_step"] if prior else None
+                rec.begin_task()
+                decisions=[];terminal="decision_budget"
                 task_budget=args.max_decisions if args.max_decisions is not None else (cfg["execution"]["max_actions"] if active else 14)
-                phases=[] if prior else [("TASK",task_budget)]
-                if active: phases.append(("EXPLORE",mapping.get("exploration_decisions",80)))
-                error=None
-                for phase,budget in phases:
-                    # Always obtain new evidence after the task; a previous stable snapshot alone is insufficient.
-                    if active and phase=="EXPLORE":
-                        assess_now()
-                    for index in range(budget):
-                        if len(sim.steps)-1>=cfg["execution"]["max_actions"]:
-                            break
-                        serial+=1
-                        frame=rec.save(obs,ident,"decision")
-                        options=rec.options()
-                        image=root/f"view-{serial:03}.jpg"; grid_image=root/f"grid-{serial:03}.jpg"
-                        preview(image,obs,options,sim.pose()["position"],task["instruction"] if phase=="TASK" else
-                                "EXPLORE: cover connected unknown frontiers; do not change the task outcome.")
-                        observed_map_preview(rec,grid_image)
-                        request={"seq":serial,"task":ident,"instruction":task["instruction"] if phase=="TASK" else None,
-                                 "phase":phase,"frame":frame,"mosaic":image.name,"observed_map":grid_image.name,"pose":sim.pose(),
-                                 "views":list(panorama(obs)),"max_forward_steps_by_yaw":options,
-                                 "scan_yaws":rec.scan_options() if active else [],"prior":[d["choice"] for d in decisions[-6:]],
-                                 "mapping_context":rec.exploration_context(options),"revisit_requests":revisit,
-                                 "sensor_frontier_audit":({k:v for k,v in coverage[-1].items() if k!="observed_evidence_digest"} if active and coverage else None)}
-                        write_json(root/"request.json",{**request,"teacher_system":MAPPING_PROMPT})
-                        print(f"Decision {serial} {phase} task {ident}: {options}",flush=True)
-                        command=root/f"action-{serial:03}.json"
-                        try:
-                            if teacher:
-                                choice=validate_action(teacher.json_request(MAPPING_PROMPT,request,[image,grid_image]),request)
-                                write_json(command,choice)
-                            else:
-                                while not command.is_file(): sleep(.15)
-                                choice=validate_action(read_json(command),request)
-                        except (TeacherError,ValueError,OSError,KeyError,TypeError) as exc:
-                            # Preserve expensive real observations if an API/budget/schema error interrupts exploration.
-                            error=exc
-                            if phase=="TASK": terminal="teacher_unresolved"
-                            break
-                        note={"frame":frame,"choice":choice,"phase":phase};decisions.append(note)
-                        if choice.get("stop") or choice.get("end"):
-                            if phase=="TASK": terminal="teacher_stop" if choice.get("stop") else "teacher_unresolved"
-                            break
+                error=None; pending_survey=None
+                for index in range(task_budget):
+                    if len(sim.steps)-1>=cfg["execution"]["max_actions"]:
+                        terminal="action_budget"
+                        break
+                    # Survey the starting environment and regularly along the actual route,
+                    # before asking GPT to choose its next navigation action.
+                    current_survey=pending_survey;pending_survey=None
+                    if active and rec.survey_due():
+                        obs,current_survey=rec.survey(obs,ident,"start" if not rec.survey_history else "route_interval")
+                    serial+=1
+                    frame=rec.save(obs,ident,"decision")
+                    options=rec.options()
+                    image=root/f"view-{serial:03}.jpg"; grid_image=root/f"grid-{serial:03}.jpg"
+                    preview(image,obs,options,sim.pose()["position"],task["instruction"])
+                    observed_map_preview(rec,grid_image)
+                    request={"seq":serial,"task":ident,"instruction":task["instruction"],
+                             "phase":"TASK","frame":frame,"mosaic":image.name,"observed_map":grid_image.name,"pose":sim.pose(),
+                             "views":list(panorama(obs)),"max_forward_steps_by_yaw":options,
+                             "scan_yaws":rec.scan_options() if active else [],"prior":[d["choice"] for d in decisions[-6:]],
+                             "mapping_context":rec.exploration_context(options),"revisit_requests":revisit,
+                             "survey_available":active and rec.can_survey(),"route_survey":current_survey,
+                             "survey_turn_actions":rec.survey_turns,
+                             "remaining_action_budget":cfg["execution"]["max_actions"]-(len(sim.steps)-1),
+                             "distance_since_last_survey_m":rec.survey_distance,
+                             "sensor_frontier_audit":({k:v for k,v in coverage[-1].items() if k!="observed_evidence_digest"} if active and coverage else None)}
+                    images=[image,grid_image]
+                    if current_survey:
+                        survey_image=root/f"survey-{serial:03}.jpg"
+                        rec.survey_image(current_survey,survey_image);images.append(survey_image)
+                        request["survey_image"]=survey_image.name
+                    write_json(root/"request.json",{**request,"teacher_system":MAPPING_PROMPT})
+                    print(f"Decision {serial} TASK {ident}: {options}",flush=True)
+                    command=root/f"action-{serial:03}.json"
+                    try:
+                        if teacher:
+                            choice=validate_action(teacher.json_request(MAPPING_PROMPT,request,images),request)
+                            write_json(command,choice)
+                        else:
+                            while not command.is_file(): sleep(.15)
+                            choice=validate_action(read_json(command),request)
+                    except (TeacherError,ValueError,OSError,KeyError,TypeError) as exc:
+                        error=exc;terminal="teacher_unresolved"
+                        break
+                    note={"frame":frame,"choice":choice,"phase":"TASK","route_survey":current_survey,"step_index":len(sim.steps)-1};decisions.append(note)
+                    if choice.get("stop") or choice.get("end"):
+                        terminal="teacher_stop" if choice.get("stop") else "teacher_unresolved"
+                        break
+                    if choice.get("survey"):
+                        obs,pending_survey=rec.survey(obs,ident,"teacher_requested")
+                        note["motion"]={"moves":0,"survey":pending_survey}
+                    else:
                         obs,motion=rec.execute(choice["yaw"],choice["steps"],ident,obs)
                         note["motion"]=motion
-                        if active and phase=="EXPLORE" and (index+1)%mapping.get("exploration_stop",{}).get("check_every_decisions",5)==0:
-                            rec.save(obs,ident,"coverage_checkpoint")
-                            if assess_now()["ready"] and not revisit:
-                                break
-                    if phase=="TASK": task_end=len(sim.steps)-1
-                    rec.save(obs,ident,"phase_end")
-                    if error is not None: break
+                # This saves the last already obtained observation; no simulator action after STOP.
+                rec.save(obs,ident,"task_end")
                 trace={"episode_id":ident,"instruction":task["instruction"],"terminal":terminal,
-                       "task_end_step":task_end,"decisions":decisions,
-                       "steps":base_steps+sim.steps[1:] if prior else sim.steps,
-                       "exploration_sessions":(prior.get("exploration_sessions",1)+1) if prior else int(active)}
-                if prior: rec.traces[-1]=trace
-                else: rec.traces.append(trace)
-                checkpoint()
-                if error is not None:
-                    raise error
+                       "task_end_step":len(sim.steps)-1,"decisions":decisions,"steps":sim.steps,
+                       "route_surveys":rec.survey_history,"survey_turn_actions":rec.survey_turns,
+                       "distance_since_last_survey_m":rec.survey_distance}
+                rec.traces.append(trace)
                 if active:
-                    audit=rec.coverage(initial,monitor,exploration_count(rec.traces))
-                    print(f"Exploration after {len(rec.traces)} tasks: {audit['actionable_frontier_groups']} actionable frontiers; ready={audit['ready']} (true coverage unknown)",flush=True)
+                    audit=rec.coverage(initial,monitor,rec.traces)
+                    print(f"After {len(rec.traces)} tasks: {audit['actionable_frontier_groups']} actionable frontiers; "
+                          f"{audit['new_observed_cells']} new evidence states; ready={audit['ready']} (true coverage unknown)",flush=True)
                 checkpoint()
-                if active and audit["ready"] and len(rec.traces)>=mapping.get("min_mapping_tasks",1): break
+                if error is not None: raise error
                 print(f"Completed {ident}: {terminal} ({len(sim.steps)-1} capture actions)",flush=True)
+                if active and audit["ready"]: break
+            if active and not coverage[-1]["ready"]:
+                print("Task budget exhausted with unresolved evidence; no complete map claimed.",flush=True)
 
 
 def main():
@@ -402,7 +478,7 @@ def main():
     parser.add_argument("--max-decisions", type=int, help="mapping task decision cap; official profile defaults to action budget")
     parser.add_argument("--teacher",choices=["interactive","gpt"],default="interactive")
     parser.add_argument("--teacher-max-calls",type=int,help="explicit total GPT-call cap, including existing ledger when resuming")
-    parser.add_argument("--resume",action="store_true",help="continue exploring from last actual pose, without consuming another task")
+    parser.add_argument("--resume",action="store_true",help="select another unused genuine mapping task within the existing task budget")
     parser.add_argument("--revisit",help="whole-map review_status.json with known node revisits")
     args = parser.parse_args()
     if args.max_decisions is not None and args.max_decisions<=0:

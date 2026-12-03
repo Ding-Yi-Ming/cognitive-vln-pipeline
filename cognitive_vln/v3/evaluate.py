@@ -153,6 +153,8 @@ def main():
         audit=data.get("exploration_audit") or {}
         if (not audit.get("ready") or audit.get("reference_used") is not False
                 or data["source"].get("uses_reference_geometry") is not False
+                or data["source"].get("task_mapping_protocol")!="task_driven"
+                or audit.get("completion_claim")!="task_boundary_sensor_evidence_only"
                 or data["settings"].get("geometry_mode")!="sensor_connected"):
             raise ValueError("standalone official evaluation requires a reference-free frozen map")
     if args.weights:

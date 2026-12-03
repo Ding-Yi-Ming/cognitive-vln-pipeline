@@ -55,10 +55,16 @@ def select(cfg):
         return result
 
     n = cfg["mapping_tasks"]
+    mapping_rows=manifest(ids[:n])
+    evaluation_rows=manifest(ids[n:count])
+    pool_size=max(n,cfg["mapping"].get("candidate_pool_size",n))
+    # Reserve extra mapping candidates only AFTER the unchanged held-out selection.
+    mapping_rows+=manifest(ids[count:count+pool_size-n])
     return {"dataset": "R2R-CE-v1-3", "split": cfg["dataset_split"], "seed": cfg["seed"], "scene": cfg["scene"],
             "available_route_groups": len(groups), "annotation_sha256": file_digest(cfg["annotation"]),
             "selection": "shuffle distinct official trajectory IDs without consulting goals or references",
-            "mapping": manifest(ids[:n]), "evaluation": manifest(ids[n:count])}
+            "mapping": mapping_rows, "evaluation": evaluation_rows,
+            **({"mapping_execution_budget":n} if pool_size>n else {})}
 
 
 def runtime():
@@ -102,7 +108,7 @@ def build(args, cfg):
     root = Path(args.output).resolve()
     asset = scene(cfg)
     split = select(cfg)
-    if not 0 <= args.tasks <= len(split["mapping"]):
+    if not 0 <= args.tasks <= cfg["mapping_tasks"]:
         raise ValueError("mapping task count is outside the frozen split")
     provenance = {"teacher_mode": args.teacher, "selector": split["selection"], "uses_global_pathfinder": False,
                   "annotation_sha256": split["annotation_sha256"], "seed": cfg["seed"]}

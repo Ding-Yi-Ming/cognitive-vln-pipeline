@@ -345,10 +345,13 @@ def main():
     if old["settings"].get("geometry_mode")=="sensor_connected" and not verified:
         raise ValueError("sensor-connected map is missing the exploration audit")
     if verified:
-        if old["exploration_audit"].get("reference_used") is not False or old["source"].get("uses_reference_geometry") is not False:
+        if (old["exploration_audit"].get("reference_used") is not False
+                or old["source"].get("uses_reference_geometry") is not False
+                or old["source"].get("task_mapping_protocol")!="task_driven"
+                or old["exploration_audit"].get("completion_claim")!="task_boundary_sensor_evidence_only"):
             raise ValueError("expected sensor-only mapping provenance")
         if not old["exploration_audit"]["ready"]:
-            raise ValueError("geometry has not passed the sensor exploration convergence gate")
+            raise ValueError("geometry has not passed the task-boundary sensor evidence gate")
         for key, filename in (("frames_sha256","frames.json"),("teacher_trace_sha256","teacher_trajectories.jsonl")):
             if old["source"].get(key)!=file_digest(capture/filename):
                 raise ValueError("capture changed after geometry freeze; rebuild geometry before review")

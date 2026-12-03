@@ -14,7 +14,7 @@ from ..pipeline.cli import locked
 from ..pipeline.world import World
 from ..worker import ModelWorker
 from .geometry import Floor, Fusion, component_sets, geometry
-from .coverage import assert_connected_graph, assess, completion_status, exploration_count
+from .coverage import assert_connected_graph, assess, completion_status, validate_task_traces
 from .semantic import bind, decision_graph
 
 
@@ -102,8 +102,20 @@ def build(args,cfg):
         if mode not in {"sensor_legacy","sensor_connected"}:
             raise ValueError("reference-assisted geometry is forbidden; use sensor_connected")
         if mode=="sensor_connected" and (args.legacy or meta.get("uses_reference_geometry") is not False
-                                         or meta.get("mapping_geometry_validation")!="sensor_connected"):
+                                         or meta.get("mapping_geometry_validation")!="sensor_connected"
+                                         or meta.get("task_mapping_protocol")!="task_driven"):
             raise ValueError("sensor-connected export requires a new reference-free capture")
+        if mode=="sensor_connected":
+            validate_task_traces(traces)
+            for t in traces:
+                for survey in t.get("route_surveys",[]):
+                    for ident in survey["frames"].values():
+                        if ident not in frames or frames[ident]["episode_id"]!=t["episode_id"] or "front" not in frames[ident]["views"]:
+                            raise ValueError("survey references an unacquired frame")
+            split=read_json(capture/"split.json")
+            executed={t["episode_id"] for t in traces}
+            if not executed<={r["id"] for r in split["mapping"]} or executed&{r["id"] for r in split["evaluation"]}:
+                raise ValueError("mapping tasks outside the disjoint reserved task pool")
         fusion=Fusion(mapping["cell_m"],cfg["sensors"]["radius_m"],mapping["safety_margin_m"],mapping["max_depth_m"])
         semantic=World(meta["scene"],mapping,cfg["sensors"])
         detector=None
@@ -112,6 +124,7 @@ def build(args,cfg):
                                                      mapping["detector_weights"],root/"detector.log"))
         decision_frames=[key for key,row in frames.items() if row.get("event")=="decision"]
         use=set(decision_frames[::2] + [t["decisions"][-1]["frame"] for t in traces if t["decisions"]]) if not args.legacy else set()
+        use.update(key for t in traces for survey in t.get("route_surveys",[]) for key in survey["frames"].values())
         errors=[]
         for index,(ident,frame) in enumerate(frames.items()):
             pose=frame["pose"]["position"]
@@ -136,10 +149,10 @@ def build(args,cfg):
             settings={**mapping,"robot_clearance_m":fusion.safety}
             floor,validation,_=assess(floors,traces[0]["steps"][0]["position"],settings)
             progress=read_json(capture/"coverage_progress.json")
-            validation.update(completion_status(validation,progress,settings,exploration_count(traces)))
+            validation.update(completion_status(validation,progress,traces))
             write_json(root/"exploration_audit.json",validation)
             if not validation["ready"]:
-                raise ValueError("sensor exploration has not converged: inspect exploration_audit.json and acquire more observations; no frozen map written")
+                raise ValueError("task-boundary sensor evidence unresolved: inspect exploration_audit.json; obtain another genuine mapping task if within budget; no frozen map written")
             floors=[floor]
         nodes,edges=geometry(floors)
         if not nodes:
