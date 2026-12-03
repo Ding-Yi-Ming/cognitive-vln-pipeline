@@ -7,7 +7,7 @@ from PIL import Image
 
 from ..io import write_json
 from ..pipeline.world import World
-from .task_state import matches_target
+from .task_query import matches_target
 from .annotation import approach_nodes, approach_fact
 
 

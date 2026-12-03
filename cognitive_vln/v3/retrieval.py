@@ -8,7 +8,7 @@ from ..habitat import direction, signed_turn
 from ..pipeline.world import vector
 from ..v2.semantic import concepts
 from .semantic_atoms import relevant_features
-from .task_state import retrieve, matches_target, canonical
+from .task_query import retrieve, matches_target, canonical, region_matches
 
 
 IGNORED=set(("a an the and or of with next near to into in on go walk move head stop wait turn right left there "
@@ -110,16 +110,55 @@ def local_offset(point,forward,other):
             "left_m":round(float(np.dot(delta,left)),2)}
 
 
+def history_window(movements, recent_count, earlier_count):
+    """Chronological factual receipts: bounded samples of older history plus recent detail."""
+    split=max(0,len(movements)-recent_count)
+    earlier=[(i,row) for i,row in enumerate(movements[:split])
+             if row["moved_m"]>0 or row["events"] or row["regions"]]
+    if earlier_count<=0:
+        earlier=[]
+    elif len(earlier)>earlier_count:
+        indexes=[round(i*(len(earlier)-1)/(earlier_count-1)) for i in range(earlier_count)] if earlier_count>1 else [0]
+        earlier=[earlier[i] for i in indexes]
+    return [(i,row,True) for i,row in earlier]+[(i,row,False) for i,row in enumerate(movements[split:],split)]
+
+
+def relevant_queries(planner, anchor, candidates, task_queries, limit=3):
+    """Select bounded map evidence by actual position and offered routes, not guessed progress."""
+    ids=set(planner.nodes[anchor]["entities"]) if anchor else set()
+    regions=set(planner.nodes[anchor]["regions"]) if anchor else set()
+    for option in candidates:
+        ids.update(e["entity"] for e in option["evidence"] if "entity" in e)
+        ids.update(e["entity"] for e in option.get("destination",{}).get("targets",[]) if "entity" in e)
+        regions.update(option.get("regions",[]))
+        regions.update(e["region"] for e in option["evidence"] if "region" in e)
+    matched=[]
+    for q in task_queries["route_targets"]:
+        if q["kind"]=="object":
+            relevant=any(matches_target(q,planner.entities[eid],planner.regions,relaxed=True)
+                         for eid in ids if eid in planner.entities)
+        else:
+            relevant=any(region_matches(q["category"],planner.regions[rid])
+                         for rid in regions if rid in planner.regions)
+        if relevant:
+            matched.append(q)
+    # Keep final-goal evidence available, while giving local route cues most of the budget.
+    goals=task_queries["goal_targets"]
+    return [*matched[:max(0,limit-min(1,len(goals)))],*goals][:limit]
+
+
 def decision_input(planner,anchor,point,forward,candidates,history,instruction,mode,level):
     if mode not in {"full","compact"}:
         raise ValueError("unsupported evidence representation")
     compact=mode=="compact"
-    state=planner.task_state or {}
-    queries=[*state.get("current_targets",[]),*state.get("goal_targets",[])]
+    task_queries=planner.task_queries or {"route_targets":[],"goal_targets":[]}
+    queries=[*task_queries["route_targets"],*task_queries["goal_targets"]]
     # Relevance is based on model-produced atomic terms, not an instruction parser.
     query_terms=" ".join(w for q in queries for w in [q["category"],q["region"],*q["references"],*q["attributes"].values()])
     terms=keywords(query_terms)
     def attributes(obj):
+        if not queries:
+            return obj.get("attributes",{})
         relevant=[q for q in queries if matches_target(q,obj,planner.regions,relaxed=True)]
         keys={k for q in relevant for k in q["attributes"]}
         return {k:v for k,v in obj.get("attributes",{}).items() if canonical(k) in keys or (relevant and not keys)}
@@ -178,21 +217,23 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
         all_options.append(row)
     live_history=[]
     count=planner.cfg["history_compact"] if compact else planner.cfg["history_full"]
-    for row in history["movements"][-count:]:
+    for i,row,earlier in history_window(history["movements"],count,4 if compact else 8):
         events=[qualify_event(e) for e in row["events"]]
-        if compact:
+        if (compact or earlier) and queries:
             events=[e for e in events if e["type"] in {"cross_portal","enter_region","turn"} or
                     bool(keywords(e["label"])&terms) or e.get("attributes") or e.get("features")]
-        live_history.append({"nodes":row["nodes"] if not compact or len(row["nodes"])<=2 else
+        if earlier and len(events)>6:
+            events=events[:3]+events[-3:]
+        live_history.append({"scope":"sampled_earlier" if earlier else "recent","receipt_index":i,
+                             "nodes":row["nodes"] if not (compact or earlier) or len(row["nodes"])<=2 else
                              [row["nodes"][0],row["nodes"][-1]],
                              "regions":[planner.regions[r]["label"] for r in row["regions"]],
                              "events":events,"result":row["result"],"target":row["target"],"moved_m":row["moved_m"]})
     now=environment(planner,anchor,point,forward,compact or level=="region_topology")
     now["decision_resolution"]=level
-    if planner.task_state is not None:
-        state=planner.task_state
-        now["task_progress"]={"completed":state["completed"],"current":state["current"],"status":state.get("status","ok")}
-        now["task_landmarks"]=retrieve(planner,state["current_targets"])
+    selected_queries=relevant_queries(planner,anchor,candidates,task_queries)
+    if selected_queries:
+        now["task_landmarks"]=retrieve(planner,selected_queries)
     for key in ("nearby","map_visibility","doors"):
         now[key]=[qualify_target(t) for t in now[key]]
     if anchor:

@@ -97,8 +97,8 @@ def write_table(path,rows):
 def summarize(out, rows):
     by_threshold={}
     rank_prompts=[d["scoring"] for r in rows for d in r["decisions"] if d["scoring"]["mode"]=="qwen_logits"]
-    state_prompts=[c for r in rows for c in r["task_state_calls"] if "input_tokens" in c]
-    prompts=rank_prompts+state_prompts
+    query_prompts=[r["task_query_call"] for r in rows if r["task_query_call"] and "input_tokens" in r["task_query_call"]]
+    prompts=rank_prompts+query_prompts
     sums=lambda name, field:sum(r[name][field] for r in rows)
     for radius in ("3","0.75"):
         fields=("sr","spl","ne_m","osr","ndtw","sdtw","path_m","wrong_stop","collision_count")
@@ -113,9 +113,10 @@ def summarize(out, rows):
              "eligible_decisions":eligibility,"offered_decisions":offered,"selected_decisions":selected,
              "arrivals":{k:sums("arrivals",k) for k in ("attempted_movement","attempted_known","arrived_movement","arrived_known")},
              "total_input_tokens":sums("llm","input_tokens"),"total_model_seconds":sums("llm","compute_seconds"),
-             "model_calls":len(prompts),"rank_calls":len(rank_prompts),"task_state_calls":len(state_prompts),
-             "task_state_invalid":sum(c["status"]=="invalid" for r in rows for c in r["task_state_calls"]),"input_tokens_per_model_decision":mean(x["input_tokens"] for x in prompts) if prompts else 0,
-             "seconds_per_model_decision":mean(x["seconds"] for x in prompts) if prompts else 0,
+             "model_calls":len(prompts),"rank_calls":len(rank_prompts),"task_query_calls":len(query_prompts),
+             "task_query_invalid":sum(bool(r["task_query_call"] and r["task_query_call"]["status"]=="invalid") for r in rows),
+             "input_tokens_per_model_decision":mean(x["input_tokens"] for x in rank_prompts) if rank_prompts else 0,
+             "seconds_per_model_decision":mean(x["seconds"] for x in rank_prompts) if rank_prompts else 0,
              "gpt_calls":sum(r.get("gpt_calls",0) for r in rows),
              "live_semantic_scans":sum(len(r.get("live_semantics",{}).get("scans",[])) for r in rows),
              "live_semantic_entities":sum(len(r.get("live_semantics",{}).get("entities",{})) for r in rows),
@@ -167,7 +168,7 @@ def main(argv=None):
         cfg["student"]["weights"]=args.weights
     immutable(root/"protocol.json",{"settings":cfg,"source":runtime(),"map_sha256":file_digest(args.map),
                                     "split":split,"radii_m":list(RADII),
-                                    "v3_high_level_selection":"raw_logit_argmax","task_state":"model_structured_json","visual_decision":"current_rgb_plus_bounded_map_panels","geometry_mode":data["settings"]["geometry_mode"]})
+                                    "v3_high_level_selection":"raw_logit_argmax","task_query":"once_per_episode_text_only","decision_history":"sampled_earlier_and_recent_executed_facts","visual_decision":"current_rgb_plus_bounded_map_panels","geometry_mode":data["settings"]["geometry_mode"]})
     goals={str(r["episode_id"]):r for r in annotation(cfg["annotation"])["episodes"]}
     references=annotation(cfg["reference"])
     with ExitStack() as stack:

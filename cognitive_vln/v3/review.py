@@ -9,7 +9,7 @@ from ..io import relpath, write_json
 from ..v2.geometry import Floor
 from ..v2.teacher_mapping import MappingTeacher, REVIEW_PROMPT
 from .semantic_atoms import atom, region_fields
-from .task_state import RELATIONS
+from .task_query import RELATIONS
 
 
 SCHEMA = {

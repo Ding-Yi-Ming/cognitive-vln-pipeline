@@ -1,4 +1,4 @@
-"""Model-owned task progress and structured map queries, never an action policy."""
+"""One-time instruction-to-map query extraction, never a task progress or action policy."""
 import json
 from .semantic_atoms import atom
 from ..v2.semantic import ALIASES
@@ -22,13 +22,11 @@ RELATIONS = {"near", "inside", "outside", "threshold", "front", "behind", "left_
              "right_side", "foot_of_bed", "head_of_bed", "middle", "between"}
 QUERY_EXAMPLE = {"kind":"object", "category":"sofa", "attributes":{"shape":"curved"},
                  "region":"living room", "relation":"near", "references":[]}
-SYSTEM = """You maintain brief navigation progress and request structured map evidence.
-Use the original instruction, previous progress, actual executed motion/history and current observation.
-Do not select an action, STOP, invent completed steps, or use planned routes as executed evidence.
-At start completed must be empty. Advance or correct progress using actual evidence only.
-Return one compact JSON object with completed (short phrase, max 12 words), current (short next
-instruction phase, max 12 words), current_targets (up to 3 queries for that phase), goal_targets
-(up to 3 queries for the final destination; retain previous goal when known). No prose.
+SYSTEM = """Extract reusable map search terms from the navigation instruction ONLY.
+Return one compact JSON object with route_targets (up to 6 distinct landmark/region
+queries mentioned anywhere along the route) and goal_targets (up to 3 queries describing
+the final destination). Do not report task progress, stages, actions, or completion.
+Keep relevant attributes for distinguishing instances. Do not repeat goal queries in route_targets.
 Each query: kind object or region, category one short noun phrase, attributes optional object of
 short factual discriminators (shape, color, material, size, content), region optional room category,
 relation one of near, inside, outside, threshold, front, behind, left_side, right_side, foot_of_bed,
@@ -38,13 +36,9 @@ attributes shape curved; stop at foot of bed -> category bed, relation foot_of_b
 tables by couch -> category table, references [sofa]; middle island chair -> category stool or chair,
 relation middle, references [kitchen island]; doorway to toilet -> category toilet, region bathroom,
 relation threshold. A theater is a theater room, not a long description.
-If no landmark is relevant, return an empty list. Never assume a query is an observed object."""
-
-
-def short(text, limit=12):
-    if not isinstance(text, str) or len(text)>120 or len(text.split())>limit:
-        raise ValueError("task progress must be a short phrase")
-    return text.strip()
+If no landmark is relevant, return an empty list. A query is not an observed object.
+Return JSON only."""
+MAX_QUERY_TOKENS = 512
 
 
 def query(value):
@@ -72,44 +66,41 @@ def query(value):
             "references":[canonical(x) for x in refs]}
 
 
-def validate_state(value, first=False):
-    if not isinstance(value, dict):
-        raise ValueError("task state must be JSON object")
-    result={"completed":short(value["completed"]), "current":short(value["current"])}
-    if not result["current"]:
-        raise ValueError("current phase required")
-    if first:
-        result["completed"]=""
-    for key in ("current_targets","goal_targets"):
+def validate_queries(value):
+    if not isinstance(value, dict) or set(value)!={"route_targets","goal_targets"}:
+        raise ValueError("expected only route_targets and goal_targets")
+    result={}
+    for key, limit in (("route_targets",6),("goal_targets",3)):
         rows=value[key]
-        if not isinstance(rows,list) or len(rows)>3:
+        if not isinstance(rows,list) or len(rows)>limit:
             raise ValueError("too many retrieval queries")
-        result[key]=[query(row) for row in rows]
+        result[key]=[]
+        for row in rows:
+            normalized=query(row)
+            if normalized not in result[key]:
+                result[key].append(normalized)
+    result["route_targets"]=[row for row in result["route_targets"] if row not in result["goal_targets"]]
     return result
 
 
-def update_state(worker, instruction, previous, history, observation, image):
-    """One bounded JSON generation; malformed output never fabricates progress."""
-    first=not history
-    context={"instruction":instruction,"previous":previous,
-             "executed_history":history[-4:], "current_observation":observation,
-             "query_example":QUERY_EXAMPLE, "first":first}
-    request={"operation":"task_state","system":SYSTEM,
+def parse_instruction(worker, instruction):
+    """One text-only setup call per episode. No live observations or progress estimation."""
+    context={"instruction":instruction,"query_example":QUERY_EXAMPLE}
+    request={"operation":"task_query","system":SYSTEM,
              "prompt":json.dumps(context,ensure_ascii=False,separators=(",",":")),
-             "max_new_tokens":384,"image":image}
+             "max_new_tokens":MAX_QUERY_TOKENS}
     response=worker.call(request)
     try:
         raw=response["text"].strip()
         lines=raw.splitlines()
         if len(lines)>=3 and lines[0].lower() in {"```json","```"} and lines[-1]=="```":
             raw="\n".join(lines[1:-1])
-        state=validate_state(json.loads(raw), first=first)
-        return {**state,"status":"ok"},{"status":"ok","input":request,**response}
+        queries=validate_queries(json.loads(raw))
+        return queries,{"status":"ok","input":request,**response}
     except (KeyError,TypeError,ValueError,AttributeError) as error:
-        # Rank still receives the original instruction and actual history. An invalid
-        # state is explicitly unknown, not silently interpreted as completion.
-        state=dict(previous or {"completed":"","current":"unresolved","current_targets":[],"goal_targets":[]})
-        return {**state,"status":"invalid"},{"status":"invalid","error":str(error),"input":request,**response}
+        # A malformed query never prevents the ordinary ranker from seeing the full
+        # instruction, current RGB and actual execution history. No retry per decision.
+        return {"route_targets":[],"goal_targets":[]},{"status":"invalid","error":str(error),"input":request,**response}
 
 
 def region_matches(category, region):

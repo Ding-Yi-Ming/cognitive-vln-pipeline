@@ -10,7 +10,7 @@ from cognitive_vln.v2.semantic import describe_topology, bind
 from cognitive_vln.v3.annotation import approach_nodes, partition_regions
 from cognitive_vln.v3.navigation import Planner
 from cognitive_vln.v3.live_semantics import LiveSemantic
-from cognitive_vln.v3.task_state import query, matches_target
+from cognitive_vln.v3.task_query import query, matches_target
 from cognitive_vln.v3.review import select_review_views
 
 

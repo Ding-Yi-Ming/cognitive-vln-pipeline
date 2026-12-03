@@ -4,7 +4,7 @@ from PIL import Image, ImageDraw
 import numpy as np
 
 from ..io import relpath
-from .task_state import matches_target
+from .task_query import matches_target
 
 
 def save_current(live, directory, index):
@@ -57,10 +57,10 @@ def instance_panel(planner, eid):
     return None
 
 
-def decision_visual(planner, options, state, current, directory, index, max_instances=3):
+def decision_visual(planner, options, task_queries, current, directory, index, max_instances=3):
     if not current:
         return None,[]
-    queries=[*state.get("current_targets",[]),*state.get("goal_targets",[])]
+    queries=[*task_queries.get("route_targets",[]),*task_queries.get("goal_targets",[])]
     linked={}
     for option in options:
         ids={e["entity"] for e in option.get("destination",{}).get("targets",[]) if "entity" in e}
@@ -72,9 +72,12 @@ def decision_visual(planner, options, state, current, directory, index, max_inst
     for eid,obj in planner.entities.items():
         relevant=any(matches_target(q,obj,planner.regions,relaxed=True) for q in queries)
         if obj.get("status")!="rejected" and relevant:
-            ranked.append((eid not in linked,not any(matches_target(q,obj,planner.regions) for q in queries),eid))
+            # Rank all queries against candidate-linked instances first; final goals are
+            # a tie-breaker, not a substitute for current-position/route evidence.
+            ranked.append((eid not in linked,not any(matches_target(q,obj,planner.regions) for q in queries),
+                           not any(matches_target(q,obj,planner.regions,relaxed=True) for q in task_queries["goal_targets"]),eid))
     panels=[]
-    for _,__,eid in sorted(ranked):
+    for _,__,___,eid in sorted(ranked):
         item=instance_panel(planner,eid)
         if item:
             img,ref,marked=item

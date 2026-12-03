@@ -53,7 +53,7 @@ RxR-CE [英文任务配置](https://github.com/jacobkrantz/VLN-CE/blob/master/ha
 
 ## 6. V3 结构化任务检索与视觉决策
 
-- 小模型根据原始指令、上一轮短进度、最近实际执行记录和当前 RGB 生成 JSON：completed/current、current_targets/goal_targets。请求包含 kind/category/attributes/region/relation/references；程序只做字段验证、原子归一化和地图查询，不再从自然语言正则抽取终点。进度无效时记录 invalid 且保留已知状态，不自动完成任何阶段。
+- 小模型只在任务开始时根据原始指令进行一次纯文本 JSON 生成：route_targets/goal_targets。请求包含 kind/category/attributes/region/relation/references；无阶段或完成状态。程序缓存结构化请求，按当前位置和候选路线选择有限的地图证据；解析无效时记录 invalid、使用空查询，仍保留原指令、真实视觉和历史。每轮只进行候选打分，不另行调用模型。历史保留近期实际执行记录与有界采样的较早执行记录（以时间顺序排列），不从候选计划推断任务完成。
 - 结构化检索返回同类别的不同实例、属性/区域匹配与仅类别匹配、接近点、世界 XZ 距离和参考物位置。精细接近点保留多方向位置；GPT 可提供同帧可见地板的 foot_of_bed/front/threshold 等像素证据，程序验证深度、地面及连通性。middle/between 等关系使用参考物位置证据，不凭空标记出已验证方位。
-- 小模型在动作打分时接收真实当前 RGB 和至多三个相关地图实例图像，记录面板、实例、候选字母及证据引用；历史观测不是当前视野。评测日志保留 task_state_calls、final_task_state、rgb_frame_at_decision、visual_input 及实际 token、耗时、显存统计。采集文件需可由冻结地图 capture_root 访问；缺失历史图片时仍用当前 RGB。
+- 小模型在动作打分时接收真实当前 RGB 和至多三个相关地图实例图像，记录面板、实例、候选字母及证据引用；历史观测不是当前视野。评测日志保留 task_query_call、task_queries、rgb_frame_at_decision、visual_input 及实际 token、耗时、显存统计。采集文件需可由冻结地图 capture_root 访问；缺失历史图片时仍用当前 RGB。
 - 候选分组/数量及排序政策、STOP 的 raw-logit 选择、长距离宏动作执行、失败纠错和持续补检策略未修改。需要在实际 9B GPU 和新版地图上重新跑同一评测划分；离线测试不证明 SR 提升。

@@ -9,7 +9,7 @@ from cognitive_vln.v3.annotation import partition_regions
 from cognitive_vln.v3.map import build_automatic_evidence, build_geometry_evidence, route_evidence
 from cognitive_vln.v3.review import validate_review, representative_refs, select_review_views
 from cognitive_vln.v3.navigation import Planner
-from cognitive_vln.v3.task_state import query, matches_target
+from cognitive_vln.v3.task_query import query, matches_target
 from cognitive_vln.v3.retrieval import decision_input
 from cognitive_vln.io import read_json
 
@@ -85,7 +85,7 @@ def test_atomic_region_review_and_dynamic_query(tmp_path):
     bad=deepcopy(review);bad['memory_updates']={}
     with pytest.raises(ValueError):validate_review(bad,auto,traces)
     cfg=read_json('configs/main.json');f=Floor.load(result['floor_maps'][0]);planner=Planner(result,[f],cfg)
-    planner.task_state={'completed':'','current':'enter TV room','current_targets':[], 'goal_targets':[query({'kind':'region','category':'theater room'})]}
+    planner.task_queries={'route_targets':[], 'goal_targets':[query({'kind':'region','category':'theater room'})]}
     assert rid in planner.query_anchors()[0]
     edge=result['geometry']['edges']['a>b']
     point=result['geometry']['nodes']['a']['position'];forward=[1,0,0]
@@ -123,7 +123,7 @@ def test_dynamic_path_features_and_direction_are_not_frozen_prose(tmp_path):
     assert not matches_target(query({'kind':'object','category':'curved'}),data['semantic']['entities']['o'])
     f=Floor.load(data['floor_maps'][0]);rebuild_semantics(data,[f])
     cfg=read_json('configs/main.json');planner=Planner(data,[f],cfg)
-    planner.task_state={'completed':'','current':'enter theater room','current_targets':[target],'goal_targets':[target]}
+    planner.task_queries={'route_targets':[],'goal_targets':[target]}
     def payload(a,b,heading,query):
         edge=data['geometry']['edges'][f'{a}>{b}']
         option=planner.candidate(nodes[a]['position'],heading,b,edge['path'],[f'{a}>{b}'],[a,b],'known')
