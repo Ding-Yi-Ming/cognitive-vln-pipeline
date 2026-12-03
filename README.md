@@ -1,6 +1,6 @@
 # Cognitive-VLN
 
-当前唯一研究协议：R2R-CE 官方仿真设置、随机任务驱动的 GPT 语义局部建图、最后一次全局补漏、冻结后的统一证据地图导航。旧实验入口和历史场景专用复核文件不再提供。
+当前唯一研究协议：R2R-CE 官方仿真设置、随机任务驱动的 GPT 语义局部建图、最后一次全局补漏、冻结后的统一证据地图导航（支持目标缺失时的现场 RGB-D 补检）。旧实验入口和历史场景专用复核文件不再提供。
 
 详细要求：[当前建图协议](docs/mapping.md)。唯一仓库默认配置：[configs/main.json](configs/main.json)。
 
@@ -23,7 +23,7 @@ scripts/download_models.sh
 ```bash
 SIM=.sim/bin/python
 ROOT=artifacts/current
-# 5 条随机任务 → 最终全图补漏 → 连通几何图 → GPT 全图复核
+# 5 条随机任务 → 最终全图补漏 → 连通几何图 → 自动四维标注 → GPT 增量语义复核
 $SIM -m cognitive_vln.cli map --output "$ROOT"
 # 冻结后独立评测 20 条留出任务
 $SIM -m cognitive_vln.cli evaluate --map "$ROOT/map/map.json" --output "$ROOT/eval"
@@ -34,5 +34,7 @@ $SIM -m cognitive_vln.cli reference-audit --map "$ROOT/map/map.json" \
 ```
 
 可用 `map --resume --output "$ROOT"` 继续既定任务序列或处理已采集数据的后续建图阶段，不新选任务、不覆盖已冻结地图。若最终全局探索或 GPT 复核仍发现问题，则不输出最终地图。没有 YOLOE 权重时可加 `--no-detector`；评测可通过 `--weights` 指定小模型权重、`--modes full` 或 `--modes compact` 指定当前证据输入格式。官方参数、种子、探索预算等由同一配置管理。
+
+冻结地图使用 schema 4。缺失目标的实时补检默认启用，使用实际机器人视野、已有连通接近点与独立任务内语义叠加，不修改冻结地图。YOLOE PF 词表有限；需要指定开放文本目标时，可配置已部署的 `live_semantics.text_prompt_weights`。详见上述协议。
 
 离线测试：`python -m pip install -e '.[test]'` 后执行 `python -m pytest -q`。本项目不将实际数据、模型、运行产物或凭据提交到 Git。

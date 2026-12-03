@@ -91,10 +91,16 @@ class Detector:
         if not path.is_file():
             raise FileNotFoundError(path)
         self.model = YOLOE(str(path))
-        self.meta = {"weights_sha256": file_digest(path)}
+        self.prompt_free = path.name.endswith("-pf.pt")
+        self.classes = None
+        self.meta = {"weights_sha256": file_digest(path), "prompt_free": self.prompt_free}
 
     def infer(self, request):
-        image = self.model.predict(source=request["image"], device=0, conf=.20, imgsz=480, max_det=45, verbose=False)[0]
+        classes = request.get("classes")
+        if classes and not self.prompt_free and classes != self.classes:
+            self.model.set_classes(classes, self.model.get_text_pe(classes))
+            self.classes = classes
+        image = self.model.predict(source=request["image"], device=0, conf=.20, imgsz=request.get("imgsz",480), max_det=45, verbose=False)[0]
         polygons = [] if image.masks is None else image.masks.xyn
         return {"detections": [
             {"category": image.names[int(box.cls.item())], "confidence": float(box.conf.item()), "polygon": poly.tolist()}

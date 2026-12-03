@@ -275,14 +275,15 @@ class World:
             values = depth[v, u]
             valid = np.isfinite(values) & (values > .15) & (values < 6.)
             center = None
-            if valid.sum() >= 12:
+            if valid.sum() >= 3:
                 median = np.median(values[valid])
                 valid &= np.abs(values - median) < max(.25, .17 * median)
-                if valid.sum() >= 12:
+                if valid.sum() >= 3:
                     center = np.median(camera_points(u[valid], v[valid], values[valid], camera), axis=0).tolist()
             cat = item["category"].lower()
             kind = "portal" if cat in {"door", "doorway"} else "landmark"
-            self.entity(cat, kind, frame, center, "yoloe_rgbd", item["confidence"], anchor=anchor)
+            self.entity(cat, kind, frame, center, "yoloe_rgbd", item["confidence"],
+                        attributes={"polygon":polygon,"depth_supported_pixels":int(valid.sum()),"confidence":item["confidence"]}, anchor=anchor)
 
     def mark_constriction(self, a, center, b, frame):
         incoming, outgoing = vector(a, center), vector(center, b)

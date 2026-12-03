@@ -29,7 +29,6 @@
     "node_spacing_m": 0.85,
     "max_background_fraction": 0.6,
     "min_depth_fraction": 0.15,
-    "detector_interval": 2,
     "detector_weights": "models/yoloe-11s-seg-pf.pt",
     "safety_margin_m": 0.0,
     "geometry_mode": "sensor_connected",
@@ -109,6 +108,15 @@
     "max_output_tokens": 12000,
     "timeout_s": 180,
     "retries": 0,
-    "model": null
+    "model": null,
+    "max_visual_review_views": 72,
+    "representative_views_per_region": 3
+  },
+  "live_semantics": {
+    "enabled": true,
+    "min_translation_m": 0.75,
+    "max_object_range_m": 2.5,
+    "imgsz": 640,
+    "text_prompt_weights": null
   }
 }

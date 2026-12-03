@@ -16,8 +16,11 @@ TASK: complete the instruction while acquiring useful observations of the route,
 corridors, side views and openings. Prefer equally suitable routes revealing new evidence.
 Do not deliberately repeat well-observed viewpoints. The controller proposes evidence-driven
 survey_yaws; request survey:true for useful novel directions. No blind 360-degree scans.
-Describe observed room layout, landmarks and connections; survey_cues refer only to actual
-labelled survey frames. Normal live safety observations are always allowed.
+Geometry and a separate detector catalogue ordinary visible objects automatically. Do not
+repeat the same room/landmark inventory every decision. Provide room only when new or
+uncertain, and cues only for new distinctive semantic evidence, small hard-to-detect objects,
+ambiguous openings or corrections. survey_cues refer only to actual labelled survey frames.
+Normal live safety observations are always allowed.
 For ALL BUT THE LAST task, determine the LOCAL region yourself from the acquired map,
 yellow original task route, labelled frontier positions, room/corridor observations and real
 RGB-D views. A local region means the rooms, corridors and space actually covered by the
@@ -73,21 +76,25 @@ cues, reason, uncertainty, optional survey_cues/deferred_frontiers/local_intent;
 or survey:true; or stop:true (TASK), explore_after_stop:true/false; or end:true (unresolved
 TASK / finish LOCAL / finish GLOBAL), with blocked:true and a reason if GLOBAL is incomplete."""
 
-REVIEW_PROMPT = """You are the final indoor evidence-map reviewer. Review the COMPLETE
-sensor-derived map, all indexed observation contact sheets and the supplied geometry audit.
-This is a reusable scene map, not a task-answer list. Identify observed unresolved frontiers, possible unexplored openings, questionable
-room/door connections, duplicated objects, ambiguous landmark names and every isolated
-or unverified region. Use only supplied frame/view references. Unknown is not a wall or free:
-request additional observation near a known node during a later randomly scheduled task or its optional exploration if evidence is insufficient. Do not redraw walls,
-invent a route, change occupancy, or connect disconnected components. Geometry is enforced
-by the controller and sensor-only graph checks. No reference map is used for building or review. Produce reusable room, portal and landmark
-annotations with coordinate-localization image picks, relationships, and explicit uncertainty.
-Use distinct regions supported by several observed anchors rather than painting a whole floor
-with one large radius. Add seeds in connected passages and transition areas.
-A revisit needed to resolve geometry is blocking: report it; do not declare the map finished.
-No evaluation instructions, goals, reference paths, or official navigation nodes are available.
-Return only the requested JSON schema. All image picks use normalized [0,1] coordinates within
-the labelled individual view (not the entire contact sheet)."""
+REVIEW_PROMPT = """You are an evidence-grounded semantic reviewer of a reusable indoor map.
+Geometry, topology, region partitions, detector instances and reachable approaches have already
+been calculated by programs. Never redraw occupancy, change positions, or infer connections.
+Use the complete sensor map/audit and selected representative real images with their view IDs.
+Return only semantic DELTAS in the supplied schema: name or correct region categories, verify
+or correct uncertain detected objects, enrich useful distinguishing attributes, add actually
+visible missed objects (including small objects such as holders, switches, handles, signs,
+tissue boxes and accessories) using image pins. Do not enumerate objects already well recorded.
+For existing objects, cite their supplied evidence. For new objects, give their exact visible
+pixel pins normalized within the individual view. Only label what the evidence supports; do
+not infer hidden objects from common sense. Distances, directions, membership and reachability
+are program-derived. Semantic uncertainty is allowed and can be resolved by future live
+detection; do not claim every object has been found. Request geometry revisits only for
+specific visually supported unresolved openings or contradictory traversability, with actual
+existing node IDs and view references. An unresolved geometry revisit is blocking.
+No benchmark goals, reference routes, evaluation instructions, or official map are supplied.
+Return only JSON with region_updates, entity_updates, new_entities, relations, and
+revisit_requests; use empty objects/lists when there is no update."""
+
 
 def validate_action(choice, request):
     if request.get("phase") not in {"TASK","POST_TASK"}:

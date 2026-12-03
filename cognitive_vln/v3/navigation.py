@@ -1,5 +1,6 @@
 """V3 closed-loop planner, objective history, and Qwen goal selection."""
 from collections import Counter
+from copy import deepcopy
 from itertools import zip_longest
 import json
 from math import dist, isfinite
@@ -17,6 +18,7 @@ from ..v2.navigation import Live, line_checked, smooth_path
 from ..v2.semantic import describe_topology, route_points
 from .map import horizontal, nearest, project_on_path, route_evidence
 from .retrieval import decision_input, keywords
+from .live_semantics import LiveSemantic, matches_target, target_phrase
 
 
 DEFAULT_START_SNAP_M = .94
@@ -99,7 +101,10 @@ class Planner:
         self.start_snap_m = self.cfg.get("start_snap_m", DEFAULT_START_SNAP_M)
         if not isfinite(self.start_snap_m) or self.start_snap_m < 0:
             raise ValueError("start_snap_m must be a finite nonnegative distance")
-        self.entities=data["semantic"]["entities"]
+        self.entities=deepcopy(data["semantic"]["entities"])
+        self.data["semantic"]={**data["semantic"],"entities":self.entities}
+        self.search_state=None
+        self.scan_available=False
         self.regions=data["semantic"]["regions"]
         self.high=set(data["decision_graph"]["nodes"])
         self.safety=data["settings"]["robot_clearance_m"]
@@ -152,7 +157,7 @@ class Planner:
         self.nodes[TEMPORARY_START] = {
             "position": point, "floor": floor.id if floor else None, "cell": None,
             "clearance_m": 0., "adjacent": [], "roles": ["transit"], "regions": [],
-            "entities": [], "importance": 0., "evidence_refs": [],
+            "entities": [], "evidence_refs": [],
         }
         if floor is None:
             return []
@@ -201,7 +206,7 @@ class Planner:
         row = self.nodes[TEMPORARY_START]
         describe_topology(row,self.nodes,[self.edges[e] for e in row["adjacent"]])
         reachable,_ = graph_distances(self.nodes,self.edges,TEMPORARY_START)
-        if row["importance"] >= .65 and all(dist(point,self.nodes[n]["position"]) >= 1.28
+        if row["adjacent"] and all(dist(point,self.nodes[n]["position"]) >= 1.28
                                               for n in self.high & reachable.keys()):
             self.high.add(TEMPORARY_START)
         return row["adjacent"]
@@ -236,7 +241,8 @@ class Planner:
     def place(self,n):
         row=self.nodes[n]
         return {"node":n,"roles":[role for role in row["roles"] if role!="transit"],
-                "regions":row["regions"],"targets":[{"entity":e,"name":self.entities[e]["name"],"kind":k}
+                "regions":row["regions"],"targets":[{"entity":e,"name":self.entities[e]["name"],"kind":k,
+                                                       "status":self.entities[e].get("status","mapped")}
                                                       for e,k in self.targets.get(n,[])]}
 
     def access(self,n):
@@ -280,6 +286,7 @@ class Planner:
             if route_distance <= limit:
                 for eid, kind in approaches:
                     targets.append({"entity": eid, "name": self.entities[eid]["name"], "near": kind,
+                                    "status":self.entities[eid].get("status","mapped"),
                                     "node": node, "distance_m": round(route_distance, 2)})
         return facts + sorted(targets, key=lambda item: (item["distance_m"], item["entity"], item["near"]))
 
@@ -287,8 +294,10 @@ class Planner:
         """Find map facts referred to by the text for granularity and candidate coverage."""
         phrase = terminal_phrase(instruction)
         regions = {rid for rid, region in self.regions.items() if shares_concept(phrase, region["category"])}
+        query = target_phrase(instruction)
         objects = [entity for entity in self.entities.values()
-                   if shares_concept(phrase, " ".join([entity["name"], *entity["aliases"]])) and entity["targets"]]
+                   if entity.get("status") != "rejected" and entity["targets"] and
+                   (matches_target(query, entity) if query else shares_concept(phrase, " ".join([entity["name"], *entity["aliases"]])))]
         nodes = {t["node"] for obj in objects for t in obj["targets"]}
         regions.update(obj["region"] for obj in objects if obj["region"])
         if not nodes:
@@ -326,7 +335,7 @@ class Planner:
             if route["gateway"]:
                 for region in self.nodes[node]["regions"]:
                     gateways.setdefault(region, node)
-        group_nodes = [list(dict.fromkeys(gateways.values())), topology, matched, landmarks, fine, list(proposals)]
+        group_nodes = [matched, list(dict.fromkeys(gateways.values())), topology, landmarks, fine, list(proposals)]
         return proposals, [[proposals[n] for n in nodes if n in proposals] for nodes in group_nodes]
 
     def options(self, p, forward, local, instruction, history, previous_options):
@@ -344,7 +353,7 @@ class Planner:
         aligned.extend(dist(p, self.nodes[n]["position"]) for n in objective_nodes
                        if n == current or n not in goals and dist(p, self.nodes[n]["position"]) < .60)
         last = history["movements"][-2:]
-        recover = bool(previous_options) or bool(len(last) == 2 and all(x["result"] != "arrived" for x in last))
+        recover = bool(previous_options) or bool(len(last) == 2 and all(x["result"] not in {"arrived","scanned","target_observed"} for x in last))
         level = resolution(min(aligned, default=float("inf")), bool(objective_regions), recover)
         proposals, groups = self.mapped_routes(p, forward, local, current, goals, objective_nodes, level)
 
@@ -396,7 +405,7 @@ class Planner:
                     option["destination"] = self.place(nd)
                     option["regions"] = option["destination"]["regions"]
             options.append(option)
-        for kind in ("stop", "replan"):
+        for kind in (("stop", "replan", "scan") if self.scan_available else ("stop", "replan")):
             choice = {"goal": kind.upper(), "kind": kind, "distance_m": 0., "path": [p],
                       "edges": [], "evidence": [], "onward": [], "regions": [], "destination": {}}
             if kind == "stop":
@@ -420,6 +429,7 @@ class Motor:
         self.arrival=cfg["evidence"]["arrival_m"]
         self.steps=[]
         self.distance=0.
+        self.supplement=None
 
     def reset(self,task):
         raw=self.sim.reset(task.start,task.rotation)
@@ -438,6 +448,9 @@ class Motor:
         move=dist(previous,row["position"])
         self.steps.append(row)
         self.distance+=move
+        if key in {"turn_left","turn_right"}:
+            if not self.live.capture(obs,key,row["collided"]):
+                return "invalid_observation"
         if key=="move_forward":
             if not self.live.capture(obs,key,row["collided"]):
                 return "invalid_observation"
@@ -445,6 +458,8 @@ class Motor:
                 point=(np.asarray(previous)+self.sim.forward()*MOVES["move_forward"]).tolist()
                 self.planner.collisions.add(self.live.local.key(point))
                 return "collision"
+            if self.supplement and self.supplement.inspect(self.live):
+                return "target_observed"
         return None
 
     def execute(self,route):
@@ -493,7 +508,7 @@ def rank(worker, payload, options):
         "ids": ids,
         "system": ("Select one action letter to follow the indoor instruction. Use the current context, "
                    "executed history, and routes. Choose STOP if you judge that the instruction is complete "
-                   "at the current position, or REPLAN to request different executable options."),
+                   "at the current position, REPLAN for alternatives, or SCAN if offered to inspect another real view."),
         "prompt": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))+"\nBest letter:",
     }
     out = worker.call(request)
@@ -504,11 +519,13 @@ def rank(worker, payload, options):
     return selected, {"mode": "qwen_logits", "input": request, "rule": "raw_logit_argmax", **out}
 
 
-def navigate(sim,task,data,floors,cfg,worker,mode):
+def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None):
     started=perf_counter()
     planner=Planner(data,floors,cfg)
     live=Live(sim,planner,cfg)
     motor=Motor(sim,planner,live,cfg)
+    supplement=LiveSemantic(planner,cfg,task.instruction,detector,live_dir)
+    motor.supplement=supplement
     ready=motor.reset(task)
     if ready:
         planner.attach_start(motor.steps[0]["position"],live.local)
@@ -523,6 +540,9 @@ def navigate(sim,task,data,floors,cfg,worker,mode):
             terminal="action_or_distance_budget"
             break
         pose=sim.pose()
+        supplement.inspect(live)
+        planner.search_state=supplement.state()
+        planner.scan_available=supplement.can_scan(pose["position"])
         point = planner.planning_position(pose["position"],history)
         anchor,options,level=planner.options(point,sim.forward(),live.local,task.instruction,history,previous_options)
         payload=decision_input(planner,anchor,point,sim.forward(),options,history,task.instruction,mode,level)
@@ -551,6 +571,18 @@ def navigate(sim,task,data,floors,cfg,worker,mode):
             log["result"]="replan"
             log["action_index_end"]=len(motor.steps)-1
             continue
+        if chosen["kind"]=="scan":
+            result="scanned"
+            for _ in range(max(1,round(cfg["execution"].get("scan_deg",60)/15))):
+                status=motor.action("turn_left")
+                if status:
+                    result=status;break
+            log["result"]=result
+            log["action_index_end"]=len(motor.steps)-1
+            history["movements"].append(record_history(planner.data,motor.steps[log["action_index_start"]:],result,"SCAN"))
+            if result!="scanned":
+                terminal=result;break
+            continue
         execution = chosen
         if dist(pose["position"],point) > 1e-6:
             path = [pose["position"], *chosen["path"]]
@@ -568,7 +600,7 @@ def navigate(sim,task,data,floors,cfg,worker,mode):
         if result=="invalid_observation":
             terminal=result
             break
-        if result!="arrived":
+        if result not in {"arrived","target_observed"}:
             planner.block(chosen,sim.pose()["position"])
         if receipt["moved_m"]>.24:
             previous_options.clear()
@@ -576,8 +608,8 @@ def navigate(sim,task,data,floors,cfg,worker,mode):
     values={"calls":len(calls),"input_tokens":sum(x["input_tokens"] for x in calls),
             "output_tokens":sum(x["output_tokens"] for x in calls),"compute_seconds":sum(x["seconds"] for x in calls),
             "bypasses":0}
-    fails=Counter(r["result"] for r in logs if r["result"] not in {"arrived","stop","replan","budget"})
+    fails=Counter(r["result"] for r in logs if r["result"] not in {"arrived","stop","replan","budget","scanned","target_observed"})
     return {"terminal":terminal,"stopped":stopped,"decisions":logs,"steps":motor.steps,"history":history,"gpt_calls":0,
-            "start_attachment":planner.start_attachment,
+            "start_attachment":planner.start_attachment,"live_semantics":supplement.report(),
             "llm":values,"execution_failures":dict(fails),"replans_after_failure":sum(fails.values()),
             "seconds":perf_counter()-started}

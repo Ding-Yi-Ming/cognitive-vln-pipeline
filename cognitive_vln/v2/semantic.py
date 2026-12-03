@@ -18,7 +18,7 @@ ALIASES = {
     "table": {"table","desk"},
     "door": {"door","doorway","threshold","entrance","exit","opening"},
     "mirror": {"mirror","mirrors"},
-    "bathroom": {"bathroom","restroom","washroom","toilet","shower"},
+    "bathroom": {"bathroom","restroom","washroom"},
     "dresser": {"dresser","drawers","cabinet","credenza"},
     "television": {"television","tv"},
     "vanity": {"vanity","washbasin","sink"},
@@ -54,7 +54,7 @@ def normalize_region(label):
 
 def bind(nodes, edges, frames, traces, detected, *, advanced=True):
     for node in nodes.values():
-        node.update(roles=["transit"], regions=[], entities=[], importance=0., evidence_refs=[])
+        node.update(roles=["transit"], regions=[], entities=[], evidence_refs=[])
     rooms, entities, relations = {}, {}, {}
     key_to_entity = {}
     view_to_entities = defaultdict(list)
@@ -64,13 +64,12 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True):
         anchor = nearest(nodes, metric, 2.) if metric is not None else None
         view_anchors = sorted({node for v in obj["views"] if (node := nearest(
             nodes,frames[v.split(":")[0]]["pose"]["position"], .80))})
-        if not (anchor or view_anchors):
-            continue
         eid = f"e{len(entities):05}"
         category = obj["category"]
         row = {"category":category,"aliases":[],"position":metric,"anchor":anchor,
                "view_anchors":view_anchors,"evidence_refs":sorted(obj["views"]),
-               "source":"yoloe_depth","confidence":obj["confidence"], "kind":"portal" if
+               "source":"yoloe_depth" if metric is not None else "yoloe_view_only",
+               "confidence":obj["confidence"], "detections":obj.get("attributes",[]), "kind":"portal" if
                category in {"door","doorway"} else "landmark"}
         entities[eid] = row
         for ref in row["evidence_refs"]:
@@ -146,12 +145,12 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True):
     for node,(_,rid) in memberships.items():
         nodes[node]["regions"]=[rid]
 
-    if advanced:
-        entities = {eid:obj for eid,obj in entities.items()
-                    if obj["source"].startswith("codex") or
-                    (obj["position"] is not None and obj["confidence"] >= .55
-                     and len({ref.split(":")[0] for ref in obj["evidence_refs"]}) >= 2
-                     and bool(concepts(obj["category"]) & ALIASES.keys()))}
+    # Keep open-vocabulary detections, even singleton/low-confidence/view-only ones.
+    # Uncertainty is metadata; it is not permission to invent a navigable target.
+    for obj in entities.values():
+        observations=len(set(obj["evidence_refs"]))
+        obj["semantic_status"]=("reviewed_visual" if obj["source"].startswith("codex") else
+            "multi_view_detection" if observations>=2 and obj["position"] is not None else "unconfirmed_detection")
     for eid,obj in entities.items():
         refined = obj["source"].startswith("codex")
         for node in ({obj["anchor"]} if obj["anchor"] else set()) | set(obj["view_anchors"]):
@@ -175,26 +174,85 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True):
 
 
 def describe_topology(row, nodes, adj):
-    """Set structural roles and importance for one geometry node."""
-    directions = [signed_turn([0.,0.,-1.],vector(row["position"],p["path"][1])) for p in adj]
-    spread = len({int(round(a/50))%7 for a in directions})
-    changes = any(row["regions"] != nodes[p["to"]]["regions"] and row["regions"] and nodes[p["to"]]["regions"]
-                  for p in adj)
-    if changes:
-        row["roles"].append("region_transition")
-    if len(adj) <= 1:
-        row["roles"].append("endpoint")
-    if spread >= 3 and row["clearance_m"] < .66:
-        row["roles"].append("junction")
-    if len(adj)==2 and abs((directions[0]-directions[1]+180)%360-180)<143:
-        row["roles"].append("corner")
-    if row["clearance_m"] < .32 and adj and max(p["clearance_m"] for p in adj)>=.20:
-        row["roles"].append("constriction")
-    row["importance"] = round(
-        1.8*("portal" in row["roles"]) + 1.25*changes + .85*("junction" in row["roles"]) +
-        .7*("corner" in row["roles"]) + .65*("constriction" in row["roles"]) +
-        .7*("landmark" in row["roles"]) + .5*("endpoint" in row["roles"]),3)
-    row["evidence_refs"]=sorted(set(row["evidence_refs"]))
+    """Four independent dimensions. Geometry/topology never need a language model."""
+    directions = [signed_turn([0.,0.,-1.],vector(row["position"],p["path"][1]))
+                  for p in adj if len(p.get("path",[]))>1]
+    # Circular clustering avoids treating -180 and +180 as different exits.
+    groups=[]
+    for angle in sorted(directions):
+        if not any(abs((angle-other+180)%360-180)<50 for other in groups):
+            groups.append(angle)
+    degree=len({p["to"] for p in adj})
+    changes=any(row.get("regions") and nodes[p["to"]].get("regions") and
+                row["regions"]!=nodes[p["to"]]["regions"] for p in adj)
+    roles=[r for r in row.get("roles",[]) if r not in
+           {"endpoint","junction","corner","constriction","region_transition","isolated"}]
+    if "transit" not in roles: roles.insert(0,"transit")
+    if changes: roles.append("region_transition")
+    if degree==0: roles.append("isolated")
+    elif degree==1: roles.append("endpoint")
+    if len(groups)>=3: roles.append("junction")
+    if degree==2 and len(directions)==2 and abs((directions[0]-directions[1]+180)%360-180)<143:
+        roles.append("corner")
+    if row.get("clearance_m",0)<.32 and adj and max(p.get("clearance_m",0) for p in adj)>=.20:
+        roles.append("constriction")
+    row["roles"]=list(dict.fromkeys(roles))
+    row.pop("importance",None)
+    row["evidence_refs"]=sorted(set(row.get("evidence_refs",[])))
+    row["geometry_attributes"]={"position":row["position"],"floor":row.get("floor"),
+                                "cell":row.get("cell"),"clearance_m":row.get("clearance_m")}
+    row["topology_attributes"]={"degree":degree,"exit_bearings_deg":[round(a,1) for a in groups],
+        "roles":[r for r in roles if r in {"transit","isolated","endpoint","junction","corner","constriction","region_transition"}],
+        "adjacent_nodes":sorted({p["to"] for p in adj})}
+    row["semantic_attributes"]={"regions":list(row.get("regions",[])),"entities":list(row.get("entities",[])),
+        "roles":[r for r in roles if r in {"portal","landmark","semantic_goal"}],
+        "evidence_refs":row["evidence_refs"]}
+    row["navigation_attributes"]={"can_traverse":degree>0,"can_stop":degree>0,
+                                  "approach_entities":[],"portal_entities":[]}
+
+
+def refresh_dimensions(nodes, edges, entities):
+    """Derive all roles and action affordances from final, evidence-grounded semantics."""
+    targets=defaultdict(list); portals=defaultdict(list)
+    for eid,obj in entities.items():
+        for target in obj.get("targets",[]):
+            if target["node"] in nodes: targets[target["node"]].append(eid)
+        if obj.get("threshold") in nodes: portals[obj["threshold"]].append(eid)
+    for ident,row in nodes.items():
+        row["roles"]=[r for r in row.get("roles",[]) if r not in {"portal","semantic_goal","landmark"}]
+        if row.get("entities"): row["roles"].append("landmark")
+        if targets[ident]: row["roles"].append("semantic_goal")
+        if portals[ident]: row["roles"].append("portal")
+        describe_topology(row,nodes,[edges[e] for e in row["adjacent"]])
+        row["navigation_attributes"]["approach_entities"]=sorted(set(targets[ident]))
+        row["navigation_attributes"]["portal_entities"]=sorted(set(portals[ident]))
+
+
+def articulation_points(nodes, edges):
+    """Tarjan on the undirected connectivity graph, without depth-limited recursion."""
+    adj={n:sorted({edges[e]["to"] for e in row["adjacent"]}) for n,row in nodes.items()}
+    seen={}; low={}; parent={}; children=defaultdict(int); cut=set(); clock=0
+    for root in sorted(nodes):
+        if root in seen: continue
+        seen[root]=low[root]=clock; clock+=1
+        stack=[(root,iter(adj[root]))]
+        while stack:
+            node,it=stack[-1]
+            child=next(it,None)
+            if child is not None:
+                if child not in seen:
+                    parent[child]=node; children[node]+=1
+                    seen[child]=low[child]=clock; clock+=1
+                    stack.append((child,iter(adj[child])))
+                elif parent.get(node)!=child:
+                    low[node]=min(low[node],seen[child])
+                continue
+            stack.pop()
+            if node in parent:
+                p=parent[node]; low[p]=min(low[p],low[node])
+                if p in parent and low[node]>=seen[p]: cut.add(p)
+            elif children[node]>1: cut.add(node)
+    return cut
 
 
 def route_points(edges, ids, start=None):
@@ -263,21 +321,43 @@ def route_events(nodes, edges, entities, route, path):
 
 
 def decision_graph(nodes, edges, entities, events_builder=None):
-    important = set()
+    # Mandatory anchors cannot be suppressed by a score or Euclidean spacing.
+    # Regional gateway anchors are selected from verified graph crossings.
+    cuts=articulation_points(nodes,edges)
+    important=set(cuts)
+    for ident,row in nodes.items():
+        if "endpoint" in row["roles"] or "portal" in row["roles"]:
+            important.add(ident)
+    for obj in entities.values():
+        important.update(t["node"] for t in obj.get("targets",[]) if t["node"] in nodes)
+        if obj.get("threshold") in nodes: important.add(obj["threshold"])
+    gateways={}
+    for e in edges.values():
+        a,b=e["from"],e["to"]
+        ra,rb=nodes[a].get("regions",[]),nodes[b].get("regions",[])
+        if ra and rb and ra!=rb:
+            key=tuple(sorted((ra[0],rb[0])))
+            value=(e["length_m"],min(a,b),max(a,b))
+            if value<gateways.get(key,(float("inf"),"","")): gateways[key]=value
+    for _,a,b in gateways.values(): important.update((a,b))
+    # Fill spatial coverage in graph distance, preserving all original low-level paths.
     remaining=set(nodes)
     while remaining:
-        seed=min(remaining)
-        part=set(graph_distances(nodes,edges,seed)[0])
-        remaining-=part
-        ranked = sorted(part, key=lambda n:(-nodes[n]["importance"],n))
-        for ident in ranked:
-            row=nodes[ident]
-            spacing=.79 if "portal" in row["roles"] else 1.28
-            if row["importance"]>=.65 and all(dist(nodes[n]["position"],row["position"])>=spacing
-                                              for n in important & part):
-                important.add(ident)
-        if not part & important:
-            important.add(ranked[0])
+        seed=min(remaining); part=set(graph_distances(nodes,edges,seed)[0]); remaining-=part
+        if not part&important:
+            important.add(max(part,key=lambda n:(nodes[n].get("clearance_m",0),n)))
+        nearest_cost={n:float("inf") for n in part}
+        def cover(anchor):
+            costs,_=graph_distances(nodes,edges,anchor)
+            for n in part: nearest_cost[n]=min(nearest_cost[n],costs.get(n,float("inf")))
+        for anchor in sorted(part&important): cover(anchor)
+        while max(nearest_cost.values(),default=0)>1.25:
+            anchor=max(part,key=lambda n:(nearest_cost[n],nodes[n].get("clearance_m",0),n))
+            important.add(anchor); cover(anchor)
+    for n,row in nodes.items():
+        row.setdefault("navigation_attributes",{})["decision_anchor"]=n in important
+        row.setdefault("topology_attributes",{})
+    for n,row in nodes.items(): row["topology_attributes"]["articulation_point"]=n in cuts
     owners, costs, parents, queue = {}, {}, {}, []
     for ident in sorted(important):
         owners[ident] = ident

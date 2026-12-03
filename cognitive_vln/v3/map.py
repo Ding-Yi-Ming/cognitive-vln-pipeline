@@ -1,6 +1,6 @@
 """Ground a reviewed semantic map in frozen V2 geometry and original sensor evidence."""
 import argparse
-from collections import defaultdict
+from collections import defaultdict, Counter
 from copy import deepcopy
 from math import dist
 from pathlib import Path
@@ -12,7 +12,8 @@ from ..io import file_digest, read_json, relpath, write_json
 from ..pipeline.world import length, vector
 from ..v2.build import load_depth, read_traces
 from ..v2.geometry import Floor, edge_route, graph_distances
-from ..v2.semantic import route_points, decision_graph
+from ..v2.semantic import route_points, decision_graph, refresh_dimensions
+from .annotation import partition_regions, approach_nodes, bind_automatic_relations
 from ..v2.coverage import assert_connected_graph
 from ..v2.navigation import line_checked
 from .review import run_review
@@ -49,9 +50,9 @@ class Observations:
         depth=self.depths[ref]
         height,width=depth.shape
         col,row=int(x*(width-1)),int(y*(height-1))
-        window=depth[max(0,row-4):row+5,max(0,col-4):col+5]
+        window=depth[max(0,row-1):row+2,max(0,col-1):col+2]
         values=window[np.isfinite(window)&(window>.12)&(window<6.)]
-        if not len(values)>=24:
+        if len(values)<3:
             return None
         med=float(np.median(values))
         stable=values[np.abs(values-med)<.20]
@@ -129,6 +130,9 @@ def route_evidence(data,path,node_ids):
         if row["regions"]:
             member_regions=row["regions"]
     for eid,obj in entities.items():
+        obj["connections"]=[]
+        if obj.get("status")=="rejected":
+            continue
         if obj["category"]=="door" and obj.get("threshold"):
             threshold=nodes[obj["threshold"]]["position"]
             where=project_on_path(path,threshold)
@@ -148,7 +152,8 @@ def route_evidence(data,path,node_ids):
         where=project_on_path(path,obj["position"])
         if where is None or where[0]>1.10 or abs(where[2][1]-obj["position"][1])>1.62:
             continue
-        end=horizontal(path[-1],obj["position"])<=.85 and where[1]>=total-.26
+        end=any(t["node"] in nodes and horizontal(path[-1],nodes[t["node"]]["position"])<=.30
+                for t in obj.get("targets",[])) and where[1]>=total-.26
         if where[1]<.13 and not end:
             continue
         side=direction(signed_turn(vector(where[3],where[4]),vector(where[2],obj["position"])))
@@ -169,145 +174,114 @@ def route_evidence(data,path,node_ids):
     return list(selected.values())
 
 
-def build_geometry_evidence(old, review, capture, traces):
-    result=deepcopy(old)
-    result["schema_version"]=3
-    nodes=result["geometry"]["nodes"]
-    edges=result["geometry"]["edges"]
+def rebuild_semantics(result, floors):
+    nodes=result["geometry"]["nodes"];edges=result["geometry"]["edges"]
+    regions=result["semantic"]["regions"];entities=result["semantic"]["entities"]
+    for r in regions.values(): r["entities"]=[];r["portals"]=[]
+    for n in nodes.values(): n["entities"]=[]
+    for eid,obj in entities.items():
+        if obj.get("status")=="rejected":
+            obj["targets"]=[];obj["threshold"]=None;obj["connections"]=[]
+            continue
+        if obj.get("region") in regions: regions[obj["region"]]["entities"].append(eid)
+        for n in {t["node"] for t in obj["targets"]}|{v["node"] for v in obj["views"]}:
+            if n in nodes: nodes[n]["entities"].append(eid)
+    result["semantic"]["relations"]=bind_automatic_relations(nodes,edges,entities,regions)
+    refresh_dimensions(nodes,edges,entities)
+    result["decision_graph"]=decision_graph(nodes,edges,entities,lambda route,points: route_evidence(
+        result,points,[edges[route[0]]["from"],*[edges[e]["to"] for e in route]]))
+    return result
+
+
+def make_entity(eid, name, category, aliases, pos, refs, observer, status, source, confidence=None):
+    nodes=observer.nodes;floors=observer.floors
+    views=[v for ref in refs if ":" in ref and (v:=observer.viewpoint(ref,pos))]
+    anchors=[v["node"] for v in views]
+    targets=approach_nodes(nodes,floors,pos,anchors)
+    near=targets[0] if targets else None
+    rid=next((nodes[n]["regions"][0] for n in [*targets,*anchors] if nodes[n]["regions"]),None)
+    return {"name":name,"category":category,"aliases":aliases,"region":rid,"position":pos,
+            "anchor":near,"views":views,"targets":[{"kind":"near_landmark","node":n,
+                "status":"verified_landing_near_observed_object"} for n in targets],
+            "evidence_refs":list(dict.fromkeys(refs)),"threshold":None,"connections":[],
+            "source":source,"status":status,"confidence":confidence,"attributes":{}}
+
+
+def build_automatic_evidence(old,capture,traces):
+    """Generate complete geometry-derived region IDs and retain all detector instances."""
+    result=deepcopy(old);result["schema_version"]=4
+    nodes=result["geometry"]["nodes"];floors=[Floor.load(r) for r in result["floor_maps"]]
+    regions=partition_regions(floors,nodes)
+    observer=Observations(result["frames"],capture,nodes,floors)
+    votes=defaultdict(Counter)
+    for frame,record in result["frames"].items():
+        anchor=observer.floor_anchor(frame,.95)
+        if anchor:
+            rid=nodes[anchor]["regions"][0]
+            regions[rid]["evidence_refs"].extend(f"{frame}:{view}" for view in record["views"])
+    for t in traces:
+        for d in t["decisions"]:
+            frame=d["frame"];label=d.get("choice",{}).get("room")
+            anchor=observer.floor_anchor(frame,.95)
+            if label and anchor and "doorway" not in label.lower():
+                votes[nodes[anchor]["regions"][0]][label]+=1
+    for rid,r in regions.items():
+        if votes[rid]:
+            label,count=votes[rid].most_common(1)[0]
+            r.update(label=label,category=label,status="visual_label_provisional",source="geometry_and_online_gpt_cue")
+    entities={}
+    for eid,obj in old["semantic"]["entities"].items():
+        name=max([obj["category"],*obj.get("aliases",[])],key=len)
+        row=make_entity(eid,name,obj["category"],obj.get("aliases",[]),obj["position"],
+            obj["evidence_refs"],observer,obj.get("semantic_status","unconfirmed_detection"),
+            obj.get("source","detector"),obj.get("confidence"))
+        row["detections"]=obj.get("detections",[])
+        entities[eid]=row
+    result["semantic"]={"regions":regions,"entities":entities,"relations":{}}
+    return rebuild_semantics(result,floors)
+
+
+def build_geometry_evidence(auto, review, capture, traces):
+    """Apply only GPT's semantic deltas; coordinates and edges are immutable."""
+    result=deepcopy(auto);nodes=result["geometry"]["nodes"]
     floors=[Floor.load(r) for r in result["floor_maps"]]
     observer=Observations(result["frames"],capture,nodes,floors)
-    regions={}
-    membership={}
-    for rid, row in review["regions"].items():
-        anchors=sorted({n for mark in row["seeds"] if (n:=observer.floor_anchor(mark))})
-        refs=[mark if isinstance(mark,str) else mark[0] for mark in row["seeds"]]
-        regions[rid]={"label":row["label"],"category":row["category"],"anchors":anchors,"nodes":[],
-                      "entities":[],"portals":[],"evidence_refs":refs,
-                      "status":"inferred_from_visual_anchors" if anchors else "visible_unanchored"}
-        for anchor in anchors:
-            costs,_=graph_distances(nodes,edges,anchor)
-            for node,cost in costs.items():
-                if cost<=row["radius_m"] and (cost,rid)<membership.get(node,(float("inf"),"")):
-                    membership[node]=(cost,rid)
-    for key,row in nodes.items():
-        row["regions"]=[membership[key][1]] if key in membership else []
-        row["entities"]=[]
-        if row["regions"]:
-            regions[row["regions"][0]]["nodes"].append(key)
-    for row in regions.values():
-        if row["nodes"]:
-            positions=np.array([nodes[n]["position"] for n in row["nodes"]])
-            row["observed_bounds_xz"]=[positions[:,[0,2]].min(axis=0).tolist(),positions[:,[0,2]].max(axis=0).tolist()]
-
-    entities={}
-    for eid,row in review["entities"].items():
-        pins=[p for mark in row["pins"] if (p:=observer.project(mark)) is not None]
-        refs=[r[0] for r in row["pins"]]
-        pos=best_position(pins)
-        rid=row["region"]
-        floor_point=[pos[0],observer.pose(refs[0])[1],pos[2]] if pos else None
-        near=nearest(nodes,floor_point,1.1,rid) if floor_point else None
-        if not near and floor_point:
-            near=nearest(nodes,floor_point,.65)
-        viewpoints=[v for ref in refs if (v:=observer.viewpoint(ref,pos))]
-        targets=[]
-        for label,*mark in row.get("targets",[]):
-            ref=mark[0]
-            anchor=observer.floor_anchor(ref if len(mark)==1 else mark,.43)
-            if anchor:
-                targets.append({"kind":label,"node":anchor,"evidence_ref":ref,
-                                "status":"observed_pose" if len(mark)==1 else "floor_depth"})
-        if near and not any(t["node"]==near for t in targets):
-            targets.append({"kind":"near_landmark","node":near,"status":"geometric_proximity"})
-        portal=None
-        if "threshold" in row:
-            portal=observer.floor_anchor(row["threshold"],.52)
-            if portal:
-                mark=row["threshold"]
-                refs.append(mark if isinstance(mark,str) else mark[0])
-                targets.append({"kind":"threshold","node":portal,"status":"floor_or_pose_depth"})
-        entities[eid]={"name":row["name"],"category":row["category"],"aliases":row["aliases"],"region":rid,
-                       "position":pos,"anchor":near,"views":viewpoints,"targets":targets,
-                       "evidence_refs":refs,"threshold":portal,"connections":[],"source":"codex_review_and_sensor_depth"}
-        regions[rid]["entities"].append(eid)
-        if portal:
-            near_dist,_=graph_distances(nodes,edges,portal)
-            adjoining=[r for r in row["connects"] if any(near_dist.get(n,999.)<2.8 for n in regions[r]["anchors"])]
-            if len(adjoining)==2:
-                entities[eid]["connections"]=adjoining
-                for r in adjoining:
-                    regions[r]["portals"].append(eid)
-                    options=[(near_dist.get(n,float("inf")),n) for n in regions[r]["nodes"] if n!=portal]
-                    distance,endpoint=min(options,default=(float("inf"),None))
-                    if distance <= 1.45:
-                        targets.append({"kind":"door_side","node":endpoint,"relative_region":r,
-                                        "evidence_ref":refs[-1],"status":"verified_geometry_to_inferred_region"})
-
-    for eid,obj in old["semantic"]["entities"].items():
-        pos=obj["position"]
-        refs=obj["evidence_refs"]
-        name=max([obj["category"],*obj["aliases"]],key=len)
-        matches=[key for key,t in entities.items() if (name.casefold() in [t["name"].casefold(), *t["aliases"]]
-                 or t["category"]==obj["category"]) and t["position"] is not None and pos is not None and dist(t["position"],pos)<.8]
-        if len(matches)==1:
-            target=entities[matches[0]]
-            target["evidence_refs"]=sorted(set(target["evidence_refs"]+refs))
-            target["views"].extend(v for ref in refs if (v:=observer.viewpoint(ref,target["position"])) and v not in target["views"])
-            continue
-        if pos is None:
-            continue
-        views=[v for ref in refs if (v:=observer.viewpoint(ref,pos))]
-        anchor=obj["anchor"]
-        rid=nodes[anchor]["regions"][0] if anchor and nodes[anchor]["regions"] else None
-        entities[eid]={"name":name,"category":obj["category"],"aliases":obj["aliases"],"region":rid,"position":pos,
-                       "anchor":anchor,"views":views,"targets":[{"kind":"near_landmark","node":anchor,
-                       "status":"geometric_proximity"}] if anchor and horizontal(nodes[anchor]["position"],pos)<1.1 else [],
-                       "evidence_refs":refs,"threshold":None,"connections":[],"source":"v2_depth_detection"}
-        if rid:
-            regions[rid]["entities"].append(eid)
-    for eid,row in entities.items():
-        targets={t["node"] for t in row["targets"]}
-        for n in set([*targets,*[v["node"] for v in row["views"]]]):
-            nodes[n]["entities"].append(eid)
-        for n in targets:
-            if row["source"].startswith("codex"):
-                role="portal" if row["threshold"]==n else "semantic_goal"
-                if role not in nodes[n]["roles"]:
-                    nodes[n]["roles"].append(role)
-                    nodes[n]["importance"]+=.35
-
-    logged={d["frame"]:d for trial in traces for d in trial["decisions"]}
-    relations={}
-    for i, row in enumerate(review["relations"]):
-        d=logged[row["evidence"]]
-        motion=d.get("motion",{})
-        route=[]
-        if row["motion"] and motion.get("moves",0)>0:
-            a=nearest(nodes,motion["start"],.55)
-            b=nearest(nodes,motion["end"],.55)
-            if a and b:
-                costs,parents=graph_distances(nodes,edges,a)
-                if costs.get(b,999.)<=dist(motion["start"],motion["end"])+.95:
-                    route=edge_route(edges,parents,b)
-        relations[f"r{i:02}"]={"subject":row["subject"],"type":row["type"],"object":row["object"],
-                               "towards":row.get("towards"),"evidence_refs":[row["evidence"]],
-                               "edges":route,"status":"visual_and_verified_teacher_motion" if route else "visual_review"}
-    for eid,t in entities.items():
-        if t["connections"]:
-            relations[f"{eid}_connection"]={"subject":t["connections"][0],"type":"connected_by_door",
-                                           "object":t["connections"][1],"via":eid,"status":"geometry_and_visual_inferred",
-                                           "evidence_refs":t["evidence_refs"],"edges":[]}
-    result["semantic"]={"regions":regions,"entities":entities,"relations":relations}
-    if result.get("exploration_audit") is not None:
-        # Re-rank geometry nodes after the final reviewer supplies portals and semantic approach positions.
-        result["decision_graph"]=decision_graph(nodes,edges,entities,lambda route,points: route_evidence(
-            result,points,[edges[route[0]]["from"],*[edges[e]["to"] for e in route]]))
-    high=result["decision_graph"]
-    for key,row in high["edges"].items():
-        route=row["geometry_edges"]
-        row["events"]=route_evidence(result,route_points(edges,route),[row["from"],*[edges[e]["to"] for e in route]])
-        row["from_regions"]=nodes[row["from"]]["regions"]
-        row["to_regions"]=nodes[row["to"]]["regions"]
+    regions=result["semantic"]["regions"];entities=result["semantic"]["entities"]
+    for rid,patch in review["region_updates"].items():
+        regions[rid].update(label=patch["label"],category=patch["category"],
+                           description=patch.get("description",""),status=patch["status"],
+                           label_evidence=patch["evidence_refs"],source="geometry_and_gpt_review")
+    for eid,patch in review["entity_updates"].items():
+        row=entities[eid]
+        row.update(status=patch["status"],review_evidence=patch["evidence_refs"])
+        if patch["status"]!="rejected":
+            for key in ("name","category","aliases","attributes"):
+                if key in patch: row[key]=patch[key]
+            row["semantic_source"]="gpt_review"
+        if "threshold" in patch:
+            row["threshold"]=observer.floor_anchor(patch["threshold"],.52)
+            if row["threshold"]:
+                row["targets"].append({"kind":"threshold","node":row["threshold"],"status":"verified_floor_pick"})
+    for eid,patch in review["new_entities"].items():
+        refs=[mark[0] for mark in patch["pins"]]
+        pos=best_position([p for mark in patch["pins"] if (p:=observer.project(mark)) is not None])
+        row=make_entity(eid,patch["name"],patch["category"],patch.get("aliases",[]),pos,refs,
+                        observer,"gpt_observed" if pos is not None else "view_only","gpt_review_and_sensor_depth")
+        row["attributes"]=patch.get("attributes",{})
+        if "threshold" in patch:
+            row["threshold"]=observer.floor_anchor(patch["threshold"],.52)
+            if row["threshold"]:
+                row["targets"].append({"kind":"threshold","node":row["threshold"],"status":"verified_floor_pick"})
+        entities[eid]=row
+    rebuild_semantics(result,floors)
+    for index,row in enumerate(review.get("relations",[])):
+        if any(entities.get(x,{}).get("status")=="rejected" for x in (row["subject"],row["object"])): continue
+        result["semantic"]["relations"][f"visual:{index}"]={**row,"status":"gpt_visual_relation","edges":[]}
+    result["semantic_observation_audit"]={**result.get("semantic_observation_audit",{}),
+        "semantic_complete":False,"reviewed_regions":len(review["region_updates"]),
+        "reviewed_entities":len(review["entity_updates"]),"gpt_added_entities":len(review["new_entities"]),
+        "retained_unconfirmed":sum(o["status"] not in {"confirmed","corrected","gpt_observed","rejected"} for o in entities.values()),
+        "unclassified_regions":sum(r["category"]=="unknown" for r in regions.values())}
     return result
 
 
@@ -348,12 +322,13 @@ def main(argv=None):
     for key, filename in (("frames_sha256","frames.json"),("teacher_trace_sha256","teacher_trajectories.jsonl")):
         if old["source"].get(key)!=file_digest(capture/filename):
             raise ValueError("capture changed after geometry freeze; rebuild geometry before review")
-    review=run_review(old,capture,traces,dest/"gpt_review",read_json(args.config))
+    auto=build_automatic_evidence(old,capture,traces)
+    review=run_review(auto,capture,traces,dest/"gpt_review",read_json(args.config))
     review_path=dest/"gpt_review"/"review.json"
     write_json(review_path,review)
     if review["scene"]!=old["source"]["scene"]:
         raise ValueError("review scene differs from capture")
-    result=build_geometry_evidence(old,review,capture,traces)
+    result=build_geometry_evidence(auto,review,capture,traces)
     assert_connected_graph(result["geometry"]["nodes"],result["geometry"]["edges"],result["decision_graph"])
     requests=list(review["revisit_requests"])
     for n,r in result["geometry"]["nodes"].items():
@@ -367,9 +342,6 @@ def main(argv=None):
                "true_coverage":None,"reference_used":False})
     if requests:
         raise ValueError("whole-map review unresolved: revisit requested nodes; no final map written")
-    for e in result["semantic"]["entities"].values():
-        if e["source"]=="codex_review_and_sensor_depth":
-            e["source"]="gpt_review_and_sensor_depth"
     result["source"].update(v2_map_sha256=file_digest(args.map),review_sha256=file_digest(review_path),
                             teacher_trace_sha256=file_digest(capture/"teacher_trajectories.jsonl"),
                             whole_map_review_mode="gpt")

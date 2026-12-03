@@ -125,9 +125,10 @@ def build(args,cfg):
         if not args.no_detector:
             detector=stack.enter_context(ModelWorker(cfg["student"]["model_python"],"detector",
                                                      mapping["detector_weights"],root/"detector.log"))
-        decision_frames=[key for key,row in frames.items() if row.get("event")=="decision"]
-        use=set(decision_frames[::2] + [t["decisions"][-1]["frame"] for t in traces if t["decisions"]])
-        use.update(key for t in traces for survey in t.get("route_surveys",[]) for key in survey["frames"].values())
+        # All acquired images are eligible for detection, primarily at novel pose/direction.
+        # This is cheap detector work, not GPT image tokens. Keep evidence from small objects.
+        seen_views=set()
+        detector_refs=[]
         errors=[]
         for index,(ident,frame) in enumerate(frames.items()):
             pose=frame["pose"]["position"]
@@ -135,10 +136,15 @@ def build(args,cfg):
             for view,record in frame["views"].items():
                 depth=load_depth(relpath(capture,record["depth"]))
                 fusion.observe(depth,record["camera"],pose)
-                if detector and ident in use:
+                camera=record["camera"]
+                signature=tuple(round(float(v)/.20) for v in camera["position"])+tuple(
+                    round(float(v)/.08) for v in camera["rotation_xyzw"])
+                if detector and signature not in seen_views:
                     try:
                         response=detector.call({"image":str(relpath(capture,record["rgb"]))})
                         semantic.detect(response,f"{ident}:{view}",depth,record["camera"],None)
+                        detector_refs.append(f"{ident}:{view}")
+                        seen_views.add(signature)
                     except (RuntimeError,ValueError,OSError,TimeoutError) as error:
                         errors.append({"frame":ident,"view":view,"reason":type(error).__name__})
             if (index+1)%50==0:
@@ -166,7 +172,7 @@ def build(args,cfg):
         out={"schema_version":2,"source":meta,"capture_root":str(capture),
              "floor_maps":[f.dictionary() for f in floors],"geometry":{"nodes":nodes,"edges":edges},
              "decision_graph":high,"semantic":{"regions":rooms,"entities":entities,"relations":relations},
-             "frames":frames,"settings":{"cell_m":fusion.cell,"robot_clearance_m":fusion.safety,
+             "frames":frames,"semantic_observation_audit":{"detector_refs":detector_refs,"acquired_views":sum(len(f["views"]) for f in frames.values()),"detector_errors":errors,"semantic_complete":False},"settings":{"cell_m":fusion.cell,"robot_clearance_m":fusion.safety,
                                          "regular_spacing_m":.85,"narrow_spacing_m":.55,"geometry_mode":mode},
              "exploration_audit":validation}
         write_json(root/"map.json",out)

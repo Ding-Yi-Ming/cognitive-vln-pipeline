@@ -391,15 +391,18 @@ class MappingQuality(unittest.TestCase):
 
     def test_review_cannot_invent_evidence_or_nodes(self):
         data={"source":{"scene":"scene"},"frames":{"f1":{"views":{"front":{}}}},
-              "geometry":{"nodes":{"g1":{}}}}
+              "geometry":{"nodes":{"g1":{}}},"semantic":{"regions":{"room":{"evidence_refs":["f1:front"]}},"entities":{}}}
         traces=[{"decisions":[{"frame":"f1"}]}]
-        review={"scene":"scene","review":"observed","regions":{"room":{"label":"hall","category":"hall",
-            "seeds":["f1"],"radius_m":1.}},"entities":{"door":{"name":"door","category":"door","aliases":[],
-            "region":"room","pins":[["f1:front",.3,.4]]}},"relations":[],"revisit_requests":[]}
+        review={"scene":"scene","review":"observed","region_updates":{"room":{"label":"hall","category":"hall",
+            "status":"confirmed","evidence_refs":["f1:front"]}},"entity_updates":{},"new_entities":{"door":{"name":"door","category":"door","aliases":[],
+            "pins":[["f1:front",.3,.4]]}},"relations":[],"revisit_requests":[]}
         self.assertEqual(validate_review(review,data,traces),review)
-        invalid=copy.deepcopy(review);invalid["entities"]["door"]["pins"][0][0]="f99:front"
+        invalid=copy.deepcopy(review);invalid["new_entities"]["door"]["pins"][0][0]="f99:front"
         with self.assertRaises(ValueError):validate_review(invalid,data,traces)
         invalid=copy.deepcopy(review);invalid["revisit_requests"]=[{"node":"imaginary","reason":"test","evidence_refs":[]}]
+        with self.assertRaises(ValueError):validate_review(invalid,data,traces)
+        with self.assertRaises(ValueError):validate_review(review,data,traces,allowed_refs=[])
+        invalid=copy.deepcopy(review);invalid["relations"]=[{"subject":"room","object":"door","type":"reachable","evidence_refs":["f1:front"]}]
         with self.assertRaises(ValueError):validate_review(invalid,data,traces)
 
     def test_disconnected_graph_is_rejected_even_if_nodes_have_degree(self):

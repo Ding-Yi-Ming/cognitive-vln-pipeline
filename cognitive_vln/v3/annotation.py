@@ -1,0 +1,133 @@
+"""Deterministic spatial annotation and evidence-grounded approach positions.
+
+Room partitions are geometric proposals (not claims of room identity). A semantic
+review may name them, but never modify the observed occupancy or navigation graph.
+"""
+from collections import defaultdict
+from heapq import heappop, heappush
+from math import dist
+import numpy as np
+
+from ..v2.geometry import component_sets
+
+
+def partition_regions(floors, nodes):
+    """Seed clearance basins, then expand along verified cell links only."""
+    regions={}; owner_by_floor={}
+    for f in floors:
+        owners={}; costs={}; queue=[]
+        for part in component_sets(f):
+            cells={tuple(map(int,p)) for p in part}
+            # A wide core on either side of a bottleneck creates separate basins.
+            # Search several clearances; prefer stable, nontrivial cores.
+            choices=[]
+            for threshold in (.30,.40,.50,.60):
+                pending={p for p in cells if f.clearance[p]>=threshold}; cores=[]
+                while pending:
+                    p=min(pending);pending.remove(p);core={p};stack=[p]
+                    while stack:
+                        for q,_ in f.neighbors(stack.pop()):
+                            if q in pending:
+                                pending.remove(q);core.add(q);stack.append(q)
+                    if len(core)*f.cell**2>=.36-1e-9: cores.append(core)
+                if cores: choices.append((threshold,cores))
+            if choices:
+                counts=defaultdict(int)
+                for _,cores in choices: counts[len(cores)]+=1
+                _,cores=max(choices,key=lambda item:(counts[len(item[1])],len(item[1]),-item[0]))
+            else:
+                cores=[{max(cells,key=lambda p:(f.clearance[p],p))}]
+            for core in sorted(cores,key=lambda x:min(x)):
+                rid=f"region_{len(regions):04d}"
+                regions[rid]={"label":"unclassified area","category":"unknown","description":"",
+                    "anchors":[],"nodes":[],"entities":[],"portals":[],"evidence_refs":[],
+                    "floor":f.id,"status":"geometry_only","source":"clearance_basin_partition"}
+                for p in core:
+                    owners[p]=rid;costs[p]=0.;heappush(queue,(0.,rid,p))
+        while queue:
+            cost,rid,p=heappop(queue)
+            if (cost,rid)!=(costs[p],owners[p]): continue
+            for q,w in f.neighbors(p):
+                new=(cost+w,rid)
+                if new<(costs.get(q,float("inf")),owners.get(q,"")):
+                    costs[q],owners[q]=new;heappush(queue,(*new,q))
+        owner_by_floor[f.id]=owners
+        for rid in [r for r in regions if regions[r]["floor"]==f.id]:
+            pts=[p for p,r in owners.items() if r==rid]
+            regions[rid]["area_m2"]=round(len(pts)*f.cell**2,3)
+            regions[rid]["observed_bounds_xz"]=[f.xyz((min(p[0] for p in pts),min(p[1] for p in pts)))[::2],
+                f.xyz((max(p[0] for p in pts),max(p[1] for p in pts)))[::2]]
+    for ident,n in nodes.items():
+        owner=owner_by_floor[n["floor"]].get(tuple(n["cell"]))
+        if owner is None: raise ValueError("geometry node outside verified region partition")
+        n["regions"]=[owner];regions[owner]["nodes"].append(ident)
+    # Small basins without graph nodes cannot be navigation destinations; retain
+    # their cells in the partition and expose them as unrepresented evidence.
+    for r in regions.values():
+        r["anchors"]=sorted(r["nodes"],key=lambda n:(-nodes[n]["clearance_m"],n))[:1]
+    return regions
+
+
+def approach_nodes(nodes, floors, position, view_anchors, limit=1.10):
+    """Select existing, connected landing points, never the occupied object pixel.
+
+    A ray may end on occupied object surfaces, but must not pass through an
+    earlier wall. The approach must share a verified connected floor with an
+    actual view; geometry is not created by a detection.
+    """
+    if position is None or not view_anchors: return []
+    by_floor={f.id:f for f in floors}
+    viewed={nodes[n]["floor"] for n in view_anchors if n in nodes}
+    reachable={n for n in view_anchors if n in nodes};pending=list(reachable)
+    while pending:
+        for edge_id in nodes[pending.pop()]["adjacent"]:
+            end=edge_id.split(">",1)[-1]
+            if end in nodes and end not in reachable:
+                reachable.add(end);pending.append(end)
+    candidates=[]
+    for ident,row in nodes.items():
+        if ident not in reachable or row.get("floor") not in viewed or not row["adjacent"]: continue
+        f=by_floor[row["floor"]];p=row["position"]
+        gap=dist((p[0],p[2]),(position[0],position[2]))
+        if gap>limit or abs(position[1]-p[1])>2.: continue
+        if not f.contains(f.index(p)): continue
+        # Geometry rays exclude the terminal object itself, not intervening walls.
+        # Require observed free/clear cells before the final object support.
+        stop=max(0.,1.-f.cell/max(gap,.001))
+        pts=np.linspace(p,position,max(2,int(gap/(f.cell*.5))+1))
+        checked=[q for q in pts if dist((p[0],p[2]),(q[0],q[2]))<=gap*stop]
+        if any(f.contains(f.index(q),f.occupied) or not f.contains(f.index(q),f.free) for q in checked):
+            continue
+        candidates.append((gap,-row.get("clearance_m",0),ident))
+    # Keep the best anchor and a second distinct approach, not a dense cluster.
+    selected=[]
+    for _,__,ident in sorted(candidates):
+        if not selected or all(dist(nodes[ident]["position"],nodes[n]["position"])>=.55 for n in selected):
+            selected.append(ident)
+        if len(selected)==2: break
+    return selected
+
+
+def bind_automatic_relations(nodes, edges, entities, regions):
+    """Geometry generates regional adjacency; vision may name the portal."""
+    relations={}
+    for e in edges.values():
+        ra=nodes[e["from"]].get("regions",[]);rb=nodes[e["to"]].get("regions",[])
+        if not ra or not rb or ra==rb: continue
+        a,b=sorted((ra[0],rb[0]));key=f"geometry:{a}:{b}"
+        r=relations.setdefault(key,{"subject":a,"type":"connected_passage","object":b,
+            "status":"verified_geometry","edges":[],"evidence_refs":[]})
+        r["edges"].append(f'{e["from"]}>{e["to"]}')
+    for eid,obj in entities.items():
+        if obj.get("threshold") not in nodes: continue
+        n=obj["threshold"];a=nodes[n].get("regions",[])
+        adjacent={nodes[edges[e]["to"]]["regions"][0] for e in nodes[n]["adjacent"]
+                  if nodes[edges[e]["to"]].get("regions")}
+        pairs={tuple(sorted((x,y))) for x in a for y in adjacent if x!=y}
+        if len(pairs)==1:
+            a,b=next(iter(pairs));obj["connections"]=[a,b]
+            for r in (a,b): regions[r]["portals"].append(eid)
+            relations[f"portal:{eid}"]={"subject":a,"type":"connected_by_door","object":b,
+                "via":eid,"status":"verified_geometry_and_visual","evidence_refs":obj["evidence_refs"],
+                "edges":relations.get(f"geometry:{a}:{b}",{}).get("edges",[])}
+    return relations

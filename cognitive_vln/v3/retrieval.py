@@ -123,6 +123,8 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
             row["current_position_observations"]=option["stop_evidence"]
         elif option["kind"]=="replan":
             row["meaning"]="Reject these choices and regenerate alternatives"
+        elif option["kind"]=="scan":
+            row["meaning"]="Rotate in place to inspect a new real camera view for the missing landmark"
         else:
             events=option["evidence"]
             if level=="region_topology":
@@ -156,6 +158,11 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
                              "events":events,"result":row["result"],"target":row["target"],"moved_m":row["moved_m"]})
     now=environment(planner,anchor,point,forward,compact or level=="region_topology")
     now["decision_resolution"]=level
+    if planner.search_state:
+        now["target_search"]=planner.search_state
+        if planner.search_state["state"]=="not_yet_grounded":
+            now["mapped_regions"]=[{"id":rid,"label":r["label"],"category":r["category"],
+                                     "description":r.get("description","")} for rid,r in planner.regions.items() if r["anchors"]]
     if not any(o["kind"] in {"known","local"} for o in candidates):
         now["movement_options"]="No movement is currently verified. REPLAN can request a wider search."
     network=local_map(planner,anchor,point,forward,compact or level=="region_topology")

@@ -34,6 +34,7 @@ class Live:
         self.sim,self.planner,self.cfg=sim,planner,cfg
         self.local=Grid(cfg["mapping"]["cell_m"],cfg["mapping"]["floor_bin_m"],planner.safety)
         self.position=None
+        self.last_views={}
 
     def capture(self,obs,action=None,collided=False):
         position=self.sim.pose()["position"]
@@ -42,13 +43,16 @@ class Live:
         self.position=position
         free,hit=set(),set()
         usable=False
+        self.last_views={}
         for view,item in panorama(obs).items():
             depth=item["depth"]
             if (np.count_nonzero(np.isfinite(depth)&(depth>.04))/depth.size < self.cfg["mapping"]["min_depth_fraction"]
                 or background_fraction(item)>self.cfg["mapping"]["max_background_fraction"]):
                 continue
             usable=True
-            a,b=self.local.observe(depth,self.sim.camera(view),position,self.cfg["mapping"]["max_depth_m"])
+            camera=self.sim.camera(view)
+            self.last_views[view]={"rgb":item["rgb"],"depth":depth,"camera":camera}
+            a,b=self.local.observe(depth,camera,position,self.cfg["mapping"]["max_depth_m"])
             free.update(a)
             hit.update(b)
         self.planner.live_free,self.planner.live_occupied=free-hit,hit

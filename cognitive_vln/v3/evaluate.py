@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 import csv
+from contextlib import ExitStack
 from math import dist
 from pathlib import Path
 from statistics import mean
@@ -113,11 +114,14 @@ def summarize(out, rows):
              "model_calls":len(prompts),"input_tokens_per_model_decision":mean(x["input_tokens"] for x in prompts) if prompts else 0,
              "seconds_per_model_decision":mean(x["seconds"] for x in prompts) if prompts else 0,
              "gpt_calls":sum(r.get("gpt_calls",0) for r in rows),
+             "live_semantic_scans":sum(len(r.get("live_semantics",{}).get("scans",[])) for r in rows),
+             "live_semantic_entities":sum(len(r.get("live_semantics",{}).get("entities",{})) for r in rows),
+             "live_semantic_detector_errors":sum(bool(r.get("live_semantics",{}).get("detector_error")) for r in rows),
              "terminal":dict(Counter(r["terminal"] for r in rows)),
              "resolutions":dict(Counter(d.get("resolution","v2") for r in rows for d in r["decisions"])),
              "replans":sum(d.get("result")=="replan" for r in rows for d in r["decisions"]),
              "execution_failures":dict(Counter(d["result"] for r in rows for d in r["decisions"]
-                                               if d["result"] not in {"arrived","stop","replan","budget"}))}
+                                               if d["result"] not in {"arrived","stop","replan","budget","scanned","target_observed"}))}
     write_json(out/"summary.json",summary)
     csv_rows=[]
     for r in rows:
@@ -149,7 +153,7 @@ def main(argv=None):
     if capture_config["protocol"]!=cfg.get("protocol") or capture_config["sensors"]!=cfg["sensors"]:
         raise ValueError("evaluation must use the capture's declared official sensor profile")
     audit=data.get("exploration_audit") or {}
-    if (not audit.get("ready") or audit.get("reference_used") is not False
+    if (data.get("schema_version")!=4 or not audit.get("ready") or audit.get("reference_used") is not False
             or data["source"].get("uses_reference_geometry") is not False
             or data["source"].get("task_mapping_protocol")!="random_task_semantic_local_then_global"
             or data["source"].get("whole_map_review_mode")!="gpt"
@@ -163,8 +167,20 @@ def main(argv=None):
                                     "v3_high_level_selection":"raw_logit_argmax","geometry_mode":data["settings"]["geometry_mode"]})
     goals={str(r["episode_id"]):r for r in annotation(cfg["annotation"])["episodes"]}
     references=annotation(cfg["reference"])
-    with ModelWorker(cfg["student"]["model_python"],"qwen-rank",cfg["student"]["weights"],root/"worker.log",
-                     timeout=180) as worker, Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=cfg["sensors"]) as sim:
+    with ExitStack() as stack:
+        worker=stack.enter_context(ModelWorker(cfg["student"]["model_python"],"qwen-rank",cfg["student"]["weights"],root/"worker.log",timeout=180))
+        sim=stack.enter_context(Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=cfg["sensors"]))
+        detector=None
+        if cfg.get("live_semantics",{}).get("enabled",True):
+            weights=cfg.get("live_semantics",{}).get("text_prompt_weights") or cfg["mapping"].get("detector_weights")
+            try:
+                if weights and Path(weights).is_file():
+                    detector=stack.enter_context(ModelWorker(cfg["student"]["model_python"],"detector",weights,root/"live-detector.log"))
+                    immutable(root/"live-detector.json", detector.meta)
+                else:
+                    print("Live semantic detector weights unavailable",flush=True)
+            except (OSError, RuntimeError, TimeoutError, ValueError) as error:
+                print(f"Live semantic detector unavailable: {error}",flush=True)
         immutable(root/"model.json", worker.meta)
         for mode in args.modes:
             out=root/mode
@@ -176,7 +192,7 @@ def main(argv=None):
                     if target.is_file():
                         row=read_json(target)
                     else:
-                        run=navigate(sim,task_from(episode),data,floors,cfg,worker,mode)
+                        run=navigate(sim,task_from(episode),data,floors,cfg,worker,mode,detector,out/"live_semantics"/eid)
                         row=per_episode(sim,run,episode,goals,references,cfg)
                         write_json(target,row)
                     rows.append(row)
