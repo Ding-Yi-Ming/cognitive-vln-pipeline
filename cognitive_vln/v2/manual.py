@@ -70,6 +70,7 @@ class Recorder:
         self.post_scope="local_region"
         self.task_boundary=None
         self.survey_history=[]
+        self.route_station_checks=[]
         self.survey_distance=0.
         self.survey_turns=0
         self.fusion=make_fusion(cfg)
@@ -257,10 +258,23 @@ class Recorder:
 
     def remember_view(self,position,camera,depth):
         values=np.asarray(depth)
-        if np.mean(np.isfinite(values)&(values>.04))<self.cfg["mapping"].get("min_depth_fraction",.15):
-            return
-        heading=int(round(self.camera_yaw(camera)/15))%24
-        self.observed_views[(self.grid.key(position),heading)]=list(position)
+        valid=np.isfinite(values)&(values>.04)&(values<self.cfg["mapping"]["max_depth_m"])
+        threshold=self.cfg["mapping"].get("min_depth_fraction",.15)
+        if np.mean(valid)<threshold: return
+        heading=self.camera_yaw(camera)
+        key=self.grid.key(position)
+        self.observed_views[(key,int(round(heading/15))%24)]=list(position)
+        # A real wide-FOV image already observes its side sectors. Do not
+        # waste in-place turns merely to centre a direction already captured
+        # with usable depth. Invalid/dropout strips remain eligible for review.
+        if values.ndim==2 and camera.get("fx",0)>0:
+            width=values.shape[1]
+            for offset in (-30,30):
+                cols=[camera.get("cx",(width-1)/2)-camera["fx"]*np.tan(np.radians(a))
+                      for a in (offset-7.5,offset+7.5)]
+                lo,hi=int(np.floor(min(cols))),int(np.ceil(max(cols)))+1
+                if 0<=lo<hi<=width and np.mean(valid[:,lo:hi])>=threshold:
+                    self.observed_views[(key,int(round((heading+offset)/15))%24)]=list(position)
 
     def already_observed(self,position,heading):
         key=self.grid.key(position); sector=int(round(heading/15))%24
@@ -305,8 +319,9 @@ class Recorder:
         self.post_scope="local_region"
         self.task_boundary=None
         self.survey_history=[]
-        # Check the task start only if it offers useful unseen directions.
-        self.survey_distance=self.cfg["mapping"].get("route_survey",{}).get("interval_m",1.5)
+        self.route_station_checks=[]
+        # Check the start before any translation, and every subsequent position.
+        self.survey_distance=self.cfg["mapping"].get("route_survey",{}).get("interval_m",.25)
         self.survey_turns=0
 
     def survey_plan(self, phase=None):
@@ -335,11 +350,48 @@ class Recorder:
         return bool(self.survey_plan())
 
     def survey_due(self):
-        if self.phase!="TASK" or self.survey_distance<self.cfg["mapping"].get("route_survey",{}).get("interval_m",1.5)-1e-6:
-            return False
-        if self.survey_plan(): return True
-        self.survey_distance=0.  # checked, but no useful new view; pass through
-        return False
+        return self.phase=="TASK" and bool(self.survey_plan())
+
+    def check_route_station(self, obs, task_id, reason):
+        """Fuse current evidence, inspect unseen directions before leaving a pose.
+
+        Every forward action is preceded by a check at its actual pose. A
+        remaining sensor gap is recorded, not declared free; occluded or
+        budget-limited gaps can be revisited in the separate post-task pass.
+        """
+        if self.phase!="TASK": return obs,None
+        step=len(self.sim.steps)-1
+        if self.route_station_checks and self.route_station_checks[-1]["step_index"]==step:
+            return obs,None
+        if not self.frames or self.frames[-1]["episode_id"]!=task_id or self.frames[-1]["pose"]!=self.sim.pose():
+            self.save(obs,task_id,"route_station")
+        survey=None
+        if self.survey_due():
+            obs,survey=self.survey(obs,task_id,reason)
+        pose=self.sim.pose()
+        heading=yaw_from_forward(self.sim.forward())
+        residual=[]
+        for yaw in range(-150,181,30):
+            rays=self.unknown_rays(pose["position"],heading+yaw)
+            if rays:
+                residual.append({"yaw":yaw,"unknown_ray_count":len(rays),
+                                 "view_sampled_or_attempted":self.already_observed(pose["position"],heading+yaw)})
+        threshold=self.cfg["mapping"].get("min_depth_fraction",.15)
+        valid_views=[]
+        for name,item in panorama(obs).items():
+            d=np.asarray(item["depth"])
+            if np.mean(np.isfinite(d)&(d>.04)&(d<self.cfg["mapping"]["max_depth_m"]))>=threshold:
+                valid_views.append(name)
+        remaining=self.survey_plan()
+        # The ray sample is an evidence gap probe, not proof of complete
+        # visibility. Retain unresolved rays even after all useful views.
+        self.route_station_checks.append({"step_index":len(self.sim.steps)-1,
+            "position":pose["position"],"frame":self.frames[-1]["id"],"reason":reason,
+            "captured_views":list(panorama(obs)),"valid_depth_views":valid_views,
+            "residual_unknown_directions":residual,"remaining_survey_yaws":[r["yaw"] for r in remaining],
+            "status":"more_views_available" if remaining else "unresolved_evidence" if residual or len(valid_views)<len(panorama(obs)) else "no_sampled_visible_gap"})
+        self.survey_distance=0.
+        return obs,survey
 
     def survey(self, obs, task_id, reason):
         """Turn only toward evidence gaps, re-plan after each acquired direction, and restore heading."""
@@ -367,6 +419,7 @@ class Recorder:
             self.survey_turns+=2*n
             targets.append(target)
         self.survey_distance=0.
+        if not targets: return obs,None
         row={"reason":reason,"phase":self.phase,"pose":pose,"start_step":start_step,
              "end_step":len(self.sim.steps)-1,"frames":frames,"targets":targets}
         self.survey_history.append(row)
@@ -410,6 +463,7 @@ class Recorder:
 
     def execute(self, angle, count, task_id, obs):
         start = self.sim.pose()["position"]
+        survey_begin=len(self.survey_history)
         forward = self.sim.forward()
         target_direction = heading_vector(yaw_from_forward(forward) + angle)
         turn = signed_turn(forward, target_direction)
@@ -425,6 +479,7 @@ class Recorder:
         advanced = 0
         failure = None
         for _ in range(count):
+            obs,_=self.check_route_station(obs,task_id,"before_forward")
             if len(self.sim.steps)-1>=self.action_limit():
                 failure="action_budget"
                 break
@@ -444,17 +499,16 @@ class Recorder:
                 failure = "collision"
                 self.integrate(obs)
                 self.save(obs,task_id,"collision")
+                obs,_=self.check_route_station(obs,task_id,"after_collision")
                 break
             advanced += 1
             self.grid.traverse(before, after)
             self.integrate(obs)
             self.save(obs, task_id, "forward")
-            if self.survey_due():
-                # Pause a long macro at an on-route observation station; no extra translation.
-                failure="route_survey_checkpoint" if advanced<count else None
-                break
-        # The next decision records the endpoint even when a macro is interrupted.
-        return obs, {"moves": advanced, "failure": failure, "start": start, "end": self.sim.pose()["position"]}
+            obs,_=self.check_route_station(obs,task_id,"after_forward")
+        # Observations never consume a GPT decision or interrupt a safe macro.
+        return obs, {"moves": advanced, "failure": failure, "start": start, "end": self.sim.pose()["position"],
+                     "surveys":self.survey_history[survey_begin:]}
 
 
     def navigate_to(self, target, task_id, obs):
@@ -467,9 +521,10 @@ class Recorder:
         start=self.sim.pose()["position"]
         begin=len(self.sim.steps)-1
         goal=np.asarray(target["position"])
-        moves=0; replans=0; surveys=[]; failures=0; seen=set()
+        moves=0; replans=0; survey_begin=len(self.survey_history); failures=0; seen=set()
         failure=None; arrived=False
         while True:
+            obs,_=self.check_route_station(obs,task_id,"waypoint_route")
             current=np.asarray(self.sim.pose()["position"])
             layers=[candidate_floor(f,self.cfg["mapping"]["robot_clearance_m"])[0]
                     for f in self.fusion.finalize()]
@@ -487,10 +542,6 @@ class Recorder:
                 arrived=True;break
             if len(self.sim.steps)-1>=self.action_limit():
                 failure="action_budget";break
-            if self.survey_due():
-                obs,row=self.survey(obs,task_id,"waypoint_route")
-                surveys.append(row)
-                continue  # update the route using the newly observed evidence
             path=route_points(layers,parents,key);replans+=1
             def permitted(a,b):
                 return not self.hazard_guard(a,b) and safe(self.grid,*self.fresh,a,b)
@@ -517,7 +568,7 @@ class Recorder:
                     "target_id":target["id"],"target_position":goal.tolist(),"target_floor_id":target["floor_id"],
                     "known_path_distance_m":target.get("known_path_distance_m"),
                     "arrived":arrived,"replans":replans,"actions":len(self.sim.steps)-1-begin,
-                    "surveys":surveys}
+                    "surveys":self.survey_history[survey_begin:]}
 
 
 def preview(path, obs, options, position, instruction):
@@ -748,12 +799,16 @@ def collect(args, cfg):
                             phase_terminal="action_budget"
                             break
                         current_survey=pending_survey;pending_survey=None
-                        # During the task, opportunistically observe gaps. After STOP, only
-                        # execute additional actions explicitly chosen by the Teacher.
-                        if phase=="TASK" and rec.survey_due():
-                            obs,current_survey=rec.survey(obs,ident,"new_viewpoint")
                         serial+=1
                         frame=rec.save(obs,ident,"decision")
+                        # Full current-pose evidence BEFORE the task decision;
+                        # residual in-place inspections require no teacher call.
+                        if phase=="TASK":
+                            obs,station_survey=rec.check_route_station(obs,ident,"before_decision")
+                            if station_survey:
+                                current_survey=station_survey
+                                frame=rec.save(obs,ident,"decision_after_survey")
+                        exhausted=len(sim.steps)-1>=rec.action_limit()
                         options={} if exhausted else rec.options()
                         live_audit=None; local_frontiers=[]
                         floors=rec.fusion.finalize()
@@ -828,6 +883,7 @@ def collect(args, cfg):
                                  "current_connected_actionable_frontiers":targets,"survey_turn_actions":rec.survey_turns,
                                  "remaining_action_budget":remaining,"action_budget_exhausted":exhausted,
                                  "distance_since_last_survey_check_m":rec.survey_distance,
+                                 "route_station_check":rec.route_station_checks[-1] if phase=="TASK" and rec.route_station_checks else None,
                                  "sensor_frontier_audit":({k:v for k,v in live_audit.items() if k not in {"observed_evidence_digest","actionable_frontiers"}} if live_audit else None)}
                         images=[image,grid_image]
                         if current_survey:
@@ -902,6 +958,7 @@ def collect(args, cfg):
                         else:
                             obs,motion=rec.execute(choice["yaw"],choice["steps"],ident,obs)
                             note["motion"]=motion
+                            if motion.get("surveys"): pending_survey=motion["surveys"][-1]
                         if choice.get("frontier_id"):
                             motion=note["motion"]
                             outcome=motion.get("failure") or ("arrived" if motion.get("arrived") else "advanced" if motion.get("moves") else "view_inspected")
@@ -926,6 +983,7 @@ def collect(args, cfg):
                                     "actions":len(sim.steps)-1-task_end},
                        "deferred_frontiers":task_deferred,
                        "route_surveys":rec.survey_history,"survey_turn_actions":rec.survey_turns,
+                       "route_station_checks":rec.route_station_checks,
                        "distance_since_last_survey_check_m":rec.survey_distance}
                 trace["global_geometry_decisions"]=sum(d.get("decision_source")=="geometry" for d in decisions)
                 trace["global_gpt_requests"]=global_gpt_requests

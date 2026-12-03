@@ -152,6 +152,19 @@ def validate_task_traces(traces,mapping_task_budget=None):
         if t["episode_id"] in ids or type(boundary)!=int or not 0<=boundary<=final:
             raise ValueError("invalid task boundary or repeated mapping task")
         ids.add(t["episode_id"])
+        if "route_station_checks" in t:
+            checked=set()
+            for row in t["route_station_checks"]:
+                step=row.get("step_index")
+                if (type(step)!=int or not 0<=step<=boundary or step in checked
+                        or row.get("position")!=t["steps"][step]["position"]
+                        or not row.get("frame") or not row.get("captured_views")
+                        or not set(row.get("valid_depth_views",[]))<=set(row["captured_views"])):
+                    raise ValueError("invalid evidence station check")
+                checked.add(step)
+            if any(i-1 not in checked for i in range(1,boundary+1)
+                   if t["steps"][i].get("action")=="move_forward"):
+                raise ValueError("task forward action lacks a preceding evidence station check")
         previous=-1;task=[];post=[]
         for d in t["decisions"]:
             index=d.get("step_index")

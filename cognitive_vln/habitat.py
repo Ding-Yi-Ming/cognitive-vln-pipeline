@@ -92,7 +92,9 @@ class Habitat:
             for name,yaw,pitch,alt,width,rows,source,hf in [
                     *(("range_"+str(i),yaw,22.5,ranges.get("lidar_height_m",.50),96,64,"lidar",90.)
                       for i,yaw in enumerate((0.,90.,180.,270.))),
-                    ("ground_depth",0.,-55.,ranges.get("ground_camera_height_m",.60),128,128,"ground_depth",90.)]:
+                    *(("ground_depth" if i==0 else "ground_depth_"+str(i),
+                       yaw,-55.,ranges.get("ground_camera_height_m",.60),128,128,"ground_depth",90.)
+                      for i,yaw in enumerate((0.,90.,180.,270.) if ranges.get("ground_surround",False) else (0.,)))]:
                 spec=hs.CameraSensorSpec()
                 spec.uuid=name
                 spec.sensor_type=hs.SensorType.DEPTH

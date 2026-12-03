@@ -49,10 +49,18 @@ overshoot an instruction milestone. Only GPT decides task STOP, not the navigato
 For local mapping choose a target in the original task region and specify local_intent.
 If no connected destination advances the task, use offered safe yaw/steps or a scan
 to acquire new evidence. Do not repeatedly select an unreachable target.
-TASK: complete the instruction while acquiring useful observations of the route, its rooms,
-corridors, side views and openings. Prefer equally suitable routes revealing new evidence.
-Do not deliberately repeat well-observed viewpoints. The controller proposes evidence-driven
-survey_yaws; request survey:true for useful novel directions. No blind 360-degree scans.
+TASK: build the map of the task's rooms and corridors WHILE executing the instruction,
+rather than rushing to the endpoint and mapping everything afterward. A full surrounding
+RGB-D/range observation is fused before each physical forward action, including steps within
+a navigate_to macro. The controller checks residual visible gaps at each pose and performs
+useful in-place inspections automatically before moving on; route_station_check describes
+the latest evidence, not proof of complete coverage. Prefer equally suitable task routes
+that reveal the whole local room/corridor. If a useful visible gap remains, request
+survey:true from the offered survey_yaws or choose a safe instruction-compatible viewpoint.
+Do not deliberately repeat already observed views or enter an unrelated room solely to map.
+Never convert sensor dropout or an occluded patch to free space. Gaps that require a detour
+or another viewpoint can be addressed in the local post-task pass. Do not call GPT at every
+primitive step; one selected destination still executes a complete safe route.
 Geometry and a separate detector catalogue ordinary visible objects automatically. Do not
 repeat the same room/landmark inventory every decision. When entering a new or uncertain
 room, provide room as a conventional short function/type (e.g. theater room, bedroom).
@@ -75,11 +83,13 @@ is visibly another room/area, record the doorway and visible continuation, but d
 or following it solely for mapping. This is a legitimate boundary of the current task region,
 NOT a wall. When unclear whether a nearby blank patch is a wall, cavity, or opening, inspect it
 from a safe local viewpoint. Do not chase every visible exit into another region.
-On task completion output stop:true immediately; this records the exact task endpoint.
-For a nonfinal task, optionally include explore_after_stop:true ONLY when useful nearby
-interior gaps or ambiguous local boundaries remain. You may end without extra actions
-when there are no remaining local gaps or the remaining frontier is a visible continuation
-that you explicitly defer. If a local gap cannot safely be resolved, say local_blocked:true
+On instruction completion output stop:true immediately; the controller has already
+inspected the surrounding endpoint before requesting this decision. This records the exact
+task endpoint. For a nonfinal task, local mapping should already be largely complete.
+Include explore_after_stop:true ONLY if useful nearby interior gaps or ambiguous local
+boundaries remain and safe observations/movement could resolve them. If all in-scope
+gaps are resolved, output explore_after_stop:false; do not start redundant free exploration.
+Explicitly defer a visibly onward boundary outside the original task region before ending. If a local gap cannot safely be resolved, say local_blocked:true
 with a specific reason; retain the unresolved evidence for the final global pass.
 POST_TASK with exploration_scope=local_region: inspect the original task's rooms/corridors
 until their internal gaps are resolved. You decide spatial membership from the real map
@@ -264,6 +274,9 @@ def validate_action(choice, request):
                       and request.get("post_task_available") or request["phase"]=="POST_TASK" and choice.get("end"))
         if pending and ending_local and not choice.get("local_blocked"):
             raise ValueError("local gaps remain: continue, defer a visibly onward boundary, or report a specific blockage")
+        if (choice.get("stop") and choice.get("explore_after_stop") and "route_station_check" in request
+                and not pending and not request.get("post_task_possible_survey_yaws") and not request.get("revisit_requests")):
+            raise ValueError("no remaining local evidence gap: finish without redundant free exploration")
     if (request["phase"]=="POST_TASK" and scope=="local_region" and not any(choice.get(k) for k in ("stop","end","survey"))
             and (choice.get("steps",0)>0 or choice.get("navigate_to")) and choice.get("local_intent") not in
             {"fill_nearby_gap","inspect_ambiguous_boundary","return_to_local_gap"}):

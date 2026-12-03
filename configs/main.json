@@ -32,7 +32,7 @@
     "detector_weights": "models/yoloe-11s-seg-pf.pt",
     "safety_margin_m": 0.0,
     "geometry_mode": "sensor_connected",
-    "capture_panoramic": false,
+    "capture_panoramic": true,
     "capture_each_action": true,
     "frontier": {
       "frontier_min_width_m": 0.2,
@@ -40,10 +40,10 @@
     },
     "route_survey": {
       "enabled": true,
-      "interval_m": 1.5,
+      "interval_m": 0.25,
       "candidate_range_m": 3.0,
-      "min_unknown_rays": 2,
-      "max_targets_per_station": 3,
+      "min_unknown_rays": 1,
+      "max_targets_per_station": 11,
       "viewpoint_reuse_m": 0.35,
       "max_turn_fraction": 0.65,
       "reserve_navigation_actions": 64
@@ -55,7 +55,8 @@
     "range_sensor": {
       "enabled": true,
       "lidar_height_m": 0.5,
-      "ground_camera_height_m": 0.6
+      "ground_camera_height_m": 0.6,
+      "ground_surround": true
     },
     "waypoint_navigation": {
       "max_waypoints": 18

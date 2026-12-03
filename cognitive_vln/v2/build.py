@@ -116,6 +116,12 @@ def build(args,cfg):
             elif total>cfg["execution"]["max_actions"]:
                 raise ValueError("task plus local exploration exceeded its action budget")
         for t in traces:
+            for check in t.get("route_station_checks",[]):
+                frame=frames.get(check["frame"])
+                if (not frame or frame["episode_id"]!=t["episode_id"]
+                        or frame["pose"]["position"]!=check["position"]
+                        or set(frame["views"])!=set(check["captured_views"])):
+                    raise ValueError("route evidence station references an unacquired observation")
             for deferred in t.get("deferred_frontiers",[]):
                 ident,view=deferred["evidence_ref"].split(":",1)
                 if ident not in frames or frames[ident]["episode_id"]!=t["episode_id"] or view not in frames[ident]["views"]:

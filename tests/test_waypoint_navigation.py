@@ -38,7 +38,9 @@ class Sim:
         return heading_vector(self.yaw)
 
     def camera(self,view):
+        a=np.radians(self.yaw+{"front":0,"left":90,"back":180,"right":-90}[view])/2
         return {**self.pose(),"position":(self.p+[0,1.25,0]).tolist(),
+                "rotation_xyzw":[0.,float(np.sin(a)),0.,float(np.cos(a))],
                 "width":32,"height":32,"fx":16,"fy":16,"cx":15.5,"cy":15.5}
 
     def step(self,action):
@@ -82,6 +84,10 @@ class WaypointNavigation(unittest.TestCase):
         self.assertGreater(motion["actions"],motion["moves"])
         self.assertEqual(motion["moves"],sum(s.get("action")=="move_forward" for s in rec.sim.steps))
         self.assertEqual(len(rec.frames),len(rec.sim.steps))
+        checked={r["step_index"] for r in rec.route_station_checks}
+        for i,step in enumerate(rec.sim.steps):
+            if step.get("action")=="move_forward": self.assertIn(i-1,checked)
+        self.assertEqual(rec.route_station_checks[-1]["position"],motion["end"])
         for step in rec.sim.steps:
             x,_,z=step["position"]
             self.assertTrue(x<1.0 or z<1.0,step)
@@ -149,6 +155,49 @@ class WaypointNavigation(unittest.TestCase):
         self.assertGreater(first["motion"]["moves"],4)
         self.assertEqual(trace["decisions"][1]["step_index"],first["motion"]["actions"])
         manual.validate_task_traces([trace],1)
+        missing={**trace,"route_station_checks":[]}
+        with self.assertRaises(ValueError): manual.validate_task_traces([missing],1)
+
+    def test_multi_step_motion_inspects_before_each_move_including_endpoint(self):
+        rec=self.recorder([.55,0,2.55],points(0,11,0,30))
+        rec.cfg["mapping"]["route_survey"]["enabled"]=True
+        rec.cfg["mapping"]["route_survey"]["max_targets_per_station"]=1
+        # An unobserved side gap yields an in-place scan. No extra GPT decision.
+        _,motion=rec.execute(0,3,"task",rec.sim.obs)
+        self.assertEqual(motion["moves"],3,motion)
+        self.assertTrue(motion["surveys"],motion)
+        first=next(i for i,s in enumerate(rec.sim.steps) if s.get("action")=="move_forward")
+        self.assertGreater(first,1)
+        checked={r["step_index"]:r for r in rec.route_station_checks}
+        for i,step in enumerate(rec.sim.steps):
+            if step.get("action")=="move_forward":
+                self.assertEqual(checked[i-1]["position"],rec.sim.steps[i-1]["position"])
+        self.assertEqual(rec.route_station_checks[-1]["position"],motion["end"])
+        self.assertTrue(any(r["residual_unknown_directions"] for r in rec.route_station_checks))
+
+    def test_panorama_is_fused_and_avoids_redundant_turns(self):
+        rec=self.recorder([.55,0,2.55],points(0,11,0,30))
+        rec.cfg["mapping"]["route_survey"]["enabled"]=True
+        sim=rec.sim
+        sim.obs["views"]={name:{"rgb":np.zeros((32,32,3),dtype=np.uint8),
+                                 "depth":np.full((32,32),2.)}
+                           for name in ("front","left","back","right")}
+        rec.save(sim.obs,"task","panoramic_station")
+        self.assertEqual(set(rec.frames[-1]["views"]),{"front","left","back","right"})
+        self.assertTrue(all(rec.already_observed(sim.p,yaw) for yaw in range(0,360,15)))
+        self.assertEqual(rec.survey_plan(),[])
+        _,survey=rec.check_route_station(sim.obs,"task","before_forward")
+        self.assertIsNone(survey)
+        self.assertEqual(set(rec.route_station_checks[-1]["valid_depth_views"]),set(sim.obs["views"]))
+        self.assertEqual(len(sim.steps),1)
+
+    def test_no_local_free_exploration_when_all_gaps_resolved(self):
+        request={"phase":"TASK","exploration_scope":"local_region","views":["front"],
+                 "frontier_catalog":[],"local_frontier_candidates":[],"post_task_available":True,
+                 "post_task_possible_survey_yaws":[],"route_station_check":{"status":"no_sampled_visible_gap"}}
+        with self.assertRaises(ValueError):
+            validate_action({"stop":True,"explore_after_stop":True},request)
+        self.assertTrue(validate_action({"stop":True,"explore_after_stop":False},request)["stop"])
 
     def test_gpt_and_automatic_choice_use_offered_connected_ids_in_all_phases(self):
         rec=self.recorder([.55,0,2.55],points(0,11,0,30))
