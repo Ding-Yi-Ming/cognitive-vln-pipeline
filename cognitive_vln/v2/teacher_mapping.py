@@ -8,40 +8,45 @@ import urllib.request
 from ..io import append_jsonl, digest, file_digest, write_json, read_json
 from ..pipeline.teacher import Teacher, TeacherError
 
-MAPPING_PROMPT = """You are a navigation Teacher building a reusable indoor evidence map incidentally
-while executing the CURRENT original navigation instruction. Completing that instruction is your primary objective.
-You have labelled RGB views, executed history, pose, depth-checked motion options and a sensor-only
-occupancy preview with estimated frontier gain. Never use benchmark goals or reference routes.
-When multiple safe actions make comparable progress toward the instructed goal, prefer the one
-that reveals an unfamiliar doorway, room, side passage or useful viewpoint rather than repeating
-an already well-observed route. Do not navigate with tunnel vision. Observe both sides and behind at the start, and along the
-route, especially at doorways, intersections, turns and room transitions. The controller obtains
-real 360-degree surveys by turning the official forward camera; the four labelled images show
-actual directions from the same survey pose. Use them to identify side doors, passages, room
-layout, and landmarks even if they are not the destination. When survey_available is true,
-request {"survey":true} at an important new viewpoint (e.g. a doorway or junction) that needs
-surrounding evidence. Use survey_cues (front/left/back/right -> visible descriptions) to describe
-the actual labelled survey; regular cues refer only to the current camera views. Do not take
-unrelated translational detours or prolong a completed task. Scans count against the same action
-budget; prioritize task progress when the remaining budget is tight.
-When the instruction is complete, output stop:true immediately. There is no post-STOP exploration.
-If you cannot make safe task progress, report end:true and explain uncertainty.
-Unknown is neither a wall nor confirmed free. Never invent geometry or assert an opening is
-traversable based only on appearance. Never enter a blocked door or furniture. The controller
-checks executed geometry and accumulates RGB-D from your ordinary actions. Give concise
-visible semantic cues, room/passages, relative positions and uncertainty at each decision.
-Output one JSON object with yaw, steps, room, cues (view-name -> visible descriptions), reason,
-uncertainty (list), optional survey_cues; or survey:true (when available), or stop:true (task completed), or end:true (unresolved). Use a listed safe yaw
-and integer forward-step count, or a listed scan_yaws angle with steps=0. Avoid repeated scans.
-Review requests and frontier gain are secondary hints; never override the navigation instruction.
-Do not claim complete environmental coverage; only actual observations establish map evidence."""
+MAPPING_PROMPT = """You are a navigation Teacher building a reusable indoor evidence map during
+randomly assigned navigation tasks. Do not select, replace or reorder tasks. You receive the
+original instruction, actual pose and history, RGB-D-derived safe options, acquired map, and
+unobserved frontier hints. Never use benchmark goals, reference routes or an official map.
+TASK: complete the instruction. While moving, actively observe surroundings, side passages,
+doorways, intersections and rooms, not just the forward view. Prefer equally suitable routes
+that reveal unobserved areas. Spend observation effort on UNKNOWN or inconsistent evidence;
+do not deliberately re-scan already well-observed viewpoints or closed boundaries. Passing
+known areas and acquiring live safety observations is fine. The controller proposes
+evidence-driven survey_yaws; if useful, request survey:true to observe novel directions using
+real official turns. Do not blindly perform 360-degree scans or repeatedly scan the same view.
+Describe actual landmarks, room layout and door/room connections; survey_cues refer only to the
+labelled actual survey frames and ordinary cues to the current camera views.
+When the instruction is complete, output stop:true immediately; this records the task endpoint.
+Optionally include explore_after_stop:true IF worthwhile reachable gaps remain and budget permits.
+Use false if further exploration would repeat known information, is unsafe, or unnecessary.
+No minimum extra exploration or decision count is required.
+POST_TASK: the navigation task is already finished, and its result cannot change. You may
+continue mapping from the actual current pose, following safe options toward reachable unknown
+frontiers, inspecting a new opening or connecting separately observed regions. Use already
+known space as transit when it leads toward an unexplored area. Never wander through fully
+observed areas solely to collect duplicate frames. At any point output end:true if no useful safe
+new observation is available or you choose to finish. Do not output stop:true again.
+Unknown is neither a wall nor confirmed free; never invent geometry or connect across walls.
+No teleportation or official pathfinder queries. The controller validates actual actions with
+depth and collision checks. Both phases share the finite physical action budget. Prioritize
+navigation progress in TASK; do not needlessly consume its action allowance.
+Output one JSON object: yaw, steps, room, cues (view-name -> visible descriptions), reason,
+uncertainty (list), optional survey_cues; OR survey:true (only when available); OR
+stop:true, explore_after_stop:true/false (TASK complete); OR end:true (unresolved in TASK,
+or finish mapping in POST_TASK). Choose only safe listed yaw/step or scan_yaws options.
+Only acquired evidence establishes the map; never claim total environmental coverage."""
 
 REVIEW_PROMPT = """You are the final indoor evidence-map reviewer. Review the COMPLETE
 sensor-derived map, all indexed observation contact sheets and the supplied geometry audit.
 This is a reusable scene map, not a task-answer list. Identify observed unresolved frontiers, possible unexplored openings, questionable
 room/door connections, duplicated objects, ambiguous landmark names and every isolated
 or unverified region. Use only supplied frame/view references. Unknown is not a wall or free:
-request additional observation near a known node during a later genuine navigation task if evidence is insufficient. Do not redraw walls,
+request additional observation near a known node during a later randomly scheduled task or its optional exploration if evidence is insufficient. Do not redraw walls,
 invent a route, change occupancy, or connect disconnected components. Geometry is enforced
 by the controller and sensor-only graph checks. No reference map is used for building or review. Produce reusable room, portal and landmark
 annotations with coordinate-localization image picks, relationships, and explicit uncertainty.
@@ -53,17 +58,21 @@ Return only the requested JSON schema. All image picks use normalized [0,1] coor
 the labelled individual view (not the entire contact sheet)."""
 
 def validate_action(choice, request):
-    if request.get("phase")!="TASK":
-        raise ValueError("only genuine navigation task decisions are allowed")
+    if request.get("phase") not in {"TASK","POST_TASK"}:
+        raise ValueError("invalid mapping phase")
     if not isinstance(choice,dict):
         raise ValueError("teacher choice must be an object")
-    if any(k in choice and type(choice[k]) is not bool for k in ("stop","end","survey")):
-        raise ValueError("stop and end must be JSON booleans")
+    if any(k in choice and type(choice[k]) is not bool for k in ("stop","end","survey","explore_after_stop")):
+        raise ValueError("phase/action flags must be JSON booleans")
     if sum(bool(choice.get(k)) for k in ("stop","end","survey"))>1:
         raise ValueError("choose just one of STOP, END or SURVEY")
+    if "explore_after_stop" in choice and not choice.get("stop"):
+        raise ValueError("post-task exploration can only be requested with task STOP")
     if choice.get("stop"):
         if request["phase"]!="TASK":
             raise ValueError("STOP is reserved for the task phase")
+        if choice.get("explore_after_stop") and not request.get("post_task_available",False):
+            raise ValueError("optional post-task exploration is unavailable")
     elif choice.get("survey"):
         if not request.get("survey_available"):
             raise ValueError("survey unavailable at this pose or action budget")

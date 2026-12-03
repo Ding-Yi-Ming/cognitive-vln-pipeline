@@ -12,7 +12,7 @@ from cognitive_vln.v2 import manual
 from cognitive_vln.habitat import heading_vector
 from pathlib import Path
 from cognitive_vln.pipeline.cli import select
-from cognitive_vln.v2.task_selection import choose_mapping_task
+from cognitive_vln.v2.task_selection import next_random_task
 
 from cognitive_vln.io import read_json
 from cognitive_vln.pipeline.world import Grid
@@ -96,14 +96,21 @@ class MappingQuality(unittest.TestCase):
         a=monitor.observe([source()],[.25,0,.35],[self.task(0)])
         self.assertTrue(a["ready"])
         self.assertGreater(a["new_observed_cells"],10)
-        self.assertEqual(a["completion_claim"],"task_boundary_sensor_evidence_only")
+        self.assertEqual(a["completion_claim"],"random_task_sensor_evidence_only")
         self.assertIsNone(a["true_coverage"])
         self.assertFalse(a["reference_used"])
         # A genuine visited island cannot be hidden simply by excluding it from the graph.
         b=monitor.observe([source(visited_island=True)],[.25,0,.35],[self.task(0),self.task(1)])
         self.assertFalse(b["ready"]);self.assertGreater(b["unattached_visited_cells"],0)
 
-    def test_post_stop_exploration_is_rejected(self):
+    def test_an_isolated_start_without_depth_evidence_is_not_a_complete_map(self):
+        fusion=Fusion(.1,.1,0.)
+        fusion.visit([.25,0,.35])
+        a=TaskMapMonitor({"robot_clearance_m":.1}).observe(fusion.finalize(),[.25,0,.35],[self.task(0)])
+        self.assertFalse(a["ready"])
+        self.assertEqual(a["observed_free_beyond_path_cells"],0)
+
+    def test_unrequested_post_stop_exploration_is_rejected(self):
         t=self.task(0)
         validate_task_traces([t])
         for invalid in ("phase","extra_step","extra_decision"):
@@ -113,16 +120,29 @@ class MappingQuality(unittest.TestCase):
             else: bad["decisions"].append({"phase":"TASK","choice":{"yaw":0,"steps":1},"motion":{}})
             with self.assertRaises(ValueError): validate_task_traces([bad])
 
-    def test_task_selection_uses_unseen_tasks_and_observed_frontiers(self):
+    def test_explicit_post_task_does_not_change_task_endpoint(self):
+        t=self.task(0)
+        t["decisions"][0]["choice"]["explore_after_stop"]=True
+        t["decisions"]+=[{"phase":"POST_TASK","step_index":0,"choice":{"yaw":0,"steps":1},"motion":{"moves":1}},
+                        {"phase":"POST_TASK","step_index":1,"choice":{"end":True}}]
+        t["steps"].append({"position":[.25,0,.10],"action":"move_forward","collided":False})
+        t["post_task"]={"requested":True,"termination":"teacher_end","actions":1}
+        validate_task_traces([t])
+        self.assertEqual(len(t["steps"][:t["task_end_step"]+1]),1)
+        bad=copy.deepcopy(t);bad["decisions"][0]["choice"]["explore_after_stop"]=False
+        with self.assertRaises(ValueError): validate_task_traces([bad])
+        bad=copy.deepcopy(t);bad["decisions"][-1]["choice"]={"stop":True}
+        with self.assertRaises(ValueError): validate_task_traces([bad])
+
+    def test_tasks_follow_fixed_random_order_not_coverage(self):
         pool=[{"id":"0","start":[.25,0,.35],"instruction":"walk through the hall"},
               {"id":"1","start":[5,0,.35],"instruction":"walk through the kitchen"},
               {"id":"2","start":[-5,0,.35],"instruction":"walk through the hall"}]
-        self.assertEqual(choose_mapping_task(pool,[])[0]["id"],"0")
-        chosen,ranking=choose_mapping_task(pool,[self.task(0)],{"actionable_frontiers":[{"approach_position":[5,0,.35]}]})
-        self.assertEqual(chosen["id"],"1")
-        self.assertNotIn("0",[r["id"] for r in ranking])
+        self.assertEqual(next_random_task(pool,[])["id"],"0")
+        self.assertEqual(next_random_task(pool,[self.task(0)])["id"],"1")
+        with self.assertRaises(ValueError): next_random_task(pool,[self.task(2)])
 
-    def test_expanded_pool_preserves_exact_held_out_tasks(self):
+    def test_fixed_random_pool_has_only_requested_tasks_and_preserves_holdout(self):
         cfg=read_json("configs/v3-r2r-official.json")
         with tempfile.TemporaryDirectory() as folder:
             cfg["annotation"]=str(Path(folder)/"tasks.json.gz")
@@ -131,11 +151,15 @@ class MappingQuality(unittest.TestCase):
                        "instruction":{"instruction_text":"walk to the next room"},
                        "goals":[{"position":[999,0,999]}]} for i in range(60) for j in range(2)]
             with gzip.open(cfg["annotation"],"wt") as f: json.dump({"episodes":episodes},f)
-            old=copy.deepcopy(cfg);old["mapping"].pop("candidate_pool_size")
-            baseline=select(old);new=select(cfg)
-            self.assertEqual(baseline["evaluation"],new["evaluation"])
-            self.assertEqual(baseline["mapping"],new["mapping"][:5])
-            self.assertEqual(len(new["mapping"]),15)
+            # Independent reconstruction of the original random sample.
+            import random
+            rng=random.Random(cfg["seed"]);ids=sorted(str(i) for i in range(60));rng.shuffle(ids)
+            groups={str(i):[r for r in episodes if r["trajectory_id"]==str(i)] for i in range(60)}
+            expected=[str(rng.choice(sorted(groups[i],key=lambda r:str(r["episode_id"])))["episode_id"]) for i in ids[:25]]
+            new=select(cfg)
+            self.assertEqual([r["id"] for r in new["mapping"]+new["evaluation"]],expected)
+            self.assertEqual(len(new["mapping"]),5)
+            self.assertEqual(len(new["evaluation"]),20)
             self.assertFalse({r["trajectory_id"] for r in new["mapping"]}&{r["trajectory_id"] for r in new["evaluation"]})
             self.assertTrue(all("goals" not in r for r in new["mapping"]))
 
@@ -182,7 +206,10 @@ class MappingQuality(unittest.TestCase):
                        {"yaw":0,"steps":1,"cues":{"back":["invisible landmark"]}}):
             with self.assertRaises(ValueError): validate_action(choice,request)
 
-        with self.assertRaises(ValueError): validate_action({"stop":True},{**request,"phase":"EXPLORE"})
+        with self.assertRaises(ValueError): validate_action({"stop":True},{**request,"phase":"POST_TASK"})
+        self.assertEqual(validate_action({"end":True},{**request,"phase":"POST_TASK"}),{"end":True})
+        with self.assertRaises(ValueError): validate_action({"stop":True,"explore_after_stop":True},request)
+        self.assertEqual(validate_action({"stop":True,"explore_after_stop":True},{**request,"post_task_available":True})["explore_after_stop"],True)
 
     def test_survey_cues_are_bound_to_real_direction_frames(self):
         request={"phase":"TASK","views":["front"],"scan_yaws":[],"max_forward_steps_by_yaw":{},
@@ -193,10 +220,8 @@ class MappingQuality(unittest.TestCase):
         with self.assertRaises(ValueError): validate_action({"stop":True,"survey_cues":{"right":["door"]}},request)
         with self.assertRaises(ValueError): validate_action({"stop":True,"survey":True},request)
 
-    def test_collector_surveys_real_directions_during_task_and_stops(self):
-        # Simulator stub: actual actions and camera poses recorded; no real scene or GPT required.
-        cfg=read_json("configs/v3-r2r-official.json")
-        cfg["mapping_tasks"]=1
+    @staticmethod
+    def fake_sim():
         obs={"rgb":np.zeros((32,32,3),dtype=np.uint8),"depth":np.zeros((32,32),dtype=float)}
         class Sim:
             def __enter__(self): return self
@@ -215,30 +240,66 @@ class MappingQuality(unittest.TestCase):
                 elif action=="turn_right": self.yaw-=15
                 else: self.p+=self.forward()*.25
                 self.steps.append({**self.pose(),"action":action,"collided":False});return obs
-        sim=Sim();calls=[]
-        class GPT:
-            def __init__(self,*a): pass
-            def json_request(self,system,request,images):
-                calls.append(request)
-                self.assert_surroundings(request,images)
-                return {"yaw":0,"steps":6} if len(calls)==1 else {"stop":True,"survey_cues":{"back":["hall"]}}
-            @staticmethod
-            def assert_surroundings(request,images):
-                assert set(request["route_survey"]["frames"])=={"front","left","back","right"} and len(images)==3
-        task={"id":"0","start":[.25,0,.35],"rotation":[0,0,0,1],"instruction":"Go forward."}
-        with tempfile.TemporaryDirectory() as folder, patch.object(manual,"Habitat",return_value=sim),              patch.object(manual,"scene",return_value=SimpleNamespace(path="test",identity=lambda:{"scene":"test"})),              patch.object(manual,"select",return_value={"mapping":[task],"evaluation":[]}),              patch.object(manual,"MappingTeacher",GPT),patch.object(manual,"safe",return_value=True):
-            args=SimpleNamespace(output=folder,resume=False,revisit=None,teacher="gpt",teacher_max_calls=None,max_decisions=5)
-            manual.collect(args,cfg)
-            trace=manual.read_traces(Path(folder)/"teacher_trajectories.jsonl")[0]
-            self.assertEqual(len(calls),2)
-            self.assertEqual(trace["terminal"],"teacher_stop")
-            self.assertEqual(trace["survey_turn_actions"],48)
-            self.assertEqual([s["action"] for s in sim.steps[1:]],["turn_left"]*24+["move_forward"]*6+["turn_left"]*24)
-            self.assertEqual(trace["task_end_step"],54)
-            self.assertEqual(trace["decisions"][-1]["step_index"],54)
-            self.assertEqual(len(trace["route_surveys"]),2)
-            self.assertAlmostEqual(float(np.linalg.norm(sim.p-np.asarray(task["start"]))),1.5)
-            validate_task_traces([trace])
+        return Sim()
+
+    def test_survey_skips_enclosed_observed_room_and_reuses_views_across_tasks(self):
+        cfg=read_json("configs/v3-r2r-official.json");sim=self.fake_sim()
+        pos=[.05,0,.05];sim.reset(pos,[0,0,0,1])
+        with tempfile.TemporaryDirectory() as folder:
+            rec=manual.Recorder(Path(folder),sim,cfg)
+            for x in range(-10,11):
+                for z in range(-10,11):
+                    rec.grid.cells[(x,0,z)]=2 if abs(x)==10 or abs(z)==10 else -2
+            rec.begin_task()
+            # Unknown beyond the observed closed wall is not a reason to scan.
+            self.assertEqual(rec.survey_plan(),[])
+            self.assertFalse(rec.survey_due())
+            # Opening in one wall -> unseen directions, but not all around.
+            for z in range(-5,6): rec.grid.cells.pop((-10,0,z),None)
+            plan=rec.survey_plan();self.assertTrue(plan)
+            self.assertTrue(all(r["yaw"]>0 for r in plan))
+            # Acquired directional view is remembered across a task reset.
+            yaw=plan[0]["yaw"];angle=np.radians(yaw)/2
+            rec.remember_view(pos,{"rotation_xyzw":[0.,float(np.sin(angle)),0.,float(np.cos(angle))]},np.ones((8,8)))
+            rec.begin_task()
+            self.assertTrue(rec.already_observed(pos,yaw))
+            self.assertNotIn(yaw,[r["yaw"] for r in rec.survey_plan()])
+
+    def test_collector_optional_exploration_only_after_explicit_stop(self):
+        for explore in (False,True):
+            with self.subTest(explore=explore):
+                cfg=read_json("configs/v3-r2r-official.json");cfg["mapping_tasks"]=1
+                cfg["mapping"]["route_survey"]["max_targets_per_station"]=1
+                sim=self.fake_sim();calls=[]
+                class GPT:
+                    def __init__(self,*a): pass
+                    def json_request(self,system,request,images):
+                        calls.append(request)
+                        if len(calls)==1:
+                            assert request["phase"]=="TASK" and request["route_survey"] and len(images)==3
+                            return {"stop":True,"explore_after_stop":explore}
+                        assert request["phase"]=="POST_TASK" and request["task_completed"]
+                        return {"yaw":0,"steps":1} if len(calls)==2 else {"end":True}
+                task={"id":"0","start":[.25,0,.35],"rotation":[0,0,0,1],"instruction":"Go forward."}
+                with tempfile.TemporaryDirectory() as folder, patch.object(manual,"Habitat",return_value=sim), patch.object(manual,"scene",return_value=SimpleNamespace(path="test",identity=lambda:{"scene":"test"})), patch.object(manual,"select",return_value={"mapping":[task],"evaluation":[]}), patch.object(manual,"MappingTeacher",GPT), patch.object(manual,"safe",return_value=True):
+                    args=SimpleNamespace(output=folder,resume=False,revisit=None,teacher="gpt",teacher_max_calls=None,max_decisions=5)
+                    manual.collect(args,cfg)
+                    t=manual.read_traces(Path(folder)/"teacher_trajectories.jsonl")[0]
+                    self.assertEqual(len(calls),3 if explore else 1)
+                    self.assertEqual(t["terminal"],"teacher_stop")
+                    self.assertEqual(t["post_task"]["actions"],1 if explore else 0)
+                    self.assertEqual(t["task_end_step"],t["decisions"][0]["step_index"])
+                    self.assertEqual(t["task_end_step"],t["survey_turn_actions"])
+                    self.assertLess(t["survey_turn_actions"],24)
+                    self.assertEqual(len(t["route_surveys"]),1)
+                    self.assertEqual(sum(s.get("action")=="move_forward" for s in t["steps"]),int(explore))
+                    self.assertAlmostEqual(float(np.linalg.norm(sim.p-np.asarray(task["start"]))),.25*int(explore))
+                    validate_task_traces([t])
+                    restored=manual.Recorder(Path(folder),sim,cfg)
+                    manual.restore(restored)
+                    survey=t["route_surveys"][0]
+                    target=survey["targets"][0]
+                    self.assertTrue(restored.already_observed(survey["pose"]["position"],target["yaw"]))
 
     def test_review_cannot_invent_evidence_or_nodes(self):
         data={"source":{"scene":"scene"},"frames":{"f1":{"views":{"front":{}}}},

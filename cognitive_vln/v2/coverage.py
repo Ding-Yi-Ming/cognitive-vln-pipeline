@@ -96,6 +96,7 @@ def connected_floor(source,start,*,radius,frontier_min_width_m=.2,frontier_appro
               for mask,kind in ((source.free,"free"),(source.occupied,"occupied")) for x,z in np.argwhere(mask)}
     audit={"geometry_mode":"sensor_connected","true_coverage":None,
            "reference_used":False,"known_free_cells":int(source.free.sum()),"known_occupied_cells":int(source.occupied.sum()),
+           "observed_free_beyond_path_cells":int((source.free&~walk).sum()),
            "active_cells":int(nav.sum()),"components":int(bool(nav.any())),
            "unattached_candidate_cells":int((candidates&~nav).sum()),
            "unattached_observed_components":len(parts)-int(active is not None),
@@ -108,33 +109,67 @@ def connected_floor(source,start,*,radius,frontier_min_width_m=.2,frontier_appro
 
 
 def validate_task_traces(traces):
-    """A task ends at STOP/end/budget, never at the end of a second exploration phase."""
+    """Preserve genuine random task endpoints; only explicit opt-in permits post-task actions."""
     ids=set()
     for t in traces:
-        if t["episode_id"] in ids or not t["steps"] or t.get("task_end_step")!=len(t["steps"])-1:
+        final=len(t["steps"])-1;boundary=t.get("task_end_step")
+        if t["episode_id"] in ids or type(boundary)!=int or not 0<=boundary<=final:
             raise ValueError("invalid task boundary or repeated mapping task")
         ids.add(t["episode_id"])
-        previous=-1
-        for i,d in enumerate(t["decisions"]):
+        previous=-1;task=[];post=[]
+        for d in t["decisions"]:
             index=d.get("step_index")
-            if type(index)!=int or not previous<=index<=t["task_end_step"]:
+            if type(index)!=int or not previous<=index<=final:
                 raise ValueError("invalid decision action index")
             previous=index
-            if d.get("phase")!="TASK":
-                raise ValueError("standalone exploration is not part of task-driven mapping")
-            if d["choice"].get("stop") or d["choice"].get("end"):
-                if i!=len(t["decisions"])-1 or "motion" in d or index!=t["task_end_step"]:
-                    raise ValueError("motion after terminal task decision")
-        for survey in t.get("route_surveys",[]):
-            a,b=survey["start_step"],survey["end_step"]
-            if not 0<=a<b<=t["task_end_step"] or b-a!=24 or set(survey["frames"])!={"front","left","back","right"}:
-                raise ValueError("invalid route survey action interval or frame bindings")
-            if any(step.get("action")!="turn_left" or np.linalg.norm(np.subtract(step["position"],t["steps"][a]["position"]))>.001
-                   for step in t["steps"][a+1:b+1]):
-                raise ValueError("route survey must consist of actual in-place official turns")
-        stopped=bool(t["decisions"] and t["decisions"][-1]["choice"].get("stop"))
+            phase=d.get("phase")
+            if phase=="TASK" and not post and index<=boundary:
+                task.append(d)
+            elif phase=="POST_TASK" and index>=boundary:
+                post.append(d)
+            else:
+                raise ValueError("invalid task/post-task phase ordering")
+        for rows,endpoint in ((task,boundary),(post,final)):
+            for i,d in enumerate(rows):
+                if d["choice"].get("stop") or d["choice"].get("end"):
+                    if i!=len(rows)-1 or "motion" in d or d["step_index"]!=endpoint:
+                        raise ValueError("motion after terminal phase decision")
+        stopped=bool(task and task[-1]["choice"].get("stop"))
         if stopped!=(t["terminal"]=="teacher_stop"):
             raise ValueError("task stop decision and terminal disagree")
+        request=bool(stopped and task[-1]["choice"].get("explore_after_stop"))
+        meta=t.get("post_task",{"requested":False,"termination":None,"actions":0})
+        if meta.get("requested")!=request or meta.get("actions")!=final-boundary:
+            raise ValueError("post-task metadata disagrees with task STOP")
+        if (post or final>boundary) and not request:
+            raise ValueError("post-task exploration requires explicit opt-in at STOP")
+        if any(d["choice"].get("stop") for d in post):
+            raise ValueError("optional exploration may not change the recorded task result")
+        if final>boundary and not any("motion" in d and d["step_index"]<final for d in post):
+            raise ValueError("unlogged post-task movement")
+        for survey in t.get("route_surveys",[]):
+            a,b=survey["start_step"],survey["end_step"]
+            targets=survey.get("targets",[])
+            expected=["front"]+[f'yaw_{r["yaw"]:+d}' for r in targets]
+            if (not 0<=a<b<=final or not targets or len(expected)!=len(set(expected))
+                    or set(survey["frames"])!=set(expected)):
+                raise ValueError("invalid route survey interval or frame bindings")
+            if ((survey.get("phase")=="TASK" and b>boundary) or
+                (survey.get("phase")=="POST_TASK" and (not request or a<boundary)) or
+                survey.get("phase") not in {"TASK","POST_TASK"}):
+                raise ValueError("survey crosses task boundary")
+            expected_actions=[]
+            for target in targets:
+                yaw=target["yaw"]
+                if type(yaw)!=int or yaw==0 or abs(yaw)>180 or yaw%15:
+                    raise ValueError("invalid survey yaw")
+                n=abs(yaw)//15
+                expected_actions+=["turn_left" if yaw>0 else "turn_right"]*n
+                expected_actions+=["turn_right" if yaw>0 else "turn_left"]*n
+            actual=t["steps"][a+1:b+1]
+            if ([step.get("action") for step in actual]!=expected_actions or
+                    any(np.linalg.norm(np.subtract(step["position"],t["steps"][a]["position"]))>.001 for step in actual)):
+                raise ValueError("survey must consist of actual in-place official turns")
 
 
 def completion_status(audit,history,traces):
@@ -147,12 +182,15 @@ def completion_status(audit,history,traces):
     if not any(t["terminal"]=="teacher_stop" for t in traces):
         reasons.append("no task ended with teacher STOP")
     if audit["components"]!=1: reasons.append("missing start-connected component")
+    if not audit["observed_free_beyond_path_cells"]:
+        reasons.append("no observed free space beyond the walked trajectory")
     if audit["unattached_visited_cells"]: reasons.append("visited locations still not connected")
     if audit["actionable_frontier_groups"]: reasons.append("unresolved actionable frontiers")
     if not current: reasons.append("missing current task-boundary evidence check")
     return {"ready":not reasons,"stop_reasons":reasons,"tasks_executed":len(traces),
             "tasks_teacher_stopped":sum(t["terminal"]=="teacher_stop" for t in traces),
-            "completion_claim":"task_boundary_sensor_evidence_only"}
+            "optional_exploration_actions":sum(t.get("post_task",{}).get("actions",0) for t in traces),
+            "completion_claim":"random_task_sensor_evidence_only"}
 
 
 def assess(floors,start,mapping):

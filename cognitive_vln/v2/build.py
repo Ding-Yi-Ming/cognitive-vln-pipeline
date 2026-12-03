@@ -15,6 +15,7 @@ from ..pipeline.world import World
 from ..worker import ModelWorker
 from .geometry import Floor, Fusion, component_sets, geometry
 from .coverage import assert_connected_graph, assess, completion_status, validate_task_traces
+from .task_selection import next_random_task
 from .semantic import bind, decision_graph
 
 
@@ -103,19 +104,24 @@ def build(args,cfg):
             raise ValueError("reference-assisted geometry is forbidden; use sensor_connected")
         if mode=="sensor_connected" and (args.legacy or meta.get("uses_reference_geometry") is not False
                                          or meta.get("mapping_geometry_validation")!="sensor_connected"
-                                         or meta.get("task_mapping_protocol")!="task_driven"):
+                                         or meta.get("task_mapping_protocol")!="random_task_adaptive"):
             raise ValueError("sensor-connected export requires a new reference-free capture")
         if mode=="sensor_connected":
             validate_task_traces(traces)
+            if any(len(t["steps"])-1>cfg["execution"]["max_actions"] for t in traces):
+                raise ValueError("task plus optional exploration exceeds the captured action budget")
             for t in traces:
                 for survey in t.get("route_surveys",[]):
                     for ident in survey["frames"].values():
                         if ident not in frames or frames[ident]["episode_id"]!=t["episode_id"] or "front" not in frames[ident]["views"]:
                             raise ValueError("survey references an unacquired frame")
             split=read_json(capture/"split.json")
+            if len(split["mapping"])!=cfg["mapping_tasks"] or len(split["evaluation"])!=cfg["evaluation_tasks"]:
+                raise ValueError("fixed random mapping/evaluation manifest count mismatch")
+            next_random_task(split["mapping"],traces)
             executed={t["episode_id"] for t in traces}
             if not executed<={r["id"] for r in split["mapping"]} or executed&{r["id"] for r in split["evaluation"]}:
-                raise ValueError("mapping tasks outside the disjoint reserved task pool")
+                raise ValueError("mapping tasks outside the fixed disjoint random manifest")
         fusion=Fusion(mapping["cell_m"],cfg["sensors"]["radius_m"],mapping["safety_margin_m"],mapping["max_depth_m"])
         semantic=World(meta["scene"],mapping,cfg["sensors"])
         detector=None

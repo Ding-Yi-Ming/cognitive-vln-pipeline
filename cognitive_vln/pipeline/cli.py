@@ -55,16 +55,10 @@ def select(cfg):
         return result
 
     n = cfg["mapping_tasks"]
-    mapping_rows=manifest(ids[:n])
-    evaluation_rows=manifest(ids[n:count])
-    pool_size=max(n,cfg["mapping"].get("candidate_pool_size",n))
-    # Reserve extra mapping candidates only AFTER the unchanged held-out selection.
-    mapping_rows+=manifest(ids[count:count+pool_size-n])
     return {"dataset": "R2R-CE-v1-3", "split": cfg["dataset_split"], "seed": cfg["seed"], "scene": cfg["scene"],
             "available_route_groups": len(groups), "annotation_sha256": file_digest(cfg["annotation"]),
-            "selection": "shuffle distinct official trajectory IDs without consulting goals or references",
-            "mapping": mapping_rows, "evaluation": evaluation_rows,
-            **({"mapping_execution_budget":n} if pool_size>n else {})}
+            "selection": "fixed random shuffle of distinct official trajectory IDs; never adapt tasks to the map",
+            "mapping": manifest(ids[:n]), "evaluation": manifest(ids[n:count])}
 
 
 def runtime():

@@ -347,8 +347,8 @@ def main():
     if verified:
         if (old["exploration_audit"].get("reference_used") is not False
                 or old["source"].get("uses_reference_geometry") is not False
-                or old["source"].get("task_mapping_protocol")!="task_driven"
-                or old["exploration_audit"].get("completion_claim")!="task_boundary_sensor_evidence_only"):
+                or old["source"].get("task_mapping_protocol")!="random_task_adaptive"
+                or old["exploration_audit"].get("completion_claim")!="random_task_sensor_evidence_only"):
             raise ValueError("expected sensor-only mapping provenance")
         if not old["exploration_audit"]["ready"]:
             raise ValueError("geometry has not passed the task-boundary sensor evidence gate")

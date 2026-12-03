@@ -135,7 +135,7 @@ def prepare(data, capture, traces, dest):
              "nodes":{n:r["position"] for n,r in data["geometry"]["nodes"].items()},
              "node_adjacency":{n:[data["geometry"]["edges"][e]["to"] for e in r["adjacent"]] for n,r in data["geometry"]["nodes"].items()},
              "frames":{f:{"pose":r["pose"],"views":list(r["views"])} for f,r in data["frames"].items()},
-             "mapping_decisions":[{"frame":d["frame"],"observations":{k:v for k,v in d["choice"].items() if k in {"room","cues","survey_cues","uncertainty"}},"motion":d.get("motion"),"route_survey":d.get("route_survey")} for t in traces for d in t["decisions"]],
+             "mapping_decisions":[{"frame":d["frame"],"phase":d.get("phase","TASK"),"observations":{k:v for k,v in d["choice"].items() if k in {"room","cues","survey_cues","uncertainty"}},"motion":d.get("motion"),"route_survey":d.get("route_survey")} for t in traces for d in t["decisions"]],
              "detected_landmarks":[{"id":k,"category":v["category"],"position":v["position"],"evidence_refs":v["evidence_refs"]} for k,v in data["semantic"]["entities"].items()],
              "image_manifest":[p.name for p in images]}
     write_json(dest/"review_request.json",{"system":REVIEW_PROMPT,"input":context})
