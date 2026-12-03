@@ -1,0 +1,185 @@
+"""Sensor-only waypoint macro regression tests (no Habitat or API required)."""
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+
+from cognitive_vln.habitat import heading_vector
+from cognitive_vln.io import read_json
+from cognitive_vln.v2.coverage import candidate_floor
+from cognitive_vln.v2.frontier import (automatic_global_choice, frontier_routes,
+    known_routes, navigation_targets)
+from cognitive_vln.v2 import manual
+from cognitive_vln.v2.manual import Recorder, safe
+from cognitive_vln.v2.teacher_mapping import validate_action
+
+
+class Sim:
+    def __init__(self, point):
+        self.p=np.array(point,dtype=float);self.yaw=0
+        self.steps=[self.pose()]
+        self.obs={"rgb":np.zeros((32,32,3),dtype=np.uint8),
+                  "depth":np.zeros((32,32),dtype=float)}
+        self.after_forward=None
+
+    def __enter__(self): return self
+    def __exit__(self,*args): pass
+    def reset(self,point,rotation):
+        self.p=np.asarray(point,dtype=float);self.yaw=0;self.steps=[self.pose()];return self.obs
+
+    def pose(self):
+        a=np.radians(self.yaw)/2
+        return {"position":self.p.tolist(),"rotation_xyzw":[0.,float(np.sin(a)),0.,float(np.cos(a))]}
+
+    def forward(self):
+        return heading_vector(self.yaw)
+
+    def camera(self,view):
+        return {**self.pose(),"position":(self.p+[0,1.25,0]).tolist(),
+                "width":32,"height":32,"fx":16,"fy":16,"cx":15.5,"cy":15.5}
+
+    def step(self,action):
+        if action=="turn_left": self.yaw+=15
+        elif action=="turn_right": self.yaw-=15
+        else: self.p+=self.forward()*.25
+        self.steps.append({**self.pose(),"action":action,"collided":False})
+        if action=="move_forward" and self.after_forward: self.after_forward(self)
+        return self.obs
+
+
+def points(x0,x1,z0,z1,y=0.):
+    return np.array([[x*.1+.05,y,z*.1+.05] for x in range(x0,x1) for z in range(z0,z1)])
+
+
+class WaypointNavigation(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.cfg=read_json("configs/main.json")
+        self.cfg["mapping"]["robot_clearance_m"]=.1
+        self.cfg["mapping"]["route_survey"]["enabled"]=False
+
+    def recorder(self,start,ground):
+        sim=Sim(start)
+        rec=Recorder(Path(self.temp.name),sim,self.cfg)
+        rec.fusion.observe_points(ground,[*start[:1],.6,start[2]],start,
+                                  raycast=False,source="ground_depth")
+        rec.integrate(sim.obs)
+        rec.save(sim.obs,"task","decision")
+        return rec
+
+    def test_single_command_turns_corner_and_records_every_motion(self):
+        ground=np.concatenate((points(0,10,0,30),points(0,30,0,10)))
+        rec=self.recorder([.55,0,2.55],ground)
+        target={"id":"P1","position":[2.55,0,.55],"floor_id":0}
+        obs,motion=rec.navigate_to(target,"task",rec.sim.obs)
+        self.assertTrue(motion["arrived"],motion)
+        self.assertIsNone(motion["failure"])
+        self.assertGreater(motion["moves"],12)
+        self.assertGreater(motion["actions"],motion["moves"])
+        self.assertEqual(motion["moves"],sum(s.get("action")=="move_forward" for s in rec.sim.steps))
+        self.assertEqual(len(rec.frames),len(rec.sim.steps))
+        for step in rec.sim.steps:
+            x,_,z=step["position"]
+            self.assertTrue(x<1.0 or z<1.0,step)
+
+    def test_new_lidar_wall_blocks_route_before_next_forward(self):
+        rec=self.recorder([.55,0,2.55],points(0,11,0,30))
+        def wall(sim):
+            # New obstacle across the narrow corridor, ahead of the first step.
+            if sum(s.get("action")=="move_forward" for s in sim.steps)==1:
+                rec.fusion.observe_points(points(0,11,17,19,.5),[.55,.5,2.3],
+                                          sim.p,raycast=False,source="lidar")
+        rec.sim.after_forward=wall
+        _,motion=rec.navigate_to({"id":"P1","position":[.55,0,.55],"floor_id":0},"task",rec.sim.obs)
+        self.assertFalse(motion["arrived"],motion)
+        self.assertIsNotNone(motion["failure"])
+        self.assertEqual(motion["moves"],1)
+
+    def test_never_routes_to_disconnected_or_different_height_destination(self):
+        ground=np.concatenate((points(0,11,0,30),points(20,30,0,30),points(0,11,0,30,2.)))
+        rec=self.recorder([.55,0,2.55],ground)
+        rec.fusion.observe_points(points(20,30,0,30),[2.55,.6,2.55],[2.55,0,2.55],
+                                  raycast=False,source="ground_depth")
+        rec.fusion.observe_points(points(0,11,0,30,2.),[.55,2.6,2.55],[.55,2.,2.55],
+                                  raycast=False,source="ground_depth")
+        rec.sync_grid()
+        for point,floor in [([2.55,0,.55],0),([.55,2.,2.55],4)]:
+            _,motion=rec.navigate_to({"id":"P1","position":point,"floor_id":floor},"task",rec.sim.obs)
+            self.assertFalse(motion["arrived"])
+            self.assertEqual(motion["moves"],0)
+
+    def test_action_budget_never_exceeded(self):
+        self.cfg["execution"]["max_actions"]=3
+        rec=self.recorder([.55,0,2.55],points(0,11,0,30))
+        _,motion=rec.navigate_to({"id":"P1","position":[.55,0,.55],"floor_id":0},"task",rec.sim.obs)
+        self.assertEqual(motion["failure"],"action_budget")
+        self.assertEqual(motion["actions"],3)
+
+    def test_collect_calls_gpt_only_at_waypoint_endpoint_not_each_step(self):
+        self.cfg["mapping_tasks"]=1
+        self.cfg["mapping"]["automatic_frontier"]["enabled"]=False
+        sim=Sim([.55,0,2.55])
+        sim.obs["mapping_clouds"]=[{"source":"ground_depth","origin":[.55,.6,2.55],
+                                   "points":points(0,11,0,30)}]
+        calls=[]
+        class GPT:
+            def __init__(self,*args): pass
+            def json_request(self,system,request,images):
+                calls.append(request)
+                if request["phase"]=="TASK":
+                    if len([r for r in calls if r["phase"]=="TASK"])==1:
+                        target=max(request["navigation_targets"],key=lambda t:t["known_path_distance_m"])
+                        return {"navigate_to":target["id"]}
+                    return {"stop":True}
+                return {"end":True,"blocked":True,"reason":"synthetic sensor observation ends here"}
+        tasks=[{"id":"one","start":[.55,0,2.55],"rotation":[0,0,0,1],"instruction":"Go down the corridor."}]
+        root=self.temp.name
+        args=SimpleNamespace(output=root,resume=False,revisit=None,teacher="gpt",teacher_max_calls=None,max_decisions=5)
+        with patch.object(manual,"Habitat",return_value=sim), patch.object(manual,"scene",return_value=SimpleNamespace(path="test",identity=lambda:{"scene":"test"})), patch.object(manual,"select",return_value={"mapping":tasks,"evaluation":[]}), patch.object(manual,"MappingTeacher",GPT):
+            manual.collect(args,self.cfg)
+        trace=manual.read_traces(Path(root)/"teacher_trajectories.jsonl")[0]
+        task_calls=[r for r in calls if r["phase"]=="TASK"]
+        self.assertEqual(len(task_calls),2)
+        first=trace["decisions"][0]
+        self.assertTrue(first["motion"]["arrived"],first)
+        self.assertGreater(first["motion"]["moves"],4)
+        self.assertEqual(trace["decisions"][1]["step_index"],first["motion"]["actions"])
+        manual.validate_task_traces([trace],1)
+
+    def test_gpt_and_automatic_choice_use_offered_connected_ids_in_all_phases(self):
+        rec=self.recorder([.55,0,2.55],points(0,11,0,30))
+        floors=[candidate_floor(f,.1)[0] for f in rec.fusion.finalize()]
+        pos=rec.sim.pose()["position"];forward=rec.sim.forward()
+        frontier={"id":"gap","map_label":"F1","floor_id":0,
+                  "approach_position":[.55,0,.55],"frontier_position":[.55,0,.05]}
+        graph=known_routes(floors,pos)
+        routes=frontier_routes(floors,pos,forward,rec.options(),[frontier],graph)
+        targets=navigation_targets(floors,pos,forward,[frontier],routes,graph,
+                                    permitted=lambda a,b:safe(rec.grid,*rec.fresh,a,b))
+        self.assertTrue(any(x["id"]=="F1" for x in targets),targets)
+        self.assertTrue(any(x["kind"]=="waypoint" for x in targets),targets)
+        request={"phase":"TASK","exploration_scope":"local_region","views":["front"],
+                 "frontier_catalog":[frontier],"known_frontier_routes":routes,
+                 "navigation_targets":targets,"pose":rec.sim.pose()}
+        valid=validate_action({"navigate_to":"F1"},request)
+        self.assertEqual(valid["frontier_id"],"gap")
+        for bad in ({"navigate_to":"made-up"},{"navigate_to":"F1","steps":1},
+                    {"navigate_to":"F1","stop":True},{"navigate_to":"F1","position":[0,0,0]}):
+            with self.assertRaises(ValueError):validate_action(bad,request)
+        local={**request,"phase":"POST_TASK"}
+        with self.assertRaises(ValueError):validate_action({"navigate_to":"F1"},local)
+        validate_action({"navigate_to":"F1","local_intent":"return_to_local_gap"},local)
+        global_request={**local,"exploration_scope":"global_completion"}
+        choice=automatic_global_choice(global_request)
+        self.assertEqual(choice["navigate_to"],"F1")
+        self.assertNotIn("steps",validate_action(choice,global_request))
+        self.assertEqual(validate_action({"frontier_id":"gap","follow_frontier_route":True},
+                                         global_request)["navigate_to"],"F1")
+
+
+if __name__=="__main__":
+    unittest.main()

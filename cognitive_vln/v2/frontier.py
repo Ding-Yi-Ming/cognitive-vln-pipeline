@@ -66,8 +66,8 @@ class FrontierHistory:
                                    "boundary_cells":record.get("boundary_cells",0)})
 
 
-def known_routes(floors,position):
-    """Shortest paths in the active 3-D cell network, including walked transitions."""
+def known_routes(floors,position,target=None):
+    """Dijkstra catalogue or A* route in the active 3-D sensor cell network."""
     source=pose_floor(floors,position)
     if source is None or abs(source.xyz(source.index(position))[1]-position[1])>.24:
         return {},{}
@@ -79,28 +79,33 @@ def known_routes(floors,position):
             if i not in by_id: continue
             g=by_id[i]
             a,b=tuple(np.asarray(a)-f.origin),tuple(np.asarray(b)-g.origin)
-            if f.contains(a) and g.contains(b):
+            if f.contains(a) and g.contains(b) and (tuple(np.asarray(b)+g.origin),f.id,tuple(np.asarray(a)+f.origin)) in g.cross_links:
                 cross.setdefault((f.id,a),[]).append(((i,b),dist(f.xyz(a),g.xyz(b))))
-    costs={root:0.};parents={};queue=[(0.,root)]
+    # Dijkstra for the destination catalogue, A* for a single known goal.
+    destination=by_id[target[0]].xyz(target[1]) if target is not None else None
+    def heuristic(node):
+        return dist(by_id[node[0]].xyz(node[1]),destination) if destination is not None else 0.
+    costs={root:0.};parents={};queue=[(heuristic(root),0.,root)]
     while queue:
-        cost,here=heappop(queue)
+        _,cost,here=heappop(queue)
         if cost!=costs[here]: continue
+        if here==target: break
         f=by_id[here[0]]
         neighbors=[((f.id,q),d) for q,d in f.neighbors(here[1])]
         for other,d in neighbors+cross.get(here,[]):
             total=cost+d
             if total<costs.get(other,float("inf")):
-                costs[other]=total;parents[other]=here;heappush(queue,(total,other))
+                costs[other]=total;parents[other]=here;heappush(queue,(total+heuristic(other),total,other))
     return costs,parents
 
 
-def frontier_routes(floors,position,forward,options,frontiers):
+def frontier_routes(floors,position,forward,options,frontiers,graph=None):
     """Route to known approach cells; expose at most one safe next macro per target.
 
     A route is not permission to blindly execute it. Each new macro is selected
     from the current RGB-D guard and re-planned after real movement.
     """
-    costs,parents=known_routes(floors,position)
+    costs,parents=graph if graph is not None else known_routes(floors,position)
     by_id={f.id:f for f in floors}
     routes=[]
     for row in frontiers:
@@ -117,7 +122,9 @@ def frontier_routes(floors,position,forward,options,frontiers):
                 "next_action":None}
         # Arrived at the confirmed approach: inspect the opening using live
         # evidence, not an automatic move into the unknown boundary.
-        if costs[target]>.15:
+        arrived=(costs[target]<=.26 and np.linalg.norm((np.asarray(position)-np.asarray(points[-1]))[[0,2]])<=.22
+                 and abs(position[1]-points[-1][1])<=.24 and path[0][0]==target[0])
+        if not arrived:
             p=np.asarray(position)
             waypoint=next((np.asarray(q) for q in points[1:] if np.linalg.norm((np.asarray(q)-p)[[0,2]])>=.22),None)
             if waypoint is not None:
@@ -147,11 +154,117 @@ def frontier_routes(floors,position,forward,options,frontiers):
                 if choices:
                     _,angle=min(choices)
                     result["next_action"]={"yaw":angle,"steps":1}
-        result["at_approach"]=costs[target]<=.15
+        result["at_approach"]=arrived
         if result["next_action"] is None and not result["at_approach"]:
             result["next_action_unavailable"]="no current safe, non-repeated route step; inspect or choose another approach"
         routes.append(result)
     return sorted(routes,key=lambda r:(r["next_action"] is None and not r["at_approach"],r["known_path_distance_m"],r["id"]))
+
+
+
+def route_points(floors,parents,target):
+    by_id={f.id:f for f in floors}
+    path=[target]
+    while path[-1] in parents:
+        path.append(parents[path[-1]])
+    return [(i,by_id[i].xyz(p)) for i,p in reversed(path)]
+
+
+def navigation_targets(floors,position,forward,frontiers,routes,graph,limit=18,permitted=None):
+    """Offer exact, connected destinations, not guessed points in unknown space.
+
+    All reachable frontier approaches are retained. A compact set of ordinary
+    waypoints fills angular sectors and distance bands for instruction navigation.
+    """
+    costs,parents=graph
+    by_id={f.id:f for f in floors}
+    targets=[]
+    def can_start(key):
+        return permitted is None or next_route_angle(
+            position,forward,route_points(floors,parents,key),permitted) is not None
+    offered={r["id"]:r for r in routes}
+    for row in frontiers:
+        route=offered.get(row["id"])
+        if not route or route["at_approach"]:
+            continue
+        f=by_id[row["floor_id"]]
+        key=(f.id,f.index(row["approach_position"]))
+        if not can_start(key): continue
+        # Preserve repeated-failure suppression from the frontier history.
+        if any(a.get("boundary_cells")==row.get("boundary_cells") and
+               dist(a["position"],position)<.18 and a.get("outcome") in
+               {"collision","depth_guard","hazard_guard","route_blocked","route_stalled","route_unreachable"}
+               for a in row.get("recent_attempts",[])):
+            continue
+        point=f.xyz(key[1])
+        targets.append({"id":row["map_label"],"kind":"frontier_approach",
+                        "frontier_id":row["id"],"position":point,"floor_id":f.id,
+                        "known_path_distance_m":route["known_path_distance_m"]})
+        route["target_id"]=row["map_label"]
+    # Choose diverse reachable goals; farther waypoints are selected by path
+    # distance, rather than a straight line that may cross a wall.
+    chosen={}
+    for (fid,cell),cost in costs.items():
+        if cost<.65: continue
+        f=by_id[fid];point=f.xyz(cell)
+        turn=signed_turn(forward,np.subtract(point,position))
+        sector=int(round(turn/60))%6
+        band=0 if cost<=1.25 else 1 if cost<=3.5 else 2 if cost<=7.0 else 3
+        key=(fid,sector,band)
+        if key not in chosen or cost>chosen[key][0]:
+            chosen[key]=(cost,point,fid,cell)
+    # Interleave near, medium and far bands so a cap cannot hide all long goals.
+    groups=[sorted((v for k,v in chosen.items() if k[2]==band),key=lambda x:-x[0])
+            for band in range(4)]
+    count=0
+    while any(groups) and count<limit:
+        for group in groups:
+            if not group or count>=limit: continue
+            cost,point,fid,cell=group.pop(0)
+            if not can_start((fid,cell)): continue
+            count+=1
+            targets.append({"id":f"P{count}","kind":"waypoint","position":point,"floor_id":fid,
+                            "known_path_distance_m":round(cost,2)})
+    return targets
+
+
+def next_route_angle(position,forward,path,permitted):
+    """Track a short prefix of the graph route with native 15-degree turns.
+
+    The controller's footprint guard must accept every candidate displacement.
+    Never aim straight at a distant destination or shortcut around a corner.
+    """
+    p=np.asarray(position)
+    prefix=[p]
+    length=0.
+    for _,point in path[1:]:
+        q=np.asarray(point)
+        length+=dist(prefix[-1],q)
+        prefix.append(q)
+        if length>=.40: break
+    if len(prefix)<2: return None
+    samples=np.asarray(prefix)
+    turn=signed_turn(forward,samples[-1]-p)
+    candidates=[]
+    for angle in range(-165,181,15):
+        direction=heading_vector(yaw_from_forward(forward)+angle)
+        end=p+direction*.25
+        # Distance to the short polyline, including its segments.
+        probe=p+direction*.125
+        def offset(v):
+            a=samples[:-1][:,[0,2]];b=samples[1:][:,[0,2]]
+            delta=b-a;rel=v[[0,2]]-a
+            t=np.clip(np.sum(rel*delta,axis=1)/np.maximum(np.sum(delta*delta,axis=1),1e-9),0,1)
+            return float(np.min(np.linalg.norm(rel-t[:,None]*delta,axis=1)))
+        near=offset(end)
+        error=abs((angle-turn+180)%360-180)
+        progress=float(np.linalg.norm((p-samples[-1])[[0,2]])-np.linalg.norm((end-samples[-1])[[0,2]]))
+        if near<=.13 and offset(probe)<=.13 and progress>.045 and error<=75:
+            candidates.append((near+.0015*error-.35*progress,abs(angle),angle))
+    for _,_,angle in sorted(candidates):
+        if permitted(p,p+heading_vector(yaw_from_forward(forward)+angle)*.25):
+            return angle
+    return None
 
 
 def automatic_global_choice(request):
@@ -173,11 +286,14 @@ def automatic_global_choice(request):
         # unsuccessful action or inspected viewpoint with unchanged evidence.
         stuck=any(a.get("boundary_cells")==f.get("boundary_cells") and
                   dist(a["position"],pose)<.18 and
-                  a.get("outcome") in {"collision","depth_guard","hazard_guard","view_inspected"}
+                  a.get("outcome") in {"collision","depth_guard","hazard_guard","view_inspected","route_blocked","route_stalled","route_unreachable"}
                   for a in recent)
         if stuck:
             continue
-        if route.get("next_action") and not route.get("at_approach"):
+        if route.get("target_id") and not route.get("at_approach"):
+            return {"navigate_to":route["target_id"],"frontier_id":route["id"],
+                    "reason":"Navigate directly to the known safe frontier approach."}
+        if "navigation_targets" not in request and route.get("next_action") and not route.get("at_approach"):
             return {"frontier_id":route["id"],"follow_frontier_route":True,
                     "reason":"Follow the precomputed safe route to a sensor frontier."}
         if route.get("at_approach"):

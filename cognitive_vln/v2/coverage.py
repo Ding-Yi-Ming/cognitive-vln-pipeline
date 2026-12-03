@@ -167,6 +167,20 @@ def validate_task_traces(traces,mapping_task_budget=None):
                 raise ValueError("invalid task/post-task phase ordering")
         for rows,endpoint in ((task,boundary),(post,final)):
             for i,d in enumerate(rows):
+                if d["choice"].get("navigate_to"):
+                    motion=d.get("motion",{})
+                    a=d["step_index"]; n=motion.get("actions")
+                    next_index=rows[i+1]["step_index"] if i+1<len(rows) else endpoint
+                    if (motion.get("target_id")!=d["choice"]["navigate_to"] or type(n)!=int
+                            or not 0<=n<=next_index-a or type(motion.get("arrived")) is not bool
+                            or motion["arrived"]!=(motion.get("failure") is None)
+                            or motion.get("start")!=t["steps"][a]["position"]
+                            or motion.get("end")!=t["steps"][a+n]["position"]):
+                        raise ValueError("destination navigation trace disagrees with actual motion")
+                    if motion["arrived"]:
+                        delta=np.subtract(motion["end"],motion["target_position"])
+                        if np.linalg.norm(delta[[0,2]])>.22+1e-6 or abs(delta[1])>.24+1e-6:
+                            raise ValueError("destination marked arrived outside its tolerance")
                 if d["choice"].get("stop") or d["choice"].get("end"):
                     if i!=len(rows)-1 or "motion" in d or d["step_index"]!=endpoint:
                         raise ValueError("motion after terminal phase decision")
@@ -197,7 +211,7 @@ def validate_task_traces(traces,mapping_task_budget=None):
         if not global_pass and mapping_task_budget is not None:
             for d in post:
                 c=d["choice"]
-                if c.get("steps",0)>0 and c.get("local_intent") not in {
+                if (c.get("steps",0)>0 or c.get("navigate_to")) and c.get("local_intent") not in {
                         "fill_nearby_gap","inspect_ambiguous_boundary","return_to_local_gap"}:
                     raise ValueError("local mapping motion lacks a local gap intent")
         if any(d["choice"].get("stop") for d in post):

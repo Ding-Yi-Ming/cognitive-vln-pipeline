@@ -57,6 +57,9 @@
       "lidar_height_m": 0.5,
       "ground_camera_height_m": 0.6
     },
+    "waypoint_navigation": {
+      "max_waypoints": 18
+    },
     "automatic_frontier": {
       "enabled": true,
       "max_gpt_requests": 8

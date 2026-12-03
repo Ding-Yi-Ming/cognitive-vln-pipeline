@@ -5,12 +5,13 @@ from contextlib import ExitStack
 from pathlib import Path
 from .geometry import LAYER_HEIGHT_M
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion, capture_clouds, replay_clouds
-from .frontier import FrontierHistory, frontier_routes, automatic_global_choice
+from .frontier import (FrontierHistory, frontier_routes, automatic_global_choice, known_routes,
+                       navigation_targets, route_points, next_route_angle)
 from .hazards import apply_marks, detector_marks, replay_detector_marks
 from ..worker import ModelWorker
 from .teacher_mapping import MAPPING_PROMPT, MappingTeacher, validate_action
 from ..pipeline.teacher import TeacherError
-from .coverage import TaskMapMonitor, validate_task_traces, assess, pose_floor, geometry_completion_reasons
+from .coverage import TaskMapMonitor, validate_task_traces, assess, pose_floor, geometry_completion_reasons, candidate_floor
 from .task_selection import next_random_task
 from .build import load_depth, read_traces
 from ..habitat import MOVES
@@ -456,6 +457,69 @@ class Recorder:
         return obs, {"moves": advanced, "failure": failure, "start": start, "end": self.sim.pose()["position"]}
 
 
+    def navigate_to(self, target, task_id, obs):
+        """Execute a whole waypoint route without another teacher call.
+
+        Rebuild the sensor-supported route after each actual displacement.
+        Turns, forward guards, evidence capture and on-route surveys reuse the
+        existing Recorder; no reference map or simulator pathfinder is queried.
+        """
+        start=self.sim.pose()["position"]
+        begin=len(self.sim.steps)-1
+        goal=np.asarray(target["position"])
+        moves=0; replans=0; surveys=[]; failures=0; seen=set()
+        failure=None; arrived=False
+        while True:
+            current=np.asarray(self.sim.pose()["position"])
+            layers=[candidate_floor(f,self.cfg["mapping"]["robot_clearance_m"])[0]
+                    for f in self.fusion.finalize()]
+            dest=next((f for f in layers if f.id==target["floor_id"]),None)
+            at=pose_floor(layers,current)
+            if (dest is None or not dest.contains(dest.index(goal)) or
+                abs(dest.xyz(dest.index(goal))[1]-goal[1])>.24):
+                failure="route_unreachable";break
+            key=(dest.id,dest.index(goal))
+            costs,parents=known_routes(layers,current,key)
+            if key not in costs:
+                failure="route_unreachable";break
+            if (at is not None and at.id==dest.id and costs[key]<=.26 and
+                np.linalg.norm((current-goal)[[0,2]])<=.22 and abs(current[1]-goal[1])<=.24):
+                arrived=True;break
+            if len(self.sim.steps)-1>=self.action_limit():
+                failure="action_budget";break
+            if self.survey_due():
+                obs,row=self.survey(obs,task_id,"waypoint_route")
+                surveys.append(row)
+                continue  # update the route using the newly observed evidence
+            path=route_points(layers,parents,key);replans+=1
+            def permitted(a,b):
+                return not self.hazard_guard(a,b) and safe(self.grid,*self.fresh,a,b)
+            angle=next_route_angle(current,self.sim.forward(),path,permitted)
+            if angle is None:
+                failure="route_blocked";break
+            signature=(tuple(np.round(current,2)),round(float(yaw_from_forward(self.sim.forward())),1),angle)
+            if signature in seen:
+                failure="route_stalled";break
+            seen.add(signature)
+            obs,segment=self.execute(angle,1,task_id,obs)
+            moves+=segment["moves"]
+            if segment["failure"]:
+                failures+=1
+                if segment["failure"]=="action_budget":
+                    failure="action_budget";break
+                # A new collision/observation may alter the graph. Try an
+                # alternate route, not the same guarded step indefinitely.
+                if failures>=3:
+                    failure=segment["failure"];break
+            else:
+                failures=0
+        return obs,{"moves":moves,"failure":failure,"start":start,"end":self.sim.pose()["position"],
+                    "target_id":target["id"],"target_position":goal.tolist(),"target_floor_id":target["floor_id"],
+                    "known_path_distance_m":target.get("known_path_distance_m"),
+                    "arrived":arrived,"replans":replans,"actions":len(self.sim.steps)-1-begin,
+                    "surveys":surveys}
+
+
 def preview(path, obs, options, position, instruction):
     if "views" not in obs:
         picture=Image.fromarray(obs["rgb"]).resize((440,440),Image.Resampling.NEAREST)
@@ -477,7 +541,7 @@ def preview(path, obs, options, position, instruction):
     canvas.save(path)
 
 
-def observed_map_preview(rec, path, catalog=(), floors=()):
+def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=()):
     """Use only acquired live sensor evidence; never render reference-only cells."""
     at=rec.grid.key(rec.sim.pose()["position"]); y=at[1]
     floor=next((f for f in floors if f.id==y),None)
@@ -511,11 +575,20 @@ def observed_map_preview(rec, path, catalog=(), floors=()):
         u,v=pixel(f["frontier_position"])
         draw.ellipse((u-3,v-3,u+3,v+3),fill="#8814ad")
         draw.text((u+4,v-9),f["map_label"],fill="#5c087d",stroke_width=1,stroke_fill="white")
+    for target in waypoints:
+        if target["floor_id"]!=y: continue
+        u,v=pixel(target["position"])
+        draw.ellipse((u-3,v-3,u+3,v+3),fill="#1b55b8")
+        if target["kind"]=="waypoint":
+            draw.text((u+4,v-9),target["id"],fill="#1b55b8",stroke_width=1,stroke_fill="white")
+        else:
+            frontier=next(f for f in catalog if f["id"]==target["frontier_id"])
+            draw.line([(u,v),pixel(frontier["frontier_position"])],fill="#1b55b8",width=1)
     a,b=(at[0]-lo[0]+.5)*scale,(at[2]-lo[1]+.5)*scale
     draw.ellipse((a-4,b-4,a+4,b+4),fill="#d52b31")
     fx,_,fz=rec.sim.forward();draw.line((a,b,a+fx*scale*4,b+fz*scale*4),fill="#b82024",width=2)
     draw.text((2,2),f"Height layer {y} | y={rec.sim.pose()['position'][1]:.2f} m",fill="#17212a",stroke_width=1,stroke_fill="white")
-    draw.text((2,image.height-22),"green=traversable; dark=blocked; gray=unknown; F=exploration target",fill="#17212a")
+    draw.text((2,image.height-22),"green=traversable; dark=blocked; gray=unknown; F=frontier; P=waypoint",fill="#17212a")
     image.save(path,quality=90)
 
 
@@ -696,7 +769,11 @@ def collect(args, cfg):
                             # as well as those available from this disconnected reset.
                             local_frontiers=local_frontiers+local_audit["actionable_frontiers"]
                         catalog=rec.frontier_catalog(local_frontiers)
-                        routes=frontier_routes(current_layers,current,sim.forward(),options,catalog) if phase=="POST_TASK" and final_task else []
+                        graph=known_routes(current_layers,current) if not exhausted else ({},{})
+                        routes=frontier_routes(current_layers,current,sim.forward(),options,catalog,graph)
+                        waypoints=navigation_targets(current_layers,current,sim.forward(),catalog,routes,graph,
+                            mapping.get("waypoint_navigation",{}).get("max_waypoints",18),
+                            permitted=lambda a,b: not rec.hazard_guard(a,b) and safe(rec.grid,*rec.fresh,a,b))
                         route_map={r["id"]:r for r in routes}
                         # Boundary coordinates are for matching and planning, not GPT
                         # tokens; the labelled raster and compact history are sufficient.
@@ -704,6 +781,10 @@ def collect(args, cfg):
                                   "known_route_from_current":route_map.get(f["id"])} for f in catalog]
                         deferred_ids={f["id"] for f in task_deferred}
                         local_catalog=[f for f in catalog if f["id"] not in deferred_ids]
+                        if phase=="POST_TASK" and rec.post_scope=="local_region":
+                            waypoints=[t for t in waypoints if t.get("frontier_id") not in deferred_ids]
+                            for route in routes:
+                                if route["id"] in deferred_ids: route.pop("target_id",None)
                         targets=local_catalog if rec.post_scope=="local_region" else catalog
                         context=rec.exploration_context(options,targets)
                         plan=rec.survey_plan()
@@ -711,7 +792,7 @@ def collect(args, cfg):
                         post_plan=rec.survey_plan("POST_TASK") if phase=="TASK" and mapping.get("post_task_exploration",{}).get("enabled",False) else []
                         can_continue=(phase=="TASK" and
                                       (final_task or (mapping.get("post_task_exploration",{}).get("enabled",False)
-                                       and remaining>0 and bool(options or post_plan)
+                                       and remaining>0 and bool(options or post_plan or waypoints)
                                        and bool(local_catalog or post_plan or revisit))))
                         global_geometry_ready=bool(live_audit is not None and not geometry_completion_reasons(live_audit))
                         image=root/f"view-{serial:03}.jpg"; grid_image=root/f"grid-{serial:03}.jpg"
@@ -719,7 +800,7 @@ def collect(args, cfg):
                             "FINAL GLOBAL MAPPING: resolve remaining reachable gaps." if final_task else
                             "LOCAL MAPPING: fill nearby gaps, defer visible onward areas.")
                         preview(image,obs,options,sim.pose()["position"],instruction)
-                        observed_map_preview(rec,grid_image,catalog,current_layers)
+                        observed_map_preview(rec,grid_image,catalog,current_layers,waypoints)
                         request={"seq":serial,"task":ident,"instruction":task["instruction"],"phase":phase,
                                  "task_completed":phase=="POST_TASK" and terminal=="teacher_stop","task_end_step":task_end,
                                  "mapping_task_index":len(rec.traces)+1,"mapping_task_count":cfg["mapping_tasks"],
@@ -727,7 +808,7 @@ def collect(args, cfg):
                                  "global_geometry_ready":global_geometry_ready,
                                  "global_geometry_blockers":geometry_completion_reasons(live_audit) if live_audit else [],
                                  "frontier_catalog":catalog,"local_frontier_candidates":local_catalog,
-                                 "known_frontier_routes":routes,"current_attached_to_start":current_attached,
+                                 "known_frontier_routes":routes,"navigation_targets":waypoints,"current_attached_to_start":current_attached,
                                  "current_height_layer":int(rec.grid.key(current)[1]),
                                  "observed_height_layers":[{"id":f.id,"y_m":f.y,"active_cells":int(f.nav.sum())} for f in connected],
                                  "blocked_cell_count":sum(int(f.blocked.sum()) for f in current_layers),
@@ -813,13 +894,19 @@ def collect(args, cfg):
                         if choice.get("survey"):
                             obs,pending_survey=rec.survey(obs,ident,"teacher_requested")
                             note["motion"]={"moves":0,"survey":pending_survey}
+                        elif choice.get("navigate_to"):
+                            target=next(t for t in waypoints if t["id"]==choice["navigate_to"])
+                            obs,motion=rec.navigate_to(target,ident,obs)
+                            note["motion"]=motion
+                            if motion["surveys"]: pending_survey=motion["surveys"][-1]
                         else:
                             obs,motion=rec.execute(choice["yaw"],choice["steps"],ident,obs)
                             note["motion"]=motion
                         if choice.get("frontier_id"):
                             motion=note["motion"]
-                            outcome=motion.get("failure") or ("advanced" if motion.get("moves") else "view_inspected")
-                            rec.frontier_history.record(choice["frontier_id"],frame,current,choice.get("yaw"),outcome,
+                            outcome=motion.get("failure") or ("arrived" if motion.get("arrived") else "advanced" if motion.get("moves") else "view_inspected")
+                            attempted_pose=motion.get("end",current) if motion.get("failure") else current
+                            rec.frontier_history.record(choice["frontier_id"],frame,attempted_pose,choice.get("yaw"),outcome,
                                                         heading=float(yaw_from_forward(sim.forward())))
                     if phase=="TASK":
                         terminal=phase_terminal

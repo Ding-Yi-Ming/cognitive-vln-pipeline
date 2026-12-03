@@ -35,6 +35,20 @@ floor, openings or unseen areas. Program geometry and independent observations
 must support the boundary; no reliable measured structure means unknown.
 If the controller already has a safe route, use it rather than reclassifying
 its boundary. Never deliberately collide or enter a hazard to verify it.
+DESTINATION NAVIGATION (all phases): navigation_targets lists exact sensor-confirmed,
+connected waypoint IDs P1/P2/... and frontier approach IDs F1/F2/... with XYZ, floor
+and known_path_distance_m. Prefer output navigate_to:"P3" or navigate_to:"F2" (use
+an actual offered ID) instead of repeatedly asking for yaw/steps. The program plans
+and executes the entire safe route, continuously collects evidence, replans after
+new measurements, and returns at the destination or an unresolved blockage.
+The target ID is from this decision's catalogue, never invented or raw coordinates.
+The frontier marker denotes the nearby boundary; its supplied target position is
+the safe approach, NOT a point inside unknown space. For TASK, choose the next
+semantically relevant waypoint near the requested landmark/turn/goal; do not
+overshoot an instruction milestone. Only GPT decides task STOP, not the navigator.
+For local mapping choose a target in the original task region and specify local_intent.
+If no connected destination advances the task, use offered safe yaw/steps or a scan
+to acquire new evidence. Do not repeatedly select an unreachable target.
 TASK: complete the instruction while acquiring useful observations of the route, its rooms,
 corridors, side views and openings. Prefer equally suitable routes revealing new evidence.
 Do not deliberately repeat well-observed viewpoints. The controller proposes evidence-driven
@@ -95,11 +109,11 @@ GLOBAL FRONTIER WORKFLOW:
 1. Choose one stable frontier ID. Prefer uninspected/well-supported openings, stairs,
    and nearby informative boundaries over repeated inspection of the same wall.
    F1/F2 are present-image labels only; the ID, floor_id and history persist.
-2. Use known_frontier_routes: if a target has a next_action and is not at_approach,
-   output frontier_id:<its supplied ID>, follow_frontier_route:true. The controller
-   executes just the next depth-guarded step and recalculates the route. Continue
-   with that target until its approach is reached, evidence changes, or it is blocked.
-   Do not steer directly toward a distant center through walls or across floors.
+2. Use navigation_targets and known_frontier_routes: choose navigate_to:<the
+   offered target_id> for the frontier approach. The controller navigates directly
+   through measured connected space without calling GPT at each intermediate step.
+   It returns at the approach, on a genuine safety blockage, or at its action
+   budget. Do not steer directly toward a distant center through walls or floors.
 3. At the known approach, inspect actual RGB and the available survey/scan directions.
    Associate each inspection or exploratory yaw/steps with frontier_id. Prefer a
    genuinely different viewpoint when recent_attempts show the same pose/direction
@@ -125,8 +139,8 @@ No teleportation or official pathfinder queries. Use safe listed yaw/step or sca
 options, and controller-valid survey:true. Optional deferred_frontiers and semantic cues
 must refer to the supplied current evidence. Output one JSON object: yaw, steps, room, optional room_features,
 cues, reason, uncertainty, optional survey_cues/deferred_frontiers/local_intent;
-or survey:true; or frontier_id with follow_frontier_route:true (GLOBAL POST_TASK only,
-no manually supplied yaw/steps); or stop:true (TASK), explore_after_stop:true/false;
+or navigate_to:<offered target ID> (all phases, no manually supplied yaw/steps);
+or survey:true; or stop:true (TASK), explore_after_stop:true/false;
 or end:true (unresolved TASK / finish LOCAL / finish GLOBAL), with blocked:true and a
 reason if GLOBAL is incomplete. Optional frontier_id associates an actual survey, scan
 or movement with a supplied unresolved boundary. Keep room and object semantics atomic:
@@ -193,14 +207,34 @@ def validate_action(choice, request):
                 row["id"] for row in request.get("frontier_catalog",[])}:
             raise ValueError("frontier_id must name a currently offered boundary")
     if choice.get("follow_frontier_route"):
-        if request["phase"]!="POST_TASK" or scope!="global_completion" or any(
-                k in choice for k in ("yaw","steps")) or any(choice.get(k) for k in ("stop","end","survey")):
-            raise ValueError("follow_frontier_route is a separate global route action")
+        if any(k in choice for k in ("yaw","steps","navigate_to")) or any(choice.get(k) for k in ("stop","end","survey")):
+            raise ValueError("follow_frontier_route is a separate route action")
         route=next((r for r in request.get("known_frontier_routes",[])
                     if r["id"]==choice.get("frontier_id")),None)
-        if not route or not route.get("next_action"):
-            raise ValueError("no safe next known-path action for this frontier; inspect or choose another")
-        choice={**choice,**route["next_action"]}
+        if route and route.get("target_id"):
+            choice={**choice,"navigate_to":route["target_id"]}
+        else:
+            # Legacy requests without a waypoint catalogue retain the old schema.
+            if "navigation_targets" in request or request["phase"]!="POST_TASK" or scope!="global_completion" or not route or not route.get("next_action"):
+                raise ValueError("no safe known-path destination for this frontier; inspect or choose another")
+            choice={**choice,**route["next_action"]}
+    if "navigate_to" in choice:
+        if any(k in choice for k in ("yaw","steps","target_position","position","floor_id")) or any(choice.get(k) for k in ("stop","end","survey")):
+            raise ValueError("navigate_to is a separate destination action; supply only an offered ID")
+        if request.get("action_budget_exhausted") or not isinstance(choice["navigate_to"],str):
+            raise ValueError("destination action unavailable")
+        target=next((t for t in request.get("navigation_targets",[]) if t["id"]==choice["navigate_to"]),None)
+        if target is None:
+            raise ValueError("navigate_to must name an offered connected destination")
+        if target.get("frontier_id"):
+            if choice.get("frontier_id",target["frontier_id"])!=target["frontier_id"]:
+                raise ValueError("frontier_id disagrees with selected destination")
+            choice={**choice,"frontier_id":target["frontier_id"]}
+        elif "frontier_id" in choice:
+            raise ValueError("ordinary waypoint cannot claim a frontier approach")
+        if scope=="local_region" and request["phase"]=="POST_TASK" and target.get("frontier_id") in {
+                row["id"] for row in (choice.get("deferred_frontiers") if isinstance(choice.get("deferred_frontiers"),list) else []) if isinstance(row,dict) and "id" in row}:
+            raise ValueError("cannot travel to a frontier deferred in the same local decision")
     if choice.get("blocked") and (scope!="global_completion" or request["phase"]!="POST_TASK" or not choice.get("end")):
         raise ValueError("blocked is reserved for ending an incomplete global pass")
     if request["phase"]=="POST_TASK" and scope=="global_completion" and choice.get("end"):
@@ -231,7 +265,7 @@ def validate_action(choice, request):
         if pending and ending_local and not choice.get("local_blocked"):
             raise ValueError("local gaps remain: continue, defer a visibly onward boundary, or report a specific blockage")
     if (request["phase"]=="POST_TASK" and scope=="local_region" and not any(choice.get(k) for k in ("stop","end","survey"))
-            and choice.get("steps",0)>0 and choice.get("local_intent") not in
+            and (choice.get("steps",0)>0 or choice.get("navigate_to")) and choice.get("local_intent") not in
             {"fill_nearby_gap","inspect_ambiguous_boundary","return_to_local_gap"}):
         raise ValueError("local movement must target a nearby unresolved gap, not a new region")
     if choice.get("stop"):
@@ -242,7 +276,7 @@ def validate_action(choice, request):
     elif choice.get("survey"):
         if not request.get("survey_available"):
             raise ValueError("survey unavailable at this pose or action budget")
-    elif not choice.get("end"):
+    elif not choice.get("end") and not choice.get("navigate_to"):
         yaw,count=choice.get("yaw"),choice.get("steps")
         if type(yaw)!=int or type(count)!=int or not ((count==0 and yaw in request.get("scan_yaws",[])) or 1<=count<=request["max_forward_steps_by_yaw"].get(f"{yaw:+d}",0)):
             raise ValueError("invalid or unsafe mapping action")
