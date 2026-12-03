@@ -13,7 +13,7 @@ from ..pipeline.world import length, vector
 from ..v2.build import load_depth, read_traces, INSTANCE_FUSION_PROTOCOL
 from ..v2.geometry import Floor, edge_route, graph_distances
 from ..v2.semantic import route_points, decision_graph, refresh_dimensions
-from .memory import collect_memories, apply_memory_updates
+from .semantic_atoms import region_fields, atom, GENERIC
 from .annotation import partition_regions, approach_nodes, bind_automatic_relations
 from ..v2.coverage import assert_connected_graph
 from ..v2.navigation import line_checked
@@ -179,21 +179,10 @@ def route_evidence(data,path,node_ids,geometry_edges=()):
         # an observed viewpoint or a verified approach along real frozen routes.
         supporting={v["node"] for v in obj.get("views",[])}|{t["node"] for t in obj.get("targets",[])}
         backed=bool(supporting.intersection(node_ids))
-        if data.get("schema_version")==5 and not (end or backed): continue
+        if data.get("schema_version",0)>=5 and not (end or backed): continue
         side=direction(signed_turn(vector(where[3],where[4]),vector(where[2],obj["position"])))
         result.append({"type":"approach_landmark" if end else "pass_landmark","label":obj["name"],
                        "entity":eid,"s_m":where[1],"side":side,"confidence":"verified_approach" if end else "archived_map_proximity"})
-    # A semantic memory is a previously witnessed visual cue at an actual
-    # observation node, not a claim that it is currently visible.
-    via=set(node_ids)
-    for mid,m in data["semantic"].get("memories",{}).items():
-        if m.get("status")=="rejected": continue
-        sightings=[project_on_path(path,nodes[n]["position"]) for n in m["nodes"] if n in via]
-        sightings=[v for v in sightings if v and v[0]<=.39]
-        if sightings:
-            where=min(sightings,key=lambda v:v[1])
-            result.append({"type":"semantic_memory","label":m["text"],"memory":mid,"s_m":where[1],
-                           "confidence":"archived_visual_observation"})
     arc=0.
     for a,b,c in zip(path,path[1:],path[2:]):
         arc+=dist(a,b)
@@ -204,7 +193,7 @@ def route_evidence(data,path,node_ids,geometry_edges=()):
     selected={}
     for event in sorted(result,key=lambda r:r["s_m"]):
         event["s_m"]=round(float(np.clip(event["s_m"],0,total)),4)
-        key=(event["type"],event.get("entity",event["label"]),round(event["s_m"]*3) if event["type"]=="turn" else None)
+        key=(event["type"],event.get("entity",event.get("region",event["label"])),round(event["s_m"]*3) if event["type"]=="turn" else None)
         selected.setdefault(key,event)
     return list(selected.values())
 
@@ -224,13 +213,6 @@ def rebuild_semantics(result, floors):
             if n in nodes: nodes[n]["entities"].append(eid)
     result["semantic"]["relations"]=bind_automatic_relations(nodes,edges,entities,regions)
     refresh_dimensions(nodes,edges,entities)
-    for rid,r in regions.items(): r["memories"]=[]
-    for n in nodes.values(): n["semantic_attributes"]["memories"]=[]
-    for mid,m in result["semantic"].get("memories",{}).items():
-        if m.get("status")=="rejected": continue
-        for n in m["nodes"]:
-            nodes[n]["semantic_attributes"]["memories"].append(mid)
-        for rid in m["regions"]: regions[rid]["memories"].append(mid)
     # Freeze short-edge evidence before assembling high-level routes. Runtime
     # reprojects onto an altered/smoothed path rather than reusing stale directions.
     for eid,edge in edges.items():
@@ -258,7 +240,7 @@ def make_entity(eid, name, category, aliases, pos, refs, observer, status, sourc
 
 def build_automatic_evidence(old,capture,traces):
     """Generate complete geometry-derived region IDs and retain all detector instances."""
-    result=deepcopy(old);result["schema_version"]=5
+    result=deepcopy(old);result["schema_version"]=6
     nodes=result["geometry"]["nodes"];floors=[Floor.load(r) for r in result["floor_maps"]]
     regions=partition_regions(floors,nodes)
     observer=Observations(result["frames"],capture,nodes,floors)
@@ -270,26 +252,33 @@ def build_automatic_evidence(old,capture,traces):
             regions[rid]["evidence_refs"].extend(f"{frame}:{view}" for view in record["views"])
     for t in traces:
         for d in t["decisions"]:
-            frame=d["frame"];label=d.get("choice",{}).get("room")
+            frame=d["frame"];choice=d.get("choice",{});label=choice.get("room")
             anchor=observer.floor_anchor(frame,.95)
-            if label and anchor and "doorway" not in label.lower():
-                votes[nodes[anchor]["regions"][0]][label]+=1
+            if label and anchor:
+                try:
+                    fields=region_fields(label,choice.get("room_features",[]))
+                except ValueError:
+                    # Legacy capture may contain prose; final review re-labels it.
+                    continue
+                votes[nodes[anchor]["regions"][0]][(fields["category"],tuple(fields["features"]))]+=1
     for rid,r in regions.items():
         if votes[rid]:
-            label,count=votes[rid].most_common(1)[0]
-            r.update(label=label,category=label,status="visual_label_provisional",source="geometry_and_online_gpt_cue")
+            (category,features),_=votes[rid].most_common(1)[0]
+            r.update(**region_fields(category,list(features)),status="visual_label_provisional",
+                     source="geometry_and_online_gpt_cue")
     entities={}
     for eid,obj in old["semantic"]["entities"].items():
-        name=max([obj["category"],*obj.get("aliases",[])],key=len)
-        row=make_entity(eid,name,obj["category"],obj.get("aliases",[]),obj["position"],
+        if not atom(obj["category"]) and obj.get("source","").startswith("codex"):
+            continue
+        name=obj["category"]
+        row=make_entity(eid,name,obj["category"],[a for a in obj.get("aliases",[]) if atom(a)],obj["position"],
             obj["evidence_refs"],observer,obj.get("semantic_status","unconfirmed_detection"),
             obj.get("source","detector"),obj.get("confidence"))
         row["detections"]=obj.get("detections",[])
         row["instance_observations"]=len(set(row["evidence_refs"]))
         row["representative_views"]=representative_refs(row)
         entities[eid]=row
-    result["semantic"]={"regions":regions,"entities":entities,"relations":{},
-                        "memories":collect_memories(traces,observer)}
+    result["semantic"]={"regions":regions,"entities":entities,"relations":{}}
     return rebuild_semantics(result,floors)
 
 
@@ -300,15 +289,15 @@ def build_geometry_evidence(auto, review, capture, traces):
     observer=Observations(result["frames"],capture,nodes,floors)
     regions=result["semantic"]["regions"];entities=result["semantic"]["entities"]
     for rid,patch in review["region_updates"].items():
-        regions[rid].update(label=patch["label"],category=patch["category"],
-                           description=patch.get("description",""),status=patch["status"],
+        regions[rid].update(**region_fields(patch["category"],patch.get("features",[])),status=patch["status"],
                            label_evidence=patch["evidence_refs"],source="geometry_and_gpt_review")
     for eid,patch in review["entity_updates"].items():
         row=entities[eid]
         row.update(status=patch["status"],review_evidence=patch["evidence_refs"])
         if patch["status"]!="rejected":
-            for key in ("name","category","aliases","attributes"):
+            for key in ("category","aliases","attributes"):
                 if key in patch: row[key]=patch[key]
+            row["name"]=row["category"]
             row["semantic_source"]="gpt_review"
         if "threshold" in patch:
             row["threshold"]=observer.floor_anchor(patch["threshold"],.52)
@@ -317,7 +306,7 @@ def build_geometry_evidence(auto, review, capture, traces):
     for eid,patch in review["new_entities"].items():
         refs=[mark[0] for mark in patch["pins"]]
         pos=best_position([p for mark in patch["pins"] if (p:=observer.project(mark)) is not None])
-        row=make_entity(eid,patch["name"],patch["category"],patch.get("aliases",[]),pos,refs,
+        row=make_entity(eid,patch["category"],patch["category"],patch.get("aliases",[]),pos,refs,
                         observer,"gpt_observed" if pos is not None else "view_only","gpt_review_and_sensor_depth")
         row["attributes"]=patch.get("attributes",{})
         if "threshold" in patch:
@@ -327,7 +316,6 @@ def build_geometry_evidence(auto, review, capture, traces):
         row["instance_observations"]=len(set(row["evidence_refs"]))
         row["representative_views"]=representative_refs(row)
         entities[eid]=row
-    apply_memory_updates(result["semantic"].setdefault("memories",{}),review.get("memory_updates",{}),observer)
     rebuild_semantics(result,floors)
     for index,row in enumerate(review.get("relations",[])):
         if any(entities.get(x,{}).get("status")=="rejected" for x in (row["subject"],row["object"])): continue
@@ -336,7 +324,8 @@ def build_geometry_evidence(auto, review, capture, traces):
         "semantic_complete":False,"reviewed_regions":len(review["region_updates"]),
         "reviewed_entities":len(review["entity_updates"]),"gpt_added_entities":len(review["new_entities"]),
         "retained_unconfirmed":sum(o["status"] not in {"confirmed","corrected","gpt_observed","rejected"} for o in entities.values()),
-        "unclassified_regions":sum(r["category"]=="unknown" for r in regions.values())}
+        "feature_based_regions":sum(r["category"] in GENERIC and bool(r.get("features")) for r in regions.values()),
+        "regions_without_visual_evidence":sum(not r["evidence_refs"] for r in regions.values())}
     return result
 
 
@@ -344,7 +333,6 @@ def summarize(data):
     objects=data["semantic"]["entities"]
     return {"geometry_nodes":len(data["geometry"]["nodes"]),"geometry_edges":len(data["geometry"]["edges"]),
             "decision_nodes":len(data["decision_graph"]["nodes"]),"decision_edges":len(data["decision_graph"]["edges"]),
-            "semantic_memories":sum(m.get("status")!="rejected" for m in data["semantic"].get("memories",{}).values()),
             "entities":len(objects),"localized_entities":sum(obj["position"] is not None for obj in objects.values()),
             "observed_viewpoints":sum(len(obj["views"]) for obj in objects.values()),
             "approach_positions":sum(len(obj["targets"]) for obj in objects.values()),
@@ -391,8 +379,7 @@ def main(argv=None):
     selected=set(request["selected_view_refs"])
     result["semantic_observation_audit"].update(review_selected_views=len(selected),
         review_acquired_views=request["acquired_view_count"],review_image_count=len(request["image_manifest"]),
-        entities_with_selected_evidence=sum(bool(selected.intersection(o["evidence_refs"])) for o in auto["semantic"]["entities"].values()),
-        semantic_memory_count=sum(m.get("status")!="rejected" for m in result["semantic"]["memories"].values()))
+        entities_with_selected_evidence=sum(bool(selected.intersection(o["evidence_refs"])) for o in auto["semantic"]["entities"].values()))
     assert_connected_graph(result["geometry"]["nodes"],result["geometry"]["edges"],result["decision_graph"])
     requests=list(review["revisit_requests"])
     for n,r in result["geometry"]["nodes"].items():

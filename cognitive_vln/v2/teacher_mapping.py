@@ -17,13 +17,14 @@ corridors, side views and openings. Prefer equally suitable routes revealing new
 Do not deliberately repeat well-observed viewpoints. The controller proposes evidence-driven
 survey_yaws; request survey:true for useful novel directions. No blind 360-degree scans.
 Geometry and a separate detector catalogue ordinary visible objects automatically. Do not
-repeat the same room/landmark inventory every decision. Provide room only when new or
-uncertain, and cues only for new distinctive semantic evidence, small hard-to-detect objects,
-ambiguous openings or corrections. survey_cues refer only to actual labelled survey frames.
-Optionally record a short reusable semantic memory only when a distinctive visual cue helps
-future navigation (e.g. uniquely patterned door, sign or room feature not captured by object labels).
-Use memory_cues: {"front":["observed description"]} or survey_memory_cues with actual survey labels.
-Do not repeat saved memories, record task-specific plans, assert hidden objects, or write geometry.
+repeat the same room/landmark inventory every decision. When entering a new or uncertain
+room, provide room as a conventional short function/type (e.g. theater room, bedroom).
+If the function cannot be determined, use room:"room" or "area" and room_features:["sofa","television"]
+with one to three short actually visible objects or visual features. Never use left/right,
+entrance orientation, adjacent rooms or verbose scene descriptions as a room identity.
+Do not force a specific function based on the task instruction. Cues are short object category names only for missed objects, ambiguous openings
+or corrections; distinguishing attributes are handled once at final review. survey_cues refer only to actual labelled survey frames.
+Do not write independent semantic memories, task-specific plans, hidden facts or geometry.
 Normal live safety observations are always allowed.
 For ALL BUT THE LAST task, determine the LOCAL region yourself from the acquired map,
 yellow original task route, labelled frontier positions, room/corridor observations and real
@@ -75,7 +76,7 @@ finite action cap, and no minimum number of actions; all task metrics stop at ta
 Unknown is neither a wall nor confirmed free. Never invent geometry or connect across walls.
 No teleportation or official pathfinder queries. Use safe listed yaw/step or scan_yaws
 options, and controller-valid survey:true. Optional deferred_frontiers and semantic cues
-must refer to the supplied current evidence. Output one JSON object: yaw, steps, room,
+must refer to the supplied current evidence. Output one JSON object: yaw, steps, room, optional room_features,
 cues, reason, uncertainty, optional survey_cues/deferred_frontiers/local_intent;
 or survey:true; or stop:true (TASK), explore_after_stop:true/false; or end:true (unresolved
 TASK / finish LOCAL / finish GLOBAL), with blocked:true and a reason if GLOBAL is incomplete."""
@@ -84,24 +85,29 @@ REVIEW_PROMPT = """You are an evidence-grounded semantic reviewer of a reusable 
 Geometry, topology, region partitions, detector instances and reachable approaches have already
 been calculated by programs. Never redraw occupancy, change positions, or infer connections.
 Use the complete sensor map/audit and selected representative real images with their view IDs.
-Return only semantic DELTAS in the supplied schema: name or correct region categories, verify
-or correct uncertain detected objects, enrich useful distinguishing attributes, add actually
-visible missed objects (including small objects such as holders, switches, handles, signs,
-tissue boxes and accessories) using image pins. Do not enumerate objects already well recorded.
-For existing objects, cite their supplied evidence. For new objects, give their exact visible
-pixel pins normalized within the individual view. Only label what the evidence supports; do
-not infer hidden objects from common sense. Distances, directions, membership and reachability
-are program-derived. Semantic uncertainty is allowed and can be resolved by future live
-detection; do not claim every object has been found. Request geometry revisits only for
-specific visually supported unresolved openings or contradictory traversability, with actual
-existing node IDs and view references. An unresolved geometry revisit is blocking.
+Return structured semantic facts in the supplied schema. Review EVERY region with a supplied
+view, even if its provisional label seems correct. Use a short conventional room category
+based on actual visual evidence (e.g. theater room, bathroom, living room). Never use the
+navigation instruction or official labels as evidence. If its purpose cannot be identified,
+use category "room", "area" or "space", status "uncertain", with one to three actually observed interior object
+or visual-feature noun phrases (e.g. ["sofa","television"], ["red wallpaper"]).
+The program creates the display name; do not output label or description. No position words,
+neighboring-room references or entrance directions in names/features. Do not guess function.
+For known types, omit redundant features; only add features that distinguish similar regions.
+For objects, verify/correct uncertain detector instances and add actually visible missed
+objects (including small accessories) using exact normalized image pins. Use short object
+category names (program derives name), up to three short synonyms and up to three observed useful distinguishing attributes
+(e.g. color:white, shape:curved, content:mermaid). Do not repeat already well recorded objects.
+For existing objects, cite their supplied evidence. Distances, directions, membership,
+reachability and paths are program-derived. Do not output independent semantic memories,
+long scene descriptions, spatial route advice or invented geometry. Semantic uncertainty
+about a room function is allowed, but every visually reviewed room must have a meaningful
+category or observed features. Request geometry revisits only for visually supported
+unresolved openings or contradictory traversability, with actual existing node IDs and
+view references. An unresolved geometry revisit is blocking.
 No benchmark goals, reference routes, evaluation instructions, or official map are supplied.
-Use memory_updates to add, revise or reject concise high-value reusable visual descriptions:
-unique landmarks, room distinctions or visually supported navigational cues not already captured
-by ordinary categories. Give evidence_refs; software anchors them at actual observed viewpoints.
-Do not invent route advice, connectivity, coordinates, hidden facts or task-specific plans.
-Return only JSON with region_updates, entity_updates, new_entities, relations,
-memory_updates and revisit_requests; use empty objects/lists when there is no update."""
+Return only JSON with region_updates, entity_updates, new_entities, relations and
+revisit_requests. Use empty objects/lists when no update is needed except required region reviews."""
 
 
 def validate_action(choice, request):
@@ -161,23 +167,24 @@ def validate_action(choice, request):
         yaw,count=choice.get("yaw"),choice.get("steps")
         if type(yaw)!=int or type(count)!=int or not ((count==0 and yaw in request.get("scan_yaws",[])) or 1<=count<=request["max_forward_steps_by_yaw"].get(f"{yaw:+d}",0)):
             raise ValueError("invalid or unsafe mapping action")
+    from ..v3.semantic_atoms import atom, region_fields
     if not isinstance(choice.get("cues",{}),dict):
         raise ValueError("cues must map view names to descriptions")
     for view,values in choice.get("cues",{}).items():
-        if view not in request["views"] or not isinstance(values,list) or any(not isinstance(v,str) for v in values):
+        if view not in request["views"] or not isinstance(values,list) or any(not atom(v) for v in values):
             raise ValueError("unbound semantic cue")
     if not isinstance(choice.get("survey_cues",{}),dict):
         raise ValueError("survey_cues must map actual survey labels to descriptions")
     for view,values in choice.get("survey_cues",{}).items():
-        if view not in (request.get("route_survey") or {}).get("frames",{}) or not isinstance(values,list) or any(not isinstance(v,str) for v in values):
+        if view not in (request.get("route_survey") or {}).get("frames",{}) or not isinstance(values,list) or any(not atom(v) for v in values):
             raise ValueError("unbound survey cue")
-    for field,labels in (("memory_cues",set(request["views"])),
-            ("survey_memory_cues",set((request.get("route_survey") or {}).get("frames",{})))):
-        cues=choice.get(field,{})
-        if not isinstance(cues,dict) or any(view not in labels or not isinstance(values,list) or
-                any(not isinstance(v,str) or not 0<len(v.strip())<=200 for v in values) for view,values in cues.items()):
-            raise ValueError("semantic memories must be short and bound to actual images")
-    if "room" in choice and not isinstance(choice["room"],str):
+    if "memory_cues" in choice or "survey_memory_cues" in choice:
+        raise ValueError("independent semantic memories are not part of the atomic map")
+    if "room" in choice and choice["room"]:
+        region_fields(choice["room"], choice.get("room_features", []))
+    elif choice.get("room_features"):
+        raise ValueError("room features require a room category")
+    if "room" in choice and not isinstance(choice["room"], str):
         raise ValueError("room must be a string")
     return choice
 

@@ -21,6 +21,7 @@ ALIASES = {
     "bathroom": {"bathroom","restroom","washroom"},
     "dresser": {"dresser","drawers","cabinet","credenza"},
     "television": {"television","tv"},
+    "theater": {"theater","theatre","cinema"},
     "vanity": {"vanity","washbasin","sink"},
 }
 
@@ -326,8 +327,7 @@ def decision_graph(nodes, edges, entities, events_builder=None):
     cuts=articulation_points(nodes,edges)
     important=set(cuts)
     for ident,row in nodes.items():
-        if ("endpoint" in row["roles"] or "portal" in row["roles"] or
-                row.get("semantic_attributes",{}).get("memories")):
+        if "endpoint" in row["roles"] or "portal" in row["roles"]:
             important.add(ident)
     for obj in entities.values():
         important.update(t["node"] for t in obj.get("targets",[]) if t["node"] in nodes)

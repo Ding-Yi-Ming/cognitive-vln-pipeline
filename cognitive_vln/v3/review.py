@@ -8,21 +8,20 @@ from PIL import Image, ImageDraw
 from ..io import relpath, write_json
 from ..v2.geometry import Floor
 from ..v2.teacher_mapping import MappingTeacher, REVIEW_PROMPT
+from .semantic_atoms import atom, region_fields
 
 
 SCHEMA = {
     "scene":"exact scene ID", "review":"brief assessment",
-    "region_updates":{"existing_region_id":{"label":"observed room or passage name",
-        "category":"room type", "description":"distinctive observed cues",
+    "region_updates":{"existing_region_id":{"category":"short room type or room/area",
+        "features":["optional short observed interior feature; required for generic category"],
         "status":"confirmed or uncertain", "evidence_refs":["frame_id:view"]}},
     "entity_updates":{"existing_entity_id":{"status":"confirmed/corrected/rejected/uncertain",
-        "name":"optional corrected name","category":"optional corrected category",
+        "category":"optional corrected category",
         "aliases":["optional synonyms"],"attributes":{"color":"observed color","material":"observed material"},
         "evidence_refs":["frame_id:view"],"threshold":["frame_id:view",.5,.85]}},
-    "new_entities":{"new_unique_id":{"name":"visible missing object", "category":"object category",
+    "new_entities":{"new_unique_id":{"category":"visible object category",
         "aliases":[],"attributes":{},"pins":[["frame_id:view",.5,.5]]}},
-    "memory_updates":{"memory_new_unique_id":{"text":"short reusable observed visual cue",
-        "status":"confirmed/corrected/rejected", "evidence_refs":["frame_id:view"]}},
     "relations":[{"subject":"existing or new ID","type":"visual relationship",
         "object":"existing or new ID","evidence_refs":["frame_id:view"]}],
     "revisit_requests":[{"node":"existing geometry node", "reason":"unresolved physical geometry", "evidence_refs":["frame_id:view"]}]
@@ -44,14 +43,15 @@ def validate_review(row,data,traces,allowed_refs=None):
                 type(x) in (int,float) and isfinite(x) and 0<=x<=1 for x in value[1:]):
             raise ValueError("invalid or unseen image pin")
     def label_fields(patch,required=False):
-        for k in ("name","category"):
-            if (required or k in patch) and (not isinstance(patch.get(k),str) or not patch[k].strip()):
-                raise ValueError("invalid entity name/category")
+        if "name" in patch or "description" in patch:
+            raise ValueError("object name is derived from category; use atomic attributes and aliases")
+        if (required or "category" in patch) and not atom(patch.get("category")):
+            raise ValueError("invalid entity category")
         if "aliases" in patch and (not isinstance(patch["aliases"],list) or
-                                    not all(isinstance(a,str) for a in patch["aliases"])):
+                                    len(patch["aliases"])>3 or not all(atom(a) for a in patch["aliases"])):
             raise ValueError("invalid aliases")
         if "attributes" in patch and (not isinstance(patch["attributes"],dict) or
-                not all(isinstance(v,str) for v in patch["attributes"].values())):
+                len(patch["attributes"])>3 or not all(atom(k,3) and atom(v) for k,v in patch["attributes"].items())):
             raise ValueError("attributes must be factual string values")
     for key in ("region_updates","entity_updates","new_entities"):
         if not isinstance(row.get(key),dict): raise ValueError("missing semantic delta object")
@@ -59,14 +59,22 @@ def validate_review(row,data,traces,allowed_refs=None):
         raise ValueError("cannot create region or update unknown entity")
     if set(row["new_entities"]) & (regions.keys() | entities.keys()):
         raise ValueError("new entity ID collides")
+    if "memory_updates" in row:
+        raise ValueError("independent semantic memories are not part of the atomic map")
+    missing={rid for rid,r in regions.items() if views.intersection(r["evidence_refs"])} - row["region_updates"].keys()
+    if missing:
+        raise ValueError("every region with supplied visual evidence requires a category or visual features: "+", ".join(sorted(missing)))
     for rid,patch in row["region_updates"].items():
         refs(patch["evidence_refs"])
         if not set(patch["evidence_refs"])<=set(regions[rid]["evidence_refs"]):
             raise ValueError("region label must cite a view of that region")
-        if patch["status"] not in {"confirmed","uncertain"} or not all(
-            isinstance(patch.get(k),str) and patch[k].strip() for k in ("label","category")):
-            raise ValueError("invalid room label")
-        if not isinstance(patch.get("description",""),str): raise ValueError("invalid region description")
+        if set(patch)-{"category","features","status","evidence_refs"}:
+            raise ValueError("use structured category and features; do not supply region label or description")
+        fields=region_fields(patch["category"],patch.get("features",[]))
+        if patch["status"] not in {"confirmed","uncertain"}:
+            raise ValueError("invalid room label status")
+        if patch["status"]=="uncertain" and fields["category"] not in {"room","area","space"}:
+            raise ValueError("uncertain room function must use generic category and visible features")
     for eid,patch in row["entity_updates"].items():
         refs(patch["evidence_refs"]);label_fields(patch)
         if not set(patch["evidence_refs"])<=set(entities[eid]["evidence_refs"]):
@@ -89,29 +97,13 @@ def validate_review(row,data,traces,allowed_refs=None):
             if patch["category"] not in {"door","doorway","opening","passage"} or patch["threshold"][0] not in {m[0] for m in patch["pins"]}:
                 raise ValueError("threshold must cite new portal evidence")
     ids=regions.keys()|entities.keys()|row["new_entities"].keys()
-    memories=data["semantic"].get("memories",{})
-    updates=row.get("memory_updates",{})
-    if not isinstance(updates,dict): raise ValueError("invalid semantic memory deltas")
-    for ident,patch in updates.items():
-        if ident in ids or not ident.startswith("memory_") or not isinstance(patch,dict):
-            raise ValueError("memory ID must be distinct from geometry/entities/regions")
-        if not set(patch)<={"text","status","evidence_refs"}: raise ValueError("memory cannot supply geometric fields")
-        refs(patch["evidence_refs"])
-        if patch["status"] not in {"confirmed","corrected","rejected"}:
-            raise ValueError("invalid memory status")
-        if ident in memories and not set(patch["evidence_refs"])<=set(memories[ident]["evidence_refs"]):
-            raise ValueError("memory correction lacks original observed evidence")
-        if patch["status"]=="rejected":
-            if ident not in memories: raise ValueError("cannot reject a nonexistent memory")
-        elif not isinstance(patch.get("text"),str) or not 0<len(patch["text"].strip())<=200:
-            raise ValueError("memory text must be a short visual description")
     if not isinstance(row.get("relations"),list) or not isinstance(row.get("revisit_requests"),list):
         raise ValueError("review must provide relations and revisit_requests")
     for r in row["relations"]:
-        if r["subject"] not in ids or r["object"] not in ids or not isinstance(r["type"],str):
+        if r["subject"] not in ids or r["object"] not in ids or not atom(r["type"],3):
             raise ValueError("unbound relationship")
         refs(r["evidence_refs"])
-        if r["type"] in {"connected_by_door","connected_passage","traversable","reachable"}:
+        if r["type"] in {"connected_by_door","connected_passage","traversable","reachable","left_of","right_of","in_front_of","behind","near","next_to","located_in"}:
             raise ValueError("connectivity is computed by geometry, not GPT")
     for r in row["revisit_requests"]:
         if r["node"] not in data["geometry"]["nodes"] or not isinstance(r["reason"],str):
@@ -190,9 +182,6 @@ def select_review_views(data, max_views=72, per_region=3, required_refs=()):
         if candidates: add(max(candidates,key=score))
     for ref in required_refs:
         if ref in by_ref: add(ref)
-    for memory in data["semantic"].get("memories",{}).values():
-        candidates=[ref for ref in memory["evidence_refs"] if ref in by_ref]
-        if len(chosen)<max_views and candidates: add(max(candidates,key=score))
     for rid,r in sorted(regions.items()):
         candidates=[ref for ref in r["evidence_refs"] if ref in by_ref and ref not in chosen]
         for _ in range(per_region-1):
@@ -230,10 +219,10 @@ def prepare(data,capture,traces,dest,cfg=None):
         images.append(save_jpeg(sheet,dest/f"views-{offset//8:03}.jpg"))
     ref_set=set(selected)
     context={"scene":data["source"]["scene"],"output_schema_example":SCHEMA,
-        "note":"Output delta updates only. Geometry, region partitions, positions and connectivity already exist. Never infer hidden objects or claim semantic completeness. Pins are normalized in the individual selected view.",
+        "note":"Review every region with a supplied view. Output structured facts only. Geometry, region partitions, positions and connectivity already exist. Never infer hidden objects or claim semantic completeness. Pins are normalized in the individual selected view.",
         "map_legend":"colored geometric region basins=verified navigation, pale blue=other sensor free, gray=unknown, dark=observed occupied; identical colors need not be same region",
         "sensor_exploration_audit":data.get("exploration_audit") or {},
-        "regions":{rid:{"label":r["label"],"category":r["category"],"anchors":r["anchors"],
+        "regions":{rid:{"label":r["label"],"category":r["category"],"features":r.get("features",[]),"anchors":r["anchors"],
             "area_m2":r["area_m2"],"views":[v for v in r["evidence_refs"] if v in ref_set]}
             for rid,r in regions.items()},
         "entities":{eid:{"category":o["category"],"name":o["name"],"region":o["region"],
@@ -244,9 +233,6 @@ def prepare(data,capture,traces,dest,cfg=None):
                 max(x[0] for x in poly),max(x[1] for x in poly)]} for d in o.get("detections",[])
                 if d["frame"] in ref_set and (poly:=d["values"].get("polygon"))]}
             for eid,o in entities.items() if ref_set.intersection(o["evidence_refs"])},
-        "memories":{mid:{"text":m["text"],"nodes":m["nodes"],"regions":m["regions"],
-            "views":[v for v in m["evidence_refs"] if v in ref_set]} for mid,m in data["semantic"].get("memories",{}).items()
-            if ref_set.intersection(m["evidence_refs"])},
         "automatic_connections":[[r["subject"],r["object"]] for r in data["semantic"]["relations"].values()
                                   if r["type"]=="connected_passage"],
         "deferred_frontier_evidence":deferred,

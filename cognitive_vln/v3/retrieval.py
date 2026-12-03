@@ -8,6 +8,7 @@ import numpy as np
 from ..habitat import direction, signed_turn
 from ..pipeline.world import vector
 from ..v2.semantic import concepts
+from .semantic_atoms import entity_attributes, relevant_features
 
 
 IGNORED=set(("a an the and or of with next near to into in on go walk move head stop wait turn right left there "
@@ -24,20 +25,14 @@ def concise_events(events,instruction,other_candidates):
     ranked=[]
     for e in events:
         signature=(e["type"],e["label"])
-        topical=len(keywords(e["label"]) & terms)
+        topical=len(keywords(e["label"]) & terms) or bool(e.get("attributes")) or bool(e.get("features"))
         different=other_candidates[signature]<=1
-        if topical or e["type"] in structural or different and e["type"] in {"approach_landmark","semantic_memory"}:
+        if topical or e["type"] in structural or different and e["type"] in {"approach_landmark"}:
             ranked.append(e)
     # Preserve the shortest distinct discriminator when no instruction-specific event exists.
     if not ranked and events:
         ranked=[events[0]]
-    seen_memory=0;limited=[]
-    for event in ranked:
-        if event["type"]=="semantic_memory":
-            if seen_memory>=2: continue
-            seen_memory+=1
-        limited.append(event)
-    return limited
+    return ranked
 
 
 def direction_to(point,forward,target):
@@ -120,6 +115,25 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
         raise ValueError("unsupported evidence representation")
     compact=mode=="compact"
     terms=keywords(instruction)
+    def qualify_event(event):
+        row=dict(event)
+        if event.get("entity") in planner.entities:
+            attrs=entity_attributes(planner.entities[event["entity"]],instruction)
+            if attrs:
+                row["attributes"]=attrs
+        if event.get("region") in planner.regions:
+            features=relevant_features(planner.regions[event["region"]],instruction)
+            if features:
+                row["features"]=features
+        return row
+    def qualify_target(target):
+        row=dict(target)
+        entity=target.get("entity",target.get("id"))
+        if entity in planner.entities:
+            attrs=entity_attributes(planner.entities[entity],instruction)
+            if attrs:
+                row["attributes"]=attrs
+        return row
     index=Counter((e["type"],e["label"]) for r in candidates for e in r["evidence"])
     all_options=[]
     for option in candidates:
@@ -132,17 +146,20 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
         elif option["kind"]=="scan":
             row["meaning"]="Rotate in place to inspect a new real camera view for the missing landmark"
         else:
-            events=option["evidence"]
+            events=[qualify_event(e) for e in option["evidence"]]
             if level=="region_topology":
                 events=[e for e in events if e["type"] in {"enter_region","cross_portal","turn"} or
-                        bool(keywords(e["label"])&terms)]
+                        bool(keywords(e["label"])&terms) or e.get("attributes") or e.get("features")]
             if compact:
                 events=concise_events(events,instruction,index)
             dest=option["destination"]
             row.update(start_heading=option["direction"],distance_m=round(option["distance_m"],2),
                        region=[planner.regions[r]["label"] for r in option["regions"]],
-                       node_roles=dest.get("roles", []), at_destination=dest["targets"], events=events,
+                       node_roles=dest.get("roles", []), at_destination=[qualify_target(t) for t in dest["targets"]], events=events,
                        onward=option["onward"][:2] if compact else option["onward"])
+            details={rid:relevant_features(planner.regions[rid],instruction) for rid in option["regions"]}
+            if any(details.values()):
+                row["region_features"]={rid:f for rid,f in details.items() if f}
             if option.get("region_goal"):
                 row["region_gateway"]=True
             distinctions=[e["label"] for e in events if index[e["type"],e["label"]]==1]
@@ -154,30 +171,27 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
     live_history=[]
     count=planner.cfg["history_compact"] if compact else planner.cfg["history_full"]
     for row in history["movements"][-count:]:
-        events=row["events"]
+        events=[qualify_event(e) for e in row["events"]]
         if compact:
             events=[e for e in events if e["type"] in {"cross_portal","enter_region","turn"} or
-                    bool(keywords(e["label"])&keywords(instruction))]
+                    bool(keywords(e["label"])&keywords(instruction)) or e.get("attributes") or e.get("features")]
         live_history.append({"nodes":row["nodes"] if not compact or len(row["nodes"])<=2 else
                              [row["nodes"][0],row["nodes"][-1]],
                              "regions":[planner.regions[r]["label"] for r in row["regions"]],
                              "events":events,"result":row["result"],"target":row["target"],"moved_m":row["moved_m"]})
     now=environment(planner,anchor,point,forward,compact or level=="region_topology")
     now["decision_resolution"]=level
+    for key in ("nearby","map_visibility","doors"):
+        now[key]=[qualify_target(t) for t in now[key]]
     if anchor:
-        current=planner.nodes[anchor]
-        memories=planner.data["semantic"].get("memories",{})
-        local_ids=set(current.get("semantic_attributes",{}).get("memories",[]))
-        for rid in current["regions"]: local_ids.update(planner.regions[rid].get("memories",[]))
-        relevant=[(mid,memories[mid]) for mid in local_ids if mid in memories and memories[mid].get("status")!="rejected" and
-                  (anchor in memories[mid]["nodes"] or keywords(memories[mid]["text"])&terms)]
-        relevant.sort(key=lambda pair:(-len(keywords(pair[1]["text"])&terms),anchor not in pair[1]["nodes"],pair[0]))
-        if relevant: now["semantic_memory"]=[{"description":m["text"],"source":"prior_verified_viewpoint"} for _,m in relevant[:2 if compact else 5]]
+        details={rid:relevant_features(planner.regions[rid],instruction) for rid in planner.nodes[anchor]["regions"]}
+        if any(details.values()):
+            now["region_features"]={rid:f for rid,f in details.items() if f}
     if planner.search_state:
         now["target_search"]=planner.search_state
         if planner.search_state["state"]=="not_yet_grounded":
             now["mapped_regions"]=[{"id":rid,"label":r["label"],"category":r["category"],
-                                     "description":r.get("description","")} for rid,r in planner.regions.items() if r["anchors"]]
+                                     "features":r.get("features",[])} for rid,r in planner.regions.items() if r["anchors"]]
     if not any(o["kind"] in {"known","local"} for o in candidates):
         now["movement_options"]="No movement is currently verified. REPLAN can request a wider search."
     network=local_map(planner,anchor,point,forward,compact or level=="region_topology")

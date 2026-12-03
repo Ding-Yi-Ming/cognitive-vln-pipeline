@@ -35,6 +35,6 @@ $SIM -m cognitive_vln.cli reference-audit --map "$ROOT/map/map.json" \
 
 可用 `map --resume --output "$ROOT"` 继续既定任务序列或处理已采集数据的后续建图阶段，不新选任务、不覆盖已冻结地图。旧中间地图若缺少新版实例融合标记，使用同一采集数据在 `geometry_current` 中重建，不覆盖旧产物。若最终全局探索或 GPT 复核仍发现问题，则不输出最终地图。没有 YOLOE 权重时可加 `--no-detector`；评测可通过 `--weights` 指定小模型权重、`--modes full` 或 `--modes compact` 指定当前证据输入格式。官方参数、种子、探索预算等由同一配置管理。
 
-冻结地图使用 schema 5：净空分水岭式区域划分、自适应跨视角实例融合、GPT 增量纠错/语义记忆、自动预生成路径证据。缺失目标的实时补检默认启用，使用实际机器人视野、已有连通接近点与独立任务内语义叠加，不修改冻结地图。YOLOE PF 词表有限；需要指定开放文本目标时，可配置已部署的 `live_semantics.text_prompt_weights`。详见上述协议。
+冻结地图使用 schema 6：净空分水岭式区域划分、自适应跨视角实例融合、原子化语义（短房间类别、可见特征、物体类别及按需属性）、运行时动态组合路径证据。取消独立 GPT 自由文本语义记忆；已有 schema 5 冻结图需重新复核生成新版地图。缺失目标的实时补检默认启用，使用实际机器人视野、已有连通接近点与独立任务内语义叠加，不修改冻结地图。YOLOE PF 词表有限；需要指定开放文本目标时，可配置已部署的 `live_semantics.text_prompt_weights`。详见上述协议。
 
 离线测试：`python -m pip install -e '.[test]'` 后执行 `python -m pytest -q`。本项目不将实际数据、模型、运行产物或凭据提交到 Git。

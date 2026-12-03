@@ -36,7 +36,18 @@ def matches_target(query, entity):
     labels=[normalized(label) for label in [entity["name"],entity["category"],*entity.get("aliases",[])]]
     query=normalized(query)
     if any(f" {query} " in f" {label} " for label in labels): return True
-    return any(query in synonyms and any(label in synonyms for label in labels) for synonyms in ALIASES.values())
+    if any(query in synonyms and any(label in synonyms for label in labels) for synonyms in ALIASES.values()):
+        return True
+    # Match qualifiers only in conjunction with the object noun or a synonym.
+    base=list(labels)
+    for synonyms in ALIASES.values():
+        if any(label in synonyms for label in labels):
+            base.extend(synonyms)
+    values=[normalized(v) for v in entity.get("attributes",{}).values()]
+    return any(f" {label} " in f" {query} " and
+               (any(query==f"{value} {label}" for value in values) or
+                query==" ".join([*values,label])) for label in base)
+
 
 
 class LiveSemantic:

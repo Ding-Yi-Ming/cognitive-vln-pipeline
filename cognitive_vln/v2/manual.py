@@ -18,24 +18,7 @@ from ..io import read_json, write_json, relpath
 from ..pipeline.cli import locked, scene, select, write_jsonl
 from ..pipeline.planning import yaw_from_forward
 from ..pipeline.world import Grid, clearance
-from ..v3.memory import observations_from_traces
 from math import dist
-
-
-def nearby_memory_context(frames,traces,decisions,point,limit=5):
-    # Retrieve just nearby prior memory descriptions rather than all old pictures.
-    rows=[]
-    for ref,texts in observations_from_traces([*traces,{"decisions":decisions}]):
-        frame=ref.split(":")[0]
-        position=frames[int(frame[1:])]["pose"]["position"]
-        for text in texts: rows.append((dist(point,position),ref,text,position))
-    found=set();result=[]
-    for _,ref,text,position in sorted(rows):
-        key=text.casefold().strip()
-        if key in found: continue
-        found.add(key);result.append({"text":text,"reference":ref,"position":position})
-        if len(result)>=limit: break
-    return result
 
 
 def panorama(obs):
@@ -641,10 +624,9 @@ def collect(args, cfg):
                                  "previous_deferred_frontiers":deferred+task_deferred,
                                  "local_scope_policy":"GPT determines original task rooms/corridors from map and observations; no distance cutoff",
                                  "task_region_observations":[{"frame":d["frame"],"position":rec.frames[int(d["frame"][1:])]["pose"]["position"],
-                                     "room":d["choice"].get("room"),"cues":d["choice"].get("cues",{}),
+                                     "room":d["choice"].get("room"),"room_features":d["choice"].get("room_features",[]),"cues":d["choice"].get("cues",{}),
                                      "survey_cues":d["choice"].get("survey_cues",{}),"phase":d["phase"]}
                                      for d in decisions if d["choice"].get("room") or d["choice"].get("cues") or d["choice"].get("survey_cues")],
-                                 "nearby_saved_semantic_memories":nearby_memory_context(rec.frames,rec.traces,decisions,current),
                                  "frame":frame,"mosaic":image.name,"observed_map":grid_image.name,"pose":sim.pose(),
                                  "views":list(panorama(obs)),"max_forward_steps_by_yaw":options,
                                  "scan_yaws":rec.scan_options() ,"prior":[d["choice"] for d in decisions[-6:]],

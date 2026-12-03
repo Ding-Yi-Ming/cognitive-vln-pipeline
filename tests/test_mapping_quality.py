@@ -393,8 +393,8 @@ class MappingQuality(unittest.TestCase):
         data={"source":{"scene":"scene"},"frames":{"f1":{"views":{"front":{}}}},
               "geometry":{"nodes":{"g1":{}}},"semantic":{"regions":{"room":{"evidence_refs":["f1:front"]}},"entities":{}}}
         traces=[{"decisions":[{"frame":"f1"}]}]
-        review={"scene":"scene","review":"observed","region_updates":{"room":{"label":"hall","category":"hall",
-            "status":"confirmed","evidence_refs":["f1:front"]}},"entity_updates":{},"new_entities":{"door":{"name":"door","category":"door","aliases":[],
+        review={"scene":"scene","review":"observed","region_updates":{"room":{"category":"hall",
+            "status":"confirmed","evidence_refs":["f1:front"]}},"entity_updates":{},"new_entities":{"door":{"category":"door","aliases":[],
             "pins":[["f1:front",.3,.4]]}},"relations":[],"revisit_requests":[]}
         self.assertEqual(validate_review(review,data,traces),review)
         invalid=copy.deepcopy(review);invalid["new_entities"]["door"]["pins"][0][0]="f99:front"

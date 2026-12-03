@@ -39,7 +39,7 @@ def partition_regions(floors, nodes):
                 cores=[{max(cells,key=lambda p:(f.clearance[p],p))}]
             for core in sorted(cores,key=lambda x:min(x)):
                 rid=f"region_{len(regions):04d}"
-                regions[rid]={"label":"unclassified area","category":"unknown","description":"",
+                regions[rid]={"label":"mapped area","category":"area","features":[],
                     "anchors":[],"nodes":[],"entities":[],"portals":[],"evidence_refs":[],
                     "floor":f.id,"status":"geometry_only","source":"clearance_watershed_partition"}
                 for p in core:
@@ -58,6 +58,7 @@ def partition_regions(floors, nodes):
         for rid in [r for r in regions if regions[r]["floor"]==f.id]:
             pts=[p for p,r in owners.items() if r==rid]
             regions[rid]["area_m2"]=round(len(pts)*f.cell**2,3)
+            regions[rid]["label"]=f'mapped area ({regions[rid]["area_m2"]:g} m²)'
             regions[rid]["cells"]=[list(p) for p in sorted(pts)]
             regions[rid]["observed_bounds_xz"]=[f.xyz((min(p[0] for p in pts),min(p[1] for p in pts)))[::2],
                 f.xyz((max(p[0] for p in pts),max(p[1] for p in pts)))[::2]]

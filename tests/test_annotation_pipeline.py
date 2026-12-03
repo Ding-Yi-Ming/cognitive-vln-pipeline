@@ -1,4 +1,4 @@
-"""Evidence separation, multi-view fusion and GPT deltas (no external calls)."""
+"""Evidence separation, multi-view fusion and atomic GPT deltas (no external calls)."""
 from copy import deepcopy
 import numpy as np
 import pytest
@@ -55,39 +55,86 @@ def fixture():
               'cx':8,'cy':8,'fx':8,'fy':8}}}} for i,p in enumerate(pos.values())}
     old={'geometry':{'nodes':nodes,'edges':edges},'semantic':{'entities':{}},'frames':frames,'floor_maps':[f.dictionary()],
          'source':{'scene':'test'},'settings':{'robot_clearance_m':.1}}
-    traces=[{'decisions':[{'frame':'f0','choice':{'room':'hallway','memory_cues':{'front':['Striped door with room number 12']}}}]}]
+    traces=[{'decisions':[{'frame':'f0','choice':{'room':'hallway','room_features':[]}}]}]
     return old,traces
 
 
-def test_memory_deltas_anchor_to_observed_views_and_enter_route_and_qwen(tmp_path):
+def test_atomic_region_review_and_dynamic_query(tmp_path):
     old,traces=fixture();auto=build_automatic_evidence(old,tmp_path,traces)
-    rid=next(iter(auto['semantic']['regions']));mid=next(iter(auto['semantic']['memories']))
-    assert auto['semantic']['memories'][mid]['nodes']==['a']
-    review={'scene':'test','region_updates':{},'entity_updates':{},'new_entities':{},'relations':[],
-            'revisit_requests':[],'memory_updates':{mid:{'text':'Blue striped door with number 12','status':'corrected','evidence_refs':['f0:front']},
-                'memory_new':{'text':'A distinctive mirror','status':'confirmed','evidence_refs':['f1:front']}}}
+    rid=next(iter(auto['semantic']['regions']))
+    review={'scene':'test','region_updates':{rid:{'category':'room','features':['sofa','television'],
+                'status':'uncertain','evidence_refs':['f0:front']}},
+            'entity_updates':{},'new_entities':{},'relations':[],'revisit_requests':[]}
     assert validate_review(review,auto,traces)==review
     result=build_geometry_evidence(auto,review,tmp_path,traces)
-    assert result['semantic']['memories'][mid]['nodes']==['a']
-    assert result['semantic']['memories']['memory_new']['nodes']==['b']
+    region=result['semantic']['regions'][rid]
+    assert region['label']=='room with sofa and television'
+    assert region['category']=='room' and region['features']==['sofa','television']
+    assert 'memories' not in result['semantic']
     assert result['geometry']['nodes']['a']['position']==old['geometry']['nodes']['a']['position']
     assert result['geometry']['edges']['a>b']['path']==old['geometry']['edges']['a>b']['path']
-    assert mid in result['geometry']['nodes']['a']['semantic_attributes']['memories']
-    edge=result['geometry']['edges']['a>b'];assert 'nearby_entity_ids' in edge
-    assert any(e['type']=='semantic_memory' for e in edge['events'])
-    # Correction cannot cite arbitrary unseen images or inject coordinates.
-    bad=deepcopy(review);bad['memory_updates'][mid]['evidence_refs']=['f1:front']
+    for patch in ({'category':'unknown'}, {'category':'room','features':[]},
+                  {'category':'room','features':['behind the door']},
+                  {'category':'lounge behind round-inset door'},
+                  {'category':'room','label':'verbose name'}):
+        bad=deepcopy(review);bad['region_updates'][rid].update(patch)
+        with pytest.raises(ValueError):validate_review(bad,auto,traces)
+    bad=deepcopy(review);bad['region_updates']={}
     with pytest.raises(ValueError):validate_review(bad,auto,traces)
-    bad=deepcopy(review);bad['memory_updates'][mid]['position']=[999,0,999]
+    bad=deepcopy(review);bad['memory_updates']={}
     with pytest.raises(ValueError):validate_review(bad,auto,traces)
     cfg=read_json('configs/main.json');f=Floor.load(result['floor_maps'][0]);planner=Planner(result,[f],cfg)
-    assert 'a' in planner.query_anchors('Go past the striped door.')[1]
-    assert 'a' in result['decision_graph']['nodes']
+    assert rid in planner.query_anchors('Go into the room with the TV.')[0]
+    edge=result['geometry']['edges']['a>b']
     point=result['geometry']['nodes']['a']['position'];forward=[1,0,0]
     option=planner.candidate(point,forward,'b',edge['path'],['a>b'],['a','b'],'known');option['id']='A'
-    payload=decision_input(planner,'a',point,forward,[option],{'movements':[]},'Go past the striped door.','compact','topology')
-    assert 'striped door' in payload['environment']['semantic_memory'][0]['description']
-    assert any(e['type']=='semantic_memory' for e in payload['candidates'][0]['events'])
+    payload=decision_input(planner,'a',point,forward,[option],{'movements':[]},'Go to the TV room.','compact','topology')
+    assert payload['candidates'][0]['region']==['room with sofa and television']
+    assert 'region_features' not in payload['candidates'][0]  # already in fallback label
+    assert 'semantic_memory' not in payload['environment']
+    assert planner.query_anchors('Go to the TV room.')[1]
+    # Category takes precedence over distinguishing attributes when known.
+    review['region_updates'][rid]={'category':'theatre room','features':['sofa','television'],
+                                 'status':'confirmed','evidence_refs':['f1:front']}
+    validate_review(review,auto,traces)
+    confirmed=build_geometry_evidence(auto,review,tmp_path,traces)
+    assert confirmed['semantic']['regions'][rid]['label']=='theater room'
+
+
+def test_dynamic_path_features_and_direction_are_not_frozen_prose(tmp_path):
+    from cognitive_vln.v3.live_semantics import matches_target
+    from cognitive_vln.v3.map import rebuild_semantics
+    old,traces=fixture();data=build_automatic_evidence(old,tmp_path,traces)
+    r1=next(iter(data['semantic']['regions']));r2='theater'
+    r=data['semantic']['regions'][r1]
+    r.update(category='living room',label='living room',features=[])
+    data['semantic']['regions'][r2]={**deepcopy(r),'category':'theater room','label':'theater room',
+                                    'features':['television'],'nodes':['b'],'anchors':['b']}
+    r['nodes']=['a'];r['anchors']=['a']
+    nodes=data['geometry']['nodes'];nodes['a']['regions']=[r1];nodes['b']['regions']=[r2]
+    data['semantic']['entities']['o']={'name':'sofa','category':'sofa','aliases':['couch'],
+        'attributes':{'shape':'curved','color':'white'},'region':r2,
+        'position':[nodes['b']['position'][0],.2,nodes['b']['position'][2]+.1],
+        'targets':[{'node':'b','kind':'near_landmark'}],'views':[{'node':'b','frame':'f1:front'}],
+        'evidence_refs':['f1:front'],'threshold':None,'status':'confirmed'}
+    assert matches_target('curved couch',data['semantic']['entities']['o'])
+    assert not matches_target('curved',data['semantic']['entities']['o'])
+    f=Floor.load(data['floor_maps'][0]);rebuild_semantics(data,[f])
+    cfg=read_json('configs/main.json');planner=Planner(data,[f],cfg)
+    def payload(a,b,heading,query):
+        edge=data['geometry']['edges'][f'{a}>{b}']
+        option=planner.candidate(nodes[a]['position'],heading,b,edge['path'],[f'{a}>{b}'],[a,b],'known')
+        option['id']='A'
+        return decision_input(planner,a,nodes[a]['position'],heading,[option],{'movements':[]},query,'compact','topology')['candidates'][0]
+    before=deepcopy(data)
+    forward=payload('a','b',[1,0,0],'Enter the theater room and stop near the curved couch.')
+    reverse=payload('b','a',[1,0,0],'Go into the living room.')
+    assert any(e['type']=='enter_region' and e['label']=='theater room' for e in forward['events'])
+    assert any(e['type']=='enter_region' and e['label']=='living room' for e in reverse['events'])
+    assert forward['start_heading']!=reverse['start_heading']
+    assert forward['at_destination'][0]['attributes']=={'shape':'curved'}
+    assert all('color' not in e.get('attributes',{}) for e in forward['events'])
+    assert data==before
 
 
 def test_route_reads_do_not_clear_portal_connections():

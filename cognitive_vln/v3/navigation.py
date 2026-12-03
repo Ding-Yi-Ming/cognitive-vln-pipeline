@@ -18,6 +18,7 @@ from ..v2.navigation import Live, line_checked, smooth_path
 from ..v2.semantic import describe_topology, route_points
 from .map import horizontal, nearest, project_on_path, route_evidence
 from .retrieval import decision_input, keywords
+from .semantic_atoms import region_search_text
 from .live_semantics import LiveSemantic, matches_target, target_phrase
 
 
@@ -83,7 +84,7 @@ def record_history(data, steps, result, goal):
         turns.append({"type":"turn","label":direction(yaw),"s_m":round(travel,3),
                       "confidence":"executed_actions"})
     ids=traversed_nodes(points,data["geometry"]["nodes"])
-    events=[e for e in route_evidence(data,points,ids) if e["type"] not in {"turn","visible_landmark","semantic_memory"}]
+    events=[e for e in route_evidence(data,points,ids) if e["type"] not in {"turn","visible_landmark"}]
     events=sorted([*events,*turns],key=lambda event:event["s_m"])
     regions=list(dict.fromkeys(r for n in ids for r in data["geometry"]["nodes"][n]["regions"]))
     return {"nodes":ids,"regions":regions,"events":events,
@@ -293,7 +294,7 @@ class Planner:
     def query_anchors(self, instruction):
         """Find map facts referred to by the text for granularity and candidate coverage."""
         phrase = terminal_phrase(instruction)
-        regions = {rid for rid, region in self.regions.items() if shares_concept(phrase, region["category"])}
+        regions = {rid for rid, region in self.regions.items() if shares_concept(phrase, region_search_text(region))}
         query = target_phrase(instruction)
         objects = [entity for entity in self.entities.values()
                    if entity.get("status") != "rejected" and entity["targets"] and
@@ -301,15 +302,7 @@ class Planner:
         nodes = {t["node"] for obj in objects for t in obj["targets"]}
         regions.update(obj["region"] for obj in objects if obj["region"])
         if not nodes:
-            terms=keywords(phrase)
-            for memory in self.data["semantic"].get("memories",{}).values():
-                if memory.get("status")=="rejected": continue
-                memory_terms=keywords(memory["text"])
-                if len(terms & memory_terms)>=2 or (query and query.casefold() in memory["text"].casefold()):
-                    nodes.update(n for n in memory["nodes"] if n in self.nodes)
-                    regions.update(memory["regions"])
-            # A memory observation is only a candidate viewpoint, never a
-            # confirmed missing-object approach or grounds for STOP.
+            # Region features are retrieval hints, never object approach or STOP evidence.
             nodes.update(n for rid in regions for n in self.regions[rid]["anchors"])
         return regions, nodes
 
