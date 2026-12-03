@@ -41,20 +41,24 @@ def partition_regions(floors, nodes):
                 rid=f"region_{len(regions):04d}"
                 regions[rid]={"label":"unclassified area","category":"unknown","description":"",
                     "anchors":[],"nodes":[],"entities":[],"portals":[],"evidence_refs":[],
-                    "floor":f.id,"status":"geometry_only","source":"clearance_basin_partition"}
+                    "floor":f.id,"status":"geometry_only","source":"clearance_watershed_partition"}
                 for p in core:
-                    owners[p]=rid;costs[p]=0.;heappush(queue,(0.,rid,p))
+                    priority=(-float(f.clearance[p]),0.,rid)
+                    owners[p]=rid;costs[p]=priority;heappush(queue,(*priority,p))
+        # Marker-controlled flooding on the negative clearance surface. Prefer
+        # paths with the highest minimum clearance, then geodesic distance.
         while queue:
-            cost,rid,p=heappop(queue)
-            if (cost,rid)!=(costs[p],owners[p]): continue
+            bottleneck,cost,rid,p=heappop(queue)
+            if (bottleneck,cost,rid)!=costs[p]: continue
             for q,w in f.neighbors(p):
-                new=(cost+w,rid)
-                if new<(costs.get(q,float("inf")),owners.get(q,"")):
-                    costs[q],owners[q]=new;heappush(queue,(*new,q))
+                new=(max(bottleneck,-float(f.clearance[q])),cost+w,rid)
+                if new<costs.get(q,(float("inf"),float("inf"),"")):
+                    costs[q]=new;owners[q]=rid;heappush(queue,(*new,q))
         owner_by_floor[f.id]=owners
         for rid in [r for r in regions if regions[r]["floor"]==f.id]:
             pts=[p for p,r in owners.items() if r==rid]
             regions[rid]["area_m2"]=round(len(pts)*f.cell**2,3)
+            regions[rid]["cells"]=[list(p) for p in sorted(pts)]
             regions[rid]["observed_bounds_xz"]=[f.xyz((min(p[0] for p in pts),min(p[1] for p in pts)))[::2],
                 f.xyz((max(p[0] for p in pts),max(p[1] for p in pts)))[::2]]
     for ident,n in nodes.items():

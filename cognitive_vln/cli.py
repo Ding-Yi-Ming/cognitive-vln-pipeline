@@ -34,6 +34,11 @@ def map_scene(argv):
     else:
         manual.main(["--config",args.config,"--output",str(capture)]+
                     (["--teacher-max-calls",str(args.teacher_max_calls)] if args.teacher_max_calls is not None else []))
+    if (geometry/"map.json").exists() and read_json(geometry/"map.json").get("source",{}).get("instance_fusion_protocol")!=build.INSTANCE_FUSION_PROTOCOL:
+        # Preserve old intermediate outputs, but never reuse incompatible instance associations.
+        geometry=root/"geometry_current"
+        if (geometry/"map.json").exists() and read_json(geometry/"map.json").get("source",{}).get("instance_fusion_protocol")!=build.INSTANCE_FUSION_PROTOCOL:
+            raise ValueError("incompatible intermediate map; use a fresh output directory")
     if not (geometry/"map.json").exists():
         build.main(["--config",args.config,"--capture",str(capture),"--output",str(geometry)]+
                    (["--no-detector"] if args.no_detector else []))

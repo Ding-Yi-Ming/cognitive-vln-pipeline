@@ -153,7 +153,7 @@ def main(argv=None):
     if capture_config["protocol"]!=cfg.get("protocol") or capture_config["sensors"]!=cfg["sensors"]:
         raise ValueError("evaluation must use the capture's declared official sensor profile")
     audit=data.get("exploration_audit") or {}
-    if (data.get("schema_version")!=4 or not audit.get("ready") or audit.get("reference_used") is not False
+    if (data.get("schema_version")!=5 or not audit.get("ready") or audit.get("reference_used") is not False
             or data["source"].get("uses_reference_geometry") is not False
             or data["source"].get("task_mapping_protocol")!="random_task_semantic_local_then_global"
             or data["source"].get("whole_map_review_mode")!="gpt"

@@ -83,7 +83,7 @@ def record_history(data, steps, result, goal):
         turns.append({"type":"turn","label":direction(yaw),"s_m":round(travel,3),
                       "confidence":"executed_actions"})
     ids=traversed_nodes(points,data["geometry"]["nodes"])
-    events=[e for e in route_evidence(data,points,ids) if e["type"] not in {"turn","visible_landmark"}]
+    events=[e for e in route_evidence(data,points,ids) if e["type"] not in {"turn","visible_landmark","semantic_memory"}]
     events=sorted([*events,*turns],key=lambda event:event["s_m"])
     regions=list(dict.fromkeys(r for n in ids for r in data["geometry"]["nodes"][n]["regions"]))
     return {"nodes":ids,"regions":regions,"events":events,
@@ -269,7 +269,7 @@ class Planner:
         info = self.place(goal) if goal in self.nodes else {"node": None, "roles": [], "regions": [], "targets": []}
         return {"goal": goal, "kind": kind, "path": path, "edges": geometry_edges, "distance_m": length(path),
                 "direction": direction(angle), "angle_deg": angle, "destination": info,
-                "evidence": route_evidence(self.data, path, via),
+                "evidence": route_evidence(self.data,path,via,geometry_edges),
                 "onward": self.access(goal) if goal in self.nodes else [], "regions": info["regions"]}
 
     def nearby_approaches(self, p, anchor):
@@ -301,6 +301,15 @@ class Planner:
         nodes = {t["node"] for obj in objects for t in obj["targets"]}
         regions.update(obj["region"] for obj in objects if obj["region"])
         if not nodes:
+            terms=keywords(phrase)
+            for memory in self.data["semantic"].get("memories",{}).values():
+                if memory.get("status")=="rejected": continue
+                memory_terms=keywords(memory["text"])
+                if len(terms & memory_terms)>=2 or (query and query.casefold() in memory["text"].casefold()):
+                    nodes.update(n for n in memory["nodes"] if n in self.nodes)
+                    regions.update(memory["regions"])
+            # A memory observation is only a candidate viewpoint, never a
+            # confirmed missing-object approach or grounds for STOP.
             nodes.update(n for rid in regions for n in self.regions[rid]["anchors"])
         return regions, nodes
 

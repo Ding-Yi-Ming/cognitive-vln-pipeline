@@ -15,8 +15,8 @@ def open_pathfinder(path):
 
 def audit_map(data,pf,start):
     """Compare a frozen graph raster with GT. No geometry or navigation outputs."""
-    if data.get("schema_version")!=3 or len(data["floor_maps"])!=1:
-        raise ValueError("audit expects a frozen single-floor V3 map")
+    if data.get("schema_version")!=5 or len(data["floor_maps"])!=1:
+        raise ValueError("audit expects a current frozen single-floor evidence map")
     floor=Floor.load(data["floor_maps"][0]); cell=floor.cell
     start=np.asarray(start,dtype=np.float32)
     if not pf.is_navigable(start): raise ValueError("specified mapping start not in reference domain")

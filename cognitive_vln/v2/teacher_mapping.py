@@ -20,6 +20,10 @@ Geometry and a separate detector catalogue ordinary visible objects automaticall
 repeat the same room/landmark inventory every decision. Provide room only when new or
 uncertain, and cues only for new distinctive semantic evidence, small hard-to-detect objects,
 ambiguous openings or corrections. survey_cues refer only to actual labelled survey frames.
+Optionally record a short reusable semantic memory only when a distinctive visual cue helps
+future navigation (e.g. uniquely patterned door, sign or room feature not captured by object labels).
+Use memory_cues: {"front":["observed description"]} or survey_memory_cues with actual survey labels.
+Do not repeat saved memories, record task-specific plans, assert hidden objects, or write geometry.
 Normal live safety observations are always allowed.
 For ALL BUT THE LAST task, determine the LOCAL region yourself from the acquired map,
 yellow original task route, labelled frontier positions, room/corridor observations and real
@@ -92,8 +96,12 @@ detection; do not claim every object has been found. Request geometry revisits o
 specific visually supported unresolved openings or contradictory traversability, with actual
 existing node IDs and view references. An unresolved geometry revisit is blocking.
 No benchmark goals, reference routes, evaluation instructions, or official map are supplied.
-Return only JSON with region_updates, entity_updates, new_entities, relations, and
-revisit_requests; use empty objects/lists when there is no update."""
+Use memory_updates to add, revise or reject concise high-value reusable visual descriptions:
+unique landmarks, room distinctions or visually supported navigational cues not already captured
+by ordinary categories. Give evidence_refs; software anchors them at actual observed viewpoints.
+Do not invent route advice, connectivity, coordinates, hidden facts or task-specific plans.
+Return only JSON with region_updates, entity_updates, new_entities, relations,
+memory_updates and revisit_requests; use empty objects/lists when there is no update."""
 
 
 def validate_action(choice, request):
@@ -163,6 +171,12 @@ def validate_action(choice, request):
     for view,values in choice.get("survey_cues",{}).items():
         if view not in (request.get("route_survey") or {}).get("frames",{}) or not isinstance(values,list) or any(not isinstance(v,str) for v in values):
             raise ValueError("unbound survey cue")
+    for field,labels in (("memory_cues",set(request["views"])),
+            ("survey_memory_cues",set((request.get("route_survey") or {}).get("frames",{})))):
+        cues=choice.get(field,{})
+        if not isinstance(cues,dict) or any(view not in labels or not isinstance(values,list) or
+                any(not isinstance(v,str) or not 0<len(v.strip())<=200 for v in values) for view,values in cues.items()):
+            raise ValueError("semantic memories must be short and bound to actual images")
     if "room" in choice and not isinstance(choice["room"],str):
         raise ValueError("room must be a string")
     return choice

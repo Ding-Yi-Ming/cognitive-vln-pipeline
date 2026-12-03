@@ -235,13 +235,34 @@ class World:
         for ident, row in self.entities.items():
             if (row["kind"], row["category"], row["source"]) != (kind, category, source):
                 continue
-            if position is not None and row["position"] is not None and dist(position, row["position"]) < .50:
-                candidates.append((dist(position, row["position"]), ident))
+            if source=="yoloe_rgbd" and frame in row["views"]: continue
+            if position is not None and row["position"] is not None:
+                gap=dist(position,row["position"])
+                if source=="yoloe_rgbd":
+                    # Different detections in one image are different instances.
+                    bounds=(attributes or {}).get("bounds_xyz")
+                    past=[a["values"].get("bounds_xyz") for a in row["attributes"] if a["values"].get("bounds_xyz")]
+                    if bounds and past:
+                        # Associate only compatible 3-D support. Scale tolerance with
+                        # the object size, so two small adjacent objects stay distinct.
+                        compatible=False
+                        lo,hi=np.asarray(bounds)
+                        for other in past:
+                            a,b=np.asarray(other)
+                            size=max(np.linalg.norm(hi-lo),np.linalg.norm(b-a))
+                            tolerance=min(.50,max(.10,.12+.30*size))
+                            separation=np.maximum(np.maximum(a-hi,lo-b),0.)
+                            if gap<=tolerance and np.linalg.norm(separation)<=.10:
+                                compatible=True;break
+                        if compatible: candidates.append((gap,ident))
+                    elif gap<.15: candidates.append((gap,ident))
+                elif gap<.50:
+                    candidates.append((gap,ident))
             elif kind == "room" and anchor and any(
                     dist(self.nodes[node]["position"], self.nodes[anchor]["position"]) <= 2.0
                     for node in row["anchors"]):
                 candidates.append((0., ident))
-            elif position is None and anchor and anchor in row["anchors"]:
+            elif source!="yoloe_rgbd" and position is None and anchor and anchor in row["anchors"]:
                 candidates.append((0., ident))
         ident = min(candidates)[1] if candidates else f"s{len(self.entities):05}"
         if ident not in self.entities:
@@ -260,6 +281,11 @@ class World:
         if observation not in row["attributes"]:
             row["attributes"].append(observation)
         row["confidence"] = max(row["confidence"], confidence)
+        if source=="yoloe_rgbd" and position is not None:
+            centers=[a["values"]["center_xyz"] for a in row["attributes"] if a["values"].get("center_xyz") is not None]
+            if centers:
+                row["position"]=np.median(np.asarray(centers),axis=0).tolist()
+            row["instance_observations"]=len(set(row["views"]))
         return ident
 
     def detect(self, response, frame, depth, camera, anchor):
@@ -275,15 +301,19 @@ class World:
             values = depth[v, u]
             valid = np.isfinite(values) & (values > .15) & (values < 6.)
             center = None
+            bounds = None
             if valid.sum() >= 3:
                 median = np.median(values[valid])
                 valid &= np.abs(values - median) < max(.25, .17 * median)
                 if valid.sum() >= 3:
-                    center = np.median(camera_points(u[valid], v[valid], values[valid], camera), axis=0).tolist()
+                    support=camera_points(u[valid],v[valid],values[valid],camera)
+                    center=np.median(support,axis=0).tolist()
+                    bounds=np.quantile(support,[.05,.95],axis=0).tolist()
             cat = item["category"].lower()
             kind = "portal" if cat in {"door", "doorway"} else "landmark"
             self.entity(cat, kind, frame, center, "yoloe_rgbd", item["confidence"],
-                        attributes={"polygon":polygon,"depth_supported_pixels":int(valid.sum()),"confidence":item["confidence"]}, anchor=anchor)
+                        attributes={"polygon":polygon,"depth_supported_pixels":int(valid.sum()),"mask_pixels":len(u),
+                                    "confidence":item["confidence"],"center_xyz":center,"bounds_xyz":bounds},anchor=anchor)
 
     def mark_constriction(self, a, center, b, frame):
         incoming, outgoing = vector(a, center), vector(center, b)

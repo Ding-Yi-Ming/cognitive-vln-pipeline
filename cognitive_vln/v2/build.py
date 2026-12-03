@@ -18,6 +18,8 @@ from .coverage import assert_connected_graph, assess, completion_status, validat
 from .task_selection import next_random_task
 from .semantic import bind, decision_graph
 
+INSTANCE_FUSION_PROTOCOL = "rgbd_instance_bounds_multiview_v1"
+
 
 def read_traces(path):
     return [json.loads(row) for row in path.read_text().splitlines() if row.strip()]
@@ -167,7 +169,7 @@ def build(args,cfg):
         high=decision_graph(nodes,edges,entities)
         audit=topology_audit(floors,nodes,edges)
         assert_connected_graph(nodes,edges,high)
-        meta={**meta,"mapping_start_xyz":traces[0]["steps"][0]["position"],"frames_sha256":file_digest(capture/"frames.json"),
+        meta={**meta,"instance_fusion_protocol":INSTANCE_FUSION_PROTOCOL,"mapping_start_xyz":traces[0]["steps"][0]["position"],"frames_sha256":file_digest(capture/"frames.json"),
               "teacher_trace_sha256":file_digest(capture/"teacher_trajectories.jsonl")}
         out={"schema_version":2,"source":meta,"capture_root":str(capture),
              "floor_maps":[f.dictionary() for f in floors],"geometry":{"nodes":nodes,"edges":edges},

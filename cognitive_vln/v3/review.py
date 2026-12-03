@@ -21,6 +21,8 @@ SCHEMA = {
         "evidence_refs":["frame_id:view"],"threshold":["frame_id:view",.5,.85]}},
     "new_entities":{"new_unique_id":{"name":"visible missing object", "category":"object category",
         "aliases":[],"attributes":{},"pins":[["frame_id:view",.5,.5]]}},
+    "memory_updates":{"memory_new_unique_id":{"text":"short reusable observed visual cue",
+        "status":"confirmed/corrected/rejected", "evidence_refs":["frame_id:view"]}},
     "relations":[{"subject":"existing or new ID","type":"visual relationship",
         "object":"existing or new ID","evidence_refs":["frame_id:view"]}],
     "revisit_requests":[{"node":"existing geometry node", "reason":"unresolved physical geometry", "evidence_refs":["frame_id:view"]}]
@@ -87,6 +89,22 @@ def validate_review(row,data,traces,allowed_refs=None):
             if patch["category"] not in {"door","doorway","opening","passage"} or patch["threshold"][0] not in {m[0] for m in patch["pins"]}:
                 raise ValueError("threshold must cite new portal evidence")
     ids=regions.keys()|entities.keys()|row["new_entities"].keys()
+    memories=data["semantic"].get("memories",{})
+    updates=row.get("memory_updates",{})
+    if not isinstance(updates,dict): raise ValueError("invalid semantic memory deltas")
+    for ident,patch in updates.items():
+        if ident in ids or not ident.startswith("memory_") or not isinstance(patch,dict):
+            raise ValueError("memory ID must be distinct from geometry/entities/regions")
+        if not set(patch)<={"text","status","evidence_refs"}: raise ValueError("memory cannot supply geometric fields")
+        refs(patch["evidence_refs"])
+        if patch["status"] not in {"confirmed","corrected","rejected"}:
+            raise ValueError("invalid memory status")
+        if ident in memories and not set(patch["evidence_refs"])<=set(memories[ident]["evidence_refs"]):
+            raise ValueError("memory correction lacks original observed evidence")
+        if patch["status"]=="rejected":
+            if ident not in memories: raise ValueError("cannot reject a nonexistent memory")
+        elif not isinstance(patch.get("text"),str) or not 0<len(patch["text"].strip())<=200:
+            raise ValueError("memory text must be a short visual description")
     if not isinstance(row.get("relations"),list) or not isinstance(row.get("revisit_requests"),list):
         raise ValueError("review must provide relations and revisit_requests")
     for r in row["relations"]:
@@ -107,6 +125,10 @@ def map_image(data, path):
     f = Floor.load(data["floor_maps"][0]); scale = max(4, min(12, 1100 // max(f.nav.shape)))
     rgb = np.full((*f.nav.shape, 3), [224, 227, 232], dtype=np.uint8)
     rgb[f.free] = [183, 212, 226]; rgb[f.occupied] = [55, 59, 67]; rgb[f.nav] = [66, 174, 139]
+    palette=[(66,174,139),(111,171,216),(225,186,102),(169,144,215),(228,145,137),(127,191,182)]
+    for i,region in enumerate(data["semantic"]["regions"].values()):
+        if region.get("floor")==f.id and region.get("cells"):
+            coords=np.asarray(region["cells"]);rgb[coords[:,0],coords[:,1]]=palette[i%len(palette)]
     canvas = Image.fromarray(rgb.transpose(1,0,2)).resize((f.nav.shape[0]*scale, f.nav.shape[1]*scale), Image.Resampling.NEAREST)
     draw = ImageDraw.Draw(canvas)
     def pix(p):
@@ -118,12 +140,25 @@ def map_image(data, path):
         x,y=pix(node["position"])
         draw.ellipse((x-2,y-2,x+2,y+2), fill="#15355b")
         draw.text((x+3,y-6),ident,fill="#142843")
+    for rid,region in data["semantic"]["regions"].items():
+        if region.get("floor")==f.id and region.get("anchors"):
+            x,y=pix(data["geometry"]["nodes"][region["anchors"][0]]["position"])
+            draw.text((x+3,y+7),rid,fill="#40204b",stroke_width=1,stroke_fill="white")
     return save_jpeg(canvas,path)
 
 
 def save_jpeg(image,path):
     image.convert("RGB").save(path,quality=88)
     return path
+
+
+def representative_refs(obj, limit=2):
+    quality={}
+    for d in obj.get("detections",[]):
+        v=d.get("values",{});ref=d["frame"]
+        q=(bool(v.get("depth_supported_pixels",0)>=3),float(v.get("confidence",0)),v.get("mask_pixels",0))
+        quality[ref]=max(q,quality.get(ref,(False,0.,0)))
+    return sorted(set(obj["evidence_refs"]),key=lambda r:(quality.get(r,(False,0.,0)),r),reverse=True)[:limit]
 
 
 def select_review_views(data, max_views=72, per_region=3, required_refs=()):
@@ -138,17 +173,26 @@ def select_review_views(data, max_views=72, per_region=3, required_refs=()):
     for eid,obj in entities.items():
         for ref in obj["evidence_refs"]:
             if ref in objects: objects[ref].add(eid)
+    representative={ref:set() for ref in by_ref};preferred={ref:set() for ref in by_ref}
+    for eid,obj in entities.items():
+        for rank,ref in enumerate(representative_refs(obj)):
+            if ref in representative:
+                representative[ref].add(eid)
+                if rank==0: preferred[ref].add(eid)
     seen=set();chosen=[]
     def add(ref):
         if ref not in chosen: chosen.append(ref);seen.update(objects[ref])
     def score(ref):
         return (sum(2 if entities[e].get("status")!="multi_view_detection" else 1
-                    for e in objects[ref]-seen),len(objects[ref]),ref)
+                    for e in representative[ref]-seen),len(preferred[ref]-seen),len(objects[ref]-seen),len(representative[ref]),len(objects[ref]),ref)
     for rid,r in sorted(regions.items()):
         candidates=[ref for ref in r["evidence_refs"] if ref in by_ref]
         if candidates: add(max(candidates,key=score))
     for ref in required_refs:
         if ref in by_ref: add(ref)
+    for memory in data["semantic"].get("memories",{}).values():
+        candidates=[ref for ref in memory["evidence_refs"] if ref in by_ref]
+        if len(chosen)<max_views and candidates: add(max(candidates,key=score))
     for rid,r in sorted(regions.items()):
         candidates=[ref for ref in r["evidence_refs"] if ref in by_ref and ref not in chosen]
         for _ in range(per_region-1):
@@ -187,7 +231,7 @@ def prepare(data,capture,traces,dest,cfg=None):
     ref_set=set(selected)
     context={"scene":data["source"]["scene"],"output_schema_example":SCHEMA,
         "note":"Output delta updates only. Geometry, region partitions, positions and connectivity already exist. Never infer hidden objects or claim semantic completeness. Pins are normalized in the individual selected view.",
-        "map_legend":"green=verified navigation, pale blue=other sensor free, gray=unknown, dark=observed occupied",
+        "map_legend":"colored geometric region basins=verified navigation, pale blue=other sensor free, gray=unknown, dark=observed occupied; identical colors need not be same region",
         "sensor_exploration_audit":data.get("exploration_audit") or {},
         "regions":{rid:{"label":r["label"],"category":r["category"],"anchors":r["anchors"],
             "area_m2":r["area_m2"],"views":[v for v in r["evidence_refs"] if v in ref_set]}
@@ -195,10 +239,14 @@ def prepare(data,capture,traces,dest,cfg=None):
         "entities":{eid:{"category":o["category"],"name":o["name"],"region":o["region"],
             "status":o["status"],"confidence":o["confidence"],"views":[v for v in o["evidence_refs"] if v in ref_set],
             "localized":o["position"] is not None,"approach":bool(o["targets"]),
+            "representative_views":[v for v in representative_refs(o) if v in ref_set],
             "detection_boxes":[{"view":d["frame"],"bbox_xyxy_normalized":[min(x[0] for x in poly),min(x[1] for x in poly),
                 max(x[0] for x in poly),max(x[1] for x in poly)]} for d in o.get("detections",[])
                 if d["frame"] in ref_set and (poly:=d["values"].get("polygon"))]}
             for eid,o in entities.items() if ref_set.intersection(o["evidence_refs"])},
+        "memories":{mid:{"text":m["text"],"nodes":m["nodes"],"regions":m["regions"],
+            "views":[v for v in m["evidence_refs"] if v in ref_set]} for mid,m in data["semantic"].get("memories",{}).items()
+            if ref_set.intersection(m["evidence_refs"])},
         "automatic_connections":[[r["subject"],r["object"]] for r in data["semantic"]["relations"].values()
                                   if r["type"]=="connected_passage"],
         "deferred_frontier_evidence":deferred,

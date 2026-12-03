@@ -188,7 +188,7 @@ class MappingQuality(unittest.TestCase):
         for p in Mesh.main:raw[p]=True
         raw[0,0]=False;raw[8,0]=True
         f=Floor(0,0.,.1,[0,0],raw,np.zeros_like(raw),np.ones_like(raw,dtype=float),raw)
-        data={"schema_version":3,"floor_maps":[f.dictionary()],"settings":{"geometry_mode":"sensor_connected"}}
+        data={"schema_version":5,"floor_maps":[f.dictionary()],"settings":{"geometry_mode":"sensor_connected"}}
         original=copy.deepcopy(data)
         report=audit_map(data,Mesh(),[.15,0,.15])
         self.assertEqual(report["reference_main_cells"],24)

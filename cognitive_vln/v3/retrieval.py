@@ -26,12 +26,18 @@ def concise_events(events,instruction,other_candidates):
         signature=(e["type"],e["label"])
         topical=len(keywords(e["label"]) & terms)
         different=other_candidates[signature]<=1
-        if topical or e["type"] in structural or different and e["type"]=="approach_landmark":
+        if topical or e["type"] in structural or different and e["type"] in {"approach_landmark","semantic_memory"}:
             ranked.append(e)
     # Preserve the shortest distinct discriminator when no instruction-specific event exists.
     if not ranked and events:
         ranked=[events[0]]
-    return ranked
+    seen_memory=0;limited=[]
+    for event in ranked:
+        if event["type"]=="semantic_memory":
+            if seen_memory>=2: continue
+            seen_memory+=1
+        limited.append(event)
+    return limited
 
 
 def direction_to(point,forward,target):
@@ -158,6 +164,15 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
                              "events":events,"result":row["result"],"target":row["target"],"moved_m":row["moved_m"]})
     now=environment(planner,anchor,point,forward,compact or level=="region_topology")
     now["decision_resolution"]=level
+    if anchor:
+        current=planner.nodes[anchor]
+        memories=planner.data["semantic"].get("memories",{})
+        local_ids=set(current.get("semantic_attributes",{}).get("memories",[]))
+        for rid in current["regions"]: local_ids.update(planner.regions[rid].get("memories",[]))
+        relevant=[(mid,memories[mid]) for mid in local_ids if mid in memories and memories[mid].get("status")!="rejected" and
+                  (anchor in memories[mid]["nodes"] or keywords(memories[mid]["text"])&terms)]
+        relevant.sort(key=lambda pair:(-len(keywords(pair[1]["text"])&terms),anchor not in pair[1]["nodes"],pair[0]))
+        if relevant: now["semantic_memory"]=[{"description":m["text"],"source":"prior_verified_viewpoint"} for _,m in relevant[:2 if compact else 5]]
     if planner.search_state:
         now["target_search"]=planner.search_state
         if planner.search_state["state"]=="not_yet_grounded":

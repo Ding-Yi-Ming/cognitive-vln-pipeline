@@ -127,7 +127,7 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True):
                                 related.append(eid)
                                 entities[eid] = {"category":text,"aliases":[],"position":None,"anchor":None,
                                     "view_anchors":[],"evidence_refs":[],"source":"codex_visual",
-                                    "confidence":.79,"kind":"portal" if "doorway" in text else "landmark"}
+                                    "confidence":None,"kind":"portal" if "doorway" in text else "landmark"}
                         entity = entities[eid]
                         if ref not in entity["evidence_refs"]:
                             entity["evidence_refs"].append(ref)
@@ -149,7 +149,7 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True):
     # Uncertainty is metadata; it is not permission to invent a navigable target.
     for obj in entities.values():
         observations=len(set(obj["evidence_refs"]))
-        obj["semantic_status"]=("reviewed_visual" if obj["source"].startswith("codex") else
+        obj["semantic_status"]=("gpt_visual_cue_unconfirmed" if obj["source"].startswith("codex") else
             "multi_view_detection" if observations>=2 and obj["position"] is not None else "unconfirmed_detection")
     for eid,obj in entities.items():
         refined = obj["source"].startswith("codex")
@@ -326,7 +326,8 @@ def decision_graph(nodes, edges, entities, events_builder=None):
     cuts=articulation_points(nodes,edges)
     important=set(cuts)
     for ident,row in nodes.items():
-        if "endpoint" in row["roles"] or "portal" in row["roles"]:
+        if ("endpoint" in row["roles"] or "portal" in row["roles"] or
+                row.get("semantic_attributes",{}).get("memories")):
             important.add(ident)
     for obj in entities.values():
         important.update(t["node"] for t in obj.get("targets",[]) if t["node"] in nodes)
