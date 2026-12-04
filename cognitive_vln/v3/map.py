@@ -16,7 +16,8 @@ from ..v2.geometry import Floor, edge_route, graph_distances
 from ..v2.semantic import route_points, decision_graph, refresh_dimensions, LANDMARK_HIERARCHY_PROTOCOL
 from ..v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL, elevation_summary
 from .semantic_atoms import region_fields, atom, GENERIC, REGION_NAMING_PROTOCOL
-from .annotation import partition_regions, approach_nodes, approach_fact, bind_automatic_relations, audit_region_connectivity
+from .annotation import (partition_regions, geometry_review_scopes, approach_nodes, approach_fact,
+                         bind_automatic_relations, audit_region_connectivity, GLOBAL_REGION_PROTOCOL)
 from ..v2.coverage import assert_connected_graph, pose_floor
 from ..v2.navigation import line_checked
 from .review import run_review, representative_refs
@@ -243,7 +244,9 @@ def rebuild_semantics(result, floors):
                     entities[e["entity"]].get("navigation_role")=="global_landmark"]
         return events
     result["decision_graph"]=decision_graph(nodes,edges,entities,high_events,
-        region_anchors={rid:r["anchors"] for rid,r in regions.items()} if layered else None)
+        region_anchors={rid:r["anchors"] for rid,r in regions.items()} if layered else None,
+        mandatory_region_anchors=[n for r in regions.values() for n in r["anchors"]]
+        if result["source"].get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL else ())
     return result
 
 
@@ -260,14 +263,15 @@ def make_entity(eid, name, category, aliases, pos, refs, observer, status, sourc
             "source":source,"status":status,"confidence":confidence,"attributes":{}}
 
 
-def build_automatic_evidence(old,capture,traces):
+def build_automatic_evidence(old,capture,traces, *, region_mode="physical"):
     """Generate geometry-derived region IDs and retain independent object instances."""
     result=deepcopy(old);result["schema_version"]=7
     result["source"]["region_naming_protocol"]=REGION_NAMING_PROTOCOL
     if old["source"].get("object_vocabulary_protocol")==OBJECT_PROTOCOL:
         result["source"]["landmark_hierarchy_protocol"]=LANDMARK_HIERARCHY_PROTOCOL
     nodes=result["geometry"]["nodes"];floors=[Floor.load(r) for r in result["floor_maps"]]
-    regions=partition_regions(floors,nodes)
+    if region_mode not in {"physical","watershed"}:raise ValueError("unknown region mode")
+    regions=geometry_review_scopes(floors,nodes) if region_mode=="physical" else partition_regions(floors,nodes)
     observer=Observations(result["frames"],capture,nodes,floors)
     votes=defaultdict(Counter)
     for frame,record in result["frames"].items():
@@ -287,7 +291,7 @@ def build_automatic_evidence(old,capture,traces):
                     continue
                 votes[nodes[anchor]["regions"][0]][(fields["category"],tuple(fields["features"]))]+=1
     for rid,r in regions.items():
-        if votes[rid]:
+        if region_mode=="watershed" and votes[rid]:
             (category,features),_=votes[rid].most_common(1)[0]
             r.update(**region_fields(category,list(features)),status="visual_label_provisional",
                      source="geometry_and_online_gpt_cue")
@@ -414,6 +418,9 @@ def summarize(data):
             "observed_viewpoints":sum(len(obj["views"]) for obj in objects.values()),
             "approach_positions":sum(len(obj["targets"]) for obj in objects.values()),
             "regions":[{"id":k,"label":v["label"],"navigable_nodes":len(v["nodes"])} for k,v in data["semantic"]["regions"].items()],
+            **({"region_groups":[{"id":k,"label":v["label"],"children":v["children"],
+                                 "navigable_nodes":len(v["nodes"])} for k,v in data["semantic"]["region_groups"].items()]}
+               if "region_groups" in data["semantic"] else {}),
             "portal_connections":sum(len(obj["connections"])==2 for obj in objects.values()),
             "relations_by_type":{t:sum(r["type"]==t for r in data["semantic"]["relations"].values())
                                  for t in sorted({r["type"] for r in data["semantic"]["relations"].values()})}}
@@ -447,8 +454,17 @@ def main(argv=None):
     for key, filename in (("frames_sha256","frames.json"),("teacher_trace_sha256","teacher_trajectories.jsonl")):
         if old["source"].get(key)!=file_digest(capture/filename):
             raise ValueError("capture changed after geometry freeze; rebuild geometry before review")
-    auto=build_automatic_evidence(old,capture,traces)
+    # The default path never calls clearance watershed. Physical scopes simply
+    # bound global GPT semantic seed assignment; the resulting regions are then
+    # locked during the separate object review.
+    auto=build_automatic_evidence(old,capture,traces,
+                                region_mode="watershed" if args.skip_region_refinement else "physical")
     cfg=read_json(args.config)
+    if not args.skip_region_refinement:
+        from .global_regions import run_global_review
+        auto=run_global_review(auto,capture,traces,dest/"gpt_region_review",cfg["review"])
+    else:
+        auto["source"]["region_partition_protocol"]="clearance_watershed_ablation"
     review=run_review(auto,capture,traces,dest/"gpt_review",cfg)
     review_path=dest/"gpt_review"/"review.json"
     write_json(review_path,review)
@@ -476,16 +492,8 @@ def main(argv=None):
     result["source"].update(v2_map_sha256=file_digest(args.map),review_sha256=file_digest(review_path),
                             teacher_trace_sha256=file_digest(capture/"teacher_trajectories.jsonl"),
                             whole_map_review_mode="gpt")
-    if result["source"].get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL:
-        # Independent spatial review after object review; save the pre-split map
-        # for a controlled 9B ablation. The same captured frames are reused.
+    if result["source"].get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL or result["source"].get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL:
         result["region_connectivity_audit"]=audit_region_connectivity(result)
-        if not args.skip_region_refinement:
-            from .region_refine import run_refinement
-            parent_path=dest/"map_before_region_refinement.json"
-            write_json(parent_path,result)
-            result=run_refinement(result,capture,traces,dest/"gpt_region_review",cfg["review"])
-            result["source"]["region_parent_map_sha256"]=file_digest(parent_path)
         write_json(dest/"region_connectivity_audit.json",result["region_connectivity_audit"])
     write_json(dest/"map.json",result)
     write_json(dest/"construction.json",summarize(result))

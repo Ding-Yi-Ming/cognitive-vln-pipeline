@@ -339,11 +339,11 @@ def route_events(nodes, edges, entities, route, path):
     return sorted(out,key=lambda row:row["s_m"])
 
 
-def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchors=None):
+def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchors=None, mandatory_region_anchors=()):
     # Mandatory anchors cannot be suppressed by a score or Euclidean spacing.
     # Regional gateway anchors are selected from verified graph crossings.
     cuts=articulation_points(nodes,edges)
-    important=set(cuts)
+    important=set(cuts) | {n for n in mandatory_region_anchors if n in nodes}
     # Portal and stair endpoints are mandatory even in loops, when they are
     # not articulation points. Keep both sides of every height-layer edge.
     for e in edges.values():

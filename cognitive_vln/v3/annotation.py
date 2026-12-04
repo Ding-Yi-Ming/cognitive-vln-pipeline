@@ -8,7 +8,7 @@ from heapq import heappop, heappush
 from math import dist, atan2, degrees
 import numpy as np
 
-from ..v2.geometry import component_sets
+from ..v2.geometry import component_sets, Floor
 
 
 def partition_regions(floors, nodes):
@@ -71,6 +71,99 @@ def partition_regions(floors, nodes):
         r["anchors"]=sorted(r["nodes"],key=lambda n:(-nodes[n]["clearance_m"],n))[:1]
     return regions
 
+
+
+GLOBAL_REGION_PROTOCOL = "gpt_global_seeded_region_hierarchy_v1"
+
+
+def geometry_review_scopes(floors, nodes):
+    """Physical connected components, NOT semantic regions or clearance basins.
+
+    A scope is only the domain within which GPT may assign semantic seeds.
+    No room identity, count or internal boundary is inferred from clearance.
+    """
+    scopes={}; owners={}
+    for floor in floors:
+        for part in component_sets(floor):
+            cells={tuple(map(int,p)) for p in part}
+            rid=f"scope_{len(scopes):04d}"
+            lo=(min(p[0] for p in cells),min(p[1] for p in cells))
+            hi=(max(p[0] for p in cells),max(p[1] for p in cells))
+            scopes[rid]={"label":"area","category":"area","features":[],"floor":floor.id,
+                "status":"geometry_only","source":"physical_review_scope","anchors":[],"nodes":[],
+                "entities":[],"portals":[],"evidence_refs":[],"cells":[list(p) for p in sorted(cells)],
+                "area_m2":round(len(cells)*floor.cell**2,3),
+                "observed_bounds_xz":[floor.xyz(lo)[::2],floor.xyz(hi)[::2]]}
+            owners.update({(floor.id,p):rid for p in cells})
+    for n,row in nodes.items():
+        rid=owners.get((row["floor"],tuple(row["cell"])))
+        if rid is None: raise ValueError("geometry node outside physical scope")
+        row["regions"]=[rid];scopes[rid]["nodes"].append(n)
+    for scope in scopes.values():
+        scope["anchors"]=sorted(scope["nodes"],key=lambda n:(-nodes[n]["clearance_m"],n))[:1]
+    return scopes
+
+
+def audit_region_hierarchy(data):
+    """Validate containment without overlapping physical leaf memberships."""
+    nodes=data["geometry"]["nodes"];edges=data["geometry"]["edges"]
+    leaves=data["semantic"]["regions"]; groups=data["semantic"].get("region_groups",{})
+    if set(leaves)&set(groups):
+        raise ValueError("region group and leaf IDs overlap")
+    all_regions={**leaves,**groups}
+    floors={f.id:f for f in (Floor.load(row) for row in data["floor_maps"])}
+    def cells_connected(f,cells):
+        reached={min(cells)};pending=list(reached)
+        while pending:
+            for q,_ in f.neighbors(pending.pop()):
+                if q in cells and q not in reached: reached.add(q);pending.append(q)
+        return reached==cells
+    by_floor=defaultdict(set)
+    for rid,r in leaves.items():
+        cells={tuple(c) for c in r["cells"]};f=floors[r["floor"]]
+        if not cells or len(cells)!=len(r["cells"]) or cells&by_floor[f.id] or any(not f.contains(c) for c in cells):
+            raise ValueError("invalid or overlapping semantic leaf cells: "+rid)
+        if not cells_connected(f,cells): raise ValueError("semantic leaf cells disconnected: "+rid)
+        by_floor[f.id].update(cells)
+        if any(tuple(nodes[n]["cell"]) not in cells for n in r["nodes"]):
+            raise ValueError("leaf node outside assigned cells: "+rid)
+        if r["nodes"] and len(region_components(nodes,edges,r["nodes"]))!=1:
+            raise ValueError("semantic leaf navigation subgraph disconnected: "+rid)
+    for f in floors.values():
+        expected={tuple(map(int,p)) for p in np.argwhere(f.nav)}
+        if by_floor[f.id]!=expected:
+            raise ValueError("semantic leaves do not cover observed navigable cells")
+    seen=set()
+    def visit(rid, ancestors):
+        if rid in ancestors or rid in seen or rid not in all_regions:
+            raise ValueError("cyclic, duplicate or unknown region child")
+        seen.add(rid);r=all_regions[rid]
+        if rid in leaves:
+            return {rid}
+        children=r["children"]
+        if len(children)<2 or len(set(children))!=len(children):
+            raise ValueError("semantic group needs distinct children")
+        descendants=set()
+        for child in children:
+            if child not in all_regions or all_regions[child].get("parent_region")!=rid:
+                raise ValueError("invalid reciprocal parent/child link")
+            descendants.update(visit(child,ancestors|{rid}))
+        members={n for leaf in descendants for n in leaves[leaf]["nodes"]}
+        cells={tuple(c) for leaf in descendants for c in leaves[leaf]["cells"]}
+        if (set(r["leaf_regions"])!=descendants or set(r["nodes"])!=members or
+                any(leaves[leaf]["floor"]!=r["floor"] for leaf in descendants) or
+                not members or len(region_components(nodes,edges,members))!=1 or
+                not r["anchors"] or not set(r["anchors"])<={a for leaf in descendants for a in leaves[leaf]["anchors"]}):
+            raise ValueError("semantic group is not a connected union of its children: "+rid)
+        # A connected child-navigation union alone is insufficient if cell labels
+        # are fragmented; verify the original traversable links too.
+        if not cells_connected(floors[r["floor"]],cells): raise ValueError("semantic group cell union disconnected: "+rid)
+        return descendants
+    for rid,r in all_regions.items():
+        if r.get("parent_region") is None:
+            visit(rid,set())
+    if seen!=set(all_regions): raise ValueError("region hierarchy has unreachable or cyclic members")
+    return {"leaf_regions":len(leaves),"parent_regions":len(groups),"connected":True}
 
 def approach_clear(floor, position, point, limit=1.10):
     """Navigable landing and observed, unobstructed support toward the object."""
@@ -186,7 +279,8 @@ def audit_region_connectivity(data):
             represented.add(rid)
             if not r["anchors"] or not set(r["anchors"])<=set(members):
                 raise ValueError("region has no valid representative: "+rid)
-            if data.get("source",{}).get("landmark_hierarchy_protocol") and not high.intersection(r["anchors"]):
+            if (data.get("source",{}).get("landmark_hierarchy_protocol") or
+                    data.get("source",{}).get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL) and not high.intersection(r["anchors"]):
                 raise ValueError("represented region is missing its high-level anchor: "+rid)
             components[rid]=region_components(nodes,edges,members)
     if set(owner)!=set(nodes):
@@ -222,7 +316,9 @@ def audit_region_connectivity(data):
             seen.add(neighbor);queue.append(neighbor)
     if not represented or seen!=represented:
         raise ValueError("region graph is disconnected")
+    hierarchy=(audit_region_hierarchy(data) if data.get("source",{}).get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL else None)
     return {"connected":True,"represented_regions":len(represented),
+            **({"hierarchy":hierarchy} if hierarchy is not None else {}),
             "unrepresented_regions":sorted(set(regions)-represented),
             "connection_pairs":len(expected),"directed_cross_region_edges":sum(map(len,expected.values())),
             "region_pairs":[{"from":a,"to":b,"edge_count":len(expected[a,b]),

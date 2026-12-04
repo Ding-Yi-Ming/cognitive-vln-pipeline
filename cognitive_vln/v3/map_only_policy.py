@@ -52,8 +52,19 @@ def query_anchors(self, instruction):
     else:
         nodes = {t["node"] for _,obj in objects for t in obj["targets"]}
     regions.update(obj["region"] for _,obj in objects if obj["region"])
+    explicit_regions=set(regions)
+    groups=getattr(self,"data",{}).get("semantic",{}).get("region_groups",{})
+    def matches_group(g):
+        terms=keywords(g["category"]); query=keywords(phrase)
+        child_terms=set().union(*(keywords(self.regions[r]["category"]) for r in g["leaf_regions"]))
+        # A shared word such as bedroom alone must not turn a specific leaf
+        # instruction into a goal covering a suite bathroom and balcony.
+        return bool(terms and (terms<=query or (terms-child_terms)&query))
+    group_hits=[g for g in groups.values() if matches_group(g)]
+    regions.update(rid for g in group_hits for rid in g["leaf_regions"])
     if not nodes:
-        nodes.update(n for rid in regions for n in self.regions[rid]["anchors"])
+        nodes.update(n for rid in explicit_regions for n in self.regions[rid]["anchors"])
+        nodes.update(n for g in group_hits for n in g["anchors"])
     return regions, nodes
 
 

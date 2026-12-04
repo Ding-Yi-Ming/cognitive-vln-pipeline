@@ -204,7 +204,7 @@ def connected(floor, cells):
     return seen == cells
 
 
-def partition(floor, parent, seeds):
+def partition(floor, parent, seeds, *, clearance_bias=.10):
     """Multi-source geodesic partition over verified parent cells, not Euclidean polygons."""
     cells = {tuple(c) for c in parent["cells"]}
     if not cells or any(not floor.contains(c) for c in cells):
@@ -223,7 +223,7 @@ def partition(floor, parent, seeds):
             if q not in cells:
                 continue
             # Narrow passages have greater geodesic cost: no edge or cell is removed.
-            weight = w * (1. + .10 / max(.10,float(floor.clearance[q])))
+            weight = w * (1. + clearance_bias / max(.10,float(floor.clearance[q])))
             new = cost + weight
             if (new,i)<(costs.get(q,float("inf")),owners.get(q,len(seeds))):
                 costs[q]=new; owners[q]=i; heappush(queue,(new,i,q))
@@ -349,11 +349,11 @@ def refine_regions(data, review, selected=None, index=None):
     return result
 
 
-def prepare(data,capture,traces,dest,limit):
+def prepare(data,capture,traces,dest,limit, *, selector=select_views):
     floors=[Floor.load(f) for f in data["floor_maps"]]
     index=view_index(data,floors)
     cues=room_cues(data,traces,index)
-    selected=select_views(data,index,cues,limit)
+    selected=selector(data,index,cues,limit)
     images=[map_image(data,dest/"whole-map.jpg",region_colors=True)]
     nodes=data["geometry"]["nodes"]
     for offset in range(0,len(selected),8):
@@ -411,6 +411,7 @@ def main(argv=None):
     parser.add_argument("--output",required=True)
     parser.add_argument("--capture",help="Optional relocated original capture with unchanged frame and trace hashes")
     parser.add_argument("--config",default="configs/main.json")
+    parser.add_argument("--within-parent",action="store_true",help="Legacy within-parent subdivision ablation only")
     args=parser.parse_args(argv)
     data=read_json(args.map)
     if data.get("schema_version")!=7:
@@ -426,7 +427,14 @@ def main(argv=None):
             raise ValueError("capture evidence differs from original frozen map")
     data["capture_root"]=str(capture)
     traces=read_traces(capture/"teacher_trajectories.jsonl")
-    result=run_refinement(data,capture,traces,dest,read_json(args.config)["review"])
+    if args.within_parent:
+        if data["semantic"].get("region_groups"):
+            raise ValueError("legacy within-parent ablation is not supported on hierarchical input")
+        result=run_refinement(data,capture,traces,dest,read_json(args.config)["review"])
+    else:
+        from .global_regions import run_global_review
+        result=run_global_review(data,capture,traces,dest,read_json(args.config)["review"])
+        validate_frozen_map(result,"map_only",True)
     result["source"]["region_parent_map_sha256"]=file_digest(args.map)
     write_json(dest/"map.json",result)
     write_json(dest/"construction.json",summarize(result))

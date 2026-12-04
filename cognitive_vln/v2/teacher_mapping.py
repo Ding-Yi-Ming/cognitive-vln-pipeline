@@ -252,8 +252,11 @@ merge regions merely because they overlap in XZ or share a category. Label recog
 stairs and landings individually; physical cross-layer links and paired lower/upper
 anchors are program-derived from continuous executed motion. Preserve the pairs.
 Do not infer a staircase instead of a ramp unless visible evidence supports it.
-Return structured semantic facts in the supplied schema. Review EVERY region with a supplied
-view, even if its provisional label seems correct. Use a short conventional room category
+Return structured semantic facts in the supplied schema. If input.region_partition_locked
+is true, the globally verified region tree is already complete: return an EMPTY
+region_updates object and review only object instances, relations and geometry revisits.
+Do not re-label, merge or subdivide its regions. Otherwise, review EVERY region with a
+supplied view, even if its provisional label seems correct. Use a short conventional room category
 based on actual visual evidence (e.g. theater room, bathroom, living room). Never use the
 navigation instruction or official labels as evidence. If its purpose cannot be identified,
 use category "room", "area" or "space", status "uncertain", with one to three actually observed interior object

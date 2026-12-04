@@ -257,6 +257,12 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
                 details[rid]=features
         if details:
             now["region_features"]=details
+        groups=planner.data["semantic"].get("region_groups",{})
+        visible={gid for gid,g in groups.items() if set(g["leaf_regions"])&included_regions}
+        if visible:
+            now["region_hierarchy"]={gid:{"name":groups[gid]["category"],
+                "children":[c for c in groups[gid]["children"] if c in included_regions or c in visible]}
+                for gid in sorted(visible)}
     return {"instruction":instruction,"environment":now,
             "history":live_history,"local_topology":network,
             "candidates":all_options}

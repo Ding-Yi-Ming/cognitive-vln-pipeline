@@ -10,6 +10,7 @@ from ..v2.geometry import Floor
 from ..v2.teacher_mapping import MappingTeacher, REVIEW_PROMPT
 from .semantic_atoms import atom, region_fields
 from .task_query import RELATIONS
+from .annotation import GLOBAL_REGION_PROTOCOL
 
 
 SCHEMA = {
@@ -80,7 +81,10 @@ def validate_review(row,data,traces,allowed_refs=None):
         raise ValueError("new entity ID collides")
     if "memory_updates" in row:
         raise ValueError("independent semantic memories are not part of the atomic map")
-    missing={rid for rid,r in regions.items() if views.intersection(r["evidence_refs"])} - row["region_updates"].keys()
+    locked=data["source"].get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL
+    if locked and row["region_updates"]:
+        raise ValueError("global semantic region tree is already reviewed; region_updates must be empty")
+    missing=set() if locked else {rid for rid,r in regions.items() if views.intersection(r["evidence_refs"])} - row["region_updates"].keys()
     if missing:
         raise ValueError("every region with supplied visual evidence requires a category or visual features: "+", ".join(sorted(missing)))
     for rid,patch in row["region_updates"].items():
@@ -289,6 +293,11 @@ def prepare(data,capture,traces,dest,cfg=None):
         "deferred_frontier_evidence":deferred,
         "selected_view_refs":selected,"acquired_view_count":sum(len(f["views"]) for f in data["frames"].values()),
         "image_manifest":[p.name for p in images]}
+    if data["source"].get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL:
+        context["region_partition_locked"]=True
+        context["region_groups"]={rid:{"category":r["category"],"children":r["children"],"parent_region":r["parent_region"]}
+                                  for rid,r in data["semantic"].get("region_groups",{}).items()}
+        context["note"]="The global semantic region tree is already GPT-reviewed. Return empty region_updates; review object instances only."
     write_json(dest/"review_request.json",{"system":REVIEW_PROMPT,"input":context})
     return context,images
 
