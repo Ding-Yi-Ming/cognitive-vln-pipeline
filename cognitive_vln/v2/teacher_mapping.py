@@ -94,14 +94,15 @@ go upstairs/downstairs, select the offered waypoint or matching yaw with steps:1
 Habitat adjusts actual Y during forward motion; never output a climb action or
 a target height. Do not annotate ordinary stair risers as water/drop hazards.
 The controller rechecks the next tread after each step and records actual XYZ.
-Treat black RGB with invalid depth as missing observations, not walls, objects or
-walkable floor. Dark RGB with valid depth is usable. The program directly projects
-the visible interface of valid ground and a coherent missing-depth patch into a
-blocked ground-support boundary, even from one view. It uses distinct sensor
-positions for unanchored missing rays. Missing walls, ceilings or distant imagery
-are not ground borders. Trust the measured ground boundary; actual continuous
-ground, a supported tread or walked evidence takes precedence. Do not enter it
-to test it or close a real doorway merely because its distant view is black.
+Treat a large contiguous zero-depth patch on the ground, anchored to actual
+measured ground, as directly blocked throughout its visible ground footprint.
+The program projects it into the non-traversable map in one view; no GPT vote or
+extra exploration is needed. Dark RGB with valid depth remains usable. A small
+patch uses contour or distinct-position evidence; missing walls, sky and ceiling,
+unseen space and unanchored darkness are not ground regions. Actual continuous
+ground, a supported tread or walked evidence takes precedence. Do not enter the
+blocked region to test it or close a real doorway merely because a distant view
+is black.
 Do not spend task actions trying to reconstruct unavailable surfaces. The program
 retains valid range/ground/motion evidence even when part of an image is missing.
 Suspended frontier IDs repeatedly produced no local evidence and are intentionally

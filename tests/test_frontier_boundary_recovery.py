@@ -103,8 +103,10 @@ class FrontierBoundaryRecovery(unittest.TestCase):
         layer=f.finalize()[0]
         self.assertGreater(layer.support_boundary.sum(),0)
         self.assertFalse(np.any(layer.support_boundary & (layer.nav|layer.occupied|layer.walk)))
-        # The missing patch must remain unknown beyond the narrow measured edge.
-        self.assertFalse(layer.contains(layer.index([0,0,-3.5]),layer.blocked))
+        # Even at low resolution the large visible missing ground footprint
+        # is directly blocked; space beyond the sensor range remains unknown.
+        self.assertTrue(layer.contains(layer.index([0,0,-3.5]),layer.support_boundary))
+        self.assertFalse(layer.contains(layer.index([0,0,-6.0]),layer.blocked))
         observed=np.where((t>.1)&(t<5),t,0).reshape(res,res)
         f.observe(observed,c,foot)
         new=f.finalize()[0]

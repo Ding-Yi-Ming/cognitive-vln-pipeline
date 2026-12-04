@@ -59,7 +59,11 @@ def test_visible_contour_marks_boundary_on_first_view_and_repeat_does_not_fake_m
     assert layer.support_boundary[gap] and layer.blocked[gap]
     assert not layer.occupied[gap] and not layer.free[gap] and not layer.nav[gap]
     assert layer.free[floor] and not layer.blocked[floor]
-    assert not layer.contains(layer.index([.05,0,-1.4]),layer.blocked)
+    # A large visible unsupported patch is blocked inside, not just at its
+    # rim. Outside the observed rays/range remains genuinely unknown.
+    assert first.contains(first.index([.05,0,-1.4]),first.support_boundary)
+    assert layer.contains(layer.index([.05,0,-1.4]),layer.support_boundary)
+    assert not layer.contains(layer.index([.05,0,-6.0]),layer.blocked)
     saved=Floor.load(json.loads(json.dumps(layer.dictionary())))
     assert np.array_equal(saved.support_boundary,layer.support_boundary)
     assert np.array_equal(saved.blocked,layer.blocked)
@@ -152,3 +156,44 @@ def test_ground_depth_packet_keeps_missing_rays_and_replays_exactly(tmp_path):
     a,b=f.finalize()[0],g.finalize()[0]
     assert a.support_boundary.any()
     assert a.dictionary()==b.dictionary()
+
+
+def test_large_ground_hole_is_blocked_inside_in_one_view_and_can_reopen():
+    foot=[0,0,.1]; c=camera(foot,height=1.25,pitch=-35.,res=256)
+    u,v=np.meshgrid(np.arange(256),np.arange(256))
+    o=np.asarray(c["position"])
+    rays=camera_points(u.ravel(),v.ravel(),np.ones(u.size),c)-o
+    t=np.divide(-o[1],rays[:,1],out=np.zeros(u.size),where=rays[:,1]<-.001)
+    xyz=o+rays*t[:,None]
+    visible=(t>.10)&(t<5)&(np.linalg.norm(xyz-o,axis=1)<5)
+    hole=(np.abs(xyz[:,0])<.50)&(xyz[:,2]<-1.0)&(xyz[:,2]>-2.2)
+    clean=np.where(visible,t,0).reshape(u.shape)
+    depth=np.where(visible&~hole,t,0).reshape(u.shape)
+    f=Fusion(.1,.1,0,5);f.visit(foot);f.observe(depth,c,foot)
+    layer=f.finalize()[0]
+    assert not f.floors[0]["missing_ground"].confirmed
+    # The calibrated 1.0 m x 1.2 m hole has exactly 120 interior grid
+    # centres at 0.10 m resolution: every one is directly blocked.
+    hole_cells = [layer.index([x*.1+.05,0,z*.1+.05])
+                  for x in range(-5,5) for z in range(-22,-10)]
+    assert len(hole_cells)==120
+    assert all(layer.contains(cell,layer.support_boundary) for cell in hole_cells)
+    # The entire accessible path around the observed hole must remain clear.
+    for x in (-.75,.75):
+        assert layer.contains(layer.index([x,0,-1.65]),layer.free)
+        assert not layer.contains(layer.index([x,0,-1.65]),layer.blocked)
+    assert not np.any(layer.support_boundary & (layer.occupied|layer.free|layer.walk))
+    assert not layer.contains(layer.index([0,0,-6]),layer.blocked)
+    # A real return on new observations overrides the direct area everywhere.
+    f.observe(clean,c,foot); reopened=f.finalize()[0]
+    assert reopened.free[reopened.index([.05,0,-1.65])]
+    assert not reopened.blocked[reopened.index([.05,0,-1.65])]
+
+
+def test_small_depth_dropout_is_not_a_large_region():
+    foot=[0,0,.1];c=camera(foot,res=128)
+    depth=plane_depth(c,end_z=-10.)
+    # Coherent but tiny patch surrounded by valid depth.
+    depth[65:70,60:65]=0
+    f=Fusion(.1,.1,0,5);f.visit(foot);f.observe(depth,c,foot)
+    assert not f.floors[0]["missing_ground"].region

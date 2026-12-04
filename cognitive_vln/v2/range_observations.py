@@ -3,7 +3,7 @@ import numpy as np
 
 from ..io import relpath
 
-EVIDENCE_PROTOCOL = "range_visible_ground_contours_v7"
+EVIDENCE_PROTOCOL = "range_visible_ground_regions_v8"
 
 
 def make_fusion(cfg):

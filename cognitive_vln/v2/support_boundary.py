@@ -1,19 +1,17 @@
 """Observed interruptions of the local support surface, not inferred walls.
 
-A no-return ray has no obstacle endpoint. Only steep downward rays through
-the expected ground plane near a measured floor are useful for a conservative
-traversability limit. Two distinct sensor origins must corroborate the same
-cell for interior no-return evidence. A visible contour between a measured
-ground return and a coherent missing-depth patch provides direct evidence
-in one observation, projected onto the missing side of the ground edge.
-Real floor or a reachable tread always takes precedence. This is
-replayed from metric observations, not RGB darkness, frontier retry counts,
-or reference navigation data.
+A no-return ray has no obstacle endpoint. A large coherent missing-depth
+patch adjoining real measured ground is a directly observed non-traversable
+ground region: project its downward, range-limited rays in one observation.
+For weaker evidence, retain a narrow visible contour or require distinct
+sensor origins. Actual ground, walked paths and reachable treads take
+precedence. Never use RGB darkness, frontier retries, or reference geometry
+as proof of missing support.
 """
 from collections import defaultdict
 
 import numpy as np
-from scipy.ndimage import binary_dilation, binary_erosion, distance_transform_edt
+from scipy.ndimage import binary_dilation, binary_erosion, distance_transform_edt, label
 
 from ..habitat import camera_points
 
@@ -24,6 +22,10 @@ MAX_CONTOUR_RANGE_M = 5.
 CONTOUR_WIDTH_M = .30
 MIN_VIEW_SEPARATION_M = .15
 GROUND_HEIGHT_AGREEMENT_M = .10
+# Require a sizeable contiguous core and a visible measured floor edge.
+# Unlike weak no-return evidence, this is an area, not a 30 cm boundary strip.
+MIN_REGION_CORE_PIXELS = 16
+MIN_REGION_CORE_FRACTION = .0025
 
 
 class MissingGroundEvidence:
@@ -33,6 +35,7 @@ class MissingGroundEvidence:
         self.first = {}
         self.confirmed = {}
         self.contour = defaultdict(set)
+        self.region = defaultdict(set)
         self.ground_anchors = defaultdict(set)
 
     def _observe_contour(self, depth, camera, foot, missing, core):
@@ -76,7 +79,13 @@ class MissingGroundEvidence:
         distance = np.linalg.norm(projected-origin,axis=1)
         # Never extend a line across an unobserved opening. Each accepted
         # cell itself has no-return pixels and a nearby measured ground edge.
-        keep = (t>.10)&(distance<min(self.max_depth,MAX_CONTOUR_RANGE_M))&(separation<=CONTOUR_WIDTH_M)
+        in_range = (t>.10)&(distance<min(self.max_depth,MAX_CONTOUR_RANGE_M))
+        keep = in_range&(separation<=CONTOUR_WIDTH_M)
+        if keep.any():
+            # A large coherent no-return patch with a real floor contour can
+            # be marked as an area immediately. Do not invent the unseen
+            # extent beyond the calibrated downward rays or range.
+            self._observe_region(camera,coherent,core,projected,anchor,u,v,in_range,keep)
         if not keep.any():
             return
         projected, anchor, u, v = projected[keep], anchor[keep], u[keep], v[keep]
@@ -119,6 +128,65 @@ class MissingGroundEvidence:
         keys,counts=np.unique(keys,axis=0,return_counts=True)
         for x,z,h in keys[counts>=2]:
             self.contour[(x,z)].add(float(h)*.05)
+
+    def _observe_region(self, camera, coherent, core, projected, anchor, u, v, in_range, edge):
+        """Rasterize large floor-anchored no-return patches, not RGB blackness.
+
+        Every blocked grid cell has a visible missing-depth pixel when
+        reprojected at the observed ground height. Only pixels whose closest
+        actual return is ground were passed in. This prevents filling through
+        a wall/ceiling or bridging an unobserved doorway.
+        """
+        labels,n = label(coherent,structure=np.ones((3,3),bool))
+        if not n:
+            return
+        core_counts = np.bincount(labels[core],minlength=n+1)
+        ids = labels[v,u]
+        minimum = max(MIN_REGION_CORE_PIXELS,int(np.ceil(MIN_REGION_CORE_FRACTION*core.size)))
+        origin = np.asarray(camera["position"],dtype=float)
+        q = np.asarray(camera["rotation_xyzw"],dtype=float)
+        inverse = -q[:3]
+        max_range = min(self.max_depth,MAX_CONTOUR_RANGE_M)
+        for ident in np.unique(ids[edge]):
+            if not ident or core_counts[ident]<minimum:
+                continue
+            border = edge & (ids==ident)
+            ground_cells = np.unique(np.floor(anchor[border][:,[0,2]]/self.cell).astype(int),axis=0)
+            # Multiple actual ground cells anchor the same connected image
+            # patch; an isolated floor pixel cannot certify an entire region.
+            if len(ground_cells)<2 or np.count_nonzero(border)<3:
+                continue
+            eligible = in_range & (ids==ident)
+            if not eligible.any():
+                continue
+            # Preserve local height hypotheses instead of flattening stairs.
+            quantized = np.rint(anchor[:,1]/.05).astype(int)
+            for h in np.unique(quantized[eligible]):
+                selected = eligible & (quantized==h)
+                points = projected[selected]
+                y = float(h)*.05
+                pix = np.zeros_like(coherent)
+                pix[v[selected],u[selected]]=True
+                lo = np.floor(points[:,[0,2]].min(axis=0)/self.cell).astype(int)-1
+                hi = np.floor(points[:,[0,2]].max(axis=0)/self.cell).astype(int)+1
+                xx,zz = np.meshgrid(np.arange(lo[0],hi[0]+1),np.arange(lo[1],hi[1]+1),indexing="ij")
+                cells = np.column_stack((xx.ravel(),zz.ravel()))
+                xz = (cells+.5)*self.cell
+                world = np.column_stack((xz[:,0],np.full(len(xz),y),xz[:,1]))
+                relative = world-origin
+                local = relative+2*np.cross(inverse,np.cross(inverse,relative)+q[3]*relative)
+                d = -local[:,2]
+                distance = np.linalg.norm(relative,axis=1)
+                valid = (d>.10)&(distance<max_range)&(relative[:,1]<-.12*distance)
+                idx = np.flatnonzero(valid)
+                if not len(idx):
+                    continue
+                px = np.rint(camera["cx"]+camera["fx"]*local[idx,0]/d[idx]).astype(int)
+                py = np.rint(camera["cy"]-camera["fy"]*local[idx,1]/d[idx]).astype(int)
+                inside=(px>=0)&(px<pix.shape[1])&(py>=0)&(py<pix.shape[0])
+                idx,px,py=idx[inside],px[inside],py[inside]
+                for x,z in cells[idx[pix[py,px]]]:
+                    self.region[(x,z)].add(y)
 
     def _record(self, projected, origin, ground_y):
         if not len(projected):
@@ -194,27 +262,28 @@ class MissingGroundEvidence:
         self._record(origin + rays*t[:,None], origin, y)
 
     def boundary_mask(self, offset, ground, walk, occupied, hazards, heights, distances, elevation):
-        """A narrow boundary strip on the outside of locally measured support.
+        """Direct large missing-ground regions and weaker boundary strips.
 
-        Do not extrapolate a wall through unknown space or overwrite a valid
+        Never extrapolate beyond visible sensor evidence or overwrite a valid
         floor, observed traversable stair/tread, or actual walked trajectory.
         """
         result = np.zeros_like(walk)
-        if distances is None or not (self.confirmed or self.contour):
+        if distances is None or not (self.confirmed or self.contour or self.region):
             return result
-        for key in self.confirmed.keys() | self.contour.keys():
+        for key in self.confirmed.keys() | self.contour.keys() | self.region.keys():
             i = tuple(np.asarray(key) - offset)
             if not (0 <= i[0] < result.shape[0] and 0 <= i[1] < result.shape[1]):
                 continue
             if ground[i] or walk[i] or occupied[i] or hazards[i]:
                 continue
-            # Only the measured support limit is a navigation boundary.
-            # The remainder of the missing patch is unobserved, not occupied.
-            if distances[i]*self.cell > CONTOUR_WIDTH_M + 1e-8:
-                continue
-            candidates = set(self.contour.get(key, ()))
-            if key in self.confirmed:
-                candidates.add(self.confirmed[key])
+            # A large floor-anchored patch is blocked throughout its visible
+            # footprint. Weak contour/multi-view evidence remains a short
+            # strip to avoid labelling unknown regions by extrapolation.
+            candidates = set(self.region.get(key, ()))
+            if distances[i]*self.cell <= CONTOUR_WIDTH_M + 1e-8:
+                candidates.update(self.contour.get(key, ()))
+                if key in self.confirmed:
+                    candidates.add(self.confirmed[key])
             candidates = [y for y in candidates if abs(heights[i]-y)<=.15
                           and not any(abs(y-h)<=.10 for h in self.ground_anchors.get(key,()))]
             if not candidates:

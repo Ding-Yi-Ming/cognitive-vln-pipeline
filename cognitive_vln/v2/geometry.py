@@ -184,6 +184,10 @@ class Fusion:
             votes = set(floor["ray"]) | set(floor["hit"]) | set(floor["floor"]) | floor["walk"] | hazard_keys | set(floor["drop"]) | floor["collision"]
             if not votes:
                 continue
+            # Large visible no-return patches may extend beyond the finite
+            # endpoints. Include their measured image footprint in the raster
+            # rather than silently clipping it to the old narrow ground strip.
+            votes.update(floor["missing_ground"].region)
             cells = np.asarray(list(votes))
             padding=max(2,int(np.ceil(.30/self.cell)))
             offset = cells.min(axis=0) - padding
@@ -232,7 +236,7 @@ class Fusion:
                 heights[tuple(np.asarray(key)-offset)]=value[1][1]
             measured_support=support & (ground>0)
             missing_ground=floor["missing_ground"]
-            if (missing_ground.confirmed or missing_ground.contour) and measured_support.any():
+            if (missing_ground.confirmed or missing_ground.contour or missing_ground.region) and measured_support.any():
                 ground_distance,ground_nearest=distance_transform_edt(~measured_support,return_indices=True)
                 ground_height=heights[tuple(ground_nearest)]
             else:
