@@ -4,7 +4,7 @@
 
 词表以独立、可定位的物体为单位，不包含房间用途、墙、楼层、门洞、楼梯、
 建筑材质或左/右等相对关系。这些由 GPT 区域语义和几何通行模块表示。
-先由 105 类扩展到 289 类，再按稳定可辨认的视觉大类归并为 212 类。
+先由 105 类扩展到 289 类，再归并为 212 类，当前进一步归并为 187 类。
 所有 289 个旧提示词均有归并结果；同时补充独立数据中的遗漏物品及语言变体。
 原始图像尺寸和检测阈值不变。
 训练指令只用于描述性词汇覆盖统计；没有使用 VLN val/test 指令、测试地图
@@ -23,6 +23,7 @@
 | [LVIS v1](https://github.com/facebookresearch/detectron2/tree/main/detectron2/data/datasets) | 1,203 | lvis_v1_categories.py 与 lvis_v1_category_image_count.py 的训练集类别图像数 |
 
 对应的逐类别汇总见 [object_vocabulary_stats.csv](object_vocabulary_stats.csv)；
+CSV 记录历史 212 类的来源统计，不能当作 187 类的检测结果。
 实际词表唯一来源为 `cognitive_vln/v2/object_vocabulary.py` 的 `BASE_OBJECTS`，
 可以通过 `mapping.detector_classes` 显式覆盖。
 ## 粗粒度类别与别名
@@ -70,7 +71,27 @@ ADE20K/LVIS 归并多个源类时累加各源类图像数，不是去重图像�
 HM3D 列为匹配到的不同 normalized label 数。CSV 中 previous_289_prompts_normalized
 列保存旧的提示词到新的归并结果。
 
-## 词库组成
+### 187 类版本：语言覆盖零损失
+
+新版本仅改变匹配词形对应的输出类别。原 212 类和别名构建的 1,608 个
+词形完整保留，最长短语优先、歧义限制、分词及单复数处理均不变。
+因此对任意相同文本，是否至少命中一个物品的结果严格不变；
+前表的 212 类覆盖数量同样适用于 187 类（不是重新实测图像召回率）。
+本地已有 R2R/RxR 全划分汇总物品清单中的 35 大型、26 中型、62 小型类
+也均保持可匹配。未使用验证或测试指令增加检测词。
+
+例如 crib → bed、stool → chair、chandelier → ceiling light、backpack → bag。
+完整映射在 `COARSE_GROUPS` 中；旧词形在 `LEGACY_KNOWN_OBJECTS` 中。
+`python scripts/audit_object_vocabulary.py` 验证键集合。
+可指定原始训练文件重跑逐指令覆盖，例如：
+
+```bash
+python scripts/audit_object_vocabulary.py --r2r /data/train.json.gz \
+  --rxr /data/rxr_train_guide.jsonl.gz --reverie /data/REVERIE_train.json \
+  --cvdn /data/train_cvdn.json
+```
+
+## 历史 212 类词库组成
 
 | 物品分组 | 数量 |
 |---|---:|
@@ -89,9 +110,9 @@ HM3D 列为匹配到的不同 normalized label 数。CSV 中 previous_289_prompt
 
 这些为物品语义类别分组而非真实尺寸分组；每个物体仍独立定位。rug 指独立
 可辨认的地毯或地垫，不包括铺设地毯、地面与材质。水域/玻璃危险提示词独立。
-没有修改几何、相机 FOV、RGB-D 关联或实例融合阈值、STOP 与底层控制；
+该历史版本没有修改几何、相机 FOV、RGB-D 关联或实例融合阈值、STOP 与底层控制；
 离线检测仍使用 648 设置、conf .20、max_det 45。词汇归并后的实际推理精度/延迟
-需在相同采集日志上对照验证。
+需在相同采集日志上对照验证。当前 187 类版本同时修改物品实例融合和可靠度分级，详见 [物品识别质量](object_detection_quality.md)。
 
 ## 运行与隔离
 
@@ -112,11 +133,12 @@ HM3D 列为匹配到的不同 normalized label 数。CSV 中 previous_289_prompt
 ```bash
 .sim/bin/python -m cognitive_vln.cli rebuild-map \
   --capture /path/to/original/capture \
-  --output artifacts/yoloe_coarse_212
+  --output artifacts/yoloe_coarse_187
 ```
 
 `rebuild-map` 复用原始采集与姿态，仅在已有位姿以原 detector RGB 设置重新检测
 和构建新图，并重新执行既有 GPT 区域与对象审核流程；不会覆盖原有冻结地图。
-`replay-objects` 仍然是复用旧词表的分辨率隔离实验，不会自动切换到此词表；旧 Text Prompt 检测类别在分辨率消融时保持原样。
+`replay-objects` 默认保留归档提示词及原地图的融合版本，用于分辨率隔离实验；显式使用 `--current-vocabulary` 切换当前固定词库、融合及可靠度策略，不再是纯分辨率消融。
 建议在同一原始场景和 capture 上，对照物品精确率、可定位实例召回、重复实例、
 误标类别、检测时间、SR/SPL。词表较大不保证提升检测性能。
+

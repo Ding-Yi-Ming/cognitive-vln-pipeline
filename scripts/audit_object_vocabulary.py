@@ -1,0 +1,74 @@
+"""Compare old/new language coverage without changing detector prompts.
+
+Run from the repository with the original training annotations only.
+A file per split is accepted; no simulator or model weights are needed.
+"""
+import argparse
+import gzip
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from cognitive_vln.v2.object_vocabulary import (
+    BASE_OBJECTS, LEGACY_BASE_OBJECTS, KNOWN_OBJECTS, LEGACY_KNOWN_OBJECTS,
+    mentioned_object_categories,
+)
+
+
+def instructions(path, dataset):
+    opener = gzip.open if str(path).endswith(".gz") else open
+    with opener(path, "rt", encoding="utf-8") as f:
+        if dataset == "rxr":
+            for line in f:
+                row = json.loads(line)
+                if row.get("language", "").lower() in {"en-us", "en-in", "en"}:
+                    yield row["instruction"]
+            return
+        data = json.load(f)
+    rows = data["episodes"] if isinstance(data, dict) else data
+    for row in rows:
+        if dataset == "r2r":
+            instruction = row["instruction"]
+            yield instruction["instruction_text"] if isinstance(instruction, dict) else instruction
+        elif dataset == "reverie":
+            yield from row["instructions"]
+        elif dataset == "cvdn":
+            target = row.get("target", "")
+            messages = row["dialog_history"]
+            yield " ".join([str(target), *(m["message"] for m in messages)])
+
+
+def compare(texts):
+    total = old_hits = new_hits = lost = gained = 0
+    for instruction in texts:
+        old = bool(list(mentioned_object_categories(instruction, legacy=True)))
+        new = bool(list(mentioned_object_categories(instruction)))
+        total += 1
+        old_hits += old
+        new_hits += new
+        lost += old and not new
+        gained += new and not old
+    return {"instructions": total, "old_hits": old_hits, "new_hits": new_hits,
+            "lost": lost, "gained": gained,
+            "old_pct": round(100*old_hits/max(total, 1), 4),
+            "new_pct": round(100*new_hits/max(total, 1), 4)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for dataset in ("r2r", "rxr", "reverie", "cvdn"):
+        parser.add_argument("--"+dataset, nargs="+", type=Path, default=[])
+    args = parser.parse_args()
+    assert KNOWN_OBJECTS.keys() == LEGACY_KNOWN_OBJECTS.keys(), "legacy forms changed"
+    report = {"old_prompts": len(LEGACY_BASE_OBJECTS), "new_prompts": len(BASE_OBJECTS),
+              "old_forms": len(LEGACY_KNOWN_OBJECTS), "new_forms": len(KNOWN_OBJECTS)}
+    for dataset, paths in vars(args).items():
+        if paths:
+            report[dataset] = compare(t for p in paths for t in instructions(p, dataset))
+            assert report[dataset]["lost"] == 0, "instruction coverage decreased"
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -9,6 +9,7 @@ from PIL import Image, ImageDraw
 
 from ..habitat import camera_points, direction, signed_turn
 from ..io import file_digest, read_json, relpath, write_json
+from .object_fusion import evidence_policy, geometry_match, summarize_observations, supported
 
 
 VERSION = 1
@@ -168,8 +169,10 @@ class Grid:
 
 
 class World:
-    def __init__(self, scene, settings, sensor, identity=None):
+    def __init__(self, scene, settings, sensor, identity=None, *, legacy_fusion=False):
         self.scene, self.identity = scene, identity
+        self.object_policy = evidence_policy(settings)
+        self.legacy_fusion = legacy_fusion
         self.grid = Grid(settings["cell_m"], settings["floor_bin_m"], sensor["radius_m"])
         self.observations, self.nodes, self.edges, self.entities = {}, {}, {}, {}
         self.relations, self.hypotheses = [], []
@@ -233,13 +236,33 @@ class World:
         category = category.strip().lower()
         candidates = []
         for ident, row in self.entities.items():
-            if (row["kind"], row["category"], row["source"]) != (kind, category, source):
+            if (row["kind"], row["source"]) != (kind, source):
+                continue
+            modern = source == "yoloe_rgbd" and not self.legacy_fusion
+            if not modern and row["category"] != category:
                 continue
             if source=="yoloe_rgbd" and frame in row["views"]: continue
             if position is not None and row["position"] is not None:
                 gap=dist(position,row["position"])
-                if source=="yoloe_rgbd":
-                    # Different detections in one image are different instances.
+                if modern:
+                    current = attributes or {}
+                    for observed in row["attributes"]:
+                        previous = observed["values"]
+                        other = previous.get("center_xyz")
+                        if other is None:
+                            other = row["position"]
+                        same_label = previous.get("category", row["category"]) == category
+                        if not same_label and not (supported(current, self.object_policy) and
+                                                   supported(previous, self.object_policy)):
+                            continue
+                        if gap > .50:  # avoid a chain of associations drifting between objects
+                            continue
+                        rank = geometry_match(position, current.get("bounds_xyz"), other,
+                                              previous.get("bounds_xyz"), same_label=same_label)
+                        if rank is not None:
+                            candidates.append((rank, ident))
+                elif source=="yoloe_rgbd":
+                    # Archived resolution-only ablation uses its original association.
                     bounds=(attributes or {}).get("bounds_xyz")
                     past=[a["values"].get("bounds_xyz") for a in row["attributes"] if a["values"].get("bounds_xyz")]
                     if bounds and past:
@@ -277,7 +300,10 @@ class World:
             row["anchors"].append(anchor)
         if frame not in row["views"]:
             row["views"].append(frame)
-        observation = {"values": attributes or {}, "frame": frame}
+        values = dict(attributes or {})
+        if source == "yoloe_rgbd" and not self.legacy_fusion:
+            values.update(category=category, confidence=confidence)
+        observation = {"values": values, "frame": frame}
         if observation not in row["attributes"]:
             row["attributes"].append(observation)
         row["confidence"] = max(row["confidence"], confidence)
@@ -286,6 +312,9 @@ class World:
             if centers:
                 row["position"]=np.median(np.asarray(centers),axis=0).tolist()
             row["instance_observations"]=len(set(row["views"]))
+        if source == "yoloe_rgbd" and not self.legacy_fusion:
+            row["category"], row["confidence"], row["detector_evidence"] = summarize_observations(
+                row["attributes"], self.object_policy)
         return ident
 
     def detect(self, response, frame, depth, camera, anchor):
@@ -313,7 +342,9 @@ class World:
             kind = "portal" if cat in {"door", "doorway"} else "landmark"
             self.entity(cat, kind, frame, center, "yoloe_rgbd", item["confidence"],
                         attributes={"polygon":polygon,"depth_supported_pixels":int(valid.sum()),"mask_pixels":len(u),
-                                    "confidence":item["confidence"],"center_xyz":center,"bounds_xyz":bounds},anchor=anchor)
+                                    "confidence":item["confidence"],"center_xyz":center,"bounds_xyz":bounds,
+                                    **({} if self.legacy_fusion else {"camera_xyz":camera["position"],
+                                        "raw_category":item.get("raw_category",cat)})},anchor=anchor)
 
     def mark_constriction(self, a, center, b, frame):
         incoming, outgoing = vector(a, center), vector(center, b)

@@ -80,7 +80,7 @@ def test_fixed_default_vocabulary_is_unique_and_independent_of_gpt():
                                   "room_features": ["bedroom"]}}]}]
     classes = prompt_vocabulary(cfg, traces, frames)
     assert classes == list(BASE_OBJECTS)
-    assert len(classes) == len(set(classes)) and len(classes) == 212
+    assert len(classes) == len(set(classes)) and len(classes) == 187
     assert all(object_category(c) == c for c in classes)
     assert {"tissue box", "light switch", "thermostat", "book", "sofa",
             "rug", "toilet paper", "paper towel dispenser", "remote control"} <= set(classes)

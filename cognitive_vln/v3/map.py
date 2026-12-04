@@ -169,6 +169,11 @@ def route_evidence(data,path,node_ids,geometry_edges=()):
         obj=entities[eid]
         if obj.get("status")=="rejected":
             continue
+        # Candidates remain searchable; do not advertise them as ordinary verified
+        # route landmarks before semantic support. GPT-reviewed objects retain their role.
+        if (obj.get("detector_evidence",{}).get("tier")=="candidate"
+                and obj.get("status") not in {"confirmed","corrected","gpt_observed"}):
+            continue
         if obj["category"]=="door" and obj.get("threshold"):
             threshold=nodes[obj["threshold"]]["position"]
             where=project_on_path(path,threshold,height_aware=True)
@@ -307,6 +312,8 @@ def build_automatic_evidence(old,capture,traces, *, region_mode="physical"):
             obj["evidence_refs"],observer,obj.get("semantic_status","unconfirmed_detection"),
             obj.get("source","detector"),obj.get("confidence"))
         row["detections"]=obj.get("detections",[])
+        if "detector_evidence" in obj:
+            row["detector_evidence"]=obj["detector_evidence"]
         row["instance_observations"]=len(set(row["evidence_refs"]))
         row["representative_views"]=representative_refs(row)
         entities[eid]=row

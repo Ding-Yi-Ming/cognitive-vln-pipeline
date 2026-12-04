@@ -1,4 +1,4 @@
-"""Offline object-only resolution ablation on a frozen, reviewed map."""
+"""Offline object-only replay on a frozen, reviewed map; legacy or current fusion."""
 import argparse
 from collections import Counter
 from contextlib import ExitStack
@@ -13,9 +13,11 @@ from ..v2.build import load_depth
 from ..v2.coverage import assert_connected_graph
 from ..v2.detector_images import DetectorImages
 from ..v2.geometry import Floor
-from ..v2.object_vocabulary import detector_request, filter_detections
+from ..v2.object_vocabulary import detector_request, filter_detections, prompt_vocabulary, VOCABULARY_REVISION, object_category
+from ..pipeline.object_fusion import PROTOCOL, detector_status
 from .annotation import audit_region_connectivity
 from .map import Observations, make_entity, rebuild_semantics, summarize
+from .live_semantics import same_instance
 
 
 REVIEWED = {"confirmed", "corrected", "gpt_observed"}
@@ -47,19 +49,28 @@ def replace_objects(data, world, capture):
     verified = list(entities.values())
     for eid, item in world.entities.items():
         pos = item["position"]
-        if pos is None:
+        if pos is None and world.legacy_fusion:
             continue
         category = item["category"]
-        if any(e["category"] == category and e["position"] is not None
-               and dist(e["position"], pos) < .35 for e in verified):
+        if world.legacy_fusion:
+            duplicate = any(e["category"] == category and e["position"] is not None
+                            and pos is not None and dist(e["position"], pos) < .35 for e in verified)
+        else:
+            duplicate = any(same_instance(item,e,.15,
+                             same_label=object_category(category)==object_category(e["category"]),
+                             policy=world.object_policy) for e in verified)
+        if duplicate:
             continue
         ident = "resolution_" + eid
         if ident in entities:
             raise ValueError("new replay entity conflicts with reviewed identity")
         refs = sorted(item["views"])
         entity = make_entity(ident, category, category, [], pos, refs, observer,
+                             detector_status(item["detector_evidence"]) if "detector_evidence" in item else
                              "multi_view_detection" if len(refs) > 1 else "unconfirmed_detection",
                              "yoloe_resolution_replay_rgbd", item["confidence"])
+        if "detector_evidence" in item:
+            entity["detector_evidence"] = item["detector_evidence"]
         entity["detections"] = item.get("attributes", [])
         entity["instance_observations"] = len(refs)
         entities[ident] = entity
@@ -80,6 +91,8 @@ def main(argv=None):
     parser.add_argument("--capture", required=True, help="Original capture containing config and metric depth")
     parser.add_argument("--config", default="configs/main.json", help="Detector resolution and weights")
     parser.add_argument("--output", required=True, help="New output directory; never overwrite capture/map")
+    parser.add_argument("--current-vocabulary", action="store_true",
+                        help="Use the current vocabulary and geometry-first evidence; not a resolution-only ablation")
     args = parser.parse_args(argv)
     baseline, capture, output = Path(args.map).resolve(), Path(args.capture).resolve(), Path(args.output).resolve()
     if output == capture or capture in output.parents or output == baseline.parent or (output.exists() and any(output.iterdir())):
@@ -99,6 +112,14 @@ def main(argv=None):
             mapping[key] = config["mapping"][key]
         else:
             mapping.pop(key, None)
+    modern = args.current_vocabulary or data["source"].get("instance_fusion_protocol")==PROTOCOL
+    if modern and not args.current_vocabulary:
+        mapping["object_evidence"] = data["source"].get("object_evidence_policy", {})
+    if args.current_vocabulary:
+        mapping["object_evidence"] = config["mapping"].get("object_evidence", {})
+        mapping["detector_expand_observed_cues"] = False
+        mapping.pop("detector_classes", None)
+        classes = prompt_vocabulary(mapping, [], {})
     weights = Path(mapping["detector_weights"]).resolve()
     if file_digest(weights) != old_detector["weights_sha256"]:
         raise ValueError("resolution ablation must use the exact baseline YOLO weights")
@@ -112,7 +133,7 @@ def main(argv=None):
     if not frames or any(str(f["episode_id"]) not in mapping_ids for f in frames.values()):
         raise ValueError("object replay is restricted to original mapping task observations")
     before = object_stats(data["semantic"]["entities"])
-    world = World(cfg["scene"], mapping, cfg["sensors"])
+    world = World(cfg["scene"], mapping, cfg["sensors"], legacy_fusion=not modern)
     seen, refs = set(), []
     kept, excluded = Counter(), Counter()
     with locked(output), ExitStack() as stack:
@@ -129,7 +150,7 @@ def main(argv=None):
                 image = images.path(frame, view, record)
                 raw = detector.call(detector_request(image, weights, classes, imgsz=images.imgsz))
                 active, removed = filter_detections(raw, None if detector.meta["prompt_free"] else classes,
-                                                     preserve_prompt_labels=not detector.meta["prompt_free"])
+                                                     preserve_prompt_labels=not args.current_vocabulary and not detector.meta["prompt_free"])
                 ref = f"{fid}:{view}"
                 depth = load_depth(relpath(capture, record["depth"]))
                 world.detect(active, ref, depth, record["camera"], None)
@@ -145,10 +166,16 @@ def main(argv=None):
         after = object_stats(data["semantic"]["entities"])
         meta = {**detector.meta, "input": images.metadata()}
         data["source"]["object_detector"] = meta
+        if args.current_vocabulary:
+            data["source"].update(instance_fusion_protocol=PROTOCOL,
+                object_vocabulary_revision=VOCABULARY_REVISION, object_evidence_policy=world.object_policy,
+                object_candidate_classes=classes, object_prompt_classes=[] if detector.meta["prompt_free"] else classes,
+                object_prompt_policy="fixed")
         data["source"]["object_resolution_replay"] = {
             "baseline_sha256": file_digest(baseline), "input": images.metadata(),
             "unique_detector_poses": len(seen), "gpt_object_review": False,
-            "original_evaluation_poses_used": False}
+            "original_evaluation_poses_used": False, "current_vocabulary_and_fusion": args.current_vocabulary,
+            "fusion_protocol": PROTOCOL if modern else "rgbd_instance_bounds_multiview_v1"}
         data.setdefault("semantic_observation_audit", {}).update(
             detector_refs=refs, detector_errors=[], excluded_detector_categories=dict(excluded),
             retained_unconfirmed=after["unreviewed"], semantic_complete=False,

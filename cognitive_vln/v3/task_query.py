@@ -106,6 +106,9 @@ def retrieve(planner, queries):
                               "attribute_and_region_match" if matches_target(target,e,planner.regions) else "category_only"),
                      "semantic_similarity":e.get("semantic_similarity"),
                      "approaches":target_approaches(target,e),"relation_verified":bool(target_approaches(target,e,strict_relation=True)) if target["relation"]!="inside" else any(t["kind"]=="inside" for t in e.get("targets",[])),"status":e.get("status","mapped")}
+                if "detector_evidence" in e:
+                    row["detector_tier"]=e["detector_evidence"]["tier"]
+                    row["detector_confidence"]=e["confidence"]
                 # Spatial relationships are evidence, not invented labels or hard filters.
                 related=[]
                 if e.get("position") and target["references"]:
@@ -118,6 +121,7 @@ def retrieve(planner, queries):
                             related.append({"entity":oid,"category":other["category"],"position":other["position"],"xz_distance_m":round(gap,2)})
                 row["reference_objects"]=sorted(related,key=lambda x:x["xz_distance_m"])[:3]
                 rows.append(row)
-            rows.sort(key=lambda r:(r["match"]!="attribute_and_region_match",r["entity"]))
+            rows.sort(key=lambda r:(r["match"]!="attribute_and_region_match",
+                r.get("detector_tier")=="candidate" and r["status"] not in {"confirmed","corrected","gpt_observed"},r["entity"]))
         result.append({"query":target,"matches":rows[:6]})
     return result

@@ -7,32 +7,27 @@ from PIL import Image
 
 from ..io import write_json
 from ..pipeline.world import World
+from ..pipeline.object_fusion import geometry_match, summarize_observations, supported, detector_status
+from ..v2.object_vocabulary import filter_detections
 from ..v2.geometry import graph_distances
 from ..v2.navigation import line_checked
 from .task_query import matches_target, canonical_object
 from .annotation import approach_nodes, approach_fact
 
 
-def same_instance(obj, entity, merge_m):
+def same_instance(obj, entity, merge_m, *, same_label=True, policy=None):
     """Conservative 3-D association. A shared class or waypoint is not identity."""
     if obj["position"] is None or entity.get("position") is None:
         return False
-    gap=dist(obj["position"],entity["position"])
-    now=[a["values"].get("bounds_xyz") for a in obj["attributes"] if a["values"].get("bounds_xyz")]
-    past=[a["values"].get("bounds_xyz") for a in entity.get("detections",[])
+    now=[a["values"] for a in obj["attributes"] if a["values"].get("bounds_xyz")]
+    past=[a["values"] for a in entity.get("detections",[])
           if a.get("values",{}).get("bounds_xyz")]
     if not now or not past:
-        return gap<merge_m
-    for bounds in now:
-        lo,hi=np.asarray(bounds)
-        for other in past:
-            a,b=np.asarray(other)
-            size=max(np.linalg.norm(hi-lo),np.linalg.norm(b-a))
-            tolerance=min(.50,max(merge_m,.12+.30*size))
-            separation=np.maximum(np.maximum(a-hi,lo-b),0.)
-            if gap<=tolerance and np.linalg.norm(separation)<=.05:
-                return True
-    return False
+        return same_label and dist(obj["position"],entity["position"]) < merge_m
+    return any((same_label or (policy is not None and supported(a,policy) and supported(b,policy)))
+               and geometry_match(obj["position"],a["bounds_xyz"],entity["position"],b["bounds_xyz"],
+                                  same_label=same_label,merge_m=merge_m) is not None
+               for a in now for b in past)
 
 
 class LiveSemantic:
@@ -125,7 +120,9 @@ class LiveSemantic:
                 response=self.detector.call({"image":str(rgb_path),"imgsz":self.settings.get("imgsz",640),"classes":prompts})
                 receipt["detections"]=response["detections"]
                 world=World("live",self.cfg["mapping"],self.cfg["sensors"])
-                world.detect(response,ref,item["depth"],camera,anchors[0] if anchors else None)
+                active, excluded = filter_detections(response, prompts)
+                receipt["excluded_detections"] = excluded
+                world.detect(active,ref,item["depth"],camera,anchors[0] if anchors else None)
                 labels=sorted({obj["category"] for obj in world.entities.values()})
                 scores={cat:self.search.label_similarity({"category":cat},labels) for cat in categories} if self.search is not None else {}
                 receipt["label_similarity"]=scores
@@ -148,20 +145,34 @@ class LiveSemantic:
                         continue
                     # Match known map AND earlier live instances, one-to-one per image.
                     # Do not use semantic similarity alone to merge adjacent distinct objects.
-                    terms={canonical_object(x) for x in [label,*aliases]}
                     duplicates=[]
                     for eid,e in self.planner.entities.items():
                         if eid in used or e.get("status")=="rejected":
                             continue
-                        names={canonical_object(x) for x in [e["category"],e["name"],*e.get("aliases",[])]}
-                        if terms & names and same_instance(obj,e,self.settings.get("instance_merge_m",.15)):
-                            duplicates.append((dist(pos,e["position"]),eid))
-                    matched=min(duplicates,default=(None,None))[1]
+                        same_label=canonical_object(label)==canonical_object(e["category"])
+                        if same_instance(obj,e,self.settings.get("instance_merge_m",.15),
+                                         same_label=same_label,policy=world.object_policy):
+                            duplicates.append((dist(pos,e["position"]),not same_label,eid))
+                    match=min(duplicates,default=None)
+                    matched=match[2] if match else None
                     if matched:
                         used.add(matched)
                         visible["entity"]=matched
-                        receipt["matched"].append({"entity":matched,"label":label,"position":pos})
-                        if self.planner.entities[matched]["targets"]:
+                        receipt["matched"].append({"entity":matched,"label":label,"position":pos,
+                                                   "label_conflict":match[1]})
+                        e=self.planner.entities[matched]
+                        # Existing frozen labels are never overwritten by a live observation.
+                        # A conflicting detection is evidence only, not a new alias or target.
+                        e.setdefault("live_detections",[]).extend(obj["attributes"])
+                        if match[1]:
+                            visible["label_match"]="geometry_match_label_conflict"
+                            continue
+                        if e.get("source")=="live_rgbd_detector":
+                            e["detections"].extend(obj["attributes"])
+                            _,e["confidence"],e["detector_evidence"]=summarize_observations(
+                                e["detections"],world.object_policy)
+                            e["status"]=detector_status(e["detector_evidence"])
+                        if e["targets"]:
                             continue
                     if not anchors:
                         receipt["unanchored"].append({"label":label,"position":pos,"reason":"no verified observation anchor"})
@@ -201,7 +212,7 @@ class LiveSemantic:
                             "targets":[approach_fact(self.planner.nodes,pos,n,"near_live_landmark",evidence_ref=ref) for n in targets],
                             "threshold":None,"connections":[],"evidence_refs":[ref],"source":"live_rgbd_detector",
                             "status":"live_single_view_unconfirmed","confidence":obj["confidence"],"attributes":{},
-                            "detections":obj["attributes"]}
+                            "detections":obj["attributes"],"detector_evidence":obj["detector_evidence"]}
                         self.new_ids.add(eid)
                         receipt["added"].append(eid)
                     used.add(eid)

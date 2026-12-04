@@ -5,7 +5,8 @@ import sys
 
 from .io import file_digest, read_json, write_json
 from .v2 import build, manual, reference_audit
-from .v2.object_vocabulary import OBJECT_PROTOCOL, prompt_vocabulary
+from .v2.object_vocabulary import OBJECT_PROTOCOL, VOCABULARY_REVISION, prompt_vocabulary
+from .pipeline.object_fusion import evidence_policy
 from .v2.range_observations import EVIDENCE_PROTOCOL
 from .v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL
 from .v3 import evaluate, map as review, region_refine, replay_objects
@@ -59,6 +60,8 @@ def map_scene(argv):
                 and source.get("object_label_source")==label_source
                 and source.get("object_candidate_classes")==expected_classes and detector_match
                 and source.get("instance_fusion_protocol")==build.INSTANCE_FUSION_PROTOCOL
+                and source.get("object_vocabulary_revision")==VOCABULARY_REVISION
+                and source.get("object_evidence_policy")==evidence_policy(cfg["mapping"])
                 and source.get("mapping_evidence_protocol")==EVIDENCE_PROTOCOL
                 and source.get("elevation_connector_protocol")==ELEVATION_CONNECTOR_PROTOCOL)
     if (geometry/"map.json").exists() and not compatible(geometry/"map.json"):
@@ -90,7 +93,7 @@ def rebuild_map(argv):
     cfg=read_json(capture/"config.json")
     detector_cfg=read_json(args.config)["mapping"]
     cfg["mapping"]["detector_weights"]=detector_cfg["detector_weights"]
-    for key in ("detector_classes","detector_expand_observed_cues","detector_rgb_resolution","detector_imgsz"):
+    for key in ("detector_classes","detector_expand_observed_cues","detector_rgb_resolution","detector_imgsz","object_evidence"):
         if key in detector_cfg:
             cfg["mapping"][key]=detector_cfg[key]
         else:
@@ -108,7 +111,7 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(prog="cognitive-vln", description=__doc__)
     parser.add_argument("command", choices=["map", "rebuild-map", "evaluate", "reference-audit", "refine-regions", "replay-objects"],
-                        help="map: complete GPT mapping; rebuild-map: offline capture replay; evaluate: frozen-map navigation; reference-audit: independent post-freeze GT audit; refine-regions: region-only map ablation; replay-objects: resolution-only object replay")
+                        help="map: complete GPT mapping; rebuild-map: offline capture replay; evaluate: frozen-map navigation; reference-audit: independent post-freeze GT audit; refine-regions: region-only map ablation; replay-objects: object replay (legacy resolution or current vocabulary/fusion)")
     if not argv or argv[0] in ("-h","--help"):
         parser.print_help()
         return

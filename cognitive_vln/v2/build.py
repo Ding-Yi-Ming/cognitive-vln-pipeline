@@ -22,10 +22,10 @@ from .task_selection import next_random_task
 from .frontier import FrontierHistory
 from .semantic import bind, decision_graph
 from .detector_images import DetectorImages
-from .object_vocabulary import (OBJECT_PROTOCOL, prompt_vocabulary, detector_request,
+from ..pipeline.object_fusion import PROTOCOL as INSTANCE_FUSION_PROTOCOL
+from .object_vocabulary import (OBJECT_PROTOCOL, VOCABULARY_REVISION, prompt_vocabulary, detector_request,
                                 filter_detections)
 
-INSTANCE_FUSION_PROTOCOL = "rgbd_instance_bounds_multiview_v1"
 
 
 def read_traces(path):
@@ -227,6 +227,7 @@ def build(args,cfg):
         validation["verified_elevation_connectors"]=len(connectors)
         write_json(root/"exploration_audit.json",validation)
         meta={**meta,"instance_fusion_protocol":INSTANCE_FUSION_PROTOCOL,"object_vocabulary_protocol":OBJECT_PROTOCOL,
+              "object_vocabulary_revision":VOCABULARY_REVISION,"object_evidence_policy":semantic.object_policy,
               "object_detector":detector_meta,"object_candidate_classes":classes,
               "object_prompt_policy":"observed_cues" if mapping.get("detector_expand_observed_cues",False) else "fixed",
               "object_label_source":"yoloe_fixed" if detector_owned else "mixed_visual",

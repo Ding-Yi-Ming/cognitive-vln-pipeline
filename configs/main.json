@@ -33,6 +33,19 @@
     "detector_expand_observed_cues": false,
     "detector_rgb_resolution": 648,
     "detector_imgsz": 648,
+    "object_evidence": {
+      "min_confidence": 0.45,
+      "min_independent_views": 2,
+      "min_label_share": 0.7,
+      "min_label_margin": 0.2,
+      "min_depth_fraction": 0.25,
+      "min_depth_pixels": 5,
+      "view_angle_deg": 15,
+      "class_thresholds": {
+        "mirror": 0.65, "curtain": 0.65, "thermostat": 0.65,
+        "bench": 0.6, "bathtub": 0.6, "aquarium": 0.6, "cat tree": 0.6, "desk": 0.6
+      }
+    },
     "safety_margin_m": 0.0,
     "geometry_mode": "sensor_connected",
     "capture_panoramic": true,

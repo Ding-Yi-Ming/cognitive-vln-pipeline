@@ -83,6 +83,8 @@ def environment(planner,anchor,point,forward,compact):
         if distance>3. or abs(p[1]-point[1])>2.:
             continue
         item={"id":eid,"label":obj["name"],"side":direction_to(point,forward,ground),"m":round(distance,2)}
+        if obj.get("detector_evidence",{}).get("tier")=="candidate" and obj.get("status") not in {"confirmed","corrected","gpt_observed"}:
+            item["status"]=obj.get("status","unconfirmed_detection")
         targets=obj["targets"]
         approachable=any(dist(point,planner.nodes[t["node"]]["position"])<=.95 and
                          (not getattr(planner,"layered_landmarks",False) or
@@ -95,7 +97,7 @@ def environment(planner,anchor,point,forward,compact):
             visible.append(dict(item,relation="seen_from_map_viewpoint"))
         if obj["threshold"] and dist(point,planner.nodes[obj["threshold"]]["position"])<=3.:
             doors.append(dict(item,to=[planner.regions[r]["label"] for r in obj["connections"]]))
-    order=lambda row:(row["m"],row["id"])
+    order=lambda row:("status" in row,row["m"],row["id"])
     close.sort(key=order); visible.sort(key=order); doors.sort(key=order)
     if compact:
         close,visible,doors=close[:4],visible[:3],doors[:4]

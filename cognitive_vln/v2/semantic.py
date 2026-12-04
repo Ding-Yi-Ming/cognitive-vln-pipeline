@@ -74,6 +74,8 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True, atomic_object
     key_to_entity = {}
     view_to_entities = defaultdict(list)
 
+    from ..pipeline.object_fusion import detector_status
+
     for ident, obj in detected.items():
         if atomic_objects and object_category(obj["category"]) is None:
             continue
@@ -88,6 +90,8 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True, atomic_object
                "source":"yoloe_depth" if metric is not None else "yoloe_view_only",
                "confidence":obj["confidence"], "detections":obj.get("attributes",[]), "kind":"portal" if
                category in {"door","doorway"} else "landmark"}
+        if "detector_evidence" in obj:
+            row["detector_evidence"] = obj["detector_evidence"]
         entities[eid] = row
         for ref in row["evidence_refs"]:
             view_to_entities[ref].append(eid)
@@ -176,6 +180,7 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True, atomic_object
     for obj in entities.values():
         observations=len(set(obj["evidence_refs"]))
         obj["semantic_status"]=("gpt_visual_cue_unconfirmed" if obj["source"].startswith("codex") else
+            detector_status(obj["detector_evidence"]) if "detector_evidence" in obj else
             "multi_view_detection" if observations>=2 and obj["position"] is not None else "unconfirmed_detection")
     for eid,obj in entities.items():
         refined = obj["source"].startswith("codex")
