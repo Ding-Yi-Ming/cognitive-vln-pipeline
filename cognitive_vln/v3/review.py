@@ -51,7 +51,7 @@ def validate_detector_owned_objects(row, data):
             raise ValueError("fixed detector object layer: GPT must not relabel detector classes")
 
 
-def validate_review(row,data,traces,allowed_refs=None):
+def validate_review(row,data,traces,allowed_refs=None, allowed_entity_ids=None):
     """Only accept semantic deltas with actual supplied visual evidence."""
     if not isinstance(row,dict) or row.get("scene")!=data["source"]["scene"]:
         raise ValueError("review scene differs from capture")
@@ -95,6 +95,8 @@ def validate_review(row,data,traces,allowed_refs=None):
     if not set(row["region_updates"])<=regions.keys() or not set(row["entity_updates"])<=entities.keys():
         raise ValueError("cannot create region or update unknown entity")
     validate_detector_owned_objects(row, data)
+    if allowed_entity_ids is not None and not set(row["entity_updates"]) <= set(allowed_entity_ids):
+        raise ValueError("object updates must be limited to the selected review entities")
     if set(row["new_entities"]) & (regions.keys() | entities.keys()):
         raise ValueError("new entity ID collides")
     if "memory_updates" in row:
@@ -263,13 +265,16 @@ def select_review_views(data, max_views=72, per_region=3, required_refs=()):
     return chosen
 
 
-def prepare(data,capture,traces,dest,cfg=None):
+def prepare(data,capture,traces,dest,cfg=None, *, entity_ids=None):
     dest=Path(dest);dest.mkdir(parents=True,exist_ok=True)
     cfg=cfg or {}
     images=[map_image(data,dest/"whole-map.jpg")]
     regions=data["semantic"]["regions"];entities=data["semantic"]["entities"]
+    if entity_ids is not None:
+        entities={eid: entities[eid] for eid in entity_ids}
+    view_data={**data,"semantic":{**data["semantic"],"entities":entities}}
     deferred=[d for t in traces for d in t.get("deferred_frontiers",[])]
-    selected=select_review_views(data,cfg.get("max_visual_review_views",72),
+    selected=select_review_views(view_data,cfg.get("max_visual_review_views",72),
                                  cfg.get("representative_views_per_region",3),
                                  [d["evidence_ref"] for d in deferred])
     indexed=[]
@@ -320,8 +325,9 @@ def prepare(data,capture,traces,dest,cfg=None):
         context["detector_owned_objects"] = True
         context["note"] += (" Fixed detector object layer: new_entities must be empty; keep the detector "
                             "category unchanged; do not add subtype aliases. Confirm, mark uncertain or reject existing detections. "
-                            "Assign navigation roles and visual attributes only with evidence.")
-        patch = {k:v for k,v in SCHEMA["entity_updates"]["existing_entity_id"].items() if k not in {"category","aliases"}}
+                            "High-level object roles are assigned from the core vocabulary by the program. "
+                            "Review only the supplied selected entity IDs; do not decide navigation roles.")
+        patch = {k:v for k,v in SCHEMA["entity_updates"]["existing_entity_id"].items() if k not in {"category","aliases","navigation_role"}}
         patch["status"]="confirmed/rejected/uncertain"
         context["output_schema_example"]={**SCHEMA,"new_entities":{},
                                           "entity_updates":{"existing_entity_id":patch}}
@@ -330,14 +336,32 @@ def prepare(data,capture,traces,dest,cfg=None):
 
 
 def run_review(data, capture, traces, dest, cfg):
-    context,images=prepare(data,capture,traces,dest,cfg["review"])
+    entity_ids=None
+    fixed=data["source"].get("object_label_source") in {"yoloe_fixed","sam31_fixed"}
+    if fixed:
+        from .targeted_object_review import review_candidates, settings, PROTOCOL
+        backend="sam31" if data["source"]["object_label_source"]=="sam31_fixed" else "yoloe"
+        selected_cfg=settings(cfg)
+        candidates,reasons=review_candidates(data["semantic"]["entities"],backend,selected_cfg)
+        entity_ids=candidates[:selected_cfg["max_calls"]*selected_cfg["batch_size"]]
+        data["source"]["targeted_object_review"]={"protocol":PROTOCOL,"backend":backend,
+            "eligible":len(candidates),"selected":len(entity_ids),"mode":"whole_map_geometry_review"}
+        write_json(Path(dest)/"object-selection.json",{"selected":entity_ids,"reasons":reasons})
+    context,images=prepare(data,capture,traces,dest,cfg["review"],entity_ids=entity_ids)
     teacher=MappingTeacher("gpt", cfg["review"],dest)
     # Retry invalid evidence references with a distinct, cached correction request.
     for attempt in range(cfg["review"]["max_calls_total"]):
         result=teacher.json_request(REVIEW_PROMPT,context,images)
         write_json(Path(dest)/f"raw-review-{attempt+1}.json",result)
         try:
-            return validate_review(result,data,traces,context["selected_view_refs"])
+            validated=validate_review(result,data,traces,context["selected_view_refs"],
+                                      allowed_entity_ids=entity_ids)
+            if fixed:
+                from collections import Counter
+                data["source"]["targeted_object_review"].update(
+                    status="completed", reviewed_count=len(validated["entity_updates"]),
+                    counts=dict(Counter(x["status"] for x in validated["entity_updates"].values())))
+            return validated
         except (ValueError,TypeError,KeyError,IndexError) as error:
             context={**context,"correction_attempt":attempt+1,"validation_error":str(error)[:500]}
     raise ValueError("GPT review failed evidence validation; no final map written")

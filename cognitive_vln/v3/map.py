@@ -13,7 +13,7 @@ from ..pipeline.world import length, vector
 from ..v2.build import load_depth, read_traces, INSTANCE_FUSION_PROTOCOL
 from ..v2.object_vocabulary import OBJECT_PROTOCOL, object_category
 from ..v2.geometry import Floor, edge_route, graph_distances
-from ..v2.semantic import route_points, decision_graph, refresh_dimensions, LANDMARK_HIERARCHY_PROTOCOL
+from ..v2.semantic import route_points, decision_graph, refresh_dimensions, LANDMARK_HIERARCHY_PROTOCOL, CORE_LANDMARK_POLICY
 from ..v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL, elevation_summary
 from .semantic_atoms import region_fields, atom, GENERIC, REGION_NAMING_PROTOCOL
 from .annotation import (partition_regions, geometry_review_scopes, approach_nodes, approach_fact,
@@ -167,7 +167,7 @@ def route_evidence(data,path,node_ids,geometry_edges=()):
             member_regions=row["regions"]
     for eid in route_entity_ids(data,path,node_ids,geometry_edges):
         obj=entities[eid]
-        if obj.get("status")=="rejected":
+        if obj.get("status") in {"rejected","uncertain"}:
             continue
         # Candidates remain searchable; do not advertise them as ordinary verified
         # route landmarks before semantic support. GPT-reviewed objects retain their role.
@@ -241,6 +241,10 @@ def rebuild_semantics(result, floors):
         via=[edge["from"],edge["to"]]
         edge["nearby_entity_ids"]=route_entity_ids(result,edge["path"],via)
         edge["events"]=route_evidence(result,edge["path"],via,[eid])
+    fixed=result["source"].get("object_label_source") in {"yoloe_fixed","sam31_fixed"}
+    if fixed:
+        result["source"]["landmark_hierarchy_protocol"]=LANDMARK_HIERARCHY_PROTOCOL
+        result["source"]["core_landmark_policy"]=CORE_LANDMARK_POLICY
     layered=result["source"].get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL
     def high_events(route,points):
         events=route_evidence(result,points,[edges[route[0]]["from"],*[edges[e]["to"] for e in route]],route)
@@ -251,7 +255,8 @@ def rebuild_semantics(result, floors):
     result["decision_graph"]=decision_graph(nodes,edges,entities,high_events,
         region_anchors={rid:r["anchors"] for rid,r in regions.items()} if layered else None,
         mandatory_region_anchors=[n for r in regions.values() for n in r["anchors"]]
-        if result["source"].get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL else ())
+        if result["source"].get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL else (),
+        core_landmarks=fixed)
     return result
 
 

@@ -148,7 +148,8 @@ def test_only_sam_explicitly_bypasses_yolo_identity_lock(tmp_path):
     assert config["mapping"]["detector_imgsz"] == IMAGE_SIZE
 
 
-def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path):
+@pytest.mark.parametrize("skip_review", [True, False])
+def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path, skip_review):
     from unittest.mock import patch
     from cognitive_vln.io import read_json, write_json
     from cognitive_vln.v2.object_vocabulary import CORE_OBJECTS
@@ -180,6 +181,7 @@ def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path):
             patch.object(replay, "World") as world_cls, \
             patch.object(replay, "load_depth", return_value=np.ones((2, 2))), \
             patch.object(replay, "replace_objects") as replace, \
+            patch.object(replay, "run_targeted_review") as targeted, \
             patch.object(replay, "summarize", return_value={}):
         images = images_cls.return_value.__enter__.return_value
         images.path.return_value = capture / "front.jpg"
@@ -194,20 +196,32 @@ def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path):
         world = world_cls.return_value
         world.object_policy = {}
         world.entities = {}
+        if not skip_review:
+            targeted.return_value={"protocol":"test","status":"completed","eligible":1,
+                "selected_count":1,"reviewed_count":1,"unreviewed_count":0,"counts":{"confirmed":1},
+                "requests":1,"updates":{"test":{"status":"confirmed"}}}
+            def replace_mock(data, _world, _capture, backend, *, reviewer=None):
+                assert data["source"]["object_label_source"]=="sam31_fixed"
+                assert backend=="sam31" and reviewer is not None
+                return reviewer(data)
+            replace.side_effect=replace_mock
         replay.main(["--map", str(baseline), "--capture", str(capture),
                      "--output", str(output), "--config", str(config),
                      "--current-vocabulary", "--vocabulary-tier", "core",
-                     "--detector-backend", "sam31", "--detector-weights", str(weights)])
+                     "--detector-backend", "sam31", "--detector-weights", str(weights)] +
+                     (["--skip-targeted-object-review"] if skip_review else []))
         assert worker_cls.call_args.args[1] == "sam31-detector"
         worker.call.assert_called_once()
         assert worker.call.call_args.args[0]["classes"] == list(CORE_OBJECTS)
         assert world.detect.call_count == 1  # duplicate pose was skipped
         assert replace.call_args.args[-1] == "sam31"
+        assert targeted.call_count == (0 if skip_review else 1)
     assert read_json(baseline) == old
     assert read_json(capture / "config.json") == cfg
     result = read_json(output / "map.json")
     assert result["source"]["object_label_source"] == "sam31_fixed"
     assert result["source"]["object_resolution_replay"]["baseline_detector"] == original_detector
+    assert result["source"]["object_resolution_replay"]["gpt_object_review"] == (not skip_review)
     assert read_json(output / "comparison.json")["processed_views"] == 1
     assert read_json(output / "vocabulary.json") == list(CORE_OBJECTS)
     assert read_json(output / "spatial-merge-audit.json")["radius_m"] == .40

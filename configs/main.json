@@ -141,6 +141,12 @@
     "allow_local_candidates": false
   },
   "protocol": "r2r_ce_official_v1-3",
+  "targeted_object_review": {
+    "max_calls": 4,
+    "batch_size": 12,
+    "views_per_entity": 2,
+    "min_candidate_confidence": 0.5
+  },
   "review": {
     "max_calls_total": 4,
     "max_output_tokens": 12000,

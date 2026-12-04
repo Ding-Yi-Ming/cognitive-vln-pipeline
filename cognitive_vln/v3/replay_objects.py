@@ -20,6 +20,7 @@ from ..pipeline.spatial_dedup import consolidate_spatial_entities, SAM31_SPATIAL
 from .annotation import audit_region_connectivity
 from .map import Observations, make_entity, rebuild_semantics, summarize
 from .live_semantics import same_instance
+from .targeted_object_review import run_targeted_review
 
 
 REVIEWED = {"confirmed", "corrected", "gpt_observed"}
@@ -39,11 +40,14 @@ def object_stats(entities):
             "confidence_count": len(confidences),
             "reliable": sum(e.get("detector_evidence", {}).get("tier") == "reliable" for e in rows),
             "candidate": sum(e.get("detector_evidence", {}).get("tier") == "candidate" for e in rows),
+            "gpt_review_confirmed": sum(e.get("gpt_object_review") == "confirmed" for e in entities.values()),
+            "gpt_review_uncertain": sum(e.get("gpt_object_review") == "uncertain" for e in entities.values()),
+            "global_landmarks": sum(e.get("navigation_role") == "global_landmark" for e in entities.values()),
             "categories": dict(Counter(e["category"] for e in rows)),
             "note": "Detection counts and confidence are not measured class accuracy."}
 
 
-def replace_objects(data, world, capture, backend="yoloe"):
+def replace_objects(data, world, capture, backend="yoloe", *, reviewer=None):
     """Keep original region geometry and prior GPT-confirmed objects unchanged."""
     nodes, edges = data["geometry"]["nodes"], data["geometry"]["edges"]
     floors = [Floor.load(f) for f in data["floor_maps"]]
@@ -81,15 +85,17 @@ def replace_objects(data, world, capture, backend="yoloe"):
         if "merged_entity_ids" in item:
             entity["merged_entity_ids"] = ["resolution_" + i for i in item["merged_entity_ids"]]
         entities[ident] = entity
+    data["semantic"]["entities"] = entities
+    review_audit = reviewer(data) if reviewer is not None else None
     visual_relations = {k: r for k, r in data["semantic"]["relations"].items()
                         if r.get("status") == "gpt_visual_relation"
                         and all(x in entities or x in data["semantic"]["regions"]
                                 for x in (r["subject"], r["object"]))}
-    data["semantic"]["entities"] = entities
     rebuild_semantics(data, floors)
     data["semantic"]["relations"].update(visual_relations)
     assert_connected_graph(nodes, edges, data["decision_graph"])
     data["region_connectivity_audit"] = audit_region_connectivity(data)
+    return review_audit
 
 
 def detector_settings(args, cfg, old_detector):
@@ -128,7 +134,15 @@ def main(argv=None):
     parser.add_argument("--detector-python", help="Separate SAM 3.1 Python interpreter")
     parser.add_argument("--sam31-merge-m", type=float, default=None,
                         help="SAM same-category XYZ merge radius in metres (default 0.40)")
+    review_options = parser.add_mutually_exclusive_group()
+    review_options.add_argument("--targeted-object-review", dest="targeted_review", action="store_true",
+                                help="Verify a bounded set of risky/uncertain objects using GPT")
+    review_options.add_argument("--skip-targeted-object-review", dest="targeted_review", action="store_false",
+                                help="Detector-only ablation; SAM normally enables targeted review")
+    parser.set_defaults(targeted_review=None)
     args = parser.parse_args(argv)
+    if args.targeted_review is True and not args.current_vocabulary:
+        parser.error("--targeted-object-review requires --current-vocabulary")
     if args.detector_backend == "sam31" and not args.current_vocabulary:
         parser.error("SAM 3.1 requires --current-vocabulary")
     if args.detector_backend != "sam31" and (args.detector_weights or args.detector_python or args.sam31_merge_m is not None):
@@ -179,6 +193,8 @@ def main(argv=None):
     seen, refs = set(), []
     kept, excluded = Counter(), Counter()
     sam_audit = Counter()
+    image_paths = {}
+    targeted_enabled = args.targeted_review if args.targeted_review is not None else backend == "sam31"
     replay_start = perf_counter()
     detector_seconds = 0.0
     with locked(output), ExitStack() as stack:
@@ -190,6 +206,8 @@ def main(argv=None):
                     raise ValueError(f"baseline detector {key} changed; not a resolution-only comparison")
         elif detector.meta.get("backend") != "sam31" or detector.meta.get("prompt_free") is not False:
             raise ValueError("expected text-prompt SAM 3.1 worker")
+        if targeted_enabled and detector.meta["prompt_free"]:
+            raise ValueError("targeted object review requires a fixed text-prompt detector")
         for fid, frame in frames.items():
             for view, record in frame["views"].items():
                 sig = pose_signature(record["camera"])
@@ -207,6 +225,7 @@ def main(argv=None):
                 active, removed = filter_detections(raw, None if detector.meta["prompt_free"] else classes,
                                                      preserve_prompt_labels=not args.current_vocabulary and not detector.meta["prompt_free"])
                 ref = f"{fid}:{view}"
+                image_paths[ref] = image
                 depth = load_depth(relpath(capture, record["depth"]))
                 world.detect(active, ref, depth, record["camera"], None)
                 append_jsonl(output/"detections.jsonl", {"view": ref, "image": str(image), **raw})
@@ -222,7 +241,21 @@ def main(argv=None):
                 world.entities, world.object_policy,
                 args.sam31_merge_m if args.sam31_merge_m is not None else SAM31_SPATIAL_MERGE_M)
             write_json(output/"spatial-merge-audit.json", spatial_audit)
-        replace_objects(data, world, capture, backend)
+        # Activate the current core-landmark hierarchy BEFORE rebuilding the
+        # graph, including for historical frozen maps without role metadata.
+        if args.current_vocabulary and not detector.meta["prompt_free"]:
+            data["source"]["object_label_source"] = "sam31_fixed" if backend == "sam31" else "yoloe_fixed"
+        if targeted_enabled:
+            review_audit = replace_objects(data, world, capture, backend, reviewer=lambda current:
+                run_targeted_review(current, capture, config, output/"gpt_object_review",
+                                    backend, image_paths=image_paths))
+        else:
+            replace_objects(data, world, capture, backend)
+            review_audit = None
+        review_summary = ({"status": "disabled"} if review_audit is None else
+                          {k: review_audit[k] for k in ("protocol","status","eligible","selected_count","reviewed_count","unreviewed_count","counts","requests")})
+        performed_review = bool(review_audit and review_audit["updates"])
+        data["source"]["targeted_object_review"] = review_summary
         after = object_stats(data["semantic"]["entities"])
         meta = {**detector.meta, "backend": backend, "input": images.metadata()}
         data["source"]["object_detector"] = meta
@@ -238,17 +271,19 @@ def main(argv=None):
             "baseline_sha256": file_digest(baseline), "input": images.metadata(),
             "detector_backend": backend, "model_ablation": backend == "sam31",
             "baseline_detector": old_detector,
-            "unique_detector_poses": len(seen), "gpt_object_review": False,
+            "unique_detector_poses": len(seen), "gpt_object_review": performed_review,
+            "targeted_object_review": review_summary,
             "original_evaluation_poses_used": False, "current_vocabulary_and_fusion": args.current_vocabulary,
             "fusion_protocol": PROTOCOL if modern else "rgbd_instance_bounds_multiview_v1"}
         data.setdefault("semantic_observation_audit", {}).update(
             detector_refs=refs, detector_errors=[], excluded_detector_categories=dict(excluded),
             retained_unconfirmed=after["unreviewed"], semantic_complete=False,
-            new_object_review_performed=False)
+            new_object_review_performed=performed_review)
         write_json(output/"map.json", data)
         report = {"before": before, "after": after, "detector": meta,
                   "processed_views": len(refs), "kept_detections": dict(kept),
-                  "excluded_detections": dict(excluded), "map": summarize(data)}
+                  "excluded_detections": dict(excluded), "map": summarize(data),
+                  "targeted_object_review": review_summary}
         if backend == "sam31":
             report["sam31_proposal_audit"] = dict(sam_audit)
             report["sam31_spatial_merge"] = data["source"]["sam31_spatial_merge"]

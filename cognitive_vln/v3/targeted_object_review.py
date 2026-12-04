@@ -1,0 +1,253 @@
+"""Small, offline GPT verification of detector proposals; never new labels or geometry."""
+from collections import Counter, defaultdict, deque
+from pathlib import Path
+from math import isfinite
+
+from PIL import Image, ImageDraw
+
+from ..io import relpath, write_json
+from ..pipeline.teacher import TeacherError
+from ..v2.landmark_tiers import CORE_OBJECTS
+from ..v2.teacher_mapping import MappingTeacher
+
+PROTOCOL = "targeted_detector_object_verification_v1"
+REVIEWED = {"confirmed", "corrected", "gpt_observed"}
+# Prior single-scene human audit: use the risk list only to request visual
+# verification, never as a blacklist, a measured class AP or a rejection rule.
+RISK_CATEGORIES = {
+    "sam31": ("desk", "sofa", "cabinet", "stool", "curtain", "mirror",
+              "bench", "bathtub", "toilet"),
+    "yoloe": ("mirror", "bench", "bathtub", "bed", "picture", "curtain",
+              "desk", "stool", "sofa", "shower", "mat", "aquarium",
+              "thermostat", "cat tree"),
+}
+DEFAULTS = {"max_calls": 4, "batch_size": 12, "views_per_entity": 2,
+            "min_candidate_confidence": .50}
+PROMPT = """Verify only the existing detector proposals shown in the annotated
+images. Each row includes an exact entity ID, detector category, and reference
+view(s); the red mask outline identifies the proposed object. The crop and full
+view show the same observation. Check whether the highlighted pixels depict an
+independent real object of the stated category, rather than another object, a
+reflection, a wall, or a fragment misidentified as a separate object.
+Return confirmed only with clear visual support; rejected only if the supplied
+evidence clearly contradicts the label/instance; uncertain for ambiguous,
+occluded, tiny, or conflicting evidence. Never reject just because the room
+type is unexpected. Do not invent, relabel, merge, or locate objects and do not
+modify regions, topology, or approach points. Return exactly one result per
+requested entity, using only its supplied view references, as
+{"entity_updates":{"entity_id":{"status":"confirmed/rejected/uncertain",
+"evidence_refs":["frame:view"]}}}. No other keys or descriptions."""
+
+
+def settings(config):
+    defaults = {**DEFAULTS, **config.get("targeted_object_review", {})}
+    for key in ("max_calls", "batch_size", "views_per_entity"):
+        if type(defaults[key]) is not int or defaults[key] <= 0:
+            raise ValueError(f"targeted_object_review.{key} must be a positive integer")
+    if not (0 <= defaults["min_candidate_confidence"] <= 1):
+        raise ValueError("invalid targeted review confidence")
+    return defaults
+
+
+def review_candidates(entities, backend, cfg):
+    """Prioritize risky localized core landmarks, then other ambiguous objects.
+
+    Round-robin by category within each priority so one prolific false-positive
+    class cannot consume the whole bounded review budget.
+    """
+    risk = RISK_CATEGORIES[backend]
+    queues = defaultdict(lambda: defaultdict(list))
+    reasons = {}
+    for eid, row in sorted(entities.items()):
+        if row.get("status") in REVIEWED | {"rejected"} or not row.get("detections"):
+            continue
+        category = row["category"]
+        evidence = row.get("detector_evidence") or {}
+        core = category in CORE_OBJECTS
+        risky = category in risk
+        confidence = row.get("confidence")
+        plausible = isinstance(confidence, (int, float)) and confidence >= cfg["min_candidate_confidence"]
+        localized = row.get("position") is not None and bool(row.get("targets"))
+        reliable = evidence.get("tier") == "reliable"
+        # Reliable high-risk core landmarks can otherwise be promoted into the
+        # high graph, so keep them local pending visual confirmation.
+        if risky and core:
+            row["requires_gpt_confirmation"] = True
+        if not risky and not (core and plausible and evidence.get("tier") == "candidate"):
+            continue
+        reasons[eid] = ["high_risk_category"] if risky else []
+        if evidence.get("tier") == "candidate":
+            reasons[eid].extend(evidence.get("reasons", ["candidate"]))
+        priority = (0 if risky and core and reliable and localized else
+                    1 if risky and core and localized else
+                    2 if risky else 3)
+        queues[priority][category].append((eid, float(confidence or 0.)))
+    ordered = []
+    for priority in sorted(queues):
+        per_category = queues[priority]
+        categories = sorted(per_category, key=lambda c: (risk.index(c) if c in risk else len(risk), c))
+        parts = [deque(eid for eid, _ in sorted(per_category[c], key=lambda r: (-r[1], r[0]))) for c in categories]
+        while any(parts):
+            for part in parts:
+                if part:
+                    ordered.append(part.popleft())
+    return ordered, reasons
+
+
+def select_observations(obj, limit):
+    """One best actual polygon per view; prefer the entity's final category."""
+    by_ref = {}
+    for obs in obj.get("detections", []):
+        v = obs.get("values", {})
+        ref, poly = obs.get("frame"), v.get("polygon")
+        if ref not in obj.get("evidence_refs", []) or not isinstance(poly, list) or len(poly) < 3:
+            continue
+        if any(len(p) != 2 or any(not isinstance(x, (int, float)) or not isfinite(x) or not 0 <= x <= 1
+                                   for x in p) for p in poly):
+            continue
+        # A different-category observation cannot validate the final category.
+        if v.get("category", obj["category"]) != obj["category"]:
+            continue
+        rank = (v.get("depth_supported_pixels", 0) >= 5, v.get("confidence", 0.), v.get("mask_pixels", 0))
+        if ref not in by_ref or rank > by_ref[ref][0]:
+            by_ref[ref] = (rank, poly)
+    return [(ref, p) for ref, (_, p) in sorted(by_ref.items(), key=lambda item: (item[1][0], item[0]), reverse=True)[:limit]]
+
+
+def panel(path, polygon, size=256):
+    """Return full original view and enlarged crop, both with the mask contour."""
+    with Image.open(path) as original:
+        image = original.convert("RGB")
+    w, h = image.size
+    points = [(x*(w-1), y*(h-1)) for x, y in polygon]
+    left, top = min(x for x, _ in points), min(y for _, y in points)
+    right, bottom = max(x for x, _ in points), max(y for _, y in points)
+    pad = max(8., .30*max(right-left, bottom-top))
+    box = (max(0, int(left-pad)), max(0, int(top-pad)),
+           min(w, int(right+pad)+1), min(h, int(bottom+pad)+1))
+    ImageDraw.Draw(image).line(points+[points[0]], fill="#ff3030", width=max(2, round(w/256)))
+    crop = image.crop(box)
+    def letterbox(src):
+        src.thumbnail((size, size), Image.Resampling.LANCZOS)
+        tile = Image.new("RGB", (size, size), "#202020")
+        tile.paste(src, ((size-src.width)//2, (size-src.height)//2))
+        return tile
+    return letterbox(image), letterbox(crop)
+
+
+def render_batch(batch, entities, image_for, dest, number, views_per_entity):
+    """Create compact sheets of actual selected views, not inferred locations."""
+    images, presented = [], {}
+    for offset in range(0, len(batch), 4):
+        chunk = batch[offset:offset+4]
+        tile, row_height = 256, 290
+        sheet = Image.new("RGB", (tile*2*views_per_entity, row_height*len(chunk)), "#161616")
+        draw = ImageDraw.Draw(sheet)
+        for i, eid in enumerate(chunk):
+            row = entities[eid]
+            actual = []
+            for ref, polygon in select_observations(row, views_per_entity):
+                try:
+                    full, crop = panel(image_for(ref), polygon, tile)
+                except (OSError, KeyError, ValueError):
+                    continue
+                x = len(actual)*tile*2
+                y = i*row_height
+                sheet.paste(full, (x, y+30)); sheet.paste(crop, (x+tile, y+30))
+                draw.text((x+4, y+3), f"{eid} | {row['category']} | {ref}", fill="white")
+                actual.append(ref)
+            if actual:
+                presented[eid] = {"category": row["category"], "views": actual}
+        if any(e in presented for e in chunk):
+            file = dest/f"batch-{number:02d}-{offset//4:02d}.jpg"
+            sheet.save(file, quality=90)
+            images.append(file)
+    return presented, images
+
+
+def validate_response(response, presented):
+    if not isinstance(response, dict) or set(response) != {"entity_updates"}:
+        raise ValueError("only entity_updates is allowed")
+    updates = response["entity_updates"]
+    if not isinstance(updates, dict) or set(updates) != set(presented):
+        raise ValueError("review must address exactly the presented entities")
+    for eid, result in updates.items():
+        if (not isinstance(result, dict) or set(result) != {"status", "evidence_refs"}
+                or result["status"] not in {"confirmed", "rejected", "uncertain"}
+                or not isinstance(result["evidence_refs"], list) or not result["evidence_refs"]
+                or any(not isinstance(ref, str) or ref not in presented[eid]["views"]
+                       for ref in result["evidence_refs"])):
+            raise ValueError(f"invalid or unsupported GPT review for {eid}")
+    return updates
+
+
+def run_targeted_review(data, capture, config, dest, backend, *, image_paths=None):
+    """Bounded verification, retaining original labels and auditing failures."""
+    dest = Path(dest); dest.mkdir(parents=True, exist_ok=True)
+    cfg = settings(config)
+    entities = data["semantic"]["entities"]
+    candidates, reasons = review_candidates(entities, backend, cfg)
+    budget = cfg["max_calls"]*cfg["batch_size"]
+    chosen = candidates[:budget]
+    audit = {"protocol": PROTOCOL, "backend": backend, "settings": cfg,
+             "risk_categories": list(RISK_CATEGORIES[backend]), "eligible": len(candidates),
+             "selected": chosen, "reasons": reasons, "updates": {}, "errors": [],
+             "unreviewed": [], "requests": 0, "status": "not_needed"}
+    def finish():
+        updated = audit["updates"]
+        audit["unreviewed"] = [eid for eid in candidates if eid not in updated]
+        audit["counts"] = dict(Counter(r["status"] for r in updated.values()))
+        audit["selected_count"] = len(chosen)
+        audit["reviewed_count"] = len(updated)
+        audit["unreviewed_count"] = len(audit["unreviewed"])
+        if candidates and audit["status"] != "unavailable":
+            audit["status"] = ("completed" if len(updated) == len(chosen) else "partial")
+        write_json(dest/"audit.json", audit)
+        return audit
+    if not chosen:
+        return finish()
+    teacher_cfg = {**config["review"], "max_calls_total": cfg["max_calls"],
+                   "max_output_tokens": min(config["review"]["max_output_tokens"], 4096)}
+    try:
+        teacher = MappingTeacher("gpt", teacher_cfg, dest)
+    except TeacherError as error:
+        audit["status"] = "unavailable"
+        audit["errors"].append(str(error))
+        return finish()
+
+    def image_for(ref):
+        if image_paths is not None and ref in image_paths:
+            return image_paths[ref]
+        fid, view = ref.split(":")
+        return relpath(capture, data["frames"][fid]["views"][view]["rgb"])
+
+    for offset in range(0, len(chosen), cfg["batch_size"]):
+        number = offset//cfg["batch_size"]+1
+        batch = chosen[offset:offset+cfg["batch_size"]]
+        presented, images = render_batch(batch, entities, image_for, dest, number, cfg["views_per_entity"])
+        if not presented:
+            continue
+        context = {"scene": data["source"]["scene"], "entities": presented}
+        write_json(dest/f"request-{number:02d}.json", context)
+        try:
+            audit["requests"] += 1
+            response = teacher.json_request(PROMPT, context, images)
+            write_json(dest/f"response-{number:02d}.json", response)
+            updates = validate_response(response, presented)
+        except (TeacherError, OSError, ValueError, TypeError, KeyError, IndexError) as error:
+            audit["errors"].append(f"batch {number}: {error}")
+            continue
+        for eid, update in updates.items():
+            row = entities[eid]
+            # Preserve original detector classification and confidence in the audit.
+            audit["updates"][eid] = {**update, "category": row["category"],
+                                      "detector_confidence": row.get("confidence")}
+            if update["status"] == "rejected":
+                del entities[eid]
+            else:
+                row.update(status=update["status"], review_evidence=update["evidence_refs"],
+                           semantic_source="gpt_targeted_object_review",
+                           gpt_object_review=update["status"])
+                if update["status"] == "confirmed":
+                    row["requires_gpt_confirmation"] = False
+    return finish()
