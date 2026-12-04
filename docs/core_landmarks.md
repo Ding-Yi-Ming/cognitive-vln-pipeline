@@ -1,0 +1,96 @@
+# 高频大型地标与分层官方 YOLOE 词表
+
+## 选择依据
+
+仅使用历史训练集物品类别命中计数（`docs/object_vocabulary_stats.csv`），不利用 val/test 的指令、场景 GT 或当前任务文本选择类别。
+R2R-CE train 10,819、RxR English train 26,464、REVERIE train 10,466；CVDN 1,299 段训练对话只作为辅助。
+R2R-CE 和 RxR-CE 在 [GroundingVLN (2026)](https://arxiv.org/abs/2609.18581) 中仍为主要评测基准，REVERIE-CE 与 NavRAG-CE 在 [D3D-VLP (CVPR 2026)](https://openaccess.thecvf.com/content/CVPR2026/papers/Wang_D3D-VLP_Dynamic_3D_Vision-Language-Planning_Model_for_Embodied_Grounding_and_Navigation_CVPR_2026_paper.pdf) 中仍使用。
+[SOON](https://scenario-oriented-object-navigation.github.io/) 与 [NavRAG (ACL 2025)](https://aclanthology.org/2025.findings-acl.442/) 本次没有取得完整训练文本，不纳入数值排名。
+离散 R2R 与 R2R-CE 来源重叠，因此不重复加权。
+
+排名 = 各物品家族在 R2R-CE、RxR 英文、REVERIE 三个训练集中的指令提及率的算术平均。
+每条指令对某家族最多计一次，但可能同时提及多个家族。统计家族历史上已把一些同义/子类词归并，
+例如 table 包含 coffee table/dining table；不能据此推断各细标签个体的出现次数或识别精度。
+按大型独立家居物体、固定设备和洁具、独立视觉参照物选择 28 个家族，实际选择 34 个官方提示词。
+画、镜子、灯、植物虽不一定大型，但指令高频、具有空间参照价值。pillow/towel/vase 等小物不进入核心层；
+pool table 虽排名较低但易成为独立大型地标，故保留。
+区域名 kitchen / bathroom / bedroom / living room 等仍由 GPT 标注，不是检测提示词。
+sink/toilet/bathtub/shower/stove 等仅指真实可见物体或物理设备，不推断房间类别。
+墙、地面、楼梯、门洞等交给几何及区域模块；保持独立安全检测。
+
+## 优先级表（家族频率，非细分类别频率）
+
+| 历史总排名 | 物品家族 | R2R-CE | RxR English | REVERIE | CVDN（辅助） | 三库均值 | 核心官方检测词 |
+|---:|---|---:|---:|---:|---:|---:|---|
+| 1 | table | 17.38% | 40.11% | 10.82% | 19.63% | 22.77% | table, coffee table, dining table |
+| 2 | chair | 13.82% | 36.28% | 12.93% | 14.09% | 21.01% | chair, armchair |
+| 3 | sofa | 8.62% | 27.24% | 4.11% | 13.86% | 13.33% | sofa |
+| 4 | picture | 5.34% | 18.68% | 14.81% | 9.93% | 12.94% | picture |
+| 5 | bed | 9.13% | 22.52% | 4.50% | 14.55% | 12.05% | bed |
+| 6 | sink | 5.80% | 13.64% | 12.76% | 6.62% | 10.73% | sink |
+| 7 | cabinet | 2.20% | 14.26% | 8.63% | 6.54% | 8.36% | cabinet |
+| 8 | mirror | 2.50% | 10.31% | 5.45% | 2.69% | 6.09% | mirror |
+| 9 | counter | 4.33% | 6.20% | 6.01% | 3.00% | 5.51% | counter |
+| 10 | plant | 2.00% | 8.05% | 3.88% | 4.16% | 4.64% | plant |
+| 11 | shelf | 1.87% | 5.49% | 6.00% | 3.23% | 4.45% | shelf, bookshelf |
+| 12 | television | 1.79% | 6.88% | 3.36% | 5.77% | 4.01% | television |
+| 13 | lamp | 0.91% | 6.34% | 4.77% | 5.23% | 4.00% | lamp |
+| 14 | rug | 3.81% | 6.18% | 0.84% | 4.70% | 3.61% | runner carpet, mat |
+| 15 | toilet | 0.92% | 5.80% | 3.95% | 5.47% | 3.56% | toilet |
+| 16 | fireplace | 3.51% | 3.95% | 3.04% | 6.70% | 3.50% | fireplace |
+| 17 | bathtub | 1.88% | 5.73% | 1.96% | 1.46% | 3.19% | bathtub |
+| 18 | desk | 2.90% | 3.70% | 2.45% | 4.85% | 3.01% | desk |
+| 20 | curtain | 0.30% | 5.30% | 1.48% | 0.77% | 2.36% | curtain |
+| 21 | stool | 1.24% | 3.38% | 1.73% | 6.62% | 2.12% | stool, bar stool |
+| 24 | shower | 1.09% | 3.34% | 1.20% | 0.62% | 1.88% | shower |
+| 25 | stove | 0.78% | 2.97% | 0.90% | 1.39% | 1.55% | stove |
+| 26 | bench | 1.60% | 2.20% | 0.77% | 1.08% | 1.52% | bench |
+| 27 | refrigerator | 1.80% | 2.52% | 0.24% | 3.46% | 1.52% | refrigerator |
+| 28 | sculpture | 1.08% | 2.25% | 0.80% | 3.54% | 1.38% | sculpture |
+| 30 | washing machine | 0.68% | 1.73% | 1.50% | 0.77% | 1.30% | washing machine |
+| 31 | piano | 1.14% | 2.12% | 0.58% | 1.92% | 1.28% | piano |
+| 40 | pool table | 0.97% | 1.25% | 0.08% | 3.00% | 0.76% | pool table |
+
+## 小表命中量（不是逐指令覆盖率）
+
+| 数据集 | 入选家族指令命中计数之和 | 历史 212 家族命中计数之和 | 占比 |
+|---|---:|---:|---:|
+| R2R-CE | 10,752 | 12,232 | 87.90% |
+| RxR English | 71,033 | 81,531 | 87.12% |
+| REVERIE | 12,510 | 17,577 | 71.17% |
+| CVDN | 2,022 | 2,738 | 73.85% |
+
+按类别求和可能重复计入同一条指令，也不能表示 34 个实际检测类别的图像召回。
+可用原始训练注释另跑 `scripts/audit_object_vocabulary.py --tier core --r2r ... --rxr ... --reverie ...` 获得逐指令精确或家族候选覆盖。
+完整频率排名及选词统计可复现：
+
+```bash
+python scripts/rank_core_landmarks.py --output /tmp/core_landmark_rank.json
+```
+
+## 分层配置与实验
+
+| 模式 | 实际 YOLO 提示词 | 用途 |
+|---|---:|---|
+| full（默认） | 233 | 原完整标注，保留所有识别范围 |
+| core | 34 | 优先验证高频、显著导航地标 |
+| detail | 199 | 核心外的补充类别，独立消融；不建议单独作完整地图 |
+
+core 和 detail 无交集，两者并集恰好等于原先 233 类，均通过官方词表白名单检查。
+在 `configs/main.json` 的 mapping 中设置 `detector_vocabulary_tier`；
+默认 full 以避免未经实验损失小物品覆盖。可在同一采集日志的 object-only replay 上使用：
+
+```bash
+.sim/bin/python -m cognitive_vln.cli replay-objects \
+  --map /path/to/baseline/map.json --capture /path/to/capture \
+  --current-vocabulary --vocabulary-tier core \
+  --output artifacts/core34
+```
+
+同样的命令换 `--vocabulary-tier full`，使用不同输出目录即可比较。
+`rebuild-map --vocabulary-tier core` 也可选择新小表重新建图，保持原始采集设置。
+replay 会保留基线中已 GPT 确认的实体；对照原始新检测日志才能公平比较检测效果。
+模式、核心/细节活跃类别及完整词库数量写入地图 source.object_prompt_reference_audit。
+暂不自动对每张图运行两次 YOLO，以免未经验证改变同帧去重、置信度及融合；
+先对照同场景 34/233 类的 precision、recall、定位实体数及推理耗时。
+区域由 GPT 负责，物体类别仍由 YOLO；无新增 GPT 调用、区域限制或融合变更。

@@ -11,7 +11,8 @@ from time import perf_counter
 import numpy as np
 
 from .task_query import canonical, query
-from ..v2.object_vocabulary import known_object_category, plausible_object_mention
+from ..v2.object_vocabulary import (known_object_category, plausible_object_mention,
+                                    KNOWN_OBJECTS, detector_prompt_candidates)
 from .semantic_atoms import atom, GENERIC
 
 # Only remove empty/function-word spans, not interpret instructions or extract stages.
@@ -36,6 +37,7 @@ def phrases(instruction, maximum=5):
 
 def index_rows(data, vocabulary):
     """Index observed categories, aliases, distinguishing attributes and real approaches."""
+    vocabulary = tuple(vocabulary)
     rows = {}
 
     def add(text, q, source):
@@ -88,6 +90,11 @@ def index_rows(data, vocabulary):
                 name = name.strip()
                 if atom(name):
                     add(name, {"kind": "object", "category": name}, "detector_vocabulary")
+    # Family query terms may not themselves be detector prompts. Preserve the
+    # requested category and let task_query distinguish exact vs family matches.
+    for label in sorted(set(KNOWN_OBJECTS.values()) - set(vocabulary)):
+        if detector_prompt_candidates(label, vocabulary):
+            add(label, {"kind": "object", "category": label}, "language_family_hint")
     return list(rows.values())
 
 
@@ -144,8 +151,7 @@ class EmbeddingSearch:
                 if exact:
                     choices = exact
                 elif alias_rows:
-                    # Ground known subtype/synonym mentions at the same coarse
-                    # class; do not embed every alias or assert the subtype.
+                    # Resolve checked language aliases without asserting a visual subtype.
                     choices = alias_rows
                 else:
                     # Compare nearby phrases in the learned vector space, not full-sentence JSON.
@@ -198,3 +204,4 @@ class EmbeddingSearch:
             return {}
         vectors = self.encode([target_text, *[text for _,text in valid]])
         return {label: float(score) for (label,_),score in zip(valid, vectors[1:] @ vectors[0])}
+

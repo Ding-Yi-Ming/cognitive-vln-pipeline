@@ -1,12 +1,12 @@
 """Atomic map retrieval facts, not an instruction parser or action policy."""
 from .semantic_atoms import atom
 from ..v2.semantic import ALIASES
-from ..v2.object_vocabulary import known_object_category
+from ..v2.object_vocabulary import known_object_category, object_category_relation
 
 # Normalize atomic terms only; never extract clauses or stages from instruction text.
 def canonical(text):
     text = " ".join(text.casefold().split())
-    synonyms = {"stools":"stool", "bar stool":"stool", "bar stools":"stool", "tables":"table", "sofas":"sofa", "couches":"couch", "chairs":"chair", "washbasin":"sink",
+    synonyms = {"stools":"stool", "tables":"table", "sofas":"sofa", "couches":"couch", "chairs":"chair", "washbasin":"sink",
                 "beds":"bed", "sinks":"sink", "tv room":"theater room", "home cinema":"theater room",
                 "home theater":"theater room", "theatre room":"theater room", "theater":"theater room", "theatre":"theater room", "cinema":"theater room",
                 "arching":"curved", "arched":"curved"}
@@ -19,7 +19,7 @@ def canonical(text):
 
 
 def canonical_object(text):
-    """Use coarse type equality for object queries, not for room/attribute names."""
+    """Use exact canonical type equality for object queries, not for room/attribute names."""
     return known_object_category(text, strip_modifiers=False) or canonical(text)
 
 
@@ -65,11 +65,19 @@ def category_matches(target, entity):
         [entity.get("category",""),entity.get("name",""),*entity.get("aliases",[])] if x}
 
 
+def category_family_matches(target, entity):
+    # Use observed category only; an embedding alias cannot establish a subtype.
+    return object_category_relation(target["category"], entity.get("category", "")) == "family_hint"
+
+
 def matches_target(target, entity, regions=None, *, relaxed=False):
-    if target["kind"]!="object" or entity.get("status")=="rejected" or not category_matches(target,entity):
+    if target["kind"]!="object" or entity.get("status")=="rejected":
         return False
+    exact = category_matches(target, entity)
     if relaxed:
-        return True
+        return exact or category_family_matches(target, entity)
+    if not exact:
+        return False
     if target["region"] and regions is not None:
         if not region_matches(target["region"],regions.get(entity.get("region"),{})):
             return False
@@ -103,7 +111,8 @@ def retrieve(planner, queries):
                 row={"entity":eid,"category":e["category"],"attributes":e.get("attributes",{}),
                      "region":region.get("label"),"position":e.get("position"),
                      "match":("semantic_label_hint" if e.get("label_match")=="embedding_hint" else
-                              "attribute_and_region_match" if matches_target(target,e,planner.regions) else "category_only"),
+                              "attribute_and_region_match" if matches_target(target,e,planner.regions) else
+                              "category_only" if category_matches(target,e) else "category_family_hint"),
                      "semantic_similarity":e.get("semantic_similarity"),
                      "approaches":target_approaches(target,e),"relation_verified":bool(target_approaches(target,e,strict_relation=True)) if target["relation"]!="inside" else any(t["kind"]=="inside" for t in e.get("targets",[])),"status":e.get("status","mapped")}
                 if "detector_evidence" in e:
@@ -121,7 +130,8 @@ def retrieve(planner, queries):
                             related.append({"entity":oid,"category":other["category"],"position":other["position"],"xz_distance_m":round(gap,2)})
                 row["reference_objects"]=sorted(related,key=lambda x:x["xz_distance_m"])[:3]
                 rows.append(row)
-            rows.sort(key=lambda r:(r["match"]!="attribute_and_region_match",
+            rows.sort(key=lambda r:({"attribute_and_region_match":0, "category_only":1, "category_family_hint":2}.get(r["match"],3),
                 r.get("detector_tier")=="candidate" and r["status"] not in {"confirmed","corrected","gpt_observed"},r["entity"]))
         result.append({"query":target,"matches":rows[:6]})
     return result
+

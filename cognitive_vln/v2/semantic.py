@@ -10,7 +10,7 @@ from ..habitat import direction, signed_turn
 from ..pipeline.world import length, projection, vector
 from .geometry import edge_route, graph_distances
 from .stair_graph import elevation_summary
-from .object_vocabulary import object_category, mentioned_object_categories
+from .object_vocabulary import object_category, mentioned_object_categories, object_family_terms
 
 
 LANDMARK_HIERARCHY_PROTOCOL = "region_landmark_local_approaches_v1"
@@ -35,12 +35,13 @@ ALIASES = {
 
 def concepts(text):
     tokens = set(re.findall(r"[a-z]+",text.lower()))
-    # Coarse aliases only supply a retrieval hint; no new semantic observation.
+    # Family terms only supply a retrieval hint; no new semantic observation.
     detected_types = set(mentioned_object_categories(text))
     if "stand" not in detected_types:
         tokens.discard("stand")  # action verb is not the object type
     for category in detected_types:
-        tokens.update(category.split())
+        for family in object_family_terms(category):
+            tokens.update(family.split())
     for label, aliases in ALIASES.items():
         if aliases & tokens:
             tokens |= {label}
@@ -84,7 +85,7 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True, atomic_object
         view_anchors = sorted({node for v in obj["views"] if (node := nearest(
             nodes,frames[v.split(":")[0]]["pose"]["position"], .80))})
         eid = f"e{len(entities):05}"
-        category = object_category(obj["category"]) if atomic_objects else obj["category"]
+        category = obj["category"]  # retain the admitted detector label
         row = {"category":category,"aliases":[],"position":metric,"anchor":anchor,
                "view_anchors":view_anchors,"evidence_refs":sorted(obj["views"]),
                "source":"yoloe_depth" if metric is not None else "yoloe_view_only",
@@ -490,3 +491,4 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
         for c in node.get("elevation_connections",[]):
             add_elevation_edge(start,c["to"],c["geometry_edges"],c)
     return {"nodes":sorted(important),"edges":high_edges}
+

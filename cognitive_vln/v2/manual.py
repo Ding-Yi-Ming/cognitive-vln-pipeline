@@ -6,6 +6,7 @@ from pathlib import Path
 from .geometry import LAYER_HEIGHT_M
 from .elevation import walked_transition
 from .multilevel import PASSAGE, elevation_forbidden, same_passage
+from .loop_guard import MappingLoopGuard, blocked_choice, return_indices
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion, capture_clouds, replay_clouds
 from .frontier import (FrontierHistory, frontier_routes, automatic_global_choice, known_routes,
                        navigation_targets, route_points, next_route_angle, elevation_frontier)
@@ -588,6 +589,7 @@ class Recorder:
         begin=len(self.sim.steps)-1
         goal=np.asarray(target["position"])
         moves=0; replans=0; survey_begin=len(self.survey_history); failures=0; seen=set()
+        route_positions=deque(maxlen=64)
         failure=None; arrived=False
         while True:
             obs,_=self.check_route_station(obs,task_id,"waypoint_route")
@@ -615,7 +617,8 @@ class Recorder:
             if angle is None:
                 failure="route_blocked";break
             signature=(tuple(np.round(current,2)),round(float(yaw_from_forward(self.sim.forward())),1),angle)
-            if signature in seen:
+            route_positions.append(list(current))
+            if signature in seen or len(return_indices(list(route_positions)))>=3:
                 failure="route_stalled";break
             seen.add(signature)
             obs,segment=self.execute(angle,1,task_id,obs)
@@ -855,7 +858,7 @@ def collect(args, cfg):
                 task_deferred=[]
                 decisions=[];terminal="decision_budget"
                 task_budget=args.max_decisions if args.max_decisions is not None else cfg["execution"]["max_actions"]
-                error=None; pending_survey=None; global_gpt_requests=0
+                error=None; pending_survey=None; global_gpt_requests=0; loop_events=[]
                 task_end=None; post_requested=False; post_terminal=None
                 for phase in ("TASK","POST_TASK"):
                     if phase=="POST_TASK" and not post_requested: break
@@ -863,6 +866,7 @@ def collect(args, cfg):
                     phase_budget=task_budget if phase=="TASK" else (
                         mapping["post_task_exploration"]["final_global_max_actions"]+1 if final_task else cfg["execution"]["max_actions"])
                     phase_terminal="decision_budget"
+                    loop_guard=MappingLoopGuard(mapping.get("loop_guard",{}))
                     for index in range(phase_budget):
                         exhausted=len(sim.steps)-1>=rec.action_limit()
                         if exhausted and not (phase=="POST_TASK" and final_task):
@@ -883,9 +887,13 @@ def collect(args, cfg):
                         if exhausted: options={}
                         live_audit=None; local_frontiers=[]
                         floors=rec.fusion.finalize()
-                        connected,live_audit,_=assess(floors,initial,mapping,fusion=rec.fusion,
+                        connected,live_audit,live_evidence=assess(floors,initial,mapping,fusion=rec.fusion,
                             previous_passages=rec.frontier_history.records.values())
                         current=sim.pose()["position"]
+                        loop_event=loop_guard.observe(current,yaw_from_forward(sim.forward()),live_evidence)
+                        if loop_event is not None:
+                            loop_events.append({"phase":phase,"decision":serial,**loop_event})
+                            print(f"Mapping loop {loop_event['kind']}: {loop_event['stage']}",flush=True)
                         local_frontiers=live_audit["actionable_frontiers"]
                         at=pose_floor(connected,current)
                         current_attached=at is not None and abs(at.xyz(at.index(current))[1]-current[1])<=.24
@@ -976,6 +984,9 @@ def collect(args, cfg):
                                  "distance_since_last_survey_check_m":rec.survey_distance,
                                  "route_station_check":rec.route_station_checks[-1] if phase=="TASK" and rec.route_station_checks else None,
                                  "sensor_frontier_audit":({k:v for k,v in live_audit.items() if k not in {"observed_evidence_digest","actionable_frontiers"}} if live_audit else None)}
+                        loop_context=loop_guard.context(loop_event)
+                        if loop_context is not None:
+                            request["mapping_loop_recovery"]=loop_context
                         images=[image,grid_image]
                         if current_survey:
                             survey_image=root/f"survey-{serial:03}.jpg"
@@ -990,44 +1001,84 @@ def collect(args, cfg):
                         command=root/f"action-{serial:03}.json"
                         try:
                             auto_cfg=mapping.get("automatic_frontier",{})
-                            automatic=(phase=="POST_TASK" and final_task and auto_cfg.get("enabled")
+                            global_phase=phase=="POST_TASK" and final_task
+                            automatic=(global_phase and auto_cfg.get("enabled")
                                        and (bool(obs.get("mapping_clouds")) or
                                             any(f.get("classification")==PASSAGE for f in tracked)))
-                            raw=automatic_global_choice(request) if automatic or (
-                                phase=="POST_TASK" and final_task and exhausted) else None
+                            # The first loop overrides automatic frontier choice;
+                            # a repeated loop after a review terminates this phase.
+                            # Genuine global completion and the hard action cap
+                            # take precedence over another recovery API call.
+                            review=bool(loop_event and loop_event["stage"]=="gpt_review")
+                            loop_stop=False; loop_review_called=False
+                            raw=automatic_global_choice(request) if global_phase and (exhausted or
+                                global_geometry_ready and (automatic or loop_guard.recovering)) else None
+                            if raw is None and loop_event and loop_event["stage"]=="stop":
+                                raw=blocked_choice(request,"Mapping loop persisted after GPT recovery; keep unresolved geometry unknown.")
+                                loop_stop=True
+                            if raw is None and automatic and not review:
+                                raw=automatic_global_choice(request)
                             decision_source="geometry" if raw is not None else "gpt"
-                            if raw is None and automatic and global_gpt_requests>=auto_cfg.get("max_gpt_requests",8):
-                                raw={"end":True,"blocked":True,"reason":"No new safe automatic action; ambiguity review budget exhausted."}
+                            count_global=global_phase and (automatic or loop_guard.recovering)
+                            if raw is None and count_global and global_gpt_requests>=auto_cfg.get("max_gpt_requests",8):
+                                raw=blocked_choice(request,"No new safe automatic action; GPT recovery/review budget exhausted.")
                                 decision_source="geometry"
+                                loop_stop=loop_guard.recovering
                             if raw is None:
-                                if automatic: global_gpt_requests+=1
-                                raw=teacher.json_request(MAPPING_PROMPT,request,images)
+                                if count_global: global_gpt_requests+=1
+                                loop_review_called=review
+                                try:
+                                    raw=teacher.json_request(MAPPING_PROMPT,request,images)
+                                except TeacherError:
+                                    if not review: raise
+                                    raw=blocked_choice(request,"GPT loop recovery unavailable; stop without claiming completion.")
+                                    decision_source="geometry";loop_stop=True
                             try:
                                 choice=validate_action(raw,request)
                             except ValueError as exc:
                                 if decision_source=="geometry":
                                     raise
-                                if automatic and global_gpt_requests>=auto_cfg.get("max_gpt_requests",8):
-                                    choice=validate_action({"end":True,"blocked":True,
-                                        "reason":"Ambiguity review budget exhausted after invalid response."},request)
+                                if review:
+                                    choice=validate_action(blocked_choice(request,
+                                        "GPT loop recovery proposed an invalid action; stop without claiming completion."),request)
+                                    decision_source="geometry";loop_stop=True
+                                elif count_global and global_gpt_requests>=auto_cfg.get("max_gpt_requests",8):
+                                    choice=validate_action(blocked_choice(request,
+                                        "Ambiguity review budget exhausted after invalid response."),request)
                                     decision_source="geometry"
                                 else:
                                     correction={**request,"validation_feedback":str(exc),"previous_invalid_response":raw}
-                                    if automatic: global_gpt_requests+=1
+                                    if count_global: global_gpt_requests+=1
                                     corrected=teacher.json_request(MAPPING_PROMPT,correction,images)
                                     try:
                                         choice=validate_action(corrected,request)
                                     except ValueError:
-                                        if not automatic: raise
-                                        choice=validate_action({"end":True,"blocked":True,
-                                            "reason":"Ambiguity review twice proposed invalid actions; keep unresolved bounds unknown."},request)
+                                        if not count_global: raise
+                                        choice=validate_action(blocked_choice(request,
+                                            "Ambiguity review twice proposed invalid actions; keep unresolved bounds unknown."),request)
                                         decision_source="geometry"
+                            if loop_guard.forbids(choice,request):
+                                # Even GPT cannot request the same failed action
+                                # at the same pose without new evidence.
+                                loop_events.append({"phase":phase,"decision":serial,"kind":"repeated_after_review",
+                                                    "stage":"stop","rejected_choice":choice})
+                                choice=validate_action(blocked_choice(request,
+                                    "Recovery repeated a failed loop action without new evidence; stop."),request)
+                                decision_source="geometry";loop_stop=True
                             write_json(command,choice)
                         except (TeacherError,ValueError,OSError,KeyError,TypeError) as exc:
                             error=exc;phase_terminal="teacher_error"
                             break
                         note={"frame":frame,"choice":choice,"decision_source":decision_source,"phase":phase,"route_survey":current_survey,
                               "step_index":len(sim.steps)-1};decisions.append(note)
+                        if loop_context is not None:
+                            note["mapping_loop_recovery"]=loop_context
+                            note["loop_gpt_review_requested"]=loop_review_called
+                        if loop_stop:
+                            note["loop_blocked"]=True
+                            if not any(r["decision"]==serial and r["stage"]=="stop" for r in loop_events):
+                                loop_events.append({"phase":phase,"decision":serial,
+                                    "kind":"recovery_terminated","stage":"stop","reason":choice["reason"]})
                         apply_marks(rec.fusion,{f["id"]:f for f in rec.frames},note,load_depth,root)
                         if choice.get("hazards"): rec.sync_grid()
                         by_id={f["id"]:f for f in catalog}
@@ -1042,8 +1093,9 @@ def collect(args, cfg):
                             if phase=="POST_TASK" and final_task:
                                 phase_terminal="global_blocked" if choice.get("blocked") else "global_complete"
                             else:
-                                phase_terminal="teacher_stop" if choice.get("stop") else (
-                                    "teacher_end" if phase=="POST_TASK" else "teacher_unresolved")
+                                phase_terminal="loop_blocked" if loop_stop else (
+                                    "teacher_stop" if choice.get("stop") else (
+                                    "teacher_end" if phase=="POST_TASK" else "teacher_unresolved"))
                             if phase=="TASK":
                                 post_requested=bool(choice.get("stop") and choice.get("explore_after_stop") and can_continue)
                             break
@@ -1061,6 +1113,7 @@ def collect(args, cfg):
                             obs,motion=rec.execute(choice["yaw"],choice["steps"],ident,obs)
                             note["motion"]=motion
                             if motion.get("surveys"): pending_survey=motion["surveys"][-1]
+                        loop_guard.record(choice,request,note["motion"])
                         if choice.get("frontier_id"):
                             motion=note["motion"]
                             outcome=motion.get("failure") or ("arrived" if motion.get("arrived") else "advanced" if motion.get("moves") else "view_inspected")
@@ -1090,6 +1143,7 @@ def collect(args, cfg):
                        "distance_since_last_survey_check_m":rec.survey_distance}
                 trace["global_geometry_decisions"]=sum(d.get("decision_source")=="geometry" for d in decisions)
                 trace["global_gpt_requests"]=global_gpt_requests
+                trace["mapping_loop_events"]=loop_events
                 rec.traces.append(trace)
                 audit=rec.coverage(initial,monitor,rec.traces)
                 print(f"After {len(rec.traces)} tasks: {audit['actionable_frontier_groups']} actionable frontiers; "

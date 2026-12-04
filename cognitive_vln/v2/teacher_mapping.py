@@ -216,6 +216,16 @@ local semantic boundary applies. Review the accumulated map and deferred opening
 return through known connected space to remaining reachable unexplored openings,
 resolve ambiguous gaps, and connect genuinely traversable regions. Newly revealed gaps are
 also targets. Do not stop merely because the last task's local region is complete.
+MAPPING LOOP RECOVERY (all phases):
+If mapping_loop_recovery is present, the controller detected repeated actions,
+revisits or an in-place stall without meaningful new sensor evidence. Review the
+actual recent XYZ, attempted actions, current images, map and instruction. Select
+a different offered safe action/approach that escapes the loop, or end honestly
+with the applicable unresolved/blocked result. Do not repeat the failed action
+from the same position, even using a different transient waypoint ID. Never
+claim STOP merely because motion is stuck. Geometry guards remain mandatory.
+The controller stops a phase if the loop persists after recovery.
+
 GLOBAL FRONTIER WORKFLOW:
 1. Choose one stable frontier ID. Prefer uninspected/high-information supported openings, stairs,
    and nearby informative boundaries over repeated inspection of the same wall.

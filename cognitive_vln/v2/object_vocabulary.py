@@ -2,10 +2,15 @@
 import re
 from collections import Counter
 
+from .landmark_tiers import CORE_OBJECTS
+
+from .official_object_terms import (PREFERRED_LABELS, FINE_OBJECT_PARENTS, FINE_SYNONYMS,
+                                    OFFICIAL_LABEL_SOURCES, SOURCE_URLS, SOURCE_BLOBS,
+                                    ADDITIONAL_OFFICIAL_OBJECTS, OFFICIAL_SYNONYMS, OFFICIAL_FAMILY_HINTS)
+
 OBJECT_PROTOCOL = "atomic_objects_text_prompt_v1"
 
-# Fixed indoor object inventory: concise visual types, not room/function subtypes.
-# Aliases are for language lookup and normalization only, not additional YOLO prompts.
+# Historical 212-class inventory; all of its concepts and language forms are retained.
 LEGACY_BASE_OBJECTS = (
     # furniture
     "bed", "table", "cabinet", "sofa", "chair", "stool", "bench", "desk", "shelf", "counter",
@@ -54,10 +59,8 @@ LEGACY_BASE_OBJECTS = (
     "fireplace", "smoke detector", "fire alarm", "intercom", "doorbell",
 )
 
-# Preserve every legacy text/alias form, but do not ask the detector to compete
-# between visually similar subtypes. Keep distinct navigational landmarks
-# (desk/table, bench/chair, bathtub/toilet, pool table/table, tissue box/box).
-# These are coarse category mappings, NOT assertions of specific subtypes.
+# Historical 187-class ablation, retained for coverage/comparison only.
+# Do NOT use these mappings to rename detector observations.
 COARSE_GROUPS = {
     "bed": ("crib",),
     "table": ("altar",),
@@ -77,8 +80,20 @@ COARSE_GROUPS = {
     "paper": ("folder", "envelope"),
 }
 COARSE_CATEGORY = {child: parent for parent, children in COARSE_GROUPS.items() for child in children}
-BASE_OBJECTS = tuple(dict.fromkeys(COARSE_CATEGORY.get(c, c) for c in LEGACY_BASE_OBJECTS))
-VOCABULARY_REVISION = "coarse_preserve_legacy_forms_v2"
+COARSE_BASE_OBJECTS = tuple(dict.fromkeys(COARSE_CATEGORY.get(c, c) for c in LEGACY_BASE_OBJECTS))
+PREVIOUS_BASE_OBJECTS = tuple(PREFERRED_LABELS.get(c, c) for c in LEGACY_BASE_OBJECTS) + tuple(FINE_OBJECT_PARENTS)
+OFFICIAL_OBJECTS = frozenset(c for c, sources in OFFICIAL_LABEL_SOURCES.items()
+                             if sources and set(sources) <= {"RAM", "LVIS", "COCO"})
+BASE_OBJECTS = tuple(c for c in PREVIOUS_BASE_OBJECTS if c in OFFICIAL_OBJECTS) + ADDITIONAL_OFFICIAL_OBJECTS
+if not set(BASE_OBJECTS) <= OFFICIAL_OBJECTS:
+    raise ValueError("default object prompts must have an official reference source")
+# The full list and its label semantics are unchanged. Profiles partition it;
+# no automatic extra detector pass or class relabeling is introduced.
+if len(CORE_OBJECTS) != len(set(CORE_OBJECTS)) or not set(CORE_OBJECTS) <= set(BASE_OBJECTS):
+    raise ValueError("core landmarks must be unique members of the official full vocabulary")
+DETAIL_OBJECTS = tuple(c for c in BASE_OBJECTS if c not in CORE_OBJECTS)
+VOCABULARY_TIERS = {"full": BASE_OBJECTS, "core": CORE_OBJECTS, "detail": DETAIL_OBJECTS}
+VOCABULARY_REVISION = "strict_official_reference_objects_v4"
 
 # Structure, surfaces and region names are not independent navigation items.
 # Match the head noun, not a substring: wall clock, floor lamp and kitchen
@@ -531,8 +546,6 @@ ALIAS_GROUPS = {
     ),
 }
 LEGACY_ALIASES = {alias: category for category, aliases in ALIAS_GROUPS.items() for alias in aliases}
-ALIASES = {alias: COARSE_CATEGORY.get(category, category) for alias, category in LEGACY_ALIASES.items()}
-ALIASES.update(COARSE_CATEGORY)
 
 MODIFIERS = frozenset("""
     red blue green white black brown yellow gray grey beige orange pink purple
@@ -571,8 +584,74 @@ for _alias, _category in LEGACY_ALIASES.items():
 for _category in LEGACY_BASE_OBJECTS:
     for _form in _label_forms(_category):
         LEGACY_KNOWN_OBJECTS[_form] = _category
-KNOWN_OBJECTS = {form: COARSE_CATEGORY.get(category, category)
+KNOWN_OBJECTS = {form: PREFERRED_LABELS.get(category, category)
                  for form, category in LEGACY_KNOWN_OBJECTS.items()}
+for _alias, _category in FINE_SYNONYMS.items():
+    for _form in _label_forms(_alias):
+        KNOWN_OBJECTS[_form] = _category
+# Exact selected types (and their inflections) take precedence over broad aliases.
+for _category in PREVIOUS_BASE_OBJECTS:
+    for _form in _label_forms(_category):
+        KNOWN_OBJECTS[_form] = _category
+# Convert only equivalent language names, not broader/narrower types.
+KNOWN_OBJECTS = {form: OFFICIAL_SYNONYMS.get(category, category)
+                 for form, category in KNOWN_OBJECTS.items()}
+for _category in BASE_OBJECTS:
+    for _form in _label_forms(_category):
+        KNOWN_OBJECTS[_form] = _category
+ALIASES = {form: category for form, category in KNOWN_OBJECTS.items() if form not in BASE_OBJECTS}
+
+# Only genuinely useful broad retrieval relationships, never class equivalences.
+OBJECT_PARENTS = {**FINE_OBJECT_PARENTS, **OFFICIAL_FAMILY_HINTS, "stool": "chair", "crib": "bed",
+                  "chandelier": "ceiling light", "backpack": "bag",
+                  "glove": "clothing", "scarf": "clothing", "belt": "clothing",
+                  "treadmill": "exercise machine", "drinking glass": "cup"}
+
+
+def object_family_terms(label):
+    name = known_object_category(label, strip_modifiers=False) or normalize_label(label)
+    terms = [name] if name else []
+    while name in OBJECT_PARENTS:
+        name = OBJECT_PARENTS[name]
+        terms.append(name)
+    return terms
+
+
+def object_category_relation(a, b):
+    """Exact identity or a soft ancestor/descendant hint; siblings are not equal."""
+    a, b = object_family_terms(a), object_family_terms(b)
+    if a and b:
+        if a[0] == b[0]:
+            return "exact"
+        if a[0] in b[1:] or b[0] in a[1:]:
+            return "family_hint"
+    return None
+
+
+def detector_prompt_candidates(label, vocabulary=BASE_OBJECTS):
+    """Exact official prompt or soft family candidates; never an unrelated substitute."""
+    allowed = tuple(c for c in vocabulary if c in OFFICIAL_OBJECTS)
+    canonical = known_object_category(label) or normalize_label(label)
+    if canonical in allowed:
+        return [canonical]
+    return [c for c in allowed if object_category_relation(canonical, c) == "family_hint"]
+
+
+def object_prompt_audit(classes):
+    """Exact membership in the checked reference tables, not model accuracy."""
+    rows = {c: list(OFFICIAL_LABEL_SOURCES.get(c, ())) for c in classes}
+    yolo = sum(bool(set(src) & {"RAM", "LVIS", "COCO"}) for src in rows.values())
+    actual = set(rows)
+    tier = next((name for name, labels in VOCABULARY_TIERS.items() if actual == set(labels)), "custom")
+    return {"prompt_count": len(rows), "yolo_reference_count": yolo,
+            "vocabulary_tier": tier,
+            "landmark_layers": {"core_total": len(CORE_OBJECTS), "detail_total": len(DETAIL_OBJECTS),
+                                "full_total": len(BASE_OBJECTS),
+                                "active_core": [c for c in CORE_OBJECTS if c in actual],
+                                "active_detail_count": len(actual & set(DETAIL_OBJECTS))},
+            "non_official_count":len(rows)-yolo, "unindexed_labels": [c for c, src in rows.items() if not src],
+            "label_sources": rows, "reference_urls": SOURCE_URLS, "reference_blobs": SOURCE_BLOBS}
+
 
 HAZARD_CLASSES = ("swimming pool", "water surface", "water", "glass door",
                   "glass wall", "glass partition", "glass panel")
@@ -585,7 +664,7 @@ def normalize_label(label):
 
 
 def known_object_category(label, *, strip_modifiers=True):
-    """A known coarse label; unknowns never become a guessed broad class."""
+    """A known specific or general label; unknowns never become a guessed class."""
     name = normalize_label(label)
     if not name:
         return None
@@ -668,17 +747,39 @@ def observed_cues(traces, frames):
 
 
 def prompt_vocabulary(mapping, traces, frames):
-    base = mapping.get("detector_classes", BASE_OBJECTS)
+    tier = mapping.get("detector_vocabulary_tier", "full")
+    if not isinstance(tier, str) or tier not in VOCABULARY_TIERS:
+        raise ValueError("mapping.detector_vocabulary_tier must be full, core or detail")
+    if tier != "full" and "detector_classes" in mapping:
+        raise ValueError("choose a vocabulary tier or detector_classes, not both")
+    if tier != "full" and str(mapping.get("detector_weights", "")).endswith("-pf.pt"):
+        raise ValueError("core/detail vocabulary tiers require a text-prompt detector")
+    base = mapping.get("detector_classes", VOCABULARY_TIERS[tier])
     if not isinstance(base, (list, tuple)) or not base:
         raise ValueError("mapping.detector_classes must be a nonempty list of object names")
-    classes = list(dict.fromkeys(c for label in base if (c := object_category(label))))
+    # Explicit overrides are also restricted to the verified indoor subset.
+    # A known language alias can select a verified name, never introduce a new prompt.
+    classes = []
+    for label in base:
+        category = object_category(label)
+        if not category:
+            continue
+        raw = normalize_label(label)
+        prompt = raw if raw in OFFICIAL_OBJECTS else category
+        if prompt not in OFFICIAL_OBJECTS:
+            raise ValueError(f"unverified object prompt {label!r}; use a verified official object name")
+        if prompt not in classes:
+            classes.append(prompt)
     # Fixed default: prompts depend on our inventory/config, not on GPT or task text.
     # Explicit opt-in retains the earlier visual-cue expansion for ablations.
     expand = mapping.get("detector_expand_observed_cues", False)
     if not isinstance(expand, bool):
         raise ValueError("mapping.detector_expand_observed_cues must be a boolean")
+    if expand and tier != "full":
+        raise ValueError("core/detail vocabulary tiers must remain fixed (disable observed-cue expansion)")
     if expand:
-        extras = Counter(c for label in observed_cues(traces, frames) if (c := object_category(label)))
+        extras = Counter(c for label in observed_cues(traces, frames)
+                         if (c := object_category(label)) in OFFICIAL_OBJECTS)
         classes.extend(c for c in sorted(extras, key=lambda c: (-extras[c], c)) if c not in classes)
     if not classes:
         raise ValueError("no valid independent object categories for mapping")
@@ -698,9 +799,12 @@ def filter_detections(response, permitted=None, *, preserve_prompt_labels=False)
     allowed = set(permitted) if permitted is not None else None
     for row in response.get("detections", []):
         raw = normalize_label(row.get("category"))
-        category = (raw if preserve_prompt_labels else object_category(raw)) if object_category(raw) is not None else None
+        normalized = object_category(raw)
+        category = (raw if preserve_prompt_labels or (allowed is not None and raw in allowed)
+                    else normalized) if normalized is not None else None
         if category is None or (allowed is not None and category not in allowed):
             excluded.append(row)
         else:
             kept.append({**row, "category": category, **({"raw_category": raw} if raw != category and not preserve_prompt_labels else {})})
     return {**response, "detections": kept}, excluded
+

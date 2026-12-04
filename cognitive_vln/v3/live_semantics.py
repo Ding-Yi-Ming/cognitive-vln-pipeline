@@ -8,10 +8,10 @@ from PIL import Image
 from ..io import write_json
 from ..pipeline.world import World
 from ..pipeline.object_fusion import geometry_match, summarize_observations, supported, detector_status
-from ..v2.object_vocabulary import filter_detections
+from ..v2.object_vocabulary import filter_detections, detector_prompt_candidates
 from ..v2.geometry import graph_distances
 from ..v2.navigation import line_checked
-from .task_query import matches_target, canonical_object
+from .task_query import matches_target, canonical_object, category_matches
 from .annotation import approach_nodes, approach_fact
 
 
@@ -116,7 +116,13 @@ class LiveSemantic:
             try:
                 # PF inference detects all categories in one pass. The text-prompt
                 # alternative also receives all categories together, not one call per object.
-                prompts=categories if self.settings.get("text_prompt_weights") else None
+                prompts=(list(dict.fromkeys(p for cat in categories for p in detector_prompt_candidates(cat)))
+                         if self.settings.get("text_prompt_weights") else None)
+                if prompts == []:
+                    receipt["skipped"] = "no verified official prompt for queried categories"
+                    write_json(self.root/f"{serial:05d}.json",receipt)
+                    continue
+                receipt["prompt_classes"] = prompts
                 response=self.detector.call({"image":str(rgb_path),"imgsz":self.settings.get("imgsz",640),"classes":prompts})
                 receipt["detections"]=response["detections"]
                 world=World("live",self.cfg["mapping"],self.cfg["sensors"])
@@ -129,16 +135,18 @@ class LiveSemantic:
                 used=set()
                 for obj in world.entities.values():
                     label,pos=obj["category"],obj["position"]
-                    exact=[q for q in self.queries if matches_target(q,{"name":label,"category":label},relaxed=True)]
+                    observed = {"name":label,"category":label}
+                    relevant = [q for q in self.queries if matches_target(q,observed,relaxed=True)]
+                    exact = [q for q in relevant if category_matches(q,observed)]
                     semantic=[(scores.get(cat,{}).get(label,0.),cat) for cat in categories]
                     best,category=max(semantic,default=(0.,label))
-                    if not exact and best<self.settings.get("min_label_similarity",.82):
+                    if not relevant and best<self.settings.get("min_label_similarity",.82):
                         continue
-                    aliases=[] if exact else [category]
-                    matched_categories=list(dict.fromkeys(q["category"] for q in exact)) or aliases
+                    aliases=[] if relevant else [category]
+                    matched_categories=list(dict.fromkeys(q["category"] for q in relevant)) or aliases
                     similarity=max((scores.get(cat,{}).get(label,0.) for cat in matched_categories),default=0.) if scores else None
                     visible={"name":label,"evidence_ref":ref,"confidence":obj["confidence"],
-                             "depth_localized":pos is not None,"label_match":"category" if exact else "embedding_hint",
+                             "depth_localized":pos is not None,"label_match":"category" if exact else "category_family_hint" if relevant else "embedding_hint",
                              "semantic_similarity":similarity}
                     current_visible.append(visible)
                     if pos is None or dist((pos[0],pos[2]),(point[0],point[2]))>self.settings.get("max_object_range_m",2.5):
@@ -239,3 +247,4 @@ class LiveSemantic:
                 "nodes":{k:self.planner.nodes[k] for k in sorted(self.new_nodes)},
                 "edges":{k:e for k,e in self.planner.edges.items() if e["from"] in self.new_nodes or e["to"] in self.new_nodes},
                 "frozen_map_modified":False}
+

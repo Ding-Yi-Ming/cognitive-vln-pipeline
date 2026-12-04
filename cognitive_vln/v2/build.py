@@ -24,7 +24,7 @@ from .semantic import bind, decision_graph
 from .detector_images import DetectorImages
 from ..pipeline.object_fusion import PROTOCOL as INSTANCE_FUSION_PROTOCOL
 from .object_vocabulary import (OBJECT_PROTOCOL, VOCABULARY_REVISION, prompt_vocabulary, detector_request,
-                                filter_detections)
+                                filter_detections, object_prompt_audit)
 
 
 
@@ -229,6 +229,7 @@ def build(args,cfg):
         meta={**meta,"instance_fusion_protocol":INSTANCE_FUSION_PROTOCOL,"object_vocabulary_protocol":OBJECT_PROTOCOL,
               "object_vocabulary_revision":VOCABULARY_REVISION,"object_evidence_policy":semantic.object_policy,
               "object_detector":detector_meta,"object_candidate_classes":classes,
+              "object_prompt_reference_audit":object_prompt_audit(classes),
               "object_prompt_policy":"observed_cues" if mapping.get("detector_expand_observed_cues",False) else "fixed",
               "object_label_source":"yoloe_fixed" if detector_owned else "mixed_visual",
               "object_prompt_classes":classes if detector_meta and not detector_meta.get("prompt_free") else [],"elevation_connector_protocol":ELEVATION_CONNECTOR_PROTOCOL,"mapping_start_xyz":traces[0]["steps"][0]["position"],"frames_sha256":file_digest(capture/"frames.json"),
@@ -258,3 +259,4 @@ def main(argv=None):
     parser.add_argument("--no-detector",action="store_true")
     args=parser.parse_args(argv)
     build(args,read_json(args.config))
+
