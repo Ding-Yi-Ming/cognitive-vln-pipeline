@@ -54,8 +54,8 @@ tissue box 使用 facial tissue holder，blinds 使用 blind；咖啡研磨机�
 
 ### 核心与完整词表分层
 
-在不删除任何原 233 个官方类别的前提下，划分高频大型/显著地标 core 34 类、
-余下 detail 199 类、总表 full 233 类（默认）。`mapping.detector_vocabulary_tier` 可选择独立检测口径；
+在不删除任何原 233 个官方类别的前提下，划分高频大型/显著地标 core 37 类、
+余下 detail 196 类、总表 full 233 类（默认）。`mapping.detector_vocabulary_tier` 可选择独立检测口径；
 core 不是区域词表，厨房、卫生间等区域仍由 GPT 标注。详见 [核心地标排名和运行方法](core_landmarks.md)。
 当前各模式独立运行，不自动叠加两次检测，便于隔离词表规模影响。
 
