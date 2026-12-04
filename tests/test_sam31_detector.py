@@ -6,7 +6,7 @@ import pytest
 
 from cognitive_vln.io import file_digest
 from cognitive_vln.sam31_detector import (
-    CHECKPOINT, IMAGE_SIZE, PROMPT_BATCH_SIZE, SAM31Detector, deduplicate,
+    CHECKPOINT, IMAGE_SIZE, PROMPT_BATCH_SIZE, CONFIDENCE, SAM31Detector, deduplicate,
 )
 from cognitive_vln.v3.replay_objects import detector_settings
 
@@ -29,12 +29,40 @@ def test_near_identical_mask_with_different_prompts_is_audited():
     assert not overflow
 
 
-def test_cap_is_auditable_and_same_class_instances_not_collapsed():
+def test_identical_same_class_masks_are_suppressed_and_cap_is_auditable():
     a = proposal("chair", .8, slice(0, 12), slice(0, 12))
     b = proposal("chair", .7, slice(0, 12), slice(0, 12))
-    retained, suppressed, overflow = deduplicate([a, b], limit=1)
-    assert len(retained) == len(overflow) == 1
-    assert not suppressed
+    c = proposal("chair", .6, slice(18, 27), slice(18, 27))
+    retained, suppressed, overflow = deduplicate([a, b, c], limit=1)
+    assert len(retained) == len(overflow) == len(suppressed) == 1
+    assert suppressed[0]["suppression_reason"] == "same_class_iou"
+    assert overflow[0]["confidence"] == .6
+
+
+def test_contained_same_class_part_suppressed_but_different_objects_not():
+    whole = proposal("curtain", .85, slice(0, 20), slice(0, 20))
+    part = proposal("curtain", .55, slice(3, 7), slice(3, 7))
+    other = proposal("curtain", .65, slice(22, 28), slice(22, 28))
+    different = proposal("picture", .75, slice(3, 7), slice(3, 7))
+    retained, suppressed, _ = deduplicate([whole, part, other, different])
+    assert len(retained) == 3
+    assert suppressed[0]["suppression_reason"] == "same_class_containment"
+    assert suppressed[0]["mask_containment"] == 1.
+    assert suppressed[0]["mask_iou"] < .70
+
+
+def test_confidence_threshold_enforced_even_if_worker_returns_low_score():
+    class LowScore(FakePredictor):
+        def __call__(self, *, text):
+            result = super().__call__(text=text)
+            result[0].boxes[0].conf = np.asarray(.49)
+            return result
+    detector = SAM31Detector.__new__(SAM31Detector)
+    detector.predictor = LowScore()
+    assert CONFIDENCE == .50
+    raw = detector.infer({"image": "view.jpg", "classes": ["chair"]})
+    assert raw["detections"] == []
+    assert raw["low_confidence_excluded"] == raw["raw_proposal_count"] == 1
 
 
 class FakeMasks:
@@ -165,6 +193,7 @@ def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path):
             "same_mask_suppressed": [], "max_detections_excluded": []}
         world = world_cls.return_value
         world.object_policy = {}
+        world.entities = {}
         replay.main(["--map", str(baseline), "--capture", str(capture),
                      "--output", str(output), "--config", str(config),
                      "--current-vocabulary", "--vocabulary-tier", "core",
@@ -181,6 +210,8 @@ def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path):
     assert result["source"]["object_resolution_replay"]["baseline_detector"] == original_detector
     assert read_json(output / "comparison.json")["processed_views"] == 1
     assert read_json(output / "vocabulary.json") == list(CORE_OBJECTS)
+    assert read_json(output / "spatial-merge-audit.json")["radius_m"] == .40
+    assert read_json(output / "comparison.json")["sam31_spatial_merge"]["removed_entities"] == 0
 
 
 def test_sam31_fixed_layer_rejects_gpt_new_entities():

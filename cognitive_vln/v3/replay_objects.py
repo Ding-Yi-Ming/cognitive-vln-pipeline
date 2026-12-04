@@ -16,6 +16,7 @@ from ..v2.detector_images import DetectorImages
 from ..v2.geometry import Floor
 from ..v2.object_vocabulary import detector_request, filter_detections, prompt_vocabulary, VOCABULARY_REVISION, object_category, object_prompt_audit
 from ..pipeline.object_fusion import PROTOCOL, detector_status
+from ..pipeline.spatial_dedup import consolidate_spatial_entities, SAM31_SPATIAL_MERGE_M
 from .annotation import audit_region_connectivity
 from .map import Observations, make_entity, rebuild_semantics, summarize
 from .live_semantics import same_instance
@@ -36,6 +37,8 @@ def object_stats(entities):
     return {"entities": len(entities), "unreviewed": len(rows),
             "below_0_5": sum(c < .5 for c in confidences),
             "confidence_count": len(confidences),
+            "reliable": sum(e.get("detector_evidence", {}).get("tier") == "reliable" for e in rows),
+            "candidate": sum(e.get("detector_evidence", {}).get("tier") == "candidate" for e in rows),
             "categories": dict(Counter(e["category"] for e in rows)),
             "note": "Detection counts and confidence are not measured class accuracy."}
 
@@ -75,6 +78,8 @@ def replace_objects(data, world, capture, backend="yoloe"):
             entity["detector_evidence"] = item["detector_evidence"]
         entity["detections"] = item.get("attributes", [])
         entity["instance_observations"] = len(refs)
+        if "merged_entity_ids" in item:
+            entity["merged_entity_ids"] = ["resolution_" + i for i in item["merged_entity_ids"]]
         entities[ident] = entity
     visual_relations = {k: r for k, r in data["semantic"]["relations"].items()
                         if r.get("status") == "gpt_visual_relation"
@@ -121,11 +126,15 @@ def main(argv=None):
                         help="Opt into SAM 3.1 model ablation instead of the baseline YOLOE")
     parser.add_argument("--detector-weights", help="SAM 3.1 checkpoint path (sam3.1_multiplex.pt)")
     parser.add_argument("--detector-python", help="Separate SAM 3.1 Python interpreter")
+    parser.add_argument("--sam31-merge-m", type=float, default=None,
+                        help="SAM same-category XYZ merge radius in metres (default 0.40)")
     args = parser.parse_args(argv)
     if args.detector_backend == "sam31" and not args.current_vocabulary:
         parser.error("SAM 3.1 requires --current-vocabulary")
-    if args.detector_backend != "sam31" and (args.detector_weights or args.detector_python):
-        parser.error("--detector-weights/--detector-python require --detector-backend sam31")
+    if args.detector_backend != "sam31" and (args.detector_weights or args.detector_python or args.sam31_merge_m is not None):
+        parser.error("--detector-weights/--detector-python/--sam31-merge-m require --detector-backend sam31")
+    if args.sam31_merge_m is not None and not (0 < args.sam31_merge_m < float("inf")):
+        parser.error("--sam31-merge-m must be finite and positive")
     if args.vocabulary_tier is not None and not args.current_vocabulary:
         parser.error("--vocabulary-tier requires --current-vocabulary")
     baseline, capture, output = Path(args.map).resolve(), Path(args.capture).resolve(), Path(args.output).resolve()
@@ -192,6 +201,7 @@ def main(argv=None):
                     detector_seconds += raw["seconds"]
                     sam_audit.update(raw_proposals=raw["raw_proposal_count"],
                                      invalid_masks=raw["invalid_masks"],
+                                     low_confidence_excluded=raw.get("low_confidence_excluded", 0),
                                      same_mask_suppressed=len(raw["same_mask_suppressed"]),
                                      max_detections_excluded=len(raw["max_detections_excluded"]))
                 active, removed = filter_detections(raw, None if detector.meta["prompt_free"] else classes,
@@ -207,6 +217,11 @@ def main(argv=None):
                 if len(refs) % 100 == 0:
                     print(f"Re-detected {len(refs)} original mapping views", flush=True)
         data["capture_root"] = str(capture)
+        if backend == "sam31":
+            spatial_audit = consolidate_spatial_entities(
+                world.entities, world.object_policy,
+                args.sam31_merge_m if args.sam31_merge_m is not None else SAM31_SPATIAL_MERGE_M)
+            write_json(output/"spatial-merge-audit.json", spatial_audit)
         replace_objects(data, world, capture, backend)
         after = object_stats(data["semantic"]["entities"])
         meta = {**detector.meta, "backend": backend, "input": images.metadata()}
@@ -218,6 +233,7 @@ def main(argv=None):
                 object_prompt_policy="fixed")
         if backend == "sam31":
             data["source"]["object_label_source"] = "sam31_fixed"
+            data["source"]["sam31_spatial_merge"] = {k: v for k, v in spatial_audit.items() if k != "clusters"}
         data["source"]["object_resolution_replay"] = {
             "baseline_sha256": file_digest(baseline), "input": images.metadata(),
             "detector_backend": backend, "model_ablation": backend == "sam31",
@@ -235,6 +251,7 @@ def main(argv=None):
                   "excluded_detections": dict(excluded), "map": summarize(data)}
         if backend == "sam31":
             report["sam31_proposal_audit"] = dict(sam_audit)
+            report["sam31_spatial_merge"] = data["source"]["sam31_spatial_merge"]
             report["detector_seconds"] = detector_seconds
             report["replay_seconds_before_export"] = perf_counter() - replay_start
         write_json(output/"comparison.json", report)
