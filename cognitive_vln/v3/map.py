@@ -357,9 +357,13 @@ def build_geometry_evidence(auto, review, capture, traces):
         row.update(status=patch["status"],review_evidence=patch["evidence_refs"])
         if patch["status"]!="rejected":
             for key in ("category","aliases","attributes","navigation_role"):
-                if key in patch: row[key]=patch[key]
+                if key in patch and not (key=="aliases" and result["source"].get("object_label_source")=="yoloe_fixed"):
+                    row[key]=patch[key]
             if atomic:
-                row["category"]=object_category(row["category"])
+                # Preserve the exact detector-owned label, including older
+                # frozen prompt vocabularies; only mixed-mode corrections normalize.
+                if result["source"].get("object_label_source") != "yoloe_fixed":
+                    row["category"]=object_category(row["category"])
                 row["aliases"]=[a for a in row["aliases"] if object_category(a)]
             row["name"]=row["category"]
             row["semantic_source"]="gpt_review"

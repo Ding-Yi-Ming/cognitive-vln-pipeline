@@ -48,7 +48,9 @@ ANNOTATION CONTRACT — assign each fact to ONE appropriate layer:
    recognize a place, distinguish instances, serve as a landmark or be a future navigation
    target. This includes small independent objects (e.g. a tissue box, vase, book,
    coffee machine), not just large furniture. Choose the shortest accurate English
-   object noun phrase. Do not create broad scene tags (home interior, indoor scene,
+   object noun phrase. Prefer stable visible types over room-specific or purpose-specific
+   subtypes (cabinet rather than kitchen cabinet; box rather than instrument case).
+   Do not infer a subtype from appearance alone. Do not create broad scene tags (home interior, indoor scene,
    kitchen furniture), surface/material tags (kitchen floor, marble, red carpet),
    or object-part fragments that merely repeat a known object. Do not invent a label
    for an object not actually visible. Do not limit annotation to the current task.
@@ -305,7 +307,8 @@ and reject the redundant proposal. If two objects are physically distinct, retai
 even if they have the same category. Do not reject solely because an object is small.
 When detector_owned_objects is true in the review input, YOLOE alone owns
 object instances and category labels: new_entities must be empty, do not use
-corrected status or change categories. Confirm, mark uncertain or reject false or
+corrected status or change categories. Do not add subtype aliases: language aliases
+are handled by the fixed vocabulary. Confirm, mark uncertain or reject false or
 duplicate existing detections; retain factual attributes and navigation_role.
 In other modes, use new_entities only for a genuinely missed independent object seen in
 the supplied images; place exact normalized image pins ON the object. Do not add a second instance

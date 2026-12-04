@@ -9,7 +9,7 @@ from ..io import write_json
 from ..pipeline.world import World
 from ..v2.geometry import graph_distances
 from ..v2.navigation import line_checked
-from .task_query import matches_target, canonical
+from .task_query import matches_target, canonical_object
 from .annotation import approach_nodes, approach_fact
 
 
@@ -148,12 +148,12 @@ class LiveSemantic:
                         continue
                     # Match known map AND earlier live instances, one-to-one per image.
                     # Do not use semantic similarity alone to merge adjacent distinct objects.
-                    terms={canonical(x) for x in [label,*aliases]}
+                    terms={canonical_object(x) for x in [label,*aliases]}
                     duplicates=[]
                     for eid,e in self.planner.entities.items():
                         if eid in used or e.get("status")=="rejected":
                             continue
-                        names={canonical(x) for x in [e["category"],e["name"],*e.get("aliases",[])]}
+                        names={canonical_object(x) for x in [e["category"],e["name"],*e.get("aliases",[])]}
                         if terms & names and same_instance(obj,e,self.settings.get("instance_merge_m",.15)):
                             duplicates.append((dist(pos,e["position"]),eid))
                     matched=min(duplicates,default=(None,None))[1]

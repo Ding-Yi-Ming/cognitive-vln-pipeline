@@ -4,7 +4,9 @@
 
 词表以独立、可定位的物体为单位，不包含房间用途、墙、楼层、门洞、楼梯、
 建筑材质或左/右等相对关系。这些由 GPT 区域语义和几何通行模块表示。
-沿用原 105 个基础提示词，扩充至 289 个，原始图像尺寸和检测阈值不变。
+先由 105 类扩展到 289 类，再按稳定可辨认的视觉大类归并为 212 类。
+所有 289 个旧提示词均有归并结果；同时补充独立数据中的遗漏物品及语言变体。
+原始图像尺寸和检测阈值不变。
 训练指令只用于描述性词汇覆盖统计；没有使用 VLN val/test 指令、测试地图
 的官方房间标签或实例真值来生成词表。公开类别映射是独立数据集的全局类别
 表，不是当前场景的物品清单。
@@ -23,55 +25,73 @@
 对应的逐类别汇总见 [object_vocabulary_stats.csv](object_vocabulary_stats.csv)；
 实际词表唯一来源为 `cognitive_vln/v2/object_vocabulary.py` 的 `BASE_OBJECTS`，
 可以通过 `mapping.detector_classes` 显式覆盖。
-语义属性/同义词词汇不作为额外检测类别；例如 couch 归为 sofa，fridge
-归为 refrigerator，coffee maker 归为 coffee machine。普通和有视觉区分价值
-的细类别（如 table、coffee table、dining table）仍有意保留。
+## 粗粒度类别与别名
+
+只给 YOLOE 一个稳定的类别名，不根据物品所在区域或推测的具体用途细分。
+例如 kitchen cabinet / bathroom cabinet / display cabinet 都归为 cabinet；
+mailbox / guitar case / storage box / toolbox 归为 box；
+coffee table / dining table / side table 归为 table；
+armchair / office chair / rocking chair 归为 chair。
+保留明确不同、具有导航价值的物品，例如 tissue box、toilet、pool table、piano、
+fire extinguisher。不把具有不同空间位置的同类物品合并。
+614 个显式语言别名以及单复数规范化只用于归并和检索，不是额外 detector prompt，
+也不是证明某个 box 就是 mailbox 的实例属性。原始指令保持不变，GPT 不补写
+具体子类；不确定实例仍标记不确定。
 
 ### 词汇覆盖结果
 
-按小写 token、完整短语、单复数和人工同义词匹配，最长匹配优先；逐条指令
-或对话做类别去重。旧基线与新词表使用相同的规范化匹配规则，分别限制可匹配
-类别集合。部分补充的广义词（picture、photo、artwork、clothing 等）只用于
-词汇统计，不能证明材质、具体子类或可见实例。不能把这些比例理解为 YOLO
-检测召回率、导航成功率、目标覆盖率或准确标注率。
+基于相同的训练数据和旧词库的统计口径，按完整短语、单复数和别名匹配，
+最长匹配优先；为避免把动作当成物品，裸 stand 只在明确名词前缀后计入，
+裸 bath 不计（常表示卫生间）；两套词库均使用这一限制。逐条指令或对话去重。
+这是词汇级覆盖，不是图像检测召回率，不是指令中每个物体的覆盖率，更不等于
+导航成功率。很多经典 VLN 指令只涉及区域和结构而不提及独立物品。
+部分词仍存在语义歧义，需要真实图像及标注验证。
 
-| 训练数据 | 旧105类，至少匹配一类 | 新289类，至少匹配一类 | 提到至少一个新增类 |
+| 训练数据 | 旧289类，至少匹配一类 | 新212类，至少匹配一类 | 新增覆盖指令 |
 |---|---:|---:|---:|
-| R2R-CE | 6,639 / 10,819 | 7,073 / 10,819 | 1,153 |
-| RxR English | 23,785 / 26,464 | 23,995 / 26,464 | 4,533 |
-| REVERIE | 8,648 / 10,466 | 9,526 / 10,466 | 2,408 |
-| CVDN | 1,218 / 1,299 | 1,263 / 1,299 | 235 |
+| R2R-CE | 7,073 / 10,819 | 7,216 / 10,819 | 143 |
+| RxR English | 23,995 / 26,464 | 24,204 / 26,464 | 209 |
+| REVERIE | 9,526 / 10,466 | 9,747 / 10,466 | 221 |
+| CVDN | 1,263 / 1,299 | 1,270 / 1,299 | 7 |
 
-覆盖在独立类别映射中有精确词汇支持的词库类别数：ScanNet 183、ADE20K 65、
-LVIS 169、HM3DSem 234（相互重叠）。训练指令和上述独立类别表合并检查，
-289 类中 275 类至少有一个词汇匹配证据；另 14 类是通用室内补充词而非从
-数据集精确词频导出。未匹配不代表不存在。不同数据集的 count 指标不可相加。
-ScanNet 原始行按归并到一个类别后汇总 count；ADE20K 与 LVIS 的多个原始类若
-归并到同一类别，表中图像数是各源类别图像数相加，不是去重后的图像数。
-HM3D 列是匹配到的不同 normalized label 数而非实物数量。
+四个训练集合均未出现旧词表有匹配而新词表无匹配的指令。
+反向检查 ScanNet 原始类别表（粗略按 nyu40class 排除 wall、floor、ceiling、
+door、window、otherstructure 和 person），保留 526 个条目、32,728 个标注计数。
+对 raw_category 或 category 做精确词汇归并：旧 217 条 / 28,099 计数，新
+286 条 / 30,353 计数；按计数加权词汇覆盖由 85.86% 升至 92.74%，
+原始条目覆盖由 41.25% 升至 54.37%。此分母含 object、otherprop 等含混标签，
+不能证明每个未匹配条目都应新增为可见类别，也不能证明实际图像召回率。
+
+独立类别映射中有词汇支持的粗类别数：ScanNet 146、ADE20K 62、LVIS 148、
+HM3DSem 178（相互重叠）。训练指令和独立标注类别表合计支持新词库 203/212 类；
+其余是保留的通用室内补充词，并非数据集完整物体清单。
+各来源之 count 单位不同，不能相加。ScanNet 按归并到一个类别的原始行累加 count；
+ADE20K/LVIS 归并多个源类时累加各源类图像数，不是去重图像数；
+HM3D 列为匹配到的不同 normalized label 数。CSV 中 previous_289_prompts_normalized
+列保存旧的提示词到新的归并结果。
 
 ## 词库组成
 
 | 物品分组 | 数量 |
 |---|---:|
-| furniture | 37 |
-| electronics_lighting | 35 |
-| kitchen_appliances | 19 |
-| kitchen_objects | 38 |
-| bathroom | 28 |
-| cleaning_laundry | 16 |
-| decoration | 35 |
-| textiles_personal | 22 |
-| recreation_tools | 39 |
-| stationery | 14 |
-| fixtures | 6 |
-| 合计 | 289 |
+| furniture | 14 |
+| electronics_lighting | 29 |
+| kitchen_appliances | 18 |
+| kitchen_objects | 30 |
+| bathroom | 23 |
+| cleaning_laundry | 11 |
+| decoration | 19 |
+| textiles_personal | 17 |
+| recreation_tools | 36 |
+| stationery | 10 |
+| fixtures | 5 |
+| 合计 | 212 |
 
-这些是语义类别分组而非图像尺寸分组，每个物体仍独立定位。area rug、doormat、
-bath mat 是可辨认独立物品；铺设地毯、地面和材质仍不作为普通物体。
-水域/玻璃危险提示词仍完全独立。没有修改几何、相机 FOV、RGB-D 关联、
-实例融合、导航候选或 STOP；离线检测仍为 648 设置、conf .20、max_det 45，
-真实多类别推理精度和延迟需要用相同采集日志对照验证。
+这些为物品语义类别分组而非真实尺寸分组；每个物体仍独立定位。rug 指独立
+可辨认的地毯或地垫，不包括铺设地毯、地面与材质。水域/玻璃危险提示词独立。
+没有修改几何、相机 FOV、RGB-D 关联或实例融合阈值、STOP 与底层控制；
+离线检测仍使用 648 设置、conf .20、max_det 45。词汇归并后的实际推理精度/延迟
+需在相同采集日志上对照验证。
 
 ## 运行与隔离
 
@@ -80,7 +100,7 @@ bath mat 是可辨认独立物品；铺设地毯、地面和材质仍不作为�
 或官方语义标注增加类别。GPT 的在线 cues 仍可供采集任务导航，默认不能成为独立
 物体实例。固定模式下仅 YOLOE 的真实输出建立物体记录；GPT 仍负责全局区域命名、
 已有物体的证据确认/拒绝/不确定状态、属性、导航角色和关系，不能再添加或重命名
-物体实例。无法识别的物体宁可缺失或不确定，不由 GPT 猜测类别。
+物体实例或补充细分标签。无法识别的物体宁可缺失或不确定，不由 GPT 猜测类别。
 区域功能始终由 GPT 视觉判断，不从词表反推固定的房间类型。
 
 `mapping.detector_expand_observed_cues=true` 显式恢复历史混合模式用于消融；
@@ -92,11 +112,11 @@ bath mat 是可辨认独立物品；铺设地毯、地面和材质仍不作为�
 ```bash
 .sim/bin/python -m cognitive_vln.cli rebuild-map \
   --capture /path/to/original/capture \
-  --output artifacts/yoloe_fixed_289
+  --output artifacts/yoloe_coarse_212
 ```
 
 `rebuild-map` 复用原始采集与姿态，仅在已有位姿以原 detector RGB 设置重新检测
 和构建新图，并重新执行既有 GPT 区域与对象审核流程；不会覆盖原有冻结地图。
-`replay-objects` 仍然是复用旧词表的分辨率隔离实验，不会自动切换到此词表。
+`replay-objects` 仍然是复用旧词表的分辨率隔离实验，不会自动切换到此词表；旧 Text Prompt 检测类别在分辨率消融时保持原样。
 建议在同一原始场景和 capture 上，对照物品精确率、可定位实例召回、重复实例、
 误标类别、检测时间、SR/SPL。词表较大不保证提升检测性能。

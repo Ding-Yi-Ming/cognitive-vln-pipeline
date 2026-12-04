@@ -119,8 +119,8 @@ def test_embedding_synonym_detector_retrieval_and_depth(tmp_path):
     report=supplement.report()
     assert len(report["entities"])==1
     entity=next(iter(report["entities"].values()))
-    assert entity["category"]=="box of tissues" and entity["aliases"]==["tissue box"]
-    assert entity["label_match"]=="embedding_hint" and entity["semantic_similarity"]==1.
+    assert entity["category"]=="box of tissues" and entity["aliases"]==[]
+    assert entity["label_match"]=="category" and entity["semantic_similarity"]==1.
     assert entity["status"]=="live_single_view_unconfirmed"
     assert entity["targets"] and entity["attributes"]=={}
     assert report["scans"][0]["label_similarity"]["tissue box"]["toilet"]==0.

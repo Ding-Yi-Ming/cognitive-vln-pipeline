@@ -128,7 +128,8 @@ def main(argv=None):
                     continue
                 image = images.path(frame, view, record)
                 raw = detector.call(detector_request(image, weights, classes, imgsz=images.imgsz))
-                active, removed = filter_detections(raw, None if detector.meta["prompt_free"] else classes)
+                active, removed = filter_detections(raw, None if detector.meta["prompt_free"] else classes,
+                                                     preserve_prompt_labels=not detector.meta["prompt_free"])
                 ref = f"{fid}:{view}"
                 depth = load_depth(relpath(capture, record["depth"]))
                 world.detect(active, ref, depth, record["camera"], None)

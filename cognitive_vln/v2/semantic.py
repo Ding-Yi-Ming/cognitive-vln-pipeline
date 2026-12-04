@@ -10,7 +10,7 @@ from ..habitat import direction, signed_turn
 from ..pipeline.world import length, projection, vector
 from .geometry import edge_route, graph_distances
 from .stair_graph import elevation_summary
-from .object_vocabulary import object_category
+from .object_vocabulary import object_category, mentioned_object_categories
 
 
 LANDMARK_HIERARCHY_PROTOCOL = "region_landmark_local_approaches_v1"
@@ -35,6 +35,12 @@ ALIASES = {
 
 def concepts(text):
     tokens = set(re.findall(r"[a-z]+",text.lower()))
+    # Coarse aliases only supply a retrieval hint; no new semantic observation.
+    detected_types = set(mentioned_object_categories(text))
+    if "stand" not in detected_types:
+        tokens.discard("stand")  # action verb is not the object type
+    for category in detected_types:
+        tokens.update(category.split())
     for label, aliases in ALIASES.items():
         if aliases & tokens:
             tokens |= {label}

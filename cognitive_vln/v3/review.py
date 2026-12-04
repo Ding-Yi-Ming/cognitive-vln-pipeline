@@ -7,7 +7,6 @@ from PIL import Image, ImageDraw
 
 from ..io import relpath, write_json
 from ..v2.geometry import Floor
-from ..v2.object_vocabulary import object_category
 from ..v2.teacher_mapping import MappingTeacher, REVIEW_PROMPT
 from .semantic_atoms import atom, region_fields
 from .task_query import RELATIONS
@@ -48,7 +47,7 @@ def validate_detector_owned_objects(row, data):
         if entity is None:
             continue  # regular validation handles unknown IDs
         if patch.get("status") == "corrected" or (
-                "category" in patch and object_category(patch["category"]) != entity["category"]):
+                "category" in patch and patch["category"] != entity["category"]):
             raise ValueError("fixed detector object layer: GPT must not relabel detector classes")
 
 
@@ -320,9 +319,9 @@ def prepare(data,capture,traces,dest,cfg=None):
     if data["source"].get("object_label_source") == "yoloe_fixed":
         context["detector_owned_objects"] = True
         context["note"] += (" Fixed YOLOE object layer: new_entities must be empty; keep the detector "
-                            "category unchanged. Confirm, mark uncertain or reject existing detections. "
+                            "category unchanged; do not add subtype aliases. Confirm, mark uncertain or reject existing detections. "
                             "Assign navigation roles and visual attributes only with evidence.")
-        patch = {k:v for k,v in SCHEMA["entity_updates"]["existing_entity_id"].items() if k!="category"}
+        patch = {k:v for k,v in SCHEMA["entity_updates"]["existing_entity_id"].items() if k not in {"category","aliases"}}
         patch["status"]="confirmed/rejected/uncertain"
         context["output_schema_example"]={**SCHEMA,"new_entities":{},
                                           "entity_updates":{"existing_entity_id":patch}}

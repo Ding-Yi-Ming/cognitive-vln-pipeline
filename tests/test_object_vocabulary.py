@@ -10,7 +10,7 @@ from cognitive_vln import cli
 from cognitive_vln.io import read_json
 from cognitive_vln.model_worker import Detector
 from cognitive_vln.v2.object_vocabulary import (
-    BASE_OBJECTS, HAZARD_CLASSES, OBJECT_PROTOCOL, detector_request, filter_detections,
+    BASE_OBJECTS, ALIASES, HAZARD_CLASSES, OBJECT_PROTOCOL, detector_request, filter_detections,
     object_category, prompt_vocabulary,
 )
 from cognitive_vln.v3.map import build_automatic_evidence, build_geometry_evidence
@@ -31,18 +31,24 @@ def test_non_objects_are_not_landmarks(category):
 
 
 @pytest.mark.parametrize("category", [
-    "wall clock", "floor lamp", "ceiling fan",
-    "tissue box", "potted plant", "pool table", "picture frame", "unusual sculpture",
+    "clock", "lamp", "fan",
+    "tissue box", "plant", "pool table", "picture", "unusual sculpture",
 ])
 def test_independent_object_noun_phrases_preserved(category):
     assert object_category(category) == category
 
 
 @pytest.mark.parametrize(("label", "expected"), [
-    ("blue armchair", "armchair"), ("white dining chairs", "chair"),
-    ("curved sofa", "sofa"), ("dark wardrobe", "wardrobe"),
+    ("blue armchair", "chair"), ("white dining chairs", "chair"),
+    ("curved sofa", "sofa"), ("dark wardrobe", "cabinet"),
     ("glass cup", "cup"), ("kitchen cabinet", "cabinet"),
-    ("window curtains", "curtain"), ("glass dining table", "dining table"),
+    ("window curtains", "curtain"), ("glass dining table", "table"),
+    ("bathroom cabinets", "cabinet"), ("kitchen cabinets", "cabinet"), ("bedside cabinet", "cabinet"),
+    ("mailbox", "box"), ("mailboxes", "box"), ("guitar case", "box"),
+    ("storage containers", "box"), ("box of tissues", "tissue box"),
+    ("floor lamp", "lamp"), ("wall clock", "clock"), ("ceiling fan", "fan"),
+    ("potted plant", "plant"), ("picture frame", "picture"), ("light switches", "light switch"),
+    ("pews", "bench"), ("mat", "rug"), ("cacti", "plant"),
 ])
 def test_distinguishing_attributes_do_not_create_detector_categories(label, expected):
     assert object_category(label) == expected
@@ -74,15 +80,20 @@ def test_fixed_default_vocabulary_is_unique_and_independent_of_gpt():
                                   "room_features": ["bedroom"]}}]}]
     classes = prompt_vocabulary(cfg, traces, frames)
     assert classes == list(BASE_OBJECTS)
-    assert len(classes) == len(set(classes)) and len(classes) >= 250
+    assert len(classes) == len(set(classes)) and len(classes) == 212
     assert all(object_category(c) == c for c in classes)
     assert {"tissue box", "light switch", "thermostat", "book", "sofa",
-            "area rug", "toilet paper", "paper towel dispenser", "remote control"} <= set(classes)
-    assert not {"wall", "bedroom", "door", "floor", "stairs", "saxophone", "couch", "tv"} & set(classes)
+            "rug", "toilet paper", "paper towel dispenser", "remote control"} <= set(classes)
+    assert not {"wall", "bedroom", "door", "floor", "stairs", "couch", "tv", "coffee table", "kitchen cabinet", "mailbox", "guitar case"} & set(classes)
     assert prompt_vocabulary({"detector_classes": ["sofa", "chair"]}, traces, frames) == ["sofa", "chair"]
-    assert object_category("rug") == "area rug"
+    assert object_category("rug") == "rug"
     assert object_category("fridge") == "refrigerator"
     assert object_category("red carpet") is None
+    assert set(ALIASES.values()) <= set(classes)
+    assert not set(ALIASES) & set(classes)
+    assert prompt_vocabulary({"detector_classes": ["kitchen cabinet", "bathroom cabinet",
+          "mailbox", "guitar case", "tissue box"]}, [], {}) == ["cabinet", "box", "tissue box"]
+    assert prompt_vocabulary(cfg, [], {}) == classes  # no task/cue dependency
 
 
 def test_filter_detached_from_raw_record():
@@ -93,6 +104,34 @@ def test_filter_detached_from_raw_record():
     assert [r["category"] for r in kept["detections"]] == ["sofa", "tissue box"]
     assert [r["category"] for r in excluded] == ["home interior", "glass floor", "piano"]
     assert raw == before
+
+
+def test_resolution_replay_preserves_archived_subtype_prompt():
+    raw = {"detections": [{"category": "coffee table", "confidence": .8},
+                          {"category": "armchair", "confidence": .7}]}
+    replay, excluded = filter_detections(raw, ["coffee table", "armchair"], preserve_prompt_labels=True)
+    assert replay == raw and not excluded
+    active, excluded = filter_detections(raw, ["table", "chair"])
+    assert [r["category"] for r in active["detections"]] == ["table", "chair"]
+    assert not excluded
+    _, excluded = filter_detections(raw, ["table", "chair"], preserve_prompt_labels=True)
+    assert len(excluded) == 2
+
+
+def test_alias_lookup_is_category_level_not_subtype_evidence():
+    from cognitive_vln.v2.semantic import concepts
+    from cognitive_vln.v3.task_query import query, matches_target
+    assert "box" in concepts("Stop beside the guitar case")
+    assert "cabinet" in concepts("Walk past the bathroom cabinets")
+    assert matches_target(query({"kind": "object", "category": "mailbox"}),
+                          {"category": "box"}, relaxed=True)
+    assert not matches_target(query({"kind": "object", "category": "tissue box"}),
+                              {"category": "box"}, relaxed=True)
+    assert query({"kind": "region", "category": "bathroom"})["category"] == "bathroom"
+    assert query({"kind": "object", "category": "cabinet", "attributes": {"color": "orange"}})["attributes"] == {"color": "orange"}
+    from cognitive_vln.v2.object_vocabulary import mentioned_object_categories
+    assert "stand" not in set(mentioned_object_categories("Turn left and stand near the door."))
+    assert "stand" in set(mentioned_object_categories("Stop beside the stand."))
 
 
 def test_prompted_detector_requires_explicit_classes_and_caches_them():
@@ -193,10 +232,15 @@ def test_fixed_review_cannot_add_or_relabel_detector_objects(tmp_path):
     review={"scene":"test","region_updates":{rid:{"category":"living room","features":[],
             "status":"confirmed","evidence_refs":["f0:front"]}},
             "entity_updates":{"chair1":{"status":"confirmed","navigation_role":"local_object",
-                "evidence_refs":["f0:front"]}},"new_entities":{},"relations":[],"revisit_requests":[]}
+                "aliases":["rocking chair"],"evidence_refs":["f0:front"]}},"new_entities":{},"relations":[],"revisit_requests":[]}
     assert validate_review(review,auto,traces)==review
     result=build_geometry_evidence(auto,review,tmp_path,traces)
     assert result["semantic"]["entities"]["chair1"]["category"]=="chair"
+    assert result["semantic"]["entities"]["chair1"]["aliases"]==[]
+    # An archived fine-grained label is also kept if an old map is reviewed.
+    legacy=deepcopy(auto)
+    legacy["semantic"]["entities"]["chair1"]["category"]="armchair"
+    assert build_geometry_evidence(legacy,review,tmp_path,traces)["semantic"]["entities"]["chair1"]["category"]=="armchair"
     bad=deepcopy(review);bad["new_entities"]={"x":{"category":"vase","pins":[["f0:front",.5,.5]]}}
     with pytest.raises(ValueError,match="new_entities"):
         validate_review(bad,auto,traces)

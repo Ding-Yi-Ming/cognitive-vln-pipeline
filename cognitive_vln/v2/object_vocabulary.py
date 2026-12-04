@@ -4,66 +4,54 @@ from collections import Counter
 
 OBJECT_PROTOCOL = "atomic_objects_text_prompt_v1"
 
-# Fixed cross-dataset indoor object inventory; see docs/object_vocabulary.md.
-# Do not add region names, building surfaces, or benchmark evaluation labels.
+# Fixed indoor object inventory: concise visual types, not room/function subtypes.
+# Aliases are for language lookup and normalization only, not additional YOLO prompts.
 BASE_OBJECTS = (
     # furniture
-    "bed", "bunk bed", "nightstand", "dresser", "wardrobe", "sofa", "armchair", "chair", "stool",
-    "bench", "ottoman", "table", "coffee table", "dining table", "desk", "side table",
-    "bookshelf", "shelf", "cabinet", "counter", "kitchen island", "vanity", "file cabinet",
-    "tv stand", "display cabinet", "shoe rack", "coat rack", "wine rack", "crib", "folding chair",
-    "rocking chair", "office chair", "recliner", "folding table", "console table", "bean bag",
-    "storage chest",
+    "bed", "table", "cabinet", "sofa", "chair", "stool", "bench", "desk", "shelf", "counter",
+    "rack", "crib", "stand", "altar",
     # electronics lighting
     "television", "monitor", "computer", "laptop", "keyboard", "printer", "speaker",
-    "remote control", "telephone", "clock", "wall clock", "lamp", "floor lamp", "chandelier",
-    "ceiling fan", "fan", "projector", "projection screen", "computer tower", "computer mouse",
-    "tablet", "router", "power strip", "electrical outlet", "light switch", "thermostat",
-    "alarm clock", "air conditioner", "radiator", "heater", "extension cord", "headphones",
-    "camera", "microphone", "video game console",
+    "remote control", "telephone", "clock", "lamp", "chandelier", "fan", "projector",
+    "projection screen", "computer mouse", "tablet", "router", "power strip",
+    "electrical outlet", "light switch", "thermostat", "air conditioner", "heater",
+    "extension cord", "headphones", "camera", "microphone", "video game console",
     # kitchen appliances
     "refrigerator", "oven", "microwave", "stove", "dishwasher", "sink", "coffee machine",
     "kettle", "toaster", "blender", "range hood", "rice cooker", "food processor",
-    "water dispenser", "freezer", "air fryer", "coffee grinder", "mixer", "electric grill",
+    "water dispenser", "air fryer", "coffee grinder", "mixer", "electric grill",
     # kitchen objects
-    "bowl", "plate", "cup", "mug", "bottle", "wine glass", "drinking glass", "pot", "pan",
-    "cutting board", "fruit basket", "teapot", "pitcher", "jar", "food container", "serving tray",
-    "utensil holder", "knife block", "knife", "fork", "spoon", "chopsticks", "spatula", "ladle",
-    "colander", "dish rack", "paper towel roll", "paper towel holder", "soap bottle", "apple",
-    "banana", "orange", "wine bottle", "water bottle", "cutlery", "napkin", "tablecloth",
-    "tin can",
+    "bowl", "plate", "cup", "bottle", "drinking glass", "pot", "pan", "cutting board",
+    "basket", "teapot", "pitcher", "jar", "box", "tray", "utensil holder", "knife block",
+    "knife", "fork", "spoon", "chopsticks", "spatula", "ladle", "colander", "paper towel roll",
+    "fruit", "cutlery", "napkin", "tablecloth", "tin can", "food",
     # bathroom
-    "toilet", "bathtub", "shower", "shower curtain", "mirror", "towel", "soap dispenser",
-    "toothbrush", "tissue box", "toilet paper", "toilet paper holder", "paper towel dispenser",
-    "soap dish", "soap", "shampoo bottle", "toothpaste", "towel rack", "towel ring", "faucet",
-    "shower head", "toilet brush", "hair dryer", "bath mat", "weighing scale", "cosmetic bottle",
-    "toiletry bag", "comb", "razor",
+    "toilet", "bathtub", "shower", "curtain", "mirror", "towel", "soap dispenser",
+    "toothbrush", "tissue box", "toilet paper", "paper towel dispenser", "soap", "toothpaste",
+    "faucet", "shower head", "toilet brush", "hair dryer", "rug", "weighing scale", "bag",
+    "comb", "razor", "plunger",
     # cleaning laundry
-    "trash can", "laundry basket", "washing machine", "dryer", "vacuum cleaner", "iron",
-    "ironing board", "recycling bin", "mop", "broom", "dustpan", "bucket", "cleaning bottle",
-    "detergent bottle", "clothes hanger", "clothes drying rack",
+    "trash can", "washing machine", "dryer", "vacuum cleaner", "iron", "ironing board", "mop",
+    "broom", "dustpan", "bucket", "clothes hanger",
     # decoration
-    "book", "magazine", "picture frame", "painting", "poster", "sculpture", "vase",
-    "potted plant", "flowers", "candle", "basket", "box", "curtain", "blinds", "area rug",
-    "doormat", "wall art", "figurine", "decorative plate", "ornament", "photo album", "calendar",
-    "bulletin board", "whiteboard", "blackboard", "sign", "artificial plant", "flower pot",
-    "planter", "candle holder", "fountain", "globe", "wreath", "wall hanging", "ceiling light",
+    "book", "picture", "sculpture", "vase", "plant", "flowers", "candle", "blinds", "ornament",
+    "calendar", "board", "sign", "flower pot", "candle holder", "fountain", "globe", "wreath",
+    "ceiling light", "trophy",
     # textiles personal
-    "pillow", "cushion", "blanket", "toy", "shoes", "suitcase", "backpack", "handbag", "hat",
-    "coat", "shirt", "umbrella", "slippers", "boots", "gloves", "scarf", "belt", "wallet", "key",
-    "bookend", "stuffed animal", "doll",
+    "pillow", "blanket", "toy", "shoes", "suitcase", "backpack", "hat", "clothing", "umbrella",
+    "gloves", "scarf", "belt", "wallet", "key", "bookend", "mask", "cloth",
     # recreation tools
-    "piano", "pool table", "exercise bike", "treadmill", "fire extinguisher", "aquarium",
+    "piano", "pool table", "exercise machine", "treadmill", "fire extinguisher", "aquarium",
     "guitar", "violin", "drum", "ping pong table", "foosball table", "dartboard", "dumbbell",
-    "weight bench", "elliptical machine", "rowing machine", "yoga mat", "bicycle", "skateboard",
-    "ball", "basketball", "tennis racket", "golf club", "toolbox", "ladder", "hammer",
-    "screwdriver", "scissors", "tape measure", "first aid kit", "sewing machine", "wheelchair",
-    "walker", "stroller", "pet bed", "pet bowl", "cat tree", "dog crate", "bird cage",
+    "bicycle", "skateboard", "ball", "tennis racket", "golf club", "ladder", "hammer",
+    "screwdriver", "scissors", "tape measure", "sewing machine", "wheelchair", "walker",
+    "stroller", "cat tree", "bird cage", "cart", "car", "rope", "basketball hoop", "cello",
+    "saxophone", "trumpet",
     # stationery
-    "notebook", "paper", "folder", "pen", "pencil", "stapler", "desk organizer", "clipboard",
-    "envelope", "tape dispenser", "calculator", "pen holder", "file organizer", "paper shredder",
+    "paper", "folder", "pen", "stapler", "envelope", "tape dispenser", "calculator",
+    "pen holder", "paper shredder", "paper cutter",
     # fixtures
-    "fireplace", "smoke detector", "fire alarm", "security camera", "intercom", "doorbell",
+    "fireplace", "smoke detector", "fire alarm", "intercom", "doorbell",
 )
 
 # Structure, surfaces and region names are not independent navigation items.
@@ -97,187 +85,427 @@ NON_OBJECT_PHRASES = {
     "glass panel", "glass barrier", "door frame", "window frame", "door handle",
     "door knob", "baseboard", "skirting board", "wall corner", "living space",
 }
-ALIASES = {
-    "couch": "sofa", "settee": "sofa", "tv": "television", "fridge": "refrigerator",
-    "washbasin": "sink", "wash basin": "sink", "garbage can": "trash can",
-    "rubbish bin": "trash can",
-    "dining chair": "chair", "bedside table": "nightstand", "bedside lamp": "lamp",
-    "window curtain": "curtain", "window shade": "blinds", "window shutter": "blinds",
-    "vanity sink": "sink", "bathroom sink": "sink", "bathroom vanity": "vanity",
-    "kitchen counter": "counter", "bar counter": "counter", "bar stool": "stool",
-    "counter stool": "stool", "sectional sofa": "sofa", "canopy bed": "bed",
-    "framed artwork": "artwork", "framed painting": "painting", "framed wall art": "wall art",
-    "light fixture": "lamp", "pendant light": "lamp", "spotlight": "lamp",
-    "cabinetry": "cabinet", "drawer cabinet": "cabinet",
-    "sitting area sofa": "sofa", "vanity counter": "vanity",
-    "vanity mirror": "mirror", "door mirror": "mirror", "hand towel": "towel",
-    "bed canopy": "bed",
-
+# Many raw dataset names map to the same visible type. The map records the
+# canonical type only, never asserts the specific subtype from a synonym.
+ALIAS_GROUPS = {
+    "air conditioner": (
+        "ac unit", "air conditioning unit",
+    ),
+    "altar": (
+        "altar table",
+    ),
+    "aquarium": (
+        "fish aquarium", "fish tank",
+    ),
+    "backpack": (
+        "rucksack",
+    ),
+    "bag": (
+        "briefcase", "duffel bag", "garbage bag", "hand bag", "handbag", "luggage bag",
+        "paper bag", "plastic bag", "purse", "shopping bag", "toiletry bag", "tote bag",
+        "trash bag",
+    ),
+    "ball": (
+        "basketball",
+    ),
+    "basket": (
+        "fruit basket", "hamper", "laundry basket", "laundry hamper",
+    ),
+    "basketball hoop": (
+        "basketball net", "basketball rim",
+    ),
+    "bathtub": (
+        "bath", "bath tub", "hot tub", "jacuzzi", "tub",
+    ),
+    "bed": (
+        "bed canopy", "bed frame", "bedframe", "bedstead", "bunk bed", "canopy bed", "cot",
+        "daybed", "footboard", "headboard", "hospital bed", "pet bed",
+    ),
+    "bench": (
+        "church bench", "church pew", "pew", "weight bench", "window seat",
+    ),
+    "bicycle": (
+        "bike",
+    ),
+    "blanket": (
+        "bed sheet", "bedding", "bedspread", "comforter", "duvet", "quilt", "sheet",
+    ),
+    "blinds": (
+        "window shade", "window shutter",
+    ),
+    "board": (
+        "black board", "blackboard", "bulletin board", "bulletin boards", "chalkboard",
+        "clipboard", "display board", "message board", "notice board", "noticeboard", "pinboard",
+        "white board", "whiteboard",
+    ),
+    "book": (
+        "books", "catalog", "diary", "magazine", "newspaper", "notebook", "notepad", "phone book",
+        "photo album", "photograph album", "textbook", "writing pad",
+    ),
+    "bottle": (
+        "cleaner bottle", "cleaning bottle", "cosmetic bottle", "detergent", "detergent bottle",
+        "glass bottle", "perfume bottle", "plastic bottle", "shampoo", "shampoo bottle",
+        "soap bottle", "water bottle", "wine bottle",
+    ),
+    "bowl": (
+        "fruit bowl", "pet bowl",
+    ),
+    "box": (
+        "cardboard box", "cd case", "container", "crate", "desk organizer", "dog crate",
+        "file box", "file organizer", "first aid box", "first aid kit", "food container",
+        "guitar case", "instrument case", "lunch box", "mail box", "mailbox", "mailboxes",
+        "medicine box", "plastic box", "shoe box", "storage bin", "storage box",
+        "storage container", "tool box", "toolbox", "wooden box",
+    ),
+    "cabinet": (
+        "armoire", "bathroom cabinet", "bedside cabinet", "bureau", "cabinetry", "cabinets", "chest",
+        "chest of drawers", "china cabinet", "closet cabinet", "credenza", "cupboard",
+        "curio cabinet", "display cabinet", "drawer", "drawer cabinet", "drawers", "dresser",
+        "file cabinet", "filing cabinet", "kitchen cabinet", "media cabinet", "sideboard",
+        "storage chest", "tv stand", "wall cabinet", "wardrobe", "wardrobe closet",
+    ),
+    "camera": (
+        "security camera",
+    ),
+    "candle holder": (
+        "candle stick",
+    ),
+    "car": (
+        "automobile", "truck", "van", "vehicle",
+    ),
+    "cart": (
+        "hand truck", "rolling cart", "serving cart", "shopping cart", "trolley", "utility cart",
+    ),
+    "ceiling light": (
+        "ceiling lights",
+    ),
+    "cello": (
+        "violoncello",
+    ),
+    "chair": (
+        "accent chair", "arm chair", "armchair", "bean bag", "computer chair", "desk chair",
+        "dining chair", "folding chair", "folding chairs", "gaming chair", "lounge chair",
+        "office chair", "recliner", "reclining chair", "rocking chair", "sofa chair",
+        "swivel chair",
+    ),
+    "clock": (
+        "alarm clock", "grandfather clock", "mantel clock", "wall clock",
+    ),
+    "cloth": (
+        "drop cloth", "fabric cloth",
+    ),
+    "clothes hanger": (
+        "coat hanger",
+    ),
+    "clothing": (
+        "bathrobe", "blouse", "clothes", "coat", "dress", "garment", "jacket", "jeans", "pants",
+        "robe", "shirt", "suit", "sweater", "t shirt", "trousers", "tshirt", "uniform",
+        "white robes",
+    ),
+    "coffee machine": (
+        "coffee maker", "coffee pot",
+    ),
+    "computer": (
+        "computer tower",
+    ),
+    "computer mouse": (
+        "mouse",
+    ),
+    "counter": (
+        "bar counter", "bathroom counter", "bathroom vanity", "breakfast bar", "closet island",
+        "counter top", "countertop", "island", "kitchen counter", "kitchen island", "vanity",
+        "vanity counter", "worktop",
+    ),
+    "cup": (
+        "glass cup",
+        "coffee cup", "coffee mug", "mug", "tea cup", "teacup",
+    ),
+    "curtain": (
+        "curtains", "drape", "drapery", "shower curtain", "shower curtains", "wall hanging",
+        "window curtain",
+    ),
+    "cutlery": (
+        "utensils",
+    ),
+    "cutting board": (
+        "chopping board",
+    ),
+    "desk": (
+        "computer desk", "reception desk", "workstation", "writing desk",
+    ),
+    "dishwasher": (
+        "dish washer",
+    ),
+    "doorbell": (
+        "door bell",
+    ),
+    "drinking glass": (
+        "goblet", "tumbler", "water glass", "wine glass", "wineglass",
+    ),
+    "dryer": (
+        "tumble dryer",
+    ),
+    "dumbbell": (
+        "dumbbells",
+    ),
+    "electrical outlet": (
+        "electrical socket", "outlet", "plug socket", "power outlet", "power plug", "power socket",
+        "receptacle", "socket",
+    ),
+    "exercise machine": (
+        "elliptical", "elliptical machine", "elliptical trainer", "exercise bike",
+        "exercise equipment", "exercising machine", "fitness machine", "gym equipment",
+        "rowing machine", "stationary bike", "weight machine",
+    ),
+    "fan": (
+        "ceiling fan",
+    ),
+    "faucet": (
+        "tap",
+    ),
+    "fire alarm": (
+        "firealarm",
+    ),
+    "flower pot": (
+        "flowerpot", "plant pot", "planter", "planter pot",
+    ),
+    "flowers": (
+        "bouquet", "floral arrangement", "flower", "flower arrangement", "flower bouquet",
+    ),
+    "folder": (
+        "folder file",
+    ),
+    "food": (
+        "bread", "cake", "cookie", "sandwich", "snack",
+    ),
+    "fruit": (
+        "apple", "banana", "grapes", "lemon", "orange", "peach", "pear",
+    ),
+    "hair dryer": (
+        "hairdryer",
+    ),
+    "heater": (
+        "heater radiator", "radiator",
+    ),
+    "lamp": (
+        "bedside lamp", "desk lamp", "floor lamp", "light fixture", "pendant lamp",
+        "pendant light", "sconce", "spotlight", "table lamp",
+    ),
+    "light switch": (
+        "electrical switch", "light switch plate", "light switches", "lightswitch",
+        "lightswitches", "switch plate",
+    ),
+    "mask": (
+        "face mask",
+    ),
+    "microwave": (
+        "microwave oven",
+    ),
+    "mirror": (
+        "door mirror", "vanity mirror",
+    ),
+    "monitor": (
+        "computer monitor",
+    ),
+    "ornament": (
+        "centerpiece", "decorative item", "decorative object", "knickknack", "trinket",
+    ),
+    "oven": (
+        "conventional oven",
+    ),
+    "pan": (
+        "frying pan",
+    ),
+    "paper": (
+        "document", "notepaper", "paper sheet",
+    ),
+    "paper cutter": (
+        "guillotine paper cutter", "paper trimmer",
+    ),
+    "paper towel dispenser": (
+        "paper dispenser", "tissue dispenser", "toilet paper dispenser",
+        "toilet seat cover dispenser",
+    ),
+    "paper towel roll": (
+        "kitchen roll", "paper towel", "paper towels",
+    ),
+    "pen": (
+        "ballpoint pen", "felt tip pen", "marker", "marker pen", "pencil",
+    ),
+    "piano": (
+        "electric piano", "grand piano", "keyboard piano", "upright piano",
+    ),
+    "picture": (
+        "abstract art", "art print", "artwork", "canvas", "framed art", "framed artwork",
+        "framed painting", "framed photo", "framed picture", "framed wall art", "painting",
+        "photo", "photo frame", "photograph", "picture frame", "picture frames", "portrait",
+        "poster", "print", "wall art", "wall picture",
+    ),
+    "pillow": (
+        "cushion", "throw pillow",
+    ),
+    "ping pong table": (
+        "table tennis table",
+    ),
+    "pitcher": (
+        "jug", "water jug", "water pitcher",
+    ),
+    "plant": (
+        "artificial plant", "bonsai", "cactus", "fake plant", "fern", "flowering plant",
+        "houseplant", "indoor plant", "palm", "potted flower", "potted plant", "potted tree",
+    ),
+    "plate": (
+        "decorative plate", "dinner plate",
+    ),
+    "plunger": (
+        "rubber plunger", "toilet plunger",
+    ),
+    "pool table": (
+        "billiard table", "billiards table", "snooker table",
+    ),
+    "pot": (
+        "cooking pot", "saucepan",
+    ),
+    "printer": (
+        "copier", "copy machine", "fax machine", "photocopier", "printer scanner",
+    ),
+    "rack": (
+        "closet rod", "clothes drying rack", "clothes rack", "clothing rack", "coat rack",
+        "coat stand", "curtain rod", "dish rack", "display rack", "drying rack", "hanger rack",
+        "paper towel holder", "paper towel rack", "shoe rack", "shower curtain rod",
+        "toilet paper holder", "toilet roll holder", "toilet tissue holder", "towel bar",
+        "towel rack", "towel rail", "towel ring", "wine rack",
+    ),
+    "range hood": (
+        "extractor hood",
+    ),
+    "refrigerator": (
+        "freezer", "fridge", "fridge freezer", "icebox", "mini fridge", "mini refrigerator",
+        "refridgerator",
+    ),
+    "remote control": (
+        "remote", "remote controller", "tv remote",
+    ),
+    "rope": (
+        "cordon rope", "red rope",
+    ),
+    "rug": (
+        "area carpet", "area rug", "area rugs", "bath mat", "bathroom mat", "carpet rug",
+        "cowhide", "door mat", "doormat", "floor mat", "floor rug", "mat", "rugs", "runner",
+        "throw rug", "yoga mat", "yoga mats",
+    ),
+    "saxophone": (
+        "sax",
+    ),
+    "sculpture": (
+        "figurine", "statue", "statuette",
+    ),
+    "shelf": (
+        "book case", "book shelf", "bookcase", "bookshelf", "shelving", "storage shelf",
+        "wall shelf",
+    ),
+    "shoes": (
+        "boots", "flats", "footwear", "sandal", "sandals", "shoe", "slippers", "sneaker",
+        "sneakers",
+    ),
+    "shower": (
+        "shower cabin", "shower enclosure", "shower stall",
+    ),
+    "shower head": (
+        "showerhead",
+    ),
+    "sign": (
+        "exit sign", "nameplate", "room number", "signboard", "street sign", "warning sign",
+    ),
+    "sink": (
+        "basin", "bathroom sink", "vanity sink", "wash basin", "wash bowl", "washbasin",
+        "washbowl", "washing basin",
+    ),
+    "smoke detector": (
+        "smoke alarm",
+    ),
+    "soap dispenser": (
+        "hand sanitizer dispenser", "liquid soap dispenser", "sanitizer dispenser", "soap pump",
+    ),
+    "sofa": (
+        "corner sofa", "couch", "divan", "love seat", "loveseat", "sectional", "sectional couch",
+        "sectional sofa", "settee", "sitting area sofa",
+    ),
+    "stand": (
+        "display stand", "music stand", "pedestal", "tripod",
+    ),
+    "stool": (
+        "bar stool", "barstool", "counter stool", "foot stool", "footstool", "ottoman",
+    ),
+    "stove": (
+        "cook top", "cooktop", "electric range", "gas range", "hob", "range",
+    ),
+    "stroller": (
+        "pram", "pushchair",
+    ),
+    "suitcase": (
+        "luggage",
+    ),
+    "table": (
+        "bedside stand", "bedside table", "breakfast table", "coffee table",
+        "coffee tables", "console table", "dining table", "dining tables", "dressing table",
+        "end table", "folding table", "night stand", "nightstand", "round table", "side table",
+        "tabletop", "work table",
+    ),
+    "telephone": (
+        "cell phone", "cellphone", "landline", "mobile", "mobile phone", "phone", "smart phone",
+        "smartphone",
+    ),
+    "television": (
+        "flat screen", "flat screen tv", "t v", "television screen", "television set", "tv",
+    ),
+    "tin can": (
+        "tin",
+    ),
+    "tissue box": (
+        "box of tissue", "box of tissues", "kleenex box", "tissue holder", "tissue paper box",
+        "tissues box",
+    ),
+    "toilet": (
+        "commode", "toilet bowl",
+    ),
+    "toilet paper": (
+        "toilet paper roll", "toilet paper rolls", "toilet roll", "toilet rolls", "toilet tissue",
+        "toilet tissues",
+    ),
+    "towel": (
+        "bath towel", "cloth towel", "face towel", "hand towel", "hand towels", "wash cloth",
+        "washcloth",
+    ),
+    "toy": (
+        "doll", "plush toy", "stuffed animal", "stuffed toy", "teddy bear",
+    ),
+    "trash can": (
+        "bin", "garbage bin", "garbage can", "garbage container", "recycle bin", "recycling bin",
+        "rubbish bin", "trash bin", "trashcan", "waste basket", "waste bin", "wastebasket",
+        "wastebin",
+    ),
+    "tray": (
+        "dish tray", "food tray", "plastic tray", "serving plate", "serving tray", "soap dish",
+    ),
+    "trophy": (
+        "award", "cup trophy", "medal",
+    ),
+    "vase": (
+        "flower vase",
+    ),
+    "washing machine": (
+        "washer", "washing and drying machine",
+    ),
+    "water dispenser": (
+        "drinking fountain", "water cooler", "water fountain dispenser",
+    ),
+    "weighing scale": (
+        "bathroom scale", "scale",
+    ),
 }
-# Synonyms are normalized to one prompt label, never additional prompt slots.
-ALIASES.update({
-    "loveseat": "sofa",
-    "love seat": "sofa",
-    "sectional": "sofa",
-    "sofa chair": "armchair",
-    "accent chair": "armchair",
-    "reclining chair": "recliner",
-    "swivel chair": "office chair",
-    "computer chair": "office chair",
-    "end table": "side table",
-    "bedside cabinet": "nightstand",
-    "chest of drawers": "dresser",
-    "bookcase": "bookshelf",
-    "china cabinet": "display cabinet",
-    "cupboard": "cabinet",
-    "filing cabinet": "file cabinet",
-    "closet cabinet": "wardrobe",
-    "armoire": "wardrobe",
-    "wardrobe closet": "wardrobe",
-    "barstool": "stool",
-    "footstool": "ottoman",
-    "foot stool": "ottoman",
-    "trashcan": "trash can",
-    "trash bin": "trash can",
-    "garbage bin": "trash can",
-    "wastebasket": "trash can",
-    "recycle bin": "recycling bin",
-    "laundry hamper": "laundry basket",
-    "hamper": "laundry basket",
-    "coffee maker": "coffee machine",
-    "coffee pot": "coffee machine",
-    "mini fridge": "refrigerator",
-    "fridge freezer": "refrigerator",
-    "range": "stove",
-    "cooktop": "stove",
-    "hob": "stove",
-    "extractor hood": "range hood",
-    "washing and drying machine": "washing machine",
-    "washer": "washing machine",
-    "tumble dryer": "dryer",
-    "television set": "television",
-    "flat screen tv": "television",
-    "computer monitor": "monitor",
-    "cell phone": "telephone",
-    "smartphone": "telephone",
-    "mobile phone": "telephone",
-    "phone": "telephone",
-    "mouse": "computer mouse",
-    "power outlet": "electrical outlet",
-    "power socket": "electrical outlet",
-    "socket": "electrical outlet",
-    "ac unit": "air conditioner",
-    "air conditioning unit": "air conditioner",
-    "heater radiator": "radiator",
-    "pendant lamp": "lamp",
-    "table lamp": "lamp",
-    "desk lamp": "lamp",
-    "sconce": "lamp",
-    "ceiling lights": "ceiling light",
-    "light switch plate": "light switch",
-    "plant": "potted plant",
-    "potted flower": "potted plant",
-    "plant pot": "flower pot",
-    "rug": "area rug",
-    "rugs": "area rug",
-    "area rugs": "area rug",
-    "throw rug": "area rug",
-    "door mat": "doormat",
-    "bathroom mat": "bath mat",
-    "yoga mats": "yoga mat",
-    "framed photo": "picture frame",
-    "photo frame": "picture frame",
-    "framed picture": "picture frame",
-    "picture frames": "picture frame",
-    "portrait": "painting",
-    "statue": "sculpture",
-    "statuette": "figurine",
-    "photo album": "photo album",
-    "photograph album": "photo album",
-    "wall picture": "wall art",
-    "fish tank": "aquarium",
-    "fish aquarium": "aquarium",
-    "flower vase": "vase",
-    "candle stick": "candle holder",
-    "tissue holder": "tissue box",
-    "box of tissues": "tissue box",
-    "kleenex box": "tissue box",
-    "toilet tissue": "toilet paper",
-    "toilet roll": "toilet paper",
-    "toilet paper roll": "toilet paper",
-    "toilet roll holder": "toilet paper holder",
-    "toilet tissue holder": "toilet paper holder",
-    "soap pump": "soap dispenser",
-    "liquid soap dispenser": "soap dispenser",
-    "showerhead": "shower head",
-    "tap": "faucet",
-    "bath tub": "bathtub",
-    "tub": "bathtub",
-    "bath towel": "towel",
-    "hand towels": "towel",
-    "hand towel": "towel",
-    "towel bar": "towel rack",
-    "towel rail": "towel rack",
-    "washbowl": "sink",
-    "hairdryer": "hair dryer",
-    "scale": "weighing scale",
-    "bathroom scale": "weighing scale",
-    "dinner plate": "plate",
-    "wineglass": "wine glass",
-    "water glass": "drinking glass",
-    "tumbler": "drinking glass",
-    "cooking pot": "pot",
-    "saucepan": "pot",
-    "frying pan": "pan",
-    "chopping board": "cutting board",
-    "paper towels": "paper towel roll",
-    "paper towel": "paper towel roll",
-    "paper towel rack": "paper towel holder",
-    "water jug": "pitcher",
-    "jug": "pitcher",
-    "tin": "tin can",
-    "utensils": "cutlery",
-    "duvet": "blanket",
-    "quilt": "blanket",
-    "comforter": "blanket",
-    "bedspread": "blanket",
-    "throw pillow": "pillow",
-    "teddy bear": "stuffed animal",
-    "plush toy": "stuffed animal",
-    "stuffed toy": "stuffed animal",
-    "purse": "handbag",
-    "luggage": "suitcase",
-    "rucksack": "backpack",
-    "coat hanger": "clothes hanger",
-    "billiard table": "pool table",
-    "billiards table": "pool table",
-    "table tennis table": "ping pong table",
-    "stationary bike": "exercise bike",
-    "elliptical": "elliptical machine",
-    "dumbbells": "dumbbell",
-    "bike": "bicycle",
-    "pram": "stroller",
-    "pushchair": "stroller",
-    "first aid box": "first aid kit",
-    "notice board": "bulletin board",
-    "noticeboard": "bulletin board",
-    "white board": "whiteboard",
-    "black board": "blackboard",
-    "document": "paper",
-    "notepad": "notebook",
-    "writing pad": "notebook",
-    "folder file": "folder",
-    "smoke alarm": "smoke detector",
-    "firealarm": "fire alarm",
-    "door bell": "doorbell",
-    "tv remote": "remote control",
-    "remote": "remote control",
-    "remote controller": "remote control",
-})
+ALIASES = {alias: category for category, aliases in ALIAS_GROUPS.items() for alias in aliases}
 
-# Preserve meaningful multiword nouns in the starting vocabulary (e.g. wall
-# clock, floor lamp); visual qualifiers are not new detector classes.
-OBJECT_EXCEPTIONS = {"picture frame", "bed frame", "wall art"}
 MODIFIERS = frozenset("""
     red blue green white black brown yellow gray grey beige orange pink purple
     dark light bright striped painted decorative upholstered tufted illuminated
@@ -286,12 +514,36 @@ MODIFIERS = frozenset("""
     bedroom bathroom kitchen living dining media room bedside
     mounted wall ceiling recessed pendant framed sectional canopy
 """.split())
-PLURALS = {
-    "chairs":"chair", "armchairs":"armchair", "curtains":"curtain",
-    "stools":"stool", "cabinets":"cabinet", "tables":"table", "lamps":"lamp",
-    "counters":"counter", "mirrors":"mirror", "lights":"light",
-    "spotlights":"spotlight", "shutters":"shutter", "drawers":"drawer",
-}
+# Regular and selected irregular plurals of canonical labels and aliases.
+# This is a lookup, never a new prompt class.
+def _plural(word):
+    if word in {"shelf", "knife", "mouse", "cactus", "leaf"}:
+        return {"shelf": "shelves", "knife": "knives", "mouse": "mice",
+                "cactus": "cacti", "leaf": "leaves"}[word]
+    if word.endswith(("s", "sh", "ch", "x", "z")):
+        return word + "es"
+    if len(word) > 1 and word.endswith("y") and word[-2] not in "aeiou":
+        return word[:-1] + "ies"
+    return word + "s"
+
+
+def _label_forms(name):
+    yield name
+    words = name.split()
+    if words and words[-1] not in {"shoes", "clothes", "blinds", "scissors", "flowers",
+                                  "headphones", "gloves", "chopsticks", "clothing", "paper",
+                                  "cutlery", "soap", "toothpaste", "tissues"}:
+        yield " ".join([*words[:-1], _plural(words[-1])])
+
+
+KNOWN_OBJECTS = {}
+for _alias, _category in ALIASES.items():
+    for _form in _label_forms(_alias):
+        KNOWN_OBJECTS.setdefault(_form, _category)
+for _category in BASE_OBJECTS:
+    for _form in _label_forms(_category):
+        KNOWN_OBJECTS[_form] = _category
+
 HAZARD_CLASSES = ("swimming pool", "water surface", "water", "glass door",
                   "glass wall", "glass partition", "glass panel")
 
@@ -302,39 +554,69 @@ def normalize_label(label):
     return " ".join(label.lower().replace("_", " ").replace("-", " ").split())
 
 
+def known_object_category(label, *, strip_modifiers=True):
+    """A known coarse label; unknowns never become a guessed broad class."""
+    name = normalize_label(label)
+    if not name:
+        return None
+    if name in KNOWN_OBJECTS:
+        return KNOWN_OBJECTS[name]
+    if not strip_modifiers:
+        return None
+    words = name.split()
+    while len(words) > 1 and words[0] in MODIFIERS:
+        words.pop(0)
+        if (category := KNOWN_OBJECTS.get(" ".join(words))) is not None:
+            return category
+    return None
+
+
+def plausible_object_mention(words, start, end):
+    """Exclude a few ambiguous bare words from unstructured instruction lookup."""
+    name = " ".join(words[start:end])
+    if name == "stand":
+        return start > 0 and words[start-1] in {"a", "an", "the", "this", "that", "wooden", "metal"}
+    if name == "bath":
+        # A bare "bath" in a route often means a bathroom, not a tub.
+        return False
+    return True
+
+
+def mentioned_object_categories(text):
+    """Known whole-word phrases only; useful as category-level retrieval hints."""
+    words = re.findall(r"[a-z0-9]+", normalize_label(text))
+    i = 0
+    while i < len(words):
+        for end in range(min(len(words), i + 5), i, -1):
+            name = " ".join(words[i:end])
+            if name in KNOWN_OBJECTS and plausible_object_mention(words, i, end):
+                yield KNOWN_OBJECTS[name]
+                i = end
+                break
+        else:
+            i += 1
+
+
 def object_category(label):
-    """Accept open noun phrases; reject redundant region/structure/property labels."""
+    """Normalize known types; retain independent unknown nouns for opt-in legacy mode."""
     name = normalize_label(label)
     if not name or len(name) > 64 or len(name.split()) > 5:
         return None
     if not re.fullmatch(r"[a-z0-9]+(?:[ '][a-z0-9]+)*", name):
         return None
-    if name in BASE_OBJECTS or name in OBJECT_EXCEPTIONS:
-        return name
-    if name in ALIASES and ALIASES[name] in BASE_OBJECTS:
-        return ALIASES[name]
-    if (name in NON_OBJECT_PHRASES or
-            (name.split()[-1] in NON_OBJECT_HEADS and not name.endswith(("picture frame","bed frame")))
+    if (known := known_object_category(name)) is not None:
+        return known
+    if (name in NON_OBJECT_PHRASES or name.split()[-1] in NON_OBJECT_HEADS
             or re.search(r"\b(?:unknown|unidentified|unclassified|unspecified|uncertain|with|behind|beside|left|right|near|through)\b", name)):
         return None
-    words=name.split()
-    words[-1]=PLURALS.get(words[-1],words[-1])
-    name=" ".join(words)
-    if name in ALIASES:
-        return ALIASES[name]
-    # Match the most specific known noun after removing only leading visual
-    # modifiers. Unknown independent nouns remain open-vocabulary candidates.
-    while len(words)>1 and words[0] in MODIFIERS:
-        if " ".join(words) in BASE_OBJECTS or " ".join(words) in OBJECT_EXCEPTIONS:
-            break
+    words = name.split()
+    while len(words) > 1 and words[0] in MODIFIERS:
         words.pop(0)
-    name=" ".join(words)
-    if name in NON_OBJECT_PHRASES or name.split()[-1] in NON_OBJECT_HEADS and name not in OBJECT_EXCEPTIONS:
+    name = " ".join(words)
+    if (name in NON_OBJECT_PHRASES or name.split()[-1] in NON_OBJECT_HEADS
+            or name in {"seat", "light", "lighting", "shade"}):
         return None
-    # Generic "seating" often refers to the room or an entire furniture group.
-    if name in {"seating","seat","light","lighting","worktop","shade"}:
-        return None
-    return ALIASES.get(name, name)
+    return name
 
 
 def observed_cues(traces, frames):
@@ -379,12 +661,13 @@ def detector_request(image, weights, classes, **kwargs):
     return request
 
 
-def filter_detections(response, permitted=None):
+def filter_detections(response, permitted=None, *, preserve_prompt_labels=False):
     """Archive excluded records separately; never turn them into approach nodes."""
     kept, excluded = [], []
     allowed = set(permitted) if permitted is not None else None
     for row in response.get("detections", []):
-        category = object_category(row.get("category"))
+        raw = normalize_label(row.get("category"))
+        category = raw if preserve_prompt_labels else object_category(raw)
         if category is None or (allowed is not None and category not in allowed):
             excluded.append(row)
         else:

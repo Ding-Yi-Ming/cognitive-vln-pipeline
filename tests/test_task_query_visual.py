@@ -59,6 +59,19 @@ def test_embedding_search_index_cached_and_missing_detector_label(tmp_path):
         query({"kind":"object","category":"couch","relation":"past the red door"})
 
 
+def test_coarse_alias_retrieval_without_adding_prompt_or_inventing_subtype(tmp_path):
+    cfg, floor, data = objects(tmp_path)
+    search = EmbeddingSearch(FakeEncoder(), data, ["cabinet", "box", "tissue box", "stand"], cfg["embedding"])
+    for text, expected in [("Stop beside the bathroom cabinets", "cabinet"),
+                           ("Wait near the guitar case", "box"),
+                           ("Wait near the mailbox", "box")]:
+        queries, receipt = search.search(text)
+        assert queries["goal_targets"][0]["category"] == expected
+        assert receipt["matches"][-1]["coarse_alias"]
+    assert search.search("Turn left and stand there.")[0]["goal_targets"] == []
+    assert search.search("Stop beside the tissue box.")[0]["goal_targets"][0]["category"] == "tissue box"
+
+
 def test_history_window_retains_early_facts_and_recent_order():
     movements=[{'moved_m':i+.1,'events':[{'type':'turn','label':'left'}], 'regions':[],
                 'nodes':[], 'result':'arrived','target':str(i)} for i in range(30)]

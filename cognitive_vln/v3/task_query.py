@@ -1,6 +1,7 @@
 """Atomic map retrieval facts, not an instruction parser or action policy."""
 from .semantic_atoms import atom
 from ..v2.semantic import ALIASES
+from ..v2.object_vocabulary import known_object_category
 
 # Normalize atomic terms only; never extract clauses or stages from instruction text.
 def canonical(text):
@@ -15,6 +16,11 @@ def canonical(text):
         if name in {"sofa","bed","door","mirror","bathroom","television","theater"} and text in values:
             return name
     return text
+
+
+def canonical_object(text):
+    """Use coarse type equality for object queries, not for room/attribute names."""
+    return known_object_category(text, strip_modifiers=False) or canonical(text)
 
 
 RELATIONS = {"near", "inside", "outside", "threshold", "front", "behind", "left_side",
@@ -38,10 +44,10 @@ def query(value):
     refs = value.get("references", [])
     if not isinstance(refs,list) or len(refs)>2 or any(not atom(x) for x in refs):
         raise ValueError("invalid query references")
-    return {"kind":value["kind"], "category":canonical(category), "attributes":
+    return {"kind":value["kind"], "category":canonical_object(category) if value["kind"]=="object" else canonical(category), "attributes":
             {canonical(k):canonical(v) for k,v in attributes.items()},
             "region":canonical(region) if region else "", "relation":relation,
-            "references":[canonical(x) for x in refs]}
+            "references":[canonical_object(x) for x in refs]}
 
 
 def region_matches(category, region):
@@ -55,7 +61,7 @@ def region_matches(category, region):
 
 
 def category_matches(target, entity):
-    return canonical(target["category"]) in {canonical(x) for x in
+    return canonical_object(target["category"]) in {canonical_object(x) for x in
         [entity.get("category",""),entity.get("name",""),*entity.get("aliases",[])] if x}
 
 
@@ -107,7 +113,7 @@ def retrieve(planner, queries):
                     for oid,other in planner.entities.items():
                         if oid==eid or not other.get("position") or other.get("status")=="rejected":
                             continue
-                        if canonical(other["category"]) in target["references"]:
+                        if canonical_object(other["category"]) in target["references"]:
                             gap=dist(e["position"][::2],other["position"][::2])
                             related.append({"entity":oid,"category":other["category"],"position":other["position"],"xz_distance_m":round(gap,2)})
                 row["reference_objects"]=sorted(related,key=lambda x:x["xz_distance_m"])[:3]

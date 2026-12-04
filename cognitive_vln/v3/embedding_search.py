@@ -11,6 +11,7 @@ from time import perf_counter
 import numpy as np
 
 from .task_query import canonical, query
+from ..v2.object_vocabulary import known_object_category, plausible_object_mention
 from .semantic_atoms import atom, GENERIC
 
 # Only remove empty/function-word spans, not interpret instructions or extract stages.
@@ -132,10 +133,20 @@ class EmbeddingSearch:
                 by_text.setdefault(row["text"], []).append(i)
             threshold = float(self.settings.get("min_similarity", .72))
             hits = []
+            tokens = words(instruction)
             for j,(start,end,text) in enumerate(spans):
+                if not plausible_object_mention(tokens, start, end):
+                    continue
                 exact = by_text.get(text, [])
+                alias = known_object_category(text, strip_modifiers=False)
+                alias_rows = [i for i in by_text.get(alias, [])
+                              if self.rows[i]["query"]["kind"]=="object"] if alias else []
                 if exact:
                     choices = exact
+                elif alias_rows:
+                    # Ground known subtype/synonym mentions at the same coarse
+                    # class; do not embed every alias or assert the subtype.
+                    choices = alias_rows
                 else:
                     # Compare nearby phrases in the learned vector space, not full-sentence JSON.
                     index = int(np.argmax(similarity[j]))
@@ -144,11 +155,13 @@ class EmbeddingSearch:
                     row = self.rows[i]
                     score = float(similarity[j,i])
                     hits.append({"start": start, "end": end, "phrase": text,
-                                 "exact_text": bool(exact), "similarity": round(score, 5), **row})
+                                 "exact_text": bool(exact), "coarse_alias": not exact and bool(alias_rows),
+                                 "similarity": round(score, 5), **row})
             # Specific literal phrases beat their nested labels. Soft matches fill only
             # uncovered spans. Keep map evidence ahead of vocabulary-only ties.
-            hits.sort(key=lambda h: (not h["exact_text"], -(h["end"]-h["start"]) if h["exact_text"] else 0,
-                                     -h["similarity"] if not h["exact_text"] else 0,
+            hits.sort(key=lambda h: (not (h["exact_text"] or h["coarse_alias"]),
+                                     -(h["end"]-h["start"]) if h["exact_text"] or h["coarse_alias"] else 0,
+                                     -h["similarity"] if not (h["exact_text"] or h["coarse_alias"]) else 0,
                                      h["source"] != "map", h["start"], h["text"]))
             occupied = set()
             for hit in hits:
