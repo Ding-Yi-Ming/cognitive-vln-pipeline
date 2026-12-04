@@ -431,7 +431,9 @@ class Planner:
                                      "approach":next((t for t in self.entities[eid]["targets"] if
                                                       t["node"]==node and t["kind"]==kind),{})})
         if self.policy=="map_only":
-            targets=[{k:v for k,v in t.items() if k not in {"status","approach"}} for t in targets]
+            targets=[{k:v for k,v in t.items() if k!="approach" and (k!="status" or
+                      (self.entities[t["entity"]].get("detector_evidence",{}).get("tier")=="candidate"
+                       and t["status"] not in {"confirmed","corrected","gpt_observed"}))} for t in targets]
         return facts + sorted(targets, key=lambda item: (item["distance_m"], item["entity"], item["near"]))
 
     def query_anchors(self):

@@ -6,7 +6,7 @@ OBJECT_PROTOCOL = "atomic_objects_text_prompt_v1"
 
 # Fixed indoor object inventory: concise visual types, not room/function subtypes.
 # Aliases are for language lookup and normalization only, not additional YOLO prompts.
-BASE_OBJECTS = (
+LEGACY_BASE_OBJECTS = (
     # furniture
     "bed", "table", "cabinet", "sofa", "chair", "stool", "bench", "desk", "shelf", "counter",
     "rack", "crib", "stand", "altar",
@@ -53,6 +53,32 @@ BASE_OBJECTS = (
     # fixtures
     "fireplace", "smoke detector", "fire alarm", "intercom", "doorbell",
 )
+
+# Preserve every legacy text/alias form, but do not ask the detector to compete
+# between visually similar subtypes. Keep distinct navigational landmarks
+# (desk/table, bench/chair, bathtub/toilet, pool table/table, tissue box/box).
+# These are coarse category mappings, NOT assertions of specific subtypes.
+COARSE_GROUPS = {
+    "bed": ("crib",),
+    "table": ("altar",),
+    "chair": ("stool",),
+    "ceiling light": ("chandelier",),
+    "blender": ("food processor",),
+    "cup": ("drinking glass", "utensil holder", "pen holder"),
+    "kettle": ("teapot",),
+    "box": ("knife block",),
+    "cutlery": ("spatula", "ladle", "chopsticks"),
+    "cloth": ("tablecloth", "napkin"),
+    "ornament": ("bookend", "wreath"),
+    "candle": ("candle holder",),
+    "bag": ("backpack",),
+    "clothing": ("gloves", "scarf", "belt"),
+    "exercise machine": ("treadmill",),
+    "paper": ("folder", "envelope"),
+}
+COARSE_CATEGORY = {child: parent for parent, children in COARSE_GROUPS.items() for child in children}
+BASE_OBJECTS = tuple(dict.fromkeys(COARSE_CATEGORY.get(c, c) for c in LEGACY_BASE_OBJECTS))
+VOCABULARY_REVISION = "coarse_preserve_legacy_forms_v2"
 
 # Structure, surfaces and region names are not independent navigation items.
 # Match the head noun, not a substring: wall clock, floor lamp and kitchen
@@ -504,7 +530,9 @@ ALIAS_GROUPS = {
         "bathroom scale", "scale",
     ),
 }
-ALIASES = {alias: category for category, aliases in ALIAS_GROUPS.items() for alias in aliases}
+LEGACY_ALIASES = {alias: category for category, aliases in ALIAS_GROUPS.items() for alias in aliases}
+ALIASES = {alias: COARSE_CATEGORY.get(category, category) for alias, category in LEGACY_ALIASES.items()}
+ALIASES.update(COARSE_CATEGORY)
 
 MODIFIERS = frozenset("""
     red blue green white black brown yellow gray grey beige orange pink purple
@@ -536,13 +564,15 @@ def _label_forms(name):
         yield " ".join([*words[:-1], _plural(words[-1])])
 
 
-KNOWN_OBJECTS = {}
-for _alias, _category in ALIASES.items():
+LEGACY_KNOWN_OBJECTS = {}
+for _alias, _category in LEGACY_ALIASES.items():
     for _form in _label_forms(_alias):
-        KNOWN_OBJECTS.setdefault(_form, _category)
-for _category in BASE_OBJECTS:
+        LEGACY_KNOWN_OBJECTS.setdefault(_form, _category)
+for _category in LEGACY_BASE_OBJECTS:
     for _form in _label_forms(_category):
-        KNOWN_OBJECTS[_form] = _category
+        LEGACY_KNOWN_OBJECTS[_form] = _category
+KNOWN_OBJECTS = {form: COARSE_CATEGORY.get(category, category)
+                 for form, category in LEGACY_KNOWN_OBJECTS.items()}
 
 HAZARD_CLASSES = ("swimming pool", "water surface", "water", "glass door",
                   "glass wall", "glass partition", "glass panel")
@@ -582,15 +612,16 @@ def plausible_object_mention(words, start, end):
     return True
 
 
-def mentioned_object_categories(text):
+def mentioned_object_categories(text, *, legacy=False):
     """Known whole-word phrases only; useful as category-level retrieval hints."""
+    lookup = LEGACY_KNOWN_OBJECTS if legacy else KNOWN_OBJECTS
     words = re.findall(r"[a-z0-9]+", normalize_label(text))
     i = 0
     while i < len(words):
         for end in range(min(len(words), i + 5), i, -1):
             name = " ".join(words[i:end])
-            if name in KNOWN_OBJECTS and plausible_object_mention(words, i, end):
-                yield KNOWN_OBJECTS[name]
+            if name in lookup and plausible_object_mention(words, i, end):
+                yield lookup[name]
                 i = end
                 break
         else:
@@ -667,9 +698,9 @@ def filter_detections(response, permitted=None, *, preserve_prompt_labels=False)
     allowed = set(permitted) if permitted is not None else None
     for row in response.get("detections", []):
         raw = normalize_label(row.get("category"))
-        category = raw if preserve_prompt_labels else object_category(raw)
+        category = (raw if preserve_prompt_labels else object_category(raw)) if object_category(raw) is not None else None
         if category is None or (allowed is not None and category not in allowed):
             excluded.append(row)
         else:
-            kept.append({**row, "category": category})
+            kept.append({**row, "category": category, **({"raw_category": raw} if raw != category and not preserve_prompt_labels else {})})
     return {**response, "detections": kept}, excluded
