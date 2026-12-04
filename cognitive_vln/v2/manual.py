@@ -7,7 +7,7 @@ from .geometry import LAYER_HEIGHT_M
 from .elevation import walked_transition
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion, capture_clouds, replay_clouds
 from .frontier import (FrontierHistory, frontier_routes, automatic_global_choice, known_routes,
-                       navigation_targets, route_points, next_route_angle)
+                       navigation_targets, route_points, next_route_angle, elevation_frontier)
 from .hazards import apply_marks, detector_marks, replay_detector_marks
 from .object_vocabulary import HAZARD_CLASSES
 from ..worker import ModelWorker
@@ -468,7 +468,7 @@ class Recorder:
         self.survey_distance=0.
         return obs,survey
 
-    def survey(self, obs, task_id, reason):
+    def survey(self, obs, task_id, reason, frontier_position=None):
         """Turn only toward evidence gaps, re-plan after each acquired direction, and restore heading."""
         plan=self.survey_plan()
         if not plan: raise ValueError("no useful survey direction or budget")
@@ -476,9 +476,12 @@ class Recorder:
         start_step=len(self.sim.steps)-1
         frames={"front":self.save(obs,task_id,"survey_front")}; targets=[]
         settings=self.cfg["mapping"]["route_survey"]
-        for _ in range(settings.get("max_targets_per_station",3)):
+        for _ in range(1 if frontier_position is not None else settings.get("max_targets_per_station",3)):
             plan=self.survey_plan()
             if not plan: break
+            if frontier_position is not None:
+                turn=signed_turn(self.sim.forward(),np.subtract(frontier_position,pose["position"]))
+                plan.sort(key=lambda r:(abs((r["yaw"]-turn+180)%360-180),-r["unknown_cells"]))
             target=plan[0];yaw=target["yaw"];n=abs(yaw)//15
             label=f"yaw_{yaw:+d}"
             self.attempted_views.add((self.grid.key(pose["position"]),int(round((heading+yaw)/15))%24))
@@ -902,7 +905,17 @@ def collect(args, cfg):
                         suspended=[f for f in tracked if f.get("exploration_suspended")]
                         catalog=[f for f in tracked if not f.get("exploration_suspended")]
                         graph=known_routes(current_layers,current) if not exhausted else ({},{})
-                        routes=frontier_routes(current_layers,current,sim.forward(),options,catalog,graph)
+                        # A previously unwalked spot on already connected
+                        # ground is not a new stair/frontier.
+                        for row in rec.elevation_options.values():
+                            endpoint=row["position"]
+                            dest=pose_floor(current_layers,endpoint)
+                            key=(dest.id,dest.index(endpoint)) if dest is not None else None
+                            row["exploration_candidate"]=bool(row["unvisited"] and (
+                                key not in graph[0] or abs(dest.xyz(key[1])[1]-endpoint[1])>.12))
+                        plan=rec.survey_plan()
+                        routes=frontier_routes(current_layers,current,sim.forward(),options,catalog,graph,
+                                               survey_yaws=plan if phase=="POST_TASK" and final_task else None)
                         waypoints=navigation_targets(current_layers,current,sim.forward(),catalog,routes,graph,
                             mapping.get("waypoint_navigation",{}).get("max_waypoints",18),
                             permitted=lambda a,b: rec.forward_guard(a,b) is None)
@@ -919,7 +932,6 @@ def collect(args, cfg):
                                 if route["id"] in deferred_ids: route.pop("target_id",None)
                         targets=local_catalog if rec.post_scope=="local_region" else catalog
                         context=rec.exploration_context(options,targets)
-                        plan=rec.survey_plan()
                         remaining=rec.action_limit()-(len(sim.steps)-1)
                         post_plan=rec.survey_plan("POST_TASK") if phase=="TASK" and mapping.get("post_task_exploration",{}).get("enabled",False) else []
                         can_continue=(phase=="TASK" and
@@ -927,7 +939,7 @@ def collect(args, cfg):
                                        and remaining>0 and bool(options or post_plan or waypoints)
                                        and bool(local_catalog or post_plan or revisit or any(r["unvisited"] for r in rec.elevation_options.values())))))
                         global_geometry_ready=bool(live_audit is not None and not geometry_completion_reasons(live_audit)
-                            and not any(r["unvisited"] for r in rec.elevation_options.values()))
+                            and not any(elevation_frontier(r) for r in rec.elevation_options.values()))
                         image=root/f"view-{serial:03}.jpg"; grid_image=root/f"grid-{serial:03}.jpg"
                         instruction=task["instruction"] if phase=="TASK" else (
                             "FINAL GLOBAL MAPPING: resolve remaining reachable gaps." if final_task else
@@ -940,7 +952,7 @@ def collect(args, cfg):
                                  "is_final_mapping_task":final_task,"exploration_scope":rec.post_scope,
                                  "global_geometry_ready":global_geometry_ready,
                                  "global_geometry_blockers":(geometry_completion_reasons(live_audit) if live_audit else [])+
-                                     (["unvisited supported elevation transitions"] if any(r["unvisited"] for r in rec.elevation_options.values()) else []),
+                                     (["unvisited supported elevation transitions"] if any(elevation_frontier(r) for r in rec.elevation_options.values()) else []),
                                  "frontier_catalog":catalog,"local_frontier_candidates":local_catalog,
                                  "suspended_frontier_groups":len(suspended),
                                  "suspended_frontier_ids":[f["id"] for f in suspended],
@@ -1038,7 +1050,9 @@ def collect(args, cfg):
                                 post_requested=bool(choice.get("stop") and choice.get("explore_after_stop") and can_continue)
                             break
                         if choice.get("survey"):
-                            obs,pending_survey=rec.survey(obs,ident,"teacher_requested")
+                            focused=by_id.get(choice.get("frontier_id"),{}).get("frontier_position") if phase=="POST_TASK" and final_task else None
+                            obs,pending_survey=(rec.survey(obs,ident,"teacher_requested",frontier_position=focused)
+                                                if focused is not None else rec.survey(obs,ident,"teacher_requested"))
                             note["motion"]={"moves":0,"survey":pending_survey}
                         elif choice.get("navigate_to"):
                             target=next(t for t in waypoints if t["id"]==choice["navigate_to"])
@@ -1054,7 +1068,8 @@ def collect(args, cfg):
                             outcome=motion.get("failure") or ("arrived" if motion.get("arrived") else "advanced" if motion.get("moves") else "view_inspected")
                             attempted_pose=sim.pose()["position"]
                             rec.frontier_history.record(choice["frontier_id"],rec.frames[-1]["id"],attempted_pose,choice.get("yaw"),outcome,
-                                                        heading=float(yaw_from_forward(sim.forward())))
+                                                        heading=float(yaw_from_forward(sim.forward())),
+                                                        approach_position=route_map.get(choice["frontier_id"],{}).get("approach_position"))
                     if phase=="TASK":
                         terminal=phase_terminal
                         task_end=len(sim.steps)-1
@@ -1104,3 +1119,4 @@ def main(argv=None):
     if args.max_decisions is not None and args.max_decisions<=0:
         parser.error("--max-decisions must be positive")
     collect(args, read_json(args.config))
+

@@ -74,7 +74,7 @@ def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_app
     f.links={e for e in f.links if nav[e[0]] and nav[e[1]]}
     # Unknown is never relabelled as occupied or navigable. Only interfaces approached
     # via observed free evidence within the configured distance are actionable frontiers.
-    unknown=~(source.free|source.occupied|source.hazard|source.support_boundary)
+    unknown=~(source.free|source.blocked)
     # Outside the currently acquired raster is also unknown, not a wall.
     # Cardinal contact avoids artificial frontiers diagonal to known wall corners.
     # An enclosed unknown sliver narrower than the robot's minimum passage is
@@ -104,16 +104,48 @@ def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_app
     eligible=np.zeros_like(border)
     for p in depth:
         if border[p]: eligible[p]=True
-    groups,count=label(eligible,structure=np.ones((3,3),dtype=int))
+    # A true opening can disappear from an unknown-edge detector when old
+    # obstacle votes split two observed navigable components. Reinspect only a
+    # short, contradictory occupied seam with known candidate floor beyond it.
+    # Do not reopen ordinary walls, explicit hazards, or missing-ground limits.
+    recheck=np.zeros_like(border)
+    conflict=getattr(source,"review_conflict",np.zeros_like(border)) & source.occupied
+    other=candidates & ~nav
+    far_clear=binary_dilation(other,iterations=max(1,int(np.ceil(.35/source.cell))))
+    seam=conflict & far_clear & ~source.hazard & ~source.support_boundary & ~source.suspected_hazard
+    adjacent=binary_dilation(seam)&source.free
+    for p in depth:
+        if adjacent[p] and not eligible[p]:
+            recheck[p]=True
+    groups,count=label(eligible|recheck,structure=np.ones((3,3),dtype=int))
     frontier=[];minor=0
     min_cells=max(1,int(np.ceil(frontier_min_width_m/source.cell-1e-8)))
     for ident in range(1,count+1):
         cells=np.argwhere(groups==ident)
-        if len(cells)<min_cells:
+        review=bool(recheck[tuple(cells.T)].any())
+        if len(cells)<min_cells and not review:
             minor+=len(cells);continue
         center=cells.mean(axis=0)
         p=tuple(min(cells,key=lambda q:(float(np.linalg.norm(q-center)),tuple(q))))
         q=approach[p]
+        # Several sensor-confirmed, spatially separated observing poses along
+        # this frontier. A single centroid can be obstructed or uninformative.
+        choices={approach[tuple(c)] for c in cells}
+        # A short offset from the nearest approach can reveal an occluded edge.
+        for dx,dz in CARDINAL:
+            z=(q[0]+dx*3,q[1]+dz*3)
+            if f.contains(z,nav) and abs(f.heights[z]-f.heights[q])<=MAX_UNVERIFIED_STEP_M:
+                choices.add(z)
+        viewpoints=[q]
+        for _ in range(3):
+            remaining=[r for r in choices if min(np.linalg.norm(np.subtract(r,v)) for v in viewpoints)*source.cell>=.24]
+            if not remaining: break
+            viewpoints.append(max(remaining,key=lambda r:(min(np.linalg.norm(np.subtract(r,v)) for v in viewpoints),r)))
+        # Count neighbouring unknown cells (not an invented room size).
+        # This is a cheap local expected information gain proxy.
+        target_mask=np.zeros_like(border);target_mask[tuple(cells.T)]=True
+        gain=int((binary_dilation(target_mask,iterations=max(1,int(np.ceil(.5/source.cell))))&
+                  (unknown|other)).sum())
         # Track local evidence, not the global map digest or only the group size.
         # A distant observation must not reopen a repeatedly unobservable boundary.
         pad=max(1,int(np.ceil(.5/source.cell)))
@@ -124,14 +156,16 @@ def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_app
                         for kind,mask in (("free",source.free),("occupied",source.occupied),
                                           ("hazard",source.hazard),("suspected",source.suspected_hazard),
                                           ("support_boundary",source.support_boundary),
-                                          ("candidate",candidates),("connected",nav),("walk",walk))]
+                                          ("candidate",candidates),("connected",nav),("review_conflict",conflict))]
         signature=digest([(cells+source.origin).tolist(),local_evidence])
         frontier.append({"frontier_position":f.xyz(p),"approach_position":f.xyz(q),
                          "local_evidence_signature":signature,
                          "floor_id":source.id,
                          "boundary_xz_cells":[[int(v) for v in cell+source.origin] for cell in cells],
                          "boundary_cells":len(cells),"approach_distance_m":depth[p]*source.cell,
-                         "classification":"unconfirmed_open_boundary"})
+                         "classification":"contradictory_passage" if review else "unconfirmed_open_boundary",
+                         "approach_positions":[f.xyz(v) for v in viewpoints],
+                         "expected_gain_cells":gain})
     # Keep per-state evidence separate so a newly measured occupied cell or changed classification
     # cannot be hidden by a net-area delta. Coordinates are globally aligned within this floor.
     observed={(int(x+source.origin[0]),int(z+source.origin[1]),kind,source.id)
@@ -469,3 +503,4 @@ def assert_connected_graph(nodes, edges, high=None):
                         seen.add(q);todo.append(q)
             if seen!=hs:
                 raise ValueError("decision graph is not strongly connected")
+

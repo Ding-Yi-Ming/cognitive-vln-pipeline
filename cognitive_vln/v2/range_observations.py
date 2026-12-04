@@ -3,7 +3,7 @@ import numpy as np
 
 from ..io import relpath
 
-EVIDENCE_PROTOCOL = "range_visible_ground_contours_v6"
+EVIDENCE_PROTOCOL = "range_visible_ground_contours_v7"
 
 
 def make_fusion(cfg):
@@ -57,3 +57,4 @@ def replay_clouds(fusion, frame, root):
                 fusion.floor(foot[1])["missing_ground"].observe_depth(packet["depth"],record["depth_camera"],foot)
         fusion.observe_points(points,record["origin"],frame["pose"]["position"],
                               source=record["source"],raycast=record["source"]!="lidar")
+

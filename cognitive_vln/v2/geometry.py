@@ -265,6 +265,12 @@ class Fusion:
             f=Floor(floor["id"],floor["y"],self.cell,offset.tolist(),free,occupied,clear,nav,heights=heights,
                     hazard=hazard,suspected_hazard=suspected,hazard_regions=hazard_regions,
                     support_boundary=support_boundary)
+            # Positive floor evidence which conflicts with a body-obstacle
+            # vote merits new observations, not automatic obstacle clearing.
+            # Explicit collisions, drops, hazards and support limits are final
+            # safety vetoes, never candidates for passage rechecking.
+            f.review_conflict = occupied & (ground > 0) & (rays >= np.maximum(4, hit*2)) & ~(
+                blocked | hazard | suspected | support_boundary)
             f.walk=walk
             f.walk_links={tuple(sorted((tuple(np.asarray(a)-offset),tuple(np.asarray(b)-offset))))
                           for a,b in floor["walk_links"]}
@@ -290,6 +296,7 @@ class Floor:
         self.suspected_hazard=np.zeros_like(nav) if suspected_hazard is None else suspected_hazard
         self.hazard_regions=hazard_regions or []
         self.support_boundary=np.zeros_like(nav) if support_boundary is None else support_boundary
+        self.review_conflict=np.zeros_like(nav)
 
     def index(self, xyz):
         return tuple(np.floor(np.asarray(xyz)[[0, 2]] / self.cell).astype(int) - self.origin)
@@ -595,3 +602,4 @@ def edge_route(edges, parents, target):
         parts.append(ident)
         target = edges[ident]["from"]
     return parts[::-1]
+

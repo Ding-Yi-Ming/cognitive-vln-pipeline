@@ -15,7 +15,7 @@ from .coverage import pose_floor
 
 # An arrival alone is not evidence gain. A bounded number of unchanged arrivals,
 # inspections or failed routes is enough to pause the *exploration target*.
-NO_GAIN_OUTCOMES={"arrived","view_inspected","collision","depth_guard","hazard_guard",
+NO_GAIN_OUTCOMES={"arrived","advanced","view_inspected","collision","depth_guard","hazard_guard",
                   "route_blocked","route_stalled","route_unreachable","route_replan_limit"}
 
 
@@ -77,13 +77,14 @@ class FrontierHistory:
         return {"suspended_frontier_groups":len(paused),"suspended_frontier_ids":paused,
                 "remaining_exploration_frontier_groups":len(tracked)-len(paused)}
 
-    def record(self,ident,frame,pose,yaw,outcome,heading=None):
+    def record(self,ident,frame,pose,yaw,outcome,heading=None,approach_position=None):
         if ident not in self.records: return
         record=self.records[ident]
         record["attempts"].append({"frame":frame,"position":list(pose),
                                    "yaw":yaw,"heading_deg":heading,"outcome":outcome,
                                    "boundary_cells":record.get("boundary_cells",0),
-                                   "local_evidence_signature":record.get("local_evidence_signature")})
+                                   "local_evidence_signature":record.get("local_evidence_signature"),
+                                   "approach_position":list(approach_position) if approach_position is not None else None})
 
 
 def known_routes(floors,position,target=None):
@@ -119,7 +120,7 @@ def known_routes(floors,position,target=None):
     return costs,parents
 
 
-def frontier_routes(floors,position,forward,options,frontiers,graph=None):
+def frontier_routes(floors,position,forward,options,frontiers,graph=None,*,survey_yaws=None):
     """Route to known approach cells; expose at most one safe next macro per target.
 
     A route is not permission to blindly execute it. Each new macro is selected
@@ -132,14 +133,43 @@ def frontier_routes(floors,position,forward,options,frontiers,graph=None):
         if row.get("exploration_suspended"): continue
         f=by_id.get(row["floor_id"])
         if f is None: continue
-        target=(f.id,f.index(row["approach_position"]))
-        if target not in costs: continue
+        turn=signed_turn(forward,np.subtract(row["frontier_position"],position))
+        directed_survey=survey_yaws is not None and any(
+            abs((y["yaw"]-turn+180)%360-180)<=60 for y in survey_yaws)
+        advance= row.get("classification")!="contradictory_passage" and any(
+            limit>0 and abs((int(yaw)-turn+180)%360-180)<=31
+            for yaw,limit in options.items()) and dist(row["frontier_position"],position)>.18
+        points=row.get("approach_positions") or [row["approach_position"]]
+        recent=row.get("recent_attempts",[])
+        options_at=[]
+        for point in points:
+            key=(f.id,f.index(point))
+            if key not in costs: continue
+            actual=f.xyz(key[1])
+            failures=sum(a.get("outcome") in NO_GAIN_OUTCOMES and
+                dist(a.get("approach_position") or a["position"],actual)<=.25
+                for a in recent)
+            # Arriving at a site does not inspect it. Allow one actual
+            # observation at the current approach before moving elsewhere.
+            just_arrived=bool(recent and recent[-1].get("outcome")=="arrived" and
+                              dist(recent[-1]["position"],actual)<=.25 and
+                              dist(position,actual)<=.25)
+            current_site=costs[key]<=.26 and dist(position,actual)<=.24
+            if survey_yaws is not None and current_site and not (directed_survey or advance):
+                # Full current-pose panorama has already been captured.
+                # A different safe observation point is more useful here.
+                failures+=2
+                just_arrived=False
+            options_at.append((not just_arrived,failures,costs[key],key))
+        if not options_at: continue
+        target=min(options_at)[-1]
         path=[target]
         while path[-1] in parents: path.append(parents[path[-1]])
         path.reverse()
         points=[by_id[i].xyz(p) for i,p in path]
         result={"id":row["id"],"floor_id":f.id,"known_path_distance_m":round(costs[target],2),
                 "crosses_height_layers":len({i for i,_ in path})>1,
+                "approach_position":points[-1],
                 "next_action":None}
         # Arrived at the confirmed approach: inspect the opening using live
         # evidence, not an automatic move into the unknown boundary.
@@ -176,12 +206,23 @@ def frontier_routes(floors,position,forward,options,frontiers,graph=None):
                     _,angle=min(choices)
                     result["next_action"]={"yaw":angle,"steps":1}
         result["at_approach"]=arrived
+        if survey_yaws is not None and arrived:
+            result["survey_available"]=bool(directed_survey)
         if result["next_action"] is None and not result["at_approach"]:
             result["next_action_unavailable"]="no current safe, non-repeated route step; inspect or choose another approach"
         routes.append(result)
-    attempts={row["id"]:row.get("no_gain_attempts",0) for row in frontiers}
-    return sorted(routes,key=lambda r:(r["next_action"] is None and not r["at_approach"],
-                                       attempts[r["id"]],r["known_path_distance_m"],r["id"]))
+    by_frontier={row["id"]:row for row in frontiers}
+    def rank(r):
+        row=by_frontier[r["id"]]
+        recent=row.get("recent_attempts",[])
+        just_arrived=bool(r["at_approach"] and recent and recent[-1].get("outcome")=="arrived")
+        # Finish an actual arrived observation, otherwise favour untouched
+        # boundaries, then informative approaches per metre of known route.
+        gain=max(1,row.get("expected_gain_cells",row.get("boundary_cells",1)))
+        return (not just_arrived,r["next_action"] is None and not r["at_approach"],
+                row.get("no_gain_attempts",0),row.get("attempt_count",0),
+                -gain/(1+r["known_path_distance_m"]),r["id"])
+    return sorted(routes,key=rank)
 
 
 
@@ -211,11 +252,13 @@ def navigation_targets(floors,position,forward,frontiers,routes,graph,limit=18,p
         if not route or route["at_approach"]:
             continue
         f=by_id[row["floor_id"]]
-        key=(f.id,f.index(row["approach_position"]))
+        key=(f.id,f.index(route.get("approach_position",row["approach_position"])))
         if not can_start(key): continue
-        # Preserve repeated-failure suppression from the frontier history.
+        # Preserve repeated-failure suppression for this approach only.
+        point_for_route=f.xyz(key[1])
         if any(a.get("boundary_cells")==row.get("boundary_cells") and
-               dist(a["position"],position)<.18 and a.get("outcome") in
+               dist(a["position"],position)<.18 and
+               dist(a.get("approach_position") or point_for_route,point_for_route)<.25 and a.get("outcome") in
                {"collision","depth_guard","hazard_guard","route_blocked","route_stalled","route_unreachable"}
                for a in row.get("recent_attempts",[])):
             continue
@@ -290,6 +333,11 @@ def next_route_angle(position,forward,path,permitted):
     return None
 
 
+def elevation_frontier(row):
+    """Only a transition that expands observed connectivity is a mapping target."""
+    return bool(row.get("exploration_candidate",row.get("unvisited",False)))
+
+
 def automatic_global_choice(request):
     """Known-path exploration first, GPT only when geometry cannot progress."""
     if request.get("phase")!="POST_TASK" or request.get("exploration_scope")!="global_completion":
@@ -299,13 +347,9 @@ def automatic_global_choice(request):
     if request.get("action_budget_exhausted"):
         return {"end":True,"blocked":True,"reason":"Action budget exhausted with unresolved sensor evidence."}
     steps=request.get("max_forward_steps_by_yaw",{})
-    for yaw,row in sorted(request.get("observed_elevation_steps",{}).items(),key=lambda item:abs(int(item[0]))):
-        if row.get("unvisited") and steps.get(yaw,0)>0:
-            return {"yaw":int(yaw),"steps":1,
-                    "reason":"Observe a new supported stair or ramp tread using the native forward action."}
     frontiers={f["id"]:f for f in request.get("frontier_catalog",[])}
     if (request.get("suspended_frontier_groups",0) and not frontiers
-            and not any(r.get("unvisited") for r in request.get("observed_elevation_steps",{}).values())):
+            and not any(elevation_frontier(r) for r in request.get("observed_elevation_steps",{}).values())):
         if request.get("survey_available"):
             return {"survey":True,"reason":"Acquire an untried view; suspended boundaries remain unknown."}
         return {"end":True,"blocked":True,"reason":"Remaining boundaries repeatedly yielded no local geometry evidence; retained as unknown."}
@@ -321,7 +365,8 @@ def automatic_global_choice(request):
                   dist(a["position"],pose)<.18 and
                   a.get("outcome") in {"collision","depth_guard","hazard_guard","view_inspected","route_blocked","route_stalled","route_unreachable"}
                   for a in recent)
-        if stuck and not (route.get("at_approach") and request.get("survey_available")):
+        if stuck and (not route.get("target_id") and
+                      not (route.get("at_approach") and request.get("survey_available"))):
             continue
         if route.get("target_id") and not route.get("at_approach"):
             return {"navigate_to":route["target_id"],"frontier_id":route["id"],
@@ -331,7 +376,7 @@ def automatic_global_choice(request):
                     "reason":"Follow the precomputed safe route to a sensor frontier."}
         if route.get("at_approach"):
             # Only inspect new viewpoints actually offered by the controller.
-            if request.get("survey_available"):
+            if route.get("survey_available",request.get("survey_available")):
                 return {"frontier_id":route["id"],"survey":True,
                         "reason":"Acquire a new view from a known safe frontier approach."}
             rotation=request["pose"]["rotation_xyzw"]
@@ -341,9 +386,17 @@ def automatic_global_choice(request):
             turn=signed_turn(forward,np.subtract(f["frontier_position"],pose))
             options=request.get("max_forward_steps_by_yaw",{})
             candidates=[(abs((int(k)-turn+180)%360-180),int(k)) for k,v in options.items() if v>0]
-            if candidates:
+            if candidates and f.get("classification")!="contradictory_passage":
                 error,yaw=min(candidates)
                 if error<=31 and dist(f["frontier_position"],pose)>.18:
                     return {"frontier_id":route["id"],"yaw":yaw,"steps":1,
                             "reason":"Advance one verified step toward the observed frontier."}
+    # New locally supported treads remain available, but cannot starve
+    # other reachable entrances merely because the robot has never walked
+    # on every already-mapped paving stone.
+    for yaw,row in sorted(request.get("observed_elevation_steps",{}).items(),key=lambda item:abs(int(item[0]))):
+        if elevation_frontier(row) and steps.get(yaw,0)>0:
+            return {"yaw":int(yaw),"steps":1,
+                    "reason":"Observe a new supported stair or ramp tread using the native forward action."}
     return None
+

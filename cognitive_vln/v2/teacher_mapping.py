@@ -213,7 +213,7 @@ return through known connected space to remaining reachable unexplored openings,
 resolve ambiguous gaps, and connect genuinely traversable regions. Newly revealed gaps are
 also targets. Do not stop merely because the last task's local region is complete.
 GLOBAL FRONTIER WORKFLOW:
-1. Choose one stable frontier ID. Prefer uninspected/well-supported openings, stairs,
+1. Choose one stable frontier ID. Prefer uninspected/high-information supported openings, stairs,
    and nearby informative boundaries over repeated inspection of the same wall.
    F1/F2 are present-image labels only; the ID, floor_id and history persist.
 2. Use navigation_targets and known_frontier_routes: choose navigate_to:<the
@@ -230,6 +230,10 @@ GLOBAL FRONTIER WORKFLOW:
 4. Distinguish observed portals/staircases, occluded interior gaps, solid physical
    barriers, and sensor dropout in reason using short factual language. An enclosed
    subwidth unknown cell is not a navigable doorway, but remains unknown evidence.
+   A contradictory_passage is a measured floor/obstacle conflict near another
+   observed component: inspect from a different offered safe approach, never
+   declare it free or try to cross its occupied seam. Small height variations
+   on already connected ground are not a new staircase or mapping objective.
    GPT cannot delete, close, relabel or certify a frontier. If a remote layer has
    no known route, do not assume connection or teleport; investigate a genuine
    intervening opening. Disconnected visited locations remain a global blocker.
@@ -489,3 +493,4 @@ class MappingTeacher(Teacher):
         finally:
             summary["seconds"]=perf_counter()-start
             append_jsonl(self.ledger,summary)
+

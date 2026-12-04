@@ -69,7 +69,7 @@ class MissingGroundEvidence:
         down = rays[:,1] < -.12*np.linalg.norm(rays,axis=1)
         if not down.any():
             return
-        rays, anchor = rays[down], anchor[down]
+        rays, anchor, u, v = rays[down], anchor[down], u[down], v[down]
         t = (anchor[:,1] - origin[1])/rays[:,1]
         projected = origin + rays*t[:,None]
         separation = np.linalg.norm(projected[:,[0,2]]-anchor[:,[0,2]],axis=1)
@@ -79,7 +79,7 @@ class MissingGroundEvidence:
         keep = (t>.10)&(distance<min(self.max_depth,MAX_CONTOUR_RANGE_M))&(separation<=CONTOUR_WIDTH_M)
         if not keep.any():
             return
-        projected, anchor = projected[keep], anchor[keep]
+        projected, anchor, u, v = projected[keep], anchor[keep], u[keep], v[keep]
         # Keep the measured side explicitly: it may have fallen between the
         # ordinary subsampled RGB-D integration rays. A valid floor return
         # always overrides a no-return projection in that same height/cell.
@@ -87,9 +87,36 @@ class MissingGroundEvidence:
                                                  np.rint(anchor[:,1]/.05))).astype(int),axis=0)
         for x,z,h in anchor_keys:
             self.ground_anchors[(x,z)].add(float(h)*.05)
-        keys = np.column_stack((np.floor(projected[:,[0,2]]/self.cell),
-                                np.rint(projected[:,1]/.05))).astype(int)
-        keys, counts = np.unique(keys,axis=0,return_counts=True)
+        # Each pair of adjacent coherent missing pixels traces a short,
+        # measured contour segment. Requiring two samples INSIDE the same
+        # grid cell leaves holes at shallow angles and distant contours.
+        # Rasterize only local segments with compatible real ground anchors,
+        # never connect unrelated rays across an unseen portal.
+        indices = np.full(depth.shape, -1, dtype=np.int32)
+        indices[v,u] = np.arange(len(u))
+        samples = [projected]
+        for dv,du in ((0,1),(1,0),(1,1),(1,-1)):
+            vv,uu=v+dv,u+du
+            inside=(vv>=0)&(vv<depth.shape[0])&(uu>=0)&(uu<depth.shape[1])
+            i=np.flatnonzero(inside)
+            j=indices[vv[i],uu[i]]
+            found=j>=0
+            i,j=i[found],j[found]
+            if not len(i):
+                continue
+            gap=np.linalg.norm(projected[i]-projected[j],axis=1)
+            ground_gap=np.linalg.norm(anchor[i]-anchor[j],axis=1)
+            good=(gap<=min(.20,2*self.cell))&(ground_gap<=min(.25,2.5*self.cell))&(
+                np.abs(anchor[i,1]-anchor[j,1])<=.075)
+            i,j=i[good],j[good]
+            # Two actual neighbouring rays support each end as well as the
+            # interval; isolated pixels alone do not qualify.
+            samples.extend([projected[i],projected[j],
+                            (projected[i]+projected[j])*.5,(projected[i]+projected[j])*.5])
+        sample_points=np.concatenate(samples)
+        keys=np.column_stack((np.floor(sample_points[:,[0,2]]/self.cell),
+                              np.rint(sample_points[:,1]/.05))).astype(int)
+        keys,counts=np.unique(keys,axis=0,return_counts=True)
         for x,z,h in keys[counts>=2]:
             self.contour[(x,z)].add(float(h)*.05)
 
@@ -198,3 +225,4 @@ class MissingGroundEvidence:
                 continue
             result[i] = True
         return result
+
