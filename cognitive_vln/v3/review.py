@@ -127,7 +127,7 @@ def validate_review(row,data,traces,allowed_refs=None):
     return row
 
 
-def map_image(data, path):
+def map_image(data, path, *, region_colors=False):
     """Render separate real evidence layers. Never flatten overlapping levels."""
     panels=[]
     nodes=data["geometry"]["nodes"]
@@ -135,6 +135,14 @@ def map_image(data, path):
         f=Floor.load(record); scale=max(2,min(12,1100//max(f.nav.shape)))
         rgb=np.full((*f.nav.shape,3),[224,227,232],dtype=np.uint8)
         rgb[f.nav]=[66,174,139];rgb[f.blocked]=[55,59,67]
+        if region_colors:
+            palette=[(126,181,224),(166,206,153),(231,183,109),(196,150,212),
+                     (115,204,198),(228,145,145),(188,188,115),(155,171,215)]
+            for i,(rid,r) in enumerate(sorted(data["semantic"]["regions"].items())):
+                if r.get("floor")!=f.id: continue
+                for cell in r.get("cells",[]):
+                    if f.contains(tuple(cell)):
+                        rgb[tuple(cell)]=palette[i%len(palette)]
         body=Image.fromarray(rgb.transpose(1,0,2)).resize((f.nav.shape[0]*scale,f.nav.shape[1]*scale),Image.Resampling.NEAREST)
         canvas=Image.new("RGB",(max(body.width,290),body.height+32),"#e0e3e8")
         canvas.paste(body,(0,32));draw=ImageDraw.Draw(canvas)

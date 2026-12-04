@@ -67,6 +67,22 @@ $SIM -m cognitive_vln.cli evaluate --map "$NEW_MAP" --output artifacts/isolation
 
 将 `--navigation-policy extended` 指定到合规的当前 schema 7 地图，即可恢复原先的 MiniLM、SCAN、实时增量感知和视觉决策。下一步先比较两张冻结地图，再逐项改区域/地标/高层图，不将新模块重新引入本轮因果比较。
 
+### 区域原子化独立消融
+
+保留原 schema 7 冻结地图，新增只修改区域的实验入口，不重新执行采集、检测、实例融合或物体 GPT 复核。先利用原始采集位置将真实图像绑定到已有几何节点；优先选择空间分散的站点和建图中 GPT 的临时房间提示（提示本身不是事实）。GPT 可保留/重新标注一个几何区域，也可依据实际视图提出多个独立功能区域及边界证据。程序根据引用的站点在父区域的**已验证通行格点及连通边**上做多源测地划分，不改变占据图、坐标、物理边、物体观测或接近点。每个子区域必须连通、保留至少一个真实节点，所有子区域无重叠且完整覆盖父区域；共享锚点、跨父区域或无连通依据的提议拒绝，原区域保留，不强制切分或假定存在门。区域边界仍为观测锚点推得的语义边界，不是官方墙线。重算区域成员、拓扑连接及关联路径证据，记录父区域、子区域、边界证据、拒绝原因和输入地图哈希。
+
+```bash
+# NEW_MAP 指向原始冻结 map.json；使用原始 capture（必须含 RGB、frames、teacher traces）
+$SIM -m cognitive_vln.cli refine-regions --map "$NEW_MAP" --output artifacts/region_atomic_9B
+# 对历史单层地图，评测明确使用兼容开关；当前完整新版地图不需要该开关。
+$SIM -m cognitive_vln.cli evaluate --map artifacts/region_atomic_9B/map.json \
+  --output artifacts/region_atomic_9B/eval --weights models/Qwen3.5-9B \
+  --navigation-policy map_only --allow-legacy-flat-map --modes full compact
+```
+
+发现原采集位置无法访问时可用 `--capture /path/to/original/capture` 指定移动后的原文件；帧清单和教师日志哈希必须一致。默认完整建图流程不变，先验证该独立区域消融再决定是否合入主建图流程。
+
+
 冻结地图使用 schema 7：净空分水岭式区域划分、自适应跨视角实例融合、原子化语义（短房间类别、可见特征、物体类别及按需属性）、运行时动态组合路径证据。取消独立 GPT 自由文本语义记忆；已有 schema 5/6 冻结图需重新复核生成新版地图。在可选的 extended 策略下，任务相关实时感知启用，按位移/视角低频运行 YOLOE，持续检测完整指令检索出的所有相关物体，不因已有同类实例停止。使用实际 RGB-D 三维支持与冻结地图、任务内已发现实例去重；不同位置的新实例保留独立 ID，优先关联已有可达接近点，否则仅在已验证可通行地面且可安全连入现有图时新增临时接近节点与双向边。冻结地图不变。YOLOE PF 词表有限；需要指定开放文本目标时，可配置已部署的 `live_semantics.text_prompt_weights`。详见上述协议。
 
 在 extended 策略下，运行时 **Qwen 只进行多模态候选字母 raw-logit argmax（含 STOP），不再生成指令解析、任务进度或任何文本**。独立的 CPU 文本编码器 [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2)（约 22.7M 参数、384 维）预编码冻结地图中的类别、别名、属性、已验证接近位置，以及 YOLOE-PF 实际词表。每条原始指令仅初始化一次短语向量检索，使用余弦相似度和完整名称匹配，按位置、候选路线及历史选择有限地图证据；最后匹配到的地标只作为原有候选检索的软目的地提示，不是解析得到的真实终点，更不是 STOP 条件。编码器同时匹配 YOLOE 现场检测标签，结合真实 RGB-D 与既有或经验证新增的可达接近点保留单次未确认观测；语义相似不是实例身份或属性证据。地图和词表都不含目标时仍保留完整指令和视觉，不保证触发补检；无匹配时不强行构造查询。脚本会下载固定版本的 MiniLM 权重，不需要额外安装 sentence-transformers。模型缺失时明确报错，不会回退到 Qwen 文本生成。

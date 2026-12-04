@@ -7,7 +7,7 @@ from .io import read_json
 from .v2 import build, manual, reference_audit
 from .v2.range_observations import EVIDENCE_PROTOCOL
 from .v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL
-from .v3 import evaluate, map as review
+from .v3 import evaluate, map as review, region_refine
 
 CONFIG = "configs/main.json"
 
@@ -57,13 +57,13 @@ def map_scene(argv):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(prog="cognitive-vln", description=__doc__)
-    parser.add_argument("command", choices=["map", "evaluate", "reference-audit"],
-                        help="map: complete GPT mapping; evaluate: frozen-map navigation; reference-audit: independent post-freeze GT audit")
+    parser.add_argument("command", choices=["map", "evaluate", "reference-audit", "refine-regions"],
+                        help="map: complete GPT mapping; evaluate: frozen-map navigation; reference-audit: independent post-freeze GT audit; refine-regions: region-only map ablation")
     if not argv or argv[0] in ("-h","--help"):
         parser.print_help()
         return
     command = parser.parse_args(argv[:1]).command
-    return {"map":map_scene,"evaluate":evaluate.main,"reference-audit":reference_audit.main}[command](argv[1:])
+    return {"map":map_scene,"evaluate":evaluate.main,"reference-audit":reference_audit.main,"refine-regions":region_refine.main}[command](argv[1:])
 
 
 if __name__ == "__main__":
