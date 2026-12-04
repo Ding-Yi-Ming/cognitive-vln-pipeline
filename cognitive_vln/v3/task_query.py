@@ -131,7 +131,7 @@ def retrieve(planner, queries):
                 row["reference_objects"]=sorted(related,key=lambda x:x["xz_distance_m"])[:3]
                 rows.append(row)
             rows.sort(key=lambda r:({"attribute_and_region_match":0, "category_only":1, "category_family_hint":2}.get(r["match"],3),
-                r.get("detector_tier")=="candidate" and r["status"] not in {"confirmed","corrected","gpt_observed"},r["entity"]))
+                r["status"]=="uncertain" or (r.get("detector_tier")=="candidate" and r["status"] not in {"confirmed","corrected","gpt_observed"}),r["entity"]))
         result.append({"query":target,"matches":rows[:6]})
     return result
 

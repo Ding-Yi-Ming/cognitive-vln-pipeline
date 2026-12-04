@@ -87,26 +87,26 @@ bash scripts/download_models.sh --detector-only
 cognitive-vln rebuild-map --capture /path/to/old_run/capture --output /path/to/yoloe26_run
 ```
 
-`rebuild-map` 复用 capture 内的原配置、RGB-D/雷达、实走路径和危险标注，仅从当前配置（或 `--config`）替换物体检测权重、词表和离线检测分辨率；仍需通过原几何验证及 GPT 最终复核。原冻结地图可继续做历史对照。默认 replay-objects 复用冻结地图的原词表、校验原模型；显式使用 --current-vocabulary 可对当前固定词表和融合策略进行物品层重跑。区域分割算法和 9B 打分/STOP 策略保持不变。
+`rebuild-map` 复用 capture 内的原配置、RGB-D/雷达、实走路径和危险标注，仅从当前配置（或 `--config`）替换物体检测权重、词表和离线检测分辨率；仍需通过原几何验证及 GPT 最终复核。原冻结地图可继续做历史对照。当前物品层实验默认使用 replay-objects 的 SAM 3.1 + Core 37 类固定词库与 GPT 定向审核。仅显式选择 --detector-backend yoloe 且不传 --current-vocabulary 时，才复用冻结地图的原词表、校验原 YOLO 模型进行历史分辨率消融。区域分割算法和 9B 打分/STOP 策略保持不变。
 
 离线物体检测默认使用 `mapping.detector_rgb_resolution=648` 与 `mapping.detector_imgsz=648`。仅在原采集位姿重新渲染真实高分辨率 RGB，保留原 224 RGB、256 深度、FOV、轨迹和危险检测；不把旧图插值冒充新细节。Ultralytics 可按模型 stride 自动调整实际推理尺寸。
 
 只比较物体检测分辨率时，无需重新采集、运行 GPT 或修改区域划分。使用已有冻结地图的词表和模型校验：
 
 ```bash
-cognitive-vln replay-objects --map /path/to/baseline/map.json --capture /path/to/original/capture --output /path/to/yoloe648
+cognitive-vln replay-objects --detector-backend yoloe --map /path/to/baseline/map.json --capture /path/to/original/capture --output /path/to/yoloe648
 ```
 
 输出包含 `map.json`、`comparison.json`、逐帧 `detections.jsonl` 和高分辨率图像供人工核验。保留此前 GPT 确认实体，替换未复核检测，重新绑定物体相关证据，不代表新实体已通过 GPT 验证。必须具有原场景、navmesh、深度和采集清单。
 
 
-### SAM 3.1 物品分割对照（可选）
+### SAM 3.1 物品分割（当前实验默认）
 
-使用 `--detector-backend sam31 --current-vocabulary --vocabulary-tier core` 在同一地图、同一采集上重跑物品层；也可用 `full` 对照完整词库。默认建图仍为 YOLOE-26s。独立安装环境、申请权重与运行命令见 [SAM 3.1 实验](docs/mapping.md#sam-31-物品层独立对照实验)。
+当前实验使用 `replay-objects` 默认 SAM 3.1、Core 37 类、0.50 阈值、40 cm 同类实例合并与定向 GPT 复核；也可用 `--vocabulary-tier full` 对照完整词库。该路径不启动 YOLO。历史完整 `map/rebuild-map` 建图入口尚未迁移 SAM，不能用于 SAM-only 对照。独立安装环境、申请权重与运行命令见 [SAM 3.1 实验](docs/mapping.md#sam-31-物品层独立对照实验)。
 
 ### 稀疏高层地标与局部接近点
 
-新冻结图记录 `source.landmark_hierarchy_protocol=region_landmark_local_approaches_v1`。GPT 最终复核根据实际观察区分 `global_landmark`（少量稳定、具有空间定位价值的物体）和 `local_object`（其他物体；未确认默认局部）。类别开放，不使用家具白名单。每个重要地标最多选一个代表性接近点；每个区域保留代表点，并保留拓扑关键点、区域跨界边两端、楼梯配对锚点和原有 1.25m 图距离覆盖约束。原始几何及物体接近点不删减。每个有接近点的局部物体关联一个已有的粗导航代理节点，这不是物体到达位置。
+新冻结图记录 `source.landmark_hierarchy_protocol=region_landmark_local_approaches_v1`。固定词库的当前地图自动记录 `source.core_landmark_policy=core_vocabulary_reliable_landmarks_v1`：核心 37 类物品在可靠多视角定位或 GPT 确认后成为 `global_landmark`；有高风险标记的物品需先通过 GPT 复核，其他物品保留为 `local_object`。完整物品词库不删除，区域命名仍由 GPT 开放标注。历史混合标注地图保留原有角色逻辑。每个重要地标最多选一个代表性接近点；每个区域保留代表点，并保留拓扑关键点、区域跨界边两端、楼梯配对锚点和原有 1.25m 图距离覆盖约束。原始几何及物体接近点不删减。每个有接近点的局部物体关联一个已有的粗导航代理节点，这不是物体到达位置。
 
 仅在新协议图的默认 map_only 评测中，非代表性物体接近点在当前机器人到该点的已验证最短路不超过 2.3m 时才进入候选及局部证据；可在 evidence.local_object_activation_m 调整。远处指令明确提到的物体只通过粗导航代理提示其所属区域，不作为到达证据。高层路径不附带远处局部物体事件。原始图及旧地图评测兼容，不重新启用 MiniLM、SCAN 或实时语义模块；9B 原始 logits、STOP 和底层安全条件保持不变。
 

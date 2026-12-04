@@ -11,6 +11,8 @@ new semantic equivalence or an automatic second inference pass.
 # No room categories (kitchen, bathroom, bedroom, etc.): GPT owns regions.
 # sink/toilet/stove/shower denote physical fixtures, not rooms or area types.
 # Keep visually useful chair/table/stool subtypes; avoid structural surfaces.
+# Include every R2R-CE training top-30 family: sign, vase and flower are
+# additionally selected even though they may be small or movable.
 # Pool table is explicitly retained as a distinctive large navigation landmark
 # despite its lower aggregate frequency. No held-out instructions used.
 CORE_LANDMARK_FAMILIES = (
@@ -42,6 +44,9 @@ CORE_LANDMARK_FAMILIES = (
     ("washing machine", ("washing machine",)),
     ("piano", ("piano",)),
     ("pool table", ("pool table",)),
+    ("sign", ("sign",)),
+    ("vase", ("vase",)),
+    ("flowers", ("flower",)),
 )
 
 CORE_OBJECTS = tuple(prompt for _, labels in CORE_LANDMARK_FAMILIES for prompt in labels)

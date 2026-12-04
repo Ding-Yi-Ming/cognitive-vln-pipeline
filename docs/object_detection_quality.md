@@ -69,12 +69,12 @@ python scripts/audit_object_vocabulary.py
 ```bash
 .sim/bin/python -m cognitive_vln.cli replay-objects \\
   --map /path/to/baseline/map.json --capture /path/to/capture \\
-  --config configs/main.json --current-vocabulary --output artifacts/official233_fusion
+  --config configs/main.json --vocabulary-tier full --skip-targeted-object-review --output artifacts/official233_fusion
 ```
 
-历史分辨率消融不传 `--current-vocabulary`，保留原地图归档词表及对应融合版本。
+历史 YOLO 分辨率消融显式传 `--detector-backend yoloe` 且不传 `--current-vocabulary`，保留归档词表及对应融合版本。
 当前重放仍保留原先已 GPT 确认的实体，不是纯 detector benchmark；
-用相同原始 detections 另做人工物体级审计时区分旧 GPT 实体和新 YOLO 实体。
+用相同原始 detections 另做人工物体级审计时区分旧 GPT 实体和新检测实体。
 报告真实物体精确率、召回率、重复实例率、类别投票正确率、候选保留率及
 SR/SPL；在多个场景中比较，不能仅用置信度、检测数量或多帧数量称准确率提高。
 

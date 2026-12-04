@@ -128,3 +128,40 @@ def test_review_role_requires_visual_confirmation():
         bad=deepcopy(review);bad["entity_updates"]["sofa"].update(navigation_role=role,status=status)
         with pytest.raises(ValueError):
             validate_review(bad,data,[])
+
+
+def test_core_vocabulary_automatically_creates_high_landmarks_not_every_object():
+    data=fixture()
+    geom=data["geometry"];objects=data["semantic"]["entities"]
+    sofa=objects["sofa"]
+    sofa.update(navigation_role="local_object",status="multi_view_detection",
+                detector_evidence={"tier":"reliable"})
+    # A confirmed non-core object may still be found locally, but cannot
+    # independently generate an important high-level navigation point.
+    objects["cup"]["navigation_role"]="global_landmark"
+    objects["unknown"].update(category="chair",status="unconfirmed_detection",
+                              detector_evidence={"tier":"candidate"})
+    objects["desk"]=deepcopy(sofa)
+    objects["desk"].update(category="desk",requires_gpt_confirmation=True)
+    objects["curtain"]=deepcopy(sofa)
+    objects["curtain"].update(category="curtain",requires_gpt_confirmation=True,status="confirmed")
+    high=decision_graph(geom["nodes"],geom["edges"],objects,
+        region_anchors={"r":["n00"]},core_landmarks=True)
+    assert objects["sofa"]["navigation_role"]=="global_landmark"
+    assert objects["sofa"]["decision_anchor"] in high["nodes"]
+    assert objects["curtain"]["decision_anchor"] in high["nodes"]
+    for eid in ("cup","unknown","desk"):
+        assert objects[eid]["navigation_role"]=="local_object"
+        assert objects[eid]["decision_anchor"] is None
+    assert_connected_graph(geom["nodes"],geom["edges"],high)
+
+
+def test_whole_map_review_cannot_modify_unselected_detector_objects():
+    data=fixture()
+    data["source"]["object_label_source"]="sam31_fixed"
+    review=dict(scene="test", region_updates={"r":{"category":"lounge","status":"confirmed",
+        "evidence_refs":["f:front"]}},entity_updates={"sofa":{"status":"confirmed",
+        "evidence_refs":["f:front"]}},new_entities={},relations=[],revisit_requests=[])
+    assert validate_review(review,data,[],allowed_entity_ids=["sofa"])==review
+    with pytest.raises(ValueError,match="selected review entities"):
+        validate_review(review,data,[],allowed_entity_ids=["cup"])

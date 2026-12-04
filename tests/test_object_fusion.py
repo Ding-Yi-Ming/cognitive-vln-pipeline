@@ -14,12 +14,12 @@ from cognitive_vln.pipeline.object_fusion import detector_status
 
 class VocabularyTests(unittest.TestCase):
     def test_fixed_landmark_tiers_partition_full_vocabulary(self):
-        self.assertEqual(len(CORE_OBJECTS), 34)
-        self.assertEqual(len(DETAIL_OBJECTS), 199)
+        self.assertEqual(len(CORE_OBJECTS), 37)
+        self.assertEqual(len(DETAIL_OBJECTS), 196)
         self.assertEqual(set(CORE_OBJECTS) | set(DETAIL_OBJECTS), set(BASE_OBJECTS))
         self.assertFalse(set(CORE_OBJECTS) & set(DETAIL_OBJECTS))
         self.assertTrue({"table","chair","sofa","bed","sink","cabinet","stool",
-                         "bar stool","coffee table","dining table"} <= set(CORE_OBJECTS))
+                         "bar stool","coffee table","dining table","sign","vase","flower"} <= set(CORE_OBJECTS))
         self.assertFalse({"floor","wall","stairs","door","kitchen","bathroom","bedroom","living room",
                           "toothbrush","facial tissue holder"} & set(CORE_OBJECTS))
         for region in ("kitchen","bathroom","bedroom","living room","shower room","dining room"):
@@ -42,6 +42,19 @@ class VocabularyTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 prompt_vocabulary(mapping,[],{})
+
+    def test_core_covers_r2r_training_top_30_families(self):
+        import csv
+        from pathlib import Path
+        from cognitive_vln.v2.landmark_tiers import CORE_LANDMARK_FAMILIES
+        with (Path(__file__).resolve().parents[1] / "docs/object_vocabulary_stats.csv").open(
+            encoding="utf-8-sig", newline=""
+        ) as f:
+            rows = sorted(csv.DictReader(f),
+                          key=lambda row: (-int(row["r2r_ce_train"]), row["canonical_prompt"]))
+        top_30 = {row["canonical_prompt"] for row in rows[:30]}
+        self.assertTrue(top_30 <= dict(CORE_LANDMARK_FAMILIES).keys())
+        self.assertEqual(dict(CORE_LANDMARK_FAMILIES)["flowers"], ("flower",))
 
     def test_core_rebuild_cli_preserves_capture_settings(self):
         import tempfile

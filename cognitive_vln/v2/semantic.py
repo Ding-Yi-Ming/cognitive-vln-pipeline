@@ -11,9 +11,11 @@ from ..pipeline.world import length, projection, vector
 from .geometry import edge_route, graph_distances
 from .stair_graph import elevation_summary
 from .object_vocabulary import object_category, mentioned_object_categories, object_family_terms
+from .landmark_tiers import CORE_OBJECTS
 
 
 LANDMARK_HIERARCHY_PROTOCOL = "region_landmark_local_approaches_v1"
+CORE_LANDMARK_POLICY = "core_vocabulary_reliable_landmarks_v1"
 LOCAL_OBJECT_ACTIVATION_M = 2.3
 
 
@@ -357,7 +359,7 @@ def route_events(nodes, edges, entities, route, path):
     return sorted(out,key=lambda row:row["s_m"])
 
 
-def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchors=None, mandatory_region_anchors=()):
+def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchors=None, mandatory_region_anchors=(), core_landmarks=False):
     # Mandatory anchors cannot be suppressed by a score or Euclidean spacing.
     # Regional gateway anchors are selected from verified graph crossings.
     cuts=articulation_points(nodes,edges)
@@ -387,13 +389,20 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
     for _,a,b in gateways.values(): important.update((a,b))
     if layered:
         important.update(n for anchors in region_anchors.values() for n in anchors if n in nodes)
-        # The teacher marks spatially useful objects, not individual approach nodes.
-        # Reuse a mandatory anchor if possible; a landmark may add at most one.
+        # Current detector maps use the ranked core vocabulary as the importance
+        # policy. Historical maps retain the teacher-selected roles.
+        # Reuse a mandatory anchor if possible; a landmark adds at most one.
         for obj in entities.values():
             targets={t["node"] for t in obj.get("targets",[]) if t["node"] in nodes}
-            eligible=(obj.get("navigation_role")=="global_landmark" and
-                      obj.get("status") in {"confirmed","corrected","gpt_observed"} and
-                      obj.get("position") is not None and bool(targets))
+            confirmed=obj.get("status") in {"confirmed","corrected","gpt_observed"}
+            if core_landmarks:
+                reliable=(obj.get("status")=="multi_view_detection" and
+                          obj.get("detector_evidence",{}).get("tier")=="reliable" and
+                          not obj.get("requires_gpt_confirmation",False))
+                semantic_eligible=(obj.get("category") in CORE_OBJECTS and (confirmed or reliable))
+            else:
+                semantic_eligible=obj.get("navigation_role")=="global_landmark" and confirmed
+            eligible=semantic_eligible and obj.get("position") is not None and bool(targets)
             obj["navigation_role"]="global_landmark" if eligible else "local_object"
             obj["decision_anchor"]=None
             obj["coarse_anchor"]=None

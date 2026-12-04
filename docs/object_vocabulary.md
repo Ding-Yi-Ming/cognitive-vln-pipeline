@@ -54,8 +54,8 @@ tissue box 使用 facial tissue holder，blinds 使用 blind；咖啡研磨机�
 
 ### 核心与完整词表分层
 
-在不删除任何原 233 个官方类别的前提下，划分高频大型/显著地标 core 34 类、
-余下 detail 199 类、总表 full 233 类（默认）。`mapping.detector_vocabulary_tier` 可选择独立检测口径；
+在不删除任何原 233 个官方类别的前提下，划分高频大型/显著地标 core 37 类、
+余下 detail 196 类、总表 full 233 类（默认）。`mapping.detector_vocabulary_tier` 可选择独立检测口径；
 core 不是区域词表，厨房、卫生间等区域仍由 GPT 标注。详见 [核心地标排名和运行方法](core_landmarks.md)。
 当前各模式独立运行，不自动叠加两次检测，便于隔离词表规模影响。
 
@@ -162,7 +162,7 @@ python scripts/audit_object_vocabulary.py --r2r /data/train.json.gz \
 
 `rebuild-map` 复用原始采集与姿态，仅在已有位姿以原 detector RGB 设置重新检测
 和构建新图，并重新执行既有 GPT 区域与对象审核流程；不会覆盖原有冻结地图。
-`replay-objects` 默认保留归档提示词及原地图的融合版本，用于分辨率隔离实验；显式使用 `--current-vocabulary` 切换当前固定词库、融合及可靠度策略，不再是纯分辨率消融。
+`replay-objects` 默认采用 SAM 3.1、Core 37 类提示词和当前融合及可靠度策略；可指定 `--vocabulary-tier full` 比较完整 233 类。历史纯分辨率隔离实验需明确指定 `--detector-backend yoloe` 且不传 `--current-vocabulary`，以保留归档提示词与原图融合版本。
 建议在同一原始场景和 capture 上，对照物品精确率、可定位实例召回、重复实例、
 误标类别、检测时间、SR/SPL。词表较大不保证提升检测性能。
 

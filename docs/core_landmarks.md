@@ -11,8 +11,8 @@ R2R-CE 和 RxR-CE 在 [GroundingVLN (2026)](https://arxiv.org/abs/2609.18581) �
 排名 = 各物品家族在 R2R-CE、RxR 英文、REVERIE 三个训练集中的指令提及率的算术平均。
 每条指令对某家族最多计一次，但可能同时提及多个家族。统计家族历史上已把一些同义/子类词归并，
 例如 table 包含 coffee table/dining table；不能据此推断各细标签个体的出现次数或识别精度。
-按大型独立家居物体、固定设备和洁具、独立视觉参照物选择 28 个家族，实际选择 34 个官方提示词。
-画、镜子、灯、植物虽不一定大型，但指令高频、具有空间参照价值。pillow/towel/vase 等小物不进入核心层；
+按大型独立家居物体、固定设备和洁具、独立视觉参照物选择 31 个家族，实际选择 37 个官方提示词。
+画、镜子、灯、植物虽不一定大型，但指令高频、具有空间参照价值。补充 R2R-CE 训练集前 30 名中未入选的 sign、vase、flowers（官方提示词 flower），使前 30 家族全部覆盖；pillow/towel 等小物仍不进入核心层；
 pool table 虽排名较低但易成为独立大型地标，故保留。
 区域名 kitchen / bathroom / bedroom / living room 等仍由 GPT 标注，不是检测提示词。
 sink/toilet/bathtub/shower/stove 等仅指真实可见物体或物理设备，不推断房间类别。
@@ -42,25 +42,28 @@ sink/toilet/bathtub/shower/stove 等仅指真实可见物体或物理设备，�
 | 18 | desk | 2.90% | 3.70% | 2.45% | 4.85% | 3.01% | desk |
 | 20 | curtain | 0.30% | 5.30% | 1.48% | 0.77% | 2.36% | curtain |
 | 21 | stool | 1.24% | 3.38% | 1.73% | 6.62% | 2.12% | stool, bar stool |
+| 23 | vase | 0.85% | 2.94% | 2.08% | 3.85% | 1.96% | vase |
 | 24 | shower | 1.09% | 3.34% | 1.20% | 0.62% | 1.88% | shower |
 | 25 | stove | 0.78% | 2.97% | 0.90% | 1.39% | 1.55% | stove |
 | 26 | bench | 1.60% | 2.20% | 0.77% | 1.08% | 1.52% | bench |
 | 27 | refrigerator | 1.80% | 2.52% | 0.24% | 3.46% | 1.52% | refrigerator |
 | 28 | sculpture | 1.08% | 2.25% | 0.80% | 3.54% | 1.38% | sculpture |
+| 29 | flowers | 0.60% | 1.57% | 1.76% | 1.31% | 1.31% | flower |
 | 30 | washing machine | 0.68% | 1.73% | 1.50% | 0.77% | 1.30% | washing machine |
 | 31 | piano | 1.14% | 2.12% | 0.58% | 1.92% | 1.28% | piano |
+| 38 | sign | 1.33% | 0.66% | 0.32% | 2.00% | 0.77% | sign |
 | 40 | pool table | 0.97% | 1.25% | 0.08% | 3.00% | 0.76% | pool table |
 
 ## 小表命中量（不是逐指令覆盖率）
 
 | 数据集 | 入选家族指令命中计数之和 | 历史 212 家族命中计数之和 | 占比 |
 |---|---:|---:|---:|
-| R2R-CE | 10,752 | 12,232 | 87.90% |
-| RxR English | 71,033 | 81,531 | 87.12% |
-| REVERIE | 12,510 | 17,577 | 71.17% |
-| CVDN | 2,022 | 2,738 | 73.85% |
+| R2R-CE | 11,053 | 12,232 | 90.36% |
+| RxR English | 72,401 | 81,531 | 88.80% |
+| REVERIE | 12,945 | 17,577 | 73.65% |
+| CVDN | 2,115 | 2,738 | 77.25% |
 
-按类别求和可能重复计入同一条指令，也不能表示 34 个实际检测类别的图像召回。
+按类别求和可能重复计入同一条指令，也不能表示 37 个实际检测类别的图像召回。
 可用原始训练注释另跑 `scripts/audit_object_vocabulary.py --tier core --r2r ... --rxr ... --reverie ...` 获得逐指令精确或家族候选覆盖。
 完整频率排名及选词统计可复现：
 
@@ -73,18 +76,18 @@ python scripts/rank_core_landmarks.py --output /tmp/core_landmark_rank.json
 | 模式 | 实际 YOLO 提示词 | 用途 |
 |---|---:|---|
 | full（默认） | 233 | 原完整标注，保留所有识别范围 |
-| core | 34 | 优先验证高频、显著导航地标 |
-| detail | 199 | 核心外的补充类别，独立消融；不建议单独作完整地图 |
+| core | 37 | 优先验证高频、显著导航地标 |
+| detail | 196 | 核心外的补充类别，独立消融；不建议单独作完整地图 |
 
 core 和 detail 无交集，两者并集恰好等于原先 233 类，均通过官方词表白名单检查。
 在 `configs/main.json` 的 mapping 中设置 `detector_vocabulary_tier`；
-默认 full 以避免未经实验损失小物品覆盖。可在同一采集日志的 object-only replay 上使用：
+历史完整建图默认 full；当前 SAM-only 物品层重放默认 core，可显式指定 full 对照完整词表。在同一采集日志的 object-only replay 上使用：
 
 ```bash
 .sim/bin/python -m cognitive_vln.cli replay-objects \
   --map /path/to/baseline/map.json --capture /path/to/capture \
   --current-vocabulary --vocabulary-tier core \
-  --output artifacts/core34
+  --output artifacts/core37
 ```
 
 同样的命令换 `--vocabulary-tier full`，使用不同输出目录即可比较。
@@ -92,5 +95,5 @@ core 和 detail 无交集，两者并集恰好等于原先 233 类，均通过�
 replay 会保留基线中已 GPT 确认的实体；对照原始新检测日志才能公平比较检测效果。
 模式、核心/细节活跃类别及完整词库数量写入地图 source.object_prompt_reference_audit。
 暂不自动对每张图运行两次 YOLO，以免未经验证改变同帧去重、置信度及融合；
-先对照同场景 34/233 类的 precision、recall、定位实体数及推理耗时。
-区域由 GPT 负责，物体类别仍由 YOLO；无新增 GPT 调用、区域限制或融合变更。
+先对照同场景 37/233 类的 precision、recall、定位实体数及推理耗时。
+当前物品层由 SAM 识别，区域仍由 GPT 负责，物品复核仅调用有限次数 GPT；区域不作为类别的硬性约束。
