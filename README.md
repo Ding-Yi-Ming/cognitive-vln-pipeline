@@ -87,7 +87,14 @@ bash scripts/download_models.sh --detector-only
 cognitive-vln rebuild-map --capture /path/to/old_run/capture --output /path/to/yoloe26_run
 ```
 
-`rebuild-map` 复用 capture 内的原配置、RGB-D/雷达、实走路径和危险标注，仅从当前配置（或 `--config`）替换物体检测权重与词表；仍需通过原几何验证及 GPT 最终复核。原冻结地图可继续做历史对照。区域分割算法、高层拓扑节点选择规则和 9B 导航策略不在本次改动范围内，减少非物体接近点带来的高层节点膨胀。
+`rebuild-map` 复用 capture 内的原配置、RGB-D/雷达、实走路径和危险标注，仅从当前配置（或 `--config`）替换物体检测权重与词表；仍需通过原几何验证及 GPT 最终复核。原冻结地图可继续做历史对照。区域分割算法和 9B 打分/STOP 策略保持不变。
+
+
+### 稀疏高层地标与局部接近点
+
+新冻结图记录 `source.landmark_hierarchy_protocol=region_landmark_local_approaches_v1`。GPT 最终复核根据实际观察区分 `global_landmark`（少量稳定、具有空间定位价值的物体）和 `local_object`（其他物体；未确认默认局部）。类别开放，不使用家具白名单。每个重要地标最多选一个代表性接近点；每个区域保留代表点，并保留拓扑关键点、区域跨界边两端、楼梯配对锚点和原有 1.25m 图距离覆盖约束。原始几何及物体接近点不删减。每个有接近点的局部物体关联一个已有的粗导航代理节点，这不是物体到达位置。
+
+仅在新协议图的默认 map_only 评测中，非代表性物体接近点在当前机器人到该点的已验证最短路不超过 2.3m 时才进入候选及局部证据；可在 evidence.local_object_activation_m 调整。远处指令明确提到的物体只通过粗导航代理提示其所属区域，不作为到达证据。高层路径不附带远处局部物体事件。原始图及旧地图评测兼容，不重新启用 MiniLM、SCAN 或实时语义模块；9B 原始 logits、STOP 和底层安全条件保持不变。
 
 
 `evaluate --navigation-policy map_only` 为默认策略。保留所有新版离线建图功能和地图数据，不改写冻结图；导航阶段恢复历史关键词目标检索、候选分组、五部分文本证据、近期执行历史及 Qwen 原始 logit argmax。关闭 MiniLM、SCAN、实时 YOLOE 语义叠加及新版视觉决策（仍使用实际 RGB-D 做底层安全避障）。当前三维路线执行和安全校验保留，因而这不是对历史运行时代码逐字节回退。不存在硬编码任务完成、STOP 掩码或参考路径辅助决策。

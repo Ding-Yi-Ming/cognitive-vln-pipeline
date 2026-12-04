@@ -309,8 +309,8 @@ def refine_regions(data, review, selected=None, index=None):
         raise RuntimeError("region refinement changed entity catalogue")
     for eid,obj in result["semantic"]["entities"].items():
         original=data["semantic"]["entities"][eid]
-        if {k:v for k,v in obj.items() if k not in {"region","connections"}} != {
-                k:v for k,v in original.items() if k not in {"region","connections"}}:
+        if {k:v for k,v in obj.items() if k not in {"region","connections","decision_anchor","coarse_anchor"}} != {
+                k:v for k,v in original.items() if k not in {"region","connections","decision_anchor","coarse_anchor"}}:
             raise RuntimeError("region refinement changed object evidence or approach positions")
     # Same floor evidence and physical graph are contractual invariants.
     assert result["floor_maps"]==data["floor_maps"]

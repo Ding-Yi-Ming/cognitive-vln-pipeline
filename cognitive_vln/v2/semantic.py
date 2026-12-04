@@ -13,6 +13,10 @@ from .stair_graph import elevation_summary
 from .object_vocabulary import object_category
 
 
+LANDMARK_HIERARCHY_PROTOCOL = "region_landmark_local_approaches_v1"
+LOCAL_OBJECT_ACTIVATION_M = 2.3
+
+
 ALIASES = {
     "sofa": {"sofa","couch","settee","loveseat"},
     "bed": {"bed","bedstead"},
@@ -335,7 +339,7 @@ def route_events(nodes, edges, entities, route, path):
     return sorted(out,key=lambda row:row["s_m"])
 
 
-def decision_graph(nodes, edges, entities, events_builder=None):
+def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchors=None):
     # Mandatory anchors cannot be suppressed by a score or Euclidean spacing.
     # Regional gateway anchors are selected from verified graph crossings.
     cuts=articulation_points(nodes,edges)
@@ -349,8 +353,10 @@ def decision_graph(nodes, edges, entities, events_builder=None):
         if "endpoint" in row["roles"] or "portal" in row["roles"] or row.get("elevation_connections"):
             important.add(ident)
         important.update(c["to"] for c in row.get("elevation_connections",[]))
+    layered=region_anchors is not None
     for obj in entities.values():
-        important.update(t["node"] for t in obj.get("targets",[]) if t["node"] in nodes)
+        if not layered:
+            important.update(t["node"] for t in obj.get("targets",[]) if t["node"] in nodes)
         if obj.get("threshold") in nodes: important.add(obj["threshold"])
     gateways={}
     for e in edges.values():
@@ -361,6 +367,23 @@ def decision_graph(nodes, edges, entities, events_builder=None):
             value=(e["length_m"],min(a,b),max(a,b))
             if value<gateways.get(key,(float("inf"),"","")): gateways[key]=value
     for _,a,b in gateways.values(): important.update((a,b))
+    if layered:
+        important.update(n for anchors in region_anchors.values() for n in anchors if n in nodes)
+        # The teacher marks spatially useful objects, not individual approach nodes.
+        # Reuse a mandatory anchor if possible; a landmark may add at most one.
+        for obj in entities.values():
+            targets={t["node"] for t in obj.get("targets",[]) if t["node"] in nodes}
+            eligible=(obj.get("navigation_role")=="global_landmark" and
+                      obj.get("status") in {"confirmed","corrected","gpt_observed"} and
+                      obj.get("position") is not None and bool(targets))
+            obj["navigation_role"]="global_landmark" if eligible else "local_object"
+            obj["decision_anchor"]=None
+            obj["coarse_anchor"]=None
+            if eligible:
+                anchor=min(targets,key=lambda n:(n not in important,
+                    dist(obj["position"],nodes[n]["position"]),-nodes[n].get("clearance_m",0),n))
+                obj["decision_anchor"]=anchor
+                important.add(anchor)
     # Fill spatial coverage in graph distance, preserving all original low-level paths.
     remaining=set(nodes)
     while remaining:
@@ -395,6 +418,16 @@ def decision_graph(nodes, edges, entities, events_builder=None):
             if (total,owner)<(costs.get(end,float("inf")),owners.get(end,"")):
                 owners[end],costs[end],parents[end]=owner,total,ident
                 heappush(queue,(total,owner,end))
+    if layered:
+        # The multi-source graph distances cover even small objects. These are
+        # coarse travel proxies, never semantic arrival positions.
+        for obj in entities.values():
+            targets={t["node"] for t in obj.get("targets",[]) if t["node"] in owners}
+            if obj["decision_anchor"] is not None:
+                obj["coarse_anchor"]=obj["decision_anchor"]
+            elif targets:
+                nearest=min(targets,key=lambda n:(costs[n],owners[n],n))
+                obj["coarse_anchor"]=owners[nearest]
     bridges={}
     for ident,edge in sorted(edges.items()):
         a,b=edge["from"],edge["to"]

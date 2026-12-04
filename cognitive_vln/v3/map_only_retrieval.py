@@ -60,6 +60,13 @@ def local_map(planner,anchor,point,forward,compact):
     return output
 
 
+def scoped_events(planner, events):
+    if not getattr(planner,"layered_landmarks",False):
+        return events
+    return [e for e in events if "entity" not in e or e["type"]=="cross_portal" or
+            e["entity"] in planner.active_entity_ids]
+
+
 def environment(planner,anchor,point,forward,compact):
     if anchor is None:
         return {"node":None,"region":"unmapped","nearby":[],"map_visibility":[],"doors":[],"relations":[]}
@@ -76,11 +83,14 @@ def environment(planner,anchor,point,forward,compact):
             continue
         item={"id":eid,"label":obj["name"],"side":direction_to(point,forward,ground),"m":round(distance,2)}
         targets=obj["targets"]
-        approachable=any(dist(point,planner.nodes[t["node"]]["position"])<=.95 for t in targets)
+        approachable=any(dist(point,planner.nodes[t["node"]]["position"])<=.95 and
+                         (not getattr(planner,"layered_landmarks",False) or
+                          any(e==eid for e,_ in planner.decision_targets.get(t["node"],[]))) for t in targets)
         if approachable:
             close.append(dict(item,relation="near_verified_approach"))
         views=any(x["node"]==anchor for x in obj["views"])
-        if eid in associated and views:
+        if eid in associated and views and (not getattr(planner,"layered_landmarks",False) or
+                eid in planner.active_entity_ids or distance<=planner.local_object_activation_m and not targets):
             visible.append(dict(item,relation="seen_from_map_viewpoint"))
         if obj["threshold"] and dist(point,planner.nodes[obj["threshold"]]["position"])<=3.:
             doors.append(dict(item,to=[planner.regions[r]["label"] for r in obj["connections"]]))
@@ -91,6 +101,10 @@ def environment(planner,anchor,point,forward,compact):
     included={row["id"] for row in close+visible+doors}|set(current["regions"])
     relations=[]
     for rel in planner.data["semantic"]["relations"].values():
+        if getattr(planner,"layered_landmarks",False) and any(
+                k in planner.entities and k not in included and k not in planner.active_entity_ids
+                for k in (rel["subject"],rel["object"])):
+            continue
         if rel["subject"] in included or rel["object"] in included:
             names=lambda k:planner.entities.get(k,planner.regions.get(k,{})).get("name",
                       planner.regions.get(k,{}).get("label",k))
@@ -114,7 +128,7 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
         raise ValueError("unsupported evidence representation")
     compact=mode=="compact"
     terms=keywords(instruction)
-    index=Counter((e["type"],e["label"]) for r in candidates for e in r["evidence"])
+    index=Counter((e["type"],e["label"]) for r in candidates for e in scoped_events(planner,r["evidence"]))
     all_options=[]
     for option in candidates:
         row={"id":option["id"],"action":option["kind"],"goal":option["goal"]}
@@ -124,7 +138,7 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
         elif option["kind"]=="replan":
             row["meaning"]="Reject these choices and regenerate alternatives"
         else:
-            events=option["evidence"]
+            events=scoped_events(planner,option["evidence"])
             if level=="region_topology":
                 events=[e for e in events if e["type"] in {"enter_region","cross_portal","turn","elevation_transition"} or
                         bool(keywords(e["label"])&terms)]
@@ -135,6 +149,9 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
                        region=[planner.regions[r]["label"] for r in option["regions"]],
                        node_roles=dest.get("roles", []), at_destination=dest["targets"], events=events,
                        onward=option["onward"][:2] if compact else option["onward"])
+            hints=getattr(planner,"coarse_object_hints",{}).get(option["goal"])
+            if hints:
+                row["coarse_target_hints"]=hints
             if option.get("elevation"):
                 row["elevation"]=option["elevation"]
             if option.get("region_goal"):

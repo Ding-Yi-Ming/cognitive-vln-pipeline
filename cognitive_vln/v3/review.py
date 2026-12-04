@@ -19,10 +19,12 @@ SCHEMA = {
         "status":"confirmed or uncertain", "evidence_refs":["frame_id:view"]}},
     "entity_updates":{"existing_entity_id":{"status":"confirmed/corrected/rejected/uncertain",
         "category":"optional corrected category",
+        "navigation_role":"global_landmark or local_object",
         "aliases":["optional synonyms"],"attributes":{"color":"observed color","material":"observed material"},
         "evidence_refs":["frame_id:view"],
          "approach_pins":[{"kind":"foot_of_bed","pin":["frame_id:view",.5,.85]}]}},
     "new_entities":{"new_unique_id":{"category":"visible independent object noun",
+        "navigation_role":"global_landmark or local_object",
         "aliases":[],"attributes":{},"pins":[["frame_id:view",.5,.5]],
          "approach_pins":[{"kind":"front","pin":["frame_id:view",.5,.85]}]}},
     "relations":[{"subject":"existing or new ID","type":"visual relationship",
@@ -46,6 +48,10 @@ def validate_review(row,data,traces,allowed_refs=None):
                 type(x) in (int,float) and isfinite(x) and 0<=x<=1 for x in value[1:]):
             raise ValueError("invalid or unseen image pin")
     def label_fields(patch,required=False):
+        if "navigation_role" in patch and patch["navigation_role"] not in {"global_landmark","local_object"}:
+            raise ValueError("invalid navigation role")
+        if patch.get("navigation_role")=="global_landmark" and patch.get("status") in {"uncertain","rejected"}:
+            raise ValueError("unconfirmed objects cannot be global landmarks")
         if "name" in patch or "description" in patch:
             raise ValueError("object name is derived from category; use atomic attributes and aliases")
         if (required or "category" in patch) and not atom(patch.get("category")):
@@ -272,6 +278,7 @@ def prepare(data,capture,traces,dest,cfg=None):
         "entities":{eid:{"category":o["category"],"name":o["name"],"region":o["region"],
             "status":o["status"],"confidence":o["confidence"],"views":[v for v in o["evidence_refs"] if v in ref_set],
             "localized":o["position"] is not None,"approach":bool(o["targets"]),
+            "navigation_role":o.get("navigation_role","local_object"),
             "representative_views":[v for v in representative_refs(o) if v in ref_set],
             "detection_boxes":[{"view":d["frame"],"bbox_xyxy_normalized":[min(x[0] for x in poly),min(x[1] for x in poly),
                 max(x[0] for x in poly),max(x[1] for x in poly)]} for d in o.get("detections",[])

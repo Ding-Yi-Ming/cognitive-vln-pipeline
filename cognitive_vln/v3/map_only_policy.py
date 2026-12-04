@@ -25,10 +25,26 @@ def query_anchors(self, instruction):
     """Find map facts referred to by the text for granularity and candidate coverage."""
     phrase = terminal_phrase(instruction)
     regions = {rid for rid, region in self.regions.items() if shares_concept(phrase, region["category"])}
-    objects = [entity for entity in self.entities.values()
+    objects = [(eid,entity) for eid,entity in self.entities.items()
                if shares_concept(phrase, " ".join([entity["name"], *entity["aliases"]])) and entity["targets"]]
-    nodes = {t["node"] for obj in objects for t in obj["targets"]}
-    regions.update(obj["region"] for obj in objects if obj["region"])
+    if getattr(self,"layered_landmarks",False):
+        nodes=set()
+        self.coarse_object_hints={}
+        for eid,obj in objects:
+            active={t["node"] for t in obj["targets"] if any(
+                ident==eid for ident,_ in self.decision_targets.get(t["node"],[]))}
+            if active:
+                nodes.update(active)
+            elif obj.get("coarse_anchor") in self.high:
+                proxy=obj["coarse_anchor"]
+                nodes.add(proxy)
+                hint={"object":obj["name"],"region":self.regions.get(obj["region"],{}).get("label","unknown"),
+                      "meaning":"coarse travel waypoint toward object; not an object approach or arrival"}
+                if hint not in self.coarse_object_hints.setdefault(proxy,[]):
+                    self.coarse_object_hints[proxy].append(hint)
+    else:
+        nodes = {t["node"] for _,obj in objects for t in obj["targets"]}
+    regions.update(obj["region"] for _,obj in objects if obj["region"])
     if not nodes:
         nodes.update(n for rid in regions for n in self.regions[rid]["anchors"])
     return regions, nodes

@@ -17,7 +17,8 @@ from ..v2.navigation import Live, line_checked, smooth_path, cross_layer_checked
 from ..v2.coverage import pose_floor
 from ..v2.elevation import MAX_STEP_M, walked_transition
 from ..v2.stair_graph import elevation_summary
-from ..v2.semantic import describe_topology, route_points
+from ..v2.semantic import (describe_topology, route_points, LANDMARK_HIERARCHY_PROTOCOL,
+                           LOCAL_OBJECT_ACTIVATION_M)
 from .map import horizontal, nearest, project_on_path, route_evidence
 from .retrieval import decision_input
 from . import map_only_policy, map_only_retrieval
@@ -130,10 +131,32 @@ class Planner:
         for eid,e in self.entities.items():
             for target in e["targets"]:
                 self.targets.setdefault(target["node"],[]).append((eid,target["kind"]))
+        self.layered_landmarks=(policy=="map_only" and
+            data.get("source",{}).get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL)
+        self.local_object_activation_m=self.cfg.get("local_object_activation_m",LOCAL_OBJECT_ACTIVATION_M)
+        if self.layered_landmarks and (not isfinite(self.local_object_activation_m) or
+                                         self.local_object_activation_m<=0):
+            raise ValueError("local_object_activation_m must be a finite positive distance")
+        self.coarse_object_hints={}
+        self.update_target_scope({})
         self.adjoining={}
         for eid,e in self.entities.items():
             if e["threshold"]:
                 self.adjoining.setdefault(e["threshold"],[]).append(eid)
+
+    def update_target_scope(self, distances):
+        """Recompute visible approach nodes from verified travel distance each decision."""
+        if not self.layered_landmarks:
+            self.decision_targets=self.targets
+            return
+        self.decision_targets={}
+        for n,approaches in self.targets.items():
+            near=distances.get(n,float("inf"))<=self.local_object_activation_m
+            active=[(eid,kind) for eid,kind in approaches if near or
+                    self.entities[eid].get("decision_anchor")==n]
+            if active:
+                self.decision_targets[n]=active
+        self.active_entity_ids={eid for rows in self.decision_targets.values() for eid,_ in rows}
 
     def floor(self,p):
         measured=pose_floor(self.floors,p)
@@ -350,7 +373,7 @@ class Planner:
         if self.policy=="map_only":
             return {"node":n,"roles":[role for role in row["roles"] if role!="transit"],
                     "regions":row["regions"],"targets":[{"entity":e,"name":self.entities[e]["name"],"kind":k}
-                                                        for e,k in self.targets.get(n,[])]}
+                                                        for e,k in self.decision_targets.get(n,[])]}
         return {"node":n,"roles":[role for role in row["roles"] if role!="transit"],
                 "regions":row["regions"],"elevation_connections":[{k:c[k] for k in ("to","direction","height_change_m","kind")}
                     for c in row.get("elevation_connections",[])],"targets":[{"entity":e,"name":self.entities[e]["name"],"kind":k,
@@ -437,17 +460,22 @@ class Planner:
     def mapped_routes(self, p, forward, local, current, goals, objective_nodes, level):
         by_distance = sorted(goals, key=lambda n: (goals[n][0], n))
         topology = [n for n in by_distance if n in self.high]
-        landmarks = [n for n in by_distance if n in self.targets]
+        landmarks = [n for n in by_distance if n in self.decision_targets]
         matched = [n for n in by_distance if n in objective_nodes]
-        fine = by_distance if level == "fine" else []
+        fine = [n for n in by_distance if not self.layered_landmarks or
+                goals[n][0]<=self.local_object_activation_m] if level == "fine" else []
         proposals = {}
         for node in by_distance:
             distance, anchor, parents = goals[node]
             other_region = self.nodes[node]["regions"] and (
                 not current or self.nodes[node]["regions"] != self.nodes[current]["regions"])
-            gateway = level == "region_topology" and other_region
-            if node not in self.high and node not in self.targets and node not in objective_nodes and not gateway:
-                if (level != "fine" and self.cfg.get("allow_local_candidates",True)) or distance > 4.1:
+            gateway = level == "region_topology" and other_region and (
+                      not self.layered_landmarks or node in self.high)
+            if node not in self.high and node not in self.decision_targets and node not in objective_nodes and not gateway:
+                if self.layered_landmarks:
+                    if level!="fine" or distance>self.local_object_activation_m:
+                        continue
+                elif (level != "fine" and self.cfg.get("allow_local_candidates",True)) or distance > 4.1:
                     continue
             route = edge_route(self.edges, parents, node)
             # When standing at an end anchor, prefer that exact opposite end
@@ -503,13 +531,17 @@ class Planner:
         anchors = self.anchor_list(p,local)
         current = anchors[0][1] if anchors else None
         goals = {}
+        scope_distances={}
         for initial, anchor in anchors:
             costs, parents = graph_distances(self.nodes, self.edges, anchor, self.blocked)
             for n, cost in costs.items():
                 distance = initial + cost
+                if self.layered_landmarks:
+                    scope_distances[n]=min(distance,scope_distances.get(n,float("inf")))
                 minimum=.20 if self.nodes[n].get("elevation_connections") and abs(self.nodes[n]["position"][1]-p[1])>=.12 else .60
                 if minimum <= distance <= self.cfg["max_route_m"] and distance < goals.get(n, (float("inf"),))[0]:
                     goals[n] = (distance, anchor, parents)
+        self.update_target_scope(scope_distances)
         objective_regions, objective_nodes = (map_only_policy.query_anchors(self,instruction)
                                               if self.policy=="map_only" else self.query_anchors())
         aligned = [goals[n][0] for n in objective_nodes if n in goals]

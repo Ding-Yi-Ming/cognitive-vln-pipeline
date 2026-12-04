@@ -13,7 +13,7 @@ from ..pipeline.world import length, vector
 from ..v2.build import load_depth, read_traces, INSTANCE_FUSION_PROTOCOL
 from ..v2.object_vocabulary import OBJECT_PROTOCOL, object_category
 from ..v2.geometry import Floor, edge_route, graph_distances
-from ..v2.semantic import route_points, decision_graph, refresh_dimensions
+from ..v2.semantic import route_points, decision_graph, refresh_dimensions, LANDMARK_HIERARCHY_PROTOCOL
 from ..v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL, elevation_summary
 from .semantic_atoms import region_fields, atom, GENERIC
 from .annotation import partition_regions, approach_nodes, approach_fact, bind_automatic_relations
@@ -235,8 +235,15 @@ def rebuild_semantics(result, floors):
         via=[edge["from"],edge["to"]]
         edge["nearby_entity_ids"]=route_entity_ids(result,edge["path"],via)
         edge["events"]=route_evidence(result,edge["path"],via,[eid])
-    result["decision_graph"]=decision_graph(nodes,edges,entities,lambda route,points: route_evidence(
-        result,points,[edges[route[0]]["from"],*[edges[e]["to"] for e in route]],route))
+    layered=result["source"].get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL
+    def high_events(route,points):
+        events=route_evidence(result,points,[edges[route[0]]["from"],*[edges[e]["to"] for e in route]],route)
+        if layered:
+            events=[e for e in events if e["type"]=="cross_portal" or "entity" not in e or
+                    entities[e["entity"]].get("navigation_role")=="global_landmark"]
+        return events
+    result["decision_graph"]=decision_graph(nodes,edges,entities,high_events,
+        region_anchors={rid:r["anchors"] for rid,r in regions.items()} if layered else None)
     return result
 
 
@@ -256,6 +263,8 @@ def make_entity(eid, name, category, aliases, pos, refs, observer, status, sourc
 def build_automatic_evidence(old,capture,traces):
     """Generate geometry-derived region IDs and retain independent object instances."""
     result=deepcopy(old);result["schema_version"]=7
+    if old["source"].get("object_vocabulary_protocol")==OBJECT_PROTOCOL:
+        result["source"]["landmark_hierarchy_protocol"]=LANDMARK_HIERARCHY_PROTOCOL
     nodes=result["geometry"]["nodes"];floors=[Floor.load(r) for r in result["floor_maps"]]
     regions=partition_regions(floors,nodes)
     observer=Observations(result["frames"],capture,nodes,floors)
@@ -341,7 +350,7 @@ def build_geometry_evidence(auto, review, capture, traces):
             continue
         row.update(status=patch["status"],review_evidence=patch["evidence_refs"])
         if patch["status"]!="rejected":
-            for key in ("category","aliases","attributes"):
+            for key in ("category","aliases","attributes","navigation_role"):
                 if key in patch: row[key]=patch[key]
             if atomic:
                 row["category"]=object_category(row["category"])
@@ -365,6 +374,8 @@ def build_geometry_evidence(auto, review, capture, traces):
         row=make_entity(eid,category,category,aliases,pos,refs,
                         observer,"gpt_observed" if pos is not None else "view_only","gpt_review_and_sensor_depth")
         row["attributes"]=patch.get("attributes",{})
+        if "navigation_role" in patch:
+            row["navigation_role"]=patch["navigation_role"]
         row["visual_pins"]=patch["pins"]
         if "threshold" in patch:
             row["threshold"]=observer.floor_anchor(patch["threshold"],.52)
@@ -395,6 +406,9 @@ def summarize(data):
     return {"geometry_nodes":len(data["geometry"]["nodes"]),"geometry_edges":len(data["geometry"]["edges"]),
             "decision_nodes":len(data["decision_graph"]["nodes"]),"decision_edges":len(data["decision_graph"]["edges"]),
             "elevation_connectors":sum(len(n.get("elevation_connections",[])) for n in data["geometry"]["nodes"].values())//2,
+            **({"global_landmarks":sum(o.get("navigation_role")=="global_landmark" for o in objects.values()),
+                "local_objects":sum(o.get("navigation_role")=="local_object" for o in objects.values())}
+               if data["source"].get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL else {}),
             "entities":len(objects),"localized_entities":sum(obj["position"] is not None for obj in objects.values()),
             "observed_viewpoints":sum(len(obj["views"]) for obj in objects.values()),
             "approach_positions":sum(len(obj["targets"]) for obj in objects.values()),

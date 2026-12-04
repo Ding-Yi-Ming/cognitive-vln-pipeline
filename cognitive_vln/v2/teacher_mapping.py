@@ -270,6 +270,21 @@ two separate sofas both have category "sofa", one may have attributes {"shape":"
 and the other {"shape":"straight"} if actual views support that difference.
 Avoid descriptions and an exhaustive list of colors/materials. All facts must be grounded
 in the same object's visual evidence and must remain useful across future instructions.
+NAVIGATION HIERARCHY: We want a sparse high-level map for selecting a region or route,
+and detailed local evidence for final positioning only when the robot is nearby.
+For each verified or new object assign navigation_role:
+- global_landmark: a stable, visually distinctive object that genuinely helps choose a
+  region, route, or recognize a major place. Select a sparse subset across the map.
+  A bed, sofa or dining table may qualify when it has this spatial role, but these
+  are examples, not a category whitelist. Do not promote every large or repeated object.
+- local_object: all other useful objects, especially small accessories, ordinary repeated
+  items or objects of uncertain spatial importance. Retain them and their approach
+  positions; the robot will use them only within local reachable distance.
+  Unconfirmed or uncertain identities must not be global landmarks.
+Important functional regions receive their own high-level representatives automatically.
+One global landmark gets at most one representative high-level approach; other approaches
+remain available locally. Do not promote a small object just because it might be a task
+goal. Judge its role from the environment and future navigation utility, not a specific task.
 For existing objects, cite their supplied evidence. For navigation-critical objects, optionally
 provide approach_pins: up to six visibly free FLOOR pixels with precise object-relative
 kinds (front, behind, left_side, right_side, foot_of_bed, head_of_bed, inside, outside). Use only if the side or position is distinguishable in the SAME evidence view;
