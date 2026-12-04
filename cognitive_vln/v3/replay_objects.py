@@ -93,7 +93,11 @@ def main(argv=None):
     parser.add_argument("--output", required=True, help="New output directory; never overwrite capture/map")
     parser.add_argument("--current-vocabulary", action="store_true",
                         help="Use the current vocabulary and geometry-first evidence; not a resolution-only ablation")
+    parser.add_argument("--vocabulary-tier", choices=("full","core","detail"),
+                        help="Select a fixed official vocabulary (requires --current-vocabulary)")
     args = parser.parse_args(argv)
+    if args.vocabulary_tier is not None and not args.current_vocabulary:
+        parser.error("--vocabulary-tier requires --current-vocabulary")
     baseline, capture, output = Path(args.map).resolve(), Path(args.capture).resolve(), Path(args.output).resolve()
     if output == capture or capture in output.parents or output == baseline.parent or (output.exists() and any(output.iterdir())):
         raise FileExistsError("object replay requires a fresh output directory outside the capture")
@@ -119,6 +123,7 @@ def main(argv=None):
         mapping["object_evidence"] = config["mapping"].get("object_evidence", {})
         mapping["detector_expand_observed_cues"] = False
         mapping.pop("detector_classes", None)
+        mapping["detector_vocabulary_tier"] = args.vocabulary_tier or config["mapping"].get("detector_vocabulary_tier", "full")
         classes = prompt_vocabulary(mapping, [], {})
     weights = Path(mapping["detector_weights"]).resolve()
     if file_digest(weights) != old_detector["weights_sha256"]:

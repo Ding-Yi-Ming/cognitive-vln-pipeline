@@ -83,6 +83,7 @@ def rebuild_map(argv):
     parser.add_argument("--capture",required=True,help="Existing complete capture directory")
     parser.add_argument("--output",required=True,help="New experiment directory")
     parser.add_argument("--config",default=CONFIG,help="Source of detector settings only")
+    parser.add_argument("--vocabulary-tier", choices=("full","core","detail"), help="Override the configured official detector vocabulary tier")
     parser.add_argument("--no-detector",action="store_true")
     parser.add_argument("--skip-region-refinement",action="store_true",help="Use legacy clearance watershed instead of global GPT semantics for ablation")
     args=parser.parse_args(argv)
@@ -93,11 +94,15 @@ def rebuild_map(argv):
     cfg=read_json(capture/"config.json")
     detector_cfg=read_json(args.config)["mapping"]
     cfg["mapping"]["detector_weights"]=detector_cfg["detector_weights"]
-    for key in ("detector_classes","detector_expand_observed_cues","detector_rgb_resolution","detector_imgsz","object_evidence"):
+    for key in ("detector_classes","detector_vocabulary_tier","detector_expand_observed_cues","detector_rgb_resolution","detector_imgsz","object_evidence"):
         if key in detector_cfg:
             cfg["mapping"][key]=detector_cfg[key]
         else:
             cfg["mapping"].pop(key,None)
+    if args.vocabulary_tier is not None:
+        cfg["mapping"]["detector_vocabulary_tier"] = args.vocabulary_tier
+        cfg["mapping"].pop("detector_classes", None)
+    prompt_vocabulary(cfg["mapping"], [], {})
     root.mkdir(parents=True,exist_ok=True)
     effective=root/"rebuild_config.json"
     write_json(effective,cfg)
@@ -121,3 +126,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     main()
+

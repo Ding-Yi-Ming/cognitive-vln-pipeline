@@ -2,6 +2,8 @@
 import re
 from collections import Counter
 
+from .landmark_tiers import CORE_OBJECTS
+
 from .official_object_terms import (PREFERRED_LABELS, FINE_OBJECT_PARENTS, FINE_SYNONYMS,
                                     OFFICIAL_LABEL_SOURCES, SOURCE_URLS, SOURCE_BLOBS,
                                     ADDITIONAL_OFFICIAL_OBJECTS, OFFICIAL_SYNONYMS, OFFICIAL_FAMILY_HINTS)
@@ -85,6 +87,12 @@ OFFICIAL_OBJECTS = frozenset(c for c, sources in OFFICIAL_LABEL_SOURCES.items()
 BASE_OBJECTS = tuple(c for c in PREVIOUS_BASE_OBJECTS if c in OFFICIAL_OBJECTS) + ADDITIONAL_OFFICIAL_OBJECTS
 if not set(BASE_OBJECTS) <= OFFICIAL_OBJECTS:
     raise ValueError("default object prompts must have an official reference source")
+# The full list and its label semantics are unchanged. Profiles partition it;
+# no automatic extra detector pass or class relabeling is introduced.
+if len(CORE_OBJECTS) != len(set(CORE_OBJECTS)) or not set(CORE_OBJECTS) <= set(BASE_OBJECTS):
+    raise ValueError("core landmarks must be unique members of the official full vocabulary")
+DETAIL_OBJECTS = tuple(c for c in BASE_OBJECTS if c not in CORE_OBJECTS)
+VOCABULARY_TIERS = {"full": BASE_OBJECTS, "core": CORE_OBJECTS, "detail": DETAIL_OBJECTS}
 VOCABULARY_REVISION = "strict_official_reference_objects_v4"
 
 # Structure, surfaces and region names are not independent navigation items.
@@ -633,7 +641,14 @@ def object_prompt_audit(classes):
     """Exact membership in the checked reference tables, not model accuracy."""
     rows = {c: list(OFFICIAL_LABEL_SOURCES.get(c, ())) for c in classes}
     yolo = sum(bool(set(src) & {"RAM", "LVIS", "COCO"}) for src in rows.values())
+    actual = set(rows)
+    tier = next((name for name, labels in VOCABULARY_TIERS.items() if actual == set(labels)), "custom")
     return {"prompt_count": len(rows), "yolo_reference_count": yolo,
+            "vocabulary_tier": tier,
+            "landmark_layers": {"core_total": len(CORE_OBJECTS), "detail_total": len(DETAIL_OBJECTS),
+                                "full_total": len(BASE_OBJECTS),
+                                "active_core": [c for c in CORE_OBJECTS if c in actual],
+                                "active_detail_count": len(actual & set(DETAIL_OBJECTS))},
             "non_official_count":len(rows)-yolo, "unindexed_labels": [c for c, src in rows.items() if not src],
             "label_sources": rows, "reference_urls": SOURCE_URLS, "reference_blobs": SOURCE_BLOBS}
 
@@ -732,7 +747,14 @@ def observed_cues(traces, frames):
 
 
 def prompt_vocabulary(mapping, traces, frames):
-    base = mapping.get("detector_classes", BASE_OBJECTS)
+    tier = mapping.get("detector_vocabulary_tier", "full")
+    if not isinstance(tier, str) or tier not in VOCABULARY_TIERS:
+        raise ValueError("mapping.detector_vocabulary_tier must be full, core or detail")
+    if tier != "full" and "detector_classes" in mapping:
+        raise ValueError("choose a vocabulary tier or detector_classes, not both")
+    if tier != "full" and str(mapping.get("detector_weights", "")).endswith("-pf.pt"):
+        raise ValueError("core/detail vocabulary tiers require a text-prompt detector")
+    base = mapping.get("detector_classes", VOCABULARY_TIERS[tier])
     if not isinstance(base, (list, tuple)) or not base:
         raise ValueError("mapping.detector_classes must be a nonempty list of object names")
     # Explicit overrides are also restricted to the verified indoor subset.
@@ -753,6 +775,8 @@ def prompt_vocabulary(mapping, traces, frames):
     expand = mapping.get("detector_expand_observed_cues", False)
     if not isinstance(expand, bool):
         raise ValueError("mapping.detector_expand_observed_cues must be a boolean")
+    if expand and tier != "full":
+        raise ValueError("core/detail vocabulary tiers must remain fixed (disable observed-cue expansion)")
     if expand:
         extras = Counter(c for label in observed_cues(traces, frames)
                          if (c := object_category(label)) in OFFICIAL_OBJECTS)

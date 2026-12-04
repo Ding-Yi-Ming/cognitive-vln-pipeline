@@ -31,6 +31,7 @@
     "min_depth_fraction": 0.15,
     "detector_weights": "models/yoloe-26s-seg.pt",
     "detector_expand_observed_cues": false,
+    "detector_vocabulary_tier": "full",
     "detector_rgb_resolution": 648,
     "detector_imgsz": 648,
     "object_evidence": {
@@ -165,3 +166,4 @@
     "detector_weights": "models/yoloe-11s-seg-pf.pt"
   }
 }
+

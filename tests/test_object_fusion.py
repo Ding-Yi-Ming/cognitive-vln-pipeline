@@ -7,11 +7,66 @@ from cognitive_vln.v2.object_vocabulary import (
     COARSE_BASE_OBJECTS, mentioned_object_categories, object_category, filter_detections,
     object_category_relation, object_prompt_audit, prompt_vocabulary,
     PREVIOUS_BASE_OBJECTS, detector_prompt_candidates, OFFICIAL_OBJECTS,
+    CORE_OBJECTS, DETAIL_OBJECTS, VOCABULARY_TIERS, detector_request,
 )
 from cognitive_vln.pipeline.object_fusion import detector_status
 
 
 class VocabularyTests(unittest.TestCase):
+    def test_fixed_landmark_tiers_partition_full_vocabulary(self):
+        self.assertEqual(len(CORE_OBJECTS), 34)
+        self.assertEqual(len(DETAIL_OBJECTS), 199)
+        self.assertEqual(set(CORE_OBJECTS) | set(DETAIL_OBJECTS), set(BASE_OBJECTS))
+        self.assertFalse(set(CORE_OBJECTS) & set(DETAIL_OBJECTS))
+        self.assertTrue({"table","chair","sofa","bed","sink","cabinet","stool",
+                         "bar stool","coffee table","dining table"} <= set(CORE_OBJECTS))
+        self.assertFalse({"floor","wall","stairs","door","kitchen","bathroom","bedroom","living room",
+                          "toothbrush","facial tissue holder"} & set(CORE_OBJECTS))
+        for region in ("kitchen","bathroom","bedroom","living room","shower room","dining room"):
+            self.assertIsNone(object_category(region))
+            self.assertNotIn(region, BASE_OBJECTS)
+        for tier, labels in VOCABULARY_TIERS.items():
+            prompts = prompt_vocabulary({"detector_vocabulary_tier":tier}, [], {})
+            self.assertEqual(prompts, list(labels))
+            self.assertEqual(detector_request("image.png","yoloe-26s-seg.pt",prompts)["classes"],list(labels))
+            audit = object_prompt_audit(prompts)
+            self.assertEqual(audit["vocabulary_tier"],tier)
+            self.assertEqual(audit["non_official_count"],0)
+        self.assertEqual(prompt_vocabulary({},[],{}),list(BASE_OBJECTS))
+        for mapping in (
+            {"detector_vocabulary_tier":"unknown"},
+            {"detector_vocabulary_tier":[]},
+            {"detector_vocabulary_tier":"core","detector_classes":["chair"]},
+            {"detector_vocabulary_tier":"core","detector_expand_observed_cues":True},
+            {"detector_vocabulary_tier":"detail","detector_weights":"yoloe-11s-seg-pf.pt"},
+        ):
+            with self.assertRaises(ValueError):
+                prompt_vocabulary(mapping,[],{})
+
+    def test_core_rebuild_cli_preserves_capture_settings(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from cognitive_vln import cli
+        from cognitive_vln.io import read_json, write_json
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            capture = root / "capture"
+            capture.mkdir()
+            config = read_json("configs/main.json")
+            config["mapping"]["cell_m"] = .17
+            write_json(capture / "config.json",config)
+            out = root / "core"
+            with patch.object(cli.build,"main") as build, patch.object(cli.review,"main") as review:
+                cli.main(["rebuild-map","--capture",str(capture),"--output",str(out),"--vocabulary-tier","core"])
+            self.assertEqual(read_json(capture/"config.json"),config)
+            effective = read_json(out/"rebuild_config.json")
+            self.assertEqual(effective["mapping"]["cell_m"],.17)
+            self.assertEqual(effective["mapping"]["detector_vocabulary_tier"],"core")
+            self.assertEqual(prompt_vocabulary(effective["mapping"],[],{}),list(CORE_OBJECTS))
+            build.assert_called_once()
+            review.assert_called_once()
+
     def test_all_previous_language_forms(self):
         self.assertEqual(len(LEGACY_BASE_OBJECTS), 212)
         self.assertEqual(len(COARSE_BASE_OBJECTS), 187)
