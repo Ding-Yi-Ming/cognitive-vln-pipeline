@@ -20,9 +20,9 @@ SCHEMA = {
     "entity_updates":{"existing_entity_id":{"status":"confirmed/corrected/rejected/uncertain",
         "category":"optional corrected category",
         "aliases":["optional synonyms"],"attributes":{"color":"observed color","material":"observed material"},
-        "evidence_refs":["frame_id:view"],"threshold":["frame_id:view",.5,.85],
+        "evidence_refs":["frame_id:view"],
          "approach_pins":[{"kind":"foot_of_bed","pin":["frame_id:view",.5,.85]}]}},
-    "new_entities":{"new_unique_id":{"category":"visible object category",
+    "new_entities":{"new_unique_id":{"category":"visible independent object noun",
         "aliases":[],"attributes":{},"pins":[["frame_id:view",.5,.5]],
          "approach_pins":[{"kind":"front","pin":["frame_id:view",.5,.85]}]}},
     "relations":[{"subject":"existing or new ID","type":"visual relationship",
@@ -260,7 +260,7 @@ def prepare(data,capture,traces,dest,cfg=None):
         images.append(save_jpeg(sheet,dest/f"views-{offset//8:03}.jpg"))
     ref_set=set(selected)
     context={"scene":data["source"]["scene"],"output_schema_example":SCHEMA,
-        "note":"Review every region with a supplied view. Output structured facts only. Geometry, region partitions, positions and connectivity already exist. Never infer hidden objects or claim semantic completeness. Pins are normalized in the individual selected view.",
+        "note":"Build compact, reusable atomic evidence for a small on-device model. Review every region with a supplied view. Object entries are proposals: confirm/correct/reject only with visible evidence; add only missed independent objects. Keep structure, surfaces and connections out of the object layer. Geometry already exists. Pins are normalized in the individual selected view.",
         "map_legend":"green=traversable, dark=blocked, gray=not confirmed traversable; purple rings mark measured height transitions; orange rings and UP/DN labels pair walked lower/upper anchors",
         "sensor_exploration_audit":data.get("exploration_audit") or {},
         "paired_elevation_anchors":[{k:c[k] for k in ("lower_node","upper_node","height_change_m")}

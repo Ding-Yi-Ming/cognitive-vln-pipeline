@@ -121,7 +121,7 @@ class TextEncoder:
 
 class Detector:
     def __init__(self, weights):
-        from ultralytics import YOLOE
+        from ultralytics import YOLOE, __version__ as ultralytics_version
 
         path = Path(weights).resolve()
         if not path.is_file():
@@ -129,13 +129,18 @@ class Detector:
         self.model = YOLOE(str(path))
         self.prompt_free = path.name.endswith("-pf.pt")
         self.classes = None
-        self.meta = {"weights_sha256": file_digest(path), "prompt_free": self.prompt_free}
+        self.meta = {"weights": str(path), "weights_sha256": file_digest(path),
+                     "ultralytics": ultralytics_version, "prompt_free": self.prompt_free}
         if self.prompt_free:
             names = self.model.names
             self.meta["vocabulary"] = sorted(set(names.values() if isinstance(names, dict) else names))
 
     def infer(self, request):
         classes = request.get("classes")
+        if not self.prompt_free:
+            if not isinstance(classes, list) or not classes or any(
+                    not isinstance(c, str) or not c.strip() for c in classes):
+                raise ValueError("text-prompt YOLOE requires explicit nonempty classes")
         if classes and not self.prompt_free and classes != self.classes:
             self.model.set_classes(classes, self.model.get_text_pe(classes))
             self.classes = classes

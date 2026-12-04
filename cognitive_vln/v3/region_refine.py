@@ -20,6 +20,13 @@ from .semantic_atoms import GENERIC, region_fields
 PROTOCOL = "evidence_anchored_atomic_regions_v1"
 BOUNDARIES = {"doorway", "open_function_transition", "hallway_transition", "observed_spatial_separation"}
 PROMPT = """Refine ONLY the spatial regions of a frozen indoor sensor map.
+The map will be reused by a small on-device navigation model without GPT. Your objective
+is compact, accurate atomic places that make future language-guided waypoint selection easy,
+not detailed captions or more labels. A kitchen region already expresses its room identity:
+do not encode its walls, floor materials, carpet, door or surrounding room as separate region
+names. Use physical connections for structure and independent objects for landmarks.
+Each distinct room/functional zone should have one short conventional category supported by
+actual views; preserve different physical rooms even when their category is identical.
 The existing geometric basins are proposals, not room identities. Each atomic region is a
 spatially coherent room or explicitly distinguishable functional area, not one object or
 one camera viewpoint. Distinguish bedrooms, bathrooms, kitchens, dining areas, halls,

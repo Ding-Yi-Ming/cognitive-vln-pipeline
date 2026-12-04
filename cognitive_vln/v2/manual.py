@@ -9,6 +9,7 @@ from .range_observations import EVIDENCE_PROTOCOL, make_fusion, capture_clouds, 
 from .frontier import (FrontierHistory, frontier_routes, automatic_global_choice, known_routes,
                        navigation_targets, route_points, next_route_angle)
 from .hazards import apply_marks, detector_marks, replay_detector_marks
+from .object_vocabulary import HAZARD_CLASSES
 from ..worker import ModelWorker
 from .teacher_mapping import MAPPING_PROMPT, MappingTeacher, validate_action
 from ..pipeline.teacher import TeacherError
@@ -128,7 +129,10 @@ class Recorder:
                 sig=tuple(round(float(v)/.75) for v in pose)+(int(round(self.camera_yaw(camera)/30))%12,)
                 if sig in self.detector_views: continue
                 try:
-                    result=self.detector.call({"image":str(self.root/item["rgb"]),"imgsz":480})
+                    request={"image":str(self.root/item["rgb"]),"imgsz":480}
+                    if not self.detector.meta.get("prompt_free", True):
+                        request["classes"]=list(HAZARD_CLASSES)
+                    result=self.detector.call(request)
                     self.detector_views.add(sig)
                     frame.setdefault("boundary_detector_signatures",[]).append(list(sig))
                     marks.extend(detector_marks(result,name))

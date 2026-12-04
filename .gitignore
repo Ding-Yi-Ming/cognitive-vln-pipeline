@@ -14,3 +14,5 @@ __pycache__/
 /build/
 /dist/
 *.whl
+/mobileclip2_b.ts
+/mobileclip2_b.ts.partial

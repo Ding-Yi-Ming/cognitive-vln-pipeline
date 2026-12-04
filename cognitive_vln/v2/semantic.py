@@ -10,6 +10,7 @@ from ..habitat import direction, signed_turn
 from ..pipeline.world import length, projection, vector
 from .geometry import edge_route, graph_distances
 from .stair_graph import elevation_summary
+from .object_vocabulary import object_category
 
 
 ALIASES = {
@@ -55,7 +56,7 @@ def normalize_region(label):
     return label
 
 
-def bind(nodes, edges, frames, traces, detected, *, advanced=True):
+def bind(nodes, edges, frames, traces, detected, *, advanced=True, atomic_objects=False):
     for node in nodes.values():
         node.update(roles=["transit"], regions=[], entities=[], evidence_refs=[])
     rooms, entities, relations = {}, {}, {}
@@ -63,12 +64,14 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True):
     view_to_entities = defaultdict(list)
 
     for ident, obj in detected.items():
+        if atomic_objects and object_category(obj["category"]) is None:
+            continue
         metric = obj["position"]
         anchor = nearest(nodes, metric, 2.) if metric is not None else None
         view_anchors = sorted({node for v in obj["views"] if (node := nearest(
             nodes,frames[v.split(":")[0]]["pose"]["position"], .80))})
         eid = f"e{len(entities):05}"
-        category = obj["category"]
+        category = object_category(obj["category"]) if atomic_objects else obj["category"]
         row = {"category":category,"aliases":[],"position":metric,"anchor":anchor,
                "view_anchors":view_anchors,"evidence_refs":sorted(obj["views"]),
                "source":"yoloe_depth" if metric is not None else "yoloe_view_only",
@@ -111,6 +114,10 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True):
                         view_labels.append((f"{captured}:front",labels))
                 for ref, labels in view_labels:
                     for text in labels:
+                        if atomic_objects:
+                            text = object_category(text)
+                            if text is None:
+                                continue
                         matches = [e for e in view_to_entities[ref] if relevance(text,entities[e]["category"]) and
                                    (concepts(text) & concepts(entities[e]["category"]) & ALIASES.keys() or
                                     text.casefold()==entities[e]["category"].casefold())]

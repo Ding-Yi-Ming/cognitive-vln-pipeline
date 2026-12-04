@@ -3,8 +3,9 @@ import argparse
 from pathlib import Path
 import sys
 
-from .io import read_json
+from .io import file_digest, read_json, write_json
 from .v2 import build, manual, reference_audit
+from .v2.object_vocabulary import OBJECT_PROTOCOL, prompt_vocabulary
 from .v2.range_observations import EVIDENCE_PROTOCOL
 from .v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL
 from .v3 import evaluate, map as review, region_refine
@@ -40,7 +41,16 @@ def map_scene(argv):
                         (["--no-detector"] if args.no_detector else []))
     def compatible(path):
         source=read_json(path).get("source",{})
-        return (source.get("instance_fusion_protocol")==build.INSTANCE_FUSION_PROTOCOL
+        expected_classes=prompt_vocabulary(cfg["mapping"],build.read_traces(capture/"teacher_trajectories.jsonl"),
+                                           {r["id"]:r for r in read_json(capture/"frames.json")})
+        detector=source.get("object_detector")
+        weights=Path(cfg["mapping"]["detector_weights"]).resolve()
+        detector_match=(detector is None if args.no_detector else
+                        detector is not None and Path(detector.get("weights","")).resolve()==weights
+                        and (not weights.is_file() or detector.get("weights_sha256")==file_digest(weights)))
+        return (source.get("object_vocabulary_protocol")==OBJECT_PROTOCOL
+                and source.get("object_candidate_classes")==expected_classes and detector_match
+                and source.get("instance_fusion_protocol")==build.INSTANCE_FUSION_PROTOCOL
                 and source.get("mapping_evidence_protocol")==EVIDENCE_PROTOCOL
                 and source.get("elevation_connector_protocol")==ELEVATION_CONNECTOR_PROTOCOL)
     if (geometry/"map.json").exists() and not compatible(geometry/"map.json"):
@@ -54,16 +64,44 @@ def map_scene(argv):
     review.main(["--map",str(geometry/"map.json"),"--config",args.config,"--output",str(final)])
 
 
+
+def rebuild_map(argv):
+    """Re-run offline detection and final review without new robot movement."""
+    parser=argparse.ArgumentParser(description=rebuild_map.__doc__)
+    parser.add_argument("--capture",required=True,help="Existing complete capture directory")
+    parser.add_argument("--output",required=True,help="New experiment directory")
+    parser.add_argument("--config",default=CONFIG,help="Source of detector settings only")
+    parser.add_argument("--no-detector",action="store_true")
+    args=parser.parse_args(argv)
+    root=Path(args.output).resolve()
+    capture=Path(args.capture).resolve()
+    if root==capture or capture in root.parents or (root.exists() and any(root.iterdir())):
+        raise FileExistsError("rebuild requires a fresh output directory outside the capture")
+    cfg=read_json(capture/"config.json")
+    detector_cfg=read_json(args.config)["mapping"]
+    cfg["mapping"]["detector_weights"]=detector_cfg["detector_weights"]
+    if "detector_classes" in detector_cfg:
+        cfg["mapping"]["detector_classes"]=detector_cfg["detector_classes"]
+    else:
+        cfg["mapping"].pop("detector_classes",None)
+    root.mkdir(parents=True,exist_ok=True)
+    effective=root/"rebuild_config.json"
+    write_json(effective,cfg)
+    build.main(["--config",str(effective),"--capture",str(capture),"--output",str(root/"geometry")]+
+               (["--no-detector"] if args.no_detector else []))
+    review.main(["--config",str(effective),"--map",str(root/"geometry"/"map.json"),"--output",str(root/"map")])
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(prog="cognitive-vln", description=__doc__)
-    parser.add_argument("command", choices=["map", "evaluate", "reference-audit", "refine-regions"],
-                        help="map: complete GPT mapping; evaluate: frozen-map navigation; reference-audit: independent post-freeze GT audit; refine-regions: region-only map ablation")
+    parser.add_argument("command", choices=["map", "rebuild-map", "evaluate", "reference-audit", "refine-regions"],
+                        help="map: complete GPT mapping; rebuild-map: offline capture replay; evaluate: frozen-map navigation; reference-audit: independent post-freeze GT audit; refine-regions: region-only map ablation")
     if not argv or argv[0] in ("-h","--help"):
         parser.print_help()
         return
     command = parser.parse_args(argv[:1]).command
-    return {"map":map_scene,"evaluate":evaluate.main,"reference-audit":reference_audit.main,"refine-regions":region_refine.main}[command](argv[1:])
+    return {"map":map_scene,"rebuild-map":rebuild_map,"evaluate":evaluate.main,"reference-audit":reference_audit.main,"refine-regions":region_refine.main}[command](argv[1:])
 
 
 if __name__ == "__main__":

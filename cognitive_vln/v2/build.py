@@ -9,7 +9,7 @@ from time import perf_counter
 import numpy as np
 from scipy.spatial import cKDTree
 
-from ..io import file_digest, read_json, relpath, write_json
+from ..io import append_jsonl, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
 from ..pipeline.world import World
 from ..worker import ModelWorker
@@ -20,6 +20,8 @@ from .hazards import apply_marks, replay_detector_marks
 from .coverage import assert_connected_graph, assess, completion_status, validate_task_traces
 from .task_selection import next_random_task
 from .semantic import bind, decision_graph
+from .object_vocabulary import (OBJECT_PROTOCOL, prompt_vocabulary, detector_request,
+                                filter_detections)
 
 INSTANCE_FUSION_PROTOCOL = "rgbd_instance_bounds_multiview_v1"
 
@@ -141,14 +143,18 @@ def build(args,cfg):
         fusion=make_fusion(cfg)
         semantic=World(meta["scene"],mapping,cfg["sensors"])
         detector=None
+        classes=prompt_vocabulary(mapping,traces,frames)
+        detector_meta=None
         if not args.no_detector:
             detector=stack.enter_context(ModelWorker(cfg["student"]["model_python"],"detector",
                                                      mapping["detector_weights"],root/"detector.log"))
+            detector_meta=detector.meta
         # All acquired images are eligible for detection, primarily at novel pose/direction.
         # This is cheap detector work, not GPT image tokens. Keep evidence from small objects.
         seen_views=set()
         detector_refs=[]
         errors=[]
+        excluded_labels=Counter()
         for index,(ident,frame) in enumerate(frames.items()):
             pose=frame["pose"]["position"]
             fusion.visit(pose)
@@ -160,8 +166,16 @@ def build(args,cfg):
                     round(float(v)/.08) for v in camera["rotation_xyzw"])
                 if detector and signature not in seen_views:
                     try:
-                        response=detector.call({"image":str(relpath(capture,record["rgb"]))})
-                        semantic.detect(response,f"{ident}:{view}",depth,record["camera"],None)
+                        response=detector.call(detector_request(
+                            relpath(capture,record["rgb"]),mapping["detector_weights"],classes))
+                        active, excluded=filter_detections(response,
+                            None if detector.meta.get("prompt_free") else classes)
+                        excluded_labels.update(str(r.get("category")) for r in excluded)
+                        if excluded:
+                            # Preserve raw detections for audit without publishing them as entities.
+                            append_jsonl(root/"excluded_detections.jsonl",
+                                         {"view":f"{ident}:{view}","detections":excluded})
+                        semantic.detect(active,f"{ident}:{view}",depth,record["camera"],None)
                         detector_refs.append(f"{ident}:{view}")
                         seen_views.add(signature)
                     except (RuntimeError,ValueError,OSError,TimeoutError) as error:
@@ -170,6 +184,8 @@ def build(args,cfg):
             replay_detector_marks(fusion,frame,load_depth,capture)
             if (index+1)%50==0:
                 print(f"Integrated {index+1}/{len(frames)} RGB-D/range poses",flush=True)
+        if detector is not None and errors and not detector_refs:
+            raise RuntimeError("all object detector requests failed; inspect detector.log and install/download YOLOE text assets")
         for trace in traces:
             for decision in trace["decisions"]:
                 apply_marks(fusion,frames,decision,load_depth,capture)
@@ -187,19 +203,22 @@ def build(args,cfg):
         nodes,edges=geometry(floors,traces)
         if not nodes:
             raise ValueError("observations yielded no clearance-checked traversable cells")
-        rooms,entities,relations=bind(nodes,edges,frames,traces,semantic.entities,advanced=True)
+        rooms,entities,relations=bind(nodes,edges,frames,traces,semantic.entities,advanced=True,atomic_objects=True)
         high=decision_graph(nodes,edges,entities)
         audit=topology_audit(floors,nodes,edges)
         assert_connected_graph(nodes,edges,high)
         connectors=connector_catalog(nodes)
         validation["verified_elevation_connectors"]=len(connectors)
         write_json(root/"exploration_audit.json",validation)
-        meta={**meta,"instance_fusion_protocol":INSTANCE_FUSION_PROTOCOL,"elevation_connector_protocol":ELEVATION_CONNECTOR_PROTOCOL,"mapping_start_xyz":traces[0]["steps"][0]["position"],"frames_sha256":file_digest(capture/"frames.json"),
+        meta={**meta,"instance_fusion_protocol":INSTANCE_FUSION_PROTOCOL,"object_vocabulary_protocol":OBJECT_PROTOCOL,
+              "object_detector":detector_meta,"object_candidate_classes":classes,
+              "object_prompt_classes":classes if detector_meta and not detector_meta.get("prompt_free") else [],"elevation_connector_protocol":ELEVATION_CONNECTOR_PROTOCOL,"mapping_start_xyz":traces[0]["steps"][0]["position"],"frames_sha256":file_digest(capture/"frames.json"),
               "teacher_trace_sha256":file_digest(capture/"teacher_trajectories.jsonl")}
         out={"schema_version":2,"source":meta,"capture_root":str(capture),
              "floor_maps":[f.dictionary() for f in floors],"geometry":{"nodes":nodes,"edges":edges,"elevation_connectors":connectors},
              "decision_graph":high,"semantic":{"regions":rooms,"entities":entities,"relations":relations},
-             "frames":frames,"semantic_observation_audit":{"detector_refs":detector_refs,"acquired_views":sum(len(f["views"]) for f in frames.values()),"detector_errors":errors,"semantic_complete":False},"settings":{"cell_m":fusion.cell,"robot_clearance_m":fusion.safety,
+             "frames":frames,"semantic_observation_audit":{"detector_refs":detector_refs,"acquired_views":sum(len(f["views"]) for f in frames.values()),"detector_errors":errors,"excluded_detector_categories":dict(excluded_labels),
+             "object_prompt_count":len(meta["object_prompt_classes"]),"semantic_complete":False},"settings":{"cell_m":fusion.cell,"robot_clearance_m":fusion.safety,
                                          "regular_spacing_m":.85,"narrow_spacing_m":.55,"geometry_mode":mode},
              "exploration_audit":validation,"hazard_observations":hazard_observations}
         write_json(root/"map.json",out)

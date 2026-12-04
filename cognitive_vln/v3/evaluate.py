@@ -224,7 +224,7 @@ def main(argv=None):
         sim=stack.enter_context(Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=cfg["sensors"]))
         detector=None
         if args.navigation_policy=="extended" and cfg.get("live_semantics",{}).get("enabled",True):
-            weights=cfg.get("live_semantics",{}).get("text_prompt_weights") or cfg["mapping"].get("detector_weights")
+            weights=cfg.get("live_semantics",{}).get("text_prompt_weights") or cfg.get("live_semantics",{}).get("detector_weights") or cfg["mapping"].get("detector_weights")
             try:
                 if weights and Path(weights).is_file():
                     detector=stack.enter_context(ModelWorker(cfg["student"]["model_python"],"detector",weights,root/"live-detector.log"))

@@ -11,6 +11,7 @@ from ..habitat import camera_points, direction, signed_turn
 from ..io import file_digest, read_json, relpath, write_json
 from ..pipeline.world import length, vector
 from ..v2.build import load_depth, read_traces, INSTANCE_FUSION_PROTOCOL
+from ..v2.object_vocabulary import OBJECT_PROTOCOL, object_category
 from ..v2.geometry import Floor, edge_route, graph_distances
 from ..v2.semantic import route_points, decision_graph, refresh_dimensions
 from ..v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL, elevation_summary
@@ -253,7 +254,7 @@ def make_entity(eid, name, category, aliases, pos, refs, observer, status, sourc
 
 
 def build_automatic_evidence(old,capture,traces):
-    """Generate complete geometry-derived region IDs and retain all detector instances."""
+    """Generate geometry-derived region IDs and retain independent object instances."""
     result=deepcopy(old);result["schema_version"]=7
     nodes=result["geometry"]["nodes"];floors=[Floor.load(r) for r in result["floor_maps"]]
     regions=partition_regions(floors,nodes)
@@ -281,7 +282,10 @@ def build_automatic_evidence(old,capture,traces):
             r.update(**region_fields(category,list(features)),status="visual_label_provisional",
                      source="geometry_and_online_gpt_cue")
     entities={}
+    atomic=old["source"].get("object_vocabulary_protocol")==OBJECT_PROTOCOL
     for eid,obj in old["semantic"]["entities"].items():
+        if atomic and object_category(obj["category"]) is None:
+            continue
         if not atom(obj["category"]) and obj.get("source","").startswith("codex"):
             continue
         name=obj["category"]
@@ -325,12 +329,23 @@ def build_geometry_evidence(auto, review, capture, traces):
     for rid,patch in review["region_updates"].items():
         regions[rid].update(**region_fields(patch["category"],patch.get("features",[])),status=patch["status"],
                            label_evidence=patch["evidence_refs"],source="geometry_and_gpt_review")
+    atomic=result["source"].get("object_vocabulary_protocol")==OBJECT_PROTOCOL
+    excluded={}
     for eid,patch in review["entity_updates"].items():
         row=entities[eid]
+        category=patch.get("category",row["category"])
+        if atomic and (patch["status"]=="rejected" or object_category(category) is None):
+            excluded[eid]={"category":category,"reason":
+                           "gpt_rejected" if patch["status"]=="rejected" else "non_object_review_correction"}
+            del entities[eid]
+            continue
         row.update(status=patch["status"],review_evidence=patch["evidence_refs"])
         if patch["status"]!="rejected":
             for key in ("category","aliases","attributes"):
                 if key in patch: row[key]=patch[key]
+            if atomic:
+                row["category"]=object_category(row["category"])
+                row["aliases"]=[a for a in row["aliases"] if object_category(a)]
             row["name"]=row["category"]
             row["semantic_source"]="gpt_review"
         if "threshold" in patch:
@@ -340,9 +355,14 @@ def build_geometry_evidence(auto, review, capture, traces):
         if patch["status"]!="rejected":
             bind_approach_pins(row,patch,observer,result["geometry"]["edges"])
     for eid,patch in review["new_entities"].items():
+        if atomic and object_category(patch["category"]) is None:
+            excluded[eid]={"category":patch["category"],"reason":"non_object_review_addition"}
+            continue
         refs=[mark[0] for mark in patch["pins"]]
         pos=best_position([p for mark in patch["pins"] if (p:=observer.project(mark)) is not None])
-        row=make_entity(eid,patch["category"],patch["category"],patch.get("aliases",[]),pos,refs,
+        category=object_category(patch["category"]) if atomic else patch["category"]
+        aliases=[a for a in patch.get("aliases",[]) if not atomic or object_category(a)]
+        row=make_entity(eid,category,category,aliases,pos,refs,
                         observer,"gpt_observed" if pos is not None else "view_only","gpt_review_and_sensor_depth")
         row["attributes"]=patch.get("attributes",{})
         row["visual_pins"]=patch["pins"]
@@ -356,11 +376,14 @@ def build_geometry_evidence(auto, review, capture, traces):
         entities[eid]=row
     rebuild_semantics(result,floors)
     for index,row in enumerate(review.get("relations",[])):
+        if any(x not in regions and x not in entities for x in (row["subject"],row["object"])): continue
         if any(entities.get(x,{}).get("status")=="rejected" for x in (row["subject"],row["object"])): continue
         result["semantic"]["relations"][f"visual:{index}"]={**row,"status":"gpt_visual_relation","edges":[]}
     result["semantic_observation_audit"]={**result.get("semantic_observation_audit",{}),
         "semantic_complete":False,"reviewed_regions":len(review["region_updates"]),
-        "reviewed_entities":len(review["entity_updates"]),"gpt_added_entities":len(review["new_entities"]),
+        "reviewed_entities":len(review["entity_updates"]),
+        "gpt_added_entities":sum(eid in entities for eid in review["new_entities"]),
+        "excluded_review_entities":excluded,
         "retained_unconfirmed":sum(o["status"] not in {"confirmed","corrected","gpt_observed","rejected"} for o in entities.values()),
         "feature_based_regions":sum(r["category"] in GENERIC and bool(r.get("features")) for r in regions.values()),
         "regions_without_visual_evidence":sum(not r["evidence_refs"] for r in regions.values())}

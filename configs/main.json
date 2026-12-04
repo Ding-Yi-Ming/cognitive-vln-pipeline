@@ -29,7 +29,7 @@
     "node_spacing_m": 0.85,
     "max_background_fraction": 0.6,
     "min_depth_fraction": 0.15,
-    "detector_weights": "models/yoloe-11s-seg-pf.pt",
+    "detector_weights": "models/yoloe-26s-seg.pt",
     "safety_margin_m": 0.0,
     "geometry_mode": "sensor_connected",
     "capture_panoramic": true,
@@ -137,6 +137,7 @@
     "imgsz": 640,
     "min_label_similarity": 0.82,
     "instance_merge_m": 0.15,
-    "text_prompt_weights": null
+    "text_prompt_weights": null,
+    "detector_weights": "models/yoloe-11s-seg-pf.pt"
   }
 }

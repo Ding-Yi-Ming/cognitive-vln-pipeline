@@ -71,6 +71,25 @@ python -m cognitive_vln.v2.ros_slam --base-frame "$BASE_FRAME" \
 
 ## 9B 地图隔离实验（当前默认）
 
+
+### 物体级语义建图（YOLOE-26s）
+
+- 采集 GPT、最终 GPT 复核共享明确的语义标注契约：地图为后续很小的端侧模型服务，区域、几何连接、独立物体和区分属性各司其职；新进入/观察时从真实图像发现类别，不依赖当前任务目标；拒绝同一实例的重复标签，保持不同实例和适当的小物体。程序端类别过滤只作为防止冗余写入的保护。
+- 离线物体检测默认 `models/yoloe-26s-seg.pt`，使用 Text Prompt 而不是原来 4,585 类的 PF 模式。基础室内物体词表与真实采集视图上已有 GPT cues/survey_cues/room_features 合并去重，**不读取评测指令或官方房间标签**；可用 `mapping.detector_classes` 调整基础词表。未知物体仍可通过最终 GPT 复核的真实图像补充，不保证全部检测。
+- 只将独立物体（包括小物体）投影、融合并绑定接近位置。场景、墙、地板、门、楼梯、玻璃隔断、地毯/材质/颜色等不再作为独立物体写入新地图；仍保留原始采集、区域属性、几何连接和危险区域处理。未确认物体仍标记不确定。新图记录权重 SHA256、Ultralytics 版本、实际词表与过滤审计；最终 GPT 的非物体补充也不能进入物体层。
+- 采集时玻璃/水域使用单独的危险类别提示，沿用原传感器验证和安全阈值。复用已有 capture 时直接回放原有危险标注，不重新改变几何采集。extended 导航仍使用原 PF 权重，默认 map_only 不加载它。
+- 现有 `ultralytics==8.4.28` 已支持 26s。先更新模型环境依赖、下载官方带校验的实例分割权重和 MobileCLIP2 文本编码器：
+
+```bash
+.model/bin/python -m pip install -r requirements-model.txt
+bash scripts/download_models.sh --detector-only
+# 用原有完整采集重建，不覆盖已有地图，不重新执行采集任务：
+cognitive-vln rebuild-map --capture /path/to/old_run/capture --output /path/to/yoloe26_run
+```
+
+`rebuild-map` 复用 capture 内的原配置、RGB-D/雷达、实走路径和危险标注，仅从当前配置（或 `--config`）替换物体检测权重与词表；仍需通过原几何验证及 GPT 最终复核。原冻结地图可继续做历史对照。区域分割算法、高层拓扑节点选择规则和 9B 导航策略不在本次改动范围内，减少非物体接近点带来的高层节点膨胀。
+
+
 `evaluate --navigation-policy map_only` 为默认策略。保留所有新版离线建图功能和地图数据，不改写冻结图；导航阶段恢复历史关键词目标检索、候选分组、五部分文本证据、近期执行历史及 Qwen 原始 logit argmax。关闭 MiniLM、SCAN、实时 YOLOE 语义叠加及新版视觉决策（仍使用实际 RGB-D 做底层安全避障）。当前三维路线执行和安全校验保留，因而这不是对历史运行时代码逐字节回退。不存在硬编码任务完成、STOP 掩码或参考路径辅助决策。
 
 使用同一 9B 权重、两种证据形式、地图中的原始划分和相同评测配置分别对比历史 schema 3 和日志中的 schema 7 冻结地图。历史单层图没有现行楼梯锚点协议，只能明确加 `--allow-legacy-flat-map` 使用，且仍须满足 GPT 复核、参考无关、传感器连通和原始传感器配置约束。请使用原环境中可访问的 capture_root（含 split.json/config.json）。输出目录独立，protocol.json、summary.json、episode 日志记录 navigation_policy；不得混用历史结果。

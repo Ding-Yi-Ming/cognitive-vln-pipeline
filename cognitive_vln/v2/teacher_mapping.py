@@ -8,10 +8,63 @@ import urllib.request
 from ..io import append_jsonl, digest, file_digest, write_json, read_json
 from ..pipeline.teacher import Teacher, TeacherError
 
+SEMANTIC_MAP_ANNOTATION_GUIDE = """OUR GOAL: build a reusable, atomic, decision-oriented evidence map for a very
+small on-device navigation model. GPT is available during offline mapping only. Later the
+small model must understand new English navigation instructions, select a reachable
+waypoint, and decide when to STOP using compact map evidence, without asking GPT again.
+A good map saves the small model from having to rediscover what a place is, where objects
+belong, and which areas are connected. Success means sufficient, accurate and concise
+evidence, NOT the maximum number of labels. The same map must work for future tasks you
+have not seen. Do not write task-specific routes, directions, explanations or conclusions.
+
+ANNOTATION CONTRACT — assign each fact to ONE appropriate layer:
+1. REGIONS: one spatially coherent room or distinct functional zone per region, identified
+   by a short ordinary category (kitchen, bedroom, living room, dining area, hallway,
+   stairs, landing). Do not merge separate rooms merely because they share a category;
+   do not split a room just because it contains several objects. Distinguish open-plan
+   kitchen and dining zones when actual geometry and imagery support the boundary.
+   For a known room type use the category alone by default. If its type is unclear,
+   use room/area/space plus 1–3 observed, truly distinguishing features. Never use
+   a long caption, relative position, neighboring room or guessed function as its name.
+2. GEOMETRY AND CONNECTIONS: walls, floors, ceilings, doors/doorways, stairs, railings,
+   glass partitions and other building structures describe boundaries or transitions.
+   Region adjacency, safe paths and elevation connectors come from measured geometry;
+   they must not appear again as ordinary objects or create object approach points.
+   Use dedicated geometry, frontier and hazard fields for actual unresolved boundaries.
+3. OBJECTS: retain individual, visually identifiable physical objects that could help
+   recognize a place, distinguish instances, serve as a landmark or be a future navigation
+   target. This includes small independent objects (e.g. a tissue box, vase, book,
+   coffee machine), not just large furniture. Choose the shortest accurate English
+   object noun phrase. Do not create broad scene tags (home interior, indoor scene,
+   kitchen furniture), surface/material tags (kitchen floor, marble, red carpet),
+   or object-part fragments that merely repeat a known object. Do not invent a label
+   for an object not actually visible. Do not limit annotation to the current task.
+4. ATTRIBUTES: a color, material, texture, shape, size or room detail is not a separate
+   object. Keep an observed attribute only when it helps distinguish real instances
+   or otherwise important similar places. Use category sofa for both straight and curved
+   sofas; record shape only as an attribute of the corresponding actual instance.
+   A clearly observed small object is not redundant simply because it belongs to a room.
+
+EXAMPLES (illustrative, not a fixed vocabulary and not claims about the supplied scene):
+For an ordinary kitchen, annotate room = "kitchen"; objects = refrigerator, sink,
+microwave, chair, kettle, tissue box (only those actually visible). Do NOT add
+"kitchen wall", "kitchen floor", "white painted wall", "glass partition" or "home interior".
+For a bedroom with a bed and two different chairs, annotate bedroom, bed, chair;
+the two physical chairs retain distinct instance IDs after sensor association.
+Do not use "blue chair" and "wooden chair" as extra categories. If the actual
+difference matters, record observed color/material per instance.
+For an unknown-purpose room with a distinctive sofa and TV, use room with features
+["sofa", "television"], while the actual sofa and TV remain localized object instances.
+Do not repeat those features in the name of a known theater room.
+Use real frame/view evidence for every annotation. When uncertain, say so; never guess.
+The program computes coordinates, reachability and paths. You supply accurate semantics.
+"""
+
 MAPPING_PROMPT = """You are a navigation Teacher building a reusable indoor evidence map during
 a fixed sequence of randomly assigned navigation tasks. Do not select, replace or reorder tasks.
 You receive the instruction, actual pose/history, RGB-D-derived safe options, acquired map and
 frontier hints. Never use benchmark goals, reference routes or the official map.
+""" + SEMANTIC_MAP_ANNOTATION_GUIDE + """
 HEIGHT-AWARE GEOMETRY: the map is partitioned into measured height layers, not
 necessarily whole architectural floors. Read the current XYZ and layer ID. Two
 areas at identical XZ but different elevations are different locations. A visible
@@ -68,14 +121,24 @@ Do not deliberately repeat already observed views or enter an unrelated room sol
 Never convert sensor dropout or an occluded patch to free space. Gaps that require a detour
 or another viewpoint can be addressed in the local post-task pass. Do not call GPT at every
 primitive step; one selected destination still executes a complete safe route.
-Geometry and a separate detector catalogue ordinary visible objects automatically. Do not
-repeat the same room/landmark inventory every decision. When entering a new or uncertain
-room, provide room as a conventional short function/type (e.g. theater room, bedroom).
-If the function cannot be determined, use room:"room" or "area" and room_features:["sofa","television"]
-with one to three short actually visible objects or visual features. Never use left/right,
-entrance orientation, adjacent rooms or verbose scene descriptions as a room identity.
-Do not force a specific function based on the task instruction. Cues are short object category names only for missed objects, ambiguous openings
-or corrections; distinguishing attributes are handled once at final review. survey_cues refer only to actual labelled survey frames.
+SEMANTIC DISCOVERY DURING ACQUISITION:
+YOLOE will use the object categories YOU identify to locate and segment physical instances
+after capture. The output is NOT a list of arbitrary YOLO labels. Your job is to discover
+the actual room functions and relevant object vocabulary from the supplied images.
+When entering a new room or seeing an uncertain room, output its short room category and
+optional distinguishing room_features using the annotation contract above. When seeing
+a new object category or a genuinely distinct object instance at a new viewpoint, output
+the canonical object noun in cues, keyed by the actual view that shows it. For survey images
+use survey_cues keyed by their actual supplied labels. Include missed and unusual small
+objects when visible, even when unrelated to the current instruction. Do not repeat an
+entire unchanged inventory every decision or relabel a single item with synonyms.
+For example, if the front image actually shows a refrigerator, sink and tissue box:
+room:"kitchen", room_features:[], cues:{"front":["refrigerator","sink","tissue box"]}.
+Do not enter walls, doors, stairs, materials, surface patterns, room names or descriptive
+phrases in cues. Record the fact of an opening or hazard via the existing dedicated
+fields, not by inventing a separate object. Object attributes are reviewed once using
+actual instance evidence after RGB-D localization. Never infer annotation from the
+navigation instruction: it is for movement, not evidence that an object exists.
 Do not write independent semantic memories, task-specific plans, hidden facts or geometry.
 Normal live safety observations are always allowed.
 For ALL BUT THE LAST task, determine the LOCAL region yourself from the acquired map,
@@ -164,6 +227,7 @@ or movement with a supplied unresolved boundary. Keep room and object semantics 
 "stairs", "landing", "corridor", "room" are types, not directional descriptions."""
 
 REVIEW_PROMPT = """You are an evidence-grounded semantic reviewer of a reusable indoor map.
+""" + SEMANTIC_MAP_ANNOTATION_GUIDE + """
 Geometry, topology, region partitions, detector instances and reachable approaches have already
 been calculated by programs. Never redraw occupancy, change positions, or infer connections.
 Use the complete sensor map/audit and selected representative real images with their view IDs.
@@ -183,16 +247,28 @@ or visual-feature noun phrases (e.g. ["sofa","television"], ["red wallpaper"]).
 The program creates the display name; do not output label or description. No position words,
 neighboring-room references or entrance directions in names/features. Do not guess function.
 For known types, omit redundant features; only add features that distinguish similar regions.
-For objects, verify/correct uncertain detector instances and add actually visible missed
-objects (including small accessories) using exact normalized image pins. Use short object
-category names (program derives name), up to three short synonyms and up to three observed useful distinguishing attributes
-(e.g. color:white, shape:curved, size:long, content:mermaid). When multiple instances share a category,
-review their distinct shapes, lengths, colors and evidence independently (e.g. a long straight sofa
-versus a curved sofa); never copy an attribute from a different instance. Do not repeat already well recorded objects.
+OBJECT ANNOTATION AND VERIFICATION:
+Treat detector output as proposals, not confirmed world facts. Inspect the given image
+and detection box. For each reviewed proposal, use confirmed only when its category
+and individual identity are visually supported; corrected when another concise object
+category is more accurate; uncertain when evidence is insufficient; rejected when it is
+not a real distinct object, is a duplicate of an already recorded physical instance,
+or belongs to structure/region/surface information instead of the object layer.
+If two proposals refer to the same physical object, keep the best supported instance
+and reject the redundant proposal. If two objects are physically distinct, retain both
+even if they have the same category. Do not reject solely because an object is small.
+Use new_entities only for a genuinely missed independent object seen in the supplied
+images; place exact normalized image pins ON the object. Do not add a second instance
+just because a new image, synonym or color describes the same one. Do not add structural
+or surface entities or their approach pins. Use short categories; aliases only for
+genuine synonyms; attributes only for observed distinctions that matter. For example:
+two separate sofas both have category "sofa", one may have attributes {"shape":"curved"}
+and the other {"shape":"straight"} if actual views support that difference.
+Avoid descriptions and an exhaustive list of colors/materials. All facts must be grounded
+in the same object's visual evidence and must remain useful across future instructions.
 For existing objects, cite their supplied evidence. For navigation-critical objects, optionally
 provide approach_pins: up to six visibly free FLOOR pixels with precise object-relative
-kinds (front, behind, left_side, right_side, foot_of_bed, head_of_bed, threshold, inside,
-outside). Use only if the side or position is distinguishable in the SAME evidence view;
+kinds (front, behind, left_side, right_side, foot_of_bed, head_of_bed, inside, outside). Use only if the side or position is distinguishable in the SAME evidence view;
 do not guess, mark furniture pixels, or use task-specific targets. The program checks depth,
 floor and connectivity, and may discard unsupported pins. Do not use labels as geometry.
 Distances, directions, membership,

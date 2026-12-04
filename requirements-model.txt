@@ -3,3 +3,5 @@ huggingface-hub==1.5.0
 pillow==12.2.0
 ultralytics==8.4.28
 click==8.3.1
+# Text-prompt YOLOE needs the official CLIP tokenizer; pin the verified upstream commit.
+clip @ git+https://github.com/ultralytics/CLIP.git@7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40
