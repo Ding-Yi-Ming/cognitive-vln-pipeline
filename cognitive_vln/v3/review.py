@@ -7,6 +7,7 @@ from PIL import Image, ImageDraw
 
 from ..io import relpath, write_json
 from ..v2.geometry import Floor
+from ..v2.object_vocabulary import object_category
 from ..v2.teacher_mapping import MappingTeacher, REVIEW_PROMPT
 from .semantic_atoms import atom, region_fields
 from .task_query import RELATIONS
@@ -32,6 +33,23 @@ SCHEMA = {
         "object":"existing or new ID","evidence_refs":["frame_id:view"]}],
     "revisit_requests":[{"node":"existing geometry node", "reason":"unresolved physical geometry", "evidence_refs":["frame_id:view"]}]
 }
+
+
+def validate_detector_owned_objects(row, data):
+    """A fixed-prompt object layer cannot be manufactured or renamed by GPT."""
+    if data["source"].get("object_label_source") != "yoloe_fixed":
+        return
+    if row.get("new_entities"):
+        raise ValueError("fixed detector object layer: new_entities must be empty")
+    for eid, patch in row.get("entity_updates", {}).items():
+        if not isinstance(patch, dict):
+            raise ValueError("invalid entity review patch")
+        entity = data["semantic"]["entities"].get(eid)
+        if entity is None:
+            continue  # regular validation handles unknown IDs
+        if patch.get("status") == "corrected" or (
+                "category" in patch and object_category(patch["category"]) != entity["category"]):
+            raise ValueError("fixed detector object layer: GPT must not relabel detector classes")
 
 
 def validate_review(row,data,traces,allowed_refs=None):
@@ -77,6 +95,7 @@ def validate_review(row,data,traces,allowed_refs=None):
         if not isinstance(row.get(key),dict): raise ValueError("missing semantic delta object")
     if not set(row["region_updates"])<=regions.keys() or not set(row["entity_updates"])<=entities.keys():
         raise ValueError("cannot create region or update unknown entity")
+    validate_detector_owned_objects(row, data)
     if set(row["new_entities"]) & (regions.keys() | entities.keys()):
         raise ValueError("new entity ID collides")
     if "memory_updates" in row:
@@ -298,6 +317,15 @@ def prepare(data,capture,traces,dest,cfg=None):
         context["region_groups"]={rid:{"category":r["category"],"children":r["children"],"parent_region":r["parent_region"]}
                                   for rid,r in data["semantic"].get("region_groups",{}).items()}
         context["note"]="The global semantic region tree is already GPT-reviewed. Return empty region_updates; review object instances only."
+    if data["source"].get("object_label_source") == "yoloe_fixed":
+        context["detector_owned_objects"] = True
+        context["note"] += (" Fixed YOLOE object layer: new_entities must be empty; keep the detector "
+                            "category unchanged. Confirm, mark uncertain or reject existing detections. "
+                            "Assign navigation roles and visual attributes only with evidence.")
+        patch = {k:v for k,v in SCHEMA["entity_updates"]["existing_entity_id"].items() if k!="category"}
+        patch["status"]="confirmed/rejected/uncertain"
+        context["output_schema_example"]={**SCHEMA,"new_entities":{},
+                                          "entity_updates":{"existing_entity_id":patch}}
     write_json(dest/"review_request.json",{"system":REVIEW_PROMPT,"input":context})
     return context,images
 

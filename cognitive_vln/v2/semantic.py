@@ -60,7 +60,8 @@ def normalize_region(label):
     return label
 
 
-def bind(nodes, edges, frames, traces, detected, *, advanced=True, atomic_objects=False):
+def bind(nodes, edges, frames, traces, detected, *, advanced=True, atomic_objects=False,
+         include_gpt_object_cues=True):
     for node in nodes.values():
         node.update(roles=["transit"], regions=[], entities=[], evidence_refs=[])
     rooms, entities, relations = {}, {}, {}
@@ -110,6 +111,11 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True, atomic_object
                         if anchor not in room["anchors"]:
                             room["anchors"].append(anchor)
                         room["evidence_refs"].append(evidence)
+                # With fixed text prompts, only localized detector instances or
+                # detector view-only observations may become object records.
+                # GPT room votes above are retained independently.
+                if not include_gpt_object_cues:
+                    continue
                 view_labels=[(f"{evidence}:{view}",labels) for view,labels in choice.get("cues",{}).items()
                              if view in frames[evidence]["views"]]
                 for view,labels in choice.get("survey_cues",{}).items():

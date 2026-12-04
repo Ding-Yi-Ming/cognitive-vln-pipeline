@@ -214,7 +214,10 @@ def build(args,cfg):
         nodes,edges=geometry(floors,traces)
         if not nodes:
             raise ValueError("observations yielded no clearance-checked traversable cells")
-        rooms,entities,relations=bind(nodes,edges,frames,traces,semantic.entities,advanced=True,atomic_objects=True)
+        detector_owned = (detector_meta is not None and not detector_meta.get("prompt_free")
+                          and not mapping.get("detector_expand_observed_cues", False))
+        rooms,entities,relations=bind(nodes,edges,frames,traces,semantic.entities,advanced=True,atomic_objects=True,
+                                     include_gpt_object_cues=not detector_owned)
         high=decision_graph(nodes,edges,entities)
         audit=topology_audit(floors,nodes,edges)
         assert_connected_graph(nodes,edges,high)
@@ -223,6 +226,8 @@ def build(args,cfg):
         write_json(root/"exploration_audit.json",validation)
         meta={**meta,"instance_fusion_protocol":INSTANCE_FUSION_PROTOCOL,"object_vocabulary_protocol":OBJECT_PROTOCOL,
               "object_detector":detector_meta,"object_candidate_classes":classes,
+              "object_prompt_policy":"observed_cues" if mapping.get("detector_expand_observed_cues",False) else "fixed",
+              "object_label_source":"yoloe_fixed" if detector_owned else "mixed_visual",
               "object_prompt_classes":classes if detector_meta and not detector_meta.get("prompt_free") else [],"elevation_connector_protocol":ELEVATION_CONNECTOR_PROTOCOL,"mapping_start_xyz":traces[0]["steps"][0]["position"],"frames_sha256":file_digest(capture/"frames.json"),
               "teacher_trace_sha256":file_digest(capture/"teacher_trajectories.jsonl")}
         out={"schema_version":2,"source":meta,"capture_root":str(capture),

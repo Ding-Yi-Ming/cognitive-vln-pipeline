@@ -149,9 +149,10 @@ Never convert sensor dropout or an occluded patch to free space. Gaps that requi
 or another viewpoint can be addressed in the local post-task pass. Do not call GPT at every
 primitive step; one selected destination still executes a complete safe route.
 SEMANTIC DISCOVERY DURING ACQUISITION:
-YOLOE will use the object categories YOU identify to locate and segment physical instances
-after capture. The output is NOT a list of arbitrary YOLO labels. Your job is to discover
-the actual room functions and relevant object vocabulary from the supplied images.
+Offline YOLOE uses an independently configured indoor object vocabulary by default.
+Your task is to discover actual room functions and provide visible navigation cues.
+The cues are not automatically detector classes or independent object records in fixed mode.
+Only an explicitly enabled visual-cue expansion ablation may extend the configured classes.
 When entering a new room or seeing an uncertain room, output its short room category and
 optional distinguishing room_features using the annotation contract above. When seeing
 a new object category or a genuinely distinct object instance at a new viewpoint, output
@@ -301,8 +302,12 @@ or belongs to structure/region/surface information instead of the object layer.
 If two proposals refer to the same physical object, keep the best supported instance
 and reject the redundant proposal. If two objects are physically distinct, retain both
 even if they have the same category. Do not reject solely because an object is small.
-Use new_entities only for a genuinely missed independent object seen in the supplied
-images; place exact normalized image pins ON the object. Do not add a second instance
+When detector_owned_objects is true in the review input, YOLOE alone owns
+object instances and category labels: new_entities must be empty, do not use
+corrected status or change categories. Confirm, mark uncertain or reject false or
+duplicate existing detections; retain factual attributes and navigation_role.
+In other modes, use new_entities only for a genuinely missed independent object seen in
+the supplied images; place exact normalized image pins ON the object. Do not add a second instance
 just because a new image, synonym or color describes the same one. Do not add structural
 or surface entities or their approach pins. Use short categories; aliases only for
 genuine synonyms; attributes only for observed distinctions that matter. For example:

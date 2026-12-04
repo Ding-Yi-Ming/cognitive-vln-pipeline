@@ -75,8 +75,8 @@ python -m cognitive_vln.v2.ros_slam --base-frame "$BASE_FRAME" \
 ### 物体级语义建图（YOLOE-26s）
 
 - 采集 GPT、最终 GPT 复核共享明确的语义标注契约：地图为后续很小的端侧模型服务，区域、几何连接、独立物体和区分属性各司其职；新进入/观察时从真实图像发现类别，不依赖当前任务目标；拒绝同一实例的重复标签，保持不同实例和适当的小物体。程序端类别过滤只作为防止冗余写入的保护。
-- 离线物体检测默认 `models/yoloe-26s-seg.pt`，使用 Text Prompt 而不是原来 4,585 类的 PF 模式。基础室内物体词表与真实采集视图上已有 GPT cues/survey_cues/room_features 合并去重，**不读取评测指令或官方房间标签**；可用 `mapping.detector_classes` 调整基础词表。未知物体仍可通过最终 GPT 复核的真实图像补充，不保证全部检测。
-- 只将独立物体（包括小物体）投影、融合并绑定接近位置。场景、墙、地板、门、楼梯、玻璃隔断、地毯/材质/颜色等不再作为独立物体写入新地图；仍保留原始采集、区域属性、几何连接和危险区域处理。未确认物体仍标记不确定。新图记录权重 SHA256、Ultralytics 版本、实际词表与过滤审计；最终 GPT 的非物体补充也不能进入物体层。
+- 离线物体检测默认 `models/yoloe-26s-seg.pt`，使用固定的 **289 类室内物体 Text Prompt 词表**（详见 [跨数据集词表统计](docs/object_vocabulary.md)），不是原来 4,585 类的 PF 模式。默认 `mapping.detector_expand_observed_cues=false`，GPT 区域/导航 cues 不扩充词表，也不直接生成物体实例；GPT 仍负责房间/区域的语义划分、已有检测的确认/拒绝/不确定状态、导航角色及有证据的属性，不新增或改写 YOLOE 类别。可使用 `mapping.detector_classes` 显式覆盖词表；只有显式开启 `detector_expand_observed_cues=true` 才恢复先前混合物体标注实验。**不读取评测指令或官方房间标签**。不保证全部物体检测正确或完整。
+- 只将独立物体（包括小物体）投影、融合并绑定接近位置。场景、墙、地板、门、楼梯、玻璃隔断、铺设地毯/材质/颜色等不作为独立物体写入新地图；独立可辨认的 area rug、doormat、bath mat 等保留为物品；仍保留原始采集、区域属性、几何连接和危险区域处理。未确认物体仍标记不确定。新图记录权重 SHA256、Ultralytics 版本、实际词表与过滤审计；最终 GPT 的非物体补充也不能进入物体层。
 - 采集时玻璃/水域使用单独的危险类别提示，沿用原传感器验证和安全阈值。复用已有 capture 时直接回放原有危险标注，不重新改变几何采集。extended 导航仍使用原 PF 权重，默认 map_only 不加载它。
 - 现有 `ultralytics==8.4.28` 已支持 26s。先更新模型环境依赖、下载官方带校验的实例分割权重和 MobileCLIP2 文本编码器：
 
@@ -87,7 +87,7 @@ bash scripts/download_models.sh --detector-only
 cognitive-vln rebuild-map --capture /path/to/old_run/capture --output /path/to/yoloe26_run
 ```
 
-`rebuild-map` 复用 capture 内的原配置、RGB-D/雷达、实走路径和危险标注，仅从当前配置（或 `--config`）替换物体检测权重、词表和离线检测分辨率；仍需通过原几何验证及 GPT 最终复核。原冻结地图可继续做历史对照。区域分割算法和 9B 打分/STOP 策略保持不变。
+`rebuild-map` 复用 capture 内的原配置、RGB-D/雷达、实走路径和危险标注，仅从当前配置（或 `--config`）替换物体检测权重、词表和离线检测分辨率；仍需通过原几何验证及 GPT 最终复核。原冻结地图可继续做历史对照。更换词表需要使用 rebuild-map；replay-objects 只复用冻结地图记录的原词表进行分辨率对照。区域分割算法和 9B 打分/STOP 策略保持不变。
 
 离线物体检测默认使用 `mapping.detector_rgb_resolution=648` 与 `mapping.detector_imgsz=648`。仅在原采集位姿重新渲染真实高分辨率 RGB，保留原 224 RGB、256 深度、FOV、轨迹和危险检测；不把旧图插值冒充新细节。Ultralytics 可按模型 stride 自动调整实际推理尺寸。
 

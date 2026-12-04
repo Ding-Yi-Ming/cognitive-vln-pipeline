@@ -20,7 +20,7 @@ from .annotation import (partition_regions, geometry_review_scopes, approach_nod
                          bind_automatic_relations, audit_region_connectivity, GLOBAL_REGION_PROTOCOL)
 from ..v2.coverage import assert_connected_graph, pose_floor
 from ..v2.navigation import line_checked
-from .review import run_review, representative_refs
+from .review import run_review, representative_refs, validate_detector_owned_objects
 
 
 def horizontal(a, b):
@@ -336,6 +336,7 @@ def bind_approach_pins(row, patch, observer, edges):
 
 def build_geometry_evidence(auto, review, capture, traces):
     """Apply only GPT's semantic deltas; coordinates and edges are immutable."""
+    validate_detector_owned_objects(review, auto)
     result=deepcopy(auto);nodes=result["geometry"]["nodes"]
     floors=[Floor.load(r) for r in result["floor_maps"]]
     observer=Observations(result["frames"],capture,nodes,floors)

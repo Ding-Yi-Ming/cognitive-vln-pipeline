@@ -51,7 +51,12 @@ def map_scene(argv):
                         and (not weights.is_file() or detector.get("weights_sha256")==file_digest(weights))
                         and detector.get("input",{}).get("rgb_resolution")==cfg["mapping"].get("detector_rgb_resolution")
                         and detector.get("input",{}).get("imgsz",480)==cfg["mapping"].get("detector_imgsz",480))
+        expanded=cfg["mapping"].get("detector_expand_observed_cues", False)
+        label_source=("yoloe_fixed" if not args.no_detector and not expanded
+                      and not str(weights).endswith("-pf.pt") else "mixed_visual")
         return (source.get("object_vocabulary_protocol")==OBJECT_PROTOCOL
+                and source.get("object_prompt_policy")==("observed_cues" if expanded else "fixed")
+                and source.get("object_label_source")==label_source
                 and source.get("object_candidate_classes")==expected_classes and detector_match
                 and source.get("instance_fusion_protocol")==build.INSTANCE_FUSION_PROTOCOL
                 and source.get("mapping_evidence_protocol")==EVIDENCE_PROTOCOL
@@ -85,7 +90,7 @@ def rebuild_map(argv):
     cfg=read_json(capture/"config.json")
     detector_cfg=read_json(args.config)["mapping"]
     cfg["mapping"]["detector_weights"]=detector_cfg["detector_weights"]
-    for key in ("detector_classes","detector_rgb_resolution","detector_imgsz"):
+    for key in ("detector_classes","detector_expand_observed_cues","detector_rgb_resolution","detector_imgsz"):
         if key in detector_cfg:
             cfg["mapping"][key]=detector_cfg[key]
         else:

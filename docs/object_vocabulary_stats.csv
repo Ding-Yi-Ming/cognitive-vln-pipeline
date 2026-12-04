@@ -1,0 +1,290 @@
+group,canonical_prompt,previous_default,aliases,r2r_ce_train,rxr_en_train,reverie_train,cvdn_train_dialogs,scannet_mapping_instances,ade20k_train_image_count,lvis_train_category_image_count,hm3d_normalized_label_count
+furniture,bed,yes,bed canopy; canopy bed,986,5958,463,190,370,1906,1765,1
+furniture,bunk bed,yes,,0,1,0,0,1,0,24,1
+furniture,nightstand,yes,bedside cabinet; bedside table,21,154,53,55,224,0,0,3
+furniture,dresser,yes,chest of drawers,71,334,82,49,213,549,115,2
+furniture,wardrobe,yes,armoire; closet cabinet; wardrobe closet,15,125,34,15,74,380,9,1
+furniture,sofa,yes,couch; love seat; loveseat; sectional; sectional sofa; settee; sitting area sofa,933,7210,430,180,503,1191,1927,2
+furniture,armchair,yes,accent chair; sofa chair,37,683,186,4,410,1172,561,2
+furniture,chair,yes,dining chair,1405,9044,1099,169,4681,3261,1927,2
+furniture,stool,yes,bar stool; barstool; counter stool,95,683,68,59,222,465,297,2
+furniture,bench,yes,,155,576,80,14,66,659,1922,1
+furniture,ottoman,yes,foot stool; footstool,39,225,114,27,122,307,148,2
+furniture,table,yes,,1544,8378,840,173,1170,4269,1860,1
+furniture,coffee table,yes,,58,607,85,9,258,792,592,1
+furniture,dining table,yes,,243,2604,79,29,19,0,227,1
+furniture,desk,yes,,316,978,260,63,680,698,1100,1
+furniture,side table,yes,end table,60,180,79,1,148,0,0,2
+furniture,bookshelf,yes,bookcase,90,324,34,31,377,275,70,1
+furniture,shelf,yes,,102,1132,595,9,641,1516,0,2
+furniture,cabinet,yes,cabinetry; cupboard; drawer cabinet,133,3207,690,13,810,2874,1908,2
+furniture,counter,yes,bar counter; kitchen counter,319,982,385,19,244,484,0,2
+furniture,kitchen island,yes,,72,283,14,10,8,144,0,1
+furniture,vanity,no,bathroom vanity; vanity counter,14,89,53,2,126,0,0,1
+furniture,file cabinet,no,filing cabinet,0,10,5,0,218,0,32,1
+furniture,tv stand,no,,0,14,15,1,61,0,0,1
+furniture,display cabinet,no,china cabinet,1,11,1,2,0,0,0,1
+furniture,shoe rack,yes,,2,29,0,0,7,0,0,1
+furniture,coat rack,yes,,0,1,0,0,14,0,0,1
+furniture,wine rack,no,,4,22,14,0,0,0,0,1
+furniture,crib,no,,0,0,0,0,2,0,36,1
+furniture,folding chair,no,,3,9,3,0,0,0,67,1
+furniture,rocking chair,no,,26,57,18,6,1,0,55,1
+furniture,office chair,no,computer chair; swivel chair,8,49,46,3,595,324,0,3
+furniture,recliner,no,reclining chair,25,79,5,2,0,0,18,1
+furniture,folding table,no,,0,7,0,0,0,0,0,0
+furniture,console table,no,,12,223,0,0,0,0,0,0
+furniture,bean bag,no,,1,27,0,0,0,0,0,0
+furniture,storage chest,no,,0,0,0,0,0,0,0,0
+electronics_lighting,television,yes,flat screen tv; television set; tv,190,1750,351,75,219,618,1900,1
+electronics_lighting,monitor,yes,computer monitor,0,48,70,1,765,217,0,1
+electronics_lighting,computer,yes,,12,189,31,6,0,265,0,1
+electronics_lighting,laptop,yes,,1,40,12,4,111,0,0,1
+electronics_lighting,keyboard,yes,,2,10,9,0,246,0,0,1
+electronics_lighting,printer,yes,,2,36,6,1,106,0,194,1
+electronics_lighting,speaker,yes,,1,15,10,0,43,0,0,1
+electronics_lighting,remote control,yes,remote; remote controller; tv remote,0,13,3,0,6,0,1096,2
+electronics_lighting,telephone,yes,cell phone; mobile phone; phone; smartphone,21,129,40,9,164,0,2667,2
+electronics_lighting,clock,yes,,33,118,69,9,58,775,1844,1
+electronics_lighting,wall clock,yes,,1,22,4,0,0,0,48,1
+electronics_lighting,lamp,yes,bedside lamp; desk lamp; light fixture; pendant lamp; pendant light; sconce; spotlight; table lamp,91,1658,489,66,445,4109,1918,6
+electronics_lighting,floor lamp,yes,,7,20,10,2,0,0,0,1
+electronics_lighting,chandelier,yes,,41,153,64,9,1,583,263,1
+electronics_lighting,ceiling fan,yes,,8,12,68,1,11,0,0,1
+electronics_lighting,fan,yes,,4,52,48,3,75,397,575,1
+electronics_lighting,projector,no,,5,51,3,0,12,0,52,1
+electronics_lighting,projection screen,no,,4,2,1,0,0,108,0,0
+electronics_lighting,computer tower,no,,0,0,0,0,203,0,0,1
+electronics_lighting,computer mouse,no,mouse,0,1,9,3,49,0,1337,2
+electronics_lighting,tablet,no,,2,2,2,0,0,0,0,1
+electronics_lighting,router,no,,0,2,0,0,0,0,0,1
+electronics_lighting,power strip,no,,0,0,0,0,13,0,0,1
+electronics_lighting,electrical outlet,no,power outlet; power socket; socket,2,12,7,0,19,0,1855,2
+electronics_lighting,light switch,no,light switch plate,57,95,96,2,61,0,0,1
+electronics_lighting,thermostat,no,,39,99,28,3,10,0,138,1
+electronics_lighting,alarm clock,no,,0,1,0,0,16,0,149,1
+electronics_lighting,air conditioner,no,ac unit; air conditioning unit,2,9,9,1,0,0,364,1
+electronics_lighting,radiator,yes,heater radiator,10,18,18,0,322,178,180,1
+electronics_lighting,heater,no,,12,14,41,3,6,0,57,1
+electronics_lighting,extension cord,no,,1,1,0,0,0,0,0,1
+electronics_lighting,headphones,no,,0,0,0,0,12,0,0,1
+electronics_lighting,camera,no,,2,14,0,2,3,0,1391,1
+electronics_lighting,microphone,no,,0,2,0,0,0,0,273,1
+electronics_lighting,video game console,no,,0,0,0,0,0,0,0,0
+kitchen_appliances,refrigerator,yes,fridge; fridge freezer; mini fridge,195,663,25,45,241,402,1451,2
+kitchen_appliances,oven,yes,,55,472,20,12,23,435,731,1
+kitchen_appliances,microwave,yes,,14,113,36,9,141,319,0,1
+kitchen_appliances,stove,yes,cooktop; hob; range,84,779,94,18,95,531,1037,1
+kitchen_appliances,dishwasher,yes,,13,64,11,2,43,246,312,1
+kitchen_appliances,sink,yes,bathroom sink; vanity sink; wash basin; washbasin; washbowl,626,3527,1330,82,488,1181,1645,2
+kitchen_appliances,coffee machine,yes,coffee maker; coffee pot,1,19,1,0,61,0,238,2
+kitchen_appliances,kettle,yes,,1,5,4,0,5,0,100,1
+kitchen_appliances,toaster,yes,,0,16,1,0,17,0,224,1
+kitchen_appliances,blender,no,,0,0,0,0,0,0,243,0
+kitchen_appliances,range hood,no,extractor hood,0,0,12,0,59,0,0,2
+kitchen_appliances,rice cooker,no,,1,2,0,0,5,0,0,1
+kitchen_appliances,food processor,no,,0,0,0,0,0,0,19,1
+kitchen_appliances,water dispenser,yes,,2,15,0,1,0,0,0,1
+kitchen_appliances,freezer,no,,0,5,0,0,0,0,0,1
+kitchen_appliances,air fryer,no,,0,0,0,0,0,0,0,0
+kitchen_appliances,coffee grinder,no,,0,0,0,0,0,0,0,0
+kitchen_appliances,mixer,no,,0,1,0,0,0,0,0,1
+kitchen_appliances,electric grill,no,,0,0,0,0,0,0,0,0
+kitchen_objects,bowl,yes,,7,84,43,10,24,0,1922,2
+kitchen_objects,plate,yes,dinner plate,6,31,63,7,25,570,1932,2
+kitchen_objects,cup,yes,,2,45,27,0,163,0,1521,2
+kitchen_objects,mug,yes,,0,3,1,0,3,0,814,1
+kitchen_objects,bottle,yes,,3,106,97,23,228,965,1901,2
+kitchen_objects,wine glass,yes,wineglass,0,5,1,0,0,0,941,0
+kitchen_objects,drinking glass,yes,tumbler; water glass,0,0,1,0,0,504,1920,0
+kitchen_objects,pot,yes,cooking pot; saucepan,21,311,100,26,10,1193,484,1
+kitchen_objects,pan,yes,frying pan,1,23,6,1,4,0,128,2
+kitchen_objects,cutting board,yes,chopping board,1,1,12,0,8,0,661,1
+kitchen_objects,fruit basket,yes,,0,1,0,0,0,0,0,0
+kitchen_objects,teapot,no,,0,5,3,2,1,0,135,1
+kitchen_objects,pitcher,no,jug; water jug,1,9,8,0,5,0,11,2
+kitchen_objects,jar,no,,2,41,18,0,11,0,423,2
+kitchen_objects,food container,no,,0,0,0,0,3,0,0,0
+kitchen_objects,serving tray,no,,0,3,0,0,0,0,0,0
+kitchen_objects,utensil holder,no,,0,0,0,1,0,0,0,0
+kitchen_objects,knife block,no,,0,0,0,0,1,0,0,0
+kitchen_objects,knife,no,,0,9,5,0,0,0,1868,1
+kitchen_objects,fork,no,,5,17,0,2,0,0,1861,1
+kitchen_objects,spoon,no,,0,9,0,0,0,0,1127,1
+kitchen_objects,chopsticks,no,,0,0,0,0,0,0,0,0
+kitchen_objects,spatula,no,,0,0,0,0,0,0,308,1
+kitchen_objects,ladle,no,,0,0,0,0,0,0,89,0
+kitchen_objects,colander,no,,0,0,0,0,0,0,13,0
+kitchen_objects,dish rack,no,,0,0,0,0,35,0,0,1
+kitchen_objects,paper towel roll,no,paper towel; paper towels,1,5,18,1,41,0,468,2
+kitchen_objects,paper towel holder,no,paper towel rack,0,1,0,0,0,0,0,1
+kitchen_objects,soap bottle,no,,0,0,6,0,5,0,0,1
+kitchen_objects,apple,no,,3,10,3,0,0,0,1207,1
+kitchen_objects,banana,no,,1,5,2,0,4,0,1787,0
+kitchen_objects,orange,no,,27,219,84,10,0,0,0,0
+kitchen_objects,wine bottle,no,,5,72,5,2,0,0,531,1
+kitchen_objects,water bottle,no,,0,2,0,0,15,0,630,0
+kitchen_objects,cutlery,no,utensils,0,16,10,0,0,0,0,1
+kitchen_objects,napkin,no,,0,6,1,0,0,0,1791,2
+kitchen_objects,tablecloth,no,,6,3,2,0,0,0,1582,1
+kitchen_objects,tin can,no,tin,0,5,0,0,0,0,445,0
+bathroom,toilet,yes,,100,1152,413,71,256,395,1925,1
+bathroom,bathtub,yes,bath tub; tub,195,1481,204,19,144,404,823,2
+bathroom,shower,yes,,118,884,126,8,48,130,0,1
+bathroom,shower curtain,yes,,1,33,79,0,144,0,381,1
+bathroom,mirror,yes,door mirror; vanity mirror,271,2728,570,35,349,1847,1901,1
+bathroom,towel,yes,bath towel; hand towel; hand towels,18,376,487,56,578,492,1185,4
+bathroom,soap dispenser,yes,liquid soap dispenser; soap pump,0,0,9,0,99,0,0,1
+bathroom,toothbrush,yes,,0,0,0,0,8,0,745,1
+bathroom,tissue box,yes,box of tissues; kleenex box; tissue holder,1,2,22,0,73,0,0,2
+bathroom,toilet paper,no,toilet paper roll; toilet roll; toilet tissue,0,17,86,4,300,0,1021,1
+bathroom,toilet paper holder,no,toilet roll holder; toilet tissue holder,0,8,9,0,13,0,0,1
+bathroom,paper towel dispenser,no,,0,3,5,0,129,0,0,1
+bathroom,soap dish,no,,0,0,6,0,65,0,0,1
+bathroom,soap,no,,0,4,39,10,9,0,491,1
+bathroom,shampoo bottle,no,,0,2,0,0,4,0,0,0
+bathroom,toothpaste,no,,0,0,0,0,3,0,187,1
+bathroom,towel rack,no,towel bar; towel rail,7,32,63,0,1,0,570,1
+bathroom,towel ring,no,,1,0,0,0,0,0,0,1
+bathroom,faucet,no,tap,15,89,108,19,8,0,1907,2
+bathroom,shower head,no,showerhead,0,13,6,0,15,0,381,1
+bathroom,toilet brush,no,,0,0,4,1,6,0,0,1
+bathroom,hair dryer,no,hairdryer,0,7,2,1,21,0,123,1
+bathroom,bath mat,no,bathroom mat,1,4,5,0,0,0,270,2
+bathroom,weighing scale,no,bathroom scale; scale,1,12,21,2,23,0,0,1
+bathroom,cosmetic bottle,no,,0,0,0,0,0,0,0,0
+bathroom,toiletry bag,no,,0,0,0,0,0,0,0,1
+bathroom,comb,no,,0,1,0,0,0,0,0,0
+bathroom,razor,no,,0,0,0,0,0,0,0,0
+cleaning_laundry,trash can,yes,garbage bin; garbage can; rubbish bin; trash bin; trashcan; wastebasket,21,73,145,53,1142,671,1883,1
+cleaning_laundry,laundry basket,yes,hamper; laundry hamper,5,14,29,1,112,0,35,1
+cleaning_laundry,washing machine,yes,washer; washing and drying machine,75,458,157,10,42,77,54,1
+cleaning_laundry,dryer,yes,tumble dryer,43,127,70,7,0,0,0,1
+cleaning_laundry,vacuum cleaner,yes,,0,2,0,0,25,0,37,1
+cleaning_laundry,iron,yes,,8,60,3,8,9,0,0,1
+cleaning_laundry,ironing board,yes,,1,1,5,0,16,0,22,1
+cleaning_laundry,recycling bin,no,recycle bin,0,0,0,0,225,0,0,1
+cleaning_laundry,mop,no,,0,2,2,0,1,0,22,1
+cleaning_laundry,broom,no,,0,1,6,0,22,0,92,1
+cleaning_laundry,dustpan,no,,0,0,0,0,12,0,7,1
+cleaning_laundry,bucket,no,,1,22,11,8,45,0,709,2
+cleaning_laundry,cleaning bottle,no,,0,0,0,0,0,0,0,0
+cleaning_laundry,detergent bottle,no,,0,0,0,0,0,0,0,1
+cleaning_laundry,clothes hanger,no,coat hanger,1,4,26,0,10,0,44,2
+cleaning_laundry,clothes drying rack,no,,0,0,0,0,0,0,0,0
+decoration,book,yes,,27,616,148,39,1996,1112,1903,1
+decoration,magazine,yes,,4,23,11,0,3,0,338,2
+decoration,picture frame,yes,framed photo; framed picture; photo frame; picture frames,53,884,108,21,1,0,0,3
+decoration,painting,yes,framed painting; portrait,312,3275,292,58,5,3296,1036,2
+decoration,poster,yes,,24,115,29,6,13,354,808,1
+decoration,sculpture,yes,statue,115,593,74,46,3,285,76,2
+decoration,vase,yes,flower vase,92,778,218,50,8,1282,1866,2
+decoration,potted plant,yes,plant; potted flower,201,2047,394,53,343,3999,0,1
+decoration,flowers,yes,,47,277,124,11,0,0,0,1
+decoration,candle,yes,,18,86,53,16,12,0,1132,1
+decoration,basket,yes,,21,83,84,4,48,622,1622,2
+decoration,box,yes,,14,203,90,35,804,1440,1828,2
+decoration,curtain,yes,window curtain,27,1275,74,7,359,2149,1890,2
+decoration,blinds,yes,window shade; window shutter,1,49,17,0,35,0,0,4
+decoration,area rug,no,area rugs; rug; rugs; throw rug,335,1013,60,50,7,1158,0,1
+decoration,doormat,no,door mat,19,95,1,2,0,0,66,1
+decoration,wall art,no,framed wall art; wall picture,190,937,1145,46,865,0,0,3
+decoration,figurine,no,statuette,2,5,10,0,0,0,202,1
+decoration,decorative plate,no,,0,2,5,0,0,0,0,1
+decoration,ornament,no,,1,25,26,0,0,0,0,1
+decoration,photo album,no,photograph album,0,0,0,0,0,0,0,0
+decoration,calendar,no,,0,4,0,0,13,0,174,1
+decoration,bulletin board,no,notice board; noticeboard,2,2,10,0,53,206,51,2
+decoration,whiteboard,no,white board,2,78,6,0,327,0,0,1
+decoration,blackboard,no,black board,3,19,0,0,58,0,104,1
+decoration,sign,no,,144,168,27,26,44,2650,0,1
+decoration,artificial plant,no,,0,3,0,0,0,0,0,0
+decoration,flower pot,no,plant pot,5,365,14,3,0,0,0,1
+decoration,planter,no,,18,90,5,3,0,0,0,0
+decoration,candle holder,no,candle stick,0,27,3,1,0,0,177,1
+decoration,fountain,no,,36,61,20,6,0,99,0,0
+decoration,globe,no,,4,24,4,0,11,0,50,1
+decoration,wreath,no,,3,0,1,0,0,0,73,1
+decoration,wall hanging,no,,2,65,1,3,8,0,0,0
+decoration,ceiling light,no,ceiling lights,2,2,47,0,59,0,0,1
+textiles_personal,pillow,yes,throw pillow,19,506,478,50,946,930,1912,1
+textiles_personal,cushion,yes,,8,173,73,26,13,1453,1240,1
+textiles_personal,blanket,yes,bedspread; comforter; duvet; quilt,17,142,78,15,72,201,2182,3
+textiles_personal,toy,yes,,0,37,20,4,0,340,1149,1
+textiles_personal,shoes,yes,,6,42,64,0,272,0,0,1
+textiles_personal,suitcase,yes,luggage,2,36,5,0,131,0,1623,1
+textiles_personal,backpack,yes,rucksack,0,2,0,0,479,0,1905,1
+textiles_personal,handbag,no,purse,1,14,23,0,34,0,1859,2
+textiles_personal,hat,no,,4,28,38,0,22,0,1932,2
+textiles_personal,coat,no,,9,13,4,1,10,0,746,1
+textiles_personal,shirt,no,,3,64,32,1,173,0,1942,1
+textiles_personal,umbrella,no,,1,19,0,4,4,0,1924,1
+textiles_personal,slippers,no,,1,1,0,0,6,0,0,1
+textiles_personal,boots,no,,0,2,1,0,1,0,0,1
+textiles_personal,gloves,no,,0,0,0,0,0,0,0,1
+textiles_personal,scarf,no,,1,2,2,0,0,0,752,1
+textiles_personal,belt,no,,1,3,6,0,0,0,1941,1
+textiles_personal,wallet,no,,0,0,0,0,0,0,113,0
+textiles_personal,key,no,,2,6,2,0,0,0,195,1
+textiles_personal,bookend,no,,0,0,0,0,0,0,0,0
+textiles_personal,stuffed animal,no,plush toy; stuffed toy; teddy bear,4,13,43,1,19,0,1413,2
+textiles_personal,doll,no,,0,13,0,0,3,0,120,1
+recreation_tools,piano,yes,,123,561,61,25,24,0,114,1
+recreation_tools,pool table,yes,billiard table; billiards table,105,255,8,39,6,198,10,1
+recreation_tools,exercise bike,yes,stationary bike,17,11,10,1,1,0,0,1
+recreation_tools,treadmill,yes,,24,110,16,9,6,0,0,1
+recreation_tools,fire extinguisher,yes,,26,60,9,4,27,0,141,1
+recreation_tools,aquarium,yes,fish aquarium; fish tank,0,22,2,0,0,0,33,2
+recreation_tools,guitar,no,,24,169,51,5,28,0,199,1
+recreation_tools,violin,no,,0,0,0,0,0,0,10,1
+recreation_tools,drum,no,,10,87,0,0,0,0,0,1
+recreation_tools,ping pong table,no,table tennis table,36,86,8,0,4,0,5,2
+recreation_tools,foosball table,no,,6,32,5,3,11,0,0,1
+recreation_tools,dartboard,no,,1,2,0,0,0,0,11,1
+recreation_tools,dumbbell,no,dumbbells,0,6,0,0,48,0,6,1
+recreation_tools,weight bench,no,,0,2,1,0,0,0,0,1
+recreation_tools,elliptical machine,no,elliptical,4,19,0,1,5,0,0,0
+recreation_tools,rowing machine,no,,0,4,0,0,0,0,0,0
+recreation_tools,yoga mat,no,yoga mats,1,11,0,0,3,0,0,1
+recreation_tools,bicycle,no,bike,6,68,2,3,33,347,1852,1
+recreation_tools,skateboard,no,,1,9,0,0,0,0,1967,1
+recreation_tools,ball,no,,5,51,22,1,39,136,305,1
+recreation_tools,basketball,no,,10,31,4,1,0,0,41,1
+recreation_tools,tennis racket,no,,0,1,0,0,4,0,1977,1
+recreation_tools,golf club,no,,0,4,0,0,0,0,11,0
+recreation_tools,toolbox,no,,0,3,0,0,5,0,28,1
+recreation_tools,ladder,no,,9,64,4,8,27,0,629,1
+recreation_tools,hammer,no,,0,0,0,0,0,0,26,1
+recreation_tools,screwdriver,no,,0,0,0,0,0,0,49,1
+recreation_tools,scissors,no,,0,1,1,0,0,0,707,0
+recreation_tools,tape measure,no,,0,0,0,0,0,0,29,0
+recreation_tools,first aid kit,no,first aid box,0,0,0,0,0,0,2,0
+recreation_tools,sewing machine,no,,0,0,1,0,5,0,11,1
+recreation_tools,wheelchair,no,,3,5,1,1,0,0,87,0
+recreation_tools,walker,no,,0,1,0,0,0,0,0,0
+recreation_tools,stroller,no,pram; pushchair,0,0,0,0,0,0,314,0
+recreation_tools,pet bed,no,,0,0,0,0,0,0,0,1
+recreation_tools,pet bowl,no,,0,0,0,0,0,0,0,1
+recreation_tools,cat tree,no,,0,0,0,0,0,0,0,1
+recreation_tools,dog crate,no,,0,0,0,0,0,0,0,0
+recreation_tools,bird cage,no,,0,2,0,0,0,0,0,0
+stationery,notebook,no,notepad; writing pad,0,2,0,0,1,0,263,2
+stationery,paper,no,document,6,38,19,0,85,0,0,2
+stationery,folder,no,folder file,0,0,0,0,1,0,0,1
+stationery,pen,no,,0,3,0,0,0,0,339,1
+stationery,pencil,no,,1,1,0,0,0,0,153,1
+stationery,stapler,no,,0,0,1,0,6,0,0,1
+stationery,desk organizer,no,,0,0,0,0,0,0,0,1
+stationery,clipboard,no,,0,1,0,0,0,0,32,0
+stationery,envelope,no,,0,2,0,0,4,0,82,0
+stationery,tape dispenser,no,,0,0,0,0,0,0,0,0
+stationery,calculator,no,,0,2,2,0,0,0,57,1
+stationery,pen holder,no,,0,0,0,0,1,0,0,0
+stationery,file organizer,no,,0,0,0,0,1,0,0,0
+stationery,paper shredder,no,,0,4,1,0,1,0,0,0
+fixtures,fireplace,yes,,380,1045,318,87,13,468,525,1
+fixtures,smoke detector,no,smoke alarm,3,1,2,0,10,0,0,2
+fixtures,fire alarm,no,firealarm,0,4,17,3,14,0,130,1
+fixtures,security camera,no,,0,2,0,0,0,0,0,1
+fixtures,intercom,no,,0,1,0,0,0,0,0,0
+fixtures,doorbell,no,door bell,0,0,0,0,0,0,0,1

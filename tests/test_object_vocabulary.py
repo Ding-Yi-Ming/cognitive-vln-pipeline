@@ -10,10 +10,12 @@ from cognitive_vln import cli
 from cognitive_vln.io import read_json
 from cognitive_vln.model_worker import Detector
 from cognitive_vln.v2.object_vocabulary import (
-    HAZARD_CLASSES, OBJECT_PROTOCOL, detector_request, filter_detections,
+    BASE_OBJECTS, HAZARD_CLASSES, OBJECT_PROTOCOL, detector_request, filter_detections,
     object_category, prompt_vocabulary,
 )
 from cognitive_vln.v3.map import build_automatic_evidence, build_geometry_evidence
+from cognitive_vln.v2.semantic import bind
+from cognitive_vln.v3.review import validate_detector_owned_objects, validate_review
 from cognitive_vln.v2.teacher_mapping import MAPPING_PROMPT, REVIEW_PROMPT, SEMANTIC_MAP_ANNOTATION_GUIDE
 from test_annotation_pipeline import fixture
 
@@ -54,12 +56,33 @@ def test_scene_vocabulary_uses_only_bound_observed_cues():
         "survey_cues": {"view1": ["guitar"], "view2": ["drum"]}},
         "route_survey": {"frames": {"view1": "f2", "view2": "missing"}},
     }]}]
-    classes = prompt_vocabulary({"detector_classes": ["sofa", "chair", "wall"]}, traces, frames)
+    classes = prompt_vocabulary({"detector_classes": ["sofa", "chair", "wall"],
+                                 "detector_expand_observed_cues": True}, traces, frames)
     assert classes == ["sofa", "chair", "guitar", "tissue box", "vase"]
     assert "saxophone" not in classes
     assert detector_request("a.jpg", "yoloe-26s-seg.pt", classes)["classes"] == classes
     assert "classes" not in detector_request("a.jpg", "yoloe-11s-seg-pf.pt", classes)
     assert "glass partition" in HAZARD_CLASSES and "glass partition" not in classes
+
+
+def test_fixed_default_vocabulary_is_unique_and_independent_of_gpt():
+    cfg = read_json("configs/main.json")["mapping"]
+    assert cfg["detector_expand_observed_cues"] is False
+    frames = {"f1": {"views": {"front": {}}}}
+    traces = [{"instruction": "find a saxophone", "decisions": [{
+        "frame": "f1", "choice": {"cues": {"front": ["saxophone", "wall", "guitar"]},
+                                  "room_features": ["bedroom"]}}]}]
+    classes = prompt_vocabulary(cfg, traces, frames)
+    assert classes == list(BASE_OBJECTS)
+    assert len(classes) == len(set(classes)) and len(classes) >= 250
+    assert all(object_category(c) == c for c in classes)
+    assert {"tissue box", "light switch", "thermostat", "book", "sofa",
+            "area rug", "toilet paper", "paper towel dispenser", "remote control"} <= set(classes)
+    assert not {"wall", "bedroom", "door", "floor", "stairs", "saxophone", "couch", "tv"} & set(classes)
+    assert prompt_vocabulary({"detector_classes": ["sofa", "chair"]}, traces, frames) == ["sofa", "chair"]
+    assert object_category("rug") == "area rug"
+    assert object_category("fridge") == "refrigerator"
+    assert object_category("red carpet") is None
 
 
 def test_filter_detached_from_raw_record():
@@ -135,6 +158,7 @@ def test_rebuild_uses_captured_geometry_settings_and_new_detector(tmp_path):
         cli.main(["rebuild-map", "--capture", str(capture), "--output", str(output)])
     effective = read_json(output/"rebuild_config.json")
     assert effective["mapping"]["detector_weights"] == "models/yoloe-26s-seg.pt"
+    assert effective["mapping"]["detector_expand_observed_cues"] is False
     assert effective["mapping"]["cell_m"] == .15
     assert effective["mapping_tasks"] == 3
     assert effective["sensors"] == config["sensors"]
@@ -143,3 +167,44 @@ def test_rebuild_uses_captured_geometry_settings_and_new_detector(tmp_path):
     review.assert_called_once()
     with pytest.raises(FileExistsError):
         cli.main(["rebuild-map", "--capture", str(capture), "--output", str(output)])
+
+
+def test_fixed_bind_keeps_room_cues_but_does_not_create_gpt_objects():
+    old, traces = fixture()
+    traces[0]["decisions"][0]["choice"].update(
+        room="living room", cues={"front": ["saxophone", "chair"]})
+    nodes, edges, frames = old["geometry"]["nodes"], old["geometry"]["edges"], old["frames"]
+    detection = {"d1": {"category": "chair", "position": None, "views": ["f0:front"],
+                        "confidence": .8, "attributes": []}}
+    rooms, entities, _ = bind(nodes, edges, frames, traces, detection, atomic_objects=True,
+                              include_gpt_object_cues=False)
+    assert any(r["label"] == "living room" for r in rooms.values())
+    assert list(o["category"] for o in entities.values()) == ["chair"]
+    assert next(iter(entities.values()))["source"] == "yoloe_view_only"
+
+
+def test_fixed_review_cannot_add_or_relabel_detector_objects(tmp_path):
+    old,traces=fixture()
+    old["source"].update(object_vocabulary_protocol=OBJECT_PROTOCOL,object_label_source="yoloe_fixed")
+    old["semantic"]["entities"]={"chair1": {"category":"chair","position":[.8,.5,.8],
+         "evidence_refs":["f0:front"],"aliases":[],"source":"yoloe_depth","confidence":.8}}
+    auto=build_automatic_evidence(old,tmp_path,traces)
+    rid=next(iter(auto["semantic"]["regions"]))
+    review={"scene":"test","region_updates":{rid:{"category":"living room","features":[],
+            "status":"confirmed","evidence_refs":["f0:front"]}},
+            "entity_updates":{"chair1":{"status":"confirmed","navigation_role":"local_object",
+                "evidence_refs":["f0:front"]}},"new_entities":{},"relations":[],"revisit_requests":[]}
+    assert validate_review(review,auto,traces)==review
+    result=build_geometry_evidence(auto,review,tmp_path,traces)
+    assert result["semantic"]["entities"]["chair1"]["category"]=="chair"
+    bad=deepcopy(review);bad["new_entities"]={"x":{"category":"vase","pins":[["f0:front",.5,.5]]}}
+    with pytest.raises(ValueError,match="new_entities"):
+        validate_review(bad,auto,traces)
+    with pytest.raises(ValueError,match="new_entities"):
+        build_geometry_evidence(auto,bad,tmp_path,traces)
+    bad=deepcopy(review);bad["entity_updates"]["chair1"].update(status="corrected",category="sofa")
+    with pytest.raises(ValueError,match="relabel"):
+        validate_review(bad,auto,traces)
+    # Legacy maps and explicit mixed-cue experiments retain their earlier review path.
+    auto["source"]["object_label_source"]="mixed_visual"
+    validate_detector_owned_objects(bad,auto)

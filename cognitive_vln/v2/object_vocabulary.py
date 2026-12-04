@@ -4,26 +4,66 @@ from collections import Counter
 
 OBJECT_PROTOCOL = "atomic_objects_text_prompt_v1"
 
-# A portable starting vocabulary, not a closed class set or a list of target
-# instructions. Expand it with actual visual mapping cues below.
+# Fixed cross-dataset indoor object inventory; see docs/object_vocabulary.md.
+# Do not add region names, building surfaces, or benchmark evaluation labels.
 BASE_OBJECTS = (
-    "bed", "bunk bed", "nightstand", "dresser", "wardrobe", "sofa", "armchair",
-    "chair", "stool", "bench", "ottoman", "table", "coffee table", "dining table",
-    "desk", "side table", "bookshelf", "shelf", "cabinet", "counter", "kitchen island",
+    # furniture
+    "bed", "bunk bed", "nightstand", "dresser", "wardrobe", "sofa", "armchair", "chair", "stool",
+    "bench", "ottoman", "table", "coffee table", "dining table", "desk", "side table",
+    "bookshelf", "shelf", "cabinet", "counter", "kitchen island", "vanity", "file cabinet",
+    "tv stand", "display cabinet", "shoe rack", "coat rack", "wine rack", "crib", "folding chair",
+    "rocking chair", "office chair", "recliner", "folding table", "console table", "bean bag",
+    "storage chest",
+    # electronics lighting
     "television", "monitor", "computer", "laptop", "keyboard", "printer", "speaker",
-    "remote control", "telephone", "clock", "wall clock", "lamp", "floor lamp",
-    "chandelier", "ceiling fan", "fan", "piano", "fireplace", "radiator",
-    "refrigerator", "oven", "microwave", "stove", "dishwasher", "sink",
-    "coffee machine", "kettle", "toaster", "bowl", "plate", "cup", "mug",
-    "bottle", "wine glass", "drinking glass", "pot", "pan", "cutting board", "fruit basket",
-    "toilet", "bathtub", "shower", "shower curtain", "mirror", "towel",
-    "soap dispenser", "toothbrush", "tissue box", "trash can", "laundry basket",
-    "washing machine", "dryer", "vacuum cleaner", "iron", "ironing board",
-    "book", "magazine", "picture frame", "painting", "poster", "sculpture",
-    "vase", "potted plant", "flowers", "candle", "basket", "box", "suitcase",
-    "backpack", "coat rack", "shoe rack", "shoes", "curtain", "blinds",
-    "pillow", "cushion", "blanket", "toy", "pool table", "exercise bike",
-    "treadmill", "fire extinguisher", "water dispenser", "aquarium",
+    "remote control", "telephone", "clock", "wall clock", "lamp", "floor lamp", "chandelier",
+    "ceiling fan", "fan", "projector", "projection screen", "computer tower", "computer mouse",
+    "tablet", "router", "power strip", "electrical outlet", "light switch", "thermostat",
+    "alarm clock", "air conditioner", "radiator", "heater", "extension cord", "headphones",
+    "camera", "microphone", "video game console",
+    # kitchen appliances
+    "refrigerator", "oven", "microwave", "stove", "dishwasher", "sink", "coffee machine",
+    "kettle", "toaster", "blender", "range hood", "rice cooker", "food processor",
+    "water dispenser", "freezer", "air fryer", "coffee grinder", "mixer", "electric grill",
+    # kitchen objects
+    "bowl", "plate", "cup", "mug", "bottle", "wine glass", "drinking glass", "pot", "pan",
+    "cutting board", "fruit basket", "teapot", "pitcher", "jar", "food container", "serving tray",
+    "utensil holder", "knife block", "knife", "fork", "spoon", "chopsticks", "spatula", "ladle",
+    "colander", "dish rack", "paper towel roll", "paper towel holder", "soap bottle", "apple",
+    "banana", "orange", "wine bottle", "water bottle", "cutlery", "napkin", "tablecloth",
+    "tin can",
+    # bathroom
+    "toilet", "bathtub", "shower", "shower curtain", "mirror", "towel", "soap dispenser",
+    "toothbrush", "tissue box", "toilet paper", "toilet paper holder", "paper towel dispenser",
+    "soap dish", "soap", "shampoo bottle", "toothpaste", "towel rack", "towel ring", "faucet",
+    "shower head", "toilet brush", "hair dryer", "bath mat", "weighing scale", "cosmetic bottle",
+    "toiletry bag", "comb", "razor",
+    # cleaning laundry
+    "trash can", "laundry basket", "washing machine", "dryer", "vacuum cleaner", "iron",
+    "ironing board", "recycling bin", "mop", "broom", "dustpan", "bucket", "cleaning bottle",
+    "detergent bottle", "clothes hanger", "clothes drying rack",
+    # decoration
+    "book", "magazine", "picture frame", "painting", "poster", "sculpture", "vase",
+    "potted plant", "flowers", "candle", "basket", "box", "curtain", "blinds", "area rug",
+    "doormat", "wall art", "figurine", "decorative plate", "ornament", "photo album", "calendar",
+    "bulletin board", "whiteboard", "blackboard", "sign", "artificial plant", "flower pot",
+    "planter", "candle holder", "fountain", "globe", "wreath", "wall hanging", "ceiling light",
+    # textiles personal
+    "pillow", "cushion", "blanket", "toy", "shoes", "suitcase", "backpack", "handbag", "hat",
+    "coat", "shirt", "umbrella", "slippers", "boots", "gloves", "scarf", "belt", "wallet", "key",
+    "bookend", "stuffed animal", "doll",
+    # recreation tools
+    "piano", "pool table", "exercise bike", "treadmill", "fire extinguisher", "aquarium",
+    "guitar", "violin", "drum", "ping pong table", "foosball table", "dartboard", "dumbbell",
+    "weight bench", "elliptical machine", "rowing machine", "yoga mat", "bicycle", "skateboard",
+    "ball", "basketball", "tennis racket", "golf club", "toolbox", "ladder", "hammer",
+    "screwdriver", "scissors", "tape measure", "first aid kit", "sewing machine", "wheelchair",
+    "walker", "stroller", "pet bed", "pet bowl", "cat tree", "dog crate", "bird cage",
+    # stationery
+    "notebook", "paper", "folder", "pen", "pencil", "stapler", "desk organizer", "clipboard",
+    "envelope", "tape dispenser", "calculator", "pen holder", "file organizer", "paper shredder",
+    # fixtures
+    "fireplace", "smoke detector", "fire alarm", "security camera", "intercom", "doorbell",
 )
 
 # Structure, surfaces and region names are not independent navigation items.
@@ -74,6 +114,167 @@ ALIASES = {
     "bed canopy": "bed",
 
 }
+# Synonyms are normalized to one prompt label, never additional prompt slots.
+ALIASES.update({
+    "loveseat": "sofa",
+    "love seat": "sofa",
+    "sectional": "sofa",
+    "sofa chair": "armchair",
+    "accent chair": "armchair",
+    "reclining chair": "recliner",
+    "swivel chair": "office chair",
+    "computer chair": "office chair",
+    "end table": "side table",
+    "bedside cabinet": "nightstand",
+    "chest of drawers": "dresser",
+    "bookcase": "bookshelf",
+    "china cabinet": "display cabinet",
+    "cupboard": "cabinet",
+    "filing cabinet": "file cabinet",
+    "closet cabinet": "wardrobe",
+    "armoire": "wardrobe",
+    "wardrobe closet": "wardrobe",
+    "barstool": "stool",
+    "footstool": "ottoman",
+    "foot stool": "ottoman",
+    "trashcan": "trash can",
+    "trash bin": "trash can",
+    "garbage bin": "trash can",
+    "wastebasket": "trash can",
+    "recycle bin": "recycling bin",
+    "laundry hamper": "laundry basket",
+    "hamper": "laundry basket",
+    "coffee maker": "coffee machine",
+    "coffee pot": "coffee machine",
+    "mini fridge": "refrigerator",
+    "fridge freezer": "refrigerator",
+    "range": "stove",
+    "cooktop": "stove",
+    "hob": "stove",
+    "extractor hood": "range hood",
+    "washing and drying machine": "washing machine",
+    "washer": "washing machine",
+    "tumble dryer": "dryer",
+    "television set": "television",
+    "flat screen tv": "television",
+    "computer monitor": "monitor",
+    "cell phone": "telephone",
+    "smartphone": "telephone",
+    "mobile phone": "telephone",
+    "phone": "telephone",
+    "mouse": "computer mouse",
+    "power outlet": "electrical outlet",
+    "power socket": "electrical outlet",
+    "socket": "electrical outlet",
+    "ac unit": "air conditioner",
+    "air conditioning unit": "air conditioner",
+    "heater radiator": "radiator",
+    "pendant lamp": "lamp",
+    "table lamp": "lamp",
+    "desk lamp": "lamp",
+    "sconce": "lamp",
+    "ceiling lights": "ceiling light",
+    "light switch plate": "light switch",
+    "plant": "potted plant",
+    "potted flower": "potted plant",
+    "plant pot": "flower pot",
+    "rug": "area rug",
+    "rugs": "area rug",
+    "area rugs": "area rug",
+    "throw rug": "area rug",
+    "door mat": "doormat",
+    "bathroom mat": "bath mat",
+    "yoga mats": "yoga mat",
+    "framed photo": "picture frame",
+    "photo frame": "picture frame",
+    "framed picture": "picture frame",
+    "picture frames": "picture frame",
+    "portrait": "painting",
+    "statue": "sculpture",
+    "statuette": "figurine",
+    "photo album": "photo album",
+    "photograph album": "photo album",
+    "wall picture": "wall art",
+    "fish tank": "aquarium",
+    "fish aquarium": "aquarium",
+    "flower vase": "vase",
+    "candle stick": "candle holder",
+    "tissue holder": "tissue box",
+    "box of tissues": "tissue box",
+    "kleenex box": "tissue box",
+    "toilet tissue": "toilet paper",
+    "toilet roll": "toilet paper",
+    "toilet paper roll": "toilet paper",
+    "toilet roll holder": "toilet paper holder",
+    "toilet tissue holder": "toilet paper holder",
+    "soap pump": "soap dispenser",
+    "liquid soap dispenser": "soap dispenser",
+    "showerhead": "shower head",
+    "tap": "faucet",
+    "bath tub": "bathtub",
+    "tub": "bathtub",
+    "bath towel": "towel",
+    "hand towels": "towel",
+    "hand towel": "towel",
+    "towel bar": "towel rack",
+    "towel rail": "towel rack",
+    "washbowl": "sink",
+    "hairdryer": "hair dryer",
+    "scale": "weighing scale",
+    "bathroom scale": "weighing scale",
+    "dinner plate": "plate",
+    "wineglass": "wine glass",
+    "water glass": "drinking glass",
+    "tumbler": "drinking glass",
+    "cooking pot": "pot",
+    "saucepan": "pot",
+    "frying pan": "pan",
+    "chopping board": "cutting board",
+    "paper towels": "paper towel roll",
+    "paper towel": "paper towel roll",
+    "paper towel rack": "paper towel holder",
+    "water jug": "pitcher",
+    "jug": "pitcher",
+    "tin": "tin can",
+    "utensils": "cutlery",
+    "duvet": "blanket",
+    "quilt": "blanket",
+    "comforter": "blanket",
+    "bedspread": "blanket",
+    "throw pillow": "pillow",
+    "teddy bear": "stuffed animal",
+    "plush toy": "stuffed animal",
+    "stuffed toy": "stuffed animal",
+    "purse": "handbag",
+    "luggage": "suitcase",
+    "rucksack": "backpack",
+    "coat hanger": "clothes hanger",
+    "billiard table": "pool table",
+    "billiards table": "pool table",
+    "table tennis table": "ping pong table",
+    "stationary bike": "exercise bike",
+    "elliptical": "elliptical machine",
+    "dumbbells": "dumbbell",
+    "bike": "bicycle",
+    "pram": "stroller",
+    "pushchair": "stroller",
+    "first aid box": "first aid kit",
+    "notice board": "bulletin board",
+    "noticeboard": "bulletin board",
+    "white board": "whiteboard",
+    "black board": "blackboard",
+    "document": "paper",
+    "notepad": "notebook",
+    "writing pad": "notebook",
+    "folder file": "folder",
+    "smoke alarm": "smoke detector",
+    "firealarm": "fire alarm",
+    "door bell": "doorbell",
+    "tv remote": "remote control",
+    "remote": "remote control",
+    "remote controller": "remote control",
+})
+
 # Preserve meaningful multiword nouns in the starting vocabulary (e.g. wall
 # clock, floor lamp); visual qualifiers are not new detector classes.
 OBJECT_EXCEPTIONS = {"picture frame", "bed frame", "wall art"}
@@ -110,6 +311,8 @@ def object_category(label):
         return None
     if name in BASE_OBJECTS or name in OBJECT_EXCEPTIONS:
         return name
+    if name in ALIASES and ALIASES[name] in BASE_OBJECTS:
+        return ALIASES[name]
     if (name in NON_OBJECT_PHRASES or
             (name.split()[-1] in NON_OBJECT_HEADS and not name.endswith(("picture frame","bed frame")))
             or re.search(r"\b(?:unknown|unidentified|unclassified|unspecified|uncertain|with|behind|beside|left|right|near|through)\b", name)):
@@ -156,8 +359,14 @@ def prompt_vocabulary(mapping, traces, frames):
     if not isinstance(base, (list, tuple)) or not base:
         raise ValueError("mapping.detector_classes must be a nonempty list of object names")
     classes = list(dict.fromkeys(c for label in base if (c := object_category(label))))
-    extras = Counter(c for label in observed_cues(traces, frames) if (c := object_category(label)))
-    classes.extend(c for c in sorted(extras, key=lambda c: (-extras[c], c)) if c not in classes)
+    # Fixed default: prompts depend on our inventory/config, not on GPT or task text.
+    # Explicit opt-in retains the earlier visual-cue expansion for ablations.
+    expand = mapping.get("detector_expand_observed_cues", False)
+    if not isinstance(expand, bool):
+        raise ValueError("mapping.detector_expand_observed_cues must be a boolean")
+    if expand:
+        extras = Counter(c for label in observed_cues(traces, frames) if (c := object_category(label)))
+        classes.extend(c for c in sorted(extras, key=lambda c: (-extras[c], c)) if c not in classes)
     if not classes:
         raise ValueError("no valid independent object categories for mapping")
     return classes
