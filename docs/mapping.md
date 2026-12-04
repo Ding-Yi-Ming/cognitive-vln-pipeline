@@ -4,6 +4,8 @@
 
 ## 1. 官方设置与研究设置
 
+场景来源统一为 Matterport3D / Habitat 官方资源。使用 `scripts/prepare_official_mp3d.py` 获取公开官方示例或导入通过官方授权下载的完整 MP3D Habitat 包；任务数据由 VLN-CE 官方发布。保留匹配的原始场景、NavMesh 和配置，不从其他导航论文资源包获取，不将诊断性纹理转换或几何修复版本混入正式评测。详见 README 的官方场景资源准备。
+
 采用 [VLN-CE R2R 配置](https://github.com/jacobkrantz/VLN-CE/blob/master/habitat_extensions/config/vlnce_task.yaml) 与 [Habitat-Lab v0.1.7 默认配置](https://github.com/facebookresearch/habitat-lab/blob/v0.1.7/habitat/config/default.py)：半径 0.10 m、高度 1.50 m、前向相机高度 1.25 m、RGB 224×224、深度 256×256、HFOV 90°、深度 0–10 m、0.25 m 前进、15° 左/右转、允许滑动、500 动作、3 m 成功距离。内部几何直接保留米制深度（不使用训练包装器的归一化数组）。停在 3 m 内且执行 STOP 才是成功；0.75 m 仅额外诊断。仿真器内部使用官方 `.navmesh` 执行碰撞/移动并记录场景及网格 SHA256（实验环境身份），但建图 Agent、任务选择、几何生成和全局审查均不能读取/查询它的通行区域、island、最短路径或点的位置。真实机器人不需要该文件。
 
 RxR-CE [英文任务配置](https://github.com/jacobkrantz/VLN-CE/blob/master/habitat_extensions/config/rxr_vlnce_task.yaml) 使用不同机器人尺寸、相机和转动/俯仰动作；原始离散 R2R 也不是这套连续动作设置。此分支不声称支持 RxR。当前实验是同场景训练集内、划分不同轨迹组的 20 个留出任务，非完整官方 challenge/leaderboard 评测。建图任务预算、0.10 m 地图栅格、节点间距和 GPT 策略均是研究设计，不是官方参数。

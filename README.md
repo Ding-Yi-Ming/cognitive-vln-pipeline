@@ -14,7 +14,25 @@ scripts/setup_env.sh model
 scripts/download_models.sh
 ```
 
-已有环境、数据和权重可复用。将 Matterport3D Habitat 示例场景放在 `data/mp3d_example/scenes/mp3d/17DRP5sb8fy/`（含同名 GLB 和 NavMesh），在场景配置根目录保留相应配置。按 `configs/main.json` 放置 R2R-CE v1-3 `train.json.gz` 和预处理版 `train_gt.json.gz`。[Habitat 数据说明](https://github.com/facebookresearch/habitat-sim/blob/main/DATASETS.md#matterport3d-mp3d-dataset) · [R2R-CE 数据](https://jacobkrantz.github.io/vlnce/data)
+### 官方场景与任务资源
+
+场景只从 Matterport3D / Habitat 官方渠道获取，不使用其他 VLN 项目的场景包、镜像、修改版网格或任务数据。默认仍使用 Habitat 发布的 `17DRP5sb8fy` 官方示例；以下脚本直接从官方地址下载并校验固定 SHA-256，按现有 `configs/main.json` 的路径安装原始 GLB、NavMesh、HOUSE、语义 PLY 和官方场景配置：
+
+```bash
+python3 scripts/prepare_official_mp3d.py
+```
+
+完整 MP3D（包括 `VVfe2KiqLaN`）需通过 [Matterport3D 官方项目](https://niessner.github.io/Matterport/) 签署数据使用协议并获得官方 `download_mp.py`，然后按 [Habitat 官方数据说明](https://github.com/facebookresearch/habitat-sim/blob/main/DATASETS.md#matterport3d-mp3d-dataset) 下载授权的 Habitat 格式场景包：
+
+```bash
+python2.7 /path/to/download_mp.py --task habitat -o data/mp3d_download
+# 使用官方脚本下载的 mp3d_habitat.zip 的实际位置；也可省略 --scene 导入全部场景。
+python3 scripts/prepare_official_mp3d.py --official-archive /path/to/mp3d_habitat.zip --scene VVfe2KiqLaN
+```
+
+完整授权包默认安装到 `data/scene_datasets/mp3d/<scene>/<scene>.glb` 等路径；运行其他场景时在 `configs/main.json` 中对应调整 `scene_root` 为 `data/scene_datasets`、`scene` 为 `mp3d/<scene>/<scene>.glb`，并保持官方任务划分一致。安装时输出场景资源 SHA-256，保留官方原始字节；已存在且不同的文件会拒绝覆盖，使用独立根目录避免混用。授权包归属由下载者确认，脚本不能验证任意本地 ZIP 的发布来源。官方示例仅含一个场景，并非完整数据集。不要将第三方提供的现存资源改名冒充官方资源。
+
+任务指令及参考轨迹只从 [R2R-CE 官方数据页](https://jacobkrantz.github.io/vlnce/data) 获取，按 `configs/main.json` 放置 v1-3 `train.json.gz` 和预处理版 `train_gt.json.gz`。官方语义标注仅作为仿真资源保留，建图不读取真值标签。已有环境及权重可复用；场景资产需确认官方来源。纹理转换脚本只用于独立诊断，不属于正式评测资源准备。
 
 ## 唯一运行入口
 
