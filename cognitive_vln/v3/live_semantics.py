@@ -8,7 +8,7 @@ from PIL import Image
 from ..io import write_json
 from ..pipeline.world import World
 from ..pipeline.object_fusion import geometry_match, summarize_observations, supported, detector_status
-from ..v2.object_vocabulary import filter_detections
+from ..v2.object_vocabulary import filter_detections, detector_prompt_candidates
 from ..v2.geometry import graph_distances
 from ..v2.navigation import line_checked
 from .task_query import matches_target, canonical_object, category_matches
@@ -116,7 +116,13 @@ class LiveSemantic:
             try:
                 # PF inference detects all categories in one pass. The text-prompt
                 # alternative also receives all categories together, not one call per object.
-                prompts=categories if self.settings.get("text_prompt_weights") else None
+                prompts=(list(dict.fromkeys(p for cat in categories for p in detector_prompt_candidates(cat)))
+                         if self.settings.get("text_prompt_weights") else None)
+                if prompts == []:
+                    receipt["skipped"] = "no verified official prompt for queried categories"
+                    write_json(self.root/f"{serial:05d}.json",receipt)
+                    continue
+                receipt["prompt_classes"] = prompts
                 response=self.detector.call({"image":str(rgb_path),"imgsz":self.settings.get("imgsz",640),"classes":prompts})
                 receipt["detections"]=response["detections"]
                 world=World("live",self.cfg["mapping"],self.cfg["sensors"])

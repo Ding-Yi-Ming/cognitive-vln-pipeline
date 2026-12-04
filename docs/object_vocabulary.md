@@ -4,7 +4,7 @@
 
 词表以独立、可定位的物体为单位，不包含房间用途、墙、楼层、门洞、楼梯、
 建筑材质或左/右等相对关系。这些由 GPT 区域语义和几何通行模块表示。
-先由 105 类扩展到 289 类，再归并为 212 类，曾归并为 187 类；当前使用官方名称优先的 247 类词表。
+先由 105 类扩展到 289 类，再归并为 212 类，曾归并为 187 类；曾使用含非官方补充词的 247 类词表；当前严格使用 233 个官方名称。
 所有 289 个旧提示词均有归并结果；同时补充独立数据中的遗漏物品及语言变体。
 原始图像尺寸和检测阈值不变。
 训练指令只用于描述性词汇覆盖统计；没有使用 VLN val/test 指令、测试地图
@@ -25,30 +25,32 @@
 对应的逐类别汇总见 [object_vocabulary_stats.csv](object_vocabulary_stats.csv)；
 CSV 记录历史 212 类的来源统计，不能当作新词库的图像检测结果。
 实际词表唯一来源为 `cognitive_vln/v2/object_vocabulary.py` 的 `BASE_OBJECTS`，
-可以通过 `mapping.detector_classes` 显式覆盖。
-## 当前 247 类：官方名称优先，保留视觉可区分物品
+可以通过 `mapping.detector_classes` 选择已经核对的官方室内物体子集，不允许增加未经核对的提示词。
+## 当前 233 类：全部提示词来自 YOLO 官方参考表
 
-依据 [YOLOE RAM 词表](https://github.com/THU-MIG/yoloe/blob/main/tools/ram_tag_list.txt)、
+严格使用 [YOLOE RAM 词表](https://github.com/THU-MIG/yoloe/blob/main/tools/ram_tag_list.txt)、
 [Ultralytics LVIS](https://github.com/ultralytics/ultralytics/blob/main/ultralytics/cfg/datasets/lvis.yaml)、
-[Ultralytics COCO](https://github.com/ultralytics/ultralytics/blob/main/ultralytics/cfg/datasets/coco.yaml)
-以及 [Matterport3D 公开全局类别表](https://github.com/niessner/Matterport/blob/master/metadata/category_mapping.tsv)，
-恢复历史 212 种物品概念（11 个名称替换为参考词表中的等义用词），新增 35 个视觉可区分的具体名称。
-在新词库中有 218/247（88.26%）的名称与 RAM、LVIS 或 COCO 表精确匹配（含 LVIS 给出的同义名称）；
-另有 13 类只与 MP3D 的全局类别表匹配（raw_category 或 category）；16 类为保留的室内补充词。
-参考词表不代表 YOLOE-26s Text Prompt 的封闭类别集合，也不保证物体识别准确率。
+[Ultralytics COCO](https://github.com/ultralytics/ultralytics/blob/main/ultralytics/cfg/datasets/coco.yaml)。
+从历史 247 类保留其中 218 个官方词，删除 29 个未在上述表中找到的词，
+增加 15 个与室内任务相关的官方原名，共 233 类，官方表成员检查 100% 通过。
+LVIS 中斜杠分隔的官方同义名称也计入。Matterport3D 原始类和自定义补充词不再作为检测提示词。
+这些名称是开放词汇模型的参考词，并非 YOLOE-26s Text Prompt 的封闭类别集合，
+也不保证识别准确率。
 
-例如 stool、bar stool、armchair、coffee table、dining table、chandelier、mailbox 是独立提示词，
-不再统一成 chair/table/ceiling light/box。kitchen cabinet / bathroom cabinet 仍默认对应 cabinet，
-guitar case 仍默认对应 box；不为未经验证的房间/用途组合不断增加提示词。
-粗细类别关系仅用于检索：请求 coffee table 时，table 可作为不确定候选，
-dining table 不视为同一类别；不把候选类别写回物体记录。
-所有历史 1,608 个语言词形保留，当前共 1,621 个词形。
-显式配置的有效独立物品提示词保留其文本，不被默认别名重新命名。
+例如 stool、bar stool、armchair、coffee table、dining table、chandelier、mailbox 保持独立。
+tissue box 使用 facial tissue holder，blinds 使用 blind；咖啡研磨机可找 grinder 候选，
+但 grinder 不证明其用途是研磨咖啡。独立 rug 通过 runner carpet、mat、bath mat、doormat 查找，
+不新增泛化 carpet、floor 或墙壁等结构提示。找不到合适官方标签（如 air fryer、doorbell）的
+请求仅保留语言词形，不进入检测提示词，也不宣称该物品已被视觉识别。
+粗细类别关系仅用于检索候选，不写回检测实体，不强制把凳子合并为椅子。
 
-逐类来源、等义名称替换、具体类别及检索父类在
+旧 1,608 个语言词形完整保留，当前 1,639 个；其中 1,576 个旧词形有官方精确或家族候选。
+逐类来源、等义名称替换、检索父类与官方表 blob 标识在
 `cognitive_vln/v2/official_object_terms.py` 中，可用 `python scripts/audit_object_vocabulary.py` 审计。
-随地图保存 `object_prompt_reference_audit`。该字段仅记录已核对的默认提示词来源，
-自定义未索引词不等于不存在于官方词表。模型、分辨率、阈值和实例融合策略不变。
+随地图保存 `object_prompt_reference_audit`，non_official_count 必须为 0。
+显式配置的类别和可选视觉 cues 扩展、在线 Text Prompt 均不得引入未核对的提示词。
+历史归档复现实验仍可保留当时的提示词；安全/危险区域检测维持独立通道。
+模型、分辨率、阈值和实例融合策略不变。
 
 ### 词汇覆盖结果
 
@@ -88,14 +90,16 @@ HM3D 列为匹配到的不同 normalized label 数。CSV 中 previous_289_prompt
 词形完整保留，最长短语优先、歧义限制、分词及单复数处理均不变。
 因此对任意相同文本，是否至少命中一个物品的结果严格不变；
 前表的 212 类覆盖数量同样适用于 187 类（不是重新实测图像召回率）。
-既有 R2R/RxR 汇总物品清单按已知词形核对：大型 35/35、中型 26/26、小型 60/62，
-与旧版相同。未命中的 door handle / knob 属于建筑结构，stuff 含义模糊，均不加入物品词表。
+既有 R2R/RxR 汇总物品清单按语言词形核对：大型 35/35、中型 26/26、小型 60/62；
+当前按官方提示词的精确/家族候选核对：大型 35/35、中型 26/26、小型 59/62，合计 120/123。
+门把手属建筑结构、stuff 含义模糊，doorbell 缺少适合的官方物品名。
 未使用验证或测试指令增加检测词。
 
 例如 crib → bed、stool → chair、chandelier → ceiling light、backpack → bag。
 完整映射在 `COARSE_GROUPS` 中；旧词形在 `LEGACY_KNOWN_OBJECTS` 中。
-当前词表保留所有旧键并增加 13 个词形；脚本验证旧键是新键的子集，且逐个旧词形回归通过。
-旧覆盖率仍是词汇命中的下限；原始训练文件未重跑时不报告新的精确百分比。
+当前语言词表保留所有旧键并新增 31 个词形；脚本验证旧键是新键的子集。
+旧覆盖率是语言词形命中的下限，不代表官方检测词支持率。脚本另统计指令级官方精确命中
+及精确/家族候选命中；原始训练文件未重跑时不报告这两项新的精确百分比。
 可指定原始训练文件重跑逐指令覆盖，例如：
 
 ```bash
@@ -146,7 +150,7 @@ python scripts/audit_object_vocabulary.py --r2r /data/train.json.gz \
 ```bash
 .sim/bin/python -m cognitive_vln.cli rebuild-map \
   --capture /path/to/original/capture \
-  --output artifacts/yoloe_official_247
+  --output artifacts/yoloe_official_233
 ```
 
 `rebuild-map` 复用原始采集与姿态，仅在已有位姿以原 detector RGB 设置重新检测

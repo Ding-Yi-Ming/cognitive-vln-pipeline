@@ -32,7 +32,7 @@ def test_non_objects_are_not_landmarks(category):
 
 @pytest.mark.parametrize("category", [
     "clock", "lamp", "fan",
-    "tissue box", "plant", "pool table", "picture", "unusual sculpture",
+    "facial tissue holder", "plant", "pool table", "picture", "unusual sculpture",
 ])
 def test_independent_object_noun_phrases_preserved(category):
     assert object_category(category) == category
@@ -45,10 +45,10 @@ def test_independent_object_noun_phrases_preserved(category):
     ("window curtains", "curtain"), ("glass dining table", "dining table"),
     ("bathroom cabinets", "cabinet"), ("kitchen cabinets", "cabinet"), ("bedside cabinet", "cabinet"),
     ("mailbox", "mailbox"), ("mailboxes", "mailbox"), ("guitar case", "box"),
-    ("storage containers", "box"), ("box of tissues", "tissue box"),
+    ("storage containers", "box"), ("box of tissues", "facial tissue holder"),
     ("floor lamp", "floor lamp"), ("wall clock", "wall clock"), ("ceiling fan", "fan"),
     ("potted plant", "potted plant"), ("picture frame", "picture frame"), ("light switches", "light switch"),
-    ("pews", "bench"), ("mat", "rug"), ("cacti", "plant"),
+    ("pews", "bench"), ("mat", "mat"), ("cacti", "plant"),
 ])
 def test_distinguishing_attributes_do_not_create_detector_categories(label, expected):
     assert object_category(label) == expected
@@ -64,7 +64,7 @@ def test_scene_vocabulary_uses_only_bound_observed_cues():
     }]}]
     classes = prompt_vocabulary({"detector_classes": ["sofa", "chair", "wall"],
                                  "detector_expand_observed_cues": True}, traces, frames)
-    assert classes == ["sofa", "chair", "guitar", "tissue box", "vase"]
+    assert classes == ["sofa", "chair", "facial tissue holder", "guitar", "vase"]
     assert "saxophone" not in classes
     assert detector_request("a.jpg", "yoloe-26s-seg.pt", classes)["classes"] == classes
     assert "classes" not in detector_request("a.jpg", "yoloe-11s-seg-pf.pt", classes)
@@ -80,19 +80,19 @@ def test_fixed_default_vocabulary_is_unique_and_independent_of_gpt():
                                   "room_features": ["bedroom"]}}]}]
     classes = prompt_vocabulary(cfg, traces, frames)
     assert classes == list(BASE_OBJECTS)
-    assert len(classes) == len(set(classes)) and len(classes) == 247
+    assert len(classes) == len(set(classes)) and len(classes) == 233
     assert all(object_category(c) == c for c in classes)
-    assert {"tissue box", "light switch", "thermostat", "book", "sofa",
-            "rug", "toilet paper", "paper towel dispenser", "remote control"} <= set(classes)
+    assert {"facial tissue holder", "light switch", "thermostat", "book", "sofa",
+            "runner carpet", "toilet paper", "dispenser", "remote control"} <= set(classes)
     assert not {"wall", "bedroom", "door", "floor", "stairs", "couch", "tv", "kitchen cabinet", "guitar case"} & set(classes)
     assert prompt_vocabulary({"detector_classes": ["sofa", "chair"]}, traces, frames) == ["sofa", "chair"]
     assert object_category("rug") == "rug"
     assert object_category("fridge") == "refrigerator"
     assert object_category("red carpet") is None
-    assert set(ALIASES.values()) <= set(classes)
+    assert "air fryer" not in classes and "floor lamp" not in classes
     assert not set(ALIASES) & set(classes)
     assert prompt_vocabulary({"detector_classes": ["kitchen cabinet", "bathroom cabinet",
-          "mailbox", "guitar case", "tissue box"]}, [], {}) == ["kitchen cabinet", "bathroom cabinet", "mailbox", "guitar case", "tissue box"]
+          "mailbox", "guitar case", "tissue box"]}, [], {}) == ["cabinet", "mailbox", "box", "facial tissue holder"]
     assert prompt_vocabulary(cfg, [], {}) == classes  # no task/cue dependency
 
 
@@ -100,8 +100,8 @@ def test_filter_detached_from_raw_record():
     raw = {"detections": [{"category": c, "confidence": .8} for c in
                           ["home interior", "glass floor", "couch", "tissue box", "piano"]]}
     before = deepcopy(raw)
-    kept, excluded = filter_detections(raw, ["sofa", "tissue box"])
-    assert [r["category"] for r in kept["detections"]] == ["sofa", "tissue box"]
+    kept, excluded = filter_detections(raw, ["sofa", "facial tissue holder"])
+    assert [r["category"] for r in kept["detections"]] == ["sofa", "facial tissue holder"]
     assert [r["category"] for r in excluded] == ["home interior", "glass floor", "piano"]
     assert raw == before
 

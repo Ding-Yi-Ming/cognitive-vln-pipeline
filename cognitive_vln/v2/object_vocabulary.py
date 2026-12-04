@@ -3,7 +3,8 @@ import re
 from collections import Counter
 
 from .official_object_terms import (PREFERRED_LABELS, FINE_OBJECT_PARENTS, FINE_SYNONYMS,
-                                    OFFICIAL_LABEL_SOURCES, SOURCE_URLS, SOURCE_BLOBS)
+                                    OFFICIAL_LABEL_SOURCES, SOURCE_URLS, SOURCE_BLOBS,
+                                    ADDITIONAL_OFFICIAL_OBJECTS, OFFICIAL_SYNONYMS, OFFICIAL_FAMILY_HINTS)
 
 OBJECT_PROTOCOL = "atomic_objects_text_prompt_v1"
 
@@ -78,8 +79,13 @@ COARSE_GROUPS = {
 }
 COARSE_CATEGORY = {child: parent for parent, children in COARSE_GROUPS.items() for child in children}
 COARSE_BASE_OBJECTS = tuple(dict.fromkeys(COARSE_CATEGORY.get(c, c) for c in LEGACY_BASE_OBJECTS))
-BASE_OBJECTS = tuple(PREFERRED_LABELS.get(c, c) for c in LEGACY_BASE_OBJECTS) + tuple(FINE_OBJECT_PARENTS)
-VOCABULARY_REVISION = "official_preferred_distinct_objects_v3"
+PREVIOUS_BASE_OBJECTS = tuple(PREFERRED_LABELS.get(c, c) for c in LEGACY_BASE_OBJECTS) + tuple(FINE_OBJECT_PARENTS)
+OFFICIAL_OBJECTS = frozenset(c for c, sources in OFFICIAL_LABEL_SOURCES.items()
+                             if sources and set(sources) <= {"RAM", "LVIS", "COCO"})
+BASE_OBJECTS = tuple(c for c in PREVIOUS_BASE_OBJECTS if c in OFFICIAL_OBJECTS) + ADDITIONAL_OFFICIAL_OBJECTS
+if not set(BASE_OBJECTS) <= OFFICIAL_OBJECTS:
+    raise ValueError("default object prompts must have an official reference source")
+VOCABULARY_REVISION = "strict_official_reference_objects_v4"
 
 # Structure, surfaces and region names are not independent navigation items.
 # Match the head noun, not a substring: wall clock, floor lamp and kitchen
@@ -576,13 +582,19 @@ for _alias, _category in FINE_SYNONYMS.items():
     for _form in _label_forms(_alias):
         KNOWN_OBJECTS[_form] = _category
 # Exact selected types (and their inflections) take precedence over broad aliases.
+for _category in PREVIOUS_BASE_OBJECTS:
+    for _form in _label_forms(_category):
+        KNOWN_OBJECTS[_form] = _category
+# Convert only equivalent language names, not broader/narrower types.
+KNOWN_OBJECTS = {form: OFFICIAL_SYNONYMS.get(category, category)
+                 for form, category in KNOWN_OBJECTS.items()}
 for _category in BASE_OBJECTS:
     for _form in _label_forms(_category):
         KNOWN_OBJECTS[_form] = _category
 ALIASES = {form: category for form, category in KNOWN_OBJECTS.items() if form not in BASE_OBJECTS}
 
 # Only genuinely useful broad retrieval relationships, never class equivalences.
-OBJECT_PARENTS = {**FINE_OBJECT_PARENTS, "stool": "chair", "crib": "bed",
+OBJECT_PARENTS = {**FINE_OBJECT_PARENTS, **OFFICIAL_FAMILY_HINTS, "stool": "chair", "crib": "bed",
                   "chandelier": "ceiling light", "backpack": "bag",
                   "glove": "clothing", "scarf": "clothing", "belt": "clothing",
                   "treadmill": "exercise machine", "drinking glass": "cup"}
@@ -608,13 +620,21 @@ def object_category_relation(a, b):
     return None
 
 
+def detector_prompt_candidates(label, vocabulary=BASE_OBJECTS):
+    """Exact official prompt or soft family candidates; never an unrelated substitute."""
+    allowed = tuple(c for c in vocabulary if c in OFFICIAL_OBJECTS)
+    canonical = known_object_category(label) or normalize_label(label)
+    if canonical in allowed:
+        return [canonical]
+    return [c for c in allowed if object_category_relation(canonical, c) == "family_hint"]
+
+
 def object_prompt_audit(classes):
     """Exact membership in the checked reference tables, not model accuracy."""
     rows = {c: list(OFFICIAL_LABEL_SOURCES.get(c, ())) for c in classes}
     yolo = sum(bool(set(src) & {"RAM", "LVIS", "COCO"}) for src in rows.values())
-    mp_only = sum(src == ["MP3D"] for src in rows.values())
     return {"prompt_count": len(rows), "yolo_reference_count": yolo,
-            "mp3d_only_count": mp_only, "unindexed_labels": [c for c, src in rows.items() if not src],
+            "non_official_count":len(rows)-yolo, "unindexed_labels": [c for c, src in rows.items() if not src],
             "label_sources": rows, "reference_urls": SOURCE_URLS, "reference_blobs": SOURCE_BLOBS}
 
 
@@ -715,15 +735,27 @@ def prompt_vocabulary(mapping, traces, frames):
     base = mapping.get("detector_classes", BASE_OBJECTS)
     if not isinstance(base, (list, tuple)) or not base:
         raise ValueError("mapping.detector_classes must be a nonempty list of object names")
-    # An explicit override owns its literal prompt labels; still exclude structure.
-    classes = list(dict.fromkeys(normalize_label(label) for label in base if object_category(label)))
+    # Explicit overrides are also restricted to the verified indoor subset.
+    # A known language alias can select a verified name, never introduce a new prompt.
+    classes = []
+    for label in base:
+        category = object_category(label)
+        if not category:
+            continue
+        raw = normalize_label(label)
+        prompt = raw if raw in OFFICIAL_OBJECTS else category
+        if prompt not in OFFICIAL_OBJECTS:
+            raise ValueError(f"unverified object prompt {label!r}; use a verified official object name")
+        if prompt not in classes:
+            classes.append(prompt)
     # Fixed default: prompts depend on our inventory/config, not on GPT or task text.
     # Explicit opt-in retains the earlier visual-cue expansion for ablations.
     expand = mapping.get("detector_expand_observed_cues", False)
     if not isinstance(expand, bool):
         raise ValueError("mapping.detector_expand_observed_cues must be a boolean")
     if expand:
-        extras = Counter(c for label in observed_cues(traces, frames) if (c := object_category(label)))
+        extras = Counter(c for label in observed_cues(traces, frames)
+                         if (c := object_category(label)) in OFFICIAL_OBJECTS)
         classes.extend(c for c in sorted(extras, key=lambda c: (-extras[c], c)) if c not in classes)
     if not classes:
         raise ValueError("no valid independent object categories for mapping")
