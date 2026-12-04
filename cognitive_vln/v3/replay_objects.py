@@ -4,6 +4,7 @@ from collections import Counter
 from contextlib import ExitStack
 from math import dist
 from pathlib import Path
+from time import perf_counter
 
 from ..io import append_jsonl, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
@@ -39,7 +40,7 @@ def object_stats(entities):
             "note": "Detection counts and confidence are not measured class accuracy."}
 
 
-def replace_objects(data, world, capture):
+def replace_objects(data, world, capture, backend="yoloe"):
     """Keep original region geometry and prior GPT-confirmed objects unchanged."""
     nodes, edges = data["geometry"]["nodes"], data["geometry"]["edges"]
     floors = [Floor.load(f) for f in data["floor_maps"]]
@@ -68,7 +69,8 @@ def replace_objects(data, world, capture):
         entity = make_entity(ident, category, category, [], pos, refs, observer,
                              detector_status(item["detector_evidence"]) if "detector_evidence" in item else
                              "multi_view_detection" if len(refs) > 1 else "unconfirmed_detection",
-                             "yoloe_resolution_replay_rgbd", item["confidence"])
+                             ("sam31_object_replay_rgbd" if backend == "sam31" else "yoloe_resolution_replay_rgbd"),
+                             item["confidence"])
         if "detector_evidence" in item:
             entity["detector_evidence"] = item["detector_evidence"]
         entity["detections"] = item.get("attributes", [])
@@ -85,6 +87,26 @@ def replace_objects(data, world, capture):
     data["region_connectivity_audit"] = audit_region_connectivity(data)
 
 
+def detector_settings(args, cfg, old_detector):
+    """Only an explicit SAM backend opts out of the baseline identity lock."""
+    mapping = cfg["mapping"]
+    if args.detector_backend == "sam31":
+        from ..sam31_detector import CHECKPOINT, IMAGE_SIZE
+        weights = Path(args.detector_weights or f"models/{CHECKPOINT}").resolve()
+        if weights.name != CHECKPOINT:
+            raise ValueError(f"SAM 3.1 requires {CHECKPOINT}")
+        if not weights.is_file():
+            raise FileNotFoundError(f"{weights}; run scripts/download_models.sh --sam31-only")
+        python = args.detector_python or ".sam31/bin/python"
+        mapping["detector_imgsz"] = IMAGE_SIZE
+        mapping["detector_weights"] = str(weights)
+        return "sam31", python, "sam31-detector", weights, 600
+    weights = Path(mapping["detector_weights"]).resolve()
+    if file_digest(weights) != old_detector["weights_sha256"]:
+        raise ValueError("resolution ablation must use the exact baseline YOLO weights")
+    return "yoloe", cfg["student"]["model_python"], "detector", weights, 120
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--map", required=True, help="Frozen baseline map with detector metadata")
@@ -95,7 +117,15 @@ def main(argv=None):
                         help="Use the current vocabulary and geometry-first evidence; not a resolution-only ablation")
     parser.add_argument("--vocabulary-tier", choices=("full","core","detail"),
                         help="Select a fixed official vocabulary (requires --current-vocabulary)")
+    parser.add_argument("--detector-backend", choices=("yoloe", "sam31"), default="yoloe",
+                        help="Opt into SAM 3.1 model ablation instead of the baseline YOLOE")
+    parser.add_argument("--detector-weights", help="SAM 3.1 checkpoint path (sam3.1_multiplex.pt)")
+    parser.add_argument("--detector-python", help="Separate SAM 3.1 Python interpreter")
     args = parser.parse_args(argv)
+    if args.detector_backend == "sam31" and not args.current_vocabulary:
+        parser.error("SAM 3.1 requires --current-vocabulary")
+    if args.detector_backend != "sam31" and (args.detector_weights or args.detector_python):
+        parser.error("--detector-weights/--detector-python require --detector-backend sam31")
     if args.vocabulary_tier is not None and not args.current_vocabulary:
         parser.error("--vocabulary-tier requires --current-vocabulary")
     baseline, capture, output = Path(args.map).resolve(), Path(args.capture).resolve(), Path(args.output).resolve()
@@ -125,9 +155,7 @@ def main(argv=None):
         mapping.pop("detector_classes", None)
         mapping["detector_vocabulary_tier"] = args.vocabulary_tier or config["mapping"].get("detector_vocabulary_tier", "full")
         classes = prompt_vocabulary(mapping, [], {})
-    weights = Path(mapping["detector_weights"]).resolve()
-    if file_digest(weights) != old_detector["weights_sha256"]:
-        raise ValueError("resolution ablation must use the exact baseline YOLO weights")
+    backend, python, worker_mode, weights, timeout = detector_settings(args, cfg, old_detector)
     # The map references only acquired mapping views; no evaluation poses.
     frames = data["frames"]
     acquired = {f["id"]: f for f in read_json(capture/"frames.json")}
@@ -141,12 +169,18 @@ def main(argv=None):
     world = World(cfg["scene"], mapping, cfg["sensors"], legacy_fusion=not modern)
     seen, refs = set(), []
     kept, excluded = Counter(), Counter()
+    sam_audit = Counter()
+    replay_start = perf_counter()
+    detector_seconds = 0.0
     with locked(output), ExitStack() as stack:
         images = stack.enter_context(DetectorImages(cfg, frames, capture, output, data["source"]["scene_identity"]))
-        detector = stack.enter_context(ModelWorker(cfg["student"]["model_python"], "detector", weights, output/"detector.log"))
-        for key in ("weights_sha256", "ultralytics", "prompt_free"):
-            if detector.meta.get(key) != old_detector.get(key):
-                raise ValueError(f"baseline detector {key} changed; not a resolution-only comparison")
+        detector = stack.enter_context(ModelWorker(python, worker_mode, weights, output/"detector.log", timeout=timeout))
+        if backend == "yoloe":
+            for key in ("weights_sha256", "ultralytics", "prompt_free"):
+                if detector.meta.get(key) != old_detector.get(key):
+                    raise ValueError(f"baseline detector {key} changed; not a resolution-only comparison")
+        elif detector.meta.get("backend") != "sam31" or detector.meta.get("prompt_free") is not False:
+            raise ValueError("expected text-prompt SAM 3.1 worker")
         for fid, frame in frames.items():
             for view, record in frame["views"].items():
                 sig = pose_signature(record["camera"])
@@ -154,6 +188,12 @@ def main(argv=None):
                     continue
                 image = images.path(frame, view, record)
                 raw = detector.call(detector_request(image, weights, classes, imgsz=images.imgsz))
+                if backend == "sam31":
+                    detector_seconds += raw["seconds"]
+                    sam_audit.update(raw_proposals=raw["raw_proposal_count"],
+                                     invalid_masks=raw["invalid_masks"],
+                                     same_mask_suppressed=len(raw["same_mask_suppressed"]),
+                                     max_detections_excluded=len(raw["max_detections_excluded"]))
                 active, removed = filter_detections(raw, None if detector.meta["prompt_free"] else classes,
                                                      preserve_prompt_labels=not args.current_vocabulary and not detector.meta["prompt_free"])
                 ref = f"{fid}:{view}"
@@ -167,17 +207,21 @@ def main(argv=None):
                 if len(refs) % 100 == 0:
                     print(f"Re-detected {len(refs)} original mapping views", flush=True)
         data["capture_root"] = str(capture)
-        replace_objects(data, world, capture)
+        replace_objects(data, world, capture, backend)
         after = object_stats(data["semantic"]["entities"])
-        meta = {**detector.meta, "input": images.metadata()}
+        meta = {**detector.meta, "backend": backend, "input": images.metadata()}
         data["source"]["object_detector"] = meta
         if args.current_vocabulary:
             data["source"].update(instance_fusion_protocol=PROTOCOL,
                 object_vocabulary_revision=VOCABULARY_REVISION, object_evidence_policy=world.object_policy,
                 object_candidate_classes=classes, object_prompt_reference_audit=object_prompt_audit(classes), object_prompt_classes=[] if detector.meta["prompt_free"] else classes,
                 object_prompt_policy="fixed")
+        if backend == "sam31":
+            data["source"]["object_label_source"] = "sam31_fixed"
         data["source"]["object_resolution_replay"] = {
             "baseline_sha256": file_digest(baseline), "input": images.metadata(),
+            "detector_backend": backend, "model_ablation": backend == "sam31",
+            "baseline_detector": old_detector,
             "unique_detector_poses": len(seen), "gpt_object_review": False,
             "original_evaluation_poses_used": False, "current_vocabulary_and_fusion": args.current_vocabulary,
             "fusion_protocol": PROTOCOL if modern else "rgbd_instance_bounds_multiview_v1"}
@@ -189,7 +233,13 @@ def main(argv=None):
         report = {"before": before, "after": after, "detector": meta,
                   "processed_views": len(refs), "kept_detections": dict(kept),
                   "excluded_detections": dict(excluded), "map": summarize(data)}
+        if backend == "sam31":
+            report["sam31_proposal_audit"] = dict(sam_audit)
+            report["detector_seconds"] = detector_seconds
+            report["replay_seconds_before_export"] = perf_counter() - replay_start
         write_json(output/"comparison.json", report)
+        write_json(output/"vocabulary.json", classes)
+        write_json(output/"objects-3d.json", data["semantic"]["entities"])
         print(f"Replayed {len(refs)} views, {before['entities']} -> {after['entities']} entities; "
               f"see {output/'comparison.json'}", flush=True)
 

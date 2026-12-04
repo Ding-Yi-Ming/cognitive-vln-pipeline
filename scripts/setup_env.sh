@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p .bootstrap artifacts/logs
-case "${1:?usage: setup_env.sh sim|sim-bullet|model}" in
+case "${1:?usage: setup_env.sh sim|sim-bullet|model|sam31}" in
   sim|sim-bullet)
     if [[ ! -x .bootstrap/bin/micromamba ]]; then
       curl -fsSL --retry 3 https://micro.mamba.pm/api/micromamba/linux-64/2.5.0 |
@@ -27,6 +27,12 @@ case "${1:?usage: setup_env.sh sim|sim-bullet|model}" in
     .model/bin/python -m pip install --index-url https://download.pytorch.org/whl/cu128 torch==2.8.0 torchvision==0.23.0
     .model/bin/python -m pip install -r requirements-model.txt
     .model/bin/python -m pip freeze > artifacts/logs/model-pip-freeze.txt
+    ;;
+  sam31)
+    python3 -m venv .sam31
+    .sam31/bin/python -m pip install --index-url https://download.pytorch.org/whl/cu128 torch==2.8.0 torchvision==0.23.0
+    .sam31/bin/python -m pip install -r requirements-sam31.txt
+    .sam31/bin/python -m pip freeze > artifacts/logs/sam31-pip-freeze.txt
     ;;
   *) exit 2 ;;
 esac

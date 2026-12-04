@@ -1,0 +1,190 @@
+from argparse import Namespace
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from cognitive_vln.io import file_digest
+from cognitive_vln.sam31_detector import (
+    CHECKPOINT, IMAGE_SIZE, PROMPT_BATCH_SIZE, SAM31Detector, deduplicate,
+)
+from cognitive_vln.v3.replay_objects import detector_settings
+
+
+def proposal(category, confidence, ys, xs):
+    mask = np.zeros((30, 30), dtype=bool)
+    mask[ys, xs] = True
+    return {"category": category, "confidence": confidence,
+            "polygon": [[0, 0], [1, 0], [1, 1]]}, mask
+
+
+def test_near_identical_mask_with_different_prompts_is_audited():
+    lower = proposal("chair", .40, slice(0, 12), slice(0, 12))
+    higher = proposal("armchair", .80, slice(0, 12), slice(0, 12))
+    separate = proposal("chair", .70, slice(3, 15), slice(3, 15))
+    retained, suppressed, overflow = deduplicate([lower, separate, higher])
+    assert [r["category"] for r in retained] == ["armchair", "chair"]
+    assert retained[0]["alternative_categories"] == [{"category": "chair", "confidence": .40}]
+    assert suppressed[0]["retained_category"] == "armchair"
+    assert not overflow
+
+
+def test_cap_is_auditable_and_same_class_instances_not_collapsed():
+    a = proposal("chair", .8, slice(0, 12), slice(0, 12))
+    b = proposal("chair", .7, slice(0, 12), slice(0, 12))
+    retained, suppressed, overflow = deduplicate([a, b], limit=1)
+    assert len(retained) == len(overflow) == 1
+    assert not suppressed
+
+
+class FakeMasks:
+    def __init__(self, masks):
+        self.data = self
+        self.masks = masks
+        self.xyn = [np.asarray([[0, 0], [.5, 0], [.5, .5]], dtype=float) for _ in masks]
+
+    def cpu(self):
+        return self
+
+    def numpy(self):
+        return np.asarray(self.masks)
+
+
+class FakePredictor:
+    def __init__(self):
+        self.calls = []
+        self.images = []
+        self.resets = 0
+
+    def reset_image(self):
+        self.resets += 1
+
+    def set_image(self, image):
+        self.images.append(image)
+
+    def __call__(self, *, text):
+        self.calls.append(list(text))
+        box = SimpleNamespace(cls=np.asarray(0), conf=np.asarray(.8))
+        # A distinct mask for each chunk so class indices can be inspected.
+        mask = np.zeros((30, 30), bool)
+        offset = len(self.calls) % 3 * 10
+        mask[offset:offset+8, :8] = True
+        return [SimpleNamespace(names=dict(enumerate(text)), boxes=[box], masks=FakeMasks([mask]))]
+
+
+def test_batch_local_indices_one_image_encoding_and_reset():
+    detector = SAM31Detector.__new__(SAM31Detector)
+    detector.predictor = FakePredictor()
+    classes = [f"object {i}" for i in range(PROMPT_BATCH_SIZE + 1)]
+    raw = detector.infer({"image": "view1.jpg", "classes": classes, "imgsz": IMAGE_SIZE})
+    assert detector.predictor.images == ["view1.jpg"]
+    assert detector.predictor.calls == [classes[:PROMPT_BATCH_SIZE], classes[PROMPT_BATCH_SIZE:]]
+    assert [d["category"] for d in raw["detections"]] == [classes[0], classes[PROMPT_BATCH_SIZE]]
+    detector.infer({"image": "view2.jpg", "classes": ["chair"]})
+    assert detector.predictor.images == ["view1.jpg", "view2.jpg"]
+    assert detector.predictor.resets == 4
+
+
+def test_invalid_input_and_class_alignment_fail_explicitly():
+    detector = SAM31Detector.__new__(SAM31Detector)
+    detector.predictor = FakePredictor()
+    with pytest.raises(ValueError, match="unique"):
+        detector.infer({"image": "view.jpg", "classes": ["chair", "chair"]})
+    with pytest.raises(ValueError, match="native"):
+        detector.infer({"image": "view.jpg", "classes": ["chair"], "imgsz": 648})
+    class WrongName(FakePredictor):
+        def __call__(self, *, text):
+            rows = super().__call__(text=text)
+            rows[0].names = {0: "wrong"}
+            return rows
+    detector.predictor = WrongName()
+    with pytest.raises(ValueError, match="class"):
+        detector.infer({"image": "view.jpg", "classes": ["chair"]})
+    assert detector.predictor.resets == 2
+
+
+def test_only_sam_explicitly_bypasses_yolo_identity_lock(tmp_path):
+    yolo = tmp_path / "yoloe-26s-seg.pt"
+    yolo.write_bytes(b"baseline")
+    sam = tmp_path / CHECKPOINT
+    sam.write_bytes(b"placeholder-not-a-real-model")
+    config = {"mapping": {"detector_weights": str(yolo), "detector_imgsz": 648},
+              "student": {"model_python": ".model/bin/python"}}
+    old = {"weights_sha256": file_digest(yolo)}
+    args = Namespace(detector_backend="yoloe", detector_weights=None, detector_python=None)
+    assert detector_settings(args, config, old) == ("yoloe", ".model/bin/python", "detector", yolo, 120)
+    with pytest.raises(ValueError, match="exact baseline"):
+        detector_settings(args, config, {"weights_sha256": "wrong"})
+    args.detector_backend, args.detector_weights = "sam31", str(sam)
+    assert detector_settings(args, config, old) == ("sam31", ".sam31/bin/python", "sam31-detector", sam, 600)
+    assert config["mapping"]["detector_imgsz"] == IMAGE_SIZE
+
+
+def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path):
+    from unittest.mock import patch
+    from cognitive_vln.io import read_json, write_json
+    from cognitive_vln.v2.object_vocabulary import CORE_OBJECTS
+    from cognitive_vln.v3 import replay_objects as replay
+
+    capture, output = tmp_path / "capture", tmp_path / "replay"
+    baseline, config = tmp_path / "baseline" / "map.json", tmp_path / "config.json"
+    weights = tmp_path / CHECKPOINT
+    weights.write_bytes(b"test")
+    cfg = {"scene": "same_scene", "mapping": {"detector_weights": "unused.pt",
+           "detector_rgb_resolution": 648, "detector_imgsz": 648},
+           "student": {"model_python": ".model/bin/python"}, "sensors": {}}
+    camera = {"position": [0, 1, 0], "rotation_xyzw": [0, 0, 0, 1]}
+    frame = {"id": "f0", "episode_id": "0",
+             "views": {"front": {"camera": camera, "depth": "depth.npy"},
+                       "duplicate": {"camera": camera, "depth": "depth.npy"}}}
+    original_detector = {"weights_sha256": "original", "prompt_free": False}
+    old = {"source": {"scene": cfg["scene"], "scene_identity": {},
+                       "object_detector": original_detector,
+                       "object_candidate_classes": ["chair"]},
+           "frames": {"f0": frame}, "semantic": {"entities": {}}}
+    write_json(config, cfg)
+    write_json(capture / "config.json", cfg)
+    write_json(capture / "frames.json", [frame])
+    write_json(capture / "split.json", {"mapping": [{"id": "0"}]})
+    write_json(baseline, old)
+    with patch.object(replay, "DetectorImages") as images_cls, \
+            patch.object(replay, "ModelWorker") as worker_cls, \
+            patch.object(replay, "World") as world_cls, \
+            patch.object(replay, "load_depth", return_value=np.ones((2, 2))), \
+            patch.object(replay, "replace_objects") as replace, \
+            patch.object(replay, "summarize", return_value={}):
+        images = images_cls.return_value.__enter__.return_value
+        images.path.return_value = capture / "front.jpg"
+        images.imgsz = IMAGE_SIZE
+        images.metadata.return_value = {"imgsz": IMAGE_SIZE, "rgb_resolution": 648}
+        worker = worker_cls.return_value.__enter__.return_value
+        worker.meta = {"backend": "sam31", "prompt_free": False}
+        worker.call.return_value = {
+            "detections": [{"category": "chair", "confidence": .9, "polygon": [[0, 0], [1, 0], [1, 1]]}],
+            "raw_proposal_count": 1, "invalid_masks": 0, "seconds": .1,
+            "same_mask_suppressed": [], "max_detections_excluded": []}
+        world = world_cls.return_value
+        world.object_policy = {}
+        replay.main(["--map", str(baseline), "--capture", str(capture),
+                     "--output", str(output), "--config", str(config),
+                     "--current-vocabulary", "--vocabulary-tier", "core",
+                     "--detector-backend", "sam31", "--detector-weights", str(weights)])
+        assert worker_cls.call_args.args[1] == "sam31-detector"
+        worker.call.assert_called_once()
+        assert worker.call.call_args.args[0]["classes"] == list(CORE_OBJECTS)
+        assert world.detect.call_count == 1  # duplicate pose was skipped
+        assert replace.call_args.args[-1] == "sam31"
+    assert read_json(baseline) == old
+    assert read_json(capture / "config.json") == cfg
+    result = read_json(output / "map.json")
+    assert result["source"]["object_label_source"] == "sam31_fixed"
+    assert result["source"]["object_resolution_replay"]["baseline_detector"] == original_detector
+    assert read_json(output / "comparison.json")["processed_views"] == 1
+    assert read_json(output / "vocabulary.json") == list(CORE_OBJECTS)
+
+
+def test_sam31_fixed_layer_rejects_gpt_new_entities():
+    from cognitive_vln.v3.review import validate_detector_owned_objects
+    with pytest.raises(ValueError, match="new_entities"):
+        validate_detector_owned_objects({"new_entities": {"fake": {}}},
+                                        {"source": {"object_label_source": "sam31_fixed"}})

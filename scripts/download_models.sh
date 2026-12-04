@@ -4,8 +4,14 @@ cd "$(dirname "$0")/.."
 mkdir -p models
 export HF_HUB_DISABLE_IMPLICIT_TOKEN=1 HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=120
 case "${1:-all}" in
+    --sam31-only)
+        # Meta's gated checkpoint requires an approved HF account/token.
+        export HF_HUB_DISABLE_IMPLICIT_TOKEN=0
+        "${VLN_SAM31_HF:-.sam31/bin/hf}" download facebook/sam3.1 sam3.1_multiplex.pt --local-dir models
+        sha256sum models/sam3.1_multiplex.pt
+        exit 0 ;;
     all|--detector-only) ;;
-    *) echo "usage: $0 [--detector-only]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--detector-only|--sam31-only]" >&2; exit 2 ;;
 esac
 if [[ "${1:-all}" != --detector-only ]]; then
     "${VLN_HF:-.model/bin/hf}" download Qwen/Qwen3.5-0.8B --revision 2fc06364715b967f1860aea9cf38778875588b17 --max-workers 4 --local-dir models/Qwen3.5-0.8B

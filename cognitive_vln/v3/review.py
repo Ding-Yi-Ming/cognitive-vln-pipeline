@@ -36,7 +36,7 @@ SCHEMA = {
 
 def validate_detector_owned_objects(row, data):
     """A fixed-prompt object layer cannot be manufactured or renamed by GPT."""
-    if data["source"].get("object_label_source") != "yoloe_fixed":
+    if data["source"].get("object_label_source") not in {"yoloe_fixed", "sam31_fixed"}:
         return
     if row.get("new_entities"):
         raise ValueError("fixed detector object layer: new_entities must be empty")
@@ -316,9 +316,9 @@ def prepare(data,capture,traces,dest,cfg=None):
         context["region_groups"]={rid:{"category":r["category"],"children":r["children"],"parent_region":r["parent_region"]}
                                   for rid,r in data["semantic"].get("region_groups",{}).items()}
         context["note"]="The global semantic region tree is already GPT-reviewed. Return empty region_updates; review object instances only."
-    if data["source"].get("object_label_source") == "yoloe_fixed":
+    if data["source"].get("object_label_source") in {"yoloe_fixed", "sam31_fixed"}:
         context["detector_owned_objects"] = True
-        context["note"] += (" Fixed YOLOE object layer: new_entities must be empty; keep the detector "
+        context["note"] += (" Fixed detector object layer: new_entities must be empty; keep the detector "
                             "category unchanged; do not add subtype aliases. Confirm, mark uncertain or reject existing detections. "
                             "Assign navigation roles and visual attributes only with evidence.")
         patch = {k:v for k,v in SCHEMA["entity_updates"]["existing_entity_id"].items() if k not in {"category","aliases"}}

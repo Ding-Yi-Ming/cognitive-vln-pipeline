@@ -364,12 +364,12 @@ def build_geometry_evidence(auto, review, capture, traces):
         row.update(status=patch["status"],review_evidence=patch["evidence_refs"])
         if patch["status"]!="rejected":
             for key in ("category","aliases","attributes","navigation_role"):
-                if key in patch and not (key=="aliases" and result["source"].get("object_label_source")=="yoloe_fixed"):
+                if key in patch and not (key=="aliases" and result["source"].get("object_label_source") in {"yoloe_fixed", "sam31_fixed"}):
                     row[key]=patch[key]
             if atomic:
                 # Preserve the exact detector-owned label, including older
                 # frozen prompt vocabularies; only mixed-mode corrections normalize.
-                if result["source"].get("object_label_source") != "yoloe_fixed":
+                if result["source"].get("object_label_source") not in {"yoloe_fixed", "sam31_fixed"}:
                     row["category"]=object_category(row["category"])
                 row["aliases"]=[a for a in row["aliases"] if object_category(a)]
             row["name"]=row["category"]
