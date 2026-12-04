@@ -5,6 +5,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from .geometry import LAYER_HEIGHT_M
 from .elevation import walked_transition
+from .multilevel import PASSAGE, elevation_forbidden, same_passage
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion, capture_clouds, replay_clouds
 from .frontier import (FrontierHistory, frontier_routes, automatic_global_choice, known_routes,
                        navigation_targets, route_points, next_route_angle, elevation_frontier)
@@ -190,18 +191,7 @@ class Recorder:
     def elevated_step(self,a,b):
         """Observed steps/ramps may contradict a stale flat-floor obstacle vote."""
         source=self.grid.key(a)[1]
-        explicit={}
-        for row in self.fusion.floors:
-            explicit[row["id"]]=(self.fusion.hazards.keys(row["id"],row["walk"]) |
-                                 (row["collision"]-row["walk"]))
-        def forbidden(point):
-            x,level,z=self.grid.key(point)
-            if (x,z) in (explicit.get(level,set()) | explicit.get(source,set())):
-                return True
-            # A missing-ground boundary belongs to its own height layer.
-            # A measured upper tread is not blocked by a lower-layer dropout.
-            layer=next((f for f in self.fused_layers if f.id==level),None)
-            return layer is not None and layer.contains(layer.index(point),layer.support_boundary)
+        forbidden=elevation_forbidden(self.fusion,self.fused_layers,source)
         path=self.fusion.elevation.step(a,b,forbidden)
         if path is not None:
             return path
@@ -314,7 +304,8 @@ class Recorder:
                 "current_frontier_distance_cells":frontier_cost.get(start),"candidates":rows}
 
     def coverage(self,start,monitor,traces):
-        audit=monitor.observe(self.fusion.finalize(),start,traces)
+        audit=monitor.observe(self.fusion.finalize(),start,traces,fusion=self.fusion,
+                              previous_passages=self.frontier_history.records.values())
         audit.update(self.frontier_history.summary(audit["actionable_frontiers"]))
         return audit
 
@@ -838,6 +829,8 @@ def collect(args, cfg):
                     "teacher_call_budget":teacher_cfg["max_calls_total"],
                     "mapping_coverage_ready":coverage[-1]["ready"] if coverage else None,
                     "mapping_coverage_status":coverage[-1].get("coverage_status") if coverage else None,
+                    "multilevel":coverage[-1].get("multilevel") if coverage else None,
+                    "multilevel_exploration_complete":coverage[-1].get("multilevel_exploration_complete") if coverage else None,
                     "uses_reference_geometry":False,"true_coverage":None,
                     "task_mapping_protocol":"random_task_semantic_local_then_global",
                     "mapping_evidence_protocol":EVIDENCE_PROTOCOL,
@@ -890,17 +883,21 @@ def collect(args, cfg):
                         if exhausted: options={}
                         live_audit=None; local_frontiers=[]
                         floors=rec.fusion.finalize()
-                        connected,live_audit,_=assess(floors,initial,mapping)
+                        connected,live_audit,_=assess(floors,initial,mapping,fusion=rec.fusion,
+                            previous_passages=rec.frontier_history.records.values())
                         current=sim.pose()["position"]
                         local_frontiers=live_audit["actionable_frontiers"]
                         at=pose_floor(connected,current)
                         current_attached=at is not None and abs(at.xyz(at.index(current))[1]-current[1])<=.24
                         current_layers=connected
                         if not current_attached:
-                            current_layers,local_audit,_=assess(floors,current,mapping)
+                            current_layers,local_audit,_=assess(floors,current,mapping,fusion=rec.fusion)
                             # Retain the original connected area's unresolved targets
                             # as well as those available from this disconnected reset.
-                            local_frontiers=local_frontiers+local_audit["actionable_frontiers"]
+                            local_frontiers=local_frontiers+[r for r in local_audit["actionable_frontiers"]
+                                if r.get("classification")!=PASSAGE or not any(
+                                    old.get("classification")==PASSAGE and same_passage(r,old)
+                                    for old in local_frontiers)]
                         tracked=rec.frontier_catalog(local_frontiers)
                         suspended=[f for f in tracked if f.get("exploration_suspended")]
                         catalog=[f for f in tracked if not f.get("exploration_suspended")]
@@ -994,7 +991,8 @@ def collect(args, cfg):
                         try:
                             auto_cfg=mapping.get("automatic_frontier",{})
                             automatic=(phase=="POST_TASK" and final_task and auto_cfg.get("enabled")
-                                       and bool(obs.get("mapping_clouds")))
+                                       and (bool(obs.get("mapping_clouds")) or
+                                            any(f.get("classification")==PASSAGE for f in tracked)))
                             raw=automatic_global_choice(request) if automatic or (
                                 phase=="POST_TASK" and final_task and exhausted) else None
                             decision_source="geometry" if raw is not None else "gpt"

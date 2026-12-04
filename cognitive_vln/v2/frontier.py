@@ -11,6 +11,7 @@ import numpy as np
 from ..habitat import heading_vector, signed_turn
 from ..pipeline.planning import yaw_from_forward
 from .coverage import pose_floor
+from .multilevel import PASSAGE
 
 
 # An arrival alone is not evidence gain. A bounded number of unchanged arrivals,
@@ -40,6 +41,8 @@ class FrontierHistory:
             points=self.boundary(row)
             for ident,old in self.records.items():
                 if old["floor_id"]!=row["floor_id"]: continue
+                if (old.get("classification")==PASSAGE)!=(row.get("classification")==PASSAGE): continue
+                if row.get("classification")==PASSAGE and old.get("elevation_direction")!=row.get("elevation_direction"): continue
                 previous=self.boundary(old)
                 overlap=len(points&previous)
                 distance=dist(row["frontier_position"],old["frontier_position"])
@@ -206,6 +209,17 @@ def frontier_routes(floors,position,forward,options,frontiers,graph=None,*,surve
                     _,angle=min(choices)
                     result["next_action"]={"yaw":angle,"steps":1}
         result["at_approach"]=arrived
+        if arrived and row.get("classification")==PASSAGE:
+            p=np.asarray(position);goal=np.asarray(points[-1]);adjustments=[]
+            for yaw,limit in options.items():
+                if limit<=0: continue
+                end=p+heading_vector(yaw_from_forward(forward)+int(yaw))*.25
+                cell=f.index(end)
+                if (f.contains(cell) and abs(f.xyz(cell)[1]-p[1])<=.075 and
+                        dist(end,goal)+.04<dist(p,goal)):
+                    adjustments.append((dist(end,goal),int(yaw)))
+            if adjustments:
+                result["approach_adjustment_yaw"]=min(adjustments)[1]
         if survey_yaws is not None and arrived:
             result["survey_available"]=bool(directed_survey)
         if result["next_action"] is None and not result["at_approach"]:
@@ -220,7 +234,7 @@ def frontier_routes(floors,position,forward,options,frontiers,graph=None,*,surve
         # boundaries, then informative approaches per metre of known route.
         gain=max(1,row.get("expected_gain_cells",row.get("boundary_cells",1)))
         return (not just_arrived,r["next_action"] is None and not r["at_approach"],
-                row.get("no_gain_attempts",0),row.get("attempt_count",0),
+                row.get("no_gain_attempts",0),row.get("classification")!=PASSAGE,row.get("attempt_count",0),
                 -gain/(1+r["known_path_distance_m"]),r["id"])
     return sorted(routes,key=rank)
 
@@ -343,7 +357,7 @@ def automatic_global_choice(request):
     if request.get("phase")!="POST_TASK" or request.get("exploration_scope")!="global_completion":
         return None
     if request.get("global_geometry_ready"):
-        return {"end":True,"reason":"All currently actionable sensor frontiers are resolved."}
+        return {"end":True,"reason":"All observed planar and elevation frontiers are resolved."}
     if request.get("action_budget_exhausted"):
         return {"end":True,"blocked":True,"reason":"Action budget exhausted with unresolved sensor evidence."}
     steps=request.get("max_forward_steps_by_yaw",{})
@@ -375,6 +389,33 @@ def automatic_global_choice(request):
             return {"frontier_id":route["id"],"follow_frontier_route":True,
                     "reason":"Follow the precomputed safe route to a sensor frontier."}
         if route.get("at_approach"):
+            if f.get("classification")==PASSAGE:
+                # Remote evidence is not permission to climb. Match one live
+                # full-width supported action to the detected entrance.
+                expected=np.subtract(f["frontier_position"],f["approach_position"])
+                sign=1 if f["elevation_direction"]=="up" else -1
+                choices=[]
+                for yaw,row in request.get("observed_elevation_steps",{}).items():
+                    delta=np.subtract(row["position"],pose)
+                    if (steps.get(yaw,0)>0 and sign*row["rise_m"]>.074 and
+                            np.linalg.norm(delta[[0,2]]-expected[[0,2]])<=.16 and
+                            dist(row["position"],f["frontier_position"])<=.35):
+                        choices.append((dist(row["position"],f["frontier_position"]),int(yaw)))
+                failed_move=any(a.get("outcome") in {"collision","depth_guard","hazard_guard"} and
+                                dist(a["position"],pose)<.18 for a in recent)
+                if choices and not failed_move:
+                    return {"frontier_id":route["id"],"yaw":min(choices)[1],"steps":1,
+                            "reason":"Take one live-supported native step along the observed elevation passage."}
+                if route.get("survey_available",request.get("survey_available")):
+                    return {"frontier_id":route["id"],"survey":True,
+                            "reason":"Inspect the suspected stair entrance from its known approach."}
+                adjustment=route.get("approach_adjustment_yaw")
+                if (adjustment is not None and not stuck and
+                        f"{adjustment:+d}" not in request.get("observed_elevation_steps",{})):
+                    return {"frontier_id":route["id"],"yaw":adjustment,"steps":1,
+                            "reason":"Align on known level ground nearer the staircase approach."}
+                # Never use an ordinary flat step to enter a stair candidate.
+                continue
             # Only inspect new viewpoints actually offered by the controller.
             if route.get("survey_available",request.get("survey_available")):
                 return {"frontier_id":route["id"],"survey":True,

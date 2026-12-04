@@ -9,6 +9,7 @@ from scipy.ndimage import binary_dilation, label
 
 from ..io import digest
 from .geometry import Floor, MAX_UNVERIFIED_STEP_M, component_sets, graph_distances
+from .multilevel import elevation_passages, multilevel_audit
 
 CARDINAL=((-1,0),(1,0),(0,-1),(0,1))
 
@@ -326,6 +327,7 @@ def geometry_completion_reasons(audit):
     """Strict exploration completion, distinct from a safe exportable map."""
     reasons=geometry_safety_reasons(audit)
     if audit["actionable_frontier_groups"]: reasons.append("unresolved actionable frontiers")
+    if audit.get("multilevel",{}).get("remaining_elevation_passages"): reasons.append("unresolved elevation entrances")
     return reasons
 
 
@@ -341,6 +343,12 @@ def completion_status(audit,history,traces,mapping_task_budget=None):
                  and history[-1].get("task_ids")==ids)
     reasons=geometry_safety_reasons(audit)
     coverage_reasons=geometry_completion_reasons(audit)
+    if audit.get("multilevel",{}).get("elevation_evidence_available"):
+        previous=history[-1].get("multilevel",{}) if history else {}
+        if not previous.get("elevation_evidence_available"):
+            coverage_reasons.append("capture predates multi-level entrance audit")
+        elif previous.get("elevation_passage_digest")!=audit["multilevel"]["elevation_passage_digest"]:
+            coverage_reasons.append("multi-level entrance audit changed during replay")
     if not any(t["terminal"]=="teacher_stop" for t in traces):
         reasons.append("no task ended with teacher STOP")
     final=traces[-1] if traces else {}
@@ -373,10 +381,13 @@ def completion_status(audit,history,traces,mapping_task_budget=None):
             "global_exploration_actions":sum(t.get("post_task",{}).get("actions",0) for t in traces
                                              if t.get("post_task",{}).get("scope")=="global_completion"),
             "global_pass_accepted":global_complete,
+            "multilevel_exploration_complete":bool(ready and global_complete and
+                audit.get("multilevel",{}).get("elevation_evidence_available") and
+                audit.get("multilevel",{}).get("all_connected_levels_observed_frontiers_resolved")),
             "completion_claim":"local_then_global_sensor_evidence_only"}
 
 
-def assess(floors,start,mapping):
+def assess(floors,start,mapping,*,fusion=None,previous_passages=()):
     """Activate all layers connected to the original start through actual motion."""
     candidates={source.id:candidate_floor(source,mapping["robot_clearance_m"]) for source in floors}
     by_id={source.id:source for source in floors}
@@ -421,7 +432,8 @@ def assess(floors,start,mapping):
               "unattached_candidate_cells","unattached_observed_components","unattached_visited_cells",
               "visited_cells_recovered_from_clearance","minor_frontier_cells","other_unconfirmed_boundary_cells",
               "enclosed_subwidth_unknown_cells")
-    frontiers=[row for a in audits for row in a["actionable_frontiers"]]
+    passages=elevation_passages(fusion,results,previous_passages)
+    frontiers=[row for a in audits for row in a["actionable_frontiers"]]+passages
     audit={**{k:sum(a[k] for a in audits) for k in additive},
            "geometry_mode":"sensor_connected","true_coverage":None,"reference_used":False,
            "components":int(bool(active)),"observed_layers":len(results),
@@ -429,6 +441,7 @@ def assess(floors,start,mapping):
            "verified_cross_layer_links":sum(len(f.cross_links) for f in results)//2,
            "layer_audits":[{"floor_id":f.id,"height_m":f.y,**{k:v for k,v in a.items() if k!="actionable_frontiers"}} for f,a in zip(results,audits)],
            "actionable_frontier_groups":len(frontiers),"actionable_frontiers":frontiers,
+           "multilevel":{**multilevel_audit(results,audits,passages),"elevation_evidence_available":fusion is not None},
            "observed_evidence_digest":digest(sorted(observed)),"cell_m":mapping.get("cell_m",floors[0].cell if floors else .1)}
     return results,audit,observed
 
@@ -437,8 +450,8 @@ class TaskMapMonitor:
     def __init__(self,mapping,history=None,seen=None):
         self.mapping=mapping;self.history=list(history or []);self.seen={tuple(x) for x in (seen or [])}
 
-    def observe(self,floors,start,traces):
-        _,audit,observed=assess(floors,start,self.mapping)
+    def observe(self,floors,start,traces,*,fusion=None,previous_passages=()):
+        _,audit,observed=assess(floors,start,self.mapping,fusion=fusion,previous_passages=previous_passages)
         new=observed-self.seen;self.seen.update(observed)
         entry={**audit,"task_ids":[t["episode_id"] for t in traces],
                "new_observed_cells":len(new),"new_free_cells":sum(p[2]=="free" for p in new),

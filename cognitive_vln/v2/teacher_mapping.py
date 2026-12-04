@@ -220,6 +220,14 @@ GLOBAL FRONTIER WORKFLOW:
 1. Choose one stable frontier ID. Prefer uninspected/high-information supported openings, stairs,
    and nearby informative boundaries over repeated inspection of the same wall.
    F1/F2 are present-image labels only; the ID, floor_id and history persist.
+   An elevation_passage is a programme-detected suspected staircase/ramp, based on
+   one or more measured height-changing steps (an isolated step is not proof of a
+   second floor). Navigate to its offered approach and
+   use only live supported elevation actions in the correct up/down direction.
+   A visible upper landing is not a verified connection; a 0.48m height layer is
+   not a storey. The multilevel audit distinguishes connected floor-like levels,
+   pending elevation entrances and per-layer boundaries. No evidence of further
+   levels does not prove a building has only one storey.
 2. Use navigation_targets and known_frontier_routes: choose navigate_to:<the
    offered target_id> for the frontier approach. The controller navigates directly
    through measured connected space without calling GPT at each intermediate step.

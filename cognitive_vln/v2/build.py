@@ -196,12 +196,14 @@ def build(args,cfg):
             fusion.motion(trace["steps"])
         floors=fusion.finalize()
         settings={**mapping,"robot_clearance_m":fusion.safety}
-        floors,validation,_=assess(floors,traces[0]["steps"][0]["position"],settings)
+        history_path=capture/"frontier_history.json"
+        history=read_json(history_path) if history_path.exists() else {}
+        floors,validation,_=assess(floors,traces[0]["steps"][0]["position"],settings,
+            fusion=fusion,previous_passages=history.get("records",{}).values())
         progress=read_json(capture/"coverage_progress.json")
         validation.update(completion_status(validation,progress,traces,cfg["mapping_tasks"]))
-        history_path=capture/"frontier_history.json"
         if history_path.exists():
-            tracker=FrontierHistory(read_json(history_path),
+            tracker=FrontierHistory(history,
                 max_no_gain_attempts=mapping.get("frontier",{}).get("max_no_gain_attempts",3))
             validation.update(tracker.summary(validation["actionable_frontiers"]))
         write_json(root/"exploration_audit.json",validation)
