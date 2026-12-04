@@ -16,7 +16,7 @@ from ..v2.geometry import Floor, edge_route, graph_distances
 from ..v2.semantic import route_points, decision_graph, refresh_dimensions, LANDMARK_HIERARCHY_PROTOCOL
 from ..v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL, elevation_summary
 from .semantic_atoms import region_fields, atom, GENERIC
-from .annotation import partition_regions, approach_nodes, approach_fact, bind_automatic_relations
+from .annotation import partition_regions, approach_nodes, approach_fact, bind_automatic_relations, audit_region_connectivity
 from ..v2.coverage import assert_connected_graph, pose_floor
 from ..v2.navigation import line_checked
 from .review import run_review, representative_refs
@@ -423,6 +423,7 @@ def main(argv=None):
     p.add_argument("--map",required=True)
     p.add_argument("--config",default="configs/main.json")
     p.add_argument("--output",required=True)
+    p.add_argument("--skip-region-refinement",action="store_true",help="Keep geometric regions for a controlled ablation")
     args=p.parse_args(argv)
     old=read_json(args.map)
     capture=Path(old["capture_root"])
@@ -446,7 +447,8 @@ def main(argv=None):
         if old["source"].get(key)!=file_digest(capture/filename):
             raise ValueError("capture changed after geometry freeze; rebuild geometry before review")
     auto=build_automatic_evidence(old,capture,traces)
-    review=run_review(auto,capture,traces,dest/"gpt_review",read_json(args.config))
+    cfg=read_json(args.config)
+    review=run_review(auto,capture,traces,dest/"gpt_review",cfg)
     review_path=dest/"gpt_review"/"review.json"
     write_json(review_path,review)
     if review["scene"]!=old["source"]["scene"]:
@@ -473,5 +475,16 @@ def main(argv=None):
     result["source"].update(v2_map_sha256=file_digest(args.map),review_sha256=file_digest(review_path),
                             teacher_trace_sha256=file_digest(capture/"teacher_trajectories.jsonl"),
                             whole_map_review_mode="gpt")
+    if result["source"].get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL:
+        # Independent spatial review after object review; save the pre-split map
+        # for a controlled 9B ablation. The same captured frames are reused.
+        result["region_connectivity_audit"]=audit_region_connectivity(result)
+        if not args.skip_region_refinement:
+            from .region_refine import run_refinement
+            parent_path=dest/"map_before_region_refinement.json"
+            write_json(parent_path,result)
+            result=run_refinement(result,capture,traces,dest/"gpt_region_review",cfg["review"])
+            result["source"]["region_parent_map_sha256"]=file_digest(parent_path)
+        write_json(dest/"region_connectivity_audit.json",result["region_connectivity_audit"])
     write_json(dest/"map.json",result)
     write_json(dest/"construction.json",summarize(result))

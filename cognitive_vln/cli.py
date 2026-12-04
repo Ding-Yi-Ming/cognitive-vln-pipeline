@@ -20,6 +20,7 @@ def map_scene(argv):
     parser.add_argument("--resume", action="store_true", help="Continue an existing run within its original random task budget")
     parser.add_argument("--teacher-max-calls", type=int)
     parser.add_argument("--no-detector", action="store_true", help="Use GPT and RGB-D without YOLOE")
+    parser.add_argument("--skip-region-refinement",action="store_true",help="Keep provisional regions for a controlled ablation")
     args = parser.parse_args(argv)
     root = Path(args.output).resolve()
     capture, geometry, final = (root/n for n in ("capture", "geometry", "map"))
@@ -61,7 +62,8 @@ def map_scene(argv):
     if not (geometry/"map.json").exists():
         build.main(["--config",args.config,"--capture",str(capture),"--output",str(geometry)]+
                    (["--no-detector"] if args.no_detector else []))
-    review.main(["--map",str(geometry/"map.json"),"--config",args.config,"--output",str(final)])
+    review.main(["--map",str(geometry/"map.json"),"--config",args.config,"--output",str(final)]+
+                (["--skip-region-refinement"] if args.skip_region_refinement else []))
 
 
 
@@ -72,6 +74,7 @@ def rebuild_map(argv):
     parser.add_argument("--output",required=True,help="New experiment directory")
     parser.add_argument("--config",default=CONFIG,help="Source of detector settings only")
     parser.add_argument("--no-detector",action="store_true")
+    parser.add_argument("--skip-region-refinement",action="store_true",help="Keep provisional regions for a controlled ablation")
     args=parser.parse_args(argv)
     root=Path(args.output).resolve()
     capture=Path(args.capture).resolve()
@@ -89,7 +92,8 @@ def rebuild_map(argv):
     write_json(effective,cfg)
     build.main(["--config",str(effective),"--capture",str(capture),"--output",str(root/"geometry")]+
                (["--no-detector"] if args.no_detector else []))
-    review.main(["--config",str(effective),"--map",str(root/"geometry"/"map.json"),"--output",str(root/"map")])
+    review.main(["--config",str(effective),"--map",str(root/"geometry"/"map.json"),"--output",str(root/"map")]+
+                (["--skip-region-refinement"] if args.skip_region_refinement else []))
 
 
 def main(argv=None):

@@ -16,8 +16,9 @@ from .evaluate import validate_frozen_map
 from .map import Observations, rebuild_semantics, summarize
 from .review import map_image, save_jpeg
 from .semantic_atoms import GENERIC, region_fields
+from .annotation import audit_region_connectivity, region_components
 
-PROTOCOL = "evidence_anchored_atomic_regions_v1"
+PROTOCOL = "evidence_anchored_atomic_regions_v2"
 BOUNDARIES = {"doorway", "open_function_transition", "hallway_transition", "observed_spatial_separation"}
 PROMPT = """Refine ONLY the spatial regions of a frozen indoor sensor map.
 The map will be reused by a small on-device navigation model without GPT. Your objective
@@ -41,8 +42,16 @@ Use only the actual supplied views and their camera-station nodes. A seed view m
 taken FROM INSIDE the proposed region, not merely show another room through a doorway.
 Earlier mapping room cues are provisional; verify them against images. Never use task
 instructions, official labels, reference paths, or hidden geometry.
-For each parent with visual evidence, propose one part (keep and relabel) or multiple
-parts (subdivide). For every part cite view refs from that parent, preferably multiple
+For each parent with visual evidence, actively test whether it is too coarse. Compare
+the supplied stations across its full spatial extent. If they show independent rooms
+or meaningful functional zones, you MUST propose multiple parts, even if the original
+parent label sounds plausible. A bedroom suite with a separate sleeping and bathroom
+area, or an open kitchen with an identifiable dining area, are examples of cases to
+inspect, NOT assumptions that every such space must split. Treat all distinct spaces
+as separate places even if no door object was detected. A parent may have more than
+two parts. Keep one part only if the evidence supports one coherent place or is
+insufficient to establish a real boundary. Do not merely rename a heterogeneous basin.
+For each parent propose one part (keep and relabel) or multiple parts (subdivide). For every part cite view refs from that parent, preferably multiple
 spatially distinct stations. Separate parts must have distinct station nodes; never
 assign different functions to the same station. For a split specify the observed
 boundary kind and cite supporting views. The program extends seeds over the parent's
@@ -223,7 +232,7 @@ def _part_fields(part):
             "source":"geometry_and_gpt_region_refinement"}
 
 
-def split_region(rid, parent, patch, floor, nodes, index):
+def split_region(rid, parent, patch, floor, nodes, index, edges=None):
     """Return children, without mutating input. Each seed station stays in its child."""
     parts = sorted(patch["parts"], key=lambda p: min(index[v] for v in p["evidence_refs"]))
     stations = [{index[v] for v in part["evidence_refs"]} for part in parts]
@@ -245,6 +254,8 @@ def split_region(rid, parent, patch, floor, nodes, index):
     for i,(cid,part,cells,members) in enumerate(zip(child_ids,parts,groups,child_nodes)):
         if not members:
             raise ValueError("part has no reachable geometry node")
+        if edges is not None and len(region_components(nodes,edges,members))!=1:
+            raise ValueError("child navigation graph is not internally connected")
         refs = [ref for ref in parent["evidence_refs"] if index.get(ref) in members]
         lo=(min(p[0] for p in cells),min(p[1] for p in cells))
         hi=(max(p[0] for p in cells),max(p[1] for p in cells))
@@ -274,7 +285,7 @@ def refine_regions(data, review, selected=None, index=None):
             records[rid] = {"status":"relabeled","children":[rid]}
             continue
         try:
-            children = split_region(rid,parent,patch,next(f for f in floors if f.id==parent["floor"]),nodes,index)
+            children = split_region(rid,parent,patch,next(f for f in floors if f.id==parent["floor"]),nodes,index,result["geometry"]["edges"])
             if set(children) & regions.keys():
                 raise ValueError("generated child ID collides with existing region")
         except ValueError as error:
@@ -322,6 +333,7 @@ def refine_regions(data, review, selected=None, index=None):
         assert {k:v for k,v in row.items() if k not in {"events","nearby_entity_ids"}} == {
             k:v for k,v in data["geometry"]["edges"][e].items() if k not in {"events","nearby_entity_ids"}}
     validate_frozen_map(result,"map_only",True)
+    result["region_connectivity_audit"]=audit_region_connectivity(result)
     return result
 
 
@@ -359,6 +371,28 @@ def prepare(data,capture,traces,dest,limit):
     return context,images,index
 
 
+def run_refinement(data,capture,traces,dest,cfg):
+    """Run a separate GPT spatial review using only captured mapping evidence."""
+    dest=Path(dest);dest.mkdir(parents=True,exist_ok=True)
+    context,images,index=prepare(data,capture,traces,dest,cfg.get("max_visual_review_views",72))
+    teacher=MappingTeacher("gpt",cfg,dest)
+    for attempt in range(cfg["max_calls_total"]):
+        raw=teacher.json_request(PROMPT,context,images)
+        write_json(dest/f"raw-region-review-{attempt+1}.json",raw)
+        try:
+            result=refine_regions(data,raw,context["selected_view_refs"],index)
+            break
+        except (ValueError,KeyError,TypeError,IndexError) as error:
+            context={**context,"correction_attempt":attempt+1,"validation_error":str(error)[:500]}
+    else:
+        raise ValueError("region review did not validate; original map is unchanged")
+    write_json(dest/"region_review.json",raw)
+    result["source"]["region_review_sha256"]=file_digest(dest/"region_review.json")
+    write_json(dest/"region_refinement.json",result["region_refinement"])
+    write_json(dest/"region_connectivity_audit.json",result["region_connectivity_audit"])
+    return result
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--map",required=True)
@@ -380,22 +414,8 @@ def main(argv=None):
             raise ValueError("capture evidence differs from original frozen map")
     data["capture_root"]=str(capture)
     traces=read_traces(capture/"teacher_trajectories.jsonl")
-    cfg=read_json(args.config)["review"]
-    context,images,index=prepare(data,capture,traces,dest,cfg.get("max_visual_review_views",72))
-    teacher=MappingTeacher("gpt",cfg,dest)
-    for attempt in range(cfg["max_calls_total"]):
-        raw=teacher.json_request(PROMPT,context,images)
-        write_json(dest/f"raw-region-review-{attempt+1}.json",raw)
-        try:
-            result=refine_regions(data,raw,context["selected_view_refs"],index)
-            break
-        except (ValueError,KeyError,TypeError,IndexError) as error:
-            context={**context,"correction_attempt":attempt+1,"validation_error":str(error)[:500]}
-    else:
-        raise ValueError("region review did not validate; original map is unchanged")
-    write_json(dest/"region_review.json",raw)
-    result["source"].update(region_parent_map_sha256=file_digest(args.map),
-                            region_review_sha256=file_digest(dest/"region_review.json"))
+    result=run_refinement(data,capture,traces,dest,read_json(args.config)["review"])
+    result["source"]["region_parent_map_sha256"]=file_digest(args.map)
     write_json(dest/"map.json",result)
     write_json(dest/"construction.json",summarize(result))
     write_json(dest/"region_refinement.json",result["region_refinement"])

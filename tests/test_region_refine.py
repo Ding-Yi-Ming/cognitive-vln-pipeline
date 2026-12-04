@@ -89,5 +89,94 @@ class RegionRefinementTests(unittest.TestCase):
         self.assertEqual(len({index[ref] for ref in selected}),4)
 
 
+def frozen_fixture():
+    """Fully connected geometry with a deliberately over-merged semantic basin."""
+    from math import dist
+    from cognitive_vln.v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL
+    from cognitive_vln.v2.semantic import LANDMARK_HIERARCHY_PROTOCOL
+    from cognitive_vln.v3.map import rebuild_semantics
+    f,nodes,index,parent,patch,data=fixture()
+    parent.update(entities=[],portals=[],features=[],area_m2=round(len(parent["cells"])*f.cell**2,3))
+    for n in nodes.values():
+        n.update(adjacent=[],roles=["transit"],regions=["r"],entities=[],evidence_refs=[])
+    edges={}
+    # All path segments traverse the two rooms' observed open connection.
+    for a,b,cells in [
+        ("a","b",[(1,1),(1,2),(2,2),(2,3)]),
+        ("b","c",[(2,3),(2,2),(3,2),(4,2),(5,2),(6,2),(6,1)]),
+        ("c","d",[(6,1),(6,2),(7,2),(7,3)]),
+    ]:
+        for start,end,path in [(a,b,cells),(b,a,cells[::-1])]:
+            pts=[f.xyz(c) for c in path];eid=f"{start}>{end}"
+            edges[eid]={"from":start,"to":end,"path":pts,
+                        "length_m":sum(dist(p,q) for p,q in zip(pts,pts[1:])),
+                        "clearance_m":.12}
+            nodes[start]["adjacent"].append(eid)
+    data["geometry"]["edges"]=edges
+    data["semantic"].update(entities={},relations={})
+    data.update(schema_version=7,floor_maps=[f.dictionary()],
+                settings={"geometry_mode":"sensor_connected","robot_clearance_m":.1},
+                exploration_audit={"ready":True,"reference_used":False,
+                    "completion_claim":"local_then_global_sensor_evidence_only"})
+    data["source"].update(uses_reference_geometry=False,whole_map_review_mode="gpt",
+        task_mapping_protocol="random_task_semantic_local_then_global",
+        elevation_connector_protocol=ELEVATION_CONNECTOR_PROTOCOL,
+        landmark_hierarchy_protocol=LANDMARK_HIERARCHY_PROTOCOL)
+    rebuild_semantics(data,[f])
+    return data,index,{"scene":"fixture","regions":{"r":patch}}
+
+
+def test_actual_refinement_stage_and_connection_without_door(tmp_path):
+    from unittest.mock import patch
+    from types import SimpleNamespace
+    from cognitive_vln.v3 import region_refine
+    from cognitive_vln.v3.annotation import audit_region_connectivity, bind_automatic_relations
+    from cognitive_vln.v3.navigation import Planner
+    from cognitive_vln.v3.map_only_retrieval import decision_input
+    import pytest
+    data,index,review=frozen_fixture()
+    with patch.object(region_refine,"prepare",return_value=({"selected_view_refs":list(index)},[],index)), \
+            patch.object(region_refine,"MappingTeacher",return_value=SimpleNamespace(json_request=lambda *args:review)):
+        refined=region_refine.run_refinement(data,tmp_path,[],tmp_path,{"max_calls_total":1})
+    assert refined["region_refinement"]["after_regions"]==2
+    audit=refined["region_connectivity_audit"]
+    assert audit["connected"] and audit["connection_pairs"]==1
+    assert audit["directed_cross_region_edges"]==2
+    assert audit["regions_with_high_level_anchor"]==2
+    assert (tmp_path/"region_connectivity_audit.json").exists()
+    assert refined["geometry"]["edges"].keys()==data["geometry"]["edges"].keys()
+    assert not refined["semantic"]["entities"]
+    # The same connection remains after removing a visual door annotation.
+    semantic=refined["semantic"]; nodes=refined["geometry"]["nodes"]; edges=refined["geometry"]["edges"]
+    door={"threshold":"b","evidence_refs":["f2:front"],"connections":[]}
+    with_door=bind_automatic_relations(nodes,edges,{"door":door},semantic["regions"])
+    assert any(r["type"]=="connected_by_door" for r in with_door.values())
+    semantic["relations"]=bind_automatic_relations(nodes,edges,{},semantic["regions"])
+    assert audit_region_connectivity(refined)["directed_cross_region_edges"]==2
+    # Feed the real map-only text retrieval path, not just the graph.
+    planner=Planner(refined,[],{"evidence":{"history_full":12,"history_compact":4}},policy="map_only")
+    packet=decision_input(planner,None,nodes["a"]["position"],[0,0,1],[],
+                          {"movements":[]},"Go to the bathroom.","compact","region_topology")
+    assert packet["environment"]["region_network"]==[
+        {"from":"bedroom","to":"bathroom","connection":"verified passage"}]
+    bad=deepcopy(refined); bad["semantic"]["relations"].clear()
+    with pytest.raises(ValueError,match="physical crossing missing"):
+        audit_region_connectivity(bad)
+    bad=deepcopy(refined)
+    next(iter(bad["semantic"]["relations"].values()))["edges"].append("a>b")
+    with pytest.raises(ValueError,match="without a verified cross-region edge"):
+        audit_region_connectivity(bad)
+
+
+def test_reject_child_with_disconnected_navigation_subgraph():
+    from cognitive_vln.v3.region_refine import split_region
+    import pytest
+    f,nodes,index,parent,patch,_=fixture()
+    for n in nodes.values():
+        n["adjacent"]=[]
+    with pytest.raises(ValueError,match="child navigation graph"):
+        split_region("r",parent,patch,f,nodes,index,{})
+
+
 if __name__=="__main__":
     unittest.main()

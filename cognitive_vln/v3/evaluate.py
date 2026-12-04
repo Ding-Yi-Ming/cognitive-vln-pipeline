@@ -16,6 +16,8 @@ from ..v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL
 from ..v2.coverage import assert_connected_graph
 from ..worker import ModelWorker
 from .navigation import navigate
+from .annotation import audit_region_connectivity
+from ..v2.semantic import LANDMARK_HIERARCHY_PROTOCOL, LOCAL_OBJECT_ACTIVATION_M
 from .embedding_search import EmbeddingSearch
 
 
@@ -174,6 +176,8 @@ def validate_frozen_map(data, policy, allow_legacy=False):
         raise ValueError("evaluation requires paired elevation anchors; historical single-layer maps "
                          "require --navigation-policy map_only --allow-legacy-flat-map")
     assert_connected_graph(geometry["nodes"],geometry["edges"],data["decision_graph"])
+    if source.get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL or source.get("region_refinement_protocol"):
+        audit_region_connectivity(data)
     return "current" if current else "historical_single_layer"
 
 
@@ -216,7 +220,11 @@ def main(argv=None):
     immutable(root/"protocol.json",{"settings":cfg,"source":runtime(),"map_sha256":file_digest(args.map),
                                     "split":split,"radii_m":list(RADII),
                                     **policy_protocol(args.navigation_policy),"map_compatibility":map_compatibility,
-                                    "geometry_mode":data["settings"]["geometry_mode"]})
+                                    "geometry_mode":data["settings"]["geometry_mode"],
+                                    "region_refinement_protocol":data["source"].get("region_refinement_protocol"),
+                                    "landmark_hierarchy_protocol":data["source"].get("landmark_hierarchy_protocol"),
+                                    "local_object_activation_m":cfg["evidence"].get("local_object_activation_m",LOCAL_OBJECT_ACTIVATION_M)
+                                        if args.navigation_policy=="map_only" and data["source"].get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL else None})
     goals={str(r["episode_id"]):r for r in annotation(cfg["annotation"])["episodes"]}
     references=annotation(cfg["reference"])
     with ExitStack() as stack:

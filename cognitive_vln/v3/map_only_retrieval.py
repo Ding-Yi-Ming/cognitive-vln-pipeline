@@ -182,11 +182,26 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
         regions=set(r for o in candidates for r in o.get("regions",[]))
         if anchor:
             regions.update(planner.nodes[anchor]["regions"])
-        connections=[r for r in planner.data["semantic"]["relations"].values() if r["type"]=="connected_by_door"]
+        # A door is an optional visual description of an existing crossing,
+        # not the source of connectivity. Deduplicate a passage and its door.
+        geometric=(getattr(planner,"layered_landmarks",False) or
+                   bool(planner.data.get("source",{}).get("region_refinement_protocol")))
+        if geometric:
+            by_pair={}
+            for r in planner.data["semantic"]["relations"].values():
+                if r["type"] not in {"connected_passage","connected_by_door"} or not r.get("edges"):
+                    continue
+                pair=tuple(sorted((r["subject"],r["object"])))
+                if pair not in by_pair or r["type"]=="connected_by_door":
+                    by_pair[pair]=r
+            connections=list(by_pair.values())
+        else:
+            connections=[r for r in planner.data["semantic"]["relations"].values() if r["type"]=="connected_by_door"]
         relevant=[r for r in connections if r["subject"] in regions or r["object"] in regions]
         now["region_network"]=[
             {"from":planner.regions[r["subject"]]["label"],"to":planner.regions[r["object"]]["label"],
-             "door":planner.entities[r["via"]]["name"]}
+             **({"door":planner.entities[r["via"]]["name"]} if r["type"]=="connected_by_door" else
+                {"connection":"verified passage"})}
             for r in relevant or connections]
         if not relevant:
             now["region_network_scope"]="map context; connection from this position is unverified"

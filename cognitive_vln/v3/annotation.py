@@ -154,3 +154,79 @@ def bind_automatic_relations(nodes, edges, entities, regions):
                 "via":eid,"status":"verified_geometry_and_visual","evidence_refs":obj["evidence_refs"],
                 "edges":relations.get(f"geometry:{a}:{b}",{}).get("edges",[])}
     return relations
+
+
+def region_components(nodes, edges, members):
+    """Actual graph components induced by the supplied region members."""
+    pending=set(members); sizes=[]
+    while pending:
+        seed=pending.pop(); queue=[seed]; count=1
+        while queue:
+            n=queue.pop()
+            for eid in nodes[n]["adjacent"]:
+                other=edges[eid]["to"]
+                if other in pending:
+                    pending.remove(other); queue.append(other); count+=1
+        sizes.append(count)
+    return sorted(sizes,reverse=True)
+
+
+def audit_region_connectivity(data):
+    """Verify the semantic region graph against physical edges, not door detections."""
+    nodes=data["geometry"]["nodes"]; edges=data["geometry"]["edges"]
+    regions=data["semantic"]["regions"]; relations=data["semantic"]["relations"]
+    high=set(data["decision_graph"]["nodes"])
+    owner={}; represented=set(); components={}
+    for rid,r in regions.items():
+        members=r["nodes"]
+        if len(members)!=len(set(members)) or any(n not in nodes or n in owner or
+                nodes[n]["regions"]!=[rid] or nodes[n]["floor"]!=r["floor"] for n in members):
+            raise ValueError("invalid or overlapping region membership: "+rid)
+        owner.update({n:rid for n in members})
+        if members:
+            represented.add(rid)
+            if not r["anchors"] or not set(r["anchors"])<=set(members):
+                raise ValueError("region has no valid representative: "+rid)
+            if data.get("source",{}).get("landmark_hierarchy_protocol") and not high.intersection(r["anchors"]):
+                raise ValueError("represented region is missing its high-level anchor: "+rid)
+            components[rid]=region_components(nodes,edges,members)
+    if set(owner)!=set(nodes):
+        raise ValueError("geometry node missing a unique region")
+    expected=defaultdict(set)
+    for eid,e in edges.items():
+        a,b=owner[e["from"]],owner[e["to"]]
+        if a!=b:
+            expected[tuple(sorted((a,b)))].add(eid)
+    actual={}
+    for r in relations.values():
+        if r["type"] not in {"connected_passage","connected_by_door"}:
+            continue
+        pair=tuple(sorted((r["subject"],r["object"])))
+        witnessed=set(r["edges"])
+        if not witnessed or not witnessed<=expected.get(pair,set()):
+            raise ValueError("region connection without a verified cross-region edge: "+str(pair))
+        if r["type"]=="connected_passage":
+            if pair in actual or witnessed!=expected[pair]:
+                raise ValueError("incomplete or duplicate geometric region connection: "+str(pair))
+            actual[pair]=witnessed
+    if actual!=dict(expected):
+        raise ValueError("physical crossing missing from semantic region connections")
+    adj={r:set() for r in represented}
+    for a,b in expected:
+        witnesses=expected[a,b]
+        if any(f'{edges[e]["to"]}>{edges[e]["from"]}' not in witnesses for e in witnesses):
+            raise ValueError("region connection lacks reciprocal verified edge")
+        adj[a].add(b);adj[b].add(a)
+    seen={min(represented)} if represented else set(); queue=list(seen)
+    while queue:
+        for neighbor in adj[queue.pop()]-seen:
+            seen.add(neighbor);queue.append(neighbor)
+    if not represented or seen!=represented:
+        raise ValueError("region graph is disconnected")
+    return {"connected":True,"represented_regions":len(represented),
+            "unrepresented_regions":sorted(set(regions)-represented),
+            "connection_pairs":len(expected),"directed_cross_region_edges":sum(map(len,expected.values())),
+            "region_pairs":[{"from":a,"to":b,"edge_count":len(expected[a,b]),
+                "geometry_edges":sorted(expected[a,b])} for a,b in sorted(expected)],
+            "internal_graph_components":components,
+            "regions_with_high_level_anchor":sum(bool(high.intersection(regions[r]["anchors"])) for r in represented)}
