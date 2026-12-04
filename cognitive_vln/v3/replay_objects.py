@@ -13,7 +13,7 @@ from ..v2.build import load_depth
 from ..v2.coverage import assert_connected_graph
 from ..v2.detector_images import DetectorImages
 from ..v2.geometry import Floor
-from ..v2.object_vocabulary import detector_request, filter_detections, prompt_vocabulary, VOCABULARY_REVISION, object_category
+from ..v2.object_vocabulary import detector_request, filter_detections, prompt_vocabulary, VOCABULARY_REVISION, object_category, object_prompt_audit
 from ..pipeline.object_fusion import PROTOCOL, detector_status
 from .annotation import audit_region_connectivity
 from .map import Observations, make_entity, rebuild_semantics, summarize
@@ -169,7 +169,7 @@ def main(argv=None):
         if args.current_vocabulary:
             data["source"].update(instance_fusion_protocol=PROTOCOL,
                 object_vocabulary_revision=VOCABULARY_REVISION, object_evidence_policy=world.object_policy,
-                object_candidate_classes=classes, object_prompt_classes=[] if detector.meta["prompt_free"] else classes,
+                object_candidate_classes=classes, object_prompt_reference_audit=object_prompt_audit(classes), object_prompt_classes=[] if detector.meta["prompt_free"] else classes,
                 object_prompt_policy="fixed")
         data["source"]["object_resolution_replay"] = {
             "baseline_sha256": file_digest(baseline), "input": images.metadata(),
@@ -187,3 +187,4 @@ def main(argv=None):
         write_json(output/"comparison.json", report)
         print(f"Replayed {len(refs)} views, {before['entities']} -> {after['entities']} entities; "
               f"see {output/'comparison.json'}", flush=True)
+

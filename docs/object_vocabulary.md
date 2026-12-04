@@ -4,7 +4,7 @@
 
 词表以独立、可定位的物体为单位，不包含房间用途、墙、楼层、门洞、楼梯、
 建筑材质或左/右等相对关系。这些由 GPT 区域语义和几何通行模块表示。
-先由 105 类扩展到 289 类，再归并为 212 类，当前进一步归并为 187 类。
+先由 105 类扩展到 289 类，再归并为 212 类，曾归并为 187 类；当前使用官方名称优先的 247 类词表。
 所有 289 个旧提示词均有归并结果；同时补充独立数据中的遗漏物品及语言变体。
 原始图像尺寸和检测阈值不变。
 训练指令只用于描述性词汇覆盖统计；没有使用 VLN val/test 指令、测试地图
@@ -23,21 +23,32 @@
 | [LVIS v1](https://github.com/facebookresearch/detectron2/tree/main/detectron2/data/datasets) | 1,203 | lvis_v1_categories.py 与 lvis_v1_category_image_count.py 的训练集类别图像数 |
 
 对应的逐类别汇总见 [object_vocabulary_stats.csv](object_vocabulary_stats.csv)；
-CSV 记录历史 212 类的来源统计，不能当作 187 类的检测结果。
+CSV 记录历史 212 类的来源统计，不能当作新词库的图像检测结果。
 实际词表唯一来源为 `cognitive_vln/v2/object_vocabulary.py` 的 `BASE_OBJECTS`，
 可以通过 `mapping.detector_classes` 显式覆盖。
-## 粗粒度类别与别名
+## 当前 247 类：官方名称优先，保留视觉可区分物品
 
-只给 YOLOE 一个稳定的类别名，不根据物品所在区域或推测的具体用途细分。
-例如 kitchen cabinet / bathroom cabinet / display cabinet 都归为 cabinet；
-mailbox / guitar case / storage box / toolbox 归为 box；
-coffee table / dining table / side table 归为 table；
-armchair / office chair / rocking chair 归为 chair。
-保留明确不同、具有导航价值的物品，例如 tissue box、toilet、pool table、piano、
-fire extinguisher。不把具有不同空间位置的同类物品合并。
-614 个显式语言别名以及单复数规范化只用于归并和检索，不是额外 detector prompt，
-也不是证明某个 box 就是 mailbox 的实例属性。原始指令保持不变，GPT 不补写
-具体子类；不确定实例仍标记不确定。
+依据 [YOLOE RAM 词表](https://github.com/THU-MIG/yoloe/blob/main/tools/ram_tag_list.txt)、
+[Ultralytics LVIS](https://github.com/ultralytics/ultralytics/blob/main/ultralytics/cfg/datasets/lvis.yaml)、
+[Ultralytics COCO](https://github.com/ultralytics/ultralytics/blob/main/ultralytics/cfg/datasets/coco.yaml)
+以及 [Matterport3D 公开全局类别表](https://github.com/niessner/Matterport/blob/master/metadata/category_mapping.tsv)，
+恢复历史 212 种物品概念（11 个名称替换为参考词表中的等义用词），新增 35 个视觉可区分的具体名称。
+在新词库中有 218/247（88.26%）的名称与 RAM、LVIS 或 COCO 表精确匹配（含 LVIS 给出的同义名称）；
+另有 13 类只与 MP3D 的全局类别表匹配（raw_category 或 category）；16 类为保留的室内补充词。
+参考词表不代表 YOLOE-26s Text Prompt 的封闭类别集合，也不保证物体识别准确率。
+
+例如 stool、bar stool、armchair、coffee table、dining table、chandelier、mailbox 是独立提示词，
+不再统一成 chair/table/ceiling light/box。kitchen cabinet / bathroom cabinet 仍默认对应 cabinet，
+guitar case 仍默认对应 box；不为未经验证的房间/用途组合不断增加提示词。
+粗细类别关系仅用于检索：请求 coffee table 时，table 可作为不确定候选，
+dining table 不视为同一类别；不把候选类别写回物体记录。
+所有历史 1,608 个语言词形保留，当前共 1,621 个词形。
+显式配置的有效独立物品提示词保留其文本，不被默认别名重新命名。
+
+逐类来源、等义名称替换、具体类别及检索父类在
+`cognitive_vln/v2/official_object_terms.py` 中，可用 `python scripts/audit_object_vocabulary.py` 审计。
+随地图保存 `object_prompt_reference_audit`。该字段仅记录已核对的默认提示词来源，
+自定义未索引词不等于不存在于官方词表。模型、分辨率、阈值和实例融合策略不变。
 
 ### 词汇覆盖结果
 
@@ -71,18 +82,20 @@ ADE20K/LVIS 归并多个源类时累加各源类图像数，不是去重图像�
 HM3D 列为匹配到的不同 normalized label 数。CSV 中 previous_289_prompts_normalized
 列保存旧的提示词到新的归并结果。
 
-### 187 类版本：语言覆盖零损失
+### 历史 187 类消融与当前覆盖回归
 
-新版本仅改变匹配词形对应的输出类别。原 212 类和别名构建的 1,608 个
+历史 187 类版本仅改变匹配词形对应的输出类别。原 212 类和别名构建的 1,608 个
 词形完整保留，最长短语优先、歧义限制、分词及单复数处理均不变。
 因此对任意相同文本，是否至少命中一个物品的结果严格不变；
 前表的 212 类覆盖数量同样适用于 187 类（不是重新实测图像召回率）。
-本地已有 R2R/RxR 全划分汇总物品清单中的 35 大型、26 中型、62 小型类
-也均保持可匹配。未使用验证或测试指令增加检测词。
+既有 R2R/RxR 汇总物品清单按已知词形核对：大型 35/35、中型 26/26、小型 60/62，
+与旧版相同。未命中的 door handle / knob 属于建筑结构，stuff 含义模糊，均不加入物品词表。
+未使用验证或测试指令增加检测词。
 
 例如 crib → bed、stool → chair、chandelier → ceiling light、backpack → bag。
 完整映射在 `COARSE_GROUPS` 中；旧词形在 `LEGACY_KNOWN_OBJECTS` 中。
-`python scripts/audit_object_vocabulary.py` 验证键集合。
+当前词表保留所有旧键并增加 13 个词形；脚本验证旧键是新键的子集，且逐个旧词形回归通过。
+旧覆盖率仍是词汇命中的下限；原始训练文件未重跑时不报告新的精确百分比。
 可指定原始训练文件重跑逐指令覆盖，例如：
 
 ```bash
@@ -112,7 +125,7 @@ python scripts/audit_object_vocabulary.py --r2r /data/train.json.gz \
 可辨认的地毯或地垫，不包括铺设地毯、地面与材质。水域/玻璃危险提示词独立。
 该历史版本没有修改几何、相机 FOV、RGB-D 关联或实例融合阈值、STOP 与底层控制；
 离线检测仍使用 648 设置、conf .20、max_det 45。词汇归并后的实际推理精度/延迟
-需在相同采集日志上对照验证。当前 187 类版本同时修改物品实例融合和可靠度分级，详见 [物品识别质量](object_detection_quality.md)。
+需在相同采集日志上对照验证。历史 187 类版本引入的物品实例融合和可靠度分级在当前版本保持，详见 [物品识别质量](object_detection_quality.md)。
 
 ## 运行与隔离
 
@@ -133,7 +146,7 @@ python scripts/audit_object_vocabulary.py --r2r /data/train.json.gz \
 ```bash
 .sim/bin/python -m cognitive_vln.cli rebuild-map \
   --capture /path/to/original/capture \
-  --output artifacts/yoloe_coarse_187
+  --output artifacts/yoloe_official_247
 ```
 
 `rebuild-map` 复用原始采集与姿态，仅在已有位姿以原 detector RGB 设置重新检测
@@ -141,4 +154,5 @@ python scripts/audit_object_vocabulary.py --r2r /data/train.json.gz \
 `replay-objects` 默认保留归档提示词及原地图的融合版本，用于分辨率隔离实验；显式使用 `--current-vocabulary` 切换当前固定词库、融合及可靠度策略，不再是纯分辨率消融。
 建议在同一原始场景和 capture 上，对照物品精确率、可定位实例召回、重复实例、
 误标类别、检测时间、SR/SPL。词表较大不保证提升检测性能。
+
 

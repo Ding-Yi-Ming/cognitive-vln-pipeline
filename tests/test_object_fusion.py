@@ -4,7 +4,8 @@ import unittest
 from cognitive_vln.pipeline.world import World
 from cognitive_vln.v2.object_vocabulary import (
     BASE_OBJECTS, LEGACY_BASE_OBJECTS, KNOWN_OBJECTS, LEGACY_KNOWN_OBJECTS,
-    COARSE_CATEGORY, mentioned_object_categories, object_category, filter_detections,
+    COARSE_BASE_OBJECTS, mentioned_object_categories, object_category, filter_detections,
+    object_category_relation, object_prompt_audit, prompt_vocabulary,
 )
 from cognitive_vln.pipeline.object_fusion import detector_status
 
@@ -12,25 +13,74 @@ from cognitive_vln.pipeline.object_fusion import detector_status
 class VocabularyTests(unittest.TestCase):
     def test_all_previous_language_forms(self):
         self.assertEqual(len(LEGACY_BASE_OBJECTS), 212)
-        self.assertEqual(len(BASE_OBJECTS), 187)
-        self.assertEqual(KNOWN_OBJECTS.keys(), LEGACY_KNOWN_OBJECTS.keys())
+        self.assertEqual(len(COARSE_BASE_OBJECTS), 187)
+        self.assertEqual(len(BASE_OBJECTS), 247)
+        self.assertTrue(LEGACY_KNOWN_OBJECTS.keys() <= KNOWN_OBJECTS.keys())
+        self.assertTrue(set(KNOWN_OBJECTS.values()) <= set(BASE_OBJECTS))
         for form in LEGACY_KNOWN_OBJECTS:
             sentence = "Walk past the " + form + " and turn left."
             old = list(mentioned_object_categories(sentence, legacy=True))
             new = list(mentioned_object_categories(sentence))
-            self.assertEqual(new, [COARSE_CATEGORY.get(c, c) for c in old], form)
+            self.assertTrue(not old or new, form)
 
     def test_visual_categories_and_structure(self):
-        for term, category in [("crib","bed"), ("stools","chair"),
-                               ("backpack","bag"), ("mailbox","box"),
+        for term, category in [("crib","crib"), ("stools","stool"),
+                               ("backpack","backpack"), ("mailbox","mailbox"),
+                               ("barstool","bar stool"), ("blue armchair","armchair"),
+                               ("wall clock","wall clock"), ("dark coffee table","coffee table"),
                                ("bathroom cabinet","cabinet"), ("guitar case","box")]:
             self.assertEqual(object_category(term), category)
         raw = {"detections": [{"category": x} for x in
                               ("floor","wall","door","stairs","bedroom","rug","backpack")]}
         active, excluded = filter_detections(raw, BASE_OBJECTS)
-        self.assertEqual([o["category"] for o in active["detections"]], ["rug","bag"])
+        self.assertEqual([o["category"] for o in active["detections"]], ["rug","backpack"])
         self.assertEqual(len(excluded), 5)
-        self.assertEqual(active["detections"][1]["raw_category"], "backpack")
+        self.assertNotIn("raw_category", active["detections"][1])
+
+
+    def test_exact_reference_labels_and_provenance(self):
+        self.assertEqual(len(set(BASE_OBJECTS)), len(BASE_OBJECTS))
+        self.assertEqual(prompt_vocabulary({}, [], {}), list(BASE_OBJECTS))
+        self.assertTrue(all(object_category(c) == c for c in BASE_OBJECTS))
+        audit = object_prompt_audit(BASE_OBJECTS)
+        self.assertEqual(audit["yolo_reference_count"], 218)
+        self.assertEqual(audit["mp3d_only_count"], 13)
+        self.assertEqual(len(audit["unindexed_labels"]), 16)
+        self.assertIn("RAM", audit["label_sources"]["stool"])
+        self.assertIn("LVIS", audit["label_sources"]["coffee table"])
+        self.assertIn("COCO", audit["label_sources"]["potted plant"])
+        labels = ["stool", "bar stool", "armchair", "chandelier", "coffee table", "chair"]
+        active, excluded = filter_detections({"detections": [{"category": c} for c in labels]}, BASE_OBJECTS)
+        self.assertEqual([r["category"] for r in active["detections"]], labels)
+        self.assertFalse(excluded)
+
+    def test_family_is_a_hint_never_identity(self):
+        self.assertEqual(object_category_relation("arm chair", "armchair"), "exact")
+        self.assertEqual(object_category_relation("chair", "armchair"), "family_hint")
+        self.assertEqual(object_category_relation("bar stools", "chair"), "family_hint")
+        self.assertIsNone(object_category_relation("coffee table", "dining table"))
+        self.assertIsNone(object_category_relation("bench", "stool"))
+        from cognitive_vln.v3.task_query import query, matches_target, retrieve
+        from types import SimpleNamespace
+        target = query({"kind":"object", "category":"coffee table"})
+        broad = {"category":"table", "targets":[]}
+        exact = {"category":"coffee table", "targets":[]}
+        other = {"category":"dining table", "targets":[]}
+        self.assertFalse(matches_target(target, broad))
+        self.assertTrue(matches_target(target, broad, relaxed=True))
+        self.assertTrue(matches_target(target, exact))
+        self.assertFalse(matches_target(target, other, relaxed=True))
+        rows = retrieve(SimpleNamespace(regions={}, entities={"a":broad,"b":exact,"c":other}), [target])[0]["matches"]
+        self.assertEqual([(r["entity"],r["match"]) for r in rows],
+                         [("b","attribute_and_region_match"),("a","category_family_hint")])
+
+    def test_explicit_prompt_preserves_label(self):
+        labels = ["kitchen cabinet", "cabinet", "coffee table"]
+        self.assertEqual(prompt_vocabulary({"detector_classes": labels + ["wall"]}, [], {}), labels)
+        raw = {"detections": [{"category": c} for c in labels]}
+        active, excluded = filter_detections(raw, labels)
+        self.assertEqual(active, raw)
+        self.assertFalse(excluded)
 
 
 class InstanceTests(unittest.TestCase):
@@ -101,3 +151,4 @@ class InstanceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

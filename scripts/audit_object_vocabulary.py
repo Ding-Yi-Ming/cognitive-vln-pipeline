@@ -12,7 +12,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from cognitive_vln.v2.object_vocabulary import (
     BASE_OBJECTS, LEGACY_BASE_OBJECTS, KNOWN_OBJECTS, LEGACY_KNOWN_OBJECTS,
-    mentioned_object_categories,
+    mentioned_object_categories, COARSE_BASE_OBJECTS, object_prompt_audit,
 )
 
 
@@ -60,9 +60,10 @@ def main():
     for dataset in ("r2r", "rxr", "reverie", "cvdn"):
         parser.add_argument("--"+dataset, nargs="+", type=Path, default=[])
     args = parser.parse_args()
-    assert KNOWN_OBJECTS.keys() == LEGACY_KNOWN_OBJECTS.keys(), "legacy forms changed"
-    report = {"old_prompts": len(LEGACY_BASE_OBJECTS), "new_prompts": len(BASE_OBJECTS),
+    assert LEGACY_KNOWN_OBJECTS.keys() <= KNOWN_OBJECTS.keys(), "legacy forms lost"
+    report = {"old_prompts": len(LEGACY_BASE_OBJECTS), "coarse_prompts": len(COARSE_BASE_OBJECTS), "new_prompts": len(BASE_OBJECTS),
               "old_forms": len(LEGACY_KNOWN_OBJECTS), "new_forms": len(KNOWN_OBJECTS)}
+    report["prompt_sources"] = {k:v for k,v in object_prompt_audit(BASE_OBJECTS).items() if k != "label_sources"}
     for dataset, paths in vars(args).items():
         if paths:
             report[dataset] = compare(t for p in paths for t in instructions(p, dataset))
@@ -72,3 +73,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

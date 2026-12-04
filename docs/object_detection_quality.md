@@ -1,15 +1,18 @@
-# 固定 YOLOE 物品层：粗词表、可靠度、实体融合
+# 固定 YOLOE 物品层：官方名称优先词表、可靠度、实体融合
 
 当前固定映射模型仍为 YOLOE-26s-seg，RGB/输入分辨率、底层检测阈值、摄像头、
 几何地图、区域 GPT 命名及低层导航控制不变。没有新增 GPT 调用。
 普通物品层不接纳 floor、wall、ceiling、door、stairs 等结构或区域标签。
 独立 rug 是物品，单独的水域/玻璃危险检测仍服务于安全层。
 
-## 1. 词表简化（212 → 187）
+## 1. 词表调整（历史 212 → 187，当前 247）
 
-详见 [跨数据集词表](object_vocabulary.md)。别名用于语言查找，不作物品真实子类的证明。
-旧 1,608 个匹配词形的键集合完整保留；匹配逻辑不变。任意相同指令的至少一个
-物品匹配覆盖不下降。布局区间、类别频率和原始类别表支持不等于图像检测召回率。
+当前恢复原有独立概念并优先使用 RAM、LVIS、COCO 中的参考名称，补充 MP3D 全局类别。
+247 类中 218 类与前三个参考表精确匹配，另 13 类匹配 MP3D，16 类保留为通用室内补充词。
+旧 1,608 个匹配词形完整保留，当前 1,621 个。别名只用于语言查找，
+父类关系只提供软检索提示；不把 stool 改名为 chair，也不把 chair 当成已验证的 stool。
+详见 [跨数据集词表](object_vocabulary.md)。该改动需通过同图同模型的人工标注对照验证；
+词汇匹配和检测置信度不等于实际精确率或召回率。
 
 ## 2. 可靠度分级
 
@@ -65,7 +68,7 @@ python scripts/audit_object_vocabulary.py
 ```bash
 .sim/bin/python -m cognitive_vln.cli replay-objects \\
   --map /path/to/baseline/map.json --capture /path/to/capture \\
-  --config configs/main.json --current-vocabulary --output artifacts/coarse187_fusion
+  --config configs/main.json --current-vocabulary --output artifacts/official247_fusion
 ```
 
 历史分辨率消融不传 `--current-vocabulary`，保留原地图归档词表及对应融合版本。
@@ -73,3 +76,4 @@ python scripts/audit_object_vocabulary.py
 用相同原始 detections 另做人工物体级审计时区分旧 GPT 实体和新 YOLO 实体。
 报告真实物体精确率、召回率、重复实例率、类别投票正确率、候选保留率及
 SR/SPL；在多个场景中比较，不能仅用置信度、检测数量或多帧数量称准确率提高。
+

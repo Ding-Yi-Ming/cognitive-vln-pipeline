@@ -39,15 +39,15 @@ def test_independent_object_noun_phrases_preserved(category):
 
 
 @pytest.mark.parametrize(("label", "expected"), [
-    ("blue armchair", "chair"), ("white dining chairs", "chair"),
-    ("curved sofa", "sofa"), ("dark wardrobe", "cabinet"),
+    ("blue armchair", "armchair"), ("white dining chairs", "dining chair"),
+    ("curved sofa", "sofa"), ("dark wardrobe", "wardrobe"),
     ("glass cup", "cup"), ("kitchen cabinet", "cabinet"),
-    ("window curtains", "curtain"), ("glass dining table", "table"),
+    ("window curtains", "curtain"), ("glass dining table", "dining table"),
     ("bathroom cabinets", "cabinet"), ("kitchen cabinets", "cabinet"), ("bedside cabinet", "cabinet"),
-    ("mailbox", "box"), ("mailboxes", "box"), ("guitar case", "box"),
+    ("mailbox", "mailbox"), ("mailboxes", "mailbox"), ("guitar case", "box"),
     ("storage containers", "box"), ("box of tissues", "tissue box"),
-    ("floor lamp", "lamp"), ("wall clock", "clock"), ("ceiling fan", "fan"),
-    ("potted plant", "plant"), ("picture frame", "picture"), ("light switches", "light switch"),
+    ("floor lamp", "floor lamp"), ("wall clock", "wall clock"), ("ceiling fan", "fan"),
+    ("potted plant", "potted plant"), ("picture frame", "picture frame"), ("light switches", "light switch"),
     ("pews", "bench"), ("mat", "rug"), ("cacti", "plant"),
 ])
 def test_distinguishing_attributes_do_not_create_detector_categories(label, expected):
@@ -80,11 +80,11 @@ def test_fixed_default_vocabulary_is_unique_and_independent_of_gpt():
                                   "room_features": ["bedroom"]}}]}]
     classes = prompt_vocabulary(cfg, traces, frames)
     assert classes == list(BASE_OBJECTS)
-    assert len(classes) == len(set(classes)) and len(classes) == 187
+    assert len(classes) == len(set(classes)) and len(classes) == 247
     assert all(object_category(c) == c for c in classes)
     assert {"tissue box", "light switch", "thermostat", "book", "sofa",
             "rug", "toilet paper", "paper towel dispenser", "remote control"} <= set(classes)
-    assert not {"wall", "bedroom", "door", "floor", "stairs", "couch", "tv", "coffee table", "kitchen cabinet", "mailbox", "guitar case"} & set(classes)
+    assert not {"wall", "bedroom", "door", "floor", "stairs", "couch", "tv", "kitchen cabinet", "guitar case"} & set(classes)
     assert prompt_vocabulary({"detector_classes": ["sofa", "chair"]}, traces, frames) == ["sofa", "chair"]
     assert object_category("rug") == "rug"
     assert object_category("fridge") == "refrigerator"
@@ -92,7 +92,7 @@ def test_fixed_default_vocabulary_is_unique_and_independent_of_gpt():
     assert set(ALIASES.values()) <= set(classes)
     assert not set(ALIASES) & set(classes)
     assert prompt_vocabulary({"detector_classes": ["kitchen cabinet", "bathroom cabinet",
-          "mailbox", "guitar case", "tissue box"]}, [], {}) == ["cabinet", "box", "tissue box"]
+          "mailbox", "guitar case", "tissue box"]}, [], {}) == ["kitchen cabinet", "bathroom cabinet", "mailbox", "guitar case", "tissue box"]
     assert prompt_vocabulary(cfg, [], {}) == classes  # no task/cue dependency
 
 
@@ -112,8 +112,8 @@ def test_resolution_replay_preserves_archived_subtype_prompt():
     replay, excluded = filter_detections(raw, ["coffee table", "armchair"], preserve_prompt_labels=True)
     assert replay == raw and not excluded
     active, excluded = filter_detections(raw, ["table", "chair"])
-    assert [r["category"] for r in active["detections"]] == ["table", "chair"]
-    assert not excluded
+    assert not active["detections"]
+    assert len(excluded) == 2
     _, excluded = filter_detections(raw, ["table", "chair"], preserve_prompt_labels=True)
     assert len(excluded) == 2
 
@@ -213,12 +213,12 @@ def test_fixed_bind_keeps_room_cues_but_does_not_create_gpt_objects():
     traces[0]["decisions"][0]["choice"].update(
         room="living room", cues={"front": ["saxophone", "chair"]})
     nodes, edges, frames = old["geometry"]["nodes"], old["geometry"]["edges"], old["frames"]
-    detection = {"d1": {"category": "chair", "position": None, "views": ["f0:front"],
+    detection = {"d1": {"category": "armchair", "position": None, "views": ["f0:front"],
                         "confidence": .8, "attributes": []}}
     rooms, entities, _ = bind(nodes, edges, frames, traces, detection, atomic_objects=True,
                               include_gpt_object_cues=False)
     assert any(r["label"] == "living room" for r in rooms.values())
-    assert list(o["category"] for o in entities.values()) == ["chair"]
+    assert list(o["category"] for o in entities.values()) == ["armchair"]
     assert next(iter(entities.values()))["source"] == "yoloe_view_only"
 
 
@@ -252,3 +252,4 @@ def test_fixed_review_cannot_add_or_relabel_detector_objects(tmp_path):
     # Legacy maps and explicit mixed-cue experiments retain their earlier review path.
     auto["source"]["object_label_source"]="mixed_visual"
     validate_detector_owned_objects(bad,auto)
+
