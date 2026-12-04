@@ -15,7 +15,7 @@ CARDINAL=((-1,0),(1,0),(0,-1),(0,1))
 
 def candidate_floor(source,radius):
     """Build evidence-constrained intra-layer links, before reachability filtering."""
-    forbidden=source.occupied|source.hazard|source.suspected_hazard
+    forbidden=source.blocked
     walk=getattr(source,"walk",np.zeros_like(source.nav)) & ~forbidden
     base=source.nav & source.free & ~forbidden
     candidates=base|walk
@@ -30,7 +30,8 @@ def candidate_floor(source,radius):
     traversed=getattr(source,"walk_links",set())
     f=Floor(source.id,source.y,source.cell,source.origin,source.free,source.occupied,clear,candidates,
             links=links,heights=heights,offsets=offsets,hazard=source.hazard,
-            suspected_hazard=source.suspected_hazard,hazard_regions=source.hazard_regions)
+            suspected_hazard=source.suspected_hazard,hazard_regions=source.hazard_regions,
+            support_boundary=source.support_boundary)
     f.cross_links=set(source.cross_links)
     f.walk=walk.copy()
     f.walk_links=set(traversed)
@@ -73,7 +74,7 @@ def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_app
     f.links={e for e in f.links if nav[e[0]] and nav[e[1]]}
     # Unknown is never relabelled as occupied or navigable. Only interfaces approached
     # via observed free evidence within the configured distance are actionable frontiers.
-    unknown=~(source.free|source.occupied|source.hazard)
+    unknown=~(source.free|source.occupied|source.hazard|source.support_boundary)
     # Outside the currently acquired raster is also unknown, not a wall.
     # Cardinal contact avoids artificial frontiers diagonal to known wall corners.
     # An enclosed unknown sliver narrower than the robot's minimum passage is
@@ -122,6 +123,7 @@ def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_app
         local_evidence=[(kind,(np.argwhere(mask[window])+lo+source.origin).tolist())
                         for kind,mask in (("free",source.free),("occupied",source.occupied),
                                           ("hazard",source.hazard),("suspected",source.suspected_hazard),
+                                          ("support_boundary",source.support_boundary),
                                           ("candidate",candidates),("connected",nav),("walk",walk))]
         signature=digest([(cells+source.origin).tolist(),local_evidence])
         frontier.append({"frontier_position":f.xyz(p),"approach_position":f.xyz(q),
@@ -134,11 +136,13 @@ def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_app
     # cannot be hidden by a net-area delta. Coordinates are globally aligned within this floor.
     observed={(int(x+source.origin[0]),int(z+source.origin[1]),kind,source.id)
               for mask,kind in ((source.free,"free"),(source.occupied,"occupied"),(source.hazard,"non_traversable"),
-                                (source.suspected_hazard,"suspected_non_traversable")) for x,z in np.argwhere(mask)}
+                                (source.suspected_hazard,"suspected_non_traversable"),
+                                (source.support_boundary,"support_boundary")) for x,z in np.argwhere(mask)}
     audit={"geometry_mode":"sensor_connected","true_coverage":None,
            "reference_used":False,"known_free_cells":int(source.free.sum()),"known_occupied_cells":int(source.occupied.sum()),
            "confirmed_non_traversable_cells":int(source.hazard.sum()),
            "suspected_non_traversable_cells":int(source.suspected_hazard.sum()),
+           "support_boundary_cells":int(source.support_boundary.sum()),
            "observed_free_beyond_path_cells":int((source.free&~walk).sum()),
            "active_cells":int(nav.sum()),"components":int(bool(nav.any())),
            "unattached_candidate_cells":int((candidates&~nav).sum()),
@@ -379,7 +383,7 @@ def assess(floors,start,mapping):
                        and f.contains(tuple(np.asarray(a)-f.origin))
                        and active_floors[i].contains(tuple(np.asarray(b)-active_floors[i].origin))
                        and (b,f.id,a) in active_floors[i].cross_links}
-    additive=("known_free_cells","known_occupied_cells","confirmed_non_traversable_cells","suspected_non_traversable_cells","observed_free_beyond_path_cells","active_cells",
+    additive=("known_free_cells","known_occupied_cells","confirmed_non_traversable_cells","suspected_non_traversable_cells","support_boundary_cells","observed_free_beyond_path_cells","active_cells",
               "unattached_candidate_cells","unattached_observed_components","unattached_visited_cells",
               "visited_cells_recovered_from_clearance","minor_frontier_cells","other_unconfirmed_boundary_cells",
               "enclosed_subwidth_unknown_cells")

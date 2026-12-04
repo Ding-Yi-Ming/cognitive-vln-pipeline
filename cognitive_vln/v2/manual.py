@@ -176,6 +176,9 @@ class Recorder:
         blocked=(self.fusion.hazards.keys(row["id"],row["walk"]) |
                  (row["collision"]-row["walk"]) |
                  (set(row["drop"])-set(row["floor"])-row["walk"]))
+        layer=next((f for f in self.fused_layers if f.id==row["id"]),None)
+        if layer is not None:
+            blocked=blocked|{tuple(p+layer.origin) for p in np.argwhere(layer.support_boundary)}
         if not blocked: return False
         swept=clearance(a,b,self.grid.radius_m)
         cells=set(map(tuple,np.floor(np.asarray(swept)[:,[0,2]]/self.fusion.cell).astype(int)))
@@ -193,7 +196,12 @@ class Recorder:
                                  (row["collision"]-row["walk"]))
         def forbidden(point):
             x,level,z=self.grid.key(point)
-            return (x,z) in (explicit.get(level,set()) | explicit.get(source,set()))
+            if (x,z) in (explicit.get(level,set()) | explicit.get(source,set())):
+                return True
+            # A missing-ground boundary belongs to its own height layer.
+            # A measured upper tread is not blocked by a lower-layer dropout.
+            layer=next((f for f in self.fused_layers if f.id==level),None)
+            return layer is not None and layer.contains(layer.index(point),layer.support_boundary)
         path=self.fusion.elevation.step(a,b,forbidden)
         if path is not None:
             return path

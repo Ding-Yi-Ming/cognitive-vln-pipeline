@@ -199,8 +199,15 @@ class Habitat:
                 if source=="lidar":
                     elevation=np.degrees(np.arctan2(rel[:,1],np.linalg.norm(rel[:,[0,2]],axis=1)))
                     keep &= (elevation>=-7.)&(elevation<=52.)
-                clouds.append({"source":source,"origin":origin.tolist(),
-                               "points":pts[keep].astype(np.float32)})
+                cloud={"source":source,"origin":origin.tolist(),
+                       "points":pts[keep].astype(np.float32)}
+                if source=="ground_depth":
+                    # Endpoint-only point clouds lose the missing rays that
+                    # directly probe the expected floor. Retain calibrated depth.
+                    cloud["depth"]=metric_depth(depth)
+                    cloud["depth_camera"]={**camera,"position":origin.tolist(),
+                                             "rotation_xyzw":np.asarray(camera["rotation_xyzw"]).tolist()}
+                clouds.append(cloud)
             front["mapping_clouds"]=clouds
         return front
 

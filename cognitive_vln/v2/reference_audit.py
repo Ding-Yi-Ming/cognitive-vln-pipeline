@@ -17,7 +17,7 @@ def audit_map(data,pf,start):
     """Compare a frozen graph raster with GT. No geometry or navigation outputs."""
     if data.get("schema_version") not in {5,6,7} or not data["floor_maps"]:
         raise ValueError("audit expects a current frozen evidence map")
-    if data.get("source",{}).get("mapping_evidence_protocol")in {"height_layers_frontier_v1","height_layers_hazards_v2","range_ground_collision_v3","range_elevation_transitions_v4"} or len(data["floor_maps"])>1:
+    if data.get("source",{}).get("mapping_evidence_protocol")in {"height_layers_frontier_v1","height_layers_hazards_v2","range_ground_collision_v3","range_elevation_transitions_v4","range_support_boundaries_v5"} or len(data["floor_maps"])>1:
         return audit_layers(data,pf,start)
     floor=Floor.load(data["floor_maps"][0]); cell=floor.cell
     start=np.asarray(start,dtype=np.float32)
@@ -78,24 +78,27 @@ def audit_layers(data,pf,start):
             if np.linalg.norm(snap[[0,2]]-p[[0,2]])>.01001: continue
             if int(np.floor(snap[1]/LAYER_HEIGHT_M+.5))!=ident: continue
             (reference if int(pf.get_island(snap))==island else other)[x,z]=True
-        nav=np.zeros(shape,dtype=bool);free=nav.copy();occ=nav.copy();hazard=nav.copy()
+        nav=np.zeros(shape,dtype=bool);free=nav.copy();occ=nav.copy();hazard=nav.copy();boundary=nav.copy()
         if ident in floors:
             f=floors[ident]
             sl=tuple(slice(i,i+n) for i,n in zip(f.origin-origin,f.nav.shape))
-            nav[sl]=f.nav;free[sl]=f.free;occ[sl]=f.occupied;hazard[sl]=f.hazard
+            nav[sl]=f.nav;free[sl]=f.free;occ[sl]=f.occupied;hazard[sl]=f.hazard;boundary[sl]=f.support_boundary
         if not (reference.any() or other.any() or ident in floors): continue
         stats.append({"floor_id":ident,"height_m":ident*LAYER_HEIGHT_M,
                       "reference_main_cells":int(reference.sum()),"reference_other_island_cells":int(other.sum()),
                       "true_positive_cells":int((nav&reference).sum()),"false_positive_cells":int((nav&~reference).sum()),
                       "false_negative_cells":int((~nav&reference).sum()),
                       "sensor_free_but_not_navigation_cells":int((reference&free&~nav).sum()),
-                      "unobserved_reference_cells":int((reference&~nav&~free&~occ&~hazard).sum()),
+                      "unobserved_reference_cells":int((reference&~nav&~free&~occ&~hazard&~boundary).sum()),
                       "confirmed_hazard_reference_mismatch_cells":int((reference&hazard).sum()),
+                      "support_boundary_cells":int(boundary.sum()),
+                      "support_boundary_reference_mismatch_cells":int((reference&boundary).sum()),
                       "occupied_mismatch_cells":int((reference&~nav&occ).sum()),
                       "wrong_island_navigation_cells":int((nav&other).sum())})
     keys=("reference_main_cells","reference_other_island_cells","true_positive_cells","false_positive_cells",
           "false_negative_cells","sensor_free_but_not_navigation_cells","unobserved_reference_cells",
-          "occupied_mismatch_cells","wrong_island_navigation_cells","confirmed_hazard_reference_mismatch_cells")
+          "occupied_mismatch_cells","wrong_island_navigation_cells","confirmed_hazard_reference_mismatch_cells",
+          "support_boundary_cells","support_boundary_reference_mismatch_cells")
     totals={k:sum(row[k] for row in stats) for k in keys}
     if not totals["reference_main_cells"]: raise ValueError("no reference cells in sampled height layers")
     tp,fp,fn=(totals[k] for k in ("true_positive_cells","false_positive_cells","false_negative_cells"))

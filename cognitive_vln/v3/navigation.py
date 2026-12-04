@@ -176,7 +176,7 @@ class Planner:
             for p,q in zip(transition,transition[1:]):
                 for r in clearance(p,q,self.safety):
                     layer=self.floor(r)
-                    if layer is not None and layer.contains(layer.index(r),layer.hazard|layer.suspected_hazard):
+                    if layer is not None and layer.contains(layer.index(r),layer.hazard|layer.suspected_hazard|layer.support_boundary):
                         return False
                     if local.key(r) in self.collisions:
                         return False
@@ -188,7 +188,7 @@ class Planner:
         swept=clearance(a,b,self.safety)
         beyond=[p for p in swept if horizontal(p,a)>(0 if strict_start else .17)]
         g=self.floor(b)
-        if f and any((row:=self.floor(p)) is not None and row.contains(row.index(p),row.occupied|row.hazard|row.suspected_hazard)
+        if f and any((row:=self.floor(p)) is not None and row.contains(row.index(p),row.blocked)
                      for p in beyond):
             return False
         if any(local.key(p) in self.live_occupied for p in beyond):

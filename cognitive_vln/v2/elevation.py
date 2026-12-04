@@ -137,7 +137,7 @@ def walked_transition(floors, a, b):
         following={}
         for f in floors:
             key=f.index(p)
-            if not f.contains(key,f.walk) or f.contains(key,f.hazard|f.suspected_hazard):
+            if not f.contains(key,f.walk) or f.contains(key,f.hazard|f.suspected_hazard|f.support_boundary):
                 continue
             h=f.xyz(key)[1]
             q=p.copy();q[1]=h

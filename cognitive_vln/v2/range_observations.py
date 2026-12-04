@@ -3,7 +3,7 @@ import numpy as np
 
 from ..io import relpath
 
-EVIDENCE_PROTOCOL = "range_elevation_transitions_v4"
+EVIDENCE_PROTOCOL = "range_support_boundaries_v5"
 
 
 def make_fusion(cfg):
@@ -29,9 +29,14 @@ def capture_clouds(fusion, clouds, folder, root, foot):
         if origin.shape!=(3,) or not np.isfinite(origin).all():
             raise ValueError("invalid range sensor origin")
         path=folder/f"range_{i}.npz"
-        np.savez_compressed(path,points=points)
+        packet={"points":points}
         record={"source":source,"origin":origin.tolist(),"points":str(path.relative_to(root)),
                 "provenance":"simulated_metric_depth_sector"}
+        if source=="ground_depth" and "depth" in cloud:
+            packet["depth"]=np.asarray(cloud["depth"],dtype=np.float32)
+            record["depth_camera"]=cloud["depth_camera"]
+            fusion.floor(foot[1])["missing_ground"].observe_depth(packet["depth"],record["depth_camera"],foot)
+        np.savez_compressed(path,**packet)
         records.append(record)
         # Dense range endpoints are sufficient for obstacles and support.
         # Ground-facing RGB-D contributes local body-height ray evidence too.
@@ -45,5 +50,10 @@ def replay_clouds(fusion, frame, root):
             raise ValueError("unrecognized range source")
         with np.load(relpath(root,record["points"]),allow_pickle=False) as packet:
             points=packet["points"]
+            if "depth_camera" in record:
+                if record["source"]!="ground_depth" or "depth" not in packet:
+                    raise ValueError("ground probe depth and calibrated camera must be paired")
+                foot=frame["pose"]["position"]
+                fusion.floor(foot[1])["missing_ground"].observe_depth(packet["depth"],record["depth_camera"],foot)
         fusion.observe_points(points,record["origin"],frame["pose"]["position"],
                               source=record["source"],raycast=record["source"]!="lidar")
