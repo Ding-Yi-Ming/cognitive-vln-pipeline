@@ -77,6 +77,14 @@
     "waypoint_navigation": {
       "max_waypoints": 18
     },
+    "loop_guard": {
+      "repeat_count": 3,
+      "window_decisions": 12,
+      "stationary_decisions": 5,
+      "min_new_evidence_cells": 6,
+      "position_tolerance_m": 0.2,
+      "height_tolerance_m": 0.12
+    },
     "automatic_frontier": {
       "enabled": true,
       "max_gpt_requests": 8
