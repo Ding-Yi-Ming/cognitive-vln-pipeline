@@ -113,7 +113,19 @@ def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_app
         center=cells.mean(axis=0)
         p=tuple(min(cells,key=lambda q:(float(np.linalg.norm(q-center)),tuple(q))))
         q=approach[p]
+        # Track local evidence, not the global map digest or only the group size.
+        # A distant observation must not reopen a repeatedly unobservable boundary.
+        pad=max(1,int(np.ceil(.5/source.cell)))
+        lo=np.maximum(0,cells.min(axis=0)-pad)
+        hi=np.minimum(source.nav.shape,cells.max(axis=0)+pad+1)
+        window=tuple(slice(int(a),int(b)) for a,b in zip(lo,hi))
+        local_evidence=[(kind,(np.argwhere(mask[window])+lo+source.origin).tolist())
+                        for kind,mask in (("free",source.free),("occupied",source.occupied),
+                                          ("hazard",source.hazard),("suspected",source.suspected_hazard),
+                                          ("candidate",candidates),("connected",nav),("walk",walk))]
+        signature=digest([(cells+source.origin).tolist(),local_evidence])
         frontier.append({"frontier_position":f.xyz(p),"approach_position":f.xyz(q),
+                         "local_evidence_signature":signature,
                          "floor_id":source.id,
                          "boundary_xz_cells":[[int(v) for v in cell+source.origin] for cell in cells],
                          "boundary_cells":len(cells),"approach_distance_m":depth[p]*source.cell,
@@ -260,35 +272,63 @@ def validate_task_traces(traces,mapping_task_budget=None):
                 raise ValueError("survey must consist of actual in-place official turns")
 
 
-def geometry_completion_reasons(audit):
-    """Sensor-only global blockers; never interpret an unknown area as a wall."""
+def geometry_safety_reasons(audit):
+    """Hard export requirements. Unknown space is not a physical obstacle."""
     reasons=[]
-    if audit["components"]!=1: reasons.append("missing start-connected component")
+    if audit["components"]!=1 or audit.get("active_cells",0)<2:
+        reasons.append("missing start-connected component")
     if not audit["observed_free_beyond_path_cells"]:
         reasons.append("no observed free space beyond the walked trajectory")
-    if audit["unattached_visited_cells"]: reasons.append("visited locations still not connected")
+    if audit["unattached_visited_cells"]:
+        reasons.append("visited locations still not connected")
+    return reasons
+
+
+def geometry_completion_reasons(audit):
+    """Strict exploration completion, distinct from a safe exportable map."""
+    reasons=geometry_safety_reasons(audit)
     if audit["actionable_frontier_groups"]: reasons.append("unresolved actionable frontiers")
     return reasons
 
 
 def completion_status(audit,history,traces,mapping_task_budget=None):
-    """A staged capture cannot freeze before the scheduled final global completion pass."""
+    """Allow a bounded, evidence-connected partial map, not fabricated coverage.
+
+    The fixed task sequence and a recorded final global pass still have to finish.
+    A sensor-limited or budget-limited pass is not a claim of resolved frontiers.
+    """
     validate_task_traces(traces,mapping_task_budget)
     ids=[t["episode_id"] for t in traces]
     current=bool(history and history[-1]["observed_evidence_digest"]==audit["observed_evidence_digest"]
                  and history[-1].get("task_ids")==ids)
-    reasons=geometry_completion_reasons(audit)
+    reasons=geometry_safety_reasons(audit)
+    coverage_reasons=geometry_completion_reasons(audit)
     if not any(t["terminal"]=="teacher_stop" for t in traces):
         reasons.append("no task ended with teacher STOP")
-    global_complete=bool(traces and traces[-1].get("post_task",{}).get("scope")=="global_completion"
-                         and traces[-1]["post_task"].get("termination")=="global_complete")
+    final=traces[-1] if traces else {}
+    post=final.get("post_task",{})
+    termination=post.get("termination")
+    global_pass=bool(post.get("scope")=="global_completion" and post.get("requested")
+                     and any(d.get("phase")=="POST_TASK" for d in final.get("decisions",[])))
+    global_finished=global_pass and termination in {"global_complete","global_blocked","action_budget","decision_budget"}
+    global_complete=global_finished and termination=="global_complete" and not coverage_reasons
     if mapping_task_budget is not None:
         if len(traces)!=mapping_task_budget:
             reasons.append("fixed random mapping tasks not yet finished")
+        if not global_finished:
+            reasons.append("final global completion pass not finished")
         if not global_complete:
-            reasons.append("final global completion pass not accepted")
+            coverage_reasons.append("final global completion pass not accepted")
+    elif audit["actionable_frontier_groups"]:
+        # Backward-compatible standalone geometry monitoring, without a staged pass.
+        reasons.append("unresolved actionable frontiers")
     if not current: reasons.append("missing current task-boundary evidence check")
-    return {"ready":not reasons,"stop_reasons":reasons,"tasks_executed":len(traces),
+    ready=not reasons
+    return {"ready":ready,"stop_reasons":reasons,"coverage_status":
+                "not_ready" if not ready else "partial" if coverage_reasons else "observed_frontiers_resolved",
+            "unresolved_coverage_reasons":coverage_reasons,"global_pass_finished":global_finished,
+            "global_pass_termination":termination if global_pass else None,
+            "tasks_executed":len(traces),
             "tasks_teacher_stopped":sum(t["terminal"]=="teacher_stop" for t in traces),
             "local_exploration_actions":sum(t.get("post_task",{}).get("actions",0) for t in traces
                                             if t.get("post_task",{}).get("scope")!="global_completion"),

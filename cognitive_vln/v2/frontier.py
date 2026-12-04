@@ -1,7 +1,7 @@
 """Persistent sensor frontier identities and known-space approach routing.
 
 An attempted or disappeared frontier is not proof that the surrounding area is
-fully observed. Only the geometry audit controls completion.
+fully observed. Exhausted targets remain unknown and can reopen with new evidence.
 """
 from heapq import heappop, heappush
 from math import dist
@@ -13,11 +13,18 @@ from ..pipeline.planning import yaw_from_forward
 from .coverage import pose_floor
 
 
+# An arrival alone is not evidence gain. A bounded number of unchanged arrivals,
+# inspections or failed routes is enough to pause the *exploration target*.
+NO_GAIN_OUTCOMES={"arrived","view_inspected","collision","depth_guard","hazard_guard",
+                  "route_blocked","route_stalled","route_unreachable","route_replan_limit"}
+
+
 class FrontierHistory:
-    def __init__(self, state=None):
+    def __init__(self, state=None, max_no_gain_attempts=3):
         state=state or {}
         self.records=state.get("records",{})
         self.serial=state.get("serial",0)
+        self.max_no_gain_attempts=max(1,int(max_no_gain_attempts))
 
     def state(self):
         return {"records":self.records,"serial":self.serial}
@@ -50,20 +57,33 @@ class FrontierHistory:
                 self.serial+=1
             prev=self.records.get(ident,{})
             attempts=prev.get("attempts",[])
-            # Keep history even when measurements move the boundary. A new pose
-            # or changed boundary evidence is a reason to reconsider it.
+            # Compare against evidence at the start of the attempt. Changes near
+            # this boundary reactivate it; remote map growth does not. Legacy
+            # attempts without signatures are retained but cannot suspend a target.
+            signature=row.get("local_evidence_signature")
+            matching=[a for a in attempts if a.get("local_evidence_signature")==signature] if signature else attempts
+            no_gain=sum(a["outcome"] in NO_GAIN_OUTCOMES for a in matching) if signature else 0
+            suspended=no_gain>=self.max_no_gain_attempts
             result.append({**row,"id":ident,"attempt_count":len(attempts),
-                           "recent_attempts":attempts[-4:],
-                           "inspection_status":"attempted_unresolved" if attempts else "uninspected"})
+                           "no_gain_attempts":no_gain,"exploration_suspended":suspended,
+                           "recent_attempts":matching[-4:],
+                           "inspection_status":"sensor_limited" if suspended else "attempted_unresolved" if attempts else "uninspected"})
             self.records[ident]={**row,"attempts":attempts}
         return result
+
+    def summary(self,frontiers):
+        tracked=self.update(frontiers)
+        paused=[r["id"] for r in tracked if r["exploration_suspended"]]
+        return {"suspended_frontier_groups":len(paused),"suspended_frontier_ids":paused,
+                "remaining_exploration_frontier_groups":len(tracked)-len(paused)}
 
     def record(self,ident,frame,pose,yaw,outcome,heading=None):
         if ident not in self.records: return
         record=self.records[ident]
         record["attempts"].append({"frame":frame,"position":list(pose),
                                    "yaw":yaw,"heading_deg":heading,"outcome":outcome,
-                                   "boundary_cells":record.get("boundary_cells",0)})
+                                   "boundary_cells":record.get("boundary_cells",0),
+                                   "local_evidence_signature":record.get("local_evidence_signature")})
 
 
 def known_routes(floors,position,target=None):
@@ -109,6 +129,7 @@ def frontier_routes(floors,position,forward,options,frontiers,graph=None):
     by_id={f.id:f for f in floors}
     routes=[]
     for row in frontiers:
+        if row.get("exploration_suspended"): continue
         f=by_id.get(row["floor_id"])
         if f is None: continue
         target=(f.id,f.index(row["approach_position"]))
@@ -158,7 +179,9 @@ def frontier_routes(floors,position,forward,options,frontiers,graph=None):
         if result["next_action"] is None and not result["at_approach"]:
             result["next_action_unavailable"]="no current safe, non-repeated route step; inspect or choose another approach"
         routes.append(result)
-    return sorted(routes,key=lambda r:(r["next_action"] is None and not r["at_approach"],r["known_path_distance_m"],r["id"]))
+    attempts={row["id"]:row.get("no_gain_attempts",0) for row in frontiers}
+    return sorted(routes,key=lambda r:(r["next_action"] is None and not r["at_approach"],
+                                       attempts[r["id"]],r["known_path_distance_m"],r["id"]))
 
 
 
@@ -281,9 +304,14 @@ def automatic_global_choice(request):
             return {"yaw":int(yaw),"steps":1,
                     "reason":"Observe a new supported stair or ramp tread using the native forward action."}
     frontiers={f["id"]:f for f in request.get("frontier_catalog",[])}
+    if (request.get("suspended_frontier_groups",0) and not frontiers
+            and not any(r.get("unvisited") for r in request.get("observed_elevation_steps",{}).values())):
+        if request.get("survey_available"):
+            return {"survey":True,"reason":"Acquire an untried view; suspended boundaries remain unknown."}
+        return {"end":True,"blocked":True,"reason":"Remaining boundaries repeatedly yielded no local geometry evidence; retained as unknown."}
     for route in request.get("known_frontier_routes",[]):
         f=frontiers.get(route["id"])
-        if f is None:
+        if f is None or f.get("exploration_suspended"):
             continue
         pose=request["pose"]["position"]
         recent=f.get("recent_attempts",[])
@@ -293,7 +321,7 @@ def automatic_global_choice(request):
                   dist(a["position"],pose)<.18 and
                   a.get("outcome") in {"collision","depth_guard","hazard_guard","view_inspected","route_blocked","route_stalled","route_unreachable"}
                   for a in recent)
-        if stuck:
+        if stuck and not (route.get("at_approach") and request.get("survey_available")):
             continue
         if route.get("target_id") and not route.get("at_approach"):
             return {"navigate_to":route["target_id"],"frontier_id":route["id"],

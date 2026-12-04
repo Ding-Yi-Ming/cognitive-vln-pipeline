@@ -335,7 +335,10 @@ class MappingQuality(unittest.TestCase):
         final["post_task"]["termination"]="global_blocked"
         final["decisions"][-1]["choice"]={"end":True,"blocked":True,"reason":"unconfirmed visual opening"}
         c=monitor.observe([source()],[.25,0,.35],[local,final])
-        self.assertFalse(c["ready"])
+        self.assertTrue(c["ready"])
+        self.assertEqual(c["coverage_status"],"partial")
+        self.assertFalse(c["global_pass_accepted"])
+        self.assertTrue(c["global_pass_finished"])
         with self.assertRaises(ValueError):validate_task_traces([final],2)
 
     def test_collector_local_opt_in_and_mandatory_last_global_pass(self):

@@ -66,7 +66,7 @@ class Recorder:
         self.visits=Counter()
         self.scans=Counter()
         self.observed_views={}
-        self.frontier_history=FrontierHistory()
+        self.frontier_history=FrontierHistory(max_no_gain_attempts=cfg["mapping"].get("frontier",{}).get("max_no_gain_attempts",3))
         self.attempted_views=set()
         self.phase="TASK"
         self.post_scope="local_region"
@@ -306,7 +306,9 @@ class Recorder:
                 "current_frontier_distance_cells":frontier_cost.get(start),"candidates":rows}
 
     def coverage(self,start,monitor,traces):
-        return monitor.observe(self.fusion.finalize(),start,traces)
+        audit=monitor.observe(self.fusion.finalize(),start,traces)
+        audit.update(self.frontier_history.summary(audit["actionable_frontiers"]))
+        return audit
 
     @staticmethod
     def camera_yaw(camera):
@@ -318,10 +320,14 @@ class Recorder:
         values=np.asarray(depth)
         valid=np.isfinite(values)&(values>.04)&(values<self.cfg["mapping"]["max_depth_m"])
         threshold=self.cfg["mapping"].get("min_depth_fraction",.15)
-        if np.mean(valid)<threshold: return
         heading=self.camera_yaw(camera)
         key=self.grid.key(position)
-        self.observed_views[(key,int(round(heading/15))%24)]=list(position)
+        # A no-return image is still a real acquisition. Do not burn actions
+        # taking it again at the same pose; never turn it into free evidence.
+        sector=(key,int(round(heading/15))%24)
+        self.attempted_views.add(sector)
+        if np.mean(valid)>=threshold:
+            self.observed_views[sector]=list(position)
         # A real wide-FOV image already observes its side sectors. Do not
         # waste in-place turns merely to centre a direction already captured
         # with usable depth. Invalid/dropout strips remain eligible for review.
@@ -331,8 +337,11 @@ class Recorder:
                 cols=[camera.get("cx",(width-1)/2)-camera["fx"]*np.tan(np.radians(a))
                       for a in (offset-7.5,offset+7.5)]
                 lo,hi=int(np.floor(min(cols))),int(np.ceil(max(cols)))+1
-                if 0<=lo<hi<=width and np.mean(valid[:,lo:hi])>=threshold:
-                    self.observed_views[(key,int(round((heading+offset)/15))%24)]=list(position)
+                if 0<=lo<hi<=width:
+                    sector=(key,int(round((heading+offset)/15))%24)
+                    self.attempted_views.add(sector)
+                    if np.mean(valid[:,lo:hi])>=threshold:
+                        self.observed_views[sector]=list(position)
 
     def already_observed(self,position,heading):
         key=self.grid.key(position); sector=int(round(heading/15))%24
@@ -702,7 +711,8 @@ def restore(rec):
     rec.frames=read_json(rec.root/"frames.json")
     rec.traces=read_traces(rec.root/"teacher_trajectories.jsonl")
     if (rec.root/"frontier_history.json").exists():
-        rec.frontier_history=FrontierHistory(read_json(rec.root/"frontier_history.json"))
+        rec.frontier_history=FrontierHistory(read_json(rec.root/"frontier_history.json"),
+            max_no_gain_attempts=rec.cfg["mapping"].get("frontier",{}).get("max_no_gain_attempts",3))
     for frame in rec.frames:
         pose=frame["pose"]["position"]
         rec.visits[rec.grid.key(pose)]+=1
@@ -816,6 +826,7 @@ def collect(args, cfg):
                     "mapping_geometry_validation":"sensor_connected",
                     "teacher_call_budget":teacher_cfg["max_calls_total"],
                     "mapping_coverage_ready":coverage[-1]["ready"] if coverage else None,
+                    "mapping_coverage_status":coverage[-1].get("coverage_status") if coverage else None,
                     "uses_reference_geometry":False,"true_coverage":None,
                     "task_mapping_protocol":"random_task_semantic_local_then_global",
                     "mapping_evidence_protocol":EVIDENCE_PROTOCOL,
@@ -879,7 +890,9 @@ def collect(args, cfg):
                             # Retain the original connected area's unresolved targets
                             # as well as those available from this disconnected reset.
                             local_frontiers=local_frontiers+local_audit["actionable_frontiers"]
-                        catalog=rec.frontier_catalog(local_frontiers)
+                        tracked=rec.frontier_catalog(local_frontiers)
+                        suspended=[f for f in tracked if f.get("exploration_suspended")]
+                        catalog=[f for f in tracked if not f.get("exploration_suspended")]
                         graph=known_routes(current_layers,current) if not exhausted else ({},{})
                         routes=frontier_routes(current_layers,current,sim.forward(),options,catalog,graph)
                         waypoints=navigation_targets(current_layers,current,sim.forward(),catalog,routes,graph,
@@ -888,7 +901,7 @@ def collect(args, cfg):
                         route_map={r["id"]:r for r in routes}
                         # Boundary coordinates are for matching and planning, not GPT
                         # tokens; the labelled raster and compact history are sufficient.
-                        catalog=[{**{k:v for k,v in f.items() if k!="boundary_xz_cells"},
+                        catalog=[{**{k:v for k,v in f.items() if k not in {"boundary_xz_cells","local_evidence_signature"}},
                                   "known_route_from_current":route_map.get(f["id"])} for f in catalog]
                         deferred_ids={f["id"] for f in task_deferred}
                         local_catalog=[f for f in catalog if f["id"] not in deferred_ids]
@@ -921,6 +934,8 @@ def collect(args, cfg):
                                  "global_geometry_blockers":(geometry_completion_reasons(live_audit) if live_audit else [])+
                                      (["unvisited supported elevation transitions"] if any(r["unvisited"] for r in rec.elevation_options.values()) else []),
                                  "frontier_catalog":catalog,"local_frontier_candidates":local_catalog,
+                                 "suspended_frontier_groups":len(suspended),
+                                 "suspended_frontier_ids":[f["id"] for f in suspended],
                                  "known_frontier_routes":routes,"navigation_targets":waypoints,"current_attached_to_start":current_attached,
                                  "current_height_layer":int(rec.grid.key(current)[1]),
                                  "observed_elevation_steps":rec.elevation_options,
@@ -960,7 +975,8 @@ def collect(args, cfg):
                             auto_cfg=mapping.get("automatic_frontier",{})
                             automatic=(phase=="POST_TASK" and final_task and auto_cfg.get("enabled")
                                        and bool(obs.get("mapping_clouds")))
-                            raw=automatic_global_choice(request) if automatic else None
+                            raw=automatic_global_choice(request) if automatic or (
+                                phase=="POST_TASK" and final_task and exhausted) else None
                             decision_source="geometry" if raw is not None else "gpt"
                             if raw is None and automatic and global_gpt_requests>=auto_cfg.get("max_gpt_requests",8):
                                 raw={"end":True,"blocked":True,"reason":"No new safe automatic action; ambiguity review budget exhausted."}
@@ -980,7 +996,14 @@ def collect(args, cfg):
                                 else:
                                     correction={**request,"validation_feedback":str(exc),"previous_invalid_response":raw}
                                     if automatic: global_gpt_requests+=1
-                                    choice=validate_action(teacher.json_request(MAPPING_PROMPT,correction,images),request)
+                                    corrected=teacher.json_request(MAPPING_PROMPT,correction,images)
+                                    try:
+                                        choice=validate_action(corrected,request)
+                                    except ValueError:
+                                        if not automatic: raise
+                                        choice=validate_action({"end":True,"blocked":True,
+                                            "reason":"Ambiguity review twice proposed invalid actions; keep unresolved bounds unknown."},request)
+                                        decision_source="geometry"
                             write_json(command,choice)
                         except (TeacherError,ValueError,OSError,KeyError,TypeError) as exc:
                             error=exc;phase_terminal="teacher_error"
@@ -1021,8 +1044,8 @@ def collect(args, cfg):
                         if choice.get("frontier_id"):
                             motion=note["motion"]
                             outcome=motion.get("failure") or ("arrived" if motion.get("arrived") else "advanced" if motion.get("moves") else "view_inspected")
-                            attempted_pose=motion.get("end",current) if motion.get("failure") else current
-                            rec.frontier_history.record(choice["frontier_id"],frame,attempted_pose,choice.get("yaw"),outcome,
+                            attempted_pose=sim.pose()["position"]
+                            rec.frontier_history.record(choice["frontier_id"],rec.frames[-1]["id"],attempted_pose,choice.get("yaw"),outcome,
                                                         heading=float(yaw_from_forward(sim.forward())))
                     if phase=="TASK":
                         terminal=phase_terminal
@@ -1049,12 +1072,15 @@ def collect(args, cfg):
                 rec.traces.append(trace)
                 audit=rec.coverage(initial,monitor,rec.traces)
                 print(f"After {len(rec.traces)} tasks: {audit['actionable_frontier_groups']} actionable frontiers; "
-                      f"{audit['new_observed_cells']} new evidence states; ready={audit['ready']} (true coverage unknown)",flush=True)
+                      f"{audit['new_observed_cells']} new evidence states; ready={audit['ready']}; "
+                      f"coverage={audit['coverage_status']} (true coverage unknown)",flush=True)
                 checkpoint()
                 if error is not None: raise error
                 print(f"Completed {ident}: {terminal} ({task_end} task actions; {len(sim.steps)-1-task_end} {rec.post_scope} mapping actions)",flush=True)
             if not coverage[-1]["ready"]:
-                print("Task budget exhausted with unresolved evidence; no complete map claimed.",flush=True)
+                print("Map is not exportable; inspect coverage_progress.json for safety/protocol blockers.",flush=True)
+            elif coverage[-1]["coverage_status"]=="partial":
+                print("Exportable sensor-connected map with unresolved coverage; unknown cells remain non-navigable.",flush=True)
 
 
 def main(argv=None):

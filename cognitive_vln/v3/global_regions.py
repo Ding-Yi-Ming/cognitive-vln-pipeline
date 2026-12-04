@@ -68,6 +68,10 @@ array (up to three facts); no modified names or compound room descriptions.
 If function is genuinely uncertain use room/area/space with distinguishing
 features and status uncertain. No unknown-purpose catch-all for distinct rooms.
 Earlier GPT room cues are provisional hints only; verify with actual images.
+Large black reconstruction holes or missing-depth views are not room features,
+walls or entrances. Prefer actual visible evidence from other supplied views at
+the same or nearby stations. Do not split a navigable room merely at a black gap,
+invent features in it, or demand missing scene surfaces be reconstructed.
 Return exactly the supplied JSON schema with a recursive tree of regions for
 every represented scope. A leaf omits children or uses an empty children array.
 A parent has category, features, status, evidence_refs and children in the same

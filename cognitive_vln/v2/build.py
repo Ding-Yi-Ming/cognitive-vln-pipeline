@@ -19,6 +19,7 @@ from .range_observations import EVIDENCE_PROTOCOL, make_fusion, replay_clouds
 from .hazards import apply_marks, replay_detector_marks
 from .coverage import assert_connected_graph, assess, completion_status, validate_task_traces
 from .task_selection import next_random_task
+from .frontier import FrontierHistory
 from .semantic import bind, decision_graph
 from .object_vocabulary import (OBJECT_PROTOCOL, prompt_vocabulary, detector_request,
                                 filter_detections)
@@ -195,11 +196,18 @@ def build(args,cfg):
         floors,validation,_=assess(floors,traces[0]["steps"][0]["position"],settings)
         progress=read_json(capture/"coverage_progress.json")
         validation.update(completion_status(validation,progress,traces,cfg["mapping_tasks"]))
+        history_path=capture/"frontier_history.json"
+        if history_path.exists():
+            tracker=FrontierHistory(read_json(history_path),
+                max_no_gain_attempts=mapping.get("frontier",{}).get("max_no_gain_attempts",3))
+            validation.update(tracker.summary(validation["actionable_frontiers"]))
         write_json(root/"exploration_audit.json",validation)
         hazard_observations=fusion.hazards.report()
         write_json(root/"hazard_observations.json",hazard_observations)
         if not validation["ready"]:
-            raise ValueError("final global sensor evidence unresolved: inspect exploration_audit.json; no frozen map written")
+            raise ValueError("sensor-connected map is not exportable: inspect exploration_audit.json for safety/protocol blockers")
+        if validation["coverage_status"]=="partial":
+            print("Exporting connected partial map; unresolved frontiers remain unknown, not traversable.",flush=True)
         nodes,edges=geometry(floors,traces)
         if not nodes:
             raise ValueError("observations yielded no clearance-checked traversable cells")

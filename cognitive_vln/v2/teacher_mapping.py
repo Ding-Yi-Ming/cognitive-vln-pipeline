@@ -94,7 +94,14 @@ go upstairs/downstairs, select the offered waypoint or matching yaw with steps:1
 Habitat adjusts actual Y during forward motion; never output a climb action or
 a target height. Do not annotate ordinary stair risers as water/drop hazards.
 The controller rechecks the next tread after each step and records actual XYZ.
-Treat sensor dropouts as UNKNOWN, not as walls or new walkable floor.
+Treat sensor dropouts (including black RGB with missing depth) as UNKNOWN, not
+as walls, objects, or new walkable floor. Dark RGB with valid depth is usable.
+Do not spend task actions trying to reconstruct unavailable surfaces. The program
+retains valid range/ground/motion evidence even when part of an image is missing.
+Suspended frontier IDs repeatedly produced no local evidence and are intentionally
+not offered; ignore them unless the program offers them again after new evidence.
+For a task, use actual visible cues and verified routes past a missing surface;
+do not claim a visually hidden landmark or move onto unknown ground.
 BOUNDARIES: the program fuses RGB-D, 360-degree range returns, floor support,
 robot clearance and motion feedback into a single traversability map. Green =
 traversable, dark = blocked, gray = unknown. Do not classify ordinary walls,
@@ -222,11 +229,14 @@ GLOBAL FRONTIER WORKFLOW:
    intervening opening. Disconnected visited locations remain a global blocker.
 5. If all safe candidate actions are exhausted without resolving gaps, report
    blocked:true with specific frontier IDs, layer and evidence limitations; never
-   mark a map complete merely to meet an action or call budget.
-End:true is permitted only when global_geometry_ready is true AND you find no further
-unresolved reachable or visually indicated area. If evidence remains incomplete but you
-cannot safely progress, output end:true, blocked:true and a specific reason (this is NOT
-completion). Never claim full coverage without evidence. The global sweep has a separate
+   mark a map complete merely to meet an action or call budget. Prefer untried
+   productive boundaries to repeated visits to the same sensor dropout.
+Unblocked end:true is permitted only when global_geometry_ready is true AND you
+find no further unresolved reachable or visually indicated area. If evidence remains
+incomplete but you cannot safely progress, output end:true, blocked:true and a specific
+reason. The controller may export the verified connected portion as a partial map;
+this is NOT complete coverage. Do not ask for repeated scans of missing surfaces.
+Never claim full coverage without evidence. The global sweep has a separate
 finite action cap, and no minimum number of actions; all task metrics stop at task_end_step.
 Unknown is neither a wall nor confirmed free. Never invent geometry or connect across walls.
 No teleportation or official pathfinder queries. Use safe listed yaw/step or scan_yaws
@@ -246,6 +256,12 @@ Geometry, topology, region partitions, detector instances and reachable approach
 been calculated by programs. Never redraw occupancy, change positions, or infer connections.
 Use the complete sensor map/audit and selected representative real images with their view IDs.
 Height-layer panels are separate slices of the actual acquired 3-D evidence.
+A partial coverage audit is an intentionally exportable connected map, not an
+assertion that missing surfaces are walls. Black RGB with missing depth is
+unobserved: do not annotate the black patch or request a physical revisit just
+to fill such a sensor dropout. Use other supplied views for semantic details;
+request revisits only for concrete, observed physical inconsistencies affecting
+the verified map. Leave unsupported objects and relations unconfirmed.
 Dark cells are blocked; only green geometry is confirmed traversable. Gray is not confirmed traversable.
 Do not label blocked or unknown cells as walkable regions or object approach points. Do not
 merge regions merely because they overlap in XZ or share a category. Label recognizable
