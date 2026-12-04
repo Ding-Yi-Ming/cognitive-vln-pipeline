@@ -87,7 +87,17 @@ bash scripts/download_models.sh --detector-only
 cognitive-vln rebuild-map --capture /path/to/old_run/capture --output /path/to/yoloe26_run
 ```
 
-`rebuild-map` 复用 capture 内的原配置、RGB-D/雷达、实走路径和危险标注，仅从当前配置（或 `--config`）替换物体检测权重与词表；仍需通过原几何验证及 GPT 最终复核。原冻结地图可继续做历史对照。区域分割算法和 9B 打分/STOP 策略保持不变。
+`rebuild-map` 复用 capture 内的原配置、RGB-D/雷达、实走路径和危险标注，仅从当前配置（或 `--config`）替换物体检测权重、词表和离线检测分辨率；仍需通过原几何验证及 GPT 最终复核。原冻结地图可继续做历史对照。区域分割算法和 9B 打分/STOP 策略保持不变。
+
+离线物体检测默认使用 `mapping.detector_rgb_resolution=648` 与 `mapping.detector_imgsz=648`。仅在原采集位姿重新渲染真实高分辨率 RGB，保留原 224 RGB、256 深度、FOV、轨迹和危险检测；不把旧图插值冒充新细节。Ultralytics 可按模型 stride 自动调整实际推理尺寸。
+
+只比较物体检测分辨率时，无需重新采集、运行 GPT 或修改区域划分。使用已有冻结地图的词表和模型校验：
+
+```bash
+cognitive-vln replay-objects --map /path/to/baseline/map.json --capture /path/to/original/capture --output /path/to/yoloe648
+```
+
+输出包含 `map.json`、`comparison.json`、逐帧 `detections.jsonl` 和高分辨率图像供人工核验。保留此前 GPT 确认实体，替换未复核检测，重新绑定物体相关证据，不代表新实体已通过 GPT 验证。必须具有原场景、navmesh、深度和采集清单。
 
 
 ### 稀疏高层地标与局部接近点

@@ -21,6 +21,7 @@ from .coverage import assert_connected_graph, assess, completion_status, validat
 from .task_selection import next_random_task
 from .frontier import FrontierHistory
 from .semantic import bind, decision_graph
+from .detector_images import DetectorImages
 from .object_vocabulary import (OBJECT_PROTOCOL, prompt_vocabulary, detector_request,
                                 filter_detections)
 
@@ -149,7 +150,9 @@ def build(args,cfg):
         if not args.no_detector:
             detector=stack.enter_context(ModelWorker(cfg["student"]["model_python"],"detector",
                                                      mapping["detector_weights"],root/"detector.log"))
-            detector_meta=detector.meta
+            detector_meta=dict(detector.meta)
+            images=stack.enter_context(DetectorImages(cfg,frames,capture,root,meta["scene_identity"]))
+            detector_meta["input"]=images.metadata()
         # All acquired images are eligible for detection, primarily at novel pose/direction.
         # This is cheap detector work, not GPT image tokens. Keep evidence from small objects.
         seen_views=set()
@@ -168,7 +171,7 @@ def build(args,cfg):
                 if detector and signature not in seen_views:
                     try:
                         response=detector.call(detector_request(
-                            relpath(capture,record["rgb"]),mapping["detector_weights"],classes))
+                            images.path(frame,view,record),mapping["detector_weights"],classes,imgsz=images.imgsz))
                         active, excluded=filter_detections(response,
                             None if detector.meta.get("prompt_free") else classes)
                         excluded_labels.update(str(r.get("category")) for r in excluded)

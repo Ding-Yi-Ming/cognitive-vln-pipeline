@@ -8,7 +8,7 @@ from .v2 import build, manual, reference_audit
 from .v2.object_vocabulary import OBJECT_PROTOCOL, prompt_vocabulary
 from .v2.range_observations import EVIDENCE_PROTOCOL
 from .v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL
-from .v3 import evaluate, map as review, region_refine
+from .v3 import evaluate, map as review, region_refine, replay_objects
 
 CONFIG = "configs/main.json"
 
@@ -48,7 +48,9 @@ def map_scene(argv):
         weights=Path(cfg["mapping"]["detector_weights"]).resolve()
         detector_match=(detector is None if args.no_detector else
                         detector is not None and Path(detector.get("weights","")).resolve()==weights
-                        and (not weights.is_file() or detector.get("weights_sha256")==file_digest(weights)))
+                        and (not weights.is_file() or detector.get("weights_sha256")==file_digest(weights))
+                        and detector.get("input",{}).get("rgb_resolution")==cfg["mapping"].get("detector_rgb_resolution")
+                        and detector.get("input",{}).get("imgsz",480)==cfg["mapping"].get("detector_imgsz",480))
         return (source.get("object_vocabulary_protocol")==OBJECT_PROTOCOL
                 and source.get("object_candidate_classes")==expected_classes and detector_match
                 and source.get("instance_fusion_protocol")==build.INSTANCE_FUSION_PROTOCOL
@@ -83,10 +85,11 @@ def rebuild_map(argv):
     cfg=read_json(capture/"config.json")
     detector_cfg=read_json(args.config)["mapping"]
     cfg["mapping"]["detector_weights"]=detector_cfg["detector_weights"]
-    if "detector_classes" in detector_cfg:
-        cfg["mapping"]["detector_classes"]=detector_cfg["detector_classes"]
-    else:
-        cfg["mapping"].pop("detector_classes",None)
+    for key in ("detector_classes","detector_rgb_resolution","detector_imgsz"):
+        if key in detector_cfg:
+            cfg["mapping"][key]=detector_cfg[key]
+        else:
+            cfg["mapping"].pop(key,None)
     root.mkdir(parents=True,exist_ok=True)
     effective=root/"rebuild_config.json"
     write_json(effective,cfg)
@@ -99,13 +102,13 @@ def rebuild_map(argv):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(prog="cognitive-vln", description=__doc__)
-    parser.add_argument("command", choices=["map", "rebuild-map", "evaluate", "reference-audit", "refine-regions"],
-                        help="map: complete GPT mapping; rebuild-map: offline capture replay; evaluate: frozen-map navigation; reference-audit: independent post-freeze GT audit; refine-regions: region-only map ablation")
+    parser.add_argument("command", choices=["map", "rebuild-map", "evaluate", "reference-audit", "refine-regions", "replay-objects"],
+                        help="map: complete GPT mapping; rebuild-map: offline capture replay; evaluate: frozen-map navigation; reference-audit: independent post-freeze GT audit; refine-regions: region-only map ablation; replay-objects: resolution-only object replay")
     if not argv or argv[0] in ("-h","--help"):
         parser.print_help()
         return
     command = parser.parse_args(argv[:1]).command
-    return {"map":map_scene,"rebuild-map":rebuild_map,"evaluate":evaluate.main,"reference-audit":reference_audit.main,"refine-regions":region_refine.main}[command](argv[1:])
+    return {"map":map_scene,"rebuild-map":rebuild_map,"evaluate":evaluate.main,"reference-audit":reference_audit.main,"refine-regions":region_refine.main,"replay-objects":replay_objects.main}[command](argv[1:])
 
 
 if __name__ == "__main__":

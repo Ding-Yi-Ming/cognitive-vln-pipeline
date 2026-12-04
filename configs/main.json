@@ -30,6 +30,8 @@
     "max_background_fraction": 0.6,
     "min_depth_fraction": 0.15,
     "detector_weights": "models/yoloe-26s-seg.pt",
+    "detector_rgb_resolution": 648,
+    "detector_imgsz": 648,
     "safety_margin_m": 0.0,
     "geometry_mode": "sensor_connected",
     "capture_panoramic": true,
