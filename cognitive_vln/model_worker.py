@@ -119,38 +119,6 @@ class TextEncoder:
                 "input_tokens": int(inputs["attention_mask"].sum().item())}
 
 
-class Detector:
-    def __init__(self, weights):
-        from ultralytics import YOLOE, __version__ as ultralytics_version
-
-        path = Path(weights).resolve()
-        if not path.is_file():
-            raise FileNotFoundError(path)
-        self.model = YOLOE(str(path))
-        self.prompt_free = path.name.endswith("-pf.pt")
-        self.classes = None
-        self.meta = {"weights": str(path), "weights_sha256": file_digest(path),
-                     "ultralytics": ultralytics_version, "prompt_free": self.prompt_free}
-        if self.prompt_free:
-            names = self.model.names
-            self.meta["vocabulary"] = sorted(set(names.values() if isinstance(names, dict) else names))
-
-    def infer(self, request):
-        classes = request.get("classes")
-        if not self.prompt_free:
-            if not isinstance(classes, list) or not classes or any(
-                    not isinstance(c, str) or not c.strip() for c in classes):
-                raise ValueError("text-prompt YOLOE requires explicit nonempty classes")
-        if classes and not self.prompt_free and classes != self.classes:
-            self.model.set_classes(classes, self.model.get_text_pe(classes))
-            self.classes = classes
-        image = self.model.predict(source=request["image"], device=0, conf=.20, imgsz=request.get("imgsz",480), max_det=45, verbose=False)[0]
-        polygons = [] if image.masks is None else image.masks.xyn
-        return {"detections": [
-            {"category": image.names[int(box.cls.item())], "confidence": float(box.conf.item()), "polygon": poly.tolist()}
-            for box, poly in zip(image.boxes, polygons)]}
-
-
 def main():
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
@@ -163,8 +131,6 @@ def main():
                 worker = Qwen(model)
             elif mode == "text-embed":
                 worker = TextEncoder(model)
-            elif mode == "detector":
-                worker = Detector(model)
             elif mode == "sam31-detector":
                 from .sam31_detector import SAM31Detector
                 worker = SAM31Detector(model)

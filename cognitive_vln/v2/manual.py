@@ -12,7 +12,7 @@ from .frontier import (FrontierHistory, frontier_routes, automatic_global_choice
                        navigation_targets, route_points, next_route_angle, elevation_frontier)
 from .hazards import apply_marks, detector_marks, replay_detector_marks
 from .object_vocabulary import HAZARD_CLASSES
-from ..worker import ModelWorker
+from ..sam31_detector import open_detector
 from .teacher_mapping import MAPPING_PROMPT, MappingTeacher, validate_action
 from ..pipeline.teacher import TeacherError
 from .coverage import TaskMapMonitor, validate_task_traces, assess, pose_floor, geometry_completion_reasons, candidate_floor
@@ -131,9 +131,7 @@ class Recorder:
                 sig=tuple(round(float(v)/.75) for v in pose)+(int(round(self.camera_yaw(camera)/30))%12,)
                 if sig in self.detector_views: continue
                 try:
-                    request={"image":str(self.root/item["rgb"]),"imgsz":480}
-                    if not self.detector.meta.get("prompt_free", True):
-                        request["classes"]=list(HAZARD_CLASSES)
+                    request={"image":str(self.root/item["rgb"]),"classes":list(HAZARD_CLASSES)}
                     result=self.detector.call(request)
                     self.detector_views.add(sig)
                     frame.setdefault("boundary_detector_signatures",[]).append(list(sig))
@@ -594,7 +592,7 @@ class Recorder:
         while True:
             obs,_=self.check_route_station(obs,task_id,"waypoint_route")
             current=np.asarray(self.sim.pose()["position"])
-            layers=[candidate_floor(f,self.cfg["mapping"]["robot_clearance_m"])[0]
+            layers=[candidate_floor(f,self.fusion.safety)[0]
                     for f in self.fusion.finalize()]
             dest=next((f for f in layers if f.id==target["floor_id"]),None)
             at=pose_floor(layers,current)
@@ -790,16 +788,8 @@ def collect(args, cfg):
         with Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=sensors) as sim, ExitStack() as stack:
             rec=Recorder(root,sim,cfg)
             if mapping.get("boundary_detector",True) and not getattr(args,"no_detector",False):
-                weights=Path(mapping["detector_weights"])
-                model_python=Path(cfg["student"]["model_python"])
-                if weights.is_file() and model_python.is_file():
-                    try:
-                        rec.detector=stack.enter_context(ModelWorker(str(model_python.resolve()),"detector",
-                            weights,root/"boundary_detector.log"))
-                    except (OSError,RuntimeError,TimeoutError) as error:
-                        print(f"Boundary detector unavailable: {error}; use geometry and bounded GPT fallback",flush=True)
-                else:
-                    print("Boundary detector weights/environment absent; use geometry and bounded GPT fallback",flush=True)
+                rec.detector=stack.enter_context(open_detector(mapping,root/"boundary_detector.log"))
+                write_json(root/"boundary_detector.json",rec.detector.meta)
             coverage=[]; serial=0; seen=[]
             if args.resume:
                 restore(rec)

@@ -7,6 +7,7 @@ from .io import file_digest, read_json, write_json
 from .v2 import build, manual, reference_audit
 from .v2.object_vocabulary import OBJECT_PROTOCOL, VOCABULARY_REVISION, prompt_vocabulary
 from .pipeline.object_fusion import evidence_policy
+from .sam31_detector import CHECKPOINT, IMAGE_SIZE, checkpoint
 from .v2.range_observations import EVIDENCE_PROTOCOL
 from .v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL
 from .v3 import evaluate, map as review, region_refine, replay_objects
@@ -20,7 +21,7 @@ def map_scene(argv):
     parser.add_argument("--output", required=True)
     parser.add_argument("--resume", action="store_true", help="Continue an existing run within its original random task budget")
     parser.add_argument("--teacher-max-calls", type=int)
-    parser.add_argument("--no-detector", action="store_true", help="Use GPT and RGB-D without YOLOE")
+    parser.add_argument("--no-detector", action="store_true", help="Use GPT and RGB-D without SAM 3.1")
     parser.add_argument("--skip-region-refinement",action="store_true",help="Use legacy clearance watershed instead of global GPT semantics for ablation")
     args = parser.parse_args(argv)
     root = Path(args.output).resolve()
@@ -46,15 +47,16 @@ def map_scene(argv):
         expected_classes=prompt_vocabulary(cfg["mapping"],build.read_traces(capture/"teacher_trajectories.jsonl"),
                                            {r["id"]:r for r in read_json(capture/"frames.json")})
         detector=source.get("object_detector")
-        weights=Path(cfg["mapping"]["detector_weights"]).resolve()
+        weights=checkpoint(cfg["mapping"]) if not args.no_detector else None
         detector_match=(detector is None if args.no_detector else
-                        detector is not None and Path(detector.get("weights","")).resolve()==weights
+                        detector is not None and detector.get("backend")=="sam31"
+                        and Path(detector.get("weights","")).resolve()==weights
                         and (not weights.is_file() or detector.get("weights_sha256")==file_digest(weights))
                         and detector.get("input",{}).get("rgb_resolution")==cfg["mapping"].get("detector_rgb_resolution")
-                        and detector.get("input",{}).get("imgsz",480)==cfg["mapping"].get("detector_imgsz",480))
+                        and detector.get("input",{}).get("imgsz")==cfg["mapping"].get("detector_imgsz",IMAGE_SIZE)
+                        and source.get("sam31_spatial_merge") is not None)
         expanded=cfg["mapping"].get("detector_expand_observed_cues", False)
-        label_source=("yoloe_fixed" if not args.no_detector and not expanded
-                      and not str(weights).endswith("-pf.pt") else "mixed_visual")
+        label_source=("sam31_fixed" if not args.no_detector and not expanded else "mixed_visual")
         return (source.get("object_vocabulary_protocol")==OBJECT_PROTOCOL
                 and source.get("object_prompt_policy")==("observed_cues" if expanded else "fixed")
                 and source.get("object_label_source")==label_source
@@ -93,8 +95,8 @@ def rebuild_map(argv):
         raise FileExistsError("rebuild requires a fresh output directory outside the capture")
     cfg=read_json(capture/"config.json")
     detector_cfg=read_json(args.config)["mapping"]
-    cfg["mapping"]["detector_weights"]=detector_cfg["detector_weights"]
-    for key in ("detector_classes","detector_vocabulary_tier","detector_expand_observed_cues","detector_rgb_resolution","detector_imgsz","object_evidence"):
+    cfg["mapping"]["detector_weights"]=detector_cfg.get("detector_weights",f"models/{CHECKPOINT}")
+    for key in ("detector_python","detector_classes","detector_vocabulary_tier","detector_expand_observed_cues","detector_rgb_resolution","detector_imgsz","object_evidence"):
         if key in detector_cfg:
             cfg["mapping"][key]=detector_cfg[key]
         else:

@@ -1,6 +1,5 @@
 """Regression coverage for the offline YOLOE migration and semantic admission."""
 from copy import deepcopy
-from types import SimpleNamespace
 from unittest.mock import patch
 import json
 
@@ -8,7 +7,6 @@ import pytest
 
 from cognitive_vln import cli
 from cognitive_vln.io import read_json
-from cognitive_vln.model_worker import Detector
 from cognitive_vln.v2.object_vocabulary import (
     BASE_OBJECTS, ALIASES, HAZARD_CLASSES, OBJECT_PROTOCOL, detector_request, filter_detections,
     object_category, prompt_vocabulary,
@@ -79,8 +77,11 @@ def test_fixed_default_vocabulary_is_unique_and_independent_of_gpt():
         "frame": "f1", "choice": {"cues": {"front": ["saxophone", "wall", "guitar"]},
                                   "room_features": ["bedroom"]}}]}]
     classes = prompt_vocabulary(cfg, traces, frames)
-    assert classes == list(BASE_OBJECTS)
-    assert len(classes) == len(set(classes)) and len(classes) == 233
+    from cognitive_vln.v2.object_vocabulary import CORE_OBJECTS
+    assert classes == list(CORE_OBJECTS)
+    assert len(classes) == len(set(classes)) and len(classes) == 37
+    classes = prompt_vocabulary({**cfg, "detector_vocabulary_tier": "full"}, traces, frames)
+    assert classes == list(BASE_OBJECTS) and len(classes) == 233
     assert all(object_category(c) == c for c in classes)
     assert {"facial tissue holder", "light switch", "thermostat", "book", "sofa",
             "runner carpet", "toilet paper", "dispenser", "remote control"} <= set(classes)
@@ -93,7 +94,7 @@ def test_fixed_default_vocabulary_is_unique_and_independent_of_gpt():
     assert not set(ALIASES) & set(classes)
     assert prompt_vocabulary({"detector_classes": ["kitchen cabinet", "bathroom cabinet",
           "mailbox", "guitar case", "tissue box"]}, [], {}) == ["cabinet", "mailbox", "box", "facial tissue holder"]
-    assert prompt_vocabulary(cfg, [], {}) == classes  # no task/cue dependency
+    assert prompt_vocabulary(cfg, [], {}) == list(CORE_OBJECTS)  # no task/cue dependency
 
 
 def test_filter_detached_from_raw_record():
@@ -132,23 +133,6 @@ def test_alias_lookup_is_category_level_not_subtype_evidence():
     from cognitive_vln.v2.object_vocabulary import mentioned_object_categories
     assert "stand" not in set(mentioned_object_categories("Turn left and stand near the door."))
     assert "stand" in set(mentioned_object_categories("Stop beside the stand."))
-
-
-def test_prompted_detector_requires_explicit_classes_and_caches_them():
-    detector = Detector.__new__(Detector)
-    detector.prompt_free, detector.classes = False, None
-    calls = []
-    detector.model = SimpleNamespace(
-        get_text_pe=lambda c: c, set_classes=lambda c, pe: calls.append(c),
-        predict=lambda **kw: [SimpleNamespace(masks=None, boxes=[], names={})])
-    with pytest.raises(ValueError, match="explicit"):
-        detector.infer({"image": "a.jpg"})
-    classes = ["bed", "chair"]
-    for _ in range(2):
-        assert detector.infer({"image": "a.jpg", "classes": classes}) == {"detections": []}
-    assert calls == [classes]
-    detector.infer({"image": "a.jpg", "classes": list(HAZARD_CLASSES)})
-    assert len(calls) == 2
 
 
 def test_both_gpt_stages_share_the_annotation_contract():
@@ -196,7 +180,7 @@ def test_rebuild_uses_captured_geometry_settings_and_new_detector(tmp_path):
     with patch.object(cli.build, "main") as build, patch.object(cli.review, "main") as review:
         cli.main(["rebuild-map", "--capture", str(capture), "--output", str(output)])
     effective = read_json(output/"rebuild_config.json")
-    assert effective["mapping"]["detector_weights"] == "models/yoloe-26s-seg.pt"
+    assert effective["mapping"]["detector_weights"] == "models/sam3.1_multiplex.pt"
     assert effective["mapping"]["detector_expand_observed_cues"] is False
     assert effective["mapping"]["cell_m"] == .15
     assert effective["mapping_tasks"] == 3

@@ -27,7 +27,7 @@ class FakeEncoder:
         self.calls.append(request)
         vectors=[]
         for text in request["texts"]:
-            key={"settee":"sofa","paper tissues":"tissue box","box of tissues":"tissue box"}.get(text,text)
+            key={"settee":"sofa","paper tissues":"tissue box","box of tissues":"tissue box","facial tissue holder":"tissue box"}.get(text,text)
             if key not in self.ids:
                 self.ids[key]=len(self.ids)
             v=np.zeros(512,dtype=float)

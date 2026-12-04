@@ -114,16 +114,13 @@ class LiveSemantic:
             self.log.append(receipt)
             self.views.append((list(point),rotation,view))
             try:
-                # PF inference detects all categories in one pass. The text-prompt
-                # alternative also receives all categories together, not one call per object.
-                prompts=(list(dict.fromkeys(p for cat in categories for p in detector_prompt_candidates(cat)))
-                         if self.settings.get("text_prompt_weights") else None)
-                if prompts == []:
+                prompts=list(dict.fromkeys(p for cat in categories for p in detector_prompt_candidates(cat)))
+                if not prompts:
                     receipt["skipped"] = "no verified official prompt for queried categories"
                     write_json(self.root/f"{serial:05d}.json",receipt)
                     continue
                 receipt["prompt_classes"] = prompts
-                response=self.detector.call({"image":str(rgb_path),"imgsz":self.settings.get("imgsz",640),"classes":prompts})
+                response=self.detector.call({"image":str(rgb_path),"classes":prompts})
                 receipt["detections"]=response["detections"]
                 world=World("live",self.cfg["mapping"],self.cfg["sensors"])
                 active, excluded = filter_detections(response, prompts)

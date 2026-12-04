@@ -370,7 +370,7 @@ class MappingQuality(unittest.TestCase):
                 tasks=[{"id":str(i),"start":[.25+2*i,0,.35],"rotation":[0,0,0,1],"instruction":"Go forward."} for i in range(2)]
                 # Safety and scope motion are isolated here; separate tests exercise the real guard.
                 with tempfile.TemporaryDirectory() as folder, patch.object(manual,"Habitat",return_value=sim), patch.object(manual,"scene",return_value=SimpleNamespace(path="test",identity=lambda:{"scene":"test"})), patch.object(manual,"select",return_value={"mapping":tasks,"evaluation":[]}), patch.object(manual,"MappingTeacher",GPT), patch.object(manual,"safe",return_value=True):
-                    args=SimpleNamespace(output=folder,resume=False,revisit=None,teacher="gpt",teacher_max_calls=None,max_decisions=5)
+                    args=SimpleNamespace(output=folder,resume=False,revisit=None,teacher="gpt",no_detector=True,teacher_max_calls=None,max_decisions=5)
                     manual.collect(args,cfg)
                     traces=manual.read_traces(Path(folder)/"teacher_trajectories.jsonl")
                     self.assertEqual([t["episode_id"] for t in traces],["0","1"])

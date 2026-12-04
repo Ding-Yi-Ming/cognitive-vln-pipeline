@@ -1,14 +1,11 @@
-from argparse import Namespace
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from cognitive_vln.io import file_digest
 from cognitive_vln.sam31_detector import (
-    CHECKPOINT, IMAGE_SIZE, PROMPT_BATCH_SIZE, CONFIDENCE, SAM31Detector, deduplicate,
+    CHECKPOINT, IMAGE_SIZE, PROMPT_BATCH_SIZE, CONFIDENCE, SAM31Detector, checkpoint, deduplicate,
 )
-from cognitive_vln.v3.replay_objects import detector_settings
 
 
 def proposal(category, confidence, ys, xs):
@@ -131,21 +128,12 @@ def test_invalid_input_and_class_alignment_fail_explicitly():
     assert detector.predictor.resets == 2
 
 
-def test_only_sam_explicitly_bypasses_yolo_identity_lock(tmp_path):
+def test_sam_checkpoint_rejects_legacy_detector_weights(tmp_path):
     yolo = tmp_path / "yoloe-26s-seg.pt"
-    yolo.write_bytes(b"baseline")
     sam = tmp_path / CHECKPOINT
-    sam.write_bytes(b"placeholder-not-a-real-model")
-    config = {"mapping": {"detector_weights": str(yolo), "detector_imgsz": 648},
-              "student": {"model_python": ".model/bin/python"}}
-    old = {"weights_sha256": file_digest(yolo)}
-    args = Namespace(detector_backend="yoloe", detector_weights=None, detector_python=None)
-    assert detector_settings(args, config, old) == ("yoloe", ".model/bin/python", "detector", yolo, 120)
-    with pytest.raises(ValueError, match="exact baseline"):
-        detector_settings(args, config, {"weights_sha256": "wrong"})
-    args.detector_backend, args.detector_weights = "sam31", str(sam)
-    assert detector_settings(args, config, old) == ("sam31", ".sam31/bin/python", "sam31-detector", sam, 600)
-    assert config["mapping"]["detector_imgsz"] == IMAGE_SIZE
+    with pytest.raises(ValueError, match="SAM 3.1 requires"):
+        checkpoint({"detector_weights": str(yolo)})
+    assert checkpoint({"detector_weights": str(sam)}) == sam
 
 
 @pytest.mark.parametrize("skip_review", [True, False])
@@ -179,7 +167,7 @@ def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path, skip
     write_json(capture / "split.json", {"mapping": [{"id": "0"}]})
     write_json(baseline, old)
     with patch.object(replay, "DetectorImages") as images_cls, \
-            patch.object(replay, "ModelWorker") as worker_cls, \
+            patch.object(replay, "open_detector") as worker_cls, \
             patch.object(replay, "World") as world_cls, \
             patch.object(replay, "load_depth", return_value=np.ones((2, 2))), \
             patch.object(replay, "replace_objects") as replace, \
@@ -190,7 +178,7 @@ def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path, skip
         images.imgsz = IMAGE_SIZE
         images.metadata.return_value = {"imgsz": IMAGE_SIZE, "rgb_resolution": 648}
         worker = worker_cls.return_value.__enter__.return_value
-        worker.meta = {"backend": "sam31", "prompt_free": False}
+        worker.meta = {"backend": "sam31", "prompt_free": False, "weights": str(weights)}
         worker.call.return_value = {
             "detections": [{"category": "chair", "confidence": .9, "polygon": [[0, 0], [1, 0], [1, 1]]}],
             "raw_proposal_count": 1, "invalid_masks": 0, "seconds": .1,
@@ -202,9 +190,9 @@ def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path, skip
             targeted.return_value={"protocol":"test","status":"completed","eligible":1,
                 "selected_count":1,"reviewed_count":1,"unreviewed_count":0,"counts":{"confirmed":1},
                 "requests":1,"updates":{"test":{"status":"confirmed"}}}
-            def replace_mock(data, _world, _capture, backend, *, reviewer=None):
+            def replace_mock(data, _world, _capture, *, reviewer=None):
                 assert data["source"]["object_label_source"]=="sam31_fixed"
-                assert backend=="sam31" and reviewer is not None
+                assert reviewer is not None
                 return reviewer(data)
             replace.side_effect=replace_mock
         replay.main(["--map", str(baseline), "--capture", str(capture),
@@ -212,11 +200,10 @@ def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path, skip
                      "--detector-weights", str(weights)] +
                      ([] if tier is None else ["--current-vocabulary", "--vocabulary-tier", tier, "--detector-backend", "sam31"]) +
                      (["--skip-targeted-object-review"] if skip_review else []))
-        assert worker_cls.call_args.args[1] == "sam31-detector"
+        assert worker_cls.call_args.args[0]["detector_weights"] == str(weights)
         worker.call.assert_called_once()
         assert worker.call.call_args.args[0]["classes"] == expected
         assert world.detect.call_count == 1  # duplicate pose was skipped
-        assert replace.call_args.args[-1] == "sam31"
         assert targeted.call_count == (0 if skip_review else 1)
     assert read_json(baseline) == old
     assert read_json(capture / "config.json") == cfg

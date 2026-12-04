@@ -2,7 +2,7 @@
 import base64
 import json
 from pathlib import Path
-from time import perf_counter
+from time import perf_counter, sleep
 import urllib.request
 
 from ..io import append_jsonl, digest, file_digest, write_json, read_json
@@ -152,7 +152,7 @@ Never convert sensor dropout or an occluded patch to free space. Gaps that requi
 or another viewpoint can be addressed in the local post-task pass. Do not call GPT at every
 primitive step; one selected destination still executes a complete safe route.
 SEMANTIC DISCOVERY DURING ACQUISITION:
-Offline YOLOE uses an independently configured indoor object vocabulary by default.
+Offline SAM 3.1 uses an independently configured indoor object vocabulary by default.
 Your task is to discover actual room functions and provide visible navigation cues.
 The cues are not automatically detector classes or independent object records in fixed mode.
 Only an explicitly enabled visual-cue expansion ablation may extend the configured classes.
@@ -323,7 +323,7 @@ or belongs to structure/region/surface information instead of the object layer.
 If two proposals refer to the same physical object, keep the best supported instance
 and reject the redundant proposal. If two objects are physically distinct, retain both
 even if they have the same category. Do not reject solely because an object is small.
-When detector_owned_objects is true in the review input, YOLOE alone owns
+When detector_owned_objects is true in the review input, SAM 3.1 owns
 object instances and category labels: new_entities must be empty, do not use
 corrected status or change categories. Do not add subtype aliases: language aliases
 are handled by the fixed vocabulary. Confirm, mark uncertain or reject false or
@@ -488,6 +488,22 @@ def validate_action(choice, request):
 
 
 class MappingTeacher(Teacher):
+    def interactive_response(self, call, request_hash, system, context, images):
+        directory = Path(self.inbox).resolve() / request_hash
+        directory.mkdir(parents=True, exist_ok=True)
+        write_json(directory / "request.json", {
+            "call": call, "stage": str(self.root), "system": system, "context": context,
+            "images": [str(Path(path).resolve()) for path in images],
+        })
+        print(f"Waiting for Codex response in {directory}", flush=True)
+        response = directory / "response.json"
+        deadline = perf_counter() + self.cfg.get("interactive_timeout_s", 7200)
+        while not response.is_file():
+            if perf_counter() >= deadline:
+                raise TeacherError(f"interactive response timed out: {directory}")
+            sleep(.25)
+        return read_json(response)
+
     def json_request(self, system, context, images):
         request_hash=digest({"protocol":"mapping_teacher_v2","system":system,"context":context,
                              "model":self.model,"images":[file_digest(p) for p in images]})
@@ -499,6 +515,13 @@ class MappingTeacher(Teacher):
         call=self.reserve(request_hash)
         start=perf_counter();summary={"event":"response","id":call,"request":request_hash,"status":"failed"}
         try:
+            if self.inbox:
+                result = self.interactive_response(call, request_hash, system, context, images)
+                if not isinstance(result, dict):
+                    raise ValueError("JSON result must be an object")
+                summary.update(status="ok", model=self.model)
+                write_json(cache, result)
+                return result
             content=[{"type":"text","text":json.dumps(context,ensure_ascii=False)}]
             for path in images:
                 path=Path(path)

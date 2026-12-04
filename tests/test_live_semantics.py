@@ -45,7 +45,7 @@ def test_actual_rgbd_adds_missing_small_landmark_without_frozen_mutation(tmp_pat
     assert search.state()['state']=='not_yet_grounded'
     assert search.inspect(live)
     entity=next(iter(search.report()['entities'].values()))
-    assert entity['name']=='tissue box' and entity['targets']
+    assert entity['name']=='facial tissue holder' and entity['targets']
     assert np.isclose(entity['position'][2],1.05)
     assert entity['status']=='live_single_view_unconfirmed'
     assert data==original
@@ -98,14 +98,14 @@ def test_embedding_synonym_detector_retrieval_and_depth(tmp_path):
     from test_task_query_visual import FakeEncoder
     cfg,floor,data=fixture()
     original=deepcopy(data)
-    encoder=EmbeddingSearch(FakeEncoder(),data,["tissue box","toilet"],cfg["embedding"])
+    encoder=EmbeddingSearch(FakeEncoder(),data,["facial tissue holder","toilet"],cfg["embedding"])
     queries,log=encoder.search("Stop beside the paper tissues.")
-    assert queries["goal_targets"][0]["category"]=="tissue box"
+    assert queries["goal_targets"][0]["category"]=="facial tissue holder"
     assert log["matches"][-1]["source"]=="detector_vocabulary"
     class Detector:
         def call(self,request):
             polygon=[[.43,.43],[.57,.43],[.57,.57],[.43,.57]]
-            return {"detections":[{"category":"box of tissues","confidence":.77,"polygon":polygon},
+            return {"detections":[{"category":request["classes"][0],"confidence":.77,"polygon":polygon},
                                   {"category":"toilet","confidence":.99,"polygon":polygon}]}
     planner=Planner(data,[floor],cfg)
     live=SimpleNamespace(position=[1.55,0,2.05],local=Grid(.1,.7,.1),
@@ -119,11 +119,11 @@ def test_embedding_synonym_detector_retrieval_and_depth(tmp_path):
     report=supplement.report()
     assert len(report["entities"])==1
     entity=next(iter(report["entities"].values()))
-    assert entity["category"]=="box of tissues" and entity["aliases"]==[]
+    assert entity["category"]=="facial tissue holder" and entity["aliases"]==[]
     assert entity["label_match"]=="category" and entity["semantic_similarity"]==1.
     assert entity["status"]=="live_single_view_unconfirmed"
     assert entity["targets"] and entity["attributes"]=={}
-    assert report["scans"][0]["label_similarity"]["tissue box"]["toilet"]==0.
+    assert report["scans"][0]["label_similarity"]["facial tissue holder"] == {"facial tissue holder": 1.}
     assert not supplement.can_scan(live.position)
     assert data==original
 
@@ -152,7 +152,7 @@ def test_all_instruction_landmarks_seen_despite_existing_goal_and_duplicate(tmp_
     assert supplement.grounded(supplement.queries[1])==["known"]
     assert supplement.inspect(live)
     first=supplement.report()
-    assert sorted(e["category"] for e in first["entities"].values())==["chair","tissue box"]
+    assert sorted(e["category"] for e in first["entities"].values())==["chair","facial tissue holder"]
     assert first["scans"][0]["matched"][0]["entity"]=="known"
     assert len(first["scans"][0]["added"])==2
     assert len(calls)==1 and not supplement.inspect(live)

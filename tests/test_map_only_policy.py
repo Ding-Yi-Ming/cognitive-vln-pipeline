@@ -119,12 +119,12 @@ class MapOnlyTests(unittest.TestCase):
             root = Path(tmp)
             cfg = {"protocol": "test", "sensors": {}, "student": {"model_python": "python",
                    "weights": "qwen"}, "seed": 173, "gpu": 0, "evaluation_tasks": 0,
-                   "annotation": "goals", "reference": "references",
+                   "annotation": "goals", "reference": "references", "scene": "fixture",
                    "live_semantics": {"enabled": True}}
             data = minimal_map()
             data["source"]["scene_identity"] = {"fixture": True}
             data["capture_root"] = str(root)
-            for name, obj in (("config.json", cfg), ("split.json", {"evaluation": []}),
+            for name, obj in (("config.json", cfg), ("split.json", {"evaluation": [], "scene": "fixture"}),
                               ("map.json", data)):
                 (root/name).write_text(json.dumps(obj))
             assets = SimpleNamespace(path=root, identity=lambda: {"fixture": True})

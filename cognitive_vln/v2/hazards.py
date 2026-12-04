@@ -181,7 +181,7 @@ def apply_marks(fusion,frames,decision,load_depth,root):
 
 
 def detector_marks(response,view,min_confidence=.55):
-    """Reuse YOLOE segmentation for unusual barriers, no additional model."""
+    """Adapt SAM text-prompt segments for unusual barriers."""
     names={"swimming pool":"swimming_pool","water surface":"water","water":"water",
            "glass door":"glass","glass wall":"glass","glass partition":"glass","glass panel":"glass"}
     marks=[]

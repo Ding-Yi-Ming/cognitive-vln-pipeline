@@ -12,7 +12,8 @@ from scipy.spatial import cKDTree
 from ..io import append_jsonl, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
 from ..pipeline.world import World
-from ..worker import ModelWorker
+from ..pipeline.spatial_dedup import consolidate_spatial_entities
+from ..sam31_detector import open_detector
 from .geometry import Floor, component_sets, geometry
 from .stair_graph import ELEVATION_CONNECTOR_PROTOCOL, connector_catalog
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion, replay_clouds
@@ -148,8 +149,7 @@ def build(args,cfg):
         classes=prompt_vocabulary(mapping,traces,frames)
         detector_meta=None
         if not args.no_detector:
-            detector=stack.enter_context(ModelWorker(cfg["student"]["model_python"],"detector",
-                                                     mapping["detector_weights"],root/"detector.log"))
+            detector=stack.enter_context(open_detector(mapping,root/"detector.log"))
             detector_meta=dict(detector.meta)
             images=stack.enter_context(DetectorImages(cfg,frames,capture,root,meta["scene_identity"]))
             detector_meta["input"]=images.metadata()
@@ -171,15 +171,14 @@ def build(args,cfg):
                 if detector and signature not in seen_views:
                     try:
                         response=detector.call(detector_request(
-                            images.path(frame,view,record),mapping["detector_weights"],classes,imgsz=images.imgsz))
-                        active, excluded=filter_detections(response,
-                            None if detector.meta.get("prompt_free") else classes)
+                            images.path(frame,view,record),detector.meta["weights"],classes,imgsz=images.imgsz))
+                        active, excluded=filter_detections(response,classes)
                         excluded_labels.update(str(r.get("category")) for r in excluded)
                         if excluded:
                             # Preserve raw detections for audit without publishing them as entities.
                             append_jsonl(root/"excluded_detections.jsonl",
                                          {"view":f"{ident}:{view}","detections":excluded})
-                        semantic.detect(active,f"{ident}:{view}",depth,record["camera"],None)
+                        semantic.detect(active,f"{ident}:{view}",depth,record["camera"],None,source="sam31_rgbd")
                         detector_refs.append(f"{ident}:{view}")
                         seen_views.add(signature)
                     except (RuntimeError,ValueError,OSError,TimeoutError) as error:
@@ -189,7 +188,7 @@ def build(args,cfg):
             if (index+1)%50==0:
                 print(f"Integrated {index+1}/{len(frames)} RGB-D/range poses",flush=True)
         if detector is not None and errors and not detector_refs:
-            raise RuntimeError("all object detector requests failed; inspect detector.log and install/download YOLOE text assets")
+            raise RuntimeError("all SAM 3.1 object detector requests failed; inspect detector.log")
         for trace in traces:
             for decision in trace["decisions"]:
                 apply_marks(fusion,frames,decision,load_depth,capture)
@@ -218,6 +217,10 @@ def build(args,cfg):
             raise ValueError("observations yielded no clearance-checked traversable cells")
         detector_owned = (detector_meta is not None and not detector_meta.get("prompt_free")
                           and not mapping.get("detector_expand_observed_cues", False))
+        spatial = None
+        if detector is not None:
+            spatial = consolidate_spatial_entities(semantic.entities, semantic.object_policy)
+            write_json(root/"spatial-merge-audit.json", spatial)
         rooms,entities,relations=bind(nodes,edges,frames,traces,semantic.entities,advanced=True,atomic_objects=True,
                                      include_gpt_object_cues=not detector_owned)
         high=decision_graph(nodes,edges,entities)
@@ -231,9 +234,11 @@ def build(args,cfg):
               "object_detector":detector_meta,"object_candidate_classes":classes,
               "object_prompt_reference_audit":object_prompt_audit(classes),
               "object_prompt_policy":"observed_cues" if mapping.get("detector_expand_observed_cues",False) else "fixed",
-              "object_label_source":"yoloe_fixed" if detector_owned else "mixed_visual",
+              "object_label_source":"sam31_fixed" if detector_owned else "mixed_visual",
               "object_prompt_classes":classes if detector_meta and not detector_meta.get("prompt_free") else [],"elevation_connector_protocol":ELEVATION_CONNECTOR_PROTOCOL,"mapping_start_xyz":traces[0]["steps"][0]["position"],"frames_sha256":file_digest(capture/"frames.json"),
               "teacher_trace_sha256":file_digest(capture/"teacher_trajectories.jsonl")}
+        if spatial is not None:
+            meta["sam31_spatial_merge"] = {k: v for k, v in spatial.items() if k != "clusters"}
         out={"schema_version":2,"source":meta,"capture_root":str(capture),
              "floor_maps":[f.dictionary() for f in floors],"geometry":{"nodes":nodes,"edges":edges,"elevation_connectors":connectors},
              "decision_graph":high,"semantic":{"regions":rooms,"entities":entities,"relations":relations},

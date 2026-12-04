@@ -13,6 +13,9 @@ class Teacher:
         self.mode, self.cfg, self.root = mode, cfg, Path(root)
         self.cache = Path(replay) if replay else self.root / "teacher_cache"
         self.model = cfg.get("model") or os.getenv("MAP_LLM_MODEL") or os.getenv("OPENAI_MODEL")
+        self.inbox = os.getenv("MAP_LLM_INTERACTIVE_DIR") if mode == "gpt" else None
+        if self.inbox:
+            self.model = "codex-interactive"
         self.base = os.getenv("MAP_LLM_BASE_URL") or os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1"
         self.key = os.getenv("MAP_LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
         self.ledger = self.root / "teacher_calls.jsonl"
@@ -20,7 +23,7 @@ class Teacher:
         self.cache_hits = 0
         self.fallbacks = 0
         self.results = []
-        if mode == "gpt" and (not self.model or not self.key or cfg["max_calls_total"] <= 0):
+        if mode == "gpt" and (not self.model or not (self.key or self.inbox) or cfg["max_calls_total"] <= 0):
             raise TeacherError("GPT requires a model, an API key and an explicitly positive call budget")
         if mode == "replay" and not self.cache.is_dir():
             raise TeacherError("replay requires an existing cache directory (--replay-cache)")

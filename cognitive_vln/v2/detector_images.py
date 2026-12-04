@@ -8,6 +8,7 @@ from PIL import Image
 from ..habitat import Habitat
 from ..io import relpath
 from ..pipeline.cli import scene
+from ..sam31_detector import IMAGE_SIZE
 
 
 class DetectorImages:
@@ -22,7 +23,7 @@ class DetectorImages:
         self.capture = Path(capture)
         self.output = Path(output)
         self.resolution = cfg["mapping"].get("detector_rgb_resolution")
-        self.imgsz = cfg["mapping"].get("detector_imgsz", 480)
+        self.imgsz = cfg["mapping"].get("detector_imgsz", IMAGE_SIZE)
         self.frames = frames
         self.scene_identity = scene_identity
         self.stack = ExitStack()

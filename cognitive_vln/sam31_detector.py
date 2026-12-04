@@ -1,4 +1,4 @@
-"""Text-prompt SAM 3.1 image inference, isolated from the YOLOE environment."""
+"""Text-prompt SAM 3.1 image inference in a dedicated model environment."""
 from math import isfinite
 from pathlib import Path
 from time import perf_counter
@@ -16,6 +16,27 @@ MAX_DETECTIONS = 45
 SAME_MASK_IOU = .90
 SAME_CLASS_MASK_IOU = .70
 SAME_CLASS_CONTAINMENT = .90
+
+
+def checkpoint(settings):
+    path = Path(settings.get("detector_weights") or f"models/{CHECKPOINT}").resolve()
+    if path.name != CHECKPOINT:
+        raise ValueError(f"SAM 3.1 requires {CHECKPOINT}")
+    return path
+
+
+def open_detector(settings, log):
+    from .worker import ModelWorker
+
+    weights = checkpoint(settings)
+    if not weights.is_file():
+        raise FileNotFoundError(f"{weights}; run scripts/download_models.sh --sam31-only")
+    worker = ModelWorker(settings.get("detector_python", ".sam31/bin/python"),
+                         "sam31-detector", weights, log, timeout=600)
+    if worker.meta.get("backend") != "sam31" or worker.meta.get("prompt_free") is not False:
+        worker.close()
+        raise RuntimeError("expected a text-prompt SAM 3.1 worker")
+    return worker
 
 
 def deduplicate(proposals, limit=MAX_DETECTIONS):
@@ -95,7 +116,7 @@ class SAM31Detector:
                 len(set(classes)) != len(classes)):
             raise ValueError("SAM 3.1 requires explicit unique, nonempty text prompts")
         if request.get("imgsz", IMAGE_SIZE) != IMAGE_SIZE:
-            raise ValueError(f"SAM 3.1 replay uses its native {IMAGE_SIZE}-pixel input")
+            raise ValueError(f"SAM 3.1 uses its native {IMAGE_SIZE}-pixel input")
         proposals = []
         invalid_masks = 0
         low_confidence_excluded = 0

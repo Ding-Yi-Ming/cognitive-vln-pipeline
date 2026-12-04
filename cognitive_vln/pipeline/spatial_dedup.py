@@ -25,7 +25,7 @@ def consolidate_spatial_entities(entities, policy, radius_m=SAM31_SPATIAL_MERGE_
         raise ValueError("spatial merge radius must be finite and positive")
     groups = defaultdict(list)
     for eid, row in sorted(entities.items()):
-        if row.get("source") != "yoloe_rgbd" or row.get("kind") != "landmark":
+        if row.get("source") not in {"sam31_rgbd", "yoloe_rgbd"} or row.get("kind") != "landmark":
             continue
         point = row.get("position")
         if point is not None and np.shape(point) == (3,) and np.isfinite(point).all():

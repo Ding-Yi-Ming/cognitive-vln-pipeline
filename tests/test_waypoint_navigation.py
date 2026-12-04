@@ -144,7 +144,7 @@ class WaypointNavigation(unittest.TestCase):
                 return {"end":True,"blocked":True,"reason":"synthetic sensor observation ends here"}
         tasks=[{"id":"one","start":[.55,0,2.55],"rotation":[0,0,0,1],"instruction":"Go down the corridor."}]
         root=self.temp.name
-        args=SimpleNamespace(output=root,resume=False,revisit=None,teacher="gpt",teacher_max_calls=None,max_decisions=5)
+        args=SimpleNamespace(output=root,resume=False,revisit=None,teacher="gpt",no_detector=True,teacher_max_calls=None,max_decisions=5)
         with patch.object(manual,"Habitat",return_value=sim), patch.object(manual,"scene",return_value=SimpleNamespace(path="test",identity=lambda:{"scene":"test"})), patch.object(manual,"select",return_value={"mapping":tasks,"evaluation":[]}), patch.object(manual,"MappingTeacher",GPT):
             manual.collect(args,self.cfg)
         trace=manual.read_traces(Path(root)/"teacher_trajectories.jsonl")[0]

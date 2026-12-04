@@ -134,7 +134,7 @@ class CollectorLoop(unittest.TestCase):
             return {"yaw":0 if len(auto_calls)==1 else 180,"steps":1}
         tasks=[{"id":"loop","start":[.55,0,2.55],"rotation":[0,0,0,1],"instruction":"Go forward."}]
         with tempfile.TemporaryDirectory() as tmp:
-            args=SimpleNamespace(output=tmp,resume=False,revisit=None,teacher="gpt",teacher_max_calls=None,max_decisions=6)
+            args=SimpleNamespace(output=tmp,resume=False,revisit=None,teacher="gpt",no_detector=True,teacher_max_calls=None,max_decisions=6)
             with patch.object(manual,"Habitat",return_value=sim), patch.object(manual,"scene",return_value=SimpleNamespace(path="test",identity=lambda:{"scene":"test"})), patch.object(manual,"select",return_value={"mapping":tasks,"evaluation":[]}), patch.object(manual,"MappingTeacher",GPT), patch.object(manual,"automatic_global_choice",side_effect=automatic):
                 manual.collect(args,cfg)
             trace=manual.read_traces(Path(tmp)/"teacher_trajectories.jsonl")[0]
@@ -173,7 +173,7 @@ class CollectorLoop(unittest.TestCase):
                 return {"yaw":0 if len(calls)==1 else 180,"steps":1}
         tasks=[{"id":"loop","start":[.55,0,2.55],"rotation":[0,0,0,1],"instruction":"Go forward."}]
         with tempfile.TemporaryDirectory() as tmp:
-            args=SimpleNamespace(output=tmp,resume=False,revisit=None,teacher="gpt",teacher_max_calls=None,max_decisions=10)
+            args=SimpleNamespace(output=tmp,resume=False,revisit=None,teacher="gpt",no_detector=True,teacher_max_calls=None,max_decisions=10)
             with patch.object(manual,"Habitat",return_value=sim), patch.object(manual,"scene",return_value=SimpleNamespace(path="test",identity=lambda:{"scene":"test"})), patch.object(manual,"select",return_value={"mapping":tasks,"evaluation":[]}), patch.object(manual,"MappingTeacher",GPT):
                 manual.collect(args,cfg)
             trace=manual.read_traces(Path(tmp)/"teacher_trajectories.jsonl")[0]

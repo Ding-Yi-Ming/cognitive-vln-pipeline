@@ -88,9 +88,10 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True, atomic_object
             nodes,frames[v.split(":")[0]]["pose"]["position"], .80))})
         eid = f"e{len(entities):05}"
         category = obj["category"]  # retain the admitted detector label
+        backend = "sam31" if obj.get("source") == "sam31_rgbd" else "yoloe"
         row = {"category":category,"aliases":[],"position":metric,"anchor":anchor,
                "view_anchors":view_anchors,"evidence_refs":sorted(obj["views"]),
-               "source":"yoloe_depth" if metric is not None else "yoloe_view_only",
+               "source":f"{backend}_depth" if metric is not None else f"{backend}_view_only",
                "confidence":obj["confidence"], "detections":obj.get("attributes",[]), "kind":"portal" if
                category in {"door","doorway"} else "landmark"}
         if "detector_evidence" in obj:
@@ -148,7 +149,7 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True, atomic_object
                             eid = matches[0]
                             if text not in entities[eid]["aliases"]:
                                 entities[eid]["aliases"].append(text)
-                            entities[eid]["source"]="codex_validated_yoloe_depth"
+                            entities[eid]["source"]=f"codex_validated_{entities[eid]['source'].removeprefix('codex_validated_')}"
                         else:
                             # Ambiguous observations remain view-bound; they never establish coordinates.
                             name = text.casefold()

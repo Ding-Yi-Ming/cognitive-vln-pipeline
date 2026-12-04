@@ -15,6 +15,8 @@ from ..v2.geometry import Floor
 from ..v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL
 from ..v2.coverage import assert_connected_graph
 from ..worker import ModelWorker
+from ..sam31_detector import open_detector
+from ..v2.object_vocabulary import prompt_vocabulary
 from .navigation import navigate
 from .annotation import audit_region_connectivity
 from ..v2.semantic import LANDMARK_HIERARCHY_PROTOCOL, LOCAL_OBJECT_ACTIVATION_M
@@ -22,6 +24,27 @@ from .embedding_search import EmbeddingSearch
 
 
 RADII=(3.,.75)
+
+
+def all_scene_episodes(cfg, mapping):
+    episodes = [
+        {"id": str(row["episode_id"]), "trajectory_id": row["trajectory_id"],
+         "start": row["start_position"], "rotation": row["start_rotation"],
+         "instruction": row["instruction"]["instruction_text"]}
+        for row in annotation(cfg["annotation"])["episodes"]
+        if row["scene_id"].removeprefix("data/scene_datasets/") == cfg["scene"]
+    ]
+    ids = {row["id"] for row in episodes}
+    if not episodes or len(ids) != len(episodes):
+        raise ValueError("expected nonempty, unique official episodes for the frozen scene")
+    mapping_ids = {str(row["id"]) for row in mapping}
+    return {
+        "dataset": "R2R-CE-v1-3", "split": cfg["dataset_split"], "scene": cfg["scene"],
+        "annotation_sha256": file_digest(cfg["annotation"]),
+        "selection": "all official episodes for the frozen scene in this split",
+        "mapping": mapping, "evaluation": episodes,
+        "mapping_episode_ids_in_evaluation": sorted(ids & mapping_ids),
+    }
 
 def rank_diagnostics(decisions,reference):
     index=0
@@ -197,6 +220,8 @@ def main(argv=None):
     p.add_argument("--map",required=True)
     p.add_argument("--output",required=True)
     p.add_argument("--weights",help="Override Qwen weights")
+    p.add_argument("--all-scene-tasks",action="store_true",
+                   help="Evaluate every episode for the scene in the configured split, including mapping episodes")
     p.add_argument("--modes",nargs="+",choices=["full","compact"],default=["compact","full"])
     p.add_argument("--navigation-policy",choices=["map_only","extended"],default="map_only",
                    help="Default: frozen-map original text policy; extended restores all experimental modules")
@@ -209,11 +234,15 @@ def main(argv=None):
     floors=[Floor.load(row) for row in data["floor_maps"]]
     assets=scene(cfg)
     split=read_json(Path(data["capture_root"])/"split.json")
-    if len(split["evaluation"])!=cfg["evaluation_tasks"] or data["source"]["scene_identity"]!=assets.identity():
+    if (data["source"]["scene_identity"]!=assets.identity() or split["scene"]!=cfg["scene"]
+            or not args.all_scene_tasks and len(split["evaluation"])!=cfg["evaluation_tasks"]):
         raise ValueError("evaluation split or scene differs from frozen map")
     capture_config=read_json(Path(data["capture_root"])/"config.json")
     if capture_config["protocol"]!=cfg.get("protocol") or capture_config["sensors"]!=cfg["sensors"]:
         raise ValueError("evaluation must use the capture's declared official sensor profile")
+    if args.all_scene_tasks:
+        mapping = split["mapping"] if cfg["dataset_split"] == split["split"] else []
+        split = all_scene_episodes(cfg, mapping)
     map_compatibility=validate_frozen_map(data,args.navigation_policy,args.allow_legacy_flat_map)
     if args.weights:
         cfg["student"]["weights"]=args.weights
@@ -229,20 +258,16 @@ def main(argv=None):
                                         if args.navigation_policy=="map_only" and data["source"].get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL else None})
     goals={str(r["episode_id"]):r for r in annotation(cfg["annotation"])["episodes"]}
     references=annotation(cfg["reference"])
+    missing = {row["id"] for row in split["evaluation"]} - references.keys()
+    if missing:
+        raise ValueError(f"official reference trajectories missing for {sorted(missing)}")
     with ExitStack() as stack:
         worker=stack.enter_context(ModelWorker(cfg["student"]["model_python"],"qwen-rank",cfg["student"]["weights"],root/"worker.log",timeout=180))
         sim=stack.enter_context(Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=cfg["sensors"]))
         detector=None
         if args.navigation_policy=="extended" and cfg.get("live_semantics",{}).get("enabled",True):
-            weights=cfg.get("live_semantics",{}).get("text_prompt_weights") or cfg.get("live_semantics",{}).get("detector_weights") or cfg["mapping"].get("detector_weights")
-            try:
-                if weights and Path(weights).is_file():
-                    detector=stack.enter_context(ModelWorker(cfg["student"]["model_python"],"detector",weights,root/"live-detector.log"))
-                    immutable(root/"live-detector.json", detector.meta)
-                else:
-                    print("Live semantic detector weights unavailable",flush=True)
-            except (OSError, RuntimeError, TimeoutError, ValueError) as error:
-                print(f"Live semantic detector unavailable: {error}",flush=True)
+            detector=stack.enter_context(open_detector(cfg["mapping"],root/"live-detector.log"))
+            immutable(root/"live-detector.json", detector.meta)
         search=None
         if args.navigation_policy=="extended":
             settings=cfg["embedding"]
@@ -250,7 +275,7 @@ def main(argv=None):
             if not weights.is_dir():
                 raise FileNotFoundError(f"Missing text encoder {weights}; run scripts/download_models.sh")
             encoder=stack.enter_context(ModelWorker(cfg["student"]["model_python"],"text-embed",weights,root/"embedding-worker.log",timeout=180))
-            vocabulary=detector.meta.get("vocabulary",[]) if detector is not None else []
+            vocabulary=prompt_vocabulary(cfg["mapping"], [], {}) if detector is not None else []
             search=EmbeddingSearch(encoder,data,vocabulary,settings)
             immutable(root/"embedding.json",{**encoder.meta,"index_rows":len(search.rows),
                                             "detector_vocabulary_size":len(vocabulary),

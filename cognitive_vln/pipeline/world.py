@@ -234,14 +234,15 @@ class World:
 
     def entity(self, category, kind, frame, position, source, confidence, attributes=None, anchor=None):
         category = category.strip().lower()
+        detector_source = source in {"sam31_rgbd", "yoloe_rgbd"}
+        modern = detector_source and not self.legacy_fusion
         candidates = []
         for ident, row in self.entities.items():
             if (row["kind"], row["source"]) != (kind, source):
                 continue
-            modern = source == "yoloe_rgbd" and not self.legacy_fusion
             if not modern and row["category"] != category:
                 continue
-            if source=="yoloe_rgbd" and frame in row["views"]: continue
+            if detector_source and frame in row["views"]: continue
             if position is not None and row["position"] is not None:
                 gap=dist(position,row["position"])
                 if modern:
@@ -261,7 +262,7 @@ class World:
                                               previous.get("bounds_xyz"), same_label=same_label)
                         if rank is not None:
                             candidates.append((rank, ident))
-                elif source=="yoloe_rgbd":
+                elif detector_source:
                     # Archived resolution-only ablation uses its original association.
                     bounds=(attributes or {}).get("bounds_xyz")
                     past=[a["values"].get("bounds_xyz") for a in row["attributes"] if a["values"].get("bounds_xyz")]
@@ -285,7 +286,7 @@ class World:
                     dist(self.nodes[node]["position"], self.nodes[anchor]["position"]) <= 2.0
                     for node in row["anchors"]):
                 candidates.append((0., ident))
-            elif source!="yoloe_rgbd" and position is None and anchor and anchor in row["anchors"]:
+            elif not detector_source and position is None and anchor and anchor in row["anchors"]:
                 candidates.append((0., ident))
         ident = min(candidates)[1] if candidates else f"s{len(self.entities):05}"
         if ident not in self.entities:
@@ -301,23 +302,23 @@ class World:
         if frame not in row["views"]:
             row["views"].append(frame)
         values = dict(attributes or {})
-        if source == "yoloe_rgbd" and not self.legacy_fusion:
+        if modern:
             values.update(category=category, confidence=confidence)
         observation = {"values": values, "frame": frame}
         if observation not in row["attributes"]:
             row["attributes"].append(observation)
         row["confidence"] = max(row["confidence"], confidence)
-        if source=="yoloe_rgbd" and position is not None:
+        if detector_source and position is not None:
             centers=[a["values"]["center_xyz"] for a in row["attributes"] if a["values"].get("center_xyz") is not None]
             if centers:
                 row["position"]=np.median(np.asarray(centers),axis=0).tolist()
             row["instance_observations"]=len(set(row["views"]))
-        if source == "yoloe_rgbd" and not self.legacy_fusion:
+        if modern:
             row["category"], row["confidence"], row["detector_evidence"] = summarize_observations(
                 row["attributes"], self.object_policy)
         return ident
 
-    def detect(self, response, frame, depth, camera, anchor):
+    def detect(self, response, frame, depth, camera, anchor, *, source="sam31_rgbd"):
         depth = np.asarray(depth).squeeze()
         h, w = depth.shape
         for item in response["detections"]:
@@ -340,7 +341,7 @@ class World:
                     bounds=np.quantile(support,[.05,.95],axis=0).tolist()
             cat = item["category"].lower()
             kind = "portal" if cat in {"door", "doorway"} else "landmark"
-            self.entity(cat, kind, frame, center, "yoloe_rgbd", item["confidence"],
+            self.entity(cat, kind, frame, center, source, item["confidence"],
                         attributes={"polygon":polygon,"depth_supported_pixels":int(valid.sum()),"mask_pixels":len(u),
                                     "confidence":item["confidence"],"center_xyz":center,"bounds_xyz":bounds,
                                     **({} if self.legacy_fusion else {"camera_xyz":camera["position"],

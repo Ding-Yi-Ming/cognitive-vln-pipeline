@@ -11,9 +11,8 @@ from PIL import Image
 
 from cognitive_vln import cli
 from cognitive_vln.io import read_json, write_json
-from cognitive_vln.model_worker import Detector
+from cognitive_vln.sam31_detector import IMAGE_SIZE
 from cognitive_vln.v2.detector_images import DetectorImages
-from cognitive_vln.v2.object_vocabulary import detector_request
 from cognitive_vln.v3.replay_objects import pose_signature
 
 
@@ -40,7 +39,7 @@ class DetectorResolution(unittest.TestCase):
             simulator.reset.return_value = {"rgb": np.zeros((648, 648, 3), dtype=np.uint8)}
             with DetectorImages(self.cfg, {"f0": self.frame}, capture, output, self.identity) as images:
                 path = images.path(self.frame, "front", self.record)
-                self.assertEqual(images.imgsz, 648)
+                self.assertEqual(images.imgsz, IMAGE_SIZE)
                 self.assertEqual(images.metadata()["source"], "native_same_pose_render")
                 with Image.open(path) as img:
                     self.assertEqual(img.size, (648, 648))
@@ -64,23 +63,14 @@ class DetectorResolution(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "calibration"):
                     images.path(self.frame, "front", self.record)
 
-    def test_archived_rgb_and_worker_defaults_unchanged(self):
+    def test_archived_rgb_and_sam_input_defaults(self):
         del self.cfg["mapping"]["detector_rgb_resolution"]
         del self.cfg["mapping"]["detector_imgsz"]
         with TemporaryDirectory() as root, patch("cognitive_vln.v2.detector_images.Habitat") as habitat:
             with DetectorImages(self.cfg, {"f0": self.frame}, root, root, self.identity) as images:
                 self.assertEqual(images.path(self.frame, "front", self.record), Path(root)/self.record["rgb"])
-                self.assertEqual(images.imgsz, 480)
+                self.assertEqual(images.imgsz, IMAGE_SIZE)
             habitat.assert_not_called()
-        detector = Detector.__new__(Detector)
-        detector.prompt_free, detector.classes = False, None
-        with patch.object(detector, "model", create=True) as model:
-            model.predict.return_value = [SimpleNamespace(masks=None, boxes=[], names={})]
-            detector.infer(detector_request("view.jpg", "model.pt", ["sofa"], imgsz=648))
-            self.assertEqual(model.predict.call_args.kwargs["imgsz"], 648)
-            self.assertEqual(model.predict.call_args.kwargs["conf"], .20)
-            detector.infer(detector_request("view.jpg", "model.pt", ["sofa"]))
-            self.assertEqual(model.predict.call_args.kwargs["imgsz"], 480)
 
     def test_rebuild_overrides_only_detector_settings(self):
         with TemporaryDirectory() as root:
@@ -94,7 +84,7 @@ class DetectorResolution(unittest.TestCase):
                 cli.main(["rebuild-map", "--capture", str(capture), "--output", str(output)])
             effective = read_json(output/"rebuild_config.json")
             self.assertEqual(effective["mapping"]["detector_rgb_resolution"], 648)
-            self.assertEqual(effective["mapping"]["detector_imgsz"], 648)
+            self.assertEqual(effective["mapping"]["detector_imgsz"], IMAGE_SIZE)
             self.assertEqual(effective["mapping"]["cell_m"], .17)
             self.assertEqual(effective["sensors"], old["sensors"])
             self.assertEqual(read_json(capture/"config.json"), old)

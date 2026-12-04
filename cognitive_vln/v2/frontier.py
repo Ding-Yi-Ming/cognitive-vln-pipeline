@@ -208,7 +208,7 @@ def frontier_routes(floors,position,forward,options,frontiers,graph=None,*,surve
                 if choices:
                     _,angle=min(choices)
                     result["next_action"]={"yaw":angle,"steps":1}
-        result["at_approach"]=arrived
+        result["at_approach"]=bool(arrived)
         if arrived and row.get("classification")==PASSAGE:
             p=np.asarray(position);goal=np.asarray(points[-1]);adjustments=[]
             for yaw,limit in options.items():
