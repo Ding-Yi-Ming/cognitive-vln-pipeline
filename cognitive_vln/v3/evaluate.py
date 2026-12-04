@@ -187,7 +187,7 @@ def policy_protocol(policy):
             "semantic_retrieval":"cpu_embedding_map_and_detector_vocabulary_v1" if extended else "historical_keyword_map_only",
             "live_perception":"instruction_wide_pose_throttled_instance_overlay_v2" if extended else "disabled",
             "decision_history":"sampled_earlier_and_recent_executed_facts" if extended else "historical_recent_executed_facts",
-            "visual_decision":"current_rgb_plus_bounded_map_panels" if extended else "text_only",
+            "visual_decision":"current_rgb_only" if extended else "text_only",
             "scan_action":extended}
 
 

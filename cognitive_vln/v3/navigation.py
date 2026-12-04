@@ -694,8 +694,8 @@ def rank(worker, payload, options, image=None):
     request = {
         "ids": ids,
         "system": ("Select one action letter to follow the indoor instruction. Use the current context, "
-                   "chronological executed history, and routes. Infer what remains from the original instruction and actual evidence, not planned movements. Use the current RGB and any entity-labeled archived map panels "
-                   "to distinguish object instances; archived images are not current visibility. "
+                   "chronological executed history, and routes. Infer what remains from the original instruction and actual evidence, not planned movements. When a current RGB image is provided, use it together with map evidence "
+                   "to distinguish object instances and verify the current scene. "
                    "Choose STOP if you judge that the instruction is complete "
                    "at the current position, REPLAN for alternatives, or SCAN if offered to inspect another real view."),
         "prompt": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))+"\nBest letter:",
@@ -756,7 +756,7 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
         anchor,options,level=planner.options(point,sim.forward(),live.local,task.instruction,history,previous_options)
         pack=decision_input if extended else map_only_retrieval.decision_input
         payload=pack(planner,anchor,point,sim.forward(),options,history,task.instruction,mode,level)
-        image,manifest=decision_visual(planner,options,planner.task_queries,current_image,visual_dir,index) if current_image else (None,[])
+        image,manifest=decision_visual(current_image) if current_image else (None,[])
         if extended:
             payload["environment"]["visual_evidence"]=manifest
         try:

@@ -1,4 +1,4 @@
-"""Embedding retrieval, physical approaches and instance RGB receipts."""
+"""Embedding retrieval, physical approaches and current RGB evidence."""
 import json
 from types import SimpleNamespace
 
@@ -90,7 +90,7 @@ def objects(tmp_path):
     return cfg,floor,data
 
 
-def test_structured_instance_retrieval_and_actual_panel_rank(tmp_path):
+def test_structured_instance_retrieval_and_current_rgb_rank(tmp_path):
     cfg,floor,data=objects(tmp_path);planner=Planner(data,[floor],cfg)
     target=query({'kind':'object','category':'couch','attributes':{'shape':'arched'}})
     state={'route_targets':[],'goal_targets':[target]}
@@ -105,12 +105,13 @@ def test_structured_instance_retrieval_and_actual_panel_rank(tmp_path):
              {'id':'B','destination':{'targets':[{'entity':'curved'}]},'evidence':[]}]
     live=SimpleNamespace(last_views={'front':{'rgb':np.full((20,20,3),[255,0,0],dtype=np.uint8)}})
     current=save_current(live,tmp_path,0)
-    image,panels=decision_visual(planner,options,state,current,tmp_path,0)
-    assert panels[0]['source']=='current_rgb'
-    assert {p['entity']:p['candidate_ids'] for p in panels[1:]}=={'straight':['A'],'curved':['B']}
-    assert all(p['marked'] and p['source']=='archived_map_observation' for p in panels[1:])
-    assert Image.open(current).getpixel((5,5))==(255,0,0)
-    assert Image.open(image).size==(512,584)
+    image,panels=decision_visual(current)
+    assert image==current
+    assert panels==[{"panel":1,"source":"current_rgb"}]
+    assert decision_visual(None)==(None,[])
+    assert Image.open(image).getpixel((5,5))==(255,0,0)
+    assert Image.open(image).size==(20,20)
+    assert not (tmp_path/"0000_decision.jpg").exists()
     class Model:
         def call(self,req):
             assert req['image']==image
@@ -181,7 +182,9 @@ def test_navigation_qwen_only_ranks_each_decision(monkeypatch,tmp_path,has_match
             assert 'task_progress' not in rows['environment']
             assert rows['instruction']==instruction
             assert set(rows)=={'instruction','environment','history','local_topology','candidates'}
-            assert any(p['source']=='current_rgb' for p in rows['environment']['visual_evidence'])
+            assert rows['environment']['visual_evidence']==[{'panel':1,'source':'current_rgb'}]
+            assert req['image'].endswith('_current.png')
+            assert Image.open(req['image']).size==(24,24)
             if has_match:
                 assert rows['environment']['task_landmarks'][0]['query']['category']=='sofa'
             action='replan' if len(calls)==1 else 'stop'
@@ -198,4 +201,5 @@ def test_navigation_qwen_only_ranks_each_decision(monkeypatch,tmp_path,has_match
     assert output['semantic_retrieval']['status']=='ok'
     assert bool(output['semantic_retrieval']['matches'])==has_match
     assert len(output['decisions'])==2
+    assert all(d['visual_input']==d['rgb_frame_at_decision']==d['scoring']['input']['image'] for d in output['decisions'])
     assert all(d['scoring']['rule']=='raw_logit_argmax' and 'task_state' not in d for d in output['decisions'])

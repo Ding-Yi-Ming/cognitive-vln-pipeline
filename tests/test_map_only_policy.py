@@ -152,6 +152,7 @@ class MapOnlyTests(unittest.TestCase):
         self.assertFalse(simple["scan_action"])
         self.assertTrue(extended["scan_action"])
         self.assertEqual(simple["visual_decision"], "text_only")
+        self.assertEqual(extended["visual_decision"], "current_rgb_only")
         self.assertNotEqual(simple["navigation_policy"], extended["navigation_policy"])
 
 
