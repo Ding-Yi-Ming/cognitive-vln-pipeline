@@ -110,7 +110,7 @@ def summarize(out, rows):
     eligibility=sums("reference_diagnostics","eligible_decisions")
     offered=sums("reference_diagnostics","correct_direction_offered")
     selected=sums("reference_diagnostics","correct_direction_selected")
-    summary={"episodes":len(rows),"threshold_metrics":by_threshold,
+    summary={"navigation_policy":rows[0].get("navigation_policy","extended"),"episodes":len(rows),"threshold_metrics":by_threshold,
              "candidate_recall":offered/max(1,eligibility),"correct_selection_given_offered":selected/max(1,offered),
              "eligible_decisions":eligibility,"offered_decisions":offered,"selected_decisions":selected,
              "arrivals":{k:sums("arrivals",k) for k in ("attempted_movement","attempted_known","arrived_movement","arrived_known")},
@@ -145,6 +145,48 @@ def summarize(out, rows):
     write_table(out/"metrics.csv",csv_rows)
 
 
+def validate_frozen_map(data, policy, allow_legacy=False):
+    """Require the original reference-free gates for all runs.
+
+    Explicit legacy compatibility is confined to historical single-layer maps;
+    never waive the elevation connector requirement for multi-layer maps.
+    """
+    audit=data.get("exploration_audit") or {}
+    source=data["source"]
+    if (not audit.get("ready") or audit.get("reference_used") is not False
+            or source.get("uses_reference_geometry") is not False
+            or source.get("task_mapping_protocol")!="random_task_semantic_local_then_global"
+            or source.get("whole_map_review_mode")!="gpt"
+            or audit.get("completion_claim")!="local_then_global_sensor_evidence_only"
+            or data["settings"].get("geometry_mode")!="sensor_connected"):
+        raise ValueError("evaluation requires a GPT-reviewed reference-free sensor-connected map")
+    geometry=data["geometry"]
+    floors=data["floor_maps"]
+    current=(data.get("schema_version")==7 and
+             source.get("elevation_connector_protocol")==ELEVATION_CONNECTOR_PROTOCOL)
+    legacy=(policy=="map_only" and allow_legacy and data.get("schema_version") in {3,7}
+            and source.get("elevation_connector_protocol") is None and len(floors)==1
+            and "verified_links" in floors[0] and not floors[0].get("cross_layer_links")
+            and not geometry.get("elevation_connectors")
+            and all(n.get("floor")==floors[0]["id"] and not n.get("elevation_connections")
+                    for n in geometry["nodes"].values()))
+    if not (current or legacy):
+        raise ValueError("evaluation requires paired elevation anchors; historical single-layer maps "
+                         "require --navigation-policy map_only --allow-legacy-flat-map")
+    assert_connected_graph(geometry["nodes"],geometry["edges"],data["decision_graph"])
+    return "current" if current else "historical_single_layer"
+
+
+def policy_protocol(policy):
+    extended=policy=="extended"
+    return {"navigation_policy":policy,"v3_high_level_selection":"raw_logit_argmax",
+            "semantic_retrieval":"cpu_embedding_map_and_detector_vocabulary_v1" if extended else "historical_keyword_map_only",
+            "live_perception":"instruction_wide_pose_throttled_instance_overlay_v2" if extended else "disabled",
+            "decision_history":"sampled_earlier_and_recent_executed_facts" if extended else "historical_recent_executed_facts",
+            "visual_decision":"current_rgb_plus_bounded_map_panels" if extended else "text_only",
+            "scan_action":extended}
+
+
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config",default="configs/main.json")
@@ -152,6 +194,9 @@ def main(argv=None):
     p.add_argument("--output",required=True)
     p.add_argument("--weights",help="Override Qwen weights")
     p.add_argument("--modes",nargs="+",choices=["full","compact"],default=["compact","full"])
+    p.add_argument("--navigation-policy",choices=["map_only","extended"],default="map_only",
+                   help="Default: frozen-map original text policy; extended restores all experimental modules")
+    p.add_argument("--allow-legacy-flat-map",action="store_true",help="Explicitly allow historical single-layer frozen maps for map-only comparisons")
     args=p.parse_args(argv)
     cfg=read_json(args.config)
     root=Path(args.output)
@@ -165,28 +210,20 @@ def main(argv=None):
     capture_config=read_json(Path(data["capture_root"])/"config.json")
     if capture_config["protocol"]!=cfg.get("protocol") or capture_config["sensors"]!=cfg["sensors"]:
         raise ValueError("evaluation must use the capture's declared official sensor profile")
-    audit=data.get("exploration_audit") or {}
-    if (data.get("schema_version")!=7 or not audit.get("ready") or audit.get("reference_used") is not False
-            or data["source"].get("uses_reference_geometry") is not False
-            or data["source"].get("task_mapping_protocol")!="random_task_semantic_local_then_global"
-            or data["source"].get("whole_map_review_mode")!="gpt"
-            or data["source"].get("elevation_connector_protocol")!=ELEVATION_CONNECTOR_PROTOCOL
-            or audit.get("completion_claim")!="local_then_global_sensor_evidence_only"
-            or data["settings"].get("geometry_mode")!="sensor_connected"):
-        raise ValueError("evaluation requires a current GPT-reviewed reference-free map with paired elevation anchors")
-    assert_connected_graph(data["geometry"]["nodes"],data["geometry"]["edges"],data["decision_graph"])
+    map_compatibility=validate_frozen_map(data,args.navigation_policy,args.allow_legacy_flat_map)
     if args.weights:
         cfg["student"]["weights"]=args.weights
     immutable(root/"protocol.json",{"settings":cfg,"source":runtime(),"map_sha256":file_digest(args.map),
                                     "split":split,"radii_m":list(RADII),
-                                    "v3_high_level_selection":"raw_logit_argmax","semantic_retrieval":"cpu_embedding_map_and_detector_vocabulary_v1","live_perception":"instruction_wide_pose_throttled_instance_overlay_v2","decision_history":"sampled_earlier_and_recent_executed_facts","visual_decision":"current_rgb_plus_bounded_map_panels","geometry_mode":data["settings"]["geometry_mode"]})
+                                    **policy_protocol(args.navigation_policy),"map_compatibility":map_compatibility,
+                                    "geometry_mode":data["settings"]["geometry_mode"]})
     goals={str(r["episode_id"]):r for r in annotation(cfg["annotation"])["episodes"]}
     references=annotation(cfg["reference"])
     with ExitStack() as stack:
         worker=stack.enter_context(ModelWorker(cfg["student"]["model_python"],"qwen-rank",cfg["student"]["weights"],root/"worker.log",timeout=180))
         sim=stack.enter_context(Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=cfg["sensors"]))
         detector=None
-        if cfg.get("live_semantics",{}).get("enabled",True):
+        if args.navigation_policy=="extended" and cfg.get("live_semantics",{}).get("enabled",True):
             weights=cfg.get("live_semantics",{}).get("text_prompt_weights") or cfg["mapping"].get("detector_weights")
             try:
                 if weights and Path(weights).is_file():
@@ -196,18 +233,20 @@ def main(argv=None):
                     print("Live semantic detector weights unavailable",flush=True)
             except (OSError, RuntimeError, TimeoutError, ValueError) as error:
                 print(f"Live semantic detector unavailable: {error}",flush=True)
-        settings=cfg["embedding"]
-        weights=Path(settings["weights"])
-        if not weights.is_dir():
-            raise FileNotFoundError(f"Missing text encoder {weights}; run scripts/download_models.sh")
-        encoder=stack.enter_context(ModelWorker(cfg["student"]["model_python"],"text-embed",weights,root/"embedding-worker.log",timeout=180))
-        vocabulary=detector.meta.get("vocabulary",[]) if detector is not None else []
-        search=EmbeddingSearch(encoder,data,vocabulary,settings)
-        immutable(root/"embedding.json",{**encoder.meta,"index_rows":len(search.rows),
-                                        "detector_vocabulary_size":len(vocabulary),
-                                        "index_calls":search.calls,"index_input_tokens":search.tokens})
-        # Timing is not part of the immutable experiment identity.
-        write_json(root/"embedding-index-timing.json",{"seconds":search.model_seconds})
+        search=None
+        if args.navigation_policy=="extended":
+            settings=cfg["embedding"]
+            weights=Path(settings["weights"])
+            if not weights.is_dir():
+                raise FileNotFoundError(f"Missing text encoder {weights}; run scripts/download_models.sh")
+            encoder=stack.enter_context(ModelWorker(cfg["student"]["model_python"],"text-embed",weights,root/"embedding-worker.log",timeout=180))
+            vocabulary=detector.meta.get("vocabulary",[]) if detector is not None else []
+            search=EmbeddingSearch(encoder,data,vocabulary,settings)
+            immutable(root/"embedding.json",{**encoder.meta,"index_rows":len(search.rows),
+                                            "detector_vocabulary_size":len(vocabulary),
+                                            "index_calls":search.calls,"index_input_tokens":search.tokens})
+            # Timing is not part of the immutable experiment identity.
+            write_json(root/"embedding-index-timing.json",{"seconds":search.model_seconds})
         immutable(root/"model.json", worker.meta)
         for mode in args.modes:
             out=root/mode
@@ -219,7 +258,7 @@ def main(argv=None):
                     if target.is_file():
                         row=read_json(target)
                     else:
-                        run=navigate(sim,task_from(episode),data,floors,cfg,worker,mode,detector,out/"live_semantics"/eid,search=search)
+                        run=navigate(sim,task_from(episode),data,floors,cfg,worker,mode,detector,out/"live_semantics"/eid,search=search,policy=args.navigation_policy)
                         row=per_episode(sim,run,episode,goals,references,cfg)
                         write_json(target,row)
                     rows.append(row)

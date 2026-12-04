@@ -20,6 +20,7 @@ from ..v2.stair_graph import elevation_summary
 from ..v2.semantic import describe_topology, route_points
 from .map import horizontal, nearest, project_on_path, route_evidence
 from .retrieval import decision_input
+from . import map_only_policy, map_only_retrieval
 from .live_semantics import LiveSemantic
 from .annotation import approach_clear
 from .task_query import region_matches, matches_target, target_approaches
@@ -100,7 +101,10 @@ def route_step_candidates(path,p,forward,best,projection):
 
 
 class Planner:
-    def __init__(self,data,floors,cfg):
+    def __init__(self,data,floors,cfg,*,policy="extended"):
+        if policy not in {"map_only","extended"}:
+            raise ValueError("unknown navigation policy")
+        self.policy=policy
         self.floors,self.cfg=list(floors),cfg["evidence"]
         geometry = data["geometry"]
         self.mapped_nodes = geometry["nodes"]
@@ -343,6 +347,10 @@ class Planner:
 
     def place(self,n):
         row=self.nodes[n]
+        if self.policy=="map_only":
+            return {"node":n,"roles":[role for role in row["roles"] if role!="transit"],
+                    "regions":row["regions"],"targets":[{"entity":e,"name":self.entities[e]["name"],"kind":k}
+                                                        for e,k in self.targets.get(n,[])]}
         return {"node":n,"roles":[role for role in row["roles"] if role!="transit"],
                 "regions":row["regions"],"elevation_connections":[{k:c[k] for k in ("to","direction","height_change_m","kind")}
                     for c in row.get("elevation_connections",[])],"targets":[{"entity":e,"name":self.entities[e]["name"],"kind":k,
@@ -399,6 +407,8 @@ class Planner:
                                     "node": node, "distance_m": round(route_distance, 2),
                                      "approach":next((t for t in self.entities[eid]["targets"] if
                                                       t["node"]==node and t["kind"]==kind),{})})
+        if self.policy=="map_only":
+            targets=[{k:v for k,v in t.items() if k not in {"status","approach"}} for t in targets]
         return facts + sorted(targets, key=lambda item: (item["distance_m"], item["entity"], item["near"]))
 
     def query_anchors(self):
@@ -483,7 +493,10 @@ class Planner:
             candidates=[n for n,row in proposals.items() if row["elevation"] and row["elevation"]["direction"]==direction_]
             candidates.sort(key=lambda n:(not bool(self.nodes[n].get("elevation_connections")),goals[n][0],n))
             if candidates: vertical_groups.append(candidates)
-        group_nodes = [matched,*vertical_groups, list(dict.fromkeys(gateways.values())), topology, landmarks, fine, list(proposals)]
+        if self.policy=="map_only":
+            group_nodes = [list(dict.fromkeys(gateways.values())), topology, matched, *vertical_groups, landmarks, fine, list(proposals)]
+        else:
+            group_nodes = [matched,*vertical_groups, list(dict.fromkeys(gateways.values())), topology, landmarks, fine, list(proposals)]
         return proposals, [[proposals[n] for n in nodes if n in proposals] for nodes in group_nodes]
 
     def options(self, p, forward, local, instruction, history, previous_options):
@@ -497,7 +510,8 @@ class Planner:
                 minimum=.20 if self.nodes[n].get("elevation_connections") and abs(self.nodes[n]["position"][1]-p[1])>=.12 else .60
                 if minimum <= distance <= self.cfg["max_route_m"] and distance < goals.get(n, (float("inf"),))[0]:
                     goals[n] = (distance, anchor, parents)
-        objective_regions, objective_nodes = self.query_anchors()
+        objective_regions, objective_nodes = (map_only_policy.query_anchors(self,instruction)
+                                              if self.policy=="map_only" else self.query_anchors())
         aligned = [goals[n][0] for n in objective_nodes if n in goals]
         aligned.extend(dist(p, self.nodes[n]["position"]) for n in objective_nodes
                        if n == current or n not in goals and dist(p, self.nodes[n]["position"]) < .60)
@@ -555,7 +569,7 @@ class Planner:
                     option["destination"] = self.place(nd)
                     option["regions"] = option["destination"]["regions"]
             options.append(option)
-        for kind in (("stop", "replan", "scan") if self.scan_available else ("stop", "replan")):
+        for kind in (("stop", "replan", "scan") if self.policy=="extended" and self.scan_available else ("stop", "replan")):
             choice = {"goal": kind.upper(), "kind": kind, "distance_m": 0., "path": [p],
                       "edges": [], "evidence": [], "onward": [], "regions": [], "destination": {}}
             if kind == "stop":
@@ -664,16 +678,19 @@ def rank(worker, payload, options, image=None):
     return selected, {"mode": "qwen_logits", "input": request, "rule": "raw_logit_argmax", **out}
 
 
-def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,search):
+def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,search=None,policy="extended"):
     started=perf_counter()
-    planner=Planner(data,floors,cfg)
+    planner=Planner(data,floors,cfg,policy=policy)
+    extended=policy=="extended"
+    if extended and search is None:
+        raise ValueError("extended navigation requires an embedding search")
     live=Live(sim,planner,cfg)
     motor=Motor(sim,planner,live,cfg)
-    supplement=LiveSemantic(planner,cfg,detector,live_dir,search=search)
+    supplement=LiveSemantic(planner,cfg,detector,live_dir,search=search) if extended else None
     from pathlib import Path
-    visual_dir=Path(live_dir).parent.parent/"rgb"/Path(live_dir).name if live_dir else None
+    visual_dir=Path(live_dir).parent.parent/"rgb"/Path(live_dir).name if extended and live_dir else None
     query_log=None
-    encoder_start=(search.calls, search.tokens, search.model_seconds)
+    encoder_start=(search.calls, search.tokens, search.model_seconds) if extended else (0,0,0.)
     motor.supplement=supplement
     ready=motor.reset(task)
     if ready:
@@ -691,7 +708,7 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
         pose=sim.pose()
         point=planner.planning_position(pose["position"],history)
         current_image=save_current(live,visual_dir,index) if visual_dir else None
-        if query_log is None:
+        if extended and query_log is None:
             try:
                 planner.task_queries,query_log=search.search(task.instruction)
             except (RuntimeError,TimeoutError,OSError,ValueError) as error:
@@ -700,15 +717,18 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
                 break
             supplement.set_queries([*planner.task_queries["route_targets"],*planner.task_queries["goal_targets"],
                                     *[hit["query"] for hit in query_log["matches"]]])
-        supplement.inspect(live)
-        planner.search_state=supplement.state()
-        planner.scan_available=supplement.can_scan(pose["position"])
+        if extended:
+            supplement.inspect(live)
+            planner.search_state=supplement.state()
+            planner.scan_available=supplement.can_scan(pose["position"])
         anchor,options,level=planner.options(point,sim.forward(),live.local,task.instruction,history,previous_options)
-        payload=decision_input(planner,anchor,point,sim.forward(),options,history,task.instruction,mode,level)
+        pack=decision_input if extended else map_only_retrieval.decision_input
+        payload=pack(planner,anchor,point,sim.forward(),options,history,task.instruction,mode,level)
         image,manifest=decision_visual(planner,options,planner.task_queries,current_image,visual_dir,index) if current_image else (None,[])
-        payload["environment"]["visual_evidence"]=manifest
+        if extended:
+            payload["environment"]["visual_evidence"]=manifest
         try:
-            selected,scoring=rank(worker,payload,options,image)
+            selected,scoring=(rank(worker,payload,options,image) if extended else map_only_policy.rank(worker,payload,options))
         except (RuntimeError,TimeoutError,OSError,ValueError) as error:
             terminal="model_error"
             logs.append({"index":index,"position":pose["position"],"decision_input":payload,"candidates":options,
@@ -772,10 +792,12 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
             "output_tokens":sum(x["output_tokens"] for x in calls),"compute_seconds":sum(x["seconds"] for x in calls),
             "bypasses":0}
     fails=Counter(r["result"] for r in logs if r["result"] not in {"arrived","stop","replan","budget","scanned","target_observed"})
-    return {"terminal":terminal,"stopped":stopped,"decisions":logs,"steps":motor.steps,"history":history,"gpt_calls":0,
-            "start_attachment":planner.start_attachment,"live_semantics":supplement.report(),
+    embedding={"calls":search.calls-encoder_start[0], "input_tokens":search.tokens-encoder_start[1],
+               "compute_seconds":search.model_seconds-encoder_start[2], "output_tokens":0} if extended else {
+                   "calls":0,"input_tokens":0,"compute_seconds":0.,"output_tokens":0}
+    return {"navigation_policy":policy,"terminal":terminal,"stopped":stopped,"decisions":logs,"steps":motor.steps,"history":history,"gpt_calls":0,
+            "start_attachment":planner.start_attachment,"live_semantics":supplement.report() if extended else {"enabled":False,"scans":[],"entities":{},"nodes":{},"frozen_map_modified":False},
              "semantic_retrieval":query_log,"task_queries":planner.task_queries,
-             "embedding":{"calls":search.calls-encoder_start[0], "input_tokens":search.tokens-encoder_start[1],
-                          "compute_seconds":search.model_seconds-encoder_start[2], "output_tokens":0},
+             "embedding":embedding,
             "llm":values,"execution_failures":dict(fails),"replans_after_failure":sum(fails.values()),
             "seconds":perf_counter()-started}

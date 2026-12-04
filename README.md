@@ -1,6 +1,6 @@
 # Cognitive-VLN
 
-当前唯一研究协议：R2R-CE 官方仿真设置、随机任务驱动的 GPT 语义局部建图、最后一次全局补漏、冻结后的统一证据地图导航（支持全指令物体的现场 RGB-D 增量感知）。旧实验入口和历史场景专用复核文件不再提供。
+当前唯一研究协议：R2R-CE 官方仿真设置、随机任务驱动的 GPT 语义局部建图、最后一次全局补漏、冻结后的统一证据地图导航（当前默认仅使用冻结地图；实验性现场增量感知可独立恢复）。旧实验入口和历史场景专用复核文件不再提供。
 
 详细要求：[当前建图协议](docs/mapping.md)。唯一仓库默认配置：[configs/main.json](configs/main.json)。
 
@@ -26,14 +26,15 @@ ROOT=artifacts/current
 # 5 条随机任务 → 最终全图补漏 → 连通几何图 → 自动四维标注 → GPT 增量语义复核
 $SIM -m cognitive_vln.cli map --output "$ROOT"
 # 冻结后独立评测 20 条留出任务
-$SIM -m cognitive_vln.cli evaluate --map "$ROOT/map/map.json" --output "$ROOT/eval"
+$SIM -m cognitive_vln.cli evaluate --map "$ROOT/map/map.json" --output "$ROOT/eval/9B-map-only" \
+  --weights models/Qwen3.5-9B --navigation-policy map_only
 # 可选：仅在地图冻结后独立对照官方 NavMesh（结果不参与建图）
 $SIM -m cognitive_vln.cli reference-audit --map "$ROOT/map/map.json" \
   --navmesh data/mp3d_example/scenes/mp3d/17DRP5sb8fy/17DRP5sb8fy.navmesh \
   --output "$ROOT/reference_audit.json"
 ```
 
-新版建图默认同时采集前/左/后/右四向 RGB-D、四个 90° 仿真距离扇区（近似 MID-360 的 360°视场）和四向朝下的短距深度，用实际地面支撑、雷达命中、净空、落差和移动反馈统一计算通行性。只有建图额外使用这些传感器，评测仍沿用原前向相机；这是额外传感器的预建图协议，不是标准 RGB-D-only VLN。Habitat 使用仿真真值位姿，不声称运行了真实 SLAM 或模拟了 MID-360 的非重复扫描、IMU 和噪声。最终全图补漏优先运行程序选路，无法继续时才调用 GPT（默认最多 8 次额外请求；语言任务和最终语义复核另计）。复用已有 YOLOE 权重低频识别泳池/玻璃；检测无可用词表或深度时无法保证识别。地图只显示可通行、阻断、未知。楼梯/坡道使用 RGB-D 和距离端点的局部地面高度、连续支撑及净空检查，允许原生 0.25 m 前进（参考 Habitat 默认 0.20 m 跨步、45° 坡度限制），每步重新观测；只有真实运动确认跨层边。正式导航复用实走三维路径，保留实时碰撞与危险区域约束。连续实走楼梯/坡道的上下端强制生成配对决策锚点，双向路线存于 geometry.elevation_connectors，地图冻结和评测均检查两端及正反路径，小模型候选包含上升/下降方向和高度差。已完成 v4 采集可用原 capture 重新运行几何构建和 GPT 复核（elevation_connector_protocol=walked_elevation_connectors_v1），旧冻结地图不能直接当作新版评测地图。旧采集不可直接续跑，须使用新的输出目录重新采集（mapping_evidence_protocol=range_elevation_transitions_v4）。可用 `map --resume --output "$ROOT"` 继续新版既定任务序列或处理已采集数据的后续建图阶段，不新选任务、不覆盖已冻结地图。旧中间地图若缺少新版实例融合标记，使用同一采集数据在 `geometry_current` 中重建，不覆盖旧产物。若最终全局探索或 GPT 复核仍发现问题，则不输出最终地图。没有 YOLOE 权重时可加 `--no-detector`；评测可通过 `--weights` 指定小模型权重、`--modes full` 或 `--modes compact` 指定当前证据输入格式。官方参数、种子、探索预算等由同一配置管理。
+新版建图默认同时采集前/左/后/右四向 RGB-D、四个 90° 仿真距离扇区（近似 MID-360 的 360°视场）和四向朝下的短距深度，用实际地面支撑、雷达命中、净空、落差和移动反馈统一计算通行性。只有建图额外使用这些传感器，评测仍沿用原前向相机；这是额外传感器的预建图协议，不是标准 RGB-D-only VLN。Habitat 使用仿真真值位姿，不声称运行了真实 SLAM 或模拟了 MID-360 的非重复扫描、IMU 和噪声。最终全图补漏优先运行程序选路，无法继续时才调用 GPT（默认最多 8 次额外请求；语言任务和最终语义复核另计）。复用已有 YOLOE 权重低频识别泳池/玻璃；检测无可用词表或深度时无法保证识别。地图只显示可通行、阻断、未知。楼梯/坡道使用 RGB-D 和距离端点的局部地面高度、连续支撑及净空检查，允许原生 0.25 m 前进（参考 Habitat 默认 0.20 m 跨步、45° 坡度限制），每步重新观测；只有真实运动确认跨层边。正式导航复用实走三维路径，保留实时碰撞与危险区域约束。连续实走楼梯/坡道的上下端强制生成配对决策锚点，双向路线存于 geometry.elevation_connectors，地图冻结和评测均检查两端及正反路径，小模型候选包含上升/下降方向和高度差。已完成 v4 采集可用原 capture 重新运行几何构建和 GPT 复核（elevation_connector_protocol=walked_elevation_connectors_v1），旧冻结地图不能当作新版评测地图；仅用于受控的单层历史地图对比时，可显式启用下文的兼容选项。旧采集不可直接续跑，须使用新的输出目录重新采集（mapping_evidence_protocol=range_elevation_transitions_v4）。可用 `map --resume --output "$ROOT"` 继续新版既定任务序列或处理已采集数据的后续建图阶段，不新选任务、不覆盖已冻结地图。旧中间地图若缺少新版实例融合标记，使用同一采集数据在 `geometry_current` 中重建，不覆盖旧产物。若最终全局探索或 GPT 复核仍发现问题，则不输出最终地图。没有 YOLOE 权重时可加 `--no-detector`；评测可通过 `--weights` 指定小模型权重、`--modes full` 或 `--modes compact` 指定当前证据输入格式。官方参数、种子、探索预算等由同一配置管理。
 
 建图的全部阶段（任务执行、局部补图、最终全局补图）都支持目标点级导航：GPT 输出 `navigate_to` 选择当前地图提供的 P 路点或 F 边界安全接近点，不必逐个输出转向和前进。程序沿已确认的连通单元图规划路径（候选点 Dijkstra、单目标 A*），每次真实位移后更新证据并重规划，沿途继续采集各传感器及必要的任务路线观测；新障碍、未知区域和预算仍受原有安全条件限制。到达或无法安全前进才重新决策；最终全局补图优先由程序自动选择并执行完整边界接近路线。路线不是任务完成条件，任务 STOP 仍由 GPT 判断。 每个 0.25m 前进动作前都融合当前位置的周围观测并检查缺口，必要时在原地自动补视角（无需额外 GPT 调用），到达下一位置也立即检查，包括任务终点；不再每隔 1.5m 才检查。排除不可见、遮挡和无回波造成的未知区域，不能把局部视野已检查等同于整个房间已完整建图。日志 `route_station_checks` 记录实际采集视角、有效深度与剩余未知方向；只在仍有可解决的本任务区域缺口时启动局部自由探索，最后一次全局补图仍独立执行。四向相机属于建图阶段的额外仿真传感器，实机单相机需要相应转动或额外摄像头；正式评测保持原前向传感器。新版本改变采集配置，需新建输出目录。决策日志记录目标坐标/层、实际动作数、重规划次数、到达状态和失败原因。默认最多提供 18 个普通路点，另列所有可安全接近的边界；不能使用未提供坐标或跨越未验证的高度层。
 
@@ -50,10 +51,26 @@ python -m cognitive_vln.v2.ros_slam --base-frame "$BASE_FRAME" \
 
 程序消费 RTAB-Map 的优化后 `cloud_ground` 和 `cloud_obstacles`、同时间戳的 SLAM TF，重新计算当前楼层机器人中心通行地图并发布 `/cognitive_vln/traversability`（0/100/-1）。ROS 实机接口和仿真采集分别运行；实机不依赖 Habitat/NavMesh。实际雷达话题、TF、机身尺寸需实测配置，ROS2 运行及硬件数据验证仍需在机器人上进行。详见 [当前建图协议](docs/mapping.md#实机-rtab-map)。
 
-冻结地图使用 schema 7：净空分水岭式区域划分、自适应跨视角实例融合、原子化语义（短房间类别、可见特征、物体类别及按需属性）、运行时动态组合路径证据。取消独立 GPT 自由文本语义记忆；已有 schema 5/6 冻结图需重新复核生成新版地图。任务相关实时感知默认启用，按位移/视角低频运行 YOLOE，持续检测完整指令检索出的所有相关物体，不因已有同类实例停止。使用实际 RGB-D 三维支持与冻结地图、任务内已发现实例去重；不同位置的新实例保留独立 ID，优先关联已有可达接近点，否则仅在已验证可通行地面且可安全连入现有图时新增临时接近节点与双向边。冻结地图不变。YOLOE PF 词表有限；需要指定开放文本目标时，可配置已部署的 `live_semantics.text_prompt_weights`。详见上述协议。
+## 9B 地图隔离实验（当前默认）
 
-运行时 **Qwen 只进行多模态候选字母 raw-logit argmax（含 STOP），不再生成指令解析、任务进度或任何文本**。独立的 CPU 文本编码器 [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2)（约 22.7M 参数、384 维）预编码冻结地图中的类别、别名、属性、已验证接近位置，以及 YOLOE-PF 实际词表。每条原始指令仅初始化一次短语向量检索，使用余弦相似度和完整名称匹配，按位置、候选路线及历史选择有限地图证据；最后匹配到的地标只作为原有候选检索的软目的地提示，不是解析得到的真实终点，更不是 STOP 条件。编码器同时匹配 YOLOE 现场检测标签，结合真实 RGB-D 与既有或经验证新增的可达接近点保留单次未确认观测；语义相似不是实例身份或属性证据。地图和词表都不含目标时仍保留完整指令和视觉，不保证触发补检；无匹配时不强行构造查询。脚本会下载固定版本的 MiniLM 权重，不需要额外安装 sentence-transformers。模型缺失时明确报错，不会回退到 Qwen 文本生成。
+`evaluate --navigation-policy map_only` 为默认策略。保留所有新版离线建图功能和地图数据，不改写冻结图；导航阶段恢复历史关键词目标检索、候选分组、五部分文本证据、近期执行历史及 Qwen 原始 logit argmax。关闭 MiniLM、SCAN、实时 YOLOE 语义叠加及新版视觉决策（仍使用实际 RGB-D 做底层安全避障）。当前三维路线执行和安全校验保留，因而这不是对历史运行时代码逐字节回退。不存在硬编码任务完成、STOP 掩码或参考路径辅助决策。
 
-程序仍按真实执行记录维护近期历史和有界采样的早期历史。每轮小模型仅调用一次，观察当前 RGB 与最多三张按实例 ID 标注的真实历史建图图像（历史图不代表当前可见）。候选分组和 STOP 政策不变；运动和转向中的真实观测均可触发间隔检测，只有新增可达语义实例/接近点才提前结束宏动作以重新决策。默认相邻检测位移间隔约 0.75m 或视角变化约 30°，不逐帧调用。日志分别记录 Qwen 打分（零生成 token）、文本检索命中及 encoder 的调用、token、耗时，并保存编码器权重哈希、索引初始化、实例去重、临时节点与连接边的日志。此改动不改变地图 schema 7，无需重建已经合规的地图；评测请使用新输出目录。
+使用同一 9B 权重、两种证据形式、地图中的原始划分和相同评测配置分别对比历史 schema 3 和日志中的 schema 7 冻结地图。历史单层图没有现行楼梯锚点协议，只能明确加 `--allow-legacy-flat-map` 使用，且仍须满足 GPT 复核、参考无关、传感器连通和原始传感器配置约束。请使用原环境中可访问的 capture_root（含 split.json/config.json）。输出目录独立，protocol.json、summary.json、episode 日志记录 navigation_policy；不得混用历史结果。
+
+```bash
+# OLD_MAP、NEW_MAP 指向两次日志对应的原始冻结 map.json；不要重新建图。
+$SIM -m cognitive_vln.cli evaluate --map "$OLD_MAP" --output artifacts/isolation_old_9B \
+  --weights models/Qwen3.5-9B --navigation-policy map_only --allow-legacy-flat-map --modes full compact
+$SIM -m cognitive_vln.cli evaluate --map "$NEW_MAP" --output artifacts/isolation_new_9B \
+  --weights models/Qwen3.5-9B --navigation-policy map_only --allow-legacy-flat-map --modes full compact
+```
+
+将 `--navigation-policy extended` 指定到合规的当前 schema 7 地图，即可恢复原先的 MiniLM、SCAN、实时增量感知和视觉决策。下一步先比较两张冻结地图，再逐项改区域/地标/高层图，不将新模块重新引入本轮因果比较。
+
+冻结地图使用 schema 7：净空分水岭式区域划分、自适应跨视角实例融合、原子化语义（短房间类别、可见特征、物体类别及按需属性）、运行时动态组合路径证据。取消独立 GPT 自由文本语义记忆；已有 schema 5/6 冻结图需重新复核生成新版地图。在可选的 extended 策略下，任务相关实时感知启用，按位移/视角低频运行 YOLOE，持续检测完整指令检索出的所有相关物体，不因已有同类实例停止。使用实际 RGB-D 三维支持与冻结地图、任务内已发现实例去重；不同位置的新实例保留独立 ID，优先关联已有可达接近点，否则仅在已验证可通行地面且可安全连入现有图时新增临时接近节点与双向边。冻结地图不变。YOLOE PF 词表有限；需要指定开放文本目标时，可配置已部署的 `live_semantics.text_prompt_weights`。详见上述协议。
+
+在 extended 策略下，运行时 **Qwen 只进行多模态候选字母 raw-logit argmax（含 STOP），不再生成指令解析、任务进度或任何文本**。独立的 CPU 文本编码器 [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2)（约 22.7M 参数、384 维）预编码冻结地图中的类别、别名、属性、已验证接近位置，以及 YOLOE-PF 实际词表。每条原始指令仅初始化一次短语向量检索，使用余弦相似度和完整名称匹配，按位置、候选路线及历史选择有限地图证据；最后匹配到的地标只作为原有候选检索的软目的地提示，不是解析得到的真实终点，更不是 STOP 条件。编码器同时匹配 YOLOE 现场检测标签，结合真实 RGB-D 与既有或经验证新增的可达接近点保留单次未确认观测；语义相似不是实例身份或属性证据。地图和词表都不含目标时仍保留完整指令和视觉，不保证触发补检；无匹配时不强行构造查询。脚本会下载固定版本的 MiniLM 权重，不需要额外安装 sentence-transformers。模型缺失时明确报错，不会回退到 Qwen 文本生成。
+
+extended 策略按真实执行记录维护近期历史和有界采样的早期历史。每轮小模型仅调用一次，观察当前 RGB 与最多三张按实例 ID 标注的真实历史建图图像（历史图不代表当前可见）。候选分组和 STOP 政策不变；运动和转向中的真实观测均可触发间隔检测，只有新增可达语义实例/接近点才提前结束宏动作以重新决策。默认相邻检测位移间隔约 0.75m 或视角变化约 30°，不逐帧调用。日志分别记录 Qwen 打分（零生成 token）、文本检索命中及 encoder 的调用、token、耗时，并保存编码器权重哈希、索引初始化、实例去重、临时节点与连接边的日志。此改动不改变地图 schema 7，无需重建已经合规的地图；评测请使用新输出目录。
 
 离线测试：`python -m pip install -e '.[test]'` 后执行 `python -m pytest -q`。本项目不将实际数据、模型、运行产物或凭据提交到 Git。
