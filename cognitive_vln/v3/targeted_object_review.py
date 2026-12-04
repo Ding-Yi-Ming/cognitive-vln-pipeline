@@ -12,11 +12,14 @@ from ..v2.teacher_mapping import MappingTeacher
 
 PROTOCOL = "targeted_detector_object_verification_v1"
 REVIEWED = {"confirmed", "corrected", "gpt_observed"}
-# Prior single-scene human audit: use the risk list only to request visual
-# verification, never as a blacklist, a measured class AP or a rejection rule.
+# Prior single-scene full-record alignment and visual audits: use the risk list
+# only to request verification, never as a blacklist, measured class AP, or a
+# rejection rule. SAM list covers the repeatedly supported high-risk classes.
+# Other categories with isolated errors still use normal evidence gating.
 RISK_CATEGORIES = {
-    "sam31": ("desk", "sofa", "cabinet", "stool", "curtain", "mirror",
-              "bench", "bathtub", "toilet"),
+    "sam31": ("desk", "bench", "sofa", "bathtub", "stool", "curtain",
+              "mirror", "cabinet", "bed", "coffee table", "table",
+              "plant", "toilet"),
     "yoloe": ("mirror", "bench", "bathtub", "bed", "picture", "curtain",
               "desk", "stool", "sofa", "shower", "mat", "aquarium",
               "thermostat", "cat tree"),

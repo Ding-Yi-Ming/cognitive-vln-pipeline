@@ -99,7 +99,7 @@ def replace_objects(data, world, capture, backend="yoloe", *, reviewer=None):
 
 
 def detector_settings(args, cfg, old_detector):
-    """Only an explicit SAM backend opts out of the baseline identity lock."""
+    """SAM uses its separate checkpoint; explicit historical YOLO keeps the identity lock."""
     mapping = cfg["mapping"]
     if args.detector_backend == "sam31":
         from ..sam31_detector import CHECKPOINT, IMAGE_SIZE
@@ -125,11 +125,11 @@ def main(argv=None):
     parser.add_argument("--config", default="configs/main.json", help="Detector resolution and weights")
     parser.add_argument("--output", required=True, help="New output directory; never overwrite capture/map")
     parser.add_argument("--current-vocabulary", action="store_true",
-                        help="Use the current vocabulary and geometry-first evidence; not a resolution-only ablation")
+                        help="Use the current vocabulary and geometry-first evidence (implicit for SAM)")
     parser.add_argument("--vocabulary-tier", choices=("full","core","detail"),
-                        help="Select a fixed official vocabulary (requires --current-vocabulary)")
-    parser.add_argument("--detector-backend", choices=("yoloe", "sam31"), default="yoloe",
-                        help="Opt into SAM 3.1 model ablation instead of the baseline YOLOE")
+                        help="Select a fixed official vocabulary (SAM defaults to core)")
+    parser.add_argument("--detector-backend", choices=("yoloe", "sam31"), default="sam31",
+                        help="SAM 3.1 by default; explicitly select yoloe only for historical ablations")
     parser.add_argument("--detector-weights", help="SAM 3.1 checkpoint path (sam3.1_multiplex.pt)")
     parser.add_argument("--detector-python", help="Separate SAM 3.1 Python interpreter")
     parser.add_argument("--sam31-merge-m", type=float, default=None,
@@ -141,10 +141,13 @@ def main(argv=None):
                                 help="Detector-only ablation; SAM normally enables targeted review")
     parser.set_defaults(targeted_review=None)
     args = parser.parse_args(argv)
+    if args.detector_backend == "sam31":
+        # Current experiments use SAM only; no implicit loading of historical YOLO.
+        args.current_vocabulary = True
+        if args.vocabulary_tier is None:
+            args.vocabulary_tier = "core"
     if args.targeted_review is True and not args.current_vocabulary:
         parser.error("--targeted-object-review requires --current-vocabulary")
-    if args.detector_backend == "sam31" and not args.current_vocabulary:
-        parser.error("SAM 3.1 requires --current-vocabulary")
     if args.detector_backend != "sam31" and (args.detector_weights or args.detector_python or args.sam31_merge_m is not None):
         parser.error("--detector-weights/--detector-python/--sam31-merge-m require --detector-backend sam31")
     if args.sam31_merge_m is not None and not (0 < args.sam31_merge_m < float("inf")):

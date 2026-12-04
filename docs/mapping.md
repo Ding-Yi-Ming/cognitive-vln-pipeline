@@ -112,7 +112,7 @@ RxR-CE [英文任务配置](https://github.com/jacobkrantz/VLN-CE/blob/master/ha
 
 ### SAM 3.1 物品层独立对照实验
 
-保留 YOLOE-26s 默认流程，仅在 `replay-objects --detector-backend sam31` 时使用 SAM 3.1 官方权重的 Ultralytics 文本概念分割接口。先申请 [Meta SAM 3.1 权重访问](https://huggingface.co/facebook/sam3.1)。无需重新探索场景。SAM 默认启用有限的 GPT 物品复核；纯检测对照可加 `--skip-targeted-object-review`，此时无需 GPT API。使用单独环境，保留原 YOLOE 版本和权重：
+当前物品层重放默认使用 SAM 3.1 官方权重的 Ultralytics 文本概念分割接口与 Core 37 类（无需显式指定后端或 current-vocabulary）。完整历史 map/rebuild-map 入口暂未迁移 SAM，本轮实验仅使用 replay-objects，不启动 YOLO；历史 YOLO 重放需显式选择 --detector-backend yoloe。先申请 [Meta SAM 3.1 权重访问](https://huggingface.co/facebook/sam3.1)。无需重新探索场景。SAM 默认启用有限的 GPT 物品复核；纯检测对照可加 `--skip-targeted-object-review`，此时无需 GPT API。使用单独环境，保留原 YOLOE 版本和权重：
 
 ```bash
 bash scripts/setup_env.sh sam31
@@ -136,7 +136,7 @@ done
 - 三维空间去重：先按现有 RGB-D 融合构建候选实体，然后对相同类别且 XYZ 欧氏距离 ≤ **0.40 米**的实体直接合并（包括同帧实体，不额外要求 3D 边界重叠或区域一致），默认可用 `--sam31-merge-m` 调整。按邻接连通分量合并，因此连续相邻实体可能形成跨度大于 0.40 米的簇。保留全部观测与来源 ID，重新计算中位位置和多视角证据，不将重复帧视为独立投票。没有有效 3D 位置的实体不参与距离合并。
 - 仅改变 SAM 对照流程，不改变 YOLOE 默认流程、原始采集、GPT 区域或几何图，不重新做 GPT 区域复核。原先 GPT 已确认的物品保留，做人工准确率对照时应区分存量已复核物品和新模型产生的物品。候选物体继续保留为低权重可检索证据，而非普通已确认路线地标。
 
-**轻量 GPT 复核与高层节点。** 根据此前单场景人工审计，SAM 优先复核 desk、sofa、cabinet、stool、curtain、mirror、bench、bathtub、toilet 等高风险类别，以及置信度 ≥0.50 但多视角证据仍为候选的核心物品。风险名单只用于排序，不作为禁止识别的规则。先完成 40 cm 空间合并再按实例复核；默认最多 4 次 GPT 请求，每次 12 个实体，每个实体最多 2 张真实视图（标注原始掩码轮廓并显示全图和局部裁剪）。配置位于 `targeted_object_review`。GPT 只可 confirmed/rejected/uncertain，不能新增、改类别、改坐标、改区域或拓扑；误识别从活动物品层移除并记入审计。没有 API 或超出预算的高风险核心物品暂保留为局部候选，不伪造确认。YOLO 重放的检测对照默认不启用 GPT，可加 `--targeted-object-review`；完整建图的原有 GPT 区域/几何审核保留，物品审核范围也缩小为优先候选。
+**轻量 GPT 复核与高层节点。** 根据此前单场景全量官方实例空间比对与人工图像审计，SAM 优先复核 13 类：desk、bench、sofa、bathtub、stool、curtain、mirror、cabinet、bed、coffee table、table、plant、toilet，以及置信度 ≥0.50 但多视角证据仍为候选的核心物品。风险名单只用于排序，不作为禁止识别的规则。先完成 40 cm 空间合并再按实例复核；默认最多 4 次 GPT 请求，每次 12 个实体，每个实体最多 2 张真实视图（标注原始掩码轮廓并显示全图和局部裁剪）。配置位于 `targeted_object_review`。GPT 只可 confirmed/rejected/uncertain，不能新增、改类别、改坐标、改区域或拓扑；误识别从活动物品层移除并记入审计。没有 API 或超出预算的高风险核心物品暂保留为局部候选，不伪造确认。YOLO 重放的检测对照默认不启用 GPT，可加 `--targeted-object-review`；完整建图的原有 GPT 区域/几何审核保留，物品审核范围也缩小为优先候选。
 
 核心 37 类词汇直接决定物品层高层地标资格：位置可靠、存在真实可达接近点、检测具备可靠多视角证据或 GPT 已确认，且不处于待复核高风险状态。每个合格地标最多一个高层接近点，允许多个地标共享已有节点；非核心物品保留局部接近点，不单独提升高层节点。区域代表点、几何关键点、跨区连接、楼梯连接和 1.25 m 图距离覆盖仍保留。当前固定词库重放自动启用此分层，即使旧冻结地图没有该协议。
 

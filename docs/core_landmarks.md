@@ -81,7 +81,7 @@ python scripts/rank_core_landmarks.py --output /tmp/core_landmark_rank.json
 
 core 和 detail 无交集，两者并集恰好等于原先 233 类，均通过官方词表白名单检查。
 在 `configs/main.json` 的 mapping 中设置 `detector_vocabulary_tier`；
-默认 full 以避免未经实验损失小物品覆盖。可在同一采集日志的 object-only replay 上使用：
+历史完整建图默认 full；当前 SAM-only 物品层重放默认 core，可显式指定 full 对照完整词表。在同一采集日志的 object-only replay 上使用：
 
 ```bash
 .sim/bin/python -m cognitive_vln.cli replay-objects \
@@ -96,4 +96,4 @@ replay 会保留基线中已 GPT 确认的实体；对照原始新检测日志�
 模式、核心/细节活跃类别及完整词库数量写入地图 source.object_prompt_reference_audit。
 暂不自动对每张图运行两次 YOLO，以免未经验证改变同帧去重、置信度及融合；
 先对照同场景 37/233 类的 precision、recall、定位实体数及推理耗时。
-区域由 GPT 负责，物体类别仍由 YOLO；无新增 GPT 调用、区域限制或融合变更。
+当前物品层由 SAM 识别，区域仍由 GPT 负责，物品复核仅调用有限次数 GPT；区域不作为类别的硬性约束。

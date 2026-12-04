@@ -19,7 +19,7 @@ def obj(category, tier="reliable", status="multi_view_detection", score=.75, ref
 
 def test_review_selection_prioritizes_risk_and_ambiguous_core():
     rows={"desk":obj("desk"),"sofa":obj("sofa"),
-          "good":obj("bed"),"chair":obj("chair","candidate","unconfirmed_detection",.55),
+          "good":obj("picture"),"chair":obj("chair","candidate","unconfirmed_detection",.55),
           "cup":obj("cup","candidate","unconfirmed_detection",.60),
           "old":obj("curtain",status="confirmed")}
     selected,reasons=review.review_candidates(rows,"sam31",review.DEFAULTS)
@@ -46,7 +46,7 @@ def test_validate_strict_entity_specific_visual_evidence():
 
 def test_actual_images_mock_review_changes_only_selected_entities(tmp_path):
     image=tmp_path/"actual.jpg"; Image.new("RGB",(120,120),"#778899").save(image)
-    entities={"desk":obj("desk"),"sofa":obj("sofa"),"curtain":obj("curtain"),"bed":obj("bed")}
+    entities={"desk":obj("desk"),"sofa":obj("sofa"),"curtain":obj("curtain"),"picture":obj("picture")}
     data={"source":{"scene":"test"},"semantic":{"entities":entities,"regions":{"r":{"category":"kitchen"}}},
           "frames":{"f":{"views":{"front":{"rgb":str(image)}}}}}
     cfg={"review":{"max_output_tokens":1000},"targeted_object_review":{"max_calls":1,"batch_size":3}}
@@ -64,7 +64,7 @@ def test_actual_images_mock_review_changes_only_selected_entities(tmp_path):
     assert entities["desk"]["category"]=="desk" and entities["desk"]["status"]=="confirmed"
     assert not entities["desk"]["requires_gpt_confirmation"]
     assert entities["curtain"]["status"]=="uncertain"
-    assert entities["bed"]["status"]=="multi_view_detection"
+    assert entities["picture"]["status"]=="multi_view_detection"
     assert data["semantic"]["regions"]=={"r":{"category":"kitchen"}}
     assert (tmp_path/"review"/"audit.json").is_file()
 
@@ -77,3 +77,16 @@ def test_missing_api_is_audited_without_fabricated_confirmation(tmp_path):
     assert audit["status"]=="unavailable" and not audit["updates"]
     assert entities["desk"]["status"]=="multi_view_detection"
     assert entities["desk"]["requires_gpt_confirmation"]
+
+def test_sam_review_risk_list_includes_new_audit_categories():
+    from cognitive_vln.v2.landmark_tiers import CORE_OBJECTS
+    assert set(review.RISK_CATEGORIES["sam31"]) == {
+        "desk", "bench", "sofa", "bathtub", "stool", "curtain", "mirror",
+        "cabinet", "bed", "coffee table", "table", "plant", "toilet",
+    }
+    assert set(review.RISK_CATEGORIES["sam31"]) <= set(CORE_OBJECTS)
+    rows = {c: obj(c, score=.95) for c in ("bed", "coffee table", "table", "plant", "picture")}
+    selected, reasons = review.review_candidates(rows, "sam31", review.DEFAULTS)
+    assert selected == ["bed", "coffee table", "table", "plant"]
+    assert all(rows[c]["requires_gpt_confirmation"] for c in selected)
+    assert "requires_gpt_confirmation" not in rows["picture"]

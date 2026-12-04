@@ -149,11 +149,13 @@ def test_only_sam_explicitly_bypasses_yolo_identity_lock(tmp_path):
 
 
 @pytest.mark.parametrize("skip_review", [True, False])
-def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path, skip_review):
+@pytest.mark.parametrize("tier", [None, "core", "full"])
+def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path, skip_review, tier):
     from unittest.mock import patch
     from cognitive_vln.io import read_json, write_json
-    from cognitive_vln.v2.object_vocabulary import CORE_OBJECTS
+    from cognitive_vln.v2.object_vocabulary import CORE_OBJECTS, BASE_OBJECTS
     from cognitive_vln.v3 import replay_objects as replay
+    expected = list(BASE_OBJECTS if tier == "full" else CORE_OBJECTS)
 
     capture, output = tmp_path / "capture", tmp_path / "replay"
     baseline, config = tmp_path / "baseline" / "map.json", tmp_path / "config.json"
@@ -207,12 +209,12 @@ def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path, skip
             replace.side_effect=replace_mock
         replay.main(["--map", str(baseline), "--capture", str(capture),
                      "--output", str(output), "--config", str(config),
-                     "--current-vocabulary", "--vocabulary-tier", "core",
-                     "--detector-backend", "sam31", "--detector-weights", str(weights)] +
+                     "--detector-weights", str(weights)] +
+                     ([] if tier is None else ["--current-vocabulary", "--vocabulary-tier", tier, "--detector-backend", "sam31"]) +
                      (["--skip-targeted-object-review"] if skip_review else []))
         assert worker_cls.call_args.args[1] == "sam31-detector"
         worker.call.assert_called_once()
-        assert worker.call.call_args.args[0]["classes"] == list(CORE_OBJECTS)
+        assert worker.call.call_args.args[0]["classes"] == expected
         assert world.detect.call_count == 1  # duplicate pose was skipped
         assert replace.call_args.args[-1] == "sam31"
         assert targeted.call_count == (0 if skip_review else 1)
@@ -223,7 +225,7 @@ def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path, skip
     assert result["source"]["object_resolution_replay"]["baseline_detector"] == original_detector
     assert result["source"]["object_resolution_replay"]["gpt_object_review"] == (not skip_review)
     assert read_json(output / "comparison.json")["processed_views"] == 1
-    assert read_json(output / "vocabulary.json") == list(CORE_OBJECTS)
+    assert read_json(output / "vocabulary.json") == expected
     assert read_json(output / "spatial-merge-audit.json")["radius_m"] == .40
     assert read_json(output / "comparison.json")["sam31_spatial_merge"]["removed_entities"] == 0
 
