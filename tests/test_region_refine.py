@@ -158,7 +158,7 @@ def test_actual_refinement_stage_and_connection_without_door(tmp_path):
     packet=decision_input(planner,None,nodes["a"]["position"],[0,0,1],[],
                           {"movements":[]},"Go to the bathroom.","compact","region_topology")
     assert packet["environment"]["region_network"]==[
-        {"from":"bedroom","to":"bathroom","connection":"verified passage"}]
+        {"from":"bedroom","to":"bathroom","connection":"verified passage","from_id":"r.part_01","to_id":"r.part_02"}]
     bad=deepcopy(refined); bad["semantic"]["relations"].clear()
     with pytest.raises(ValueError,match="physical crossing missing"):
         audit_region_connectivity(bad)

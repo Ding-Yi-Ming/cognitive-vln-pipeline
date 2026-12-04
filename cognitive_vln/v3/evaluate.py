@@ -222,6 +222,7 @@ def main(argv=None):
                                     **policy_protocol(args.navigation_policy),"map_compatibility":map_compatibility,
                                     "geometry_mode":data["settings"]["geometry_mode"],
                                     "region_refinement_protocol":data["source"].get("region_refinement_protocol"),
+                                    "region_naming_protocol":data["source"].get("region_naming_protocol"),
                                     "landmark_hierarchy_protocol":data["source"].get("landmark_hierarchy_protocol"),
                                     "local_object_activation_m":cfg["evidence"].get("local_object_activation_m",LOCAL_OBJECT_ACTIVATION_M)
                                         if args.navigation_policy=="map_only" and data["source"].get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL else None})

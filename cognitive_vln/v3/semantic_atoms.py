@@ -3,6 +3,7 @@ import re
 
 from ..v2.semantic import concepts
 
+REGION_NAMING_PROTOCOL = "atomic_region_names_v1"
 GENERIC = {"room", "area", "space"}
 ROOM_SYNONYMS = {"theatre room": "theater room",
                  "home cinema": "theater room", "home theater": "theater room",
@@ -25,7 +26,10 @@ def atom(value, max_words=5):
 def room_category(value):
     key = " ".join(value.strip().lower().split()) if isinstance(value, str) else ""
     key = ROOM_SYNONYMS.get(key, key)
-    if not atom(key, 4) or re.search(r"\b(?:with|containing|having|unknown|unclassified|unidentified|uncertain|unspecified)\b", key):
+    catch_all = re.search(r"\b(?:mixed(?:[- ](?:use|function|functional))?|multi[- ]?functional) (?:room|area|space|zone)\b", key)
+    descriptive = re.match(r"(?:small|large|tiny|huge|spacious|narrow|luxurious|cozy|decorated|furnished|carpeted|tiled|brightly lit|window[- ]side) ", key)
+    if not atom(key, 4) or "/" in key or catch_all or descriptive or re.search(
+            r"\b(?:with|containing|having|and|or|unknown|unclassified|unidentified|uncertain|unspecified)\b", key):
         raise ValueError("region category must be a short room type, or room/area with separate features")
     return key
 
@@ -42,8 +46,9 @@ def region_fields(category, features):
     features = room_features(features)
     if category in GENERIC and not features:
         raise ValueError("a room of uncertain purpose requires at least one observed visual feature")
-    label = category if category not in GENERIC else f"{category} with " + " and ".join(features)
-    return {"category": category, "features": features, "label": label}
+    # The label is the category alone, even when the room function is unknown.
+    # Distinguishing observations belong to features, never to a composed name.
+    return {"category": category, "features": features, "label": category}
 
 
 def region_search_text(region):
@@ -51,9 +56,9 @@ def region_search_text(region):
 
 
 def relevant_features(region, instruction):
-    # Generic room display names already contain these features.
     if region["category"] in GENERIC:
-        return []
+        # Preserve legacy comparison packets for old frozen composed labels.
+        return list(region.get("features", [])) if region.get("label")==region["category"] else []
     terms = concepts(instruction)
     return [v for v in region.get("features", []) if concepts(v) & terms]
 

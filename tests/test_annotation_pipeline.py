@@ -69,7 +69,7 @@ def test_atomic_region_review_and_dynamic_query(tmp_path):
     assert validate_review(review,auto,traces)==review
     result=build_geometry_evidence(auto,review,tmp_path,traces)
     region=result['semantic']['regions'][rid]
-    assert region['label']=='room with sofa and television'
+    assert region['label']=='room'
     assert region['category']=='room' and region['features']==['sofa','television']
     assert 'memories' not in result['semantic']
     assert result['geometry']['nodes']['a']['position']==old['geometry']['nodes']['a']['position']
@@ -91,8 +91,8 @@ def test_atomic_region_review_and_dynamic_query(tmp_path):
     point=result['geometry']['nodes']['a']['position'];forward=[1,0,0]
     option=planner.candidate(point,forward,'b',edge['path'],['a>b'],['a','b'],'known');option['id']='A'
     payload=decision_input(planner,'a',point,forward,[option],{'movements':[]},'Go to the TV room.','compact','topology')
-    assert payload['candidates'][0]['region']==['room with sofa and television']
-    assert 'region_features' not in payload['candidates'][0]  # already in fallback label
+    assert payload['candidates'][0]['region']==['room']
+    assert payload['candidates'][0]['region_features']=={rid:['sofa','television']}
     assert 'semantic_memory' not in payload['environment']
     assert planner.query_anchors()[1]
     # Category takes precedence over distinguishing attributes when known.
@@ -153,3 +153,36 @@ def test_review_prefers_high_quality_representative_frame():
         'entities':{'e':{'status':'multi_view_detection','evidence_refs':['f0:front','f1:front','f2:front'],'detections':[
             {'frame':f'f{i}:front','values':{'depth_supported_pixels':4,'confidence':conf,'mask_pixels':20}} for i,conf in enumerate([.8,.9,.1])]}}}}
     assert select_review_views(data,max_views=1)==['f1:front']
+
+def test_atomic_region_names_in_map_only_packet(tmp_path):
+    from cognitive_vln.v3.semantic_atoms import region_fields
+    from cognitive_vln.v3.map_only_retrieval import decision_input
+    from cognitive_vln.v3.map_only_policy import query_anchors
+    old,traces=fixture();auto=build_automatic_evidence(old,tmp_path,traces)
+    rid=next(iter(auto["semantic"]["regions"]))
+    for title in ("room with sofa", "mixed functional area", "mixed-use zone",
+                  "kitchen and dining room", "luxurious bedroom", "small bathroom"):
+        with pytest.raises(ValueError): region_fields(title,[])
+    for title in ("home office","walk-in closet","music studio","laundry room"):
+        assert region_fields(title,[])["label"]==title
+    assert region_fields("room",["sofa","television"])=={
+        "category":"room","label":"room","features":["sofa","television"]}
+    review={"scene":"test","region_updates":{rid:{"category":"room",
+        "features":["sofa","television"],"status":"uncertain","evidence_refs":["f0:front"]}},
+        "entity_updates":{},"new_entities":{},"relations":[],"revisit_requests":[]}
+    result=build_geometry_evidence(auto,review,tmp_path,traces)
+    cfg=read_json("configs/main.json");f=Floor.load(result["floor_maps"][0])
+    planner=Planner(result,[f],cfg,policy="map_only")
+    point=result["geometry"]["nodes"]["a"]["position"];edge=result["geometry"]["edges"]["a>b"]
+    opt=planner.candidate(point,[1,0,0],"b",edge["path"],["a>b"],["a","b"],"known");opt["id"]="A"
+    packet=decision_input(planner,"a",point,[1,0,0],[opt],{"movements":[]},
+                          "Go to the room with the television.","compact","region_topology")
+    assert packet["environment"]["region"]==["room"]
+    assert packet["environment"]["region_features"]=={rid:["sofa","television"]}
+    assert packet["candidates"][0]["region"]==["room"]
+    assert packet["candidates"][0]["region_ids"]==[rid]
+    assert rid in query_anchors(planner,"Go to the room with the television.")[0]
+    # A generic feature alone is not a fake object approach or a region query.
+    assert not query_anchors(planner,"Stand by the television.")[0]
+    # Different physical regions may share a single unmodified functional name.
+    assert region_fields("bedroom",["four-poster bed"])["label"]==region_fields("bedroom",["blue wallpaper"])["label"]

@@ -25,11 +25,20 @@ ANNOTATION CONTRACT — assign each fact to ONE appropriate layer:
    illustrative examples, NOT a fixed taxonomy or a whitelist. You may introduce other
    appropriate room or functional-area categories; never force a region into an example
    category. Do not merge separate rooms merely because they share a category;
-   do not split a room just because it contains several objects. Distinguish open-plan
+   do not split a room just because it contains several objects. Never use catch-all names
+   such as "mixed functional area" or "mixed-use zone" to hide several distinct places.
+   Distinguish open-plan
    kitchen and dining zones when actual geometry and imagery support the boundary.
-   For a known room type use the category alone by default. If its type is unclear,
-   use room/area/space plus 1–3 observed, truly distinguishing features. Never use
-   a long caption, relative position, neighboring room or guessed function as its name.
+   The region name is ALWAYS the shortest conventional functional category, not a
+   description. Do not append appearance, color, size, material, furnishings, decoration,
+   location, neighboring rooms or other modifiers. A multiword conventional type like
+   living room or home office is valid. For example use bedroom, not luxurious bedroom
+   with a four-poster bed; use bathroom, not small bathroom beside the entrance.
+   Put only useful observed distinctions in a separate features array (up to 3).
+   If the function is unclear, use just room/area/space as category with 1–3 observed
+   features in that separate array. Two distinct rooms may have exactly the same
+   category name; the program assigns unique region IDs. Do not invent labels or
+   infer function from a future navigation instruction.
 2. GEOMETRY AND CONNECTIONS: walls, floors, ceilings, doors/doorways, stairs, railings,
    glass partitions and other building structures describe boundaries or transitions.
    Region adjacency, safe paths and elevation connectors come from measured geometry;
@@ -57,9 +66,10 @@ For a bedroom with a bed and two different chairs, annotate bedroom, bed, chair;
 the two physical chairs retain distinct instance IDs after sensor association.
 Do not use "blue chair" and "wooden chair" as extra categories. If the actual
 difference matters, record observed color/material per instance.
-For an unknown-purpose room with a distinctive sofa and TV, use room with features
-["sofa", "television"], while the actual sofa and TV remain localized object instances.
-Do not repeat those features in the name of a known theater room.
+For an unknown-purpose room with a distinctive sofa and TV, use category "room",
+features ["sofa", "television"], while the actual sofa and TV remain localized object
+instances. The display name must remain exactly "room". For a known theater room,
+use category "theater room"; do not repeat its ordinary furniture in features.
 Use real frame/view evidence for every annotation. When uncertain, say so; never guess.
 The program computes coordinates, reachability and paths. You supply accurate semantics.
 """
@@ -248,7 +258,7 @@ based on actual visual evidence (e.g. theater room, bathroom, living room). Neve
 navigation instruction or official labels as evidence. If its purpose cannot be identified,
 use category "room", "area" or "space", status "uncertain", with one to three actually observed interior object
 or visual-feature noun phrases (e.g. ["sofa","television"], ["red wallpaper"]).
-The program creates the display name; do not output label or description. No position words,
+The program sets the display name equal to category, never appends features; do not output label or description. No position words,
 neighboring-room references or entrance directions in names/features. Do not guess function.
 For known types, omit redundant features; only add features that distinguish similar regions.
 OBJECT ANNOTATION AND VERIFICATION:

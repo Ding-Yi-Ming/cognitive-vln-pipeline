@@ -15,7 +15,7 @@ from ..v2.build import read_traces
 from .evaluate import validate_frozen_map
 from .map import Observations, rebuild_semantics, summarize
 from .review import map_image, save_jpeg
-from .semantic_atoms import GENERIC, region_fields
+from .semantic_atoms import GENERIC, region_fields, REGION_NAMING_PROTOCOL
 from .annotation import audit_region_connectivity, region_components
 
 PROTOCOL = "evidence_anchored_atomic_regions_v2"
@@ -50,16 +50,23 @@ area, or an open kitchen with an identifiable dining area, are examples of cases
 inspect, NOT assumptions that every such space must split. Treat all distinct spaces
 as separate places even if no door object was detected. A parent may have more than
 two parts. Keep one part only if the evidence supports one coherent place or is
-insufficient to establish a real boundary. Do not merely rename a heterogeneous basin.
+insufficient to establish a real boundary. Do not merely rename a heterogeneous basin. A catch-all name such as "mixed functional
+area" or "mixed-use zone" is not a room category and must never substitute for subdivision.
 For each parent propose one part (keep and relabel) or multiple parts (subdivide). For every part cite view refs from that parent, preferably multiple
 spatially distinct stations. Separate parts must have distinct station nodes; never
 assign different functions to the same station. For a split specify the observed
 boundary kind and cite supporting views. The program extends seeds over the parent's
 verified traversable cells only; it cannot add or remove geometry or move nodes, and
 will retain the parent if a connected partition cannot be verified.
-Use a short conventional noun phrase for category, optional up to three factual short
-interior features. If uncertain use room/area/space with actual distinguishing features.
-No descriptive sentences or relative positions in labels. Do not guess a room function.
+Use only the shortest conventional functional name for category (e.g. bedroom, living
+room, bathroom, kitchen, hallway, home office). These are examples, not a whitelist.
+Do not add appearance, size, color, material, decoration, furnishings, nearby rooms,
+or a combination of different room functions to the name. Put up to three truly
+distinguishing, observed facts in the separate features array. The program uses the
+category alone as the display name. If uncertain use category room/area/space and
+actual distinguishing features; NOT "room with sofa and television". Two distinct
+places may share exactly the same category; their region IDs distinguish them.
+Do not guess a room function.
 If the boundary or distinction is uncertain, keep one part. Never change objects,
 approach positions, physical edges or safety constraints. Output only structured JSON."""
 
@@ -306,12 +313,17 @@ def refine_regions(data, review, selected=None, index=None):
                                 nodes[n]["regions"] and regions[nodes[n]["regions"][0]].get("parent_region")==obj["region"]),None)
     visual={k:v for k,v in result["semantic"]["relations"].items() if v.get("status")=="gpt_visual_relation"}
     dropped=[k for k,v in visual.items() if retired & {v["subject"],v["object"]}]
+    for r in regions.values():
+        r["label"]=r["category"]
     rebuild_semantics(result,floors)
     result["semantic"]["relations"].update({k:v for k,v in visual.items() if k not in dropped})
     result["region_refinement"]={"protocol":PROTOCOL,"before_regions":before_count,
         "after_regions":len(regions),"parents":records,"retired_regions":sorted(retired),
         "ambiguous_visual_relations_removed":dropped,"selected_view_count":len(selected)}
     result["source"]["region_refinement_protocol"]=PROTOCOL
+    # A refined output is a new map. Preserve category, feature and observation
+    # facts while removing composed legacy labels, including retained parents.
+    result["source"]["region_naming_protocol"]=REGION_NAMING_PROTOCOL
     audit=result.get("semantic_observation_audit")
     if audit is not None:
         audit.update(feature_based_regions=sum(r["category"] in GENERIC and bool(r.get("features")) for r in regions.values()),

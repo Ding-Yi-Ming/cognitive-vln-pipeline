@@ -15,7 +15,7 @@ from ..v2.object_vocabulary import OBJECT_PROTOCOL, object_category
 from ..v2.geometry import Floor, edge_route, graph_distances
 from ..v2.semantic import route_points, decision_graph, refresh_dimensions, LANDMARK_HIERARCHY_PROTOCOL
 from ..v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL, elevation_summary
-from .semantic_atoms import region_fields, atom, GENERIC
+from .semantic_atoms import region_fields, atom, GENERIC, REGION_NAMING_PROTOCOL
 from .annotation import partition_regions, approach_nodes, approach_fact, bind_automatic_relations, audit_region_connectivity
 from ..v2.coverage import assert_connected_graph, pose_floor
 from ..v2.navigation import line_checked
@@ -263,6 +263,7 @@ def make_entity(eid, name, category, aliases, pos, refs, observer, status, sourc
 def build_automatic_evidence(old,capture,traces):
     """Generate geometry-derived region IDs and retain independent object instances."""
     result=deepcopy(old);result["schema_version"]=7
+    result["source"]["region_naming_protocol"]=REGION_NAMING_PROTOCOL
     if old["source"].get("object_vocabulary_protocol")==OBJECT_PROTOCOL:
         result["source"]["landmark_hierarchy_protocol"]=LANDMARK_HIERARCHY_PROTOCOL
     nodes=result["geometry"]["nodes"];floors=[Floor.load(r) for r in result["floor_maps"]]

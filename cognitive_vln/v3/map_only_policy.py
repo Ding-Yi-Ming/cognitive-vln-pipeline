@@ -4,6 +4,7 @@ import re
 from math import isfinite
 
 from .map_only_retrieval import keywords
+from .semantic_atoms import GENERIC, REGION_NAMING_PROTOCOL
 
 
 def shares_concept(text, label):
@@ -25,6 +26,12 @@ def query_anchors(self, instruction):
     """Find map facts referred to by the text for granularity and candidate coverage."""
     phrase = terminal_phrase(instruction)
     regions = {rid for rid, region in self.regions.items() if shares_concept(phrase, region["category"])}
+    # An unknown room with distinctive features can be retrieved as such;
+    # features are not object instances or proof of a specific room function.
+    atomic=getattr(self,"data",{}).get("source",{}).get("region_naming_protocol")==REGION_NAMING_PROTOCOL
+    if atomic and re.search(r"\b(?:room|area|space|zone)s?\b",phrase,re.I):
+        regions.update(rid for rid,r in self.regions.items() if r["category"] in GENERIC and
+                       any(shares_concept(phrase,f) for f in r.get("features",[])))
     objects = [(eid,entity) for eid,entity in self.entities.items()
                if shares_concept(phrase, " ".join([entity["name"], *entity["aliases"]])) and entity["targets"]]
     if getattr(self,"layered_landmarks",False):

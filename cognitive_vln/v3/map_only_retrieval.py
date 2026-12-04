@@ -8,6 +8,7 @@ import numpy as np
 from ..habitat import direction, signed_turn
 from ..pipeline.world import vector
 from ..v2.semantic import concepts
+from .semantic_atoms import GENERIC, REGION_NAMING_PROTOCOL, relevant_features
 
 
 IGNORED=set(("a an the and or of with next near to into in on go walk move head stop wait turn right left there "
@@ -123,11 +124,17 @@ def local_offset(point,forward,other):
             "left_m":round(float(np.dot(delta,left)),2)}
 
 
+def atomic_region_names(planner):
+    return planner.data.get("source",{}).get("region_naming_protocol")==REGION_NAMING_PROTOCOL
+
+
 def decision_input(planner,anchor,point,forward,candidates,history,instruction,mode,level):
     if mode not in {"full","compact"}:
         raise ValueError("unsupported evidence representation")
     compact=mode=="compact"
     terms=keywords(instruction)
+    atomic=atomic_region_names(planner)
+    included_regions=set()
     index=Counter((e["type"],e["label"]) for r in candidates for e in scoped_events(planner,r["evidence"]))
     all_options=[]
     for option in candidates:
@@ -149,6 +156,11 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
                        region=[planner.regions[r]["label"] for r in option["regions"]],
                        node_roles=dest.get("roles", []), at_destination=dest["targets"], events=events,
                        onward=option["onward"][:2] if compact else option["onward"])
+            if atomic:
+                row["region_ids"]=option["regions"]
+                included_regions.update(option["regions"])
+                included_regions.update(e["region"] for e in events if e.get("region") in planner.regions)
+                included_regions.update(e["region"] for e in row["onward"] if e.get("region") in planner.regions)
             hints=getattr(planner,"coarse_object_hints",{}).get(option["goal"])
             if hints:
                 row["coarse_target_hints"]=hints
@@ -173,6 +185,10 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
                              [row["nodes"][0],row["nodes"][-1]],
                              "regions":[planner.regions[r]["label"] for r in row["regions"]],
                              "events":events,"result":row["result"],"target":row["target"],"moved_m":row["moved_m"]})
+        if atomic:
+            live_history[-1]["region_ids"]=row["regions"]
+            included_regions.update(row["regions"])
+            included_regions.update(e["region"] for e in events if e.get("region") in planner.regions)
     now=environment(planner,anchor,point,forward,compact or level=="region_topology")
     now["decision_resolution"]=level
     if not any(o["kind"] in {"known","local"} for o in candidates):
@@ -203,6 +219,10 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
              **({"door":planner.entities[r["via"]]["name"]} if r["type"]=="connected_by_door" else
                 {"connection":"verified passage"})}
             for r in relevant or connections]
+        if atomic:
+            for row,relation in zip(now["region_network"],relevant or connections):
+                row.update(from_id=relation["subject"],to_id=relation["object"])
+                included_regions.update((relation["subject"],relation["object"]))
         if not relevant:
             now["region_network_scope"]="map context; connection from this position is unverified"
         if not network:
@@ -216,6 +236,27 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
             row["object_offset"]=local_offset(point,forward,planner.entities[row["id"]]["position"])
         for edge in network:
             edge["node_offset"]=local_offset(point,forward,planner.nodes[edge["node"]]["position"])
+    if atomic:
+        current=planner.nodes[anchor]["regions"] if anchor else []
+        now["region_ids"]=current
+        included_regions.update(current)
+        for row in network:
+            if row["node"] in planner.nodes:
+                row["region_ids"]=planner.nodes[row["node"]]["regions"]
+                included_regions.update(row["region_ids"])
+            included_regions.update(e["region"] for e in row.get("onward",[]) if e.get("region") in planner.regions)
+        # Keep observed distinctions separate from names and emit once per relevant
+        # physical region, even if many candidates refer to that region.
+        counts=Counter(r["category"] for r in planner.regions.values())
+        details={}
+        for rid in sorted(included_regions):
+            region=planner.regions[rid]
+            features=(region.get("features",[]) if counts[region["category"]]>1
+                      else relevant_features(region,instruction))
+            if features:
+                details[rid]=features
+        if details:
+            now["region_features"]=details
     return {"instruction":instruction,"environment":now,
             "history":live_history,"local_topology":network,
             "candidates":all_options}
