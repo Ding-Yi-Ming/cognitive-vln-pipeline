@@ -1,0 +1,5 @@
+# Separate experiment environment; do not upgrade requirements-model.txt.
+ultralytics==8.4.226
+huggingface-hub==1.5.0
+# SAM3 text prompts need the Ultralytics CLIP tokenizer.
+clip @ git+https://github.com/ultralytics/CLIP.git@7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40

@@ -110,3 +110,26 @@ RxR-CE [英文任务配置](https://github.com/jacobkrantz/VLN-CE/blob/master/ha
 `rebuild-map --capture <old>/capture --output <new>` 使用已完成采集数据与原几何配置重新构建及复核，避免改变采集轨迹。旧冻结地图保留用于对照，默认 evaluated map_only 策略和可选 extended 的旧 PF 权重保持不变。
 
 
+### SAM 3.1 物品层独立对照实验
+
+保留 YOLOE-26s 默认流程，仅在 `replay-objects --detector-backend sam31` 时使用 SAM 3.1 官方权重的 Ultralytics 文本概念分割接口。先申请 [Meta SAM 3.1 权重访问](https://huggingface.co/facebook/sam3.1)。无需 GPT API、无需重新探索场景。使用单独环境，保留原 YOLOE 版本和权重：
+
+```bash
+bash scripts/setup_env.sh sam31
+.sam31/bin/hf auth login
+bash scripts/download_models.sh --sam31-only
+
+# 指向上一轮 YOLOE 重跑的同一原始冻结地图和同一 capture。
+BASE_MAP=/path/to/frozen/map.json
+CAPTURE=/path/to/original/capture
+for TIER in core full; do
+  .sim/bin/python -m cognitive_vln.cli replay-objects \
+    --map "$BASE_MAP" --capture "$CAPTURE" --config configs/main.json \
+    --current-vocabulary --vocabulary-tier "$TIER" --detector-backend sam31 \
+    --output "artifacts/sam31-replay/$TIER"
+done
+```
+
+使用同一 648 原生 RGB 渲染（由配置决定）、同一采集位姿与深度、同一核心 34 / 完整 233 个固定物品提示词及现有三维融合；SAM 网络输入独立为 1008、FP16，每张图像只缓存一次视觉特征，8 个词一批，初始阈值 0.20。不同模型的分数不具有同等校准含义。不同提示词产生的掩码 IoU ≥ 0.90 时，将其作为同一帧的近重复候选保留最高分标签，记录其他类别；不按 bbox 重叠或同类别合并不同实体。每图最多 45 个保留实例（与 YOLOE 相同上限），被抑制和超限提案可审计。使用现有 RGB-D 世界坐标融合而非视频跟踪，不改变原始采集、GPT 区域或几何图，不新增 GPT 物品复核。原先 GPT 已确认的物品保留，做人工准确率对照时应区分存量已复核物品和新模型产生的物品。
+
+输出 `detections.jsonl`、`objects-3d.json`、`vocabulary.json`、`comparison.json`、`map.json` 及模型日志。记录权重 SHA256、模型版本、实际词表、输入大小、抑制和超限数量。比较时报告正确/错误/无法判断、漏检和重复实例，不能以置信度或检测数代替人工准确率。第一次建议单跑 core 后再决定是否测试 full。

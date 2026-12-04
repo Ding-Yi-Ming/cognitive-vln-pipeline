@@ -165,6 +165,9 @@ def main():
                 worker = TextEncoder(model)
             elif mode == "detector":
                 worker = Detector(model)
+            elif mode == "sam31-detector":
+                from .sam31_detector import SAM31Detector
+                worker = SAM31Detector(model)
             else:
                 raise ValueError(f"unsupported model worker mode: {mode}")
             print(json.dumps({"ready": True, "meta": worker.meta}), file=protocol, flush=True)
