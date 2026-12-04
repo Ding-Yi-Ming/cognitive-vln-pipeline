@@ -25,8 +25,11 @@ is compact, accurate atomic places that make future language-guided waypoint sel
 not detailed captions or more labels. A kitchen region already expresses its room identity:
 do not encode its walls, floor materials, carpet, door or surrounding room as separate region
 names. Use physical connections for structure and independent objects for landmarks.
-Each distinct room/functional zone should have one short conventional category supported by
-actual views; preserve different physical rooms even when their category is identical.
+Each distinct room/functional zone should have one short, meaningful category that you
+choose freely from an open vocabulary based on actual views. The examples below are
+illustrative and non-exhaustive, not a fixed taxonomy. Introduce other appropriate
+categories whenever the evidence supports them; never force a region into an example
+category. Preserve different physical rooms even when their category is identical.
 The existing geometric basins are proposals, not room identities. Each atomic region is a
 spatially coherent room or explicitly distinguishable functional area, not one object or
 one camera viewpoint. Distinguish bedrooms, bathrooms, kitchens, dining areas, halls,

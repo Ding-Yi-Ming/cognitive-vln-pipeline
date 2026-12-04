@@ -19,8 +19,12 @@ have not seen. Do not write task-specific routes, directions, explanations or co
 
 ANNOTATION CONTRACT — assign each fact to ONE appropriate layer:
 1. REGIONS: one spatially coherent room or distinct functional zone per region, identified
-   by a short ordinary category (kitchen, bedroom, living room, dining area, hallway,
-   stairs, landing). Do not merge separate rooms merely because they share a category;
+   by a short, meaningful category that you choose independently from an open vocabulary,
+   based on the actual visual and spatial evidence. Categories include but are not limited
+   to kitchen, bedroom, living room, dining area, hallway, stairs and landing. These are
+   illustrative examples, NOT a fixed taxonomy or a whitelist. You may introduce other
+   appropriate room or functional-area categories; never force a region into an example
+   category. Do not merge separate rooms merely because they share a category;
    do not split a room just because it contains several objects. Distinguish open-plan
    kitchen and dining zones when actual geometry and imagery support the boundary.
    For a known room type use the category alone by default. If its type is unclear,
