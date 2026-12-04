@@ -95,11 +95,13 @@ Habitat adjusts actual Y during forward motion; never output a climb action or
 a target height. Do not annotate ordinary stair risers as water/drop hazards.
 The controller rechecks the next tread after each step and records actual XYZ.
 Treat black RGB with invalid depth as missing observations, not walls, objects or
-walkable floor. Dark RGB with valid depth is usable. The program also checks
-calibrated downward rays from distinct sensor positions against measured ground:
-a corroborated interruption at the support edge becomes a blocked navigation
-boundary (not a known wall). Trust this measured boundary; real continuous ground
-or a supported tread can reopen it. Do not try to enter it to test it.
+walkable floor. Dark RGB with valid depth is usable. The program directly projects
+the visible interface of valid ground and a coherent missing-depth patch into a
+blocked ground-support boundary, even from one view. It uses distinct sensor
+positions for unanchored missing rays. Missing walls, ceilings or distant imagery
+are not ground borders. Trust the measured ground boundary; actual continuous
+ground, a supported tread or walked evidence takes precedence. Do not enter it
+to test it or close a real doorway merely because its distant view is black.
 Do not spend task actions trying to reconstruct unavailable surfaces. The program
 retains valid range/ground/motion evidence even when part of an image is missing.
 Suspended frontier IDs repeatedly produced no local evidence and are intentionally
@@ -266,7 +268,7 @@ unobserved: do not annotate the black patch or request a physical revisit just
 to fill such a sensor dropout. Use other supplied views for semantic details;
 request revisits only for concrete, observed physical inconsistencies affecting
 the verified map. Leave unsupported objects and relations unconfirmed.
-Dark cells are blocked, including corroborated ground-support boundaries (not necessarily physical walls);
+Dark cells are blocked, including directly observed or corroborated ground-support boundaries (not necessarily physical walls);
 only green geometry is confirmed traversable. Gray is not confirmed traversable.
 Do not label blocked or unknown cells as walkable regions or object approach points. Do not
 merge regions merely because they overlap in XZ or share a category. Label recognizable

@@ -39,13 +39,21 @@ def add_view(fusion, foot, **kwargs):
     fusion.observe(plane_depth(c,**kwargs),c,foot)
 
 
-def test_repeat_same_pose_does_not_confirm_but_distinct_ground_views_do():
+def test_visible_contour_marks_boundary_on_first_view_and_repeat_does_not_fake_more_evidence():
     f=Fusion(.1,.1,0,5)
     a,b=[0,0,.1],[.22,0,.1]
-    for _ in range(5):
+    add_view(f,a)
+    first=f.finalize()[0]
+    # The image contour is a directly observed interface, not a retry count.
+    assert all(first.support_boundary[first.index([x,0,-.65])]
+               for x in np.arange(-.45,.5,.1))
+    assert not f.floors[0]["missing_ground"].confirmed
+    for _ in range(4):
         add_view(f,a)
-    assert not f.finalize()[0].support_boundary.any()
+    assert np.array_equal(f.finalize()[0].support_boundary,first.support_boundary)
+    assert not f.floors[0]["missing_ground"].confirmed
     add_view(f,b)
+    assert f.floors[0]["missing_ground"].confirmed
     layer=f.finalize()[0]
     gap=layer.index([.05,0,-.65]);floor=layer.index([.05,0,-.55])
     assert layer.support_boundary[gap] and layer.blocked[gap]
@@ -90,6 +98,21 @@ def test_black_above_floor_and_no_positive_ground_do_not_make_walls():
         g.visit(foot);g.observe(np.zeros((128,128)),camera(foot),foot)
     # Without measured ground, repeated darkness alone is not a boundary.
     assert not g.finalize()[0].support_boundary.any()
+
+
+def test_dropout_contour_requires_real_ground_anchor_and_coherent_patch():
+    f=Fusion(.1,.1,0,5)
+    c=camera([0,0,0]); f.visit([0,0,0])
+    depth=plane_depth(c,end_z=-10.)
+    depth[60,60]=0  # isolated invalid pixel on a continuous surface
+    f.observe(depth,c,[0,0,0])
+    assert not f.finalize()[0].support_boundary.any()
+    # A hole in a distant vertical surface is not a ground-edge contour.
+    c=camera([0,0,0],height=1.25,pitch=0.)
+    d=np.ones((128,128))*.4;d[:,:60]=0
+    f=Fusion(.1,.1,0,5);f.visit([0,0,0]);f.observe(d,c,[0,0,0])
+    assert not f.floors[0]["missing_ground"].contour
+    assert not f.finalize()[0].support_boundary.any()
 
 
 def test_measured_deep_returns_mark_edge_not_just_far_lower_endpoint():

@@ -3,17 +3,25 @@
 A no-return ray has no obstacle endpoint. Only steep downward rays through
 the expected ground plane near a measured floor are useful for a conservative
 traversability limit. Two distinct sensor origins must corroborate the same
-cell; real floor or a reachable tread always takes precedence. This is
+cell for interior no-return evidence. A visible contour between a measured
+ground return and a coherent missing-depth patch provides direct evidence
+in one observation, projected onto the missing side of the ground edge.
+Real floor or a reachable tread always takes precedence. This is
 replayed from metric observations, not RGB darkness, frontier retry counts,
 or reference navigation data.
 """
+from collections import defaultdict
+
 import numpy as np
-from scipy.ndimage import binary_erosion
+from scipy.ndimage import binary_dilation, binary_erosion, distance_transform_edt
 
 from ..habitat import camera_points
 
 
 MAX_GROUND_PROBE_M = 2.5
+# A measured edge is a stronger range anchor than an unbounded no-hit ray.
+MAX_CONTOUR_RANGE_M = 5.
+CONTOUR_WIDTH_M = .30
 MIN_VIEW_SEPARATION_M = .15
 GROUND_HEIGHT_AGREEMENT_M = .10
 
@@ -24,6 +32,66 @@ class MissingGroundEvidence:
         self.max_depth = max_depth
         self.first = {}
         self.confirmed = {}
+        self.contour = defaultdict(set)
+        self.ground_anchors = defaultdict(set)
+
+    def _observe_contour(self, depth, camera, foot, missing, core):
+        """Project the visible ground/no-return interface, not a guessed wall.
+
+        The nearest *actual* finite return must be ground at the local foot
+        height. Intersect adjacent missing rays at that measured height; keep
+        only a short metric strip next to the actual ground sample. This
+        follows the image contour at sensor resolution even on the first view.
+        Missing sky, texture-only darkness, clipping, and occlusion by a wall
+        cannot provide that positive ground anchor.
+        """
+        origin = np.asarray(camera["position"], dtype=float)
+        if origin[1] <= float(foot[1]) + .05:
+            return
+        valid = np.isfinite(depth) & (depth > .10) & (depth < self.max_depth)
+        if not valid.any():
+            return
+        coherent = missing & binary_dilation(core, structure=np.ones((3,3),bool), iterations=2)
+        v, u = np.nonzero(coherent)
+        if not len(u):
+            return
+        # The closest real endpoint in image space locates the visible edge.
+        # A non-ground endpoint must not be silently skipped to a farther
+        # ground pixel (that would project through an occluding object).
+        nearest = distance_transform_edt(~valid, return_distances=False, return_indices=True)
+        pv, pu = nearest[:, v, u]
+        anchor = camera_points(pu, pv, depth[pv, pu], camera)
+        ground = np.abs(anchor[:,1] - float(foot[1])) <= .105
+        if not ground.any():
+            return
+        anchor, u, v = anchor[ground], u[ground], v[ground]
+        rays = camera_points(u, v, np.ones(len(u)), camera) - origin
+        down = rays[:,1] < -.12*np.linalg.norm(rays,axis=1)
+        if not down.any():
+            return
+        rays, anchor = rays[down], anchor[down]
+        t = (anchor[:,1] - origin[1])/rays[:,1]
+        projected = origin + rays*t[:,None]
+        separation = np.linalg.norm(projected[:,[0,2]]-anchor[:,[0,2]],axis=1)
+        distance = np.linalg.norm(projected-origin,axis=1)
+        # Never extend a line across an unobserved opening. Each accepted
+        # cell itself has no-return pixels and a nearby measured ground edge.
+        keep = (t>.10)&(distance<min(self.max_depth,MAX_CONTOUR_RANGE_M))&(separation<=CONTOUR_WIDTH_M)
+        if not keep.any():
+            return
+        projected, anchor = projected[keep], anchor[keep]
+        # Keep the measured side explicitly: it may have fallen between the
+        # ordinary subsampled RGB-D integration rays. A valid floor return
+        # always overrides a no-return projection in that same height/cell.
+        anchor_keys = np.unique(np.column_stack((np.floor(anchor[:,[0,2]]/self.cell),
+                                                 np.rint(anchor[:,1]/.05))).astype(int),axis=0)
+        for x,z,h in anchor_keys:
+            self.ground_anchors[(x,z)].add(float(h)*.05)
+        keys = np.column_stack((np.floor(projected[:,[0,2]]/self.cell),
+                                np.rint(projected[:,1]/.05))).astype(int)
+        keys, counts = np.unique(keys,axis=0,return_counts=True)
+        for x,z,h in keys[counts>=2]:
+            self.contour[(x,z)].add(float(h)*.05)
 
     def _record(self, projected, origin, ground_y):
         if not len(projected):
@@ -64,7 +132,11 @@ class MissingGroundEvidence:
         missing = np.isfinite(depth) & (depth == 0)
         if not missing.any():
             return
-        v, u = np.nonzero(binary_erosion(missing, structure=np.ones((3,3),bool)))
+        core = binary_erosion(missing, structure=np.ones((3,3),bool))
+        if not core.any():
+            return
+        self._observe_contour(depth,camera,foot,missing,core)
+        v, u = np.nonzero(core)
         if not len(u):
             return
         origin = np.asarray(camera["position"], dtype=float)
@@ -101,9 +173,9 @@ class MissingGroundEvidence:
         floor, observed traversable stair/tread, or actual walked trajectory.
         """
         result = np.zeros_like(walk)
-        if distances is None or not self.confirmed:
+        if distances is None or not (self.confirmed or self.contour):
             return result
-        for key, y in self.confirmed.items():
+        for key in self.confirmed.keys() | self.contour.keys():
             i = tuple(np.asarray(key) - offset)
             if not (0 <= i[0] < result.shape[0] and 0 <= i[1] < result.shape[1]):
                 continue
@@ -111,8 +183,16 @@ class MissingGroundEvidence:
                 continue
             # Only the measured support limit is a navigation boundary.
             # The remainder of the missing patch is unobserved, not occupied.
-            if distances[i]*self.cell > .30 + 1e-8 or abs(heights[i]-y) > .15:
+            if distances[i]*self.cell > CONTOUR_WIDTH_M + 1e-8:
                 continue
+            candidates = set(self.contour.get(key, ()))
+            if key in self.confirmed:
+                candidates.add(self.confirmed[key])
+            candidates = [y for y in candidates if abs(heights[i]-y)<=.15
+                          and not any(abs(y-h)<=.10 for h in self.ground_anchors.get(key,()))]
+            if not candidates:
+                continue
+            y = min(candidates,key=lambda h:abs(heights[i]-h))
             x,z=(np.asarray(key)+.5)*self.cell
             if elevation.supports([x,y,z],y):
                 continue

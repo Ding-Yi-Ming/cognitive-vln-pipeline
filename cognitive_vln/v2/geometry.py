@@ -231,7 +231,8 @@ class Fusion:
             for key,value in floor["walk_points"].items():
                 heights[tuple(np.asarray(key)-offset)]=value[1][1]
             measured_support=support & (ground>0)
-            if floor["missing_ground"].confirmed and measured_support.any():
+            missing_ground=floor["missing_ground"]
+            if (missing_ground.confirmed or missing_ground.contour) and measured_support.any():
                 ground_distance,ground_nearest=distance_transform_edt(~measured_support,return_indices=True)
                 ground_height=heights[tuple(ground_nearest)]
             else:
