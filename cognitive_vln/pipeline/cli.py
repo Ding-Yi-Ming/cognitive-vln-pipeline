@@ -7,7 +7,7 @@ import sys
 from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
-from ..io import digest, file_digest, read_json, write_json
+from ..io import digest, file_digest, read_json, relpath, write_json
 from ..scene_assets import resolve_scene_assets
 from .navigation import Task
 
