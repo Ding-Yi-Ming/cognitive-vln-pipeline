@@ -245,13 +245,14 @@ def boundary_panel(row, data, width):
     height = 26 + len(floors)*(size+24) + 24*len(choices)
     panel = Image.new("RGB", (width, height), "#202020")
     draw = ImageDraw.Draw(panel)
-    draw.text((4,4), "Local XZ map: red cross = physical object; gray = occupied; black = unknown", fill="white")
+    draw.text((4,4), "Local XZ: red cross=object; bright color=nav; dark tint=physical; outline=seam", fill="white")
     p = row["position"]
-    scale = size/3.0
+    span=max(3.0,2*(max((c.get("navigation_distance_m",c["distance_m"]) for c in choices),default=0.)+.3))
+    scale = size/span
     for j,fid in enumerate(floors):
         f = maps[fid]
         top = 26 + j*(size+24)
-        draw.text((4,top), f"Floor {fid} | 3m x 3m | +X right, +Z down", fill="white")
+        draw.text((4,top), f"Floor {fid} | {span:.1f}m x {span:.1f}m | +X right, +Z down", fill="white")
         tile = Image.new("RGB", (size,size), "#111111")
         td = ImageDraw.Draw(tile)
         cell = f["cell_m"]
@@ -270,8 +271,16 @@ def boundary_panel(row, data, width):
         paint(f.get("occupied",[]), "#777777")
         for c in enriched:
             if c["floor"] == fid:
-                paint(regions[c["region"]]["cells"],c["map_color"])
-                td.rectangle(rect(c["cell"]),outline="white",width=2)
+                r=regions[c["region"]]
+                # Light color = navigation; dark matching tint = owned non-nav.
+                tint=tuple(int(int(c["map_color"][k:k+2],16)*.55) for k in (1,3,5))
+                paint(r.get("physical_cells",r["cells"]),tint)
+                paint(r["cells"],c["map_color"])
+                for boundary in r.get("physical_boundary_cells",[]):
+                    a,b,ex,ey=rect(boundary)
+                    if ex>=0 and ey>=0 and a<size and b<size:
+                        td.rectangle((a,b,ex,ey),outline=c["map_color"])
+                td.rectangle(rect(c.get("navigation_cell",c["cell"])),outline="white",width=2)
         # The object location is independent of the selected camera views.
         mid = size//2
         td.line((mid-8,mid,mid+8,mid),fill="#ff3333",width=3)
@@ -280,7 +289,7 @@ def boundary_panel(row, data, width):
     y = 26 + len(floors)*(size+24)
     for i,c in enumerate(enriched):
         draw.rectangle((4,y+24*i+3,16,y+24*i+15), fill=c["map_color"])
-        draw.text((22,y+24*i+3), f'{c["region"]} | {c["category"]} | {c["distance_m"]:.3f}m | floor {c["floor"]}',fill="white")
+        draw.text((22,y+24*i+3), f'{c["region"]} | {c["category"]} | nav {c.get("navigation_distance_m",c["distance_m"]):.3f}m | floor {c["floor"]}',fill="white")
     return panel, enriched
 
 

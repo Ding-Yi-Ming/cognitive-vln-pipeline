@@ -60,7 +60,9 @@ claimed by different leaves, even when cameras look in different directions.
 A view looking through a doorway is not evidence that the camera is in the room
 beyond. Spatially distribute seeds throughout each actual region. A parent also
 cites views from inside its descendant regions. The program assigns all observed
-free cells to competing leaf seeds by shortest verified geodesic distance, and
+traversable cells to competing leaf seeds by shortest verified geodesic distance.
+It separately completes the known physical room footprint, including occupied
+furniture surfaces and non-traversable cells, without making them navigable, and
 checks that each leaf and each parent union are internally connected. It will
 reject wrong or conflicting seeds and ask for corrections. No polygons, invented
 coordinates, synthetic node IDs or invented doors. Do not invent a region with
