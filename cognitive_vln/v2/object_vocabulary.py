@@ -819,4 +819,10 @@ def sam31_mapping_detections(response, permitted):
     overflow = response.get("max_detections_excluded", [])
     raw = {**response, "detections": [*response.get("detections", []),
            *[{**row, "from_detection_cap": True} for row in overflow]]}
+    if response.get("class_agnostic") is True:
+        from ..sam31_detector import UNLABELED
+        if any(r.get("category") != UNLABELED for r in raw["detections"]):
+            raise ValueError("automatic SAM returned a semantic category")
+        return raw, []
     return filter_detections(raw, permitted)
+

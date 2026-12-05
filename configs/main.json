@@ -29,6 +29,7 @@
     "node_spacing_m": 0.85,
     "max_background_fraction": 0.6,
     "min_depth_fraction": 0.15,
+    "sam31_mode": "automatic",
     "detector_weights": "models/sam3.1_multiplex.pt",
     "detector_python": ".sam31/bin/python",
     "detector_expand_observed_cues": false,
@@ -164,6 +165,17 @@
     "extra_views_per_group": 4,
     "image_resolution": 768
   },
+  "instance_labeling": {
+    "model": "Qwen3.8-27B",
+    "model_python": ".model/bin/python",
+    "model_root": "models",
+    "batch_size": 4,
+    "views_per_instance": 3,
+    "context_resolution": 384,
+    "crop_resolution": 512,
+    "max_new_tokens": 1024,
+    "timeout_s": 900
+  },
   "targeted_object_review": {
     "max_calls": 12,
     "navigation_focused": true,
@@ -201,3 +213,4 @@
     "instance_merge_m": 0.15
   }
 }
+

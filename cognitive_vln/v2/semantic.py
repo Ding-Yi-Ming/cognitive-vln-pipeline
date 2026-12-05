@@ -99,6 +99,10 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True, atomic_object
             row["detector_evidence"] = obj["detector_evidence"]
         if "merged_entity_ids" in obj:
             row["merged_entity_ids"] = obj["merged_entity_ids"]
+        if "vlm_annotation" in obj:
+            row["vlm_annotation"] = obj["vlm_annotation"]
+            row["mask_geometry_evidence"] = obj.get("mask_geometry_evidence", {})
+            row["review_evidence"] = obj["vlm_annotation"]["evidence_refs"]
         entities[eid] = row
         for ref in row["evidence_refs"]:
             view_to_entities[ref].append(eid)
@@ -186,6 +190,9 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True, atomic_object
     # Uncertainty is metadata; it is not permission to invent a navigable target.
     for obj in entities.values():
         observations=len(set(obj["evidence_refs"]))
+        if obj.get("vlm_annotation", {}).get("status") == "confirmed":
+            obj["semantic_status"] = "confirmed"
+            continue
         obj["semantic_status"]=("gpt_visual_cue_unconfirmed" if obj["source"].startswith("codex") else
             detector_status(obj["detector_evidence"]) if "detector_evidence" in obj else
             "multi_view_detection" if observations>=2 and obj["position"] is not None else "unconfirmed_detection")
@@ -558,4 +565,5 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
     return {"nodes":sorted(important),"edges":high_edges,
             "base_nodes":sorted(base_nodes),"object_nodes":sorted(object_nodes),
             "anchor_policy":SPARSE_DECISION_ANCHOR_POLICY}
+
 

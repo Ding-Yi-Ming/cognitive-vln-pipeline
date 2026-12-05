@@ -131,6 +131,12 @@ def main():
                 worker = Qwen(model)
             elif mode == "text-embed":
                 worker = TextEncoder(model)
+            elif mode == "sam31-auto":
+                from .sam31_detector import SAM31AutomaticDetector
+                worker = SAM31AutomaticDetector(model)
+            elif mode == "instance-label":
+                from .instance_label_worker import InstanceLabelWorker
+                worker = InstanceLabelWorker(model)
             elif mode == "sam31-detector":
                 from .sam31_detector import SAM31Detector
                 worker = SAM31Detector(model)
@@ -151,3 +157,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

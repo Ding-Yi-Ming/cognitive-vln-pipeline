@@ -5,6 +5,7 @@ from math import isfinite
 import numpy as np
 from scipy.spatial import cKDTree
 
+from ..sam31_detector import UNLABELED
 from .object_fusion import LARGE_OBJECTS, summarize_observations
 from .surface_voxels import profile, repeated_surface_match, overlap
 
@@ -106,7 +107,7 @@ def consolidate_spatial_entities(entities, policy, radius_m=SAM31_SPATIAL_MERGE_
     clusters, blocked, extent_edges, surface_edges = [], [], [], []
     missing_surface = 0
     for (label, source), rows in sorted(groups.items()):
-        large = label in LARGE_OBJECTS and source == "sam31_rgbd"
+        large = label in LARGE_OBJECTS | {UNLABELED} and source == "sam31_rgbd"
         measured = [profile(entities[eid].get("attributes", []), label) for eid, _ in rows] if large else []
         if large:
             missing_surface += sum(not pr[0] for pr in measured)
@@ -222,3 +223,4 @@ def consolidate_spatial_entities(entities, policy, radius_m=SAM31_SPATIAL_MERGE_
             "continuous_furniture_edges": surface_edges,
             "continuous_furniture_merge_count": len(surface_edges),
             "ambiguous_sofa_edges": [], "ambiguous_sofa_merge_count": 0}
+

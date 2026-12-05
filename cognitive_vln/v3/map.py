@@ -570,6 +570,9 @@ def build_automatic_evidence(old,capture,traces, *, region_mode="physical"):
             row["detector_evidence"]=obj["detector_evidence"]
         if "merged_entity_ids" in obj:
             row["merged_entity_ids"]=obj["merged_entity_ids"]
+        for key in ("vlm_annotation", "review_evidence", "mask_geometry_evidence"):
+            if key in obj:
+                row[key] = deepcopy(obj[key])
         row["instance_observations"]=len(set(row["evidence_refs"]))
         row["representative_views"]=representative_refs(row)
         entities[eid]=row
@@ -790,3 +793,4 @@ def main(argv=None):
     write_json(dest/"approach_revisit_requests.json",result.get("approach_revisit_requests",[]))
     write_json(dest/"map.json",result)
     write_json(dest/"construction.json",summarize(result))
+

@@ -10,6 +10,7 @@ from PIL import Image, ImageDraw
 
 from ..habitat import camera_points, direction, signed_turn
 from ..io import file_digest, read_json, relpath, write_json
+from ..sam31_detector import UNLABELED
 from .object_fusion import LARGE_OBJECTS, evidence_policy, geometry_match, summarize_observations, supported
 from .surface_voxels import FIELD as SURFACE_FIELD, VOXEL_CATEGORIES, encode_surface, observed_voxels, strong_surface_match
 
@@ -288,6 +289,11 @@ class World:
                         if other is None:
                             other = row["position"]
                         same_label = previous.get("category", row["category"]) == category
+                        if category == UNLABELED:
+                            # No category equality shortcut for unnamed masks.
+                            if not strong_surface_match(observed_voxels(current), observed_voxels(previous)):
+                                continue
+                            same_label = False
                         if source == "sam31_rgbd" and (category in LARGE_OBJECTS or
                                 row["category"] in LARGE_OBJECTS or previous.get("category") in LARGE_OBJECTS):
                             # Never irreversibly associate large furniture by a
@@ -459,7 +465,7 @@ class World:
                 valid &= np.abs(values - median) < max(.25, .17 * median)
                 if (valid.sum() < self.object_policy["min_depth_pixels"]
                         or valid.sum() / max(1, len(u)) < self.object_policy["min_depth_fraction"]):
-                    partial_rescue = (item["category"].lower() in LARGE_OBJECTS
+                    partial_rescue = (item["category"].lower() in LARGE_OBJECTS | {UNLABELED}
                                       and valid.sum() >= self.object_policy["min_depth_pixels"]
                                       and _continuous_partial_surface(depth, v, u, valid, far, len(u)))
                     if not partial_rescue:
@@ -477,7 +483,7 @@ class World:
                     support = camera_points(u[valid], v[valid], values[valid], camera)
                     center = np.median(support, axis=0).tolist()
                     bounds = np.quantile(support, [.05,.95], axis=0).tolist()
-                    if source == "sam31_rgbd" and not self.legacy_fusion and item["category"].lower() in VOXEL_CATEGORIES:
+                    if source == "sam31_rgbd" and not self.legacy_fusion and item["category"].lower() in VOXEL_CATEGORIES | {UNLABELED}:
                         surface = encode_surface(support)
             # Fail closed for mapping: no unlocalized entities from SAM masks.
             if filter_range and center is None:
@@ -694,3 +700,4 @@ def validate(data):
                     or not position(event["reference_tangent_xyz"])):
                 raise ValueError("invalid event range, order or entity")
             previous = event["s_m"]
+

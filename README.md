@@ -152,3 +152,40 @@ extended 策略按真实执行记录维护近期历史和有界采样的早期�
 - 原有 `teacher_calls.jsonl`、`mapping_timings.json`、`construction.json` 等继续保留。
 
 API token 使用服务返回的 usage，不按文字长度估算。应用缓存命中不产生新模型 token；服务端 prompt cache 则仍计入输入 token 并单独报告 cached_input_tokens。未知值标记 null，known_* 为有数据部分之和。推理 token 是输出 token 的子集，不再累加。交互 Codex 模式可以在 request.json 指定的 usage_path 写入 `{"call": 1, "usage": {"input_tokens": 100, "output_tokens": 20, "cached_input_tokens": 80}}`（call 必须匹配实际请求，在 response.json 前写入）；若外部驱动未提供实测 usage，该次 token 为未知而非零。交互等待时间包括外部处理、工具、调度和人工等待，不等同于 GPT 纯推理耗时。本统计不改变 GPT prompt 或建图策略，也不统计在线小模型。
+
+
+## SAM 3.1 无类别实例 + 本地 Qwen 语义标注（当前默认）
+
+默认 `mapping.sam31_mode=automatic`，SAM 3.1 通过视觉点网格提议掩膜，
+RGB-D 近距真实表面先做实例融合，之后才调用 `Qwen3.8-27B` 独立命名。
+`Qwen3.5-9B` 为同输入对照，可通过 `--label-model` 切换；导航学生模型不变。
+保留旧文本提示基线 `--sam31-mode text`，不需要 SAM2。GPU 运行尚需实际验证。
+
+```bash
+bash scripts/setup_env.sh model
+bash scripts/download_models.sh --label-27b
+bash scripts/download_models.sh --label-9b
+```
+
+若已有完整 capture 和冻结 map，可以只生成一次实例和输入：
+
+```bash
+.sim/bin/python -m cognitive_vln.cli replay-objects \
+  --map RUN/map/map.json --capture RUN/capture \
+  --output artifacts/frozen-sam31 --freeze-only
+```
+
+再分别生成两个地图，不重新推理 SAM：
+
+```bash
+for model in Qwen3.8-27B Qwen3.5-9B; do
+  .sim/bin/python -m cognitive_vln.cli replay-objects \
+    --map RUN/map/map.json --capture RUN/capture \
+    --frozen-instances artifacts/frozen-sam31/frozen_instances.json \
+    --label-model "$model" --output "artifacts/label-$model"
+done
+```
+
+只比较语义时可直接调用 `label-instances --input .../frozen_instances.json
+--model Qwen3.5-9B --output artifacts/labels-9b`，无需 Habitat/SAM GPU 推理。
+详见 [独立标注接口](docs/instance_labeling.md)。

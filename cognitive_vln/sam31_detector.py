@@ -14,6 +14,7 @@ IMAGE_SIZE = 1008
 PROMPT_BATCH_SIZE = 8
 CONFIDENCE = .50
 MAX_DETECTIONS = 45
+UNLABELED = "__sam_instance__"
 SAME_MASK_IOU = .90
 SAME_CLASS_MASK_IOU = .70
 SAME_CLASS_CONTAINMENT = .90
@@ -27,12 +28,12 @@ def checkpoint(settings):
 
 
 class SAM31Worker(ModelWorker):
-    def __init__(self, python, weights, log):
-        self.worker_args = (python, "sam31-detector", weights, log)
+    def __init__(self, python, weights, log, *, automatic=False):
+        self.worker_args = (python, "sam31-auto" if automatic else "sam31-detector", weights, log)
         super().__init__(*self.worker_args, timeout=120)
-        if self.meta.get("backend") != "sam31" or self.meta.get("prompt_free") is not False:
+        if self.meta.get("backend") != "sam31" or self.meta.get("prompt_free") is not automatic:
             self.close()
-            raise RuntimeError("expected a text-prompt SAM 3.1 worker")
+            raise RuntimeError("SAM 3.1 worker mode does not match request")
 
     def call(self, request):
         try:
@@ -51,11 +52,11 @@ class SAM31Worker(ModelWorker):
         return super().call(request)
 
 
-def open_detector(settings, log):
+def open_detector(settings, log, *, automatic=False):
     weights = checkpoint(settings)
     if not weights.is_file():
         raise FileNotFoundError(f"{weights}; run scripts/download_models.sh --sam31-only")
-    return SAM31Worker(settings.get("detector_python", ".sam31/bin/python"), weights, log)
+    return SAM31Worker(settings.get("detector_python", ".sam31/bin/python"), weights, log, automatic=automatic)
 
 
 def cached_sam_detection(detector, request, cache, stats):
@@ -98,7 +99,7 @@ def deduplicate(proposals, limit=MAX_DETECTIONS):
             continue
         duplicate = None
         for other, other_mask, other_area in kept:
-            same_class = row["category"] == other["category"]
+            same_class = row["category"] == other["category"] and row["category"] != UNLABELED
             threshold = SAME_CLASS_MASK_IOU if same_class else SAME_MASK_IOU
             if not same_class and min(area, other_area) < threshold * max(area, other_area):
                 continue
@@ -108,7 +109,7 @@ def deduplicate(proposals, limit=MAX_DETECTIONS):
             if iou >= threshold or (same_class and containment >= SAME_CLASS_CONTAINMENT):
                 duplicate = other
                 reason = ("same_class_containment" if same_class and iou < threshold else
-                          "same_class_iou" if same_class else "cross_prompt_iou")
+                          "same_class_iou" if same_class else "automatic_mask_iou" if row["category"] == UNLABELED else "cross_prompt_iou")
                 break
         if duplicate is not None:
             if row["category"] != duplicate["category"]:
@@ -205,3 +206,59 @@ class SAM31Detector:
                 "invalid_masks": invalid_masks, "low_confidence_excluded": low_confidence_excluded,
                 "seconds": perf_counter() - started,
                 "same_mask_suppressed": suppressed, "max_detections_excluded": overflow}
+
+
+class SAM31AutomaticDetector:
+    """Class-agnostic mask proposals via the SAM3 visual predictor's point grid."""
+    def __init__(self, weights):
+        import ultralytics
+        from ultralytics.models.sam.predict import SAM3Predictor
+
+        path = Path(weights).resolve()
+        if path.name != CHECKPOINT or not path.is_file():
+            raise ValueError(f"expected existing {CHECKPOINT}")
+        self.predictor = SAM3Predictor(overrides={
+            "model": str(path), "task": "segment", "mode": "predict",
+            "imgsz": IMAGE_SIZE, "device": 0, "quantize": 16,
+            "save": False, "verbose": False,
+        })
+        self.predictor.setup_model()
+        self.meta = {"backend": "sam31", "prompt_free": True,
+                     "interface": "SAM3Predictor.generate", "weights": str(path),
+                     "weights_sha256": file_digest(path), "ultralytics": ultralytics.__version__,
+                     "imgsz": IMAGE_SIZE, "points_stride": 32, "crop_n_layers": 0,
+                     "max_detections": MAX_DETECTIONS, "mask_iou": SAME_MASK_IOU}
+
+    def infer(self, request):
+        if request.get("classes") or request.get("imgsz", IMAGE_SIZE) != IMAGE_SIZE:
+            raise ValueError("automatic SAM 3.1 accepts images, not text classes")
+        started = perf_counter()
+        self.predictor.reset_image()
+        try:
+            results = self.predictor(source=str(request["image"]), points_stride=32,
+                                     crop_n_layers=0)
+            if len(results) != 1:
+                raise ValueError("expected one SAM result per input image")
+            image = results[0]
+            proposals, invalid = [], 0
+            if len(image.boxes):
+                if image.masks is None:
+                    raise ValueError("SAM returned boxes without masks")
+                masks = image.masks.data.cpu().numpy().astype(bool, copy=False)
+                polygons = image.masks.xyn
+                if not len(masks) == len(polygons) == len(image.boxes):
+                    raise ValueError("SAM boxes and masks are not aligned")
+                for box, poly, mask in zip(image.boxes, polygons, masks):
+                    score = float(box.conf.item())
+                    if not isfinite(score) or len(poly) < 3 or not np.isfinite(poly).all() or not mask.any():
+                        invalid += 1
+                        continue
+                    proposals.append(({"category": UNLABELED, "confidence": score,
+                                       "polygon": np.clip(poly, 0, 1).tolist()}, mask))
+        finally:
+            self.predictor.reset_image()
+        detections, suppressed, overflow = deduplicate(proposals)
+        return {"detections": detections, "raw_proposal_count": len(proposals)+invalid,
+                "invalid_masks": invalid, "low_confidence_excluded": 0,
+                "seconds": perf_counter()-started, "same_mask_suppressed": suppressed,
+                "max_detections_excluded": overflow, "class_agnostic": True}
