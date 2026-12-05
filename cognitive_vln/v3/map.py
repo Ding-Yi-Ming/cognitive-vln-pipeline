@@ -397,7 +397,7 @@ def route_evidence(data,path,node_ids,geometry_edges=()):
             member_regions=row["regions"]
     for eid in route_entity_ids(data,path,node_ids,geometry_edges):
         obj=entities[eid]
-        if obj.get("status") in {"rejected","uncertain"}:
+        if obj.get("requires_instance_review") or obj.get("status") in {"rejected","uncertain"}:
             continue
         # Candidates remain searchable; do not advertise them as ordinary verified
         # route landmarks before semantic support. GPT-reviewed objects retain their role.
@@ -553,6 +553,8 @@ def build_automatic_evidence(old,capture,traces, *, region_mode="physical"):
         row["detections"]=obj.get("detections",[])
         if "detector_evidence" in obj:
             row["detector_evidence"]=obj["detector_evidence"]
+        if "merged_entity_ids" in obj:
+            row["merged_entity_ids"]=obj["merged_entity_ids"]
         row["instance_observations"]=len(set(row["evidence_refs"]))
         row["representative_views"]=representative_refs(row)
         entities[eid]=row

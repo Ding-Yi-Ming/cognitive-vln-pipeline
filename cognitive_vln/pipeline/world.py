@@ -11,6 +11,7 @@ from PIL import Image, ImageDraw
 from ..habitat import camera_points, direction, signed_turn
 from ..io import file_digest, read_json, relpath, write_json
 from .object_fusion import LARGE_OBJECTS, evidence_policy, geometry_match, summarize_observations, supported
+from .surface_voxels import FIELD as SURFACE_FIELD, VOXEL_CATEGORIES, encode_surface, observed_voxels, strong_surface_match
 
 
 VERSION = 1
@@ -287,6 +288,14 @@ class World:
                         if other is None:
                             other = row["position"]
                         same_label = previous.get("category", row["category"]) == category
+                        if source == "sam31_rgbd" and (category in LARGE_OBJECTS or
+                                row["category"] in LARGE_OBJECTS or previous.get("category") in LARGE_OBJECTS):
+                            # Never irreversibly associate large furniture by a
+                            # bounding box or a competing category. Keep fragments
+                            # until actual surface support or later group review.
+                            if not same_label or not strong_surface_match(
+                                    observed_voxels(current), observed_voxels(previous)):
+                                continue
                         if not same_label and not (supported(current, self.object_policy) and
                                                    supported(previous, self.object_policy)):
                             continue
@@ -402,6 +411,7 @@ class World:
                 values < (self.object_depth_limit if filter_range else 6.))
             center = None
             bounds = None
+            surface = None
             median_range = None
             median_near_range = None
             range_details = {}
@@ -467,6 +477,8 @@ class World:
                     support = camera_points(u[valid], v[valid], values[valid], camera)
                     center = np.median(support, axis=0).tolist()
                     bounds = np.quantile(support, [.05,.95], axis=0).tolist()
+                    if source == "sam31_rgbd" and not self.legacy_fusion and item["category"].lower() in VOXEL_CATEGORIES:
+                        surface = encode_surface(support)
             # Fail closed for mapping: no unlocalized entities from SAM masks.
             if filter_range and center is None:
                 reject(item, "insufficient_near_depth_support", mask_pixels=len(u),
@@ -478,6 +490,7 @@ class World:
                         attributes={"polygon":polygon,"depth_supported_pixels":int(valid.sum()),"mask_pixels":len(u),
                                     "confidence":item["confidence"],"center_xyz":center,"bounds_xyz":bounds,
                                     "from_detection_cap":bool(item.get("from_detection_cap")),
+                                    **({SURFACE_FIELD: surface} if surface else {}),
                                     **({"median_range_m":median_range,
                                         "median_near_range_m":median_near_range,
                                         "near_range_pixels":range_details.get("near_range_pixels", 0),

@@ -15,6 +15,9 @@ from .object_regions import region_fallback_choices, record_region_fallback, FAL
 from .evidence_trust import object_trust
 from ..v2.teacher_mapping import MappingTeacher
 from .review_cache import review_settings
+from .large_instance_review import run_large_instance_review
+from .object_regions import bind_object_regions
+from ..v2.geometry import Floor
 
 PROTOCOL = "targeted_detector_object_verification_v8"
 REVIEWED = {"confirmed", "corrected", "gpt_observed"}
@@ -111,7 +114,7 @@ def review_candidates(entities, backend, cfg):
         # Category-only GPT confirmation cannot recover missing XYZ or cells.
         if backend == "sam31" and (row.get("region_binding") or {}).get("method") in {"no_position", "no_region_support", "ambiguous"}:
             continue
-        if (row.get("status") == "rejected" or not row.get("detections")
+        if (row.get("requires_instance_review") or row.get("status") == "rejected" or not row.get("detections")
                 or row.get("status") in REVIEWED):
             continue
         category = row["category"]
@@ -505,7 +508,7 @@ def run_residual_region_fallback(data,capture,config,dest,cfg,image_for,max_call
     return finish()
 
 
-def run_targeted_review(data, capture, config, dest, backend, *, image_paths=None, apply_updates=True):
+def run_targeted_review(data, capture, config, dest, backend, *, image_paths=None, apply_updates=True, apply_instance_updates=None):
     """Bounded verification, retaining original labels and auditing failures."""
     dest = Path(dest); dest.mkdir(parents=True, exist_ok=True)
     cfg = settings(config)
@@ -515,14 +518,23 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
         fid, view = ref.split(":")
         return relpath(capture, data["frames"][fid]["views"][view]["rgb"]), "archived_rgb"
 
-    # Shared boundary review first, then per-object ownership only for the
-    # residual conflicts. All three stages share the original GPT call cap.
+    # Review physical identities before ownership; the merged XYZ is then
+    # bound using the same region partition. Reserve three calls for ownership
+    # and ordinary category verification; never expand the shared budget.
+    instance_apply = apply_updates if apply_instance_updates is None else apply_instance_updates
+    instance = run_large_instance_review(data,capture,config,dest/"large_instances",image_for,
+        max_calls=max(0,cfg["max_calls"]-3),apply_updates=instance_apply) if backend=="sam31" else {}
+    if instance_apply and instance.get("merged") and data.get("floor_maps"):
+        bind_object_regions(data,[Floor.load(f) for f in data["floor_maps"]])
+    def spent(stage):
+        return max(stage.get("requests",0),stage.get("api_attempts",0))
+    remaining=max(0,cfg["max_calls"]-spent(instance))
     boundary = run_region_boundary_review(data,capture,config,dest/"region_boundaries",
-        image_paths=image_paths,max_calls=max(1,cfg["max_calls"]-1)) if backend=="sam31" else {}
-    remaining=max(0,cfg["max_calls"]-boundary.get("requests",0))
+        image_paths=image_paths,max_calls=max(0,remaining-1)) if backend=="sam31" and remaining>1 else {}
+    remaining=max(0,remaining-spent(boundary))
     fallback=run_residual_region_fallback(data,capture,config,dest/"object_region_fallback",
         cfg,image_for,remaining) if backend=="sam31" else {}
-    object_calls=max(0,remaining-fallback.get("requests",0))
+    object_calls=max(0,remaining-spent(fallback))
     entities = data["semantic"]["entities"]
     candidates, reasons = review_candidates(entities, backend, cfg)
     budget = object_calls*cfg["batch_size"]
@@ -536,6 +548,7 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
              "region_boundary_review":{k:v for k,v in boundary.items() if k not in {"updates","selected","errors"}},
              "object_region_fallback":{k:v for k,v in fallback.items()
                 if k not in {"updates","selected","resolved","errors","image_manifest","presented_refs","native_image_refs","eligible_ids","pending_ids","unsupported_ids","not_presented"}},
+             "large_instance_review":{k:v for k,v in instance.items() if k not in {"groups","merged","rejected","uncertain","presented_refs","image_manifest","errors"}},
              "shared_max_calls":cfg["max_calls"],"object_max_calls":object_calls,
              "conflict_eligible": sum("credible_label_conflict" in r for r in reasons.values())}
     def finish():
@@ -551,9 +564,9 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
         audit["region_boundary_resolved"] = fallback.get("resolved_count",0)
         audit["presented_count"] = len(audit["image_manifest"])
         audit["unreviewed_count"] = len(audit["unreviewed"])
-        audit["total_requests"] = audit["requests"]+boundary.get("requests",0)+fallback.get("requests",0)
-        audit["total_api_attempts"] = audit["api_attempts"]+boundary.get("api_attempts",0)+fallback.get("api_attempts",0)
-        audit["total_cache_hits"] = audit["cache_hits"]+boundary.get("cache_hits",0)+fallback.get("cache_hits",0)
+        audit["total_requests"] = audit["requests"]+boundary.get("requests",0)+fallback.get("requests",0)+instance.get("requests",0)
+        audit["total_api_attempts"] = audit["api_attempts"]+boundary.get("api_attempts",0)+fallback.get("api_attempts",0)+instance.get("api_attempts",0)
+        audit["total_cache_hits"] = audit["cache_hits"]+boundary.get("cache_hits",0)+fallback.get("cache_hits",0)+instance.get("cache_hits",0)
         if candidates and not object_calls:
             audit["status"]="budget_limited"
         elif candidates and audit["status"] != "unavailable":
@@ -563,6 +576,11 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
         audit["image_manifest"].extend(fallback.get("image_manifest",[]))
 
         audit["native_image_refs"] = sorted(set(audit["native_image_refs"])|set(fallback.get("native_image_refs",[])))
+        if instance:
+            summary={k:v for k,v in instance.items() if k not in {"groups","rejected_rows","presented_refs","image_manifest"}}
+            data["source"]["large_instance_review"]=summary
+            audit["presented_refs"]=sorted(set(audit["presented_refs"])|set(instance["presented_refs"]))
+            audit["image_manifest"].extend(instance["image_manifest"])
         write_json(dest/"audit.json", audit)
         return audit
     if not candidates or not object_calls:

@@ -347,7 +347,7 @@ def run_review(data, capture, traces, dest, cfg, *, image_paths=None):
         from .targeted_object_review import run_targeted_review
         dest = Path(dest)
         audit = run_targeted_review(data, capture, cfg, dest, "sam31",
-                                    image_paths=image_paths, apply_updates=False)
+                                    image_paths=image_paths, apply_updates=False, apply_instance_updates=True)
         data["source"]["targeted_object_review"] = {
             k: audit[k] for k in ("protocol", "backend", "eligible", "selected_count",
                                   "reviewed_count", "unreviewed_count", "counts", "status", "requests",
@@ -366,6 +366,9 @@ def run_review(data, capture, traces, dest, cfg, *, image_paths=None):
     if fixed:
         from .targeted_object_review import review_candidates, settings, PROTOCOL
         backend="sam31" if data["source"]["object_label_source"]=="sam31_fixed" else "yoloe"
+        if backend=="sam31":
+            from .large_instance_review import mark_pending
+            mark_pending(data)
         selected_cfg=settings(cfg)
         candidates,reasons=review_candidates(data["semantic"]["entities"],backend,selected_cfg)
         entity_ids=candidates[:selected_cfg["max_calls"]*selected_cfg["batch_size"]]

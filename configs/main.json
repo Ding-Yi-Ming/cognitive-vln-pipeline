@@ -156,6 +156,14 @@
     "batch_size": 6,
     "views_per_boundary": 4
   },
+  "large_instance_review": {
+    "max_calls": 6,
+    "groups_per_call": 2,
+    "max_group_members": 24,
+    "max_views_per_group": 24,
+    "extra_views_per_group": 4,
+    "image_resolution": 768
+  },
   "targeted_object_review": {
     "max_calls": 12,
     "batch_size": 12,

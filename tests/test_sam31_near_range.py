@@ -4,6 +4,7 @@ import unittest
 import numpy as np
 
 from cognitive_vln.pipeline.world import World
+from cognitive_vln.pipeline.surface_voxels import FIELD, decode_surface, VOXEL_M
 
 
 CAMERA = {"position": [0., 1.25, 0.], "rotation_xyzw": [0., 0., 0., 1.],
@@ -91,6 +92,11 @@ class SamNearRangeTests(unittest.TestCase):
         row = next(iter(w.entities.values()))["attributes"][0]["values"]
         self.assertGreater(row["mask_pixels"], row["depth_supported_pixels"])
         self.assertGreaterEqual(row["bounds_xyz"][0][2], -2.8000001)
+        cells=decode_surface(row[FIELD])
+        self.assertTrue(cells)
+        # Decode the signed Z voxel index; there must be no far 3.15m samples.
+        z=[((cell & ((1<<21)-1))-(1<<20))*VOXEL_M for cell in cells]
+        self.assertGreaterEqual(min(z),-2.85)
 
     def test_radius_is_configurable_and_validated(self):
         w = self.world(sam31_max_range_m=2.)

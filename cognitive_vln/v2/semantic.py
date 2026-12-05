@@ -97,6 +97,8 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True, atomic_object
                category in {"door","doorway"} else "landmark"}
         if "detector_evidence" in obj:
             row["detector_evidence"] = obj["detector_evidence"]
+        if "merged_entity_ids" in obj:
+            row["merged_entity_ids"] = obj["merged_entity_ids"]
         entities[eid] = row
         for ref in row["evidence_refs"]:
             view_to_entities[ref].append(eid)
@@ -461,7 +463,7 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
                 semantic_eligible=(obj.get("category") in CORE_OBJECTS and (confirmed or reliable))
             else:
                 semantic_eligible=obj.get("navigation_role")=="global_landmark" and confirmed
-            eligible=semantic_eligible and obj.get("position") is not None and bool(targets)
+            eligible=semantic_eligible and not obj.get("requires_instance_review") and obj.get("position") is not None and bool(targets)
             obj["navigation_role"]="global_landmark" if eligible else "local_object"
             obj["decision_anchor"]=None
             obj["coarse_anchor"]=None

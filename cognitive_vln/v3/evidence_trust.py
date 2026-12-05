@@ -5,6 +5,8 @@ def object_trust(obj):
     status = obj.get("status")
     if status == "rejected":
         return "rejected"
+    if obj.get("requires_instance_review"):
+        return "possible"
     if status in VERIFIED:
         return "verified"
     evidence = obj.get("detector_evidence") or {}

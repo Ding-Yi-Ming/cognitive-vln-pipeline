@@ -17,7 +17,7 @@ from ..v2.detector_images import DetectorImages
 from ..v2.geometry import Floor
 from ..v2.semantic import previous_base_anchors, LANDMARK_HIERARCHY_PROTOCOL, SPARSE_DECISION_ANCHOR_POLICY
 from ..v2.object_vocabulary import detector_request, sam31_mapping_detections, prompt_vocabulary, VOCABULARY_REVISION, object_category, object_prompt_audit
-from ..pipeline.object_fusion import PROTOCOL, detector_status
+from ..pipeline.object_fusion import PROTOCOL, detector_status, LARGE_OBJECTS
 from ..pipeline.spatial_dedup import (
     consolidate_spatial_entities, SAM31_SPATIAL_MERGE_M, continuous_furniture_replay_match,
 )
@@ -27,6 +27,7 @@ from .approach_refine import refine_object_approaches
 from .object_regions import bind_object_regions
 from .live_semantics import same_instance
 from .targeted_object_review import run_targeted_review
+from .large_instance_review import mark_pending
 from .semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
 
 
@@ -126,7 +127,8 @@ def replace_objects(data, world, capture, *, reviewer=None):
         else:
             duplicate = any(same_instance(item,e,.15,
                              same_label=object_category(category)==object_category(e["category"]),
-                             policy=world.object_policy) for e in verified)
+                             policy=world.object_policy) for e in verified
+                             if category not in LARGE_OBJECTS and e["category"] not in LARGE_OBJECTS)
         if duplicate:
             continue
         ident = "resolution_" + eid
@@ -151,6 +153,8 @@ def replace_objects(data, world, capture, *, reviewer=None):
     # exclusions as exclusions from this run. The frozen map retains its audit.
     data.setdefault("semantic_observation_audit", {}).pop("object_region_binding", None)
     bind_object_regions(data, floors)
+    if reviewer is None:
+        mark_pending(data)
     review_audit = reviewer(data) if reviewer is not None else None
     visual_relations = {k: r for k, r in data["semantic"]["relations"].items()
                         if r.get("status") == "gpt_visual_relation"
@@ -355,7 +359,7 @@ def main(argv=None):
             review_audit = None
         review_summary = ({"status": "disabled"} if review_audit is None else
                           {k: review_audit[k] for k in ("protocol","status","eligible","selected_count","reviewed_count","unreviewed_count","counts","requests","conflict_eligible","conflict_reviewed_count","presented_count","api_attempts","cache_hits","region_boundary_eligible","region_boundary_selected","region_boundary_resolved","region_boundary_review","object_region_fallback","shared_max_calls","object_max_calls","total_requests","total_api_attempts","total_cache_hits")})
-        performed_review = bool(review_audit and review_audit["updates"])
+        performed_review = bool(review_audit and (review_audit["updates"] or data["source"].get("large_instance_review",{}).get("reviewed_groups")))
         data["source"]["targeted_object_review"] = review_summary
         after = object_stats(data["semantic"]["entities"])
         meta = {**detector.meta, "backend": backend, "input": images.metadata()}
