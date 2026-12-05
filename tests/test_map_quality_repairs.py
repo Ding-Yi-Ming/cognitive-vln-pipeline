@@ -34,13 +34,13 @@ def ray_obj(category, pos, camera_positions):
 class QualityTests(TestCase):
     def test_audited_reliable_core_classes_wait_for_confirmation(self):
         rows={cat:row(cat,i*3,cat) for i,cat in enumerate(
-                         ("curtain","sink","desk","sculpture","mirror","picture","sofa"))}
+                         (*sorted(review.CORE_RISK_REVIEW),"picture"))}
         selected,reasons=review.review_candidates(rows,"sam31",review.DEFAULTS)
         self.assertEqual(set(selected),review.CORE_RISK_REVIEW)
         for cat in selected:
             self.assertIn("audited_reliable_core_error",reasons[cat])
             self.assertEqual(object_trust(rows[cat]),"possible")
-        self.assertEqual(object_trust(rows["sofa"]),"reliable")
+        self.assertEqual(object_trust(rows["picture"]),"reliable")
         yolo={c:row(c,i*3,c) for i,c in enumerate(review.CORE_RISK_REVIEW)}
         self.assertEqual(review.review_candidates(yolo,"yoloe",review.DEFAULTS)[0],[])
 
@@ -54,7 +54,7 @@ class QualityTests(TestCase):
                          {("l1","l2"),("m1","m2")})
         self.assertEqual(len(es),5)
         self.assertEqual(object_trust(es["l1"]),"possible")
-        self.assertEqual(object_trust(es["l3"]),"reliable")
+        self.assertEqual(object_trust(es["l3"]),"possible")
 
     def test_wall_side_rays_make_wrong_exclusive_owner_reviewable(self):
         nav=np.zeros((20,8),bool);nav[:5,:]=True;nav[15:,:]=True

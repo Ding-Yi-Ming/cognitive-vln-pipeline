@@ -357,7 +357,7 @@ def run_review(data, capture, traces, dest, cfg, *, image_paths=None):
             k: audit[k] for k in ("protocol", "backend", "eligible", "selected_count",
                                   "reviewed_count", "unreviewed_count", "counts", "status", "requests",
                                   "conflict_eligible","conflict_reviewed_count","presented_count",
-                                  "api_attempts","cache_hits","region_boundary_eligible","region_boundary_selected","region_boundary_resolved","region_boundary_review","object_region_fallback","structural_portal_review","shared_max_calls","object_max_calls","total_requests","total_api_attempts","total_cache_hits")}
+                                  "api_attempts","cache_hits","region_boundary_eligible","region_boundary_selected","region_boundary_resolved","region_boundary_review","object_region_fallback","structural_portal_review","shared_max_calls","object_max_calls","mandatory_core_review","effective_shared_max_calls","total_requests","total_api_attempts","total_cache_hits")}
         data["source"]["targeted_object_review"]["mode"] = "native_mask_batches"
         write_json(dest/"object-selection.json", {"selected": audit["selected"], "reasons": audit["reasons"]})
         write_json(dest/"review_request.json", {"input": {

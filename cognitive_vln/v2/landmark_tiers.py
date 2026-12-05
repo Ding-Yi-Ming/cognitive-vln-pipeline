@@ -50,3 +50,36 @@ CORE_LANDMARK_FAMILIES = (
 )
 
 CORE_OBJECTS = tuple(prompt for _, labels in CORE_LANDMARK_FAMILIES for prompt in labels)
+
+# Definite false categories in the 7dd6c66/a5e1d01 manual SAM audits, plus
+# mirror (same physical fixture fragmented across observations). These are
+# navigation-risk categories, not detector AP or an expansion of the vocabulary.
+SAM_CORE_RISK_OBJECTS = frozenset({
+    "desk", "curtain", "sofa", "shelf", "bed", "cabinet", "sink",
+    "bathtub", "bench", "fireplace", "lamp", "television", "chair",
+    "table", "sculpture", "mirror",
+}) & frozenset(CORE_OBJECTS)
+
+
+def gpt_visual_confirmation(obj):
+    """A confirmed status alone is not an auditable visual verdict."""
+    if obj.get("status") not in {"confirmed", "corrected", "gpt_observed"}:
+        return False
+    refs = set(obj.get("evidence_refs") or [])
+    review = obj.get("review_evidence")
+    if isinstance(review, list) and review and all(isinstance(r,str) and r in refs for r in review):
+        return True
+    # A validated instance partition already judged both category and identity.
+    partition = obj.get("instance_review_evidence")
+    if obj.get("gpt_instance_review") in {"merged","kept"} and isinstance(partition,dict) and partition:
+        return all(isinstance(values,list) and values and
+                   all(isinstance(r,str) and r in refs for r in values)
+                   for values in partition.values())
+    return False
+
+
+def core_risk_needs_visual_review(obj, *, sam31=False):
+    """Fail closed for risky SAM landmarks, including maps without a review run."""
+    return ((sam31 or str(obj.get("source","")).startswith("sam31"))
+            and obj.get("category") in SAM_CORE_RISK_OBJECTS
+            and not gpt_visual_confirmation(obj))

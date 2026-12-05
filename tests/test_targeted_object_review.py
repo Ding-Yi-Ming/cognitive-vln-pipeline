@@ -22,11 +22,12 @@ def test_review_selection_prioritizes_risk_and_ambiguous_core():
           "good":obj("picture"),"chair":obj("chair","candidate","unconfirmed_detection",.55),
           "cup":obj("cup","candidate","unconfirmed_detection",.60),
           "old":obj("curtain",status="confirmed")}
+    rows["old"]["review_evidence"]=rows["old"]["evidence_refs"]
     selected,reasons=review.review_candidates(rows,"sam31",review.DEFAULTS)
-    assert selected==["desk","chair"]
+    assert selected==["desk","sofa","chair"]
     assert rows["desk"].get("requires_gpt_confirmation")
-    assert not rows["sofa"].get("requires_gpt_confirmation")
-    assert "audited_reliable_core_error" in reasons["desk"] and "sofa" not in reasons
+    assert rows["sofa"].get("requires_gpt_confirmation")
+    assert "audited_reliable_core_error" in reasons["desk"] and "mandatory_core_visual_review" in reasons["sofa"]
     assert "requires_gpt_confirmation" not in rows["good"]
     assert reasons["chair"]==["label_disagreement"]
 
@@ -92,7 +93,8 @@ def test_sam_review_risk_list_includes_new_audit_categories():
     assert set(review.RISK_CATEGORIES["sam31"]) <= set(CORE_OBJECTS)
     rows = {c: obj(c, score=.95) for c in ("bed", "coffee table", "table", "plant", "picture")}
     selected, reasons = review.review_candidates(rows, "sam31", review.DEFAULTS)
-    assert selected == [] and reasons == {}
-    assert all(not row.get("requires_gpt_confirmation") for row in rows.values())
+    assert set(selected) == {"bed","table"}
+    assert all(rows[k].get("requires_gpt_confirmation") for k in selected)
+    assert all(not row.get("requires_gpt_confirmation") for k,row in rows.items() if k not in selected)
     assert "requires_gpt_confirmation" not in rows["picture"]
 

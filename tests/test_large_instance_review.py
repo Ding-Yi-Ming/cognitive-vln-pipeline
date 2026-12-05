@@ -49,7 +49,7 @@ class LargeInstanceTests(unittest.TestCase):
         self.assertEqual(len(groups),1)
         es=m["semantic"]["entities"]
         self.assertEqual(object_trust(es["a"]),"possible")
-        self.assertEqual(review_candidates(es,"sam31",settings({}))[0],[])
+        self.assertEqual(set(review_candidates(es,"sam31",settings({}))[0]),set(es))
 
     def test_cross_floor_transitive_merge_rejected(self):
         ctx={"g":{"members":{"a":{"category":"sofa","views":["a:front"],"floor":"f0"},

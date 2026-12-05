@@ -45,7 +45,7 @@ class ReviewEfficiency(unittest.TestCase):
             self.assertEqual(data["semantic"]["entities"]["sofa"]["status"],"confirmed")
             self.assertTrue(data["semantic"]["entities"]["shelf"]["requires_gpt_confirmation"])
 
-    def test_high_risk_reliable_sofa_needs_no_gpt_request(self):
+    def test_reliable_risky_sam_sofa_is_mandatory_but_yolo_unchanged(self):
         from math import cos, sin, pi
         from cognitive_vln.pipeline.object_fusion import evidence_policy, summarize_observations
         sofa=entity("sofa")
@@ -63,11 +63,19 @@ class ReviewEfficiency(unittest.TestCase):
         self.assertEqual(object_trust(sofa),"reliable")
         for backend in ("sam31","yoloe"):
             with self.subTest(backend=backend), tempfile.TemporaryDirectory() as d, patch.object(review,"MappingTeacher") as teacher:
-                audit=review.run_targeted_review(scene({"sofa":sofa}),d,{"review":{"max_output_tokens":1000}},Path(d)/"review",backend)
-                self.assertEqual(audit["eligible"],0)
-                self.assertEqual(audit["requests"],0)
-                teacher.assert_not_called()
-                self.assertEqual(object_trust(sofa),"reliable")
+                candidate=deepcopy(sofa)
+                audit=review.run_targeted_review(scene({"sofa":candidate}),d,
+                    {"review":{"max_output_tokens":1000}},Path(d)/"review",backend)
+                self.assertEqual(audit["requests"],0) # no real mask files in fixture
+                if backend=="sam31":
+                    self.assertEqual(audit["eligible"],1)
+                    self.assertEqual(audit["mandatory_core_review"]["missing_image_ids"],["sofa"])
+                    teacher.return_value.json_request.assert_not_called()
+                    self.assertEqual(object_trust(candidate),"possible")
+                else:
+                    self.assertEqual(audit["eligible"],0)
+                    teacher.assert_not_called()
+                    self.assertEqual(object_trust(candidate),"reliable")
         # Actual ambiguity still triggers review even with a reliable fused tier.
         conflicted=deepcopy(sofa)
         conflicted["detections"][0]["values"]["category"]="bed"
@@ -77,12 +85,12 @@ class ReviewEfficiency(unittest.TestCase):
         weak.update(status="unconfirmed_detection",detector_evidence={"tier":"candidate","reasons":["insufficient_independent_views"]})
         rows={"conflict":conflicted,"reflection":reflected,"weak":weak,"good":sofa}
         ids,reasons=review.review_candidates(rows,"sam31",review.DEFAULTS)
-        self.assertEqual(set(ids),{"conflict","reflection","weak"})
+        self.assertEqual(set(ids),{"conflict","reflection","weak","good"})
         self.assertTrue(conflicted["requires_gpt_confirmation"])
         self.assertTrue(reflected["requires_gpt_confirmation"])
         self.assertFalse(weak.get("requires_gpt_confirmation"))
         self.assertEqual(object_trust(weak),"possible")
-        self.assertEqual(object_trust(sofa),"reliable")
+        self.assertEqual(object_trust(sofa),"possible")
 
     def test_semantic_trust_and_no_image_fallback(self):
         rows={"sink":dict(name="sink",status="unconfirmed_detection",detector_evidence={"tier":"candidate"}),

@@ -1,11 +1,13 @@
 """Semantic trust is distinct from a geometrically verified approach."""
+from ..v2.landmark_tiers import core_risk_needs_visual_review
+
 VERIFIED = {"confirmed", "corrected", "gpt_observed"}
 
-def object_trust(obj):
+def object_trust(obj, *, apply_core_policy=True):
     status = obj.get("status")
     if status == "rejected":
         return "rejected"
-    if obj.get("requires_instance_review"):
+    if obj.get("requires_instance_review") or (apply_core_policy and core_risk_needs_visual_review(obj)):
         return "possible"
     if status in VERIFIED:
         return "verified"

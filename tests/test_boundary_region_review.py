@@ -29,7 +29,7 @@ class BoundaryReviewTests(unittest.TestCase):
         one=review_obj("picture");one["position"]=[1.2,.7,.55]
         one.update(status="confirmed")
         two=review_obj("lamp");two["position"]=[1.21,.7,.56]
-        two.update(status="confirmed")
+        two.update(status="confirmed",review_evidence=two["evidence_refs"])
         ordinary=review_obj("desk")
         ordinary["detector_evidence"]={"tier":"candidate"}
         ordinary["position"]=[.5,.7,.55]

@@ -21,6 +21,7 @@ from .annotation import (partition_regions, geometry_review_scopes, approach_fac
 from ..v2.coverage import assert_connected_graph, pose_floor
 from ..v2.navigation import line_checked
 from .review import run_review, representative_refs, validate_detector_owned_objects
+from ..v2.landmark_tiers import core_risk_needs_visual_review
 from .portal_review import bind_structural_portals
 from .object_regions import bind_object_regions
 from .approach_refine import refine_object_approaches
@@ -405,7 +406,8 @@ def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None):
                            "s_m":where[1],"confidence":"verified_geometry_and_visual"})
     for eid in route_entity_ids(data,path,node_ids,geometry_edges):
         obj=entities[eid]
-        if obj.get("requires_instance_review") or obj.get("status") in {"rejected","uncertain"}:
+        if (obj.get("requires_instance_review") or obj.get("status") in {"rejected","uncertain"}
+                or core_risk_needs_visual_review(obj,sam31=data.get("source",{}).get("object_label_source")=="sam31_fixed")):
             continue
         # Candidates remain searchable; do not advertise them as ordinary verified
         # route landmarks before semantic support. GPT-reviewed objects retain their role.
@@ -498,7 +500,8 @@ def rebuild_semantics(result, floors, *, retained_base_anchors=(), require_objec
         region_anchors={rid:r["anchors"] for rid,r in regions.items()} if layered else None,
         mandatory_region_anchors=portal_anchors+([n for r in regions.values() for n in r["anchors"]]
         if result["source"].get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL else []),
-        core_landmarks=fixed, retained_base_anchors=retained_base_anchors)
+        core_landmarks=fixed, retained_base_anchors=retained_base_anchors,
+        sam31_landmarks=result["source"].get("object_label_source")=="sam31_fixed")
     return result
 
 

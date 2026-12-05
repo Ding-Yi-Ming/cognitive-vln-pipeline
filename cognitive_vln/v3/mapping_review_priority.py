@@ -11,7 +11,7 @@ def low_value_weak(row):
     """Weak secondary proposals are retained as candidates, not certified."""
     if row.get("category") not in SECONDARY:
         return False
-    if object_trust(row) in {"verified","reliable"}:
+    if object_trust(row,apply_core_policy=False) in {"verified","reliable"}:
         return False
     evidence = row.get("detector_evidence") or {}
     # Keep multi-view corroboration and meaningful competing landmark labels.
@@ -27,6 +27,10 @@ def low_value_weak(row):
     return evidence.get("independent_winner_views",0) < 2
 
 def review_priority(row):
-    """Prefer trusted landmarks and actionable stable objects to weak decor."""
-    return (low_value_weak(row), object_trust(row) not in {"verified","reliable"},
+    """Rank offline evidence, before new mandatory core-label certification.
+
+    The semantic gate is for publishing trustworthy landmarks, not for
+    downgrading spatial-review priority of otherwise reliable observations.
+    """
+    return (low_value_weak(row), object_trust(row,apply_core_policy=False) not in {"verified","reliable"},
             row.get("category") in SECONDARY, not bool(row.get("targets")))

@@ -1,7 +1,7 @@
 """Small, offline GPT verification of detector proposals; never new labels or geometry."""
 from collections import Counter, defaultdict, deque
 from pathlib import Path
-from math import isfinite
+from math import isfinite, ceil
 
 from PIL import Image, ImageDraw
 
@@ -9,7 +9,8 @@ from ..pipeline.object_fusion import severe_conflicts
 
 from ..io import relpath, write_json
 from ..pipeline.teacher import TeacherError
-from ..v2.landmark_tiers import CORE_OBJECTS
+from ..v2.landmark_tiers import (CORE_OBJECTS, SAM_CORE_RISK_OBJECTS,
+                                 core_risk_needs_visual_review, gpt_visual_confirmation)
 from .region_boundary_review import run_region_boundary_review
 from .object_regions import region_fallback_choices, record_region_fallback, FALLBACK_PROTOCOL
 from .evidence_trust import object_trust
@@ -21,12 +22,11 @@ from .portal_review import run_portal_review
 from .object_regions import bind_object_regions
 from ..v2.geometry import Floor
 
-PROTOCOL = "targeted_detector_object_verification_v9"
+PROTOCOL = "targeted_detector_object_verification_v10"
 REVIEWED = {"confirmed", "corrected", "gpt_observed"}
-# Prior visual audits: most risk categories only prioritize weak/conflicting
-# evidence. Repeated reliable SAM false positives in these core categories need
-# explicit visual verification before becoming high-level landmarks. Not class AP.
-CORE_RISK_REVIEW = {"curtain", "sink", "desk", "sculpture", "mirror"}
+# Keep the historical ordinary risk ordering; mandatory high-layer verification
+# has its own auditable list and queue.
+CORE_RISK_REVIEW = SAM_CORE_RISK_OBJECTS
 RISK_CATEGORIES = {
     "sam31": ("desk", "bench", "sofa", "bathtub", "stool", "curtain",
               "mirror", "cabinet", "bed", "coffee table", "table",
@@ -110,6 +110,24 @@ def conflicting_labels(row, threshold):
     return sorted(labels) if len(labels) > 1 else []
 
 
+def mandatory_core_review(row, backend):
+    """Potential high-layer objects, not every weak SAM proposal.
+
+    Include reliable positioned objects even before approach refinement, and
+    claimed confirmed rows lacking auditable visual evidence. A valid earlier
+    category or instance verdict is sufficient; never pay to review it twice.
+    A weak proposal can still enter the high layer through ordinary GPT review.
+    """
+    return (backend=="sam31" and row.get("position") is not None
+            and row.get("status")!="rejected"
+            and (row.get("region_binding") or {}).get("method") not in
+                {"no_position","no_region_support","ambiguous"}
+            and core_risk_needs_visual_review(row,sam31=True)
+            and (row.get("status") in REVIEWED or
+                 (row.get("status")=="multi_view_detection" and
+                  (row.get("detector_evidence") or {}).get("tier")=="reliable")))
+
+
 def review_candidates(entities, backend, cfg, *, deferred=None):
     """Prioritize actual ambiguity and audit-demonstrated reliable core errors.
 
@@ -124,8 +142,9 @@ def review_candidates(entities, backend, cfg, *, deferred=None):
         # Category-only GPT confirmation cannot recover missing XYZ or cells.
         if backend == "sam31" and (row.get("region_binding") or {}).get("method") in {"no_position", "no_region_support", "ambiguous"}:
             continue
-        if (row.get("requires_instance_review") or row.get("status") == "rejected" or not row.get("detections")
-                or row.get("status") in REVIEWED):
+        mandatory = mandatory_core_review(row,backend)
+        if not mandatory and (row.get("requires_instance_review") or row.get("status") == "rejected"
+                or not row.get("detections") or row.get("status") in REVIEWED):
             continue
         category = row["category"]
         evidence = row.get("detector_evidence") or {}
@@ -147,12 +166,10 @@ def review_candidates(entities, backend, cfg, *, deferred=None):
         reflection = evidence.get("possible_reflection") or any(
             o.get("values", {}).get("possible_reflection") for o in row.get("detections", []))
         credible = conflicting_labels(row, cfg["min_candidate_confidence"])
-        mandatory = (backend == "sam31" and core and category in CORE_RISK_REVIEW
-                     and row.get("position") is not None and not weak)
         critical = bool(conflicts or reflection or credible or mandatory)
-        if critical and row.get("status") not in REVIEWED:
+        if mandatory or (critical and row.get("status") not in REVIEWED):
             row["requires_gpt_confirmation"] = True
-        # The small audited reliable-error list is the only category-only gate.
+        # Only empirically audited potential core landmarks receive this mandatory gate.
         if not critical and not (weak and (risky or (core and plausible))):
             continue
         if (not critical and cfg.get("navigation_focused",True) and backend=="sam31" and low_value_weak(row)):
@@ -162,7 +179,7 @@ def review_candidates(entities, backend, cfg, *, deferred=None):
         reasons[eid] = (["cross_category_conflict"] if conflicts else []) + (
             ["possible_reflection"] if reflection else []) + (["high_risk_category"] if risky else [])
         if mandatory:
-            reasons[eid].append("audited_reliable_core_error")
+            reasons[eid].extend(["audited_reliable_core_error","mandatory_core_visual_review"])
         if credible:
             reasons[eid].append("credible_label_conflict")
         if weak:
@@ -324,13 +341,24 @@ def boundary_panel(row, data, width):
 
 
 def render_batch(batch, entities, image_for, dest, number, views_per_entity,
-                 context_size=320, crop_size=512, conflict_threshold=.50, start_index=0, *, region_context=None):
+                 context_size=320, crop_size=512, conflict_threshold=.50, start_index=0, *, region_context=None, backfill_missing_views=False):
     """Separate high-detail image per entity; never shrink crops into a giant mosaic."""
     images, presented = [], {}
     for i, eid in enumerate(batch,start_index):
         row = entities[eid]
         actual, panels = [], []
-        for ref, polygon, label in select_observations(row, views_per_entity, conflict_threshold):
+        limit=max(views_per_entity,len(row.get("detections",[]))) if backfill_missing_views else views_per_entity
+        conflict=bool(conflicting_labels(row,conflict_threshold))
+        for ref, polygon, label in select_observations(row, limit, conflict_threshold):
+            replace_index=None
+            if len(actual)>=views_per_entity:
+                if not conflict or len({o["category"] for o in actual})>=2:
+                    break
+                # A missing preferred competing view must not cause a mandatory
+                # landmark to be skipped if another archived rival is usable.
+                if label==actual[0]["category"]:
+                    continue
+                replace_index=len(actual)-1
             values=next((d["values"] for d in row["detections"]
                          if d["frame"]==ref and d["values"].get("polygon")==polygon
                          and d["values"].get("category",row["category"])==label),{})
@@ -340,11 +368,14 @@ def render_batch(batch, entities, image_for, dest, number, views_per_entity,
                 full, crop, metadata = panel(path, polygon, context_size, crop_size)
             except (OSError, KeyError, ValueError):
                 continue
-            actual.append({"view":ref, "category":label,
-                           "confidence":values.get("confidence"), **metadata,
-                           "image_source":origin,
-                           **{k:values[k] for k in ("camera_xyz", "center_xyz", "bounds_xyz") if k in values}})
-            panels.append((full,crop))
+            observation={"view":ref, "category":label,
+                         "confidence":values.get("confidence"), **metadata,
+                         "image_source":origin,
+                         **{k:values[k] for k in ("camera_xyz", "center_xyz", "bounds_xyz") if k in values}}
+            if replace_index is None:
+                actual.append(observation);panels.append((full,crop))
+            else:
+                actual[replace_index]=observation;panels[replace_index]=(full,crop)
         if not actual or (region_context is None and conflicting_labels(row, conflict_threshold)
                           and len({o["category"] for o in actual}) < 2):
             continue
@@ -583,8 +614,20 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
     entities = data["semantic"]["entities"]
     deferred={}
     candidates, reasons = review_candidates(entities, backend, cfg, deferred=deferred)
+    mandatory=[eid for eid in candidates if mandatory_core_review(entities[eid],backend)]
+    mandatory_set=set(mandatory)
+    ordinary=[eid for eid in candidates if eid not in mandatory_set]
+    mandatory_batches=ceil(len(mandatory)/cfg["batch_size"])
+    # One first pass over EVERY mandatory entity, plus at most one retry for
+    # missing/invalid verdicts. This capacity is separate from ordinary calls.
+    # Never silently truncate the required set at the old shared budget.
     budget = object_calls*cfg["batch_size"]
     chosen = []
+    already_verified=[eid for eid,row in entities.items() if backend=="sam31"
+                      and row.get("category") in CORE_RISK_REVIEW
+                      and row.get("position") is not None and gpt_visual_confirmation(row)
+                      and (row.get("region_binding") or {}).get("method") not in
+                          {"no_position","no_region_support","ambiguous"}]
     audit = {"protocol": PROTOCOL, "backend": backend, "settings": cfg,
              "risk_categories": list(RISK_CATEGORIES[backend]), "eligible": len(candidates),
              "selected": chosen, "reasons": reasons, "deferred_low_value":deferred, "updates": {}, "errors": [],
@@ -597,6 +640,13 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
              "large_instance_review":{k:v for k,v in instance.items() if k not in {"groups","merged","rejected","uncertain","presented_refs","image_manifest","errors"}},
              "structural_portal_review":{k:v for k,v in structural.items() if k not in {"updates","selected","errors"}},
              "shared_max_calls":cfg["max_calls"],"object_max_calls":object_calls,
+             "mandatory_core_review":{"categories":sorted(CORE_RISK_REVIEW) if backend=="sam31" else [],
+                "required_ids":mandatory,"required_count":len(mandatory),
+                "already_verified_ids":already_verified,"already_verified_count":len(already_verified),
+                "required_by_category":dict(Counter(entities[eid]["category"] for eid in mandatory)),
+                "planned_batches":mandatory_batches,"max_calls":mandatory_batches*2,
+                "requests":0,"api_attempts":0,"cache_hits":0,"status":"not_needed"},
+             "effective_shared_max_calls":cfg["max_calls"]+mandatory_batches*2,
              "conflict_eligible": sum("credible_label_conflict" in r for r in reasons.values())}
     def finish():
         updated = audit["updates"]
@@ -614,11 +664,27 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
         audit["total_requests"] = audit["requests"]+boundary.get("requests",0)+fallback.get("requests",0)+instance.get("requests",0)+structural.get("requests",0)
         audit["total_api_attempts"] = audit["api_attempts"]+boundary.get("api_attempts",0)+fallback.get("api_attempts",0)+instance.get("api_attempts",0)+structural.get("api_attempts",0)
         audit["total_cache_hits"] = audit["cache_hits"]+boundary.get("cache_hits",0)+fallback.get("cache_hits",0)+instance.get("cache_hits",0)+structural.get("cache_hits",0)
-        if candidates and not object_calls:
+        required=audit["mandatory_core_review"]
+        required["presented_ids"]=sorted(mandatory_set&set(chosen))
+        required["presented_count"]=len(required["presented_ids"])
+        required["reviewed_ids"]=sorted(mandatory_set&updated.keys())
+        required["reviewed_count"]=len(required["reviewed_ids"])
+        required["counts"]=dict(Counter(updated[eid]["status"] for eid in required["reviewed_ids"]))
+        required["unreviewed_ids"]=[eid for eid in mandatory if eid not in updated]
+        required["unreviewed_count"]=len(required["unreviewed_ids"])
+        required["missing_image_ids"]=sorted(mandatory_set&set(audit["not_presented"]))
+        if mandatory and required["status"]!="unavailable":
+            required["status"]="partial" if required["unreviewed_ids"] else "completed"
+        audit["selected"]=list(dict.fromkeys(chosen))
+        audit["selected_count"]=len(audit["selected"])
+        audit["not_presented"]=sorted(set(audit["not_presented"])-set(chosen))
+        if candidates and not (object_calls or mandatory_batches):
             audit["status"]="budget_limited"
         elif candidates and audit["status"] != "unavailable":
-            audit["status"] = ("partial" if len(updated) != len(chosen) or not chosen or audit["not_presented"] or audit["errors"] else
-                               "budget_limited" if len(chosen) < len(candidates) else "completed")
+            audit["status"] = ("partial" if required["unreviewed_ids"] or
+                               len(updated)!=len(audit["selected"]) or not chosen or
+                               audit["not_presented"] or audit["errors"] else
+                               "budget_limited" if len(updated)<len(candidates) else "completed")
         audit["presented_refs"] = sorted(set(audit["presented_refs"])|set(fallback.get("presented_refs",[])))
         audit["image_manifest"].extend(fallback.get("image_manifest",[]))
 
@@ -630,73 +696,101 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
             audit["image_manifest"].extend(instance["image_manifest"])
         write_json(dest/"audit.json", audit)
         return audit
-    if not candidates or not object_calls:
-        return finish()
-    teacher_cfg = {**review_settings(config["review"],capture), "max_calls_total": object_calls,
-                   "max_output_tokens": min(config["review"]["max_output_tokens"], 4096),
-                   "image_detail":"high"}
-    try:
-        teacher = MappingTeacher("gpt", teacher_cfg, dest)
-    except TeacherError as error:
-        audit["status"] = "unavailable"
-        audit["errors"].append(str(error))
-        return finish()
-
-    queue=deque(candidates)
-    for number in range(1,object_calls+1):
-        presented,images={},[]
-        scanned=0
-        # Fill each request with usable evidence rather than spending a quota
-        # slot on a missing file. Never exceed the number of entities or calls.
-        while queue and len(presented)<cfg["batch_size"]:
-            batch=[queue.popleft() for _ in range(min(len(queue),cfg["batch_size"]-len(presented)))]
-            rows,files=render_batch(batch,entities,image_for,dest,number,cfg["views_per_entity"],
-                cfg["context_resolution"],cfg["crop_resolution"],cfg["min_candidate_confidence"],start_index=scanned)
-            scanned+=len(batch)
-            audit["not_presented"].extend(eid for eid in batch if eid not in rows)
-            presented.update(rows);images.extend(files)
-        if not presented:
-            break
-        chosen.extend(presented)
-        audit["presented_refs"].extend(ref for row in presented.values() for ref in row["views"])
-        audit["native_image_refs"].extend(o["view"] for row in presented.values()
-            for o in row["observations"] if o["image_source"]=="native_detector_rgb")
-        audit["image_manifest"].extend(str(p) for p in images)
-        context={"scene":data["source"]["scene"],"entities":compact_label_context(presented) if cfg["navigation_focused"] else presented}
-        write_json(dest/f"request-{number:02d}.json",context)
+    def review_stage(ids, max_calls, root, *, required=False):
+        if not ids or not max_calls:
+            return
+        root.mkdir(parents=True,exist_ok=True)
+        metric=audit["mandatory_core_review"] if required else None
+        teacher_cfg = {**review_settings(config["review"],capture), "max_calls_total": max_calls,
+                       "max_output_tokens": min(config["review"]["max_output_tokens"], 4096),
+                       "image_detail":"high"}
         try:
-            audit["requests"]+=1
-            response=teacher.json_request(PROMPT,context,images)
-            write_json(dest/f"response-{number:02d}.json",response)
-            updates,errors=validate_response_partial(response,presented)
-            if errors:
-                if apply_updates:
-                    for eid in errors.keys() & presented.keys():
-                        entities[eid]["requires_gpt_confirmation"]=True
-                audit["errors"].append(f"batch {number}: {errors}")
-                audit["invalid_entities"].update({eid:error for eid,error in errors.items() if eid in presented})
-                teacher.reject_review(PROMPT,context,images)
-            else:
-                teacher.accept_review(PROMPT,context,images,response)
-        except (TeacherError,OSError,ValueError,TypeError,KeyError,IndexError) as error:
-            audit["errors"].append(f"batch {number}: {error}")
-            continue
-        for eid, update in updates.items():
-            row = entities[eid]
-            # Preserve original detector classification and confidence in the audit.
-            audit["updates"][eid] = {**update, "category": row["category"],
-                                      "detector_confidence": row.get("confidence")}
-            if not apply_updates:
+            teacher = MappingTeacher("gpt", teacher_cfg, root)
+        except TeacherError as error:
+            if metric is not None:
+                metric["status"]="unavailable"
+            audit["status"]="unavailable"
+            audit["errors"].append(str(error))
+            return
+        # The required queue is never limited by the normal 3-call quota.
+        # A retry covers only required IDs with usable images but no valid
+        # verdict, not those honestly judged uncertain.
+        first_pass=ceil(len(ids)/cfg["batch_size"]) if required else max_calls
+        queue=deque(ids)
+        for number in range(1,max_calls+1):
+            if required and number==first_pass+1:
+                queue=deque(eid for eid in ids if eid in chosen and eid not in audit["updates"])
+            presented,images={},[]
+            scanned=0
+            while queue and len(presented)<cfg["batch_size"]:
+                batch=[queue.popleft() for _ in range(min(len(queue),cfg["batch_size"]-len(presented)))]
+                rows,files=render_batch(batch,entities,image_for,root,number,cfg["views_per_entity"],
+                    cfg["context_resolution"],cfg["crop_resolution"],cfg["min_candidate_confidence"],start_index=scanned,
+                    backfill_missing_views=required)
+                scanned+=len(batch)
+                audit["not_presented"].extend(eid for eid in batch if eid not in rows)
+                presented.update(rows);images.extend(files)
+            if not presented:
+                # A required first pass may exhaust the queue early when
+                # archived images are absent; still allow its retry pass.
+                if required and number<first_pass:
+                    continue
+                if required and number==first_pass:
+                    continue
+                break
+            chosen.extend(presented)
+            audit["presented_refs"].extend(ref for row in presented.values() for ref in row["views"])
+            audit["native_image_refs"].extend(o["view"] for row in presented.values()
+                for o in row["observations"] if o["image_source"]=="native_detector_rgb")
+            audit["image_manifest"].extend(str(p) for p in images)
+            context={"scene":data["source"]["scene"],"entities":compact_label_context(presented) if cfg["navigation_focused"] else presented}
+            # A distinct retry context prevents an invalid cached response
+            # from being reused for the same mandatory batch.
+            if required:
+                context["review_scope"]="mandatory_core_landmarks"
+                if number>first_pass:
+                    context["mandatory_retry"]=True
+            write_json(root/f"request-{number:02d}.json",context)
+            try:
+                audit["requests"]+=1
+                if metric is not None: metric["requests"]+=1
+                response=teacher.json_request(PROMPT,context,images)
+                write_json(root/f"response-{number:02d}.json",response)
+                updates,errors=validate_response_partial(response,presented)
+                if errors:
+                    if apply_updates:
+                        for eid in errors.keys() & presented.keys():
+                            entities[eid]["requires_gpt_confirmation"]=True
+                    audit["errors"].append(f"{root.name} batch {number}: {errors}")
+                    audit["invalid_entities"].update({eid:error for eid,error in errors.items() if eid in presented})
+                    teacher.reject_review(PROMPT,context,images)
+                else:
+                    teacher.accept_review(PROMPT,context,images,response)
+            except (TeacherError,OSError,ValueError,TypeError,KeyError,IndexError) as error:
+                audit["errors"].append(f"{root.name} batch {number}: {error}")
                 continue
-            if update["status"] == "rejected":
-                del entities[eid]
-            else:
-                row.update(status=update["status"], review_evidence=update["evidence_refs"],
-                           semantic_source="gpt_targeted_object_review",
-                           gpt_object_review=update["status"])
-                if update["status"] == "confirmed":
-                    row["requires_gpt_confirmation"] = False
-    audit["cache_hits"]=teacher.cache_hits if isinstance(teacher.cache_hits,int) else 0
-    audit["api_attempts"]=teacher.calls if isinstance(teacher.calls,int) else 0
+            for eid, update in updates.items():
+                row = entities[eid]
+                audit["invalid_entities"].pop(eid,None)
+                audit["updates"][eid] = {**update, "category": row["category"],
+                                          "detector_confidence": row.get("confidence")}
+                if not apply_updates:
+                    continue
+                if update["status"] == "rejected":
+                    del entities[eid]
+                else:
+                    row.update(status=update["status"], review_evidence=update["evidence_refs"],
+                               semantic_source="gpt_targeted_object_review",
+                               gpt_object_review=update["status"])
+                    if update["status"] == "confirmed":
+                        row["requires_gpt_confirmation"] = False
+        calls=teacher.calls if isinstance(teacher.calls,int) else 0
+        hits=teacher.cache_hits if isinstance(teacher.cache_hits,int) else 0
+        audit["api_attempts"]+=calls
+        audit["cache_hits"]+=hits
+        if metric is not None:
+            metric["api_attempts"]=calls
+            metric["cache_hits"]=hits
+    review_stage(mandatory,mandatory_batches*2,dest/"mandatory_core",required=True)
+    review_stage(ordinary,object_calls,dest)
     return finish()
-
