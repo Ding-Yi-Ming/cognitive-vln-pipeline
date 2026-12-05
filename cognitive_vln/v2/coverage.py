@@ -233,6 +233,12 @@ def validate_task_traces(traces,mapping_task_budget=None):
                 post.append(d)
             else:
                 raise ValueError("invalid task/post-task phase ordering")
+            if "continued_global_pass" in d and (
+                    d["continued_global_pass"] is not True or phase!="POST_TASK"
+                    or t.get("post_task",{}).get("scope")!="global_completion"
+                    or d["choice"].get("end") is not True or d["choice"].get("blocked") is not True
+                    or "motion" in d):
+                raise ValueError("invalid previously blocked global decision")
         for rows,endpoint in ((task,boundary),(post,final)):
             for i,d in enumerate(rows):
                 if d["choice"].get("navigate_to"):
@@ -249,7 +255,7 @@ def validate_task_traces(traces,mapping_task_budget=None):
                         delta=np.subtract(motion["end"],motion["target_position"])
                         if np.linalg.norm(delta[[0,2]])>.22+1e-6 or abs(delta[1])>.24+1e-6:
                             raise ValueError("destination marked arrived outside its tolerance")
-                if d["choice"].get("stop") or d["choice"].get("end"):
+                if not d.get("continued_global_pass") and (d["choice"].get("stop") or d["choice"].get("end")):
                     if i!=len(rows)-1 or "motion" in d or d["step_index"]!=endpoint:
                         raise ValueError("motion after terminal phase decision")
         stopped=bool(task and task[-1]["choice"].get("stop"))
@@ -268,7 +274,8 @@ def validate_task_traces(traces,mapping_task_budget=None):
                     not post[-1]["choice"].get("end") or post[-1]["choice"].get("blocked")):
                 raise ValueError("global completion requires an explicit final unblocked review decision")
             if meta.get("termination")=="global_blocked" and (not post or
-                    not post[-1]["choice"].get("end") or not post[-1]["choice"].get("blocked")):
+                    post[-1].get("continued_global_pass") or not post[-1]["choice"].get("end")
+                    or not post[-1]["choice"].get("blocked")):
                 raise ValueError("blocked global pass requires an explicit blocked decision")
         else:
             forced=meta.get("local_review_required",False)

@@ -1,6 +1,7 @@
 """GPT chooses mapping targets and deliberate looks; native safety stays in control."""
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -99,6 +100,49 @@ class GPTDirectedExploration(unittest.TestCase):
             self.assertEqual(post[1]["motion"]["start"],post[1]["motion"]["end"])
             self.assertEqual(global_trace["post_task"]["termination"],"global_blocked")
             manual.validate_task_traces(traces,2)
+
+    def test_continue_global_keeps_the_original_task_and_reopens_its_last_pose(self):
+        cfg=self.config()
+        cfg["mapping_tasks"]=1
+        cfg["mapping"]["post_task_exploration"]["final_global_max_actions"]=1
+        sim=Sim([.55,0,2.55])
+        sim.obs["mapping_clouds"]=[{"source":"ground_depth","origin":[.55,.6,2.55],
+                                    "points":points(0,11,0,30)}]
+        requests=[]
+        class GPT:
+            def __init__(self,*args): pass
+            def json_request(self,system,request,images):
+                requests.append(request)
+                return {"stop":True} if request["phase"]=="TASK" else {"yaw":0,"steps":1}
+        tasks=[{"id":"0","start":[.55,0,2.55],"rotation":[0,0,0,1],"instruction":"Inspect the room."}]
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(manual,"Habitat",return_value=sim), \
+                patch.object(manual,"scene",return_value=SimpleNamespace(path="test",identity=lambda:{"scene":"test"})), \
+                patch.object(manual,"select",return_value={"mapping":tasks,"evaluation":[]}), \
+                patch.object(manual,"MappingTeacher",GPT):
+            args=SimpleNamespace(output=tmp,resume=False,continue_global=False,revisit=None,
+                                 teacher_max_calls=None,max_decisions=None,no_detector=True)
+            manual.collect(args,cfg)
+            root=Path(tmp)
+            original=manual.read_traces(root/"teacher_trajectories.jsonl")[0]
+            self.assertEqual(original["post_task"]["actions"],1)
+            self.assertTrue(original["decisions"][-1]["choice"]["blocked"])
+            continued_cfg=deepcopy(cfg)
+            continued_cfg["mapping"]["post_task_exploration"]["final_global_max_actions"]=2
+            args.resume=args.continue_global=True
+            requests.clear()
+            manual.collect(args,continued_cfg)
+            traces=manual.read_traces(root/"teacher_trajectories.jsonl")
+            self.assertEqual(len(traces),1)
+            trace=traces[0]
+            self.assertEqual(requests[0]["phase"],"POST_TASK")
+            self.assertEqual(requests[0]["pose"]["position"],original["steps"][-1]["position"])
+            self.assertEqual(trace["task_end_step"],original["task_end_step"])
+            self.assertEqual(trace["steps"][:len(original["steps"])],original["steps"])
+            self.assertTrue(trace["decisions"][len(original["decisions"])-1]["continued_global_pass"])
+            self.assertEqual(trace["post_task"]["actions"],2)
+            self.assertEqual(read_json(root/"config.json"),continued_cfg)
+            manual.validate_task_traces(traces,1)
 
 if __name__=="__main__":
     unittest.main()

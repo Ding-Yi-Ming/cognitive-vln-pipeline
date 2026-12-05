@@ -762,6 +762,9 @@ def restore(rec):
 
 def collect(args, cfg):
     root=Path(args.output).resolve()
+    continuing=getattr(args,"continue_global",False)
+    if continuing and not args.resume:
+        raise ValueError("global continuation requires --resume")
     with locked(root):
         mapping=cfg["mapping"]
         if mapping.get("geometry_mode")!="sensor_connected" or cfg.get("protocol")!="r2r_ce_official_v1-3":
@@ -770,7 +773,15 @@ def collect(args, cfg):
                  "mapping_task_budget":cfg["mapping_tasks"]}
         existing=(root/"capture.json").exists()
         if args.resume:
-            if not existing or read_json(root/"config.json")!=cfg:
+            if not existing:
+                raise ValueError("resume requires an existing capture")
+            previous_cfg=read_json(root/"config.json")
+            if continuing:
+                previous_mapping=previous_cfg["mapping"]
+                if "gpt_exploration" in cfg["mapping"]:
+                    previous_mapping["gpt_exploration"]=cfg["mapping"]["gpt_exploration"]
+                previous_mapping["post_task_exploration"]["final_global_max_actions"]=mapping["post_task_exploration"]["final_global_max_actions"]
+            if previous_cfg!=cfg:
                 raise ValueError("resume requires an existing capture and identical active mapping config")
             if (read_json(root/"capture.json").get("task_mapping_protocol")!="random_task_semantic_local_then_global"
                     or read_json(root/"capture.json").get("mapping_evidence_protocol")!=EVIDENCE_PROTOCOL):
@@ -820,9 +831,15 @@ def collect(args, cfg):
             if args.resume:
                 validate_task_traces(rec.traces,cfg["mapping_tasks"])
                 next_random_task(split["mapping"],rec.traces)
-                if len(rec.traces)>=cfg["mapping_tasks"]:
+                if continuing and (len(rec.traces)!=cfg["mapping_tasks"] or not rec.traces):
+                    raise ValueError("global continuation requires all originally sampled mapping tasks")
+                if not continuing and len(rec.traces)>=cfg["mapping_tasks"]:
                     raise ValueError("random mapping task budget exhausted; report unresolved map")
 
+            previous=rec.traces.pop() if continuing else None
+            if previous and previous["post_task"]["termination"] not in {
+                    "global_blocked","action_budget","decision_budget","teacher_error"}:
+                raise ValueError("global continuation requires a previously incomplete global pass")
 
             def checkpoint():
                 write_jsonl(root/"teacher_trajectories.jsonl",rec.traces)
@@ -832,6 +849,8 @@ def collect(args, cfg):
                 write_json(root/"frontier_history.json",rec.frontier_history.state())
                 write_json(root/"hazard_observations.json",rec.fusion.hazards.report())
                 write_json(root/"mapping_task_selection.json",selection)
+                if continuing:
+                    write_json(root/"config.json",cfg)
                 write_json(root/"capture.json",{"scene":cfg["scene"],"scene_identity":asset_identity,
                     "teacher":"GPT mapping Teacher",
                     "tasks":len(rec.traces),"frames":len(rec.frames),"views":sum(len(f["views"]) for f in rec.frames),
@@ -852,12 +871,6 @@ def collect(args, cfg):
                 task=next_random_task(split["mapping"],rec.traces)
                 if task is None: break
                 ident=task["id"]
-                selection.append({"selected_task":ident,"random_order_index":len(rec.traces),"reason":"fixed random manifest order"})
-                obs=sim.reset(task["start"],task["rotation"])
-                pose=sim.pose()["position"]
-                if not rec.traces: initial=pose
-                rec.grid.traverse(pose,pose)
-                rec.integrate(obs)
                 rec.begin_task()
                 final_task=len(rec.traces)+1==cfg["mapping_tasks"]
                 rec.post_scope="global_completion" if final_task else "local_region"
@@ -868,7 +881,41 @@ def collect(args, cfg):
                 error=None; pending_survey=None; global_gpt_requests=0; loop_events=[]
                 guided=mapping.get("gpt_exploration",{}).get("enabled",True)
                 task_end=None; post_requested=False; post_terminal=None; local_review_required=False
-                for phase in ("TASK","POST_TASK"):
+                if previous:
+                    task_end=previous["task_end_step"]
+                    rec.task_boundary=task_end
+                    steps=previous["steps"]
+                    if len(steps)-1>=rec.action_limit("POST_TASK"):
+                        raise ValueError("increase the total global action budget before continuing")
+                    endpoint=steps[-1]
+                    obs=sim.reset(endpoint["position"],endpoint["rotation_xyzw"])
+                    pose=sim.pose()
+                    rotation=endpoint["rotation_xyzw"]
+                    if (dist(pose["position"],endpoint["position"])>1e-5 or
+                            min(dist(pose["rotation_xyzw"],rotation),
+                                dist(pose["rotation_xyzw"],[-q for q in rotation]))>1e-5):
+                        raise ValueError("could not restore the exact global exploration endpoint")
+                    sim.steps=steps
+                    decisions=previous["decisions"]
+                    if decisions[-1]["phase"]=="POST_TASK" and decisions[-1]["choice"].get("end"):
+                        decisions[-1]["continued_global_pass"]=True
+                    terminal=previous["terminal"]
+                    post_requested=True
+                    task_deferred=previous.get("deferred_frontiers",[])
+                    loop_events=previous.get("mapping_loop_events",[])
+                    rec.survey_history=previous.get("route_surveys",[])
+                    rec.route_station_checks=previous.get("route_station_checks",[])
+                    rec.survey_distance=previous.get("distance_since_last_survey_check_m",0.)
+                    rec.survey_turns=previous.get("survey_turn_actions",0)
+                    print(f"Continuing global exploration for {ident} from step {len(steps)-1}.",flush=True)
+                else:
+                    selection.append({"selected_task":ident,"random_order_index":len(rec.traces),"reason":"fixed random manifest order"})
+                    obs=sim.reset(task["start"],task["rotation"])
+                    pose=sim.pose()["position"]
+                    if not rec.traces: initial=pose
+                    rec.grid.traverse(pose,pose)
+                    rec.integrate(obs)
+                for phase in (("POST_TASK",) if previous else ("TASK","POST_TASK")):
                     if phase=="POST_TASK" and not post_requested: break
                     rec.phase=phase
                     phase_budget=task_budget if phase=="TASK" else (
@@ -1175,7 +1222,7 @@ def collect(args, cfg):
                        "route_station_checks":rec.route_station_checks,
                        "distance_since_last_survey_check_m":rec.survey_distance}
                 trace["global_geometry_decisions"]=sum(d.get("decision_source")=="geometry" for d in decisions)
-                trace["global_gpt_requests"]=global_gpt_requests
+                trace["global_gpt_requests"]=(previous or {}).get("global_gpt_requests",0)+global_gpt_requests
                 trace["mapping_loop_events"]=loop_events
                 rec.traces.append(trace)
                 audit=rec.coverage(initial,monitor,rec.traces)
@@ -1198,6 +1245,8 @@ def main(argv=None):
     parser.add_argument("--max-decisions", type=int, help="mapping task decision cap; official profile defaults to action budget")
     parser.add_argument("--teacher-max-calls",type=int,help="explicit total GPT-call cap, including existing ledger when resuming")
     parser.add_argument("--resume",action="store_true",help="continue the next pre-sampled random task within the existing task budget")
+    parser.add_argument("--continue-global",action="store_true",
+                        help="resume incomplete global exploration from its last recorded pose")
     parser.add_argument("--no-detector",action="store_true",help="disable local boundary detection")
     parser.add_argument("--revisit",help="whole-map review_status.json with known node revisits")
     args = parser.parse_args(argv)

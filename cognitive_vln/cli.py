@@ -20,10 +20,14 @@ def map_scene(argv):
     parser.add_argument("--config", default=CONFIG)
     parser.add_argument("--output", required=True)
     parser.add_argument("--resume", action="store_true", help="Continue an existing run within its original random task budget")
+    parser.add_argument("--continue-global", action="store_true",
+                        help="With --resume, continue an incomplete global pass from its last recorded pose")
     parser.add_argument("--teacher-max-calls", type=int)
     parser.add_argument("--no-detector", action="store_true", help="Use GPT and RGB-D without SAM 3.1")
     parser.add_argument("--skip-region-refinement",action="store_true",help="Use legacy clearance watershed instead of global GPT semantics for ablation")
     args = parser.parse_args(argv)
+    if args.continue_global and not args.resume:
+        parser.error("--continue-global requires --resume")
     root = Path(args.output).resolve()
     capture, geometry, final = (root/n for n in ("capture", "geometry", "map"))
     if (final/"map.json").exists():
@@ -32,13 +36,18 @@ def map_scene(argv):
         raise FileExistsError("capture exists; use --resume or a new output directory")
     cfg = read_json(args.config)
     if args.resume and (capture/"capture.json").exists():
-        if read_json(capture/"config.json")!=cfg:
+        if not args.continue_global and read_json(capture/"config.json")!=cfg:
             raise ValueError("resume requires identical mapping settings")
-        if read_json(capture/"capture.json")["tasks"]<cfg["mapping_tasks"]:
+        if args.continue_global or read_json(capture/"capture.json")["tasks"]<cfg["mapping_tasks"]:
             manual.main(["--config",args.config,"--output",str(capture),"--resume"]+
+                        (["--continue-global"] if args.continue_global else [])+
                         (["--teacher-max-calls",str(args.teacher_max_calls)] if args.teacher_max_calls is not None else [])+
                         (["--no-detector"] if args.no_detector else []))
+            if args.continue_global and not read_json(capture/"capture.json")["mapping_coverage_ready"]:
+                raise ValueError("continued capture is not exportable; inspect coverage_progress.json")
     else:
+        if args.continue_global:
+            raise ValueError("global continuation requires an existing capture")
         manual.main(["--config",args.config,"--output",str(capture)]+
                     (["--teacher-max-calls",str(args.teacher_max_calls)] if args.teacher_max_calls is not None else [])+
                         (["--no-detector"] if args.no_detector else []))
@@ -65,7 +74,9 @@ def map_scene(argv):
                 and source.get("object_vocabulary_revision")==VOCABULARY_REVISION
                 and source.get("object_evidence_policy")==evidence_policy(cfg["mapping"])
                 and source.get("mapping_evidence_protocol")==EVIDENCE_PROTOCOL
-                and source.get("elevation_connector_protocol")==ELEVATION_CONNECTOR_PROTOCOL)
+                and source.get("elevation_connector_protocol")==ELEVATION_CONNECTOR_PROTOCOL
+                and source.get("frames_sha256")==file_digest(capture/"frames.json")
+                and source.get("teacher_trace_sha256")==file_digest(capture/"teacher_trajectories.jsonl"))
     if (geometry/"map.json").exists() and not compatible(geometry/"map.json"):
         # Preserve old intermediate outputs, but never reuse incompatible instance associations.
         geometry=root/"geometry_current"
