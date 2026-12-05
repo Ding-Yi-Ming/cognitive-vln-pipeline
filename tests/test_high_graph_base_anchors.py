@@ -1,0 +1,79 @@
+"""Object replacement must not change the non-object high navigation graph."""
+import unittest
+from copy import deepcopy
+from math import cos, sin, pi, dist
+from cognitive_vln.v2.semantic import decision_graph, previous_base_anchors
+from cognitive_vln.v2.geometry import graph_distances
+from cognitive_vln.v2.coverage import assert_connected_graph
+
+
+def fixture():
+    nodes = {}
+    edges = {}
+    for i in range(20):
+        nodes[str(i)] = {"position": [3*cos(i*pi/10), 0, 3*sin(i*pi/10)],
+                         "adjacent": [], "roles": ["transit"], "regions": ["a" if i < 10 else "b"],
+                         "floor": 0, "clearance_m": .6, "entities": []}
+    nodes["3"]["roles"].append("portal")
+    for i in range(20):
+        for j in ((i-1)%20, (i+1)%20):
+            a,b = str(i),str(j)
+            path = [nodes[a]["position"], nodes[b]["position"]]
+            eid = a+">"+b
+            nodes[a]["adjacent"].append(eid)
+            edges[eid] = {"from": a, "to": b, "path": path, "length_m": dist(*path), "clearance_m": .6}
+    return nodes, edges, {"a": ["1"], "b": ["14"]}
+
+
+def obj(category, target, nodes, **extra):
+    return {"category": category, "position": nodes[target]["position"], "status": "multi_view_detection",
+            "detector_evidence": {"tier": "reliable"}, "targets": [{"node": target}], **extra}
+
+
+class HighGraphBaseTests(unittest.TestCase):
+    def test_swap_objects_cannot_replace_base_anchors(self):
+        nodes, edges, regions = fixture()
+        geometry_before = deepcopy(edges)
+        opts = dict(region_anchors=regions, core_landmarks=True, events_builder=lambda *_: [])
+        bare = decision_graph(deepcopy(nodes), edges, {}, **opts)
+        base = set(bare["base_nodes"])
+        self.assertTrue({"1", "14", "3"} <= base)
+        targets = sorted(set(nodes)-base)
+        self.assertGreaterEqual(len(targets), 2)
+        old = {"old": obj("sofa", targets[0], nodes)}
+        graph1 = decision_graph(deepcopy(nodes), edges, old, **opts)
+        new = {"new": obj("chair", targets[1], nodes),
+               "cup": obj("cup", targets[0], nodes, navigation_role="global_landmark"),
+               "risky": obj("desk", targets[0], nodes, requires_gpt_confirmation=True)}
+        graph2 = decision_graph(deepcopy(nodes), edges, new,
+                                retained_base_anchors=previous_base_anchors(nodes, graph1, old, layered=True), **opts)
+        self.assertEqual(base, set(graph1["base_nodes"]))
+        self.assertEqual(base, set(graph2["base_nodes"]))
+        self.assertEqual(set(graph2["nodes"]) - base, {targets[1]})
+        self.assertNotIn(targets[0], graph2["nodes"])
+        self.assertEqual(graph2["object_nodes"], [targets[1]])
+        self.assertIsNone(new["cup"]["decision_anchor"])
+        self.assertIsNone(new["risky"]["decision_anchor"])
+        self.assertEqual(edges, geometry_before)
+        for n in nodes:
+            costs, _ = graph_distances(nodes, edges, n)
+            self.assertLessEqual(min(costs[a] for a in base), 1.25)
+        assert_connected_graph(nodes, edges, graph2)
+
+    def test_legacy_replay_retains_unambiguous_base_and_portal_threshold(self):
+        nodes, edges, regions = fixture()
+        # Legacy graph does not record provenance; old target 6 is an
+        # object-only candidate, but threshold 7 remains a structural node.
+        old = {"old": obj("sofa", "6", nodes), "door": obj("door", "7", nodes, threshold="7")}
+        high = {"nodes": ["1", "3", "6", "7", "14", "15"], "edges": {}}
+        retained = previous_base_anchors(nodes, high, old)
+        self.assertEqual(retained, {"1", "3", "7", "14", "15"})
+        self.assertNotIn("6", retained)
+        graph = decision_graph(nodes, edges, {}, region_anchors=regions, core_landmarks=True,
+                               retained_base_anchors=retained, events_builder=lambda *_: [])
+        self.assertTrue(retained <= set(graph["base_nodes"]))
+        self.assertEqual(graph["object_nodes"], [])
+        assert_connected_graph(nodes, edges, graph)
+
+if __name__ == "__main__":
+    unittest.main()

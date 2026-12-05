@@ -220,7 +220,7 @@ def route_evidence(data,path,node_ids,geometry_edges=()):
     return list(selected.values())
 
 
-def rebuild_semantics(result, floors):
+def rebuild_semantics(result, floors, *, retained_base_anchors=()):
     nodes=result["geometry"]["nodes"];edges=result["geometry"]["edges"]
     regions=result["semantic"]["regions"];entities=result["semantic"]["entities"]
     for r in regions.values(): r["entities"]=[];r["portals"]=[]
@@ -256,7 +256,7 @@ def rebuild_semantics(result, floors):
         region_anchors={rid:r["anchors"] for rid,r in regions.items()} if layered else None,
         mandatory_region_anchors=[n for r in regions.values() for n in r["anchors"]]
         if result["source"].get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL else (),
-        core_landmarks=fixed)
+        core_landmarks=fixed, retained_base_anchors=retained_base_anchors)
     return result
 
 

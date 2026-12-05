@@ -14,6 +14,7 @@ from ..v2.build import load_depth
 from ..v2.coverage import assert_connected_graph
 from ..v2.detector_images import DetectorImages
 from ..v2.geometry import Floor
+from ..v2.semantic import previous_base_anchors, LANDMARK_HIERARCHY_PROTOCOL
 from ..v2.object_vocabulary import detector_request, filter_detections, prompt_vocabulary, VOCABULARY_REVISION, object_category, object_prompt_audit
 from ..pipeline.object_fusion import PROTOCOL, detector_status
 from ..pipeline.spatial_dedup import consolidate_spatial_entities, SAM31_SPATIAL_MERGE_M
@@ -53,6 +54,13 @@ def replace_objects(data, world, capture, backend="yoloe", *, reviewer=None):
     floors = [Floor.load(f) for f in data["floor_maps"]]
     observer = Observations(data["frames"], capture, nodes, floors)
     old = data["semantic"]["entities"]
+    old_graph = data["decision_graph"]
+    preserve_base = data["source"].get("object_label_source") in {"sam31_fixed", "yoloe_fixed"}
+    retained = (previous_base_anchors(nodes, old_graph, old,
+                layered=data["source"].get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL)
+                if preserve_base else set())
+    # The replay caller sets object_label_source for the new fixed vocabulary
+    # before replacing the old entities. Only old object-only anchors may go.
     entities = {k: e for k, e in old.items() if e.get("status") in REVIEWED}
     verified = list(entities.values())
     for eid, item in world.entities.items():
@@ -91,7 +99,21 @@ def replace_objects(data, world, capture, backend="yoloe", *, reviewer=None):
                         if r.get("status") == "gpt_visual_relation"
                         and all(x in entities or x in data["semantic"]["regions"]
                                 for x in (r["subject"], r["object"]))}
-    rebuild_semantics(data, floors)
+    rebuild_semantics(data, floors, retained_base_anchors=retained)
+    if preserve_base:
+        new_graph = data["decision_graph"]
+        new_high = set(new_graph["nodes"])
+        if not retained <= new_high:
+            raise ValueError("object replay cannot remove existing non-object high-level anchors")
+        data["source"]["high_graph_object_replay_audit"] = {
+            "previous_high_nodes": len(old_graph["nodes"]),
+            "retained_base_nodes": sorted(retained),
+            "current_base_nodes": len(new_graph["base_nodes"]),
+            "current_object_nodes": len(new_graph["object_nodes"]),
+            "removed_previous_high_nodes": sorted(set(old_graph["nodes"]) - new_high),
+            "previous_base_provenance": "recorded" if "base_nodes" in old_graph else "legacy_inferred",
+            "new_high_nodes": len(new_high),
+        }
     data["semantic"]["relations"].update(visual_relations)
     assert_connected_graph(nodes, edges, data["decision_graph"])
     data["region_connectivity_audit"] = audit_region_connectivity(data)

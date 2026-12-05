@@ -359,11 +359,34 @@ def route_events(nodes, edges, entities, route, path):
     return sorted(out,key=lambda row:row["s_m"])
 
 
-def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchors=None, mandatory_region_anchors=(), core_landmarks=False):
+def previous_base_anchors(nodes, high, entities, *, layered=False):
+    """Retain the non-object portion of an existing frozen high-level graph.
+
+    New graphs record anchor provenance explicitly. Older maps lack it: an
+    anchor not attributable to an object target is definitely non-object;
+    shared/ambiguous anchors are reconstructed from geometry and region rules.
+    Portal thresholds are structural even if their old visual entity is removed.
+    """
+    existing = set(high.get("nodes", ())) & set(nodes)
+    if "base_nodes" in high:
+        retained = set(high["base_nodes"]) & existing
+    else:
+        if layered and any("decision_anchor" in obj for obj in entities.values()):
+            object_anchors = {obj.get("decision_anchor") for obj in entities.values()}
+        else:
+            object_anchors = {t["node"] for obj in entities.values() for t in obj.get("targets", [])}
+        retained = existing - object_anchors
+    retained.update(n for n in existing if "portal" in nodes[n].get("roles", ()))
+    retained.update(obj["threshold"] for obj in entities.values() if obj.get("threshold") in existing)
+    return retained
+
+
+def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchors=None, mandatory_region_anchors=(),
+                   core_landmarks=False, retained_base_anchors=()):
     # Mandatory anchors cannot be suppressed by a score or Euclidean spacing.
     # Regional gateway anchors are selected from verified graph crossings.
     cuts=articulation_points(nodes,edges)
-    important=set(cuts) | {n for n in mandatory_region_anchors if n in nodes}
+    important=set(cuts) | {n for n in mandatory_region_anchors if n in nodes} | {n for n in retained_base_anchors if n in nodes}
     # Portal and stair endpoints are mandatory even in loops, when they are
     # not articulation points. Keep both sides of every height-layer edge.
     for e in edges.values():
@@ -375,8 +398,6 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
         important.update(c["to"] for c in row.get("elevation_connections",[]))
     layered=region_anchors is not None
     for obj in entities.values():
-        if not layered:
-            important.update(t["node"] for t in obj.get("targets",[]) if t["node"] in nodes)
         if obj.get("threshold") in nodes: important.add(obj["threshold"])
     gateways={}
     for e in edges.values():
@@ -389,6 +410,34 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
     for _,a,b in gateways.values(): important.update((a,b))
     if layered:
         important.update(n for anchors in region_anchors.values() for n in anchors if n in nodes)
+    base_nodes=set(important)
+    object_nodes=set()
+
+    def fill_coverage():
+        # Graph-distance coverage uses verified traversable edges only.
+        remaining=set(nodes)
+        while remaining:
+            seed=min(remaining); part=set(graph_distances(nodes,edges,seed)[0]); remaining-=part
+            if not part&important:
+                anchor=max(part,key=lambda n:(nodes[n].get("clearance_m",0),n))
+                important.add(anchor); base_nodes.add(anchor)
+            nearest_cost={n:float("inf") for n in part}
+            def cover(anchor):
+                costs,_=graph_distances(nodes,edges,anchor)
+                for n in part: nearest_cost[n]=min(nearest_cost[n],costs.get(n,float("inf")))
+            for anchor in sorted(part&important): cover(anchor)
+            while max(nearest_cost.values(),default=0)>1.25:
+                anchor=max(part,key=lambda n:(nearest_cost[n],nodes[n].get("clearance_m",0),n))
+                important.add(anchor); base_nodes.add(anchor); cover(anchor)
+
+    # In the current hierarchy, freeze geometry/region/coverage anchors before
+    # considering any object. Object changes cannot displace these base nodes.
+    if core_landmarks:
+        fill_coverage()
+    if not layered:
+        object_nodes.update(t["node"] for obj in entities.values() for t in obj.get("targets",[]) if t["node"] in nodes)
+        important.update(object_nodes)
+    if layered:
         # Current detector maps use the ranked core vocabulary as the importance
         # policy. Historical maps retain the teacher-selected roles.
         # Reuse a mandatory anchor if possible; a landmark adds at most one.
@@ -410,21 +459,10 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
                 anchor=min(targets,key=lambda n:(n not in important,
                     dist(obj["position"],nodes[n]["position"]),-nodes[n].get("clearance_m",0),n))
                 obj["decision_anchor"]=anchor
-                important.add(anchor)
-    # Fill spatial coverage in graph distance, preserving all original low-level paths.
-    remaining=set(nodes)
-    while remaining:
-        seed=min(remaining); part=set(graph_distances(nodes,edges,seed)[0]); remaining-=part
-        if not part&important:
-            important.add(max(part,key=lambda n:(nodes[n].get("clearance_m",0),n)))
-        nearest_cost={n:float("inf") for n in part}
-        def cover(anchor):
-            costs,_=graph_distances(nodes,edges,anchor)
-            for n in part: nearest_cost[n]=min(nearest_cost[n],costs.get(n,float("inf")))
-        for anchor in sorted(part&important): cover(anchor)
-        while max(nearest_cost.values(),default=0)>1.25:
-            anchor=max(part,key=lambda n:(nearest_cost[n],nodes[n].get("clearance_m",0),n))
-            important.add(anchor); cover(anchor)
+                important.add(anchor); object_nodes.add(anchor)
+    if not core_landmarks:
+        # Historical maps retain their original object-first coverage ordering.
+        fill_coverage()
     for n,row in nodes.items():
         row.setdefault("navigation_attributes",{})["decision_anchor"]=n in important
         row.setdefault("topology_attributes",{})
@@ -499,5 +537,6 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
     for start,node in nodes.items():
         for c in node.get("elevation_connections",[]):
             add_elevation_edge(start,c["to"],c["geometry_edges"],c)
-    return {"nodes":sorted(important),"edges":high_edges}
+    return {"nodes":sorted(important),"edges":high_edges,
+            "base_nodes":sorted(base_nodes),"object_nodes":sorted(object_nodes)}
 
