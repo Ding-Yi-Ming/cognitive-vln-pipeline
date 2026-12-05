@@ -4,7 +4,7 @@ import unittest
 import numpy as np
 
 from cognitive_vln.v2.geometry import Floor
-from cognitive_vln.v3.object_regions import ObjectRegionIndex, bind_object_regions
+from cognitive_vln.v3.object_regions import ObjectRegionIndex, bind_object_regions, record_region_review
 
 
 def fixture():
@@ -46,6 +46,47 @@ class ObjectRegionTests(unittest.TestCase):
         self.assertEqual(audit["method"], "ambiguous")
         self.assertEqual({c["region"] for c in audit["candidates"]}, {"bathroom", "dining"})
 
+    def test_close_direct_hit_also_requires_gpt(self):
+        f, regions = fixture()
+        # Adjacent traversable partitions, with the object 2cm inside dining.
+        regions["bathroom"]["cells"] += [[10,z] for z in range(10)]
+        f.nav[10,:] = True
+        region,audit = ObjectRegionIndex(regions,[f]).locate([.98,.6,.55])
+        self.assertIsNone(region)
+        self.assertEqual(audit["method"],"ambiguous")
+        self.assertEqual(audit["review_candidates"][0]["region"],"dining")
+        self.assertAlmostEqual(audit["review_candidates"][1]["distance_m"],.02)
+
+    def test_gpt_region_persists_only_for_current_candidates(self):
+        f, regions = fixture()
+        index=ObjectRegionIndex(regions,[f])
+        obj={"position":[1.2,.7,.55],"evidence_refs":["f:front"]}
+        index.bind(obj)
+        with self.assertRaises(ValueError):
+            record_region_review(obj,{"region_id":"fake","evidence_refs":["f:front"]})
+        with self.assertRaises(ValueError):
+            record_region_review(obj,{"region_id":"dining","evidence_refs":["other:front"]})
+        record_region_review(obj,{"region_id":"dining","evidence_refs":["f:front"]})
+        self.assertEqual(index.bind(obj),"dining")
+        self.assertEqual(obj["region_binding"]["method"],"gpt_boundary_review")
+        obj["position"]=[1.21,.7,.55]
+        self.assertIsNone(index.bind(obj))
+
+    def test_strict_final_map_excludes_but_audits_unresolved(self):
+        f,regions=fixture()
+        rows={"near":{"category":"chair","position":[1.2,.7,.55]},
+              "far":{"category":"bed","position":[100,.7,100]},
+              "good":{"category":"chair","position":[.5,.7,.5]}}
+        data={"source":{},"semantic":{"regions":regions,"entities":rows}}
+        bind_object_regions(data,[f],require_bound=True)
+        self.assertEqual(set(rows),{"good"})
+        audit=data["semantic_observation_audit"]["object_region_binding"]
+        self.assertEqual(audit["unbound_retained"],0)
+        self.assertEqual(audit["excluded_count"],2)
+        self.assertEqual(audit["excluded_entities"]["near"]["reason"],"ambiguous")
+        bind_object_regions(data,[f],require_bound=True)
+        self.assertEqual(data["semantic_observation_audit"]["object_region_binding"]["excluded_count"],2)
+
     def test_unlocalized_and_distant_objects_remain_searchable_without_region(self):
         f, regions = fixture()
         index = ObjectRegionIndex(regions, [f])
@@ -78,7 +119,7 @@ class ObjectRegionTests(unittest.TestCase):
         self.assertEqual(obj["targets"], [{"node": "dining_view"}])
         self.assertEqual(data["semantic_observation_audit"]["object_region_binding"]["counts"],
                          {"position_cell": 1})
-        self.assertEqual(data["source"]["object_region_binding_protocol"], "object_position_region_cells_v1")
+        self.assertEqual(data["source"]["object_region_binding_protocol"], "object_position_region_cells_v2")
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,7 +13,7 @@ from ..v2.geometry import graph_distances
 from ..v2.navigation import line_checked
 from .task_query import matches_target, canonical_object, category_matches
 from .annotation import approach_nodes, approach_fact
-from .object_regions import ObjectRegionIndex
+from .object_regions import ObjectRegionIndex, PROTOCOL as REGION_BINDING_PROTOCOL
 
 
 def same_instance(obj, entity, merge_m, *, same_label=True, policy=None):
@@ -183,6 +183,15 @@ class LiveSemantic:
                             e["status"]=detector_status(e["detector_evidence"])
                         if e["targets"]:
                             continue
+                    if not matched:
+                        region,region_binding=ObjectRegionIndex(self.planner.regions,self.planner.floors).locate(pos)
+                        if (region is None and self.planner.data.get("source",{}).get("object_region_binding_protocol")==REGION_BINDING_PROTOCOL
+                                and self.planner.data.get("semantic_observation_audit",{}).get("object_region_binding",{}).get("require_bound")):
+                            # Runtime does not call GPT for new objects: keep transient
+                            # observations only, without adding an unbound graph entity.
+                            receipt["unanchored"].append({"label":label,"position":pos,"reason":"offline_region_review_required",
+                                                         "region_binding":region_binding})
+                            continue
                     if not anchors:
                         receipt["unanchored"].append({"label":label,"position":pos,"reason":"no verified observation anchor"})
                         continue
@@ -214,7 +223,6 @@ class LiveSemantic:
                         eid=matched
                     else:
                         eid=f"live_entity_{len(self.new_ids):04d}"
-                        region,region_binding=ObjectRegionIndex(self.planner.regions,self.planner.floors).locate(pos)
                         self.planner.entities[eid]={"name":label,"category":label,"aliases":aliases,"region":region,"region_binding":region_binding,
                             "label_match":visible["label_match"],"semantic_similarity":similarity,
                             "position":pos,"anchor":targets[0],"views":[{"node":anchors[0],"frame":ref}],

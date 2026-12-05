@@ -9,7 +9,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 
-PROTOCOL = "object_position_region_cells_v1"
+PROTOCOL = "object_position_region_cells_v2"
 MAX_NEARBY_M = 1.2
 BOUNDARY_MARGIN_M = .15
 MAX_OBJECT_HEIGHT_M = 3.0
@@ -50,59 +50,122 @@ class ObjectRegionIndex:
             # Same XZ on different storeys must not be confused. The object's
             # centre can be above the ground (e.g. a television or ceiling lamp).
             direct = lookup.get(floor.index(p))
-            nearby = np.asarray(tree.query_ball_point(xz, MAX_NEARBY_M), dtype=int)
+            nearby = np.asarray(tree.query_ball_point(xz, MAX_NEARBY_M + floor.cell / 2**.5), dtype=int)
             valid = nearby[(heights[nearby] <= p[1] + FLOOR_TOLERANCE_M)
                            & (p[1] - heights[nearby] <= MAX_OBJECT_HEIGHT_M)]
             if not len(valid):
                 continue
             hit = direct is not None and direct in valid
+            def distance(i):
+                return float(np.linalg.norm(np.maximum(np.abs(xy[i] - xz) - floor.cell/2, 0.)))
             best = direct if hit else min(valid, key=lambda i: (
-                float(np.linalg.norm(xy[i] - xz)), abs(p[1] - heights[i]), int(i)))
+                distance(i), abs(p[1] - heights[i]), int(i)))
+            if distance(best) > MAX_NEARBY_M:
+                continue
             candidates.append({"region": rid, "floor": floor.id,
-                "cell": list(cells[best]), "distance_m": 0.0 if hit else float(np.linalg.norm(xy[best] - xz)),
+                "cell": [int(v) for v in cells[best]], "distance_m": 0.0 if hit else distance(best),
                 "ground_y_m": float(heights[best]), "height_gap_m": abs(float(p[1] - heights[best])),
                 "direct": bool(hit)})
         if not candidates:
             return None, {"method": "no_region_support", "candidates": []}
         # Prefer the closest height-compatible underlying layer. Within one
-        # layer, exact cell ownership wins over a nearby cell, regardless of
-        # the height of the furniture or the viewer's location.
+        # layer a direct hit ranks first, but a competing footprint within
+        # the boundary margin also requires visual verification.
         floor_gaps = {}
         for c in candidates:
             f = c["floor"]
             floor_gaps[f] = min(floor_gaps.get(f, float("inf")), c["height_gap_m"])
         best_gap = min(floor_gaps.values())
         plausible = [c for c in candidates if floor_gaps[c["floor"]] <= best_gap + FLOOR_AMBIGUITY_M]
-        direct = [c for c in plausible if c["direct"]]
-        ranked = sorted(direct or plausible, key=lambda c: (c["distance_m"], c["height_gap_m"], c["region"]))
+        ranked = sorted(plausible, key=lambda c: (c["distance_m"], not c["direct"], c["height_gap_m"], c["region"]))
         best = ranked[0]
-        ambiguous = len(ranked) > 1 and ranked[1]["distance_m"] - best["distance_m"] < BOUNDARY_MARGIN_M
+        close = [c for c in ranked if c["distance_m"] - best["distance_m"] <= BOUNDARY_MARGIN_M + 1e-9]
+        ambiguous = len(close) > 1
         method = "ambiguous" if ambiguous else "position_cell" if best["direct"] else "nearby_region_cell"
-        # Store only compact evidence, never a new inferred region polygon.
-        audit = {"method": method, "candidates": [
-            {**c, "distance_m": round(c["distance_m"], 3), "height_gap_m": round(c["height_gap_m"], 3)}
-            for c in ranked[:3]]}
+        # Preserve every genuinely competing region, not just the first three.
+        def compact(c):
+            return {**c, "distance_m": round(c["distance_m"], 3), "height_gap_m": round(c["height_gap_m"], 3)}
+        audit = {"method": method, "candidates": [compact(c) for c in ranked[:max(3,len(close))]]}
+        if ambiguous:
+            audit["review_candidates"] = [compact(c) for c in close]
         return (None if ambiguous else best["region"]), audit
 
     def bind(self, entity):
-        entity["region"], entity["region_binding"] = self.locate(entity.get("position"))
+        region, audit = self.locate(entity.get("position"))
+        entity["region"], entity["region_binding"] = region, audit
+        # Preserve GPT's decision only for exactly the same spatial evidence and
+        # candidate cells. A later partition or moved instance invalidates it.
+        review = entity.get("region_binding_review", {})
+        choices = region_review_choices(entity)
+        if (choices and review.get("signature") == region_review_signature(entity)
+                and review.get("region_id") in {c["region"] for c in choices}
+                and review.get("evidence_refs") and
+                set(review["evidence_refs"]) <= set(entity.get("evidence_refs", []))):
+            entity["region"] = review["region_id"]
+            audit["method"] = "gpt_boundary_review"
+            audit["selected_region"] = entity["region"]
+        elif review:
+            entity.pop("region_binding_review", None)
         return entity["region"]
 
 
-def bind_object_regions(data, floors):
+def region_review_choices(entity):
+    binding = entity.get("region_binding") or {}
+    return binding.get("review_candidates", []) if binding.get("method") == "ambiguous" else []
+
+
+def region_review_signature(entity):
+    """Compact identity of the measured point and competing physical cells."""
+    return {"position": list(entity["position"]) if entity.get("position") is not None else None,
+            "candidates": [{"region":c["region"], "floor":c["floor"], "cell":list(c["cell"])}
+                           for c in region_review_choices(entity)]}
+
+
+def record_region_review(entity, update):
+    """A visual verdict may choose only an existing spatial candidate."""
+    if "region_id" not in update or update["region_id"] is None:
+        return
+    choices = region_review_choices(entity)
+    refs = update.get("evidence_refs", [])
+    if (update["region_id"] not in {c["region"] for c in choices}
+            or not refs or not set(refs) <= set(entity.get("evidence_refs", []))):
+        raise ValueError("unsupported GPT object region binding")
+    entity["region_binding_review"] = {"region_id":update["region_id"],
+                                      "signature":region_review_signature(entity),
+                                      "evidence_refs":list(refs)}
+
+
+def bind_object_regions(data, floors, *, require_bound=False):
     """Recompute ownership after any region partition or object replay."""
     index = ObjectRegionIndex(data["semantic"]["regions"], floors)
     counts = Counter()
-    for obj in data["semantic"]["entities"].values():
+    entities = data["semantic"]["entities"]
+    previous = data.setdefault("semantic_observation_audit", {}).get("object_region_binding", {})
+    excluded = dict(previous.get("excluded_entities", {}))
+    for eid, obj in list(entities.items()):
         if obj.get("status") == "rejected":
             continue
         index.bind(obj)
-        counts[obj["region_binding"]["method"]] += 1
+        method = obj["region_binding"]["method"]
+        counts[method] += 1
+        if require_bound and obj["region"] is None:
+            # Preserve unresolved evidence in the audit, but never expose it as
+            # a navigable map object with an invented room assignment.
+            excluded[eid] = {"category":obj.get("category"), "position":obj.get("position"),
+                             "reason":method, "evidence_refs":obj.get("evidence_refs", []),
+                             "candidates":obj["region_binding"].get("candidates", [])}
+            del entities[eid]
+        else:
+            excluded.pop(eid, None)
     data["source"]["object_region_binding_protocol"] = PROTOCOL
-    data.setdefault("semantic_observation_audit", {})["object_region_binding"] = {
+    data["semantic_observation_audit"]["object_region_binding"] = {
         "counts": dict(sorted(counts.items())), "max_nearby_m": MAX_NEARBY_M,
         "boundary_margin_m": BOUNDARY_MARGIN_M,
         "max_object_height_m": MAX_OBJECT_HEIGHT_M,
         "floor_tolerance_m": FLOOR_TOLERANCE_M,
         "floor_ambiguity_m": FLOOR_AMBIGUITY_M,
+        "require_bound":require_bound,
+        "excluded_count":len(excluded), "excluded_entities":excluded,
+        "unbound_retained":sum(obj.get("region") is None and obj.get("status")!="rejected"
+                               for obj in entities.values()),
     }

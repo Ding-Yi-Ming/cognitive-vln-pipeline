@@ -10,10 +10,11 @@ from ..pipeline.object_fusion import severe_conflicts
 from ..io import relpath, write_json
 from ..pipeline.teacher import TeacherError
 from ..v2.landmark_tiers import CORE_OBJECTS
+from .object_regions import region_review_choices, record_region_review
 from ..v2.teacher_mapping import MappingTeacher
 from .review_cache import review_settings
 
-PROTOCOL = "targeted_detector_object_verification_v5"
+PROTOCOL = "targeted_detector_object_verification_v6"
 REVIEWED = {"confirmed", "corrected", "gpt_observed"}
 # Prior visual audits: use category risk only to prioritize objects that have
 # actual weak or conflicting evidence. Membership alone never makes a reliable
@@ -45,11 +46,18 @@ for both the fused label and the credible competing label.
 Return confirmed only with clear visual support; rejected only if the supplied
 evidence clearly contradicts the label/instance; uncertain for ambiguous,
 occluded, tiny, or conflicting evidence. Never reject just because the room
-type is unexpected. Do not invent, relabel, merge, or locate objects and do not
-modify regions, topology, or approach points. Return exactly one result per
+type is unexpected. Do not invent, relabel, merge, or change object coordinates and do not
+modify regions, topology, or approach points. For an entity with region_candidates,
+also return region_id: choose exactly one supplied candidate region ID using the
+masked object, local floor-map footprints, physical object point and visual scene.
+Use measured 3-D observation centers, bounds and camera positions when supplied.
+Judge the physical object location, not the camera room; wall crossings and
+region names alone are not evidence. Return null if the location is not clear
+or the instance is rejected. Do not change the XYZ or candidate boundaries.
+For entities without region_candidates omit region_id. Return exactly one result per
 requested entity, using only its supplied view references, as
 {"entity_updates":{"entity_id":{"status":"confirmed/rejected/uncertain",
-"evidence_refs":["frame:view"]}}}. No other keys or descriptions."""
+"evidence_refs":["frame:view"]}}}. Include region_id only as specified. No other keys or descriptions."""
 
 
 def settings(config):
@@ -84,7 +92,13 @@ def review_candidates(entities, backend, cfg):
     queues = defaultdict(lambda: defaultdict(list))
     reasons = {}
     for eid, row in sorted(entities.items()):
-        if row.get("status") in REVIEWED | {"rejected"} or not row.get("detections"):
+        boundary = bool(region_review_choices(row))
+        # Fixed SAM final maps cannot retain objects without spatial support.
+        # Category-only GPT confirmation cannot recover missing XYZ or cells.
+        if backend == "sam31" and (row.get("region_binding") or {}).get("method") in {"no_position", "no_region_support"}:
+            continue
+        if (row.get("status") == "rejected" or not row.get("detections")
+                or (row.get("status") in REVIEWED and not boundary)):
             continue
         category = row["category"]
         evidence = row.get("detector_evidence") or {}
@@ -107,15 +121,17 @@ def review_candidates(entities, backend, cfg):
             o.get("values", {}).get("possible_reflection") for o in row.get("detections", []))
         credible = conflicting_labels(row, cfg["min_candidate_confidence"])
         critical = bool(conflicts or reflection or credible)
-        if critical:
+        if critical and row.get("status") not in REVIEWED:
             row["requires_gpt_confirmation"] = True
         # Category risk never creates a mandatory confirmation or a request on
         # otherwise reliable evidence. Weak detections remain possible by their
         # own evidence tier; only concrete conflicts/reflections add this gate.
-        if not critical and not (weak and (risky or (core and plausible))):
+        if not boundary and not critical and not (weak and (risky or (core and plausible))):
             continue
         reasons[eid] = (["cross_category_conflict"] if conflicts else []) + (
             ["possible_reflection"] if reflection else []) + (["high_risk_category"] if risky else [])
+        if boundary:
+            reasons[eid].append("region_boundary_conflict")
         if credible:
             reasons[eid].append("credible_label_conflict")
         if weak:
@@ -123,7 +139,8 @@ def review_candidates(entities, backend, cfg):
         reasons[eid] = list(dict.fromkeys(reasons[eid]))
         # A localized severe/reflection conflict matters more to navigation
         # than a desk/table disagreement without any reachable approach.
-        priority = (0 if localized and (conflicts or reflection) else
+        priority = (-1 if boundary else
+                    0 if localized and (conflicts or reflection) else
                     1 if localized and credible else
                     2 if localized and risky and core else
                     3 if localized and core else
@@ -207,8 +224,68 @@ def panel(path, polygon, context_size=320, crop_size=512):
             {"source_pixels":[w,h], "native_crop_pixels":list(crop.size)})
 
 
+def boundary_panel(row, data, width):
+    """Render the actual candidate footprints, occupied cells and object XYZ.
+
+    Use the existing grid; the drawing never supplies a new region or pose.
+    """
+    choices = region_review_choices(row)
+    if not choices or not data:
+        return None, []
+    maps = {f["id"]: f for f in data.get("floor_maps", [])}
+    regions = data["semantic"]["regions"]
+    if any(c["floor"] not in maps or c["region"] not in regions for c in choices):
+        return None, []
+    palette = ("#86c5ed", "#e9b66b", "#a9d790", "#c6a0e5", "#e897a8")
+    enriched = [{**c, "category": regions[c["region"]].get("category", "unknown"),
+                 "map_color": palette[i % len(palette)]} for i,c in enumerate(choices)]
+    floors = list(dict.fromkeys(c["floor"] for c in choices))
+    # A separate map for each candidate storey avoids mixing stacked rooms.
+    size = min(300, width // 2)
+    height = 26 + len(floors)*(size+24) + 24*len(choices)
+    panel = Image.new("RGB", (width, height), "#202020")
+    draw = ImageDraw.Draw(panel)
+    draw.text((4,4), "Local XZ map: red cross = physical object; gray = occupied; black = unknown", fill="white")
+    p = row["position"]
+    scale = size/3.0
+    for j,fid in enumerate(floors):
+        f = maps[fid]
+        top = 26 + j*(size+24)
+        draw.text((4,top), f"Floor {fid} | 3m x 3m | +X right, +Z down", fill="white")
+        tile = Image.new("RGB", (size,size), "#111111")
+        td = ImageDraw.Draw(tile)
+        cell = f["cell_m"]
+        ox,oz = f["origin_xz_cell"]
+        def rect(c):
+            x,z = c
+            a = ((x+ox)*cell-p[0])*scale+size/2
+            b = ((z+oz)*cell-p[2])*scale+size/2
+            return (a,b,a+cell*scale,b+cell*scale)
+        def paint(cells,color):
+            for c in cells:
+                a,b,d,e = rect(c)
+                if d >= 0 and e >= 0 and a < size and b < size:
+                    td.rectangle((a,b,d,e),fill=color)
+        paint(f.get("free",[]), "#404040")
+        paint(f.get("occupied",[]), "#777777")
+        for c in enriched:
+            if c["floor"] == fid:
+                paint(regions[c["region"]]["cells"],c["map_color"])
+                td.rectangle(rect(c["cell"]),outline="white",width=2)
+        # The object location is independent of the selected camera views.
+        mid = size//2
+        td.line((mid-8,mid,mid+8,mid),fill="#ff3333",width=3)
+        td.line((mid,mid-8,mid,mid+8),fill="#ff3333",width=3)
+        panel.paste(tile,(0,top+20))
+    y = 26 + len(floors)*(size+24)
+    for i,c in enumerate(enriched):
+        draw.rectangle((4,y+24*i+3,16,y+24*i+15), fill=c["map_color"])
+        draw.text((22,y+24*i+3), f'{c["region"]} | {c["category"]} | {c["distance_m"]:.3f}m | floor {c["floor"]}',fill="white")
+    return panel, enriched
+
+
 def render_batch(batch, entities, image_for, dest, number, views_per_entity,
-                 context_size=320, crop_size=512, conflict_threshold=.50, start_index=0):
+                 context_size=320, crop_size=512, conflict_threshold=.50, start_index=0, *, region_context=None):
     """Separate high-detail image per entity; never shrink crops into a giant mosaic."""
     images, presented = [], {}
     for i, eid in enumerate(batch,start_index):
@@ -226,19 +303,25 @@ def render_batch(batch, entities, image_for, dest, number, views_per_entity,
                 continue
             actual.append({"view":ref, "category":label,
                            "confidence":values.get("confidence"), **metadata,
-                           "image_source":origin})
+                           "image_source":origin,
+                           **{k:values[k] for k in ("camera_xyz", "center_xyz", "bounds_xyz") if k in values}})
             panels.append((full,crop))
         if not actual or (conflicting_labels(row, conflict_threshold)
                           and len({o["category"] for o in actual}) < 2):
             continue
         height = max(context_size,crop_size)+40
-        sheet = Image.new("RGB",(context_size+crop_size,height*len(actual)),"#161616")
+        spatial, choices = boundary_panel(row, region_context, context_size+crop_size)
+        if region_review_choices(row) and spatial is None:
+            continue  # no reliable spatial evidence to ask GPT to choose a region
+        sheet = Image.new("RGB",(context_size+crop_size,height*len(actual)+(spatial.height if spatial else 0)),"#161616")
         draw = ImageDraw.Draw(sheet)
         for j, (obs,(full,crop)) in enumerate(zip(actual,panels)):
             y=j*height
             draw.text((4,y+2), f"{eid} | fused: {row['category']} | {obs['view']}", fill="white")
             draw.text((4,y+17), f"view label: {obs['category']} | confidence: {obs['confidence']} | source: {obs['source_pixels']}", fill="white")
             sheet.paste(full,(0,y+40)); sheet.paste(crop,(context_size,y+40))
+        if spatial:
+            sheet.paste(spatial,(0,height*len(actual)))
         file = dest/f"batch-{number:02d}-{i:02d}.jpg"
         sheet.save(file, quality=95)
         images.append(file)
@@ -249,6 +332,8 @@ def render_batch(batch, entities, image_for, dest, number, views_per_entity,
                           "alternative_labels":(row.get("detector_evidence") or {}).get("alternative_labels",[]),
                           "observed_labels":(row.get("detector_evidence") or {}).get("observed_labels",[]),
                           "possible_reflection":bool((row.get("detector_evidence") or {}).get("possible_reflection"))}
+        if choices:
+            presented[eid].update(region_candidates=choices, object_xyz=row["position"])
     return presented, images
 
 
@@ -263,11 +348,18 @@ def validate_response_partial(response, presented):
         errors[eid]="unknown entity"
     for eid, shown in presented.items():
         result=updates.get(eid)
-        if (not isinstance(result,dict) or set(result)!={"status","evidence_refs"}
+        choices=shown.get("region_candidates",[])
+        keys={"status","evidence_refs"} | ({"region_id"} if choices else set())
+        if (not isinstance(result,dict) or set(result)!=keys
                 or not isinstance(result["status"],str) or result["status"] not in {"confirmed","rejected","uncertain"}
                 or not isinstance(result["evidence_refs"],list) or not result["evidence_refs"]
                 or any(not isinstance(ref,str) or ref not in shown["views"] for ref in result["evidence_refs"])):
             errors[eid]="invalid, missing or unsupported GPT review"
+            continue
+        if choices and result["region_id"] is not None and (
+                not isinstance(result["region_id"],str) or
+                result["region_id"] not in {c["region"] for c in choices} or result["status"]=="rejected"):
+            errors[eid]="invalid candidate region"
             continue
         if (result["status"]=="confirmed" and shown.get("credible_conflict")
                 and len({shown["mask_labels"].get(r) for r in result["evidence_refs"]})<2):
@@ -307,6 +399,9 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
         audit["selected_count"] = len(chosen)
         audit["reviewed_count"] = len(updated)
         audit["conflict_reviewed_count"] = sum("credible_label_conflict" in reasons[eid] for eid in updated)
+        audit["region_boundary_eligible"] = sum("region_boundary_conflict" in r for r in reasons.values())
+        audit["region_boundary_selected"] = sum("region_boundary_conflict" in reasons[eid] for eid in chosen)
+        audit["region_boundary_resolved"] = sum(r.get("region_id") is not None for r in updated.values())
         audit["presented_count"] = len(audit["image_manifest"])
         audit["unreviewed_count"] = len(audit["unreviewed"])
         if candidates and audit["status"] != "unavailable":
@@ -343,7 +438,7 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
         while queue and len(presented)<cfg["batch_size"]:
             batch=[queue.popleft() for _ in range(min(len(queue),cfg["batch_size"]-len(presented)))]
             rows,files=render_batch(batch,entities,image_for,dest,number,cfg["views_per_entity"],
-                cfg["context_resolution"],cfg["crop_resolution"],cfg["min_candidate_confidence"],start_index=scanned)
+                cfg["context_resolution"],cfg["crop_resolution"],cfg["min_candidate_confidence"],start_index=scanned, region_context=data)
             scanned+=len(batch)
             audit["not_presented"].extend(eid for eid in batch if eid not in rows)
             presented.update(rows);images.extend(files)
@@ -383,6 +478,7 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
             if update["status"] == "rejected":
                 del entities[eid]
             else:
+                record_region_review(row, update)
                 row.update(status=update["status"], review_evidence=update["evidence_refs"],
                            semantic_source="gpt_targeted_object_review",
                            gpt_object_review=update["status"])

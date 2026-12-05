@@ -90,13 +90,17 @@ def replace_objects(data, world, capture, *, reviewer=None):
             entity["merged_entity_ids"] = ["resolution_" + i for i in item["merged_entity_ids"]]
         entities[ident] = entity
     data["semantic"]["entities"] = entities
+    # A new replay has a fresh candidate set; do not count the baseline
+    # exclusions as exclusions from this run. The frozen map retains its audit.
+    data.setdefault("semantic_observation_audit", {}).pop("object_region_binding", None)
     bind_object_regions(data, floors)
     review_audit = reviewer(data) if reviewer is not None else None
     visual_relations = {k: r for k, r in data["semantic"]["relations"].items()
                         if r.get("status") == "gpt_visual_relation"
                         and all(x in entities or x in data["semantic"]["regions"]
                                 for x in (r["subject"], r["object"]))}
-    rebuild_semantics(data, floors, retained_base_anchors=retained)
+    rebuild_semantics(data, floors, retained_base_anchors=retained,
+                      require_object_regions=data["source"].get("object_label_source")=="sam31_fixed")
     if preserve_base:
         new_graph = data["decision_graph"]
         new_high = set(new_graph["nodes"])
@@ -111,7 +115,8 @@ def replace_objects(data, world, capture, *, reviewer=None):
             "previous_base_provenance": "recorded" if "base_nodes" in old_graph else "legacy_inferred",
             "new_high_nodes": len(new_high),
         }
-    data["semantic"]["relations"].update(visual_relations)
+    data["semantic"]["relations"].update({k:r for k,r in visual_relations.items()
+        if all(x in entities or x in data["semantic"]["regions"] for x in (r["subject"], r["object"]))})
     assert_connected_graph(nodes, edges, data["decision_graph"])
     data["region_connectivity_audit"] = audit_region_connectivity(data)
     return review_audit
@@ -285,7 +290,7 @@ def main(argv=None):
             replace_objects(data, world, capture)
             review_audit = None
         review_summary = ({"status": "disabled"} if review_audit is None else
-                          {k: review_audit[k] for k in ("protocol","status","eligible","selected_count","reviewed_count","unreviewed_count","counts","requests","conflict_eligible","conflict_reviewed_count","presented_count","api_attempts","cache_hits")})
+                          {k: review_audit[k] for k in ("protocol","status","eligible","selected_count","reviewed_count","unreviewed_count","counts","requests","conflict_eligible","conflict_reviewed_count","presented_count","api_attempts","cache_hits","region_boundary_eligible","region_boundary_selected","region_boundary_resolved")})
         performed_review = bool(review_audit and review_audit["updates"])
         data["source"]["targeted_object_review"] = review_summary
         after = object_stats(data["semantic"]["entities"])

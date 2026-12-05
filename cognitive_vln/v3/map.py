@@ -21,7 +21,7 @@ from .annotation import (partition_regions, geometry_review_scopes, approach_fac
 from ..v2.coverage import assert_connected_graph, pose_floor
 from ..v2.navigation import line_checked
 from .review import run_review, representative_refs, validate_detector_owned_objects
-from .object_regions import bind_object_regions
+from .object_regions import bind_object_regions, record_region_review
 
 
 def horizontal(a, b):
@@ -381,10 +381,10 @@ def route_evidence(data,path,node_ids,geometry_edges=()):
     return list(selected.values())
 
 
-def rebuild_semantics(result, floors, *, retained_base_anchors=()):
+def rebuild_semantics(result, floors, *, retained_base_anchors=(), require_object_regions=False):
     nodes=result["geometry"]["nodes"];edges=result["geometry"]["edges"]
     regions=result["semantic"]["regions"];entities=result["semantic"]["entities"]
-    bind_object_regions(result, floors)
+    bind_object_regions(result, floors, require_bound=require_object_regions)
     for r in regions.values(): r["entities"]=[];r["portals"]=[]
     for n in nodes.values(): n["entities"]=[]
     for eid,obj in entities.items():
@@ -535,6 +535,7 @@ def build_geometry_evidence(auto, review, capture, traces):
             if patch["status"] == "confirmed":
                 row["requires_gpt_confirmation"] = False
         if patch["status"]!="rejected":
+            record_region_review(row, patch)
             for key in ("category","aliases","attributes","navigation_role"):
                 if key in patch and not (key=="aliases" and result["source"].get("object_label_source") in {"yoloe_fixed", "sam31_fixed"}):
                     row[key]=patch[key]
@@ -574,7 +575,7 @@ def build_geometry_evidence(auto, review, capture, traces):
         row["instance_observations"]=len(set(row["evidence_refs"]))
         row["representative_views"]=representative_refs(row)
         entities[eid]=row
-    rebuild_semantics(result,floors)
+    rebuild_semantics(result,floors,require_object_regions=result["source"].get("object_label_source")=="sam31_fixed")
     for index,row in enumerate(review.get("relations",[])):
         if any(x not in regions and x not in entities for x in (row["subject"],row["object"])): continue
         if any(entities.get(x,{}).get("status")=="rejected" for x in (row["subject"],row["object"])): continue
