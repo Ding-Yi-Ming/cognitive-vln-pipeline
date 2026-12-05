@@ -210,7 +210,8 @@ def policy_protocol(policy):
             "semantic_retrieval":"cpu_embedding_map_and_detector_vocabulary_v1" if extended else "historical_keyword_map_only",
             "live_perception":"instruction_wide_pose_throttled_instance_overlay_v2" if extended else "disabled",
             "decision_history":"sampled_earlier_and_recent_executed_facts" if extended else "historical_recent_executed_facts",
-            "visual_decision":"current_rgb_only" if extended else "text_only",
+            "visual_decision":"current_rgb_only",
+            **({"semantic_confidence":"explicit_v1"} if not extended else {}),
             "scan_action":extended}
 
 
@@ -224,7 +225,7 @@ def main(argv=None):
                    help="Evaluate every episode for the scene in the configured split, including mapping episodes")
     p.add_argument("--modes",nargs="+",choices=["full","compact"],default=["compact","full"])
     p.add_argument("--navigation-policy",choices=["map_only","extended"],default="map_only",
-                   help="Default: frozen-map original text policy; extended restores all experimental modules")
+                   help="Default: frozen map + current RGB only; extended restores all experimental modules")
     p.add_argument("--allow-legacy-flat-map",action="store_true",help="Explicitly allow historical single-layer frozen maps for map-only comparisons")
     args=p.parse_args(argv)
     cfg=read_json(args.config)

@@ -1,0 +1,121 @@
+"""Focused offline regressions for RGB, semantic trust and review efficiency."""
+import json
+import tempfile
+import unittest
+from copy import deepcopy
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch, MagicMock
+
+from PIL import Image
+
+from cognitive_vln.io import write_json
+from cognitive_vln.v2.teacher_mapping import MappingTeacher
+from cognitive_vln.v3 import targeted_object_review as review, global_regions as regions
+from cognitive_vln.v3.evidence_trust import object_trust, semantic_hint
+from cognitive_vln.v3.map_only_policy import matched_target_ids, rank
+from cognitive_vln.v3.map_only_retrieval import scoped_events
+from cognitive_vln.v3.review_cache import review_settings
+from test_map_review_recall import entity, scene
+
+
+class ReviewEfficiency(unittest.TestCase):
+    def test_missing_image_backfill_and_partial_response(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);Image.new("RGB",(128,128)).save(root/"f.jpg")
+            missing=entity("desk","armchair")
+            # Highest priority but rival image is absent; next candidate fills slot.
+            data=scene({"bad":missing,"sofa":entity("sofa"),"shelf":entity("shelf")})
+            cfg={"review":{"max_output_tokens":1000},"targeted_object_review":{"max_calls":1,"batch_size":2}}
+            with patch.object(review,"MappingTeacher") as teacher:
+                teacher.return_value.json_request.return_value={"entity_updates":{
+                    "sofa":{"status":"confirmed","evidence_refs":["f:front"]},
+                    "shelf":{"status":[],"evidence_refs":["f:front"]}}}
+                audit=review.run_targeted_review(data,root,cfg,root/"review","sam31")
+                self.assertEqual(set(teacher.return_value.json_request.call_args.args[1]["entities"]),{"sofa","shelf"})
+                teacher.return_value.reject_review.assert_called_once()
+                teacher.return_value.accept_review.assert_not_called()
+            self.assertEqual(audit["selected_count"],2)
+            self.assertEqual(audit["not_presented"],["bad"])
+            self.assertEqual(audit["reviewed_count"],1)
+            self.assertEqual(audit["status"],"partial")
+            self.assertEqual(data["semantic"]["entities"]["sofa"]["status"],"confirmed")
+            self.assertTrue(data["semantic"]["entities"]["shelf"]["requires_gpt_confirmation"])
+
+    def test_semantic_trust_and_no_image_fallback(self):
+        rows={"sink":dict(name="sink",status="unconfirmed_detection",detector_evidence={"tier":"candidate"}),
+              "sofa":dict(name="sofa",status="multi_view_detection",detector_evidence={"tier":"reliable"}),
+              "desk":dict(name="desk",status="multi_view_detection",detector_evidence={"tier":"reliable"},requires_gpt_confirmation=True),
+              "bed":dict(name="bed",status="confirmed"),"fake":dict(name="sink",status="rejected")}
+        self.assertEqual([object_trust(r) for r in rows.values()],["possible","reliable","possible","verified","rejected"])
+        self.assertEqual(matched_target_ids(rows,"Walk past the sofa and stop by the sink."),{"sofa","sink"})
+        self.assertTrue(semantic_hint(rows["sink"])["requires_visual_confirmation"])
+        events=[{"type":"approach_landmark","entity":eid} for eid in rows]
+        self.assertEqual([e["entity"] for e in scoped_events(SimpleNamespace(entities=rows,layered_landmarks=False),events)],["sofa","bed"])
+        worker=MagicMock()
+        with self.assertRaisesRegex(ValueError,"current RGB"):
+            rank(worker,{},[{"id":"A"}],None)
+        worker.call.assert_not_called()
+
+    def test_shared_only_validated_exact_request(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);capture=root/"capture";capture.mkdir()
+            image=capture/"image.jpg";Image.new("RGB",(8,8)).save(image)
+            cfg=review_settings({"model":"fixture","max_calls_total":4,"max_output_tokens":1000},capture)
+            with patch.dict("os.environ",{"MAP_LLM_API_KEY":"fixture","MAP_LLM_INTERACTIVE_DIR":""}):
+                a=MappingTeacher("gpt",cfg,root/"a")
+                b=MappingTeacher("gpt",cfg,root/"b")
+                raw={"entity_updates":{}}
+                key=a.request_hash("prompt",{"scene":"fixture"},[image])
+                write_json(a.cache/f"{key}.json",raw)
+                self.assertFalse((Path(cfg["shared_cache_dir"])/f"{key}.json").exists())
+                a.accept_review("prompt",{"scene":"fixture"},[image],raw)
+                with patch.object(b,"reserve",side_effect=AssertionError("unexpected API call")):
+                    self.assertEqual(b.json_request("prompt",{"scene":"fixture"},[image]),raw)
+                self.assertEqual(b.cache_hits,1)
+                self.assertEqual(b.calls,0)
+                self.assertNotEqual(key,b.request_hash("new prompt",{"scene":"fixture"},[image]))
+                self.assertNotEqual(key,b.request_hash("prompt",{"scene":"other"},[image]))
+                a.reject_review("prompt",{"scene":"fixture"},[image])
+                self.assertFalse((Path(cfg["shared_cache_dir"])/f"{key}.json").exists())
+                self.assertFalse((a.cache/f"{key}.json").exists())
+
+    def test_region_retry_keeps_accepted_scope_and_uses_local_images(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);frames={};nodes={};index={};scopes={}
+            for sid in ("a","b"):
+                frame=f"frame_{sid}";ref=f"{frame}:front";n=f"node_{sid}"
+                Image.new("RGB",(64,64)).save(root/f"{frame}.jpg")
+                frames[frame]={"views":{"front":{"rgb":f"{frame}.jpg"}}}
+                nodes[n]={"position":[0,0,0],"adjacent":[]}
+                scopes[sid]={"nodes":[n],"evidence_refs":[ref],"floor":0}
+                index[ref]=n
+            data={"source":{"scene":"fixture"},"semantic":{"regions":scopes},"geometry":{"nodes":nodes,"edges":{}},"floor_maps":[],"frames":frames}
+            accepted={"regions":[{"category":"kitchen"}]}
+            broken={"regions":[]};corrected={"regions":[{"category":"bathroom"}]}
+            initial={"scene":"fixture","regions":{sid:{} for sid in scopes},"selected_view_refs":list(index)}
+            outputs=[{"scene":"fixture","scopes":{"a":accepted,"b":broken}},
+                     {"scene":"fixture","scopes":{"b":corrected}}]
+            teacher=MagicMock(cache_hits=0,calls=2)
+            teacher.json_request.side_effect=outputs
+            def validate(sid,scope,tree,*args):
+                if tree==broken:raise regions.RegionPatchError("bad tree",["frame_b:front"])
+                return {},{}
+            with patch.object(regions,"scope_map",return_value=data), \
+                 patch.object(regions,"prepare",return_value=(initial,[],index)), \
+                 patch.object(regions,"MappingTeacher",return_value=teacher), \
+                 patch.object(regions,"_partition_scope",side_effect=validate), \
+                 patch.object(regions,"apply_global_review",return_value={"source":{},"region_refinement":{},"region_connectivity_audit":{}}) as apply:
+                result=regions.run_global_review(data,root,[],root/"review",{"max_calls_total":3,"max_visual_review_views":72})
+            _,request,images=teacher.json_request.call_args.args
+            self.assertEqual(set(request["scopes"]),{"b"})
+            self.assertEqual(request["selected_view_refs"],["frame_b:front"])
+            self.assertEqual(len(images),1)
+            self.assertEqual(apply.call_args.args[2]["scopes"],{"a":accepted,"b":corrected})
+            self.assertEqual(result["region_refinement"]["local_repair_requests"],1)
+            teacher.reject_review.assert_called_once()
+            teacher.accept_review.assert_called_once()
+
+
+if __name__=="__main__":
+    unittest.main()

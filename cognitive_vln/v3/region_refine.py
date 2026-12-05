@@ -381,14 +381,17 @@ def run_refinement(data,capture,traces,dest,cfg):
     """Run a separate GPT spatial review using only captured mapping evidence."""
     dest=Path(dest);dest.mkdir(parents=True,exist_ok=True)
     context,images,index=prepare(data,capture,traces,dest,cfg.get("max_visual_review_views",72))
-    teacher=MappingTeacher("gpt",cfg,dest)
+    from .review_cache import review_settings
+    teacher=MappingTeacher("gpt",review_settings(cfg,capture),dest)
     for attempt in range(cfg["max_calls_total"]):
         raw=teacher.json_request(PROMPT,context,images)
         write_json(dest/f"raw-region-review-{attempt+1}.json",raw)
         try:
             result=refine_regions(data,raw,context["selected_view_refs"],index)
+            teacher.accept_review(PROMPT,context,images,raw)
             break
         except (ValueError,KeyError,TypeError,IndexError) as error:
+            teacher.reject_review(PROMPT,context,images)
             context={**context,"correction_attempt":attempt+1,"validation_error":str(error)[:500]}
     else:
         raise ValueError("region review did not validate; original map is unchanged")

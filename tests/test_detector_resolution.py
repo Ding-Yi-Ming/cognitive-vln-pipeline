@@ -72,7 +72,7 @@ class DetectorResolution(unittest.TestCase):
                 self.assertEqual(images.imgsz, IMAGE_SIZE)
             habitat.assert_not_called()
 
-    def test_rebuild_overrides_only_detector_settings(self):
+    def test_rebuild_overrides_only_offline_settings(self):
         with TemporaryDirectory() as root:
             capture, output = Path(root)/"capture", Path(root)/"rebuild"
             old = deepcopy(self.cfg)
@@ -81,6 +81,7 @@ class DetectorResolution(unittest.TestCase):
             old["mapping"]["cell_m"] = .17
             old["mapping"]["semantic_keyframes"] = {"probe_every":0,"max_probes":0}
             old["targeted_object_review"] = {"max_calls":4,"batch_size":12}
+            old["review"]["max_visual_review_views"]=24
             write_json(capture/"config.json", old)
             with patch.object(cli.build, "main"), patch.object(cli.review, "main"):
                 cli.main(["rebuild-map", "--capture", str(capture), "--output", str(output)])
@@ -91,6 +92,7 @@ class DetectorResolution(unittest.TestCase):
             self.assertEqual(effective["mapping"]["semantic_keyframes"], {"probe_every":12,"max_probes":64})
             self.assertEqual(effective["targeted_object_review"]["max_calls"], 12)
             self.assertEqual(effective["targeted_object_review"]["crop_resolution"], 512)
+            self.assertEqual(effective["review"], self.cfg["review"])
             self.assertEqual(effective["sensors"], old["sensors"])
             self.assertEqual(read_json(capture/"config.json"), old)
 

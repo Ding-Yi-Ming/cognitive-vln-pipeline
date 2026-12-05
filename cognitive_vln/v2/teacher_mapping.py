@@ -599,13 +599,52 @@ class MappingTeacher(Teacher):
                 heartbeat = now + 60
             sleep(min(.25,deadline-now))
 
+    def request_hash(self, system, context, images):
+        # Keep exploration's historical key intact. Offline review keys include
+        # endpoint and output limit so different model/settings cannot share.
+        return digest({"protocol":"mapping_teacher_v2","system":system,"context":context,
+                       "model":self.model,"images":[file_digest(p) for p in images],
+                       **({"image_detail":self.cfg["image_detail"]} if self.cfg.get("image_detail") else {}),
+                       **({"review_cache_protocol":"validated_v2","endpoint":self.base,
+                           "output_limit":self.cfg["max_output_tokens"]}
+                          if self.cfg.get("shared_cache_dir") else {})})
+
+    def accept_review(self, system, context, images, response):
+        """Publish only caller-validated offline review results atomically."""
+        if self.cfg.get("shared_cache_dir"):
+            key=self.request_hash(system,context,images)
+            try:
+                write_json(Path(self.cfg["shared_cache_dir"])/f"{key}.json", response)
+            except OSError as error:
+                append_jsonl(self.ledger,{"event":"shared_cache_write_failed","request":key,"error":str(error)})
+
+    def reject_review(self, system, context, images):
+        # A bad response must not be replayed from the local cache after resume.
+        key=self.request_hash(system,context,images)
+        (self.cache/f"{key}.json").unlink(missing_ok=True)
+        if self.cfg.get("shared_cache_dir"):
+            try:
+                (Path(self.cfg["shared_cache_dir"])/f"{key}.json").unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def json_request(self, system, context, images):
-        request_hash=digest({"protocol":"mapping_teacher_v2","system":system,"context":context,
-                             "model":self.model,"images":[file_digest(p) for p in images],
-                             **({"image_detail":self.cfg["image_detail"]} if self.cfg.get("image_detail") else {})})
+        request_hash=self.request_hash(system,context,images)
         cache=self.cache/f"{request_hash}.json"
-        if cache.is_file():
-            return read_json(cache)
+        candidates=[("local",cache)]
+        if self.cfg.get("shared_cache_dir"):
+            candidates.insert(0,("shared",Path(self.cfg["shared_cache_dir"])/f"{request_hash}.json"))
+        for scope,path in candidates:
+            if path.is_file():
+                try:
+                    result=read_json(path)
+                except (OSError,ValueError):
+                    continue
+                self.cache_hits+=1
+                if self.cfg.get("shared_cache_dir"):
+                    append_jsonl(self.ledger,{"event":"cache_hit","scope":scope,
+                                              "request":request_hash,"model":self.model})
+                return result
         if self.mode=="replay":
             raise TeacherError("mapping replay miss")
         req = None

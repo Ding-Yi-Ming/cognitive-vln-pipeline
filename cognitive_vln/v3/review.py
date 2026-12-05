@@ -351,7 +351,7 @@ def run_review(data, capture, traces, dest, cfg, *, image_paths=None):
         data["source"]["targeted_object_review"] = {
             k: audit[k] for k in ("protocol", "backend", "eligible", "selected_count",
                                   "reviewed_count", "unreviewed_count", "counts", "status", "requests",
-                                  "conflict_eligible","conflict_reviewed_count","presented_count")}
+                                  "conflict_eligible","conflict_reviewed_count","presented_count","api_attempts","cache_hits")}
         data["source"]["targeted_object_review"]["mode"] = "native_mask_batches"
         write_json(dest/"object-selection.json", {"selected": audit["selected"], "reasons": audit["reasons"]})
         write_json(dest/"review_request.json", {"input": {
@@ -372,7 +372,8 @@ def run_review(data, capture, traces, dest, cfg, *, image_paths=None):
             "eligible":len(candidates),"selected":len(entity_ids),"mode":"whole_map_geometry_review"}
         write_json(Path(dest)/"object-selection.json",{"selected":entity_ids,"reasons":reasons})
     context,images=prepare(data,capture,traces,dest,cfg["review"],entity_ids=entity_ids)
-    teacher=MappingTeacher("gpt", cfg["review"],dest)
+    from .review_cache import review_settings
+    teacher=MappingTeacher("gpt", review_settings(cfg["review"],capture),dest)
     # Retry invalid evidence references with a distinct, cached correction request.
     for attempt in range(cfg["review"]["max_calls_total"]):
         result=teacher.json_request(REVIEW_PROMPT,context,images)
@@ -385,7 +386,9 @@ def run_review(data, capture, traces, dest, cfg, *, image_paths=None):
                 data["source"]["targeted_object_review"].update(
                     status="completed", reviewed_count=len(validated["entity_updates"]),
                     counts=dict(Counter(x["status"] for x in validated["entity_updates"].values())))
+            teacher.accept_review(REVIEW_PROMPT,context,images,result)
             return validated
         except (ValueError,TypeError,KeyError,IndexError) as error:
+            teacher.reject_review(REVIEW_PROMPT,context,images)
             context={**context,"correction_attempt":attempt+1,"validation_error":str(error)[:500]}
     raise ValueError("GPT review failed evidence validation; no final map written")

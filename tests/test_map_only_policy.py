@@ -60,9 +60,9 @@ class MapOnlyTests(unittest.TestCase):
         })
         self.assertEqual(query_anchors(planner, "Walk past the bed. Wait by the basin."), (set(), {"a"}))
         worker = SimpleNamespace(call=lambda req: {"scores": {"A": 0., "B": 1.}})
-        picked, log = rank(worker, {"instruction": "wait by the basin"}, [{"id": "A"}, {"id": "B"}])
+        picked, log = rank(worker, {"instruction": "wait by the basin"}, [{"id": "A"}, {"id": "B"}], "current.jpg")
         self.assertEqual(picked, "B")
-        self.assertNotIn("image", log["input"])
+        self.assertEqual(log["input"]["image"], "current.jpg")
         self.assertEqual(log["rule"], "raw_logit_argmax")
 
     def test_no_scan_even_if_flag_is_set(self):
@@ -85,11 +85,12 @@ class MapOnlyTests(unittest.TestCase):
         sim = SimpleNamespace(reset=lambda *a: {}, pose=lambda: {"position": [0., 0., 0.]},
                               forward=lambda: np.array([0., 0., -1.]))
         task = SimpleNamespace(start=[0., 0., 0.], rotation=[], instruction="Wait.")
-        live = SimpleNamespace(local=None, capture=lambda *a: True)
+        live = SimpleNamespace(local=None, capture=lambda *a: True,
+                               last_views={"front":{"rgb":np.zeros((32,32,3),dtype=np.uint8)}})
         def choose_stop(req):
-            self.assertNotIn("image", req)
+            self.assertTrue(Path(req["image"]).is_file())
             payload = json.loads(req["prompt"].rsplit("\nBest letter:", 1)[0])
-            self.assertNotIn("visual_evidence", payload["environment"])
+            self.assertEqual(len(payload["environment"]["visual_evidence"]),1)
             self.assertEqual([c["action"] for c in payload["candidates"]], ["stop", "replan"])
             return {"scores": {req["ids"][0]: 1., req["ids"][1]: 0.},
                     "input_tokens": 20, "output_tokens": 0, "seconds": 0.}
@@ -101,12 +102,10 @@ class MapOnlyTests(unittest.TestCase):
                                  {"kind": "mapped", "position": p, "node_position": p})), \
                 patch.object(navigation.Planner, "anchor_list", return_value=[]), \
                 patch.object(navigation, "LiveSemantic", side_effect=AssertionError("online detector")), \
-                patch.object(navigation, "save_current", side_effect=AssertionError("save image")), \
-                patch.object(navigation, "decision_visual", side_effect=AssertionError("visual decision")), \
                 patch.object(navigation, "rank", side_effect=AssertionError("extended policy")):
             result = navigation.navigate(sim, task, data, [], cfg, worker, "full",
-                                         live_dir=Path(root)/"live", policy="map_only")
-            self.assertEqual(list(Path(root).iterdir()), [])
+                                         live_dir=Path(root)/"full"/"live_semantics"/"episode", policy="map_only")
+            self.assertEqual(len(list(Path(root).rglob("*.png"))), 1)
         self.assertEqual(result["terminal"], "stop")
         self.assertEqual(result["navigation_policy"], "map_only")
         self.assertEqual(result["embedding"]["calls"], 0)
@@ -151,7 +150,7 @@ class MapOnlyTests(unittest.TestCase):
         simple, extended = policy_protocol("map_only"), policy_protocol("extended")
         self.assertFalse(simple["scan_action"])
         self.assertTrue(extended["scan_action"])
-        self.assertEqual(simple["visual_decision"], "text_only")
+        self.assertEqual(simple["visual_decision"], "current_rgb_only")
         self.assertEqual(extended["visual_decision"], "current_rgb_only")
         self.assertNotEqual(simple["navigation_policy"], extended["navigation_policy"])
 

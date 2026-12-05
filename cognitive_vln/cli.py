@@ -126,6 +126,7 @@ def rebuild_map(argv):
     detector_cfg=current_cfg["mapping"]
     # A frozen capture owns sensor geometry, not the current offline review budget.
     cfg["targeted_object_review"]=current_cfg.get("targeted_object_review",{})
+    cfg["review"]=current_cfg.get("review",cfg.get("review",{}))
     cfg["mapping"]["detector_weights"]=detector_cfg.get("detector_weights",f"models/{CHECKPOINT}")
     for key in ("detector_python","detector_classes","detector_vocabulary_tier","detector_expand_observed_cues","detector_rgb_resolution","detector_imgsz","object_evidence","semantic_keyframes"):
         if key in detector_cfg:

@@ -2,7 +2,8 @@
 from copy import deepcopy
 from math import dist
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
+from PIL import Image
 
 import numpy as np
 import pytest
@@ -123,15 +124,22 @@ def test_conflicting_evidence_and_disconnected_parent_rejected():
 def test_real_stage_retries_and_global_prompt(tmp_path):
     old,scoped,index,review,sid=fixture()
     invalid=deepcopy(review);invalid["scopes"][sid]["regions"][0]["children"]=review["scopes"][sid]["regions"][0]["children"][:1]
-    teacher=SimpleNamespace(json_request=lambda *args:None)
+    teacher=MagicMock(cache_hits=0,calls=2)
+    scoped["frames"]={}
+    for ref in index:
+        frame,view=ref.split(":"); path=tmp_path/f"{frame}.png"
+        Image.new("RGB",(64,64)).save(path)
+        scoped["frames"][frame]={"views":{view:{"rgb":path.name}}}
     with patch.object(gr,"scope_map",return_value=scoped), \
-         patch.object(gr,"prepare",return_value=({"regions":{sid:{}}, "selected_view_refs":list(index)},[],index)), \
+         patch.object(gr,"prepare",return_value=({"scene":"fixture","regions":{sid:{}}, "selected_view_refs":list(index)},[],index)), \
          patch.object(gr,"MappingTeacher",return_value=teacher), \
          patch.object(teacher,"json_request",side_effect=[invalid,review]) as request:
         out=gr.run_global_review(old,tmp_path,[],tmp_path,{"max_calls_total":2})
     assert request.call_count==2
     assert "bathroom and balcony" in request.call_args.args[0]
     assert "validation_error" in request.call_args.args[1]
+    assert request.call_args.args[1]["previous_scope_tree"]==invalid["scopes"][sid]
+    assert all("repair-" in p.name for p in request.call_args.args[2])
     assert out["source"]["region_partition_protocol"]==gr.GLOBAL_REGION_PROTOCOL
     assert (tmp_path/"region_connectivity_audit.json").exists()
 

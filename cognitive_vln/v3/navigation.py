@@ -26,6 +26,7 @@ from .live_semantics import LiveSemantic
 from .annotation import approach_clear
 from .task_query import region_matches, matches_target, target_approaches
 from .visual_evidence import save_current, decision_visual
+from .evidence_trust import usable_object, semantic_hint, object_trust
 
 
 DEFAULT_START_SNAP_M = .94
@@ -138,22 +139,24 @@ class Planner:
                                          self.local_object_activation_m<=0):
             raise ValueError("local_object_activation_m must be a finite positive distance")
         self.coarse_object_hints={}
+        self.possible_target_ids=set()
         self.update_target_scope({})
         self.adjoining={}
         for eid,e in self.entities.items():
-            if e["threshold"]:
+            if e["threshold"] and (self.policy!="map_only" or object_trust(e) not in {"possible","rejected"}):
                 self.adjoining.setdefault(e["threshold"],[]).append(eid)
 
     def update_target_scope(self, distances):
         """Recompute visible approach nodes from verified travel distance each decision."""
-        if not self.layered_landmarks:
+        if not self.layered_landmarks and self.policy!="map_only":
             self.decision_targets=self.targets
             return
         self.decision_targets={}
         for n,approaches in self.targets.items():
-            near=distances.get(n,float("inf"))<=self.local_object_activation_m
-            active=[(eid,kind) for eid,kind in approaches if near or
-                    self.entities[eid].get("decision_anchor")==n]
+            near=not self.layered_landmarks or distances.get(n,float("inf"))<=self.local_object_activation_m
+            active=[(eid,kind) for eid,kind in approaches if
+                    usable_object(self.entities[eid],self.possible_target_ids,eid) and
+                    (near or (object_trust(self.entities[eid])!="possible" and self.entities[eid].get("decision_anchor")==n))]
             if active:
                 self.decision_targets[n]=active
         self.active_entity_ids={eid for rows in self.decision_targets.values() for eid,_ in rows}
@@ -372,7 +375,8 @@ class Planner:
         row=self.nodes[n]
         if self.policy=="map_only":
             return {"node":n,"roles":[role for role in row["roles"] if role!="transit"],
-                    "regions":row["regions"],"targets":[{"entity":e,"name":self.entities[e]["name"],"kind":k}
+                    "regions":row["regions"],"targets":[{"entity":e,"name":self.entities[e]["name"],"kind":k,
+                                                         **semantic_hint(self.entities[e])}
                                                         for e,k in self.decision_targets.get(n,[])]}
         return {"node":n,"roles":[role for role in row["roles"] if role!="transit"],
                 "regions":row["regions"],"elevation_connections":[{k:c[k] for k in ("to","direction","height_change_m","kind")}
@@ -425,15 +429,16 @@ class Planner:
             route_distance = arrival_distance + walked.get(node, float("inf"))
             if route_distance <= limit:
                 for eid, kind in approaches:
+                    if self.policy=="map_only" and not usable_object(self.entities[eid],self.possible_target_ids,eid):
+                        continue
                     targets.append({"entity": eid, "name": self.entities[eid]["name"], "near": kind,
                                     "status":self.entities[eid].get("status","mapped"),
                                     "node": node, "distance_m": round(route_distance, 2),
                                      "approach":next((t for t in self.entities[eid]["targets"] if
                                                       t["node"]==node and t["kind"]==kind),{})})
         if self.policy=="map_only":
-            targets=[{k:v for k,v in t.items() if k!="approach" and (k!="status" or
-                      (self.entities[t["entity"]].get("detector_evidence",{}).get("tier")=="candidate"
-                       and t["status"] not in {"confirmed","corrected","gpt_observed"}))} for t in targets]
+            targets=[{**{k:v for k,v in t.items() if k not in {"approach","status"}},
+                      **semantic_hint(self.entities[t["entity"]])} for t in targets]
         return facts + sorted(targets, key=lambda item: (item["distance_m"], item["entity"], item["near"]))
 
     def query_anchors(self):
@@ -543,6 +548,8 @@ class Planner:
                 minimum=.20 if self.nodes[n].get("elevation_connections") and abs(self.nodes[n]["position"][1]-p[1])>=.12 else .60
                 if minimum <= distance <= self.cfg["max_route_m"] and distance < goals.get(n, (float("inf"),))[0]:
                     goals[n] = (distance, anchor, parents)
+        if self.policy=="map_only":
+            self.possible_target_ids=map_only_policy.matched_target_ids(self.entities,instruction)
         self.update_target_scope(scope_distances)
         objective_regions, objective_nodes = (map_only_policy.query_anchors(self,instruction)
                                               if self.policy=="map_only" else self.query_anchors())
@@ -722,7 +729,11 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
     motor=Motor(sim,planner,live,cfg)
     supplement=LiveSemantic(planner,cfg,detector,live_dir,search=search) if extended else None
     from pathlib import Path
-    visual_dir=Path(live_dir).parent.parent/"rgb"/Path(live_dir).name if extended and live_dir else None
+    from tempfile import TemporaryDirectory
+    # Evaluation always supplies a persistent log directory. Direct callers get
+    # an ephemeral directory solely for the current model input.
+    visual_tmp=TemporaryDirectory(prefix="vln-current-") if live_dir is None and not extended else None
+    visual_dir=Path(live_dir).parent.parent/"rgb"/Path(live_dir).name if live_dir else Path(visual_tmp.name) if visual_tmp else None
     query_log=None
     encoder_start=(search.calls, search.tokens, search.model_seconds) if extended else (0,0,0.)
     motor.supplement=supplement
@@ -741,7 +752,11 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
             break
         pose=sim.pose()
         point=planner.planning_position(pose["position"],history)
-        current_image=save_current(live,visual_dir,index) if visual_dir else None
+        image_error=None
+        try:
+            current_image=save_current(live,visual_dir,index) if visual_dir else None
+        except (OSError,ValueError,KeyError) as error:
+            current_image=None;image_error=error
         if extended and query_log is None:
             try:
                 planner.task_queries,query_log=search.search(task.instruction)
@@ -759,10 +774,11 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
         pack=decision_input if extended else map_only_retrieval.decision_input
         payload=pack(planner,anchor,point,sim.forward(),options,history,task.instruction,mode,level)
         image,manifest=decision_visual(current_image) if current_image else (None,[])
-        if extended:
-            payload["environment"]["visual_evidence"]=manifest
+        payload["environment"]["visual_evidence"]=manifest
         try:
-            selected,scoring=(rank(worker,payload,options,image) if extended else map_only_policy.rank(worker,payload,options))
+            if not image and not extended:
+                raise ValueError("missing current RGB; refusing a silent text-only decision") from image_error
+            selected,scoring=(rank(worker,payload,options,image) if extended else map_only_policy.rank(worker,payload,options,image))
         except (RuntimeError,TimeoutError,OSError,ValueError) as error:
             terminal="model_error"
             logs.append({"index":index,"position":pose["position"],"decision_input":payload,"candidates":options,

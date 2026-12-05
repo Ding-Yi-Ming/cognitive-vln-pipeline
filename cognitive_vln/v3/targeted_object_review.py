@@ -11,8 +11,9 @@ from ..io import relpath, write_json
 from ..pipeline.teacher import TeacherError
 from ..v2.landmark_tiers import CORE_OBJECTS
 from ..v2.teacher_mapping import MappingTeacher
+from .review_cache import review_settings
 
-PROTOCOL = "targeted_detector_object_verification_v3"
+PROTOCOL = "targeted_detector_object_verification_v4"
 REVIEWED = {"confirmed", "corrected", "gpt_observed"}
 # Prior single-scene full-record alignment and visual audits: use the risk list
 # only to request verification, never as a blacklist, measured class AP, or a
@@ -40,6 +41,8 @@ The entity category is the label being verified; other detector-proposed
 labels and observations are conflicting evidence, not requests to relabel.
 A mirror reflection is not a second physical landmark. Confirm only if the
 stated label and independent physical instance are clear across the evidence.
+When credible_conflict is true, a confirmed result must cite the supplied views
+for both the fused label and the credible competing label.
 Return confirmed only with clear visual support; rejected only if the supplied
 evidence clearly contradicts the label/instance; uncertain for ambiguous,
 occluded, tiny, or conflicting evidence. Never reject just because the room
@@ -116,11 +119,14 @@ def review_candidates(entities, backend, cfg):
         if evidence.get("tier") == "candidate":
             reasons[eid].extend(evidence.get("reasons", ["candidate"]))
         reasons[eid] = list(dict.fromkeys(reasons[eid]))
-        priority = (-2 if credible else
-                    -1 if critical and localized else
-                    0 if risky and core and reliable and localized else
-                    1 if risky and core and localized else
-                    2 if critical or risky else 3)
+        # A localized severe/reflection conflict matters more to navigation
+        # than a desk/table disagreement without any reachable approach.
+        priority = (0 if localized and (conflicts or reflection) else
+                    1 if localized and credible else
+                    2 if localized and risky and core and reliable else
+                    3 if localized and risky and core else
+                    4 if conflicts or reflection else
+                    5 if localized else 6)
         queues[priority][category].append((eid, float(confidence or 0.)))
     ordered = []
     for priority in sorted(queues):
@@ -200,10 +206,10 @@ def panel(path, polygon, context_size=320, crop_size=512):
 
 
 def render_batch(batch, entities, image_for, dest, number, views_per_entity,
-                 context_size=320, crop_size=512, conflict_threshold=.50):
+                 context_size=320, crop_size=512, conflict_threshold=.50, start_index=0):
     """Separate high-detail image per entity; never shrink crops into a giant mosaic."""
     images, presented = [], {}
-    for i, eid in enumerate(batch):
+    for i, eid in enumerate(batch,start_index):
         row = entities[eid]
         actual, panels = [], []
         for ref, polygon, label in select_observations(row, views_per_entity, conflict_threshold):
@@ -237,25 +243,43 @@ def render_batch(batch, entities, image_for, dest, number, views_per_entity,
         presented[eid] = {"category":row["category"], "views":[o["view"] for o in actual],
                           "observations":actual, "image":file.name,
                           "mask_labels":{o["view"]:o["category"] for o in actual},
+                          "credible_conflict":bool(conflicting_labels(row, conflict_threshold)),
                           "alternative_labels":(row.get("detector_evidence") or {}).get("alternative_labels",[]),
                           "observed_labels":(row.get("detector_evidence") or {}).get("observed_labels",[]),
                           "possible_reflection":bool((row.get("detector_evidence") or {}).get("possible_reflection"))}
     return presented, images
 
 
+def validate_response_partial(response, presented):
+    """Never let an invalid entity discard independent valid results."""
+    if not isinstance(response, dict) or not isinstance(response.get("entity_updates"),dict):
+        return {}, {eid:"missing entity_updates object" for eid in presented}
+    updates=response["entity_updates"]; valid={}; errors={}
+    if set(response)!={"entity_updates"}:
+        errors["response"]="unexpected top-level fields"
+    for eid in sorted(set(updates)-set(presented)):
+        errors[eid]="unknown entity"
+    for eid, shown in presented.items():
+        result=updates.get(eid)
+        if (not isinstance(result,dict) or set(result)!={"status","evidence_refs"}
+                or not isinstance(result["status"],str) or result["status"] not in {"confirmed","rejected","uncertain"}
+                or not isinstance(result["evidence_refs"],list) or not result["evidence_refs"]
+                or any(not isinstance(ref,str) or ref not in shown["views"] for ref in result["evidence_refs"])):
+            errors[eid]="invalid, missing or unsupported GPT review"
+            continue
+        if (result["status"]=="confirmed" and shown.get("credible_conflict")
+                and len({shown["mask_labels"].get(r) for r in result["evidence_refs"]})<2):
+            errors[eid]="confirmation must cite both competing category observations"
+            continue
+        valid[eid]=result
+    return valid, errors
+
+
 def validate_response(response, presented):
-    if not isinstance(response, dict) or set(response) != {"entity_updates"}:
-        raise ValueError("only entity_updates is allowed")
-    updates = response["entity_updates"]
-    if not isinstance(updates, dict) or set(updates) != set(presented):
-        raise ValueError("review must address exactly the presented entities")
-    for eid, result in updates.items():
-        if (not isinstance(result, dict) or set(result) != {"status", "evidence_refs"}
-                or result["status"] not in {"confirmed", "rejected", "uncertain"}
-                or not isinstance(result["evidence_refs"], list) or not result["evidence_refs"]
-                or any(not isinstance(ref, str) or ref not in presented[eid]["views"]
-                       for ref in result["evidence_refs"])):
-            raise ValueError(f"invalid or unsupported GPT review for {eid}")
+    """Strict compatibility helper; the batch runner uses row-level validation."""
+    updates,errors=validate_response_partial(response,presented)
+    if errors:
+        raise ValueError(f"invalid or unsupported GPT review: {errors}")
     return updates
 
 
@@ -266,13 +290,13 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
     entities = data["semantic"]["entities"]
     candidates, reasons = review_candidates(entities, backend, cfg)
     budget = cfg["max_calls"]*cfg["batch_size"]
-    chosen = candidates[:budget]
+    chosen = []
     audit = {"protocol": PROTOCOL, "backend": backend, "settings": cfg,
              "risk_categories": list(RISK_CATEGORIES[backend]), "eligible": len(candidates),
              "selected": chosen, "reasons": reasons, "updates": {}, "errors": [],
              "unreviewed": [], "requests": 0, "status": "not_needed",
              "presented_refs": [], "image_manifest": [], "native_image_refs": [],
-             "not_presented": [],
+             "not_presented": [], "invalid_entities": {}, "cache_hits":0, "api_attempts":0, "budget":budget,
              "conflict_eligible": sum("credible_label_conflict" in r for r in reasons.values())}
     def finish():
         updated = audit["updates"]
@@ -284,15 +308,15 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
         audit["presented_count"] = len(audit["image_manifest"])
         audit["unreviewed_count"] = len(audit["unreviewed"])
         if candidates and audit["status"] != "unavailable":
-            audit["status"] = ("partial" if len(updated) != len(chosen) else
+            audit["status"] = ("partial" if len(updated) != len(chosen) or not chosen or audit["not_presented"] or audit["errors"] else
                                "budget_limited" if len(chosen) < len(candidates) else "completed")
         audit["presented_refs"] = sorted(set(audit["presented_refs"]))
         audit["native_image_refs"] = sorted(set(audit["native_image_refs"]))
         write_json(dest/"audit.json", audit)
         return audit
-    if not chosen:
+    if not candidates:
         return finish()
-    teacher_cfg = {**config["review"], "max_calls_total": cfg["max_calls"],
+    teacher_cfg = {**review_settings(config["review"],capture), "max_calls_total": cfg["max_calls"],
                    "max_output_tokens": min(config["review"]["max_output_tokens"], 4096),
                    "image_detail":"high"}
     try:
@@ -308,26 +332,43 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
         fid, view = ref.split(":")
         return relpath(capture, data["frames"][fid]["views"][view]["rgb"]), "archived_rgb"
 
-    for offset in range(0, len(chosen), cfg["batch_size"]):
-        number = offset//cfg["batch_size"]+1
-        batch = chosen[offset:offset+cfg["batch_size"]]
-        presented, images = render_batch(batch, entities, image_for, dest, number, cfg["views_per_entity"],
-                                         cfg["context_resolution"],cfg["crop_resolution"],cfg["min_candidate_confidence"])
-        audit["not_presented"].extend(eid for eid in batch if eid not in presented)
+    queue=deque(candidates)
+    for number in range(1,cfg["max_calls"]+1):
+        presented,images={},[]
+        scanned=0
+        # Fill each request with usable evidence rather than spending a quota
+        # slot on a missing file. Never exceed the number of entities or calls.
+        while queue and len(presented)<cfg["batch_size"]:
+            batch=[queue.popleft() for _ in range(min(len(queue),cfg["batch_size"]-len(presented)))]
+            rows,files=render_batch(batch,entities,image_for,dest,number,cfg["views_per_entity"],
+                cfg["context_resolution"],cfg["crop_resolution"],cfg["min_candidate_confidence"],start_index=scanned)
+            scanned+=len(batch)
+            audit["not_presented"].extend(eid for eid in batch if eid not in rows)
+            presented.update(rows);images.extend(files)
         if not presented:
-            continue
+            break
+        chosen.extend(presented)
         audit["presented_refs"].extend(ref for row in presented.values() for ref in row["views"])
         audit["native_image_refs"].extend(o["view"] for row in presented.values()
             for o in row["observations"] if o["image_source"]=="native_detector_rgb")
         audit["image_manifest"].extend(str(p) for p in images)
-        context = {"scene": data["source"]["scene"], "entities": presented}
-        write_json(dest/f"request-{number:02d}.json", context)
+        context={"scene":data["source"]["scene"],"entities":presented}
+        write_json(dest/f"request-{number:02d}.json",context)
         try:
-            audit["requests"] += 1
-            response = teacher.json_request(PROMPT, context, images)
-            write_json(dest/f"response-{number:02d}.json", response)
-            updates = validate_response(response, presented)
-        except (TeacherError, OSError, ValueError, TypeError, KeyError, IndexError) as error:
+            audit["requests"]+=1
+            response=teacher.json_request(PROMPT,context,images)
+            write_json(dest/f"response-{number:02d}.json",response)
+            updates,errors=validate_response_partial(response,presented)
+            if errors:
+                if apply_updates:
+                    for eid in errors.keys() & presented.keys():
+                        entities[eid]["requires_gpt_confirmation"]=True
+                audit["errors"].append(f"batch {number}: {errors}")
+                audit["invalid_entities"].update({eid:error for eid,error in errors.items() if eid in presented})
+                teacher.reject_review(PROMPT,context,images)
+            else:
+                teacher.accept_review(PROMPT,context,images,response)
+        except (TeacherError,OSError,ValueError,TypeError,KeyError,IndexError) as error:
             audit["errors"].append(f"batch {number}: {error}")
             continue
         for eid, update in updates.items():
@@ -345,4 +386,6 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
                            gpt_object_review=update["status"])
                 if update["status"] == "confirmed":
                     row["requires_gpt_confirmation"] = False
+    audit["cache_hits"]=teacher.cache_hits if isinstance(teacher.cache_hits,int) else 0
+    audit["api_attempts"]=teacher.calls if isinstance(teacher.calls,int) else 0
     return finish()

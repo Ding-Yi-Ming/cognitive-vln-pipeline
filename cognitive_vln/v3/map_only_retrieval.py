@@ -1,4 +1,4 @@
-"""Original text-only five-part map evidence pack for the isolation experiment."""
+"""Five-part frozen-map evidence pack, with explicit semantic trust."""
 from collections import Counter
 from math import dist
 import re
@@ -9,6 +9,7 @@ from ..habitat import direction, signed_turn
 from ..pipeline.world import vector
 from ..v2.semantic import concepts
 from .semantic_atoms import GENERIC, REGION_NAMING_PROTOCOL, relevant_features
+from .evidence_trust import usable_object, semantic_hint, object_trust
 
 
 IGNORED=set(("a an the and or of with next near to into in on go walk move head stop wait turn right left there "
@@ -62,10 +63,10 @@ def local_map(planner,anchor,point,forward,compact):
 
 
 def scoped_events(planner, events):
-    if not getattr(planner,"layered_landmarks",False):
-        return events
-    return [e for e in events if "entity" not in e or e["type"]=="cross_portal" or
-            e["entity"] in planner.active_entity_ids]
+    return [e for e in events if "entity" not in e or (
+            e["entity"] in planner.entities and object_trust(planner.entities[e["entity"]]) not in {"possible","rejected"}
+            and (not getattr(planner,"layered_landmarks",False) or e["type"]=="cross_portal" or
+                 e["entity"] in planner.active_entity_ids))]
 
 
 def environment(planner,anchor,point,forward,compact):
@@ -75,6 +76,8 @@ def environment(planner,anchor,point,forward,compact):
     associated=set(current["entities"])
     close,visible,doors=[],[],[]
     for eid,obj in planner.entities.items():
+        if not usable_object(obj,getattr(planner,"possible_target_ids",()),eid):
+            continue
         p=obj["position"]
         if p is None:
             continue
@@ -83,8 +86,7 @@ def environment(planner,anchor,point,forward,compact):
         if distance>3. or abs(p[1]-point[1])>2.:
             continue
         item={"id":eid,"label":obj["name"],"side":direction_to(point,forward,ground),"m":round(distance,2)}
-        if obj.get("detector_evidence",{}).get("tier")=="candidate" and obj.get("status") not in {"confirmed","corrected","gpt_observed"}:
-            item["status"]=obj.get("status","unconfirmed_detection")
+        item.update(semantic_hint(obj))
         targets=obj["targets"]
         approachable=any(dist(point,planner.nodes[t["node"]]["position"])<=.95 and
                          (not getattr(planner,"layered_landmarks",False) or
@@ -104,6 +106,9 @@ def environment(planner,anchor,point,forward,compact):
     included={row["id"] for row in close+visible+doors}|set(current["regions"])
     relations=[]
     for rel in planner.data["semantic"]["relations"].values():
+        if any(k in planner.entities and object_trust(planner.entities[k]) in {"possible","rejected"}
+               for k in (rel["subject"],rel["object"],rel.get("towards"))):
+            continue
         if getattr(planner,"layered_landmarks",False) and any(
                 k in planner.entities and k not in included and k not in planner.active_entity_ids
                 for k in (rel["subject"],rel["object"])):
@@ -179,7 +184,7 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
     live_history=[]
     count=planner.cfg["history_compact"] if compact else planner.cfg["history_full"]
     for row in history["movements"][-count:]:
-        events=row["events"]
+        events=scoped_events(planner,row["events"])
         if compact:
             events=[e for e in events if e["type"] in {"cross_portal","enter_region","turn","elevation_transition"} or
                     bool(keywords(e["label"])&keywords(instruction))]
@@ -218,7 +223,8 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
         relevant=[r for r in connections if r["subject"] in regions or r["object"] in regions]
         now["region_network"]=[
             {"from":planner.regions[r["subject"]]["label"],"to":planner.regions[r["object"]]["label"],
-             **({"door":planner.entities[r["via"]]["name"]} if r["type"]=="connected_by_door" else
+             **({"door":planner.entities[r["via"]]["name"]} if r["type"]=="connected_by_door" and r.get("via") in planner.entities and
+                    object_trust(planner.entities[r["via"]]) not in {"possible","rejected"} else
                 {"connection":"verified passage"})}
             for r in relevant or connections]
         if atomic:

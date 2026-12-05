@@ -5,6 +5,7 @@ from math import isfinite
 
 from .map_only_retrieval import keywords
 from .semantic_atoms import GENERIC, REGION_NAMING_PROTOCOL
+from .evidence_trust import object_trust, semantic_hint
 
 
 def shares_concept(text, label):
@@ -22,6 +23,12 @@ def terminal_phrase(text):
     return tail
 
 
+def matched_target_ids(entities, instruction):
+    phrase=instruction
+    return {eid for eid,obj in entities.items() if object_trust(obj)!="rejected" and
+            shares_concept(phrase," ".join([obj["name"],*obj.get("aliases",[])]))}
+
+
 def query_anchors(self, instruction):
     """Find map facts referred to by the text for granularity and candidate coverage."""
     phrase = terminal_phrase(instruction)
@@ -32,8 +39,9 @@ def query_anchors(self, instruction):
     if atomic and re.search(r"\b(?:room|area|space|zone)s?\b",phrase,re.I):
         regions.update(rid for rid,r in self.regions.items() if r["category"] in GENERIC and
                        any(shares_concept(phrase,f) for f in r.get("features",[])))
+    matching=matched_target_ids(self.entities,phrase)
     objects = [(eid,entity) for eid,entity in self.entities.items()
-               if shares_concept(phrase, " ".join([entity["name"], *entity["aliases"]])) and entity["targets"]]
+               if eid in matching and entity["targets"]]
     if getattr(self,"layered_landmarks",False):
         nodes=set()
         self.coarse_object_hints={}
@@ -46,7 +54,8 @@ def query_anchors(self, instruction):
                 proxy=obj["coarse_anchor"]
                 nodes.add(proxy)
                 hint={"object":obj["name"],"region":self.regions.get(obj["region"],{}).get("label","unknown"),
-                      "meaning":"coarse travel waypoint toward object; not an object approach or arrival"}
+                      "meaning":"coarse travel waypoint toward object; not an object approach or arrival",
+                      **semantic_hint(obj)}
                 if hint not in self.coarse_object_hints.setdefault(proxy,[]):
                     self.coarse_object_hints[proxy].append(hint)
     else:
@@ -68,15 +77,19 @@ def query_anchors(self, instruction):
     return regions, nodes
 
 
-def rank(worker, payload, options):
+def rank(worker, payload, options, image):
+    if not image:
+        raise ValueError("current RGB is required")
     ids = [row["id"] for row in options]
     request = {
         "ids": ids,
         "system": ("Select one action letter to follow the indoor instruction. Use the current context, "
-                   "executed history, and routes. Choose STOP if you judge that the instruction is complete "
+                   "executed history, routes, and current RGB. A possible object is an unconfirmed clue, not proof "
+                   "of arrival; use current RGB to resolve it. Choose STOP if you judge that the instruction is complete "
                    "at the current position, or REPLAN to request different executable options."),
         "prompt": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))+"\nBest letter:",
     }
+    request["image"]=image
     out = worker.call(request)
     logits = out["scores"]
     if set(logits) != set(ids) or not all(map(isfinite, logits.values())):
