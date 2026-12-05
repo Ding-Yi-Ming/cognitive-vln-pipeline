@@ -80,6 +80,18 @@ class MapOnlyTests(unittest.TestCase):
         self.assertNotIn("blocked",planner.pending_objective_nodes)
         self.assertEqual([m["text"] for m in planner.target_retrieval["mentions"]],["bed","bathroom"])
 
+    def test_text_and_distance_ranked_together_with_later_alternative(self):
+        planner=SimpleNamespace(regions={
+            "dining":{"category":"dining room","anchors":["dining"]},
+            "bath":{"category":"bathroom","anchors":["bath"]}},entities={
+            "sink":{"name":"sink","region":None,"targets":[{"node":"sink"}]}})
+        distances={"dining":5.,"bath":9.,"sink":4.}
+        goals={n:(d,None,{}) for n,d in distances.items()}
+        query_anchors(planner,"Cross the dining room. Enter the bathroom. Stop by the sink.",
+                      goals=goals,distances=distances)
+        self.assertEqual(planner.objective_node_priority,["dining","sink","bath"])
+        self.assertEqual(planner.late_mention_nodes,["sink"])
+
     def test_context_and_current_region(self):
         planner=SimpleNamespace(regions={"media":{"category":"media room","anchors":["m"]},
                                          "bath":{"category":"bathroom","anchors":["b"]}},
@@ -123,7 +135,7 @@ class MapOnlyTests(unittest.TestCase):
         self.assertEqual([m["text"] for m in planner.target_retrieval["mentions"]],["bar stools"])
         self.assertEqual(query_anchors(planner,"Pass the table. Wait here.")[1],{"table"})
 
-    def test_ordered_retrieval_gets_first_candidate_group(self):
+    def test_ordered_retrieval_preserves_topology_candidate_group(self):
         from cognitive_vln.v2.geometry import graph_distances
         data=minimal_map(); nodes=data["geometry"]["nodes"]; edges=data["geometry"]["edges"]
         for i,n in enumerate(("a","sink","near_bed","far_bed")):
@@ -143,8 +155,9 @@ class MapOnlyTests(unittest.TestCase):
         _,objectives=query_anchors(planner,"Pass the bed. Wait by the sink.",goals=goals,distances=costs,current="a")
         with patch.object(planner,"steerable",return_value=True):
             _,groups=planner.mapped_routes(nodes["a"]["position"],np.array([1.,0.,0.]),None,"a",goals,objectives,"topology")
-        self.assertEqual([r["node"] for r in groups[0]],["near_bed","sink","far_bed"])
-        self.assertIn("sink",[r["node"] for r in groups[2]])
+        self.assertEqual([r["node"] for r in groups[2]],["near_bed","sink","far_bed"])
+        self.assertIn("sink",[r["node"] for r in groups[1]])
+        self.assertEqual([r["node"] for r in groups[3]],["sink"])
 
     def test_no_scan_even_if_flag_is_set(self):
         planner = navigation.Planner(minimal_map(), [], {"evidence": {
@@ -229,7 +242,7 @@ class MapOnlyTests(unittest.TestCase):
 
     def test_protocol_distinguishes_modes(self):
         simple, extended = policy_protocol("map_only"), policy_protocol("extended")
-        self.assertEqual(simple["semantic_retrieval"],"ordered_instruction_mentions_reachable_v1")
+        self.assertEqual(simple["semantic_retrieval"],"ordered_instruction_mentions_reachable_v2")
         self.assertFalse(simple["scan_action"])
         self.assertTrue(extended["scan_action"])
         self.assertEqual(simple["visual_decision"], "current_rgb_only")

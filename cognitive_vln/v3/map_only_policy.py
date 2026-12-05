@@ -128,9 +128,24 @@ def query_anchors(self, instruction, *, goals=None, distances=None, current=None
         ordered.extend((index in encountered,k,index,per_node[n],n) for k,n in enumerate(offerable))
         audit.append({**m,"encountered_on_route":index in encountered,"ranked_nodes":ranked,
                       "ranked_distance_m":[round(per_node[n],3) if isfinite(per_node[n]) else None for n in ranked]})
-    self.objective_node_priority=list(dict.fromkeys(row[-1] for row in sorted(ordered)))
+    # Allocate a round to each mention before spending slots on repeated
+    # instances. Within a round combine text order and reachable-distance
+    # ranks (equal ordinal weight, no scene-specific metre thresholds).
+    ranked_rows=[]
+    for state in (False,True):
+        for round_ in sorted({row[1] for row in ordered if row[0]==state}):
+            rows=[row for row in ordered if row[:2]==(state,round_)]
+            by_order={row:i for i,row in enumerate(sorted(rows,key=lambda r:(r[2],r[3],r[4])))}
+            by_distance={row:i for i,row in enumerate(sorted(rows,key=lambda r:(r[3],r[2],r[4])))}
+            ranked_rows.extend(sorted(rows,key=lambda r:(by_order[r]+by_distance[r],by_order[r])))
+    self.objective_node_priority=list(dict.fromkeys(row[-1] for row in ranked_rows))
     self.pending_objective_nodes=pending or nodes
-    self.target_retrieval={"mentions":audit,"ordered_candidate_nodes":self.objective_node_priority}
+    # A later destination can be reached directly in one valid route. Keep a
+    # separate breadth slot for the last mapped mention, not a last-clause
+    # filter: this is an alternative, never a prescribed final action.
+    self.late_mention_nodes=next((row["ranked_nodes"] for row in reversed(audit) if row["ranked_nodes"]),[]) if len(audit)>1 else []
+    self.target_retrieval={"mentions":audit,"ordered_candidate_nodes":self.objective_node_priority,
+                           "later_mention_alternatives":self.late_mention_nodes}
     return regions,nodes
 
 

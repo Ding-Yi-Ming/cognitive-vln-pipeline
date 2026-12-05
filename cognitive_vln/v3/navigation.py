@@ -599,7 +599,9 @@ class Planner:
             candidates.sort(key=lambda n:(n not in self.flight_connections,goals[n][0],n))
             if candidates: vertical_groups.append(candidates)
         if self.policy=="map_only":
-            group_nodes = [matched, list(dict.fromkeys(gateways.values())), topology, *vertical_groups, landmarks, fine, list(proposals)]
+            late=[n for n in getattr(self,"late_mention_nodes",[]) if n in proposals]
+            group_nodes = [list(dict.fromkeys(gateways.values())), topology, matched, *vertical_groups,
+                           *([late] if late else []), landmarks, fine, list(proposals)]
         else:
             group_nodes = [matched,*vertical_groups, list(dict.fromkeys(gateways.values())), topology, landmarks, fine, list(proposals)]
         return proposals, [[proposals[n] for n in nodes if n in proposals] for nodes in group_nodes]

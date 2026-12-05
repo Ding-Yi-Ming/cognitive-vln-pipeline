@@ -9,7 +9,7 @@ from .evidence_trust import object_trust
 from .semantic_atoms import GENERIC, ROOM_SYNONYMS
 
 
-ORDERED_RETRIEVAL_PROTOCOL = "ordered_instruction_mentions_reachable_v1"
+ORDERED_RETRIEVAL_PROTOCOL = "ordered_instruction_mentions_reachable_v2"
 
 
 def words(text):
