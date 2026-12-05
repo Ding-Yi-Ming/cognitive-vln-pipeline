@@ -46,7 +46,8 @@ def query_anchors(self, instruction):
         nodes=set()
         self.coarse_object_hints={}
         for eid,obj in objects:
-            active={t["node"] for t in obj["targets"] if any(
+            primary=[t for t in obj["targets"] if t.get("approach_role")=="primary" and t.get("approach_quality") in {"candidate_near","candidate_fallback","fallback_visible"}]
+            active={t["node"] for t in (primary or obj["targets"]) if any(
                 ident==eid for ident,_ in self.decision_targets.get(t["node"],[]))}
             if active:
                 nodes.update(active)
@@ -85,7 +86,7 @@ def rank(worker, payload, options, image):
         "ids": ids,
         "system": ("Select one action letter to follow the indoor instruction. Use the current context, "
                    "executed history, routes, and current RGB. A possible object is an unconfirmed clue, not proof "
-                   "of arrival; use current RGB to resolve it. An observe_landmark is a distant view, not an approach or arrival. "
+                   "of arrival; use current RGB to resolve it. An observe_landmark is a distant view, not an approach or arrival. A candidate_landmark is a reachable waypoint with unverified object visibility; confirm it using current RGB before deciding arrival. "
                    "Choose STOP if you judge that the instruction is complete "
                    "at the current position, or REPLAN to request different executable options."),
         "prompt": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))+"\nBest letter:",

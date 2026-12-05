@@ -80,15 +80,17 @@ class NearApproaches(unittest.TestCase):
         self.assertNotIn(ident, high["nodes"])
         assert_connected_graph(nodes, edges, high)
 
-    def test_no_visibility_stays_observation_and_never_promotes(self):
+    def test_no_visibility_creates_pending_candidate_and_never_promotes(self):
         data, f, obj = fixture()
         refine_object_approaches(data, [f], Observer(f.xyz((6, 1))))
-        self.assertEqual(len(data["geometry"]["nodes"]), 2)
-        self.assertEqual(obj["targets"][0]["kind"], "observe_landmark")
-        self.assertEqual(obj["targets"][0]["approach_quality"], "observation_only")
+        self.assertEqual(len(data["geometry"]["nodes"]), 3)
+        self.assertEqual(obj["targets"][0]["kind"], "candidate_landmark")
+        self.assertEqual(obj["targets"][0]["approach_quality"], "candidate_near")
+        self.assertEqual(obj["targets"][0]["visibility_method"], "unverified")
+        self.assertEqual(data["approach_revisit_requests"][0]["node"],obj["anchor"])
         nodes, edges = data["geometry"]["nodes"], data["geometry"]["edges"]
         refresh_dimensions(nodes, edges, data["semantic"]["entities"])
-        self.assertNotIn("semantic_goal", nodes["g00001"]["roles"])
+        self.assertNotIn("semantic_goal", nodes[obj["anchor"]]["roles"])
         high = decision_graph(nodes, edges, data["semantic"]["entities"], core_landmarks=True,
                               region_anchors={"r": ["g00000"]})
         self.assertIsNone(obj["decision_anchor"])
@@ -98,8 +100,11 @@ class NearApproaches(unittest.TestCase):
         data, f, obj = fixture()
         f.links = {pair for pair in f.links if not (pair[0][0] == 10 and pair[1][0] == 11)}
         refine_object_approaches(data, [f], Observer(f.xyz((16, 1)), True))
-        self.assertEqual(len(data["geometry"]["nodes"]), 2)
-        self.assertEqual(obj["approach_state"], "observation_only")
+        self.assertEqual(len(data["geometry"]["nodes"]), 3)
+        self.assertEqual(obj["approach_state"], "fallback_visible")
+        self.assertLess(data["geometry"]["nodes"][obj["anchor"]]["position"][0],1.1)
+        self.assertGreater(obj["targets"][0]["approach_range_m"],1.1)
+        assert_connected_graph(data["geometry"]["nodes"],data["geometry"]["edges"])
 
     def test_candidate_does_not_generate(self):
         data, f, obj = fixture()
@@ -147,3 +152,75 @@ class NearApproaches(unittest.TestCase):
             targets={"g00001": [("a", "observe_landmark")]}, possible_target_ids=set())
         facts = Planner.nearby_approaches(fake, f.xyz((5, 1)), "g00001")
         self.assertEqual(facts, [{"current_region": "r", "name": "bathroom"}])
+
+    def test_far_observation_not_a_gate_for_existing_node(self):
+        data, f, obj = fixture()
+        obj["position"]=[1.45,.8,.15]
+        # The valid station at x=.55 is 0.9m from the object but >0.95m
+        # from the historical observer. A valid RGB-D ray is sufficient.
+        obj["targets"]=[]
+        refine_object_approaches(data,[f],Observer(f.xyz((26,1)),True))
+        self.assertEqual(obj["anchor"],"g00001")
+        self.assertEqual(obj["approach_state"],"near")
+        self.assertGreater(obj["targets"][0]["observation_offset_m"],.95)
+        self.assertEqual(len(data["geometry"]["nodes"]),2)
+
+    def test_pending_candidate_never_stop_evidence(self):
+        from types import SimpleNamespace
+        from cognitive_vln.v3.navigation import Planner
+        data,f,obj=fixture()
+        refine_object_approaches(data,[f],Observer(f.xyz((5,1))))
+        n=obj["anchor"]
+        fake=SimpleNamespace(nodes=data["geometry"]["nodes"],edges=data["geometry"]["edges"],
+            blocked=set(),cfg={"nearby_approach_m":1.0},policy="map_only",
+            regions={"r":{"label":"bathroom"}},entities={"a":obj},
+            targets={n:[("a","candidate_landmark")]},possible_target_ids={"a"})
+        self.assertEqual(Planner.nearby_approaches(fake,fake.nodes[n]["position"],n),
+                         [{"current_region":"r","name":"bathroom"}])
+
+    def test_missing_reference_still_gets_safe_same_room_candidate(self):
+        data,f,obj=fixture()
+        obj["region"]="r"
+        obj["views"]=[]
+        obj["targets"]=[]
+        refine_object_approaches(data,[f],Observer(f.xyz((5,1))))
+        self.assertEqual(obj["approach_state"],"candidate_near")
+        self.assertEqual(data["semantic_observation_audit"]["approach_refinement"]["trusted_with_approach"],1)
+        self.assertTrue(data["approach_revisit_requests"])
+
+    def test_multiview_sightline_combines_measured_free_space(self):
+        from cognitive_vln.v3.map import Observations
+        from unittest.mock import patch
+        observer=Observations({},None,{},[])
+        points=np.zeros((4,3))
+        with patch.object(observer,"_ray_samples",return_value=points), \
+             patch.object(observer,"_visibility_views",return_value=["b:front"]), \
+             patch.object(observer,"_depth_support",side_effect=[
+                 (np.array([False,False,True,True]),True),
+                 (np.array([True,True,False,False]),False)]):
+            self.assertEqual(observer.multi_view_sightline("a:front",[0,0,0],[1,1,1]),
+                             ["a:front","b:front"])
+        with patch.object(observer,"_ray_samples",return_value=points), \
+             patch.object(observer,"_depth_support",return_value=(np.ones(4,dtype=bool),False)):
+            self.assertIsNone(observer.multi_view_sightline("a:front",[0,0,0],[1,1,1]))
+
+    def test_real_depth_projection_across_two_cameras(self):
+        from cognitive_vln.v3.map import Observations
+        def frame(z):
+            c={"position":[0.,1.,z],"rotation_xyzw":[0.,0.,0.,1.],
+               "fx":16.,"fy":16.,"cx":15.5,"cy":15.5,"width":32,"height":32}
+            return {"pose":{"position":[0.,0.,z]},
+                    "views":{"front":{"camera":c,"depth":"synthetic"}}}
+        observer=Observations({"a":frame(0.),"b":frame(1.)},None,{},[])
+        # Both cameras view the plane z=-2. Point z=+.5 is behind the
+        # original camera but visible in the second camera.
+        observer.depths={"a:front":np.full((32,32),2.),"b:front":np.full((32,32),3.)}
+        point=[0.,0.,.5];surface=[0.,1.,-2.]
+        self.assertFalse(observer.depth_visible_at("a:front",point,surface))
+        self.assertEqual(observer.multi_view_sightline("a:front",point,surface),
+                         ["a:front","b:front"])
+        observer.depths["b:front"][:]=.2
+        self.assertIsNone(observer.multi_view_sightline("a:front",point,surface))
+        observer.depths["b:front"][:]=3.
+        observer.depths["a:front"][:]=1.5
+        self.assertIsNone(observer.multi_view_sightline("a:front",point,surface))

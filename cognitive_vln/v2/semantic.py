@@ -256,7 +256,7 @@ def refresh_dimensions(nodes, edges, entities):
     targets=defaultdict(list); portals=defaultdict(list)
     for eid,obj in entities.items():
         for target in obj.get("targets",[]):
-            if target["node"] in nodes and target.get("approach_quality")!="observation_only": targets[target["node"]].append(eid)
+            if target["node"] in nodes and target.get("approach_quality") in {None,"near"}: targets[target["node"]].append(eid)
         if obj.get("threshold") in nodes: portals[obj["threshold"]].append(eid)
     for ident,row in nodes.items():
         row["roles"]=[r for r in row.get("roles",[]) if r not in {"portal","semantic_goal","landmark"}]
@@ -453,7 +453,7 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
         # nodes or displace the existing coarse target. Legacy rows are unchanged.
         return {t["node"] for t in obj.get("targets",[])
                 if t["node"] in nodes and t.get("approach_role")!="alternative"
-                and t.get("approach_quality")!="observation_only"}
+                and t.get("approach_quality") in {None,"near"}}
 
     if not layered:
         object_nodes.update(n for obj in entities.values() for n in coarse_targets(obj))
@@ -511,7 +511,7 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
             targets=coarse_targets(obj)&owners.keys()
             if not targets:
                 targets={t["node"] for t in obj.get("targets",[])
-                         if t.get("approach_quality")=="observation_only" and t.get("approach_role")=="primary"}&owners.keys()
+                         if t.get("approach_quality") in {"observation_only","candidate_near","candidate_fallback","fallback_visible"} and t.get("approach_role")=="primary"}&owners.keys()
             if obj["decision_anchor"] is not None:
                 obj["coarse_anchor"]=obj["decision_anchor"]
             elif targets:

@@ -11,7 +11,7 @@ from .annotation import approach_fact
 from .evidence_trust import object_trust
 
 NEAR_M = 1.10
-PROTOCOL = "near_visibility_verified_landing_v3"
+PROTOCOL = "geometry_first_multiview_landing_v4"
 
 
 def footprint(obj):
@@ -37,7 +37,8 @@ def approach_range(point, bounds):
 def refine_object_approaches(data, floors, observer):
     """Prefer visible, <=1.1m landings; add at most one missing landing per
     trusted entity. Only existing verified floor cells and links may be used.
-    A remote sighting remains an observation, not a semantic arrival goal.
+    Geometry-only candidates remain explicitly unverified until visibility
+    is established; remote sightings are never semantic arrival goals.
     """
     nodes, edges = data["geometry"]["nodes"], data["geometry"]["edges"]
     regions = data["semantic"]["regions"]
@@ -59,7 +60,30 @@ def refine_object_approaches(data, floors, observer):
     for n, row in nodes.items():
         f = floors[row["floor"]]
         stations[f.id, f.index(row["position"])].append(n)
+    # Precompute which safe cells can reach an original graph station within
+    # their own semantic leaf. This avoids repeatedly trying isolated cells
+    # and guarantees the nearest fallback is actually reachable.
+    reachable=defaultdict(set)
+    for f in floors.values():
+        if f.links is None:
+            continue
+        queue=[]
+        for (fid,c),ids in stations.items():
+            rid=cells.get((fid,c))
+            if fid==f.id and rid is not None and any(
+                    nodes[n].get("regions")==[rid] and not nodes[n].get("generated_for_approach")
+                    for n in ids):
+                if c not in reachable[f.id]:
+                    queue.append(c);reachable[f.id].add(c)
+        while queue:
+            c=queue.pop()
+            rid=cells[f.id,c]
+            for other,_ in f.neighbors(c):
+                if other not in reachable[f.id] and cells.get((f.id,other))==rid:
+                    reachable[f.id].add(other);queue.append(other)
+        region_cells[f.id]=[c for c in region_cells[f.id] if c in reachable[f.id]]
     audit = Counter()
+    revisits = defaultdict(list)
     next_id = len(nodes)
 
     def connect(f, start, rid, ref):
@@ -93,7 +117,7 @@ def refine_object_approaches(data, floors, observer):
                 nodes[ident] = {"position": points[0], "floor": f.id,
                     "cell": list(start), "clearance_m": float(f.clearance[start]),
                     "adjacent": [], "regions": [rid], "roles": [], "entities": [],
-                    "generated_for_approach": True, "evidence_refs": [ref]}
+                    "generated_for_approach": True, "evidence_refs": [ref] if ref else []}
                 radius = float(min(f.clearance[p] for p in chain))
                 length = sum(dist(a, b) for a, b in zip(points, points[1:]))
                 for a, b, path, route in ((ident, anchor, points, chain),
@@ -121,33 +145,34 @@ def refine_object_approaches(data, floors, observer):
 
     def recover(obj, bounds):
         views = defaultdict(list)
+        evidence_views=[]
         surfaces = defaultdict(list)
         for d in obj.get("detections", []):
             p = d.get("values", {}).get("center_xyz")
             if p is not None and d.get("frame") and len(p) == 3 and np.all(np.isfinite(p)):
                 surfaces[d["frame"]].append(p)
-        # A pose may not have had a graph sample within the old registration
-        # tolerance at all. The raw detector/pin references still carry its
-        # real camera location, so they can justify a new station.
         refs = dict.fromkeys([v["frame"] for v in obj.get("views", [])] +
                              [r for r in obj.get("evidence_refs", []) if ":" in r])
-        owner = regions.get(obj.get("region"), {})
+        owner_id = obj.get("region")
+        owner = regions.get(owner_id, {})
         for ref in refs:
             try:
                 pose = observer.pose(ref)
             except KeyError:
                 continue
+            evidence_views.append((ref,pose))
             f = pose_floor(list(floors.values()), pose)
             if (f is not None and (not owner or owner["floor"] == f.id)
                     and abs(f.xyz(f.index(pose))[1]-pose[1]) <= .22):
                 views[f.id].append((ref, pose))
-        # First reuse a verified existing station; then prefer real observed
-        # pose cells; only then search other supported near cells. The ray
-        # budget is local and bounded, independent of GPT.
-        candidates = []
-        for fid, refs in views.items():
+
+        # Candidate generation uses object proximity and navigable cells only.
+        # Historical observation position affects evidence ordering, never
+        # whether a safe candidate exists.
+        candidates, fallback = [], []
+        floor_ids = [owner["floor"]] if owner else sorted(views)
+        for fid in floor_ids:
             f = floors[fid]
-            # Vectorized local radius filter; do not scan all graph paths.
             pool = region_cells[fid]
             if not pool or f.links is None:
                 continue
@@ -155,54 +180,118 @@ def refine_object_approaches(data, floors, observer):
             if f.offsets is not None:
                 xz += f.offsets[tuple(np.asarray(pool).T)]
             gaps = np.linalg.norm(xz - np.clip(xz, *bounds), axis=1)
-            for i in np.flatnonzero(gaps <= NEAR_M + 1e-8):
+            for i in np.argsort(gaps):
                 c = pool[i]
-                choices = stations.get((fid, c), [])
-                if choices:
-                    n = min(choices)
-                    point = nodes[n]["position"]
-                else:
-                    n = None
-                    point = f.xyz(c)
-                if approach_range(point, bounds) > NEAR_M + 1e-8:
+                rid = cells[fid,c]
+                same_region = owner_id is None or rid == owner_id
+                if gaps[i] > NEAR_M + 1e-8 and not same_region:
                     continue
-                nearby = sorted((dist(p, point), ref, p) for ref, p in refs
-                                if dist(p, point) <= .95)
-                if not nearby:
+                choices = stations.get((fid,c), [])
+                node = min(choices) if choices else None
+                point = nodes[node]["position"] if node else f.xyz(c)
+                gap = approach_range(point,bounds)
+                near = gap <= NEAR_M + 1e-8
+                if not near and not same_region:
                     continue
-                direct = any(f.index(p) == c and d <= min(.15, f.cell*1.5)
-                             for d, _, p in nearby)
-                candidates.append((0 if n else 1 if direct else 2,
-                                   approach_range(point, bounds), fid, c, n, point, nearby))
-        ray_candidates = 0
-        for priority, _, fid, c, node, point, nearby in sorted(candidates, key=lambda x: x[:4]):
-            f = floors[fid]
-            proof = next(((ref, p, "registered_observation") for d, ref, p in nearby
-                          if f.index(p) == c and d <= min(.15, f.cell*1.5)
-                          and line_checked(f, p, point)), None)
-            if proof is None:
-                if ray_candidates >= 64:
-                    continue
-                ray_candidates += 1
-                for _, ref, p in nearby[:12]:
-                    if not line_checked(f, p, point):
-                        continue
-                    if any(observer.depth_visible_at(ref, point, q)
-                           for q in surfaces.get(ref, [obj["position"]])):
-                        proof = ref, p, "rgbd_sightline"
+                # A direct proof is only a real observation of this object
+                # from the same cell, not a shifted camera pose.
+                registered = [(dist(p,point),ref,p) for ref,p in views[fid]
+                              if f.index(p)==c and dist(p,point)<=min(.15,f.cell*1.5)]
+                order = (not same_region, node is None and not registered,
+                         node is None, gap, fid, c)
+                row=(order,fid,c,node,point,registered,gap,same_region)
+                if near:
+                    candidates.append(row)
+                elif same_region:
+                    # Only retain a short ordered list of nearest safe backups.
+                    fallback.append(row)
+                    if len(fallback)>=32:
                         break
-            if proof is None:
-                continue
-            ref, pose, method = proof
-            generated = False
+        candidates.sort(key=lambda row:row[0])
+        fallback.sort(key=lambda row:(row[6],row[3] is None,row[1],row[2]))
+
+        def landing(row, proof=None):
+            _,fid,c,node,point,_,gap,_=row
+            f=floors[fid]
+            if proof is not None:
+                ref,pose,method,evidence=proof
+            else:
+                ref,pose,method,evidence=None,None,"unverified",[]
+            generated=False
             if node is None:
-                node, generated = connect(f, c, cells[fid, c], ref)
-            if node is not None:
-                audit["generated_nodes" if generated else "reused_existing_nodes"] += 1
-                return approach_fact(nodes, obj["position"], node,
-                    evidence_ref=ref, visibility_method=method, approach_role="primary",
-                    observation_offset_m=round(dist(pose, nodes[node]["position"]), 3),
-                    status="observation_supported_landing")
+                node,generated=connect(f,c,cells[fid,c],ref)
+            if node is None:
+                return None
+            audit["generated_nodes" if generated else "reused_existing_nodes"]+=1
+            close=gap<=NEAR_M+1e-8
+            quality=("near" if close else "fallback_visible") if proof else ("candidate_near" if close else "candidate_fallback")
+            kind="near_landmark" if quality=="near" else "observe_landmark" if proof else "candidate_landmark"
+            return approach_fact(nodes,obj["position"],node,kind,
+                evidence_ref=ref,visibility_evidence_refs=evidence,visibility_method=method,
+                approach_role="primary",approach_quality=quality,
+                approach_range_m=round(approach_range(nodes[node]["position"],bounds),3),
+                observation_offset_m=round(dist(pose,nodes[node]["position"]),3) if pose is not None else None,
+                status="observation_supported_landing" if proof else "geometry_candidate_requires_visibility")
+
+        def verify(row, allow_ray=True):
+            _,fid,c,node,point,registered,_,_=row
+            f=floors[fid]
+            for _,ref,p in sorted(registered):
+                if line_checked(f,p,point):
+                    return ref,p,"registered_observation",[ref]
+            if not allow_ray:
+                return None
+            # Rank evidence by distance, but don't reject any because it was
+            # captured farther than 0.95 m from the proposed landing.
+            ordered=sorted(evidence_views,key=lambda v:(dist(v[1],point),v[0]))
+            # Repeated images from the same pose should not exhaust the budget.
+            selected=set()
+            for ref,p in ordered:
+                key=(tuple(round(float(x),2) for x in p),ref.split(":")[-1])
+                if key in selected:
+                    continue
+                selected.add(key)
+                for surface in surfaces.get(ref,[obj["position"]]):
+                    if hasattr(observer,"multi_view_sightline"):
+                        evidence=observer.multi_view_sightline(ref,point,surface)
+                        if evidence:
+                            method="rgbd_sightline" if len(evidence)==1 else "rgbd_multiview_sightline"
+                            return ref,p,method,evidence
+                    elif observer.depth_visible_at(ref,point,surface):
+                        return ref,p,"rgbd_sightline",[ref]
+                if len(selected)>=12:
+                    break
+            return None
+
+        # Try existing stations first, then real camera cells, then
+        # other candidate sightlines. Never generate merely because the old
+        # observation station was far away from a usable existing node.
+        existing=[r for r in candidates if r[3] is not None]
+        new=[r for r in candidates if r[3] is None]
+        for row in existing[:64]:
+            if (proof:=verify(row)) and (target:=landing(row,proof)):
+                return target
+        for row in new:
+            if row[5] and (proof:=verify(row,False)):
+                if (target:=landing(row,proof)):
+                    return target
+        for row in new[:max(0,64-len(existing))]:
+            if (proof:=verify(row)) and (target:=landing(row,proof)):
+                return target
+        # When the original sensor data cannot prove visibility, preserve a
+        # reachable same-room waypoint and explicitly request verification.
+        # Prefer reusing a near station instead of multiplying graph nodes.
+        pending=sorted((r for r in candidates if r[7]),
+                       key=lambda r:(r[3] is None,r[6],r[1],r[2]))
+        for row in pending:
+            if (target:=landing(row)):
+                return target
+        # No safe near-cell in the object's region: use the nearest safe
+        # connected backup, never pretend that the 1.1 m standard was met.
+        for row in fallback:
+            proof=verify(row)
+            if (target:=landing(row,proof)):
+                return target
         return None
 
     for eid, obj in sorted(data["semantic"]["entities"].items()):
@@ -211,6 +300,8 @@ def refine_object_approaches(data, floors, observer):
         bounds = footprint(obj)
         others, near, far = [], [], []
         for t in obj.get("targets", []):
+            if t["kind"]=="candidate_landmark" or t.get("approach_quality") in {"candidate_near","candidate_fallback"}:
+                continue  # re-evaluate geometry-only proposals on every rebuild
             if t["kind"] not in {"near_landmark", "observe_landmark"}:
                 others.append(t)
                 continue
@@ -233,11 +324,10 @@ def refine_object_approaches(data, floors, observer):
         audit["trusted_entities"] += trusted
         audit["near_before"] += bool(near)
         audit["trusted_near_before"] += trusted and bool(near)
+        recovered = None
         if trusted and not near:
-            recovered = recover(obj, bounds)
-            if recovered is not None:
-                recovered.update(approach_quality="near", approach_range_m=round(
-                    approach_range(nodes[recovered["node"]]["position"], bounds), 3))
+            recovered = recover(obj,bounds)
+            if recovered is not None and recovered["approach_quality"]=="near":
                 near.append(recovered)
         if near:
             obj.pop("approach_refinement_reason", None)
@@ -249,6 +339,17 @@ def refine_object_approaches(data, floors, observer):
             audit["near_after"] += 1
             audit["trusted_near_after"] += trusted
             obj["approach_state"] = "near"
+        elif recovered is not None:
+            for t in far:
+                t["approach_role"]="alternative"
+            obj["targets"]=[recovered]+[t for t in far if t["node"]!=recovered["node"]]+others
+            obj["anchor"]=recovered["node"]
+            obj["approach_state"]=recovered["approach_quality"]
+            obj["approach_refinement_reason"]="visibility_requires_observation" if recovered["kind"]=="candidate_landmark" else "nearest_safe_visible_fallback"
+            audit[obj["approach_state"]]+=1
+            if recovered["kind"]=="candidate_landmark":
+                revisits[recovered["node"]].append({"entity":eid,"category":obj["category"],
+                    "position":obj["position"],"approach_range_m":recovered["approach_range_m"]})
         else:
             far.sort(key=lambda t: (t["approach_range_m"], t["node"]))
             for i, t in enumerate(far):
@@ -258,10 +359,20 @@ def refine_object_approaches(data, floors, observer):
             obj["approach_state"] = "observation_only" if far else "no_visible_landing"
             obj["approach_refinement_reason"] = "no_supported_near_landing" if trusted else "unconfirmed_entity_no_new_node"
             audit[obj["approach_state"]] += 1
+    data["approach_revisit_requests"]=[{"node":n,"position":nodes[n]["position"],
+        "region":nodes[n]["regions"][0],"entities":rows,"reason":"verify_object_visibility"}
+        for n,rows in sorted(revisits.items())]
     data["source"]["object_approach_protocol"] = PROTOCOL
     data.setdefault("semantic_observation_audit", {})["approach_refinement"] = {
         "near_threshold_m": NEAR_M, **{k: audit[k] for k in (
             "localized_entities", "trusted_entities", "near_before", "near_after",
             "trusted_near_before", "trusted_near_after",
-            "generated_nodes", "reused_existing_nodes", "observation_only", "no_visible_landing")}}
+            "generated_nodes", "reused_existing_nodes", "observation_only", "no_visible_landing",
+            "candidate_near", "candidate_fallback", "fallback_visible")},
+        "trusted_with_approach":audit["trusted_near_after"]+audit["candidate_near"]+audit["candidate_fallback"]+audit["fallback_visible"],
+        "trusted_within_preferred_radius":audit["trusted_near_after"]+audit["candidate_near"],
+        "trusted_verified_visibility":audit["trusted_near_after"]+audit["fallback_visible"],
+        "trusted_pending_visibility":audit["candidate_near"]+audit["candidate_fallback"],
+        "trusted_without_safe_candidate":audit["trusted_entities"]-audit["trusted_near_after"]-audit["candidate_near"]-audit["candidate_fallback"]-audit["fallback_visible"],
+        "revisit_stations":len(revisits)}
     return data

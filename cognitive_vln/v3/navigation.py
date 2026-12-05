@@ -156,6 +156,7 @@ class Planner:
             near=not self.layered_landmarks or distances.get(n,float("inf"))<=self.local_object_activation_m
             active=[(eid,kind) for eid,kind in approaches if
                     usable_object(self.entities[eid],self.possible_target_ids,eid) and
+                    (kind!="candidate_landmark" or eid in self.possible_target_ids) and
                     (near or (object_trust(self.entities[eid])!="possible" and self.entities[eid].get("decision_anchor")==n))]
             if active:
                 self.decision_targets[n]=active
@@ -374,10 +375,18 @@ class Planner:
     def place(self,n):
         row=self.nodes[n]
         if self.policy=="map_only":
+            targets=[]
+            for e,k in self.decision_targets.get(n,[]):
+                obj=self.entities[e]
+                item={"entity":e,"name":obj["name"],"kind":k,**semantic_hint(obj)}
+                if k=="candidate_landmark":
+                    approach=next((t for t in obj["targets"] if t["node"]==n and t["kind"]==k),{})
+                    item.update(requires_visual_confirmation=True,
+                                approach_quality=approach.get("approach_quality"),
+                                approach_range_m=approach.get("approach_range_m"))
+                targets.append(item)
             return {"node":n,"roles":[role for role in row["roles"] if role!="transit"],
-                    "regions":row["regions"],"targets":[{"entity":e,"name":self.entities[e]["name"],"kind":k,
-                                                         **semantic_hint(self.entities[e])}
-                                                        for e,k in self.decision_targets.get(n,[])]}
+                    "regions":row["regions"],"targets":targets}
         return {"node":n,"roles":[role for role in row["roles"] if role!="transit"],
                 "regions":row["regions"],"elevation_connections":[{k:c[k] for k in ("to","direction","height_change_m","kind")}
                     for c in row.get("elevation_connections",[])],"targets":[{"entity":e,"name":self.entities[e]["name"],"kind":k,
@@ -429,7 +438,7 @@ class Planner:
             route_distance = arrival_distance + walked.get(node, float("inf"))
             if route_distance <= limit:
                 for eid, kind in approaches:
-                    if kind=="observe_landmark":
+                    if kind in {"observe_landmark","candidate_landmark"}:
                         continue
                     if self.policy=="map_only" and not usable_object(self.entities[eid],self.possible_target_ids,eid):
                         continue

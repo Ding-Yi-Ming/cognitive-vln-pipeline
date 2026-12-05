@@ -331,6 +331,7 @@ def main(argv=None):
                     max_probes=keyframes.max_probes,probe_views=sampling["probe_views"],
                     probe_accepted_proposals=sampling["probe_accepted_proposals"],
                     probe_new_entities_before_spatial_merge=sampling["probe_new_entities_before_spatial_merge"])
+        write_json(output/"approach_revisit_requests.json",data.get("approach_revisit_requests",[]))
         write_json(output/"map.json", data)
         report = {"before": before, "after": after, "detector": meta,
                   "processed_views": len(refs), "kept_detections": dict(kept),

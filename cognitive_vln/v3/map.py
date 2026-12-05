@@ -97,9 +97,9 @@ class Observations:
     def view_landings(self, ref, anchor):
         """Nearby graph stations for this actual camera pose, not the object centre.
 
-        Reuse the existing 0.95 m pose-to-graph registration tolerance. An
-        alternative landing must be locally connected to the sampled pose;
-        it is NOT considered visible until the RGB-D ray is checked below.
+        This is only the preliminary registration of archived viewpoints,
+        not an object approach-distance filter. The final geometry-first
+        refinement searches independently of these local stations.
         Cache by pose so shared frames are processed only once.
         """
         key=ref.split(":")[0],anchor
@@ -118,49 +118,115 @@ class Observations:
     def depth_visible(self, ref, node, position):
         return self.depth_visible_at(ref, self.nodes[node]["position"], position)
 
-    def depth_visible_at(self, ref, point, position):
-        """Test a camera-height sightline against an existing metric depth image.
-
-        A ray is only supported where its projection is inside the captured
-        image and not behind the measured surface. No floor-occupancy ray
-        from the landing to the object is used. Missing depth is not proof.
-        """
-        item=self.panel(ref)
-        if ref in self._missing_depths:
-            return False
-        if ref not in self.depths:
-            try:
-                self.depths[ref]=load_depth(relpath(self.root,item["depth"]))
-            except (FileNotFoundError, KeyError):
-                self._missing_depths.add(ref)
-                return False
-        depth=self.depths[ref]
-        camera=item["camera"]
-        origin=np.asarray(camera["position"],dtype=float)
+    def _ray_samples(self, ref, point, position):
+        camera=self.panel(ref)["camera"]
         eye=np.asarray(point,dtype=float).copy()
-        eye[1]+=origin[1]-self.pose(ref)[1]
+        eye[1]+=camera["position"][1]-self.pose(ref)[1]
         target=np.asarray(position,dtype=float)
-        # Project the candidate-to-detected-surface segment into the original
-        # RGB-D view (inverse camera quaternion). About one sample per 10 cm.
-        points=np.linspace(eye,target,max(2,int(np.ceil(dist(eye,target)/.10))+1))
+        return np.linspace(eye,target,max(2,int(np.ceil(dist(eye,target)/.10))+1))
+
+    def _ray_projection(self, ref, points):
+        camera=self.panel(ref)["camera"]
+        # Inverse camera quaternion: depth is the camera's forward Z distance.
+        local=points-np.asarray(camera["position"],dtype=float)
         axis=-np.asarray(camera["rotation_xyzw"][:3],dtype=float)
         w=camera["rotation_xyzw"][3]
-        local=points-origin
         local=local+2*np.cross(axis,np.cross(axis,local)+w*local)
         z=-local[:,2]
-        if not np.all(np.isfinite(local)) or np.any(z<=.02):
-            return False
-        u=np.rint(camera["fx"]*local[:,0]/z+camera["cx"]).astype(int)
-        v=np.rint(camera["cy"]-camera["fy"]*local[:,1]/z).astype(int)
+        valid=np.all(np.isfinite(local),axis=1)&(z>.02)
+        denom=np.where(valid,z,1.)
+        u=np.rint(camera["fx"]*local[:,0]/denom+camera["cx"]).astype(int)
+        v=np.rint(camera["cy"]-camera["fy"]*local[:,1]/denom).astype(int)
+        return z,u,v,valid
+
+    def _depth_support(self, ref, points):
+        """Per-ray-sample measured free space; missing depth is never proof."""
+        empty=np.zeros(len(points),dtype=bool)
+        if ref in self._missing_depths:
+            return empty,False
+        try:
+            item=self.panel(ref)
+            if ref not in self.depths:
+                self.depths[ref]=load_depth(relpath(self.root,item["depth"]))
+        except (FileNotFoundError, KeyError):
+            self._missing_depths.add(ref)
+            return empty,False
+        depth=self.depths[ref]
+        z,u,v,valid=self._ray_projection(ref,points)
         h,width=depth.shape
-        if np.any((u<0)|(u>=width)|(v<0)|(v>=h)):
+        valid &= (u>=0)&(u<width)&(v>=0)&(v<h)
+        values=np.full(len(points),np.nan)
+        values[valid]=depth[v[valid],u[valid]]
+        free=valid&np.isfinite(values)&(values>0.)&(z<=values+.10)
+        surface=bool(free[-1] and abs(z[-1]-values[-1])<=.10)
+        return free,surface
+
+    def depth_visible_at(self, ref, point, position):
+        """Single RGB-D view must support the complete sightline and surface."""
+        if ref in self._missing_depths:
             return False
-        measured=depth[v,u]
-        # The endpoint must be on the observed surface, not a fictitious
-        # point behind/in front of it. A small tolerance absorbs depth noise.
-        return bool(np.all(np.isfinite(measured)&(measured>0.)
-                           &(z<=measured+.10))
-                    and abs(z[-1]-measured[-1])<=.10)
+        free,surface=self._depth_support(ref,self._ray_samples(ref,point,position))
+        return bool(surface and np.all(free))
+
+    def _visibility_views(self, points, missing):
+        """Rank distinct acquired cameras by proximity to uncovered samples and
+        their actual field of view, with no distance-based rejection. This is
+        a bounded local evidence lookup, not an extra detector or GPT request.
+        """
+        if not hasattr(self,"_visibility_index"):
+            from scipy.spatial import cKDTree
+            unique={}
+            for frame,row in self.frames.items():
+                for view,item in row["views"].items():
+                    c=item.get("camera")
+                    if c and item.get("depth"):
+                        key=tuple(round(float(x),3) for x in c["position"]+c["rotation_xyzw"])
+                        unique.setdefault(key,(frame+":"+view,c["position"]))
+            rows=list(unique.values())
+            self._visibility_index=(cKDTree([p for _,p in rows]),[r for r,_ in rows]) if rows else (None,[])
+        tree,refs=self._visibility_index
+        if tree is None or not np.any(missing):
+            return []
+        # Query endpoints and midpoint of the unsupported portion, rather than
+        # requiring the original detection viewpoint to be near the node.
+        unknown=points[missing]
+        queries=unknown[sorted({0,len(unknown)//2,len(unknown)-1})]
+        _,indices=tree.query(queries,k=min(48,len(refs)))
+        ranked=[]
+        for i in set(np.asarray(indices).reshape(-1)):
+            ref=refs[int(i)]
+            z,u,v,valid=self._ray_projection(ref,points)
+            c=self.panel(ref)["camera"]
+            width=c.get("width",round(2*c["cx"]+1));height=c.get("height",round(2*c["cy"]+1))
+            count=int(np.count_nonzero(missing&valid&(u>=0)&(u<width)&(v>=0)&(v<height)))
+            if count:
+                ranked.append((-count,dist(c["position"],unknown[0]),ref))
+        return [ref for _,_,ref in sorted(ranked)[:16]]
+
+    def multi_view_sightline(self, ref, point, position):
+        """Verify a detected surface in its own RGB-D frame, then combine
+        free-space samples from other acquired views to cover the sightline.
+        No floor-level object ray, no old-camera-to-node distance cutoff.
+        """
+        if ref in self._missing_depths:
+            return None
+        points=self._ray_samples(ref,point,position)
+        free,surface=self._depth_support(ref,points)
+        if not surface:
+            return None
+        evidence=[ref]
+        if np.all(free):
+            return evidence
+        for other in self._visibility_views(points,~free):
+            if other==ref:
+                continue
+            supported,_=self._depth_support(other,points)
+            if np.any(supported&~free):
+                free |= supported
+                evidence.append(other)
+            if np.all(free):
+                return evidence
+        return None
 
     def visible_approaches(self, position, views, detections=()):
         """Keep the old closest visible primary, plus diverse local landings.
@@ -358,13 +424,13 @@ def route_evidence(data,path,node_ids,geometry_edges=()):
         where=project_on_path(path,obj["position"])
         if where is None or where[0]>1.10 or abs(where[2][1]-obj["position"][1])>1.62:
             continue
-        end=any(t.get("approach_quality")!="observation_only" and t["node"] in nodes and horizontal(path[-1],nodes[t["node"]]["position"])<=.30
+        end=any(t.get("approach_quality") in {None,"near"} and t["node"] in nodes and horizontal(path[-1],nodes[t["node"]]["position"])<=.30
                 for t in obj.get("targets",[])) and where[1]>=total-.26
         if where[1]<.13 and not end:
             continue
         # A nearby projection alone can confuse objects behind a wall. Require
         # an observed viewpoint or a verified approach along real frozen routes.
-        supporting={v["node"] for v in obj.get("views",[])}|{t["node"] for t in obj.get("targets",[])}
+        supporting={v["node"] for v in obj.get("views",[])}|{t["node"] for t in obj.get("targets",[]) if t.get("approach_quality") not in {"candidate_near","candidate_fallback"}}
         backed=bool(supporting.intersection(node_ids))
         if data.get("schema_version",0)>=5 and not (end or backed): continue
         side=direction(signed_turn(vector(where[3],where[4]),vector(where[2],obj["position"])))
@@ -601,7 +667,7 @@ def build_geometry_evidence(auto, review, capture, traces):
 
 def summarize(data):
     objects=data["semantic"]["entities"]
-    near=lambda obj: [t for t in obj["targets"] if t.get("approach_quality")!="observation_only"]
+    near=lambda obj: [t for t in obj["targets"] if t.get("approach_quality") in {None,"near"}]
     return {"geometry_nodes":len(data["geometry"]["nodes"]),"geometry_edges":len(data["geometry"]["edges"]),
             "decision_nodes":len(data["decision_graph"]["nodes"]),"decision_edges":len(data["decision_graph"]["edges"]),
             "elevation_connectors":sum(len(n.get("elevation_connections",[])) for n in data["geometry"]["nodes"].values())//2,
@@ -611,7 +677,9 @@ def summarize(data):
             "entities":len(objects),"localized_entities":sum(obj["position"] is not None for obj in objects.values()),
             "observed_viewpoints":sum(len(obj["views"]) for obj in objects.values()),
             "approach_positions":sum(len(near(obj)) for obj in objects.values()),
-            "observation_only_positions":sum(t.get("approach_quality")=="observation_only"
+            "candidate_approach_positions":sum(t.get("approach_quality") in {"candidate_near","candidate_fallback"}
+                                                for obj in objects.values() for t in obj["targets"]),
+            "observation_only_positions":sum(t.get("approach_quality") in {"observation_only","fallback_visible"}
                                              for obj in objects.values() for t in obj["targets"]),
             "multi_approach_entities":sum(len({t["node"] for t in near(obj)})>1 for obj in objects.values()),
             "alternative_approach_positions":sum(t.get("approach_role")=="alternative"
@@ -700,5 +768,6 @@ def main(argv=None):
     if result["source"].get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL or result["source"].get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL:
         result["region_connectivity_audit"]=audit_region_connectivity(result)
         write_json(dest/"region_connectivity_audit.json",result["region_connectivity_audit"])
+    write_json(dest/"approach_revisit_requests.json",result.get("approach_revisit_requests",[]))
     write_json(dest/"map.json",result)
     write_json(dest/"construction.json",summarize(result))

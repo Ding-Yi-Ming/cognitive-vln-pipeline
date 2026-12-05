@@ -95,7 +95,8 @@ def environment(planner,anchor,point,forward,compact):
             continue
         item={"id":eid,"label":obj["name"],"side":direction_to(point,forward,ground),"m":round(distance,2)}
         targets=obj["targets"]
-        approachable=any(dist(point,planner.nodes[t["node"]]["position"])<=.95 for t in targets)
+        approachable=any(t.get("approach_quality") in {None,"near"} and
+                         dist(point,planner.nodes[t["node"]]["position"])<=.95 for t in targets)
         if approachable:
             close.append(dict(item,relation="near_verified_approach"))
         views=any(x["node"]==anchor for x in obj["views"])
