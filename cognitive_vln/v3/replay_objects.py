@@ -82,6 +82,9 @@ def _extend_reviewed_furniture(entity, item, eid, observer):
         {"resolution_" + i for i in item.get("merged_entity_ids", [eid])})
 
 
+from ..performance import timed, record_details
+
+@timed("replace_objects")
 def replace_objects(data, world, capture, *, reviewer=None):
     """Keep original region geometry and prior GPT-confirmed objects unchanged."""
     nodes, edges = data["geometry"]["nodes"], data["geometry"]["edges"]
@@ -221,191 +224,194 @@ def main(argv=None):
     baseline, capture, output = Path(args.map).resolve(), Path(args.capture).resolve(), Path(args.output).resolve()
     if output == capture or capture in output.parents or output == baseline.parent or (output.exists() and any(output.iterdir())):
         raise FileExistsError("object replay requires a fresh output directory outside the capture")
-    data = read_json(baseline)
-    cfg = read_json(capture/"config.json")
-    config = read_json(args.config)
-    if cfg["scene"] != data["source"]["scene"]:
-        raise ValueError("capture and baseline refer to different scenes")
-    old_detector = data["source"]["object_detector"]
-    mapping = cfg["mapping"]
-    detector_cfg = config["mapping"]
-    mapping.update(
-        detector_weights=args.detector_weights or detector_cfg.get("detector_weights"),
-        detector_python=args.detector_python or detector_cfg.get("detector_python", ".sam31/bin/python"),
-        detector_rgb_resolution=detector_cfg.get("detector_rgb_resolution"),
-        detector_imgsz=IMAGE_SIZE,
-        object_evidence=detector_cfg.get("object_evidence", {}),
-        semantic_keyframes=detector_cfg.get("semantic_keyframes", {}),
-        detector_expand_observed_cues=False,
-        detector_vocabulary_tier=args.vocabulary_tier or detector_cfg.get("detector_vocabulary_tier", "core"),
-    )
-    mapping.pop("detector_classes", None)
-    classes = prompt_vocabulary(mapping, [], {})
-    backend = "sam31"
-    # The map references only acquired mapping views; no evaluation poses.
-    frames = data["frames"]
-    acquired = {f["id"]: f for f in read_json(capture/"frames.json")}
-    if any(acquired.get(k) != f for k, f in frames.items()):
-        raise ValueError("map frames do not match the original acquired frame manifest")
-    split = read_json(capture/"split.json")
-    mapping_ids = {str(t["id"]) for t in split["mapping"]}
-    if not frames or any(str(f["episode_id"]) not in mapping_ids for f in frames.values()):
-        raise ValueError("object replay is restricted to original mapping task observations")
-    before = object_stats(data["semantic"]["entities"])
-    world = World(cfg["scene"], mapping, cfg["sensors"], legacy_fusion=False)
-    seen, refs = set(), []
-    kept, excluded = Counter(), Counter()
-    sam_audit = Counter()
-    sampling = Counter()
-    keyframes = SemanticKeyframes.from_mapping(mapping) if backend == "sam31" and not args.sam31_all_views else None
-    cache = (Path(args.sam31_cache_dir).resolve() if args.sam31_cache_dir
-             else output.parent/"sam31-view-cache") if backend == "sam31" else None
-    if cache is not None and (cache == capture or capture in cache.parents or
-                              cache == baseline.parent or cache == output):
-        raise ValueError("SAM cache must not write into frozen capture/map or replay output")
-    timings = Counter()
-    image_paths = {}
-    replay_start = perf_counter()
-    detector_seconds = 0.0
-    with locked(output), ExitStack() as stack:
-        images = stack.enter_context(DetectorImages(cfg, frames, capture, output, data["source"]["scene_identity"]))
-        detector = stack.enter_context(open_detector(mapping, output/"detector.log"))
-        sampling_path=output/"semantic_sampling.jsonl"
-        sampling_path.write_text("",encoding="utf-8")
-        for fid, frame in frames.items():
-            for view, record in frame["views"].items():
-                sampling["captured_views"] += 1
-                ref=f"{fid}:{view}"
-                sig = pose_signature(record["camera"]) if keyframes is None else None
-                if frame.get("geometry_reused_from") or (keyframes is None and sig in seen):
-                    sampling["duplicate_poses"] += 1
-                    append_jsonl(sampling_path,{"view":ref,"reason":"reused_geometry" if frame.get("geometry_reused_from") else "duplicate_pose"})
-                    continue
-                depth = None
-                reason="dense_pose"
-                if keyframes is not None:
-                    t = perf_counter()
-                    depth = load_depth(relpath(capture, record["depth"]))
-                    rgb = rgb_profile(relpath(capture, record["rgb"]))
-                    priority = frame.get("event") in {"decision", "decision_after_survey", "task_end", "post_task_end"}
-                    selected = keyframes.keep(record["camera"], depth, rgb, priority)
-                    timings["keyframe_selection_seconds"] += perf_counter()-t
-                    reason=keyframes.last_reason
-                    if not selected:
-                        sampling["redundant_views"] += 1
-                        append_jsonl(sampling_path,{"view":ref,"reason":reason})
+    from ..performance import run_metrics
+    with run_metrics(output, "replay-objects"):
+        data = read_json(baseline)
+        cfg = read_json(capture/"config.json")
+        config = read_json(args.config)
+        if cfg["scene"] != data["source"]["scene"]:
+            raise ValueError("capture and baseline refer to different scenes")
+        old_detector = data["source"]["object_detector"]
+        mapping = cfg["mapping"]
+        detector_cfg = config["mapping"]
+        mapping.update(
+            detector_weights=args.detector_weights or detector_cfg.get("detector_weights"),
+            detector_python=args.detector_python or detector_cfg.get("detector_python", ".sam31/bin/python"),
+            detector_rgb_resolution=detector_cfg.get("detector_rgb_resolution"),
+            detector_imgsz=IMAGE_SIZE,
+            object_evidence=detector_cfg.get("object_evidence", {}),
+            semantic_keyframes=detector_cfg.get("semantic_keyframes", {}),
+            detector_expand_observed_cues=False,
+            detector_vocabulary_tier=args.vocabulary_tier or detector_cfg.get("detector_vocabulary_tier", "core"),
+        )
+        mapping.pop("detector_classes", None)
+        classes = prompt_vocabulary(mapping, [], {})
+        backend = "sam31"
+        # The map references only acquired mapping views; no evaluation poses.
+        frames = data["frames"]
+        acquired = {f["id"]: f for f in read_json(capture/"frames.json")}
+        if any(acquired.get(k) != f for k, f in frames.items()):
+            raise ValueError("map frames do not match the original acquired frame manifest")
+        split = read_json(capture/"split.json")
+        mapping_ids = {str(t["id"]) for t in split["mapping"]}
+        if not frames or any(str(f["episode_id"]) not in mapping_ids for f in frames.values()):
+            raise ValueError("object replay is restricted to original mapping task observations")
+        before = object_stats(data["semantic"]["entities"])
+        world = World(cfg["scene"], mapping, cfg["sensors"], legacy_fusion=False)
+        seen, refs = set(), []
+        kept, excluded = Counter(), Counter()
+        sam_audit = Counter()
+        sampling = Counter()
+        keyframes = SemanticKeyframes.from_mapping(mapping) if backend == "sam31" and not args.sam31_all_views else None
+        cache = (Path(args.sam31_cache_dir).resolve() if args.sam31_cache_dir
+                 else output.parent/"sam31-view-cache") if backend == "sam31" else None
+        if cache is not None and (cache == capture or capture in cache.parents or
+                                  cache == baseline.parent or cache == output):
+            raise ValueError("SAM cache must not write into frozen capture/map or replay output")
+        timings = Counter()
+        image_paths = {}
+        replay_start = perf_counter()
+        detector_seconds = 0.0
+        with locked(output), ExitStack() as stack:
+            images = stack.enter_context(DetectorImages(cfg, frames, capture, output, data["source"]["scene_identity"]))
+            detector = stack.enter_context(open_detector(mapping, output/"detector.log"))
+            sampling_path=output/"semantic_sampling.jsonl"
+            sampling_path.write_text("",encoding="utf-8")
+            for fid, frame in frames.items():
+                for view, record in frame["views"].items():
+                    sampling["captured_views"] += 1
+                    ref=f"{fid}:{view}"
+                    sig = pose_signature(record["camera"]) if keyframes is None else None
+                    if frame.get("geometry_reused_from") or (keyframes is None and sig in seen):
+                        sampling["duplicate_poses"] += 1
+                        append_jsonl(sampling_path,{"view":ref,"reason":"reused_geometry" if frame.get("geometry_reused_from") else "duplicate_pose"})
                         continue
-                t = perf_counter()
-                image = images.path(frame, view, record)
-                timings["image_render_seconds"] += perf_counter()-t
-                request = detector_request(image, detector.meta["weights"], classes, imgsz=images.imgsz)
-                t = perf_counter()
-                old_calls = sampling["model_calls"]
-                raw = cached_sam_detection(detector,request,cache,sampling)
-                timings["detector_wall_seconds"] += perf_counter()-t
-                if sampling["model_calls"] > old_calls:
-                    detector_seconds += raw["seconds"]
-                sam_audit.update(raw_proposals=raw["raw_proposal_count"],
-                                 invalid_masks=raw["invalid_masks"],
-                                 low_confidence_excluded=raw.get("low_confidence_excluded", 0),
-                                 same_mask_suppressed=len(raw["same_mask_suppressed"]),
-                                 max_detections_excluded=len(raw["max_detections_excluded"]))
-                active, removed = sam31_mapping_detections(raw, classes)
-                ref = f"{fid}:{view}"
-                image_paths[ref] = image
-                t = perf_counter()
-                if depth is None:
-                    depth = load_depth(relpath(capture, record["depth"]))
-                before_entities=len(world.entities)
-                range_result = world.detect(active, ref, depth, record["camera"], None)
-                new_entities=len(world.entities)-before_entities
-                accepted=range_result["accepted_categories"]
-                if reason=="coverage_probe":
-                    sampling["probe_views"]+=1
-                    sampling["probe_accepted_proposals"]+=len(accepted)
-                    sampling["probe_new_entities_before_spatial_merge"]+=new_entities
-                append_jsonl(sampling_path,{"view":ref,"reason":reason,
-                    "raw_proposals":raw.get("raw_proposal_count"),
-                            "vocabulary_excluded":len(removed),"range_rejections":len(range_result["rejected"]),
-                            "accepted_categories":accepted,"new_entities_before_spatial_merge":new_entities})
-                timings["fusion_seconds"] += perf_counter()-t
-                t = perf_counter()
-                append_jsonl(output/"detections.jsonl", {"view": ref, "image": str(image), **raw,
-                             "range_filter": range_result})
-                timings["audit_write_seconds"] += perf_counter()-t
-                kept.update(range_result["accepted_categories"])
-                excluded.update(str(r["category"]) for r in removed)
-                refs.append(ref)
-                if keyframes is None:
-                    seen.add(sig)
-                if len(refs) % 100 == 0:
-                    print(f"Replayed {len(refs)} original mapping views; "
-                          f"{sampling['redundant_views']} redundant, {sampling['cache_hits']} cached; "
-                          f"{perf_counter()-replay_start:.1f}s elapsed", flush=True)
-        range_report = world.sam31_range_report()
-        write_json(output/"sam31_range_audit.json", range_report)
-        data["capture_root"] = str(capture)
-        spatial_audit = consolidate_spatial_entities(
-            world.entities, world.object_policy,
-            args.sam31_merge_m if args.sam31_merge_m is not None else SAM31_SPATIAL_MERGE_M)
-        write_json(output/"spatial-merge-audit.json", spatial_audit)
-        data["source"]["object_label_source"] = "sam31_fixed"
-        if args.targeted_review:
-            review_audit = replace_objects(data, world, capture, reviewer=lambda current:
-                run_targeted_review(current, capture, config, output/"gpt_object_review",
-                                    backend, image_paths=image_paths))
-        else:
-            replace_objects(data, world, capture)
-            review_audit = None
-        review_summary = ({"status": "disabled"} if review_audit is None else
-                          {k: review_audit[k] for k in ("protocol","status","eligible","selected_count","reviewed_count","unreviewed_count","counts","requests","conflict_eligible","conflict_reviewed_count","presented_count","api_attempts","cache_hits","region_boundary_eligible","region_boundary_selected","region_boundary_resolved","region_boundary_review","object_region_fallback","structural_portal_review","shared_max_calls","object_max_calls","mandatory_core_review","mandatory_spatial_review","effective_shared_max_calls","total_requests","total_api_attempts","total_cache_hits")})
-        performed_review = bool(review_audit and (review_audit["updates"] or data["source"].get("large_instance_review",{}).get("reviewed_groups")))
-        data["source"]["targeted_object_review"] = review_summary
-        after = object_stats(data["semantic"]["entities"])
-        meta = {**detector.meta, "backend": backend, "input": images.metadata()}
-        data["source"]["object_detector"] = meta
-        data["source"].update(instance_fusion_protocol=PROTOCOL,
-            object_vocabulary_revision=VOCABULARY_REVISION, object_evidence_policy=world.object_policy,
-            object_candidate_classes=classes, object_prompt_reference_audit=object_prompt_audit(classes),
-            object_prompt_classes=classes, object_prompt_policy="fixed",
-            sam31_range_filter=range_report,
-            sam31_spatial_merge={k: v for k, v in spatial_audit.items() if k != "clusters"})
-        data["source"]["object_resolution_replay"] = {
-            "baseline_sha256": file_digest(baseline), "input": images.metadata(),
-            "detector_backend": backend, "model_ablation": (old_detector or {}).get("backend") != backend,
-            "baseline_detector": old_detector,
-            "unique_detector_poses": len(refs), "gpt_object_review": performed_review,
-            "targeted_object_review": review_summary,
-            "original_evaluation_poses_used": False, "current_vocabulary_and_fusion": True,
-            "fusion_protocol": PROTOCOL}
-        data.setdefault("semantic_observation_audit", {}).update(
-            detector_refs=refs, detector_errors=[], excluded_detector_categories=dict(excluded),
-            retained_unconfirmed=after["unreviewed"], semantic_complete=False,
-            new_object_review_performed=performed_review, sam31_range_filter=range_report)
-        if backend == "sam31":
-            data["source"]["object_resolution_replay"]["semantic_sampling"] = {
-                **dict(sampling), "selected_views": len(refs),
-                "policy": "dense_pose" if keyframes is None else keyframes.policy}
-            if keyframes is not None:
-                data["source"]["object_resolution_replay"]["semantic_sampling"].update(
-                    redundant_candidates=keyframes.redundant_candidates,range_m=keyframes.range_m,range_margin_m=keyframes.range_margin_m,
-                                   probe_every=keyframes.probe_every,
-                    max_probes=keyframes.max_probes,probe_views=sampling["probe_views"],
-                    probe_accepted_proposals=sampling["probe_accepted_proposals"],
-                    probe_new_entities_before_spatial_merge=sampling["probe_new_entities_before_spatial_merge"])
-        write_json(output/"approach_revisit_requests.json",data.get("approach_revisit_requests",[]))
-        write_json(output/"map.json", data)
-        report = {"before": before, "after": after, "detector": meta,
-                  "processed_views": len(refs), "kept_detections": dict(kept),
-                  "excluded_detections": dict(excluded), "map": summarize(data),
-                  "targeted_object_review": review_summary}
-        report.update(semantic_sampling=data["source"]["object_resolution_replay"]["semantic_sampling"],
-                      stage_seconds=dict(timings), sam31_proposal_audit=dict(sam_audit),
-                      sam31_range_filter=range_report,
-                      sam31_spatial_merge=data["source"]["sam31_spatial_merge"],
-                      detector_seconds=detector_seconds, replay_seconds_before_export=perf_counter() - replay_start)
-        write_json(output/"comparison.json", report)
-        write_json(output/"vocabulary.json", classes)
-        write_json(output/"objects-3d.json", data["semantic"]["entities"])
-        print(f"Replayed {len(refs)} views, {before['entities']} -> {after['entities']} entities; "
-              f"see {output/'comparison.json'}", flush=True)
+                    depth = None
+                    reason="dense_pose"
+                    if keyframes is not None:
+                        t = perf_counter()
+                        depth = load_depth(relpath(capture, record["depth"]))
+                        rgb = rgb_profile(relpath(capture, record["rgb"]))
+                        priority = frame.get("event") in {"decision", "decision_after_survey", "task_end", "post_task_end"}
+                        selected = keyframes.keep(record["camera"], depth, rgb, priority)
+                        timings["keyframe_selection_seconds"] += perf_counter()-t
+                        reason=keyframes.last_reason
+                        if not selected:
+                            sampling["redundant_views"] += 1
+                            append_jsonl(sampling_path,{"view":ref,"reason":reason})
+                            continue
+                    t = perf_counter()
+                    image = images.path(frame, view, record)
+                    timings["image_render_seconds"] += perf_counter()-t
+                    request = detector_request(image, detector.meta["weights"], classes, imgsz=images.imgsz)
+                    t = perf_counter()
+                    old_calls = sampling["model_calls"]
+                    raw = cached_sam_detection(detector,request,cache,sampling)
+                    timings["detector_wall_seconds"] += perf_counter()-t
+                    if sampling["model_calls"] > old_calls:
+                        detector_seconds += raw["seconds"]
+                    sam_audit.update(raw_proposals=raw["raw_proposal_count"],
+                                     invalid_masks=raw["invalid_masks"],
+                                     low_confidence_excluded=raw.get("low_confidence_excluded", 0),
+                                     same_mask_suppressed=len(raw["same_mask_suppressed"]),
+                                     max_detections_excluded=len(raw["max_detections_excluded"]))
+                    active, removed = sam31_mapping_detections(raw, classes)
+                    ref = f"{fid}:{view}"
+                    image_paths[ref] = image
+                    t = perf_counter()
+                    if depth is None:
+                        depth = load_depth(relpath(capture, record["depth"]))
+                    before_entities=len(world.entities)
+                    range_result = world.detect(active, ref, depth, record["camera"], None)
+                    new_entities=len(world.entities)-before_entities
+                    accepted=range_result["accepted_categories"]
+                    if reason=="coverage_probe":
+                        sampling["probe_views"]+=1
+                        sampling["probe_accepted_proposals"]+=len(accepted)
+                        sampling["probe_new_entities_before_spatial_merge"]+=new_entities
+                    append_jsonl(sampling_path,{"view":ref,"reason":reason,
+                        "raw_proposals":raw.get("raw_proposal_count"),
+                                "vocabulary_excluded":len(removed),"range_rejections":len(range_result["rejected"]),
+                                "accepted_categories":accepted,"new_entities_before_spatial_merge":new_entities})
+                    timings["fusion_seconds"] += perf_counter()-t
+                    t = perf_counter()
+                    append_jsonl(output/"detections.jsonl", {"view": ref, "image": str(image), **raw,
+                                 "range_filter": range_result})
+                    timings["audit_write_seconds"] += perf_counter()-t
+                    kept.update(range_result["accepted_categories"])
+                    excluded.update(str(r["category"]) for r in removed)
+                    refs.append(ref)
+                    if keyframes is None:
+                        seen.add(sig)
+                    if len(refs) % 100 == 0:
+                        print(f"Replayed {len(refs)} original mapping views; "
+                              f"{sampling['redundant_views']} redundant, {sampling['cache_hits']} cached; "
+                              f"{perf_counter()-replay_start:.1f}s elapsed", flush=True)
+            range_report = world.sam31_range_report()
+            write_json(output/"sam31_range_audit.json", range_report)
+            data["capture_root"] = str(capture)
+            spatial_audit = consolidate_spatial_entities(
+                world.entities, world.object_policy,
+                args.sam31_merge_m if args.sam31_merge_m is not None else SAM31_SPATIAL_MERGE_M)
+            write_json(output/"spatial-merge-audit.json", spatial_audit)
+            data["source"]["object_label_source"] = "sam31_fixed"
+            if args.targeted_review:
+                review_audit = replace_objects(data, world, capture, reviewer=lambda current:
+                    run_targeted_review(current, capture, config, output/"gpt_object_review",
+                                        backend, image_paths=image_paths))
+            else:
+                replace_objects(data, world, capture)
+                review_audit = None
+            review_summary = ({"status": "disabled"} if review_audit is None else
+                              {k: review_audit[k] for k in ("protocol","status","eligible","selected_count","reviewed_count","unreviewed_count","counts","requests","conflict_eligible","conflict_reviewed_count","presented_count","api_attempts","cache_hits","region_boundary_eligible","region_boundary_selected","region_boundary_resolved","region_boundary_review","object_region_fallback","structural_portal_review","shared_max_calls","object_max_calls","mandatory_core_review","mandatory_spatial_review","effective_shared_max_calls","total_requests","total_api_attempts","total_cache_hits")})
+            performed_review = bool(review_audit and (review_audit["updates"] or data["source"].get("large_instance_review",{}).get("reviewed_groups")))
+            data["source"]["targeted_object_review"] = review_summary
+            after = object_stats(data["semantic"]["entities"])
+            meta = {**detector.meta, "backend": backend, "input": images.metadata()}
+            data["source"]["object_detector"] = meta
+            data["source"].update(instance_fusion_protocol=PROTOCOL,
+                object_vocabulary_revision=VOCABULARY_REVISION, object_evidence_policy=world.object_policy,
+                object_candidate_classes=classes, object_prompt_reference_audit=object_prompt_audit(classes),
+                object_prompt_classes=classes, object_prompt_policy="fixed",
+                sam31_range_filter=range_report,
+                sam31_spatial_merge={k: v for k, v in spatial_audit.items() if k != "clusters"})
+            data["source"]["object_resolution_replay"] = {
+                "baseline_sha256": file_digest(baseline), "input": images.metadata(),
+                "detector_backend": backend, "model_ablation": (old_detector or {}).get("backend") != backend,
+                "baseline_detector": old_detector,
+                "unique_detector_poses": len(refs), "gpt_object_review": performed_review,
+                "targeted_object_review": review_summary,
+                "original_evaluation_poses_used": False, "current_vocabulary_and_fusion": True,
+                "fusion_protocol": PROTOCOL}
+            data.setdefault("semantic_observation_audit", {}).update(
+                detector_refs=refs, detector_errors=[], excluded_detector_categories=dict(excluded),
+                retained_unconfirmed=after["unreviewed"], semantic_complete=False,
+                new_object_review_performed=performed_review, sam31_range_filter=range_report)
+            if backend == "sam31":
+                data["source"]["object_resolution_replay"]["semantic_sampling"] = {
+                    **dict(sampling), "selected_views": len(refs),
+                    "policy": "dense_pose" if keyframes is None else keyframes.policy}
+                if keyframes is not None:
+                    data["source"]["object_resolution_replay"]["semantic_sampling"].update(
+                        redundant_candidates=keyframes.redundant_candidates,range_m=keyframes.range_m,range_margin_m=keyframes.range_margin_m,
+                                       probe_every=keyframes.probe_every,
+                        max_probes=keyframes.max_probes,probe_views=sampling["probe_views"],
+                        probe_accepted_proposals=sampling["probe_accepted_proposals"],
+                        probe_new_entities_before_spatial_merge=sampling["probe_new_entities_before_spatial_merge"])
+            write_json(output/"approach_revisit_requests.json",data.get("approach_revisit_requests",[]))
+            write_json(output/"map.json", data)
+            report = {"before": before, "after": after, "detector": meta,
+                      "processed_views": len(refs), "kept_detections": dict(kept),
+                      "excluded_detections": dict(excluded), "map": summarize(data),
+                      "targeted_object_review": review_summary}
+            report.update(semantic_sampling=data["source"]["object_resolution_replay"]["semantic_sampling"],
+                          stage_seconds=dict(timings), sam31_proposal_audit=dict(sam_audit),
+                          sam31_range_filter=range_report,
+                          sam31_spatial_merge=data["source"]["sam31_spatial_merge"],
+                          detector_seconds=detector_seconds, replay_seconds_before_export=perf_counter() - replay_start)
+            write_json(output/"comparison.json", report)
+            record_details("replay_internal", {**dict(timings), "detector_seconds": detector_seconds})
+            write_json(output/"vocabulary.json", classes)
+            write_json(output/"objects-3d.json", data["semantic"]["entities"])
+            print(f"Replayed {len(refs)} views, {before['entities']} -> {after['entities']} entities; "
+                  f"see {output/'comparison.json'}", flush=True)

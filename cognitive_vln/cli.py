@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 
 from .io import file_digest, read_json, write_json
+from .performance import run_metrics
 from .v2 import build, manual, reference_audit
 from .v2.object_vocabulary import OBJECT_PROTOCOL, VOCABULARY_REVISION, prompt_vocabulary
 from .pipeline.object_fusion import evidence_policy
@@ -35,74 +36,75 @@ def map_scene(argv):
         raise FileExistsError("final map already exists; choose a new output directory")
     if not args.resume and (capture/"capture.json").exists():
         raise FileExistsError("capture exists; use --resume or a new output directory")
-    cfg = read_json(args.config)
-    if args.resume and (capture/"capture.json").exists():
-        capture_meta=read_json(capture/"capture.json")
-        if not args.continue_global and read_json(capture/"config.json")!=cfg:
-            raise ValueError("resume requires identical mapping settings")
-        collect_more=capture_meta["tasks"]<cfg["mapping_tasks"]
-        if not (args.continue_global or collect_more):
-            if "interrupted_phase" in capture_meta:
-                collect_more=bool(capture_meta["interrupted_phase"])
-            else:
-                traces=build.read_traces(capture/"teacher_trajectories.jsonl")
-                collect_more=bool(traces and manual.interrupted_phase(traces[-1]))
-        if args.continue_global or collect_more:
-            manual.main(["--config",args.config,"--output",str(capture),"--resume"]+
-                        (["--continue-global"] if args.continue_global else [])+
+    with run_metrics(root, "map"):
+        cfg = read_json(args.config)
+        if args.resume and (capture/"capture.json").exists():
+            capture_meta=read_json(capture/"capture.json")
+            if not args.continue_global and read_json(capture/"config.json")!=cfg:
+                raise ValueError("resume requires identical mapping settings")
+            collect_more=capture_meta["tasks"]<cfg["mapping_tasks"]
+            if not (args.continue_global or collect_more):
+                if "interrupted_phase" in capture_meta:
+                    collect_more=bool(capture_meta["interrupted_phase"])
+                else:
+                    traces=build.read_traces(capture/"teacher_trajectories.jsonl")
+                    collect_more=bool(traces and manual.interrupted_phase(traces[-1]))
+            if args.continue_global or collect_more:
+                manual.main(["--config",args.config,"--output",str(capture),"--resume"]+
+                            (["--continue-global"] if args.continue_global else [])+
+                            (["--teacher-max-calls",str(args.teacher_max_calls)] if args.teacher_max_calls is not None else [])+
+                            (["--no-detector"] if args.no_detector else []))
+                if args.continue_global and not read_json(capture/"capture.json")["mapping_coverage_ready"]:
+                    raise ValueError("continued capture is not exportable; inspect coverage_progress.json")
+        else:
+            if args.continue_global:
+                raise ValueError("global continuation requires an existing capture")
+            manual.main(["--config",args.config,"--output",str(capture)]+
                         (["--teacher-max-calls",str(args.teacher_max_calls)] if args.teacher_max_calls is not None else [])+
-                        (["--no-detector"] if args.no_detector else []))
-            if args.continue_global and not read_json(capture/"capture.json")["mapping_coverage_ready"]:
-                raise ValueError("continued capture is not exportable; inspect coverage_progress.json")
-    else:
-        if args.continue_global:
-            raise ValueError("global continuation requires an existing capture")
-        manual.main(["--config",args.config,"--output",str(capture)]+
-                    (["--teacher-max-calls",str(args.teacher_max_calls)] if args.teacher_max_calls is not None else [])+
-                        (["--no-detector"] if args.no_detector else []))
-    def compatible(path):
-        source=read_json(path).get("source",{})
-        expected_classes=prompt_vocabulary(cfg["mapping"],build.read_traces(capture/"teacher_trajectories.jsonl"),
-                                           {r["id"]:r for r in read_json(capture/"frames.json")})
-        detector=source.get("object_detector")
-        weights=checkpoint(cfg["mapping"]) if not args.no_detector else None
-        detector_match=(detector is None if args.no_detector else
-                        detector is not None and detector.get("backend")=="sam31"
-                        and Path(detector.get("weights","")).resolve()==weights
-                        and (not weights.is_file() or detector.get("weights_sha256")==file_digest(weights))
-                        and detector.get("input",{}).get("rgb_resolution")==cfg["mapping"].get("detector_rgb_resolution")
-                        and detector.get("input",{}).get("imgsz")==cfg["mapping"].get("detector_imgsz",IMAGE_SIZE)
-                        and source.get("sam31_spatial_merge") is not None)
-        expanded=cfg["mapping"].get("detector_expand_observed_cues", False)
-        label_source=("sam31_fixed" if not args.no_detector and not expanded else "mixed_visual")
-        sampling_policy=("disabled" if args.no_detector else
-                         "dense_pose" if args.sam31_all_views else "rgbd_semantic_keyframes_v3")
-        return (source.get("object_vocabulary_protocol")==OBJECT_PROTOCOL
-                and source.get("object_prompt_policy")==("observed_cues" if expanded else "fixed")
-                and source.get("object_label_source")==label_source
-                and source.get("object_candidate_classes")==expected_classes and detector_match
-                and source.get("instance_fusion_protocol")==build.INSTANCE_FUSION_PROTOCOL
-                and source.get("object_vocabulary_revision")==VOCABULARY_REVISION
-                and source.get("object_evidence_policy")==evidence_policy(cfg["mapping"])
-                and source.get("mapping_evidence_protocol")==EVIDENCE_PROTOCOL
-                and source.get("elevation_connector_protocol")==ELEVATION_CONNECTOR_PROTOCOL
-                and source.get("semantic_sampling",{}).get("policy",sampling_policy)==sampling_policy
-                and (sampling_policy!="rgbd_semantic_keyframes_v3" or all(
-                    source.get("semantic_sampling",{}).get(k)==cfg["mapping"].get("semantic_keyframes",{}).get(k,default)
-                    for k,default in (("probe_every",12),("max_probes",64))))
-                and source.get("frames_sha256")==file_digest(capture/"frames.json")
-                and source.get("teacher_trace_sha256")==file_digest(capture/"teacher_trajectories.jsonl"))
-    if (geometry/"map.json").exists() and not compatible(geometry/"map.json"):
-        # Preserve old intermediate outputs, but never reuse incompatible instance associations.
-        geometry=root/"geometry_current"
+                            (["--no-detector"] if args.no_detector else []))
+        def compatible(path):
+            source=read_json(path).get("source",{})
+            expected_classes=prompt_vocabulary(cfg["mapping"],build.read_traces(capture/"teacher_trajectories.jsonl"),
+                                               {r["id"]:r for r in read_json(capture/"frames.json")})
+            detector=source.get("object_detector")
+            weights=checkpoint(cfg["mapping"]) if not args.no_detector else None
+            detector_match=(detector is None if args.no_detector else
+                            detector is not None and detector.get("backend")=="sam31"
+                            and Path(detector.get("weights","")).resolve()==weights
+                            and (not weights.is_file() or detector.get("weights_sha256")==file_digest(weights))
+                            and detector.get("input",{}).get("rgb_resolution")==cfg["mapping"].get("detector_rgb_resolution")
+                            and detector.get("input",{}).get("imgsz")==cfg["mapping"].get("detector_imgsz",IMAGE_SIZE)
+                            and source.get("sam31_spatial_merge") is not None)
+            expanded=cfg["mapping"].get("detector_expand_observed_cues", False)
+            label_source=("sam31_fixed" if not args.no_detector and not expanded else "mixed_visual")
+            sampling_policy=("disabled" if args.no_detector else
+                             "dense_pose" if args.sam31_all_views else "rgbd_semantic_keyframes_v3")
+            return (source.get("object_vocabulary_protocol")==OBJECT_PROTOCOL
+                    and source.get("object_prompt_policy")==("observed_cues" if expanded else "fixed")
+                    and source.get("object_label_source")==label_source
+                    and source.get("object_candidate_classes")==expected_classes and detector_match
+                    and source.get("instance_fusion_protocol")==build.INSTANCE_FUSION_PROTOCOL
+                    and source.get("object_vocabulary_revision")==VOCABULARY_REVISION
+                    and source.get("object_evidence_policy")==evidence_policy(cfg["mapping"])
+                    and source.get("mapping_evidence_protocol")==EVIDENCE_PROTOCOL
+                    and source.get("elevation_connector_protocol")==ELEVATION_CONNECTOR_PROTOCOL
+                    and source.get("semantic_sampling",{}).get("policy",sampling_policy)==sampling_policy
+                    and (sampling_policy!="rgbd_semantic_keyframes_v3" or all(
+                        source.get("semantic_sampling",{}).get(k)==cfg["mapping"].get("semantic_keyframes",{}).get(k,default)
+                        for k,default in (("probe_every",12),("max_probes",64))))
+                    and source.get("frames_sha256")==file_digest(capture/"frames.json")
+                    and source.get("teacher_trace_sha256")==file_digest(capture/"teacher_trajectories.jsonl"))
         if (geometry/"map.json").exists() and not compatible(geometry/"map.json"):
-            raise ValueError("incompatible intermediate map; use a fresh output directory")
-    if not (geometry/"map.json").exists():
-        build.main(["--config",args.config,"--capture",str(capture),"--output",str(geometry)]+
-                   (["--no-detector"] if args.no_detector else [])+
-                   (["--sam31-all-views"] if args.sam31_all_views else []))
-    review.main(["--map",str(geometry/"map.json"),"--config",args.config,"--output",str(final)]+
-                (["--skip-region-refinement"] if args.skip_region_refinement else []))
+            # Preserve old intermediate outputs, but never reuse incompatible instance associations.
+            geometry=root/"geometry_current"
+            if (geometry/"map.json").exists() and not compatible(geometry/"map.json"):
+                raise ValueError("incompatible intermediate map; use a fresh output directory")
+        if not (geometry/"map.json").exists():
+            build.main(["--config",args.config,"--capture",str(capture),"--output",str(geometry)]+
+                       (["--no-detector"] if args.no_detector else [])+
+                       (["--sam31-all-views"] if args.sam31_all_views else []))
+        review.main(["--map",str(geometry/"map.json"),"--config",args.config,"--output",str(final)]+
+                    (["--skip-region-refinement"] if args.skip_region_refinement else []))
 
 
 
@@ -121,30 +123,31 @@ def rebuild_map(argv):
     capture=Path(args.capture).resolve()
     if root==capture or capture in root.parents or (root.exists() and any(root.iterdir())):
         raise FileExistsError("rebuild requires a fresh output directory outside the capture")
-    cfg=read_json(capture/"config.json")
-    current_cfg=read_json(args.config)
-    detector_cfg=current_cfg["mapping"]
-    # A frozen capture owns sensor geometry, not the current offline review budget.
-    cfg["targeted_object_review"]=current_cfg.get("targeted_object_review",{})
-    cfg["review"]=current_cfg.get("review",cfg.get("review",{}))
-    cfg["mapping"]["detector_weights"]=detector_cfg.get("detector_weights",f"models/{CHECKPOINT}")
-    for key in ("detector_python","detector_classes","detector_vocabulary_tier","detector_expand_observed_cues","detector_rgb_resolution","detector_imgsz","object_evidence","semantic_keyframes"):
-        if key in detector_cfg:
-            cfg["mapping"][key]=detector_cfg[key]
-        else:
-            cfg["mapping"].pop(key,None)
-    if args.vocabulary_tier is not None:
-        cfg["mapping"]["detector_vocabulary_tier"] = args.vocabulary_tier
-        cfg["mapping"].pop("detector_classes", None)
-    prompt_vocabulary(cfg["mapping"], [], {})
-    root.mkdir(parents=True,exist_ok=True)
-    effective=root/"rebuild_config.json"
-    write_json(effective,cfg)
-    build.main(["--config",str(effective),"--capture",str(capture),"--output",str(root/"geometry")]+
-               (["--no-detector"] if args.no_detector else [])+
-               (["--sam31-all-views"] if args.sam31_all_views else []))
-    review.main(["--config",str(effective),"--map",str(root/"geometry"/"map.json"),"--output",str(root/"map")]+
-                (["--skip-region-refinement"] if args.skip_region_refinement else []))
+    with run_metrics(root, "rebuild-map"):
+        cfg=read_json(capture/"config.json")
+        current_cfg=read_json(args.config)
+        detector_cfg=current_cfg["mapping"]
+        # A frozen capture owns sensor geometry, not the current offline review budget.
+        cfg["targeted_object_review"]=current_cfg.get("targeted_object_review",{})
+        cfg["review"]=current_cfg.get("review",cfg.get("review",{}))
+        cfg["mapping"]["detector_weights"]=detector_cfg.get("detector_weights",f"models/{CHECKPOINT}")
+        for key in ("detector_python","detector_classes","detector_vocabulary_tier","detector_expand_observed_cues","detector_rgb_resolution","detector_imgsz","object_evidence","semantic_keyframes"):
+            if key in detector_cfg:
+                cfg["mapping"][key]=detector_cfg[key]
+            else:
+                cfg["mapping"].pop(key,None)
+        if args.vocabulary_tier is not None:
+            cfg["mapping"]["detector_vocabulary_tier"] = args.vocabulary_tier
+            cfg["mapping"].pop("detector_classes", None)
+        prompt_vocabulary(cfg["mapping"], [], {})
+        root.mkdir(parents=True,exist_ok=True)
+        effective=root/"rebuild_config.json"
+        write_json(effective,cfg)
+        build.main(["--config",str(effective),"--capture",str(capture),"--output",str(root/"geometry")]+
+                   (["--no-detector"] if args.no_detector else [])+
+                   (["--sam31-all-views"] if args.sam31_all_views else []))
+        review.main(["--config",str(effective),"--map",str(root/"geometry"/"map.json"),"--output",str(root/"map")]+
+                    (["--skip-region-refinement"] if args.skip_region_refinement else []))
 
 
 def main(argv=None):
@@ -161,4 +164,3 @@ def main(argv=None):
 
 if __name__ == "__main__":
     main()
-

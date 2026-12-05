@@ -351,6 +351,9 @@ def _repair_request(scoped,capture,dest,context,index,sid,previous,error,focus,s
     return request,images,actual
 
 
+from ..performance import timed
+
+@timed("global_region_review")
 def run_global_review(data,capture,traces,dest,cfg):
     dest=Path(dest);dest.mkdir(parents=True,exist_ok=True)
     scoped=scope_map(data,capture)
@@ -425,4 +428,3 @@ def run_global_review(data,capture,traces,dest,cfg):
     write_json(dest/"region_refinement.json",result["region_refinement"])
     write_json(dest/"region_connectivity_audit.json",result["region_connectivity_audit"])
     return result
-

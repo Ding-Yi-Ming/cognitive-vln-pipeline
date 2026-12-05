@@ -377,6 +377,9 @@ def prepare(data,capture,traces,dest,limit, *, selector=select_views):
     return context,images,index
 
 
+from ..performance import timed
+
+@timed("region_refinement")
 def run_refinement(data,capture,traces,dest,cfg):
     """Run a separate GPT spatial review using only captured mapping evidence."""
     dest=Path(dest);dest.mkdir(parents=True,exist_ok=True)
@@ -417,22 +420,24 @@ def main(argv=None):
     dest=Path(args.output)
     if (dest/"map.json").exists():
         raise FileExistsError("refined map already exists; choose a fresh output directory")
-    dest.mkdir(parents=True,exist_ok=True)
-    capture=Path(args.capture or data["capture_root"]).resolve()
-    for key,name in (("frames_sha256","frames.json"),("teacher_trace_sha256","teacher_trajectories.jsonl")):
-        if data["source"].get(key)!=file_digest(capture/name):
-            raise ValueError("capture evidence differs from original frozen map")
-    data["capture_root"]=str(capture)
-    traces=read_traces(capture/"teacher_trajectories.jsonl")
-    if args.within_parent:
-        if data["semantic"].get("region_groups"):
-            raise ValueError("legacy within-parent ablation is not supported on hierarchical input")
-        result=run_refinement(data,capture,traces,dest,read_json(args.config)["review"])
-    else:
-        from .global_regions import run_global_review
-        result=run_global_review(data,capture,traces,dest,read_json(args.config)["review"])
-        validate_frozen_map(result,"map_only",True)
-    result["source"]["region_parent_map_sha256"]=file_digest(args.map)
-    write_json(dest/"map.json",result)
-    write_json(dest/"construction.json",summarize(result))
-    write_json(dest/"region_refinement.json",result["region_refinement"])
+    from ..performance import run_metrics
+    with run_metrics(dest, "refine-regions"):
+        dest.mkdir(parents=True,exist_ok=True)
+        capture=Path(args.capture or data["capture_root"]).resolve()
+        for key,name in (("frames_sha256","frames.json"),("teacher_trace_sha256","teacher_trajectories.jsonl")):
+            if data["source"].get(key)!=file_digest(capture/name):
+                raise ValueError("capture evidence differs from original frozen map")
+        data["capture_root"]=str(capture)
+        traces=read_traces(capture/"teacher_trajectories.jsonl")
+        if args.within_parent:
+            if data["semantic"].get("region_groups"):
+                raise ValueError("legacy within-parent ablation is not supported on hierarchical input")
+            result=run_refinement(data,capture,traces,dest,read_json(args.config)["review"])
+        else:
+            from .global_regions import run_global_review
+            result=run_global_review(data,capture,traces,dest,read_json(args.config)["review"])
+            validate_frozen_map(result,"map_only",True)
+        result["source"]["region_parent_map_sha256"]=file_digest(args.map)
+        write_json(dest/"map.json",result)
+        write_json(dest/"construction.json",summarize(result))
+        write_json(dest/"region_refinement.json",result["region_refinement"])

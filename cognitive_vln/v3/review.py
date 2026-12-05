@@ -344,6 +344,9 @@ def prepare(data,capture,traces,dest,cfg=None, *, entity_ids=None):
     return context,images
 
 
+from ..performance import timed
+
+@timed("object_review")
 def run_review(data, capture, traces, dest, cfg, *, image_paths=None):
     entity_ids=None
     fixed=data["source"].get("object_label_source") in {"yoloe_fixed","sam31_fixed"}

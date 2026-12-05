@@ -362,6 +362,9 @@ def apply_partition(data, partitions, policy, audit):
                     audit["uncertain"].append(eid)
 
 
+from ..performance import timed
+
+@timed("large_instance_review")
 def run_large_instance_review(data,capture,config,dest,image_for,*,max_calls,apply_updates=True,ensure_core=False):
     dest=Path(dest);dest.mkdir(parents=True,exist_ok=True);cfg=settings(config)
     groups=candidate_groups(data)

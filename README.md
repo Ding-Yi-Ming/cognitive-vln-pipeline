@@ -141,3 +141,14 @@ extended 策略按真实执行记录维护近期历史和有界采样的早期�
 
 离线测试：`python -m pip install -e '.[test]'` 后执行 `python -m pytest -q`。本项目不将实际数据、模型、运行产物或凭据提交到 Git。
 
+
+
+### 建图时间与 GPT token 日志
+
+`map`、`rebuild-map`、`replay-objects`、`refine-regions` 命令自动在本次输出目录记录：
+- `performance.json`：当前调用总墙钟时间（秒），阶段耗时（含子阶段和去重后的独占耗时），GPT 按阶段汇总的真实输入/输出/总 token、缓存输入 token、推理 token（若服务返回）、调用次数、应用缓存命中、API 耗时与交互等待时间。
+- `performance.jsonl`：执行过程中实时追加的阶段起止、每次 GPT 请求结果/缓存命中和详细计时。异常或 Ctrl-C 退出时也保存已完成的统计；强制杀死进程时可看已落盘事件。
+- `performance_runs.jsonl`：每次调用的最终汇总，恢复建图会生成新 run_id，不把既往请求重复算入当前调用。完整历史可按 run_id 区分。
+- 原有 `teacher_calls.jsonl`、`mapping_timings.json`、`construction.json` 等继续保留。
+
+API token 使用服务返回的 usage，不按文字长度估算。应用缓存命中不产生新模型 token；服务端 prompt cache 则仍计入输入 token 并单独报告 cached_input_tokens。未知值标记 null，known_* 为有数据部分之和。推理 token 是输出 token 的子集，不再累加。交互 Codex 模式可以在 request.json 指定的 usage_path 写入 `{"call": 1, "usage": {"input_tokens": 100, "output_tokens": 20, "cached_input_tokens": 80}}`（call 必须匹配实际请求，在 response.json 前写入）；若外部驱动未提供实测 usage，该次 token 为未知而非零。交互等待时间包括外部处理、工具、调度和人工等待，不等同于 GPT 纯推理耗时。本统计不改变 GPT prompt 或建图策略，也不统计在线小模型。

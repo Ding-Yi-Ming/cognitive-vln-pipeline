@@ -43,6 +43,11 @@ def package(root, output, selected, quality):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=output.parent, suffix=".zip", delete=False) as handle:
         temporary = Path(handle.name)
+    # The performance files live at the run root, while callers commonly
+    # select only capture/geometry/map. Include these lightweight logs once.
+    selected = list(dict.fromkeys([*selected, *(name for name in (
+        "performance.json", "performance.jsonl", "performance_runs.jsonl")
+        if (root / name).is_file() and name not in selected)]))
     names = set()
     images = 0
     try:

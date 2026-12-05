@@ -118,6 +118,9 @@ def replay_completion(audit, progress, traces, task_budget, meta, checkpoint_use
     return status
 
 
+from ..performance import timed, record_details
+
+@timed("geometry_and_detection")
 def build(args,cfg):
     root=Path(args.output).resolve()
     capture=Path(args.capture).resolve()
@@ -389,6 +392,7 @@ def build(args,cfg):
                           "semantic_keyframe_seconds":keyframe_seconds},
                "seconds":perf_counter()-start}
         write_json(root/"construction.json",stats)
+        record_details("geometry_and_detector",stats["timings"])
         print(json.dumps(stats,ensure_ascii=False),flush=True)
 
 

@@ -518,6 +518,9 @@ def make_entity(eid, name, category, aliases, pos, refs, observer, status, sourc
             "source":source,"status":status,"confidence":confidence,"attributes":{}}
 
 
+from ..performance import timed
+
+@timed("automatic_evidence")
 def build_automatic_evidence(old,capture,traces, *, region_mode="physical"):
     """Generate geometry-derived region IDs and retain independent object instances."""
     result=deepcopy(old);result["schema_version"]=7
@@ -594,6 +597,7 @@ def bind_approach_pins(row, patch, observer, edges):
                 status="verified_floor_pin_with_visual_relation",evidence_ref=mark[0],image_pin=mark[1:]))
 
 
+@timed("final_evidence")
 def build_geometry_evidence(auto, review, capture, traces):
     """Apply GPT's semantic deltas, then refine landings on frozen free space."""
     validate_detector_owned_objects(review, auto)
@@ -709,6 +713,7 @@ def summarize(data):
                                  for t in sorted({r["type"] for r in data["semantic"]["relations"].values()})}}
 
 
+@timed("final_map")
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--map",required=True)
@@ -785,4 +790,3 @@ def main(argv=None):
     write_json(dest/"approach_revisit_requests.json",result.get("approach_revisit_requests",[]))
     write_json(dest/"map.json",result)
     write_json(dest/"construction.json",summarize(result))
-

@@ -1495,6 +1495,9 @@ def collect(args, cfg):
                 print("Exportable sensor-connected map with unresolved coverage; unknown cells remain non-navigable.",flush=True)
 
 
+from ..performance import timed, record_details
+
+@timed("capture")
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="configs/main.json")
@@ -1509,5 +1512,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.max_decisions is not None and args.max_decisions<=0:
         parser.error("--max-decisions must be positive")
-    collect(args, read_json(args.config))
-
+    try:
+        collect(args, read_json(args.config))
+    finally:
+        timing_path=Path(args.output)/"mapping_timings.json"
+        if timing_path.is_file():
+            record_details("capture_internal",read_json(timing_path))

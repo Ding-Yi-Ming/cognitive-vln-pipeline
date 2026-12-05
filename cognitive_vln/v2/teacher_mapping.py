@@ -8,6 +8,7 @@ import urllib.request
 
 from ..io import append_jsonl, digest, file_digest, write_json, read_json
 from ..pipeline.teacher import Teacher, TeacherError
+from ..performance import record_gpt, utc_now
 
 SEMANTIC_MAP_ANNOTATION_GUIDE = """OUR GOAL: build a reusable, atomic, decision-oriented evidence map for a very
 small on-device navigation model. GPT is available during offline mapping only. Later the
@@ -555,6 +556,7 @@ class MappingTeacher(Teacher):
         write_json(directory / "request.json", {
             "call": call, "stage": str(self.root), "system": system, "context": context,
             "images": [str(Path(path).resolve()) for path in images],
+            "usage_path": str(directory / "usage.json"),
         })
         print(f"Waiting for Codex response in {directory}", flush=True)
         response = directory / "response.json"
@@ -629,6 +631,8 @@ class MappingTeacher(Teacher):
                 pass
 
     def json_request(self, system, context, images):
+        started=perf_counter()
+        phase=context.get("phase") or self.root.name
         request_hash=self.request_hash(system,context,images)
         cache=self.cache/f"{request_hash}.json"
         candidates=[("local",cache)]
@@ -641,9 +645,11 @@ class MappingTeacher(Teacher):
                 except (OSError,ValueError):
                     continue
                 self.cache_hits+=1
-                if self.cfg.get("shared_cache_dir"):
-                    append_jsonl(self.ledger,{"event":"cache_hit","scope":scope,
-                                              "request":request_hash,"model":self.model})
+                hit={"event":"cache_hit","scope":scope,"request":request_hash,"model":self.model,
+                     "phase":phase,"seconds":perf_counter()-started,"images":len(images),
+                     "timestamp_utc":utc_now(),"mode":"local_cache","usage":None}
+                append_jsonl(self.ledger,hit)
+                record_gpt(hit)
                 return result
         if self.mode=="replay":
             raise TeacherError("mapping replay miss")
@@ -664,16 +670,28 @@ class MappingTeacher(Teacher):
         for attempt in range(retries+1):
             call=self.reserve(request_hash)
             start=perf_counter()
-            summary={"event":"response","id":call,"request":request_hash,"status":"failed"}
+            summary={"event":"response","id":call,"request":request_hash,"status":"failed",
+                     "phase":phase,"model":self.model,"mode":"interactive" if self.inbox else "api",
+                     "images":len(images),"timestamp_utc":utc_now(),"usage":None}
             try:
                 if self.inbox:
                     result=self.interactive_response(call,request_hash,system,context,images)
-                    summary["model"]=self.model
+                    # The external Codex driver may report measured per-request usage.
+                    # Never substitute estimates or whole-conversation token totals.
+                    usage_path=Path(self.inbox).resolve()/request_hash/"usage.json"
+                    try:
+                        usage=read_json(usage_path)
+                        if isinstance(usage,dict) and usage.get("call")==call and isinstance(usage.get("usage"),dict):
+                            summary["usage"]=usage["usage"]
+                            summary["usage_source"]="interactive_reported"
+                    except (OSError,ValueError):
+                        pass
                 else:
                     with urllib.request.urlopen(req,timeout=self.cfg["timeout_s"]) as response:
                         raw=json.load(response)
+                    summary.update(usage=raw.get("usage"),model=raw.get("model",self.model),
+                                   usage_source="provider")
                     result=json.loads(raw["choices"][0]["message"]["content"])
-                    summary.update(usage=raw.get("usage"),model=raw.get("model",self.model))
                 if not isinstance(result,dict):
                     raise ValueError("JSON result must be an object")
                 write_json(cache,result)
@@ -689,5 +707,5 @@ class MappingTeacher(Teacher):
             finally:
                 summary["seconds"]=perf_counter()-start
                 append_jsonl(self.ledger,summary)
+                record_gpt(summary)
             sleep(min(2**attempt,8))
-

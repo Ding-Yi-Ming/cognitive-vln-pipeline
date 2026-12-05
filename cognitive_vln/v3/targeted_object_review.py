@@ -475,6 +475,9 @@ def validate_region_fallback(response, presented):
     return valid,errors
 
 
+from ..performance import timed
+
+@timed("object_ownership_review")
 def run_residual_region_fallback(data,capture,config,dest,cfg,image_for,max_calls,*,ensure_core=False):
     """Only after shared boundary review, resolve individual remaining objects."""
     dest=Path(dest);dest.mkdir(parents=True,exist_ok=True)
@@ -585,6 +588,7 @@ def compact_label_context(presented):
     return result
 
 
+@timed("targeted_object_review")
 def run_targeted_review(data, capture, config, dest, backend, *, image_paths=None, apply_updates=True, apply_instance_updates=None):
     """Bounded verification, retaining original labels and auditing failures."""
     dest = Path(dest); dest.mkdir(parents=True, exist_ok=True)

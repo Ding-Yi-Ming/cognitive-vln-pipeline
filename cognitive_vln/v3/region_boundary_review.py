@@ -206,6 +206,9 @@ def _validate(row, shown):
     return {"assignments":cells,"evidence_refs":sorted(set(refs))}
 
 
+from ..performance import timed
+
+@timed("region_boundary_review")
 def run_region_boundary_review(data, capture, config, dest, *, image_paths=None, max_calls=3, ensure_core=False):
     """Review connected ambiguous cells, then rebind every entity in one pass."""
     dest=Path(dest);dest.mkdir(parents=True,exist_ok=True)

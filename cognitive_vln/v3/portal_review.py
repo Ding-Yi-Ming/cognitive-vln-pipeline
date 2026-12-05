@@ -130,6 +130,9 @@ def bind_structural_portals(data):
     return sorted(anchors)
 
 
+from ..performance import timed
+
+@timed("portal_review")
 def run_portal_review(data,capture,config,dest,*,image_paths=None,max_calls=1):
     from .region_boundary_review import _view_info, _render
     dest=Path(dest);dest.mkdir(parents=True,exist_ok=True)
