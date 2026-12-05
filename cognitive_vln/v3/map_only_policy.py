@@ -85,7 +85,8 @@ def rank(worker, payload, options, image):
         "ids": ids,
         "system": ("Select one action letter to follow the indoor instruction. Use the current context, "
                    "executed history, routes, and current RGB. A possible object is an unconfirmed clue, not proof "
-                   "of arrival; use current RGB to resolve it. Choose STOP if you judge that the instruction is complete "
+                   "of arrival; use current RGB to resolve it. An observe_landmark is a distant view, not an approach or arrival. "
+                   "Choose STOP if you judge that the instruction is complete "
                    "at the current position, or REPLAN to request different executable options."),
         "prompt": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))+"\nBest letter:",
     }

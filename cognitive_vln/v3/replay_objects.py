@@ -20,6 +20,7 @@ from ..pipeline.object_fusion import PROTOCOL, detector_status
 from ..pipeline.spatial_dedup import consolidate_spatial_entities, SAM31_SPATIAL_MERGE_M
 from .annotation import audit_region_connectivity
 from .map import Observations, make_entity, rebuild_semantics, summarize
+from .approach_refine import refine_object_approaches
 from .object_regions import bind_object_regions
 from .live_semantics import same_instance
 from .targeted_object_review import run_targeted_review
@@ -81,7 +82,7 @@ def replace_objects(data, world, capture, *, reviewer=None):
                              detector_status(item["detector_evidence"]) if "detector_evidence" in item else
                              "multi_view_detection" if len(refs) > 1 else "unconfirmed_detection",
                              "sam31_object_replay_rgbd",
-                             item["confidence"])
+                             item["confidence"], detections=item.get("attributes", []))
         if "detector_evidence" in item:
             entity["detector_evidence"] = item["detector_evidence"]
         entity["detections"] = item.get("attributes", [])
@@ -99,8 +100,14 @@ def replace_objects(data, world, capture, *, reviewer=None):
                         if r.get("status") == "gpt_visual_relation"
                         and all(x in entities or x in data["semantic"]["regions"]
                                 for x in (r["subject"], r["object"]))}
+    require_bound=data["source"].get("object_label_source")=="sam31_fixed"
+    bind_object_regions(data, floors, require_bound=require_bound)
+    visual_relations = {k: r for k, r in visual_relations.items()
+                        if all(x in entities or x in data["semantic"]["regions"]
+                               for x in (r["subject"], r["object"]))}
+    refine_object_approaches(data, floors, observer)
     rebuild_semantics(data, floors, retained_base_anchors=retained,
-                      require_object_regions=data["source"].get("object_label_source")=="sam31_fixed")
+                      require_object_regions=require_bound, objects_already_bound=True)
     if preserve_base:
         new_graph = data["decision_graph"]
         new_high = set(new_graph["nodes"])

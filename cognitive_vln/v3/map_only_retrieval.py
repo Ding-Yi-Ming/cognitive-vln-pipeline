@@ -88,7 +88,8 @@ def environment(planner,anchor,point,forward,compact):
         item={"id":eid,"label":obj["name"],"side":direction_to(point,forward,ground),"m":round(distance,2)}
         item.update(semantic_hint(obj))
         targets=obj["targets"]
-        approachable=any(dist(point,planner.nodes[t["node"]]["position"])<=.95 and
+        approachable=any(t.get("approach_quality")!="observation_only" and
+                         dist(point,planner.nodes[t["node"]]["position"])<=.95 and
                          (not getattr(planner,"layered_landmarks",False) or
                           any(e==eid for e,_ in planner.decision_targets.get(t["node"],[]))) for t in targets)
         if approachable:

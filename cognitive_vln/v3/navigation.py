@@ -429,6 +429,8 @@ class Planner:
             route_distance = arrival_distance + walked.get(node, float("inf"))
             if route_distance <= limit:
                 for eid, kind in approaches:
+                    if kind=="observe_landmark":
+                        continue
                     if self.policy=="map_only" and not usable_object(self.entities[eid],self.possible_target_ids,eid):
                         continue
                     targets.append({"entity": eid, "name": self.entities[eid]["name"], "near": kind,

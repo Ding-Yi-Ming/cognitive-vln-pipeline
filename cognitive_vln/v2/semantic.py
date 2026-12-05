@@ -256,7 +256,7 @@ def refresh_dimensions(nodes, edges, entities):
     targets=defaultdict(list); portals=defaultdict(list)
     for eid,obj in entities.items():
         for target in obj.get("targets",[]):
-            if target["node"] in nodes: targets[target["node"]].append(eid)
+            if target["node"] in nodes and target.get("approach_quality")!="observation_only": targets[target["node"]].append(eid)
         if obj.get("threshold") in nodes: portals[obj["threshold"]].append(eid)
     for ident,row in nodes.items():
         row["roles"]=[r for r in row.get("roles",[]) if r not in {"portal","semantic_goal","landmark"}]
@@ -386,7 +386,17 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
                    core_landmarks=False, retained_base_anchors=()):
     # Mandatory anchors cannot be suppressed by a score or Euclidean spacing.
     # Regional gateway anchors are selected from verified graph crossings.
-    cuts=articulation_points(nodes,edges)
+    # Generated semantic spurs are not independently discovered structural
+    # endpoints. Build base anchors on the original physical topology.
+    base_geometry={n for n,row in nodes.items() if not row.get("generated_for_approach")}
+    if len(base_geometry)<len(nodes) and core_landmarks:
+        base_rows={n:{**nodes[n],"adjacent":[e for e in nodes[n]["adjacent"]
+                   if edges[e]["to"] in base_geometry]} for n in base_geometry}
+        cuts=articulation_points(base_rows,edges)
+    else:
+        base_geometry=set(nodes)
+        base_rows=nodes
+        cuts=articulation_points(nodes,edges)
     important=set(cuts) | {n for n in mandatory_region_anchors if n in nodes} | {n for n in retained_base_anchors if n in nodes}
     # Portal and stair endpoints are mandatory even in loops, when they are
     # not articulation points. Keep both sides of every height-layer edge.
@@ -394,7 +404,9 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
         if nodes[e["from"]].get("floor")!=nodes[e["to"]].get("floor"):
             important.update((e["from"],e["to"]))
     for ident,row in nodes.items():
-        if "endpoint" in row["roles"] or "portal" in row["roles"] or row.get("elevation_connections"):
+        endpoint=("endpoint" in row["roles"] if base_rows is nodes else
+                  ident in base_geometry and len(base_rows[ident]["adjacent"])==1)
+        if endpoint or "portal" in row["roles"] or row.get("elevation_connections"):
             important.add(ident)
         important.update(c["to"] for c in row.get("elevation_connections",[]))
     layered=region_anchors is not None
@@ -416,9 +428,9 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
 
     def fill_coverage():
         # Graph-distance coverage uses verified traversable edges only.
-        remaining=set(nodes)
+        remaining=set(base_geometry)
         while remaining:
-            seed=min(remaining); part=set(graph_distances(nodes,edges,seed)[0]); remaining-=part
+            seed=min(remaining); part=set(graph_distances(nodes,edges,seed)[0])&base_geometry; remaining-=part
             if not part&important:
                 anchor=max(part,key=lambda n:(nodes[n].get("clearance_m",0),n))
                 important.add(anchor); base_nodes.add(anchor)
@@ -440,7 +452,8 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
         # primary and explicit semantic pins, so they cannot promote extra high
         # nodes or displace the existing coarse target. Legacy rows are unchanged.
         return {t["node"] for t in obj.get("targets",[])
-                if t["node"] in nodes and t.get("approach_role")!="alternative"}
+                if t["node"] in nodes and t.get("approach_role")!="alternative"
+                and t.get("approach_quality")!="observation_only"}
 
     if not layered:
         object_nodes.update(n for obj in entities.values() for n in coarse_targets(obj))
@@ -496,6 +509,9 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
         # coarse travel proxies, never semantic arrival positions.
         for obj in entities.values():
             targets=coarse_targets(obj)&owners.keys()
+            if not targets:
+                targets={t["node"] for t in obj.get("targets",[])
+                         if t.get("approach_quality")=="observation_only" and t.get("approach_role")=="primary"}&owners.keys()
             if obj["decision_anchor"] is not None:
                 obj["coarse_anchor"]=obj["decision_anchor"]
             elif targets:

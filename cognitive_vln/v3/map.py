@@ -22,6 +22,7 @@ from ..v2.coverage import assert_connected_graph, pose_floor
 from ..v2.navigation import line_checked
 from .review import run_review, representative_refs, validate_detector_owned_objects
 from .object_regions import bind_object_regions, record_region_review
+from .approach_refine import refine_object_approaches
 
 
 def horizontal(a, b):
@@ -115,6 +116,9 @@ class Observations:
         return self._view_landings[key]
 
     def depth_visible(self, ref, node, position):
+        return self.depth_visible_at(ref, self.nodes[node]["position"], position)
+
+    def depth_visible_at(self, ref, point, position):
         """Test a camera-height sightline against an existing metric depth image.
 
         A ray is only supported where its projection is inside the captured
@@ -133,7 +137,7 @@ class Observations:
         depth=self.depths[ref]
         camera=item["camera"]
         origin=np.asarray(camera["position"],dtype=float)
-        eye=np.asarray(self.nodes[node]["position"],dtype=float).copy()
+        eye=np.asarray(point,dtype=float).copy()
         eye[1]+=origin[1]-self.pose(ref)[1]
         target=np.asarray(position,dtype=float)
         # Project the candidate-to-detected-surface segment into the original
@@ -354,7 +358,7 @@ def route_evidence(data,path,node_ids,geometry_edges=()):
         where=project_on_path(path,obj["position"])
         if where is None or where[0]>1.10 or abs(where[2][1]-obj["position"][1])>1.62:
             continue
-        end=any(t["node"] in nodes and horizontal(path[-1],nodes[t["node"]]["position"])<=.30
+        end=any(t.get("approach_quality")!="observation_only" and t["node"] in nodes and horizontal(path[-1],nodes[t["node"]]["position"])<=.30
                 for t in obj.get("targets",[])) and where[1]>=total-.26
         if where[1]<.13 and not end:
             continue
@@ -381,10 +385,11 @@ def route_evidence(data,path,node_ids,geometry_edges=()):
     return list(selected.values())
 
 
-def rebuild_semantics(result, floors, *, retained_base_anchors=(), require_object_regions=False):
+def rebuild_semantics(result, floors, *, retained_base_anchors=(), require_object_regions=False, objects_already_bound=False):
     nodes=result["geometry"]["nodes"];edges=result["geometry"]["edges"]
     regions=result["semantic"]["regions"];entities=result["semantic"]["entities"]
-    bind_object_regions(result, floors, require_bound=require_object_regions)
+    if not objects_already_bound:
+        bind_object_regions(result, floors, require_bound=require_object_regions)
     for r in regions.values(): r["entities"]=[];r["portals"]=[]
     for n in nodes.values(): n["entities"]=[]
     for eid,obj in entities.items():
@@ -510,7 +515,7 @@ def bind_approach_pins(row, patch, observer, edges):
 
 
 def build_geometry_evidence(auto, review, capture, traces):
-    """Apply only GPT's semantic deltas; coordinates and edges are immutable."""
+    """Apply GPT's semantic deltas, then refine landings on frozen free space."""
     validate_detector_owned_objects(review, auto)
     result=deepcopy(auto);nodes=result["geometry"]["nodes"]
     floors=[Floor.load(r) for r in result["floor_maps"]]
@@ -575,7 +580,10 @@ def build_geometry_evidence(auto, review, capture, traces):
         row["instance_observations"]=len(set(row["evidence_refs"]))
         row["representative_views"]=representative_refs(row)
         entities[eid]=row
-    rebuild_semantics(result,floors,require_object_regions=result["source"].get("object_label_source")=="sam31_fixed")
+    require_bound=result["source"].get("object_label_source")=="sam31_fixed"
+    bind_object_regions(result, floors, require_bound=require_bound)
+    refine_object_approaches(result, floors, observer)
+    rebuild_semantics(result,floors,require_object_regions=require_bound,objects_already_bound=True)
     for index,row in enumerate(review.get("relations",[])):
         if any(x not in regions and x not in entities for x in (row["subject"],row["object"])): continue
         if any(entities.get(x,{}).get("status")=="rejected" for x in (row["subject"],row["object"])): continue
@@ -593,6 +601,7 @@ def build_geometry_evidence(auto, review, capture, traces):
 
 def summarize(data):
     objects=data["semantic"]["entities"]
+    near=lambda obj: [t for t in obj["targets"] if t.get("approach_quality")!="observation_only"]
     return {"geometry_nodes":len(data["geometry"]["nodes"]),"geometry_edges":len(data["geometry"]["edges"]),
             "decision_nodes":len(data["decision_graph"]["nodes"]),"decision_edges":len(data["decision_graph"]["edges"]),
             "elevation_connectors":sum(len(n.get("elevation_connections",[])) for n in data["geometry"]["nodes"].values())//2,
@@ -601,10 +610,14 @@ def summarize(data):
                if data["source"].get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL else {}),
             "entities":len(objects),"localized_entities":sum(obj["position"] is not None for obj in objects.values()),
             "observed_viewpoints":sum(len(obj["views"]) for obj in objects.values()),
-            "approach_positions":sum(len(obj["targets"]) for obj in objects.values()),
-            "multi_approach_entities":sum(len({t["node"] for t in obj["targets"]})>1 for obj in objects.values()),
+            "approach_positions":sum(len(near(obj)) for obj in objects.values()),
+            "observation_only_positions":sum(t.get("approach_quality")=="observation_only"
+                                             for obj in objects.values() for t in obj["targets"]),
+            "multi_approach_entities":sum(len({t["node"] for t in near(obj)})>1 for obj in objects.values()),
             "alternative_approach_positions":sum(t.get("approach_role")=="alternative"
-                                               for obj in objects.values() for t in obj["targets"]),
+                                               for obj in objects.values() for t in near(obj)),
+            **({"approach_refinement":data["semantic_observation_audit"]["approach_refinement"]}
+               if "approach_refinement" in data.get("semantic_observation_audit",{}) else {}),
             "regions":[{"id":k,"label":v["label"],"navigable_nodes":len(v["nodes"])} for k,v in data["semantic"]["regions"].items()],
             **({"region_groups":[{"id":k,"label":v["label"],"children":v["children"],
                                  "navigable_nodes":len(v["nodes"])} for k,v in data["semantic"]["region_groups"].items()]}
