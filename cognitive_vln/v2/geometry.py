@@ -26,6 +26,8 @@ class Fusion:
         self.agent_height = agent_height
         self.floors = []
         self.hazards=HazardEvidence(cell,max_depth)
+        self.repair_history=[]
+        self.hit_repairs=defaultdict(dict)
         self.elevation=ElevationEvidence(cell,self.safety,agent_height)
         # Historical samples remain replayable; update medians only in touched cells.
         self._median_cache={}
@@ -288,6 +290,12 @@ class Fusion:
                 if any(abs(h-y)<=.05 for h in self.elevation.supports(p,y)):
                     hit[idx]=0
                     lidar[idx]=False
+            # GPT can withdraw a limited contradicted RGB-D vote, not sensor
+            # measurements. Any later lidar/collision/drop or extra hit invalidates it.
+            from .geometry_repair import hit_override_active
+            for key in self.hit_repairs.get(ident,{}):
+                if hit_override_active(self,floor,key):
+                    hit[tuple(np.asarray(key)-offset)]=0
             support=((ground > 0)&~(hazard|suspected|blocked|lidar))|walk
             # Nearest measured support carries the local elevation through short
             # ray-supported gaps, not an arbitrary story-wide plane.

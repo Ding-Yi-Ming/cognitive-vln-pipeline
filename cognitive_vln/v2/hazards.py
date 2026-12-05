@@ -128,6 +128,7 @@ class HazardEvidence:
         self.cell,self.max_depth=cell,max_depth
         self.votes=defaultdict(lambda:defaultdict(lambda:defaultdict(dict)))
         self.observations={}
+        self.rejected=set()
         self._confirmed=defaultdict(lambda:defaultdict(set))
 
     def observe(self,layer,foot,depth,camera,ref,mark):
@@ -169,19 +170,35 @@ class HazardEvidence:
         if category=="glass":
             self.observations[signature]["projection_audit"]=projection
 
+    def active_votes(self,layer,category):
+        cells=self.votes.get(layer,{}).get(category,{})
+        if not self.rejected: return cells
+        result={}
+        for cell,refs in cells.items():
+            active={ref:station for ref,station in refs.items()
+                    if (layer,category,cell,ref) not in self.rejected}
+            if active: result[cell]=active
+        return result
+
     def keys(self,layer,walk=()):
-        return set().union(*(set(cells) for cells in self.votes.get(layer,{}).values()))-set(walk)
+        return set().union(*(set(self.active_votes(layer,category))
+                     for category in self.votes.get(layer,{})))-set(walk)
 
     def masks(self,layer,origin,shape,walk):
         confirmed=np.zeros(shape,dtype=bool);suspected=confirmed.copy();regions=[]
-        for category,cells in sorted(self.votes.get(layer,{}).items()):
+        for category in sorted(self.votes.get(layer,{})):
+            cells=self.active_votes(layer,category)
             mask=np.zeros(shape,dtype=bool);verified=mask.copy()
             for cell in cells:
                 idx=tuple(np.asarray(cell)-origin)
                 if walk[idx]: continue
                 mask[idx]=True
                 if cell in self._confirmed[layer][category]:
-                    verified[idx]=True
+                    stations=list(cells[cell].values())
+                    if (len(cells[cell])==len(self.votes[layer][category][cell]) or
+                        any(dist(a,b)>=MIN_STATION_SEPARATION_M
+                            for i,a in enumerate(stations) for b in stations[i+1:])):
+                        verified[idx]=True
             confirmed|=verified
             suspected|=mask&~verified
             for status,group in (("confirmed_non_traversable",verified),("suspected_non_traversable",mask&~verified)):
@@ -194,7 +211,18 @@ class HazardEvidence:
         return confirmed,suspected&~confirmed,regions
 
     def report(self):
-        return [self.observations[key] for key in sorted(self.observations)]
+        # Historical polygons stay intact; expose the effective rejection state
+        # so later semantic reviewers do not mistake retracted evidence for walls.
+        removed=defaultdict(set)
+        for layer,category,cell,ref in self.rejected:
+            if ref in self.votes.get(layer,{}).get(category,{}).get(cell,{}):
+                removed[(layer,category,ref)].add(cell)
+        result=[]
+        for key in sorted(self.observations):
+            row=self.observations[key]
+            count=len(removed[(row["floor_id"],row["category"],row["evidence_ref"])])
+            result.append({**row,"retracted_by_gpt_cells_for_view":count} if count else row)
+        return result
 
 
 def apply_marks(fusion,frames,decision,load_depth,root):

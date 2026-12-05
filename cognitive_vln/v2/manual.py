@@ -13,6 +13,7 @@ from .range_observations import EVIDENCE_PROTOCOL, make_fusion, capture_clouds, 
 from .frontier import (FrontierHistory, frontier_routes, automatic_global_choice, known_routes,
                        navigation_targets, route_points, next_route_angle, elevation_frontier)
 from .hazards import apply_marks, detector_marks, replay_detector_marks
+from . import geometry_repair
 from .object_vocabulary import HAZARD_CLASSES
 from ..worker import ModelWorker
 from .teacher_mapping import MAPPING_PROMPT, MappingTeacher, validate_action
@@ -27,7 +28,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from ..habitat import Habitat, heading_vector, signed_turn
-from ..io import read_json, write_json, relpath
+from ..io import append_jsonl, read_json, write_json, relpath
 from ..pipeline.cli import locked, scene, select, write_jsonl
 from ..pipeline.planning import yaw_from_forward
 from ..pipeline.world import Grid, clearance
@@ -810,7 +811,7 @@ def preview(path, obs, options, position, instruction):
     canvas.save(path)
 
 
-def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=()):
+def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=(), repairs=()):
     """Use only acquired live sensor evidence; never render reference-only cells."""
     at=rec.grid.key(rec.sim.pose()["position"]); y=at[1]
     floor=next((f for f in floors if f.id==y),None)
@@ -853,6 +854,13 @@ def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=()):
         else:
             frontier=next(f for f in catalog if f["id"]==target["frontier_id"])
             draw.line([(u,v),pixel(frontier["frontier_position"])],fill="#1b55b8",width=1)
+    for repair in repairs:
+        if repair["floor_id"]!=y: continue
+        for x,z in repair["cells"]:
+            u,v=(x-lo[0])*scale,(z-lo[1])*scale
+            draw.rectangle((u,v,u+scale-1,v+scale-1),outline="#ef8c21",width=max(1,scale//3))
+        u,v=pixel(repair["position"])
+        draw.text((u+4,v-12),repair["id"],fill="#a75100",stroke_width=1,stroke_fill="white")
     a,b=(at[0]-lo[0]+.5)*scale,(at[2]-lo[1]+.5)*scale
     draw.ellipse((a-4,b-4,a+4,b+4),fill="#d52b31")
     fx,_,fz=rec.sim.forward();draw.line((a,b,a+fx*scale*4,b+fz*scale*4),fill="#b82024",width=2)
@@ -885,6 +893,7 @@ def restore(rec):
     for t in rec.traces:
         for decision in t["decisions"]:
             apply_marks(rec.fusion,indexed,decision,load_depth,rec.root)
+            geometry_repair.replay_decision(rec.fusion,decision,indexed)
             choice=decision["choice"]; motion=decision.get("motion",{})
             if choice.get("steps")==0 and "yaw" in choice and not motion.get("failure"):
                 start=t["steps"][decision["step_index"]]
@@ -982,6 +991,7 @@ def collect(args, cfg):
                 write_json(root/"exploration_seen.json",sorted(monitor.seen))
                 write_json(root/"frontier_history.json",rec.frontier_history.state())
                 write_json(root/"hazard_observations.json",rec.fusion.hazards.report())
+                write_json(root/"geometry_repair_audit.json",rec.fusion.repair_history)
                 with rec.timed("fusion_checkpoint"):
                     try:
                         save_checkpoint(root,cfg,asset_identity,rec.frames,rec.fusion,rec._checkpoint_hashes)
@@ -1120,7 +1130,11 @@ def collect(args, cfg):
                             "FINAL GLOBAL MAPPING: resolve remaining reachable gaps." if final_task else
                             "LOCAL MAPPING: fill nearby gaps, defer visible onward areas.")
                         preview(image,obs,options,sim.pose()["position"],instruction)
-                        observed_map_preview(rec,grid_image,catalog,current_layers,waypoints)
+                        indexed_frames={f["id"]:f for f in rec.frames}
+                        with rec.timed("geometry_repair_catalog"):
+                            repairs=geometry_repair.catalog(rec.fusion,rec.fused_layers,indexed_frames,
+                                frame,current_survey,current,root,load_depth)
+                        observed_map_preview(rec,grid_image,catalog,current_layers,waypoints,repairs)
                         request={"seq":serial,"task":ident,"instruction":task["instruction"],"phase":phase,
                                  "task_completed":phase=="POST_TASK" and terminal=="teacher_stop","task_end_step":task_end,
                                  "mapping_task_index":len(rec.traces)+1,"mapping_task_count":cfg["mapping_tasks"],
@@ -1166,6 +1180,22 @@ def collect(args, cfg):
                         if loop_context is not None:
                             request["mapping_loop_recovery"]=loop_context
                         images=[image,grid_image]
+                        final_repair_review=bool(loop_event and loop_event["stage"]=="stop" and
+                            loop_guard.reserve_final_repair_review(bool(repairs)))
+                        if final_repair_review:
+                            request["geometry_repair_only_on_final_recovery"]=True
+                            loop_events.append({"phase":phase,"decision":serial,
+                                "kind":"last_geometry_repair_opportunity","stage":"gpt_review"})
+                        if repairs:
+                            repair_image=geometry_repair.review_image(repairs,indexed_frames,root,
+                                root/f"geometry-repair-evidence-{serial:03}.jpg")
+                            images.append(repair_image)
+                            request["geometry_repair_candidates"]=geometry_repair.public(repairs)
+                            request["geometry_repair_image"]=repair_image.name
+                        if decisions and "geometry_repair_audit" in decisions[-1]:
+                            previous_edit=decisions[-1]["geometry_repair_audit"]
+                            request["last_geometry_repair"]={k:v for k,v in previous_edit.items()
+                                if k not in {"target_cells","applied_cells","new_nav_cells"}}
                         if current_survey:
                             survey_image=root/f"survey-{serial:03}.jpg"
                             rec.survey_image(current_survey,survey_image);images.append(survey_image)
@@ -1187,7 +1217,7 @@ def collect(args, cfg):
                             # a repeated loop after a review terminates this phase.
                             # Genuine global completion and the hard action cap
                             # take precedence over another recovery API call.
-                            review=bool(loop_event and loop_event["stage"]=="gpt_review")
+                            review=bool(loop_event and loop_event["stage"]=="gpt_review") or final_repair_review
                             loop_stop=False; loop_review_called=False
                             # In guided mode, GPT chooses every exploration target and
                             # explicitly reviews completion. Only hard safety/budget
@@ -1196,7 +1226,7 @@ def collect(args, cfg):
                                  if guided and global_phase and exhausted and not global_geometry_ready else
                                  automatic_global_choice(request) if not guided and global_phase and (exhausted or
                                     global_geometry_ready and (automatic or loop_guard.recovering)) else None)
-                            if raw is None and loop_event and loop_event["stage"]=="stop":
+                            if raw is None and loop_event and loop_event["stage"]=="stop" and not final_repair_review:
                                 raw=blocked_choice(request,"Mapping loop persisted after GPT recovery; keep unresolved geometry unknown.")
                                 loop_stop=True
                             if raw is None and automatic and not review:
@@ -1223,6 +1253,10 @@ def collect(args, cfg):
                             try:
                                 choice=validate_action(raw,request)
                             except ValueError as exc:
+                                if isinstance(raw,dict) and "geometry_repair" in raw:
+                                    append_jsonl(root/"geometry_repairs.jsonl",{"status":"rejected_invalid_request",
+                                        "decision":serial,"frame":frame,"task":ident,"phase":phase,
+                                        "proposed":raw["geometry_repair"],"reason":str(exc)})
                                 if decision_source=="geometry":
                                     raise
                                 if review:
@@ -1240,11 +1274,19 @@ def collect(args, cfg):
                                         corrected=teacher.json_request(MAPPING_PROMPT,correction,images)
                                     try:
                                         choice=validate_action(corrected,request)
-                                    except ValueError:
+                                    except ValueError as exc:
+                                        if isinstance(corrected,dict) and "geometry_repair" in corrected:
+                                            append_jsonl(root/"geometry_repairs.jsonl",{"status":"rejected_invalid_request",
+                                                "decision":serial,"frame":frame,"task":ident,"phase":phase,
+                                                "proposed":corrected["geometry_repair"],"reason":str(exc)})
                                         if not count_global: raise
                                         choice=validate_action(blocked_choice(request,
                                             "Ambiguity review twice proposed invalid actions; keep unresolved bounds unknown."),request)
                                         decision_source="geometry"
+                            if final_repair_review and choice.get("end"):
+                                choice=validate_action(blocked_choice(request,
+                                    "Final geometry repair review found no supported correction."),request)
+                                loop_stop=True
                             if loop_guard.forbids(choice,request):
                                 # Even GPT cannot request the same failed action
                                 # at the same pose without new evidence.
@@ -1287,6 +1329,29 @@ def collect(args, cfg):
                             if phase=="TASK":
                                 post_requested=bool(choice.get("stop") and choice.get("explore_after_stop") and can_continue)
                             break
+                        if choice.get("geometry_repair"):
+                            edit=choice["geometry_repair"]
+                            target=next(r for r in repairs if r["id"]==edit["target_id"])
+                            with rec.timed("geometry_repair_apply"):
+                                audit=geometry_repair.apply(rec.fusion,target,edit,frame=frame,decision=serial)
+                                rec.sync_grid()
+                                repaired_layers,repaired_audit,_=assess(rec.fused_layers,initial,mapping,
+                                                                          fusion=rec.fusion,timed=rec.timed)
+                            audit.update(before_connected_cells=live_audit["active_cells"],
+                                after_connected_cells=repaired_audit["active_cells"],
+                                connected_gain_cells=repaired_audit["active_cells"]-live_audit["active_cells"],
+                                before_map=grid_image.name,evidence_image=request["geometry_repair_image"],
+                                after_map=f"geometry-repair-after-{serial:03}.jpg",
+                                task=ident,phase=phase,position=current)
+                            observed_map_preview(rec,root/audit["after_map"],floors=repaired_layers)
+                            note["geometry_repair_audit"]=audit
+                            append_jsonl(root/"geometry_repairs.jsonl",audit)
+                            print(f"GPT geometry repair {target['id']}: {audit['status']}, "
+                                  f"{audit['connected_gain_cells']} connected cells gained",flush=True)
+                            loop_guard.acknowledge_repair(current,audit["connected_gain_cells"])
+                            note["motion"]={"moves":0,"geometry_repair":audit["status"]}
+                            loop_guard.record(choice,request,note["motion"])
+                            continue
                         if choice.get("survey"):
                             focused=by_id.get(choice.get("frontier_id"),{}).get("frontier_position") if phase=="POST_TASK" and final_task else None
                             obs,pending_survey=(rec.survey(obs,ident,"teacher_requested",frontier_position=focused)

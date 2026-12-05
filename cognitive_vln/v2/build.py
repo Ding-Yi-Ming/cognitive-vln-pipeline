@@ -18,6 +18,7 @@ from .stair_graph import ELEVATION_CONNECTOR_PROTOCOL, connector_catalog
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion, replay_clouds
 from .fusion_checkpoint import load_checkpoint, validate_aliases
 from .hazards import apply_marks, replay_detector_marks
+from .geometry_repair import replay_decision
 from .coverage import assert_connected_graph, assess, completion_status, validate_task_traces
 from .task_selection import next_random_task
 from .frontier import FrontierHistory
@@ -219,6 +220,7 @@ def build(args,cfg):
             for trace in traces:
                 for decision in trace["decisions"]:
                     apply_marks(fusion,frames,decision,load_depth,capture)
+                    replay_decision(fusion,decision,frames)
                 fusion.motion(trace["steps"])
         floors=fusion.finalize()
         settings={**mapping,"robot_clearance_m":fusion.safety}
@@ -235,6 +237,7 @@ def build(args,cfg):
         write_json(root/"exploration_audit.json",validation)
         hazard_observations=fusion.hazards.report()
         write_json(root/"hazard_observations.json",hazard_observations)
+        write_json(root/"geometry_repair_audit.json",fusion.repair_history)
         if not validation["ready"]:
             raise ValueError("sensor-connected map is not exportable: inspect exploration_audit.json for safety/protocol blockers")
         if validation["coverage_status"]=="partial":
@@ -266,7 +269,8 @@ def build(args,cfg):
              "frames":frames,"semantic_observation_audit":{"detector_refs":detector_refs,"acquired_views":sum(len(f["views"]) for f in frames.values()),"detector_errors":errors,"excluded_detector_categories":dict(excluded_labels),
              "object_prompt_count":len(meta["object_prompt_classes"]),"semantic_complete":False},"settings":{"cell_m":fusion.cell,"robot_clearance_m":fusion.safety,
                                          "regular_spacing_m":.85,"narrow_spacing_m":.55,"geometry_mode":mode},
-             "exploration_audit":validation,"hazard_observations":hazard_observations}
+             "exploration_audit":validation,"hazard_observations":hazard_observations,
+             "geometry_repair_audit":fusion.repair_history}
         write_json(root/"map.json",out)
         stats={"source":meta,"floors":audit,"nodes":len(nodes),"directed_edges":len(edges),
                "elevation_connectors":sum(len(n.get("elevation_connections",[])) for n in nodes.values())//2, "high_nodes":len(high["nodes"]),"high_directed_edges":len(high["edges"]),

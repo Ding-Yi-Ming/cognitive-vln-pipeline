@@ -34,6 +34,8 @@ def _heading(yaw):
 def _action(choice,request,heading):
     if choice.get("stop") or choice.get("end"):
         return None
+    if choice.get("geometry_repair"):
+        return {"kind":"geometry_repair","target_id":choice["geometry_repair"]["target_id"]}
     if choice.get("navigate_to"):
         target=next((t for t in request.get("navigation_targets",[])
                      if t["id"]==choice["navigate_to"]),None)
@@ -52,6 +54,8 @@ def _action(choice,request,heading):
 def same_action(a,b,position_m=.20,height_m=.12):
     if a is None or b is None or a["kind"]!=b["kind"]:
         return False
+    if a["kind"]=="geometry_repair":
+        return a["target_id"]==b["target_id"]
     if a["kind"]=="navigate_to" and a["floor_id"]!=b["floor_id"]:
         return False
     if a["kind"] in {"navigate_to","survey"}:
@@ -78,6 +82,7 @@ class MappingLoopGuard:
         self.stationary_anchor=None
         self.inspections=0
         self.stationary_review_at=None
+        self.final_repair_review_used=False
         self.current=None
         self.heading=0
         self.pending=None
@@ -104,11 +109,27 @@ class MappingLoopGuard:
 
     def _reset_recovery(self):
         self.recovering=False
+        self.final_repair_review_used=False
         self.recovery_gain=0
         self.escaped=0
         self.avoid=[]
         self.loop_poses=[]
         self.history.clear()
+
+    def reserve_final_repair_review(self,has_candidates):
+        """One last non-motion correction opportunity, never another scan loop."""
+        if not has_candidates or self.final_repair_review_used:
+            return False
+        self.final_repair_review_used=True
+        return True
+
+    def acknowledge_repair(self,position,connected_gain):
+        """A real reopened connected route is progress, not another scan."""
+        if connected_gain<=0: return
+        self._reset_recovery()
+        self.stationary_anchor=list(position)
+        self.stationary_review_at=None
+        self.inspections=0
 
     def observe(self,position,heading,evidence):
         """Finish the previous decision against the latest independently fused map."""

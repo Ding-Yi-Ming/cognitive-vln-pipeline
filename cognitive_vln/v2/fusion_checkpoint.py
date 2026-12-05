@@ -15,7 +15,7 @@ import numpy as np
 from ..io import file_digest, relpath
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion
 
-VERSION="incremental_fusion_v2_glass_projection"
+VERSION="incremental_fusion_v3_geometry_repairs"
 NAME="fusion_checkpoint.json.gz"
 
 
@@ -89,7 +89,9 @@ def payload(fusion):
                                                 if k not in {"cell","max_depth"}}})
     return encode({"floors":floors,"columns":fusion.elevation.columns,
                    "votes":fusion.hazards.votes,"confirmed":fusion.hazards._confirmed,
-                   "observations":fusion.hazards.observations})
+                   "observations":fusion.hazards.observations,
+                   "rejected":fusion.hazards.rejected,"hit_repairs":fusion.hit_repairs,
+                   "repair_history":fusion.repair_history})
 
 
 def restore_payload(cfg,data):
@@ -116,6 +118,9 @@ def restore_payload(cfg,data):
     for layer,categories in state["confirmed"].items():
         fusion.hazards._confirmed[layer].update(categories)
     fusion.hazards.observations=state["observations"]
+    fusion.hazards.rejected=state["rejected"]
+    fusion.hit_repairs=defaultdict(dict,state["hit_repairs"])
+    fusion.repair_history=state["repair_history"]
     return fusion
 
 

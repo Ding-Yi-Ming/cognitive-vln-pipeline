@@ -299,6 +299,10 @@ def prepare(data,capture,traces,dest,cfg=None, *, entity_ids=None):
         "paired_elevation_anchors":[{k:c[k] for k in ("lower_node","upper_node","height_change_m")}
             for c in data["geometry"].get("elevation_connectors",{}).values()],
         "hazard_observations":data.get("hazard_observations",[]),
+        "geometry_repair_audit":[{k:v for k,v in row.items() if k not in
+            {"target_cells","applied_cells","new_nav_cells"}} for row in data.get("geometry_repair_audit",[])],
+        "geometry_repair_note":"Geometry reflects recorded GPT repairs and subsequent sensor evidence. "
+            "Retracted hazard votes are historical observations, not authoritative active walls.",
         "regions":{rid:{"label":r["label"],"category":r["category"],"features":r.get("features",[]),"anchors":r["anchors"],
             "area_m2":r["area_m2"],"views":[v for v in r["evidence_refs"] if v in ref_set]}
             for rid,r in regions.items()},

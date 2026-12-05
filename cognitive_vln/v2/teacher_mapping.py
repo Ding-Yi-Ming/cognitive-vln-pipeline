@@ -237,6 +237,29 @@ hazard labels is not new measured geometry. Inspect an unresolved obstacle
 from a genuinely different safe location if offered, otherwise report
 unresolved. In-place inspection has a hard budget even if new pixels appear.
 
+GEOMETRY CORRECTION AUTHORITY (all mapping phases):
+If an apparently open real passage is blocked on the map, you may inspect
+existing offered views or navigate to a safe alternative viewpoint, then
+DIRECTLY edit the false obstacle. geometry_repair_candidates lists exact
+editable hypotheses R... on the map (orange). The additional review image
+shows the original evidence reference, outlined glass polygon or actual
+depth-supported floor pixels. Compare imagery, map and failure feedback.
+When the evidence shows an erroneous glass projection or a contradicted
+RGB-D wall, use this standalone action:
+{"geometry_repair":{"target_id":"<offered R id>","evidence_refs":["<shown frame:view>"],"reason":"explain exactly why the wall is false"}}
+Do NOT combine it with movement, hazard marks or STOP. Do not use it for a
+real wall, closed door, glass barrier, drop, pool, black missing-ground
+region, unseen space, or just because a route is inconvenient. You are
+authorised to withdraw a specific erroneous obstacle hypothesis; the
+controller preserves raw measurements and recomputes supported ground,
+clearance and connectivity, not an invented green free-space polygon.
+After correction read actual repair feedback and choose a newly offered
+route if available. Do not repeatedly turn to inspect a contradiction
+already clear in the provided evidence. Every edit and outcome is logged.
+If geometry_repair_only_on_final_recovery is true, this is the last repair
+opportunity before a loop stop. Return an offered geometry_repair or end
+with the appropriate blocked result. Do not request a further turn or move.
+
 GPT-DIRECTED EXPLORATION (local and global):
 You decide WHERE to explore and WHAT to inspect. The controller computes connected
 candidate poses and executes safe routes; it does not choose your mapping destination
@@ -281,8 +304,9 @@ GLOBAL FRONTIER WORKFLOW:
    barriers, and sensor dropout in reason using short factual language. An enclosed
    subwidth unknown cell is not a navigable doorway, but remains unknown evidence.
    A contradictory_passage is a measured floor/obstacle conflict near another
-   observed component: inspect from a different offered safe approach, never
-   declare it free or try to cross its occupied seam. Small height variations
+   observed component: inspect from a different offered safe approach, or use
+   geometry_repair if the offered evidence shows a false obstacle. Never
+   declare it free or try to cross an occupied seam. Small height variations
    on already connected ground are not a new staircase or mapping objective.
    GPT cannot delete, close, relabel or certify a frontier. If a remote layer has
    no known route, do not assume connection or teleport; investigate a genuine
@@ -304,6 +328,7 @@ options, and controller-valid survey:true. Optional deferred_frontiers and seman
 must refer to the supplied current evidence. Output one JSON object: yaw, steps, room, optional room_features,
 cues, reason, uncertainty, optional survey_cues/deferred_frontiers/local_intent;
 or navigate_to:<offered target ID> (all phases, no manually supplied yaw/steps);
+or geometry_repair:<offered repair with evidence references and reason>;
 or survey:true; or stop:true (TASK), explore_after_stop:true/false;
 or end:true (unresolved TASK / finish LOCAL / finish GLOBAL), with blocked:true and a
 reason if GLOBAL is incomplete. Optional frontier_id associates an actual survey, scan
@@ -410,6 +435,12 @@ def validate_action(choice, request):
         raise ValueError("post-task exploration can only be requested with task STOP")
     from .hazards import validate_hazard_marks
     validate_hazard_marks(choice.get("hazards",[]),set(request["views"])|set((request.get("route_survey") or {}).get("frames",{})))
+    if request.get("geometry_repair_only_on_final_recovery") and not (
+            "geometry_repair" in choice or choice.get("end")):
+        raise ValueError("last loop recovery allows only an evidence-bound repair or unresolved END")
+    if "geometry_repair" in choice:
+        from .geometry_repair import validate_choice
+        return validate_choice(choice,request)
     scope=request.get("exploration_scope")
     if "frontier_id" in choice:
         if not isinstance(choice["frontier_id"],str) or choice["frontier_id"] not in {
