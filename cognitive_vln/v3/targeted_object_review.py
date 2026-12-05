@@ -13,6 +13,7 @@ from ..v2.landmark_tiers import CORE_OBJECTS
 from .region_boundary_review import run_region_boundary_review
 from .object_regions import region_fallback_choices, record_region_fallback, FALLBACK_PROTOCOL
 from .evidence_trust import object_trust
+from .mapping_review_priority import low_value_weak, review_priority
 from ..v2.teacher_mapping import MappingTeacher
 from .review_cache import review_settings
 from .large_instance_review import run_large_instance_review
@@ -33,7 +34,9 @@ RISK_CATEGORIES = {
               "thermostat", "cat tree"),
 }
 DEFAULTS = {"max_calls": 12, "batch_size": 12, "views_per_entity": 2,
-            "min_candidate_confidence": .50, "crop_resolution": 512, "context_resolution": 320}
+            "min_candidate_confidence": .50, "crop_resolution": 512, "context_resolution": 320,
+            "navigation_focused": True, "boundary_calls": 2, "ownership_calls": 2,
+            "label_calls": 3, "instance_calls": 3}
 PROMPT = """Verify only the existing detector proposals shown in the annotated
 images. Each row includes an exact entity ID, detector category, and reference
 view(s); the red mask outline identifies the proposed object. The crop and full
@@ -80,9 +83,14 @@ view references (at least one). Return JSON only:
 
 def settings(config):
     defaults = {**DEFAULTS, **config.get("targeted_object_review", {})}
+    if type(defaults.get("navigation_focused", True)) is not bool:
+        raise ValueError("targeted_object_review.navigation_focused must be boolean")
     for key in ("max_calls", "batch_size", "views_per_entity", "crop_resolution", "context_resolution"):
         if type(defaults[key]) is not int or defaults[key] <= 0:
             raise ValueError(f"targeted_object_review.{key} must be a positive integer")
+    for key in ("boundary_calls","ownership_calls","label_calls","instance_calls"):
+        if type(defaults[key]) is not int or defaults[key] < 0:
+            raise ValueError(f"targeted_object_review.{key} must be a non-negative integer")
     if defaults["views_per_entity"] < 2:
         raise ValueError("conflict review needs at least two views")
     if not (0 <= defaults["min_candidate_confidence"] <= 1):
@@ -100,7 +108,7 @@ def conflicting_labels(row, threshold):
     return sorted(labels) if len(labels) > 1 else []
 
 
-def review_candidates(entities, backend, cfg):
+def review_candidates(entities, backend, cfg, *, deferred=None):
     """Prioritize actual ambiguity, using category risk only for ordering weak evidence.
 
     Round-robin by category within each priority so one prolific false-positive
@@ -144,6 +152,10 @@ def review_candidates(entities, backend, cfg):
         # otherwise reliable evidence. Weak detections remain possible by their
         # own evidence tier; only concrete conflicts/reflections add this gate.
         if not critical and not (weak and (risky or (core and plausible))):
+            continue
+        if cfg.get("navigation_focused", True) and backend == "sam31" and low_value_weak(row):
+            if deferred is not None:
+                deferred[eid] = "weak_secondary_landmark"
             continue
         reasons[eid] = (["cross_category_conflict"] if conflicts else []) + (
             ["possible_reflection"] if reflection else []) + (["high_risk_category"] if risky else [])
@@ -432,13 +444,13 @@ def run_residual_region_fallback(data,capture,config,dest,cfg,image_for,max_call
     entities=data["semantic"]["entities"]
     unresolved={eid for eid,row in entities.items() if row.get("region") is None and
                 row.get("region_binding") and row.get("status")!="rejected"}
-    candidates=sorted((eid for eid in unresolved if region_fallback_choices(entities[eid])),
-        key=lambda eid:(object_trust(entities[eid]) not in {"verified","reliable"},
-                        entities[eid].get("category") not in CORE_OBJECTS,
-                        -(entities[eid].get("confidence") or 0.),eid))
+    supported={eid for eid in unresolved if region_fallback_choices(entities[eid])}
+    deferred={eid for eid in supported if cfg.get("navigation_focused", True) and low_value_weak(entities[eid])}
+    candidates=sorted(supported-deferred,
+        key=lambda eid:(review_priority(entities[eid]), -(entities[eid].get("confidence") or 0.),eid))
     audit={"protocol":FALLBACK_PROTOCOL,"status":"not_needed",
            "eligible":len(candidates),"eligible_ids":candidates,"unbound_before":len(unresolved),
-           "unsupported_ids":sorted(unresolved-set(candidates)),
+           "unsupported_ids":sorted(unresolved-supported), "deferred_low_value_ids":sorted(deferred),
            "selected":[],"resolved":[],"updates":{},"errors":[],"not_presented":[],
            "requests":0,"api_attempts":0,"cache_hits":0,
            "presented_refs":[],"image_manifest":[],"native_image_refs":[],"max_calls":max_calls}
@@ -508,6 +520,17 @@ def run_residual_region_fallback(data,capture,config,dest,cfg,image_for,max_call
     return finish()
 
 
+def compact_label_context(presented):
+    """Label review needs pixels and label provenance, not 3D ownership data."""
+    result={}
+    for eid,row in presented.items():
+        result[eid]={k:v for k,v in row.items() if k!="observations"}
+        result[eid]["observations"]=[{k:v for k,v in obs.items()
+            if k in {"view","category","confidence","native_crop_pixels","image_source"}}
+            for obs in row.get("observations",[])]
+    return result
+
+
 def run_targeted_review(data, capture, config, dest, backend, *, image_paths=None, apply_updates=True, apply_instance_updates=None):
     """Bounded verification, retaining original labels and auditing failures."""
     dest = Path(dest); dest.mkdir(parents=True, exist_ok=True)
@@ -521,27 +544,30 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
     # Review physical identities before ownership; the merged XYZ is then
     # bound using the same region partition. Reserve three calls for ownership
     # and ordinary category verification; never expand the shared budget.
+    def phase_cap(key, available):
+        return min(available,cfg[key]) if cfg["navigation_focused"] else available
     instance_apply = apply_updates if apply_instance_updates is None else apply_instance_updates
     instance = run_large_instance_review(data,capture,config,dest/"large_instances",image_for,
-        max_calls=max(0,cfg["max_calls"]-3),apply_updates=instance_apply) if backend=="sam31" else {}
+        max_calls=phase_cap("instance_calls",max(0,cfg["max_calls"]-3)),apply_updates=instance_apply) if backend=="sam31" else {}
     if instance_apply and instance.get("merged") and data.get("floor_maps"):
         bind_object_regions(data,[Floor.load(f) for f in data["floor_maps"]])
     def spent(stage):
         return max(stage.get("requests",0),stage.get("api_attempts",0))
     remaining=max(0,cfg["max_calls"]-spent(instance))
     boundary = run_region_boundary_review(data,capture,config,dest/"region_boundaries",
-        image_paths=image_paths,max_calls=max(0,remaining-1)) if backend=="sam31" and remaining>1 else {}
+        image_paths=image_paths,max_calls=phase_cap("boundary_calls",max(0,remaining-1))) if backend=="sam31" and remaining>1 else {}
     remaining=max(0,remaining-spent(boundary))
     fallback=run_residual_region_fallback(data,capture,config,dest/"object_region_fallback",
-        cfg,image_for,remaining) if backend=="sam31" else {}
-    object_calls=max(0,remaining-spent(fallback))
+        cfg,image_for,phase_cap("ownership_calls",remaining)) if backend=="sam31" else {}
+    object_calls=phase_cap("label_calls",max(0,remaining-spent(fallback)))
     entities = data["semantic"]["entities"]
-    candidates, reasons = review_candidates(entities, backend, cfg)
+    deferred={}
+    candidates, reasons = review_candidates(entities, backend, cfg, deferred=deferred)
     budget = object_calls*cfg["batch_size"]
     chosen = []
     audit = {"protocol": PROTOCOL, "backend": backend, "settings": cfg,
              "risk_categories": list(RISK_CATEGORIES[backend]), "eligible": len(candidates),
-             "selected": chosen, "reasons": reasons, "updates": {}, "errors": [],
+             "selected": chosen, "reasons": reasons, "deferred_low_value":deferred, "updates": {}, "errors": [],
              "unreviewed": [], "requests": 0, "status": "not_needed",
              "presented_refs": [], "image_manifest": [], "native_image_refs": [],
              "not_presented": [], "invalid_entities": {}, "cache_hits":0, "api_attempts":0, "budget":budget,
@@ -615,7 +641,7 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
         audit["native_image_refs"].extend(o["view"] for row in presented.values()
             for o in row["observations"] if o["image_source"]=="native_detector_rgb")
         audit["image_manifest"].extend(str(p) for p in images)
-        context={"scene":data["source"]["scene"],"entities":presented}
+        context={"scene":data["source"]["scene"],"entities":compact_label_context(presented) if cfg.get("navigation_focused",True) else presented}
         write_json(dest/f"request-{number:02d}.json",context)
         try:
             audit["requests"]+=1

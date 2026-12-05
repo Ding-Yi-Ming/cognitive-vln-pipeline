@@ -18,6 +18,7 @@ from ..v2.teacher_mapping import MappingTeacher
 from .object_regions import bind_object_regions
 from .region_footprints import BOUNDARY_PROTOCOL, validated_ownership
 from .review_cache import review_settings
+from .mapping_review_priority import low_value_weak, review_priority
 
 DEFAULTS = {"max_calls": 3, "batch_size": 6, "views_per_boundary": 4}
 PROMPT = """Resolve the physical room boundary on the measured floor grid, NOT
@@ -224,10 +225,15 @@ def run_region_boundary_review(data, capture, config, dest, *, image_paths=None,
     groups=data["semantic_observation_audit"]["region_physical_footprints"]["boundary_groups"]
     cell_to_group={(g["floor"],tuple(c)):ident for ident,g in groups.items() for c in g["cells"]}
     affected=defaultdict(set);refs=defaultdict(set)
+    focused=config.get("targeted_object_review",{}).get("navigation_focused",True)
+    deferred=set()
     entities=data["semantic"]["entities"]
     for eid,obj in entities.items():
         binding=obj.get("region_binding",{})
         if binding.get("method")!="ambiguous":
+            continue
+        if focused and low_value_weak(obj):
+            deferred.add(eid)
             continue
         for c in binding.get("review_candidates",[]):
             key=cell_to_group.get((c["floor"],tuple(c["cell"])))
@@ -235,8 +241,11 @@ def run_region_boundary_review(data, capture, config, dest, *, image_paths=None,
                 affected[key].add(eid);refs[key].update(obj.get("evidence_refs",[]))
     # Complete boundaries that affect objects first, then any remaining known
     # boundary with available evidence, within one small shared review budget.
-    ordered=sorted((k for k,g in groups.items() if g["cells"]),
-                   key=lambda k:(-len(affected[k]),-len(groups[k]["cells"]),k))
+    ordered=sorted((k for k,g in groups.items() if g["cells"] and (not focused or affected[k])),
+                   key=lambda k:(-sum(not review_priority(entities[eid])[1] for eid in affected[k]),
+                                 -len(affected[k]),-len(groups[k]["cells"]),k))
+    audit["deferred_low_value_entities"]=sorted(deferred)
+    audit["deferred_unused_boundaries"]=sorted(k for k,g in groups.items() if g["cells"] and k not in ordered)
     audit["eligible_boundaries"]=len(ordered)
     audit["affected_boundaries"]=len(affected)
     audit["pending_boundary_cells"]=sum(len(g["cells"]) for g in groups.values())
