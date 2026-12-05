@@ -108,9 +108,11 @@ class MappingRepairs(unittest.TestCase):
             root=Path(tmp)
             native=root/"native.jpg"
             Image.new("RGB",(1008,1008),"#aaccbb").save(native)
+            candidate=review_obj("sofa")
+            candidate.update(status="unconfirmed_detection",detector_evidence={"tier":"candidate","reasons":["insufficient_independent_views"]})
             data={"source":{"scene":"test","object_label_source":"sam31_fixed",
                             "region_partition_protocol":GLOBAL_REGION_PROTOCOL},
-                  "semantic":{"entities":{"a":review_obj("sofa")},"regions":{"r":{"category":"bedroom"}}},
+                  "semantic":{"entities":{"a":candidate},"regions":{"r":{"category":"bedroom"}}},
                   "frames":{"f":{"views":{"front":{"rgb":"absent.jpg"}}}}}
             cfg={"review":{"max_output_tokens":1000},"targeted_object_review":{"max_calls":1,"batch_size":1}}
             def respond(prompt, context, images):
@@ -128,7 +130,7 @@ class MappingRepairs(unittest.TestCase):
             request=json.loads((root/"review"/"review_request.json").read_text())["input"]
             self.assertEqual(request["native_image_refs"],["f:front"])
 
-    def test_unverified_risk_not_advertised_as_route_landmark(self):
+    def test_unresolved_conflict_not_advertised_as_route_landmark(self):
         from cognitive_vln.v3.map import route_evidence
         obj={"category":"sofa","name":"sofa","position":[1.,0.,.1],
              "status":"multi_view_detection","detector_evidence":{"tier":"reliable"},

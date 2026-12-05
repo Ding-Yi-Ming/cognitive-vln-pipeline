@@ -23,8 +23,10 @@ def test_review_selection_prioritizes_risk_and_ambiguous_core():
           "cup":obj("cup","candidate","unconfirmed_detection",.60),
           "old":obj("curtain",status="confirmed")}
     selected,reasons=review.review_candidates(rows,"sam31",review.DEFAULTS)
-    assert selected==["desk","sofa","chair"]
-    assert rows["desk"]["requires_gpt_confirmation"]
+    assert selected==["chair"]
+    assert not rows["desk"].get("requires_gpt_confirmation")
+    assert not rows["sofa"].get("requires_gpt_confirmation")
+    assert "desk" not in reasons and "sofa" not in reasons
     assert "requires_gpt_confirmation" not in rows["good"]
     assert reasons["chair"]==["label_disagreement"]
 
@@ -46,7 +48,8 @@ def test_validate_strict_entity_specific_visual_evidence():
 
 def test_actual_images_mock_review_changes_only_selected_entities(tmp_path):
     image=tmp_path/"actual.jpg"; Image.new("RGB",(120,120),"#778899").save(image)
-    entities={"desk":obj("desk"),"sofa":obj("sofa"),"curtain":obj("curtain"),"picture":obj("picture")}
+    entities={c:obj(c, "candidate", "unconfirmed_detection") for c in ("desk","sofa","curtain")}
+    entities["picture"]=obj("picture")
     data={"source":{"scene":"test"},"semantic":{"entities":entities,"regions":{"r":{"category":"kitchen"}}},
           "frames":{"f":{"views":{"front":{"rgb":str(image)}}}}}
     cfg={"review":{"max_output_tokens":1000},"targeted_object_review":{"max_calls":1,"batch_size":3}}
@@ -71,6 +74,7 @@ def test_actual_images_mock_review_changes_only_selected_entities(tmp_path):
 
 def test_missing_api_is_audited_without_fabricated_confirmation(tmp_path):
     entities={"desk":obj("desk")}
+    entities["desk"]["detections"][0]["values"]["possible_reflection"]=True
     data={"source":{"scene":"test"},"semantic":{"entities":entities}}
     with patch.object(review,"MappingTeacher",side_effect=TeacherError("no credentials")):
         audit=review.run_targeted_review(data,tmp_path,{"review":{"max_output_tokens":1000}},tmp_path/"review","sam31")
@@ -88,6 +92,6 @@ def test_sam_review_risk_list_includes_new_audit_categories():
     assert set(review.RISK_CATEGORIES["sam31"]) <= set(CORE_OBJECTS)
     rows = {c: obj(c, score=.95) for c in ("bed", "coffee table", "table", "plant", "picture")}
     selected, reasons = review.review_candidates(rows, "sam31", review.DEFAULTS)
-    assert selected == ["bed", "coffee table", "table", "plant"]
-    assert all(rows[c]["requires_gpt_confirmation"] for c in selected)
+    assert selected == [] and reasons == {}
+    assert all(not row.get("requires_gpt_confirmation") for row in rows.values())
     assert "requires_gpt_confirmation" not in rows["picture"]

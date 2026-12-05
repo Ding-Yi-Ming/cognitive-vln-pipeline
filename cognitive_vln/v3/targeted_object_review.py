@@ -13,12 +13,11 @@ from ..v2.landmark_tiers import CORE_OBJECTS
 from ..v2.teacher_mapping import MappingTeacher
 from .review_cache import review_settings
 
-PROTOCOL = "targeted_detector_object_verification_v4"
+PROTOCOL = "targeted_detector_object_verification_v5"
 REVIEWED = {"confirmed", "corrected", "gpt_observed"}
-# Prior single-scene full-record alignment and visual audits: use the risk list
-# only to request verification, never as a blacklist, measured class AP, or a
-# rejection rule. SAM list covers the repeatedly supported high-risk classes.
-# Other categories with isolated errors still use normal evidence gating.
+# Prior visual audits: use category risk only to prioritize objects that have
+# actual weak or conflicting evidence. Membership alone never makes a reliable
+# entity untrusted or eligible for a GPT request. This is not measured class AP.
 RISK_CATEGORIES = {
     "sam31": ("desk", "bench", "sofa", "bathtub", "stool", "curtain",
               "mirror", "cabinet", "bed", "coffee table", "table",
@@ -76,7 +75,7 @@ def conflicting_labels(row, threshold):
 
 
 def review_candidates(entities, backend, cfg):
-    """Prioritize risky localized core landmarks, then other ambiguous objects.
+    """Prioritize actual ambiguity, using category risk only for ordering weak evidence.
 
     Round-robin by category within each priority so one prolific false-positive
     class cannot consume the whole bounded review budget.
@@ -94,7 +93,7 @@ def review_candidates(entities, backend, cfg):
         confidence = row.get("confidence")
         plausible = isinstance(confidence, (int, float)) and confidence >= cfg["min_candidate_confidence"]
         localized = row.get("position") is not None and bool(row.get("targets"))
-        reliable = evidence.get("tier") == "reliable"
+        weak = evidence.get("tier") != "reliable" or row.get("status") == "uncertain"
         alternatives = set(evidence.get("alternative_labels", []))
         observed = set(evidence.get("observed_labels", []))
         for obs in row.get("detections", []):
@@ -108,24 +107,27 @@ def review_candidates(entities, backend, cfg):
             o.get("values", {}).get("possible_reflection") for o in row.get("detections", []))
         credible = conflicting_labels(row, cfg["min_candidate_confidence"])
         critical = bool(conflicts or reflection or credible)
-        if critical or (risky and core):
+        if critical:
             row["requires_gpt_confirmation"] = True
-        if not critical and not risky and not (core and plausible and evidence.get("tier") == "candidate"):
+        # Category risk never creates a mandatory confirmation or a request on
+        # otherwise reliable evidence. Weak detections remain possible by their
+        # own evidence tier; only concrete conflicts/reflections add this gate.
+        if not critical and not (weak and (risky or (core and plausible))):
             continue
         reasons[eid] = (["cross_category_conflict"] if conflicts else []) + (
             ["possible_reflection"] if reflection else []) + (["high_risk_category"] if risky else [])
         if credible:
             reasons[eid].append("credible_label_conflict")
-        if evidence.get("tier") == "candidate":
-            reasons[eid].extend(evidence.get("reasons", ["candidate"]))
+        if weak:
+            reasons[eid].extend(evidence.get("reasons") or ["uncertain_evidence"])
         reasons[eid] = list(dict.fromkeys(reasons[eid]))
         # A localized severe/reflection conflict matters more to navigation
         # than a desk/table disagreement without any reachable approach.
         priority = (0 if localized and (conflicts or reflection) else
                     1 if localized and credible else
-                    2 if localized and risky and core and reliable else
-                    3 if localized and risky and core else
-                    4 if conflicts or reflection else
+                    2 if localized and risky and core else
+                    3 if localized and core else
+                    4 if critical else
                     5 if localized else 6)
         queues[priority][category].append((eid, float(confidence or 0.)))
     ordered = []

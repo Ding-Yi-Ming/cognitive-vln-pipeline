@@ -25,7 +25,10 @@ class ReviewEfficiency(unittest.TestCase):
             root=Path(d);Image.new("RGB",(128,128)).save(root/"f.jpg")
             missing=entity("desk","armchair")
             # Highest priority but rival image is absent; next candidate fills slot.
-            data=scene({"bad":missing,"sofa":entity("sofa"),"shelf":entity("shelf")})
+            weak={c:entity(c) for c in ("sofa","shelf")}
+            for row in weak.values():
+                row.update(status="unconfirmed_detection",detector_evidence={"tier":"candidate","reasons":["insufficient_independent_views"]})
+            data=scene({"bad":missing,**weak})
             cfg={"review":{"max_output_tokens":1000},"targeted_object_review":{"max_calls":1,"batch_size":2}}
             with patch.object(review,"MappingTeacher") as teacher:
                 teacher.return_value.json_request.return_value={"entity_updates":{
@@ -41,6 +44,45 @@ class ReviewEfficiency(unittest.TestCase):
             self.assertEqual(audit["status"],"partial")
             self.assertEqual(data["semantic"]["entities"]["sofa"]["status"],"confirmed")
             self.assertTrue(data["semantic"]["entities"]["shelf"]["requires_gpt_confirmation"])
+
+    def test_high_risk_reliable_sofa_needs_no_gpt_request(self):
+        from math import cos, sin, pi
+        from cognitive_vln.pipeline.object_fusion import evidence_policy, summarize_observations
+        sofa=entity("sofa")
+        for i in range(5):
+            angle=i*pi/4
+            ref=f"station{i}:front"
+            if i==0:sofa["detections"]=[]
+            sofa["detections"].append({"frame":ref,"values":{
+                "category":"sofa","confidence":.90,"camera_xyz":[2*cos(angle),1,2*sin(angle)],
+                "center_xyz":[0,1,0],"bounds_xyz":[[-1,0,-.5],[1,2,.5]],
+                "depth_supported_pixels":90,"mask_pixels":100}})
+        sofa["evidence_refs"]=[o["frame"] for o in sofa["detections"]]
+        _,sofa["confidence"],sofa["detector_evidence"]=summarize_observations(sofa["detections"],evidence_policy({}))
+        self.assertEqual(sofa["detector_evidence"]["independent_winner_views"],5)
+        self.assertEqual(object_trust(sofa),"reliable")
+        for backend in ("sam31","yoloe"):
+            with self.subTest(backend=backend), tempfile.TemporaryDirectory() as d, patch.object(review,"MappingTeacher") as teacher:
+                audit=review.run_targeted_review(scene({"sofa":sofa}),d,{"review":{"max_output_tokens":1000}},Path(d)/"review",backend)
+                self.assertEqual(audit["eligible"],0)
+                self.assertEqual(audit["requests"],0)
+                teacher.assert_not_called()
+                self.assertEqual(object_trust(sofa),"reliable")
+        # Actual ambiguity still triggers review even with a reliable fused tier.
+        conflicted=deepcopy(sofa)
+        conflicted["detections"][0]["values"]["category"]="bed"
+        reflected=deepcopy(sofa)
+        reflected["detections"][0]["values"]["possible_reflection"]=True
+        weak=deepcopy(sofa)
+        weak.update(status="unconfirmed_detection",detector_evidence={"tier":"candidate","reasons":["insufficient_independent_views"]})
+        rows={"conflict":conflicted,"reflection":reflected,"weak":weak,"good":sofa}
+        ids,reasons=review.review_candidates(rows,"sam31",review.DEFAULTS)
+        self.assertEqual(set(ids),{"conflict","reflection","weak"})
+        self.assertTrue(conflicted["requires_gpt_confirmation"])
+        self.assertTrue(reflected["requires_gpt_confirmation"])
+        self.assertFalse(weak.get("requires_gpt_confirmation"))
+        self.assertEqual(object_trust(weak),"possible")
+        self.assertEqual(object_trust(sofa),"reliable")
 
     def test_semantic_trust_and_no_image_fallback(self):
         rows={"sink":dict(name="sink",status="unconfirmed_detection",detector_evidence={"tier":"candidate"}),

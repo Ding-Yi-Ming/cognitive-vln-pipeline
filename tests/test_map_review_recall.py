@@ -40,7 +40,9 @@ class MaskReview(unittest.TestCase):
         self.assertEqual(selected[0],"chair")
         self.assertIn("credible_label_conflict",reasons["chair"])
         self.assertTrue(rows["chair"]["requires_gpt_confirmation"])
-        self.assertIn("shelf",selected)
+        self.assertNotIn("shelf",selected)
+        self.assertNotIn("desk",selected)
+        self.assertFalse(rows["shelf"].get("requires_gpt_confirmation"))
         self.assertNotIn("picture",selected)
         self.assertEqual([label for _,_,label in masks.select_observations(rows["chair"],2)],
                          ["chair","armchair"])
