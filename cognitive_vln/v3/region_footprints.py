@@ -7,12 +7,15 @@ Keep competing surface ownership explicitly reviewable, rather than guessing
 which side of a wall a broad occupied component belongs to.
 """
 from collections import defaultdict
+from hashlib import sha256
+import json
 from heapq import heappop, heappush
 from math import sqrt
 
 import numpy as np
 
-PROTOCOL = "gpt_region_physical_footprints_v1"
+PROTOCOL = "gpt_region_physical_footprints_v2"
+BOUNDARY_PROTOCOL = "connected_region_boundary_review_v1"
 BOUNDARY_MARGIN_M = .15
 # When an occupied surface is well outside the navigable interior, proximity
 # to the safety-eroded navigable cells is weak evidence of its room ownership.
@@ -57,7 +60,64 @@ def _distances(floor, domain, seeds):
     return distance
 
 
-def build_region_footprints(regions, floors, groups=None):
+def boundary_groups(floor, seeds, boundary_cells):
+    """Four-connected contested cells with identical candidate rooms.
+
+    A stable identity includes the partition and measured domain, not objects.
+    Review can thus be reused by later observations/replays but never after a
+    change in the underlying geometry or GPT partition.
+    """
+    claims = defaultdict(set)
+    for rid, cells in boundary_cells.items():
+        for cell in cells:
+            claims[cell].add(rid)
+    digest = sha256(json.dumps([floor.id, floor.y, floor.cell, list(map(int,floor.origin)),list(floor.nav.shape),
+                               seeds], sort_keys=True).encode())
+    for mask in (floor.nav, floor.free, floor.occupied, floor.hazard,
+                 floor.suspected_hazard, floor.support_boundary):
+        digest.update(mask.tobytes())
+    if floor.heights is not None:
+        digest.update(floor.heights.tobytes())
+    signature = digest.hexdigest()
+    groups = {}
+    remaining = set(claims)
+    while remaining:
+        start = min(remaining)
+        candidates = sorted(claims[start])
+        cells = [start]
+        remaining.remove(start)
+        for x,z in cells:
+            for neighbor in ((x+1,z),(x-1,z),(x,z+1),(x,z-1)):
+                if neighbor in remaining and claims[neighbor] == claims[start]:
+                    remaining.remove(neighbor)
+                    cells.append(neighbor)
+        cells = sorted(cells)
+        ident = "boundary_" + sha256(json.dumps(
+            [signature,candidates,cells]).encode()).hexdigest()[:24]
+        groups[ident] = {"floor":floor.id,"candidates":candidates,
+                         "cells":[list(c) for c in cells]}
+    return groups
+
+
+def validated_ownership(group, assignments):
+    """Reject invented, overlapping or non-candidate physical cell ownership."""
+    if not isinstance(assignments,dict) or not set(assignments)<=set(group["candidates"]):
+        raise ValueError("invalid region boundary candidates")
+    allowed = {tuple(c) for c in group["cells"]}
+    owners = {}
+    for rid,cells in assignments.items():
+        if not isinstance(cells,list):
+            raise ValueError("invalid region boundary cells")
+        for cell in cells:
+            if (not isinstance(cell,list) or len(cell)!=2 or
+                    any(type(v) is not int for v in cell) or tuple(cell) not in allowed or
+                    tuple(cell) in owners):
+                raise ValueError("invalid or duplicate boundary cell")
+            owners[tuple(cell)] = rid
+    return owners
+
+
+def build_region_footprints(regions, floors, groups=None, *, reviews=None):
     """Attach an independent semantic footprint and ambiguous boundary layer.
 
     A physical cell has exactly one owner, except boundary cells with explicit
@@ -70,7 +130,8 @@ def build_region_footprints(regions, floors, groups=None):
         by_floor[region.get("floor")].append((rid,region))
         region.update(physical_cells=[],physical_boundary_cells=[],
                       physical_area_m2=0.,physical_footprint_protocol=PROTOCOL)
-    audit={"protocol":PROTOCOL,"floors":{}}
+    audit={"protocol":PROTOCOL,"boundary_protocol":BOUNDARY_PROTOCOL,"floors":{},
+           "boundary_groups":{}, "resolved_boundary_cells":0, "invalid_reviews":[]}
     for floor in floors:
         leaves=by_floor.get(floor.id,[])
         if not leaves:
@@ -109,6 +170,31 @@ def build_region_footprints(regions, floors, groups=None):
                     for i in contenders:
                         boundary_cells[active[int(i)]].append(cell)
                     ambiguous+=1
+        # Apply only evidence-validated ownership recorded against this exact
+        # physical partition. Non-reviewed contested cells stay explicit.
+        resolved=0
+        for ident, group in boundary_groups(floor,seeds,boundary_cells).items():
+            record=(reviews or {}).get(ident)
+            owners={}
+            if record:
+                try:
+                    if not record.get("evidence_refs"):
+                        raise ValueError("missing boundary evidence")
+                    owners=validated_ownership(group,record["assignments"])
+                except (ValueError,TypeError,KeyError):
+                    audit["invalid_reviews"].append(ident)
+            for cell,rid in owners.items():
+                owner_cells[rid].append(cell)
+                resolved+=1
+            group["resolved_cells"]=len(owners)
+            group["cells"]=[c for c in group["cells"] if tuple(c) not in owners]
+            audit["boundary_groups"][ident]=group
+            if owners:
+                for rid in group["candidates"]:
+                    boundary_cells[rid]=[c for c in boundary_cells[rid] if c not in owners]
+        audit["resolved_boundary_cells"]+=resolved
+        assigned+=resolved
+        ambiguous-=resolved
         for rid,region in leaves:
             region["physical_cells"]=[list(c) for c in sorted(owner_cells[rid])]
             region["physical_boundary_cells"]=[list(c) for c in sorted(boundary_cells[rid])]

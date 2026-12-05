@@ -3,7 +3,7 @@ import unittest
 from copy import deepcopy
 import numpy as np
 from cognitive_vln.v2.geometry import Floor
-from cognitive_vln.v3.object_regions import ObjectRegionIndex, bind_object_regions, record_region_review
+from cognitive_vln.v3.object_regions import ObjectRegionIndex, bind_object_regions
 from cognitive_vln.v3.region_footprints import build_region_footprints, PROTOCOL
 
 
@@ -65,12 +65,18 @@ class FootprintTests(unittest.TestCase):
         self.assertEqual({c["region"] for c in obj["region_binding"]["review_candidates"]},{"left","right"})
         self.assertIn([5,3],regions["left"]["physical_boundary_cells"])
         self.assertIn([5,3],regions["right"]["physical_boundary_cells"])
-        record_region_review(obj,{"region_id":"right","evidence_refs":["f:front"]})
-        self.assertEqual(idx.bind(obj),"right")
-        data={"source":{},"semantic":{"regions":regions,"entities":{"picture":obj}}}
+        data={"source":{},"semantic":{"regions":regions,"entities":{"picture":obj}},
+              "frames":{"f":{"views":{"front":{}}}}}
+        bind_object_regions(data,[f])
+        groups=data["semantic_observation_audit"]["region_physical_footprints"]["boundary_groups"]
+        ident=next(k for k,g in groups.items() if [5,3] in g["cells"])
+        data["semantic"]["region_boundary_reviews"][ident]={
+            "assignments":{"right":[[5,3]]},"evidence_refs":["f:front"]}
         bind_object_regions(data,[f],require_bound=True)
         self.assertEqual(obj["region"],"right")
-        self.assertEqual(obj["region_binding"]["method"],"gpt_boundary_review")
+        self.assertEqual(obj["region_binding"]["method"],"physical_region_cell")
+        self.assertIn([5,3],regions["right"]["physical_cells"])
+        self.assertNotIn([5,3],regions["left"]["physical_boundary_cells"])
         self.assertFalse(f.nav[5,3])
 
     def test_far_surface_competitors_are_reviewed_even_with_unequal_distances(self):

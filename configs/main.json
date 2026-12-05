@@ -151,6 +151,11 @@
     "allow_local_candidates": false
   },
   "protocol": "r2r_ce_official_v1-3",
+  "region_boundary_review": {
+    "max_calls": 3,
+    "batch_size": 6,
+    "views_per_boundary": 4
+  },
   "targeted_object_review": {
     "max_calls": 12,
     "batch_size": 12,

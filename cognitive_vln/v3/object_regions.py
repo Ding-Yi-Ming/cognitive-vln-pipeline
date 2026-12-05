@@ -11,7 +11,7 @@ from scipy.spatial import cKDTree
 from .region_footprints import build_region_footprints, PROTOCOL as FOOTPRINT_PROTOCOL
 
 
-PROTOCOL = "object_position_region_cells_v3"
+PROTOCOL = "object_position_region_cells_v4"
 MAX_NEARBY_M = 1.2
 BOUNDARY_MARGIN_M = .15
 MAX_OBJECT_HEIGHT_M = 3.0
@@ -43,7 +43,7 @@ class ObjectRegionIndex:
             heights = np.where(np.isfinite(heights), heights, floor.y)
             self.entries.append((rid, floor, cells, {c: i for i, c in enumerate(cells)},
                                  xy, heights, cKDTree(xy)))
-            if region.get("physical_footprint_protocol")==FOOTPRINT_PROTOCOL:
+            if region.get("physical_footprint_protocol") in {FOOTPRINT_PROTOCOL, "gpt_region_physical_footprints_v1"}:
                 self.physical[rid]=({tuple(c) for c in region.get("physical_cells",[])},
                                     {tuple(c) for c in region.get("physical_boundary_cells",[])})
                 owned,boundary=self.physical[rid]
@@ -67,6 +67,8 @@ class ObjectRegionIndex:
             owned,boundary=self.physical.get(rid,((),()))
             physical_type=("boundary" if cell in boundary else "interior"
                            if cell in owned and direct is None else None)
+            if rid in self.physical and cell not in owned and cell not in boundary:
+                continue  # never challenge an exclusive, finalized footprint
             # A measured point in a known physical room footprint may be far
             # from traversable cells. Ground height still selects its storey.
             nearby = (np.arange(len(cells),dtype=int) if physical_type else
@@ -94,8 +96,8 @@ class ObjectRegionIndex:
         if not candidates:
             return None, {"method": "no_region_support", "candidates": []}
         # Prefer the closest height-compatible underlying layer. Within one
-        # layer a direct hit ranks first, but a competing footprint within
-        # the boundary margin also requires visual verification.
+        # layer the only competing claims are genuine unresolved footprint
+        # cells. Legacy maps lacking footprints retain proximity fallback.
         floor_gaps = {}
         for c in candidates:
             f = c["floor"]
@@ -104,8 +106,12 @@ class ObjectRegionIndex:
         plausible = [c for c in candidates if floor_gaps[c["floor"]] <= best_gap + FLOOR_AMBIGUITY_M]
         ranked = sorted(plausible, key=lambda c: (c["distance_m"], not c["direct"], c["height_gap_m"], c["region"]))
         best = ranked[0]
-        close = [c for c in ranked if c["distance_m"] - best["distance_m"] <= BOUNDARY_MARGIN_M + 1e-9]
-        ambiguous = len(close) > 1
+        direct = [c for c in ranked if c["direct"]]
+        close = direct or [c for c in ranked if c["distance_m"] - best["distance_m"] <= BOUNDARY_MARGIN_M + 1e-9]
+        best = close[0]
+        # Unresolved seam cells are never silently bound, even when height
+        # filtering leaves only one of the room candidates.
+        ambiguous = len(close) > 1 or best.get("physical_support")=="boundary"
         method = ("ambiguous" if ambiguous else "physical_region_cell" if best.get("physical_support")
                   else "position_cell" if best["direct"] else "nearby_region_cell")
         # Preserve every genuinely competing region, not just the first three.
@@ -119,52 +125,28 @@ class ObjectRegionIndex:
     def bind(self, entity):
         region, audit = self.locate(entity.get("position"))
         entity["region"], entity["region_binding"] = region, audit
-        # Preserve GPT's decision only for exactly the same spatial evidence and
-        # candidate cells. A later partition or moved instance invalidates it.
-        review = entity.get("region_binding_review", {})
-        choices = region_review_choices(entity)
-        if (choices and review.get("signature") == region_review_signature(entity)
-                and review.get("region_id") in {c["region"] for c in choices}
-                and review.get("evidence_refs") and
-                set(review["evidence_refs"]) <= set(entity.get("evidence_refs", []))):
-            entity["region"] = review["region_id"]
-            audit["method"] = "gpt_boundary_review"
-            audit["selected_region"] = entity["region"]
-        elif review:
-            entity.pop("region_binding_review", None)
+        # Old per-object verdicts do not determine the room of this cell.
+        entity.pop("region_binding_review", None)
         return entity["region"]
-
-
-def region_review_choices(entity):
-    binding = entity.get("region_binding") or {}
-    return binding.get("review_candidates", []) if binding.get("method") == "ambiguous" else []
-
-
-def region_review_signature(entity):
-    """Compact identity of the measured point and competing physical cells."""
-    return {"position": list(entity["position"]) if entity.get("position") is not None else None,
-            "candidates": [{"region":c["region"], "floor":c["floor"], "cell":list(c["cell"])}
-                           for c in region_review_choices(entity)]}
-
-
-def record_region_review(entity, update):
-    """A visual verdict may choose only an existing spatial candidate."""
-    if "region_id" not in update or update["region_id"] is None:
-        return
-    choices = region_review_choices(entity)
-    refs = update.get("evidence_refs", [])
-    if (update["region_id"] not in {c["region"] for c in choices}
-            or not refs or not set(refs) <= set(entity.get("evidence_refs", []))):
-        raise ValueError("unsupported GPT object region binding")
-    entity["region_binding_review"] = {"region_id":update["region_id"],
-                                      "signature":region_review_signature(entity),
-                                      "evidence_refs":list(refs)}
 
 
 def bind_object_regions(data, floors, *, require_bound=False):
     """Recompute ownership after any region partition or object replay."""
     regions=data["semantic"]["regions"]
-    physical_audit=build_region_footprints(regions,floors,data["semantic"].get("region_groups"))
+    reviews=data["semantic"].get("region_boundary_reviews",{})
+    # Only retain evidence from the immutable captured views of this map.
+    refs={f"{fid}:{view}" for fid,frame in data.get("frames",{}).items() for view in frame.get("views",{})}
+    valid_reviews={key:r for key,r in reviews.items()
+                   if isinstance(r,dict) and r.get("evidence_refs") and
+                   isinstance(r["evidence_refs"],list) and
+                   all(isinstance(ref,str) and ref in refs for ref in r["evidence_refs"])}
+    physical_audit=build_region_footprints(regions,floors,data["semantic"].get("region_groups"),
+                                           reviews=valid_reviews)
+    # Cells no longer matching the current partition must be re-reviewed.
+    physical_audit["stale_reviews"]=sorted(set(reviews)-set(valid_reviews) |
+        (set(valid_reviews)-set(physical_audit["boundary_groups"])))
+    data["semantic"]["region_boundary_reviews"]={key:r for key,r in valid_reviews.items()
+        if key in physical_audit["boundary_groups"] and key not in physical_audit["invalid_reviews"]}
     index = ObjectRegionIndex(regions, floors)
     data["source"]["region_physical_footprint_protocol"]=FOOTPRINT_PROTOCOL
     data.setdefault("semantic_observation_audit",{})["region_physical_footprints"]=physical_audit

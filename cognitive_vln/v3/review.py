@@ -352,7 +352,7 @@ def run_review(data, capture, traces, dest, cfg, *, image_paths=None):
             k: audit[k] for k in ("protocol", "backend", "eligible", "selected_count",
                                   "reviewed_count", "unreviewed_count", "counts", "status", "requests",
                                   "conflict_eligible","conflict_reviewed_count","presented_count",
-                                  "api_attempts","cache_hits","region_boundary_eligible","region_boundary_selected","region_boundary_resolved")}
+                                  "api_attempts","cache_hits","region_boundary_eligible","region_boundary_selected","region_boundary_resolved","region_boundary_review","shared_max_calls","object_max_calls","total_requests","total_api_attempts","total_cache_hits")}
         data["source"]["targeted_object_review"]["mode"] = "native_mask_batches"
         write_json(dest/"object-selection.json", {"selected": audit["selected"], "reasons": audit["reasons"]})
         write_json(dest/"review_request.json", {"input": {
@@ -361,7 +361,7 @@ def run_review(data, capture, traces, dest, cfg, *, image_paths=None):
             "image_manifest": audit["image_manifest"], "native_image_refs": audit["native_image_refs"]}})
         return {"scene": data["source"]["scene"], "review": "Targeted mask-based detector verification",
                 "region_updates": {}, "new_entities": {}, "relations": [], "revisit_requests": [],
-                "entity_updates": {eid: {k: r[k] for k in ("status", "evidence_refs", "region_id") if k in r}
+                "entity_updates": {eid: {k: r[k] for k in ("status", "evidence_refs") if k in r}
                                    for eid, r in audit["updates"].items()}}
     if fixed:
         from .targeted_object_review import review_candidates, settings, PROTOCOL

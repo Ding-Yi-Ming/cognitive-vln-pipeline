@@ -185,7 +185,7 @@ class LiveSemantic:
                             continue
                     if not matched:
                         region,region_binding=ObjectRegionIndex(self.planner.regions,self.planner.floors).locate(pos)
-                        if (region is None and self.planner.data.get("source",{}).get("object_region_binding_protocol")==REGION_BINDING_PROTOCOL
+                        if (region is None and self.planner.data.get("source",{}).get("object_region_binding_protocol")in {REGION_BINDING_PROTOCOL,"object_position_region_cells_v3"}
                                 and self.planner.data.get("semantic_observation_audit",{}).get("object_region_binding",{}).get("require_bound")):
                             # Runtime does not call GPT for new objects: keep transient
                             # observations only, without adding an unbound graph entity.

@@ -21,7 +21,7 @@ from .annotation import (partition_regions, geometry_review_scopes, approach_fac
 from ..v2.coverage import assert_connected_graph, pose_floor
 from ..v2.navigation import line_checked
 from .review import run_review, representative_refs, validate_detector_owned_objects
-from .object_regions import bind_object_regions, record_region_review
+from .object_regions import bind_object_regions
 from .approach_refine import refine_object_approaches
 
 
@@ -606,7 +606,6 @@ def build_geometry_evidence(auto, review, capture, traces):
             if patch["status"] == "confirmed":
                 row["requires_gpt_confirmation"] = False
         if patch["status"]!="rejected":
-            record_region_review(row, patch)
             for key in ("category","aliases","attributes","navigation_role"):
                 if key in patch and not (key=="aliases" and result["source"].get("object_label_source") in {"yoloe_fixed", "sam31_fixed"}):
                     row[key]=patch[key]
