@@ -35,7 +35,9 @@ def capture_clouds(fusion, clouds, folder, root, foot):
         if source=="ground_depth" and "depth" in cloud:
             packet["depth"]=np.asarray(cloud["depth"],dtype=np.float32)
             record["depth_camera"]=cloud["depth_camera"]
-            fusion.floor(foot[1])["missing_ground"].observe_depth(packet["depth"],record["depth_camera"],foot)
+            row=fusion.floor(foot[1])
+            row["missing_ground"].observe_depth(packet["depth"],record["depth_camera"],foot)
+            fusion.invalidate(row["id"])
         np.savez_compressed(path,**packet)
         records.append(record)
         # Dense range endpoints are sufficient for obstacles and support.
@@ -54,7 +56,9 @@ def replay_clouds(fusion, frame, root):
                 if record["source"]!="ground_depth" or "depth" not in packet:
                     raise ValueError("ground probe depth and calibrated camera must be paired")
                 foot=frame["pose"]["position"]
-                fusion.floor(foot[1])["missing_ground"].observe_depth(packet["depth"],record["depth_camera"],foot)
+                row=fusion.floor(foot[1])
+                row["missing_ground"].observe_depth(packet["depth"],record["depth_camera"],foot)
+                fusion.invalidate(row["id"])
         fusion.observe_points(points,record["origin"],frame["pose"]["position"],
                               source=record["source"],raycast=record["source"]!="lidar")
 

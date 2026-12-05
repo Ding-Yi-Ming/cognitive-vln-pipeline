@@ -6,7 +6,7 @@ from math import dist
 from pathlib import Path
 from time import perf_counter
 
-from ..io import append_jsonl, file_digest, read_json, relpath, write_json
+from ..io import append_jsonl, digest, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
 from ..pipeline.world import World
 from ..sam31_detector import IMAGE_SIZE, open_detector
@@ -27,10 +27,31 @@ from .targeted_object_review import run_targeted_review
 REVIEWED = {"confirmed", "corrected", "gpt_observed"}
 
 
-def pose_signature(camera):
-    # Match the original offline detector sampling exactly.
-    return tuple(round(float(v)/.20) for v in camera["position"]) + tuple(
-        round(float(v)/.08) for v in camera["rotation_xyzw"])
+from .semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
+
+
+def cached_sam_detection(detector,request,cache,stats):
+    """Resume exact-image inference, never reuse masks across camera views."""
+    if cache is None:
+        stats["model_calls"]+=1
+        return detector.call(request)
+    key=digest({"cache_protocol":"sam31_exact_image_v1","detector":detector.meta,
+                "parameters":{k:v for k,v in request.items() if k!="image"},
+                "image_sha256":file_digest(request["image"])})
+    path=cache/(key+".json")
+    if path.is_file():
+        try:
+            stored=read_json(path)
+            raw=stored["response"]
+            if stored["key"]==key and stored["response_sha256"]==digest(raw):
+                stats["cache_hits"]+=1
+                return raw
+        except (OSError,ValueError,TypeError,KeyError):
+            pass
+    stats["model_calls"]+=1
+    raw=detector.call(request)
+    write_json(path,{"key":key,"response_sha256":digest(raw),"response":raw})
+    return raw
 
 
 def object_stats(entities):
@@ -136,6 +157,9 @@ def main(argv=None):
     parser.add_argument("--detector-python", help="Separate SAM 3.1 Python interpreter")
     parser.add_argument("--sam31-merge-m", type=float, default=None,
                         help="SAM same-category XYZ merge radius in metres (default 0.40)")
+    parser.add_argument("--sam31-all-views", action="store_true",
+                        help="Historical dense pose sampling instead of semantic keyframes")
+    parser.add_argument("--sam31-cache-dir", help="Exact-image inference cache (default: sibling sam31-view-cache)")
     review_options = parser.add_mutually_exclusive_group()
     review_options.add_argument("--targeted-object-review", dest="targeted_review", action="store_true",
                                 help="Verify a bounded set of risky/uncertain objects using GPT")
@@ -182,6 +206,14 @@ def main(argv=None):
     seen, refs = set(), []
     kept, excluded = Counter(), Counter()
     sam_audit = Counter()
+    sampling = Counter()
+    keyframes = SemanticKeyframes() if backend == "sam31" and not args.sam31_all_views else None
+    cache = (Path(args.sam31_cache_dir).resolve() if args.sam31_cache_dir
+             else output.parent/"sam31-view-cache") if backend == "sam31" else None
+    if cache is not None and (cache == capture or capture in cache.parents or
+                              cache == baseline.parent or cache == output):
+        raise ValueError("SAM cache must not write into frozen capture/map or replay output")
+    timings = Counter()
     image_paths = {}
     replay_start = perf_counter()
     detector_seconds = 0.0
@@ -190,12 +222,33 @@ def main(argv=None):
         detector = stack.enter_context(open_detector(mapping, output/"detector.log"))
         for fid, frame in frames.items():
             for view, record in frame["views"].items():
+                sampling["captured_views"] += 1
                 sig = pose_signature(record["camera"])
                 if sig in seen:
+                    sampling["duplicate_poses"] += 1
                     continue
+                seen.add(sig)
+                depth = None
+                if keyframes is not None:
+                    t = perf_counter()
+                    depth = load_depth(relpath(capture, record["depth"]))
+                    rgb = rgb_profile(relpath(capture, record["rgb"]))
+                    priority = frame.get("event") in {"decision", "decision_after_survey", "task_end", "post_task_end"}
+                    selected = keyframes.keep(record["camera"], depth, rgb, priority)
+                    timings["keyframe_selection_seconds"] += perf_counter()-t
+                    if not selected:
+                        sampling["redundant_views"] += 1
+                        continue
+                t = perf_counter()
                 image = images.path(frame, view, record)
-                raw = detector.call(detector_request(image, detector.meta["weights"], classes, imgsz=images.imgsz))
-                detector_seconds += raw["seconds"]
+                timings["image_render_seconds"] += perf_counter()-t
+                request = detector_request(image, detector.meta["weights"], classes, imgsz=images.imgsz)
+                t = perf_counter()
+                old_calls = sampling["model_calls"]
+                raw = cached_sam_detection(detector,request,cache,sampling)
+                timings["detector_wall_seconds"] += perf_counter()-t
+                if sampling["model_calls"] > old_calls:
+                    detector_seconds += raw["seconds"]
                 sam_audit.update(raw_proposals=raw["raw_proposal_count"],
                                  invalid_masks=raw["invalid_masks"],
                                  low_confidence_excluded=raw.get("low_confidence_excluded", 0),
@@ -204,15 +257,21 @@ def main(argv=None):
                 active, removed = filter_detections(raw, classes)
                 ref = f"{fid}:{view}"
                 image_paths[ref] = image
-                depth = load_depth(relpath(capture, record["depth"]))
+                t = perf_counter()
+                if depth is None:
+                    depth = load_depth(relpath(capture, record["depth"]))
                 world.detect(active, ref, depth, record["camera"], None)
+                timings["fusion_seconds"] += perf_counter()-t
+                t = perf_counter()
                 append_jsonl(output/"detections.jsonl", {"view": ref, "image": str(image), **raw})
+                timings["audit_write_seconds"] += perf_counter()-t
                 kept.update(r["category"] for r in active["detections"])
                 excluded.update(str(r["category"]) for r in removed)
-                seen.add(sig)
                 refs.append(ref)
                 if len(refs) % 100 == 0:
-                    print(f"Re-detected {len(refs)} original mapping views", flush=True)
+                    print(f"Replayed {len(refs)} original mapping views; "
+                          f"{sampling['redundant_views']} redundant, {sampling['cache_hits']} cached; "
+                          f"{perf_counter()-replay_start:.1f}s elapsed", flush=True)
         data["capture_root"] = str(capture)
         spatial_audit = consolidate_spatial_entities(
             world.entities, world.object_policy,
@@ -242,7 +301,7 @@ def main(argv=None):
             "baseline_sha256": file_digest(baseline), "input": images.metadata(),
             "detector_backend": backend, "model_ablation": (old_detector or {}).get("backend") != backend,
             "baseline_detector": old_detector,
-            "unique_detector_poses": len(seen), "gpt_object_review": performed_review,
+            "unique_detector_poses": len(refs), "gpt_object_review": performed_review,
             "targeted_object_review": review_summary,
             "original_evaluation_poses_used": False, "current_vocabulary_and_fusion": True,
             "fusion_protocol": PROTOCOL}
@@ -250,16 +309,21 @@ def main(argv=None):
             detector_refs=refs, detector_errors=[], excluded_detector_categories=dict(excluded),
             retained_unconfirmed=after["unreviewed"], semantic_complete=False,
             new_object_review_performed=performed_review)
+        if backend == "sam31":
+            data["source"]["object_resolution_replay"]["semantic_sampling"] = {
+                **dict(sampling), "selected_views": len(refs),
+                "policy": "dense_pose" if keyframes is None else "rgbd_semantic_keyframes_v1"}
         write_json(output/"map.json", data)
         report = {"before": before, "after": after, "detector": meta,
                   "processed_views": len(refs), "kept_detections": dict(kept),
                   "excluded_detections": dict(excluded), "map": summarize(data),
                   "targeted_object_review": review_summary}
-        report.update(sam31_proposal_audit=dict(sam_audit), sam31_spatial_merge=data["source"]["sam31_spatial_merge"],
+        report.update(semantic_sampling=data["source"]["object_resolution_replay"]["semantic_sampling"],
+                      stage_seconds=dict(timings), sam31_proposal_audit=dict(sam_audit),
+                      sam31_spatial_merge=data["source"]["sam31_spatial_merge"],
                       detector_seconds=detector_seconds, replay_seconds_before_export=perf_counter() - replay_start)
         write_json(output/"comparison.json", report)
         write_json(output/"vocabulary.json", classes)
         write_json(output/"objects-3d.json", data["semantic"]["entities"])
         print(f"Replayed {len(refs)} views, {before['entities']} -> {after['entities']} entities; "
               f"see {output/'comparison.json'}", flush=True)
-

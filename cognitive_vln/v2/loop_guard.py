@@ -34,6 +34,8 @@ def _heading(yaw):
 def _action(choice,request,heading):
     if choice.get("stop") or choice.get("end"):
         return None
+    if choice.get("geometry_repair"):
+        return {"kind":"geometry_repair","target_id":choice["geometry_repair"]["target_id"]}
     if choice.get("navigate_to"):
         target=next((t for t in request.get("navigation_targets",[])
                      if t["id"]==choice["navigate_to"]),None)
@@ -52,6 +54,8 @@ def _action(choice,request,heading):
 def same_action(a,b,position_m=.20,height_m=.12):
     if a is None or b is None or a["kind"]!=b["kind"]:
         return False
+    if a["kind"]=="geometry_repair":
+        return a["target_id"]==b["target_id"]
     if a["kind"]=="navigate_to" and a["floor_id"]!=b["floor_id"]:
         return False
     if a["kind"] in {"navigate_to","survey"}:
@@ -72,6 +76,13 @@ class MappingLoopGuard:
         self.height=float(settings.get("height_tolerance_m",.12))
         self.history=deque(maxlen=max(self.window,self.stationary,self.repeats*2+1))
         self.seen=set()
+        self.stationary_limit=max(self.stationary,int(settings.get("stationary_inspection_limit",12)))
+        self.stationary_recovery_limit=max(1,int(settings.get("stationary_recovery_limit",2)))
+        self.stationary_radius=max(self.radius,.35)
+        self.stationary_anchor=None
+        self.inspections=0
+        self.stationary_review_at=None
+        self.final_repair_review_used=False
         self.current=None
         self.heading=0
         self.pending=None
@@ -98,23 +109,58 @@ class MappingLoopGuard:
 
     def _reset_recovery(self):
         self.recovering=False
+        self.final_repair_review_used=False
         self.recovery_gain=0
         self.escaped=0
         self.avoid=[]
         self.loop_poses=[]
         self.history.clear()
 
+    def reserve_final_repair_review(self,has_candidates):
+        """One last non-motion correction opportunity, never another scan loop."""
+        if not has_candidates or self.final_repair_review_used:
+            return False
+        self.final_repair_review_used=True
+        return True
+
+    def acknowledge_repair(self,position,connected_gain):
+        """A real reopened connected route is progress, not another scan."""
+        if connected_gain<=0: return
+        self._reset_recovery()
+        self.stationary_anchor=list(position)
+        self.stationary_review_at=None
+        self.inspections=0
+
     def observe(self,position,heading,evidence):
         """Finish the previous decision against the latest independently fused map."""
         self.current=list(map(float,position));self.heading=float(heading)
-        new=set(evidence)-self.seen
-        self.seen.update(evidence)
+        # Semantic relabeling (especially glass candidates) and derived
+        # connectivity/frontier state changes are not new measured geometry.
+        measured={(x,z,floor) for x,z,kind,floor in evidence
+                  if kind in {"free","occupied","support_boundary"}}
+        new=measured-self.seen
+        self.seen.update(measured)
+        if self.stationary_anchor is None or not nearby(
+                self.current,self.stationary_anchor,self.stationary_radius,self.height):
+            self.stationary_anchor=list(self.current)
+            self.inspections=0
+            self.stationary_review_at=None
         if self.pending is None:
             return None
+        if nearby(self.pending["start"],self.stationary_anchor,self.stationary_radius,self.height):
+            self.inspections+=1
         row={**self.pending,"end":self.current,"end_heading":_heading(heading),
              "new_evidence_cells":len(new)}
         self.pending=None
         self.history.append(row)
+        # Even genuinely new pixels cannot justify endless inspections from
+        # one station. Once reviewed, only a bounded number of extra actions
+        # are allowed before reporting unresolved blockage.
+        if self.stationary_review_at is not None and (
+                self.inspections-self.stationary_review_at>=self.stationary_recovery_limit):
+            return self._trigger("stationary_inspection_budget_exhausted",[row],force_stop=True)
+        if self.inspections>=self.stationary_limit and self.stationary_review_at is None:
+            return self._trigger("stationary_inspection_budget",list(self.history))
         if self.recovering:
             self.recovery_gain+=len(new)
             outside=not any(self.near(self.current,p) for p in self.loop_poses)
@@ -122,7 +168,8 @@ class MappingLoopGuard:
             self.escaped=self.escaped+1 if outside and moved else 0
             # Real new map evidence or sustained motion out of the loop makes
             # a later independent recovery legitimate.
-            if self.recovery_gain>=self.min_gain or self.escaped>=2:
+            if ((self.recovery_gain>=self.min_gain and
+                 self.stationary_review_at is None) or self.escaped>=2):
                 self._reset_recovery()
                 return None
         rows=list(self.history)
@@ -155,12 +202,16 @@ class MappingLoopGuard:
     def _no_gain(self,rows):
         return sum(r["new_evidence_cells"] for r in rows)<self.min_gain
 
-    def _trigger(self,kind,rows):
-        event={"kind":kind,"stage":"stop" if self.recovering else "gpt_review",
+    def _trigger(self,kind,rows,force_stop=False):
+        stopping=force_stop or self.recovering
+        event={"kind":kind,"stage":"stop" if stopping else "gpt_review",
                "position":list(self.current),"new_evidence_cells":sum(r["new_evidence_cells"] for r in rows),
                "recent_actions":rows[-self.window:]}
         self.events.append(event)
-        if not self.recovering:
+        if not stopping:
+            if all(nearby(r["start"],self.current,self.stationary_radius,self.height) and
+                   nearby(r["end"],self.current,self.stationary_radius,self.height) for r in rows):
+                self.stationary_review_at=self.inspections
             self.recovering=True
             self.recovery_gain=0;self.escaped=0
             self.loop_poses=[p for r in rows for p in (r["start"],r["end"])]

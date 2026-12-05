@@ -51,19 +51,19 @@
     "safety_margin_m": 0.0,
     "geometry_mode": "sensor_connected",
     "capture_panoramic": true,
-    "capture_each_action": true,
+    "capture_each_action": false,
     "frontier": {
       "frontier_min_width_m": 0.2,
       "frontier_approach_m": 0.5
     },
     "route_survey": {
       "enabled": true,
-      "interval_m": 0.25,
+      "interval_m": 0.75,
       "candidate_range_m": 3.0,
-      "min_unknown_rays": 1,
-      "max_targets_per_station": 11,
+      "min_unknown_rays": 2,
+      "max_targets_per_station": 2,
       "viewpoint_reuse_m": 0.35,
-      "max_turn_fraction": 0.65,
+      "max_turn_fraction": 0.35,
       "reserve_navigation_actions": 64
     },
     "post_task_exploration": {

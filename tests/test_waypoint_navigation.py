@@ -83,7 +83,13 @@ class WaypointNavigation(unittest.TestCase):
         self.assertGreater(motion["moves"],12)
         self.assertGreater(motion["actions"],motion["moves"])
         self.assertEqual(motion["moves"],sum(s.get("action")=="move_forward" for s in rec.sim.steps))
-        self.assertEqual(len(rec.frames),len(rec.sim.steps))
+        # Native actions remain complete, but intermediate in-place turns
+        # no longer archive redundant full panoramas.
+        self.assertLess(len(rec.frames),len(rec.sim.steps))
+        self.assertLess(motion["replans"],motion["moves"])
+        for step in rec.sim.steps:
+            if step.get("action")=="move_forward":
+                self.assertTrue(any(f["pose"]["position"]==step["position"] for f in rec.frames))
         checked={r["step_index"] for r in rec.route_station_checks}
         for i,step in enumerate(rec.sim.steps):
             if step.get("action")=="move_forward": self.assertIn(i-1,checked)
@@ -127,6 +133,7 @@ class WaypointNavigation(unittest.TestCase):
 
     def test_collect_calls_gpt_only_at_waypoint_endpoint_not_each_step(self):
         self.cfg["mapping_tasks"]=1
+        self.cfg["evaluation_tasks"]=0
         self.cfg["mapping"]["automatic_frontier"]["enabled"]=False
         sim=Sim([.55,0,2.55])
         sim.obs["mapping_clouds"]=[{"source":"ground_depth","origin":[.55,.6,2.55],
@@ -157,6 +164,19 @@ class WaypointNavigation(unittest.TestCase):
         manual.validate_task_traces([trace],1)
         missing={**trace,"route_station_checks":[]}
         with self.assertRaises(ValueError): manual.validate_task_traces([missing],1)
+        # Export from the online checkpoint and independently from the raw
+        # archive; final safety geometry must agree. No detector/GPU needed.
+        from cognitive_vln.v2.build import build
+        from cognitive_vln.v2.fusion_checkpoint import NAME
+        frozen=Path(root)/"checkpoint_export"
+        build(SimpleNamespace(capture=root,output=str(frozen),no_detector=True),self.cfg)
+        self.assertTrue(read_json(frozen/"construction.json")["geometry_checkpoint_used"])
+        (Path(root)/NAME).unlink()
+        replay=Path(root)/"raw_export"
+        build(SimpleNamespace(capture=root,output=str(replay),no_detector=True),self.cfg)
+        self.assertFalse(read_json(replay/"construction.json")["geometry_checkpoint_used"])
+        self.assertEqual(read_json(frozen/"map.json")["floor_maps"],
+                         read_json(replay/"map.json")["floor_maps"])
 
     def test_multi_step_motion_inspects_before_each_move_including_endpoint(self):
         rec=self.recorder([.55,0,2.55],points(0,11,0,30))

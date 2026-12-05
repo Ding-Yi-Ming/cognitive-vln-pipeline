@@ -1,0 +1,73 @@
+"""Conservative semantic sampling: dense RGB-D geometry remains untouched."""
+from collections import defaultdict
+from math import cos, floor, radians
+
+import numpy as np
+from PIL import Image
+
+
+def pose_signature(camera):
+    # Historical pose quantization, retained for the dense ablation.
+    return tuple(round(float(v)/.20) for v in camera["position"]) + tuple(
+        round(float(v)/.08) for v in camera["rotation_xyzw"])
+
+
+def depth_profile(depth):
+    depth=np.asarray(depth).squeeze()
+    if depth.ndim!=2:
+        raise ValueError("expected metric depth image")
+    ys=np.linspace(0,depth.shape[0]-1,16).astype(int)
+    xs=np.linspace(0,depth.shape[1]-1,16).astype(int)
+    return depth[np.ix_(ys,xs)].astype(np.float32)
+
+
+def rgb_profile(path):
+    with Image.open(path) as image:
+        return np.asarray(image.convert("RGB").resize((16,16),Image.Resampling.BOX),
+                          dtype=np.float32)/255.
+
+
+def similar_observation(a,b):
+    depth_a,rgb_a=a;depth_b,rgb_b=b
+    va=np.isfinite(depth_a)&(depth_a>.1)
+    vb=np.isfinite(depth_b)&(depth_b>.1)
+    if np.mean(va!=vb)>.12: return False
+    common=va&vb
+    if common.any():
+        x,y=depth_a[common],depth_b[common]
+        if np.mean(np.abs(x-y)>np.maximum(.35,.15*np.minimum(x,y)))>.20: return False
+    if rgb_a is not None and rgb_b is not None:
+        if np.mean(np.max(np.abs(rgb_a-rgb_b),axis=-1)>.15)>.20: return False
+    return True
+
+
+class SemanticKeyframes:
+    def __init__(self,distance=.55,angle=25.,height=.12):
+        self.distance=distance
+        self.dot=cos(radians(angle)/2.)
+        self.height=height
+        self.tiles=defaultdict(list)
+
+    def tile(self,p):
+        return floor(p[0]/self.distance),floor(p[2]/self.distance)
+
+    def keep(self,camera,depth,rgb=None,priority=False):
+        pos=np.asarray(camera["position"],dtype=float)
+        quat=np.asarray(camera["rotation_xyzw"],dtype=float)
+        quat=quat/np.linalg.norm(quat)
+        profile=(depth_profile(depth),rgb)
+        tile=self.tile(pos)
+        # Preserve task/instruction observations more densely than routine
+        # transit imagery, while filtering repeated spins and revisits.
+        distance=self.distance if not priority else min(self.distance,.25)
+        dot=self.dot if not priority else max(self.dot,cos(radians(15.)/2.))
+        for dx in (-1,0,1):
+            for dz in (-1,0,1):
+                for old,q,observed in self.tiles[(tile[0]+dx,tile[1]+dz)]:
+                    if (abs(pos[1]-old[1])<=self.height and
+                        np.linalg.norm(pos[[0,2]]-old[[0,2]])<=distance and
+                        abs(np.dot(quat,q))>=dot and
+                        similar_observation(profile,observed)):
+                        return False
+        self.tiles[tile].append((pos,quat,profile))
+        return True

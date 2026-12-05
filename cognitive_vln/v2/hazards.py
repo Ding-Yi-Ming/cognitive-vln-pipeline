@@ -35,53 +35,91 @@ def validate_hazard_marks(marks,views):
             raise ValueError("hazard polygon has no usable image area")
 
 
-def glass_boundary(mask,depth,camera,foot,cell,max_depth):
-    """Recover a finite glass segment from measured supports on BOTH sides.
+def glass_boundary(mask,depth,camera,foot,cell,max_depth,audit=None):
+    """Recover a floor-reaching glass segment from compatible paired supports.
 
-    Reject unsupported/background-only interpretations. Do not project the
-    glass mask using a possibly transmitted depth image.
+    A small distant window must not connect a nearer door jamb to the
+    background. Missing/transmitted depth is not itself a physical barrier.
     """
+    def reject(reason):
+        if audit is not None: audit["reason"]=reason
+        return set()
+
     h,w=mask.shape
-    sides=[[],[]]
     valid=np.isfinite(depth)&(depth>.1)&(depth<max_depth)
-    band=max(2,round(w*.035))
+    pairs=[]
+    eligible=0
     for v in range(h):
         cols=np.flatnonzero(mask[v])
         if len(cols)<3: continue
-        for i,edge in enumerate((cols[0],cols[-1])):
-            a,b=(max(0,edge-band),edge) if i==0 else (edge+1,min(w,edge+1+band))
-            u=np.flatnonzero(valid[v,a:b])+a
-            if len(u):
-                # Closest measured structure near the glass edge.
-                k=u[np.argmin(depth[v,u])]
-                sides[i].append((k,v))
-    anchors=[]
-    for side in sides:
-        if len(side)<6: return set()
-        u,v=np.asarray(side).T
-        pts=camera_points(u,v,depth[v,u],camera)
-        pts=pts[(pts[:,1]>foot[1]+.12)&(pts[:,1]<foot[1]+1.55)]
-        if len(pts)<6: return set()
-        center=np.median(pts[:,[0,2]],axis=0)
-        inliers=np.linalg.norm(pts[:,[0,2]]-center,axis=1)<.13
-        if inliers.mean()<.60: return set()
-        anchors.append(np.median(pts[inliers][:,[0,2]],axis=0))
-    a,b=anchors
-    span=np.linalg.norm(b-a)
-    if not .2<=span<=5.: return set()
+        left,right=cols[0],cols[-1]
+        # A disconnected mask row must not bridge separate structures.
+        if len(cols)<.80*(right-left+1): continue
+        band=max(2,min(round(w*.035),round((right-left+1)*.20)))
+        lu=np.flatnonzero(valid[v,max(0,left-band):left])+max(0,left-band)
+        ru=np.flatnonzero(valid[v,right+1:min(w,right+1+band)])+right+1
+        if not len(lu) or not len(ru): continue
+        eligible+=1
+        # Nearest in IMAGE space, not the minimum depth in the entire band.
+        l,r=int(lu[-1]),int(ru[0])
+        dl,dr=float(depth[v,l]),float(depth[v,r])
+        apparent=(r-l)*min(dl,dr)/float(camera["fx"])
+        # Allow slanted glass, but reject depth jumps much larger than
+        # the observed horizontal extent (foreground/background mixing).
+        if abs(dl-dr)>max(.20,1.5*apparent+.15): continue
+        pairs.append((v,l,r,apparent))
+    if audit is not None:
+        audit.update(paired_rows=len(pairs),candidate_rows=eligible)
+    if len(pairs)<6 or len(pairs)<.65*eligible:
+        return reject("incompatible_or_missing_paired_depth")
+    v,l,r=np.asarray([p[:3] for p in pairs],dtype=int).T
+    pts_l=camera_points(l,v,depth[v,l],camera)
+    pts_r=camera_points(r,v,depth[v,r],camera)
+    good=((pts_l[:,1]>foot[1]+.12)&(pts_l[:,1]<foot[1]+1.55)&
+          (pts_r[:,1]>foot[1]+.12)&(pts_r[:,1]<foot[1]+1.55))
+    if good.sum()<6: return reject("no_body_height_support")
+    left,right=pts_l[good][:,[0,2]],pts_r[good][:,[0,2]]
+    ca,cb=np.median(left,axis=0),np.median(right,axis=0)
+    inliers=(np.linalg.norm(left-ca,axis=1)<.13)&(np.linalg.norm(right-cb,axis=1)<.13)
+    if inliers.sum()<6 or inliers.mean()<.60: return reject("inconsistent_paired_anchors")
+    a,b=np.median(left[inliers],axis=0),np.median(right[inliers],axis=0)
+    span=float(np.linalg.norm(b-a))
+    apparent=float(np.median(np.asarray([p[3] for p in pairs])[good][inliers]))
+    if audit is not None: audit.update(span_m=span,apparent_width_m=apparent)
+    if not .2<=span<=5. or span>2.*apparent+.15:
+        return reject("span_inconsistent_with_mask")
     normal=np.array([-(b-a)[1],(b-a)[0]])/span
-    o=np.asarray(camera["position"])[[0,2]]
+    origin=np.asarray(camera["position"])
+    o=origin[[0,2]]
     sign=np.sign((o-a)@normal)
-    if abs((o-a)@normal)<.15: return set()
+    if abs((o-a)@normal)<.15: return reject("degenerate_plane")
+    # Intersect lower mask silhouette with the measured vertical plane.
+    # A raised window is not a floor obstacle. Bottom-clipped or unsupported
+    # silhouettes remain unverified rather than inventing an opaque wall.
+    columns=np.flatnonzero(mask.any(axis=0))
+    columns=columns[max(1,len(columns)//10):len(columns)-max(1,len(columns)//10)]
+    if len(columns)<3: return reject("insufficient_lower_silhouette")
+    bottom=np.array([np.flatnonzero(mask[:,u])[-1] for u in columns])
+    if np.mean(bottom>=h-2)>.20: return reject("lower_silhouette_clipped")
+    rays=camera_points(columns,bottom,np.ones(len(columns)),camera)-origin
+    den=rays[:,[0,2]]@normal
+    usable=np.abs(den)>1e-6
+    t=np.zeros(len(den))
+    t[usable]=((a-o)@normal)/den[usable]
+    usable&=(t>.1)&(t<max_depth)
+    if usable.mean()<.70: return reject("unsupported_lower_silhouette")
+    bottom_height=float(np.median(origin[1]+rays[usable,1]*t[usable]-foot[1]))
+    if audit is not None: audit["bottom_height_m"]=bottom_height
+    if not -.30<=bottom_height<=.35: return reject("not_floor_reaching")
     v,u=np.nonzero(mask&valid)
     if len(u):
         subs=np.arange(0,len(u),max(1,len(u)//500))
         pts=camera_points(u[subs],v[subs],depth[v[subs],u[subs]],camera)
         signed=(pts[:,[0,2]]-a)@normal*sign
-        # Look for transmitted or missing returns. If the interior is a nearer
-        # object or lies on the background plane, do not invent glass geometry.
         if np.mean(signed>.12)>.15 or (np.mean(signed<-.15)<.25 and
-                                     len(u)>.50*mask.sum()): return set()
+                                     len(u)>.50*mask.sum()):
+            return reject("interior_depth_inconsistent")
+    if audit is not None: audit["reason"]="floor_reaching_paired_support"
     return {tuple(map(int,p)) for p in np.floor(np.linspace(a,b,max(2,int(span/cell*3)+1))/cell).astype(int)}
 
 
@@ -90,6 +128,7 @@ class HazardEvidence:
         self.cell,self.max_depth=cell,max_depth
         self.votes=defaultdict(lambda:defaultdict(lambda:defaultdict(dict)))
         self.observations={}
+        self.rejected=set()
         self._confirmed=defaultdict(lambda:defaultdict(set))
 
     def observe(self,layer,foot,depth,camera,ref,mark):
@@ -104,8 +143,9 @@ class HazardEvidence:
         # Use real returned pixels only, never ray-plane fill across missing depth.
         valid=np.asarray(mask)&np.isfinite(depth)&(depth>.10)&(depth<self.max_depth)
         v,u=np.nonzero(valid)
+        projection={}
         if category=="glass":
-            cells=glass_boundary(np.asarray(mask),depth,camera,foot,self.cell,self.max_depth)
+            cells=glass_boundary(np.asarray(mask),depth,camera,foot,self.cell,self.max_depth,projection)
         elif len(u):
             points=camera_points(u,v,depth[v,u],camera)
             relative=points[:,1]-foot[1]
@@ -127,20 +167,38 @@ class HazardEvidence:
                                       "polygon":mark["polygon"],"camera_position":list(station),
                                       "depth_supported_cells":len(cells),
                                       "status":"depth_supported_candidate" if cells else "visual_only_no_depth"}
+        if category=="glass":
+            self.observations[signature]["projection_audit"]=projection
+
+    def active_votes(self,layer,category):
+        cells=self.votes.get(layer,{}).get(category,{})
+        if not self.rejected: return cells
+        result={}
+        for cell,refs in cells.items():
+            active={ref:station for ref,station in refs.items()
+                    if (layer,category,cell,ref) not in self.rejected}
+            if active: result[cell]=active
+        return result
 
     def keys(self,layer,walk=()):
-        return set().union(*(set(cells) for cells in self.votes.get(layer,{}).values()))-set(walk)
+        return set().union(*(set(self.active_votes(layer,category))
+                     for category in self.votes.get(layer,{})))-set(walk)
 
     def masks(self,layer,origin,shape,walk):
         confirmed=np.zeros(shape,dtype=bool);suspected=confirmed.copy();regions=[]
-        for category,cells in sorted(self.votes.get(layer,{}).items()):
+        for category in sorted(self.votes.get(layer,{})):
+            cells=self.active_votes(layer,category)
             mask=np.zeros(shape,dtype=bool);verified=mask.copy()
             for cell in cells:
                 idx=tuple(np.asarray(cell)-origin)
                 if walk[idx]: continue
                 mask[idx]=True
                 if cell in self._confirmed[layer][category]:
-                    verified[idx]=True
+                    stations=list(cells[cell].values())
+                    if (len(cells[cell])==len(self.votes[layer][category][cell]) or
+                        any(dist(a,b)>=MIN_STATION_SEPARATION_M
+                            for i,a in enumerate(stations) for b in stations[i+1:])):
+                        verified[idx]=True
             confirmed|=verified
             suspected|=mask&~verified
             for status,group in (("confirmed_non_traversable",verified),("suspected_non_traversable",mask&~verified)):
@@ -153,7 +211,18 @@ class HazardEvidence:
         return confirmed,suspected&~confirmed,regions
 
     def report(self):
-        return [self.observations[key] for key in sorted(self.observations)]
+        # Historical polygons stay intact; expose the effective rejection state
+        # so later semantic reviewers do not mistake retracted evidence for walls.
+        removed=defaultdict(set)
+        for layer,category,cell,ref in self.rejected:
+            if ref in self.votes.get(layer,{}).get(category,{}).get(cell,{}):
+                removed[(layer,category,ref)].add(cell)
+        result=[]
+        for key in sorted(self.observations):
+            row=self.observations[key]
+            count=len(removed[(row["floor_id"],row["category"],row["evidence_ref"])])
+            result.append({**row,"retracted_by_gpt_cells_for_view":count} if count else row)
+        return result
 
 
 def apply_marks(fusion,frames,decision,load_depth,root):
@@ -178,6 +247,7 @@ def apply_marks(fusion,frames,decision,load_depth,root):
         layer=fusion.floor(foot[1])["id"]
         fusion.hazards.observe(layer,foot,load_depth(relpath(root,item["depth"])),
                                item["camera"],f'{actual["id"]}:{actual_view}',mark)
+        fusion.invalidate(layer)
 
 
 def detector_marks(response,view,min_confidence=.55):

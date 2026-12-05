@@ -17,7 +17,9 @@ from ..sam31_detector import open_detector
 from .geometry import Floor, component_sets, geometry
 from .stair_graph import ELEVATION_CONNECTOR_PROTOCOL, connector_catalog
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion, replay_clouds
+from .fusion_checkpoint import load_checkpoint, validate_aliases
 from .hazards import apply_marks, replay_detector_marks
+from .geometry_repair import replay_decision
 from .coverage import assert_connected_graph, assess, completion_status, validate_task_traces
 from .task_selection import next_random_task
 from .frontier import FrontierHistory
@@ -93,6 +95,7 @@ def build(args,cfg):
     root=Path(args.output).resolve()
     capture=Path(args.capture).resolve()
     meta,raw=read_json(capture/"capture.json"),read_json(capture/"frames.json")
+    validate_aliases(raw)
     frames={r["id"]:r for r in raw}
     traces=read_traces(capture/"teacher_trajectories.jsonl")
     if (meta["tasks"]!=len(traces) or not 1<=len(traces)<=cfg["mapping_tasks"]
@@ -143,7 +146,16 @@ def build(args,cfg):
         executed={t["episode_id"] for t in traces}
         if not executed<={r["id"] for r in split["mapping"]} or executed&{r["id"] for r in split["evaluation"]}:
             raise ValueError("mapping tasks outside the fixed disjoint random manifest")
-        fusion=make_fusion(cfg)
+        checkpoint_start=perf_counter()
+        fusion=load_checkpoint(capture,cfg,meta["scene_identity"],raw)
+        checkpoint_used=fusion is not None
+        checkpoint_seconds=perf_counter()-checkpoint_start
+        if not checkpoint_used:
+            fusion=make_fusion(cfg)
+        print("Reusing validated online fusion checkpoint" if checkpoint_used else
+              "Replaying geometry from raw sensor evidence",flush=True)
+        geometry_seconds=0.
+        detector_seconds=0.
         semantic=World(meta["scene"],mapping,cfg["sensors"])
         detector=None
         classes=prompt_vocabulary(mapping,traces,frames)
@@ -161,15 +173,24 @@ def build(args,cfg):
         excluded_labels=Counter()
         for index,(ident,frame) in enumerate(frames.items()):
             pose=frame["pose"]["position"]
-            fusion.visit(pose)
+            replay=not checkpoint_used and not frame.get("geometry_reused_from")
+            if not checkpoint_used:
+                fusion.visit(pose)
             for view,record in frame["views"].items():
-                depth=load_depth(relpath(capture,record["depth"]))
-                fusion.observe(depth,record["camera"],pose)
                 camera=record["camera"]
+                depth=None
+                if replay:
+                    geometry_start=perf_counter()
+                    depth=load_depth(relpath(capture,record["depth"]))
+                    fusion.observe(depth,camera,pose)
+                    geometry_seconds+=perf_counter()-geometry_start
                 signature=tuple(round(float(v)/.20) for v in camera["position"])+tuple(
                     round(float(v)/.08) for v in camera["rotation_xyzw"])
                 if detector and signature not in seen_views:
+                    detector_start=perf_counter()
                     try:
+                        if depth is None:
+                            depth=load_depth(relpath(capture,record["depth"]))
                         response=detector.call(detector_request(
                             images.path(frame,view,record),detector.meta["weights"],classes,imgsz=images.imgsz))
                         active, excluded=filter_detections(response,classes)
@@ -183,16 +204,23 @@ def build(args,cfg):
                         seen_views.add(signature)
                     except (RuntimeError,ValueError,OSError,TimeoutError) as error:
                         errors.append({"frame":ident,"view":view,"reason":type(error).__name__})
-            replay_clouds(fusion,frame,capture)
-            replay_detector_marks(fusion,frame,load_depth,capture)
+                    finally:
+                        detector_seconds+=perf_counter()-detector_start
+            if replay:
+                geometry_start=perf_counter()
+                replay_clouds(fusion,frame,capture)
+                replay_detector_marks(fusion,frame,load_depth,capture)
+                geometry_seconds+=perf_counter()-geometry_start
             if (index+1)%50==0:
                 print(f"Integrated {index+1}/{len(frames)} RGB-D/range poses",flush=True)
         if detector is not None and errors and not detector_refs:
             raise RuntimeError("all SAM 3.1 object detector requests failed; inspect detector.log")
-        for trace in traces:
-            for decision in trace["decisions"]:
-                apply_marks(fusion,frames,decision,load_depth,capture)
-            fusion.motion(trace["steps"])
+        if not checkpoint_used:
+            for trace in traces:
+                for decision in trace["decisions"]:
+                    apply_marks(fusion,frames,decision,load_depth,capture)
+                    replay_decision(fusion,decision,frames)
+                fusion.motion(trace["steps"])
         floors=fusion.finalize()
         settings={**mapping,"robot_clearance_m":fusion.safety}
         history_path=capture/"frontier_history.json"
@@ -208,6 +236,7 @@ def build(args,cfg):
         write_json(root/"exploration_audit.json",validation)
         hazard_observations=fusion.hazards.report()
         write_json(root/"hazard_observations.json",hazard_observations)
+        write_json(root/"geometry_repair_audit.json",fusion.repair_history)
         if not validation["ready"]:
             raise ValueError("sensor-connected map is not exportable: inspect exploration_audit.json for safety/protocol blockers")
         if validation["coverage_status"]=="partial":
@@ -245,12 +274,17 @@ def build(args,cfg):
              "frames":frames,"semantic_observation_audit":{"detector_refs":detector_refs,"acquired_views":sum(len(f["views"]) for f in frames.values()),"detector_errors":errors,"excluded_detector_categories":dict(excluded_labels),
              "object_prompt_count":len(meta["object_prompt_classes"]),"semantic_complete":False},"settings":{"cell_m":fusion.cell,"robot_clearance_m":fusion.safety,
                                          "regular_spacing_m":.85,"narrow_spacing_m":.55,"geometry_mode":mode},
-             "exploration_audit":validation,"hazard_observations":hazard_observations}
+             "exploration_audit":validation,"hazard_observations":hazard_observations,
+             "geometry_repair_audit":fusion.repair_history}
         write_json(root/"map.json",out)
         stats={"source":meta,"floors":audit,"nodes":len(nodes),"directed_edges":len(edges),
                "elevation_connectors":sum(len(n.get("elevation_connections",[])) for n in nodes.values())//2, "high_nodes":len(high["nodes"]),"high_directed_edges":len(high["edges"]),
                "landmarks":len(entities),"rooms":len(rooms),"region_relations":len(relations),
                "depth_detector_errors":errors,"sha256":file_digest(root/"map.json"),
+               "geometry_checkpoint_used":checkpoint_used,
+               "timings":{"checkpoint_validation_seconds":checkpoint_seconds,
+                          "geometry_replay_seconds":geometry_seconds,
+                          "detector_and_semantic_seconds":detector_seconds},
                "seconds":perf_counter()-start}
         write_json(root/"construction.json",stats)
         print(json.dumps(stats,ensure_ascii=False),flush=True)

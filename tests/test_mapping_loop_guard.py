@@ -80,6 +80,27 @@ class Guard(unittest.TestCase):
         self.assertIsNone(self.step({"yaw":180,"steps":1},self.b,new=6))
         self.assertFalse(self.guard.recovering)
 
+    def test_semantic_votes_cannot_keep_stationary_recovery_alive(self):
+        for i in range(7):
+            self.evidence.update((100*i+j,1,"suspected_non_traversable",0) for j in range(10))
+            event=self.step({"yaw":30,"steps":0},self.a,heading=(i+1)*30,motion={})
+            if i==4:
+                self.assertEqual(event["stage"],"gpt_review")
+            if i==6:
+                self.assertEqual(event["stage"],"stop")
+
+    def test_stationary_inspection_has_hard_stop_even_with_new_pixels(self):
+        for i in range(14):
+            event=self.step({"yaw":30,"steps":0},self.a,heading=(i+1)*30,motion={},new=6)
+            if i<11:
+                self.assertIsNone(event)
+            elif i==11:
+                self.assertEqual(event["kind"],"stationary_inspection_budget")
+                self.assertEqual(event["stage"],"gpt_review")
+            elif i==13:
+                self.assertEqual(event["kind"],"stationary_inspection_budget_exhausted")
+                self.assertEqual(event["stage"],"stop")
+
     def test_native_route_stall_immediately_requests_review(self):
         req={**self.req,"navigation_targets":[{"id":"P1","position":self.b,"floor_id":0}]}
         event=self.step({"navigate_to":"P1"},self.a,motion={"failure":"route_stalled"},request=req)
