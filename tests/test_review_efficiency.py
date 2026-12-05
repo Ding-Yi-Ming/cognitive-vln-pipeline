@@ -50,6 +50,10 @@ class ReviewEfficiency(unittest.TestCase):
         self.assertEqual([object_trust(r) for r in rows.values()],["possible","reliable","possible","verified","rejected"])
         self.assertEqual(matched_target_ids(rows,"Walk past the sofa and stop by the sink."),{"sofa","sink"})
         self.assertTrue(semantic_hint(rows["sink"])["requires_visual_confirmation"])
+        for row in ({"name":"sink"}, {"name":"sink","status":"mapped"},
+                    {"name":"sink","status":"multi_view_detection"}):
+            self.assertEqual(object_trust(row),"possible")
+            self.assertTrue(semantic_hint(row)["requires_visual_confirmation"])
         events=[{"type":"approach_landmark","entity":eid} for eid in rows]
         self.assertEqual([e["entity"] for e in scoped_events(SimpleNamespace(entities=rows,layered_landmarks=False),events)],["sofa","bed"])
         worker=MagicMock()

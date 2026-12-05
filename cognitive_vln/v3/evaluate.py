@@ -211,7 +211,7 @@ def policy_protocol(policy):
             "live_perception":"instruction_wide_pose_throttled_instance_overlay_v2" if extended else "disabled",
             "decision_history":"sampled_earlier_and_recent_executed_facts" if extended else "historical_recent_executed_facts",
             "visual_decision":"current_rgb_only",
-            **({"semantic_confidence":"explicit_v1"} if not extended else {}),
+            **({"semantic_confidence":"explicit_v2"} if not extended else {}),
             "scan_action":extended}
 
 

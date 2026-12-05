@@ -13,10 +13,7 @@ def object_trust(obj):
         return "possible"
     if status == "multi_view_detection" and evidence.get("tier") == "reliable":
         return "reliable"
-    # Legacy maps with no detector metadata retain their historically mapped
-    # objects; an explicit unconfirmed observation never becomes trusted.
-    if not evidence and status in (None, "mapped"):
-        return "mapped"
+    # Missing detection provenance is never evidence of reliability.
     return "possible"
 
 def usable_object(obj, possible_ids=(), eid=None):
