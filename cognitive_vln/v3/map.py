@@ -16,7 +16,7 @@ from ..v2.geometry import Floor, edge_route, graph_distances
 from ..v2.semantic import route_points, decision_graph, refresh_dimensions, LANDMARK_HIERARCHY_PROTOCOL, CORE_LANDMARK_POLICY
 from ..v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL, elevation_summary
 from .semantic_atoms import region_fields, atom, GENERIC, REGION_NAMING_PROTOCOL
-from .annotation import (partition_regions, geometry_review_scopes, approach_nodes, approach_fact,
+from .annotation import (partition_regions, geometry_review_scopes, approach_fact,
                          bind_automatic_relations, audit_region_connectivity, GLOBAL_REGION_PROTOCOL)
 from ..v2.coverage import assert_connected_graph, pose_floor
 from ..v2.navigation import line_checked
@@ -38,6 +38,7 @@ class Observations:
     def __init__(self, frames, root, nodes, floors):
         self.frames, self.root, self.nodes, self.floors = frames,root,nodes,floors
         self.depths={}
+        self._view_landings={}
 
     def panel(self, ref):
         frame,view = ref.split(":")
@@ -88,6 +89,107 @@ class Observations:
         if location is not None and horizontal(location,p)>.15:
             forward=vector(p,location)
         return {"node":anchor,"frame":ref,"bearing_deg":round(signed_turn([0,0,-1],forward),1)}
+
+
+    def view_landings(self, ref, anchor):
+        """Nearby graph stations for this actual camera pose, not the object centre.
+
+        Reuse the existing 0.95 m pose-to-graph registration tolerance. An
+        alternative landing must be locally connected to the sampled pose;
+        it is NOT considered visible until the RGB-D ray is checked below.
+        Cache by pose so shared frames are processed only once.
+        """
+        key=ref.split(":")[0],anchor
+        if key not in self._view_landings:
+            row=self.nodes[anchor]
+            floor=next(f for f in self.floors if f.id==row["floor"])
+            pose=self.pose(ref)
+            self._view_landings[key]=[
+                n for n,r in self.nodes.items()
+                if r["floor"]==floor.id and r["adjacent"]
+                and floor.contains(floor.index(r["position"]))
+                and dist(pose,r["position"])<=.95
+                and (n==anchor or line_checked(floor,pose,r["position"]))]
+        return self._view_landings[key]
+
+    def depth_visible(self, ref, node, position):
+        """Test a camera-height sightline against an existing metric depth image.
+
+        A ray is only supported where its projection is inside the captured
+        image and not behind the measured surface. No floor-occupancy ray
+        from the landing to the object is used. Missing depth is not proof.
+        """
+        item=self.panel(ref)
+        if ref not in self.depths:
+            try:
+                self.depths[ref]=load_depth(relpath(self.root,item["depth"]))
+            except (FileNotFoundError, KeyError):
+                return False
+        depth=self.depths[ref]
+        camera=item["camera"]
+        origin=np.asarray(camera["position"],dtype=float)
+        eye=np.asarray(self.nodes[node]["position"],dtype=float).copy()
+        eye[1]+=origin[1]-self.pose(ref)[1]
+        target=np.asarray(position,dtype=float)
+        # Project the candidate-to-detected-surface segment into the original
+        # RGB-D view (inverse camera quaternion). About one sample per 10 cm.
+        points=np.linspace(eye,target,max(2,int(np.ceil(dist(eye,target)/.10))+1))
+        axis=-np.asarray(camera["rotation_xyzw"][:3],dtype=float)
+        w=camera["rotation_xyzw"][3]
+        local=points-origin
+        local=local+2*np.cross(axis,np.cross(axis,local)+w*local)
+        z=-local[:,2]
+        if not np.all(np.isfinite(local)) or np.any(z<=.02):
+            return False
+        u=np.rint(camera["fx"]*local[:,0]/z+camera["cx"]).astype(int)
+        v=np.rint(camera["cy"]-camera["fy"]*local[:,1]/z).astype(int)
+        h,width=depth.shape
+        if np.any((u<0)|(u>=width)|(v<0)|(v>=h)):
+            return False
+        measured=depth[v,u]
+        # The endpoint must be on the observed surface, not a fictitious
+        # point behind/in front of it. A small tolerance absorbs depth noise.
+        return bool(np.all(np.isfinite(measured)&(measured>0.)
+                           &(z<=measured+.10))
+                    and abs(z[-1]-measured[-1])<=.10)
+
+    def visible_approach(self, position, views, detections=()):
+        """Choose the closest observation-supported, traversable graph node.
+
+        Actual registered view stations need no object-distance or planar
+        ray gate. A closer neighbouring station must have a supported 3-D
+        sightline in a captured view. Keep other observations as views,
+        not additional high-level goals. No new geometry is invented.
+        """
+        if position is None or not views:
+            return None
+        surfaces=defaultdict(list)
+        for detection in detections:
+            point=detection.get("values",{}).get("center_xyz")
+            if point is not None and detection.get("frame"):
+                surfaces[detection["frame"]].append(point)
+        direct=defaultdict(list); nearby=defaultdict(list)
+        for view in views:
+            ref,anchor=view["frame"],view["node"]
+            for node in self.view_landings(ref,anchor):
+                (direct if node==anchor else nearby)[node].append(ref)
+        for node in sorted(direct.keys()|nearby.keys(),
+                           key=lambda n:(horizontal(position,self.nodes[n]["position"]),n)):
+            if direct[node]:
+                ref=min(direct[node],key=lambda r:(dist(self.pose(r),self.nodes[node]["position"]),r))
+                method="registered_observation"
+            else:
+                ref=next((r for r in dict.fromkeys(nearby[node])
+                          if any(self.depth_visible(r,node,p)
+                                 for p in surfaces.get(r,[position]))),None)
+                if ref is None:
+                    continue
+                method="rgbd_sightline"
+            return approach_fact(self.nodes,position,node,
+                evidence_ref=ref,visibility_method=method,
+                observation_offset_m=round(dist(self.pose(ref),self.nodes[node]["position"]),3),
+                status="observation_supported_landing")
+        return None
 
 
 def best_position(points):
@@ -260,15 +362,16 @@ def rebuild_semantics(result, floors, *, retained_base_anchors=()):
     return result
 
 
-def make_entity(eid, name, category, aliases, pos, refs, observer, status, source, confidence=None):
-    nodes=observer.nodes;floors=observer.floors
+def make_entity(eid, name, category, aliases, pos, refs, observer, status, source, confidence=None,
+                *, detections=()):
+    nodes=observer.nodes
     views=[v for ref in refs if ":" in ref and (v:=observer.viewpoint(ref,pos))]
     anchors=[v["node"] for v in views]
-    targets=approach_nodes(nodes,floors,pos,anchors)
-    near=targets[0] if targets else None
-    rid=next((nodes[n]["regions"][0] for n in [*targets,*anchors] if nodes[n]["regions"]),None)
+    target=observer.visible_approach(pos,views,detections)
+    near=target["node"] if target else None
+    rid=next((nodes[n]["regions"][0] for n in [near,*anchors] if n in nodes and nodes[n]["regions"]),None)
     return {"name":name,"category":category,"aliases":aliases,"region":rid,"position":pos,
-            "anchor":near,"views":views,"targets":[approach_fact(nodes,pos,n) for n in targets],
+            "anchor":near,"views":views,"targets":[target] if target else [],
             "evidence_refs":list(dict.fromkeys(refs)),"threshold":None,"connections":[],
             "source":source,"status":status,"confidence":confidence,"attributes":{}}
 
@@ -277,6 +380,7 @@ def build_automatic_evidence(old,capture,traces, *, region_mode="physical"):
     """Generate geometry-derived region IDs and retain independent object instances."""
     result=deepcopy(old);result["schema_version"]=7
     result["source"]["region_naming_protocol"]=REGION_NAMING_PROTOCOL
+    result["source"]["object_approach_protocol"]="observed_visibility_landing_v1"
     if old["source"].get("object_vocabulary_protocol")==OBJECT_PROTOCOL:
         result["source"]["landmark_hierarchy_protocol"]=LANDMARK_HIERARCHY_PROTOCOL
     nodes=result["geometry"]["nodes"];floors=[Floor.load(r) for r in result["floor_maps"]]
@@ -315,7 +419,7 @@ def build_automatic_evidence(old,capture,traces, *, region_mode="physical"):
         name=obj["category"]
         row=make_entity(eid,name,obj["category"],[a for a in obj.get("aliases",[]) if atom(a)],obj["position"],
             obj["evidence_refs"],observer,obj.get("semantic_status","unconfirmed_detection"),
-            obj.get("source","detector"),obj.get("confidence"))
+            obj.get("source","detector"),obj.get("confidence"),detections=obj.get("detections",[]))
         row["detections"]=obj.get("detections",[])
         if "detector_evidence" in obj:
             row["detector_evidence"]=obj["detector_evidence"]
