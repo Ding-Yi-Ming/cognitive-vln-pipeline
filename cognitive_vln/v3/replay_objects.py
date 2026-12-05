@@ -234,18 +234,21 @@ def main(argv=None):
                 t = perf_counter()
                 if depth is None:
                     depth = load_depth(relpath(capture, record["depth"]))
-                world.detect(active, ref, depth, record["camera"], None)
+                range_result = world.detect(active, ref, depth, record["camera"], None)
                 timings["fusion_seconds"] += perf_counter()-t
                 t = perf_counter()
-                append_jsonl(output/"detections.jsonl", {"view": ref, "image": str(image), **raw})
+                append_jsonl(output/"detections.jsonl", {"view": ref, "image": str(image), **raw,
+                             "range_filter": range_result})
                 timings["audit_write_seconds"] += perf_counter()-t
-                kept.update(r["category"] for r in active["detections"])
+                kept.update(range_result["accepted_categories"])
                 excluded.update(str(r["category"]) for r in removed)
                 refs.append(ref)
                 if len(refs) % 100 == 0:
                     print(f"Replayed {len(refs)} original mapping views; "
                           f"{sampling['redundant_views']} redundant, {sampling['cache_hits']} cached; "
                           f"{perf_counter()-replay_start:.1f}s elapsed", flush=True)
+        range_report = world.sam31_range_report()
+        write_json(output/"sam31_range_audit.json", range_report)
         data["capture_root"] = str(capture)
         spatial_audit = consolidate_spatial_entities(
             world.entities, world.object_policy,
@@ -270,6 +273,7 @@ def main(argv=None):
             object_vocabulary_revision=VOCABULARY_REVISION, object_evidence_policy=world.object_policy,
             object_candidate_classes=classes, object_prompt_reference_audit=object_prompt_audit(classes),
             object_prompt_classes=classes, object_prompt_policy="fixed",
+            sam31_range_filter=range_report,
             sam31_spatial_merge={k: v for k, v in spatial_audit.items() if k != "clusters"})
         data["source"]["object_resolution_replay"] = {
             "baseline_sha256": file_digest(baseline), "input": images.metadata(),
@@ -282,7 +286,7 @@ def main(argv=None):
         data.setdefault("semantic_observation_audit", {}).update(
             detector_refs=refs, detector_errors=[], excluded_detector_categories=dict(excluded),
             retained_unconfirmed=after["unreviewed"], semantic_complete=False,
-            new_object_review_performed=performed_review)
+            new_object_review_performed=performed_review, sam31_range_filter=range_report)
         if backend == "sam31":
             data["source"]["object_resolution_replay"]["semantic_sampling"] = {
                 **dict(sampling), "selected_views": len(refs),
@@ -294,6 +298,7 @@ def main(argv=None):
                   "targeted_object_review": review_summary}
         report.update(semantic_sampling=data["source"]["object_resolution_replay"]["semantic_sampling"],
                       stage_seconds=dict(timings), sam31_proposal_audit=dict(sam_audit),
+                      sam31_range_filter=range_report,
                       sam31_spatial_merge=data["source"]["sam31_spatial_merge"],
                       detector_seconds=detector_seconds, replay_seconds_before_export=perf_counter() - replay_start)
         write_json(output/"comparison.json", report)

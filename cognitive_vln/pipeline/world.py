@@ -1,5 +1,5 @@
 """Persistent route knowledge. Geometry can only enter through sensor and motion evidence."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from math import dist, floor, isfinite
 from pathlib import Path
@@ -172,6 +172,8 @@ class World:
     def __init__(self, scene, settings, sensor, identity=None, *, legacy_fusion=False):
         self.scene, self.identity = scene, identity
         self.object_policy = evidence_policy(settings)
+        self.sam31_range_counts = Counter()
+        self.object_depth_limit = sensor.get("depth_max_m", 10.)
         self.legacy_fusion = legacy_fusion
         self.grid = Grid(settings["cell_m"], settings["floor_bin_m"], sensor["radius_m"])
         self.observations, self.nodes, self.edges, self.entities = {}, {}, {}, {}
@@ -318,34 +320,101 @@ class World:
                 row["attributes"], self.object_policy)
         return ident
 
-    def detect(self, response, frame, depth, camera, anchor, *, source="sam31_rgbd"):
+    def sam31_range_report(self):
+        """Counts describe detections, not unique physical instances."""
+        return {"protocol": "sam31_near_range_v1",
+                "max_range_m": self.object_policy["sam31_max_range_m"],
+                "min_depth_fraction": self.object_policy["min_depth_fraction"],
+                "min_depth_pixels": self.object_policy["min_depth_pixels"],
+                "counts": dict(self.sam31_range_counts)}
+
+    def detect(self, response, frame, depth, camera, anchor, *, source="sam31_rgbd",
+               near_range_only=True):
+        """Fuse landmark masks; mapping SAM evidence must be near and depth-supported.
+
+        Live instruction grounding may retain visual-only hints (not map entities).
+        Do not crop the RGB or truncate geometric/range sensing. Re-evaluate each
+        raw detector mask against its own depth image, even on a cache hit.
+        """
         depth = np.asarray(depth).squeeze()
         h, w = depth.shape
+        filter_range = source == "sam31_rgbd" and near_range_only
+        limit = self.object_policy["sam31_max_range_m"]
+        report = {"accepted_categories": [], "rejected": []}
+
+        def reject(item, reason, **details):
+            self.sam31_range_counts[reason] += 1
+            report["rejected"].append({"category": item["category"], "reason": reason,
+                                       **details})
+
         for item in response["detections"]:
             polygon = item["polygon"]
             if len(polygon) < 3:
+                if filter_range:
+                    reject(item, "invalid_mask")
                 continue
             mask = Image.new("1", (w, h))
             ImageDraw.Draw(mask).polygon([(u * (w - 1), v * (h - 1)) for u, v in polygon], fill=1)
             v, u = np.where(mask)
             values = depth[v, u]
-            valid = np.isfinite(values) & (values > .15) & (values < 6.)
+            valid = np.isfinite(values) & (values > .15) & (
+                values < (self.object_depth_limit if filter_range else 6.))
             center = None
             bounds = None
-            if valid.sum() >= 3:
-                median = np.median(values[valid])
+            median_range = None
+            if filter_range:
+                if not valid.any():
+                    reject(item, "no_valid_depth", mask_pixels=len(u), valid_depth_pixels=0)
+                    continue
+                # Habitat depth is optical-axis Z, not actual camera-to-point
+                # distance. Account for off-axis pixels using the calibrated ray.
+                # Measure the median BEFORE removing far pixels so a small near
+                # occluder cannot make a distant object appear in range.
+                measured = int(valid.sum())
+                ranges = values[valid] * np.sqrt(
+                    1. + ((u[valid] - camera["cx"]) / camera["fx"])**2
+                    + ((v[valid] - camera["cy"]) / camera["fy"])**2)
+                median_range = float(np.median(ranges))
+                details = {"median_range_m": median_range, "mask_pixels": len(u),
+                           "valid_depth_pixels": measured}
+                if median_range > limit:
+                    reject(item, "out_of_range", **details)
+                    continue
+                median = float(np.median(values[valid]))
+                near = ranges <= limit
+                valid[valid] = near
                 valid &= np.abs(values - median) < max(.25, .17 * median)
+                if (valid.sum() < self.object_policy["min_depth_pixels"]
+                        or valid.sum() / max(1, len(u)) < self.object_policy["min_depth_fraction"]):
+                    reject(item, "insufficient_near_depth_support",
+                           depth_supported_pixels=int(valid.sum()), **details)
+                    continue
+            if valid.sum() >= 3:
+                # For legacy/unrestricted calls retain the original depth logic.
+                if not filter_range:
+                    median = np.median(values[valid])
+                    valid &= np.abs(values - median) < max(.25, .17 * median)
                 if valid.sum() >= 3:
-                    support=camera_points(u[valid],v[valid],values[valid],camera)
-                    center=np.median(support,axis=0).tolist()
-                    bounds=np.quantile(support,[.05,.95],axis=0).tolist()
+                    support = camera_points(u[valid], v[valid], values[valid], camera)
+                    center = np.median(support, axis=0).tolist()
+                    bounds = np.quantile(support, [.05,.95], axis=0).tolist()
+            # Fail closed for mapping: no unlocalized entities from SAM masks.
+            if filter_range and center is None:
+                reject(item, "insufficient_near_depth_support", mask_pixels=len(u),
+                       depth_supported_pixels=int(valid.sum()), median_range_m=median_range)
+                continue
             cat = item["category"].lower()
             kind = "portal" if cat in {"door", "doorway"} else "landmark"
             self.entity(cat, kind, frame, center, source, item["confidence"],
                         attributes={"polygon":polygon,"depth_supported_pixels":int(valid.sum()),"mask_pixels":len(u),
                                     "confidence":item["confidence"],"center_xyz":center,"bounds_xyz":bounds,
+                                    **({"median_range_m":median_range} if filter_range else {}),
                                     **({} if self.legacy_fusion else {"camera_xyz":camera["position"],
                                         "raw_category":item.get("raw_category",cat)})},anchor=anchor)
+            report["accepted_categories"].append(cat)
+            if filter_range:
+                self.sam31_range_counts["accepted"] += 1
+        return report
 
     def mark_constriction(self, a, center, b, frame):
         incoming, outgoing = vector(a, center), vector(center, b)

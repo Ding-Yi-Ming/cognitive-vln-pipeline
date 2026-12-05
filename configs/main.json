@@ -42,6 +42,7 @@
       "min_label_margin": 0.2,
       "min_depth_fraction": 0.25,
       "min_depth_pixels": 5,
+      "sam31_max_range_m": 3.0,
       "view_angle_deg": 15,
       "class_thresholds": {
         "mirror": 0.65, "curtain": 0.65, "thermostat": 0.65,

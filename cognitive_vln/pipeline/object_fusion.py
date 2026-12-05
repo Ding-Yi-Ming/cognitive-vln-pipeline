@@ -1,5 +1,5 @@
 """Geometry-first RGB-D instance association and transparent detector evidence."""
-from math import cos, radians
+from math import cos, isfinite, radians
 
 import numpy as np
 
@@ -9,6 +9,7 @@ DEFAULT_POLICY = {
     "min_confidence": .45, "min_independent_views": 2,
     "min_label_share": .70, "min_label_margin": .20,
     "min_depth_fraction": .25, "min_depth_pixels": 5,
+    "sam31_max_range_m": 3.,
     "view_angle_deg": 15.,
     "class_thresholds": {"mirror": .65, "curtain": .65, "thermostat": .65,
                          "bench": .60, "bathtub": .60, "aquarium": .60,
@@ -18,8 +19,12 @@ DEFAULT_POLICY = {
 
 def evidence_policy(settings):
     overrides = settings.get("object_evidence", {})
-    return {**DEFAULT_POLICY, **overrides, "class_thresholds": {
+    policy = {**DEFAULT_POLICY, **overrides, "class_thresholds": {
         **DEFAULT_POLICY["class_thresholds"], **overrides.get("class_thresholds", {})}}
+    radius = policy["sam31_max_range_m"]
+    if isinstance(radius, bool) or not isinstance(radius, (float, int)) or not isfinite(radius) or radius <= .15:
+        raise ValueError("object_evidence.sam31_max_range_m must be finite and greater than 0.15 m")
+    return policy
 
 
 def supported(obs, policy):

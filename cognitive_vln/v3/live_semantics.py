@@ -125,7 +125,10 @@ class LiveSemantic:
                 world=World("live",self.cfg["mapping"],self.cfg["sensors"])
                 active, excluded = filter_detections(response, prompts)
                 receipt["excluded_detections"] = excluded
-                world.detect(active,ref,item["depth"],camera,anchors[0] if anchors else None)
+                # Transient visual hints are not persistent map landmarks. The
+                # existing live range/anchor checks below still gate graph edits.
+                world.detect(active,ref,item["depth"],camera,anchors[0] if anchors else None,
+                             near_range_only=False)
                 labels=sorted({obj["category"] for obj in world.entities.values()})
                 scores={cat:self.search.label_similarity({"category":cat},labels) for cat in categories} if self.search is not None else {}
                 receipt["label_similarity"]=scores

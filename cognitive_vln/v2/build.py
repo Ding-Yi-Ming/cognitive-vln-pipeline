@@ -242,6 +242,9 @@ def build(args,cfg):
         semantic=World(meta["scene"],mapping,cfg["sensors"])
         classes=prompt_vocabulary(mapping,traces,frames)
         if not args.no_detector:
+            # Resume replays the whole semantic pass from cached inference.
+            # Keep the range audit aligned with this pass, not earlier attempts.
+            (root/"sam31_range_rejections.jsonl").write_text("",encoding="utf-8")
             keyframes=None if dense else SemanticKeyframes()
             seen_views=set()
             detector=stack.enter_context(open_detector(mapping,root/"detector.log"))
@@ -279,7 +282,10 @@ def build(args,cfg):
                         if excluded:
                             append_jsonl(root/"excluded_detections.jsonl",
                                          {"view":f"{ident}:{view}","detections":excluded})
-                        semantic.detect(active,f"{ident}:{view}",depth,camera,None,source="sam31_rgbd")
+                        range_result=semantic.detect(active,f"{ident}:{view}",depth,camera,None,source="sam31_rgbd")
+                        if range_result["rejected"]:
+                            append_jsonl(root/"sam31_range_rejections.jsonl",
+                                         {"view":f"{ident}:{view}","detections":range_result["rejected"]})
                         detector_refs.append(f"{ident}:{view}")
                         if dense:
                             seen_views.add(signature)
@@ -302,6 +308,9 @@ def build(args,cfg):
                          "policy":"disabled" if args.no_detector else
                          "dense_pose" if dense else "rgbd_semantic_keyframes_v1"}
 
+        range_report=semantic.sam31_range_report()
+        write_json(root/"sam31_range_audit.json",range_report)
+
         detector_owned = (detector_meta is not None and not detector_meta.get("prompt_free")
                           and not mapping.get("detector_expand_observed_cues", False))
         spatial = None
@@ -318,6 +327,7 @@ def build(args,cfg):
         meta={**meta,"instance_fusion_protocol":INSTANCE_FUSION_PROTOCOL,"object_vocabulary_protocol":OBJECT_PROTOCOL,
               "object_vocabulary_revision":VOCABULARY_REVISION,"object_evidence_policy":semantic.object_policy,
               "object_detector":detector_meta,"object_candidate_classes":classes,"semantic_sampling":sampling_report,
+              "sam31_range_filter":range_report,
               "object_prompt_reference_audit":object_prompt_audit(classes),
               "object_prompt_policy":"observed_cues" if mapping.get("detector_expand_observed_cues",False) else "fixed",
               "object_label_source":"sam31_fixed" if detector_owned else "mixed_visual",
@@ -329,7 +339,7 @@ def build(args,cfg):
              "floor_maps":[f.dictionary() for f in floors],"geometry":{"nodes":nodes,"edges":edges,"elevation_connectors":connectors},
              "decision_graph":high,"semantic":{"regions":rooms,"entities":entities,"relations":relations},
              "frames":frames,"semantic_observation_audit":{"detector_refs":detector_refs,"acquired_views":sum(len(f["views"]) for f in frames.values()),"detector_errors":errors,"excluded_detector_categories":dict(excluded_labels),
-             "object_prompt_count":len(meta["object_prompt_classes"]),"semantic_complete":False},"settings":{"cell_m":fusion.cell,"robot_clearance_m":fusion.safety,
+             "object_prompt_count":len(meta["object_prompt_classes"]),"sam31_range_filter":range_report,"semantic_complete":False},"settings":{"cell_m":fusion.cell,"robot_clearance_m":fusion.safety,
                                          "regular_spacing_m":.85,"narrow_spacing_m":.55,"geometry_mode":mode},
              "exploration_audit":validation,"hazard_observations":hazard_observations,
              "geometry_repair_audit":fusion.repair_history}
