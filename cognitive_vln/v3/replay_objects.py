@@ -1,6 +1,7 @@
 """Offline object-only replay on a frozen, reviewed map; using SAM 3.1."""
 import argparse
 from collections import Counter
+from json import dumps
 from contextlib import ExitStack
 from math import dist
 from pathlib import Path
@@ -17,7 +18,9 @@ from ..v2.geometry import Floor
 from ..v2.semantic import previous_base_anchors, LANDMARK_HIERARCHY_PROTOCOL, SPARSE_DECISION_ANCHOR_POLICY
 from ..v2.object_vocabulary import detector_request, sam31_mapping_detections, prompt_vocabulary, VOCABULARY_REVISION, object_category, object_prompt_audit
 from ..pipeline.object_fusion import PROTOCOL, detector_status
-from ..pipeline.spatial_dedup import consolidate_spatial_entities, SAM31_SPATIAL_MERGE_M
+from ..pipeline.spatial_dedup import (
+    consolidate_spatial_entities, SAM31_SPATIAL_MERGE_M, continuous_furniture_replay_match,
+)
 from .annotation import audit_region_connectivity
 from .map import Observations, make_entity, rebuild_semantics, summarize
 from .approach_refine import refine_object_approaches
@@ -45,6 +48,39 @@ def object_stats(entities):
             "note": "Detection counts and confidence are not measured class accuracy."}
 
 
+def _extend_reviewed_furniture(entity, item, eid, observer):
+    """Preserve reviewed identity/label/position while retaining new masks.
+
+    A subsequent approach refinement can use the fuller footprint. Do not
+    overwrite a GPT decision or count replayed copies of the same mask twice.
+    """
+    detections = entity.setdefault("detections", [])
+    def key(obs):
+        # Frame plus the measured mask and label, not confidence (which can
+        # be slightly different during a new inference).
+        v = obs["values"]
+        return (obs["frame"], v.get("category"), dumps(v.get("polygon"), separators=(",", ":")),
+                dumps(v.get("bounds_xyz"), separators=(",", ":")))
+    seen = {key(obs) for obs in detections}
+    for obs in item.get("attributes", []):
+        identity = key(obs)
+        if identity not in seen:
+            detections.append(obs)
+            seen.add(identity)
+    refs = list(dict.fromkeys([*entity.get("evidence_refs", []), *sorted(item.get("views", []))]))
+    entity["evidence_refs"] = refs
+    views = {v["frame"]: v for v in entity.get("views", [])}
+    for ref in refs:
+        if ref not in views and ":" in ref:
+            view = observer.viewpoint(ref, entity["position"])
+            if view:
+                views[ref] = view
+    entity["views"] = list(views.values())
+    entity["instance_observations"] = len({obs["frame"] for obs in detections})
+    entity["merged_entity_ids"] = sorted(set(entity.get("merged_entity_ids", [])) |
+        {"resolution_" + i for i in item.get("merged_entity_ids", [eid])})
+
+
 def replace_objects(data, world, capture, *, reviewer=None):
     """Keep original region geometry and prior GPT-confirmed objects unchanged."""
     nodes, edges = data["geometry"]["nodes"], data["geometry"]["edges"]
@@ -61,11 +97,29 @@ def replace_objects(data, world, capture, *, reviewer=None):
     # to the sparse policy; already-sparse structural anchors stay stable.
     entities = {k: e for k, e in old.items() if e.get("status") in REVIEWED}
     verified = list(entities.values())
+    # Match against the frozen reviewed geometry, not geometry extended by
+    # an earlier replay object. Otherwise a sequence of new observations
+    # could accidentally chain across distinct reviewed furniture.
+    reviewed_furniture = [(ident, entity, {"category": entity["category"],
+                            "detections": list(entity.get("detections", []))})
+                          for ident, entity in entities.items()]
+    reviewed_furniture_links = []
     for eid, item in world.entities.items():
         pos = item["position"]
         if pos is None and world.legacy_fusion:
             continue
         category = item["category"]
+        if not world.legacy_fusion:
+            # Do not reintroduce a duplicate after consolidating a large sofa:
+            # its new median may be >0.5m from the reviewed fragment.
+            matches = [(ident, entity) for ident, entity, prior in reviewed_furniture
+                       if continuous_furniture_replay_match(item, prior, world.object_policy)]
+            if len(matches) == 1:
+                ident, entity = matches[0]
+                _extend_reviewed_furniture(entity, item, eid, observer)
+                reviewed_furniture_links.append({"reviewed_id": ident, "replay_id": eid,
+                                                 "category": category})
+                continue
         if world.legacy_fusion:
             duplicate = any(e["category"] == category and e["position"] is not None
                             and pos is not None and dist(e["position"], pos) < .35 for e in verified)
@@ -92,6 +146,7 @@ def replace_objects(data, world, capture, *, reviewer=None):
             entity["merged_entity_ids"] = ["resolution_" + i for i in item["merged_entity_ids"]]
         entities[ident] = entity
     data["semantic"]["entities"] = entities
+    data["source"]["reviewed_furniture_replay_links"] = reviewed_furniture_links
     # A new replay has a fresh candidate set; do not count the baseline
     # exclusions as exclusions from this run. The frozen map retains its audit.
     data.setdefault("semantic_observation_audit", {}).pop("object_region_binding", None)
