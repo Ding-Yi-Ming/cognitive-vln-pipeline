@@ -33,6 +33,21 @@ def minimal_map():
 
 
 class MapOnlyTests(unittest.TestCase):
+    def test_frozen_entity_rows_isolated_and_extended_copies_nested_data(self):
+        data=minimal_map()
+        entity={"name":"sink","threshold":None,"targets":[],
+                "views":[{"node":"a"}],"status":"confirmed","position":[0.,0.,0.]}
+        data["semantic"]["entities"]["sink"]=entity
+        cfg={"evidence":{}}
+        simple=navigation.Planner(data,[],cfg,policy="map_only")
+        self.assertIsNot(simple.entities["sink"],entity)
+        self.assertIs(simple.entities["sink"]["views"],entity["views"])
+        simple.entities["sink"]["name"]="temporary row label"
+        self.assertEqual(entity["name"],"sink")
+        extended=navigation.Planner(data,[],cfg,policy="extended")
+        extended.entities["sink"]["views"][0]["node"]="other"
+        self.assertEqual(entity["views"][0]["node"],"a")
+
     def test_history_map_gate_is_explicit_and_reference_free(self):
         data = minimal_map()
         self.assertEqual(validate_frozen_map(data, "map_only", True), "historical_single_layer")

@@ -354,6 +354,44 @@ def project_on_path(path, point, *, height_aware=False, min_s=0., max_s=float("i
     return best
 
 
+
+def _prepared_projection(path):
+    """Reuse exact segment geometry for all point projections onto one route.
+
+    Like project_on_path with its default unbounded arc interval, including
+    its horizontal/height-aware rank and first-segment tie breaking.
+    The path is fixed for the lifetime of this closure.
+    """
+    if any(np.asarray(p).dtype != np.float64 or not np.isfinite(p).all() for p in path):
+        return lambda point, **kwargs: project_on_path(path,point,**kwargs)
+    segments = []
+    offset = 0.
+    for a,b in zip(path,path[1:]):
+        ab = vector(a,b)
+        normal = float(ab[0]**2+ab[2]**2)
+        segment = dist(a,b)
+        if normal > .000001:
+            segments.append((a,b,tuple(map(float,a)),tuple(map(float,ab)),normal,segment,offset))
+        offset += segment
+
+    def project(point, *, height_aware=False):
+        px,py,pz = map(float,point)
+        if not all(np.isfinite((px,py,pz))):
+            return project_on_path(path,point,height_aware=height_aware)
+        best = best_rank = None
+        for a,b,(ax,ay,az),(dx,dy,dz),normal,segment,offset in segments:
+            t = min(1.,max(0.,((px-ax)*dx+(pz-az)*dz)/normal))
+            projected = [ax+t*dx,ay+t*dy,az+t*dz]
+            gap = horizontal(projected,point)
+            s = offset+t*segment
+            rank = (dist(projected,point),s) if height_aware else (gap,s)
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best = (gap,s,projected,a,b)
+        return best
+    return project
+
+
 def route_entity_ids(data,path,node_ids,geometry_edges=()):
     """Fast conservative entity shortlist. Cached edge indexes apply only to exact paths."""
     entities=data["semantic"]["entities"];nodes=data["geometry"]["nodes"];edges=data["geometry"]["edges"]
@@ -372,13 +410,15 @@ def route_entity_ids(data,path,node_ids,geometry_edges=()):
             (obj["position"] is None and any(v["node"] in via for v in obj["views"]))]
 
 
-def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None):
+def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None,prepare_projection=False):
     """Recompute events on the exact execution path after smoothing or trimming."""
     if len(path)<2:
         return []
     nodes=data["geometry"]["nodes"]
     entities=data["semantic"]["entities"]
     result=[]
+    project=(_prepared_projection(path) if prepare_projection else
+             lambda point, **kwargs: project_on_path(path,point,**kwargs))
     total=length(path)
     vertical=route_elevation_summary(nodes,data["geometry"]["edges"],geometry_edges,path,flight_edges=flight_edges)
     if vertical:
@@ -389,7 +429,7 @@ def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None):
     member_regions=None
     for n in node_ids:
         row=nodes[n]
-        where=project_on_path(path,row["position"],height_aware=True)
+        where=project(row["position"],height_aware=True)
         if where is None or where[0]>.39:
             continue
         if member_regions and row["regions"] and member_regions!=row["regions"]:
@@ -400,7 +440,7 @@ def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None):
     for pid,portal in data["semantic"].get("portals",{}).items():
         if not set(geometry_edges)&set(portal["geometry_edges"]):
             continue
-        where=project_on_path(path,portal["position"],height_aware=True)
+        where=project(portal["position"],height_aware=True)
         if where and where[0]<=.30 and abs(where[2][1]-portal["position"][1])<=.25:
             result.append({"type":"cross_portal","label":portal["kind"],"portal":pid,
                            "s_m":where[1],"confidence":"verified_geometry_and_visual"})
@@ -417,7 +457,7 @@ def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None):
             continue
         if obj["category"]=="door" and obj.get("threshold"):
             threshold=nodes[obj["threshold"]]["position"]
-            where=project_on_path(path,threshold,height_aware=True)
+            where=project(threshold,height_aware=True)
             if where and where[0]<=.28 and .10<where[1]<total-.07:
                 result.append({"type":"cross_portal","label":obj["name"],"entity":eid,"s_m":where[1],
                                "confidence":"projected_threshold","side":direction(signed_turn(
@@ -426,12 +466,12 @@ def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None):
         if obj["position"] is None:
             viewpoints=[x for x in obj["views"] if x["node"] in node_ids]
             if viewpoints:
-                where=project_on_path(path,nodes[viewpoints[0]["node"]]["position"],height_aware=True)
+                where=project(nodes[viewpoints[0]["node"]]["position"],height_aware=True)
                 if where and where[0]<.4:
                     result.append({"type":"visible_landmark","label":obj["name"],"entity":eid,"s_m":where[1],
                                    "confidence":"view_only"})
             continue
-        where=project_on_path(path,obj["position"])
+        where=project(obj["position"])
         if where is None or where[0]>1.10 or abs(where[2][1]-obj["position"][1])>1.62:
             continue
         end=any(t.get("approach_quality") in {None,"near"} and t["node"] in nodes and horizontal(path[-1],nodes[t["node"]]["position"])<=.30

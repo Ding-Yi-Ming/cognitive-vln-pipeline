@@ -147,7 +147,12 @@ class Planner:
         self.start_snap_m = self.cfg.get("start_snap_m", DEFAULT_START_SNAP_M)
         if not isfinite(self.start_snap_m) or self.start_snap_m < 0:
             raise ValueError("start_snap_m must be a finite nonnegative distance")
-        self.entities=deepcopy(data["semantic"]["entities"])
+        # map_only never writes nested instance evidence; only extended live
+        # perception may mutate it. Avoid copying millions of archived mask /
+        # observation values at every episode, but isolate the row dictionaries.
+        entities=data["semantic"]["entities"]
+        self.entities=({eid:dict(row) for eid,row in entities.items()} if policy=="map_only"
+                       else deepcopy(entities))
         self.data["semantic"]={**data["semantic"],"entities":self.entities}
         self.search_state=None
         self.task_queries=None
@@ -457,7 +462,8 @@ class Planner:
         info = self.place(goal) if goal in self.nodes else {"node": None, "roles": [], "regions": [], "targets": []}
         return {"goal": goal, "kind": kind, "path": path, "edges": geometry_edges, "distance_m": length(path),
                 "direction": direction(angle), "angle_deg": angle, "destination": info,
-                "evidence": route_evidence(self.data,path,via,geometry_edges,flight_edges=self.flight_edges),
+                "evidence": route_evidence(self.data,path,via,geometry_edges,flight_edges=self.flight_edges,
+                                            prepare_projection=self.policy=="map_only"),
                 "onward": self.access(goal) if include_onward and goal in self.nodes else [], "regions": info["regions"],
                 "elevation":route_elevation_summary(self.nodes,self.edges,geometry_edges,path,
                                                     flight_edges=self.flight_edges)}
