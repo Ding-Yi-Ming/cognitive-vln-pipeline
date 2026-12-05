@@ -331,7 +331,8 @@ def route_evidence(data,path,node_ids,geometry_edges=()):
             continue
         # Candidates remain searchable; do not advertise them as ordinary verified
         # route landmarks before semantic support. GPT-reviewed objects retain their role.
-        if (obj.get("detector_evidence",{}).get("tier")=="candidate"
+        if ((obj.get("detector_evidence",{}).get("tier")=="candidate"
+                or obj.get("requires_gpt_confirmation",False))
                 and obj.get("status") not in {"confirmed","corrected","gpt_observed"}):
             continue
         if obj["category"]=="door" and obj.get("threshold"):
@@ -529,6 +530,10 @@ def build_geometry_evidence(auto, review, capture, traces):
             del entities[eid]
             continue
         row.update(status=patch["status"],review_evidence=patch["evidence_refs"])
+        if result["source"].get("targeted_object_review", {}).get("mode") == "native_mask_batches":
+            row["gpt_object_review"] = patch["status"]
+            if patch["status"] == "confirmed":
+                row["requires_gpt_confirmation"] = False
         if patch["status"]!="rejected":
             for key in ("category","aliases","attributes","navigation_role"):
                 if key in patch and not (key=="aliases" and result["source"].get("object_label_source") in {"yoloe_fixed", "sam31_fixed"}):
@@ -647,7 +652,11 @@ def main(argv=None):
         auto=run_global_review(auto,capture,traces,dest/"gpt_region_review",cfg["review"])
     else:
         auto["source"]["region_partition_protocol"]="clearance_watershed_ablation"
-    review=run_review(auto,capture,traces,dest/"gpt_review",cfg)
+    # Prefer the native same-pose RGB used by SAM, not 224px archive images.
+    detector_root = Path(args.map).resolve().parent
+    image_paths = {ref: detector_root/"detector_rgb"/(ref.split(":")[0])/(ref.split(":")[1]+".jpg")
+                   for ref in old.get("semantic_observation_audit", {}).get("detector_refs", [])}
+    review=run_review(auto,capture,traces,dest/"gpt_review",cfg,image_paths=image_paths)
     review_path=dest/"gpt_review"/"review.json"
     write_json(review_path,review)
     if review["scene"]!=old["source"]["scene"]:

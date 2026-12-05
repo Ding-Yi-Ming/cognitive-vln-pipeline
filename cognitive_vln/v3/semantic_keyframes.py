@@ -16,28 +16,42 @@ def depth_profile(depth):
     depth=np.asarray(depth).squeeze()
     if depth.ndim!=2:
         raise ValueError("expected metric depth image")
-    ys=np.linspace(0,depth.shape[0]-1,16).astype(int)
-    xs=np.linspace(0,depth.shape[1]-1,16).astype(int)
+    ys=np.linspace(0,depth.shape[0]-1,32).astype(int)
+    xs=np.linspace(0,depth.shape[1]-1,32).astype(int)
     return depth[np.ix_(ys,xs)].astype(np.float32)
 
 
 def rgb_profile(path):
     with Image.open(path) as image:
-        return np.asarray(image.convert("RGB").resize((16,16),Image.Resampling.BOX),
+        return np.asarray(image.convert("RGB").resize((32,32),Image.Resampling.BOX),
                           dtype=np.float32)/255.
+
+
+def local_change(mask):
+    """Three neighboring changed cells retain a small newly visible landmark."""
+    mask = np.asarray(mask, dtype=np.uint8)
+    if min(mask.shape) < 2:
+        return False
+    return bool(np.any(mask[:-1,:-1] + mask[1:,:-1] + mask[:-1,1:] + mask[1:,1:] >= 3))
 
 
 def similar_observation(a,b):
     depth_a,rgb_a=a;depth_b,rgb_b=b
     va=np.isfinite(depth_a)&(depth_a>.1)
     vb=np.isfinite(depth_b)&(depth_b>.1)
-    if np.mean(va!=vb)>.12: return False
+    if np.mean(va!=vb)>.12 or local_change(va!=vb): return False
     common=va&vb
     if common.any():
         x,y=depth_a[common],depth_b[common]
-        if np.mean(np.abs(x-y)>np.maximum(.35,.15*np.minimum(x,y)))>.20: return False
+        changed = np.zeros(common.shape, dtype=bool)
+        changed[common] = np.abs(x-y)>np.maximum(.35,.15*np.minimum(x,y))
+        if np.mean(changed[common])>.20 or local_change(changed): return False
+        # Keep a view where a coherent surface crosses into the near range.
+        newly_near = common & ((depth_a <= 3.) != (depth_b <= 3.)) & (np.abs(depth_a-depth_b) > .10)
+        if local_change(newly_near): return False
     if rgb_a is not None and rgb_b is not None:
-        if np.mean(np.max(np.abs(rgb_a-rgb_b),axis=-1)>.15)>.20: return False
+        changed = np.max(np.abs(rgb_a-rgb_b),axis=-1)>.15
+        if np.mean(changed)>.20 or local_change(changed): return False
     return True
 
 

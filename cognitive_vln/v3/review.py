@@ -339,9 +339,28 @@ def prepare(data,capture,traces,dest,cfg=None, *, entity_ids=None):
     return context,images
 
 
-def run_review(data, capture, traces, dest, cfg):
+def run_review(data, capture, traces, dest, cfg, *, image_paths=None):
     entity_ids=None
     fixed=data["source"].get("object_label_source") in {"yoloe_fixed","sam31_fixed"}
+    if (data["source"].get("object_label_source") == "sam31_fixed" and
+            data["source"].get("region_partition_protocol") == GLOBAL_REGION_PROTOCOL):
+        from .targeted_object_review import run_targeted_review
+        dest = Path(dest)
+        audit = run_targeted_review(data, capture, cfg, dest, "sam31",
+                                    image_paths=image_paths, apply_updates=False)
+        data["source"]["targeted_object_review"] = {
+            k: audit[k] for k in ("protocol", "backend", "eligible", "selected_count",
+                                  "reviewed_count", "unreviewed_count", "counts", "status", "requests")}
+        data["source"]["targeted_object_review"]["mode"] = "native_mask_batches"
+        write_json(dest/"object-selection.json", {"selected": audit["selected"], "reasons": audit["reasons"]})
+        write_json(dest/"review_request.json", {"input": {
+            "selected_view_refs": audit["presented_refs"],
+            "acquired_view_count": sum(len(f["views"]) for f in data["frames"].values()),
+            "image_manifest": audit["image_manifest"], "native_image_refs": audit["native_image_refs"]}})
+        return {"scene": data["source"]["scene"], "review": "Targeted mask-based detector verification",
+                "region_updates": {}, "new_entities": {}, "relations": [], "revisit_requests": [],
+                "entity_updates": {eid: {k: r[k] for k in ("status", "evidence_refs")}
+                                   for eid, r in audit["updates"].items()}}
     if fixed:
         from .targeted_object_review import review_candidates, settings, PROTOCOL
         backend="sam31" if data["source"]["object_label_source"]=="sam31_fixed" else "yoloe"

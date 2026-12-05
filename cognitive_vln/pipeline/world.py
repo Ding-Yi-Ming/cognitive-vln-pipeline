@@ -5,11 +5,12 @@ from math import dist, floor, isfinite
 from pathlib import Path
 
 import numpy as np
+from scipy.ndimage import label as connected_components
 from PIL import Image, ImageDraw
 
 from ..habitat import camera_points, direction, signed_turn
 from ..io import file_digest, read_json, relpath, write_json
-from .object_fusion import evidence_policy, geometry_match, summarize_observations, supported
+from .object_fusion import LARGE_OBJECTS, evidence_policy, geometry_match, summarize_observations, supported
 
 
 VERSION = 1
@@ -168,6 +169,37 @@ class Grid:
         return grid
 
 
+def _continuous_partial_surface(depth, v, u, support, far, mask_pixels):
+    """A coherent near surface continues across the 3 m boundary.
+
+    Do not rescue isolated near occluders, holes, or small noisy depth patches.
+    """
+    if support.sum() < max(25, .10*mask_pixels) or not far.any():
+        return False
+    near_map = np.zeros(depth.shape, dtype=bool)
+    far_map = np.zeros(depth.shape, dtype=bool)
+    near_map[v[support], u[support]] = True
+    far_map[v[far], u[far]] = True
+    groups, n = connected_components(near_map)
+    if not n:
+        return False
+    counts = np.bincount(groups.ravel())[1:]
+    largest = groups == (int(np.argmax(counts))+1)
+    if largest.sum() < .80*support.sum():
+        return False
+    # Adjacent pixels on the same continuous surface have similar metric Z.
+    contacts = 0
+    for axis in (0, 1):
+        a, b = [slice(None)]*2, [slice(None)]*2
+        a[axis], b[axis] = slice(None, -1), slice(1, None)
+        a, b = tuple(a), tuple(b)
+        with np.errstate(invalid="ignore"):
+            similar = np.abs(depth[a]-depth[b]) <= .20
+        contacts += int(np.count_nonzero(similar & (
+            (largest[a]&far_map[b]) | (far_map[a]&largest[b]))))
+    return contacts >= 3
+
+
 class World:
     def __init__(self, scene, settings, sensor, identity=None, *, legacy_fusion=False):
         self.scene, self.identity = scene, identity
@@ -322,7 +354,7 @@ class World:
 
     def sam31_range_report(self):
         """Counts describe detections, not unique physical instances."""
-        return {"protocol": "sam31_near_range_v1",
+        return {"protocol": "sam31_near_range_v2",
                 "max_range_m": self.object_policy["sam31_max_range_m"],
                 "min_depth_fraction": self.object_policy["min_depth_fraction"],
                 "min_depth_pixels": self.object_policy["min_depth_pixels"],
@@ -347,6 +379,15 @@ class World:
             report["rejected"].append({"category": item["category"], "reason": reason,
                                        **details})
 
+        # Mask-level containment is only a review trigger, not automatic rejection.
+        mirrors = []
+        if filter_range:
+            for row in response["detections"]:
+                if row["category"].lower() != "mirror" or len(row.get("polygon", [])) < 3:
+                    continue
+                mask = Image.new("1", (w, h))
+                ImageDraw.Draw(mask).polygon([(u*(w-1), v*(h-1)) for u,v in row["polygon"]], fill=1)
+                mirrors.append(np.asarray(mask, dtype=bool))
         for item in response["detections"]:
             polygon = item["polygon"]
             if len(polygon) < 3:
@@ -364,6 +405,7 @@ class World:
             median_range = None
             median_near_range = None
             range_details = {}
+            partial_rescue = False
             if filter_range:
                 if not valid.any():
                     reject(item, "no_valid_depth", mask_pixels=len(u), valid_depth_pixels=0)
@@ -399,17 +441,23 @@ class World:
                 # Keep only in-range pixels for 3-D localization. The far part of
                 # the same segmented object remains visible to SAM but cannot pull
                 # the entity center or bounds outside the trusted mapping range.
+                far = np.zeros_like(valid)
+                far[valid_indices] = ~near
                 valid[valid_indices] = near
                 median_near_range = float(np.median(ranges[near]))
                 median = float(np.median(values[valid]))
                 valid &= np.abs(values - median) < max(.25, .17 * median)
                 if (valid.sum() < self.object_policy["min_depth_pixels"]
                         or valid.sum() / max(1, len(u)) < self.object_policy["min_depth_fraction"]):
-                    reject(item, "insufficient_near_depth_support",
-                           depth_supported_pixels=int(valid.sum()),
-                           depth_supported_fraction=float(valid.sum() / max(1, len(u))),
-                           **range_details)
-                    continue
+                    partial_rescue = (item["category"].lower() in LARGE_OBJECTS
+                                      and valid.sum() >= self.object_policy["min_depth_pixels"]
+                                      and _continuous_partial_surface(depth, v, u, valid, far, len(u)))
+                    if not partial_rescue:
+                        reject(item, "insufficient_near_depth_support",
+                               depth_supported_pixels=int(valid.sum()),
+                               depth_supported_fraction=float(valid.sum() / max(1, len(u))),
+                               **range_details)
+                        continue
             if valid.sum() >= 3:
                 # For legacy/unrestricted calls retain the original depth logic.
                 if not filter_range:
@@ -429,18 +477,27 @@ class World:
             self.entity(cat, kind, frame, center, source, item["confidence"],
                         attributes={"polygon":polygon,"depth_supported_pixels":int(valid.sum()),"mask_pixels":len(u),
                                     "confidence":item["confidence"],"center_xyz":center,"bounds_xyz":bounds,
+                                    "from_detection_cap":bool(item.get("from_detection_cap")),
                                     **({"median_range_m":median_range,
                                         "median_near_range_m":median_near_range,
                                         "near_range_pixels":range_details.get("near_range_pixels", 0),
                                         "far_range_pixels":range_details.get("far_range_pixels", 0),
                                         "near_range_fraction":range_details.get("near_range_fraction", 0.),
+                                        "partial_range_rescue":partial_rescue,
                                         "median_mask_range_m":range_details.get("median_mask_range_m")}
                                        if filter_range else {}),
                                     **({} if self.legacy_fusion else {"camera_xyz":camera["position"],
-                                        "raw_category":item.get("raw_category",cat)})},anchor=anchor)
+                                        "raw_category":item.get("raw_category",cat),
+                                        "alternative_categories":item.get("alternative_categories", []),
+                                        "possible_reflection":bool(cat != "mirror" and len(u) and
+                                            any(m[v,u].mean() >= .80 for m in mirrors))})},anchor=anchor)
             report["accepted_categories"].append(cat)
             if filter_range:
                 self.sam31_range_counts["accepted"] += 1
+                if partial_rescue:
+                    self.sam31_range_counts["accepted_partial_range_rescue"] += 1
+                if item.get("from_detection_cap"):
+                    self.sam31_range_counts["accepted_from_detection_cap"] += 1
                 if range_details.get("far_range_pixels", 0) > 0:
                     self.sam31_range_counts["accepted_partial_range"] += 1
         return report

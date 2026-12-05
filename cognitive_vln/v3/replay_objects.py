@@ -15,7 +15,7 @@ from ..v2.coverage import assert_connected_graph
 from ..v2.detector_images import DetectorImages
 from ..v2.geometry import Floor
 from ..v2.semantic import previous_base_anchors, LANDMARK_HIERARCHY_PROTOCOL
-from ..v2.object_vocabulary import detector_request, filter_detections, prompt_vocabulary, VOCABULARY_REVISION, object_category, object_prompt_audit
+from ..v2.object_vocabulary import detector_request, sam31_mapping_detections, prompt_vocabulary, VOCABULARY_REVISION, object_category, object_prompt_audit
 from ..pipeline.object_fusion import PROTOCOL, detector_status
 from ..pipeline.spatial_dedup import consolidate_spatial_entities, SAM31_SPATIAL_MERGE_M
 from .annotation import audit_region_connectivity
@@ -200,10 +200,9 @@ def main(argv=None):
             for view, record in frame["views"].items():
                 sampling["captured_views"] += 1
                 sig = pose_signature(record["camera"])
-                if sig in seen:
+                if frame.get("geometry_reused_from") or (keyframes is None and sig in seen):
                     sampling["duplicate_poses"] += 1
                     continue
-                seen.add(sig)
                 depth = None
                 if keyframes is not None:
                     t = perf_counter()
@@ -230,7 +229,7 @@ def main(argv=None):
                                  low_confidence_excluded=raw.get("low_confidence_excluded", 0),
                                  same_mask_suppressed=len(raw["same_mask_suppressed"]),
                                  max_detections_excluded=len(raw["max_detections_excluded"]))
-                active, removed = filter_detections(raw, classes)
+                active, removed = sam31_mapping_detections(raw, classes)
                 ref = f"{fid}:{view}"
                 image_paths[ref] = image
                 t = perf_counter()
@@ -245,6 +244,8 @@ def main(argv=None):
                 kept.update(range_result["accepted_categories"])
                 excluded.update(str(r["category"]) for r in removed)
                 refs.append(ref)
+                if keyframes is None:
+                    seen.add(sig)
                 if len(refs) % 100 == 0:
                     print(f"Replayed {len(refs)} original mapping views; "
                           f"{sampling['redundant_views']} redundant, {sampling['cache_hits']} cached; "
@@ -292,7 +293,7 @@ def main(argv=None):
         if backend == "sam31":
             data["source"]["object_resolution_replay"]["semantic_sampling"] = {
                 **dict(sampling), "selected_views": len(refs),
-                "policy": "dense_pose" if keyframes is None else "rgbd_semantic_keyframes_v1"}
+                "policy": "dense_pose" if keyframes is None else "rgbd_semantic_keyframes_v2"}
         write_json(output/"map.json", data)
         report = {"before": before, "after": after, "detector": meta,
                   "processed_views": len(refs), "kept_detections": dict(kept),

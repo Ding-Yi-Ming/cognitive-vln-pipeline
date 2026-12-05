@@ -4,7 +4,11 @@ from math import cos, isfinite, radians
 import numpy as np
 
 
-PROTOCOL = "rgbd_geometry_first_label_evidence_v2"
+PROTOCOL = "rgbd_geometry_first_label_evidence_v3"
+LARGE_OBJECTS = frozenset({"bed", "sofa", "television", "cabinet", "counter", "curtain",
+                           "shelf", "bookshelf", "table", "dining table", "coffee table",
+                           "desk", "bathtub", "bench", "fireplace", "piano"})
+
 DEFAULT_POLICY = {
     "min_confidence": .45, "min_independent_views": 2,
     "min_label_share": .70, "min_label_margin": .20,
@@ -65,6 +69,17 @@ def geometry_match(position, bounds, prior_position, prior_bounds, *, same_label
     return None
 
 
+# Closely related detector prompts are ambiguity, not severe conflicts.
+RELATED_LABELS = ({"chair", "armchair"}, {"stool", "bar stool"},
+                  {"table", "coffee table", "dining table", "desk"},
+                  {"shelf", "bookshelf"}, {"runner carpet", "mat"})
+
+
+def severe_conflicts(primary, labels):
+    return sorted(label for label in set(labels) - {primary}
+                  if not any({primary, label} <= family for family in RELATED_LABELS))
+
+
 def summarize_observations(observations, policy):
     """Score labels using depth-weighted evidence, not max single-view confidence.
 
@@ -119,10 +134,19 @@ def summarize_observations(observations, policy):
     if independent < policy["min_independent_views"]: reasons.append("insufficient_independent_views")
     if share < policy["min_label_share"] or margin < policy["min_label_margin"]: reasons.append("label_disagreement")
     if not any(r[5] for r in votes): reasons.append("insufficient_depth_support")
+    observed = {r[2] for r in records}
+    alternatives = {a["category"] for item in observations
+                    for a in item["values"].get("alternative_categories", [])
+                    if isinstance(a, dict) and a.get("category")}
+    conflicts = severe_conflicts(winner, observed | alternatives)
+    reflection = any(item["values"].get("possible_reflection") for item in observations)
+    if conflicts: reasons.append("cross_category_conflict")
+    if reflection: reasons.append("possible_reflection")
     return winner, confidence, {
         "tier": "candidate" if reasons else "reliable", "reasons": reasons,
         "label_weights": {k: round(v, 6) for k,v in scores.items()},
-        "observed_labels": sorted({r[2] for r in records}),
+        "observed_labels": sorted(observed), "alternative_labels": sorted(alternatives),
+        "severe_conflicts": conflicts, "possible_reflection": reflection,
         "label_share": round(share, 6), "label_margin": round(margin, 6),
         "independent_winner_views": independent,
         "max_confidence": max(r[1] for r in records),

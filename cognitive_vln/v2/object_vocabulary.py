@@ -808,3 +808,15 @@ def filter_detections(response, permitted=None, *, preserve_prompt_labels=False)
             kept.append({**row, "category": category, **({"raw_category": raw} if raw != category and not preserve_prompt_labels else {})})
     return {**response, "detections": kept}, excluded
 
+
+
+def sam31_mapping_detections(response, permitted):
+    """Range-check all valid SAM proposals, including the per-image display cap.
+
+    The top-N detector response is useful for live grounding, but must not
+    crowd out a nearby object in offline mapping before its RGB-D range is known.
+    """
+    overflow = response.get("max_detections_excluded", [])
+    raw = {**response, "detections": [*response.get("detections", []),
+           *[{**row, "from_detection_cap": True} for row in overflow]]}
+    return filter_detections(raw, permitted)

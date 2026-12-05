@@ -29,7 +29,7 @@ from .semantic import bind, decision_graph
 from .detector_images import DetectorImages
 from ..pipeline.object_fusion import PROTOCOL as INSTANCE_FUSION_PROTOCOL
 from .object_vocabulary import (OBJECT_PROTOCOL, VOCABULARY_REVISION, prompt_vocabulary, detector_request,
-                                filter_detections, object_prompt_audit)
+                                sam31_mapping_detections, object_prompt_audit)
 
 
 
@@ -237,6 +237,7 @@ def build(args,cfg):
         sampling=Counter()
         detector_seconds=0.
         keyframe_seconds=0.
+        proposal_report=Counter()
         detector_meta=None
         dense=getattr(args,"sam31_all_views",False)
         semantic=World(meta["scene"],mapping,cfg["sensors"])
@@ -277,7 +278,12 @@ def build(args,cfg):
                         request=detector_request(images.path(frame,view,record),detector.meta["weights"],
                                                  classes,imgsz=images.imgsz)
                         response=cached_sam_detection(detector,request,cache,sampling)
-                        active, excluded=filter_detections(response,classes)
+                        active, excluded=sam31_mapping_detections(response,classes)
+                        proposal_report.update(raw_proposals=response.get("raw_proposal_count",0),
+                            invalid_masks=response.get("invalid_masks",0),
+                            low_confidence_excluded=response.get("low_confidence_excluded",0),
+                            same_mask_suppressed=len(response.get("same_mask_suppressed",[])),
+                            max_detections_excluded=len(response.get("max_detections_excluded",[])))
                         excluded_labels.update(str(r.get("category")) for r in excluded)
                         if excluded:
                             append_jsonl(root/"excluded_detections.jsonl",
@@ -306,10 +312,11 @@ def build(args,cfg):
                 raise RuntimeError("No SAM 3.1 evidence was produced; inspect detector.log")
         sampling_report={**dict(sampling),"selected_views":len(detector_refs),
                          "policy":"disabled" if args.no_detector else
-                         "dense_pose" if dense else "rgbd_semantic_keyframes_v1"}
+                         "dense_pose" if dense else "rgbd_semantic_keyframes_v2"}
 
         range_report=semantic.sam31_range_report()
         write_json(root/"sam31_range_audit.json",range_report)
+        write_json(root/"sam31_proposal_audit.json",dict(proposal_report))
 
         detector_owned = (detector_meta is not None and not detector_meta.get("prompt_free")
                           and not mapping.get("detector_expand_observed_cues", False))
@@ -327,7 +334,7 @@ def build(args,cfg):
         meta={**meta,"instance_fusion_protocol":INSTANCE_FUSION_PROTOCOL,"object_vocabulary_protocol":OBJECT_PROTOCOL,
               "object_vocabulary_revision":VOCABULARY_REVISION,"object_evidence_policy":semantic.object_policy,
               "object_detector":detector_meta,"object_candidate_classes":classes,"semantic_sampling":sampling_report,
-              "sam31_range_filter":range_report,
+              "sam31_range_filter":range_report, "sam31_proposal_audit":dict(proposal_report),
               "object_prompt_reference_audit":object_prompt_audit(classes),
               "object_prompt_policy":"observed_cues" if mapping.get("detector_expand_observed_cues",False) else "fixed",
               "object_label_source":"sam31_fixed" if detector_owned else "mixed_visual",
@@ -368,4 +375,3 @@ def main(argv=None):
     parser.add_argument("--sam31-all-views",action="store_true",help="Use historical dense pose sampling")
     args=parser.parse_args(argv)
     build(args,read_json(args.config))
-

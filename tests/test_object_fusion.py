@@ -203,7 +203,8 @@ class InstanceTests(unittest.TestCase):
         self.assertAlmostEqual(row["confidence"],.75)
         self.assertEqual(row["detector_evidence"]["max_confidence"],.95)
         self.assertEqual(row["detector_evidence"]["observed_labels"],["mirror","picture"])
-        self.assertEqual(detector_status(row["detector_evidence"]),"multi_view_detection")
+        self.assertEqual(detector_status(row["detector_evidence"]),"unconfirmed_detection")
+        self.assertEqual(row["detector_evidence"]["severe_conflicts"], ["mirror"])
 
     def test_nested_or_separate_geometry_not_fused_across_classes(self):
         a = self.add("f0","table",.8,[0,1,2],size=1.)

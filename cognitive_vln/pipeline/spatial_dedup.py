@@ -1,25 +1,86 @@
-"""Position-only same-category consolidation for the offline SAM object layer."""
+"""Position and instance-evidence consolidation for the offline object layer."""
 from collections import defaultdict
 from math import isfinite
 
 import numpy as np
 from scipy.spatial import cKDTree
 
-from .object_fusion import summarize_observations
+from .object_fusion import LARGE_OBJECTS, summarize_observations
 
 
 SAM31_SPATIAL_MERGE_M = .40
-SPATIAL_PROTOCOL = "same_category_xyz_connected_components_v1"
+SPATIAL_PROTOCOL = "same_category_xyz_extent_and_covisibility_v2"
+
+
+def _box(value):
+    if value is None:
+        return None
+    box = np.asarray(value, dtype=float)
+    return box if box.shape == (2, 3) and np.isfinite(box).all() and np.all(box[1] >= box[0]) else None
+
+
+def _observations(row):
+    by_frame = defaultdict(list)
+    boxes = []
+    for obs in row.get("attributes", []):
+        v = obs["values"]
+        box = _box(v.get("bounds_xyz"))
+        if box is None:
+            continue
+        boxes.append(box)
+        poly = np.asarray(v.get("polygon", []), dtype=float)
+        if poly.ndim == 2 and poly.shape[1] == 2 and len(poly) >= 3 and np.isfinite(poly).all():
+            by_frame[obs["frame"]].append((box, poly.min(axis=0), poly.max(axis=0)))
+    extent = (np.array([np.quantile(np.array(boxes)[:, 0], .10, axis=0),
+                        np.quantile(np.array(boxes)[:, 1], .90, axis=0)]) if boxes else None)
+    return by_frame, extent
+
+
+def _distinct(a, b):
+    # A single frame can depict two different physical objects. Require both
+    # disjoint image support and distinct 3-D support, not just two SAM masks.
+    for frame in a.keys() & b.keys():
+        for box_a, lo_a, hi_a in a[frame]:
+            for box_b, lo_b, hi_b in b[frame]:
+                if not np.any(np.maximum(lo_a, lo_b) - np.minimum(hi_a, hi_b) > .01):
+                    continue
+                gap = np.linalg.norm(np.maximum(np.maximum(box_a[0]-box_b[1], box_b[0]-box_a[1]), 0.))
+                center_gap = np.linalg.norm(box_a.mean(axis=0)-box_b.mean(axis=0))
+                if gap >= .04 and center_gap >= .15:
+                    return True
+    return False
+
+
+def _extent_match(a, b, center_gap):
+    if a is None or b is None or center_gap > 1.10:
+        return False
+    # Thin TV/curtain surfaces need depth-noise padding; substantial bilateral
+    # overlap prevents simply joining nearby large objects or parallel surfaces.
+    size_a, size_b = a[1]-a[0], b[1]-b[0]
+    if min(np.linalg.norm(size_a), np.linalg.norm(size_b)) < .45:
+        return False
+    if center_gap > .45 + .40*min(np.linalg.norm(size_a), np.linalg.norm(size_b)):
+        return False
+    small_share, large_share = _extent_overlap(a, b)
+    return small_share >= .55 and large_share >= .20
+
+
+def _extent_overlap(a, b):
+    ex_a, ex_b = np.maximum(a[1]-a[0], .08), np.maximum(b[1]-b[0], .08)
+    ma, mb = a.mean(axis=0), b.mean(axis=0)
+    overlap = np.maximum(0., np.minimum(ma+ex_a/2, mb+ex_b/2)-np.maximum(ma-ex_a/2, mb-ex_b/2))
+    inter = np.prod(overlap)
+    va, vb = np.prod(ex_a), np.prod(ex_b)
+    return inter/min(va, vb), inter/max(va, vb)
+
 
 
 def consolidate_spatial_entities(entities, policy, radius_m=SAM31_SPATIAL_MERGE_M):
-    """Merge every same-category pair within radius_m in full XYZ (metres).
+    """Keep the 40 cm rule unless co-visible evidence contradicts it.
 
-    Apply the rule to the existing RGB-D entities before publishing the map.
-    Do not require bounding-box overlap or distinct views: a same-frame
-    duplicate can also be merged. Connected components make the rule transitive
-    and independent of encounter order. Leave different categories and entities
-    without a finite 3-D location alone; no room labels or ground truth are used.
+    Large objects can also merge beyond 40 cm if their robust 3-D extents
+    substantially overlap. Check all members before joining components so a
+    third observation cannot transitively merge known distinct objects.
     """
     if not isfinite(radius_m) or radius_m <= 0:
         raise ValueError("spatial merge radius must be finite and positive")
@@ -32,6 +93,8 @@ def consolidate_spatial_entities(entities, policy, radius_m=SAM31_SPATIAL_MERGE_
             groups[row["category"].strip().lower()].append((eid, point))
 
     clusters = []
+    blocked = []
+    extent_edges = []
     for label, rows in sorted(groups.items()):
         if len(rows) < 2:
             continue
@@ -44,10 +107,45 @@ def consolidate_spatial_entities(entities, policy, radius_m=SAM31_SPATIAL_MERGE_
                 i = parent[i]
             return i
 
-        for i, j in sorted(cKDTree(points).query_pairs(radius_m)):
+        evidence = [_observations(entities[eid]) for eid, _ in rows]
+        members = {i: {i} for i in range(len(rows))}
+        candidates = []
+        extended_components = set()
+        for i, j in cKDTree(points).query_pairs(max(radius_m, 1.10) if label in LARGE_OBJECTS else radius_m):
+            gap = float(np.linalg.norm(points[i]-points[j]))
+            if gap <= radius_m or (label in LARGE_OBJECTS and _extent_match(evidence[i][1], evidence[j][1], gap)):
+                # For larger associations choose actual overlap before center
+                # distance, since partial views shift the estimated center.
+                extended = gap > radius_m
+                score = -_extent_overlap(evidence[i][1], evidence[j][1])[0] if extended else 0.
+                candidates.append((extended, score, gap, i, j))
+        for extended, _, gap, i, j in sorted(candidates):
             a, b = root(i), root(j)
-            if a != b:
-                parent[max(a, b)] = min(a, b)
+            if a == b:
+                continue
+            conflict = next(((x, y) for x in sorted(members[a]) for y in sorted(members[b])
+                             if _distinct(evidence[x][0], evidence[y][0])), None)
+            if conflict is not None:
+                x, y = conflict
+                blocked.append({"category": label, "pair": [rows[i][0], rows[j][0]],
+                                "distinct_evidence": [rows[x][0], rows[y][0]], "distance_m": gap})
+                continue
+            # Extended associations must be coherent across the entire component,
+            # unlike the historical uncontradicted 40 cm connected components.
+            # Prevent a row of adjacent curtains/sofas chaining indefinitely.
+            if (extended or a in extended_components or b in extended_components) and any(
+                np.linalg.norm(points[x]-points[y]) > radius_m and not
+                _extent_match(evidence[x][1], evidence[y][1], np.linalg.norm(points[x]-points[y]))
+                for x in members[a] for y in members[b]):
+                continue
+            if extended:
+                extent_edges.append({"category": label, "pair": [rows[i][0], rows[j][0]], "distance_m": gap})
+            keep, drop = min(a,b), max(a,b)
+            if extended or a in extended_components or b in extended_components:
+                extended_components.discard(drop)
+                extended_components.add(keep)
+            parent[drop] = keep
+            members[keep].update(members.pop(drop))
         components = defaultdict(list)
         for i, (eid, _) in enumerate(rows):
             components[root(i)].append(eid)
@@ -85,4 +183,6 @@ def consolidate_spatial_entities(entities, policy, radius_m=SAM31_SPATIAL_MERGE_
                       "position": merged["position"], "observations": len(merged["attributes"])})
     return {"protocol": SPATIAL_PROTOCOL, "radius_m": radius_m, "before": before,
             "after": len(entities), "removed_entities": before-len(entities),
-            "merged_clusters": len(audit), "clusters": audit}
+            "merged_clusters": len(audit), "clusters": audit,
+            "blocked_distinct_pairs": blocked, "extent_merge_edges": extent_edges,
+            "blocked_distinct_count": len(blocked), "extent_merge_count": len(extent_edges)}

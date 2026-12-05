@@ -76,7 +76,7 @@ def map_scene(argv):
         expanded=cfg["mapping"].get("detector_expand_observed_cues", False)
         label_source=("sam31_fixed" if not args.no_detector and not expanded else "mixed_visual")
         sampling_policy=("disabled" if args.no_detector else
-                         "dense_pose" if args.sam31_all_views else "rgbd_semantic_keyframes_v1")
+                         "dense_pose" if args.sam31_all_views else "rgbd_semantic_keyframes_v2")
         return (source.get("object_vocabulary_protocol")==OBJECT_PROTOCOL
                 and source.get("object_prompt_policy")==("observed_cues" if expanded else "fixed")
                 and source.get("object_label_source")==label_source

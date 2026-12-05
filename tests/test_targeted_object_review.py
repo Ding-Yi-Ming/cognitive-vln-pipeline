@@ -83,6 +83,7 @@ def test_sam_review_risk_list_includes_new_audit_categories():
     assert set(review.RISK_CATEGORIES["sam31"]) == {
         "desk", "bench", "sofa", "bathtub", "stool", "curtain", "mirror",
         "cabinet", "bed", "coffee table", "table", "plant", "toilet",
+        "shelf", "lamp", "television", "fireplace",
     }
     assert set(review.RISK_CATEGORIES["sam31"]) <= set(CORE_OBJECTS)
     rows = {c: obj(c, score=.95) for c in ("bed", "coffee table", "table", "plant", "picture")}
