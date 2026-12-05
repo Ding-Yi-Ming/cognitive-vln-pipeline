@@ -19,6 +19,7 @@ class ElevationEvidence:
     def __init__(self, cell, radius, agent_height):
         self.cell, self.radius, self.agent_height = cell, radius, agent_height
         self.columns = defaultdict(set)
+        self._support_cache = {}
 
     def key(self, p):
         return tuple(np.floor(np.asarray(p)[[0, 2]] / self.cell).astype(int))
@@ -28,8 +29,17 @@ class ElevationEvidence:
         points = points[np.isfinite(points).all(axis=1)]
         voxels = np.column_stack((np.floor(points[:, [0, 2]] / self.cell),
                                   np.rint(points[:, 1] / HEIGHT_QUANTUM_M))).astype(int)
+        dirty=set()
         for x, z, h in np.unique(voxels, axis=0):
-            self.columns[(x, z)].add(h)
+            values=self.columns[(x,z)]
+            if h not in values:
+                values.add(h);dirty.add((x,z))
+        # Support depends only on the column and its four neighbors. A remote
+        # scan cannot invalidate cached queries elsewhere in the building.
+        for x,z in dirty:
+            for q in ((x,z),(x-1,z),(x+1,z),(x,z-1),(x,z+1)):
+                self._support_cache.pop(q,None)
+        return dirty
 
     def obstructed(self, p, ground, tolerance=GROUND_TOLERANCE_M):
         """Positive body returns above a local support surface, not its riser."""
@@ -39,6 +49,10 @@ class ElevationEvidence:
     def supports(self, p, reference):
         """Require a local horizontal patch, not a lone wall or ray endpoint."""
         x, z = self.key(p)
+        cache=self._support_cache.setdefault((x,z),{})
+        reference=float(reference)
+        if reference in cache:
+            return cache[reference]
         candidates = []
         for h in self.columns.get((x, z), ()):
             y = float(h * HEIGHT_QUANTUM_M)
@@ -54,7 +68,12 @@ class ElevationEvidence:
                            for k in self.columns.get(key, ()))
             if (near((x-1,z)) or near((x+1,z))) and (near((x,z-1)) or near((x,z+1))):
                 candidates.append(y)
-        return sorted(candidates, key=lambda y: (abs(y-reference), -y))
+        result=sorted(candidates, key=lambda y: (abs(y-reference), -y))
+        # Bound memory for noisy unquantized references; cached lists are read
+        # only by callers.
+        if len(cache)>=16: cache.clear()
+        cache[reference]=result
+        return result
 
     def step(self, start, target, forbidden):
         """Certify one native horizontal action from measured support.

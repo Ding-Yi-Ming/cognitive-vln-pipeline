@@ -214,12 +214,19 @@ class Habitat:
     def observe(self):
         return self.unpack(self.sim.get_sensor_observations())
 
-    def step(self, action):
+    def step(self, action, *, unpack=True):
         raw = self.sim.step(action)
         pose = self.pose()
         collided = bool(raw.get("collided", False))
         self.steps.append(dict(pose, action=action, collided=collided))
-        return self.unpack(raw)
+        # Preserve native simulator stepping/pose/metrics. Intermediate turns
+        # do not need to copy every image or construct all 8 range clouds.
+        return self.unpack(raw) if unpack else None
+
+    def step_without_observation(self, action):
+        if action not in {"turn_left","turn_right"}:
+            raise ValueError("only intermediate in-place turns may omit unpacking")
+        self.step(action,unpack=False)
 
     def path(self, start, end):
         path = self.hs.ShortestPath()

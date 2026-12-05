@@ -147,6 +147,24 @@ def elevation_passages(fusion, floors, previous=()):
         for h in heights:
             index[int(h)].add(key)
     cache = {}
+    endpoint_support_cache={}
+    def endpoint_can_change(key, y, sign):
+        # A stair action must terminate on a locally supported measured
+        # surface. Reject unsupported wall/furniture-side returns before
+        # running the expensive swept-body test. Keep coarse grids on the
+        # full original path to allow starting-footprint overlap.
+        if fusion.cell>.15:
+            return True
+        ck=(tuple(key),float(y),sign)
+        if ck not in endpoint_support_cache:
+            x,z=(np.asarray(key)+.5)*fusion.cell
+            endpoint_support_cache[ck]=any(
+                sign*(h*HEIGHT_QUANTUM_M-y)>=.074-1e-8 and
+                any(abs(v-h*HEIGHT_QUANTUM_M)<1e-8 for v in
+                    evidence.supports((x,h*HEIGHT_QUANTUM_M,z),h*HEIGHT_QUANTUM_M))
+                for h in evidence.columns.get(tuple(key),()))
+        return endpoint_support_cache[ck]
+
     def possible_cells(y, low, high):
         key=(y,low,high)
         if key not in cache:
@@ -174,7 +192,7 @@ def elevation_passages(fusion, floors, previous=()):
                     first_keys=np.floor(targets[:,[0,2]]/fusion.cell).astype(int)
                     end_keys=np.floor(ends[:,[0,2]]/fusion.cell).astype(int)
                     for a,b,k,k2 in zip(origins,targets,first_keys,end_keys):
-                        if tuple(k) not in first_cells:
+                        if tuple(k) not in first_cells or not endpoint_can_change(k,a[1],sign):
                             continue
                         first=evidence.step(a,b,veto)
                         if first is None or sign*(first[-1][1]-a[1]) < .074:

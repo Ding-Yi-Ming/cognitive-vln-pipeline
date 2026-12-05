@@ -27,6 +27,23 @@ class Fusion:
         self.floors = []
         self.hazards=HazardEvidence(cell,max_depth)
         self.elevation=ElevationEvidence(cell,self.safety,agent_height)
+        # Historical samples remain replayable; update medians only in touched cells.
+        self._median_cache={}
+        self._dirty_layers=set()
+        self._finalized_layers={}
+
+    def invalidate(self, ident):
+        self._dirty_layers.add(ident)
+
+    def invalidate_elevation(self, cells):
+        """A new 3-D return can change support in overlapping height layers."""
+        if not cells: return
+        for ident,layer in self._finalized_layers.items():
+            # Include neighbor columns used by horizontal support tests.
+            lo=layer.origin-1
+            hi=layer.origin+np.asarray(layer.free.shape)+1
+            if any(lo[0]<=x<hi[0] and lo[1]<=z<hi[1] for x,z in cells):
+                self.invalidate(ident)
 
     def floor(self, y):
         # Fixed world-height bands make identities independent of capture/replay order.
@@ -41,13 +58,23 @@ class Fusion:
                "walk_links": set(), "walk_points": {}, "cross_links": set(),
                "missing_ground": MissingGroundEvidence(self.cell,self.max_depth)}
         self.floors.append(row)
+        self.invalidate(ident)
         return row
 
     def cells(self, xyz):
-        return set(map(tuple, np.unique(np.floor(xyz[:, [0, 2]] / self.cell).astype(int), axis=0)))
+        cells=np.floor(xyz[:,[0,2]]/self.cell).astype(np.int64)
+        if not len(cells): return set()
+        lo=cells.min(axis=0); span=cells.max(axis=0)-lo+1
+        # Scalar unique is much cheaper than structured row sorting for rays.
+        # Fall back for unusually large coordinate bounds.
+        if int(span[0])*int(span[1])>=2**63:
+            return set(map(tuple,np.unique(cells,axis=0)))
+        packed=np.unique((cells[:,0]-lo[0])*span[1]+cells[:,1]-lo[1])
+        return set(zip(packed//span[1]+lo[0],packed%span[1]+lo[1]))
 
     def observe(self, depth, camera, foot):
         floor = self.floor(foot[1])
+        self.invalidate(floor["id"])
         depth = np.asarray(depth).squeeze()
         floor["missing_ground"].observe_depth(depth,camera,foot)
         rows, cols = depth.shape
@@ -81,22 +108,26 @@ class Fusion:
         points=points[good]
         if not len(points):
             return
-        self.elevation.observe(points)
+        self.invalidate_elevation(self.elevation.observe(points))
         row=self.floor(foot[1])
+        self.invalidate(row["id"])
         row["missing_ground"].observe_lower(points,origin,foot,MAX_UNVERIFIED_STEP_M)
         body=points[:,1]-foot[1]
         ground_points=points[np.abs(body)<=.105]
-        ground=self.cells(ground_points)
-        by_cell=defaultdict(list)
-        for p in ground_points:
-            key=tuple(np.floor(p[[0,2]]/self.cell).astype(int))
-            by_cell[key].append(float(p[1]))
-        for key, values in by_cell.items():
-            y=float(np.median(values))
-            if int(np.floor(y/LAYER_HEIGHT_M+.5))==row["id"]:
-                row["ground_heights"][key].append(y)
-            else:
-                ground.discard(key)
+        # Sort once in native NumPy, not a Python loop and median per point/cell.
+        ground=set()
+        if len(ground_points):
+            keys=np.floor(ground_points[:,[0,2]]/self.cell).astype(int)
+            ys=ground_points[:,1]
+            order=np.lexsort((ys,keys[:,1],keys[:,0]))
+            keys,ys=keys[order],ys[order]
+            starts=np.r_[0,np.flatnonzero(np.any(keys[1:]!=keys[:-1],axis=1))+1]
+            ends=np.r_[starts[1:],len(keys)]
+            medians=(ys[(starts+ends-1)//2]+ys[(starts+ends)//2])*.5
+            valid=np.floor(medians/LAYER_HEIGHT_M+.5).astype(int)==row["id"]
+            for key,y in zip(map(tuple,keys[starts[valid]]),medians[valid]):
+                ground.add(key)
+                row["ground_heights"][key].append(float(y))
         hit=self.cells(points[(body>.105)&(body<=self.agent_height+.05)])
         lower=self.cells(points[body < -MAX_UNVERIFIED_STEP_M])
         # A nearer supported surface (e.g. a bridge above a lower return) wins.
@@ -139,17 +170,23 @@ class Fusion:
             return
         goal=a+.25*forward/norm
         key=tuple(np.floor(goal[[0,2]]/self.cell).astype(int))
-        self.floor(a[1])["collision"].add(key)
+        row=self.floor(a[1])
+        if key not in row["collision"]:
+            row["collision"].add(key)
+            self.invalidate(row["id"])
 
     def visit(self, position):
         """Actual robot-center observation, never a guessed free-space center."""
         p=np.asarray(position,dtype=float)
         row=self.floor(p[1]); cell=tuple(np.floor(p[[0,2]]/self.cell).astype(int))
-        row["walk"].add(cell)
+        if cell not in row["walk"]:
+            row["walk"].add(cell)
+            self.invalidate(row["id"])
         center=(np.asarray(cell)+.5)*self.cell
         value=(float(np.linalg.norm(p[[0,2]]-center)),tuple(p))
         if cell not in row["walk_points"] or value<row["walk_points"][cell]:
             row["walk_points"][cell]=value
+            self.invalidate(row["id"])
         return row,cell
 
     def motion(self, steps):
@@ -169,20 +206,47 @@ class Fusion:
                 if prior:
                     old, old_key = prior
                     if old is row and old_key != key:
-                        row["walk_links"].add(tuple(sorted((old_key,key))))
+                        link=tuple(sorted((old_key,key)))
+                        if link not in row["walk_links"]:
+                            row["walk_links"].add(link)
+                            self.invalidate(row["id"])
                     elif old is not row:
                         # Only continuous, successful simulator actions can establish
                         # a transition. Episode resets never enter this method.
-                        old["cross_links"].add((old_key,row["id"],key))
-                        row["cross_links"].add((key,old["id"],old_key))
+                        if (old_key,row["id"],key) not in old["cross_links"]:
+                            old["cross_links"].add((old_key,row["id"],key))
+                            row["cross_links"].add((key,old["id"],old_key))
+                            self.invalidate(row["id"])
+                            self.invalidate(old["id"])
                 prior=(row,key)
 
-    def finalize(self):
+    def ground_medians(self, floor):
+        """Exact append-only medians; unchanged cells never rescan history."""
+        cache=self._median_cache.setdefault(floor["id"],{})
+        out={}
+        for key,values in floor["ground_heights"].items():
+            # Internal accumulator only appends; identity also handles restored rows.
+            old=cache.get(key)
+            if old is None or old[0] is not values or old[1]!=len(values):
+                old=(values,len(values),float(np.median(values)))
+                cache[key]=old
+            out[key]=old[2]
+        return out
+
+    def finalize(self, *, incremental=False):
+        # The live map can reuse unaffected layers while maintaining an exact
+        # clearance raster for every dirty layer. Offline callers can force a
+        # full independent pass (also useful for auditing the cache).
         out = []
         for floor in sorted(self.floors, key=lambda row: row["y"]):
+            ident=floor["id"]
+            if incremental and ident not in self._dirty_layers and ident in self._finalized_layers:
+                out.append(self._finalized_layers[ident]);continue
             hazard_keys=self.hazards.keys(floor["id"],floor["walk"])
             votes = set(floor["ray"]) | set(floor["hit"]) | set(floor["floor"]) | floor["walk"] | hazard_keys | set(floor["drop"]) | floor["collision"]
             if not votes:
+                self._finalized_layers.pop(ident,None)
+                self._dirty_layers.discard(ident)
                 continue
             # Large visible no-return patches may extend beyond the finite
             # endpoints. Include their measured image footprint in the raster
@@ -194,33 +258,31 @@ class Fusion:
             size = tuple(cells.max(axis=0) - offset + padding + 1)
             rays, hit, ground = (np.zeros(size, dtype=np.int32) for _ in range(3))
             walk = np.zeros(size, dtype=bool)
-            for key, value in floor["ray"].items():
-                rays[tuple(key - offset)] = value
-            for key, value in floor["hit"].items():
-                hit[tuple(key - offset)] = value
-            for key, value in floor["floor"].items():
-                ground[tuple(key - offset)] = value
-            for key in floor["walk"]:
-                walk[tuple(key - offset)] = True
+            def scatter(mask, values, fill=None):
+                if not values:
+                    return
+                ij=np.asarray(list(values),dtype=int)-offset
+                mask[ij[:,0],ij[:,1]]=list(values.values()) if fill is None else fill
+            for mask,key in ((rays,"ray"),(hit,"hit"),(ground,"floor")):
+                scatter(mask,floor[key])
+            scatter(walk,floor["walk"],True)
             hazard,suspected,hazard_regions=self.hazards.masks(floor["id"],offset,size,walk)
             # Measured drops and failed action targets are ordinary blocked
             # cells for planning. Real support/traversal can contradict a drop.
             blocked=np.zeros(size,dtype=bool)
-            for key in (set(floor["drop"])-set(floor["floor"])) | floor["collision"]:
-                blocked[tuple(np.asarray(key)-offset)]=True
+            scatter(blocked,(set(floor["drop"])-set(floor["floor"])) | floor["collision"],True)
             blocked &= ~walk
             lidar=np.zeros(size,dtype=bool)
-            for key in floor["lidar_hit"]:
-                lidar[tuple(np.asarray(key)-offset)]=True
+            scatter(lidar,floor["lidar_hit"],True)
+            medians=self.ground_medians(floor)
             # Old riser votes from a lower viewpoint may now be the actual
             # tread/landing. Clear only cells with measured support at this
             # layer's observed elevation and no body-height return above it.
             # Explicit hazards, failed actions and deep drops remain vetoes.
-            for key,values in floor["ground_heights"].items():
+            for key,y in medians.items():
                 idx=tuple(np.asarray(key)-offset)
                 if not (hit[idx] or lidar[idx]) or blocked[idx] or hazard[idx] or suspected[idx]:
                     continue
-                y=float(np.median(values))
                 x,z=(np.asarray(key)+.5)*self.cell
                 p=[x,y,z]
                 if any(abs(h-y)<=.05 for h in self.elevation.supports(p,y)):
@@ -230,8 +292,7 @@ class Fusion:
             # Nearest measured support carries the local elevation through short
             # ray-supported gaps, not an arbitrary story-wide plane.
             heights=np.full(size,floor["y"],dtype=float)
-            for key, values in floor["ground_heights"].items():
-                heights[tuple(np.asarray(key)-offset)]=float(np.median(values))
+            scatter(heights,medians)
             for key,value in floor["walk_points"].items():
                 heights[tuple(np.asarray(key)-offset)]=value[1][1]
             measured_support=support & (ground>0)
@@ -283,6 +344,8 @@ class Fusion:
             # raster origins cannot invalidate them.
             f.cross_links=set(floor["cross_links"])
             out.append(f)
+            self._finalized_layers[ident]=f
+            self._dirty_layers.discard(ident)
         return out
 
 

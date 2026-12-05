@@ -4,6 +4,7 @@ No map reference, simulator pathfinder, goal, or unobserved region is an input.
 Observed convergence is not a claim of complete real-world coverage.
 """
 from collections import deque
+from contextlib import nullcontext
 import numpy as np
 from scipy.ndimage import binary_dilation, label
 
@@ -390,7 +391,7 @@ def completion_status(audit,history,traces,mapping_task_budget=None):
             "completion_claim":"local_then_global_sensor_evidence_only"}
 
 
-def assess(floors,start,mapping,*,fusion=None,previous_passages=()):
+def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None):
     """Activate all layers connected to the original start through actual motion."""
     candidates={source.id:candidate_floor(source,mapping["robot_clearance_m"]) for source in floors}
     by_id={source.id:source for source in floors}
@@ -435,7 +436,8 @@ def assess(floors,start,mapping,*,fusion=None,previous_passages=()):
               "unattached_candidate_cells","unattached_observed_components","unattached_visited_cells",
               "visited_cells_recovered_from_clearance","minor_frontier_cells","other_unconfirmed_boundary_cells",
               "enclosed_subwidth_unknown_cells")
-    passages=elevation_passages(fusion,results,previous_passages)
+    with (timed("elevation_passage_search") if timed else nullcontext()):
+        passages=elevation_passages(fusion,results,previous_passages)
     frontiers=[row for a in audits for row in a["actionable_frontiers"]]+passages
     audit={**{k:sum(a[k] for a in audits) for k in additive},
            "geometry_mode":"sensor_connected","true_coverage":None,"reference_used":False,
@@ -453,8 +455,8 @@ class TaskMapMonitor:
     def __init__(self,mapping,history=None,seen=None):
         self.mapping=mapping;self.history=list(history or []);self.seen={tuple(x) for x in (seen or [])}
 
-    def observe(self,floors,start,traces,*,fusion=None,previous_passages=()):
-        _,audit,observed=assess(floors,start,self.mapping,fusion=fusion,previous_passages=previous_passages)
+    def observe(self,floors,start,traces,*,fusion=None,previous_passages=(),timed=None):
+        _,audit,observed=assess(floors,start,self.mapping,fusion=fusion,previous_passages=previous_passages,timed=timed)
         new=observed-self.seen;self.seen.update(observed)
         entry={**audit,"task_ids":[t["episode_id"] for t in traces],
                "new_observed_cells":len(new),"new_free_cells":sum(p[2]=="free" for p in new),

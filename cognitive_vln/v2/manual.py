@@ -1,7 +1,9 @@
 """Collect RGB-D with the GPT mapping Teacher during fixed random tasks."""
 import argparse
 from collections import Counter, deque
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from time import perf_counter
+from hashlib import blake2b
 from pathlib import Path
 from .geometry import LAYER_HEIGHT_M
 from .elevation import walked_transition
@@ -18,6 +20,7 @@ from ..pipeline.teacher import TeacherError
 from .coverage import TaskMapMonitor, validate_task_traces, assess, pose_floor, geometry_completion_reasons, candidate_floor
 from .task_selection import next_random_task
 from .build import load_depth, read_traces
+from .fusion_checkpoint import save_checkpoint, validate_aliases
 from ..habitat import MOVES
 
 import numpy as np
@@ -82,6 +85,63 @@ class Recorder:
         self.detector_views=set()
         self.elevation_options={}
         self.fused_layers=[]
+        self._capture_by_pose={}
+        self.timings=Counter()
+        self.timing_counts=Counter()
+        self._guard_veto={}
+        self._hazard_keys={}
+        self._last_survey_position=None
+        self._checkpoint_hashes={}
+
+    @contextmanager
+    def timed(self,name):
+        start=perf_counter()
+        try:
+            yield
+        finally:
+            self.timings[name]+=perf_counter()-start
+            self.timing_counts[name]+=1
+
+    def timing_report(self):
+        return {k:{"seconds":round(v,3),"calls":self.timing_counts[k]}
+                for k,v in sorted(self.timings.items())}
+
+    def step(self,action):
+        with self.timed("simulator_step_render"):
+            return self.sim.step(action)
+
+    def capture_signature(self,obs):
+        # A reused frame must be the EXACT same pose and sensor evidence. No
+        # spatial approximation, and newly detected obstacles cannot be skipped.
+        h=blake2b(digest_size=16)
+        def array(value):
+            a=np.ascontiguousarray(value)
+            h.update(str((a.shape,a.dtype)).encode()); h.update(a.tobytes())
+        for name,item in panorama(obs).items():
+            h.update(name.encode()); array(item["rgb"]); array(item["depth"])
+        for cloud in obs.get("mapping_clouds",[]):
+            h.update(cloud["source"].encode());array(cloud["origin"]);array(cloud["points"])
+            if "depth" in cloud: array(cloud["depth"])
+        return h.digest()
+
+    def turn(self,obs,task_id,angle,event="turn"):
+        """Keep native actions, integrate only the requested final view."""
+        count=round(abs(angle)/MOVES["turn_left"])
+        allowed=min(count,max(0,self.action_limit()-(len(self.sim.steps)-1)))
+        capture_all=self.cfg["mapping"].get("capture_each_action",False)
+        action="turn_left" if angle>0 else "turn_right"
+        for i in range(allowed):
+            capture=capture_all or i==allowed-1
+            skip=getattr(self.sim,"step_without_observation",None)
+            if not capture and skip is not None:
+                with self.timed("simulator_step_render"):
+                    skip(action)
+                continue
+            obs=self.step(action)
+            if capture:
+                self.integrate(obs)
+                self.save(obs,task_id,event)
+        return obs,allowed==count
 
     def integrate(self, obs):
         pose = self.sim.pose()
@@ -93,11 +153,14 @@ class Recorder:
     def sync_grid(self):
         """Use exactly the same fused geometry for online motion and offline export."""
         free,hit=set(),set()
-        self.fused_layers=self.fusion.finalize()
+        with self.timed("map_finalize"):
+            self.fused_layers=self.fusion.finalize(incremental=True)
+        self._guard_veto.clear()
+        self._hazard_keys.clear()
         for f in self.fused_layers:
             for mask,target in ((f.free,free),(f.blocked,hit)):
-                target.update((int(x+f.origin[0]),f.id,int(z+f.origin[1]))
-                              for x,z in np.argwhere(mask))
+                coords=np.argwhere(mask)+f.origin
+                target.update((int(x),f.id,int(z)) for x,z in coords)
         free-=hit
         # The old ray grid cannot override the fusion's support decision.
         self.grid.traversed.intersection_update(free)
@@ -105,22 +168,47 @@ class Recorder:
         self.fresh=free,hit
 
     def save(self, obs, episode, event):
+        pose_record=self.sim.pose()
+        signature=(episode,tuple(pose_record["position"]),tuple(pose_record["rotation_xyzw"]),
+                   self.capture_signature(obs))
+        # Exact duplicate current/return views carry no new evidence. Reuse only
+        # within this episode and retain all action timestamps in sim.steps.
+        existing=self._capture_by_pose.get(signature)
+        if existing is not None:
+            if self.frames[-1]["id"]!=existing:
+                original=self.frames[int(existing[1:])]
+                ident=f"f{len(self.frames):05}"
+                frame={**original,"id":ident,"event":event,"pose":pose_record,
+                       "geometry_reused_from":existing}
+                # The duplicate has no independent detector evidence.
+                frame.pop("boundary_marks",None)
+                frame.pop("boundary_detector_signatures",None)
+                self.frames.append(frame)
+            else:
+                ident=existing
+            # A forward/collision can change verified links even if sensor
+            # data exactly match a previous visit.
+            if event in {"forward","collision"}: self.sync_grid()
+            return ident
         ident = f"f{len(self.frames):05}"
         folder = self.root / "observations" / ident
         folder.mkdir(parents=True)
         views = {}
         for view, item in panorama(obs).items():
             jpg, depth = folder / f"{view}.jpg", folder / f"{view}.npz"
-            Image.fromarray(item["rgb"]).save(jpg, quality=91)
-            np.savez_compressed(depth, depth=item["depth"])
-            self.fusion.observe(item["depth"],self.sim.camera(view),self.sim.pose()["position"])
+            with self.timed("image_depth_write"):
+                Image.fromarray(item["rgb"]).save(jpg, quality=91)
+                np.savez_compressed(depth, depth=item["depth"])
             camera=self.sim.camera(view)
+            with self.timed("rgbd_fusion"):
+                self.fusion.observe(item["depth"],camera,pose_record["position"])
             views[view] = {"rgb": str(jpg.relative_to(self.root)), "depth": str(depth.relative_to(self.root)),
                            "camera": camera}
             self.remember_view(self.sim.pose()["position"],camera,item["depth"])
         pose=self.sim.pose()["position"]
         self.fusion.visit(pose)
-        ranges=capture_clouds(self.fusion,obs.get("mapping_clouds",[]),folder,self.root,pose)
+        with self.timed("range_fusion_and_write"):
+            ranges=capture_clouds(self.fusion,obs.get("mapping_clouds",[]),folder,self.root,pose)
         frame={"id": ident, "episode_id": episode, "event": event, "pose": self.sim.pose(),
                "views": views,"range_observations":ranges}
         self.frames.append(frame)
@@ -134,7 +222,8 @@ class Recorder:
                     request={"image":str(self.root/item["rgb"]),"imgsz":480}
                     if not self.detector.meta.get("prompt_free", True):
                         request["classes"]=list(HAZARD_CLASSES)
-                    result=self.detector.call(request)
+                    with self.timed("boundary_detector"):
+                        result=self.detector.call(request)
                     self.detector_views.add(sig)
                     frame.setdefault("boundary_detector_signatures",[]).append(list(sig))
                     marks.extend(detector_marks(result,name))
@@ -145,6 +234,7 @@ class Recorder:
             frame["boundary_marks"]=marks[:8]
             replay_detector_marks(self.fusion,frame,load_depth,self.root)
         self.sync_grid()
+        self._capture_by_pose[signature]=ident
         return ident
 
     def action_limit(self, phase=None):
@@ -175,12 +265,15 @@ class Recorder:
         # Actual walked centers override stale visual hypotheses, but never
         # deliberately enter annotated non-walkable cells to test them.
         row=self.fusion.floor(a[1])
-        blocked=(self.fusion.hazards.keys(row["id"],row["walk"]) |
-                 (row["collision"]-row["walk"]) |
-                 (set(row["drop"])-set(row["floor"])-row["walk"]))
-        layer=next((f for f in self.fused_layers if f.id==row["id"]),None)
-        if layer is not None:
-            blocked=blocked|{tuple(p+layer.origin) for p in np.argwhere(layer.support_boundary)}
+        blocked=self._hazard_keys.get(row["id"])
+        if blocked is None:
+            blocked=(self.fusion.hazards.keys(row["id"],row["walk"]) |
+                     (row["collision"]-row["walk"]) |
+                     (set(row["drop"])-set(row["floor"])-row["walk"]))
+            layer=next((f for f in self.fused_layers if f.id==row["id"]),None)
+            if layer is not None:
+                blocked|={tuple(p) for p in np.argwhere(layer.support_boundary)+layer.origin}
+            self._hazard_keys[row["id"]]=blocked
         if not blocked: return False
         swept=clearance(a,b,self.grid.radius_m)
         cells=set(map(tuple,np.floor(np.asarray(swept)[:,[0,2]]/self.fusion.cell).astype(int)))
@@ -192,7 +285,10 @@ class Recorder:
     def elevated_step(self,a,b):
         """Observed steps/ramps may contradict a stale flat-floor obstacle vote."""
         source=self.grid.key(a)[1]
-        forbidden=elevation_forbidden(self.fusion,self.fused_layers,source)
+        forbidden=self._guard_veto.get(source)
+        if forbidden is None:
+            forbidden=elevation_forbidden(self.fusion,self.fused_layers,source)
+            self._guard_veto[source]=forbidden
         path=self.fusion.elevation.step(a,b,forbidden)
         if path is not None:
             return path
@@ -207,17 +303,28 @@ class Recorder:
                     return None
         return path
 
+    def flat_supported(self,a,b):
+        """Fast path only for live, already observed same-height ground."""
+        layer=next((f for f in self.fused_layers if f.id==self.grid.key(a)[1]),None)
+        if layer is None or self.grid.key(a)[1]!=self.grid.key(b)[1]:
+            return False
+        for p in np.linspace(a,b,4):
+            key=layer.index(p)
+            if not layer.contains(key,layer.free) or abs(layer.xyz(key)[1]-a[1])>.075:
+                return False
+        return True
+
     def forward_guard(self,a,b):
-        # The ordinary planar guard remains unchanged on flat ground. An
-        # elevation exception requires measured full-width support; water,
-        # glass and actual failed motion targets are never bypassed.
+        # Do not run full swept 3-D tread search for every ordinary flat step.
+        hazard=self.hazard_guard(a,b)
+        planar=not hazard and safe(self.grid,*self.fresh,a,b)
+        if planar and self.flat_supported(a,b):
+            return None
+        # Real stairs can resolve stale planar/drop votes, but no measured
+        # hazards, collisions or missing support are bypassed by this fallback.
         if self.elevated_step(a,b) is not None:
             return None
-        if self.hazard_guard(a,b):
-            return "hazard_guard"
-        if not safe(self.grid,*self.fresh,a,b):
-            return "depth_guard"
-        return None
+        return "hazard_guard" if hazard else None if planar else "depth_guard"
 
     def options(self):
         point = self.sim.pose()["position"]
@@ -229,7 +336,8 @@ class Recorder:
             limit = 0
             for step in range(1, 11):
                 target = (point + heading * (.25 * step)).tolist()
-                if step==1:
+                if step==1 and not (self.flat_supported(point,target) and
+                    not self.hazard_guard(point,target) and safe(self.grid,*self.fresh,point,target)):
                     transition=self.elevated_step(point,target)
                     if transition is not None:
                         endpoint=transition[-1].tolist()
@@ -305,8 +413,9 @@ class Recorder:
                 "current_frontier_distance_cells":frontier_cost.get(start),"candidates":rows}
 
     def coverage(self,start,monitor,traces):
-        audit=monitor.observe(self.fusion.finalize(),start,traces,fusion=self.fusion,
-                              previous_passages=self.frontier_history.records.values())
+        with self.timed("global_coverage_audit"):
+            audit=monitor.observe(self.fused_layers,start,traces,fusion=self.fusion,
+                                  previous_passages=self.frontier_history.records.values(),timed=self.timed)
         audit.update(self.frontier_history.summary(audit["actionable_frontiers"]))
         return audit
 
@@ -389,6 +498,7 @@ class Recorder:
                 and not self.scans[(self.grid.key(p),(yaw+a)%360)]]
 
     def begin_task(self):
+        self._capture_by_pose.clear()
         self.phase="TASK"
         self.post_scope="local_region"
         self.task_boundary=None
@@ -397,6 +507,7 @@ class Recorder:
         # Check the start before any translation, and every subsequent position.
         self.survey_distance=self.cfg["mapping"].get("route_survey",{}).get("interval_m",.25)
         self.survey_turns=0
+        self._last_survey_position=None
 
     def survey_plan(self, phase=None):
         settings=self.cfg["mapping"].get("route_survey",{})
@@ -424,7 +535,10 @@ class Recorder:
         return bool(self.survey_plan())
 
     def survey_due(self):
-        return self.phase=="TASK" and bool(self.survey_plan())
+        if self.phase!="TASK":
+            return False
+        interval=self.cfg["mapping"].get("route_survey",{}).get("interval_m",.75)
+        return (self._last_survey_position is None or self.survey_distance>=interval-1e-6) and bool(self.survey_plan())
 
     def check_route_station(self, obs, task_id, reason):
         """Fuse current evidence, inspect unseen directions before leaving a pose.
@@ -440,8 +554,12 @@ class Recorder:
         if not self.frames or self.frames[-1]["episode_id"]!=task_id or self.frames[-1]["pose"]!=self.sim.pose():
             self.save(obs,task_id,"route_station")
         survey=None
-        if self.survey_due():
-            obs,survey=self.survey(obs,task_id,reason)
+        interval=self.cfg["mapping"].get("route_survey",{}).get("interval_m",.75)
+        if self._last_survey_position is None or self.survey_distance>=interval-1e-6:
+            if self.survey_due():
+                obs,survey=self.survey(obs,task_id,reason)
+            self._last_survey_position=self.sim.pose()["position"]
+            self.survey_distance=0.
         pose=self.sim.pose()
         heading=yaw_from_forward(self.sim.forward())
         residual=[]
@@ -464,7 +582,6 @@ class Recorder:
             "captured_views":list(panorama(obs)),"valid_depth_views":valid_views,
             "residual_unknown_directions":residual,"remaining_survey_yaws":[r["yaw"] for r in remaining],
             "status":"more_views_available" if remaining else "unresolved_evidence" if residual or len(valid_views)<len(panorama(obs)) else "no_sampled_visible_gap"})
-        self.survey_distance=0.
         return obs,survey
 
     def survey(self, obs, task_id, reason, frontier_position=None):
@@ -484,15 +601,11 @@ class Recorder:
             target=plan[0];yaw=target["yaw"];n=abs(yaw)//15
             label=f"yaw_{yaw:+d}"
             self.attempted_views.add((self.grid.key(pose["position"]),int(round((heading+yaw)/15))%24))
-            for i in range(n):
-                obs=self.sim.step("turn_left" if yaw>0 else "turn_right")
-                self.integrate(obs)
-                frame=self.save(obs,task_id,"survey_"+(label if i==n-1 else "turn"))
-                if i==n-1: frames[label]=frame
-            for i in range(n):
-                obs=self.sim.step("turn_right" if yaw>0 else "turn_left")
-                self.integrate(obs)
-                self.save(obs,task_id,"survey_return" if i==n-1 else "survey_turn")
+            obs,done=self.turn(obs,task_id,yaw,"survey_"+label)
+            if not done: break
+            frames[label]=self.frames[-1]["id"]
+            obs,done=self.turn(obs,task_id,-yaw,"survey_return")
+            if not done: break
             self.survey_turns+=2*n
             targets.append(target)
         self.survey_distance=0.
@@ -548,12 +661,9 @@ class Recorder:
             # Start and destination headings both count for explicit looks;
             # prohibit immediate left/right ping-pong without a new viewpoint.
             self.scans[(self.grid.key(start),round(yaw_from_forward(forward)/15)*15%360)]+=1
-        for _ in range(round(abs(turn) / MOVES["turn_left"])):
-            if len(self.sim.steps)-1>=self.action_limit():
-                return obs,{"moves":0,"failure":"action_budget","start":start,"end":self.sim.pose()["position"]}
-            obs = self.sim.step("turn_left" if turn > 0 else "turn_right")
-            self.integrate(obs)
-            self.save(obs,task_id,"turn")
+        obs,done=self.turn(obs,task_id,turn)
+        if not done:
+            return obs,{"moves":0,"failure":"action_budget","start":start,"end":self.sim.pose()["position"]}
         self.integrate(obs)
         if count==0:
             self.scans[(self.grid.key(start),round(yaw_from_forward(self.sim.forward())/15)*15%360)]+=1
@@ -566,10 +676,11 @@ class Recorder:
                 break
             before = self.sim.pose()["position"]
             target = (before + self.sim.forward() * .25).tolist()
-            failure=self.forward_guard(before,target)
+            with self.timed("forward_guard"):
+                failure=self.forward_guard(before,target)
             if failure:
                 break
-            obs = self.sim.step("move_forward")
+            obs = self.step("move_forward")
             after = self.sim.pose()["position"]
             self.fusion.motion(self.sim.steps[-2:])
             self.survey_distance+=float(np.linalg.norm(np.subtract(after,before)))
@@ -590,43 +701,74 @@ class Recorder:
 
 
     def navigate_to(self, target, task_id, obs):
-        """Execute a whole waypoint route without another teacher call.
+        """Reuse a world-coordinate route; every native step has a live guard.
 
-        Rebuild the sensor-supported route after each actual displacement.
-        Turns, forward guards, evidence capture and on-route surveys reuse the
-        existing Recorder; no reference map or simulator pathfinder is queried.
+        Replan only when a route is invalidated, tracking is lost, or final
+        arrival needs confirmation. No reference map or simulator pathfinder.
         """
         start=self.sim.pose()["position"]
         begin=len(self.sim.steps)-1
         goal=np.asarray(target["position"])
         moves=0; replans=0; survey_begin=len(self.survey_history); failures=0; seen=set()
         route_positions=deque(maxlen=64)
-        failure=None; arrived=False
+        failure=None; arrived=False; path=None; cursor=0
         while True:
             obs,_=self.check_route_station(obs,task_id,"waypoint_route")
             current=np.asarray(self.sim.pose()["position"])
-            layers=[candidate_floor(f,self.cfg["mapping"]["robot_clearance_m"])[0]
-                    for f in self.fusion.finalize()]
-            dest=next((f for f in layers if f.id==target["floor_id"]),None)
-            at=pose_floor(layers,current)
-            if (dest is None or not dest.contains(dest.index(goal)) or
-                abs(dest.xyz(dest.index(goal))[1]-goal[1])>.24):
-                failure="route_unreachable";break
-            key=(dest.id,dest.index(goal))
-            costs,parents=known_routes(layers,current,key)
-            if key not in costs:
-                failure="route_unreachable";break
-            if (at is not None and at.id==dest.id and costs[key]<=.26 and
-                np.linalg.norm((current-goal)[[0,2]])<=.22 and abs(current[1]-goal[1])<=.24):
-                arrived=True;break
+            # The latest capture has already synchronized the entire live
+            # safety raster. Never finalize again just to read the same map.
+            near_goal=(np.linalg.norm((current-goal)[[0,2]])<=.22 and abs(current[1]-goal[1])<=.24)
+            if path is not None:
+                # Raster origins can grow while mapping, so validate world
+                # points against the latest layer, not stale array indices.
+                by_id={f.id:f for f in self.fused_layers}
+                blocked={f.id:f.blocked for f in self.fused_layers}
+                for fid,q in path[cursor:]:
+                    floor=by_id.get(fid)
+                    if floor is None:
+                        path=None;break
+                    ij=floor.index(q)
+                    if (not (floor.contains(ij) or floor.contains(ij,floor.walk))
+                        or floor.contains(ij,blocked[fid])
+                        or abs(floor.xyz(ij)[1]-q[1])>.075):
+                        path=None;break
+            if path is None or near_goal:
+                with self.timed("route_replan"):
+                    layers=[candidate_floor(f,self.cfg["mapping"]["robot_clearance_m"])[0]
+                            for f in self.fused_layers]
+                    dest=next((f for f in layers if f.id==target["floor_id"]),None)
+                    at=pose_floor(layers,current)
+                    if (dest is None or not dest.contains(dest.index(goal)) or
+                        abs(dest.xyz(dest.index(goal))[1]-goal[1])>.24):
+                        failure="route_unreachable";break
+                    key=(dest.id,dest.index(goal))
+                    costs,parents=known_routes(layers,current,key)
+                    if key not in costs:
+                        failure="route_unreachable";break
+                    if at is not None and at.id==dest.id and costs[key]<=.26 and near_goal:
+                        arrived=True;break
+                    path=route_points(layers,parents,key);cursor=0;replans+=1
             if len(self.sim.steps)-1>=self.action_limit():
                 failure="action_budget";break
-            path=route_points(layers,parents,key);replans+=1
+            # Progress only along the short route prefix; do not shortcut a
+            # corner or jump to a later overlapping corridor/floor.
+            nearby=range(cursor,min(len(path),cursor+9))
+            nearest=min(nearby,key=lambda i:dist(current,path[i][1]))
+            if dist(current,path[nearest][1])>.32:
+                path=None;failures+=1
+                if failures>=3: failure="route_tracking_lost";break
+                continue
+            cursor=nearest
+            first=cursor if dist(current,path[cursor][1])>.06 else cursor+1
+            remaining=[(path[cursor][0],current.tolist())]+path[first:]
             def permitted(a,b):
                 return self.forward_guard(a,b) is None
-            angle=next_route_angle(current,self.sim.forward(),path,permitted)
+            with self.timed("route_tracking"):
+                angle=next_route_angle(current,self.sim.forward(),remaining,permitted)
             if angle is None:
-                failure="route_blocked";break
+                path=None;failures+=1
+                if failures>=3: failure="route_blocked";break
+                continue
             signature=(tuple(np.round(current,2)),round(float(yaw_from_forward(self.sim.forward())),1),angle)
             route_positions.append(list(current))
             if signature in seen or len(return_indices(list(route_positions)))>=3:
@@ -635,12 +777,8 @@ class Recorder:
             obs,segment=self.execute(angle,1,task_id,obs)
             moves+=segment["moves"]
             if segment["failure"]:
-                failures+=1
-                if segment["failure"]=="action_budget":
-                    failure="action_budget";break
-                # A new collision/observation may alter the graph. Try an
-                # alternate route, not the same guarded step indefinitely.
-                if failures>=3:
+                failures+=1;path=None
+                if segment["failure"]=="action_budget" or failures>=3:
                     failure=segment["failure"];break
             else:
                 failures=0
@@ -726,6 +864,7 @@ def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=()):
 def restore(rec):
     rec.frames=read_json(rec.root/"frames.json")
     rec.traces=read_traces(rec.root/"teacher_trajectories.jsonl")
+    validate_aliases(rec.frames)
     if (rec.root/"frontier_history.json").exists():
         rec.frontier_history=FrontierHistory(read_json(rec.root/"frontier_history.json"),
             max_no_gain_attempts=rec.cfg["mapping"].get("frontier",{}).get("max_no_gain_attempts",3))
@@ -735,10 +874,12 @@ def restore(rec):
         rec.fusion.visit(pose)
         for item in frame["views"].values():
             depth=load_depth(relpath(rec.root,item["depth"]))
-            rec.fusion.observe(depth,item["camera"],pose)
+            if not frame.get("geometry_reused_from"):
+                rec.fusion.observe(depth,item["camera"],pose)
             rec.remember_view(pose,item["camera"],depth)
-        replay_clouds(rec.fusion,frame,rec.root)
-        replay_detector_marks(rec.fusion,frame,load_depth,rec.root)
+        if not frame.get("geometry_reused_from"):
+            replay_clouds(rec.fusion,frame,rec.root)
+            replay_detector_marks(rec.fusion,frame,load_depth,rec.root)
         rec.detector_views.update(tuple(sig) for sig in frame.get("boundary_detector_signatures",[]))
     indexed={frame["id"]:frame for frame in rec.frames}
     for t in rec.traces:
@@ -841,6 +982,12 @@ def collect(args, cfg):
                 write_json(root/"exploration_seen.json",sorted(monitor.seen))
                 write_json(root/"frontier_history.json",rec.frontier_history.state())
                 write_json(root/"hazard_observations.json",rec.fusion.hazards.report())
+                with rec.timed("fusion_checkpoint"):
+                    try:
+                        save_checkpoint(root,cfg,asset_identity,rec.frames,rec.fusion,rec._checkpoint_hashes)
+                    except (OSError,ValueError,TypeError) as error:
+                        print(f"Fusion checkpoint unavailable; export will replay evidence: {error}",flush=True)
+                write_json(root/"mapping_timings.json",rec.timing_report())
                 write_json(root/"mapping_task_selection.json",selection)
                 write_json(root/"capture.json",{"scene":cfg["scene"],"scene_identity":asset_identity,
                     "teacher":"GPT mapping Teacher",
@@ -904,9 +1051,10 @@ def collect(args, cfg):
                         options=rec.options()
                         if exhausted: options={}
                         live_audit=None; local_frontiers=[]
-                        floors=rec.fusion.finalize()
-                        connected,live_audit,live_evidence=assess(floors,initial,mapping,fusion=rec.fusion,
-                            previous_passages=rec.frontier_history.records.values())
+                        floors=rec.fused_layers
+                        with rec.timed("global_coverage_audit"):
+                            connected,live_audit,live_evidence=assess(floors,initial,mapping,fusion=rec.fusion,
+                                previous_passages=rec.frontier_history.records.values(),timed=rec.timed)
                         current=sim.pose()["position"]
                         loop_event=loop_guard.observe(current,yaw_from_forward(sim.forward()),live_evidence)
                         if loop_event is not None:
@@ -917,7 +1065,8 @@ def collect(args, cfg):
                         current_attached=at is not None and abs(at.xyz(at.index(current))[1]-current[1])<=.24
                         current_layers=connected
                         if not current_attached:
-                            current_layers,local_audit,_=assess(floors,current,mapping,fusion=rec.fusion)
+                            with rec.timed("global_coverage_audit"):
+                                current_layers,local_audit,_=assess(floors,current,mapping,fusion=rec.fusion,timed=rec.timed)
                             # Retain the original connected area's unresolved targets
                             # as well as those available from this disconnected reset.
                             local_frontiers=local_frontiers+[r for r in local_audit["actionable_frontiers"]
@@ -927,7 +1076,8 @@ def collect(args, cfg):
                         tracked=rec.frontier_catalog(local_frontiers)
                         suspended=[f for f in tracked if f.get("exploration_suspended")]
                         catalog=[f for f in tracked if not f.get("exploration_suspended")]
-                        graph=known_routes(current_layers,current) if not exhausted else ({},{})
+                        with rec.timed("route_catalog"):
+                            graph=known_routes(current_layers,current) if not exhausted else ({},{})
                         # A previously unwalked spot on already connected
                         # ground is not a new stair/frontier.
                         for row in rec.elevation_options.values():
@@ -1064,7 +1214,8 @@ def collect(args, cfg):
                                 if count_global: global_gpt_requests+=1
                                 loop_review_called=review
                                 try:
-                                    raw=teacher.json_request(MAPPING_PROMPT,request,images)
+                                    with rec.timed("gpt"):
+                                        raw=teacher.json_request(MAPPING_PROMPT,request,images)
                                 except TeacherError:
                                     if not review: raise
                                     raw=blocked_choice(request,"GPT loop recovery unavailable; stop without claiming completion.")
@@ -1085,7 +1236,8 @@ def collect(args, cfg):
                                 else:
                                     correction={**request,"validation_feedback":str(exc),"previous_invalid_response":raw}
                                     if count_global: global_gpt_requests+=1
-                                    corrected=teacher.json_request(MAPPING_PROMPT,correction,images)
+                                    with rec.timed("gpt"):
+                                        corrected=teacher.json_request(MAPPING_PROMPT,correction,images)
                                     try:
                                         choice=validate_action(corrected,request)
                                     except ValueError:
@@ -1142,7 +1294,11 @@ def collect(args, cfg):
                             note["motion"]={"moves":0,"survey":pending_survey}
                         elif choice.get("navigate_to"):
                             target=next(t for t in waypoints if t["id"]==choice["navigate_to"])
+                            route_start=perf_counter()
                             obs,motion=rec.navigate_to(target,ident,obs)
+                            motion["seconds"]=round(perf_counter()-route_start,3)
+                            print(f"Waypoint {target['id']}: {motion['moves']} moves, {motion['actions']} actions, "
+                                  f"{motion['replans']} replans, {motion['seconds']:.2f}s",flush=True)
                             note["motion"]=motion
                             if motion["surveys"]: pending_survey=motion["surveys"][-1]
                         else:

@@ -178,6 +178,7 @@ def apply_marks(fusion,frames,decision,load_depth,root):
         layer=fusion.floor(foot[1])["id"]
         fusion.hazards.observe(layer,foot,load_depth(relpath(root,item["depth"])),
                                item["camera"],f'{actual["id"]}:{actual_view}',mark)
+        fusion.invalidate(layer)
 
 
 def detector_marks(response,view,min_confidence=.55):
