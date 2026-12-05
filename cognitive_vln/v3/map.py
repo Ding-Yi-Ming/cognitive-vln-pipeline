@@ -21,6 +21,7 @@ from .annotation import (partition_regions, geometry_review_scopes, approach_fac
 from ..v2.coverage import assert_connected_graph, pose_floor
 from ..v2.navigation import line_checked
 from .review import run_review, representative_refs, validate_detector_owned_objects
+from .portal_review import bind_structural_portals
 from .object_regions import bind_object_regions
 from .approach_refine import refine_object_approaches
 
@@ -395,6 +396,13 @@ def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None):
                            "region":row["regions"][0],"s_m":where[1],"confidence":"map_inferred"})
         if row["regions"]:
             member_regions=row["regions"]
+    for pid,portal in data["semantic"].get("portals",{}).items():
+        if not set(geometry_edges)&set(portal["geometry_edges"]):
+            continue
+        where=project_on_path(path,portal["position"],height_aware=True)
+        if where and where[0]<=.30 and abs(where[2][1]-portal["position"][1])<=.25:
+            result.append({"type":"cross_portal","label":portal["kind"],"portal":pid,
+                           "s_m":where[1],"confidence":"verified_geometry_and_visual"})
     for eid in route_entity_ids(data,path,node_ids,geometry_edges):
         obj=entities[eid]
         if obj.get("requires_instance_review") or obj.get("status") in {"rejected","uncertain"}:
@@ -446,7 +454,7 @@ def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None):
     selected={}
     for event in sorted(result,key=lambda r:r["s_m"]):
         event["s_m"]=round(float(np.clip(event["s_m"],0,total)),4)
-        key=(event["type"],event.get("entity",event.get("region",event["label"])),round(event["s_m"]*3) if event["type"]=="turn" else None)
+        key=(event["type"],event.get("entity",event.get("portal",event.get("region",event["label"]))),round(event["s_m"]*3) if event["type"]=="turn" else None)
         selected.setdefault(key,event)
     return list(selected.values())
 
@@ -467,6 +475,7 @@ def rebuild_semantics(result, floors, *, retained_base_anchors=(), require_objec
         for n in {t["node"] for t in obj["targets"]}|{v["node"] for v in obj["views"]}:
             if n in nodes: nodes[n]["entities"].append(eid)
     result["semantic"]["relations"]=bind_automatic_relations(nodes,edges,entities,regions)
+    portal_anchors=bind_structural_portals(result)
     refresh_dimensions(nodes,edges,entities)
     # Freeze short-edge evidence before assembling high-level routes. Runtime
     # reprojects onto an altered/smoothed path rather than reusing stale directions.
@@ -487,8 +496,8 @@ def rebuild_semantics(result, floors, *, retained_base_anchors=(), require_objec
         return events
     result["decision_graph"]=decision_graph(nodes,edges,entities,high_events,
         region_anchors={rid:r["anchors"] for rid,r in regions.items()} if layered else None,
-        mandatory_region_anchors=[n for r in regions.values() for n in r["anchors"]]
-        if result["source"].get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL else (),
+        mandatory_region_anchors=portal_anchors+([n for r in regions.values() for n in r["anchors"]]
+        if result["source"].get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL else []),
         core_landmarks=fixed, retained_base_anchors=retained_base_anchors)
     return result
 
@@ -691,7 +700,8 @@ def summarize(data):
             **({"region_groups":[{"id":k,"label":v["label"],"children":v["children"],
                                  "navigable_nodes":len(v["nodes"])} for k,v in data["semantic"]["region_groups"].items()]}
                if "region_groups" in data["semantic"] else {}),
-            "portal_connections":sum(len(obj["connections"])==2 for obj in objects.values()),
+            "portal_connections":sum(len(obj["connections"])==2 for obj in objects.values())+len(data["semantic"].get("portals",{})),
+            "structural_portals":len(data["semantic"].get("portals",{})),
             "relations_by_type":{t:sum(r["type"]==t for r in data["semantic"]["relations"].values())
                                  for t in sorted({r["type"] for r in data["semantic"]["relations"].values()})}}
 
@@ -772,3 +782,4 @@ def main(argv=None):
     write_json(dest/"approach_revisit_requests.json",result.get("approach_revisit_requests",[]))
     write_json(dest/"map.json",result)
     write_json(dest/"construction.json",summarize(result))
+

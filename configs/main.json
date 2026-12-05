@@ -166,6 +166,12 @@
   },
   "targeted_object_review": {
     "max_calls": 12,
+    "navigation_focused": true,
+    "instance_calls": 4,
+    "label_calls": 3,
+    "boundary_calls": 2,
+    "ownership_calls": 2,
+    "portal_calls": 1,
     "batch_size": 12,
     "views_per_entity": 2,
     "min_candidate_confidence": 0.5,
@@ -194,3 +200,4 @@
     "instance_merge_m": 0.15
   }
 }
+

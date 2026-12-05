@@ -10,11 +10,11 @@ import json
 import numpy as np
 from scipy.spatial import cKDTree
 
-from .region_footprints import build_region_footprints, PROTOCOL as FOOTPRINT_PROTOCOL
+from .region_footprints import build_region_footprints, observed_surface_sides, PROTOCOL as FOOTPRINT_PROTOCOL
 
 
 PROTOCOL = "object_position_region_cells_v5"
-FALLBACK_PROTOCOL = "gpt_residual_object_region_v1"
+FALLBACK_PROTOCOL = "gpt_residual_object_region_v2"
 MAX_NEARBY_M = 1.2
 BOUNDARY_MARGIN_M = .15
 MAX_OBJECT_HEIGHT_M = 3.0
@@ -56,14 +56,17 @@ class ObjectRegionIndex:
             heights = np.where(np.isfinite(heights), heights, floor.y)
             self.entries.append((rid, floor, cells, {c: i for i, c in enumerate(cells)},
                                  xy, heights, cKDTree(xy)))
-            if region.get("physical_footprint_protocol") in {FOOTPRINT_PROTOCOL, "gpt_region_physical_footprints_v1"}:
+            if region.get("physical_footprint_protocol") in {FOOTPRINT_PROTOCOL, "gpt_region_physical_footprints_v1", "gpt_region_physical_footprints_v2"}:
                 self.physical[rid]=({tuple(map(int,c)) for c in region.get("physical_cells",[])},
                                     {tuple(map(int,c)) for c in region.get("physical_boundary_cells",[])})
                 owned,boundary=self.physical[rid]
                 self.floor_claimed[floor.id].update(owned|boundary)
             owned,boundary=self.physical.get(rid,(set(),set()))
+            # Local candidates already encode the occupied cell and current
+            # contenders. Avoid invalidating a valid individual verdict just
+            # because a different object changes a distant physical seam.
             self.partition_signatures[rid]=sha256(json.dumps(
-                [floor_signatures[floor.id],rid,cells,sorted(owned),sorted(boundary)],
+                [floor_signatures[floor.id],rid,cells],
                 sort_keys=True).encode()).hexdigest()
 
     def locate(self, position):
@@ -205,7 +208,8 @@ def bind_object_regions(data, floors, *, require_bound=False):
                    isinstance(r["evidence_refs"],list) and
                    all(isinstance(ref,str) and ref in refs for ref in r["evidence_refs"])}
     physical_audit=build_region_footprints(regions,floors,data["semantic"].get("region_groups"),
-                                           reviews=valid_reviews)
+                                           reviews=valid_reviews,
+                                           surface_votes=observed_surface_sides(regions,floors,data["semantic"]["entities"]))
     # Cells no longer matching the current partition must be re-reviewed.
     physical_audit["stale_reviews"]=sorted(set(reviews)-set(valid_reviews) |
         (set(valid_reviews)-set(physical_audit["boundary_groups"])))
@@ -253,3 +257,4 @@ def bind_object_regions(data, floors, *, require_bound=False):
         "unbound_retained":sum(obj.get("region") is None and obj.get("status")!="rejected"
                                for obj in entities.values()),
     }
+

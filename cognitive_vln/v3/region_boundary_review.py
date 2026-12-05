@@ -31,6 +31,9 @@ to locate walls, doorways, furniture surfaces and open-plan transitions.
 Assign contested cells to an existing candidate region only where these views
 support ownership. Divide a boundary into parts if different cells belong on
 different sides. Never assign a whole shared wall to one side just to finish.
+Cells listed in dual_face_cells have independent depth-mask observations from
+opposite sides of a wall: leave them unassigned for individual object review.
+Observed surface-side conflicts are evidence for review, not automatic ownership.
 Do not infer ownership solely from the closest room, room category, or camera
 location. Leave unsupported cells unassigned (omit them). Do not move objects,
 edit navigation cells, add geometry, invent regions or change room names.
@@ -174,7 +177,9 @@ def _render(data, ident, group, floor, picked, path):
     return {"floor":group["floor"],"candidates":group["candidates"],
             "cells":cells,"cell_m":floor.cell,"origin_xz_cell":list(map(int,floor.origin)),
             "candidate_categories":{r:data["semantic"]["regions"][r].get("category") for r in colors},
-            "views":views,"image":path.name}
+            "views":views,"image":path.name,
+            "dual_face_cells":group.get("dual_face_cells",[]),
+            "observed_surface_conflicts":group.get("observed_surface_conflicts",[])}
 
 
 def _validate(row, shown):
@@ -232,7 +237,7 @@ def run_region_boundary_review(data, capture, config, dest, *, image_paths=None,
         binding=obj.get("region_binding",{})
         if binding.get("method")!="ambiguous":
             continue
-        if focused and low_value_weak(obj):
+        if focused and low_value_weak(obj) and (obj.get("detector_evidence") or {}).get("tier")!="reliable":
             deferred.add(eid)
             continue
         for c in binding.get("review_candidates",[]):
@@ -241,8 +246,17 @@ def run_region_boundary_review(data, capture, config, dest, *, image_paths=None,
                 affected[key].add(eid);refs[key].update(obj.get("evidence_refs",[]))
     # Complete boundaries that affect objects first, then any remaining known
     # boundary with available evidence, within one small shared review budget.
-    ordered=sorted((k for k,g in groups.items() if g["cells"] and (not focused or affected[k])),
-                   key=lambda k:(-sum(not review_priority(entities[eid])[1] for eid in affected[k]),
+    side_conflicts=set()
+    for r in data["semantic_observation_audit"]["region_physical_footprints"].get("observation_side_conflicts",[]):
+        ident=cell_to_group.get((r["floor"],tuple(r["cell"])))
+        if ident:
+            side_conflicts.add(ident)
+            groups[ident].setdefault("observed_surface_conflicts",[]).append(r)
+    ordered=sorted((k for k,g in groups.items() if
+                    ({tuple(c) for c in g["cells"]}-{tuple(c) for c in g.get("dual_face_cells",[])})
+                    and (not focused or affected[k] or k in side_conflicts)),
+                   key=lambda k:(k not in side_conflicts,
+                                 -sum(not review_priority(entities[eid])[1] for eid in affected[k]),
                                  -len(affected[k]),-len(groups[k]["cells"]),k))
     audit["deferred_low_value_entities"]=sorted(deferred)
     audit["deferred_unused_boundaries"]=sorted(k for k,g in groups.items() if g["cells"] and k not in ordered)
@@ -321,3 +335,4 @@ def run_region_boundary_review(data, capture, config, dest, *, image_paths=None,
     audit["status"]=("partial" if audit["errors"] or audit["affected_entities_after"] or
                      audit["pending_boundary_cells"] else "completed")
     return finish()
+

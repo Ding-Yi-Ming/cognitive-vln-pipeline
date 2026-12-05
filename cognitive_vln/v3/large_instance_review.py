@@ -18,12 +18,14 @@ from ..v2.landmark_tiers import CORE_OBJECTS
 from ..v2.teacher_mapping import MappingTeacher
 from .review_cache import review_settings
 
-PROTOCOL = "large_instance_surface_and_visual_partition_v1"
+PROTOCOL = "large_instance_surface_and_visual_partition_v2"
 DEFAULTS = {"max_calls": 6, "groups_per_call": 2, "max_group_members": 24,
             "max_views_per_group": 24, "extra_views_per_group": 4, "image_resolution": 768}
 FAMILIES = ({"sofa", "bed", "bench", "chair", "armchair"},
             {"table", "dining table", "coffee table", "desk"},
             {"shelf", "bookshelf", "cabinet", "counter"})
+COMPOSITE_OBJECTS = {"lamp", "mirror"}
+INSTANCE_OBJECTS = set(LARGE_OBJECTS) | COMPOSITE_OBJECTS
 VERIFIED = {"confirmed", "corrected", "gpt_observed"}
 PROMPT = """Resolve physical instance identities using the marked actual images.
 Each group lists exact detector IDs and measured 3D evidence; colors/IDs in the
@@ -38,6 +40,10 @@ UNCERTAIN when evidence is insufficient. Do not merge similar objects just
 because they touch, have overlapping boxes, or share a room; distinguish
 chairs beside sofas and furniture across walls/floors. Distinct masks in one
 view can be parts of the same sofa, not proof of distinct physical objects.
+A multi-bulb chandelier is ONE fixture, not one lamp per bulb or arm;
+independently mounted lights remain separate. Crops of one continuous mirror
+including its frame belong to ONE mirror; separate mirrors remain separate.
+Do not confuse reflected objects with physical instances.
 For a merge, the category must be one of the supplied member categories shown
 by the actual images. Never add a new category, ID, position or region.
 For every member cite actual references in its individual supplied views.
@@ -93,7 +99,7 @@ def candidate_groups(data):
     """
     es = data["semantic"]["entities"]
     regions = data["semantic"].get("regions", {})
-    ds = {k:d for k,r in es.items() if (r["category"] in LARGE_OBJECTS
+    ds = {k:d for k,r in es.items() if (r["category"] in INSTANCE_OBJECTS
                  or any(r["category"] in f for f in FAMILIES)) and (d:=_descriptor(r)) is not None}
     ids=sorted(ds)
     parent = {k:k for k in ids}
@@ -105,7 +111,7 @@ def candidate_groups(data):
     edges=[]
     for a,b in combinations(ids,2):
         ra,rb=es[a],es[b];ca,cb=ra["category"],rb["category"]
-        if not ({ca,cb} & LARGE_OBJECTS):
+        if not ({ca,cb} & INSTANCE_OBJECTS):
             continue
         aa,la=ds[a];bb,lb=ds[b]
         if ca != cb and (not any({ca,cb} <= f for f in FAMILIES) or not (la & lb)):
@@ -116,7 +122,7 @@ def candidate_groups(data):
             continue
         gap=np.maximum(np.maximum(aa[0]-bb[1],bb[0]-aa[1]),0.)
         horizontal=float(np.linalg.norm(gap[[0,2]]))
-        limit=1.0 if {ca,cb} & {"sofa","bed"} else .45
+        limit=1.0 if {ca,cb} & {"sofa","bed"} else .60 if ca==cb=="lamp" else .45
         if gap[1] > .15 or horizontal > limit:
             continue
         # If neither member has a large label this is an ordinary object task.
@@ -135,9 +141,17 @@ def candidate_groups(data):
         groups.append({"members":members,"edges":links,"floors":{k:regions.get(es[k].get("region"),{}).get("floor") for k in members}})
     def priority(g):
         cats={es[k]["category"] for k in g["members"]}
-        return (0 if cats & {"sofa","bed"} else 1 if cats & set(CORE_OBJECTS) else 2,
+        return (0 if cats & {"sofa","bed","lamp","mirror"} else 1 if cats & set(CORE_OBJECTS) else 2,
+                -sum(es[k].get("detector_evidence",{}).get("tier")=="reliable" for k in g["members"]),
                 -len(g["members"]),g["members"][0])
     groups.sort(key=priority)
+    first=[]
+    for category in ("sofa", "lamp", "mirror", "bed"):
+        match=next((g for g in groups if g not in first and
+                    any(es[k]["category"]==category for k in g["members"])),None)
+        if match is not None:
+            first.append(match)
+    groups=first+[g for g in groups if g not in first]
     return {f"g{i:03d}":g for i,g in enumerate(groups)}
 
 
@@ -408,3 +422,4 @@ def run_large_instance_review(data,capture,config,dest,image_for,*,max_calls,app
     audit["api_attempts"]=teacher.calls if isinstance(teacher.calls,int) else 0
     audit["cache_hits"]=teacher.cache_hits if isinstance(teacher.cache_hits,int) else 0
     return finish()
+

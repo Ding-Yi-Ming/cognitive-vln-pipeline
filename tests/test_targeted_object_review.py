@@ -23,10 +23,10 @@ def test_review_selection_prioritizes_risk_and_ambiguous_core():
           "cup":obj("cup","candidate","unconfirmed_detection",.60),
           "old":obj("curtain",status="confirmed")}
     selected,reasons=review.review_candidates(rows,"sam31",review.DEFAULTS)
-    assert selected==["chair"]
-    assert not rows["desk"].get("requires_gpt_confirmation")
+    assert selected==["desk","chair"]
+    assert rows["desk"].get("requires_gpt_confirmation")
     assert not rows["sofa"].get("requires_gpt_confirmation")
-    assert "desk" not in reasons and "sofa" not in reasons
+    assert "audited_reliable_core_error" in reasons["desk"] and "sofa" not in reasons
     assert "requires_gpt_confirmation" not in rows["good"]
     assert reasons["chair"]==["label_disagreement"]
 
@@ -52,7 +52,7 @@ def test_actual_images_mock_review_changes_only_selected_entities(tmp_path):
     entities["picture"]=obj("picture")
     data={"source":{"scene":"test"},"semantic":{"entities":entities,"regions":{"r":{"category":"kitchen"}}},
           "frames":{"f":{"views":{"front":{"rgb":str(image)}}}}}
-    cfg={"review":{"max_output_tokens":1000},"targeted_object_review":{"max_calls":1,"batch_size":3}}
+    cfg={"review":{"max_output_tokens":1000},"targeted_object_review":{"max_calls":1,"batch_size":3,"navigation_focused":False}}
     verdicts={"desk":"confirmed","sofa":"rejected","curtain":"uncertain"}
     def respond(_prompt,context,images):
         assert set(context["entities"])==set(verdicts)
@@ -95,3 +95,4 @@ def test_sam_review_risk_list_includes_new_audit_categories():
     assert selected == [] and reasons == {}
     assert all(not row.get("requires_gpt_confirmation") for row in rows.values())
     assert "requires_gpt_confirmation" not in rows["picture"]
+

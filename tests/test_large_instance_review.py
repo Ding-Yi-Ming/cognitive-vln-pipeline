@@ -134,24 +134,25 @@ class LargeInstanceTests(unittest.TestCase):
         from cognitive_vln.v3 import targeted_object_review as target
         m=data()
         cfg={"review":{"max_output_tokens":6000},"targeted_object_review":{"max_calls":12}}
-        summary={"requests":4,"api_attempts":6,"cache_hits":0,"merged":[],
+        summary={"requests":2,"api_attempts":4,"cache_hits":0,"merged":[],
                  "presented_refs":[],"image_manifest":[],"reviewed_groups":[]}
         def instance(data,*args,**kwargs):
-            self.assertEqual(kwargs["max_calls"],9)
+            self.assertEqual(kwargs["max_calls"],4)
             ir.mark_pending(data)
             return summary
         def boundary(*args,**kwargs):
-            self.assertEqual(kwargs["max_calls"],5)
-            return {"requests":2,"api_attempts":3}
+            self.assertEqual(kwargs["max_calls"],2)
+            return {"requests":1,"api_attempts":2}
         def fallback(*args,**kwargs):
-            self.assertEqual(args[-1],3)
-            return {"requests":3,"api_attempts":3}
+            self.assertEqual(args[-1],2)
+            return {"requests":2,"api_attempts":2}
         with TemporaryDirectory() as tmp, patch.object(target,"run_large_instance_review",side_effect=instance), \
                 patch.object(target,"run_region_boundary_review",side_effect=boundary), \
-                patch.object(target,"run_residual_region_fallback",side_effect=fallback):
+                patch.object(target,"run_residual_region_fallback",side_effect=fallback), \
+                patch.object(target,"run_portal_review",return_value={"requests":1,"api_attempts":1}):
             a=target.run_targeted_review(m,tmp,cfg,Path(tmp)/"audit","sam31")
-        self.assertEqual(a["total_api_attempts"],12)
-        self.assertEqual(a["object_max_calls"],0)
+        self.assertEqual(a["total_api_attempts"],9)
+        self.assertEqual(a["object_max_calls"],3)
 
     def test_budget_zero_marks_pending_and_does_not_call_teacher(self):
         m=data()
@@ -164,3 +165,4 @@ class LargeInstanceTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+

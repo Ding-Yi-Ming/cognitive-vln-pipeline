@@ -1,0 +1,147 @@
+"""Regression guards for audited map-quality failure modes."""
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+import numpy as np
+from PIL import Image
+
+from cognitive_vln.v2.geometry import Floor
+from cognitive_vln.v3 import portal_review as portals
+from cognitive_vln.v3 import targeted_object_review as review
+from cognitive_vln.v3 import large_instance_review as instances
+from cognitive_vln.v3.evidence_trust import object_trust
+from cognitive_vln.v3.map import route_evidence
+from cognitive_vln.v3.object_regions import bind_object_regions, record_region_fallback
+from cognitive_vln.v3.region_footprints import validated_ownership
+from test_large_instance_review import row
+
+
+def leaf(nav, name):
+    return {"floor":0,"category":name,"label":name,"cells":np.argwhere(nav).tolist(),
+            "evidence_refs":["f:front"],"anchors":[],"nodes":[]}
+
+
+def ray_obj(category, pos, camera_positions):
+    return {"category":category,"position":pos,"status":"multi_view_detection",
+            "evidence_refs":["f:front"],"detector_evidence":{"tier":"reliable"},
+            "detections":[{"frame":"f:front","values":{"confidence":.9,
+                "depth_supported_pixels":100,"mask_pixels":120,"camera_xyz":p,
+                "center_xyz":pos}} for p in camera_positions]}
+
+
+class QualityTests(TestCase):
+    def test_audited_reliable_core_classes_wait_for_confirmation(self):
+        rows={cat:row(cat,i*3,cat) for i,cat in enumerate(
+                         ("curtain","sink","desk","sculpture","mirror","picture","sofa"))}
+        selected,reasons=review.review_candidates(rows,"sam31",review.DEFAULTS)
+        self.assertEqual(set(selected),review.CORE_RISK_REVIEW)
+        for cat in selected:
+            self.assertIn("audited_reliable_core_error",reasons[cat])
+            self.assertEqual(object_trust(rows[cat]),"possible")
+        self.assertEqual(object_trust(rows["sofa"]),"reliable")
+        yolo={c:row(c,i*3,c) for i,c in enumerate(review.CORE_RISK_REVIEW)}
+        self.assertEqual(review.review_candidates(yolo,"yoloe",review.DEFAULTS)[0],[])
+
+    def test_composite_candidates_do_not_merge_without_gpt(self):
+        es={"l1":row("lamp",0,"l1"),"l2":row("lamp",1.2,"l2"),
+            "l3":row("lamp",8,"l3"),"m1":row("mirror",4,"m1"),
+            "m2":row("mirror",5.1,"m2")}
+        data={"semantic":{"entities":es,"regions":{"room":{"floor":0}}}}
+        groups=instances.mark_pending(data)
+        self.assertEqual({tuple(g["members"]) for g in groups.values()},
+                         {("l1","l2"),("m1","m2")})
+        self.assertEqual(len(es),5)
+        self.assertEqual(object_trust(es["l1"]),"possible")
+        self.assertEqual(object_trust(es["l3"]),"reliable")
+
+    def test_wall_side_rays_make_wrong_exclusive_owner_reviewable(self):
+        nav=np.zeros((20,8),bool);nav[:5,:]=True;nav[15:,:]=True
+        occupied=~nav
+        floor=Floor(0,0,.1,(0,0),nav.copy(),occupied,np.ones_like(nav,float),nav)
+        x=np.indices(nav.shape)[0]
+        regions={"left":leaf(nav&(x<5),"left"),"right":leaf(nav&(x>=15),"right")}
+        # centre closer to right, but visible surface independently measured
+        # from the left side. A camera-only or single-pose rule must not flip it.
+        pos=[1.25,1.2,.35]
+        obj=ray_obj("mirror",pos,[[.25,1.32,.25],[.35,1.32,.55]])
+        data={"source":{},"semantic":{"regions":regions,"entities":{"m":obj}},
+              "frames":{"f":{"views":{"front":{}}}}}
+        bind_object_regions(data,[floor])
+        self.assertIsNone(obj["region"])
+        self.assertEqual(obj["region_binding"]["method"],"ambiguous")
+        self.assertEqual({r["region"] for r in obj["region_binding"]["review_candidates"]},
+                         {"left","right"})
+        audit=data["semantic_observation_audit"]["region_physical_footprints"]
+        self.assertEqual(audit["observation_side_conflicts"][0]["entity_ids"],["m"])
+        self.assertEqual(audit["observation_side_conflicts"][0]["observed_regions"],["left"])
+        original=deepcopy(floor.dictionary())
+        other=ray_obj("picture",pos,[[1.65,1.32,.25],[1.75,1.32,.55]])
+        data["semantic"]["entities"]["p"]=other
+        bind_object_regions(data,[floor])
+        groups=data["semantic_observation_audit"]["region_physical_footprints"]["boundary_groups"]
+        group=next(g for g in groups.values() if [12,3] in g["cells"])
+        self.assertIn([12,3],group["dual_face_cells"])
+        with self.assertRaises(ValueError):
+            validated_ownership(group,{"left":[[12,3]]})
+        record_region_fallback(obj,{"region_id":"left","evidence_refs":["f:front"]})
+        record_region_fallback(other,{"region_id":"right","evidence_refs":["f:front"]})
+        bind_object_regions(data,[floor],require_bound=True)
+        self.assertEqual((obj["region"],other["region"]),("left","right"))
+        self.assertEqual(floor.dictionary(),original)
+
+    def test_single_pose_does_not_contest_room(self):
+        nav=np.zeros((20,8),bool);nav[:5,:]=True;nav[15:,:]=True
+        floor=Floor(0,0,.1,(0,0),nav.copy(),~nav,np.ones_like(nav,float),nav)
+        x=np.indices(nav.shape)[0]
+        obj=ray_obj("mirror",[1.25,1.2,.35],[[.25,1.32,.25]]*5)
+        data={"source":{},"semantic":{"regions":{"left":leaf(nav&(x<5),"left"),
+               "right":leaf(nav&(x>=15),"right")},"entities":{"m":obj}}}
+        bind_object_regions(data,[floor])
+        self.assertEqual(obj["region"],"right")
+        self.assertFalse(data["semantic_observation_audit"]["region_physical_footprints"]["observation_side_conflicts"])
+
+    def test_verified_portal_on_actual_crossing_and_no_invented_edges(self):
+        nav=np.ones((12,6),bool)
+        floor=Floor(0,0,.1,(0,0),nav.copy(),~nav,np.ones_like(nav,float),nav)
+        x=np.indices(nav.shape)[0]
+        left,right=leaf(x<6,"bedroom"),leaf(x>=6,"hallway")
+        a,b=[.25,0,.25],[.95,0,.25]
+        nodes={"a":{"position":a,"floor":0,"regions":["left"]},
+               "b":{"position":b,"floor":0,"regions":["right"]}}
+        edges={"a>b":{"from":"a","to":"b","path":[a,b],"length_m":.7},
+               "b>a":{"from":"b","to":"a","path":[b,a],"length_m":.7}}
+        data={"source":{"scene":"test"},"floor_maps":[floor.dictionary()],
+              "semantic":{"regions":{"left":left,"right":right},"entities":{},"relations":{}},
+              "geometry":{"nodes":nodes,"edges":edges},
+              "frames":{"f":{"views":{"front":{"camera":{"position":[.25,1.3,.25],
+                  "rotation_xyzw":[0,0,0,1]},"rgb":"actual.jpg"}}}}}
+        original=deepcopy(data["geometry"])
+        candidates=portals.crossing_candidates(data)
+        self.assertEqual(len(candidates),1)
+        ident,g=next(iter(candidates.items()))
+        self.assertEqual(set(g["edges"]),set(edges))
+        with TemporaryDirectory() as tmp:
+            image=Path(tmp)/"actual.jpg";Image.new("RGB",(180,180),"gray").save(image)
+            def response(prompt,context,images):
+                self.assertEqual(len(images),1)
+                return {"portals":{ident:{"kind":"doorway","edge":"a>b","evidence_refs":["f:front"]}}}
+            with patch.object(portals,"MappingTeacher") as teacher:
+                teacher.return_value.json_request.side_effect=response
+                audit=portals.run_portal_review(data,tmp,{"review":{"max_output_tokens":1000}},
+                    Path(tmp)/"review",image_paths={"f:front":image})
+            self.assertEqual(audit["status"],"completed")
+        self.assertEqual(portals.bind_structural_portals(data),["a","b"])
+        self.assertEqual(data["geometry"],original)
+        self.assertEqual(data["semantic"]["portals"][ident]["kind"],"doorway")
+        self.assertEqual(data["semantic"]["entities"],{})
+        events=route_evidence(data,[a,b],["a","b"],["a>b"])
+        self.assertEqual([e["portal"] for e in events if e["type"]=="cross_portal"],[ident])
+        self.assertFalse(any(e["type"]=="cross_portal" for e in route_evidence(data,[a,b],["a","b"],[])))
+        with self.assertRaises(ValueError):
+            portals._validate({"kind":"door","edge":"invented","evidence_refs":["f:front"]},
+                              {**g,"views":[{"ref":"f:front"}]})
+        data["semantic"]["portal_reviews"][ident]["edge"]="invented"
+        self.assertEqual(portals.bind_structural_portals(data),[])
+        self.assertFalse(data["semantic"]["portals"])

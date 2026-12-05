@@ -14,7 +14,7 @@ from math import sqrt
 
 import numpy as np
 
-PROTOCOL = "gpt_region_physical_footprints_v2"
+PROTOCOL = "gpt_region_physical_footprints_v3"
 BOUNDARY_PROTOCOL = "connected_region_boundary_review_v1"
 BOUNDARY_MARGIN_M = .15
 # When an occupied surface is well outside the navigable interior, proximity
@@ -60,7 +60,7 @@ def _distances(floor, domain, seeds):
     return distance
 
 
-def boundary_groups(floor, seeds, boundary_cells):
+def boundary_groups(floor, seeds, boundary_cells, dual_faces=()):
     """Four-connected contested cells with identical candidate rooms.
 
     A stable identity includes the partition and measured domain, not objects.
@@ -92,10 +92,14 @@ def boundary_groups(floor, seeds, boundary_cells):
                     remaining.remove(neighbor)
                     cells.append(neighbor)
         cells = sorted(cells)
-        ident = "boundary_" + sha256(json.dumps(
-            [signature,candidates,cells]).encode()).hexdigest()[:24]
+        dual=sorted(set(cells)&set(dual_faces))
+        # Keep old identities for ordinary seams, invalidate any old one-sided
+        # decision only where independent evidence now supports opposite faces.
+        identity=[signature,candidates,cells]+([dual] if dual else [])
+        ident = "boundary_" + sha256(json.dumps(identity).encode()).hexdigest()[:24]
         groups[ident] = {"floor":floor.id,"candidates":candidates,
-                         "cells":[list(c) for c in cells]}
+                         "cells":[list(c) for c in cells],
+                         "dual_face_cells":[list(c) for c in dual]}
     return groups
 
 
@@ -103,7 +107,7 @@ def validated_ownership(group, assignments):
     """Reject invented, overlapping or non-candidate physical cell ownership."""
     if not isinstance(assignments,dict) or not set(assignments)<=set(group["candidates"]):
         raise ValueError("invalid region boundary candidates")
-    allowed = {tuple(c) for c in group["cells"]}
+    allowed = {tuple(c) for c in group["cells"]}-{tuple(c) for c in group.get("dual_face_cells",[])}
     owners = {}
     for rid,cells in assignments.items():
         if not isinstance(cells,list):
@@ -117,7 +121,67 @@ def validated_ownership(group, assignments):
     return owners
 
 
-def build_region_footprints(regions, floors, groups=None, *, reviews=None):
+def observed_surface_sides(regions, floors, entities):
+    """Independent depth-mask rays can contest ownership on a wall surface.
+
+    Last labelled navigable cell along the ray, NOT the camera room, supplies
+    a side hypothesis. Require multiple separated camera poses; a hypothesis
+    only opens a boundary for review, it never assigns a room by itself.
+    """
+    votes=defaultdict(lambda: defaultdict(set))
+    for floor in floors:
+        labels={tuple(c):rid for rid,r in regions.items() if r.get("floor")==floor.id
+                for c in r.get("cells",[]) if floor.contains(tuple(c))}
+        if not labels:
+            continue
+        for eid,obj in entities.items():
+            if obj.get("status")=="rejected" or obj.get("position") is None:
+                continue
+            pos=np.asarray(obj["position"],dtype=float)
+            if pos.shape!=(3,) or not np.isfinite(pos).all() or not -.2<=pos[1]-floor.y<=3.2:
+                continue
+            cell=floor.index(pos)
+            if not floor.contains(cell,floor.occupied) or floor.contains(cell):
+                continue
+            # One vote per spatially independent camera pose. Conflicting
+            # observations at the same pose are ties, not duplicate votes.
+            poses=defaultdict(set)
+            for obs in obj.get("detections",[]):
+                v=obs.get("values",{})
+                if (v.get("possible_reflection") or v.get("confidence",0)<.45 or
+                    v.get("depth_supported_pixels",0)<5 or
+                    v.get("depth_supported_pixels",0)/max(1,v.get("mask_pixels",0))<.25):
+                    continue
+                a=np.asarray(v.get("camera_xyz"),dtype=float)
+                b=np.asarray(v.get("center_xyz"),dtype=float)
+                if a.shape!=(3,) or b.shape!=(3,) or not np.isfinite([a,b]).all():
+                    continue
+                if not .3<=a[1]-floor.y<=2.2 or np.linalg.norm((b-pos)[[0,2]])>.60:
+                    continue
+                length=float(np.linalg.norm((a-b)[[0,2]]))
+                if not .10<=length<=3.5:
+                    continue
+                # Traverse from the measured surface towards the camera;
+                # the first labelled walkable cell is local to the surface.
+                for point in np.linspace(b,a,max(2,int(length/(floor.cell/2))+1)):
+                    if np.linalg.norm((point-b)[[0,2]])>1.5:
+                        break
+                    rid=labels.get(floor.index(point))
+                    if rid is not None:
+                        pose=tuple(np.floor(a[[0,2]]/.15).astype(int))
+                        poses[pose].add(rid)
+                        break
+            counts=defaultdict(int)
+            for sides in poses.values():
+                if len(sides)==1:
+                    counts[next(iter(sides))]+=1
+            for rid,n in counts.items():
+                if n>=2 and n*3>=len(poses)*2:
+                    votes[(floor.id,cell)][rid].add(eid)
+    return votes
+
+
+def build_region_footprints(regions, floors, groups=None, *, reviews=None, surface_votes=None):
     """Attach an independent semantic footprint and ambiguous boundary layer.
 
     A physical cell has exactly one owner, except boundary cells with explicit
@@ -131,7 +195,8 @@ def build_region_footprints(regions, floors, groups=None, *, reviews=None):
         region.update(physical_cells=[],physical_boundary_cells=[],
                       physical_area_m2=0.,physical_footprint_protocol=PROTOCOL)
     audit={"protocol":PROTOCOL,"boundary_protocol":BOUNDARY_PROTOCOL,"floors":{},
-           "boundary_groups":{}, "resolved_boundary_cells":0, "invalid_reviews":[]}
+           "boundary_groups":{}, "resolved_boundary_cells":0, "invalid_reviews":[],
+           "observation_side_conflicts":[]}
     for floor in floors:
         leaves=by_floor.get(floor.id,[])
         if not leaves:
@@ -152,6 +217,7 @@ def build_region_footprints(regions, floors, groups=None, *, reviews=None):
         boundary_cells={rid:[] for rid in seeds}
         active=[rid for rid,cells in seeds.items() if cells]
         assigned=ambiguous=0
+        dual_faces=set()
         if active and domain.any():
             stack=np.stack([_distances(floor,domain,seeds[rid]) for rid in active])
             for x,z in np.argwhere(domain):
@@ -161,8 +227,22 @@ def build_region_footprints(regions, floors, groups=None, *, reviews=None):
                     continue
                 margin=(WEAK_SURFACE_MARGIN_M if floor.occupied[x,z] and
                         best>WEAK_NAV_SUPPORT_M else BOUNDARY_MARGIN_M)
-                contenders=np.flatnonzero(distances<=best+margin+1e-9)
+                contenders=set(map(int,np.flatnonzero(distances<=best+margin+1e-9)))
                 cell=(int(x),int(z))
+                observed=(surface_votes or {}).get((floor.id,cell),{})
+                original=set(contenders)
+                for rid in observed:
+                    if rid in active and np.isfinite(distances[active.index(rid)]):
+                        contenders.add(active.index(rid))
+                if len(observed)>1:
+                    dual_faces.add(cell)
+                if contenders!=original or len(observed)>1:
+                    audit["observation_side_conflicts"].append({
+                        "floor":floor.id,"cell":list(cell),
+                        "regions":sorted(active[i] for i in contenders),
+                        "observed_regions":sorted(observed),
+                        "entity_ids":sorted(set().union(*observed.values()))})
+                contenders=sorted(contenders)
                 if len(contenders)==1:
                     owner_cells[active[int(contenders[0])]].append(cell)
                     assigned+=1
@@ -173,7 +253,7 @@ def build_region_footprints(regions, floors, groups=None, *, reviews=None):
         # Apply only evidence-validated ownership recorded against this exact
         # physical partition. Non-reviewed contested cells stay explicit.
         resolved=0
-        for ident, group in boundary_groups(floor,seeds,boundary_cells).items():
+        for ident, group in boundary_groups(floor,seeds,boundary_cells,dual_faces).items():
             record=(reviews or {}).get(ident)
             owners={}
             if record:
@@ -226,3 +306,4 @@ def build_region_footprints(regions, floors, groups=None, *, reviews=None):
         group["physical_area_m2"]=round(len(owned)*floor.cell**2,3) if floor else 0.
         group["physical_footprint_protocol"]=PROTOCOL
     return audit
+

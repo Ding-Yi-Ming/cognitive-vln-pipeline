@@ -71,6 +71,10 @@ the name shown to the small model; open vocabulary (e.g. bedroom, bathroom,
 dining room, kitchen, office, hallway, sitting area). Keep appearance, size,
 furniture, colors and other distinguishing attributes in a separate features
 array (up to three facts); no modified names or compound room descriptions.
+If an observed open-plan cooking zone or breakfast bar is too small or lacks
+independent navigable seeds for its own region, preserve its actual functional
+name (e.g. kitchen, breakfast bar) as a short feature of the containing leaf.
+Do not infer such a zone from a single appliance or hallucinate a new room.
 If function is genuinely uncertain use room/area/space with distinguishing
 features and status uncertain. No unknown-purpose catch-all for distinct rooms.
 Earlier GPT room cues are provisional hints only; verify with actual images.
@@ -421,3 +425,4 @@ def run_global_review(data,capture,traces,dest,cfg):
     write_json(dest/"region_refinement.json",result["region_refinement"])
     write_json(dest/"region_connectivity_audit.json",result["region_connectivity_audit"])
     return result
+

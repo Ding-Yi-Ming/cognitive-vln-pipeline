@@ -432,6 +432,8 @@ class Planner:
                 seen.add(r)
                 route=edge_route(self.edges,parents,end)
                 ev=[name for key in route for name in self.adjoining.get(self.edges[key]["to"],[])]
+                ev.extend(pid for pid,portal in self.data["semantic"].get("portals",{}).items()
+                          if set(route)&set(portal["geometry_edges"]))
                 info={"region":r,"label":self.regions[r]["label"],"m":round(cost,2),
                       "via_doors":list(dict.fromkeys(ev))}
                 vertical=route_elevation_summary(self.nodes,self.edges,route,route_points(self.edges,route),

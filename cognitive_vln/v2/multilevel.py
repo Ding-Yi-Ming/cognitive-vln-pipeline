@@ -289,10 +289,14 @@ def multilevel_audit(floors, layer_audits, passages):
                   "status":"observed_frontiers_resolved" if all(b["status"]=="observed_frontiers_resolved" for b in own)
                            else "unresolved"})
     status = ("multiple_connected_floor_like_levels" if len(levels)>1 else
-              "additional_level_possible" if any(len(r["elevation_path"])>=3 for r in passages) else "no_additional_level_confirmed")
+              "additional_level_possible" if any(len(r["elevation_path"])>=3 and r.get("observed_height_change_m",0)>=.30 for r in passages) else "no_additional_level_confirmed")
     return {"level_detection_status":status,"connected_floor_like_levels":levels,
             "estimated_connected_storeys":len(levels) if levels else None,
             "remaining_elevation_passages":len(passages),
+            "remaining_local_step_inspections":sum(r.get("observed_height_change_m",0)<.30 or
+                    len(r.get("elevation_path",[]))<3 for r in passages),
+            "remaining_substantial_elevation_passages":sum(r.get("observed_height_change_m",0)>=.30 and
+                    len(r.get("elevation_path",[]))>=3 for r in passages),
             "elevation_passage_digest":digest(sorted((r["floor_id"],r["elevation_direction"],
                 tuple(round(float(x),3) for x in r["approach_position"]),
                 tuple(round(float(x),3) for x in r["elevation_path"][-1])) for r in passages)),
@@ -301,3 +305,4 @@ def multilevel_audit(floors, layer_audits, passages):
                 bool(any(b["connected_cells"] for b in bands) and not passages and
                      not any(b["remaining_planar_frontiers"] or b["unattached_visited_cells"] for b in bands)),
             "scope":"observed_sensor_evidence_only; unseen_storeys_are_not_excluded"}
+

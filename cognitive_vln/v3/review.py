@@ -201,6 +201,11 @@ def map_image(data, path, *, region_colors=False):
             if region.get("floor")==f.id and region.get("anchors"):
                 x,y=pix(nodes[region["anchors"][0]]["position"])
                 draw.text((x+3,y+7),rid,fill="#40204b",stroke_width=1,stroke_fill="white")
+        for p in data["semantic"].get("portals",{}).values():
+            if p["floor"]==f.id:
+                x,y=pix(p["position"])
+                draw.rectangle((x-5,y-5,x+5,y+5),outline="#a300b8",width=2)
+                draw.text((x+7,y+5),p["kind"],fill="#800090",stroke_width=1,stroke_fill="white")
         panels.append(canvas)
     width=max(p.width for p in panels)
     combined=Image.new("RGB",(width,sum(p.height+8 for p in panels)-8),"#141820")
@@ -352,7 +357,7 @@ def run_review(data, capture, traces, dest, cfg, *, image_paths=None):
             k: audit[k] for k in ("protocol", "backend", "eligible", "selected_count",
                                   "reviewed_count", "unreviewed_count", "counts", "status", "requests",
                                   "conflict_eligible","conflict_reviewed_count","presented_count",
-                                  "api_attempts","cache_hits","region_boundary_eligible","region_boundary_selected","region_boundary_resolved","region_boundary_review","object_region_fallback","shared_max_calls","object_max_calls","total_requests","total_api_attempts","total_cache_hits")}
+                                  "api_attempts","cache_hits","region_boundary_eligible","region_boundary_selected","region_boundary_resolved","region_boundary_review","object_region_fallback","structural_portal_review","shared_max_calls","object_max_calls","total_requests","total_api_attempts","total_cache_hits")}
         data["source"]["targeted_object_review"]["mode"] = "native_mask_batches"
         write_json(dest/"object-selection.json", {"selected": audit["selected"], "reasons": audit["reasons"]})
         write_json(dest/"review_request.json", {"input": {
@@ -396,3 +401,4 @@ def run_review(data, capture, traces, dest, cfg, *, image_paths=None):
             teacher.reject_review(REVIEW_PROMPT,context,images)
             context={**context,"correction_attempt":attempt+1,"validation_error":str(error)[:500]}
     raise ValueError("GPT review failed evidence validation; no final map written")
+

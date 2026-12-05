@@ -8,6 +8,7 @@ from ..habitat import direction, signed_turn
 from ..pipeline.world import vector
 from ..v2.semantic import concepts
 from ..v2.stair_graph import route_elevation_summary
+from .portal_review import portal_names_at, structural_door_hints
 from .semantic_atoms import relevant_features
 from .task_query import retrieve, matches_target, canonical, region_matches
 
@@ -57,7 +58,7 @@ def local_map(planner,anchor,point,forward,compact):
         entry={"node":end,"direction":direction_to(point,forward,nxt),"m":round(edge["length_m"],2),
                "region":[planner.regions[r]["label"] for r in place["regions"]],
                "nearby_targets":place["targets"],
-               "nearby_doors":[planner.entities[e]["name"] for e in planner.adjoining.get(end,[])],
+               "nearby_doors":[planner.entities[e]["name"] for e in planner.adjoining.get(end,[])]+portal_names_at(planner.data,end),
                "onward":exits[:2] if compact else exits}
         vertical=route_elevation_summary(planner.nodes,planner.edges,[eid],edge["path"],flight_edges=planner.flight_edges)
         if vertical: entry["elevation"]=vertical
@@ -107,6 +108,7 @@ def environment(planner,anchor,point,forward,compact):
             visible.append(dict(item,relation="seen_from_map_viewpoint"))
         if obj["threshold"] and dist(point,planner.nodes[obj["threshold"]]["position"])<=3.:
             doors.append(dict(item,to=[planner.regions[r]["label"] for r in obj["connections"]]))
+    doors.extend(structural_door_hints(planner,anchor,point,forward,direction_to))
     order=lambda row:(row["m"],row["id"])
     close.sort(key=order); visible.sort(key=order); doors.sort(key=order)
     if compact:
@@ -289,7 +291,7 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
         relevant=[r for r in connections if r["subject"] in regions or r["object"] in regions]
         now["region_network"]=[
             {"from":planner.regions[r["subject"]]["label"],"to":planner.regions[r["object"]]["label"],
-             "door":planner.entities[r["via"]]["name"]}
+             "door":(planner.data["semantic"]["portals"][r["portal"]]["kind"] if r.get("portal") in planner.data["semantic"].get("portals",{}) else planner.entities[r["via"]]["name"])}
             for r in relevant or connections]
         if not relevant:
             now["region_network_scope"]="map context; connection from this position is unverified"
@@ -307,3 +309,4 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
     return {"instruction":instruction,"environment":now,
             "history":live_history,"local_topology":network,
             "candidates":all_options}
+

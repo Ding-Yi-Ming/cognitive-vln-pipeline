@@ -8,6 +8,7 @@ import numpy as np
 from ..habitat import direction, signed_turn
 from ..pipeline.world import vector
 from ..v2.semantic import concepts
+from .portal_review import portal_names_at, structural_door_hints
 from .semantic_atoms import GENERIC, REGION_NAMING_PROTOCOL, relevant_features
 from .evidence_trust import usable_object, semantic_hint, object_trust
 
@@ -57,7 +58,7 @@ def local_map(planner,anchor,point,forward,compact):
         output.append({"node":end,"direction":direction_to(point,forward,nxt),"m":round(edge["length_m"],2),
                        "region":[planner.regions[r]["label"] for r in place["regions"]],
                        "nearby_targets":place["targets"],
-                       "nearby_doors":[planner.entities[e]["name"] for e in planner.adjoining.get(end,[])],
+                       "nearby_doors":[planner.entities[e]["name"] for e in planner.adjoining.get(end,[])]+portal_names_at(planner.data,end),
                        "onward":exits[:2] if compact else exits})
     return output
 
@@ -100,6 +101,7 @@ def environment(planner,anchor,point,forward,compact):
             visible.append(dict(item,relation="seen_from_map_viewpoint"))
         if obj["threshold"] and dist(point,planner.nodes[obj["threshold"]]["position"])<=3.:
             doors.append(dict(item,to=[planner.regions[r]["label"] for r in obj["connections"]]))
+    doors.extend(structural_door_hints(planner,anchor,point,forward,direction_to))
     order=lambda row:("status" in row,row["m"],row["id"])
     close.sort(key=order); visible.sort(key=order); doors.sort(key=order)
     if compact:
@@ -224,7 +226,8 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
         relevant=[r for r in connections if r["subject"] in regions or r["object"] in regions]
         now["region_network"]=[
             {"from":planner.regions[r["subject"]]["label"],"to":planner.regions[r["object"]]["label"],
-             **({"door":planner.entities[r["via"]]["name"]} if r["type"]=="connected_by_door" and r.get("via") in planner.entities and
+             **({"door":planner.data["semantic"]["portals"][r["portal"]]["kind"]} if r.get("portal") in planner.data["semantic"].get("portals",{}) else
+                {"door":planner.entities[r["via"]]["name"]} if r["type"]=="connected_by_door" and r.get("via") in planner.entities and
                     object_trust(planner.entities[r["via"]]) not in {"possible","rejected"} else
                 {"connection":"verified passage"})}
             for r in relevant or connections]
