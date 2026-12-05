@@ -60,7 +60,10 @@ class SamNearRangeTests(unittest.TestCase):
         self.assertGreater(values["far_range_pixels"], 0)
         self.assertGreater(values["depth_supported_pixels"], 5)
         # The 3-D bounds must be computed from the near portion only.
-        self.assertGreaterEqual(values["bounds_xyz"][0][2], -2.8)
+        z_bounds = [values["bounds_xyz"][0][2], values["bounds_xyz"][1][2]]
+        self.assertLess(max(abs(z) for z in z_bounds), 3.)
+        self.assertEqual(w.sam31_range_report()["counts"],
+                         {"accepted": 1, "accepted_partial_range": 1})
 
     def test_small_near_occluder_does_not_rescue_far_object(self):
         w = self.world()
