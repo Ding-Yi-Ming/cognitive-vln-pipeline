@@ -530,6 +530,9 @@ class Planner:
         topology = [n for n in by_distance if n in self.high]
         landmarks = [n for n in by_distance if n in self.decision_targets]
         matched = [n for n in by_distance if n in objective_nodes]
+        if self.policy=="map_only":
+            priority={n:i for i,n in enumerate(getattr(self,"objective_node_priority",[]))}
+            matched.sort(key=lambda n:(priority.get(n,len(priority)),goals[n][0],n))
         fine = [n for n in by_distance if not self.layered_landmarks or
                 goals[n][0]<=self.local_object_activation_m] if level == "fine" else []
         proposals = {}
@@ -594,7 +597,7 @@ class Planner:
             candidates.sort(key=lambda n:(n not in self.flight_connections,goals[n][0],n))
             if candidates: vertical_groups.append(candidates)
         if self.policy=="map_only":
-            group_nodes = [list(dict.fromkeys(gateways.values())), topology, matched, *vertical_groups, landmarks, fine, list(proposals)]
+            group_nodes = [matched, list(dict.fromkeys(gateways.values())), topology, *vertical_groups, landmarks, fine, list(proposals)]
         else:
             group_nodes = [matched,*vertical_groups, list(dict.fromkeys(gateways.values())), topology, landmarks, fine, list(proposals)]
         return proposals, [[proposals[n] for n in nodes if n in proposals] for nodes in group_nodes]
@@ -608,19 +611,20 @@ class Planner:
             costs, parents = graph_distances(self.nodes, self.edges, anchor, self.blocked)
             for n, cost in costs.items():
                 distance = initial + cost
-                if self.layered_landmarks:
+                if self.layered_landmarks or self.policy=="map_only":
                     scope_distances[n]=min(distance,scope_distances.get(n,float("inf")))
                 minimum=.20 if n in self.flight_connections and abs(self.nodes[n]["position"][1]-p[1])>=.12 else .60
                 if minimum <= distance <= self.cfg["max_route_m"] and distance < goals.get(n, (float("inf"),))[0]:
                     goals[n] = (distance, anchor, parents)
         if self.policy=="map_only":
-            self.possible_target_ids=map_only_policy.matched_target_ids(self.entities,instruction)
+            self.possible_target_ids={eid for m in map_only_policy.cached_mentions(self,instruction) for eid in m["objects"]}
         self.update_target_scope(scope_distances)
         objective_regions, objective_nodes = (map_only_policy.query_anchors(self,instruction,goals=goals,
-                                                                             distances=scope_distances,current=current)
+                                                                             distances=scope_distances,current=current,history=history)
                                               if self.policy=="map_only" else self.query_anchors())
-        aligned = [goals[n][0] for n in objective_nodes if n in goals]
-        aligned.extend(dist(p, self.nodes[n]["position"]) for n in objective_nodes
+        resolution_nodes=self.pending_objective_nodes if self.policy=="map_only" else objective_nodes
+        aligned = [goals[n][0] for n in resolution_nodes if n in goals]
+        aligned.extend(dist(p, self.nodes[n]["position"]) for n in resolution_nodes
                        if n == current or n not in goals and dist(p, self.nodes[n]["position"]) < .60)
         last = history["movements"][-2:]
         recover = bool(previous_options) or bool(len(last) == 2 and all(x["result"] not in {"arrived","scanned","target_observed"} for x in last))
@@ -849,13 +853,16 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
             terminal="model_error"
             logs.append({"index":index,"position":pose["position"],"decision_input":payload,"candidates":options,
                          "masked_ids":[],"selected_id":None,"result":terminal,
-                         "rgb_frame_at_decision":current_image,"visual_input":image,"scoring":{"mode":"error","error":type(error).__name__}})
+                         "rgb_frame_at_decision":current_image,"visual_input":image,"scoring":{"mode":"error","error":type(error).__name__},
+                         **({"target_retrieval":planner.target_retrieval} if not extended else {})})
             break
         chosen=next(r for r in options if r["id"]==selected)
         log={"index":index,"position":pose["position"],"decision_input":payload,"candidates":options,"resolution":level,
              "masked_ids":[],"selected_id":chosen["id"],"scoring":scoring,"scores":scoring["scores"],
              "action_index_start":len(motor.steps)-1,
              "rgb_frame_at_decision":current_image,"visual_input":image}
+        if not extended:
+            log["target_retrieval"]=planner.target_retrieval
         logs.append(log)
         if chosen["kind"]=="stop":
             terminal,stopped="stop",True

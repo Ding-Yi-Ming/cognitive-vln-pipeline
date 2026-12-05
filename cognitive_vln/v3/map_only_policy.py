@@ -1,35 +1,25 @@
-"""Historical map-only navigation policy, separate from the extended policy."""
+"""Frozen-map navigation policy, separate from the extended policy."""
 import json
-import re
 from math import isfinite
 
 from ..v2.geometry import edge_route, graph_distances
 from ..v2.semantic import SPARSE_DECISION_ANCHOR_POLICY
 
-from .map_only_retrieval import keywords
-from .semantic_atoms import GENERIC, REGION_NAMING_PROTOCOL
-from .evidence_trust import object_trust, semantic_hint
-
-
-def shares_concept(text, label):
-    return bool(keywords(text) & keywords(label))
-
-
-def terminal_phrase(text):
-    parts=[p.strip() for p in re.split(r"[.!?;]|\bthen\b",text,flags=re.I) if p.strip()]
-    if not parts:
-        return text
-    # A trailing "stop" carries no landmark label. Keep the preceding spatial clause.
-    tail=parts[-1]
-    if len(keywords(tail))<1 and len(parts)>1:
-        return parts[-2] + " " + tail
-    return tail
+from .ordered_retrieval import instruction_mentions, encountered_mentions
+from .evidence_trust import semantic_hint
 
 
 def matched_target_ids(entities, instruction):
-    phrase=instruction
-    return {eid for eid,obj in entities.items() if object_trust(obj)!="rejected" and
-            shares_concept(phrase," ".join([obj["name"],*obj.get("aliases",[])]))}
+    return {eid for m in instruction_mentions(instruction,entities) for eid in m["objects"]}
+
+
+def cached_mentions(planner, instruction):
+    """Frozen map: match the instruction once, update spatial rank each decision."""
+    if getattr(planner,"_mention_instruction",None)!=instruction:
+        groups=getattr(planner,"data",{}).get("semantic",{}).get("region_groups",{})
+        planner._instruction_mentions=instruction_mentions(instruction,planner.entities,planner.regions,groups)
+        planner._mention_instruction=instruction
+    return planner._instruction_mentions
 
 
 def sparse_local_waypoint(planner, obj, targets, proxy, goals, distances, current):
@@ -75,54 +65,73 @@ def sparse_local_waypoint(planner, obj, targets, proxy, goals, distances, curren
     return target if route else proxy
 
 
-def query_anchors(self, instruction, *, goals=None, distances=None, current=None):
-    """Find map facts referred to by the text for granularity and candidate coverage."""
-    phrase = terminal_phrase(instruction)
-    regions = {rid for rid, region in self.regions.items() if shares_concept(phrase, region["category"])}
-    # An unknown room with distinctive features can be retrieved as such;
-    # features are not object instances or proof of a specific room function.
-    atomic=getattr(self,"data",{}).get("source",{}).get("region_naming_protocol")==REGION_NAMING_PROTOCOL
-    if atomic and re.search(r"\b(?:room|area|space|zone)s?\b",phrase,re.I):
-        regions.update(rid for rid,r in self.regions.items() if r["category"] in GENERIC and
-                       any(shares_concept(phrase,f) for f in r.get("features",[])))
-    matching=matched_target_ids(self.entities,phrase)
-    objects = [(eid,entity) for eid,entity in self.entities.items()
-               if eid in matching and entity["targets"]]
-    if getattr(self,"layered_landmarks",False):
-        nodes=set()
-        self.coarse_object_hints={}
-        for eid,obj in objects:
-            primary=[t for t in obj["targets"] if t.get("approach_role")=="primary" and t.get("approach_quality") in {"candidate_near","candidate_fallback","fallback_visible"}]
-            active={t["node"] for t in (primary or obj["targets"]) if any(
-                ident==eid for ident,_ in self.decision_targets.get(t["node"],[]))}
-            if active:
-                nodes.update(active)
-            elif obj.get("coarse_anchor") in self.high:
-                proxy=sparse_local_waypoint(self,obj,primary or obj["targets"],
-                                            obj["coarse_anchor"],goals,distances,current)
-                nodes.add(proxy)
-                hint={"object":obj["name"],"region":self.regions.get(obj["region"],{}).get("label","unknown"),
-                      "meaning":"coarse travel waypoint toward object; not an object approach or arrival",
-                      **semantic_hint(obj)}
-                if hint not in self.coarse_object_hints.setdefault(proxy,[]):
-                    self.coarse_object_hints[proxy].append(hint)
-    else:
-        nodes = {t["node"] for _,obj in objects for t in obj["targets"]}
-    regions.update(obj["region"] for _,obj in objects if obj["region"])
-    explicit_regions=set(regions)
+def query_anchors(self, instruction, *, goals=None, distances=None, current=None, history=None):
+    """Retrieve every instruction mention in order, then by reachable distance.
+
+    Keep one nearest option per still-relevant mention before its alternatives.
+    Encountered mentions remain available as low-priority fallback; this is
+    retrieval progress only, never a restriction on the model's STOP decision.
+    """
+    mentions=cached_mentions(self,instruction)
+    encountered=encountered_mentions(mentions,self,current,history)
     groups=getattr(self,"data",{}).get("semantic",{}).get("region_groups",{})
-    def matches_group(g):
-        terms=keywords(g["category"]); query=keywords(phrase)
-        child_terms=set().union(*(keywords(self.regions[r]["category"]) for r in g["leaf_regions"]))
-        # A shared word such as bedroom alone must not turn a specific leaf
-        # instruction into a goal covering a suite bathroom and balcony.
-        return bool(terms and (terms<=query or (terms-child_terms)&query))
-    group_hits=[g for g in groups.values() if matches_group(g)]
-    regions.update(rid for g in group_hits for rid in g["leaf_regions"])
-    if not nodes:
-        nodes.update(n for rid in explicit_regions for n in self.regions[rid]["anchors"])
-        nodes.update(n for g in group_hits for n in g["anchors"])
-    return regions, nodes
+    self.coarse_object_hints={}
+    regions=set(); nodes=set(); ordered=[]; pending=set(); audit=[]
+    def cost(n):
+        if distances is not None:
+            return distances.get(n,float("inf"))
+        return goals[n][0] if goals is not None and n in goals else float("inf")
+    def reachable(n):
+        return distances is None or n in distances
+    for index,m in enumerate(mentions):
+        per_node={}
+        def add(n,d):
+            if reachable(n): per_node[n]=min(d,per_node.get(n,float("inf")))
+        explicit=set(m["regions"])
+        for gid in m["groups"]:
+            explicit.update(groups[gid]["leaf_regions"])
+            for n in groups[gid]["anchors"]: add(n,cost(n))
+        for rid in m["regions"]:
+            for n in self.regions[rid]["anchors"]: add(n,cost(n))
+        regions.update(explicit)
+        for eid in m["objects"]:
+            obj=self.entities[eid]
+            targets=obj.get("targets",[])
+            if not targets:
+                continue
+            if obj.get("region"): regions.add(obj["region"])
+            if getattr(self,"layered_landmarks",False):
+                primary=[t for t in targets if t.get("approach_role")=="primary" and t.get("approach_quality") in {"candidate_near","candidate_fallback","fallback_visible"}]
+                targets=primary or targets
+                active={t["node"] for t in targets if any(ident==eid for ident,_ in self.decision_targets.get(t["node"],[]))}
+                if active:
+                    for n in active: add(n,cost(n))
+                elif obj.get("coarse_anchor") in self.high:
+                    proxy=sparse_local_waypoint(self,obj,targets,obj["coarse_anchor"],goals,distances,current)
+                    # Rank the object by travel to its landing, not just the
+                    # proximity of its coarse proxy, which may be far from it.
+                    if distances is not None and not any(reachable(t["node"]) for t in targets): continue
+                    if not reachable(proxy): continue
+                    add(proxy,min((cost(t["node"]) for t in targets),default=cost(proxy)))
+                    hint={"object":obj["name"],"region":self.regions.get(obj.get("region"),{}).get("label","unknown"),
+                          "meaning":"coarse travel waypoint toward object; not an object approach or arrival",**semantic_hint(obj)}
+                    if hint not in self.coarse_object_hints.setdefault(proxy,[]):
+                        self.coarse_object_hints[proxy].append(hint)
+            else:
+                for t in targets: add(t["node"],cost(t["node"]))
+        ranked=sorted(per_node,key=lambda n:(per_node[n],cost(n),n))
+        nodes.update(ranked)
+        if index not in encountered: pending.update(ranked)
+        # Skip stations that cannot be offered as a move (e.g. current node)
+        # when allocating the first candidate to each mention.
+        offerable=[n for n in ranked if goals is None or n in goals]
+        ordered.extend((index in encountered,k,index,per_node[n],n) for k,n in enumerate(offerable))
+        audit.append({**m,"encountered_on_route":index in encountered,"ranked_nodes":ranked,
+                      "ranked_distance_m":[round(per_node[n],3) if isfinite(per_node[n]) else None for n in ranked]})
+    self.objective_node_priority=list(dict.fromkeys(row[-1] for row in sorted(ordered)))
+    self.pending_objective_nodes=pending or nodes
+    self.target_retrieval={"mentions":audit,"ordered_candidate_nodes":self.objective_node_priority}
+    return regions,nodes
 
 
 def rank(worker, payload, options, image):

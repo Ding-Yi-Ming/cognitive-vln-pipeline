@@ -21,6 +21,7 @@ from .navigation import navigate
 from .annotation import audit_region_connectivity
 from ..v2.semantic import LANDMARK_HIERARCHY_PROTOCOL, LOCAL_OBJECT_ACTIVATION_M
 from .embedding_search import EmbeddingSearch
+from .ordered_retrieval import ORDERED_RETRIEVAL_PROTOCOL
 
 
 RADII=(3.,.75)
@@ -207,7 +208,7 @@ def validate_frozen_map(data, policy, allow_legacy=False):
 def policy_protocol(policy):
     extended=policy=="extended"
     return {"navigation_policy":policy,"v3_high_level_selection":"raw_logit_argmax",
-            "semantic_retrieval":"cpu_embedding_map_and_detector_vocabulary_v1" if extended else "historical_keyword_map_only",
+            "semantic_retrieval":"cpu_embedding_map_and_detector_vocabulary_v1" if extended else ORDERED_RETRIEVAL_PROTOCOL,
             "live_perception":"instruction_wide_pose_throttled_instance_overlay_v2" if extended else "disabled",
             "decision_history":"sampled_earlier_and_recent_executed_facts" if extended else "historical_recent_executed_facts",
             "visual_decision":"current_rgb_only",

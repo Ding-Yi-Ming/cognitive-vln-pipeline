@@ -51,19 +51,100 @@ class MapOnlyTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 validate_frozen_map(unsafe, "map_only", True)
 
-    def test_original_lexical_anchor_and_unmasked_rank(self):
+    def test_ordered_lexical_anchors_and_unmasked_rank(self):
         planner = SimpleNamespace(regions={}, entities={
             "sink": {"name": "sink", "aliases": ["basin"], "region": None,
                      "targets": [{"node": "a"}]},
             "bed": {"name": "bed", "aliases": [], "region": None,
                     "targets": [{"node": "b"}]},
         })
-        self.assertEqual(query_anchors(planner, "Walk past the bed. Wait by the basin."), (set(), {"a"}))
+        self.assertEqual(query_anchors(planner, "Walk past the bed. Wait by the basin."), (set(), {"a", "b"}))
+        self.assertEqual(planner.objective_node_priority,["b","a"])
         worker = SimpleNamespace(call=lambda req: {"scores": {"A": 0., "B": 1.}})
         picked, log = rank(worker, {"instruction": "wait by the basin"}, [{"id": "A"}, {"id": "B"}], "current.jpg")
         self.assertEqual(picked, "B")
         self.assertEqual(log["input"]["image"], "current.jpg")
         self.assertEqual(log["rule"], "raw_logit_argmax")
+
+    def test_order_and_verified_reachable_distance(self):
+        planner=SimpleNamespace(regions={"bath":{"category":"bathroom","anchors":["bath"]}},entities={
+            "far":{"name":"bed","region":None,"targets":[{"node":"far"}]},
+            "near":{"name":"bed","region":None,"targets":[{"node":"near"}]},
+            "blocked":{"name":"bed","region":None,"targets":[{"node":"blocked"}]},
+        })
+        distances={"far":7.,"near":1.,"bath":4.}
+        goals={n:(d,None,{}) for n,d in distances.items()}
+        query_anchors(planner,"Walk past the bed. Enter the bathroom. Stop in the doorway.",
+                      goals=goals,distances=distances)
+        self.assertEqual(planner.objective_node_priority,["near","bath","far"])
+        self.assertNotIn("blocked",planner.pending_objective_nodes)
+        self.assertEqual([m["text"] for m in planner.target_retrieval["mentions"]],["bed","bathroom"])
+
+    def test_context_and_current_region(self):
+        planner=SimpleNamespace(regions={"media":{"category":"media room","anchors":["m"]},
+                                         "bath":{"category":"bathroom","anchors":["b"]}},
+                                entities={},nodes={"m":{"regions":["media"]}})
+        distances={"m":1.,"b":6.}
+        goals={n:(d,None,{}) for n,d in distances.items()}
+        regions,nodes=query_anchors(planner,"Exit the theater. Enter the bathroom. Stop in the doorway.",
+                            goals=goals,distances=distances,current="m",history={"movements":[]})
+        self.assertEqual(regions,{"media","bath"})
+        self.assertEqual(nodes,{"m","b"})
+        self.assertEqual(planner.objective_node_priority,["b","m"])
+        self.assertEqual(planner.pending_objective_nodes,{"b"})
+
+    def test_executed_history_deprioritizes_but_never_removes(self):
+        planner=SimpleNamespace(regions={},entities={
+            "bed":{"name":"bed","status":"confirmed","region":None,"targets":[{"node":"a"}]},
+            "sink":{"name":"sink","status":"confirmed","region":None,"targets":[{"node":"b"}]},
+        })
+        instruction="Pass the bed. Wait by the sink."
+        movement={"moved_m":1.,"events":[{"type":"pass_landmark","entity":"bed"}]}
+        # A proposed or zero-motion action cannot advance retrieval progress.
+        query_anchors(planner,instruction,history={"movements":[{**movement,"moved_m":0.}]})
+        self.assertEqual(planner.objective_node_priority,["a","b"])
+        query_anchors(planner,instruction,history={"movements":[movement]})
+        self.assertEqual(planner.objective_node_priority,["b","a"])
+        self.assertEqual(planner.pending_objective_nodes,{"b"})
+        self.assertEqual(query_anchors(planner,instruction,history={"movements":[movement]})[1],{"a","b"})
+        # Repeated words in instructions remain distinct mentions. A single
+        # continuous encounter cannot mark both, even across two moves.
+        query_anchors(planner,"Pass the bed. Walk back to the bed.",history={"movements":[movement,movement]})
+        self.assertEqual([m["encountered_on_route"] for m in planner.target_retrieval["mentions"]],[True,False])
+        planner.entities["bed"]["status"]="unconfirmed_detection"
+        query_anchors(planner,instruction,history={"movements":[movement]})
+        self.assertEqual(planner.objective_node_priority,["a","b"])
+
+    def test_compound_mention_uses_whole_category_not_each_word(self):
+        planner=SimpleNamespace(regions={},entities={name:{"name":name,"region":None,"targets":[{"node":name}]}
+                                for name in ["chair","armchair","bar stool","stool","table","desk"]})
+        query_anchors(planner,"Pass the bar stools. Wait here.")
+        self.assertEqual(planner.objective_node_priority,["bar stool"])
+        self.assertEqual([m["text"] for m in planner.target_retrieval["mentions"]],["bar stools"])
+        self.assertEqual(query_anchors(planner,"Pass the table. Wait here.")[1],{"table"})
+
+    def test_ordered_retrieval_gets_first_candidate_group(self):
+        from cognitive_vln.v2.geometry import graph_distances
+        data=minimal_map(); nodes=data["geometry"]["nodes"]; edges=data["geometry"]["edges"]
+        for i,n in enumerate(("a","sink","near_bed","far_bed")):
+            nodes[n]={"position":[float(i),0.,0.],"floor":0,"roles":[],"regions":[],"entities":[],"adjacent":[]}
+        for x,y in zip(nodes,list(nodes)[1:]):
+            for a,b in ((x,y),(y,x)):
+                eid=f"{a}>{b}"
+                edges[eid]={"from":a,"to":b,"path":[nodes[a]["position"],nodes[b]["position"]],"length_m":1.}
+                nodes[a]["adjacent"].append(eid)
+        data["decision_graph"]["nodes"]=list(nodes)
+        data["semantic"]["entities"]={n:{"name":"sink" if n=="sink" else "bed","region":None,
+                "threshold":None,"status":"confirmed","targets":[{"node":n,"kind":"near_landmark"}]}
+                for n in nodes if n!="a"}
+        planner=navigation.Planner(data,[],{"evidence":{"allow_local_candidates":False}},policy="map_only")
+        costs,parents=graph_distances(nodes,edges,"a")
+        goals={n:(d,"a",parents) for n,d in costs.items() if d>=.6}
+        _,objectives=query_anchors(planner,"Pass the bed. Wait by the sink.",goals=goals,distances=costs,current="a")
+        with patch.object(planner,"steerable",return_value=True):
+            _,groups=planner.mapped_routes(nodes["a"]["position"],np.array([1.,0.,0.]),None,"a",goals,objectives,"topology")
+        self.assertEqual([r["node"] for r in groups[0]],["near_bed","sink","far_bed"])
+        self.assertIn("sink",[r["node"] for r in groups[2]])
 
     def test_no_scan_even_if_flag_is_set(self):
         planner = navigation.Planner(minimal_map(), [], {"evidence": {
@@ -148,6 +229,7 @@ class MapOnlyTests(unittest.TestCase):
 
     def test_protocol_distinguishes_modes(self):
         simple, extended = policy_protocol("map_only"), policy_protocol("extended")
+        self.assertEqual(simple["semantic_retrieval"],"ordered_instruction_mentions_reachable_v1")
         self.assertFalse(simple["scan_action"])
         self.assertTrue(extended["scan_action"])
         self.assertEqual(simple["visual_decision"], "current_rgb_only")
