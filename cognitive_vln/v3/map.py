@@ -14,7 +14,7 @@ from ..v2.build import load_depth, read_traces, INSTANCE_FUSION_PROTOCOL
 from ..v2.object_vocabulary import OBJECT_PROTOCOL, object_category
 from ..v2.geometry import Floor, edge_route, graph_distances
 from ..v2.semantic import route_points, decision_graph, refresh_dimensions, LANDMARK_HIERARCHY_PROTOCOL, CORE_LANDMARK_POLICY
-from ..v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL, elevation_summary
+from ..v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL, route_elevation_summary
 from .semantic_atoms import region_fields, atom, GENERIC, REGION_NAMING_PROTOCOL
 from .annotation import (partition_regions, geometry_review_scopes, approach_fact,
                          bind_automatic_relations, audit_region_connectivity, GLOBAL_REGION_PROTOCOL)
@@ -378,7 +378,7 @@ def route_evidence(data,path,node_ids,geometry_edges=()):
     entities=data["semantic"]["entities"]
     result=[]
     total=length(path)
-    vertical=elevation_summary(path)
+    vertical=route_elevation_summary(nodes,data["geometry"]["edges"],geometry_edges,path)
     if vertical:
         label={"up":"ascend stairs or ramp","down":"descend stairs or ramp",
                "up_and_down":"ascending and descending passage"}[vertical["direction"]]

@@ -13,13 +13,102 @@ from cognitive_vln.pipeline.world import Grid
 from cognitive_vln.v2.build import topology_audit
 from cognitive_vln.v2.coverage import assess, assert_connected_graph
 from cognitive_vln.v2.elevation import ElevationEvidence
-from cognitive_vln.v2.geometry import Floor, Fusion, geometry
+from cognitive_vln.v2.geometry import Floor, Fusion, geometry, graph_distances
 from cognitive_vln.v2.manual import Recorder
 from cognitive_vln.v2.semantic import bind, decision_graph
-from cognitive_vln.v2.stair_graph import connector_catalog, trace_runs
+from cognitive_vln.v2.stair_graph import connector_catalog, trace_runs, elevation_summary, route_elevation_summary
 from cognitive_vln.v3.navigation import Motor, Planner, rank, record_history
 from cognitive_vln.v3.retrieval import decision_input
 from test_stair_navigation import StairSim, cloud
+
+
+class ElevationCandidateRegression(unittest.TestCase):
+    def make_planner(self, policy, multilevel=False, verified=True):
+        nodes={}
+        edges={}
+        def add_node(name,position,floor):
+            nodes[name]={"position":position,"floor":floor,"adjacent":[],
+                         "roles":["topology"],"regions":[],"entities":[]}
+        def connect(a,b,path,cross_layer=False):
+            for start,end,points in ((a,b,path),(b,a,path[::-1])):
+                eid=f"{start}>{end}"
+                edge={"from":start,"to":end,"path":points,"length_m":sum(
+                    float(np.linalg.norm(np.subtract(p,q))) for p,q in zip(points,points[1:])),
+                    "status":"geometry_verified" if verified or not cross_layer else "unverified"}
+                if cross_layer:
+                    edge.update(from_floor=nodes[start]["floor"],to_floor=nodes[end]["floor"])
+                edges[eid]=edge
+                nodes[start]["adjacent"].append(eid)
+        add_node("a",[0.,0.,0.],0)
+        add_node("b",[0.,0.,-2.],0)
+        connect("a","b",[[0.,0.,0.],[0.,.18,-1.],[0.,0.,-2.]])
+        if multilevel:
+            add_node("c",[0.,.48,-3.],1)
+            add_node("d",[0.,0.,-4.],0)
+            connect("b","c",[nodes["b"]["position"],nodes["c"]["position"]],True)
+            connect("c","d",[nodes["c"]["position"],nodes["d"]["position"]],True)
+        data={"geometry":{"nodes":nodes,"edges":edges},
+              "decision_graph":{"nodes":list(nodes)},
+              "semantic":{"regions":{},"entities":{},"relations":{}},
+              "settings":{"robot_clearance_m":.1}}
+        data["source"]={"multilevel":{"connected_floor_like_levels":
+            [{"height_layer_ids":[0]},{"height_layer_ids":[1]}] if multilevel else [{"height_layer_ids":[0]}]}}
+        planner=Planner(data,[],read_json("configs/main.json"),policy=policy)
+        planner.steerable=lambda *args,**kwargs:True
+        return planner
+
+    def proposals(self,planner):
+        costs,parents=graph_distances(planner.nodes,planner.edges,"a")
+        goals={n:(cost,"a",parents) for n,cost in costs.items() if n!="a"}
+        return planner.mapped_routes([0.,0.,0.],[0.,0.,-1.],None,"a",goals,set(),"topology")
+
+    def test_single_floor_no_reserved_group_or_fake_stair_evidence(self):
+        for policy in ("map_only","extended"):
+            with self.subTest(policy=policy):
+                planner=self.make_planner(policy)
+                proposals,groups=self.proposals(planner)
+                self.assertEqual(len(groups),6)
+                row=proposals["b"]
+                self.assertEqual(row["physical_elevation"]["direction"],"up_and_down")
+                self.assertIsNone(row["elevation"])
+                option=planner.candidate([0.,0.,0.],[0.,0.,-1.],"b",row["path"],row["route"],["a","b"],"known")
+                self.assertIsNone(option["elevation"])
+                self.assertFalse(any(e["type"]=="elevation_transition" for e in option["evidence"]))
+                # Still a normal reachable topology candidate; the physical rise remains.
+                self.assertIn("b",{r["node"] for group in groups for r in group})
+                self.assertEqual(elevation_summary(option["path"]),row["physical_elevation"])
+                receipt=record_history(planner.data,[{"position":p} for p in row["path"]],"arrived","b")
+                self.assertFalse(any(e["type"]=="elevation_transition" for e in receipt["events"]))
+
+    def test_only_actual_verified_cross_layer_routes_get_priority(self):
+        for policy in ("map_only","extended"):
+            with self.subTest(policy=policy):
+                planner=self.make_planner(policy,multilevel=True)
+                proposals,groups=self.proposals(planner)
+                self.assertEqual(len(groups),8)
+                self.assertIsNone(proposals["b"]["elevation"])
+                self.assertEqual(proposals["c"]["elevation"]["direction"],"up")
+                self.assertEqual(proposals["d"]["elevation"]["direction"],"up_and_down")
+                self.assertEqual(route_elevation_summary(planner.nodes,planner.edges,["c>b"],
+                                 planner.edges["c>b"]["path"])["direction"],"down")
+                self.assertIn(["c"],[[r["node"] for r in group] for group in groups])
+                self.assertIn(["d"],[[r["node"] for r in group] for group in groups])
+                unverified=self.make_planner(policy,multilevel=True,verified=False)
+                rejected,groups=self.proposals(unverified)
+                self.assertEqual(len(groups),6)
+                self.assertIsNone(rejected["c"]["elevation"])
+                self.assertIsNone(rejected["d"]["elevation"])
+                # Two height bands within one observed storey must not be
+                # mistaken for two floors, despite a walked cross-band seam.
+                planner.data["source"]["multilevel"]["connected_floor_like_levels"]=[{"height_layer_ids":[0,1]}]
+                same_storey,groups=self.proposals(planner)
+                self.assertEqual(len(groups),6)
+                self.assertIsNone(same_storey["c"]["elevation"])
+                self.assertIsNotNone(same_storey["c"]["physical_elevation"])
+                # An unknown/unconfirmed extra storey is not a priority group.
+                planner.data["source"]["multilevel"]["connected_floor_like_levels"]=[]
+                _,groups=self.proposals(planner)
+                self.assertEqual(len(groups),6)
 
 
 class ElevationConnectors(unittest.TestCase):
@@ -118,13 +207,18 @@ class ElevationConnectors(unittest.TestCase):
         self.assertTrue(all(s.get("action") in {None,"move_forward","turn_left","turn_right"} for s in sim.steps))
 
     def test_mid_flight_has_both_endpoints_as_candidates(self):
-        planner=Planner(self.data,[Floor.load(f.dictionary()) for f in self.floors],self.cfg)
-        planner.live_elevation=ElevationEvidence(.1,.1,1.5)
-        grid=Grid(.1,.48,.1)
-        for p in [s["position"] for s in self.trace["steps"]][1:-1]:
-            _,options,_=planner.options(p,[0,0,-1],grid,"Go up or down the stairs.",{"movements":[]},set())
-            for key in ("lower_node","upper_node"):
-                self.assertIn(self.connector[key],{o["goal"] for o in options},p)
+        for bands in (None,[[0],[1,2]],[[0,1],[2]]):
+            data=deepcopy(self.data)
+            if bands is not None:
+                data["source"]={"multilevel":{"connected_floor_like_levels":
+                    [{"height_layer_ids":b} for b in bands]}}
+            planner=Planner(data,[Floor.load(f.dictionary()) for f in self.floors],self.cfg)
+            planner.live_elevation=ElevationEvidence(.1,.1,1.5)
+            grid=Grid(.1,.48,.1)
+            for p in [s["position"] for s in self.trace["steps"]][1:-1]:
+                _,options,_=planner.options(p,[0,0,-1],grid,"Go up or down the stairs.",{"movements":[]},set())
+                for key in ("lower_node","upper_node"):
+                    self.assertIn(self.connector[key],{o["goal"] for o in options},(bands,p))
 
     def test_no_fake_stair_from_reset_or_collision(self):
         trace={"episode_id":"bad","steps":[{"position":[0,0,0]},

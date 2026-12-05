@@ -16,7 +16,7 @@ from ..v2.manual import safe
 from ..v2.navigation import Live, line_checked, smooth_path, cross_layer_checked
 from ..v2.coverage import pose_floor
 from ..v2.elevation import MAX_STEP_M, walked_transition
-from ..v2.stair_graph import elevation_summary
+from ..v2.stair_graph import elevation_summary, route_elevation_summary, verified_elevation_direction
 from ..v2.semantic import (describe_topology, route_points, LANDMARK_HIERARCHY_PROTOCOL,
                            LOCAL_OBJECT_ACTIVATION_M)
 from .map import horizontal, nearest, project_on_path, route_evidence
@@ -76,7 +76,22 @@ def record_history(data, steps, result, goal):
         turns.append({"type":"turn","label":direction(yaw),"s_m":round(travel,3),
                       "confidence":"executed_actions"})
     ids=traversed_nodes(points,data["geometry"]["nodes"])
-    events=[e for e in route_evidence(data,points,ids) if e["type"] not in {"turn","visible_landmark"}]
+    # Native actions may skip a short graph seam, so match the actual executed
+    # polyline to verified cross-layer edges instead of relying on nearest IDs.
+    nodes,edges=data["geometry"]["nodes"],data["geometry"]["edges"]
+    traversed_edges=[]
+    if elevation_summary(points):
+        for eid,edge in edges.items():
+            travel_direction=verified_elevation_direction(nodes,edge)
+            if not travel_direction:
+                continue
+            start,end=edge["path"][0],edge["path"][-1]
+            a=project_on_path(points,start,height_aware=True)
+            b=project_on_path(points,end,height_aware=True)
+            if (a and b and a[1]+1e-6<b[1] and max(dist(a[2],start),dist(b[2],end))<=.15
+                    and (b[2][1]-a[2][1])*(1 if travel_direction=="up" else -1)>1e-6):
+                traversed_edges.append(eid)
+    events=[e for e in route_evidence(data,points,ids,traversed_edges) if e["type"] not in {"turn","visible_landmark"}]
     for event in events:
         if event["type"]=="elevation_transition": event["confidence"]="executed_actions"
     events=sorted([*events,*turns],key=lambda event:event["s_m"])
@@ -410,7 +425,7 @@ class Planner:
                 ev=[name for key in route for name in self.adjoining.get(self.edges[key]["to"],[])]
                 info={"region":r,"label":self.regions[r]["label"],"m":round(cost,2),
                       "via_doors":list(dict.fromkeys(ev))}
-                vertical=elevation_summary(route_points(self.edges,route))
+                vertical=route_elevation_summary(self.nodes,self.edges,route,route_points(self.edges,route))
                 if vertical: info["elevation"]=vertical
                 result.append(info)
         return result
@@ -423,7 +438,7 @@ class Planner:
                 "direction": direction(angle), "angle_deg": angle, "destination": info,
                 "evidence": route_evidence(self.data,path,via,geometry_edges),
                 "onward": self.access(goal) if goal in self.nodes else [], "regions": info["regions"],
-                "elevation":elevation_summary(path)}
+                "elevation":route_elevation_summary(self.nodes,self.edges,geometry_edges,path)}
 
     def nearby_approaches(self, p, anchor):
         if anchor is None:
@@ -476,6 +491,28 @@ class Planner:
         return regions,nodes
 
     def mapped_routes(self, p, forward, local, current, goals, objective_nodes, level):
+        # A height band (or a possible unexplored staircase) is not a storey.
+        # Reserve cross-storey choices only between confirmed floor-like
+        # levels, and only if the proposed route actually crosses them.
+        # Frozen maps carry the audit; a geometry-only planner (e.g. CPU
+        # stair tests) still requires an explicit walked cross-layer edge.
+        storeys=self.data.get("source",{}).get("multilevel",{}).get("connected_floor_like_levels")
+        # Mid-flight, both landings of a real cross-storey connector remain
+        # available, even when the nearest remaining seam is in the same
+        # audited storey. Never grant this exception to a remote landmark.
+        flight_exits={}
+        if storeys and len(storeys)>1:
+            for connector in self.data["geometry"].get("elevation_connectors",{}).values():
+                chain=connector["up_geometry_edges"]
+                if any(e in self.blocked for e in chain):
+                    continue
+                flight=route_points(self.edges,chain)
+                if not route_elevation_summary(self.nodes,self.edges,chain,flight,storey_levels=storeys):
+                    continue
+                where=project_on_path(flight,p,height_aware=True)
+                if where and dist(p,where[2])<=.15 and .02<where[1]<length(flight)-.02:
+                    flight_exits[connector["lower_node"]]="down"
+                    flight_exits[connector["upper_node"]]="up"
         by_distance = sorted(goals, key=lambda n: (goals[n][0], n))
         topology = [n for n in by_distance if n in self.high]
         landmarks = [n for n in by_distance if n in self.decision_targets]
@@ -523,8 +560,11 @@ class Planner:
                 continue
             if dist(p,path[-1]) < (.18 if vertical else .34) or length(path) < (.20 if vertical else .38):
                 continue
+            priority=route_elevation_summary(self.nodes,self.edges,route,path,storey_levels=storeys)
+            if not priority and vertical and node in flight_exits:
+                priority={**vertical,"direction":flight_exits[node]}
             row = {"node": node, "anchor": anchor, "route": route, "path": path, "gateway": gateway,
-                   "elevation":vertical}
+                   "physical_elevation":vertical,"elevation":priority}
             start = next((q for q in path[1:] if horizontal(p, q) > .24), path[-1])
             row["direction"] = direction(signed_turn(forward, vector(p, start)))
             proposals[node] = row
@@ -609,7 +649,7 @@ class Planner:
             node, path = row["node"], row["path"]
             if node in proposals:
                 route = row["route"]
-                if not row.get("elevation"):
+                if not row.get("physical_elevation"):
                     path = smooth_path(self.floor(p), path)
                 via = [row["anchor"], *[self.edges[e]["to"] for e in route]]
                 option = self.candidate(p, forward, node, path, route, via, "known")

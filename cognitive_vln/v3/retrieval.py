@@ -7,7 +7,7 @@ import numpy as np
 from ..habitat import direction, signed_turn
 from ..pipeline.world import vector
 from ..v2.semantic import concepts
-from ..v2.stair_graph import elevation_summary
+from ..v2.stair_graph import route_elevation_summary
 from .semantic_atoms import relevant_features
 from .task_query import retrieve, matches_target, canonical, region_matches
 
@@ -59,7 +59,7 @@ def local_map(planner,anchor,point,forward,compact):
                "nearby_targets":place["targets"],
                "nearby_doors":[planner.entities[e]["name"] for e in planner.adjoining.get(end,[])],
                "onward":exits[:2] if compact else exits}
-        vertical=elevation_summary(edge["path"])
+        vertical=route_elevation_summary(planner.nodes,planner.edges,[eid],edge["path"])
         if vertical: entry["elevation"]=vertical
         elif planner.nodes[anchor].get("floor")!=planner.nodes[end].get("floor"):
             entry["height_change_m"]=round(planner.nodes[end]["position"][1]-planner.nodes[anchor]["position"][1],3)
@@ -68,10 +68,13 @@ def local_map(planner,anchor,point,forward,compact):
         if any(e in planner.blocked for e in c["geometry_edges"]):
             continue
         end=c["to"];path=[p for e in c["geometry_edges"] for p in planner.edges[e]["path"]]
+        vertical=route_elevation_summary(planner.nodes,planner.edges,c["geometry_edges"],path)
+        if not vertical:
+            continue
         entry={"node":end,"direction":direction_to(point,forward,next((q for q in path if dist(point,q)>.27),path[-1])),
                "m":round(sum(planner.edges[e]["length_m"] for e in c["geometry_edges"]),2),
                "region":[planner.regions[r]["label"] for r in planner.nodes[end]["regions"]],
-               "elevation":elevation_summary(path),"source":"paired_elevation_connector"}
+               "elevation":vertical,"source":"paired_elevation_connector"}
         if not any(r["node"]==end for r in output):
             output.append(entry)
         else:

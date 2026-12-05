@@ -147,7 +147,7 @@ def register_connectors(floors,nodes,edges,endpoints,runs):
 
 
 def elevation_summary(path):
-    """Compact signed vertical evidence, independent of horizontal directions."""
+    """Physical path height variation, including small same-layer steps."""
     if len(path)<2: return None
     heights=np.asarray(path,dtype=float)[:,1]
     if float(np.ptp(heights))<.12: return None
@@ -158,6 +158,54 @@ def elevation_summary(path):
                else "down" if down>=.12 and (up<.12 or down>=3*up) else "up_and_down")
     return {"direction":direction,"height_change_m":round(delta,2),
             "ascent_m":round(max(0.,up),2),"descent_m":round(max(0.,down),2)}
+
+
+def verified_elevation_direction(nodes,edge):
+    """Only an explicit, walked cross-layer edge establishes a layer transition."""
+    if edge.get("status")!="geometry_verified":
+        return None
+    source=nodes.get(edge["from"],{}).get("floor")
+    dest=nodes.get(edge["to"],{}).get("floor")
+    if (source is None or dest is None or source==dest or
+            edge.get("from_floor")!=source or edge.get("to_floor")!=dest):
+        return None
+    return "up" if dest>source else "down"
+
+
+def route_elevation_summary(nodes,edges,route,path,*,storey_levels=None):
+    """Navigation-level elevation requires a verified transition between map layers.
+
+    A height range alone is not evidence of stairs: a single layer can contain
+    uneven ground and noisy measured cell heights. Use only walked cross-layer
+    edges of this particular route, not the presence of other floors elsewhere.
+    Keep the raw physical summary separate for action validation and smoothing.
+    """
+    # Height bands are not necessarily different storeys. The optional
+    # storey audit is required for reserving high-level candidate groups.
+    level_by_layer=None
+    if storey_levels is not None:
+        if len(storey_levels)<2:
+            return None
+        level_by_layer={fid:i for i,level in enumerate(storey_levels)
+                        for fid in level["height_layer_ids"]}
+    directions=set()
+    for eid in route:
+        edge=edges.get(eid,{})
+        direction=verified_elevation_direction(nodes,edge)
+        if not direction:
+            continue
+        if level_by_layer is not None:
+            a=level_by_layer.get(edge["from_floor"])
+            b=level_by_layer.get(edge["to_floor"])
+            if a is None or b is None or a==b:
+                continue
+        directions.add(direction)
+    if not directions:
+        return None
+    vertical=elevation_summary(path)
+    if vertical:
+        vertical["direction"]=next(iter(directions)) if len(directions)==1 else "up_and_down"
+    return vertical
 
 
 def connector_catalog(nodes):
