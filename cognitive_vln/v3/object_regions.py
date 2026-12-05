@@ -4,6 +4,8 @@ Room ownership is independent of camera stations, visible navigation landings,
 object class and navigability of the object's footprint. No geometry is changed.
 """
 from collections import Counter, defaultdict
+from hashlib import sha256
+import json
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -11,7 +13,8 @@ from scipy.spatial import cKDTree
 from .region_footprints import build_region_footprints, PROTOCOL as FOOTPRINT_PROTOCOL
 
 
-PROTOCOL = "object_position_region_cells_v4"
+PROTOCOL = "object_position_region_cells_v5"
+FALLBACK_PROTOCOL = "gpt_residual_object_region_v1"
 MAX_NEARBY_M = 1.2
 BOUNDARY_MARGIN_M = .15
 MAX_OBJECT_HEIGHT_M = 3.0
@@ -27,11 +30,21 @@ class ObjectRegionIndex:
         self.entries = []
         self.physical = {}
         self.floor_claimed = defaultdict(set)
+        self.partition_signatures = {}
+        floor_signatures = {}
+        for floor in floors:
+            digest=sha256(json.dumps([floor.id,floor.y,floor.cell,list(map(int,floor.origin)),
+                                      list(floor.nav.shape)]).encode())
+            for mask in (floor.nav,floor.free,floor.occupied,floor.hazard,
+                         floor.suspected_hazard,floor.support_boundary,floor.heights):
+                if mask is not None:
+                    digest.update(mask.tobytes())
+            floor_signatures[floor.id]=digest.hexdigest()
         for rid, region in sorted(regions.items()):
             floor = by_floor.get(region.get("floor"))
             if floor is None:
                 continue
-            cells = sorted({tuple(c) for c in region.get("cells", [])
+            cells = sorted({tuple(map(int,c)) for c in region.get("cells", [])
                             if floor.contains(tuple(c))})
             if not cells:
                 continue
@@ -44,10 +57,14 @@ class ObjectRegionIndex:
             self.entries.append((rid, floor, cells, {c: i for i, c in enumerate(cells)},
                                  xy, heights, cKDTree(xy)))
             if region.get("physical_footprint_protocol") in {FOOTPRINT_PROTOCOL, "gpt_region_physical_footprints_v1"}:
-                self.physical[rid]=({tuple(c) for c in region.get("physical_cells",[])},
-                                    {tuple(c) for c in region.get("physical_boundary_cells",[])})
+                self.physical[rid]=({tuple(map(int,c)) for c in region.get("physical_cells",[])},
+                                    {tuple(map(int,c)) for c in region.get("physical_boundary_cells",[])})
                 owned,boundary=self.physical[rid]
                 self.floor_claimed[floor.id].update(owned|boundary)
+            owned,boundary=self.physical.get(rid,(set(),set()))
+            self.partition_signatures[rid]=sha256(json.dumps(
+                [floor_signatures[floor.id],rid,cells,sorted(owned),sorted(boundary)],
+                sort_keys=True).encode()).hexdigest()
 
     def locate(self, position):
         p = np.asarray(position, dtype=float)
@@ -120,14 +137,61 @@ class ObjectRegionIndex:
         audit = {"method": method, "candidates": [compact(c) for c in ranked[:max(3,len(close))]]}
         if ambiguous:
             audit["review_candidates"] = [compact(c) for c in close]
+            audit["fallback_signature"] = sha256(json.dumps(
+                [p.tolist(),audit["review_candidates"],
+                 [self.partition_signatures[c["region"]] for c in close]],
+                sort_keys=True).encode()).hexdigest()
         return (None if ambiguous else best["region"]), audit
 
     def bind(self, entity):
         region, audit = self.locate(entity.get("position"))
         entity["region"], entity["region_binding"] = region, audit
-        # Old per-object verdicts do not determine the room of this cell.
+        # The exclusive grid owner always wins. Only the new residual fallback
+        # can resolve an otherwise ambiguous individual object; its verdict is
+        # invalidated if the point, candidate cells, or partition changes.
         entity.pop("region_binding_review", None)
+        fallback=entity.get("object_region_fallback")
+        if (region is None and fallback and _valid_fallback(entity,fallback)):
+            entity["region"]=fallback["region_id"]
+            audit.update(method="gpt_object_region_fallback",selected_region=entity["region"])
+        elif fallback:
+            entity.pop("object_region_fallback",None)
         return entity["region"]
+
+
+def region_fallback_choices(entity):
+    binding=entity.get("region_binding") or {}
+    if entity.get("region") is not None or binding.get("method")!="ambiguous":
+        return []
+    return binding.get("review_candidates",[])
+
+
+def _valid_fallback(entity, record):
+    binding=entity.get("region_binding") or {}
+    if not isinstance(record,dict):
+        return False
+    refs=record.get("evidence_refs",[])
+    return (record.get("protocol")==FALLBACK_PROTOCOL and
+            bool(binding.get("fallback_signature")) and
+            record.get("signature")==binding["fallback_signature"] and
+            isinstance(record.get("region_id"),str) and
+            record["region_id"] in {c["region"] for c in region_fallback_choices(entity)} and
+            isinstance(refs,list) and bool(refs) and
+            all(isinstance(ref,str) and ref in entity.get("evidence_refs",[]) for ref in refs))
+
+
+def record_region_fallback(entity, update):
+    """Accept only a visual choice for this exact still-unresolved entity."""
+    record={"protocol":FALLBACK_PROTOCOL,"region_id":update.get("region_id"),
+            "evidence_refs":update.get("evidence_refs",[]),
+            "signature":(entity.get("region_binding") or {}).get("fallback_signature")}
+    if not _valid_fallback(entity,record):
+        raise ValueError("unsupported residual object region verdict")
+    entity["object_region_fallback"]=record
+    entity["region"]=record["region_id"]
+    entity["region_binding"].update(method="gpt_object_region_fallback",
+                                    selected_region=record["region_id"])
+    return entity["region"]
 
 
 def bind_object_regions(data, floors, *, require_bound=False):
@@ -157,6 +221,11 @@ def bind_object_regions(data, floors, *, require_bound=False):
     for eid, obj in list(entities.items()):
         if obj.get("status") == "rejected":
             continue
+        fallback=obj.get("object_region_fallback")
+        if fallback and (not isinstance(fallback,dict) or
+                not isinstance(fallback.get("evidence_refs"),list) or
+                not all(isinstance(ref,str) and ref in refs for ref in fallback["evidence_refs"])):
+            obj.pop("object_region_fallback",None)
         index.bind(obj)
         method = obj["region_binding"]["method"]
         counts[method] += 1
@@ -165,11 +234,14 @@ def bind_object_regions(data, floors, *, require_bound=False):
             # a navigable map object with an invented room assignment.
             excluded[eid] = {"category":obj.get("category"), "position":obj.get("position"),
                              "reason":method, "evidence_refs":obj.get("evidence_refs", []),
+                             "status":obj.get("status"),"detector_evidence":obj.get("detector_evidence"),
+                             "confidence":obj.get("confidence"),
                              "candidates":obj["region_binding"].get("candidates", [])}
             del entities[eid]
         else:
             excluded.pop(eid, None)
     data["source"]["object_region_binding_protocol"] = PROTOCOL
+    data["source"]["object_region_fallback_protocol"] = FALLBACK_PROTOCOL
     data["semantic_observation_audit"]["object_region_binding"] = {
         "counts": dict(sorted(counts.items())), "max_nearby_m": MAX_NEARBY_M,
         "boundary_margin_m": BOUNDARY_MARGIN_M,

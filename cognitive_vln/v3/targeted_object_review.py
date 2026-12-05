@@ -11,10 +11,12 @@ from ..io import relpath, write_json
 from ..pipeline.teacher import TeacherError
 from ..v2.landmark_tiers import CORE_OBJECTS
 from .region_boundary_review import run_region_boundary_review
+from .object_regions import region_fallback_choices, record_region_fallback, FALLBACK_PROTOCOL
+from .evidence_trust import object_trust
 from ..v2.teacher_mapping import MappingTeacher
 from .review_cache import review_settings
 
-PROTOCOL = "targeted_detector_object_verification_v7"
+PROTOCOL = "targeted_detector_object_verification_v8"
 REVIEWED = {"confirmed", "corrected", "gpt_observed"}
 # Prior visual audits: use category risk only to prioritize objects that have
 # actual weak or conflicting evidence. Membership alone never makes a reliable
@@ -52,6 +54,25 @@ separately; never return a region ID. Return exactly one result per requested
 entity, using only its supplied view references, as
 {"entity_updates":{"entity_id":{"status":"confirmed/rejected/uncertain",
 "evidence_refs":["frame:view"]}}}. No other keys or descriptions."""
+
+
+REGION_FALLBACK_PROMPT = """The shared room-boundary review has finished. Resolve
+ONLY the remaining ambiguous physical object locations. Each highlighted mask
+is an existing SAM observation of the identified object; its category and
+confidence are not being re-verified in this request. Examine its actual pixels,
+full scene, measured object XYZ, individual depth observation centers/bounds and
+camera poses, and the local color-labelled physical room map. Determine which
+side of the wall or functional boundary the actual object occupies. Choose the
+best-supported exact candidate region ID for each object even if its center
+lies in an unassigned boundary cell. Do not use the camera's room or a typical
+room category as the sole reason. Objects on opposite faces of the same wall
+can belong to different rooms. Do not change the region partition, object label,
+status, position, or geometry. Return null only when the supplied visual and
+spatial evidence really cannot support any candidate. Cite actual supplied
+view references (at least one). Return JSON only:
+{"region_updates":{"entity_id":{"region_id":"candidate_region_id or null",
+"evidence_refs":["frame:view"]}}}. Return one result per object, no other fields.
+"""
 
 
 def settings(config):
@@ -214,8 +235,77 @@ def panel(path, polygon, context_size=320, crop_size=512):
             {"source_pixels":[w,h], "native_crop_pixels":list(crop.size)})
 
 
+def boundary_panel(row, data, width):
+    """Render the actual candidate footprints, occupied cells and object XYZ.
+
+    Use the existing grid; the drawing never supplies a new region or pose.
+    """
+    choices = region_fallback_choices(row)
+    if not choices or not data:
+        return None, []
+    maps = {f["id"]: f for f in data.get("floor_maps", [])}
+    regions = data["semantic"]["regions"]
+    if any(c["floor"] not in maps or c["region"] not in regions for c in choices):
+        return None, []
+    palette = ("#86c5ed", "#e9b66b", "#a9d790", "#c6a0e5", "#e897a8")
+    enriched = [{**c, "category": regions[c["region"]].get("category", "unknown"),
+                 "map_color": palette[i % len(palette)]} for i,c in enumerate(choices)]
+    floors = list(dict.fromkeys(c["floor"] for c in choices))
+    # A separate map for each candidate storey avoids mixing stacked rooms.
+    size = min(300, width // 2)
+    height = 26 + len(floors)*(size+24) + 24*len(choices)
+    panel = Image.new("RGB", (width, height), "#202020")
+    draw = ImageDraw.Draw(panel)
+    draw.text((4,4), "Local XZ: red cross=object; bright color=nav; dark tint=physical; outline=seam", fill="white")
+    p = row["position"]
+    span=max(3.0,2*(max((c.get("navigation_distance_m",c["distance_m"]) for c in choices),default=0.)+.3))
+    scale = size/span
+    for j,fid in enumerate(floors):
+        f = maps[fid]
+        top = 26 + j*(size+24)
+        draw.text((4,top), f"Floor {fid} | {span:.1f}m x {span:.1f}m | +X right, +Z down", fill="white")
+        tile = Image.new("RGB", (size,size), "#111111")
+        td = ImageDraw.Draw(tile)
+        cell = f["cell_m"]
+        ox,oz = f["origin_xz_cell"]
+        def rect(c):
+            x,z = c
+            a = ((x+ox)*cell-p[0])*scale+size/2
+            b = ((z+oz)*cell-p[2])*scale+size/2
+            return (a,b,a+cell*scale,b+cell*scale)
+        def paint(cells,color):
+            for c in cells:
+                a,b,d,e = rect(c)
+                if d >= 0 and e >= 0 and a < size and b < size:
+                    td.rectangle((a,b,d,e),fill=color)
+        paint(f.get("free",[]), "#404040")
+        paint(f.get("occupied",[]), "#777777")
+        for c in enriched:
+            if c["floor"] == fid:
+                r=regions[c["region"]]
+                # Light color = navigation; dark matching tint = owned non-nav.
+                tint=tuple(int(int(c["map_color"][k:k+2],16)*.55) for k in (1,3,5))
+                paint(r.get("physical_cells",r["cells"]),tint)
+                paint(r["cells"],c["map_color"])
+                for boundary in r.get("physical_boundary_cells",[]):
+                    a,b,ex,ey=rect(boundary)
+                    if ex>=0 and ey>=0 and a<size and b<size:
+                        td.rectangle((a,b,ex,ey),outline=c["map_color"])
+                td.rectangle(rect(c.get("navigation_cell",c["cell"])),outline="white",width=2)
+        # The object location is independent of the selected camera views.
+        mid = size//2
+        td.line((mid-8,mid,mid+8,mid),fill="#ff3333",width=3)
+        td.line((mid,mid-8,mid,mid+8),fill="#ff3333",width=3)
+        panel.paste(tile,(0,top+20))
+    y = 26 + len(floors)*(size+24)
+    for i,c in enumerate(enriched):
+        draw.rectangle((4,y+24*i+3,16,y+24*i+15), fill=c["map_color"])
+        draw.text((22,y+24*i+3), f'{c["region"]} | {c["category"]} | nav {c.get("navigation_distance_m",c["distance_m"]):.3f}m | floor {c["floor"]}',fill="white")
+    return panel, enriched
+
+
 def render_batch(batch, entities, image_for, dest, number, views_per_entity,
-                 context_size=320, crop_size=512, conflict_threshold=.50, start_index=0):
+                 context_size=320, crop_size=512, conflict_threshold=.50, start_index=0, *, region_context=None):
     """Separate high-detail image per entity; never shrink crops into a giant mosaic."""
     images, presented = [], {}
     for i, eid in enumerate(batch,start_index):
@@ -236,17 +326,22 @@ def render_batch(batch, entities, image_for, dest, number, views_per_entity,
                            "image_source":origin,
                            **{k:values[k] for k in ("camera_xyz", "center_xyz", "bounds_xyz") if k in values}})
             panels.append((full,crop))
-        if not actual or (conflicting_labels(row, conflict_threshold)
+        if not actual or (region_context is None and conflicting_labels(row, conflict_threshold)
                           and len({o["category"] for o in actual}) < 2):
             continue
         height = max(context_size,crop_size)+40
-        sheet = Image.new("RGB",(context_size+crop_size,height*len(actual)),"#161616")
+        spatial,choices=boundary_panel(row,region_context,context_size+crop_size) if region_context is not None else (None,[])
+        if region_context is not None and spatial is None:
+            continue
+        sheet = Image.new("RGB",(context_size+crop_size,height*len(actual)+(spatial.height if spatial else 0)),"#161616")
         draw = ImageDraw.Draw(sheet)
         for j, (obs,(full,crop)) in enumerate(zip(actual,panels)):
             y=j*height
             draw.text((4,y+2), f"{eid} | fused: {row['category']} | {obs['view']}", fill="white")
             draw.text((4,y+17), f"view label: {obs['category']} | confidence: {obs['confidence']} | source: {obs['source_pixels']}", fill="white")
             sheet.paste(full,(0,y+40)); sheet.paste(crop,(context_size,y+40))
+        if spatial:
+            sheet.paste(spatial,(0,height*len(actual)))
         file = dest/f"batch-{number:02d}-{i:02d}.jpg"
         sheet.save(file, quality=95)
         images.append(file)
@@ -257,6 +352,13 @@ def render_batch(batch, entities, image_for, dest, number, views_per_entity,
                           "alternative_labels":(row.get("detector_evidence") or {}).get("alternative_labels",[]),
                           "observed_labels":(row.get("detector_evidence") or {}).get("observed_labels",[]),
                           "possible_reflection":bool((row.get("detector_evidence") or {}).get("possible_reflection"))}
+        if choices:
+            presented[eid].update(region_candidates=choices,object_xyz=row["position"])
+            for obs in actual:
+                fid,view=obs["view"].split(":",1)
+                camera=region_context.get("frames",{}).get(fid,{}).get("views",{}).get(view,{}).get("camera",{})
+                if camera:
+                    obs["camera_pose"]={k:camera[k] for k in ("position","rotation_xyzw") if k in camera}
     return presented, images
 
 
@@ -294,15 +396,133 @@ def validate_response(response, presented):
     return updates
 
 
+def validate_region_fallback(response, presented):
+    """Accept per-object ownership only with an exact candidate and shown evidence."""
+    if not isinstance(response,dict) or not isinstance(response.get("region_updates"),dict):
+        return {},{eid:"missing region_updates" for eid in presented}
+    rows=response["region_updates"]
+    valid={};errors={}
+    if set(response)!={"region_updates"}:
+        errors["response"]="unexpected fields"
+    for eid in set(rows)-set(presented):
+        errors[eid]="unknown entity"
+    for eid,shown in presented.items():
+        row=rows.get(eid)
+        if not isinstance(row,dict) or set(row)!={"region_id","evidence_refs"}:
+            errors[eid]="invalid/missing region verdict"
+            continue
+        rid=row["region_id"];refs=row["evidence_refs"]
+        if (rid is not None and (not isinstance(rid,str) or rid not in
+                {c["region"] for c in shown["region_candidates"]})):
+            errors[eid]="invalid candidate region"
+        elif not isinstance(refs,list) or not refs or any(
+                not isinstance(ref,str) or ref not in shown["views"] for ref in refs):
+            errors[eid]="unsupported evidence"
+        else:
+            valid[eid]=row
+    return valid,errors
+
+
+def run_residual_region_fallback(data,capture,config,dest,cfg,image_for,max_calls):
+    """Only after shared boundary review, resolve individual remaining objects."""
+    dest=Path(dest);dest.mkdir(parents=True,exist_ok=True)
+    entities=data["semantic"]["entities"]
+    unresolved={eid for eid,row in entities.items() if row.get("region") is None and
+                row.get("region_binding") and row.get("status")!="rejected"}
+    candidates=sorted((eid for eid in unresolved if region_fallback_choices(entities[eid])),
+        key=lambda eid:(object_trust(entities[eid]) not in {"verified","reliable"},
+                        entities[eid].get("category") not in CORE_OBJECTS,
+                        -(entities[eid].get("confidence") or 0.),eid))
+    audit={"protocol":FALLBACK_PROTOCOL,"status":"not_needed",
+           "eligible":len(candidates),"eligible_ids":candidates,"unbound_before":len(unresolved),
+           "unsupported_ids":sorted(unresolved-set(candidates)),
+           "selected":[],"resolved":[],"updates":{},"errors":[],"not_presented":[],
+           "requests":0,"api_attempts":0,"cache_hits":0,
+           "presented_refs":[],"image_manifest":[],"native_image_refs":[],"max_calls":max_calls}
+    def finish():
+        audit["selected_count"]=len(audit["selected"])
+        audit["resolved_count"]=len(audit["resolved"])
+        audit["pending_ids"]=sorted(eid for eid in unresolved if entities[eid].get("region") is None)
+        audit["unbound_after"]=len(audit["pending_ids"])
+        audit["presented_refs"]=sorted(set(audit["presented_refs"]))
+        audit["native_image_refs"]=sorted(set(audit["native_image_refs"]))
+        if audit["status"]!="unavailable":
+            audit["status"]=("not_needed" if not unresolved else
+                             "completed" if not audit["pending_ids"] else
+                             "budget_limited" if len(audit["selected"])<len(candidates) and
+                             audit["requests"]>=max_calls else "partial")
+        write_json(dest/"audit.json",audit)
+        return audit
+    if not candidates or not max_calls:
+        return finish()
+    try:
+        teacher=MappingTeacher("gpt",{**review_settings(config["review"],capture),
+            "max_calls_total":max_calls,"max_output_tokens":min(config["review"]["max_output_tokens"],4096),
+            "image_detail":"high"},dest)
+    except TeacherError as error:
+        audit["status"]="unavailable";audit["errors"].append(str(error))
+        return finish()
+    queue=deque(candidates)
+    for number in range(1,max_calls+1):
+        shown,images={},[]
+        scanned=0
+        while queue and len(shown)<cfg["batch_size"]:
+            batch=[queue.popleft() for _ in range(min(len(queue),cfg["batch_size"]-len(shown)))]
+            rows,files=render_batch(batch,entities,image_for,dest,number,cfg["views_per_entity"],
+                cfg["context_resolution"],cfg["crop_resolution"],cfg["min_candidate_confidence"],
+                start_index=scanned,region_context=data)
+            scanned+=len(batch)
+            audit["not_presented"].extend(eid for eid in batch if eid not in rows)
+            shown.update(rows);images.extend(files)
+        if not shown:
+            break
+        audit["selected"].extend(shown)
+        audit["presented_refs"].extend(ref for row in shown.values() for ref in row["views"])
+        audit["native_image_refs"].extend(o["view"] for row in shown.values()
+            for o in row["observations"] if o["image_source"]=="native_detector_rgb")
+        audit["image_manifest"].extend(str(p) for p in images)
+        context={"scene":data["source"]["scene"],"phase":"object_region_fallback","entities":shown}
+        write_json(dest/f"request-{number:02d}.json",context)
+        try:
+            audit["requests"]+=1
+            response=teacher.json_request(REGION_FALLBACK_PROMPT,context,images)
+            write_json(dest/f"response-{number:02d}.json",response)
+            updates,errors=validate_region_fallback(response,shown)
+            if errors:
+                audit["errors"].append(errors)
+                teacher.reject_review(REGION_FALLBACK_PROMPT,context,images)
+            else:
+                teacher.accept_review(REGION_FALLBACK_PROMPT,context,images,response)
+            for eid,update in updates.items():
+                audit["updates"][eid]=update
+                if update["region_id"] is not None:
+                    record_region_fallback(entities[eid],update)
+                    audit["resolved"].append(eid)
+        except (TeacherError,OSError,ValueError,TypeError,KeyError,IndexError) as error:
+            audit["errors"].append(str(error))
+    audit["api_attempts"]=teacher.calls if isinstance(teacher.calls,int) else 0
+    audit["cache_hits"]=teacher.cache_hits if isinstance(teacher.cache_hits,int) else 0
+    return finish()
+
+
 def run_targeted_review(data, capture, config, dest, backend, *, image_paths=None, apply_updates=True):
     """Bounded verification, retaining original labels and auditing failures."""
     dest = Path(dest); dest.mkdir(parents=True, exist_ok=True)
     cfg = settings(config)
-    # Resolve whole physical boundaries before object verification. The two
-    # stages share the original fixed maximum number of GPT requests.
+    def image_for(ref):
+        if image_paths is not None and ref in image_paths and Path(image_paths[ref]).is_file():
+            return image_paths[ref], "native_detector_rgb"
+        fid, view = ref.split(":")
+        return relpath(capture, data["frames"][fid]["views"][view]["rgb"]), "archived_rgb"
+
+    # Shared boundary review first, then per-object ownership only for the
+    # residual conflicts. All three stages share the original GPT call cap.
     boundary = run_region_boundary_review(data,capture,config,dest/"region_boundaries",
-        image_paths=image_paths,max_calls=cfg["max_calls"]) if backend=="sam31" else {}
-    object_calls = max(0,cfg["max_calls"]-boundary.get("requests",0))
+        image_paths=image_paths,max_calls=max(1,cfg["max_calls"]-1)) if backend=="sam31" else {}
+    remaining=max(0,cfg["max_calls"]-boundary.get("requests",0))
+    fallback=run_residual_region_fallback(data,capture,config,dest/"object_region_fallback",
+        cfg,image_for,remaining) if backend=="sam31" else {}
+    object_calls=max(0,remaining-fallback.get("requests",0))
     entities = data["semantic"]["entities"]
     candidates, reasons = review_candidates(entities, backend, cfg)
     budget = object_calls*cfg["batch_size"]
@@ -314,6 +534,8 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
              "presented_refs": [], "image_manifest": [], "native_image_refs": [],
              "not_presented": [], "invalid_entities": {}, "cache_hits":0, "api_attempts":0, "budget":budget,
              "region_boundary_review":{k:v for k,v in boundary.items() if k not in {"updates","selected","errors"}},
+             "object_region_fallback":{k:v for k,v in fallback.items()
+                if k not in {"updates","selected","resolved","errors","image_manifest","presented_refs","native_image_refs","eligible_ids","pending_ids","unsupported_ids","not_presented"}},
              "shared_max_calls":cfg["max_calls"],"object_max_calls":object_calls,
              "conflict_eligible": sum("credible_label_conflict" in r for r in reasons.values())}
     def finish():
@@ -323,22 +545,24 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
         audit["selected_count"] = len(chosen)
         audit["reviewed_count"] = len(updated)
         audit["conflict_reviewed_count"] = sum("credible_label_conflict" in reasons[eid] for eid in updated)
-        # Deprecated object-level metrics remain zero for old log readers.
-        audit["region_boundary_eligible"] = 0
-        audit["region_boundary_selected"] = 0
-        audit["region_boundary_resolved"] = 0
+        # These compatibility metrics now describe residual object-level reviews.
+        audit["region_boundary_eligible"] = fallback.get("eligible",0)
+        audit["region_boundary_selected"] = fallback.get("selected_count",0)
+        audit["region_boundary_resolved"] = fallback.get("resolved_count",0)
         audit["presented_count"] = len(audit["image_manifest"])
         audit["unreviewed_count"] = len(audit["unreviewed"])
-        audit["total_requests"] = audit["requests"]+boundary.get("requests",0)
-        audit["total_api_attempts"] = audit["api_attempts"]+boundary.get("api_attempts",0)
-        audit["total_cache_hits"] = audit["cache_hits"]+boundary.get("cache_hits",0)
+        audit["total_requests"] = audit["requests"]+boundary.get("requests",0)+fallback.get("requests",0)
+        audit["total_api_attempts"] = audit["api_attempts"]+boundary.get("api_attempts",0)+fallback.get("api_attempts",0)
+        audit["total_cache_hits"] = audit["cache_hits"]+boundary.get("cache_hits",0)+fallback.get("cache_hits",0)
         if candidates and not object_calls:
             audit["status"]="budget_limited"
         elif candidates and audit["status"] != "unavailable":
             audit["status"] = ("partial" if len(updated) != len(chosen) or not chosen or audit["not_presented"] or audit["errors"] else
                                "budget_limited" if len(chosen) < len(candidates) else "completed")
-        audit["presented_refs"] = sorted(set(audit["presented_refs"]))
-        audit["native_image_refs"] = sorted(set(audit["native_image_refs"]))
+        audit["presented_refs"] = sorted(set(audit["presented_refs"])|set(fallback.get("presented_refs",[])))
+        audit["image_manifest"].extend(fallback.get("image_manifest",[]))
+
+        audit["native_image_refs"] = sorted(set(audit["native_image_refs"])|set(fallback.get("native_image_refs",[])))
         write_json(dest/"audit.json", audit)
         return audit
     if not candidates or not object_calls:
@@ -352,12 +576,6 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
         audit["status"] = "unavailable"
         audit["errors"].append(str(error))
         return finish()
-
-    def image_for(ref):
-        if image_paths is not None and ref in image_paths and Path(image_paths[ref]).is_file():
-            return image_paths[ref], "native_detector_rgb"
-        fid, view = ref.split(":")
-        return relpath(capture, data["frames"][fid]["views"][view]["rgb"]), "archived_rgb"
 
     queue=deque(candidates)
     for number in range(1,object_calls+1):

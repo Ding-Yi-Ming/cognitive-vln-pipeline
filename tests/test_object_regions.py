@@ -110,7 +110,7 @@ class ObjectRegionTests(unittest.TestCase):
         self.assertEqual(obj["targets"], [{"node": "dining_view"}])
         self.assertEqual(data["semantic_observation_audit"]["object_region_binding"]["counts"],
                          {"position_cell": 1})
-        self.assertEqual(data["source"]["object_region_binding_protocol"], "object_position_region_cells_v4")
+        self.assertEqual(data["source"]["object_region_binding_protocol"], "object_position_region_cells_v5")
 
 if __name__ == "__main__":
     unittest.main()

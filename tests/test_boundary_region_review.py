@@ -94,6 +94,127 @@ class BoundaryReviewTests(unittest.TestCase):
         self.assertEqual(result["region_updates"],{})
         self.assertEqual(self.data["source"]["targeted_object_review"]["object_max_calls"],1)
 
+    def leave_boundary_pending(self,prompt,context,images):
+        return {"boundary_updates":{ident:{"assignments":{},"evidence_refs":["f:front"]}
+                for ident in context["boundaries"]}}
+
+    def test_residual_only_can_resolve_opposite_sides_in_same_cell(self):
+        self.cfg["targeted_object_review"]["max_calls"]=3
+        entities=self.data["semantic"]["entities"]
+        # Same ambiguous cell; independent visually supported objects may be
+        # on opposite wall faces. Do not overwrite the global grid partition.
+        entities["two"]["position"]=list(entities["one"]["position"])
+        bind_object_regions(self.data,[self.f])
+        original={k:deepcopy(v) for k,v in entities.items()}
+        original_regions=deepcopy(self.regions)
+        def respond(prompt,context,images):
+            if context.get("phase")=="object_region_fallback":
+                self.assertEqual(set(context["entities"]),{"one","two"})
+                for row in context["entities"].values():
+                    self.assertEqual({c["region"] for c in row["region_candidates"]},
+                                     {"bathroom","dining"})
+                    self.assertEqual(row["object_xyz"],original["one"]["position"])
+                    self.assertIn("camera_pose",row["observations"][0])
+                self.assertEqual(len(images),2)
+                return {"region_updates":{"one":{"region_id":"bathroom","evidence_refs":["f:front"]},
+                        "two":{"region_id":"dining","evidence_refs":["f:front"]}}}
+            self.assertEqual(set(context["entities"]),{"ordinary"})
+            self.assertNotIn("region_candidates",context["entities"]["ordinary"])
+            return {"entity_updates":{"ordinary":{"status":"confirmed","evidence_refs":["f:front"]}}}
+        with patch.object(boundary,"MappingTeacher") as region_teacher, patch.object(review,"MappingTeacher") as teacher:
+            region_teacher.return_value.json_request.side_effect=self.leave_boundary_pending
+            teacher.return_value.json_request.side_effect=respond
+            result=run_review(self.data,self.root,[],self.root/"fallback",self.cfg,
+                              image_paths={"f:front":self.image})
+            self.assertEqual(region_teacher.return_value.json_request.call_count,1)
+            self.assertEqual(teacher.return_value.json_request.call_count,2)
+        self.assertEqual(set(result["entity_updates"]),{"ordinary"})
+        self.assertEqual(entities["one"]["region"],"bathroom")
+        self.assertEqual(entities["two"]["region"],"dining")
+        self.assertEqual(self.regions,original_regions)
+        bind_object_regions(self.data,[self.f],require_bound=True)
+        for eid,rid in (("one","bathroom"),("two","dining")):
+            self.assertEqual(entities[eid]["region"],rid)
+            self.assertEqual(entities[eid]["region_binding"]["method"],"gpt_object_region_fallback")
+            self.assertEqual(entities[eid]["status"],original[eid]["status"])
+            self.assertEqual(entities[eid]["detector_evidence"],original[eid]["detector_evidence"])
+            self.assertEqual(entities[eid]["position"],original[eid]["position"])
+        self.assertIsNone(ObjectRegionIndex(self.regions,[self.f]).locate(original["one"]["position"])[0])
+        summary=self.data["source"]["targeted_object_review"]
+        self.assertEqual(summary["object_region_fallback"]["resolved_count"],2)
+        self.assertEqual(summary["total_requests"],3)
+        self.assertEqual(summary["object_max_calls"],1)
+        # A later replay must not request a fallback for these same objects.
+        self.assertFalse(review.region_fallback_choices(entities["one"]))
+
+    def test_fallback_only_pending_and_invalid_regions_stay_unbound(self):
+        def respond(prompt,context,images):
+            self.assertEqual(context["phase"],"object_region_fallback")
+            return {"region_updates":{"one":{"region_id":"invented","evidence_refs":["f:front"]},
+                    "two":{"region_id":None,"evidence_refs":["f:front"]}}}
+        with patch.object(boundary,"MappingTeacher") as region_teacher, patch.object(review,"MappingTeacher") as teacher:
+            region_teacher.return_value.json_request.side_effect=self.leave_boundary_pending
+            teacher.return_value.json_request.side_effect=respond
+            audit=self.run_fallback()
+        self.assertEqual(audit["object_region_fallback"]["resolved_count"],0)
+        self.assertEqual(audit["object_region_fallback"]["unbound_after"],2)
+        self.assertEqual(audit["total_requests"],2)
+        bind_object_regions(self.data,[self.f],require_bound=True)
+        self.assertEqual(set(self.data["semantic"]["entities"]),{"ordinary"})
+        excluded=self.data["semantic_observation_audit"]["object_region_binding"]["excluded_entities"]
+        self.assertEqual(excluded["one"]["status"],"confirmed")
+
+    def run_fallback(self):
+        return review.run_targeted_review(self.data,self.root,self.cfg,self.root/"fallback","sam31",
+                              image_paths={"f:front":self.image})
+
+    def test_fallback_invalidates_on_movement_and_grid_owner_wins(self):
+        from cognitive_vln.v3.object_regions import record_region_fallback
+        row=self.data["semantic"]["entities"]["one"]
+        record_region_fallback(row,{"region_id":"dining","evidence_refs":["f:front"]})
+        bind_object_regions(self.data,[self.f])
+        self.assertEqual(row["region"],"dining")
+        row["position"][0]+=.01
+        bind_object_regions(self.data,[self.f])
+        self.assertIsNone(row["region"])
+        self.assertNotIn("object_region_fallback",row)
+        record_region_fallback(row,{"region_id":"dining","evidence_refs":["f:front"]})
+        with patch.object(boundary,"MappingTeacher") as region_teacher:
+            region_teacher.return_value.json_request.side_effect=self.respond
+            boundary.run_region_boundary_review(self.data,self.root,self.cfg,self.root/"boundary")
+        self.assertEqual(row["region"],"bathroom")
+        self.assertNotIn("object_region_fallback",row)
+
+    def test_invalid_position_and_unobserved_region_never_fabricated(self):
+        entities=self.data["semantic"]["entities"]
+        missing=review_obj("sofa");missing["position"]=None
+        entities["missing"]=missing
+        far=review_obj("bed");far["position"]=[100.,.7,100.]
+        entities["far"]=far
+        bind_object_regions(self.data,[self.f])
+        with patch.object(boundary,"MappingTeacher") as region_teacher, patch.object(review,"MappingTeacher") as teacher:
+            region_teacher.return_value.json_request.side_effect=self.leave_boundary_pending
+            def respond(prompt,context,images):
+                self.assertEqual(set(context["entities"]),{"one","two"})
+                return {"region_updates":{eid:{"region_id":"dining","evidence_refs":["f:front"]}
+                            for eid in context["entities"]}}
+            teacher.return_value.json_request.side_effect=respond
+            audit=self.run_fallback()
+        self.assertEqual(audit["object_region_fallback"]["unbound_before"],4)
+        self.assertEqual(audit["object_region_fallback"]["eligible"],2)
+        self.assertEqual(audit["object_region_fallback"]["unbound_after"],2)
+        self.assertIsNone(missing["region"])
+        self.assertIsNone(far["region"])
+
+    def test_fallback_requires_actual_evidence_and_disallows_extra_fields(self):
+        presented={"one":{"region_candidates":[{"region":"dining"}],"views":["f:front"]}}
+        for verdict in ({"region_id":"dining","evidence_refs":["f:fake"]},
+                        {"region_id":"dining","evidence_refs":["f:front"],"status":"rejected"},
+                        {"region_id":"bathroom","evidence_refs":["f:front"]}):
+            updates,errors=review.validate_region_fallback({"region_updates":{"one":verdict}},presented)
+            self.assertFalse(updates)
+            self.assertIn("one",errors)
+
     def test_no_boundary_based_object_priority_and_no_unbound_review(self):
         order,reasons=review.review_candidates(self.data["semantic"]["entities"],"sam31",review.DEFAULTS)
         self.assertEqual(order,["ordinary"])

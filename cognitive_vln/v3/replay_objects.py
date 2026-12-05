@@ -297,7 +297,7 @@ def main(argv=None):
             replace_objects(data, world, capture)
             review_audit = None
         review_summary = ({"status": "disabled"} if review_audit is None else
-                          {k: review_audit[k] for k in ("protocol","status","eligible","selected_count","reviewed_count","unreviewed_count","counts","requests","conflict_eligible","conflict_reviewed_count","presented_count","api_attempts","cache_hits","region_boundary_eligible","region_boundary_selected","region_boundary_resolved","region_boundary_review","shared_max_calls","object_max_calls","total_requests","total_api_attempts","total_cache_hits")})
+                          {k: review_audit[k] for k in ("protocol","status","eligible","selected_count","reviewed_count","unreviewed_count","counts","requests","conflict_eligible","conflict_reviewed_count","presented_count","api_attempts","cache_hits","region_boundary_eligible","region_boundary_selected","region_boundary_resolved","region_boundary_review","object_region_fallback","shared_max_calls","object_max_calls","total_requests","total_api_attempts","total_cache_hits")})
         performed_review = bool(review_audit and review_audit["updates"])
         data["source"]["targeted_object_review"] = review_summary
         after = object_stats(data["semantic"]["entities"])
