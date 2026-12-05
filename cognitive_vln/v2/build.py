@@ -331,9 +331,10 @@ def build(args,cfg):
                 raise RuntimeError("No SAM 3.1 evidence was produced; inspect detector.log")
         sampling_report={**dict(sampling),"selected_views":len(detector_refs),
                          "policy":"disabled" if args.no_detector else
-                         "dense_pose" if dense else "rgbd_semantic_keyframes_v3"}
+                         "dense_pose" if dense else keyframes.policy}
         if not args.no_detector and keyframes is not None:
             sampling_report.update(redundant_candidates=keyframes.redundant_candidates,
+                                   range_m=keyframes.range_m,range_margin_m=keyframes.range_margin_m,
                                    probe_every=keyframes.probe_every,max_probes=keyframes.max_probes,
                                    probe_views=sampling["probe_views"],
                                    probe_accepted_proposals=sampling["probe_accepted_proposals"],

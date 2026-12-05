@@ -1,6 +1,6 @@
 """Conservative semantic sampling: dense RGB-D geometry remains untouched."""
 from collections import defaultdict
-from math import cos, floor, radians
+from math import cos, floor, isfinite, radians
 
 import numpy as np
 from PIL import Image
@@ -21,6 +21,33 @@ def depth_profile(depth):
     return depth[np.ix_(ys,xs)].astype(np.float32)
 
 
+def potentially_near(depth, limit):
+    """Conservative 32x32 visibility mask, aligned with the RGB profile.
+
+    Optical-axis depth is a lower bound on radial distance. Only discard a
+    block when *every* depth pixel is valid and beyond the buffered limit.
+    Keep holes and thin foreground objects rather than subsampling them away.
+    """
+    depth = np.asarray(depth).squeeze()
+    if depth.ndim != 2:
+        raise ValueError("expected metric depth image")
+    h, w = depth.shape
+    if min(h, w) < 32:
+        return np.ones((32, 32), dtype=bool)
+    near = ~np.isfinite(depth) | (depth <= limit)
+    # BOX RGB resampling can include pixels at fractional bin boundaries.
+    # Include both adjacent bins conservatively for non-divisible dimensions.
+    ys = np.arange(33) * h / 32
+    xs = np.arange(33) * w / 32
+    if h % 32 == 0 and w % 32 == 0:
+        return near.reshape(32, h//32, 32, w//32).any(axis=(1, 3))
+    integral = np.pad(near.astype(np.int32), ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+    y0, y1 = np.floor(ys[:-1]).astype(int), np.ceil(ys[1:]).astype(int)
+    x0, x1 = np.floor(xs[:-1]).astype(int), np.ceil(xs[1:]).astype(int)
+    return (integral[np.ix_(y1, x1)] - integral[np.ix_(y0, x1)]
+            - integral[np.ix_(y1, x0)] + integral[np.ix_(y0, x0)]) > 0
+
+
 def rgb_profile(path):
     with Image.open(path) as image:
         return np.asarray(image.convert("RGB").resize((32,32),Image.Resampling.BOX),
@@ -35,28 +62,37 @@ def local_change(mask):
     return bool(np.any(mask[:-1,:-1] + mask[1:,:-1] + mask[:-1,1:] + mask[1:,1:] >= 3))
 
 
-def similar_observation(a,b):
-    depth_a,rgb_a=a;depth_b,rgb_b=b
+def similar_observation(a,b,range_m=3.):
+    depth_a,rgb_a=a[:2];depth_b,rgb_b=b[:2]
+    # Union: do not lose a foreground object when it appears/disappears.
+    relevant = (a[2] | b[2]) if len(a)==len(b)==3 else np.ones(depth_a.shape, dtype=bool)
     va=np.isfinite(depth_a)&(depth_a>.1)
     vb=np.isfinite(depth_b)&(depth_b>.1)
-    if np.mean(va!=vb)>.12 or local_change(va!=vb): return False
+    validity_change=(va!=vb)&relevant
+    if np.mean(validity_change)>.12 or local_change(validity_change): return False
     common=va&vb
     if common.any():
         x,y=depth_a[common],depth_b[common]
         changed = np.zeros(common.shape, dtype=bool)
-        changed[common] = np.abs(x-y)>np.maximum(.35,.15*np.minimum(x,y))
+        changed[common] = relevant[common] & (np.abs(x-y)>np.maximum(.35,.15*np.minimum(x,y)))
         if np.mean(changed[common])>.20 or local_change(changed): return False
-        # Keep a view where a coherent surface crosses into the near range.
-        newly_near = common & ((depth_a <= 3.) != (depth_b <= 3.)) & (np.abs(depth_a-depth_b) > .10)
+        newly_near = np.zeros(common.shape, dtype=bool)
+        newly_near[common] = ((x <= range_m) != (y <= range_m)) & (np.abs(x-y) > .10)
         if local_change(newly_near): return False
     if rgb_a is not None and rgb_b is not None:
-        changed = np.max(np.abs(rgb_a-rgb_b),axis=-1)>.15
+        changed = (np.max(np.abs(rgb_a-rgb_b),axis=-1)>.15) & relevant
         if np.mean(changed)>.20 or local_change(changed): return False
     return True
 
 
 class SemanticKeyframes:
-    def __init__(self,distance=.55,angle=25.,height=.12, *, probe_every=0,max_probes=0):
+    def __init__(self,distance=.55,angle=25.,height=.12, *, probe_every=0,max_probes=0, range_m=3., range_margin_m=.25, near_only=True):
+        if not isfinite(range_m) or range_m <= 0 or not isfinite(range_margin_m) or range_margin_m < 0:
+            raise ValueError("invalid semantic keyframe range or margin")
+        if type(near_only) is not bool:
+            raise ValueError("semantic keyframe near_only must be boolean")
+        self.range_m, self.range_margin_m, self.near_only = range_m, range_margin_m, near_only
+        self.policy = "rgbd_semantic_keyframes_v4_near" if near_only else "rgbd_semantic_keyframes_v3"
         self.distance=distance
         self.dot=cos(radians(angle)/2.)
         self.height=height
@@ -72,7 +108,9 @@ class SemanticKeyframes:
     @classmethod
     def from_mapping(cls,mapping):
         cfg=mapping.get("semantic_keyframes",{})
-        return cls(probe_every=cfg.get("probe_every",12),max_probes=cfg.get("max_probes",64))
+        return cls(probe_every=cfg.get("probe_every",12),max_probes=cfg.get("max_probes",64),
+                   range_m=mapping.get("object_evidence",{}).get("sam31_max_range_m",3.),
+                   range_margin_m=cfg.get("range_margin_m",.25),near_only=cfg.get("near_only",True))
 
     def redundant(self):
         self.redundant_candidates+=1
@@ -92,6 +130,8 @@ class SemanticKeyframes:
         quat=np.asarray(camera["rotation_xyzw"],dtype=float)
         quat=quat/np.linalg.norm(quat)
         profile=(depth_profile(depth),rgb)
+        if self.near_only:
+            profile += (potentially_near(depth,self.range_m+self.range_margin_m),)
         tile=self.tile(pos)
         # Preserve task/instruction observations more densely than routine
         # transit imagery, while filtering repeated spins and revisits.
@@ -103,7 +143,7 @@ class SemanticKeyframes:
                     if (abs(pos[1]-old[1])<=self.height and
                         np.linalg.norm(pos[[0,2]]-old[[0,2]])<=distance and
                         abs(np.dot(quat,q))>=dot and
-                        similar_observation(profile,observed)):
+                        similar_observation(profile,observed,self.range_m)):
                         return self.redundant()
         self.last_reason="distinct_view"
         self.tiles[tile].append((pos,quat,profile))

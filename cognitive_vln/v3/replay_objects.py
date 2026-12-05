@@ -326,10 +326,11 @@ def main(argv=None):
         if backend == "sam31":
             data["source"]["object_resolution_replay"]["semantic_sampling"] = {
                 **dict(sampling), "selected_views": len(refs),
-                "policy": "dense_pose" if keyframes is None else "rgbd_semantic_keyframes_v3"}
+                "policy": "dense_pose" if keyframes is None else keyframes.policy}
             if keyframes is not None:
                 data["source"]["object_resolution_replay"]["semantic_sampling"].update(
-                    redundant_candidates=keyframes.redundant_candidates,probe_every=keyframes.probe_every,
+                    redundant_candidates=keyframes.redundant_candidates,range_m=keyframes.range_m,range_margin_m=keyframes.range_margin_m,
+                                   probe_every=keyframes.probe_every,
                     max_probes=keyframes.max_probes,probe_views=sampling["probe_views"],
                     probe_accepted_proposals=sampling["probe_accepted_proposals"],
                     probe_new_entities_before_spatial_merge=sampling["probe_new_entities_before_spatial_merge"])
