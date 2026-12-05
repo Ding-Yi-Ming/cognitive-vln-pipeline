@@ -77,6 +77,15 @@ def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_app
     # Unknown is never relabelled as occupied or navigable. Only interfaces approached
     # via observed free evidence within the configured distance are actionable frontiers.
     unknown=~(source.free|source.blocked)
+    # A provisional patch enclosed by observed floor can be inspected from
+    # its perimeter. A suspected barrier at an opening still stops exploration
+    # there until real evidence resolves it.
+    suspected=source.suspected_hazard & ~(source.occupied|source.hazard|source.support_boundary)
+    if suspected.any():
+        labels,_=label(suspected)
+        outside=binary_dilation(~(source.free|suspected))
+        exposed=np.unique(np.concatenate((labels[outside],labels[0],labels[-1],labels[:,0],labels[:,-1])))
+        unknown|=suspected & ~np.isin(labels,exposed)
     # Outside the currently acquired raster is also unknown, not a wall.
     # Cardinal contact avoids artificial frontiers diagonal to known wall corners.
     # An enclosed unknown sliver narrower than the robot's minimum passage is

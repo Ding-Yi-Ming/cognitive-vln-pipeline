@@ -23,16 +23,18 @@ PASSAGE = "elevation_passage"
 
 def elevation_forbidden(fusion, floors, source_id):
     """Same positive hazard/collision/dropout veto as the live motion guard."""
-    explicit = {row["id"]: fusion.hazards.keys(row["id"], row["walk"]) |
-                (row["collision"]-row["walk"]) for row in fusion.floors}
+    rows = {row["id"]:row for row in fusion.floors}
     layers = {f.id: f for f in floors}
 
     def forbidden(point):
         from .geometry import LAYER_HEIGHT_M
         level = int(np.floor(point[1]/LAYER_HEIGHT_M+.5))
         xz = fusion.elevation.key(point)
-        if xz in explicit.get(level, ()) or xz in explicit.get(source_id, ()):
-            return True
+        for ident in {level,source_id}:
+            row=rows.get(ident)
+            if row is not None and xz not in row["walk"] and (
+                    xz in row["collision"] or fusion.hazards.blocks_cell(ident,xz)):
+                return True
         f = layers.get(level)
         return f is not None and f.contains(f.index(point), f.support_boundary)
     return forbidden

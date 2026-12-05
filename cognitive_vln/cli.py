@@ -24,6 +24,7 @@ def map_scene(argv):
                         help="With --resume, continue an incomplete global pass from its last recorded pose")
     parser.add_argument("--teacher-max-calls", type=int)
     parser.add_argument("--no-detector", action="store_true", help="Use GPT and RGB-D without SAM 3.1")
+    parser.add_argument("--sam31-all-views", action="store_true", help="Use historical dense SAM 3.1 pose sampling")
     parser.add_argument("--skip-region-refinement",action="store_true",help="Use legacy clearance watershed instead of global GPT semantics for ablation")
     args = parser.parse_args(argv)
     if args.continue_global and not args.resume:
@@ -36,9 +37,17 @@ def map_scene(argv):
         raise FileExistsError("capture exists; use --resume or a new output directory")
     cfg = read_json(args.config)
     if args.resume and (capture/"capture.json").exists():
+        capture_meta=read_json(capture/"capture.json")
         if not args.continue_global and read_json(capture/"config.json")!=cfg:
             raise ValueError("resume requires identical mapping settings")
-        if args.continue_global or read_json(capture/"capture.json")["tasks"]<cfg["mapping_tasks"]:
+        collect_more=capture_meta["tasks"]<cfg["mapping_tasks"]
+        if not (args.continue_global or collect_more):
+            if "interrupted_phase" in capture_meta:
+                collect_more=bool(capture_meta["interrupted_phase"])
+            else:
+                traces=build.read_traces(capture/"teacher_trajectories.jsonl")
+                collect_more=bool(traces and manual.interrupted_phase(traces[-1]))
+        if args.continue_global or collect_more:
             manual.main(["--config",args.config,"--output",str(capture),"--resume"]+
                         (["--continue-global"] if args.continue_global else [])+
                         (["--teacher-max-calls",str(args.teacher_max_calls)] if args.teacher_max_calls is not None else [])+
@@ -66,6 +75,8 @@ def map_scene(argv):
                         and source.get("sam31_spatial_merge") is not None)
         expanded=cfg["mapping"].get("detector_expand_observed_cues", False)
         label_source=("sam31_fixed" if not args.no_detector and not expanded else "mixed_visual")
+        sampling_policy=("disabled" if args.no_detector else
+                         "dense_pose" if args.sam31_all_views else "rgbd_semantic_keyframes_v1")
         return (source.get("object_vocabulary_protocol")==OBJECT_PROTOCOL
                 and source.get("object_prompt_policy")==("observed_cues" if expanded else "fixed")
                 and source.get("object_label_source")==label_source
@@ -75,6 +86,7 @@ def map_scene(argv):
                 and source.get("object_evidence_policy")==evidence_policy(cfg["mapping"])
                 and source.get("mapping_evidence_protocol")==EVIDENCE_PROTOCOL
                 and source.get("elevation_connector_protocol")==ELEVATION_CONNECTOR_PROTOCOL
+                and source.get("semantic_sampling",{}).get("policy",sampling_policy)==sampling_policy
                 and source.get("frames_sha256")==file_digest(capture/"frames.json")
                 and source.get("teacher_trace_sha256")==file_digest(capture/"teacher_trajectories.jsonl"))
     if (geometry/"map.json").exists() and not compatible(geometry/"map.json"):
@@ -84,7 +96,8 @@ def map_scene(argv):
             raise ValueError("incompatible intermediate map; use a fresh output directory")
     if not (geometry/"map.json").exists():
         build.main(["--config",args.config,"--capture",str(capture),"--output",str(geometry)]+
-                   (["--no-detector"] if args.no_detector else []))
+                   (["--no-detector"] if args.no_detector else [])+
+                   (["--sam31-all-views"] if args.sam31_all_views else []))
     review.main(["--map",str(geometry/"map.json"),"--config",args.config,"--output",str(final)]+
                 (["--skip-region-refinement"] if args.skip_region_refinement else []))
 
@@ -98,6 +111,7 @@ def rebuild_map(argv):
     parser.add_argument("--config",default=CONFIG,help="Source of detector settings only")
     parser.add_argument("--vocabulary-tier", choices=("full","core","detail"), help="Override the configured official detector vocabulary tier")
     parser.add_argument("--no-detector",action="store_true")
+    parser.add_argument("--sam31-all-views",action="store_true",help="Use historical dense SAM 3.1 pose sampling")
     parser.add_argument("--skip-region-refinement",action="store_true",help="Use legacy clearance watershed instead of global GPT semantics for ablation")
     args=parser.parse_args(argv)
     root=Path(args.output).resolve()
@@ -120,7 +134,8 @@ def rebuild_map(argv):
     effective=root/"rebuild_config.json"
     write_json(effective,cfg)
     build.main(["--config",str(effective),"--capture",str(capture),"--output",str(root/"geometry")]+
-               (["--no-detector"] if args.no_detector else []))
+               (["--no-detector"] if args.no_detector else [])+
+               (["--sam31-all-views"] if args.sam31_all_views else []))
     review.main(["--config",str(effective),"--map",str(root/"geometry"/"map.json"),"--output",str(root/"map")]+
                 (["--skip-region-refinement"] if args.skip_region_refinement else []))
 

@@ -6,10 +6,10 @@ from math import dist
 from pathlib import Path
 from time import perf_counter
 
-from ..io import append_jsonl, digest, file_digest, read_json, relpath, write_json
+from ..io import append_jsonl, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
 from ..pipeline.world import World
-from ..sam31_detector import IMAGE_SIZE, open_detector
+from ..sam31_detector import IMAGE_SIZE, cached_sam_detection, open_detector
 from ..v2.build import load_depth
 from ..v2.coverage import assert_connected_graph
 from ..v2.detector_images import DetectorImages
@@ -22,36 +22,10 @@ from .annotation import audit_region_connectivity
 from .map import Observations, make_entity, rebuild_semantics, summarize
 from .live_semantics import same_instance
 from .targeted_object_review import run_targeted_review
-
-
-REVIEWED = {"confirmed", "corrected", "gpt_observed"}
-
-
 from .semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
 
 
-def cached_sam_detection(detector,request,cache,stats):
-    """Resume exact-image inference, never reuse masks across camera views."""
-    if cache is None:
-        stats["model_calls"]+=1
-        return detector.call(request)
-    key=digest({"cache_protocol":"sam31_exact_image_v1","detector":detector.meta,
-                "parameters":{k:v for k,v in request.items() if k!="image"},
-                "image_sha256":file_digest(request["image"])})
-    path=cache/(key+".json")
-    if path.is_file():
-        try:
-            stored=read_json(path)
-            raw=stored["response"]
-            if stored["key"]==key and stored["response_sha256"]==digest(raw):
-                stats["cache_hits"]+=1
-                return raw
-        except (OSError,ValueError,TypeError,KeyError):
-            pass
-    stats["model_calls"]+=1
-    raw=detector.call(request)
-    write_json(path,{"key":key,"response_sha256":digest(raw),"response":raw})
-    return raw
+REVIEWED = {"confirmed", "corrected", "gpt_observed"}
 
 
 def object_stats(entities):

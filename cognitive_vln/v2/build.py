@@ -13,11 +13,13 @@ from ..io import append_jsonl, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
 from ..pipeline.world import World
 from ..pipeline.spatial_dedup import consolidate_spatial_entities
-from ..sam31_detector import open_detector
+from ..sam31_detector import cached_sam_detection, open_detector
+from ..v3.semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
+from ..worker import WorkerUnavailable
 from .geometry import Floor, component_sets, geometry
 from .stair_graph import ELEVATION_CONNECTOR_PROTOCOL, connector_catalog
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion, replay_clouds
-from .fusion_checkpoint import load_checkpoint, validate_aliases
+from .fusion_checkpoint import VERSION as FUSION_VERSION, load_checkpoint, validate_aliases
 from .hazards import apply_marks, replay_detector_marks
 from .geometry_repair import replay_decision
 from .coverage import assert_connected_graph, assess, completion_status, validate_task_traces
@@ -91,6 +93,31 @@ def topology_audit(floors,nodes,edges):
     return covers
 
 
+def replay_completion(audit, progress, traces, task_budget, meta, checkpoint_used):
+    status=completion_status(audit,progress,traces,task_budget)
+    previous=progress[-1] if progress else {}
+    if (checkpoint_used or meta.get("fusion_checkpoint_version")==FUSION_VERSION
+            or status["stop_reasons"]!=["missing current task-boundary evidence check"]
+            or meta.get("mapping_coverage_ready") is not True or previous.get("ready") is not True
+            or previous.get("task_ids")!=[t["episode_id"] for t in traces]
+            or previous.get("observed_evidence_digest")==audit["observed_evidence_digest"]):
+        return status
+    # A new fusion protocol can change which old observations are accepted.
+    # Recheck a completed capture against the new raster while retaining the
+    # earlier certificate and requiring a fresh semantic review.
+    replayed={**audit,"task_ids":previous["task_ids"]}
+    status=completion_status(audit,[replayed],traces,task_budget)
+    if status["ready"]:
+        status.update(coverage_status="partial",global_pass_accepted=False,
+                      multilevel_exploration_complete=False,
+                      legacy_geometry_reaudit={
+                          "previous_digest":previous["observed_evidence_digest"],
+                          "current_digest":audit["observed_evidence_digest"],
+                          "fusion_checkpoint_version":FUSION_VERSION})
+        status["unresolved_coverage_reasons"].append("legacy capture revalidated under changed fusion evidence")
+    return status
+
+
 def build(args,cfg):
     root=Path(args.output).resolve()
     capture=Path(args.capture).resolve()
@@ -155,72 +182,27 @@ def build(args,cfg):
         print("Reusing validated online fusion checkpoint" if checkpoint_used else
               "Replaying geometry from raw sensor evidence",flush=True)
         geometry_seconds=0.
-        detector_seconds=0.
-        semantic=World(meta["scene"],mapping,cfg["sensors"])
-        detector=None
-        classes=prompt_vocabulary(mapping,traces,frames)
-        detector_meta=None
-        if not args.no_detector:
-            detector=stack.enter_context(open_detector(mapping,root/"detector.log"))
-            detector_meta=dict(detector.meta)
-            images=stack.enter_context(DetectorImages(cfg,frames,capture,root,meta["scene_identity"]))
-            detector_meta["input"]=images.metadata()
-        # All acquired images are eligible for detection, primarily at novel pose/direction.
-        # This is cheap detector work, not GPT image tokens. Keep evidence from small objects.
-        seen_views=set()
-        detector_refs=[]
-        errors=[]
-        excluded_labels=Counter()
-        for index,(ident,frame) in enumerate(frames.items()):
-            pose=frame["pose"]["position"]
-            replay=not checkpoint_used and not frame.get("geometry_reused_from")
-            if not checkpoint_used:
-                fusion.visit(pose)
-            for view,record in frame["views"].items():
-                camera=record["camera"]
-                depth=None
-                if replay:
-                    geometry_start=perf_counter()
-                    depth=load_depth(relpath(capture,record["depth"]))
-                    fusion.observe(depth,camera,pose)
-                    geometry_seconds+=perf_counter()-geometry_start
-                signature=tuple(round(float(v)/.20) for v in camera["position"])+tuple(
-                    round(float(v)/.08) for v in camera["rotation_xyzw"])
-                if detector and signature not in seen_views:
-                    detector_start=perf_counter()
-                    try:
-                        if depth is None:
-                            depth=load_depth(relpath(capture,record["depth"]))
-                        response=detector.call(detector_request(
-                            images.path(frame,view,record),detector.meta["weights"],classes,imgsz=images.imgsz))
-                        active, excluded=filter_detections(response,classes)
-                        excluded_labels.update(str(r.get("category")) for r in excluded)
-                        if excluded:
-                            # Preserve raw detections for audit without publishing them as entities.
-                            append_jsonl(root/"excluded_detections.jsonl",
-                                         {"view":f"{ident}:{view}","detections":excluded})
-                        semantic.detect(active,f"{ident}:{view}",depth,record["camera"],None,source="sam31_rgbd")
-                        detector_refs.append(f"{ident}:{view}")
-                        seen_views.add(signature)
-                    except (RuntimeError,ValueError,OSError,TimeoutError) as error:
-                        errors.append({"frame":ident,"view":view,"reason":type(error).__name__})
-                    finally:
-                        detector_seconds+=perf_counter()-detector_start
-            if replay:
-                geometry_start=perf_counter()
-                replay_clouds(fusion,frame,capture)
-                replay_detector_marks(fusion,frame,load_depth,capture)
-                geometry_seconds+=perf_counter()-geometry_start
-            if (index+1)%50==0:
-                print(f"Integrated {index+1}/{len(frames)} RGB-D/range poses",flush=True)
-        if detector is not None and errors and not detector_refs:
-            raise RuntimeError("all SAM 3.1 object detector requests failed; inspect detector.log")
         if not checkpoint_used:
+            for index,frame in enumerate(raw,1):
+                pose=frame["pose"]["position"]
+                fusion.visit(pose)
+                if not frame.get("geometry_reused_from"):
+                    geometry_start=perf_counter()
+                    for record in frame["views"].values():
+                        depth=load_depth(relpath(capture,record["depth"]))
+                        fusion.observe(depth,record["camera"],pose)
+                    replay_clouds(fusion,frame,capture)
+                    replay_detector_marks(fusion,frame,load_depth,capture)
+                    geometry_seconds+=perf_counter()-geometry_start
+                if index%100==0:
+                    print(f"Replayed geometry for {index}/{len(raw)} poses",flush=True)
             for trace in traces:
                 for decision in trace["decisions"]:
                     apply_marks(fusion,frames,decision,load_depth,capture)
                     replay_decision(fusion,decision,frames)
                 fusion.motion(trace["steps"])
+        print("Checking connected geometry and elevation frontiers",flush=True)
+        preflight_start=perf_counter()
         floors=fusion.finalize()
         settings={**mapping,"robot_clearance_m":fusion.safety}
         history_path=capture/"frontier_history.json"
@@ -228,7 +210,7 @@ def build(args,cfg):
         floors,validation,_=assess(floors,traces[0]["steps"][0]["position"],settings,
             fusion=fusion,previous_passages=history.get("records",{}).values())
         progress=read_json(capture/"coverage_progress.json")
-        validation.update(completion_status(validation,progress,traces,cfg["mapping_tasks"]))
+        validation.update(replay_completion(validation,progress,traces,cfg["mapping_tasks"],meta,checkpoint_used))
         if history_path.exists():
             tracker=FrontierHistory(history,
                 max_no_gain_attempts=mapping.get("frontier",{}).get("max_no_gain_attempts",3))
@@ -241,26 +223,101 @@ def build(args,cfg):
             raise ValueError("sensor-connected map is not exportable: inspect exploration_audit.json for safety/protocol blockers")
         if validation["coverage_status"]=="partial":
             print("Exporting connected partial map; unresolved frontiers remain unknown, not traversable.",flush=True)
+        print("Validating the navigation graph",flush=True)
         nodes,edges=geometry(floors,traces)
         if not nodes:
             raise ValueError("observations yielded no clearance-checked traversable cells")
+        assert_connected_graph(nodes,edges)
+        audit=topology_audit(floors,nodes,edges)
+        preflight_seconds=perf_counter()-preflight_start
+        # Establish exportability before spending time rendering or segmenting RGB.
+        detector_refs=[]
+        errors=[]
+        excluded_labels=Counter()
+        sampling=Counter()
+        detector_seconds=0.
+        keyframe_seconds=0.
+        detector_meta=None
+        dense=getattr(args,"sam31_all_views",False)
+        semantic=World(meta["scene"],mapping,cfg["sensors"])
+        classes=prompt_vocabulary(mapping,traces,frames)
+        if not args.no_detector:
+            keyframes=None if dense else SemanticKeyframes()
+            seen_views=set()
+            detector=stack.enter_context(open_detector(mapping,root/"detector.log"))
+            images=stack.enter_context(DetectorImages(cfg,frames,capture,root,meta["scene_identity"]))
+            detector_meta={**detector.meta,"input":images.metadata()}
+            cache=root.parent/"sam31-view-cache"
+            consecutive_errors=0
+            print(f"SAM 3.1 object detection on {len(raw)} recorded poses",flush=True)
+            for index,frame in enumerate(raw,1):
+                ident=frame["id"]
+                priority=frame.get("event") in {"decision","decision_after_survey","task_end","post_task_end"}
+                for view,record in frame["views"].items():
+                    sampling["captured_views"]+=1
+                    camera=record["camera"]
+                    signature=pose_signature(camera) if dense else None
+                    if frame.get("geometry_reused_from") or (dense and signature in seen_views):
+                        sampling["duplicate_views"]+=1
+                        continue
+                    try:
+                        depth=load_depth(relpath(capture,record["depth"]))
+                        if keyframes is not None:
+                            selection_start=perf_counter()
+                            rgb=rgb_profile(relpath(capture,record["rgb"]))
+                            selected=keyframes.keep(camera,depth,rgb,priority)
+                            keyframe_seconds+=perf_counter()-selection_start
+                            if not selected:
+                                sampling["redundant_views"]+=1
+                                continue
+                        detector_start=perf_counter()
+                        request=detector_request(images.path(frame,view,record),detector.meta["weights"],
+                                                 classes,imgsz=images.imgsz)
+                        response=cached_sam_detection(detector,request,cache,sampling)
+                        active, excluded=filter_detections(response,classes)
+                        excluded_labels.update(str(r.get("category")) for r in excluded)
+                        if excluded:
+                            append_jsonl(root/"excluded_detections.jsonl",
+                                         {"view":f"{ident}:{view}","detections":excluded})
+                        semantic.detect(active,f"{ident}:{view}",depth,camera,None,source="sam31_rgbd")
+                        detector_refs.append(f"{ident}:{view}")
+                        if dense:
+                            seen_views.add(signature)
+                        detector_seconds+=perf_counter()-detector_start
+                        consecutive_errors=0
+                    except (TimeoutError,WorkerUnavailable) as error:
+                        raise RuntimeError("SAM 3.1 worker failed after retry; completed inference is cached for --resume") from error
+                    except (RuntimeError,ValueError,OSError) as error:
+                        errors.append({"frame":ident,"view":view,"reason":type(error).__name__})
+                        consecutive_errors+=1
+                        if consecutive_errors>=3:
+                            raise RuntimeError(f"SAM 3.1 failed on three consecutive views at {ident}:{view}; "
+                                               "completed inference is cached for --resume") from error
+                if index%50==0 or index==len(raw):
+                    print(f"SAM 3.1: {index}/{len(raw)} poses, {sampling['model_calls']} model calls, "
+                          f"{sampling['cache_hits']} cached, {len(errors)} errors",flush=True)
+            if not detector_refs:
+                raise RuntimeError("No SAM 3.1 evidence was produced; inspect detector.log")
+        sampling_report={**dict(sampling),"selected_views":len(detector_refs),
+                         "policy":"disabled" if args.no_detector else
+                         "dense_pose" if dense else "rgbd_semantic_keyframes_v1"}
+
         detector_owned = (detector_meta is not None and not detector_meta.get("prompt_free")
                           and not mapping.get("detector_expand_observed_cues", False))
         spatial = None
-        if detector is not None:
+        if detector_meta is not None:
             spatial = consolidate_spatial_entities(semantic.entities, semantic.object_policy)
             write_json(root/"spatial-merge-audit.json", spatial)
         rooms,entities,relations=bind(nodes,edges,frames,traces,semantic.entities,advanced=True,atomic_objects=True,
                                      include_gpt_object_cues=not detector_owned)
         high=decision_graph(nodes,edges,entities)
-        audit=topology_audit(floors,nodes,edges)
         assert_connected_graph(nodes,edges,high)
         connectors=connector_catalog(nodes)
         validation["verified_elevation_connectors"]=len(connectors)
         write_json(root/"exploration_audit.json",validation)
         meta={**meta,"instance_fusion_protocol":INSTANCE_FUSION_PROTOCOL,"object_vocabulary_protocol":OBJECT_PROTOCOL,
               "object_vocabulary_revision":VOCABULARY_REVISION,"object_evidence_policy":semantic.object_policy,
-              "object_detector":detector_meta,"object_candidate_classes":classes,
+              "object_detector":detector_meta,"object_candidate_classes":classes,"semantic_sampling":sampling_report,
               "object_prompt_reference_audit":object_prompt_audit(classes),
               "object_prompt_policy":"observed_cues" if mapping.get("detector_expand_observed_cues",False) else "fixed",
               "object_label_source":"sam31_fixed" if detector_owned else "mixed_visual",
@@ -284,7 +341,9 @@ def build(args,cfg):
                "geometry_checkpoint_used":checkpoint_used,
                "timings":{"checkpoint_validation_seconds":checkpoint_seconds,
                           "geometry_replay_seconds":geometry_seconds,
-                          "detector_and_semantic_seconds":detector_seconds},
+                          "geometry_preflight_seconds":preflight_seconds,
+                          "detector_and_semantic_seconds":detector_seconds,
+                          "semantic_keyframe_seconds":keyframe_seconds},
                "seconds":perf_counter()-start}
         write_json(root/"construction.json",stats)
         print(json.dumps(stats,ensure_ascii=False),flush=True)
@@ -296,6 +355,7 @@ def main(argv=None):
     parser.add_argument("--capture",required=True)
     parser.add_argument("--output",required=True)
     parser.add_argument("--no-detector",action="store_true")
+    parser.add_argument("--sam31-all-views",action="store_true",help="Use historical dense pose sampling")
     args=parser.parse_args(argv)
     build(args,read_json(args.config))
 

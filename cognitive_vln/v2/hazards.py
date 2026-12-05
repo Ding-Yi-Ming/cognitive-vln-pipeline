@@ -184,6 +184,11 @@ class HazardEvidence:
         return set().union(*(set(self.active_votes(layer,category))
                      for category in self.votes.get(layer,{})))-set(walk)
 
+    def blocks_cell(self,layer,cell):
+        return any((layer,category,cell,ref) not in self.rejected
+                   for category,cells in self.votes.get(layer,{}).items()
+                   for ref in cells.get(cell,{}))
+
     def masks(self,layer,origin,shape,walk):
         confirmed=np.zeros(shape,dtype=bool);suspected=confirmed.copy();regions=[]
         for category in sorted(self.votes.get(layer,{})):

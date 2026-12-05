@@ -3,6 +3,7 @@ import base64
 import json
 from pathlib import Path
 from time import perf_counter, sleep
+import urllib.error
 import urllib.request
 
 from ..io import append_jsonl, digest, file_digest, write_json, read_json
@@ -557,12 +558,46 @@ class MappingTeacher(Teacher):
         })
         print(f"Waiting for Codex response in {directory}", flush=True)
         response = directory / "response.json"
-        deadline = perf_counter() + self.cfg.get("interactive_timeout_s", 7200)
-        while not response.is_file():
-            if perf_counter() >= deadline:
+        started = perf_counter()
+        deadline = started + self.cfg.get("interactive_timeout_s", 7200)
+        status_path = self.root / "teacher_status.json"
+        status = {"call":call, "request":str(directory / "request.json"),
+                  "response":str(response), "phase":context.get("phase","review")}
+
+        def update(state, detail=None):
+            write_json(status_path, {**status, "state":state, "detail":detail,
+                                     "elapsed_s":round(perf_counter()-started,2)})
+
+        update("waiting_for_gpt")
+        heartbeat = started + 60
+        rejected = None
+        last_error = None
+        while True:
+            try:
+                stat = response.stat()
+                fingerprint = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+                if fingerprint != rejected:
+                    result = read_json(response)
+                    if not isinstance(result,dict):
+                        raise ValueError("response must be a JSON object")
+                    update("response_received")
+                    return result
+            except FileNotFoundError:
+                pass
+            except ValueError as error:
+                rejected = fingerprint
+                last_error = str(error)
+                update("invalid_response",last_error)
+                print(f"Invalid JSON in {response}; replace the response to continue",flush=True)
+            now = perf_counter()
+            if now >= deadline:
+                update("timed_out")
                 raise TeacherError(f"interactive response timed out: {directory}")
-            sleep(.25)
-        return read_json(response)
+            if now >= heartbeat:
+                update("invalid_response" if rejected is not None else "waiting_for_gpt",last_error)
+                print(f"Still waiting for GPT ({round(now-started)} s): {response}",flush=True)
+                heartbeat = now + 60
+            sleep(min(.25,deadline-now))
 
     def json_request(self, system, context, images):
         request_hash=digest({"protocol":"mapping_teacher_v2","system":system,"context":context,
@@ -572,16 +607,8 @@ class MappingTeacher(Teacher):
             return read_json(cache)
         if self.mode=="replay":
             raise TeacherError("mapping replay miss")
-        call=self.reserve(request_hash)
-        start=perf_counter();summary={"event":"response","id":call,"request":request_hash,"status":"failed"}
-        try:
-            if self.inbox:
-                result = self.interactive_response(call, request_hash, system, context, images)
-                if not isinstance(result, dict):
-                    raise ValueError("JSON result must be an object")
-                summary.update(status="ok", model=self.model)
-                write_json(cache, result)
-                return result
+        req = None
+        if not self.inbox:
             content=[{"type":"text","text":json.dumps(context,ensure_ascii=False)}]
             for path in images:
                 path=Path(path)
@@ -592,15 +619,34 @@ class MappingTeacher(Teacher):
                     {"role":"user","content":content}]}
             req=urllib.request.Request(self.base.rstrip("/")+"/chat/completions",data=json.dumps(body).encode(),
                   headers={"Content-Type":"application/json","Authorization":f"Bearer {self.key}"})
-            with urllib.request.urlopen(req,timeout=self.cfg["timeout_s"]) as response:
-                raw=json.load(response)
-            result=json.loads(raw["choices"][0]["message"]["content"])
-            if not isinstance(result,dict):
-                raise ValueError("JSON result must be an object")
-            summary.update(status="ok",usage=raw.get("usage"),model=raw.get("model",self.model))
-            write_json(cache,result)
-            return result
-        finally:
-            summary["seconds"]=perf_counter()-start
-            append_jsonl(self.ledger,summary)
+        retries=0 if self.inbox else self.cfg.get("retries",0)
+        for attempt in range(retries+1):
+            call=self.reserve(request_hash)
+            start=perf_counter()
+            summary={"event":"response","id":call,"request":request_hash,"status":"failed"}
+            try:
+                if self.inbox:
+                    result=self.interactive_response(call,request_hash,system,context,images)
+                    summary["model"]=self.model
+                else:
+                    with urllib.request.urlopen(req,timeout=self.cfg["timeout_s"]) as response:
+                        raw=json.load(response)
+                    result=json.loads(raw["choices"][0]["message"]["content"])
+                    summary.update(usage=raw.get("usage"),model=raw.get("model",self.model))
+                if not isinstance(result,dict):
+                    raise ValueError("JSON result must be an object")
+                write_json(cache,result)
+                summary["status"]="ok"
+                return result
+            except (urllib.error.URLError,TimeoutError,ConnectionError) as error:
+                status=getattr(error,"code",None)
+                summary["transport_error"]=status or type(error).__name__
+                transient=status is None or status in {408,429,500,502,503,504}
+                if attempt==retries or not transient:
+                    raise TeacherError(f"GPT request failed ({summary['transport_error']})") from error
+                print(f"GPT request interrupted ({summary['transport_error']}); retrying",flush=True)
+            finally:
+                summary["seconds"]=perf_counter()-start
+                append_jsonl(self.ledger,summary)
+            sleep(min(2**attempt,8))
 

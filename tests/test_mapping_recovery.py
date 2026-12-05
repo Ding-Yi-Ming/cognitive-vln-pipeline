@@ -1,0 +1,139 @@
+import io
+import json
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from urllib.error import URLError
+
+import pytest
+
+from cognitive_vln.io import read_json
+from cognitive_vln.pipeline.teacher import TeacherError
+from cognitive_vln.v2 import manual
+from cognitive_vln.v2.build import replay_completion
+from cognitive_vln.v2.fusion_checkpoint import VERSION as FUSION_VERSION
+from cognitive_vln.v2.teacher_mapping import MappingTeacher
+from cognitive_vln.worker import ModelWorker
+from test_waypoint_navigation import Sim, points
+
+
+def test_model_deadline_covers_partial_json(tmp_path):
+    child = """
+import sys
+import time
+print('{"meta": {}}', flush=True)
+sys.stdin.readline()
+sys.stdout.write('{"partial":')
+sys.stdout.flush()
+time.sleep(20)
+"""
+    popen = subprocess.Popen
+    with patch("cognitive_vln.worker.subprocess.Popen",
+               side_effect=lambda command, **options: popen([sys.executable, "-u", "-c", child], **options)):
+        with ModelWorker(sys.executable, "test", "unused", tmp_path/"worker.log", timeout=.1) as worker:
+            with pytest.raises(TimeoutError):
+                worker.call({"view":"sample"})
+            assert worker.process.poll() is not None
+
+
+def test_gpt_api_retries_transient_failure_within_call_budget(tmp_path, monkeypatch):
+    monkeypatch.delenv("MAP_LLM_INTERACTIVE_DIR", raising=False)
+    monkeypatch.setenv("MAP_LLM_API_KEY", "offline-test")
+    cfg = {"model":"test-model","timeout_s":1,"retries":1,"max_calls_total":2,"max_output_tokens":100}
+    teacher = MappingTeacher("gpt", cfg, tmp_path)
+    reply = {"choices":[{"message":{"content":'{"end": true}'}}]}
+    with patch("cognitive_vln.v2.teacher_mapping.urllib.request.urlopen",
+               side_effect=[URLError("disconnected"),io.BytesIO(json.dumps(reply).encode())]) as request, \
+         patch("cognitive_vln.v2.teacher_mapping.sleep"):
+        assert teacher.json_request("test", {}, []) == {"end":True}
+        assert teacher.json_request("test", {}, []) == {"end":True}
+    assert request.call_count == 2
+    events = [json.loads(line) for line in teacher.ledger.read_text().splitlines()]
+    assert [row["status"] for row in events if row["event"] == "response"] == ["failed","ok"]
+
+
+def test_interactive_wait_recovers_from_incomplete_response(tmp_path, monkeypatch):
+    inbox = tmp_path/"inbox"
+    monkeypatch.setenv("MAP_LLM_INTERACTIVE_DIR",str(inbox))
+    teacher = MappingTeacher("gpt", {"max_calls_total":1,"max_output_tokens":100}, tmp_path)
+    response = inbox/"evidence"/"response.json"
+    response.parent.mkdir(parents=True)
+    response.write_text('{"end":')
+    def replace(_):
+        status = json.loads((tmp_path/"teacher_status.json").read_text())
+        assert status["state"] == "invalid_response"
+        assert Path(status["response"]) == response
+        response.write_text('{"end": true}')
+    with patch("cognitive_vln.v2.teacher_mapping.sleep",side_effect=replace):
+        assert teacher.interactive_response(1,"evidence","test",{},[]) == {"end":True}
+    assert json.loads((tmp_path/"teacher_status.json").read_text())["state"] == "response_received"
+
+
+@pytest.mark.parametrize("interrupted_phase", ["TASK","POST_TASK"])
+def test_resume_preserves_endpoint_and_task_after_teacher_failure(tmp_path, monkeypatch, interrupted_phase):
+    cfg = read_json("configs/main.json")
+    cfg["mapping_tasks"] = 1
+    cfg["mapping"]["route_survey"]["enabled"] = False
+    sim = Sim([.55,0,2.55])
+    sim.obs["mapping_clouds"] = [{"source":"ground_depth","origin":[.55,.6,2.55],
+                                 "points":points(0,11,0,30)}]
+    requests=[]
+    available=False
+
+    class Teacher:
+        def __init__(self,*args): pass
+        def json_request(self,system,request,images):
+            requests.append(request)
+            if not available and request["phase"]==interrupted_phase:
+                if sum(r["phase"]==interrupted_phase for r in requests)==1:
+                    return {"yaw":0,"steps":1}
+                raise TeacherError("injected GPT timeout")
+            if request["phase"]=="TASK":
+                return {"stop":True}
+            return {"end":True,"blocked":True,"reason":"test completion"}
+
+    tasks=[{"id":"test","start":[.55,0,2.55],"rotation":[0,0,0,1],"instruction":"Inspect the aisle."}]
+    monkeypatch.setattr(manual,"Habitat",lambda *a,**k:sim)
+    monkeypatch.setattr(manual,"scene",lambda config:SimpleNamespace(path="test",identity=lambda:{"scene":"test"}))
+    monkeypatch.setattr(manual,"select",lambda config:{"mapping":tasks,"evaluation":[]})
+    monkeypatch.setattr(manual,"MappingTeacher",Teacher)
+    args=SimpleNamespace(output=tmp_path,resume=False,continue_global=False,revisit=None,
+                         teacher_max_calls=None,max_decisions=None,no_detector=True)
+    with pytest.raises(TeacherError, match="injected GPT timeout"):
+        manual.collect(args,cfg)
+    trace_path=tmp_path/"teacher_trajectories.jsonl"
+    original=manual.read_traces(trace_path)[0]
+    assert read_json(tmp_path/"capture.json")["interrupted_phase"]==interrupted_phase
+    assert len(original["steps"])>1
+    args.resume=True
+    available=True
+    requests.clear()
+    with patch.object(manual,"replay_clouds",side_effect=AssertionError("valid checkpoint should be reused")):
+        manual.collect(args,cfg)
+    trace,=manual.read_traces(trace_path)
+    assert requests[0]["phase"]==interrupted_phase
+    assert requests[0]["pose"]["position"]==original["steps"][-1]["position"]
+    assert trace["steps"][:len(original["steps"])]==original["steps"]
+    assert read_json(tmp_path/"capture.json")["interrupted_phase"] is None
+    manual.validate_task_traces([trace],1)
+
+
+def test_legacy_replay_checks_current_geometry_without_claiming_completion():
+    traces=[{"episode_id":"test","terminal":"teacher_stop","task_end_step":0,"steps":[{}],
+             "decisions":[{"phase":"TASK","step_index":0,"choice":{"stop":True}},
+                          {"phase":"POST_TASK","step_index":0,"choice":{"end":True}}],
+             "post_task":{"scope":"global_completion","requested":True,"actions":0,
+                          "termination":"global_complete"}}]
+    old=[{"observed_evidence_digest":"old","task_ids":["test"],"ready":True}]
+    audit={"observed_evidence_digest":"new","components":1,"active_cells":12,
+           "observed_free_beyond_path_cells":5,"unattached_visited_cells":0,
+           "actionable_frontier_groups":0}
+    meta={"mapping_coverage_ready":True}
+    result=replay_completion(audit,old,traces,1,meta,False)
+    assert result["ready"] and result["coverage_status"]=="partial"
+    assert not result["global_pass_accepted"]
+    assert result["legacy_geometry_reaudit"]["previous_digest"]=="old"
+    assert not replay_completion({**audit,"unattached_visited_cells":1},old,traces,1,meta,False)["ready"]
+    assert not replay_completion(audit,old,traces,1,{**meta,"fusion_checkpoint_version":FUSION_VERSION},False)["ready"]

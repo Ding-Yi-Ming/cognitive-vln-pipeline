@@ -5,7 +5,8 @@ from time import perf_counter
 
 import numpy as np
 
-from .io import file_digest
+from .io import digest, file_digest, read_json, write_json
+from .worker import ModelWorker, WorkerUnavailable
 
 
 CHECKPOINT = "sam3.1_multiplex.pt"
@@ -25,18 +26,61 @@ def checkpoint(settings):
     return path
 
 
-def open_detector(settings, log):
-    from .worker import ModelWorker
+class SAM31Worker(ModelWorker):
+    def __init__(self, python, weights, log):
+        self.worker_args = (python, "sam31-detector", weights, log)
+        super().__init__(*self.worker_args, timeout=120)
+        if self.meta.get("backend") != "sam31" or self.meta.get("prompt_free") is not False:
+            self.close()
+            raise RuntimeError("expected a text-prompt SAM 3.1 worker")
 
+    def call(self, request):
+        try:
+            return super().call(request)
+        except (TimeoutError, WorkerUnavailable):
+            self.close()
+        print("SAM 3.1 worker stopped responding; restarting for one retry", flush=True)
+        expected = self.meta
+        try:
+            super().__init__(*self.worker_args, timeout=120)
+        except (OSError, RuntimeError, ValueError, KeyError) as error:
+            raise WorkerUnavailable("SAM 3.1 worker could not restart; inspect detector.log") from error
+        if self.meta != expected:
+            self.close()
+            raise WorkerUnavailable("SAM 3.1 worker identity changed during restart")
+        return super().call(request)
+
+
+def open_detector(settings, log):
     weights = checkpoint(settings)
     if not weights.is_file():
         raise FileNotFoundError(f"{weights}; run scripts/download_models.sh --sam31-only")
-    worker = ModelWorker(settings.get("detector_python", ".sam31/bin/python"),
-                         "sam31-detector", weights, log, timeout=600)
-    if worker.meta.get("backend") != "sam31" or worker.meta.get("prompt_free") is not False:
-        worker.close()
-        raise RuntimeError("expected a text-prompt SAM 3.1 worker")
-    return worker
+    return SAM31Worker(settings.get("detector_python", ".sam31/bin/python"), weights, log)
+
+
+def cached_sam_detection(detector, request, cache, stats):
+    """Reuse a successful response only for the same image, model and request."""
+    key = digest({"cache_protocol":"sam31_exact_image_v1","detector":detector.meta,
+                  "parameters":{k:v for k,v in request.items() if k!="image"},
+                  "image_sha256":file_digest(request["image"])})
+    path = cache / (key + ".json")
+    try:
+        stored = read_json(path)
+        raw = stored["response"]
+        if stored["key"] == key and stored["response_sha256"] == digest(raw):
+            stats["cache_hits"] += 1
+            return raw
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, TypeError, KeyError):
+        stats["cache_read_errors"] += 1
+    stats["model_calls"] += 1
+    raw = detector.call(request)
+    try:
+        write_json(path, {"key":key, "response_sha256":digest(raw), "response":raw})
+    except OSError:
+        stats["cache_write_errors"] += 1
+    return raw
 
 
 def deduplicate(proposals, limit=MAX_DETECTIONS):

@@ -21,7 +21,7 @@ from ..pipeline.teacher import TeacherError
 from .coverage import TaskMapMonitor, validate_task_traces, assess, pose_floor, geometry_completion_reasons, candidate_floor
 from .task_selection import next_random_task
 from .build import load_depth, read_traces
-from .fusion_checkpoint import save_checkpoint, validate_aliases
+from .fusion_checkpoint import VERSION as FUSION_VERSION, load_checkpoint, save_checkpoint, validate_aliases
 from ..habitat import MOVES
 
 import numpy as np
@@ -264,22 +264,25 @@ class Recorder:
         # Actual walked centers override stale visual hypotheses, but never
         # deliberately enter annotated non-walkable cells to test them.
         row=self.fusion.floor(a[1])
-        blocked=self._hazard_keys.get(row["id"])
+        ident=row["id"]
+        blocked=self._hazard_keys.get(ident)
         if blocked is None:
-            blocked=(self.fusion.hazards.keys(row["id"],row["walk"]) |
-                     (row["collision"]-row["walk"]) |
+            blocked=((row["collision"]-row["walk"]) |
                      (set(row["drop"])-set(row["floor"])-row["walk"]))
-            layer=next((f for f in self.fused_layers if f.id==row["id"]),None)
+            layer=next((f for f in self.fused_layers if f.id==ident),None)
             if layer is not None:
                 blocked|={tuple(p) for p in np.argwhere(layer.support_boundary)+layer.origin}
-            self._hazard_keys[row["id"]]=blocked
-        if not blocked: return False
+            self._hazard_keys[ident]=blocked
+        if not blocked and not self.fusion.hazards.votes.get(ident): return False
         swept=clearance(a,b,self.grid.radius_m)
         cells=set(map(tuple,np.floor(np.asarray(swept)[:,[0,2]]/self.fusion.cell).astype(int)))
         initial=set(map(tuple,np.floor(np.asarray(clearance(a,a,self.grid.radius_m))[:,[0,2]]/self.fusion.cell).astype(int)))
         target=tuple(np.floor(np.asarray(b)[[0,2]]/self.fusion.cell).astype(int))
         centers=set(map(tuple,np.floor(np.linspace(a,b,max(2,int(dist(a,b)/self.fusion.cell*3)+1))[:,[0,2]]/self.fusion.cell).astype(int)))
-        return target in blocked or bool((cells-initial)&blocked) or bool(centers&blocked)
+        swept_cells=(cells-initial)|centers|{target}
+        return bool(swept_cells&blocked) or any(
+            cell not in row["walk"] and self.fusion.hazards.blocks_cell(ident,cell)
+            for cell in swept_cells)
 
     def elevated_step(self,a,b):
         """Observed steps/ramps may contradict a stale flat-floor obstacle vote."""
@@ -867,38 +870,50 @@ def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=(), repairs
     image.save(path,quality=90)
 
 
-def restore(rec):
+def restore(rec, scene_identity=None):
     rec.frames=read_json(rec.root/"frames.json")
     rec.traces=read_traces(rec.root/"teacher_trajectories.jsonl")
     validate_aliases(rec.frames)
     if (rec.root/"frontier_history.json").exists():
         rec.frontier_history=FrontierHistory(read_json(rec.root/"frontier_history.json"),
             max_no_gain_attempts=rec.cfg["mapping"].get("frontier",{}).get("max_no_gain_attempts",3))
+    with rec.timed("resume_checkpoint_validation"):
+        saved=(load_checkpoint(rec.root,rec.cfg,scene_identity,rec.frames)
+               if scene_identity is not None else None)
+    if saved is not None:
+        rec.fusion=saved
+    replay=saved is None
+    print("Restoring capture from recorded RGB-D" if replay else
+          "Restoring capture from validated fusion checkpoint",flush=True)
     for frame in rec.frames:
         pose=frame["pose"]["position"]
         rec.visits[rec.grid.key(pose)]+=1
-        rec.fusion.visit(pose)
+        integrate=replay and not frame.get("geometry_reused_from")
+        if replay:
+            rec.fusion.visit(pose)
         for item in frame["views"].values():
             depth=load_depth(relpath(rec.root,item["depth"]))
-            if not frame.get("geometry_reused_from"):
+            if integrate:
                 rec.fusion.observe(depth,item["camera"],pose)
             rec.remember_view(pose,item["camera"],depth)
-        if not frame.get("geometry_reused_from"):
+        if integrate:
             replay_clouds(rec.fusion,frame,rec.root)
             replay_detector_marks(rec.fusion,frame,load_depth,rec.root)
         rec.detector_views.update(tuple(sig) for sig in frame.get("boundary_detector_signatures",[]))
     indexed={frame["id"]:frame for frame in rec.frames}
     for t in rec.traces:
         for decision in t["decisions"]:
-            apply_marks(rec.fusion,indexed,decision,load_depth,rec.root)
-            geometry_repair.replay_decision(rec.fusion,decision,indexed)
+            if replay:
+                apply_marks(rec.fusion,indexed,decision,load_depth,rec.root)
+                geometry_repair.replay_decision(rec.fusion,decision,indexed)
             choice=decision["choice"]; motion=decision.get("motion",{})
             if choice.get("steps")==0 and "yaw" in choice and not motion.get("failure"):
                 start=t["steps"][decision["step_index"]]
                 for offset in (0,choice["yaw"]):
                     yaw=round((rec.camera_yaw(start)+offset)/15)*15%360
                     rec.scans[(rec.grid.key(start["position"]),yaw)]+=1
-        rec.fusion.motion(t["steps"])
+        if replay:
+            rec.fusion.motion(t["steps"])
         for survey in t.get("route_surveys",[]):
             p=survey["pose"]["position"]
             yaw=rec.camera_yaw(survey["pose"])
@@ -908,6 +923,14 @@ def restore(rec):
             if b.get("action")=="move_forward" and not b.get("collided") and .10<=dist(a["position"],b["position"])<=.50:
                 rec.grid.traverse(a["position"],b["position"])
     rec.sync_grid()
+
+
+def interrupted_phase(trace):
+    if trace["terminal"]=="teacher_error":
+        return "TASK"
+    if trace["post_task"]["termination"]=="teacher_error":
+        return "POST_TASK"
+    return None
 
 
 def collect(args, cfg):
@@ -970,7 +993,7 @@ def collect(args, cfg):
                 write_json(root/"boundary_detector.json",rec.detector.meta)
             coverage=[]; serial=0; seen=[]
             if args.resume:
-                restore(rec)
+                restore(rec, asset_identity)
                 coverage=read_json(root/"coverage_progress.json") if (root/"coverage_progress.json").exists() else []
                 serial=max((int(p.stem.split("-")[-1]) for p in root.glob("action-*.json")),default=0)
                 seen=read_json(root/"exploration_seen.json") if (root/"exploration_seen.json").exists() else []
@@ -978,17 +1001,20 @@ def collect(args, cfg):
             coverage=monitor.history
             initial=rec.traces[0]["steps"][0]["position"] if rec.traces else split["mapping"][0]["start"]
             selection=read_json(root/"mapping_task_selection.json") if args.resume and (root/"mapping_task_selection.json").exists() else []
+            interrupted=None
             if args.resume:
                 validate_task_traces(rec.traces,cfg["mapping_tasks"])
                 next_random_task(split["mapping"],rec.traces)
+                if rec.traces:
+                    interrupted=interrupted_phase(rec.traces[-1])
                 if continuing and (len(rec.traces)!=cfg["mapping_tasks"] or not rec.traces):
                     raise ValueError("global continuation requires all originally sampled mapping tasks")
-                if not continuing and len(rec.traces)>=cfg["mapping_tasks"]:
+                if not continuing and not interrupted and len(rec.traces)>=cfg["mapping_tasks"]:
                     raise ValueError("random mapping task budget exhausted; report unresolved map")
 
-            previous=rec.traces.pop() if continuing else None
-            if previous and previous["post_task"]["termination"] not in {
-                    "global_blocked","action_budget","decision_budget","teacher_error"}:
+            previous=rec.traces.pop() if continuing or interrupted else None
+            if continuing and (interrupted=="TASK" or previous["post_task"]["termination"] not in {
+                    "global_blocked","action_budget","decision_budget","teacher_error"}):
                 raise ValueError("global continuation requires a previously incomplete global pass")
 
             def checkpoint():
@@ -1012,7 +1038,9 @@ def collect(args, cfg):
                     "teacher":"GPT mapping Teacher",
                     "tasks":len(rec.traces),"frames":len(rec.frames),"views":sum(len(f["views"]) for f in rec.frames),
                     "mapping_geometry_validation":"sensor_connected",
+                    "fusion_checkpoint_version":FUSION_VERSION,
                     "teacher_call_budget":teacher_cfg["max_calls_total"],
+                    "interrupted_phase":interrupted_phase(rec.traces[-1]) if rec.traces else None,
                     "mapping_coverage_ready":coverage[-1]["ready"] if coverage else None,
                     "mapping_coverage_status":coverage[-1].get("coverage_status") if coverage else None,
                     "multilevel":coverage[-1].get("multilevel") if coverage else None,
@@ -1039,10 +1067,12 @@ def collect(args, cfg):
                 guided=mapping.get("gpt_exploration",{}).get("enabled",True)
                 task_end=None; post_requested=False; post_terminal=None; local_review_required=False
                 if previous:
-                    task_end=previous["task_end_step"]
+                    if ident!=previous["episode_id"]:
+                        raise ValueError("resume must restore the same originally sampled task")
+                    task_end=previous["task_end_step"] if interrupted!="TASK" else None
                     rec.task_boundary=task_end
                     steps=previous["steps"]
-                    if len(steps)-1>=rec.action_limit("POST_TASK"):
+                    if continuing and not interrupted and len(steps)-1>=rec.action_limit("POST_TASK"):
                         raise ValueError("increase the total global action budget before continuing")
                     endpoint=steps[-1]
                     obs=sim.reset(endpoint["position"],endpoint["rotation_xyzw"])
@@ -1054,17 +1084,19 @@ def collect(args, cfg):
                         raise ValueError("could not restore the exact global exploration endpoint")
                     sim.steps=steps
                     decisions=previous["decisions"]
-                    if decisions[-1]["phase"]=="POST_TASK" and decisions[-1]["choice"].get("end"):
+                    if decisions and decisions[-1]["phase"]=="POST_TASK" and decisions[-1]["choice"].get("end"):
                         decisions[-1]["continued_global_pass"]=True
                     terminal=previous["terminal"]
-                    post_requested=True
+                    post_requested=interrupted!="TASK"
+                    local_review_required=previous["post_task"].get("local_review_required",False)
                     task_deferred=previous.get("deferred_frontiers",[])
                     loop_events=previous.get("mapping_loop_events",[])
                     rec.survey_history=previous.get("route_surveys",[])
                     rec.route_station_checks=previous.get("route_station_checks",[])
                     rec.survey_distance=previous.get("distance_since_last_survey_check_m",0.)
                     rec.survey_turns=previous.get("survey_turn_actions",0)
-                    print(f"Continuing global exploration for {ident} from step {len(steps)-1}.",flush=True)
+                    stage=interrupted or "POST_TASK"
+                    print(f"Resuming {stage} for {ident} from step {len(steps)-1}.",flush=True)
                 else:
                     selection.append({"selected_task":ident,"random_order_index":len(rec.traces),"reason":"fixed random manifest order"})
                     obs=sim.reset(task["start"],task["rotation"])
@@ -1072,11 +1104,13 @@ def collect(args, cfg):
                     if not rec.traces: initial=pose
                     rec.grid.traverse(pose,pose)
                     rec.integrate(obs)
-                for phase in (("POST_TASK",) if previous else ("TASK","POST_TASK")):
+                for phase in (("POST_TASK",) if previous and interrupted!="TASK" else ("TASK","POST_TASK")):
                     if phase=="POST_TASK" and not post_requested: break
                     rec.phase=phase
                     phase_budget=task_budget if phase=="TASK" else (
                         mapping["post_task_exploration"]["final_global_max_actions"]+1 if final_task else cfg["execution"]["max_actions"])
+                    if interrupted==phase:
+                        phase_budget=max(1,phase_budget-sum(d["phase"]==phase for d in decisions))
                     phase_terminal="decision_budget"
                     loop_guard=MappingLoopGuard(mapping.get("loop_guard",{}))
                     for index in range(phase_budget):
@@ -1452,6 +1486,8 @@ def collect(args, cfg):
                       f"coverage={audit['coverage_status']} (true coverage unknown)",flush=True)
                 checkpoint()
                 if error is not None: raise error
+                previous=None
+                interrupted=None
                 print(f"Completed {ident}: {terminal} ({task_end} task actions; {len(sim.steps)-1-task_end} {rec.post_scope} mapping actions)",flush=True)
             if not coverage[-1]["ready"]:
                 print("Map is not exportable; inspect coverage_progress.json for safety/protocol blockers.",flush=True)

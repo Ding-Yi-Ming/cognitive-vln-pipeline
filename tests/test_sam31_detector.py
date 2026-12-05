@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import numpy as np
+from PIL import Image
 import pytest
 
 from cognitive_vln.sam31_detector import (
@@ -154,8 +155,8 @@ def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path, skip
            "student": {"model_python": ".model/bin/python"}, "sensors": {}}
     camera = {"position": [0, 1, 0], "rotation_xyzw": [0, 0, 0, 1]}
     frame = {"id": "f0", "episode_id": "0",
-             "views": {"front": {"camera": camera, "depth": "depth.npy"},
-                       "duplicate": {"camera": camera, "depth": "depth.npy"}}}
+             "views": {"front": {"camera": camera, "depth": "depth.npy", "rgb": "front.jpg"},
+                       "duplicate": {"camera": camera, "depth": "depth.npy", "rgb": "front.jpg"}}}
     original_detector = {"weights_sha256": "original", "prompt_free": False}
     old = {"source": {"scene": cfg["scene"], "scene_identity": {},
                        "object_detector": original_detector,
@@ -163,6 +164,7 @@ def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path, skip
            "frames": {"f0": frame}, "semantic": {"entities": {}}}
     write_json(config, cfg)
     write_json(capture / "config.json", cfg)
+    Image.new("RGB",(4,4)).save(capture/"front.jpg")
     write_json(capture / "frames.json", [frame])
     write_json(capture / "split.json", {"mapping": [{"id": "0"}]})
     write_json(baseline, old)
