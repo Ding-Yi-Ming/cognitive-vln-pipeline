@@ -6,8 +6,9 @@ from ..habitat import camera_points
 from .elevation import ElevationEvidence
 from ..render_quality import background_fraction
 from .manual import panorama
+from .geometry import Floor
 
-def line_checked(floor,a,b,skip=0.):
+def _line_checked_reference(floor,a,b,skip=0.):
     n=max(2,round(dist(a,b)/(.4*floor.cell))+1)
     points=[p for p in np.linspace(a,b,n) if dist(a,p)>=skip]
     cells=[floor.index(p) for p in points]
@@ -16,6 +17,52 @@ def line_checked(floor,a,b,skip=0.):
     if floor.heights is not None and any(abs(floor.xyz(c)[1]-p[1])>.24 for c,p in zip(cells,points)):
         return False
     return all(p==q or q in dict(floor.neighbors(p)) for p,q in zip(cells,cells[1:]))
+
+
+
+def line_checked(floor,a,b,skip=0.):
+    """The same sampled height, clearance, and verified-link checks.
+
+    Check adjacency directly instead of constructing a weighted dictionary
+    of all eight neighbors (including unused 3D edge lengths) for each sample.
+    Vectorize cell indexing and membership for ordinary frozen floor arrays.
+    Unusual floor implementations or coordinate dtypes retain the reference.
+    """
+    if type(floor) is not Floor:
+        return _line_checked_reference(floor,a,b,skip)
+    n=max(2,round(dist(a,b)/(.4*floor.cell))+1)
+    points=np.linspace(a,b,n)
+    if points.dtype != np.float64 or not np.isfinite(points).all():
+        return _line_checked_reference(floor,a,b,skip)
+    if skip != 0.:
+        # Exact original sample inclusion, including equality at the boundary.
+        points=np.asarray([p for p in points if dist(a,p)>=skip],dtype=float).reshape(-1,3)
+    if len(points)==0:
+        return True
+    cells=np.floor(points[:,[0,2]]/floor.cell).astype(int)-floor.origin
+    x,z=cells[:,0],cells[:,1]
+    if np.any(x<0) or np.any(z<0) or np.any(x>=floor.nav.shape[0]) or np.any(z>=floor.nav.shape[1]):
+        return False
+    if not np.all(floor.nav[x,z]):
+        return False
+    if floor.heights is not None:
+        y=np.where(floor.free[x,z],floor.heights[x,z].astype(float),floor.y)
+        if np.any(np.abs(y-points[:,1])>.24):
+            return False
+    # np.linspace uses identical sample locations. Never infer a link from
+    # occupancy alone in verified-link mode, or allow a legacy diagonal
+    # to cut through a corner. Repeated samples in one cell are allowed.
+    changed=np.any(cells[:-1]!=cells[1:],axis=1)
+    for p,q in zip(cells[:-1][changed].tolist(),cells[1:][changed].tolist()):
+        dx,dz=q[0]-p[0],q[1]-p[1]
+        if abs(dx)>1 or abs(dz)>1:
+            return False
+        if floor.links is not None:
+            if tuple(sorted((tuple(p),tuple(q)))) not in floor.links:
+                return False
+        elif dx and dz and not (floor.contains((q[0],p[1])) and floor.contains((p[0],q[1]))):
+            return False
+    return True
 
 
 def cross_layer_checked(f,g,a,b):

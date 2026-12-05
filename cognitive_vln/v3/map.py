@@ -417,6 +417,7 @@ def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None,prep
     nodes=data["geometry"]["nodes"]
     entities=data["semantic"]["entities"]
     result=[]
+    via_nodes=set(node_ids)
     project=(_prepared_projection(path) if prepare_projection else
              lambda point, **kwargs: project_on_path(path,point,**kwargs))
     total=length(path)
@@ -471,18 +472,30 @@ def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None,prep
                     result.append({"type":"visible_landmark","label":obj["name"],"entity":eid,"s_m":where[1],
                                    "confidence":"view_only"})
             continue
+        # The early gate is an exact necessary condition of the existing
+        # route-support predicate; only the offline-map navigation fast path
+        # uses it. An endpoint exception still requires the same arc test.
+        require_support=data.get("schema_version",0)>=5
+        early_gate=prepare_projection and require_support
+        def endpoint_supported():
+            return any(t.get("approach_quality") in {None,"near"} and t["node"] in nodes and
+                       horizontal(path[-1],nodes[t["node"]]["position"])<=.30 for t in obj.get("targets",[]))
+        def route_supported():
+            supporting={v["node"] for v in obj.get("views",[])}|{t["node"] for t in obj.get("targets",[]) if t.get("approach_quality") not in {"candidate_near","candidate_fallback"}}
+            return bool(supporting.intersection(via_nodes))
+        if early_gate:
+            end_possible=endpoint_supported()
+            if not end_possible and not route_supported():
+                continue
         where=project(obj["position"])
         if where is None or where[0]>1.10 or abs(where[2][1]-obj["position"][1])>1.62:
             continue
-        end=any(t.get("approach_quality") in {None,"near"} and t["node"] in nodes and horizontal(path[-1],nodes[t["node"]]["position"])<=.30
-                for t in obj.get("targets",[])) and where[1]>=total-.26
+        end=(end_possible if early_gate else endpoint_supported()) and where[1]>=total-.26
         if where[1]<.13 and not end:
             continue
         # A nearby projection alone can confuse objects behind a wall. Require
         # an observed viewpoint or a verified approach along real frozen routes.
-        supporting={v["node"] for v in obj.get("views",[])}|{t["node"] for t in obj.get("targets",[]) if t.get("approach_quality") not in {"candidate_near","candidate_fallback"}}
-        backed=bool(supporting.intersection(node_ids))
-        if data.get("schema_version",0)>=5 and not (end or backed): continue
+        if require_support and not (end or route_supported()): continue
         side=direction(signed_turn(vector(where[3],where[4]),vector(where[2],obj["position"])))
         result.append({"type":"approach_landmark" if end else "pass_landmark","label":obj["name"],
                        "entity":eid,"s_m":where[1],"side":side,"confidence":"verified_approach" if end else "archived_map_proximity"})

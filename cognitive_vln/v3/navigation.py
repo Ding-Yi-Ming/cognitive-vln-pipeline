@@ -518,9 +518,11 @@ class Planner:
             nodes.update(n for rid in regions for n in self.regions[rid]["anchors"])
         return regions,nodes
 
-    def mapped_routes(self, p, forward, local, current, goals, objective_nodes, level, *, expand=None):
+    def mapped_routes(self, p, forward, local, current, goals, objective_nodes, level, *, expand=None,
+                      route_check=None):
         if expand is None:
             expand = self.candidate_ranker is not None
+        check = route_check if route_check is not None else lambda a,b: self.steerable(a,b,local)
         # A height band (or a possible unexplored staircase) is not a storey.
         # Reserve cross-storey choices only between confirmed floor-like
         # levels, and only if the proposed route actually crosses them.
@@ -589,10 +591,10 @@ class Planner:
                 # Cross-layer graph edges can be much shorter than a native
                 # action. Validate an executable action, not a tiny seam.
                 projection=project_on_path(path,p,height_aware=True)
-                if projection is None or not any(self.steerable(p,q,local) for _,_,q in
+                if projection is None or not any(check(p,q) for _,_,q in
                         route_step_candidates(path,p,forward,projection[1],projection)):
                     continue
-            elif not self.steerable(p,path[1],local):
+            elif not check(p,path[1]):
                 continue
             if dist(p,path[-1]) < (.18 if vertical else .34) or length(path) < (.20 if vertical else .38):
                 continue
@@ -655,7 +657,19 @@ class Planner:
         last = history["movements"][-2:]
         recover = bool(previous_options) or bool(len(last) == 2 and all(x["result"] not in {"arrived","scanned","target_observed"} for x in last))
         level = resolution(min(aligned, default=float("inf")), bool(objective_regions), recover)
-        proposals, groups = self.mapped_routes(p, forward, local, current, goals, objective_nodes, level)
+        # Many destinations share an initial physical segment; the base and
+        # expanded candidate pools also repeat it. Cache only inside this one
+        # decision, before any motor action or obstacle/graph update.
+        route_kwargs = {}
+        if self.policy=="map_only":
+            checks = {}
+            def route_check(a,b):
+                key = (tuple(a),tuple(b))
+                if key not in checks:
+                    checks[key] = self.steerable(a,b,local)
+                return checks[key]
+            route_kwargs["route_check"] = route_check
+        proposals, groups = self.mapped_routes(p, forward, local, current, goals, objective_nodes, level,**route_kwargs)
 
         short = []
         yaw = yaw_from_forward(forward)
@@ -728,7 +742,7 @@ class Planner:
             # REPLAN and every original movement retain their original letters.
             started = perf_counter()
             try:
-                expanded,_ = self.mapped_routes(p,forward,local,current,goals,objective_nodes,level,expand=True)
+                expanded,_ = self.mapped_routes(p,forward,local,current,goals,objective_nodes,level,expand=True,**route_kwargs)
                 pool = {row["node"]:row for row in [*expanded.values(), *short]}
                 descriptions = [materialize(row,ranking=True,mapped=expanded) for row in pool.values()]
                 extra_ids,info = propose(self.candidate_supplement,self,current,instruction,history,
