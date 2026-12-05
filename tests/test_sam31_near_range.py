@@ -31,7 +31,7 @@ class SamNearRangeTests(unittest.TestCase):
         self.assertEqual(self.apply(w, 1.8, "f1")["accepted_categories"], ["chair"])
         entity = next(iter(w.entities.values()))
         self.assertIsNotNone(entity["position"])
-        self.assertLessEqual(entity["attributes"][0]["values"]["median_range_m"], 3.)
+        self.assertLessEqual(entity["attributes"][0]["values"]["median_near_range_m"], 3.)
         self.assertEqual(w.sam31_range_report()["counts"], {"out_of_range": 1, "accepted": 1})
 
     def test_invalid_and_sparse_depth_dont_create_unlocalized_entities(self):
@@ -43,12 +43,32 @@ class SamNearRangeTests(unittest.TestCase):
         self.assertEqual(self.apply(w, depth)["rejected"][0]["reason"], "insufficient_near_depth_support")
         self.assertFalse(w.entities)
 
-    def test_far_mask_cannot_be_rescued_by_small_near_occluder(self):
+    def test_partial_large_object_crossing_range_is_kept(self):
+        w = self.world()
+        # A large object spans 2.6 m to 3.6 m. Its mask median is beyond
+        # 3 m, but 8/21 columns (about 38%) have valid near-range support.
+        depth = np.full((100, 100), 3.6)
+        depth[40:61, 40:48] = 2.6
+        result = self.apply(w, depth)
+        self.assertEqual(result["accepted_categories"], ["chair"])
+        self.assertFalse(result["rejected"])
+        entity = next(iter(w.entities.values()))
+        values = entity["attributes"][0]["values"]
+        self.assertGreater(values["median_mask_range_m"], 3.)
+        self.assertLessEqual(values["median_near_range_m"], 3.)
+        self.assertGreaterEqual(values["near_range_fraction"], .25)
+        self.assertGreater(values["far_range_pixels"], 0)
+        self.assertGreater(values["depth_supported_pixels"], 5)
+        # The 3-D bounds must be computed from the near portion only.
+        self.assertGreaterEqual(values["bounds_xyz"][0][2], -2.8)
+
+    def test_small_near_occluder_does_not_rescue_far_object(self):
         w = self.world()
         depth = np.full((100, 100), 5.)
-        # Less than half the mask consists of near returns.
-        depth[40:60, 40:46] = 1.7
-        self.assertEqual(self.apply(w, depth)["rejected"][0]["reason"], "out_of_range")
+        # Only about 19% of the mask has near returns: below the 25% support gate.
+        depth[40:60, 40:44] = 1.7
+        self.assertEqual(self.apply(w, depth)["rejected"][0]["reason"],
+                         "insufficient_near_depth_support")
         self.assertFalse(w.entities)
 
     def test_off_axis_distance_is_not_optical_axis_depth(self):
