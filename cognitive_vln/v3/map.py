@@ -2,7 +2,7 @@
 import argparse
 from collections import defaultdict, Counter
 from copy import deepcopy
-from math import dist
+from math import ceil, cos, dist, radians
 from pathlib import Path
 
 import numpy as np
@@ -39,6 +39,7 @@ class Observations:
         self.frames, self.root, self.nodes, self.floors = frames,root,nodes,floors
         self.depths={}
         self._view_landings={}
+        self._missing_depths=set()
 
     def panel(self, ref):
         frame,view = ref.split(":")
@@ -120,10 +121,13 @@ class Observations:
         from the landing to the object is used. Missing depth is not proof.
         """
         item=self.panel(ref)
+        if ref in self._missing_depths:
+            return False
         if ref not in self.depths:
             try:
                 self.depths[ref]=load_depth(relpath(self.root,item["depth"]))
             except (FileNotFoundError, KeyError):
+                self._missing_depths.add(ref)
                 return False
         depth=self.depths[ref]
         camera=item["camera"]
@@ -153,28 +157,43 @@ class Observations:
                            &(z<=measured+.10))
                     and abs(z[-1]-measured[-1])<=.10)
 
-    def visible_approach(self, position, views, detections=()):
-        """Choose the closest observation-supported, traversable graph node.
+    def visible_approaches(self, position, views, detections=()):
+        """Keep the old closest visible primary, plus diverse local landings.
 
-        Actual registered view stations need no object-distance or planar
-        ray gate. A closer neighbouring station must have a supported 3-D
-        sightline in a captured view. Keep other observations as views,
-        not additional high-level goals. No new geometry is invented.
+        Extent and spacing only control redundancy/representation, not whether
+        a point can see an object. Never add a geometry-only, unobserved goal.
         """
         if position is None or not views:
-            return None
+            return []
         surfaces=defaultdict(list)
+        bounds=[]
         for detection in detections:
-            point=detection.get("values",{}).get("center_xyz")
+            values=detection.get("values",{})
+            point=values.get("center_xyz")
             if point is not None and detection.get("frame"):
                 surfaces[detection["frame"]].append(point)
+            box=np.asarray(values.get("bounds_xyz"),dtype=float)
+            if box.shape==(2,3) and np.all(np.isfinite(box)) and np.all(box[0]<=box[1]):
+                bounds.append(box[:,[0,2]])
+        center=np.asarray(position,dtype=float)[[0,2]]
+        if bounds:
+            # Robust multi-view footprint: tolerate a single noisy depth box.
+            lo=np.quantile([b[0] for b in bounds],.10,axis=0)
+            hi=np.quantile([b[1] for b in bounds],.90,axis=0)
+        else:
+            points=[np.asarray(p,dtype=float)[[0,2]] for seq in surfaces.values() for p in seq
+                    if len(p)==3 and np.all(np.isfinite(p))]
+            lo,hi=(np.quantile(points,[.10,.90],axis=0) if points else (center,center))
+        # About one representative per 75 cm of observed long dimension,
+        # bounded for storage and local candidate budget, independent of class.
+        budget=max(1,min(6,ceil(float(np.max(hi-lo))/.75)))
         direct=defaultdict(list); nearby=defaultdict(list)
         for view in views:
             ref,anchor=view["frame"],view["node"]
             for node in self.view_landings(ref,anchor):
                 (direct if node==anchor else nearby)[node].append(ref)
-        for node in sorted(direct.keys()|nearby.keys(),
-                           key=lambda n:(horizontal(position,self.nodes[n]["position"]),n)):
+
+        def supported(node, role):
             if direct[node]:
                 ref=min(direct[node],key=lambda r:(dist(self.pose(r),self.nodes[node]["position"]),r))
                 method="registered_observation"
@@ -183,13 +202,51 @@ class Observations:
                           if any(self.depth_visible(r,node,p)
                                  for p in surfaces.get(r,[position]))),None)
                 if ref is None:
-                    continue
+                    return None
                 method="rgbd_sightline"
             return approach_fact(self.nodes,position,node,
-                evidence_ref=ref,visibility_method=method,
+                evidence_ref=ref,visibility_method=method,approach_role=role,
                 observation_offset_m=round(dist(self.pose(ref),self.nodes[node]["position"]),3),
                 status="observation_supported_landing")
-        return None
+
+        candidates=sorted(direct.keys()|nearby.keys(),
+                          key=lambda n:(horizontal(position,self.nodes[n]["position"]),n))
+        selected=[]
+        for node in candidates:
+            if (target:=supported(node,"primary")) is not None:
+                selected.append(target)
+                break
+        if not selected or budget==1:
+            return selected
+
+        # Prefer points close to the measured footprint, not distant stations
+        # that happen to see a large object. No maximum object distance gate.
+        def xz(node):
+            return np.asarray(self.nodes[node]["position"],dtype=float)[[0,2]]
+        def surface(node):
+            return np.clip(xz(node),lo,hi)
+        def diverse(node, other):
+            p,q=xz(node),xz(other)
+            if dist(p,q)<.55:
+                return False
+            # Different sections of a long sofa along the same side are useful.
+            if dist(surface(node),surface(other))>=.65:
+                return True
+            a,b=p-center,q-center
+            scale=np.linalg.norm(a)*np.linalg.norm(b)
+            return scale>1e-6 and float(np.dot(a,b))/scale<=cos(radians(35))
+
+        primary=selected[0]["node"]
+        for node in sorted((n for n in candidates if n!=primary),
+                           key=lambda n:(dist(xz(n),surface(n)),
+                                         horizontal(position,self.nodes[n]["position"]),n)):
+            if not all(diverse(node,t["node"]) for t in selected):
+                continue
+            if (target:=supported(node,"alternative")) is not None:
+                selected.append(target)
+                if len(selected)>=budget:
+                    break
+        return selected
 
 
 def best_position(points):
@@ -367,11 +424,11 @@ def make_entity(eid, name, category, aliases, pos, refs, observer, status, sourc
     nodes=observer.nodes
     views=[v for ref in refs if ":" in ref and (v:=observer.viewpoint(ref,pos))]
     anchors=[v["node"] for v in views]
-    target=observer.visible_approach(pos,views,detections)
-    near=target["node"] if target else None
+    targets=observer.visible_approaches(pos,views,detections)
+    near=targets[0]["node"] if targets else None
     rid=next((nodes[n]["regions"][0] for n in [near,*anchors] if n in nodes and nodes[n]["regions"]),None)
     return {"name":name,"category":category,"aliases":aliases,"region":rid,"position":pos,
-            "anchor":near,"views":views,"targets":[target] if target else [],
+            "anchor":near,"views":views,"targets":targets,
             "evidence_refs":list(dict.fromkeys(refs)),"threshold":None,"connections":[],
             "source":source,"status":status,"confidence":confidence,"attributes":{}}
 
@@ -380,7 +437,7 @@ def build_automatic_evidence(old,capture,traces, *, region_mode="physical"):
     """Generate geometry-derived region IDs and retain independent object instances."""
     result=deepcopy(old);result["schema_version"]=7
     result["source"]["region_naming_protocol"]=REGION_NAMING_PROTOCOL
-    result["source"]["object_approach_protocol"]="observed_visibility_landing_v1"
+    result["source"]["object_approach_protocol"]="observed_visibility_multi_landing_v2"
     if old["source"].get("object_vocabulary_protocol")==OBJECT_PROTOCOL:
         result["source"]["landmark_hierarchy_protocol"]=LANDMARK_HIERARCHY_PROTOCOL
     nodes=result["geometry"]["nodes"];floors=[Floor.load(r) for r in result["floor_maps"]]
@@ -538,6 +595,9 @@ def summarize(data):
             "entities":len(objects),"localized_entities":sum(obj["position"] is not None for obj in objects.values()),
             "observed_viewpoints":sum(len(obj["views"]) for obj in objects.values()),
             "approach_positions":sum(len(obj["targets"]) for obj in objects.values()),
+            "multi_approach_entities":sum(len({t["node"] for t in obj["targets"]})>1 for obj in objects.values()),
+            "alternative_approach_positions":sum(t.get("approach_role")=="alternative"
+                                               for obj in objects.values() for t in obj["targets"]),
             "regions":[{"id":k,"label":v["label"],"navigable_nodes":len(v["nodes"])} for k,v in data["semantic"]["regions"].items()],
             **({"region_groups":[{"id":k,"label":v["label"],"children":v["children"],
                                  "navigable_nodes":len(v["nodes"])} for k,v in data["semantic"]["region_groups"].items()]}

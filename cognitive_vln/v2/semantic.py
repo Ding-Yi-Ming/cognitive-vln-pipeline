@@ -435,15 +435,22 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
     # considering any object. Object changes cannot displace these base nodes.
     if core_landmarks:
         fill_coverage()
+    def coarse_targets(obj):
+        # Offline multi-landing alternatives are local only. Preserve the old
+        # primary and explicit semantic pins, so they cannot promote extra high
+        # nodes or displace the existing coarse target. Legacy rows are unchanged.
+        return {t["node"] for t in obj.get("targets",[])
+                if t["node"] in nodes and t.get("approach_role")!="alternative"}
+
     if not layered:
-        object_nodes.update(t["node"] for obj in entities.values() for t in obj.get("targets",[]) if t["node"] in nodes)
+        object_nodes.update(n for obj in entities.values() for n in coarse_targets(obj))
         important.update(object_nodes)
     if layered:
         # Current detector maps use the ranked core vocabulary as the importance
         # policy. Historical maps retain the teacher-selected roles.
         # Reuse a mandatory anchor if possible; a landmark adds at most one.
         for obj in entities.values():
-            targets={t["node"] for t in obj.get("targets",[]) if t["node"] in nodes}
+            targets=coarse_targets(obj)
             confirmed=obj.get("status") in {"confirmed","corrected","gpt_observed"}
             if core_landmarks:
                 reliable=(obj.get("status")=="multi_view_detection" and
@@ -488,7 +495,7 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
         # The multi-source graph distances cover even small objects. These are
         # coarse travel proxies, never semantic arrival positions.
         for obj in entities.values():
-            targets={t["node"] for t in obj.get("targets",[]) if t["node"] in owners}
+            targets=coarse_targets(obj)&owners.keys()
             if obj["decision_anchor"] is not None:
                 obj["coarse_anchor"]=obj["decision_anchor"]
             elif targets:

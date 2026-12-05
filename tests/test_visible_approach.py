@@ -88,3 +88,67 @@ class VisibleApproachTests(unittest.TestCase):
         obs.nodes["observed"]["adjacent"]=[]
         obs.nodes["closer"]["adjacent"]=[]
         assert not entity(obs,target)["targets"]
+
+
+    def multi_view_fixture(self):
+        obs,_,_=fixture(self.tmp_path)
+        obs.nodes.clear(); obs.frames.clear()
+        # Three distinct positions on the same long side, one redundant
+        # viewpoint and a farther point on the same ray from the object.
+        for node,x,z in [("middle",2.,-1.),("left",1.,-1.),
+                         ("right",3.,-1.),("duplicate",2.1,-1.),
+                         ("farther",2.,-.2)]:
+            pos=[x,0.,z]
+            obs.nodes[node]={"position":pos,"floor":0,"adjacent":["linked"],"regions":["room"]}
+            obs.frames[node]={"pose":{"position":pos},"views":{"front":{"camera":{
+                "position":[x,1.25,z],"rotation_xyzw":[0.,0.,0.,1.],
+                "fx":32.,"fy":32.,"cx":31.5,"cy":31.5},"depth":node+".npz"}}}
+        refs=[n+":front" for n in obs.nodes]
+        return obs,refs,[2.,.75,-3.]
+
+    def test_long_object_keeps_both_ends_without_redundant_nodes(self):
+        obs,refs,pos=self.multi_view_fixture()
+        detections=[{"frame":r,"values":{"center_xyz":pos,
+                      "bounds_xyz":[[.6,.3,-3.2],[3.4,1.,-2.8]]}} for r in refs]
+        result=make_entity("sofa","sofa","sofa",[],pos,refs,obs,"multi_view_detection",
+                           "sam31_depth",detections=detections)
+        self.assertEqual(result["anchor"],"middle")
+        self.assertEqual({t["node"] for t in result["targets"]},{"left","middle","right"})
+        self.assertEqual([t["approach_role"] for t in result["targets"]],
+                         ["primary","alternative","alternative"])
+        self.assertEqual(len(result["views"]),5)
+        self.assertEqual(len(result["evidence_refs"]),5)
+
+    def test_same_views_of_small_object_still_have_one_target(self):
+        obs,refs,pos=self.multi_view_fixture()
+        detections=[{"frame":r,"values":{"center_xyz":pos,
+                      "bounds_xyz":[[1.8,.6,-3.2],[2.2,.8,-2.8]]}} for r in refs]
+        result=make_entity("cup","cup","cup",[],pos,refs,obs,"multi_view_detection",
+                           "sam31_depth",detections=detections)
+        self.assertEqual([t["node"] for t in result["targets"]],["middle"])
+
+    def test_large_extent_cannot_make_an_occluded_alternative_valid(self):
+        obs,pos,_=fixture(self.tmp_path)
+        # Distinct projected section of the object, within pose-registration
+        # range. It would be a representative if its ray were supported.
+        obs.nodes["closer"]["position"]=[2.75,0.,-1.35]
+        obs.depths["f:front"]=np.full((64,64),.3,dtype=np.float32)
+        detection={"frame":"f:front","values":{"center_xyz":pos,
+                    "bounds_xyz":[[.6,.4,-4.1],[3.4,1.,-3.8]]}}
+        from unittest.mock import patch
+        with patch.object(obs,"depth_visible",wraps=obs.depth_visible) as visibility:
+            result=make_entity("bed","bed","bed",[],pos,["f:front"],obs,
+                               "multi_view_detection","sam31_depth",detections=[detection])
+        visibility.assert_called_with("f:front","closer",pos)
+        # Checked for primary and again for the diverse alternative.
+        self.assertGreaterEqual(visibility.call_count,2)
+        self.assertEqual([t["node"] for t in result["targets"]],["observed"])
+
+    def test_partial_views_have_extent_even_without_boxes(self):
+        obs,refs,pos=self.multi_view_fixture()
+        detections=[{"frame":r,"values":{"center_xyz":[x,.75,-3.]}}
+                    for r,x in zip(refs,[2.,.6,3.4,2.,2.])]
+        result=make_entity("sofa","sofa","sofa",[],pos,refs,obs,
+                           "multi_view_detection","sam31_depth",detections=detections)
+        self.assertGreaterEqual(len(result["targets"]),2)
+        self.assertEqual(result["anchor"],"middle")

@@ -60,6 +60,31 @@ class HighGraphBaseTests(unittest.TestCase):
             self.assertLessEqual(min(costs[a] for a in base), 1.25)
         assert_connected_graph(nodes, edges, graph2)
 
+    def test_multi_landing_alternatives_do_not_change_high_graph(self):
+        nodes, edges, regions = fixture()
+        opts = dict(region_anchors=regions, core_landmarks=True, events_builder=lambda *_: [])
+        bare = decision_graph(deepcopy(nodes), edges, {}, **opts)
+        base = set(bare["base_nodes"])
+        primary, alternative = sorted(set(nodes)-base)[:2]
+        # An alternative can already be a base anchor, but it must not
+        # displace the entity's original global target.
+        base_alternative = next(iter(base))
+        old = {"sofa": obj("sofa", primary, nodes), "cup": obj("cup", alternative, nodes)}
+        old_graph = decision_graph(deepcopy(nodes), edges, old, **opts)
+        multi = deepcopy(old)
+        multi["sofa"]["targets"][0]["approach_role"]="primary"
+        multi["sofa"]["targets"].extend([
+            {"node":alternative,"approach_role":"alternative"},
+            {"node":base_alternative,"approach_role":"alternative"}])
+        multi["cup"]["targets"].append({"node":primary,"approach_role":"alternative"})
+        high = decision_graph(deepcopy(nodes), edges, multi, **opts)
+        self.assertEqual(old_graph, high)
+        self.assertEqual(multi["sofa"]["decision_anchor"], primary)
+        self.assertEqual(multi["cup"]["coarse_anchor"], old["cup"]["coarse_anchor"])
+        self.assertEqual(len(multi["sofa"]["targets"]),3)
+        self.assertNotIn(alternative, high["nodes"])
+        assert_connected_graph(nodes, edges, high)
+
     def test_legacy_replay_retains_unambiguous_base_and_portal_threshold(self):
         nodes, edges, regions = fixture()
         # Legacy graph does not record provenance; old target 6 is an
