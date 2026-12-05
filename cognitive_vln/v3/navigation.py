@@ -23,6 +23,8 @@ from ..v2.semantic import (describe_topology, route_points, LANDMARK_HIERARCHY_P
 from .map import horizontal, nearest, project_on_path, route_evidence
 from .retrieval import decision_input
 from . import map_only_policy, map_only_retrieval
+from .candidate_ranker import select_candidates
+from .candidate_supplement import propose, PROTOCOL as SUPPLEMENT_PROTOCOL
 from .live_semantics import LiveSemantic
 from .annotation import approach_clear
 from .task_query import region_matches, matches_target, target_approaches
@@ -122,9 +124,16 @@ def route_step_candidates(path,p,forward,best,projection):
 
 
 class Planner:
-    def __init__(self,data,floors,cfg,*,policy="extended"):
+    def __init__(self,data,floors,cfg,*,policy="extended",candidate_ranker=None,candidate_supplement=None):
         if policy not in {"map_only","extended"}:
             raise ValueError("unknown navigation policy")
+        if (candidate_ranker is not None or candidate_supplement is not None) and policy != "map_only":
+            raise ValueError("learned candidate selection requires map_only")
+        if candidate_ranker is not None and candidate_supplement is not None:
+            raise ValueError("candidate replacement and supplementation are mutually exclusive")
+        self.candidate_ranker=candidate_ranker
+        self.candidate_supplement=candidate_supplement
+        self.candidate_ranking=None
         self.policy=policy
         self.floors,self.cfg=list(floors),cfg["evidence"]
         geometry = data["geometry"]
@@ -442,14 +451,14 @@ class Planner:
                 result.append(info)
         return result
 
-    def candidate(self, p, forward, goal, path, geometry_edges, via, kind):
+    def candidate(self, p, forward, goal, path, geometry_edges, via, kind, *, include_onward=True):
         start = next((q for q in path[1:] if horizontal(p, q) > .24), path[-1])
         angle = signed_turn(forward, vector(p, start))
         info = self.place(goal) if goal in self.nodes else {"node": None, "roles": [], "regions": [], "targets": []}
         return {"goal": goal, "kind": kind, "path": path, "edges": geometry_edges, "distance_m": length(path),
                 "direction": direction(angle), "angle_deg": angle, "destination": info,
                 "evidence": route_evidence(self.data,path,via,geometry_edges,flight_edges=self.flight_edges),
-                "onward": self.access(goal) if goal in self.nodes else [], "regions": info["regions"],
+                "onward": self.access(goal) if include_onward and goal in self.nodes else [], "regions": info["regions"],
                 "elevation":route_elevation_summary(self.nodes,self.edges,geometry_edges,path,
                                                     flight_edges=self.flight_edges)}
 
@@ -503,7 +512,9 @@ class Planner:
             nodes.update(n for rid in regions for n in self.regions[rid]["anchors"])
         return regions,nodes
 
-    def mapped_routes(self, p, forward, local, current, goals, objective_nodes, level):
+    def mapped_routes(self, p, forward, local, current, goals, objective_nodes, level, *, expand=None):
+        if expand is None:
+            expand = self.candidate_ranker is not None
         # A height band (or a possible unexplored staircase) is not a storey.
         # Reserve cross-storey choices only between confirmed floor-like
         # levels, and only if the proposed route actually crosses them.
@@ -544,7 +555,8 @@ class Planner:
                 not current or self.nodes[node]["regions"] != self.nodes[current]["regions"])
             gateway = level == "region_topology" and other_region and (
                       not self.layered_landmarks or node in self.high)
-            if node not in self.high and node not in self.decision_targets and node not in objective_nodes and not gateway:
+            if (not expand and node not in self.high and node not in self.decision_targets
+                    and node not in objective_nodes and not gateway):
                 if self.layered_landmarks:
                     if level!="fine" or distance>self.local_object_activation_m:
                         continue
@@ -610,7 +622,7 @@ class Planner:
             group_nodes = [matched,*vertical_groups, list(dict.fromkeys(gateways.values())), topology, landmarks, fine, list(proposals)]
         return proposals, [[proposals[n] for n in nodes if n in proposals] for nodes in group_nodes]
 
-    def options(self, p, forward, local, instruction, history, previous_options):
+    def options(self, p, forward, local, instruction, history, previous_options, *, supplement_previous_options=()):
         anchors = self.anchor_list(p,local)
         current = anchors[0][1] if anchors else None
         goals = {}
@@ -648,46 +660,55 @@ class Planner:
                     key = "local:"+",".join(map(str, local.key(end)))
                     short.append({"node": key, "path": [p, end], "direction": direction(angle)})
                     break
-        # Cover reachable directions, distinct regions and topology, and task-referred approaches.
-        # Breadth-limited retrieval preserves multiple kinds of information without ranking their desirability.
-        local_groups = [[r for r in short if r["direction"] == sector]
-                        for sector in ("straight", "left", "right", "back")]
-        groups = [*groups[:3], *local_groups, *groups[3:]]
-        fresh = [[r for r in group if r["node"] not in previous_options] for group in groups]
-        kept, sectors = [], Counter()
-        for group_set in (fresh, groups):
-            for round_ in zip_longest(*group_set):
-                for row in round_:
-                    if row is None or len(kept) >= self.cfg["max_moves"]:
-                        continue
-                    sector = row["direction"]
-                    if sectors[sector] >= 3 or any(dist(r["path"][-1], row["path"][-1]) < .31 for r in kept):
-                        continue
-                    kept.append(row)
-                    sectors[sector] += 1
-                if len(kept) >= self.cfg["max_moves"]:
-                    break
-            if not previous_options or len(kept) >= self.cfg["max_moves"]:
-                break
-
-        options = []
-        for row in kept:
+        def materialize(row, *, ranking=False, mapped=None):
             node, path = row["node"], row["path"]
-            if node in proposals:
+            if node in (proposals if mapped is None else mapped):
                 route = row["route"]
-                if not row.get("physical_elevation"):
+                if not ranking and not row.get("physical_elevation"):
                     path = smooth_path(self.floor(p), path)
                 via = [row["anchor"], *[self.edges[e]["to"] for e in route]]
-                option = self.candidate(p, forward, node, path, route, via, "known")
+                option = self.candidate(p, forward, node, path, route, via, "known", include_onward=not ranking)
                 if row["gateway"]:
                     option["region_goal"] = option["regions"]
             else:
                 nd = nearest(self.nodes, path[-1], .29)
-                option = self.candidate(p, forward, node, path, [], [n for n in (current, nd) if n], "local")
+                option = self.candidate(p, forward, node, path, [], [n for n in (current, nd) if n], "local", include_onward=not ranking)
                 if nd:
                     option["destination"] = self.place(nd)
                     option["regions"] = option["destination"]["regions"]
-            options.append(option)
+            return option
+
+        self.candidate_ranking=None
+        if self.candidate_ranker is not None:
+            # Rank before any semantic grouping, heading cap or top-K truncation.
+            pool={row["node"]:row for row in [*proposals.values(), *short]}
+            candidates=[materialize(row,ranking=True) for row in pool.values()]
+            selected,self.candidate_ranking=select_candidates(self.candidate_ranker,self,current,instruction,
+                history,candidates,previous_options,self.cfg["max_moves"])
+            kept=[pool[option["goal"]] for option in selected]
+        else:
+            # Historical rules remain unchanged for controlled A/B experiments.
+            local_groups = [[r for r in short if r["direction"] == sector]
+                            for sector in ("straight", "left", "right", "back")]
+            groups = [*groups[:3], *local_groups, *groups[3:]]
+            fresh = [[r for r in group if r["node"] not in previous_options] for group in groups]
+            kept, sectors = [], Counter()
+            for group_set in (fresh, groups):
+                for round_ in zip_longest(*group_set):
+                    for row in round_:
+                        if row is None or len(kept) >= self.cfg["max_moves"]:
+                            continue
+                        sector = row["direction"]
+                        if sectors[sector] >= 3 or any(dist(r["path"][-1], row["path"][-1]) < .31 for r in kept):
+                            continue
+                        kept.append(row)
+                        sectors[sector] += 1
+                    if len(kept) >= self.cfg["max_moves"]:
+                        break
+                if not previous_options or len(kept) >= self.cfg["max_moves"]:
+                    break
+
+        options = [materialize(row) for row in kept]
         for kind in (("stop", "replan", "scan") if self.policy=="extended" and self.scan_available else ("stop", "replan")):
             choice = {"goal": kind.upper(), "kind": kind, "distance_m": 0., "path": [p],
                       "edges": [], "evidence": [], "onward": [], "regions": [], "destination": {}}
@@ -696,6 +717,28 @@ class Planner:
             options.append(choice)
         for i, row in enumerate(options):
             row["id"] = chr(65+i)
+        if self.candidate_supplement is not None:
+            # Never recompute or truncate the original rule selection. STOP,
+            # REPLAN and every original movement retain their original letters.
+            started = perf_counter()
+            try:
+                expanded,_ = self.mapped_routes(p,forward,local,current,goals,objective_nodes,level,expand=True)
+                pool = {row["node"]:row for row in [*expanded.values(), *short]}
+                descriptions = [materialize(row,ranking=True,mapped=expanded) for row in pool.values()]
+                extra_ids,info = propose(self.candidate_supplement,self,current,instruction,history,
+                                         descriptions,options,supplement_previous_options)
+                added = [materialize(pool[node],mapped=expanded) for node in extra_ids]
+                for i,row in enumerate(added,len(options)):
+                    row["id"] = chr(65+i)
+                options.extend(added)
+                self.candidate_ranking = {**info,"seconds":perf_counter()-started}
+            except Exception as error:
+                # A failed optional model must not remove an executable rule
+                # candidate. Record it so failure isn't mistaken for abstention.
+                self.candidate_ranking = {"protocol":SUPPLEMENT_PROTOCOL,"pool_size":0,
+                    "base_action_count":len(options),"base_action_ids":[o["id"] for o in options],
+                    "base_goals":[o["goal"] for o in options],"supplement_goals":[],
+                    "seconds":perf_counter()-started,"error":f"{type(error).__name__}: {error}"}
         return current, options, level
 
     def block(self,selected,point):
@@ -797,9 +840,9 @@ def rank(worker, payload, options, image=None):
     return selected, {"mode": "qwen_logits", "input": request, "rule": "raw_logit_argmax", **out}
 
 
-def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,search=None,policy="extended"):
+def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,search=None,policy="extended",candidate_ranker=None,candidate_supplement=None):
     started=perf_counter()
-    planner=Planner(data,floors,cfg,policy=policy)
+    planner=Planner(data,floors,cfg,policy=policy,candidate_ranker=candidate_ranker,candidate_supplement=candidate_supplement)
     extended=policy=="extended"
     if extended and search is None:
         raise ValueError("extended navigation requires an embedding search")
@@ -820,6 +863,7 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
         planner.attach_start(motor.steps[0]["position"],live.local)
     history={"movements":[],"replans":0}
     previous_options=set()
+    supplement_previous_options=set()
     logs=[]
     stopped=False
     unattached=ready and planner.start_attachment["kind"]=="unattached"
@@ -848,7 +892,8 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
             supplement.inspect(live)
             planner.search_state=supplement.state()
             planner.scan_available=supplement.can_scan(pose["position"])
-        anchor,options,level=planner.options(point,sim.forward(),live.local,task.instruction,history,previous_options)
+        anchor,options,level=planner.options(point,sim.forward(),live.local,task.instruction,history,previous_options,
+                                            **({"supplement_previous_options":supplement_previous_options} if candidate_supplement is not None else {}))
         pack=decision_input if extended else map_only_retrieval.decision_input
         payload=pack(planner,anchor,point,sim.forward(),options,history,task.instruction,mode,level)
         image,manifest=decision_visual(current_image) if current_image else (None,[])
@@ -862,7 +907,8 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
             logs.append({"index":index,"position":pose["position"],"decision_input":payload,"candidates":options,
                          "masked_ids":[],"selected_id":None,"result":terminal,
                          "rgb_frame_at_decision":current_image,"visual_input":image,"scoring":{"mode":"error","error":type(error).__name__},
-                         **({"target_retrieval":planner.target_retrieval} if not extended else {})})
+                         **({"target_retrieval":planner.target_retrieval} if not extended else {}),
+                         **({"candidate_ranking":planner.candidate_ranking} if candidate_ranker is not None or candidate_supplement is not None else {})})
             break
         chosen=next(r for r in options if r["id"]==selected)
         log={"index":index,"position":pose["position"],"decision_input":payload,"candidates":options,"resolution":level,
@@ -871,6 +917,8 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
              "rgb_frame_at_decision":current_image,"visual_input":image}
         if not extended:
             log["target_retrieval"]=planner.target_retrieval
+        if candidate_ranker is not None or candidate_supplement is not None:
+            log["candidate_ranking"]=planner.candidate_ranking
         logs.append(log)
         if chosen["kind"]=="stop":
             terminal,stopped="stop",True
@@ -878,7 +926,9 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
             log["action_index_end"]=len(motor.steps)-1
             break
         if chosen["kind"]=="replan":
-            previous_options.update(o["goal"] for o in options if o["kind"] in {"known","local"})
+            base_count = planner.candidate_ranking["base_action_count"] if candidate_supplement is not None else len(options)
+            previous_options.update(o["goal"] for o in options[:base_count] if o["kind"] in {"known","local"})
+            supplement_previous_options.update(o["goal"] for o in options[base_count:] if o["kind"] in {"known","local"})
             history["replans"]+=1
             history["movements"].append({"result":"requested_replan","nodes":[],"regions":[],"events":[],
                                          "target":"REPLAN","moved_m":0.})
@@ -918,6 +968,7 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
             planner.block(chosen,sim.pose()["position"])
         if receipt["moved_m"]>.24:
             previous_options.clear()
+            supplement_previous_options.clear()
     calls=[r["scoring"] for r in logs if r["scoring"]["mode"]=="qwen_logits"]
     values={"calls":len(calls),"input_tokens":sum(x["input_tokens"] for x in calls),
             "output_tokens":sum(x["output_tokens"] for x in calls),"compute_seconds":sum(x["seconds"] for x in calls),

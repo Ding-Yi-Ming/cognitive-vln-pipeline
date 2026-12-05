@@ -22,6 +22,8 @@ from .annotation import audit_region_connectivity
 from ..v2.semantic import LANDMARK_HIERARCHY_PROTOCOL, LOCAL_OBJECT_ACTIVATION_M
 from .embedding_search import EmbeddingSearch
 from .ordered_retrieval import ORDERED_RETRIEVAL_PROTOCOL
+from .candidate_ranker import EttinRanker
+from .candidate_supplement import load_supplement, DEFAULT_GAP, SUPPLEMENT_MODELS
 
 
 RADII=(3.,.75)
@@ -161,6 +163,17 @@ def summarize(out, rows):
              "replans":sum(d.get("result")=="replan" for r in rows for d in r["decisions"]),
              "execution_failures":dict(Counter(d["result"] for r in rows for d in r["decisions"]
                                                if d["result"] not in {"arrived","stop","replan","budget","scanned","target_observed"}))}
+    rankings=[d["candidate_ranking"] for r in rows for d in r["decisions"] if d.get("candidate_ranking") is not None]
+    if rankings:
+        summary["candidate_ranker"]={"protocol":rankings[0]["protocol"],"calls":len(rankings),
+             "pool_mean":mean(r["pool_size"] for r in rankings),"seconds_mean":mean(r["seconds"] for r in rankings)}
+    supplements=[r for r in rankings if "base_action_count" in r]
+    if supplements:
+        summary["candidate_supplement"]={"calls":len(supplements),
+              "errors":sum("error" in r for r in supplements),
+              "base_actions_mean":mean(r["base_action_count"] for r in supplements),
+              "added_mean":mean(len(r["supplement_goals"]) for r in supplements),
+              "added_counts":dict(Counter(len(r["supplement_goals"]) for r in supplements))}
     write_json(out/"summary.json",summary)
     csv_rows=[]
     for r in rows:
@@ -228,7 +241,19 @@ def main(argv=None):
     p.add_argument("--navigation-policy",choices=["map_only","extended"],default="map_only",
                    help="Default: frozen map + current RGB only; extended restores all experimental modules")
     p.add_argument("--allow-legacy-flat-map",action="store_true",help="Explicitly allow historical single-layer frozen maps for map-only comparisons")
+    candidates=p.add_mutually_exclusive_group()
+    candidates.add_argument("--candidate-ranker", metavar="MODEL_DIR", help="Experimental frozen Ettin-17M CPU candidate ranker (map_only only)")
+    candidates.add_argument("--candidate-supplement", metavar="MODEL_DIR", help="Experimental additive tiny CPU candidate retrieval (map_only only)")
+    p.add_argument("--candidate-supplement-model",choices=SUPPLEMENT_MODELS,default=None)
+    p.add_argument("--candidate-supplement-strategy", choices=["full","clauses"], default=None)
+    p.add_argument("--candidate-supplement-gap",type=float,default=None,help="Relative score gap; zero selects at most one point per query")
     args=p.parse_args(argv)
+    if not args.candidate_supplement and (args.candidate_supplement_model is not None or args.candidate_supplement_strategy is not None or args.candidate_supplement_gap is not None):
+        p.error("supplement strategy/gap requires --candidate-supplement")
+    if args.candidate_supplement_gap is not None and not 0 <= args.candidate_supplement_gap <= 1:
+        p.error("supplement gap must be in [0,1]")
+    if (args.candidate_ranker or args.candidate_supplement) and args.navigation_policy != "map_only":
+        p.error("learned candidate selection requires --navigation-policy map_only")
     cfg=read_json(args.config)
     root=Path(args.output)
     root.mkdir(parents=True,exist_ok=True)
@@ -248,9 +273,15 @@ def main(argv=None):
     map_compatibility=validate_frozen_map(data,args.navigation_policy,args.allow_legacy_flat_map)
     if args.weights:
         cfg["student"]["weights"]=args.weights
+    candidate_ranker=EttinRanker(args.candidate_ranker) if args.candidate_ranker else None
+    candidate_supplement=load_supplement(args.candidate_supplement_model or "blink-8m-int8",args.candidate_supplement,
+        gap=DEFAULT_GAP if args.candidate_supplement_gap is None else args.candidate_supplement_gap,
+        strategy=args.candidate_supplement_strategy or "clauses") if args.candidate_supplement else None
     immutable(root/"protocol.json",{"settings":cfg,"source":runtime(),"map_sha256":file_digest(args.map),
                                     "split":split,"radii_m":list(RADII),
                                     **policy_protocol(args.navigation_policy),"map_compatibility":map_compatibility,
+                                    **({"candidate_ranker":candidate_ranker.meta} if candidate_ranker is not None else {}),
+                                    **({"candidate_supplement":candidate_supplement.meta} if candidate_supplement is not None else {}),
                                     "geometry_mode":data["settings"]["geometry_mode"],
                                     "region_refinement_protocol":data["source"].get("region_refinement_protocol"),
                                     "region_naming_protocol":data["source"].get("region_naming_protocol"),
@@ -295,7 +326,7 @@ def main(argv=None):
                     if target.is_file():
                         row=read_json(target)
                     else:
-                        run=navigate(sim,task_from(episode),data,floors,cfg,worker,mode,detector,out/"live_semantics"/eid,search=search,policy=args.navigation_policy)
+                        run=navigate(sim,task_from(episode),data,floors,cfg,worker,mode,detector,out/"live_semantics"/eid,search=search,policy=args.navigation_policy,candidate_ranker=candidate_ranker,candidate_supplement=candidate_supplement)
                         row=per_episode(sim,run,episode,goals,references,cfg)
                         write_json(target,row)
                     rows.append(row)

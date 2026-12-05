@@ -1,0 +1,2 @@
+-r requirements-candidate-ranker.txt
+model2vec==0.12.1

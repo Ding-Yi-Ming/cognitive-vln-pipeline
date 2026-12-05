@@ -113,9 +113,47 @@ $SIM -m cognitive_vln.cli evaluate --map "$NEW_MAP" --output artifacts/isolation
 
 将 `--navigation-policy extended` 指定到合规的当前 schema 7 地图，即可恢复原先的 MiniLM、SCAN、实时增量感知和视觉决策。下一步先比较两张冻结地图，再逐项改区域/地标/高层图，不将新模块重新引入本轮因果比较。
 
+### 超轻量学习式候选节点（独立实验选项）
+
+`--candidate-ranker` 启用官方预训练 `cross-encoder/ettin-reranker-17m-v1`（2026-05）的量化 CPU ONNX 骨干和原始分类头，不微调、不调用 GPT。它对当前位姿下全部通过既有路径安全校验、距离范围的可达图节点进行任务/路径文本相关性打分，在人工语义分组和单方向 3 个候选上限之前直接取得最多 8 个移动选项。底层节点可临时候选但不修改地图或提升图节点层级。旧目标检索仍服务于证据可信度和分辨率，Qwen 决策（仅当前 RGB）、STOP/REPLAN 和执行不变。排序分数不作为最终模型决策权重。REPLAN 优先提供未给出的候选。此模式仍为实验，未证明零样本空间/顺序理解或闭环成功率。
+
+```bash
+# 使用原评测的 sim Python（CPU ranker 不需要安装 torch）
+$SIM -m pip install -r requirements-candidate-ranker.txt
+$SIM scripts/download_candidate_ranker.py
+$SIM -m cognitive_vln.cli evaluate --config "$CONFIG" --map "$NEW_MAP" \
+  --output artifacts/ettin_17m_9B --weights models/Qwen3.5-9B \
+  --navigation-policy map_only --candidate-ranker models/ettin-reranker-17m-v1 \
+  --modes compact --all-scene-tasks
+# 也可在没有 Habitat/9B 时用历史归档做初始位姿的离线候选比较，不能计算 SR/SPL：
+$SIM scripts/replay_candidate_ranker.py --archive "$EVAL_ZIP" \
+  --model-dir models/ettin-reranker-17m-v1 --output artifacts/ettin_initial_pose.json
+```
+
+`protocol.json` 记录模型 revision、所有权重文件哈希和 CPU 推理设置；每次决策 `candidate_ranking` 记录整个池的节点、模型原始分数、文本、入选标记、推理耗时。省略参数即使用原规则模式。模型下载脚本固定官方 revision，ONNX AVX2 量化文件适用于支持 AVX2 的 CPU；不兼容平台需另做后端适配。
+
 ### 区域名称与区分属性分离
 
 新图记录 `source.region_naming_protocol=atomic_region_names_v1`。区域名称始终等于简短的开放词表功能类别（例如 kitchen、bedroom、living room，也允许新的常规功能类别）；不能拼接颜色、大小、家具或位置描述，不能用 mixed functional area 等笼统类别代替实际分区。功能无法确认时名称只为 room/area/space，已观察的 1–3 个区分特征单独存入 features。同名独立区域通过 region ID 区分。默认 map_only 只为当前、候选、局部拓扑、近期历史和相关连接涉及的区域提供独立特征索引：未知功能或同名区域保留区分特征，普通单一功能区按指令相关性提供特征，不将其作为物体节点。旧冻结地图不改写；生成或重新细分的新图采用新协议。
+
+### 自适应子指令补充候选（独立实验，保留原规则全部候选）
+
+`--candidate-supplement` 使用 Blink-8M INT8（约 7.68M 参数）为子指令检索额外候选，不替换规则选择。每个子指令根据模型分数分布提出 0/1/多个点；不凑满 8、不限定每个子指令一个点。不更改原始规则候选顺序、路径、动作字母或 STOP/REPLAN；新增候选去重并追加。当前 A–P 接口最多 16 个动作（含 STOP/REPLAN），仅在容量不足时截取补充列表。补充推理失败回退原规则并记录错误。最终 Qwen 原始 logit 决策不变，地图、当前 RGB 和执行策略不变。`--candidate-ranker` 是早期纯模型替换消融，与补充模式互斥。
+
+```bash
+$SIM -m pip install -r requirements-candidate-benchmark.txt
+$SIM scripts/download_candidate_ranker.py --model blink
+$SIM -m cognitive_vln.cli evaluate --config "$CONFIG" --map "$NEW_MAP" \
+  --output artifacts/blink_adaptive_9B --weights models/Qwen3.5-9B \
+  --navigation-policy map_only --candidate-supplement models/comparison/blink-8m-int8 \
+  --modes compact --all-scene-tasks
+# 验收：同地图、相同任务；SR@3m 和 SR@0.75m 的任何历史成功任务退化均失败。
+$SIM scripts/check_candidate_regression.py --baseline "$EVAL_ZIP" --new artifacts/blink_adaptive_9B
+```
+
+原规则候选保留仅意味着同状态下旧动作仍可选择，不能保证新增候选不改变 Qwen 决策。默认不启用，须用同地图、同模型和同任务闭环对照验证。实验见 [自适应候选对照](docs/adaptive_candidate_supplement.md)。
+
+支持 `--candidate-supplement-model potion-2m|potion-4m|blink-8m-int8|ettin-17m`，`--candidate-supplement-strategy full|clauses` 和 `--candidate-supplement-gap`。当前单组冻结图试验固定 Blink-8M、子指令检索、阈值 0.15；A100 评测与逐任务验收见 [冻结地图实验](docs/frozen_candidate_ablation.md)。
 
 ### GPT 区域原子化与独立消融
 
