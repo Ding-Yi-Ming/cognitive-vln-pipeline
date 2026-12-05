@@ -21,6 +21,7 @@ from .annotation import (partition_regions, geometry_review_scopes, approach_fac
 from ..v2.coverage import assert_connected_graph, pose_floor
 from ..v2.navigation import line_checked
 from .review import run_review, representative_refs, validate_detector_owned_objects
+from .object_regions import bind_object_regions
 
 
 def horizontal(a, b):
@@ -382,6 +383,7 @@ def route_evidence(data,path,node_ids,geometry_edges=()):
 def rebuild_semantics(result, floors, *, retained_base_anchors=()):
     nodes=result["geometry"]["nodes"];edges=result["geometry"]["edges"]
     regions=result["semantic"]["regions"];entities=result["semantic"]["entities"]
+    bind_object_regions(result, floors)
     for r in regions.values(): r["entities"]=[];r["portals"]=[]
     for n in nodes.values(): n["entities"]=[]
     for eid,obj in entities.items():
@@ -421,13 +423,12 @@ def rebuild_semantics(result, floors, *, retained_base_anchors=()):
 
 def make_entity(eid, name, category, aliases, pos, refs, observer, status, source, confidence=None,
                 *, detections=()):
-    nodes=observer.nodes
     views=[v for ref in refs if ":" in ref and (v:=observer.viewpoint(ref,pos))]
-    anchors=[v["node"] for v in views]
     targets=observer.visible_approaches(pos,views,detections)
     near=targets[0]["node"] if targets else None
-    rid=next((nodes[n]["regions"][0] for n in [near,*anchors] if n in nodes and nodes[n]["regions"]),None)
-    return {"name":name,"category":category,"aliases":aliases,"region":rid,"position":pos,
+    # Region ownership is recomputed from XYZ and the actual semantic cells
+    # in rebuild_semantics, independently of these visible navigation nodes.
+    return {"name":name,"category":category,"aliases":aliases,"region":None,"position":pos,
             "anchor":near,"views":views,"targets":targets,
             "evidence_refs":list(dict.fromkeys(refs)),"threshold":None,"connections":[],
             "source":source,"status":status,"confidence":confidence,"attributes":{}}

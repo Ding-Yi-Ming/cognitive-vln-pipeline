@@ -242,11 +242,7 @@ def apply_global_review(original,scoped,review,selected,index):
                          "area_m2":round(sum(leaves[r]["area_m2"] for r in descendant),3)}
     result["semantic"]["regions"]=leaves
     result["semantic"]["region_groups"]=groups
-    # Relink on actual approach/view support. Object coordinates, original views
-    # and verified approaches remain unchanged.
-    for obj in result["semantic"]["entities"].values():
-        support=[t["node"] for t in obj["targets"]]+[v["node"] for v in obj["views"]]
-        obj["region"]=next((nodes[n]["regions"][0] for n in support if n in nodes and nodes[n]["regions"]),None)
+    # rebuild_semantics below binds objects to the newly partitioned cells by XYZ.
     entities=result["semantic"]["entities"]
     visual={k:v for k,v in original["semantic"]["relations"].items() if v.get("status")=="gpt_visual_relation" and
             v["subject"] in entities and v["object"] in entities}

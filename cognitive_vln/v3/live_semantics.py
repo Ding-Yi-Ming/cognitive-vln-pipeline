@@ -13,6 +13,7 @@ from ..v2.geometry import graph_distances
 from ..v2.navigation import line_checked
 from .task_query import matches_target, canonical_object, category_matches
 from .annotation import approach_nodes, approach_fact
+from .object_regions import ObjectRegionIndex
 
 
 def same_instance(obj, entity, merge_m, *, same_label=True, policy=None):
@@ -213,8 +214,8 @@ class LiveSemantic:
                         eid=matched
                     else:
                         eid=f"live_entity_{len(self.new_ids):04d}"
-                        region=next(iter(self.planner.nodes[targets[0]]["regions"]),None)
-                        self.planner.entities[eid]={"name":label,"category":label,"aliases":aliases,"region":region,
+                        region,region_binding=ObjectRegionIndex(self.planner.regions,self.planner.floors).locate(pos)
+                        self.planner.entities[eid]={"name":label,"category":label,"aliases":aliases,"region":region,"region_binding":region_binding,
                             "label_match":visible["label_match"],"semantic_similarity":similarity,
                             "position":pos,"anchor":targets[0],"views":[{"node":anchors[0],"frame":ref}],
                             "targets":[approach_fact(self.planner.nodes,pos,n,"near_live_landmark",evidence_ref=ref) for n in targets],
@@ -247,4 +248,3 @@ class LiveSemantic:
                 "nodes":{k:self.planner.nodes[k] for k in sorted(self.new_nodes)},
                 "edges":{k:e for k,e in self.planner.edges.items() if e["from"] in self.new_nodes or e["to"] in self.new_nodes},
                 "frozen_map_modified":False}
-

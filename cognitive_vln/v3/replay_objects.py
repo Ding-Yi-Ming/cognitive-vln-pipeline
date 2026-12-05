@@ -20,6 +20,7 @@ from ..pipeline.object_fusion import PROTOCOL, detector_status
 from ..pipeline.spatial_dedup import consolidate_spatial_entities, SAM31_SPATIAL_MERGE_M
 from .annotation import audit_region_connectivity
 from .map import Observations, make_entity, rebuild_semantics, summarize
+from .object_regions import bind_object_regions
 from .live_semantics import same_instance
 from .targeted_object_review import run_targeted_review
 from .semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
@@ -89,6 +90,7 @@ def replace_objects(data, world, capture, *, reviewer=None):
             entity["merged_entity_ids"] = ["resolution_" + i for i in item["merged_entity_ids"]]
         entities[ident] = entity
     data["semantic"]["entities"] = entities
+    bind_object_regions(data, floors)
     review_audit = reviewer(data) if reviewer is not None else None
     visual_relations = {k: r for k, r in data["semantic"]["relations"].items()
                         if r.get("status") == "gpt_visual_relation"

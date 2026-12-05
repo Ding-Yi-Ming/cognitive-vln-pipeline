@@ -304,13 +304,7 @@ def refine_regions(data, review, selected=None, index=None):
         retired.add(rid); del regions[rid]; regions.update(children)
         records[rid]={"status":"split","children":list(children),
                       "unlocalized_parent_views":[v for v in parent["evidence_refs"] if v not in index]}
-    # Keep all object observations, attributes and approach positions. Only the
-    # derived region ID changes; never invent object position or membership.
-    for obj in result["semantic"]["entities"].values():
-        if obj.get("region") in retired:
-            support=[t["node"] for t in obj["targets"]]+[v["node"] for v in obj["views"]]
-            obj["region"]=next((nodes[n]["regions"][0] for n in support if n in nodes and
-                                nodes[n]["regions"] and regions[nodes[n]["regions"][0]].get("parent_region")==obj["region"]),None)
+    # rebuild_semantics below recomputes object ownership from the new cells.
     visual={k:v for k,v in result["semantic"]["relations"].items() if v.get("status")=="gpt_visual_relation"}
     dropped=[k for k,v in visual.items() if retired & {v["subject"],v["object"]}]
     for r in regions.values():

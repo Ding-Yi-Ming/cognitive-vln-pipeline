@@ -52,7 +52,7 @@ class VisibleApproachTests(unittest.TestCase):
         assert result["anchor"]=="observed"
         assert result["targets"][0]["object_range_m"]==3.0
         assert result["targets"][0]["visibility_method"]=="registered_observation"
-        assert result["region"]=="bathroom"
+        assert result["region"] is None  # region cells are bound at semantic rebuild
 
 
     def test_depth_supported_closer_node_wins_even_with_occupied_object_footprint(self):
