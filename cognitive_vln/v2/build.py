@@ -13,8 +13,8 @@ from ..io import append_jsonl, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
 from ..pipeline.world import World
 from ..pipeline.spatial_dedup import consolidate_spatial_entities
-from ..sam31_detector import cached_sam_detection, open_detector
-from ..v3.instance_labeler import automatic_mode, freeze_instances, label_world
+from ..sam31_detector import cached_sam_detection, open_detector, segmentation_mode, independent_labeling, prompt_policy
+from ..v3.instance_labeler import freeze_instances, label_world
 from ..v3.semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
 from ..worker import WorkerUnavailable
 from .geometry import Floor, component_sets, geometry
@@ -245,8 +245,8 @@ def build(args,cfg):
         detector_meta=None
         dense=getattr(args,"sam31_all_views",False)
         semantic=World(meta["scene"],mapping,cfg["sensors"])
-        automatic=automatic_mode(mapping) and not args.no_detector
-        classes=[] if automatic else prompt_vocabulary(mapping,traces,frames)
+        independent=independent_labeling(mapping) and not args.no_detector
+        classes=[] if segmentation_mode(mapping) == "automatic" else prompt_vocabulary(mapping,traces,frames)
         label_images={}
         label_summary=None
         if not args.no_detector:
@@ -257,7 +257,7 @@ def build(args,cfg):
             sampling_path=root/"semantic_sampling.jsonl"
             sampling_path.write_text("",encoding="utf-8")
             seen_views=set()
-            detector=stack.enter_context(open_detector(mapping,root/"detector.log",automatic=automatic))
+            detector=stack.enter_context(open_detector(mapping,root/"detector.log"))
             images=stack.enter_context(DetectorImages(cfg,frames,capture,root,meta["scene_identity"]))
             detector_meta={**detector.meta,"input":images.metadata()}
             cache=root.parent/"sam31-view-cache"
@@ -291,7 +291,7 @@ def build(args,cfg):
                         detector_start=perf_counter()
                         request=detector_request(images.path(frame,view,record),detector.meta["weights"],
                                                  classes,imgsz=images.imgsz)
-                        if automatic:
+                        if independent:
                             label_images[ref]=request["image"]
                         response=cached_sam_detection(detector,request,cache,sampling)
                         active, excluded=sam31_mapping_detections(response,classes)
@@ -300,6 +300,7 @@ def build(args,cfg):
                             low_confidence_excluded=response.get("low_confidence_excluded",0),
                             same_mask_suppressed=len(response.get("same_mask_suppressed",[])),
                             max_detections_excluded=len(response.get("max_detections_excluded",[])))
+                        proposal_report.update(response.get("hybrid_counts",{}))
                         excluded_labels.update(str(r.get("category")) for r in excluded)
                         if excluded:
                             append_jsonl(root/"excluded_detections.jsonl",
@@ -353,20 +354,20 @@ def build(args,cfg):
         write_json(root/"sam31_range_audit.json",range_report)
         write_json(root/"sam31_proposal_audit.json",dict(proposal_report))
 
-        detector_owned = (detector_meta is not None and (automatic or not detector_meta.get("prompt_free"))
-                          and (automatic or not mapping.get("detector_expand_observed_cues", False)))
+        detector_owned = (detector_meta is not None and (independent or not detector_meta.get("prompt_free"))
+                          and (independent or not mapping.get("detector_expand_observed_cues", False)))
         spatial = None
         if detector_meta is not None:
             spatial = consolidate_spatial_entities(semantic.entities, semantic.object_policy)
             write_json(root/"spatial-merge-audit.json", spatial)
-        if automatic:
+        if independent:
             # Release SAM CUDA memory before loading the larger label model.
             detector.close()
             images.__exit__(None,None,None)
             identity={"scene":meta["scene"],"frames_sha256":file_digest(capture/"frames.json")}
             frozen=freeze_instances(semantic.entities,lambda ref:label_images[ref],root,cfg,
                 identity=identity,metadata={"detector":detector_meta,"refs":detector_refs,
-                    "range_report":range_report,"spatial_audit":spatial,"object_policy":semantic.object_policy})
+                    "range_report":range_report,"spatial_audit":spatial,"object_policy":semantic.object_policy,"prompt_classes":classes,"proposal_audit":dict(proposal_report)})
             label_summary=label_world(semantic,frozen,root/"instance_labels",cfg,identity=identity)
         rooms,entities,relations=bind(nodes,edges,frames,traces,semantic.entities,advanced=True,atomic_objects=True,
                                      include_gpt_object_cues=not detector_owned)
@@ -381,7 +382,7 @@ def build(args,cfg):
               "sam31_range_filter":range_report, "sam31_proposal_audit":dict(proposal_report),
               "object_prompt_reference_audit":object_prompt_audit(classes),
               "instance_labeling":label_summary,
-              "object_prompt_policy":"automatic_instance_masks" if automatic else "observed_cues" if mapping.get("detector_expand_observed_cues",False) else "fixed",
+              "object_prompt_policy":prompt_policy(mapping),
               "object_label_source":"sam31_fixed" if detector_owned else "mixed_visual",
               "object_prompt_classes":classes if detector_meta and not detector_meta.get("prompt_free") else [],"elevation_connector_protocol":ELEVATION_CONNECTOR_PROTOCOL,"mapping_start_xyz":traces[0]["steps"][0]["position"],"frames_sha256":file_digest(capture/"frames.json"),
               "teacher_trace_sha256":file_digest(capture/"teacher_trajectories.jsonl")}
@@ -419,7 +420,7 @@ def main(argv=None):
     parser.add_argument("--output",required=True)
     parser.add_argument("--no-detector",action="store_true")
     parser.add_argument("--sam31-all-views",action="store_true",help="Use historical dense pose sampling")
-    parser.add_argument("--sam31-mode",choices=("automatic","text"))
+    parser.add_argument("--sam31-mode",choices=("hybrid","automatic","text"))
     parser.add_argument("--label-model",choices=("Qwen3.8-27B","Qwen3.5-9B"))
     args=parser.parse_args(argv)
     cfg=read_json(args.config)

@@ -496,6 +496,7 @@ class World:
                         attributes={"polygon":polygon,"depth_supported_pixels":int(valid.sum()),"mask_pixels":len(u),
                                     "confidence":item["confidence"],"center_xyz":center,"bounds_xyz":bounds,
                                     "from_detection_cap":bool(item.get("from_detection_cap")),
+                                    **({"proposal_source":item["proposal_source"]} if item.get("proposal_source") else {}),
                                     **({SURFACE_FIELD: surface} if surface else {}),
                                     **({"median_range_m":median_range,
                                         "median_near_range_m":median_near_range,

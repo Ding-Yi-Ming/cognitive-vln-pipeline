@@ -8,7 +8,7 @@ from .performance import run_metrics
 from .v2 import build, manual, reference_audit
 from .v2.object_vocabulary import OBJECT_PROTOCOL, VOCABULARY_REVISION, prompt_vocabulary
 from .pipeline.object_fusion import evidence_policy
-from .sam31_detector import CHECKPOINT, IMAGE_SIZE, checkpoint
+from .sam31_detector import CHECKPOINT, IMAGE_SIZE, checkpoint, segmentation_mode, detector_mode, independent_labeling, prompt_policy
 from .v2.range_observations import EVIDENCE_PROTOCOL
 from .v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL
 from .v3 import evaluate, map as review, region_refine, replay_objects, instance_labeler
@@ -27,7 +27,7 @@ def map_scene(argv):
     parser.add_argument("--no-detector", action="store_true", help="Use GPT and RGB-D without SAM 3.1")
     parser.add_argument("--sam31-all-views", action="store_true", help="Use historical dense SAM 3.1 pose sampling")
     parser.add_argument("--skip-region-refinement",action="store_true",help="Use legacy clearance watershed instead of global GPT semantics for ablation")
-    parser.add_argument("--sam31-mode",choices=("automatic","text"))
+    parser.add_argument("--sam31-mode",choices=("hybrid","automatic","text"))
     parser.add_argument("--label-model",choices=instance_labeler.MODELS)
     args = parser.parse_args(argv)
     if args.continue_global and not args.resume:
@@ -66,8 +66,9 @@ def map_scene(argv):
                             (["--no-detector"] if args.no_detector else []))
         def compatible(path):
             source=read_json(path).get("source",{})
-            automatic=(args.sam31_mode or cfg["mapping"].get("sam31_mode","text"))=="automatic" and not args.no_detector
-            expected_classes=[] if automatic else prompt_vocabulary(cfg["mapping"],build.read_traces(capture/"teacher_trajectories.jsonl"),
+            mapping = {**cfg["mapping"], "sam31_mode":args.sam31_mode or segmentation_mode(cfg["mapping"])}
+            independent=independent_labeling(mapping) and not args.no_detector
+            expected_classes=[] if segmentation_mode(mapping) == "automatic" else prompt_vocabulary(cfg["mapping"],build.read_traces(capture/"teacher_trajectories.jsonl"),
                                                {r["id"]:r for r in read_json(capture/"frames.json")})
             detector=source.get("object_detector")
             weights=checkpoint(cfg["mapping"]) if not args.no_detector else None
@@ -75,17 +76,17 @@ def map_scene(argv):
                             detector is not None and detector.get("backend")=="sam31"
                             and Path(detector.get("weights","")).resolve()==weights
                             and (not weights.is_file() or detector.get("weights_sha256")==file_digest(weights))
-                            and bool(detector.get("prompt_free"))==automatic
+                            and detector_mode(detector)==segmentation_mode(mapping)
                             and detector.get("input",{}).get("rgb_resolution")==cfg["mapping"].get("detector_rgb_resolution")
                             and detector.get("input",{}).get("imgsz")==cfg["mapping"].get("detector_imgsz",IMAGE_SIZE)
                             and source.get("sam31_spatial_merge") is not None)
             expanded=cfg["mapping"].get("detector_expand_observed_cues", False)
-            label_source=("sam31_fixed" if not args.no_detector and (automatic or not expanded) else "mixed_visual")
+            label_source=("sam31_fixed" if not args.no_detector and (independent or not expanded) else "mixed_visual")
             sampling_policy=("disabled" if args.no_detector else
                              "dense_pose" if args.sam31_all_views else "rgbd_semantic_keyframes_v3")
             return (source.get("object_vocabulary_protocol")==OBJECT_PROTOCOL
-                    and source.get("object_prompt_policy")==("automatic_instance_masks" if automatic else "observed_cues" if expanded else "fixed")
-                    and (not automatic or (source.get("instance_labeling") or {}).get("model") == (args.label_model or instance_labeler.settings(cfg)["model"]))
+                    and source.get("object_prompt_policy")==prompt_policy(mapping)
+                    and (not independent or (source.get("instance_labeling") or {}).get("model") == (args.label_model or instance_labeler.settings(cfg)["model"]))
                     and source.get("object_label_source")==label_source
                     and source.get("object_candidate_classes")==expected_classes and detector_match
                     and source.get("instance_fusion_protocol")==build.INSTANCE_FUSION_PROTOCOL
@@ -125,7 +126,7 @@ def rebuild_map(argv):
     parser.add_argument("--no-detector",action="store_true")
     parser.add_argument("--sam31-all-views",action="store_true",help="Use historical dense SAM 3.1 pose sampling")
     parser.add_argument("--skip-region-refinement",action="store_true",help="Use legacy clearance watershed instead of global GPT semantics for ablation")
-    parser.add_argument("--sam31-mode",choices=("automatic","text"))
+    parser.add_argument("--sam31-mode",choices=("hybrid","automatic","text"))
     parser.add_argument("--label-model",choices=instance_labeler.MODELS)
     args=parser.parse_args(argv)
     root=Path(args.output).resolve()
@@ -153,7 +154,7 @@ def rebuild_map(argv):
         if args.vocabulary_tier is not None:
             cfg["mapping"]["detector_vocabulary_tier"] = args.vocabulary_tier
             cfg["mapping"].pop("detector_classes", None)
-        if not instance_labeler.automatic_mode(cfg["mapping"]):
+        if segmentation_mode(cfg["mapping"]) != "automatic":
             prompt_vocabulary(cfg["mapping"], [], {})
         root.mkdir(parents=True,exist_ok=True)
         effective=root/"rebuild_config.json"

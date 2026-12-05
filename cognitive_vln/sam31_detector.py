@@ -1,9 +1,10 @@
-"""Text-prompt SAM 3.1 image inference in a dedicated model environment."""
+"""Text, automatic and hybrid SAM 3.1 mask proposals."""
 from math import isfinite
 from pathlib import Path
 from time import perf_counter
 
 import numpy as np
+from PIL import Image, ImageDraw
 
 from .io import digest, file_digest, read_json, write_json
 from .worker import ModelWorker, WorkerUnavailable
@@ -18,6 +19,32 @@ UNLABELED = "__sam_instance__"
 SAME_MASK_IOU = .90
 SAME_CLASS_MASK_IOU = .70
 SAME_CLASS_CONTAINMENT = .90
+SAM31_MODES = ("hybrid", "automatic", "text")
+HYBRID_PROTOCOL = "sam31_text_priority_auto_supplement_v1"
+HYBRID_MASK_IOU = .75
+HYBRID_MASK_GRID = 256
+
+
+def segmentation_mode(settings):
+    mode = settings.get("sam31_mode", "text")
+    if mode not in SAM31_MODES:
+        raise ValueError("mapping.sam31_mode must be hybrid, automatic or text")
+    return mode
+
+
+def detector_mode(meta):
+    return meta.get("segmentation_mode", "automatic" if meta.get("prompt_free") else "text")
+
+
+def independent_labeling(settings):
+    return segmentation_mode(settings) != "text"
+
+
+def prompt_policy(settings):
+    mode = segmentation_mode(settings)
+    return ("hybrid_instance_masks" if mode == "hybrid" else
+            "automatic_instance_masks" if mode == "automatic" else
+            "observed_cues" if settings.get("detector_expand_observed_cues", False) else "fixed")
 
 
 def checkpoint(settings):
@@ -52,15 +79,118 @@ class SAM31Worker(ModelWorker):
         return super().call(request)
 
 
-def open_detector(settings, log, *, automatic=False):
+class HybridSAM31Worker:
+    """Independent text/auto cache identities; no VLM loaded until both close."""
+    def __init__(self, python, weights, log):
+        self.text = SAM31Worker(python, weights, log, automatic=False)
+        try:
+            self.auto = SAM31Worker(python, weights, Path(log).with_name("detector-auto.log"), automatic=True)
+        except BaseException:
+            self.text.close()
+            raise
+        self.meta = {**self.text.meta, "segmentation_mode": "hybrid",
+                     "hybrid_protocol": HYBRID_PROTOCOL, "cross_mode_iou": HYBRID_MASK_IOU,
+                     "components": {"text": self.text.meta, "automatic": self.auto.meta}}
+
+    def cached_call(self, request, cache, stats):
+        calls = stats.get("model_calls",0)
+        text = cached_sam_detection(self.text, request, cache, stats)
+        text_fresh = stats.get("model_calls",0) > calls
+        calls = stats.get("model_calls",0)
+        auto = cached_sam_detection(self.auto, {**request, "classes": []}, cache, stats)
+        auto_fresh = stats.get("model_calls",0) > calls
+        merged = hybrid_proposals(text, auto)
+        merged["seconds"] = ((text.get("seconds",0.) if text_fresh else 0.)+
+                             (auto.get("seconds",0.) if auto_fresh else 0.))
+        for k,v in merged["hybrid_counts"].items():
+            stats[k] = stats.get(k, 0)+v
+        return merged
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        try:
+            self.text.close()
+        finally:
+            self.auto.close()
+
+
+def open_detector(settings, log, *, automatic=None):
     weights = checkpoint(settings)
     if not weights.is_file():
         raise FileNotFoundError(f"{weights}; run scripts/download_models.sh --sam31-only")
-    return SAM31Worker(settings.get("detector_python", ".sam31/bin/python"), weights, log, automatic=automatic)
+    mode = segmentation_mode(settings) if automatic is None else ("automatic" if automatic else "text")
+    python = settings.get("detector_python", ".sam31/bin/python")
+    if mode == "hybrid":
+        return HybridSAM31Worker(python, weights, log)
+    return SAM31Worker(python, weights, log, automatic=mode == "automatic")
+
+
+def _all_masks(response):
+    return [*response.get("detections", []),
+            *[{**row, "from_detection_cap": True} for row in response.get("max_detections_excluded", [])]]
+
+
+def _mask_grid(row):
+    size = HYBRID_MASK_GRID
+    points = [(x*(size-1), y*(size-1)) for x,y in row["polygon"]]
+    im = Image.new("1", (size,size))
+    ImageDraw.Draw(im).polygon(points, fill=1)
+    return np.asarray(im, dtype=bool)
+
+
+def hybrid_proposals(text, auto):
+    """Text masks anchor whole objects; auto masks add distinct discoveries.
+
+    Do not discard small masks contained in a text mask: e.g. a pillow on a
+    sofa may be a separate object. Cross-mode suppression requires high IoU,
+    never only 2-D containment or proximity. All valid overflow masks retain
+    their chance to pass the subsequent metric range filter.
+    """
+    trows, arows = _all_masks(text), _all_masks(auto)
+    if any(r["category"] == UNLABELED for r in trows) or any(r["category"] != UNLABELED for r in arows):
+        raise ValueError("SAM hybrid component response does not match its mode")
+    anchors = [(r, _mask_grid(r)) for r in trows]
+    anchors = [(r,m,int(m.sum())) for r,m in anchors]
+    kept = [{**{k:v for k,v in r.items() if k != "alternative_categories"},
+             "proposal_hint":r["category"], "category":UNLABELED,
+             "proposal_source":"text"} for r in trows]
+    suppressed = []
+    for row in arows:
+        m = _mask_grid(row)
+        area = int(m.sum())
+        best = (0., None)
+        for anchor, am, aa in anchors:
+            if not area or min(area,aa) < HYBRID_MASK_IOU*max(area,aa):
+                continue
+            overlap = int(np.count_nonzero(m & am))
+            iou = overlap/max(1,area+aa-overlap)
+            if iou > best[0]:
+                best = (iou,anchor)
+        if best[0] >= HYBRID_MASK_IOU:
+            suppressed.append({**row,"proposal_source":"automatic","retained_proposal_hint":best[1]["category"],
+                               "mask_iou":best[0],"suppression_reason":"hybrid_text_priority"})
+        else:
+            kept.append({**row,"proposal_source":"automatic"})
+    return {"detections":kept,"class_agnostic":True,"hybrid_protocol":HYBRID_PROTOCOL,
+            "raw_proposal_count":sum(r.get("raw_proposal_count",0) for r in (text,auto)),
+            "invalid_masks":sum(r.get("invalid_masks",0) for r in (text,auto)),
+            "low_confidence_excluded":sum(r.get("low_confidence_excluded",0) for r in (text,auto)),
+            "seconds":sum(r.get("seconds",0.) for r in (text,auto)),
+            "same_mask_suppressed":[*text.get("same_mask_suppressed",[]),*auto.get("same_mask_suppressed",[]),*suppressed],
+            "max_detections_excluded":[],
+            "hybrid_counts":{"hybrid_text_masks":len(trows),"hybrid_auto_masks":len(arows),
+                             "hybrid_auto_duplicates":len(suppressed),"hybrid_auto_added":len(arows)-len(suppressed)}}
 
 
 def cached_sam_detection(detector, request, cache, stats):
     """Reuse a successful response only for the same image, model and request."""
+    if isinstance(detector, HybridSAM31Worker):
+        return detector.cached_call(request, cache, stats)
     key = digest({"cache_protocol":"sam31_exact_image_v1","detector":detector.meta,
                   "parameters":{k:v for k,v in request.items() if k!="image"},
                   "image_sha256":file_digest(request["image"])})

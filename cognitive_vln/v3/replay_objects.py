@@ -10,8 +10,8 @@ from time import perf_counter
 from ..io import append_jsonl, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
 from ..pipeline.world import World
-from ..sam31_detector import IMAGE_SIZE, cached_sam_detection, open_detector
-from .instance_labeler import automatic_mode, freeze_instances, load_frozen, label_world, MODELS
+from ..sam31_detector import IMAGE_SIZE, cached_sam_detection, open_detector, segmentation_mode, independent_labeling, detector_mode, prompt_policy
+from .instance_labeler import freeze_instances, load_frozen, label_world, MODELS
 from ..v2.build import load_depth
 from ..v2.coverage import assert_connected_graph
 from ..v2.detector_images import DetectorImages
@@ -214,7 +214,7 @@ def main(argv=None):
                         help="Select a fixed official vocabulary (SAM defaults to core)")
     parser.add_argument("--detector-backend", choices=("sam31",), default="sam31",
                         help="Run SAM 3.1 text-prompt segmentation")
-    parser.add_argument("--sam31-mode", choices=("automatic","text"))
+    parser.add_argument("--sam31-mode", choices=("hybrid","automatic","text"))
     parser.add_argument("--label-model", choices=MODELS)
     parser.add_argument("--freeze-only", action="store_true", help="Export class-agnostic instances and visual sheets without loading Qwen")
     parser.add_argument("--frozen-instances", help="Reuse exact class-agnostic 3D instances and visual sheets; no SAM rerun")
@@ -259,14 +259,23 @@ def main(argv=None):
         )
         mapping.pop("detector_classes", None)
         mapping["sam31_mode"] = args.sam31_mode or detector_cfg.get("sam31_mode", "text")
-        automatic = automatic_mode(mapping)
-        if args.freeze_only and (not automatic or args.frozen_instances):
-            raise ValueError("--freeze-only requires fresh automatic SAM mode")
-        if args.frozen_instances and not automatic:
-            raise ValueError("--frozen-instances requires automatic SAM mode")
+        identity={"scene":cfg["scene"],"frames_sha256":file_digest(capture/"frames.json")}
+        # Old frozen automatic artifacts remain replayable after changing the default.
+        if args.frozen_instances:
+            saved = load_frozen(args.frozen_instances,identity=identity)
+            saved_mode = detector_mode(saved["metadata"]["detector"])
+            if args.sam31_mode and args.sam31_mode != saved_mode:
+                raise ValueError("--sam31-mode does not match frozen instance provenance")
+            mapping["sam31_mode"] = saved_mode
+        independent = independent_labeling(mapping)
+        if args.freeze_only and (not independent or args.frozen_instances):
+            raise ValueError("--freeze-only requires fresh hybrid or automatic SAM mode")
+        if args.frozen_instances and not independent:
+            raise ValueError("--frozen-instances requires hybrid or automatic SAM mode")
         if args.label_model:
             config.setdefault("instance_labeling",{})["model"]=args.label_model
-        classes = [] if automatic else prompt_vocabulary(mapping, [], {})
+        classes = (saved["metadata"].get("prompt_classes", []) if args.frozen_instances else
+                   [] if segmentation_mode(mapping) == "automatic" else prompt_vocabulary(mapping, [], {}))
         backend = "sam31"
         # The map references only acquired mapping views; no evaluation poses.
         frames = data["frames"]
@@ -294,18 +303,17 @@ def main(argv=None):
         replay_start = perf_counter()
         detector_seconds = 0.0
         with locked(output), ExitStack() as stack:
-            identity={"scene":cfg["scene"],"frames_sha256":file_digest(capture/"frames.json")}
             label_summary=None
             if args.frozen_instances:
                 frozen_path=Path(args.frozen_instances).resolve()
-                frozen=load_frozen(frozen_path,identity=identity)
-                meta_frozen=frozen["metadata"]
+                meta_frozen=saved["metadata"]
                 if meta_frozen["object_policy"] != world.object_policy:
                     raise ValueError("frozen instances use different object geometry policy")
                 refs=meta_frozen["refs"]
                 detector_meta=meta_frozen["detector"]
                 range_report=meta_frozen["range_report"]
                 spatial_audit=meta_frozen["spatial_audit"]
+                sam_audit.update(meta_frozen.get("proposal_audit",{}))
                 keyframes=None
                 # Spatial review can reuse native RGB from the first replay.
                 image_paths={ref:frozen_path.parent/"detector_rgb"/ref.split(":")[0]/(ref.split(":")[1]+".jpg") for ref in refs}
@@ -314,7 +322,7 @@ def main(argv=None):
                 write_json(output/"spatial-merge-audit.json",spatial_audit)
             else:
                 images = stack.enter_context(DetectorImages(cfg, frames, capture, output, data["source"]["scene_identity"]))
-                detector = stack.enter_context(open_detector(mapping, output/"detector.log",automatic=automatic))
+                detector = stack.enter_context(open_detector(mapping, output/"detector.log"))
                 sampling_path=output/"semantic_sampling.jsonl"
                 sampling_path.write_text("",encoding="utf-8")
                 for fid, frame in frames.items():
@@ -355,6 +363,7 @@ def main(argv=None):
                                          low_confidence_excluded=raw.get("low_confidence_excluded", 0),
                                          same_mask_suppressed=len(raw["same_mask_suppressed"]),
                                          max_detections_excluded=len(raw["max_detections_excluded"]))
+                        sam_audit.update(raw.get("hybrid_counts",{}))
                         active, removed = sam31_mapping_detections(raw, classes)
                         ref = f"{fid}:{view}"
                         image_paths[ref] = image
@@ -394,16 +403,17 @@ def main(argv=None):
                     args.sam31_merge_m if args.sam31_merge_m is not None else SAM31_SPATIAL_MERGE_M)
                 write_json(output/"spatial-merge-audit.json", spatial_audit)
                 detector_meta={**detector.meta, "backend":backend, "input":images.metadata()}
-                if automatic:
+                if independent:
                     detector.close()
                     images.__exit__(None,None,None)
                     frozen_path=freeze_instances(world.entities,lambda ref:image_paths[ref],output,config,
                         identity=identity,metadata={"detector":detector_meta,"refs":refs,
-                          "range_report":range_report,"spatial_audit":spatial_audit,"object_policy":world.object_policy})
+                          "range_report":range_report,"spatial_audit":spatial_audit,"object_policy":world.object_policy,"prompt_classes":classes,"proposal_audit":dict(sam_audit)})
+            write_json(output/"sam31_proposal_audit.json",dict(sam_audit))
             if args.freeze_only:
                 print(f"Frozen instance evidence: {frozen_path}",flush=True)
                 return
-            if automatic:
+            if independent:
                 label_summary=label_world(world,frozen_path,output/"instance_labels",config,identity=identity)
             data["capture_root"] = str(capture)
             data["source"]["instance_labeling"]=label_summary
@@ -411,9 +421,9 @@ def main(argv=None):
             if args.targeted_review:
                 review_audit = replace_objects(data, world, capture, reviewer=lambda current:
                     run_targeted_review(current, capture, config, output/"gpt_object_review",
-                                        backend, image_paths=image_paths), independent_labels=automatic)
+                                        backend, image_paths=image_paths), independent_labels=independent)
             else:
-                replace_objects(data, world, capture, independent_labels=automatic)
+                replace_objects(data, world, capture, independent_labels=independent)
                 review_audit = None
             review_summary = ({"status": "disabled"} if review_audit is None else
                               {k: review_audit[k] for k in ("protocol","status","eligible","selected_count","reviewed_count","unreviewed_count","counts","requests","conflict_eligible","conflict_reviewed_count","presented_count","api_attempts","cache_hits","region_boundary_eligible","region_boundary_selected","region_boundary_resolved","region_boundary_review","object_region_fallback","structural_portal_review","shared_max_calls","object_max_calls","mandatory_core_review","mandatory_spatial_review","effective_shared_max_calls","total_requests","total_api_attempts","total_cache_hits")})
@@ -425,7 +435,7 @@ def main(argv=None):
             data["source"].update(instance_fusion_protocol=PROTOCOL,
                 object_vocabulary_revision=VOCABULARY_REVISION, object_evidence_policy=world.object_policy,
                 object_candidate_classes=classes, object_prompt_reference_audit=object_prompt_audit(classes),
-                object_prompt_classes=classes, object_prompt_policy="automatic_instance_masks" if automatic else "fixed",
+                object_prompt_classes=classes, object_prompt_policy=prompt_policy(mapping),
                 sam31_range_filter=range_report,
                 sam31_spatial_merge={k: v for k, v in spatial_audit.items() if k != "clusters"})
             data["source"]["object_resolution_replay"] = {

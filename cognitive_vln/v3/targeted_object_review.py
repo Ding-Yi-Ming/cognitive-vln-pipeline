@@ -246,7 +246,7 @@ def select_observations(obj, limit, conflict_threshold=.50):
     return result
 
 
-def panel(path, polygon, context_size=320, crop_size=512):
+def panel(path, polygon, context_size=320, crop_size=512, *, dim_crop_background=False):
     """Crop native source pixels before downsampling; retain the actual pixel count."""
     with Image.open(path) as original:
         image = original.convert("RGB")
@@ -258,6 +258,11 @@ def panel(path, polygon, context_size=320, crop_size=512):
     box = (max(0, int(left-pad)), max(0, int(top-pad)),
            min(w, int(right+pad)+1), min(h, int(bottom+pad)+1))
     crop = image.crop(box)
+    if dim_crop_background:
+        mask = Image.new("L",crop.size)
+        ImageDraw.Draw(mask).polygon([(x-box[0], y-box[1]) for x,y in points],fill=255)
+        dark = Image.blend(crop,Image.new("RGB",crop.size,"#202020"),.80)
+        crop = Image.composite(crop,dark,mask)
     def letterbox(src, size, contour):
         scale = min(size/src.width, size/src.height)
         resized = src.resize((max(1,round(src.width*scale)), max(1,round(src.height*scale))),

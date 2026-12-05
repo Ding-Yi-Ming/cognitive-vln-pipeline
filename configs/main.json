@@ -29,7 +29,7 @@
     "node_spacing_m": 0.85,
     "max_background_fraction": 0.6,
     "min_depth_fraction": 0.15,
-    "sam31_mode": "automatic",
+    "sam31_mode": "hybrid",
     "detector_weights": "models/sam3.1_multiplex.pt",
     "detector_python": ".sam31/bin/python",
     "detector_expand_observed_cues": false,

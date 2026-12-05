@@ -16,28 +16,43 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from ..io import digest, file_digest, read_json, write_json
-from ..sam31_detector import UNLABELED
+from ..sam31_detector import UNLABELED, segmentation_mode
 from ..worker import ModelWorker
 from ..performance import timed, record_details
-from ..v2.object_vocabulary import object_category
+from ..v2.object_vocabulary import object_category, normalize_label
 from .targeted_object_review import panel
 
 PROTOCOL = "sam31_geometry_then_vlm_v1"
 MODELS = ("Qwen3.8-27B", "Qwen3.5-9B")
-PROMPT = """Name the highlighted physical object independently from its visual evidence.
-Each sheet has an instance ID and numbered views of the same 3D candidate.
-The red outline identifies the mask; the context and close crop show the same
-view. Use the visible pixels, not assumptions about the room. Name the object
-with a short ordinary English noun phrase (e.g. sofa, dining table, desk,
-cabinet, television). A part such as a single sofa cushion is not a separate
-sofa. Ignore background surfaces, reflections, and meaningless fragments.
-If a mask spans distinct objects or evidence is ambiguous, use uncertain; do
-not invent a category. Return JSON only: {"objects":{"ID":{"status":
-"confirmed|uncertain|rejected","category":null,"evidence_refs":["frame:view"]}}}.
-For confirmed, category must be a concrete object noun; for other statuses
-category must be null. Cite only views actually printed for that instance.
-Return exactly one record for every supplied ID. No coordinates or topology.
+PROMPT = """Independently identify ONLY the physical target inside the red mask outline.
+Each sheet shows one 3D candidate, with context and a close crop of each view.
+In new sheets, pixels outside the target are darkened in the crop. Never name
+a nearby object merely because it appears in the context. First decide whether
+the mask represents an independent object, a structural/background surface,
+a furniture part, or an ambiguous mixture. Name independent objects with a
+short ordinary English noun phrase. Example: a pillow on a sofa is a pillow,
+a curtain next to a sofa is a curtain, not a sofa. A sofa arm/back/seat mask
+that isolates only a component is not a separate sofa; use rejected for
+non-independent fragments, walls, floors, ceilings, vents, and baseboards.
+If the image clips part of an otherwise identifiable object, use its proper
+object category when the mask and context support that identity. Keep movable
+pillows and other independent items. If views disagree or the mask mixes
+objects, use uncertain. Do not guess.
+Return exactly one record per supplied ID as JSON:
+{"objects":{"ID":{"status":"confirmed|uncertain|rejected","category":null,
+"evidence_refs":["frame:view"]}}}. Confirmed requires an independent object
+noun; uncertain/rejected require null. Cite only printed views for that ID.
+No coordinates or topology.
 """
+
+# Explicit non-object verdicts are valid rejections, not transport/code errors.
+STRUCTURAL_CATEGORIES = frozenset({
+    "wall", "floor", "ceiling", "surface", "background", "reflection",
+    "baseboard", "skirting board", "air vent", "ceiling vent", "vent",
+    "wall vent", "air conditioning vent", "ventilation grille",
+    "sofa arm", "sofa armrest", "sofa back", "sofa backrest", "sofa seat",
+    "chair back", "chair leg", "chair armrest", "table leg",
+})
 
 
 def settings(config):
@@ -56,10 +71,8 @@ def settings(config):
 
 
 def automatic_mode(mapping):
-    mode = mapping.get("sam31_mode", "text")
-    if mode not in {"automatic", "text"}:
-        raise ValueError("mapping.sam31_mode must be automatic or text")
-    return mode == "automatic"
+    """Legacy predicate for the pure point-grid baseline."""
+    return segmentation_mode(mapping) == "automatic"
 
 
 def representative_observations(row):
@@ -77,7 +90,7 @@ def representative_observations(row):
         n = v.get("depth_supported_pixels", 0)
         if n < 5:
             continue
-        rank = (n/max(1, v.get("mask_pixels", n)), min(n, 10000), v.get("confidence", 0))
+        rank = (v.get("proposal_source") == "text", n/max(1, v.get("mask_pixels", n)), min(n, 10000), v.get("confidence", 0))
         direction = None
         if v.get("camera_xyz") is not None and v.get("center_xyz") is not None:
             d = np.asarray(v["camera_xyz"])-np.asarray(v["center_xyz"])
@@ -111,7 +124,7 @@ def freeze_instances(entities, image_for, output, config, *, identity, metadata)
         actual, panels = [], []
         for ref, poly in representative_observations(row):
             try:
-                full, crop, _ = panel(image_for(ref), poly, cfg["context_resolution"], cfg["crop_resolution"])
+                full, crop, _ = panel(image_for(ref), poly, cfg["context_resolution"], cfg["crop_resolution"], dim_crop_background=True)
             except (OSError, KeyError, ValueError):
                 continue
             actual.append(ref)
@@ -132,7 +145,7 @@ def freeze_instances(entities, image_for, output, config, *, identity, metadata)
             record.update(image=str(path.relative_to(root)), image_sha256=file_digest(path))
         records[eid] = record
     artifact = {"protocol": PROTOCOL, "identity": identity, "metadata": metadata,
-                "instances": entities, "evidence": records}
+                "instances": entities, "evidence": records, "evidence_style":"context_and_mask_dimmed_crop_v1"}
     path = root/"frozen_instances.json"
     write_json(path, artifact)
     return path
@@ -159,6 +172,8 @@ def load_frozen(path, *, identity=None):
 
 def validate_response(response, expected):
     """Return only valid row-level verdicts; unknown IDs never enter the map."""
+    if isinstance(response, dict) and "objects" not in response and response.keys() & expected.keys():
+        response = {"objects": response}
     if not isinstance(response, dict) or set(response) != {"objects"} or not isinstance(response["objects"], dict):
         return {}, {eid: "invalid top-level response" for eid in expected}
     result, errors = {}, {}
@@ -170,6 +185,12 @@ def validate_response(response, expected):
                 or any(not isinstance(r,str) or r not in refs for r in row["evidence_refs"])):
             errors[eid] = "invalid verdict or evidence"
             continue
+        if (row["status"] == "confirmed" and isinstance(row["category"],str)
+                and normalize_label(row["category"]) in STRUCTURAL_CATEGORIES):
+            result[eid] = {"status":"rejected", "category":None,
+                           "evidence_refs":list(dict.fromkeys(row["evidence_refs"])),
+                           "raw_category":row["category"], "reason":"non_independent_surface_or_part"}
+            continue
         cat = object_category(row["category"]) if row["status"] == "confirmed" and isinstance(row["category"], str) else None
         if (row["status"] == "confirmed" and (not cat or cat in {"object","item","part","surface","wall","floor","ceiling","reflection"})) or (
                 row["status"] != "confirmed" and row["category"] is not None):
@@ -178,6 +199,13 @@ def validate_response(response, expected):
         result[eid] = {"status":row["status"],"category":cat,
                        "evidence_refs":list(dict.fromkeys(row["evidence_refs"]))}
     return result, errors
+
+
+def parse_response(value, expected):
+    value = value.strip()
+    if value.startswith(("```json\n", "```\n")) and value.endswith("```"):
+        value = value.partition("\n")[2].removesuffix("```")
+    return validate_response(json.loads(value), expected)
 
 
 @timed("vlm_instance_labeling")
@@ -219,7 +247,7 @@ def annotate(path, output, config, *, worker_factory=ModelWorker):
                         audit["input_tokens"]+=response["input_tokens"]
                         audit["output_tokens"]+=response["output_tokens"]
                     try:
-                        updates,errors=validate_response(json.loads(response["text"]),expected)
+                        updates,errors=parse_response(response["text"],expected)
                     except (ValueError,TypeError,KeyError):
                         updates,errors={}, {eid:"invalid JSON" for eid in ids}
                     audit["objects"].update(updates)
@@ -227,7 +255,9 @@ def annotate(path, output, config, *, worker_factory=ModelWorker):
                         audit["errors"].pop(eid,None)
                     audit["errors"].update(errors)
                     if errors:
-                        # Permit a fresh inference rather than caching invalid output.
+                        # Archive the exact failed reply; retry just invalid rows.
+                        write_json(output/"unparsed"/f"attempt-{attempt+1}-batch-{i//cfg['batch_size']+1:05d}.json",
+                                   {"expected":expected,"response":response,"errors":errors})
                         cache.unlink(missing_ok=True)
                     write_json(output/"annotation_audit.json",audit)
     audit["seconds"]=perf_counter()-start
