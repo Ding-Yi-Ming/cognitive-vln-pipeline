@@ -16,7 +16,8 @@ from ..v2.manual import safe
 from ..v2.navigation import Live, line_checked, smooth_path, cross_layer_checked
 from ..v2.coverage import pose_floor
 from ..v2.elevation import MAX_STEP_M, walked_transition
-from ..v2.stair_graph import elevation_summary, route_elevation_summary, verified_elevation_direction
+from ..v2.stair_graph import (elevation_summary, route_elevation_summary, verified_elevation_direction,
+                              qualified_flight_connections, qualified_flight_edges)
 from ..v2.semantic import (describe_topology, route_points, LANDMARK_HIERARCHY_PROTOCOL,
                            LOCAL_OBJECT_ACTIVATION_M)
 from .map import horizontal, nearest, project_on_path, route_evidence
@@ -79,9 +80,11 @@ def record_history(data, steps, result, goal):
     # Native actions may skip a short graph seam, so match the actual executed
     # polyline to verified cross-layer edges instead of relying on nearest IDs.
     nodes,edges=data["geometry"]["nodes"],data["geometry"]["edges"]
-    traversed_edges=[]
+    traversed_edges=[];flight_edges=set()
     if elevation_summary(points):
-        for eid,edge in edges.items():
+        flight_edges=qualified_flight_edges(nodes,edges)
+        for eid in sorted(flight_edges):
+            edge=edges[eid]
             travel_direction=verified_elevation_direction(nodes,edge)
             if not travel_direction:
                 continue
@@ -91,7 +94,8 @@ def record_history(data, steps, result, goal):
             if (a and b and a[1]+1e-6<b[1] and max(dist(a[2],start),dist(b[2],end))<=.15
                     and (b[2][1]-a[2][1])*(1 if travel_direction=="up" else -1)>1e-6):
                 traversed_edges.append(eid)
-    events=[e for e in route_evidence(data,points,ids,traversed_edges) if e["type"] not in {"turn","visible_landmark"}]
+    events=[e for e in route_evidence(data,points,ids,traversed_edges,flight_edges=flight_edges)
+            if e["type"] not in {"turn","visible_landmark"}]
     for event in events:
         if event["type"]=="elevation_transition": event["confidence"]="executed_actions"
     events=sorted([*events,*turns],key=lambda event:event["s_m"])
@@ -127,6 +131,9 @@ class Planner:
         self.mapped_nodes = geometry["nodes"]
         self.nodes, self.edges = dict(self.mapped_nodes), dict(geometry["edges"])
         self.data = {**data, "geometry": {**geometry, "nodes": self.nodes, "edges": self.edges}}
+        self.flight_connections=qualified_flight_connections(self.nodes,self.edges)
+        self.flight_edges={eid for connections in self.flight_connections.values()
+                           for c in connections for eid in c["geometry_edges"]}
         self.start_attachment = None
         self.start_snap_m = self.cfg.get("start_snap_m", DEFAULT_START_SNAP_M)
         if not isfinite(self.start_snap_m) or self.start_snap_m < 0:
@@ -389,6 +396,8 @@ class Planner:
 
     def place(self,n):
         row=self.nodes[n]
+        roles=[role for role in row["roles"] if role!="transit" and
+               (n in self.flight_connections or role not in {"lower_elevation_anchor","upper_elevation_anchor"})]
         if self.policy=="map_only":
             targets=[]
             for e,k in self.decision_targets.get(n,[]):
@@ -400,11 +409,11 @@ class Planner:
                                 approach_quality=approach.get("approach_quality"),
                                 approach_range_m=approach.get("approach_range_m"))
                 targets.append(item)
-            return {"node":n,"roles":[role for role in row["roles"] if role!="transit"],
+            return {"node":n,"roles":roles,
                     "regions":row["regions"],"targets":targets}
-        return {"node":n,"roles":[role for role in row["roles"] if role!="transit"],
+        return {"node":n,"roles":roles,
                 "regions":row["regions"],"elevation_connections":[{k:c[k] for k in ("to","direction","height_change_m","kind")}
-                    for c in row.get("elevation_connections",[])],"targets":[{"entity":e,"name":self.entities[e]["name"],"kind":k,
+                    for c in self.flight_connections.get(n,[])],"targets":[{"entity":e,"name":self.entities[e]["name"],"kind":k,
                                                        "status":self.entities[e].get("status","mapped"),
                                                        "approach":next((t for t in self.entities[e]["targets"] if t["node"]==n and t["kind"]==k),{})}
                                                       for e,k in self.targets.get(n,[])]}
@@ -425,7 +434,8 @@ class Planner:
                 ev=[name for key in route for name in self.adjoining.get(self.edges[key]["to"],[])]
                 info={"region":r,"label":self.regions[r]["label"],"m":round(cost,2),
                       "via_doors":list(dict.fromkeys(ev))}
-                vertical=route_elevation_summary(self.nodes,self.edges,route,route_points(self.edges,route))
+                vertical=route_elevation_summary(self.nodes,self.edges,route,route_points(self.edges,route),
+                                                 flight_edges=self.flight_edges)
                 if vertical: info["elevation"]=vertical
                 result.append(info)
         return result
@@ -436,9 +446,10 @@ class Planner:
         info = self.place(goal) if goal in self.nodes else {"node": None, "roles": [], "regions": [], "targets": []}
         return {"goal": goal, "kind": kind, "path": path, "edges": geometry_edges, "distance_m": length(path),
                 "direction": direction(angle), "angle_deg": angle, "destination": info,
-                "evidence": route_evidence(self.data,path,via,geometry_edges),
+                "evidence": route_evidence(self.data,path,via,geometry_edges,flight_edges=self.flight_edges),
                 "onward": self.access(goal) if goal in self.nodes else [], "regions": info["regions"],
-                "elevation":route_elevation_summary(self.nodes,self.edges,geometry_edges,path)}
+                "elevation":route_elevation_summary(self.nodes,self.edges,geometry_edges,path,
+                                                    flight_edges=self.flight_edges)}
 
     def nearby_approaches(self, p, anchor):
         if anchor is None:
@@ -504,10 +515,12 @@ class Planner:
         if storeys and len(storeys)>1:
             for connector in self.data["geometry"].get("elevation_connectors",{}).values():
                 chain=connector["up_geometry_edges"]
-                if any(e in self.blocked for e in chain):
+                if (any(e in self.blocked for e in chain) or not any(
+                        c["geometry_edges"]==chain for c in self.flight_connections.get(connector["lower_node"],[]))):
                     continue
                 flight=route_points(self.edges,chain)
-                if not route_elevation_summary(self.nodes,self.edges,chain,flight,storey_levels=storeys):
+                if not route_elevation_summary(self.nodes,self.edges,chain,flight,storey_levels=storeys,
+                                               flight_edges=self.flight_edges):
                     continue
                 where=project_on_path(flight,p,height_aware=True)
                 if where and dist(p,where[2])<=.15 and .02<where[1]<length(flight)-.02:
@@ -535,14 +548,14 @@ class Planner:
             route = edge_route(self.edges, parents, node)
             # When standing at an end anchor, prefer that exact opposite end
             # via the verified stair flight, not an unrelated shortcut.
-            direct=next((c["geometry_edges"] for c in self.nodes[anchor].get("elevation_connections",[])
+            direct=next((c["geometry_edges"] for c in self.flight_connections.get(anchor,[])
                          if c["to"]==node and not set(c["geometry_edges"])&self.blocked),None)
             if direct: route=direct
             path = route_points(self.edges, route, p)
             # If this pose is partway up a flight, the destination may itself
             # be a directly reachable attachment anchor. The graph chain is
             # empty in that case, but the checked physical approach is real.
-            if not route and anchor==node and self.nodes[node].get("elevation_connections"):
+            if not route and anchor==node and node in self.flight_connections:
                 path=[list(p),self.nodes[node]["position"]]
             if len(path)<2:
                 continue
@@ -560,7 +573,8 @@ class Planner:
                 continue
             if dist(p,path[-1]) < (.18 if vertical else .34) or length(path) < (.20 if vertical else .38):
                 continue
-            priority=route_elevation_summary(self.nodes,self.edges,route,path,storey_levels=storeys)
+            priority=route_elevation_summary(self.nodes,self.edges,route,path,storey_levels=storeys,
+                                             flight_edges=self.flight_edges)
             if not priority and vertical and node in flight_exits:
                 priority={**vertical,"direction":flight_exits[node]}
             row = {"node": node, "anchor": anchor, "route": route, "path": path, "gateway": gateway,
@@ -577,7 +591,7 @@ class Planner:
         vertical_groups=[]
         for direction_ in ("up","down","up_and_down"):
             candidates=[n for n,row in proposals.items() if row["elevation"] and row["elevation"]["direction"]==direction_]
-            candidates.sort(key=lambda n:(not bool(self.nodes[n].get("elevation_connections")),goals[n][0],n))
+            candidates.sort(key=lambda n:(n not in self.flight_connections,goals[n][0],n))
             if candidates: vertical_groups.append(candidates)
         if self.policy=="map_only":
             group_nodes = [list(dict.fromkeys(gateways.values())), topology, matched, *vertical_groups, landmarks, fine, list(proposals)]
@@ -596,7 +610,7 @@ class Planner:
                 distance = initial + cost
                 if self.layered_landmarks:
                     scope_distances[n]=min(distance,scope_distances.get(n,float("inf")))
-                minimum=.20 if self.nodes[n].get("elevation_connections") and abs(self.nodes[n]["position"][1]-p[1])>=.12 else .60
+                minimum=.20 if n in self.flight_connections and abs(self.nodes[n]["position"][1]-p[1])>=.12 else .60
                 if minimum <= distance <= self.cfg["max_route_m"] and distance < goals.get(n, (float("inf"),))[0]:
                     goals[n] = (distance, anchor, parents)
         if self.policy=="map_only":

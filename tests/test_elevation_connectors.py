@@ -23,7 +23,7 @@ from test_stair_navigation import StairSim, cloud
 
 
 class ElevationCandidateRegression(unittest.TestCase):
-    def make_planner(self, policy, multilevel=False, verified=True):
+    def make_planner(self, policy, multilevel=False, verified=True, short=False):
         nodes={}
         edges={}
         def add_node(name,position,floor):
@@ -43,10 +43,21 @@ class ElevationCandidateRegression(unittest.TestCase):
         add_node("b",[0.,0.,-2.],0)
         connect("a","b",[[0.,0.,0.],[0.,.18,-1.],[0.,0.,-2.]])
         if multilevel:
-            add_node("c",[0.,.48,-3.],1)
-            add_node("d",[0.,0.,-4.],0)
-            connect("b","c",[nodes["b"]["position"],nodes["c"]["position"]],True)
-            connect("c","d",[nodes["c"]["position"],nodes["d"]["position"]],True)
+            count=2 if short else 8
+            rise=count*.15
+            add_node("c",[0.,rise,-2.-count*.25],1)
+            add_node("d",[0.,0.,-2.-2*count*.25],0)
+            for a,b in (("b","c"),("c","d")):
+                path=np.linspace(nodes[a]["position"],nodes[b]["position"],count+1).tolist()
+                connect(a,b,path,True)
+                # Include legacy short pairs deliberately: the runtime must
+                # still refuse their special priority and stair annotation.
+                for start,end in ((a,b),(b,a)):
+                    nodes[start].setdefault("elevation_connections",[]).append(
+                        {"id":f"flight:{a}:{b}","to":end,"geometry_edges":[f"{start}>{end}"],
+                         "direction":"up" if nodes[end]["position"][1]>nodes[start]["position"][1] else "down",
+                         "kind":"stairs_or_ramp","height_change_m":nodes[end]["position"][1]-nodes[start]["position"][1],
+                         "episode_id":"walked","step_range":[0,count]})
         data={"geometry":{"nodes":nodes,"edges":edges},
               "decision_graph":{"nodes":list(nodes)},
               "semantic":{"regions":{},"entities":{},"relations":{}},
@@ -110,6 +121,36 @@ class ElevationCandidateRegression(unittest.TestCase):
                 _,groups=self.proposals(planner)
                 self.assertEqual(len(groups),6)
 
+    def test_short_verified_step_and_long_approach_do_not_become_a_stair(self):
+        for policy in ("map_only","extended"):
+            planner=self.make_planner(policy,multilevel=True,short=True)
+            proposals,groups=self.proposals(planner)
+            self.assertEqual(len(groups),6)
+            self.assertGreater(sum(planner.edges[e]["length_m"] for e in proposals["c"]["route"]),2.)
+            self.assertIsNone(proposals["c"]["elevation"])
+            self.assertIsNone(proposals["d"]["elevation"])
+            self.assertTrue(proposals["c"]["physical_elevation"])
+            row=proposals["c"]
+            option=planner.candidate([0.,0.,0.],[0.,0.,-1.],"c",row["path"],row["route"],["a","b","c"],"known")
+            self.assertIsNone(option["elevation"])
+            self.assertFalse(any(e["type"]=="elevation_transition" for e in option["evidence"]))
+            self.assertIn("c",{r["node"] for group in groups for r in group})
+            self.assertFalse(planner.flight_connections)
+
+    def test_flight_trace_requires_both_continuous_length_and_net_rise(self):
+        def trace(heights):
+            return {"episode_id":"walked","steps":[{"position":[0.,y,-i*.25],
+                **({"action":"move_forward","collided":False} if i else {})} for i,y in enumerate(heights)]}
+        # .30m rise, and a long corridor with two isolated steps.
+        self.assertFalse(list(trace_runs([trace([0.,.15,.30])])))
+        self.assertFalse(list(trace_runs([trace([0.,.15]+[.15]*12+[.30])])))
+        # A long shallow ramp below the total rise criterion.
+        self.assertFalse(list(trace_runs([trace([i*.04 for i in range(13)])])))
+        # Six steps have meaningful rise but less than 2m of flight travel.
+        self.assertFalse(list(trace_runs([trace([i*.15 for i in range(7)])])))
+        for heights in ([i*.15 for i in range(9)],[i*.15 for i in range(8,-1,-1)]):
+            self.assertEqual(len(list(trace_runs([trace(heights)]))),1)
+
 
 class ElevationConnectors(unittest.TestCase):
     def setUp(self):
@@ -117,13 +158,13 @@ class ElevationConnectors(unittest.TestCase):
         self.cfg=read_json("configs/main.json")
         self.cfg["mapping"]["robot_clearance_m"]=.1
         self.cfg["mapping"]["route_survey"]["enabled"]=False
-        self.height=lambda z: min(.90,max(0.,.15*(int(np.floor((-z+1e-7)/.25))+1))) if z<0 else 0.
+        self.height=lambda z: min(1.20,max(0.,.15*(int(np.floor((-z+1e-7)/.25))+1))) if z<0 else 0.
         self.lower=[.05,0,.15]
         sim=StairSim(self.lower,self.height)
         rec=Recorder(Path(folder.name),sim,self.cfg)
         rec.fusion.observe_points(cloud(self.height),[0,.6,0],self.lower,raycast=False,source="ground_depth")
         rec.integrate(sim.obs);rec.save(sim.obs,"stairs","decision")
-        for _ in range(6):
+        for _ in range(8):
             _,motion=rec.execute(0,1,"stairs",sim.obs)
             self.assertEqual(motion["moves"],1,motion)
         self.upper=sim.pose()["position"]
@@ -161,6 +202,19 @@ class ElevationConnectors(unittest.TestCase):
         # Repeated observations of the same flight do not duplicate pairs.
         n,_=geometry(self.floors,[self.trace,{**self.trace,"episode_id":"duplicate"}])
         self.assertEqual(len(connector_catalog(n)),1)
+
+    def test_short_flight_keeps_verified_low_level_crossings(self):
+        # Replaying only six rising actions (~1.75m) must not create a
+        # staircase pair, but its walked geometry remains connected.
+        short={**self.trace,"steps":self.trace["steps"][:7]}
+        nodes,edges=geometry(self.floors,[short])
+        bind(nodes,edges,{},[],{})
+        high=decision_graph(nodes,edges,{})
+        self.assertFalse(connector_catalog(nodes))
+        self.assertTrue(any(e.get("from_floor")!=e.get("to_floor") for e in edges.values()))
+        self.assertFalse(any(e.get("elevation") for e in high["edges"].values()))
+        assert_connected_graph(nodes,edges,high)
+        topology_audit(self.floors,nodes,edges)
 
     def test_small_model_options_and_native_execution_in_both_directions(self):
         maps=[Floor.load(f.dictionary()) for f in self.floors]
@@ -207,7 +261,8 @@ class ElevationConnectors(unittest.TestCase):
         self.assertTrue(all(s.get("action") in {None,"move_forward","turn_left","turn_right"} for s in sim.steps))
 
     def test_mid_flight_has_both_endpoints_as_candidates(self):
-        for bands in (None,[[0],[1,2]],[[0,1],[2]]):
+        ids=sorted(f.id for f in self.floors)
+        for bands in (None,[ids[:1],ids[1:]],[ids[:-1],ids[-1:]]):
             data=deepcopy(self.data)
             if bands is not None:
                 data["source"]={"multilevel":{"connected_floor_like_levels":

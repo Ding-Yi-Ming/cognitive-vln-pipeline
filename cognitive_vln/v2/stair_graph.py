@@ -8,6 +8,17 @@ from math import dist
 import numpy as np
 
 ELEVATION_CONNECTOR_PROTOCOL = "walked_elevation_connectors_v1"
+MIN_STAIR_FLIGHT_LENGTH_M = 2.0
+MIN_STAIR_FLIGHT_RISE_M = .75
+MIN_STAIR_FLIGHT_RISING_ACTIONS = 4
+
+
+def full_flight_dimensions(points):
+    """A complete physical flight, not the length of a route leading to it."""
+    if len(points)<2:
+        return False
+    return (abs(points[-1][1]-points[0][1])+1e-8>=MIN_STAIR_FLIGHT_RISE_M
+            and sum(dist(a,b) for a,b in zip(points,points[1:]))+1e-8>=MIN_STAIR_FLIGHT_LENGTH_M)
 
 
 def trace_runs(traces):
@@ -16,8 +27,10 @@ def trace_runs(traces):
         active=[];sign=0;last=0;flat=0.
         step_indices=[]
         def flush():
-            if active and abs(active[last][1]-active[0][1])>=.30:
-                return {"points":active[:last+1],"episode":trace["episode_id"],
+            points=active[:last+1]
+            if (full_flight_dimensions(points) and
+                    sum(abs(b[1]-a[1])>=.035 for a,b in zip(points,points[1:]))>=MIN_STAIR_FLIGHT_RISING_ACTIONS):
+                return {"points":points,"episode":trace["episode_id"],
                         "start_step":step_indices[0],"end_step":step_indices[last]}
         for i,(before,after) in enumerate(zip(trace["steps"],trace["steps"][1:]),1):
             a,b=before["position"],after["position"]
@@ -88,6 +101,11 @@ def traced_cells(floors,traces,layer_height):
         if points[-1][1]<points[0][1]: chain.reverse()
         if by_id[chain[-1][0]].xyz(chain[-1][1])[1]-by_id[chain[0][0]].xyz(chain[0][1])[1]<.20:
             raise ValueError("Observed elevation passage lost its endpoint height separation")
+        if (len({fid for fid,_ in chain})<2 or
+                not full_flight_dimensions([by_id[fid].xyz(c) for fid,c in chain])):
+            # Keep all ordinary walked cells/edges; do not promote a short
+            # rasterized passage into paired staircase anchors.
+            continue
         rows.append({"chain":chain,"episode_id":run["episode"],"step_range":[run["start_step"],run["end_step"]]})
     # Repeated traversals of the same exact path should not multiply nodes.
     kept=[]
@@ -172,7 +190,41 @@ def verified_elevation_direction(nodes,edge):
     return "up" if dest>source else "down"
 
 
-def route_elevation_summary(nodes,edges,route,path,*,storey_levels=None):
+def qualified_flight_connections(nodes,edges):
+    """Index only full, trace-backed flights with a continuous verified route.
+
+    Recheck dimensions on the frozen geometry, including older maps. A short
+    walked step must never become a stair just because it crosses a height band.
+    """
+    qualified={}
+    for start,node in nodes.items():
+        for connection in node.get("elevation_connections",[]):
+            chain=connection["geometry_edges"]
+            steps=connection.get("step_range",[])
+            if (not chain or any(e not in edges for e in chain)
+                    or len(steps)!=2 or steps[1]-steps[0]<MIN_STAIR_FLIGHT_RISING_ACTIONS
+                    or not connection.get("episode_id")):
+                continue
+            points=[];previous=start;crossed=False
+            for eid in chain:
+                edge=edges[eid]
+                if edge.get("status")!="geometry_verified" or edge["from"]!=previous:
+                    break
+                previous=edge["to"]
+                points.extend(edge["path"])
+                crossed |= verified_elevation_direction(nodes,edge) is not None
+            else:
+                if (previous==connection["to"] and crossed and full_flight_dimensions(points)):
+                    qualified.setdefault(start,[]).append(connection)
+    return qualified
+
+
+def qualified_flight_edges(nodes,edges):
+    return {eid for connections in qualified_flight_connections(nodes,edges).values()
+            for c in connections for eid in c["geometry_edges"]}
+
+
+def route_elevation_summary(nodes,edges,route,path,*,storey_levels=None,flight_edges=None):
     """Navigation-level elevation requires a verified transition between map layers.
 
     A height range alone is not evidence of stairs: a single layer can contain
@@ -188,7 +240,9 @@ def route_elevation_summary(nodes,edges,route,path,*,storey_levels=None):
             return None
         level_by_layer={fid:i for i,level in enumerate(storey_levels)
                         for fid in level["height_layer_ids"]}
-    directions=set()
+    # A verified cross-layer edge can be a single doorstep. It is staircase
+    # evidence only if it belongs to an independently qualified full flight.
+    crossing=[]
     for eid in route:
         edge=edges.get(eid,{})
         direction=verified_elevation_direction(nodes,edge)
@@ -199,7 +253,12 @@ def route_elevation_summary(nodes,edges,route,path,*,storey_levels=None):
             b=level_by_layer.get(edge["to_floor"])
             if a is None or b is None or a==b:
                 continue
-        directions.add(direction)
+        crossing.append((eid,direction))
+    if not crossing:
+        return None
+    if flight_edges is None:
+        flight_edges=qualified_flight_edges(nodes,edges)
+    directions={direction for eid,direction in crossing if eid in flight_edges}
     if not directions:
         return None
     vertical=elevation_summary(path)

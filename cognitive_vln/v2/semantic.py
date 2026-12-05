@@ -9,7 +9,7 @@ import numpy as np
 from ..habitat import direction, signed_turn
 from ..pipeline.world import length, projection, vector
 from .geometry import edge_route, graph_distances
-from .stair_graph import elevation_summary
+from .stair_graph import route_elevation_summary, qualified_flight_edges
 from .object_vocabulary import object_category, mentioned_object_categories, object_family_terms
 from .landmark_tiers import CORE_OBJECTS
 
@@ -532,6 +532,7 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
                 *nodes[end]["regions"]])) or "observed passage"}
     # Preserve the explicit full stair/ramp pair as a direct high-level
     # choice even if the Voronoi compression has intermediate decision nodes.
+    flight_edges=qualified_flight_edges(nodes,edges)
     def add_elevation_edge(start,end,route,connection=None):
         points=route_points(edges,route)
         events=(events_builder(route,points) if events_builder else route_events(nodes,edges,entities,route,points))
@@ -539,11 +540,13 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
              "length_m":sum(edges[e]["length_m"] for e in route),
              "from_regions":nodes[start]["regions"],"to_regions":nodes[end]["regions"],
              "clearance_m":min(edges[e]["clearance_m"] for e in route),"events":events,
-             "description":"observed elevation passage"}
+             "description":"observed height transition"}
         if connection is not None:
             row["elevation_connector"]=connection["id"]
-        info=elevation_summary(points)
-        if info: row["elevation"]=info
+        info=route_elevation_summary(nodes,edges,route,points,flight_edges=flight_edges)
+        if info:
+            row["elevation"]=info
+            row["description"]="observed elevation passage"
         high_edges[f"{start}>{end}"]=row
     for eid,e in edges.items():
         if nodes[e["from"]].get("floor")!=nodes[e["to"]].get("floor"):

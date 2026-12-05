@@ -370,7 +370,7 @@ def route_entity_ids(data,path,node_ids,geometry_edges=()):
             (obj["position"] is None and any(v["node"] in via for v in obj["views"]))]
 
 
-def route_evidence(data,path,node_ids,geometry_edges=()):
+def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None):
     """Recompute events on the exact execution path after smoothing or trimming."""
     if len(path)<2:
         return []
@@ -378,7 +378,7 @@ def route_evidence(data,path,node_ids,geometry_edges=()):
     entities=data["semantic"]["entities"]
     result=[]
     total=length(path)
-    vertical=route_elevation_summary(nodes,data["geometry"]["edges"],geometry_edges,path)
+    vertical=route_elevation_summary(nodes,data["geometry"]["edges"],geometry_edges,path,flight_edges=flight_edges)
     if vertical:
         label={"up":"ascend stairs or ramp","down":"descend stairs or ramp",
                "up_and_down":"ascending and descending passage"}[vertical["direction"]]

@@ -59,16 +59,16 @@ def local_map(planner,anchor,point,forward,compact):
                "nearby_targets":place["targets"],
                "nearby_doors":[planner.entities[e]["name"] for e in planner.adjoining.get(end,[])],
                "onward":exits[:2] if compact else exits}
-        vertical=route_elevation_summary(planner.nodes,planner.edges,[eid],edge["path"])
+        vertical=route_elevation_summary(planner.nodes,planner.edges,[eid],edge["path"],flight_edges=planner.flight_edges)
         if vertical: entry["elevation"]=vertical
         elif planner.nodes[anchor].get("floor")!=planner.nodes[end].get("floor"):
             entry["height_change_m"]=round(planner.nodes[end]["position"][1]-planner.nodes[anchor]["position"][1],3)
         output.append(entry)
-    for c in planner.nodes[anchor].get("elevation_connections",[]):
+    for c in planner.flight_connections.get(anchor,[]):
         if any(e in planner.blocked for e in c["geometry_edges"]):
             continue
         end=c["to"];path=[p for e in c["geometry_edges"] for p in planner.edges[e]["path"]]
-        vertical=route_elevation_summary(planner.nodes,planner.edges,c["geometry_edges"],path)
+        vertical=route_elevation_summary(planner.nodes,planner.edges,c["geometry_edges"],path,flight_edges=planner.flight_edges)
         if not vertical:
             continue
         entry={"node":end,"direction":direction_to(point,forward,next((q for q in path if dist(point,q)>.27),path[-1])),
@@ -123,7 +123,7 @@ def environment(planner,anchor,point,forward,compact):
             relations.append(bracket)
     result={"node":anchor,"region":[planner.regions[r]["label"] for r in current["regions"]] or ["unknown"],
             "nearby":close,"map_visibility":visible,"doors":doors,"relations":relations[:4] if compact else relations}
-    connections=current.get("elevation_connections",[])
+    connections=planner.flight_connections.get(anchor,[])
     if connections:
         result["elevation_connections"]=[{k:c[k] for k in ("to","direction","height_change_m","kind")} for c in connections]
     if len(planner.floors)>1 or connections:
