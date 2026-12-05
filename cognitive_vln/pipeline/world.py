@@ -362,32 +362,53 @@ class World:
             center = None
             bounds = None
             median_range = None
+            median_near_range = None
+            range_details = {}
             if filter_range:
                 if not valid.any():
                     reject(item, "no_valid_depth", mask_pixels=len(u), valid_depth_pixels=0)
                     continue
-                # Habitat depth is optical-axis Z, not actual camera-to-point
-                # distance. Account for off-axis pixels using the calibrated ray.
-                # Measure the median BEFORE removing far pixels so a small near
-                # occluder cannot make a distant object appear in range.
+                # Habitat depth is optical-axis Z, not camera-to-point distance.
+                # Evaluate the calibrated 3-D ray length for every valid mask pixel.
+                # A large object may cross the 3 m boundary: keep its near surface
+                # instead of rejecting the whole mask because its overall median is far.
                 measured = int(valid.sum())
+                valid_indices = np.flatnonzero(valid)
                 ranges = values[valid] * np.sqrt(
                     1. + ((u[valid] - camera["cx"]) / camera["fx"])**2
                     + ((v[valid] - camera["cy"]) / camera["fy"])**2)
-                median_range = float(np.median(ranges))
-                details = {"median_range_m": median_range, "mask_pixels": len(u),
-                           "valid_depth_pixels": measured}
-                if median_range > limit:
-                    reject(item, "out_of_range", **details)
-                    continue
-                median = float(np.median(values[valid]))
                 near = ranges <= limit
-                valid[valid] = near
+                near_count = int(near.sum())
+                far_count = measured - near_count
+                median_range = float(np.median(ranges))
+                near_fraction = near_count / max(1, len(u))
+                range_details = {
+                    "median_range_m": median_range,
+                    "median_mask_range_m": median_range,
+                    "median_near_range_m": float(np.median(ranges[near])) if near_count else None,
+                    "near_range_pixels": near_count,
+                    "far_range_pixels": far_count,
+                    "near_range_fraction": near_fraction,
+                    "mask_pixels": len(u),
+                    "valid_depth_pixels": measured,
+                }
+                if near_count == 0:
+                    reject(item, "out_of_range", **range_details)
+                    continue
+
+                # Keep only in-range pixels for 3-D localization. The far part of
+                # the same segmented object remains visible to SAM but cannot pull
+                # the entity center or bounds outside the trusted mapping range.
+                valid[valid_indices] = near
+                median_near_range = float(np.median(ranges[near]))
+                median = float(np.median(values[valid]))
                 valid &= np.abs(values - median) < max(.25, .17 * median)
                 if (valid.sum() < self.object_policy["min_depth_pixels"]
                         or valid.sum() / max(1, len(u)) < self.object_policy["min_depth_fraction"]):
                     reject(item, "insufficient_near_depth_support",
-                           depth_supported_pixels=int(valid.sum()), **details)
+                           depth_supported_pixels=int(valid.sum()),
+                           depth_supported_fraction=float(valid.sum() / max(1, len(u))),
+                           **range_details)
                     continue
             if valid.sum() >= 3:
                 # For legacy/unrestricted calls retain the original depth logic.
@@ -408,12 +429,20 @@ class World:
             self.entity(cat, kind, frame, center, source, item["confidence"],
                         attributes={"polygon":polygon,"depth_supported_pixels":int(valid.sum()),"mask_pixels":len(u),
                                     "confidence":item["confidence"],"center_xyz":center,"bounds_xyz":bounds,
-                                    **({"median_range_m":median_range} if filter_range else {}),
+                                    **({"median_range_m":median_range,
+                                        "median_near_range_m":median_near_range,
+                                        "near_range_pixels":range_details.get("near_range_pixels", 0),
+                                        "far_range_pixels":range_details.get("far_range_pixels", 0),
+                                        "near_range_fraction":range_details.get("near_range_fraction", 0.),
+                                        "median_mask_range_m":range_details.get("median_mask_range_m")}
+                                       if filter_range else {}),
                                     **({} if self.legacy_fusion else {"camera_xyz":camera["position"],
                                         "raw_category":item.get("raw_category",cat)})},anchor=anchor)
             report["accepted_categories"].append(cat)
             if filter_range:
                 self.sam31_range_counts["accepted"] += 1
+                if range_details.get("far_range_pixels", 0) > 0:
+                    self.sam31_range_counts["accepted_partial_range"] += 1
         return report
 
     def mark_constriction(self, a, center, b, frame):
