@@ -562,7 +562,8 @@ class Planner:
         if self.policy=="map_only":
             self.possible_target_ids=map_only_policy.matched_target_ids(self.entities,instruction)
         self.update_target_scope(scope_distances)
-        objective_regions, objective_nodes = (map_only_policy.query_anchors(self,instruction)
+        objective_regions, objective_nodes = (map_only_policy.query_anchors(self,instruction,goals=goals,
+                                                                             distances=scope_distances,current=current)
                                               if self.policy=="map_only" else self.query_anchors())
         aligned = [goals[n][0] for n in objective_nodes if n in goals]
         aligned.extend(dist(p, self.nodes[n]["position"]) for n in objective_nodes

@@ -14,7 +14,7 @@ from ..v2.build import load_depth
 from ..v2.coverage import assert_connected_graph
 from ..v2.detector_images import DetectorImages
 from ..v2.geometry import Floor
-from ..v2.semantic import previous_base_anchors, LANDMARK_HIERARCHY_PROTOCOL
+from ..v2.semantic import previous_base_anchors, LANDMARK_HIERARCHY_PROTOCOL, SPARSE_DECISION_ANCHOR_POLICY
 from ..v2.object_vocabulary import detector_request, sam31_mapping_detections, prompt_vocabulary, VOCABULARY_REVISION, object_category, object_prompt_audit
 from ..pipeline.object_fusion import PROTOCOL, detector_status
 from ..pipeline.spatial_dedup import consolidate_spatial_entities, SAM31_SPATIAL_MERGE_M
@@ -57,7 +57,8 @@ def replace_objects(data, world, capture, *, reviewer=None):
                 layered=data["source"].get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL)
                 if preserve_base else set())
     # The replay caller sets object_label_source for the new fixed vocabulary
-    # before replacing the old entities. Only old object-only anchors may go.
+    # before replacing the old entities. An old dense anchor policy is migrated
+    # to the sparse policy; already-sparse structural anchors stay stable.
     entities = {k: e for k, e in old.items() if e.get("status") in REVIEWED}
     verified = list(entities.values())
     for eid, item in world.entities.items():
@@ -119,7 +120,8 @@ def replace_objects(data, world, capture, *, reviewer=None):
             "current_base_nodes": len(new_graph["base_nodes"]),
             "current_object_nodes": len(new_graph["object_nodes"]),
             "removed_previous_high_nodes": sorted(set(old_graph["nodes"]) - new_high),
-            "previous_base_provenance": "recorded" if "base_nodes" in old_graph else "legacy_inferred",
+            "previous_base_provenance": "sparse_recorded" if old_graph.get("anchor_policy")==SPARSE_DECISION_ANCHOR_POLICY else "dense_policy_reselected",
+            "anchor_policy": new_graph["anchor_policy"],
             "new_high_nodes": len(new_high),
         }
     data["semantic"]["relations"].update({k:r for k,r in visual_relations.items()

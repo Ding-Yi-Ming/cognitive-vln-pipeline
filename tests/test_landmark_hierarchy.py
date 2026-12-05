@@ -71,7 +71,7 @@ def test_sparse_anchors_and_unchanged_approaches():
         assert obj["targets"]==before["semantic"]["entities"][eid]["targets"]
         assert obj["coarse_anchor"] in high["nodes"]
         costs,_=graph_distances(geom["nodes"],geom["edges"],obj["coarse_anchor"])
-        assert min(costs[t["node"]] for t in obj["targets"])<=1.25
+        assert any(t["node"] in costs for t in obj["targets"])  # reachability, not high-layer spacing
     assert geom["edges"]==before["geometry"]["edges"]
 
 

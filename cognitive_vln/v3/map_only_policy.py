@@ -3,6 +3,9 @@ import json
 import re
 from math import isfinite
 
+from ..v2.geometry import edge_route, graph_distances
+from ..v2.semantic import SPARSE_DECISION_ANCHOR_POLICY
+
 from .map_only_retrieval import keywords
 from .semantic_atoms import GENERIC, REGION_NAMING_PROTOCOL
 from .evidence_trust import object_trust, semantic_hint
@@ -29,7 +32,50 @@ def matched_target_ids(entities, instruction):
             shares_concept(phrase," ".join([obj["name"],*obj.get("aliases",[])]))}
 
 
-def query_anchors(self, instruction):
+def sparse_local_waypoint(planner, obj, targets, proxy, goals, distances, current):
+    """After coarse travel, expose one existing low-level transit point.
+
+    The object is still outside local activation, so this is only a travel
+    hint, never an approach or STOP fact. Do not promote it to the high graph.
+    """
+    if (goals is None or distances is None or
+            getattr(planner,"data",{}).get("decision_graph",{}).get("anchor_policy")!=SPARSE_DECISION_ANCHOR_POLICY):
+        return proxy
+    reachable=[t["node"] for t in targets if t["node"] in goals]
+    if not reachable:
+        return proxy
+    target=min(reachable,key=lambda n:(goals[n][0],n))
+    distance,anchor,parents=goals[target]
+    # Only switch near the coarse proxy, in the destination region, or when
+    # already closer to the landing than the proxy (avoid walking backwards).
+    in_region=current in planner.nodes and obj.get("region") in planner.nodes[current].get("regions",[])
+    if not in_region and distances.get(proxy,float("inf"))>planner.local_object_activation_m:
+        from_proxy,_=graph_distances(planner.nodes,planner.edges,proxy,planner.blocked)
+        if target in from_proxy and distance>=from_proxy[target]:
+            return proxy
+    route=edge_route(planner.edges,parents,target)
+    travelled=distance-sum(planner.edges[e]["length_m"] for e in route)
+    candidates=[]
+    for eid in route:
+        edge=planner.edges[eid]
+        travelled+=edge["length_m"]
+        node=edge["to"]
+        if node in goals and node!=current and node!=target:
+            candidates.append((travelled,node))
+    # The furthest station within the normal local travel range advances
+    # toward the object. If there is no such station, reuse the first existing
+    # route station; a single checked edge may itself exceed that range.
+    local=[(cost,node) for cost,node in candidates if cost<=planner.local_object_activation_m]
+    if local:
+        return max(local)[1]
+    if candidates:
+        return candidates[0][1]
+    # Direct verified edge to the landing: expose only a transit hint until
+    # it actually enters local activation.
+    return target if route else proxy
+
+
+def query_anchors(self, instruction, *, goals=None, distances=None, current=None):
     """Find map facts referred to by the text for granularity and candidate coverage."""
     phrase = terminal_phrase(instruction)
     regions = {rid for rid, region in self.regions.items() if shares_concept(phrase, region["category"])}
@@ -52,7 +98,8 @@ def query_anchors(self, instruction):
             if active:
                 nodes.update(active)
             elif obj.get("coarse_anchor") in self.high:
-                proxy=obj["coarse_anchor"]
+                proxy=sparse_local_waypoint(self,obj,primary or obj["targets"],
+                                            obj["coarse_anchor"],goals,distances,current)
                 nodes.add(proxy)
                 hint={"object":obj["name"],"region":self.regions.get(obj["region"],{}).get("label","unknown"),
                       "meaning":"coarse travel waypoint toward object; not an object approach or arrival",
