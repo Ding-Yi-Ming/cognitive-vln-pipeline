@@ -121,8 +121,13 @@ tightly covering the visible unsafe surface: [{"category":"swimming_pool",
 "view":"front","polygon":[[0.23,0.45],[0.72,0.45],[0.78,0.90],[0.18,0.90]]}].
 Do not copy the example coordinates. Allowed categories: swimming_pool, water,
 drop_off, void, glass. Use actual current/survey view names. Do not enclose dry
-floor, openings or unseen areas. Program geometry and independent observations
-must support the boundary; no reliable measured structure means unknown.
+floor, openings or unseen areas. A distant or raised window, mirror, glazed
+surface behind an opening, or the foreground jamb of another doorway is NOT
+a floor-reaching glass barrier. Mark glass only if its visible lower edge
+and both sides belong to the SAME floor-reaching obstacle. Do not connect
+unrelated foreground and background depth returns or label a window as a
+glass door. Program geometry and independent observations must support the
+boundary; no reliable measured structure means unknown.
 If the controller already has a safe route, use it rather than reclassifying
 its boundary. Never deliberately collide or enter a hazard to verify it.
 DESTINATION NAVIGATION (all phases): navigation_targets lists exact sensor-confirmed,
@@ -226,7 +231,11 @@ a different offered safe action/approach that escapes the loop, or end honestly
 with the applicable unresolved/blocked result. Do not repeat the failed action
 from the same position, even using a different transient waypoint ID. Never
 claim STOP merely because motion is stuck. Geometry guards remain mandatory.
-The controller stops a phase if the loop persists after recovery.
+The controller stops a phase if the loop persists after recovery. Do not
+request repeated turns just to accumulate more semantic votes; changing
+hazard labels is not new measured geometry. Inspect an unresolved obstacle
+from a genuinely different safe location if offered, otherwise report
+unresolved. In-place inspection has a hard budget even if new pixels appear.
 
 GPT-DIRECTED EXPLORATION (local and global):
 You decide WHERE to explore and WHAT to inspect. The controller computes connected

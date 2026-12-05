@@ -15,7 +15,7 @@ import numpy as np
 from ..io import file_digest, relpath
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion
 
-VERSION="incremental_fusion_v1"
+VERSION="incremental_fusion_v2_glass_projection"
 NAME="fusion_checkpoint.json.gz"
 
 
