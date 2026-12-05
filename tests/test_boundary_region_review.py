@@ -158,7 +158,9 @@ class BoundaryReviewTests(unittest.TestCase):
             audit=self.run_fallback()
         self.assertEqual(audit["object_region_fallback"]["resolved_count"],0)
         self.assertEqual(audit["object_region_fallback"]["unbound_after"],2)
-        self.assertEqual(audit["total_requests"],2)
+        self.assertEqual(audit["total_requests"],3) # one invalid mandatory verdict retried
+        self.assertEqual(audit["object_region_fallback"]["mandatory_retry_ids"],["one"])
+        self.assertEqual(audit["mandatory_spatial_review"]["pending_region_ids"],["one","two"])
         bind_object_regions(self.data,[self.f],require_bound=True)
         self.assertEqual(set(self.data["semantic"]["entities"]),{"ordinary"})
         excluded=self.data["semantic_observation_audit"]["object_region_binding"]["excluded_entities"]
@@ -167,6 +169,80 @@ class BoundaryReviewTests(unittest.TestCase):
     def run_fallback(self):
         return review.run_targeted_review(self.data,self.root,self.cfg,self.root/"fallback","sam31",
                               image_paths={"f:front":self.image})
+
+    def test_mandatory_region_boundaries_exceed_fixed_call_cap(self):
+        self.cfg["region_boundary_review"]["batch_size"]=1
+        es={};groups={}
+        for i in range(5):
+            r=deepcopy(self.data["semantic"]["entities"]["one"])
+            if i==4:
+                r.update(category="desk",status="unconfirmed_detection",
+                         detector_evidence={"tier":"candidate"})
+            r.update(region=None,region_binding={"method":"ambiguous",
+                "review_candidates":[{"floor":self.f.id,"cell":[i,1]}]})
+            es[str(i)]=r
+            groups[f"g{i}"]={"floor":self.f.id,"cells":[[i,1]],
+                             "candidates":["bathroom","dining"]}
+        self.data["semantic"]["entities"]=es
+        self.data["semantic_observation_audit"]={"region_physical_footprints":{"boundary_groups":groups}}
+        shown_ids=[]
+        def render(data,ident,group,floor,picked,path):
+            return {"cells":group["cells"],"candidates":group["candidates"],"views":[{"ref":"f:front"}]}
+        def respond(prompt,context,images):
+            shown_ids.extend(context["boundaries"])
+            return {"boundary_updates":{gid:{"assignments":{},"evidence_refs":["f:front"]}
+                                        for gid in context["boundaries"]}}
+        with patch.object(boundary,"bind_object_regions"), patch.object(boundary,"_view_info",return_value=[True]), \
+                patch.object(boundary,"_render",side_effect=render), patch.object(boundary,"MappingTeacher") as teacher:
+            teacher.return_value.json_request.side_effect=respond
+            audit=boundary.run_region_boundary_review(self.data,self.root,self.cfg,self.root/"many",
+                                                        max_calls=1,ensure_core=True)
+        self.assertEqual(audit["mandatory_count"],4)
+        self.assertEqual(audit["mandatory_unreviewed_ids"],[])
+        self.assertEqual(audit["requests"],4)
+        self.assertEqual(audit["additional_calls_used"],3)
+        self.assertEqual(set(shown_ids),{"g0","g1","g2","g3"})
+
+    def test_mandatory_residual_ownership_exceeds_cap_and_keeps_evidence(self):
+        es=self.data["semantic"]["entities"]
+        sample=deepcopy(es["one"])
+        es.clear()
+        for i in range(5):
+            es[f"core{i}"]=deepcopy(sample)
+        es["weak"]=deepcopy(sample)
+        es["weak"].update(category="desk",status="unconfirmed_detection",
+                          detector_evidence={"tier":"candidate"})
+        bind_object_regions(self.data,[self.f])
+        self.assertEqual(sum(e["region"] is None for e in es.values()),6)
+        before={eid:deepcopy(e) for eid,e in es.items()}
+        calls=[]
+        class Teacher:
+            def __init__(self,mode,cfg,dest):
+                self.calls=0;self.cache_hits=0;self.limit=cfg["max_calls_total"]
+            def json_request(self,prompt,context,images):
+                self.calls+=1
+                assert self.calls<=self.limit
+                ids=list(context["entities"]);calls.append(ids)
+                if self.calls==1:
+                    ids=ids[1:] # first core ID must be retried
+                return {"region_updates":{eid:{"region_id":"bathroom","evidence_refs":["f:front"]}
+                                           for eid in ids}}
+            def accept_review(self,*args):pass
+            def reject_review(self,*args):pass
+        with patch.object(review,"MappingTeacher",Teacher):
+            a=review.run_residual_region_fallback(self.data,self.root,self.cfg,self.root/"many_objects",
+                    review.settings(self.cfg),lambda r:(self.image,"archived_rgb"),1,ensure_core=True)
+        self.assertEqual(a["mandatory_count"],5)
+        self.assertEqual(a["mandatory_unreviewed_ids"],[])
+        self.assertEqual(a["mandatory_pending_ids"],[])
+        self.assertEqual(a["requests"],3)
+        self.assertEqual(a["additional_calls_used"],2)
+        self.assertNotIn("weak",{k for batch in calls for k in batch})
+        self.assertEqual(len(a["mandatory_retry_ids"]),1)
+        for eid,e in es.items():
+            self.assertEqual(e["position"],before[eid]["position"])
+            self.assertEqual(e["category"],before[eid]["category"])
+            self.assertEqual(e["region"],None if eid=="weak" else "bathroom")
 
     def test_fallback_invalidates_on_movement_and_grid_owner_wins(self):
         from cognitive_vln.v3.object_regions import record_region_fallback

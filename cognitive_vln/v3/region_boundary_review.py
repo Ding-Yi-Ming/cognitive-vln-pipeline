@@ -18,7 +18,7 @@ from ..v2.teacher_mapping import MappingTeacher
 from .object_regions import bind_object_regions
 from .region_footprints import BOUNDARY_PROTOCOL, validated_ownership
 from .review_cache import review_settings
-from .mapping_review_priority import low_value_weak, review_priority
+from .mapping_review_priority import low_value_weak, review_priority, trusted_core_spatial, SpatialReviewQueue
 
 DEFAULTS = {"max_calls": 3, "batch_size": 6, "views_per_boundary": 4}
 PROMPT = """Resolve the physical room boundary on the measured floor grid, NOT
@@ -206,19 +206,22 @@ def _validate(row, shown):
     return {"assignments":cells,"evidence_refs":sorted(set(refs))}
 
 
-def run_region_boundary_review(data, capture, config, dest, *, image_paths=None, max_calls=3):
+def run_region_boundary_review(data, capture, config, dest, *, image_paths=None, max_calls=3, ensure_core=False):
     """Review connected ambiguous cells, then rebind every entity in one pass."""
     dest=Path(dest);dest.mkdir(parents=True,exist_ok=True)
     cfg={**DEFAULTS,**config.get("region_boundary_review",{})}
     if any(type(v) is not int or v<=0 for v in cfg.values()):
         raise ValueError("region_boundary_review options must be positive integers")
-    limit=min(max_calls,cfg["max_calls"])
+    base=min(max_calls,cfg["max_calls"])
+    queue=SpatialReviewQueue([],[],base,cfg["batch_size"])
+    reviewed=set()
     audit={"protocol":BOUNDARY_PROTOCOL,"status":"not_needed","requests":0,"api_attempts":0,
            "cache_hits":0,"eligible_boundaries":0,"affected_boundaries":0,"selected_boundaries":0,
            "pending_boundary_cells":0,"unrepresented_boundaries":[],
            "resolved_cells":0,"affected_entities_before":0,"affected_entities_after":0,
            "updates":{},"errors":[],"selected":[]}
     def finish():
+        audit.update(queue.metrics(reviewed,audit["selected"],audit["requests"],audit["api_attempts"]))
         data["source"]["region_boundary_review"]={k:v for k,v in audit.items() if k not in {"updates","selected","errors"}}
         write_json(dest/"audit.json",audit)
         return audit
@@ -260,6 +263,10 @@ def run_region_boundary_review(data, capture, config, dest, *, image_paths=None,
                                  -len(affected[k]),-len(groups[k]["cells"]),k))
     audit["deferred_low_value_entities"]=sorted(deferred)
     audit["deferred_unused_boundaries"]=sorted(k for k,g in groups.items() if g["cells"] and k not in ordered)
+    required={ident for ident in ordered if ensure_core and
+              any(trusted_core_spatial(entities[eid]) for eid in affected[ident])}
+    queue=SpatialReviewQueue(ordered,required,base,cfg["batch_size"])
+    limit=queue.limit
     audit["eligible_boundaries"]=len(ordered)
     audit["affected_boundaries"]=len(affected)
     audit["pending_boundary_cells"]=sum(len(g["cells"]) for g in groups.values())
@@ -271,8 +278,10 @@ def run_region_boundary_review(data, capture, config, dest, *, image_paths=None,
     teacher=None
     for number in range(1,limit+1):
         shown={};images=[]
-        while ordered and len(shown)<cfg["batch_size"]:
-            ident=ordered.pop(0);group=groups[ident];floor=by_floor[group["floor"]]
+        while len(shown)<cfg["batch_size"]:
+            ident=queue.pop(number)
+            if ident is None:break
+            group=groups[ident];floor=by_floor[group["floor"]]
             picked=_view_info(data,group,floor,capture,image_paths,cfg["views_per_boundary"],refs[ident])
             if not picked:
                 audit["unrepresented_boundaries"].append(ident)
@@ -292,7 +301,9 @@ def run_region_boundary_review(data, capture, config, dest, *, image_paths=None,
                 audit["status"]="unavailable";audit["errors"].append(str(error))
                 return finish()
         context={"scene":data["source"].get("scene"),"phase":"region_boundary_review","boundaries":shown}
-        audit["selected"].extend(shown);audit["selected_boundaries"]+=len(shown)
+        if any(ident in queue.retried for ident in shown):
+            context["mandatory_retry"]=True
+        audit["selected"].extend(shown);audit["selected_boundaries"]=len(set(audit["selected"]))
         write_json(dest/f"request-{number:02d}.json",context)
         try:
             audit["requests"]+=1
@@ -311,6 +322,8 @@ def run_region_boundary_review(data, capture, config, dest, *, image_paths=None,
                 audit["errors"].append(errors);teacher.reject_review(PROMPT,context,images)
             else:
                 teacher.accept_review(PROMPT,context,images,response)
+            reviewed.update(valid)
+            queue.retry(set(shown)-set(valid))
             for ident,record in valid.items():
                 if not any(record["assignments"].values()):
                     continue
@@ -323,7 +336,7 @@ def run_region_boundary_review(data, capture, config, dest, *, image_paths=None,
                 audit["updates"][ident]=record
                 audit["resolved_cells"]+=sum(map(len,record["assignments"].values()))
         except (TeacherError,OSError,ValueError,TypeError,KeyError,IndexError) as error:
-            audit["errors"].append(str(error))
+            audit["errors"].append(str(error));queue.retry(shown)
     if teacher is not None:
         audit["api_attempts"]=teacher.calls if isinstance(teacher.calls,int) else 0
         audit["cache_hits"]=teacher.cache_hits if isinstance(teacher.cache_hits,int) else 0
@@ -335,4 +348,3 @@ def run_region_boundary_review(data, capture, config, dest, *, image_paths=None,
     audit["status"]=("partial" if audit["errors"] or audit["affected_entities_after"] or
                      audit["pending_boundary_cells"] else "completed")
     return finish()
-

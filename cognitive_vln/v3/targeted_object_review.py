@@ -14,7 +14,7 @@ from ..v2.landmark_tiers import (CORE_OBJECTS, SAM_CORE_RISK_OBJECTS,
 from .region_boundary_review import run_region_boundary_review
 from .object_regions import region_fallback_choices, record_region_fallback, FALLBACK_PROTOCOL
 from .evidence_trust import object_trust
-from .mapping_review_priority import low_value_weak, review_priority
+from .mapping_review_priority import low_value_weak, review_priority, trusted_core_spatial, SpatialReviewQueue
 from ..v2.teacher_mapping import MappingTeacher
 from .review_cache import review_settings
 from .large_instance_review import run_large_instance_review
@@ -22,7 +22,7 @@ from .portal_review import run_portal_review
 from .object_regions import bind_object_regions
 from ..v2.geometry import Floor
 
-PROTOCOL = "targeted_detector_object_verification_v10"
+PROTOCOL = "targeted_detector_object_verification_v11"
 REVIEWED = {"confirmed", "corrected", "gpt_observed"}
 # Keep the historical ordinary risk ordering; mandatory high-layer verification
 # has its own auditable list and queue.
@@ -36,7 +36,7 @@ RISK_CATEGORIES = {
               "thermostat", "cat tree"),
 }
 DEFAULTS = {"max_calls": 12, "batch_size": 12, "views_per_entity": 2,
-            "navigation_focused": True, "label_calls": 3, "boundary_calls": 2,
+            "navigation_focused": True, "mandatory_spatial_review": True, "label_calls": 3, "boundary_calls": 2,
             "ownership_calls": 2, "portal_calls": 1, "instance_calls": 4,
             "min_candidate_confidence": .50, "crop_resolution": 512, "context_resolution": 320}
 PROMPT = """Verify only the existing detector proposals shown in the annotated
@@ -90,6 +90,8 @@ def settings(config):
             raise ValueError(f"targeted_object_review.{key} must be a positive integer")
     if type(defaults["navigation_focused"]) is not bool:
         raise ValueError("targeted_object_review.navigation_focused must be boolean")
+    if type(defaults["mandatory_spatial_review"]) is not bool:
+        raise ValueError("targeted_object_review.mandatory_spatial_review must be boolean")
     for key in ("label_calls", "boundary_calls", "ownership_calls", "portal_calls", "instance_calls"):
         if type(defaults[key]) is not int or defaults[key] < 0:
             raise ValueError(f"targeted_object_review.{key} must be a nonnegative integer")
@@ -473,7 +475,7 @@ def validate_region_fallback(response, presented):
     return valid,errors
 
 
-def run_residual_region_fallback(data,capture,config,dest,cfg,image_for,max_calls):
+def run_residual_region_fallback(data,capture,config,dest,cfg,image_for,max_calls,*,ensure_core=False):
     """Only after shared boundary review, resolve individual remaining objects."""
     dest=Path(dest);dest.mkdir(parents=True,exist_ok=True)
     entities=data["semantic"]["entities"]
@@ -484,6 +486,8 @@ def run_residual_region_fallback(data,capture,config,dest,cfg,image_for,max_call
               and not (entities[eid].get("detector_evidence") or {}).get("tier")=="reliable"}
     candidates=sorted(supported-deferred,key=lambda eid:(review_priority(entities[eid]),
                         -(entities[eid].get("confidence") or 0.),eid))
+    required={eid for eid in unresolved if ensure_core and trusted_core_spatial(entities[eid])}
+    queue=SpatialReviewQueue(candidates,required,max_calls,cfg["batch_size"])
     audit={"protocol":FALLBACK_PROTOCOL,"status":"not_needed",
            "eligible":len(candidates),"eligible_ids":candidates,"unbound_before":len(unresolved),
            "unsupported_ids":sorted(unresolved-supported), "deferred_low_value_ids":sorted(deferred),
@@ -491,6 +495,11 @@ def run_residual_region_fallback(data,capture,config,dest,cfg,image_for,max_call
            "requests":0,"api_attempts":0,"cache_hits":0,
            "presented_refs":[],"image_manifest":[],"native_image_refs":[],"max_calls":max_calls}
     def finish():
+        audit["selected"]=list(dict.fromkeys(audit["selected"]))
+        audit["not_presented"]=sorted(set(audit["not_presented"])-set(audit["selected"]))
+        audit.update(queue.metrics(audit["updates"],audit["selected"],audit["requests"],audit["api_attempts"]))
+        audit["mandatory_unsupported_ids"]=sorted(required-supported)
+        audit["mandatory_pending_ids"]=sorted(eid for eid in required if entities[eid].get("region") is None)
         audit["selected_count"]=len(audit["selected"])
         audit["resolved_count"]=len(audit["resolved"])
         audit["pending_ids"]=sorted(eid for eid in unresolved if entities[eid].get("region") is None)
@@ -501,27 +510,28 @@ def run_residual_region_fallback(data,capture,config,dest,cfg,image_for,max_call
             audit["status"]=("not_needed" if not unresolved else
                              "completed" if not audit["pending_ids"] else
                              "budget_limited" if len(audit["selected"])<len(candidates) and
-                             audit["requests"]>=max_calls else "partial")
+                             audit["requests"]>=queue.limit else "partial")
         write_json(dest/"audit.json",audit)
         return audit
-    if not candidates or not max_calls:
+    if not candidates or not queue.limit:
         return finish()
     try:
         teacher=MappingTeacher("gpt",{**review_settings(config["review"],capture),
-            "max_calls_total":max_calls,"max_output_tokens":min(config["review"]["max_output_tokens"],4096),
+            "max_calls_total":queue.limit,"max_output_tokens":min(config["review"]["max_output_tokens"],4096),
             "image_detail":"high"},dest)
     except TeacherError as error:
         audit["status"]="unavailable";audit["errors"].append(str(error))
         return finish()
-    queue=deque(candidates)
-    for number in range(1,max_calls+1):
+    for number in range(1,queue.limit+1):
         shown,images={},[]
         scanned=0
-        while queue and len(shown)<cfg["batch_size"]:
-            batch=[queue.popleft() for _ in range(min(len(queue),cfg["batch_size"]-len(shown)))]
+        while len(shown)<cfg["batch_size"]:
+            eid=queue.pop(number)
+            if eid is None:break
+            batch=[eid]
             rows,files=render_batch(batch,entities,image_for,dest,number,cfg["views_per_entity"],
                 cfg["context_resolution"],cfg["crop_resolution"],cfg["min_candidate_confidence"],
-                start_index=scanned,region_context=data)
+                start_index=scanned,region_context=data,backfill_missing_views=eid in queue.required)
             scanned+=len(batch)
             audit["not_presented"].extend(eid for eid in batch if eid not in rows)
             shown.update(rows);images.extend(files)
@@ -533,6 +543,8 @@ def run_residual_region_fallback(data,capture,config,dest,cfg,image_for,max_call
             for o in row["observations"] if o["image_source"]=="native_detector_rgb")
         audit["image_manifest"].extend(str(p) for p in images)
         context={"scene":data["source"]["scene"],"phase":"object_region_fallback","entities":shown}
+        if any(eid in queue.retried for eid in shown):
+            context["mandatory_retry"]=True
         write_json(dest/f"request-{number:02d}.json",context)
         try:
             audit["requests"]+=1
@@ -544,13 +556,19 @@ def run_residual_region_fallback(data,capture,config,dest,cfg,image_for,max_call
                 teacher.reject_review(REGION_FALLBACK_PROMPT,context,images)
             else:
                 teacher.accept_review(REGION_FALLBACK_PROMPT,context,images,response)
+            queue.retry(set(shown)-set(updates))
             for eid,update in updates.items():
-                audit["updates"][eid]=update
                 if update["region_id"] is not None:
-                    record_region_fallback(entities[eid],update)
+                    try:
+                        record_region_fallback(entities[eid],update)
+                    except ValueError as error:
+                        audit["errors"].append({eid:str(error)})
+                        queue.retry([eid])
+                        continue
                     audit["resolved"].append(eid)
+                audit["updates"][eid]=update
         except (TeacherError,OSError,ValueError,TypeError,KeyError,IndexError) as error:
-            audit["errors"].append(str(error))
+            audit["errors"].append(str(error));queue.retry(shown)
     audit["api_attempts"]=teacher.calls if isinstance(teacher.calls,int) else 0
     audit["cache_hits"]=teacher.cache_hits if isinstance(teacher.cache_hits,int) else 0
     return finish()
@@ -595,17 +613,21 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
     instance_apply = apply_updates if apply_instance_updates is None else apply_instance_updates
     instance = run_large_instance_review(data,capture,config,dest/"large_instances",image_for,
         max_calls=phase_cap("instance_calls",total-cat-portal-fallback_min-boundary_min),
-        apply_updates=instance_apply) if backend=="sam31" else {}
+        apply_updates=instance_apply,ensure_core=cfg["mandatory_spatial_review"]) if backend=="sam31" else {}
     if instance_apply and instance.get("merged") and data.get("floor_maps"):
         bind_object_regions(data,[Floor.load(f) for f in data["floor_maps"]])
     def spent(stage):
-        return max(stage.get("requests",0),stage.get("api_attempts",0))
+        # Mandatory spatial overflow is independent; never consume later
+        # ordinary/portal reserves just because an important queue was large.
+        return stage.get("ordinary_budget_used",max(stage.get("requests",0),stage.get("api_attempts",0)))
     remaining=max(0,total-spent(instance))
     boundary = run_region_boundary_review(data,capture,config,dest/"region_boundaries",
-        image_paths=image_paths,max_calls=phase_cap("boundary_calls",max(0,remaining-cat-portal-fallback_min))) if backend=="sam31" else {}
+        image_paths=image_paths,max_calls=phase_cap("boundary_calls",max(0,remaining-cat-portal-fallback_min)),
+        ensure_core=cfg["mandatory_spatial_review"]) if backend=="sam31" else {}
     remaining=max(0,remaining-spent(boundary))
     fallback=run_residual_region_fallback(data,capture,config,dest/"object_region_fallback",
-        cfg,image_for,phase_cap("ownership_calls",max(0,remaining-cat-portal))) if backend=="sam31" else {}
+        cfg,image_for,phase_cap("ownership_calls",max(0,remaining-cat-portal)),
+        ensure_core=cfg["mandatory_spatial_review"]) if backend=="sam31" else {}
     remaining=max(0,remaining-spent(fallback))
     structural=run_portal_review(data,capture,config,dest/"structural_portals",
         image_paths=image_paths,max_calls=min(portal,max(0,remaining-cat))) if backend=="sam31" else {}
@@ -646,7 +668,15 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
                 "required_by_category":dict(Counter(entities[eid]["category"] for eid in mandatory)),
                 "planned_batches":mandatory_batches,"max_calls":mandatory_batches*2,
                 "requests":0,"api_attempts":0,"cache_hits":0,"status":"not_needed"},
-             "effective_shared_max_calls":cfg["max_calls"]+mandatory_batches*2,
+             "effective_shared_max_calls":cfg["max_calls"]+mandatory_batches*2+
+                sum(max(0,s.get("effective_max_calls",0)-s.get("ordinary_max_calls",0))
+                    for s in (instance,boundary,fallback)),
+             "mandatory_spatial_review":{
+                "enabled":backend=="sam31" and cfg["mandatory_spatial_review"],
+                "additional_calls_used":sum(s.get("additional_calls_used",0) for s in (instance,boundary,fallback)),
+                "pending_instance_ids":instance.get("mandatory_pending_entities",[]),
+                "pending_region_ids":fallback.get("mandatory_pending_ids",[]),
+                "unsupported_region_ids":fallback.get("mandatory_unsupported_ids",[])},
              "conflict_eligible": sum("credible_label_conflict" in r for r in reasons.values())}
     def finish():
         updated = audit["updates"]
@@ -694,6 +724,14 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
             data["source"]["large_instance_review"]=summary
             audit["presented_refs"]=sorted(set(audit["presented_refs"])|set(instance["presented_refs"]))
             audit["image_manifest"].extend(instance["image_manifest"])
+        spatial=audit["mandatory_spatial_review"]
+        remaining_ids=set(entities)-{eid for eid,r in updated.items() if r["status"]=="rejected"}
+        spatial["pending_instance_ids"]=[eid for eid in spatial["pending_instance_ids"]
+                                         if eid in remaining_ids]
+        spatial["pending_region_ids"]=[eid for eid in spatial["pending_region_ids"]
+                                       if eid in remaining_ids]
+        spatial["status"]=("disabled" if not spatial["enabled"] else
+                           "partial" if spatial["pending_instance_ids"] or spatial["pending_region_ids"] else "completed")
         write_json(dest/"audit.json", audit)
         return audit
     def review_stage(ids, max_calls, root, *, required=False):

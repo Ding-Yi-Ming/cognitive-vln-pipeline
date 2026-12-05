@@ -9,7 +9,7 @@ from .evidence_trust import object_trust
 from .semantic_atoms import GENERIC, ROOM_SYNONYMS
 
 
-ORDERED_RETRIEVAL_PROTOCOL = "ordered_instruction_mentions_reachable_v2"
+ORDERED_RETRIEVAL_PROTOCOL = "ordered_instruction_mentions_reachable_region_soft_v3"
 
 
 def words(text):
@@ -107,12 +107,30 @@ def instruction_mentions(instruction, entities, regions=None, groups=None):
                 for a in range(i,end):
                     for b in range(a+1,end+1):
                         rs.update(region_labels.get(tokens[a:b],()))
+                        gs.update(group_labels.get(tokens[a:b],()))
             mentions.append({"text":text,"word_index":i,"regions":sorted(rs),"groups":sorted(gs),
                              "objects":sorted(exact or family),"object_match":"exact" if exact else "family_hint" if family else None})
             i=end
             break
         else:
             i+=1
+    # A direct compound ("bathroom sink") or a short locative phrase
+    # ("sink in the bathroom") is a preference, never an instance filter.
+    # Do not infer ownership across navigation verbs, e.g. "pass the sink
+    # and enter the bathroom".
+    for i,m in enumerate(mentions):
+        if not m["objects"]:
+            continue
+        hints=set(m["regions"])|{r for gid in m["groups"] for r in groups[gid]["leaf_regions"]}
+        if i+1<len(mentions):
+            nxt=mentions[i+1]
+            end=m["word_index"]+len(words(m["text"]))
+            gap=tokens[end:nxt["word_index"]]
+            if gap and gap[0] in {"in","inside","within"} and all(t in {"the","a","an","of"} for t in gap[1:]):
+                hints.update(nxt["regions"])
+                hints.update(r for gid in nxt["groups"] for r in groups[gid]["leaf_regions"])
+        if hints:
+            m["preferred_regions"]=sorted(hints)
     return mentions
 
 

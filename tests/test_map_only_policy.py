@@ -135,6 +135,67 @@ class MapOnlyTests(unittest.TestCase):
         self.assertEqual([m["text"] for m in planner.target_retrieval["mentions"]],["bar stools"])
         self.assertEqual(query_anchors(planner,"Pass the table. Wait here.")[1],{"table"})
 
+    def test_region_qualifier_soft_rank_never_discards_other_instances(self):
+        regions={"bath":{"category":"bathroom","anchors":["bath_anchor"]},
+                 "kitchen":{"category":"kitchen","anchors":["kitchen_anchor"]}}
+        es={eid:{"name":"sink","category":"sink","region":region,"targets":[{"node":eid}]}
+            for eid,region in [("bath_sink","bath"),("kitchen_sink","kitchen"),("unknown_sink",None)]}
+        planner=SimpleNamespace(regions=regions,entities=es)
+        distances={"kitchen_sink":1.,"bath_sink":2.,"unknown_sink":3.,"bath_anchor":4.,"kitchen_anchor":5.}
+        goals={n:(d,None,{}) for n,d in distances.items()}
+        _,plain=query_anchors(planner,"Walk to the sink",goals=goals,distances=distances)
+        self.assertEqual(planner.objective_node_priority[0],"kitchen_sink")
+        for instruction in ("Walk to the bathroom sink","Walk to the sink in the bathroom"):
+            with self.subTest(instruction=instruction):
+                _,qualified=query_anchors(planner,instruction,goals=goals,distances=distances)
+                self.assertTrue(plain<=qualified)
+                self.assertEqual(planner.objective_node_priority[0],"bath_sink")
+                self.assertEqual(planner.region_hint_preferred,["bath_sink"])
+                self.assertEqual(planner.region_hint_alternatives,["kitchen_sink","unknown_sink"])
+                self.assertEqual(planner.target_retrieval["mentions"][0]["preferred_regions"],["bath"])
+        # A separate navigation clause is not a room qualifier.
+        query_anchors(planner,"Pass the sink and enter the bathroom",goals=goals,distances=distances)
+        self.assertEqual(planner.region_hint_preferred,[])
+        self.assertEqual(planner.region_hint_alternatives,[])
+        # Even if the mapped bathroom association is wrong, every same-category
+        # reachable instance remains available and no artificial distance is used.
+        es["bath_sink"]["region"]="kitchen"
+        query_anchors(planner,"Walk to the bathroom sink",goals=goals,distances=distances)
+        self.assertTrue(plain<=planner.pending_objective_nodes)
+        self.assertEqual(planner.region_hint_preferred,[])
+        self.assertEqual(planner.target_retrieval["mentions"][0]["ranked_distance_m"],[1.,2.,3.,4.])
+
+    def test_region_hint_both_sides_in_executable_candidate_groups(self):
+        from cognitive_vln.v2.geometry import graph_distances
+        data=minimal_map();nodes=data["geometry"]["nodes"];edges=data["geometry"]["edges"]
+        for i,n in enumerate(("a","kitchen_sink","bath_sink","unknown_sink")):
+            nodes[n]={"position":[float(i),0.,0.],"floor":0,"roles":[],"regions":[],
+                      "entities":[],"adjacent":[]}
+        for x,y in zip(nodes,list(nodes)[1:]):
+            for a,b in ((x,y),(y,x)):
+                eid=f"{a}>{b}"
+                edges[eid]={"from":a,"to":b,"path":[nodes[a]["position"],nodes[b]["position"]],"length_m":1.}
+                nodes[a]["adjacent"].append(eid)
+        data["decision_graph"]["nodes"]=list(nodes)
+        data["semantic"]["regions"]={
+            "bath":{"category":"bathroom","anchors":["bath_sink"]},
+            "kitchen":{"category":"kitchen","anchors":["kitchen_sink"]}}
+        data["semantic"]["entities"]={n:{"name":"sink","category":"sink","region":r,
+                "threshold":None,"status":"confirmed","targets":[{"node":n,"kind":"near_landmark"}]}
+                for n,r in [("bath_sink","bath"),("kitchen_sink","kitchen"),("unknown_sink",None)]}
+        planner=navigation.Planner(data,[],{"evidence":{"allow_local_candidates":False}},policy="map_only")
+        costs,parents=graph_distances(nodes,edges,"a")
+        goals={n:(d,"a",parents) for n,d in costs.items() if d>=.6}
+        _,objectives=query_anchors(planner,"Walk to the bathroom sink.",goals=goals,distances=costs,current="a")
+        with patch.object(planner,"steerable",return_value=True):
+            proposals,groups=planner.mapped_routes(nodes["a"]["position"],np.array([1.,0.,0.]),
+                                                        None,"a",goals,objectives,"topology")
+        self.assertEqual(set(proposals),{"bath_sink","kitchen_sink","unknown_sink"})
+        self.assertEqual([r["node"] for r in groups[3]],["bath_sink"])
+        self.assertEqual([r["node"] for r in groups[4]],["kitchen_sink","unknown_sink"])
+        self.assertEqual(set(r["node"] for r in groups[2]),set(proposals))
+        self.assertEqual(set(r["node"] for r in groups[1]),set(proposals))
+
     def test_ordered_retrieval_preserves_topology_candidate_group(self):
         from cognitive_vln.v2.geometry import graph_distances
         data=minimal_map(); nodes=data["geometry"]["nodes"]; edges=data["geometry"]["edges"]
@@ -242,7 +303,7 @@ class MapOnlyTests(unittest.TestCase):
 
     def test_protocol_distinguishes_modes(self):
         simple, extended = policy_protocol("map_only"), policy_protocol("extended")
-        self.assertEqual(simple["semantic_retrieval"],"ordered_instruction_mentions_reachable_v2")
+        self.assertEqual(simple["semantic_retrieval"],"ordered_instruction_mentions_reachable_region_soft_v3")
         self.assertFalse(simple["scan_action"])
         self.assertTrue(extended["scan_action"])
         self.assertEqual(simple["visual_decision"], "current_rgb_only")

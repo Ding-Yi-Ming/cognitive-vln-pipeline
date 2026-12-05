@@ -77,6 +77,7 @@ def query_anchors(self, instruction, *, goals=None, distances=None, current=None
     groups=getattr(self,"data",{}).get("semantic",{}).get("region_groups",{})
     self.coarse_object_hints={}
     regions=set(); nodes=set(); ordered=[]; pending=set(); audit=[]
+    alternate_rows=[]; preferred_rows=[]
     def cost(n):
         if distances is not None:
             return distances.get(n,float("inf"))
@@ -85,8 +86,13 @@ def query_anchors(self, instruction, *, goals=None, distances=None, current=None
         return distances is None or n in distances
     for index,m in enumerate(mentions):
         per_node={}
-        def add(n,d):
-            if reachable(n): per_node[n]=min(d,per_node.get(n,float("inf")))
+        preferences=set(m.get("preferred_regions",[]))
+        preferred_nodes=set(); other_object_nodes=set()
+        def add(n,d,object_region=None,*,is_object=False):
+            if reachable(n):
+                per_node[n]=min(d,per_node.get(n,float("inf")))
+                if is_object and preferences:
+                    (preferred_nodes if object_region in preferences else other_object_nodes).add(n)
         explicit=set(m["regions"])
         for gid in m["groups"]:
             explicit.update(groups[gid]["leaf_regions"])
@@ -105,21 +111,33 @@ def query_anchors(self, instruction, *, goals=None, distances=None, current=None
                 targets=primary or targets
                 active={t["node"] for t in targets if any(ident==eid for ident,_ in self.decision_targets.get(t["node"],[]))}
                 if active:
-                    for n in active: add(n,cost(n))
+                    for n in active: add(n,cost(n),obj.get("region"),is_object=True)
                 elif obj.get("coarse_anchor") in self.high:
                     proxy=sparse_local_waypoint(self,obj,targets,obj["coarse_anchor"],goals,distances,current)
                     # Rank the object by travel to its landing, not just the
                     # proximity of its coarse proxy, which may be far from it.
                     if distances is not None and not any(reachable(t["node"]) for t in targets): continue
                     if not reachable(proxy): continue
-                    add(proxy,min((cost(t["node"]) for t in targets),default=cost(proxy)))
+                    add(proxy,min((cost(t["node"]) for t in targets),default=cost(proxy)),
+                        obj.get("region"),is_object=True)
                     hint={"object":obj["name"],"region":self.regions.get(obj.get("region"),{}).get("label","unknown"),
                           "meaning":"coarse travel waypoint toward object; not an object approach or arrival",**semantic_hint(obj)}
                     if hint not in self.coarse_object_hints.setdefault(proxy,[]):
                         self.coarse_object_hints[proxy].append(hint)
             else:
-                for t in targets: add(t["node"],cost(t["node"]))
+                for t in targets: add(t["node"],cost(t["node"]),obj.get("region"),is_object=True)
         ranked=sorted(per_node,key=lambda n:(per_node[n],cost(n),n))
+        # Move a region-consistent object forward by at most one distance
+        # rank. Preserve all distances, all candidates and topology anchors.
+        # An erroneous room assignment cannot veto a real object.
+        fallback_nodes=other_object_nodes-preferred_nodes
+        if preferred_nodes and fallback_nodes:
+            raw_rank={n:i for i,n in enumerate(ranked)}
+            ranked.sort(key=lambda n:(raw_rank[n]-(n in preferred_nodes),n not in preferred_nodes,raw_rank[n]))
+            alternatives=[n for n in ranked if n in fallback_nodes and (goals is None or n in goals)]
+            alternate_rows.extend((index in encountered,k,index,per_node[n],n) for k,n in enumerate(alternatives))
+            favored=[n for n in ranked if n in preferred_nodes and (goals is None or n in goals)]
+            preferred_rows.extend((index in encountered,k,index,per_node[n],n) for k,n in enumerate(favored))
         nodes.update(ranked)
         if index not in encountered: pending.update(ranked)
         # Skip stations that cannot be offered as a move (e.g. current node)
@@ -127,7 +145,9 @@ def query_anchors(self, instruction, *, goals=None, distances=None, current=None
         offerable=[n for n in ranked if goals is None or n in goals]
         ordered.extend((index in encountered,k,index,per_node[n],n) for k,n in enumerate(offerable))
         audit.append({**m,"encountered_on_route":index in encountered,"ranked_nodes":ranked,
-                      "ranked_distance_m":[round(per_node[n],3) if isfinite(per_node[n]) else None for n in ranked]})
+                      "ranked_distance_m":[round(per_node[n],3) if isfinite(per_node[n]) else None for n in ranked],
+                      **({"region_consistent_nodes":[n for n in ranked if n in preferred_nodes],
+                          "other_region_object_nodes":[n for n in ranked if n in fallback_nodes]} if preferences else {})})
     # Allocate a round to each mention before spending slots on repeated
     # instances. Within a round combine text order and reachable-distance
     # ranks (equal ordinal weight, no scene-specific metre thresholds).
@@ -144,8 +164,12 @@ def query_anchors(self, instruction, *, goals=None, distances=None, current=None
     # separate breadth slot for the last mapped mention, not a last-clause
     # filter: this is an alternative, never a prescribed final action.
     self.late_mention_nodes=next((row["ranked_nodes"] for row in reversed(audit) if row["ranked_nodes"]),[]) if len(audit)>1 else []
+    self.region_hint_preferred=list(dict.fromkeys(row[-1] for row in sorted(preferred_rows)))
+    self.region_hint_alternatives=list(dict.fromkeys(row[-1] for row in sorted(alternate_rows)))
     self.target_retrieval={"mentions":audit,"ordered_candidate_nodes":self.objective_node_priority,
-                           "later_mention_alternatives":self.late_mention_nodes}
+                           "later_mention_alternatives":self.late_mention_nodes,
+                           "region_hint_preferred":self.region_hint_preferred,
+                           "region_hint_alternatives":self.region_hint_alternatives}
     return regions,nodes
 
 
@@ -169,5 +193,3 @@ def rank(worker, payload, options, image):
         raise ValueError("invalid Qwen response")
     selected = max(ids, key=logits.__getitem__)
     return selected, {"mode": "qwen_logits", "input": request, "rule": "raw_logit_argmax", **out}
-
-

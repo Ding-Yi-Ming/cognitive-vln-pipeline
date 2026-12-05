@@ -167,6 +167,7 @@
   "targeted_object_review": {
     "max_calls": 12,
     "navigation_focused": true,
+    "mandatory_spatial_review": true,
     "instance_calls": 4,
     "label_calls": 3,
     "boundary_calls": 2,
@@ -200,4 +201,3 @@
     "instance_merge_m": 0.15
   }
 }
-

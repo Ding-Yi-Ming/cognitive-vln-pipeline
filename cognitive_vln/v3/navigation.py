@@ -600,8 +600,12 @@ class Planner:
             if candidates: vertical_groups.append(candidates)
         if self.policy=="map_only":
             late=[n for n in getattr(self,"late_mention_nodes",[]) if n in proposals]
+            preferred=[n for n in getattr(self,"region_hint_preferred",[]) if n in proposals]
+            alternatives=[n for n in getattr(self,"region_hint_alternatives",[]) if n in proposals]
             group_nodes = [list(dict.fromkeys(gateways.values())), topology, matched, *vertical_groups,
-                           *([late] if late else []), landmarks, fine, list(proposals)]
+                           *([preferred] if preferred else []), *([alternatives] if alternatives else []),
+                           *([late] if late else []),
+                           landmarks, fine, list(proposals)]
         else:
             group_nodes = [matched,*vertical_groups, list(dict.fromkeys(gateways.values())), topology, landmarks, fine, list(proposals)]
         return proposals, [[proposals[n] for n in nodes if n in proposals] for nodes in group_nodes]

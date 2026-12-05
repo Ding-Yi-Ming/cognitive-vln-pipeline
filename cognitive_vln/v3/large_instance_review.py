@@ -17,6 +17,7 @@ from ..pipeline.teacher import TeacherError
 from ..v2.landmark_tiers import CORE_OBJECTS
 from ..v2.teacher_mapping import MappingTeacher
 from .review_cache import review_settings
+from .mapping_review_priority import trusted_core_spatial, SpatialReviewQueue
 
 PROTOCOL = "large_instance_surface_and_visual_partition_v2"
 DEFAULTS = {"max_calls": 6, "groups_per_call": 2, "max_group_members": 24,
@@ -361,17 +362,26 @@ def apply_partition(data, partitions, policy, audit):
                     audit["uncertain"].append(eid)
 
 
-def run_large_instance_review(data,capture,config,dest,image_for,*,max_calls,apply_updates=True):
+def run_large_instance_review(data,capture,config,dest,image_for,*,max_calls,apply_updates=True,ensure_core=False):
     dest=Path(dest);dest.mkdir(parents=True,exist_ok=True);cfg=settings(config)
     groups=candidate_groups(data)
     if apply_updates: mark_pending(data,groups)
     es=data["semantic"]["entities"]
-    cap=min(max_calls,cfg["max_calls"])
+    base=min(max_calls,cfg["max_calls"])
+    required={gid for gid,g in groups.items() if ensure_core and
+              any(trusted_core_spatial(es[eid]) for eid in g["members"])}
+    queue=SpatialReviewQueue(groups,required,base,cfg["groups_per_call"])
+    cap=queue.limit
+    presented_groups=set()
     audit={"protocol":PROTOCOL,"groups":groups,"eligible_groups":len(groups),"budget":cap,
            "requests":0,"api_attempts":0,"cache_hits":0,"reviewed_groups":[],
            "merged":[],"rejected":[],"rejected_rows":{},"uncertain":[],"errors":[],"deferred":{},
            "presented_refs":[],"image_manifest":[],"status":"not_needed","before":len(es)}
     def finish():
+        audit.update(queue.metrics(audit["reviewed_groups"],presented_groups,
+                                  audit["requests"],audit["api_attempts"]))
+        audit["mandatory_pending_entities"]=sorted({eid for gid in required
+             for eid in groups[gid]["members"] if eid in es and es[eid].get("requires_instance_review")})
         audit["after"]=len(es)
         audit["pending_groups"]=[g for g in groups if g not in audit["reviewed_groups"]]
         audit["pending_entities"]=sorted(k for k,v in es.items() if v.get("requires_instance_review"))
@@ -390,19 +400,22 @@ def run_large_instance_review(data,capture,config,dest,image_for,*,max_calls,app
         teacher=MappingTeacher("gpt",teacher_cfg,dest)
     except (TeacherError,KeyError,ValueError) as error:
         audit["status"]="unavailable";audit["errors"].append(str(error));return finish()
-    queue=iter(groups.items());policy=evidence_policy(config.get("mapping",{}))
+    policy=evidence_policy(config.get("mapping",{}))
     for number in range(1,cap+1):
         presented={};files=[]
         while len(presented)<cfg["groups_per_call"]:
-            item=next(queue,None)
-            if item is None:break
-            gid,g=item
+            gid=queue.pop(number)
+            if gid is None:break
+            g=groups[gid]
             context,images,error=_render(gid,g,es,image_for,dest,cfg)
             if error:
                 audit["deferred"][gid]=error;continue
             presented[gid]=context;files.extend(images)
         if not presented:break
+        presented_groups.update(presented)
         context={"scene":data["source"]["scene"],"groups":presented}
+        if any(gid in queue.retried for gid in presented):
+            context["mandatory_retry"]=True
         write_json(dest/f"request-{number:02d}.json",context)
         audit["presented_refs"].extend(r for g in presented.values() for r in g["image_refs"])
         audit["image_manifest"].extend(str(p) for p in files)
@@ -415,11 +428,10 @@ def run_large_instance_review(data,capture,config,dest,image_for,*,max_calls,app
                 teacher.reject_review(PROMPT,context,files);raise
             teacher.accept_review(PROMPT,context,files,response)
         except (TeacherError,OSError,ValueError,TypeError,KeyError,IndexError) as error:
-            audit["errors"].append(f"batch {number}: {error}");continue
+            audit["errors"].append(f"batch {number}: {error}");queue.retry(presented);continue
         audit["reviewed_groups"].extend(partitions)
         if apply_updates:
             apply_partition(data,partitions,policy,audit)
     audit["api_attempts"]=teacher.calls if isinstance(teacher.calls,int) else 0
     audit["cache_hits"]=teacher.cache_hits if isinstance(teacher.cache_hits,int) else 0
     return finish()
-
