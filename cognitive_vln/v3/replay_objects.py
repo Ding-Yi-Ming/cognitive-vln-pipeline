@@ -162,6 +162,7 @@ def main(argv=None):
         detector_rgb_resolution=detector_cfg.get("detector_rgb_resolution"),
         detector_imgsz=IMAGE_SIZE,
         object_evidence=detector_cfg.get("object_evidence", {}),
+        semantic_keyframes=detector_cfg.get("semantic_keyframes", {}),
         detector_expand_observed_cues=False,
         detector_vocabulary_tier=args.vocabulary_tier or detector_cfg.get("detector_vocabulary_tier", "core"),
     )

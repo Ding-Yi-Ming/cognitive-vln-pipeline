@@ -79,6 +79,8 @@ class DetectorResolution(unittest.TestCase):
             old["mapping"]["detector_rgb_resolution"] = 224
             old["mapping"]["detector_imgsz"] = 480
             old["mapping"]["cell_m"] = .17
+            old["mapping"]["semantic_keyframes"] = {"probe_every":0,"max_probes":0}
+            old["targeted_object_review"] = {"max_calls":4,"batch_size":12}
             write_json(capture/"config.json", old)
             with patch.object(cli.build, "main"), patch.object(cli.review, "main"):
                 cli.main(["rebuild-map", "--capture", str(capture), "--output", str(output)])
@@ -86,6 +88,9 @@ class DetectorResolution(unittest.TestCase):
             self.assertEqual(effective["mapping"]["detector_rgb_resolution"], 648)
             self.assertEqual(effective["mapping"]["detector_imgsz"], IMAGE_SIZE)
             self.assertEqual(effective["mapping"]["cell_m"], .17)
+            self.assertEqual(effective["mapping"]["semantic_keyframes"], {"probe_every":12,"max_probes":64})
+            self.assertEqual(effective["targeted_object_review"]["max_calls"], 12)
+            self.assertEqual(effective["targeted_object_review"]["crop_resolution"], 512)
             self.assertEqual(effective["sensors"], old["sensors"])
             self.assertEqual(read_json(capture/"config.json"), old)
 

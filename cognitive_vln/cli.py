@@ -111,7 +111,7 @@ def rebuild_map(argv):
     parser=argparse.ArgumentParser(description=rebuild_map.__doc__)
     parser.add_argument("--capture",required=True,help="Existing complete capture directory")
     parser.add_argument("--output",required=True,help="New experiment directory")
-    parser.add_argument("--config",default=CONFIG,help="Source of detector settings only")
+    parser.add_argument("--config",default=CONFIG,help="Source of offline detector and object-review settings")
     parser.add_argument("--vocabulary-tier", choices=("full","core","detail"), help="Override the configured official detector vocabulary tier")
     parser.add_argument("--no-detector",action="store_true")
     parser.add_argument("--sam31-all-views",action="store_true",help="Use historical dense SAM 3.1 pose sampling")
@@ -122,9 +122,12 @@ def rebuild_map(argv):
     if root==capture or capture in root.parents or (root.exists() and any(root.iterdir())):
         raise FileExistsError("rebuild requires a fresh output directory outside the capture")
     cfg=read_json(capture/"config.json")
-    detector_cfg=read_json(args.config)["mapping"]
+    current_cfg=read_json(args.config)
+    detector_cfg=current_cfg["mapping"]
+    # A frozen capture owns sensor geometry, not the current offline review budget.
+    cfg["targeted_object_review"]=current_cfg.get("targeted_object_review",{})
     cfg["mapping"]["detector_weights"]=detector_cfg.get("detector_weights",f"models/{CHECKPOINT}")
-    for key in ("detector_python","detector_classes","detector_vocabulary_tier","detector_expand_observed_cues","detector_rgb_resolution","detector_imgsz","object_evidence"):
+    for key in ("detector_python","detector_classes","detector_vocabulary_tier","detector_expand_observed_cues","detector_rgb_resolution","detector_imgsz","object_evidence","semantic_keyframes"):
         if key in detector_cfg:
             cfg["mapping"][key]=detector_cfg[key]
         else:
