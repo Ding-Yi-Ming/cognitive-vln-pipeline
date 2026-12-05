@@ -601,7 +601,8 @@ class MappingTeacher(Teacher):
 
     def json_request(self, system, context, images):
         request_hash=digest({"protocol":"mapping_teacher_v2","system":system,"context":context,
-                             "model":self.model,"images":[file_digest(p) for p in images]})
+                             "model":self.model,"images":[file_digest(p) for p in images],
+                             **({"image_detail":self.cfg["image_detail"]} if self.cfg.get("image_detail") else {})})
         cache=self.cache/f"{request_hash}.json"
         if cache.is_file():
             return read_json(cache)
@@ -613,7 +614,8 @@ class MappingTeacher(Teacher):
             for path in images:
                 path=Path(path)
                 content.append({"type":"image_url","image_url":{"url":"data:image/jpeg;base64,"+
-                                base64.b64encode(path.read_bytes()).decode()}})
+                                base64.b64encode(path.read_bytes()).decode(),
+                                **({"detail":self.cfg["image_detail"]} if self.cfg.get("image_detail") else {})}})
             body={"model":self.model,"max_completion_tokens":self.cfg["max_output_tokens"],
                   "response_format":{"type":"json_object"},"messages":[{"role":"system","content":system},
                     {"role":"user","content":content}]}

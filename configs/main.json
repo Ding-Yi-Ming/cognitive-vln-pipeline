@@ -35,6 +35,10 @@
     "detector_vocabulary_tier": "core",
     "detector_rgb_resolution": 648,
     "detector_imgsz": 1008,
+    "semantic_keyframes": {
+      "probe_every": 12,
+      "max_probes": 64
+    },
     "object_evidence": {
       "min_confidence": 0.45,
       "min_independent_views": 2,
@@ -151,7 +155,9 @@
     "max_calls": 12,
     "batch_size": 12,
     "views_per_entity": 2,
-    "min_candidate_confidence": 0.5
+    "min_candidate_confidence": 0.5,
+    "crop_resolution": 512,
+    "context_resolution": 320
   },
   "review": {
     "max_calls_total": 4,

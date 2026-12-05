@@ -183,7 +183,7 @@ def main(argv=None):
     kept, excluded = Counter(), Counter()
     sam_audit = Counter()
     sampling = Counter()
-    keyframes = SemanticKeyframes() if backend == "sam31" and not args.sam31_all_views else None
+    keyframes = SemanticKeyframes.from_mapping(mapping) if backend == "sam31" and not args.sam31_all_views else None
     cache = (Path(args.sam31_cache_dir).resolve() if args.sam31_cache_dir
              else output.parent/"sam31-view-cache") if backend == "sam31" else None
     if cache is not None and (cache == capture or capture in cache.parents or
@@ -196,14 +196,19 @@ def main(argv=None):
     with locked(output), ExitStack() as stack:
         images = stack.enter_context(DetectorImages(cfg, frames, capture, output, data["source"]["scene_identity"]))
         detector = stack.enter_context(open_detector(mapping, output/"detector.log"))
+        sampling_path=output/"semantic_sampling.jsonl"
+        sampling_path.write_text("",encoding="utf-8")
         for fid, frame in frames.items():
             for view, record in frame["views"].items():
                 sampling["captured_views"] += 1
-                sig = pose_signature(record["camera"])
+                ref=f"{fid}:{view}"
+                sig = pose_signature(record["camera"]) if keyframes is None else None
                 if frame.get("geometry_reused_from") or (keyframes is None and sig in seen):
                     sampling["duplicate_poses"] += 1
+                    append_jsonl(sampling_path,{"view":ref,"reason":"reused_geometry" if frame.get("geometry_reused_from") else "duplicate_pose"})
                     continue
                 depth = None
+                reason="dense_pose"
                 if keyframes is not None:
                     t = perf_counter()
                     depth = load_depth(relpath(capture, record["depth"]))
@@ -211,8 +216,10 @@ def main(argv=None):
                     priority = frame.get("event") in {"decision", "decision_after_survey", "task_end", "post_task_end"}
                     selected = keyframes.keep(record["camera"], depth, rgb, priority)
                     timings["keyframe_selection_seconds"] += perf_counter()-t
+                    reason=keyframes.last_reason
                     if not selected:
                         sampling["redundant_views"] += 1
+                        append_jsonl(sampling_path,{"view":ref,"reason":reason})
                         continue
                 t = perf_counter()
                 image = images.path(frame, view, record)
@@ -235,7 +242,18 @@ def main(argv=None):
                 t = perf_counter()
                 if depth is None:
                     depth = load_depth(relpath(capture, record["depth"]))
+                before_entities=len(world.entities)
                 range_result = world.detect(active, ref, depth, record["camera"], None)
+                new_entities=len(world.entities)-before_entities
+                accepted=range_result["accepted_categories"]
+                if reason=="coverage_probe":
+                    sampling["probe_views"]+=1
+                    sampling["probe_accepted_proposals"]+=len(accepted)
+                    sampling["probe_new_entities_before_spatial_merge"]+=new_entities
+                append_jsonl(sampling_path,{"view":ref,"reason":reason,
+                    "raw_proposals":raw.get("raw_proposal_count"),
+                            "vocabulary_excluded":len(removed),"range_rejections":len(range_result["rejected"]),
+                            "accepted_categories":accepted,"new_entities_before_spatial_merge":new_entities})
                 timings["fusion_seconds"] += perf_counter()-t
                 t = perf_counter()
                 append_jsonl(output/"detections.jsonl", {"view": ref, "image": str(image), **raw,
@@ -266,7 +284,7 @@ def main(argv=None):
             replace_objects(data, world, capture)
             review_audit = None
         review_summary = ({"status": "disabled"} if review_audit is None else
-                          {k: review_audit[k] for k in ("protocol","status","eligible","selected_count","reviewed_count","unreviewed_count","counts","requests")})
+                          {k: review_audit[k] for k in ("protocol","status","eligible","selected_count","reviewed_count","unreviewed_count","counts","requests","conflict_eligible","conflict_reviewed_count","presented_count")})
         performed_review = bool(review_audit and review_audit["updates"])
         data["source"]["targeted_object_review"] = review_summary
         after = object_stats(data["semantic"]["entities"])
@@ -293,7 +311,13 @@ def main(argv=None):
         if backend == "sam31":
             data["source"]["object_resolution_replay"]["semantic_sampling"] = {
                 **dict(sampling), "selected_views": len(refs),
-                "policy": "dense_pose" if keyframes is None else "rgbd_semantic_keyframes_v2"}
+                "policy": "dense_pose" if keyframes is None else "rgbd_semantic_keyframes_v3"}
+            if keyframes is not None:
+                data["source"]["object_resolution_replay"]["semantic_sampling"].update(
+                    redundant_candidates=keyframes.redundant_candidates,probe_every=keyframes.probe_every,
+                    max_probes=keyframes.max_probes,probe_views=sampling["probe_views"],
+                    probe_accepted_proposals=sampling["probe_accepted_proposals"],
+                    probe_new_entities_before_spatial_merge=sampling["probe_new_entities_before_spatial_merge"])
         write_json(output/"map.json", data)
         report = {"before": before, "after": after, "detector": meta,
                   "processed_views": len(refs), "kept_detections": dict(kept),

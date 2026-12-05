@@ -76,7 +76,7 @@ def map_scene(argv):
         expanded=cfg["mapping"].get("detector_expand_observed_cues", False)
         label_source=("sam31_fixed" if not args.no_detector and not expanded else "mixed_visual")
         sampling_policy=("disabled" if args.no_detector else
-                         "dense_pose" if args.sam31_all_views else "rgbd_semantic_keyframes_v2")
+                         "dense_pose" if args.sam31_all_views else "rgbd_semantic_keyframes_v3")
         return (source.get("object_vocabulary_protocol")==OBJECT_PROTOCOL
                 and source.get("object_prompt_policy")==("observed_cues" if expanded else "fixed")
                 and source.get("object_label_source")==label_source
@@ -87,6 +87,9 @@ def map_scene(argv):
                 and source.get("mapping_evidence_protocol")==EVIDENCE_PROTOCOL
                 and source.get("elevation_connector_protocol")==ELEVATION_CONNECTOR_PROTOCOL
                 and source.get("semantic_sampling",{}).get("policy",sampling_policy)==sampling_policy
+                and (sampling_policy!="rgbd_semantic_keyframes_v3" or all(
+                    source.get("semantic_sampling",{}).get(k)==cfg["mapping"].get("semantic_keyframes",{}).get(k,default)
+                    for k,default in (("probe_every",12),("max_probes",64))))
                 and source.get("frames_sha256")==file_digest(capture/"frames.json")
                 and source.get("teacher_trace_sha256")==file_digest(capture/"teacher_trajectories.jsonl"))
     if (geometry/"map.json").exists() and not compatible(geometry/"map.json"):

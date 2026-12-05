@@ -3,7 +3,7 @@ from collections import Counter, defaultdict, deque
 from pathlib import Path
 from math import isfinite
 
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw
 
 from ..pipeline.object_fusion import severe_conflicts
 
@@ -12,7 +12,7 @@ from ..pipeline.teacher import TeacherError
 from ..v2.landmark_tiers import CORE_OBJECTS
 from ..v2.teacher_mapping import MappingTeacher
 
-PROTOCOL = "targeted_detector_object_verification_v2"
+PROTOCOL = "targeted_detector_object_verification_v3"
 REVIEWED = {"confirmed", "corrected", "gpt_observed"}
 # Prior single-scene full-record alignment and visual audits: use the risk list
 # only to request verification, never as a blacklist, measured class AP, or a
@@ -27,11 +27,13 @@ RISK_CATEGORIES = {
               "thermostat", "cat tree"),
 }
 DEFAULTS = {"max_calls": 12, "batch_size": 12, "views_per_entity": 2,
-            "min_candidate_confidence": .50}
+            "min_candidate_confidence": .50, "crop_resolution": 512, "context_resolution": 320}
 PROMPT = """Verify only the existing detector proposals shown in the annotated
 images. Each row includes an exact entity ID, detector category, and reference
 view(s); the red mask outline identifies the proposed object. The crop and full
-view show the same observation. Check whether the highlighted pixels depict an
+view show the same observation. Each view states its own detector label and confidence;
+compare conflicting labels, including views that disagree with the fused label.
+Judge the stated fused category using actual pixels, not confidence or room type. Check whether the highlighted pixels depict an
 independent real object of the stated category, rather than another object, a
 reflection, a wall, or a fragment misidentified as a separate object.
 The entity category is the label being verified; other detector-proposed
@@ -50,12 +52,24 @@ requested entity, using only its supplied view references, as
 
 def settings(config):
     defaults = {**DEFAULTS, **config.get("targeted_object_review", {})}
-    for key in ("max_calls", "batch_size", "views_per_entity"):
+    for key in ("max_calls", "batch_size", "views_per_entity", "crop_resolution", "context_resolution"):
         if type(defaults[key]) is not int or defaults[key] <= 0:
             raise ValueError(f"targeted_object_review.{key} must be a positive integer")
+    if defaults["views_per_entity"] < 2:
+        raise ValueError("conflict review needs at least two views")
     if not (0 <= defaults["min_candidate_confidence"] <= 1):
         raise ValueError("invalid targeted review confidence")
     return defaults
+
+
+def conflicting_labels(row, threshold):
+    """Trigger review from credible competing labels, even if fused tier is reliable."""
+    labels = {v["category"] for d in row.get("detections", [])
+              if (v := d.get("values", {})).get("category")
+              and v.get("confidence", 0.) >= threshold
+              and v.get("depth_supported_pixels", 0) >= 5
+              and v.get("depth_supported_pixels", 0)/max(1,v.get("mask_pixels", 0)) >= .25}
+    return sorted(labels) if len(labels) > 1 else []
 
 
 def review_candidates(entities, backend, cfg):
@@ -89,17 +103,21 @@ def review_candidates(entities, backend, cfg):
         conflicts = severe_conflicts(category, observed | alternatives)
         reflection = evidence.get("possible_reflection") or any(
             o.get("values", {}).get("possible_reflection") for o in row.get("detections", []))
-        critical = bool(conflicts or reflection)
+        credible = conflicting_labels(row, cfg["min_candidate_confidence"])
+        critical = bool(conflicts or reflection or credible)
         if critical or (risky and core):
             row["requires_gpt_confirmation"] = True
         if not critical and not risky and not (core and plausible and evidence.get("tier") == "candidate"):
             continue
         reasons[eid] = (["cross_category_conflict"] if conflicts else []) + (
             ["possible_reflection"] if reflection else []) + (["high_risk_category"] if risky else [])
+        if credible:
+            reasons[eid].append("credible_label_conflict")
         if evidence.get("tier") == "candidate":
             reasons[eid].extend(evidence.get("reasons", ["candidate"]))
         reasons[eid] = list(dict.fromkeys(reasons[eid]))
-        priority = (-1 if critical and localized else
+        priority = (-2 if credible else
+                    -1 if critical and localized else
                     0 if risky and core and reliable and localized else
                     1 if risky and core and localized else
                     2 if critical or risky else 3)
@@ -116,8 +134,8 @@ def review_candidates(entities, backend, cfg):
     return ordered, reasons
 
 
-def select_observations(obj, limit):
-    """One best actual polygon per view; prefer the entity's final category."""
+def select_observations(obj, limit, conflict_threshold=.50):
+    """Select the fused label and credible competing label, preserving reflection review."""
     by_ref = {}
     reflection_refs = set()
     for obs in obj.get("detections", []):
@@ -125,33 +143,37 @@ def select_observations(obj, limit):
         ref, poly = obs.get("frame"), v.get("polygon")
         if ref not in obj.get("evidence_refs", []) or not isinstance(poly, list) or len(poly) < 3:
             continue
-        if any(len(p) != 2 or any(not isinstance(x, (int, float)) or not isfinite(x) or not 0 <= x <= 1
-                                   for x in p) for p in poly):
+        if any(not isinstance(p, (list, tuple)) or len(p) != 2 or
+               any(not isinstance(x, (int, float)) or not isfinite(x) or not 0 <= x <= 1
+                   for x in p) for p in poly):
             continue
         label = v.get("category", obj["category"])
         if v.get("possible_reflection"):
             reflection_refs.add(ref)
         rank = (v.get("depth_supported_pixels", 0) >= 5, v.get("confidence", 0.), v.get("mask_pixels", 0))
-        if ref not in by_ref or rank > by_ref[ref][0]:
-            by_ref[ref] = (rank, poly, label)
+        key = (ref, label)
+        if key not in by_ref or rank > by_ref[key][0]:
+            by_ref[key] = (rank, poly, label)
     ordered = sorted(by_ref.items(), key=lambda item: (item[1][0], item[0]), reverse=True)
     primary = [r for r in ordered if r[1][2] == obj["category"]]
-    conflicts = [r for r in ordered if severe_conflicts(obj["category"], [r[1][2]])]
-    reflections = [r for r in ordered if r[0] in reflection_refs]
-    selected = primary[:1] + reflections[:1] + conflicts[:1] + primary[1:] + ordered
-    seen = set()
-    result = []
-    for ref, (_, poly, label) in selected:
+    severe = [r for r in ordered if severe_conflicts(obj["category"], [r[1][2]])]
+    credible = conflicting_labels(obj, conflict_threshold)
+    rivals = [r for r in ordered if r[1][2] != obj["category"] and r[1][2] in credible
+              and (not primary or r[0][0] != primary[0][0][0])]
+    reflections = [r for r in ordered if r[0][0] in reflection_refs]
+    selected = primary[:1] + rivals[:1] + reflections[:1] + severe[:1] + primary[1:] + ordered
+    seen, result = set(), []
+    for (ref,_), (_,poly,label) in selected:
         if ref not in seen:
-            result.append((ref, poly, label))
+            result.append((ref,poly,label))
             seen.add(ref)
         if len(result) >= limit:
             break
     return result
 
 
-def panel(path, polygon, size=256):
-    """Return full original view and enlarged crop, both with the mask contour."""
+def panel(path, polygon, context_size=320, crop_size=512):
+    """Crop native source pixels before downsampling; retain the actual pixel count."""
     with Image.open(path) as original:
         image = original.convert("RGB")
     w, h = image.size
@@ -161,48 +183,63 @@ def panel(path, polygon, size=256):
     pad = max(8., .30*max(right-left, bottom-top))
     box = (max(0, int(left-pad)), max(0, int(top-pad)),
            min(w, int(right+pad)+1), min(h, int(bottom+pad)+1))
-    ImageDraw.Draw(image).line(points+[points[0]], fill="#ff3030", width=max(2, round(w/256)))
     crop = image.crop(box)
-    def letterbox(src):
-        src = ImageOps.contain(src, (size, size), Image.Resampling.LANCZOS)
+    def letterbox(src, size, contour):
+        scale = min(size/src.width, size/src.height)
+        resized = src.resize((max(1,round(src.width*scale)), max(1,round(src.height*scale))),
+                             Image.Resampling.LANCZOS)
         tile = Image.new("RGB", (size, size), "#202020")
-        tile.paste(src, ((size-src.width)//2, (size-src.height)//2))
+        x, y = (size-resized.width)//2, (size-resized.height)//2
+        tile.paste(resized, (x,y))
+        outline = [(u*scale+x,v*scale+y) for u,v in contour]
+        ImageDraw.Draw(tile).line(outline+[outline[0]], fill="#ff3030", width=2)
         return tile
-    return letterbox(image), letterbox(crop)
+    return (letterbox(image, context_size, points),
+            letterbox(crop, crop_size, [(x-box[0],y-box[1]) for x,y in points]),
+            {"source_pixels":[w,h], "native_crop_pixels":list(crop.size)})
 
 
-def render_batch(batch, entities, image_for, dest, number, views_per_entity):
-    """Create compact sheets of actual selected views, not inferred locations."""
+def render_batch(batch, entities, image_for, dest, number, views_per_entity,
+                 context_size=320, crop_size=512, conflict_threshold=.50):
+    """Separate high-detail image per entity; never shrink crops into a giant mosaic."""
     images, presented = [], {}
-    for offset in range(0, len(batch), 3):
-        chunk = batch[offset:offset+3]
-        tile, row_height = 384, 418
-        sheet = Image.new("RGB", (tile*2*views_per_entity, row_height*len(chunk)), "#161616")
+    for i, eid in enumerate(batch):
+        row = entities[eid]
+        actual, panels = [], []
+        for ref, polygon, label in select_observations(row, views_per_entity, conflict_threshold):
+            values=next((d["values"] for d in row["detections"]
+                         if d["frame"]==ref and d["values"].get("polygon")==polygon
+                         and d["values"].get("category",row["category"])==label),{})
+            try:
+                source = image_for(ref)
+                path, origin = source if isinstance(source,tuple) else (source,"provided_rgb")
+                full, crop, metadata = panel(path, polygon, context_size, crop_size)
+            except (OSError, KeyError, ValueError):
+                continue
+            actual.append({"view":ref, "category":label,
+                           "confidence":values.get("confidence"), **metadata,
+                           "image_source":origin})
+            panels.append((full,crop))
+        if not actual or (conflicting_labels(row, conflict_threshold)
+                          and len({o["category"] for o in actual}) < 2):
+            continue
+        height = max(context_size,crop_size)+40
+        sheet = Image.new("RGB",(context_size+crop_size,height*len(actual)),"#161616")
         draw = ImageDraw.Draw(sheet)
-        for i, eid in enumerate(chunk):
-            row = entities[eid]
-            actual = []
-            labels = {}
-            for ref, polygon, label in select_observations(row, views_per_entity):
-                try:
-                    full, crop = panel(image_for(ref), polygon, tile)
-                except (OSError, KeyError, ValueError):
-                    continue
-                x = len(actual)*tile*2
-                y = i*row_height
-                sheet.paste(full, (x, y+30)); sheet.paste(crop, (x+tile, y+30))
-                draw.text((x+4, y+3), f"{eid} | verify {row['category']} | mask {label} | {ref}", fill="white")
-                actual.append(ref)
-                labels[ref] = label
-            if actual:
-                presented[eid] = {"category": row["category"], "views": actual, "mask_labels": labels,
-                    "alternative_labels": (row.get("detector_evidence") or {}).get("alternative_labels", []),
-                    "observed_labels": (row.get("detector_evidence") or {}).get("observed_labels", []),
-                    "possible_reflection": bool((row.get("detector_evidence") or {}).get("possible_reflection"))}
-        if any(e in presented for e in chunk):
-            file = dest/f"batch-{number:02d}-{offset//3:02d}.jpg"
-            sheet.save(file, quality=90)
-            images.append(file)
+        for j, (obs,(full,crop)) in enumerate(zip(actual,panels)):
+            y=j*height
+            draw.text((4,y+2), f"{eid} | fused: {row['category']} | {obs['view']}", fill="white")
+            draw.text((4,y+17), f"view label: {obs['category']} | confidence: {obs['confidence']} | source: {obs['source_pixels']}", fill="white")
+            sheet.paste(full,(0,y+40)); sheet.paste(crop,(context_size,y+40))
+        file = dest/f"batch-{number:02d}-{i:02d}.jpg"
+        sheet.save(file, quality=95)
+        images.append(file)
+        presented[eid] = {"category":row["category"], "views":[o["view"] for o in actual],
+                          "observations":actual, "image":file.name,
+                          "mask_labels":{o["view"]:o["category"] for o in actual},
+                          "alternative_labels":(row.get("detector_evidence") or {}).get("alternative_labels",[]),
+                          "observed_labels":(row.get("detector_evidence") or {}).get("observed_labels",[]),
+                          "possible_reflection":bool((row.get("detector_evidence") or {}).get("possible_reflection"))}
     return presented, images
 
 
@@ -234,13 +271,17 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
              "risk_categories": list(RISK_CATEGORIES[backend]), "eligible": len(candidates),
              "selected": chosen, "reasons": reasons, "updates": {}, "errors": [],
              "unreviewed": [], "requests": 0, "status": "not_needed",
-             "presented_refs": [], "image_manifest": [], "native_image_refs": []}
+             "presented_refs": [], "image_manifest": [], "native_image_refs": [],
+             "not_presented": [],
+             "conflict_eligible": sum("credible_label_conflict" in r for r in reasons.values())}
     def finish():
         updated = audit["updates"]
         audit["unreviewed"] = [eid for eid in candidates if eid not in updated]
         audit["counts"] = dict(Counter(r["status"] for r in updated.values()))
         audit["selected_count"] = len(chosen)
         audit["reviewed_count"] = len(updated)
+        audit["conflict_reviewed_count"] = sum("credible_label_conflict" in reasons[eid] for eid in updated)
+        audit["presented_count"] = len(audit["image_manifest"])
         audit["unreviewed_count"] = len(audit["unreviewed"])
         if candidates and audit["status"] != "unavailable":
             audit["status"] = ("partial" if len(updated) != len(chosen) else
@@ -252,7 +293,8 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
     if not chosen:
         return finish()
     teacher_cfg = {**config["review"], "max_calls_total": cfg["max_calls"],
-                   "max_output_tokens": min(config["review"]["max_output_tokens"], 4096)}
+                   "max_output_tokens": min(config["review"]["max_output_tokens"], 4096),
+                   "image_detail":"high"}
     try:
         teacher = MappingTeacher("gpt", teacher_cfg, dest)
     except TeacherError as error:
@@ -262,18 +304,21 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
 
     def image_for(ref):
         if image_paths is not None and ref in image_paths and Path(image_paths[ref]).is_file():
-            audit["native_image_refs"].append(ref)
-            return image_paths[ref]
+            return image_paths[ref], "native_detector_rgb"
         fid, view = ref.split(":")
-        return relpath(capture, data["frames"][fid]["views"][view]["rgb"])
+        return relpath(capture, data["frames"][fid]["views"][view]["rgb"]), "archived_rgb"
 
     for offset in range(0, len(chosen), cfg["batch_size"]):
         number = offset//cfg["batch_size"]+1
         batch = chosen[offset:offset+cfg["batch_size"]]
-        presented, images = render_batch(batch, entities, image_for, dest, number, cfg["views_per_entity"])
+        presented, images = render_batch(batch, entities, image_for, dest, number, cfg["views_per_entity"],
+                                         cfg["context_resolution"],cfg["crop_resolution"],cfg["min_candidate_confidence"])
+        audit["not_presented"].extend(eid for eid in batch if eid not in presented)
         if not presented:
             continue
         audit["presented_refs"].extend(ref for row in presented.values() for ref in row["views"])
+        audit["native_image_refs"].extend(o["view"] for row in presented.values()
+            for o in row["observations"] if o["image_source"]=="native_detector_rgb")
         audit["image_manifest"].extend(str(p) for p in images)
         context = {"scene": data["source"]["scene"], "entities": presented}
         write_json(dest/f"request-{number:02d}.json", context)

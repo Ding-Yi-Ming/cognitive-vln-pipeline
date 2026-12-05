@@ -56,11 +56,33 @@ def similar_observation(a,b):
 
 
 class SemanticKeyframes:
-    def __init__(self,distance=.55,angle=25.,height=.12):
+    def __init__(self,distance=.55,angle=25.,height=.12, *, probe_every=0,max_probes=0):
         self.distance=distance
         self.dot=cos(radians(angle)/2.)
         self.height=height
         self.tiles=defaultdict(list)
+        if any(type(n) is not int or n < 0 for n in (probe_every,max_probes)):
+            raise ValueError("semantic keyframe probe settings must be non-negative integers")
+        self.probe_every=probe_every
+        self.max_probes=max_probes
+        self.redundant_candidates=0
+        self.probe_views=0
+        self.last_reason=None
+
+    @classmethod
+    def from_mapping(cls,mapping):
+        cfg=mapping.get("semantic_keyframes",{})
+        return cls(probe_every=cfg.get("probe_every",12),max_probes=cfg.get("max_probes",64))
+
+    def redundant(self):
+        self.redundant_candidates+=1
+        if (self.probe_every and self.probe_views < self.max_probes and
+                self.redundant_candidates % self.probe_every == 0):
+            self.probe_views+=1
+            self.last_reason="coverage_probe"
+            return True
+        self.last_reason="redundant_view"
+        return False
 
     def tile(self,p):
         return floor(p[0]/self.distance),floor(p[2]/self.distance)
@@ -82,6 +104,7 @@ class SemanticKeyframes:
                         np.linalg.norm(pos[[0,2]]-old[[0,2]])<=distance and
                         abs(np.dot(quat,q))>=dot and
                         similar_observation(profile,observed)):
-                        return False
+                        return self.redundant()
+        self.last_reason="distinct_view"
         self.tiles[tile].append((pos,quat,profile))
         return True

@@ -246,7 +246,9 @@ def build(args,cfg):
             # Resume replays the whole semantic pass from cached inference.
             # Keep the range audit aligned with this pass, not earlier attempts.
             (root/"sam31_range_rejections.jsonl").write_text("",encoding="utf-8")
-            keyframes=None if dense else SemanticKeyframes()
+            keyframes=None if dense else SemanticKeyframes.from_mapping(mapping)
+            sampling_path=root/"semantic_sampling.jsonl"
+            sampling_path.write_text("",encoding="utf-8")
             seen_views=set()
             detector=stack.enter_context(open_detector(mapping,root/"detector.log"))
             images=stack.enter_context(DetectorImages(cfg,frames,capture,root,meta["scene_identity"]))
@@ -259,20 +261,25 @@ def build(args,cfg):
                 priority=frame.get("event") in {"decision","decision_after_survey","task_end","post_task_end"}
                 for view,record in frame["views"].items():
                     sampling["captured_views"]+=1
+                    ref=f"{ident}:{view}"
                     camera=record["camera"]
                     signature=pose_signature(camera) if dense else None
                     if frame.get("geometry_reused_from") or (dense and signature in seen_views):
                         sampling["duplicate_views"]+=1
+                        append_jsonl(sampling_path,{"view":ref,"reason":"reused_geometry" if frame.get("geometry_reused_from") else "duplicate_pose"})
                         continue
                     try:
                         depth=load_depth(relpath(capture,record["depth"]))
+                        reason="dense_pose"
                         if keyframes is not None:
                             selection_start=perf_counter()
                             rgb=rgb_profile(relpath(capture,record["rgb"]))
                             selected=keyframes.keep(camera,depth,rgb,priority)
                             keyframe_seconds+=perf_counter()-selection_start
+                            reason=keyframes.last_reason
                             if not selected:
                                 sampling["redundant_views"]+=1
+                                append_jsonl(sampling_path,{"view":ref,"reason":reason})
                                 continue
                         detector_start=perf_counter()
                         request=detector_request(images.path(frame,view,record),detector.meta["weights"],
@@ -288,11 +295,22 @@ def build(args,cfg):
                         if excluded:
                             append_jsonl(root/"excluded_detections.jsonl",
                                          {"view":f"{ident}:{view}","detections":excluded})
+                        before_entities=len(semantic.entities)
                         range_result=semantic.detect(active,f"{ident}:{view}",depth,camera,None,source="sam31_rgbd")
                         if range_result["rejected"]:
                             append_jsonl(root/"sam31_range_rejections.jsonl",
                                          {"view":f"{ident}:{view}","detections":range_result["rejected"]})
-                        detector_refs.append(f"{ident}:{view}")
+                        detector_refs.append(ref)
+                        accepted=range_result["accepted_categories"]
+                        new_entities=len(semantic.entities)-before_entities
+                        if reason=="coverage_probe":
+                            sampling["probe_views"]+=1
+                            sampling["probe_accepted_proposals"]+=len(accepted)
+                            sampling["probe_new_entities_before_spatial_merge"]+=new_entities
+                        append_jsonl(sampling_path,{"view":ref,"reason":reason,
+                            "raw_proposals":response.get("raw_proposal_count"),
+                            "vocabulary_excluded":len(excluded),"range_rejections":len(range_result["rejected"]),
+                            "accepted_categories":accepted,"new_entities_before_spatial_merge":new_entities})
                         if dense:
                             seen_views.add(signature)
                         detector_seconds+=perf_counter()-detector_start
@@ -301,6 +319,7 @@ def build(args,cfg):
                         raise RuntimeError("SAM 3.1 worker failed after retry; completed inference is cached for --resume") from error
                     except (RuntimeError,ValueError,OSError) as error:
                         errors.append({"frame":ident,"view":view,"reason":type(error).__name__})
+                        append_jsonl(sampling_path,{"view":ref,"reason":"error","error":type(error).__name__})
                         consecutive_errors+=1
                         if consecutive_errors>=3:
                             raise RuntimeError(f"SAM 3.1 failed on three consecutive views at {ident}:{view}; "
@@ -312,7 +331,13 @@ def build(args,cfg):
                 raise RuntimeError("No SAM 3.1 evidence was produced; inspect detector.log")
         sampling_report={**dict(sampling),"selected_views":len(detector_refs),
                          "policy":"disabled" if args.no_detector else
-                         "dense_pose" if dense else "rgbd_semantic_keyframes_v2"}
+                         "dense_pose" if dense else "rgbd_semantic_keyframes_v3"}
+        if not args.no_detector and keyframes is not None:
+            sampling_report.update(redundant_candidates=keyframes.redundant_candidates,
+                                   probe_every=keyframes.probe_every,max_probes=keyframes.max_probes,
+                                   probe_views=sampling["probe_views"],
+                                   probe_accepted_proposals=sampling["probe_accepted_proposals"],
+                                   probe_new_entities_before_spatial_merge=sampling["probe_new_entities_before_spatial_merge"])
 
         range_report=semantic.sam31_range_report()
         write_json(root/"sam31_range_audit.json",range_report)
