@@ -271,7 +271,10 @@ def validate_task_traces(traces,mapping_task_budget=None):
                     not post[-1]["choice"].get("end") or not post[-1]["choice"].get("blocked")):
                 raise ValueError("blocked global pass requires an explicit blocked decision")
         else:
-            request=bool(stopped and task[-1]["choice"].get("explore_after_stop"))
+            forced=meta.get("local_review_required",False)
+            if type(forced) is not bool or (forced and t["terminal"]=="teacher_error"):
+                raise ValueError("invalid forced local mapping review")
+            request=bool(forced or (stopped and task[-1]["choice"].get("explore_after_stop")))
         if meta.get("requested")!=request or meta.get("actions")!=final-boundary:
             raise ValueError("post-task metadata disagrees with the scheduled scope and task boundary")
         if (post or final>boundary) and not request:

@@ -94,7 +94,7 @@ done
 
 ### 稀疏高层地标与局部接近点
 
-新冻结图记录 `source.landmark_hierarchy_protocol=region_landmark_local_approaches_v1`。固定词库的当前地图自动记录 `source.core_landmark_policy=core_vocabulary_reliable_landmarks_v1`：核心 37 类物品在可靠多视角定位或 GPT 确认后成为 `global_landmark`；有高风险标记的物品需先通过 GPT 复核，其他物品保留为 `local_object`。完整物品词库不删除，区域命名仍由 GPT 开放标注。历史混合标注地图保留原有角色逻辑。每个重要地标最多选一个代表性接近点；每个区域保留代表点，并保留拓扑关键点、区域跨界边两端、楼梯配对锚点和原有 1.25m 图距离覆盖约束。原始几何及物体接近点不删减。每个有接近点的局部物体关联一个已有的粗导航代理节点，这不是物体到达位置。
+新冻结图记录 `source.landmark_hierarchy_protocol=region_landmark_local_approaches_v1`。固定词库的当前地图自动记录 `source.core_landmark_policy=core_vocabulary_reliable_landmarks_v1`：核心 37 类物品在可靠多视角定位或 GPT 确认后成为 `global_landmark`；有高风险标记的物品需先通过 GPT 复核，其他物品保留为 `local_object`。完整物品词库不删除，区域命名仍由 GPT 开放标注。历史混合标注地图保留原有角色逻辑。每个重要地标最多选一个代表性接近点；当前固定词库先独立确定区域代表点、拓扑关键点、门口/区域跨界节点、楼梯配对锚点与 1.25m 图距离覆盖补充点，再添加核心物品节点。物品重放保留原高层图已记录的非物品锚点（旧图没有节点来源时恢复可明确识别的非物品锚点，并按当前几何规则重建共享锚点）；只替换物品地标，不因物品改变而移动几何覆盖点。高层图通过 decision_graph.base_nodes 和 object_nodes 记录两类锚点，可以重叠。原始几何及物体接近点不删减。每个有接近点的局部物体关联一个已有的粗导航代理节点，这不是物体到达位置。
 
 仅在新协议图的默认 map_only 评测中，非代表性物体接近点在当前机器人到该点的已验证最短路不超过 2.3m 时才进入候选及局部证据；可在 evidence.local_object_activation_m 调整。远处指令明确提到的物体只通过粗导航代理提示其所属区域，不作为到达证据。高层路径不附带远处局部物体事件。原始图及旧地图评测兼容，不重新启用 MiniLM、SCAN 或实时语义模块；9B 原始 logits、STOP 和底层安全条件保持不变。
 

@@ -373,11 +373,18 @@ class Recorder:
         return unknown
 
     def scan_options(self):
-        if self.phase=="POST_TASK":
+        # Explicit GPT inspection is separate from the automatic unknown-ray
+        # survey. A panorama already sampled at this pose must not suppress
+        # a deliberate, bounded look at an ambiguous doorway or staircase.
+        guided=self.cfg["mapping"].get("gpt_exploration",{}).get("enabled",True)
+        if not guided and self.phase=="POST_TASK":
             return [row["yaw"] for row in self.survey_plan()]
         p=self.sim.pose()["position"]
         yaw=round(yaw_from_forward(self.sim.forward())/15)*15
-        return [a for a in (15,-15,45,-45,90,-90) if not self.scans[(self.grid.key(p),(yaw+a)%360)]]
+        remaining=self.action_limit()-(len(self.sim.steps)-1)
+        angles=(15,-15,30,-30,45,-45,60,-60,90,-90,120,-120,150,-150,180) if guided else (15,-15,45,-45,90,-90)
+        return [a for a in angles if abs(a)//15<=remaining
+                and not self.scans[(self.grid.key(p),(yaw+a)%360)]]
 
     def begin_task(self):
         self.phase="TASK"
@@ -535,6 +542,10 @@ class Recorder:
         forward = self.sim.forward()
         target_direction = heading_vector(yaw_from_forward(forward) + angle)
         turn = signed_turn(forward, target_direction)
+        if count==0:
+            # Start and destination headings both count for explicit looks;
+            # prohibit immediate left/right ping-pong without a new viewpoint.
+            self.scans[(self.grid.key(start),round(yaw_from_forward(forward)/15)*15%360)]+=1
         for _ in range(round(abs(turn) / MOVES["turn_left"])):
             if len(self.sim.steps)-1>=self.action_limit():
                 return obs,{"moves":0,"failure":"action_budget","start":start,"end":self.sim.pose()["position"]}
@@ -731,6 +742,12 @@ def restore(rec):
     for t in rec.traces:
         for decision in t["decisions"]:
             apply_marks(rec.fusion,indexed,decision,load_depth,rec.root)
+            choice=decision["choice"]; motion=decision.get("motion",{})
+            if choice.get("steps")==0 and "yaw" in choice and not motion.get("failure"):
+                start=t["steps"][decision["step_index"]]
+                for offset in (0,choice["yaw"]):
+                    yaw=round((rec.camera_yaw(start)+offset)/15)*15%360
+                    rec.scans[(rec.grid.key(start["position"]),yaw)]+=1
         rec.fusion.motion(t["steps"])
         for survey in t.get("route_surveys",[]):
             p=survey["pose"]["position"]
@@ -849,7 +866,8 @@ def collect(args, cfg):
                 decisions=[];terminal="decision_budget"
                 task_budget=args.max_decisions if args.max_decisions is not None else cfg["execution"]["max_actions"]
                 error=None; pending_survey=None; global_gpt_requests=0; loop_events=[]
-                task_end=None; post_requested=False; post_terminal=None
+                guided=mapping.get("gpt_exploration",{}).get("enabled",True)
+                task_end=None; post_requested=False; post_terminal=None; local_review_required=False
                 for phase in ("TASK","POST_TASK"):
                     if phase=="POST_TASK" and not post_requested: break
                     rec.phase=phase
@@ -929,8 +947,10 @@ def collect(args, cfg):
                         context=rec.exploration_context(options,targets)
                         remaining=rec.action_limit()-(len(sim.steps)-1)
                         post_plan=rec.survey_plan("POST_TASK") if phase=="TASK" and mapping.get("post_task_exploration",{}).get("enabled",False) else []
+                        force_local_review=(guided and not final_task and phase=="TASK" and
+                            mapping.get("post_task_exploration",{}).get("enabled",False) and remaining>0)
                         can_continue=(phase=="TASK" and
-                                      (final_task or (mapping.get("post_task_exploration",{}).get("enabled",False)
+                                      (final_task or force_local_review or (mapping.get("post_task_exploration",{}).get("enabled",False)
                                        and remaining>0 and bool(options or post_plan or waypoints)
                                        and bool(local_catalog or post_plan or revisit or any(r["unvisited"] for r in rec.elevation_options.values())))))
                         global_geometry_ready=bool(live_audit is not None and not geometry_completion_reasons(live_audit)
@@ -965,7 +985,15 @@ def collect(args, cfg):
                                      for d in decisions if d["choice"].get("room") or d["choice"].get("cues") or d["choice"].get("survey_cues")],
                                  "frame":frame,"mosaic":image.name,"observed_map":grid_image.name,"pose":sim.pose(),
                                  "views":list(panorama(obs)),"max_forward_steps_by_yaw":options,
-                                 "scan_yaws":rec.scan_options() ,"prior":[d["choice"] for d in decisions[-6:]],
+                                 "scan_yaws":rec.scan_options(),"prior":[d["choice"] for d in decisions[-6:]],
+                                 "exploration_strategy":"gpt_directed" if guided else "geometry_first",
+                                 "local_review_required":force_local_review,
+                                 "last_action_feedback":({"choice":decisions[-1]["choice"],
+                                     "motion":{k:v for k,v in decisions[-1].get("motion",{}).items()
+                                         if k in {"moves","failure","arrived","target_id","target_position",
+                                                  "start","end","actions","known_path_distance_m"}}} if decisions else None),
+                                 "last_action_new_evidence_cells":(loop_guard.history[-1]["new_evidence_cells"]
+                                     if loop_guard.history else None),
                                  "mapping_context":context,"revisit_requests":revisit,
                                  "survey_available":bool(plan),"survey_yaws":plan,"route_survey":current_survey,
                                  "post_task_available":can_continue,"post_task_possible_survey_yaws":post_plan,
@@ -992,7 +1020,7 @@ def collect(args, cfg):
                         try:
                             auto_cfg=mapping.get("automatic_frontier",{})
                             global_phase=phase=="POST_TASK" and final_task
-                            automatic=(global_phase and auto_cfg.get("enabled")
+                            automatic=(not guided and global_phase and auto_cfg.get("enabled")
                                        and (bool(obs.get("mapping_clouds")) or
                                             any(f.get("classification")==PASSAGE for f in tracked)))
                             # The first loop overrides automatic frontier choice;
@@ -1001,17 +1029,25 @@ def collect(args, cfg):
                             # take precedence over another recovery API call.
                             review=bool(loop_event and loop_event["stage"]=="gpt_review")
                             loop_stop=False; loop_review_called=False
-                            raw=automatic_global_choice(request) if global_phase and (exhausted or
-                                global_geometry_ready and (automatic or loop_guard.recovering)) else None
+                            # In guided mode, GPT chooses every exploration target and
+                            # explicitly reviews completion. Only hard safety/budget
+                            # stops can bypass it; native motion is still autonomous.
+                            raw=(blocked_choice(request,"Action budget exhausted with unresolved sensor evidence.")
+                                 if guided and global_phase and exhausted and not global_geometry_ready else
+                                 automatic_global_choice(request) if not guided and global_phase and (exhausted or
+                                    global_geometry_ready and (automatic or loop_guard.recovering)) else None)
                             if raw is None and loop_event and loop_event["stage"]=="stop":
                                 raw=blocked_choice(request,"Mapping loop persisted after GPT recovery; keep unresolved geometry unknown.")
                                 loop_stop=True
                             if raw is None and automatic and not review:
                                 raw=automatic_global_choice(request)
                             decision_source="geometry" if raw is not None else "gpt"
-                            count_global=global_phase and (automatic or loop_guard.recovering)
-                            if raw is None and count_global and global_gpt_requests>=auto_cfg.get("max_gpt_requests",8):
-                                raw=blocked_choice(request,"No new safe automatic action; GPT recovery/review budget exhausted.")
+                            count_global=global_phase
+                            global_limit=(mapping.get("gpt_exploration",{}).get("max_global_requests",120)
+                                          if guided else auto_cfg.get("max_gpt_requests",8)
+                                          if automatic or loop_guard.recovering else None)
+                            if raw is None and count_global and global_limit is not None and global_gpt_requests>=global_limit:
+                                raw=blocked_choice(request,"Global GPT decision budget exhausted; keep unresolved geometry unknown.")
                                 decision_source="geometry"
                                 loop_stop=loop_guard.recovering
                             if raw is None:
@@ -1032,7 +1068,7 @@ def collect(args, cfg):
                                     choice=validate_action(blocked_choice(request,
                                         "GPT loop recovery proposed an invalid action; stop without claiming completion."),request)
                                     decision_source="geometry";loop_stop=True
-                                elif count_global and global_gpt_requests>=auto_cfg.get("max_gpt_requests",8):
+                                elif count_global and global_limit is not None and global_gpt_requests>=global_limit:
                                     choice=validate_action(blocked_choice(request,
                                         "Ambiguity review budget exhausted after invalid response."),request)
                                     decision_source="geometry"
@@ -1116,6 +1152,12 @@ def collect(args, cfg):
                         task_end=len(sim.steps)-1
                         rec.task_boundary=task_end
                         rec.save(obs,ident,"task_end")
+                        # A task STOP is not a mapping STOP. Schedule a separate
+                        # GPT local review even if the task response did not ask for it.
+                        local_review_required=(guided and not final_task and error is None and
+                            mapping.get("post_task_exploration",{}).get("enabled",False) and
+                            len(sim.steps)-1<rec.action_limit("POST_TASK"))
+                        if local_review_required: post_requested=True
                         # The final random task always schedules the global completion pass,
                         # even after task budget exhaustion or a model-declared task failure.
                         if final_task and error is None: post_requested=True
@@ -1126,6 +1168,7 @@ def collect(args, cfg):
                 trace={"episode_id":ident,"instruction":task["instruction"],"terminal":terminal,
                        "task_end_step":task_end,"decisions":decisions,"steps":sim.steps,
                        "post_task":{"requested":post_requested,"scope":rec.post_scope,"termination":post_terminal,
+                                    "local_review_required":local_review_required,
                                     "actions":len(sim.steps)-1-task_end},
                        "deferred_frontiers":task_deferred,
                        "route_surveys":rec.survey_history,"survey_turn_actions":rec.survey_turns,

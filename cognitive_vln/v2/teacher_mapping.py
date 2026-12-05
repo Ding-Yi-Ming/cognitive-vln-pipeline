@@ -187,7 +187,9 @@ from a safe local viewpoint. Do not chase every visible exit into another region
 On instruction completion output stop:true immediately; the controller has already
 inspected the surrounding endpoint before requesting this decision. This records the exact
 task endpoint. For a nonfinal task, local mapping should already be largely complete.
-Include explore_after_stop:true ONLY if useful nearby interior gaps or ambiguous local
+When local_review_required is true the controller always starts a separate GPT
+local mapping review, independent of task STOP or task outcome. STOP still records the
+exact task endpoint. Include explore_after_stop:true if useful nearby interior gaps or ambiguous local
 boundaries remain and safe observations/movement could resolve them. If all in-scope
 gaps are resolved, output explore_after_stop:false; do not start redundant free exploration.
 Explicitly defer a visibly onward boundary outside the original task region before ending. If a local gap cannot safely be resolved, say local_blocked:true
@@ -226,6 +228,23 @@ from the same position, even using a different transient waypoint ID. Never
 claim STOP merely because motion is stuck. Geometry guards remain mandatory.
 The controller stops a phase if the loop persists after recovery.
 
+GPT-DIRECTED EXPLORATION (local and global):
+You decide WHERE to explore and WHAT to inspect. The controller computes connected
+candidate poses and executes safe routes; it does not choose your mapping destination
+in gpt_directed mode. Review the map and current images at each new decision.
+Choose navigate_to for an offered connected waypoint, preferably a useful frontier
+approach rather than incremental commands along a known route. After arrival or a
+failed route, examine last_action_feedback and the fresh RGB-D/range observation.
+You may explicitly look left/right/back with {"yaw":30,"steps":0} (positive yaw
+turns left, negative right), using only the offered scan_yaws. This rotates the actual
+robot and captures new observations, even if survey_available is false. Choose an
+untried useful angle or a different safe viewpoint, not repeated turns. A look never
+authorizes translation. After that look, you receive a new observation and can pick
+another angle, guarded forward step, or destination. Prefer navigation to a new
+informative position over repetitive scans; last_action_new_evidence_cells and the
+frontier history help identify low-gain travel. No arbitrary coordinates or unsafe
+moves; the controller validates every choice. A program-reported no sampled gap is
+not proof that a room or the whole map is complete.
 GLOBAL FRONTIER WORKFLOW:
 1. Choose one stable frontier ID. Prefer uninspected/high-information supported openings, stairs,
    and nearby informative boundaries over repeated inspection of the same wall.
@@ -442,11 +461,12 @@ def validate_action(choice, request):
         deferred={row["id"] for row in choice.get("deferred_frontiers",[])}
         pending={row["id"] for row in request.get("local_frontier_candidates",[])}-deferred
         ending_local=(choice.get("stop") and not choice.get("explore_after_stop")
-                      and request.get("post_task_available") or request["phase"]=="POST_TASK" and choice.get("end"))
+                      and request.get("post_task_available") and not request.get("local_review_required")
+                      or request["phase"]=="POST_TASK" and choice.get("end"))
         if pending and ending_local and not choice.get("local_blocked"):
             raise ValueError("local gaps remain: continue, defer a visibly onward boundary, or report a specific blockage")
         if (choice.get("stop") and choice.get("explore_after_stop") and "route_station_check" in request
-                and not pending and not request.get("post_task_possible_survey_yaws") and not request.get("revisit_requests")
+                and not request.get("local_review_required") and not pending and not request.get("post_task_possible_survey_yaws") and not request.get("revisit_requests")
                 and not any(x.get("unvisited") for x in request.get("observed_elevation_steps",{}).values())):
             raise ValueError("no remaining local evidence gap: finish without redundant free exploration")
     if (request["phase"]=="POST_TASK" and scope=="local_region" and not any(choice.get(k) for k in ("stop","end","survey"))
@@ -463,7 +483,7 @@ def validate_action(choice, request):
             raise ValueError("survey unavailable at this pose or action budget")
     elif not choice.get("end") and not choice.get("navigate_to"):
         yaw,count=choice.get("yaw"),choice.get("steps")
-        if type(yaw)!=int or type(count)!=int or not ((count==0 and yaw in request.get("scan_yaws",[])) or 1<=count<=request["max_forward_steps_by_yaw"].get(f"{yaw:+d}",0)):
+        if request.get("action_budget_exhausted") or type(yaw)!=int or type(count)!=int or not ((count==0 and yaw in request.get("scan_yaws",[])) or 1<=count<=request["max_forward_steps_by_yaw"].get(f"{yaw:+d}",0)):
             raise ValueError("invalid or unsafe mapping action")
     from ..v3.semantic_atoms import atom, region_fields
     if not isinstance(choice.get("cues",{}),dict):
