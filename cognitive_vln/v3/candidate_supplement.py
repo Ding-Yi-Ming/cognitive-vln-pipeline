@@ -16,6 +16,7 @@ MODEL_ID = "minishlab/blink-8M-int8"
 REVISION = "77b76fc18377f652b55eced0e361fe17f72ea71d"
 FILES = ("tokenizer.json", "model.safetensors", "config.json")
 PROTOCOL = "tiny_adaptive_clause_supplement_v2"
+SEMANTIC_EVIDENCE_PROTOCOL = "blink_atomic_related_evidence_v1"
 STATIC_MODELS = {
     "blink-8m-int8": (MODEL_ID, REVISION),
     "potion-2m": ("minishlab/potion-base-2M", "389b9f64be5aa4ae7a6bc6fe95ef20ce485ae5da"),
@@ -55,10 +56,17 @@ class BlinkSupplement:
         model_id,revision=STATIC_MODELS[model_name]
         self.meta = {"model": model_id, "revision": revision, "protocol": PROTOCOL,
                      "gap": gap, "strategy": strategy, "files_sha256": {f:file_digest(root/f) for f in FILES}}
+        if model_name == "blink-8m-int8":
+            self.meta["semantic_evidence_protocol"] = SEMANTIC_EVIDENCE_PROTOCOL
 
     def score(self, query, passages):
         vectors = self.model.encode([query, *passages], normalize=True)
         return vectors[1:] @ vectors[0]
+
+    def score_many(self, queries, passages):
+        """Encode unique evidence labels and all clauses in one batch."""
+        vectors = self.model.encode([*queries, *passages], normalize=True)
+        return vectors[:len(queries)] @ vectors[len(queries):].T
 
 
 def load_supplement(name, directory, *, gap=DEFAULT_GAP, strategy="clauses"):

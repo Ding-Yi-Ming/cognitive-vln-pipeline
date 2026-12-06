@@ -1,8 +1,8 @@
 # Additive variable-length candidate experiment
 
 The old rule options, including STOP and REPLAN, are an immutable prefix in
-each decision. The optional Blink model only proposes additional checked
-routes. No fixed eight-point target or one-point-per-clause quota. The
+each decision. The optional Blink model proposes additional checked
+routes and retrieves relevant, existing semantic evidence for the final options. No fixed eight-point target or one-point-per-clause quota. The
 existing model worker permits A–P, so additional options may consume only
 remaining action labels. No map edits, fine-tuning or new GPT call. Original
 rule mode remains default.
@@ -14,6 +14,30 @@ are suppressed. Scores are not probabilities. Round-robin clause merging
 prioritizes first/final then other clauses, deduplicates IDs and never fills
 with below-threshold selections. REPLAN's rule history remains independent
 of supplementary proposal history.
+
+## Blink semantic evidence (current)
+
+For Blink-8M INT8 only, after all candidates have been generated, the same
+encoder compares each original instruction clause against deduplicated map
+labels from the offered options. Region, landmark, region feature and portal
+channels are ranked separately, so a related room does not have to compete
+directly against an exact object name. The existing relative gap is reused;
+flat channels do not produce hints. Compact mode emits at most two hints per
+option (full mode four), independently of the number of movement candidates.
+
+Each hint exposes the original label, the clause index, and the actual scope
+(destination region/landmark/feature, route event, onward region or coarse
+travel hint); available region IDs, event distances and semantic-confidence
+fields are preserved. No synonym, inferred object, path validity, progress or
+STOP assertion is generated. The scores are logged only, not used as Qwen
+decision weights. The complete original evidence and candidate IDs remain
+unchanged, including STOP and REPLAN. Qwen receives the original instruction,
+history, current RGB and these related facts and retains final authority.
+
+Native Blink batches unique labels and clauses in one encoder call; failures
+keep the original prompt. Existing alternative rankers and rules-only mode
+are unchanged. Decision logs record semantic_evidence matches, scores, error
+and elapsed time; summary/comparison reports expose hint and timing counts.
 
 ## Frozen archive: initial-pose offline results
 

@@ -174,6 +174,13 @@ def summarize(out, rows):
               "base_actions_mean":mean(r["base_action_count"] for r in supplements),
               "added_mean":mean(len(r["supplement_goals"]) for r in supplements),
               "added_counts":dict(Counter(len(r["supplement_goals"]) for r in supplements))}
+    semantic_evidence=[r["semantic_evidence"] for r in supplements if "semantic_evidence" in r]
+    if semantic_evidence:
+        summary["blink_semantic_evidence"]={"protocol":semantic_evidence[0]["protocol"],
+              "calls":len(semantic_evidence),"errors":sum(r["status"]=="error" for r in semantic_evidence),
+              "hint_count":sum(r["hint_count"] for r in semantic_evidence),
+              "seconds_total":sum(r["seconds"] for r in semantic_evidence),
+              "seconds_mean":mean(r["seconds"] for r in semantic_evidence)}
     write_json(out/"summary.json",summary)
     csv_rows=[]
     for r in rows:

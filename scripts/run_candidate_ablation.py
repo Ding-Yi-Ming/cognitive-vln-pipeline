@@ -126,6 +126,14 @@ def main():
                 result["supplement_missing"]=len(decisions)-len(logs)
                 result["supplement_seconds_mean"]=sum(log["seconds"] for log in logs)/max(1,len(logs))
                 result["score_seconds_mean"]=sum(log.get("score_seconds",0.) for log in logs)/max(1,len(logs))
+                evidence=[log["semantic_evidence"] for log in logs if "semantic_evidence" in log]
+                if evidence:
+                    result["blink_semantic_evidence"]={"protocol":evidence[0]["protocol"],
+                        "calls":len(evidence),"errors":sum(row["status"]=="error" for row in evidence),
+                        "hint_count":sum(row["hint_count"] for row in evidence),
+                        "seconds_total":sum(row["seconds"] for row in evidence),
+                        "seconds_mean":sum(row["seconds"] for row in evidence)/len(evidence)}
+
                 if not result["supplement_calls"] or result["supplement_errors"] or result["supplement_missing"]:
                     result["pass"]=False
             results[variant]=result

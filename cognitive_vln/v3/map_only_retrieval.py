@@ -11,6 +11,7 @@ from ..v2.semantic import concepts
 from .portal_review import portal_names_at, structural_door_hints
 from .semantic_atoms import GENERIC, REGION_NAMING_PROTOCOL, relevant_features
 from .evidence_trust import usable_object, semantic_hint, object_trust
+from .blink_evidence import enrich as enrich_blink_evidence
 
 
 IGNORED=set(("a an the and or of with next near to into in on go walk move head stop wait turn right left there "
@@ -145,7 +146,8 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
     terms=keywords(instruction)
     atomic=atomic_region_names(planner)
     included_regions=set()
-    index=Counter((e["type"],e["label"]) for r in candidates for e in scoped_events(planner,r["evidence"]))
+    events_by_id={r["id"]:scoped_events(planner,r["evidence"]) for r in candidates}
+    index=Counter((e["type"],e["label"]) for events in events_by_id.values() for e in events)
     all_options=[]
     for option in candidates:
         row={"id":option["id"],"action":option["kind"],"goal":option["goal"]}
@@ -155,7 +157,7 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
         elif option["kind"]=="replan":
             row["meaning"]="Reject these choices and regenerate alternatives"
         else:
-            events=scoped_events(planner,option["evidence"])
+            events=events_by_id[option["id"]]
             if level=="region_topology":
                 events=[e for e in events if e["type"] in {"enter_region","cross_portal","turn","elevation_transition"} or
                         bool(keywords(e["label"])&terms)]
@@ -275,6 +277,8 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
             now["region_hierarchy"]={gid:{"name":groups[gid]["category"],
                 "children":[c for c in groups[gid]["children"] if c in included_regions or c in visible]}
                 for gid in sorted(visible)}
-    return {"instruction":instruction,"environment":now,
-            "history":live_history,"local_topology":network,
-            "candidates":all_options}
+    payload={"instruction":instruction,"environment":now,
+             "history":live_history,"local_topology":network,
+             "candidates":all_options}
+    enrich_blink_evidence(planner,candidates,payload,instruction,events_by_id,compact=compact)
+    return payload

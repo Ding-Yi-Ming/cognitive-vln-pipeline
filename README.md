@@ -151,6 +151,8 @@ $SIM -m cognitive_vln.cli evaluate --config "$CONFIG" --map "$NEW_MAP" \
 $SIM scripts/check_candidate_regression.py --baseline "$EVAL_ZIP" --new artifacts/blink_adaptive_9B
 ```
 
+启用 Blink 时，候选生成完成后复用同一模型对指令子句与候选的真实区域、物体、区域特征及沿途事件标签进行语义检索，将相关原始证据（附来源范围、区域 ID 和可信度）作为精简的 `related_evidence` 提交给 Qwen。只表示文本相关性，不推断同义、物体存在、任务完成或 STOP；不删减、重排候选。新增检索失败时保留原输入，且单独记录耗时和匹配数。
+
 原规则候选保留仅意味着同状态下旧动作仍可选择，不能保证新增候选不改变 Qwen 决策。默认不启用，须用同地图、同模型和同任务闭环对照验证。实验见 [自适应候选对照](docs/adaptive_candidate_supplement.md)。
 
 支持 `--candidate-supplement-model potion-2m|potion-4m|blink-8m-int8|ettin-17m`，`--candidate-supplement-strategy full|clauses` 和 `--candidate-supplement-gap`。当前单组冻结图试验固定 Blink-8M、子指令检索、阈值 0.15；A100 评测与逐任务验收见 [冻结地图实验](docs/frozen_candidate_ablation.md)。
