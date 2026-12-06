@@ -6,7 +6,7 @@ from ..v2.geometry import edge_route, graph_distances
 from ..v2.semantic import SPARSE_DECISION_ANCHOR_POLICY
 
 from .ordered_retrieval import instruction_mentions, encountered_mentions
-from .evidence_trust import semantic_hint, object_trust
+from .evidence_trust import semantic_hint
 
 
 def matched_target_ids(entities, instruction):
@@ -17,10 +17,7 @@ def cached_mentions(planner, instruction):
     """Frozen map: match the instruction once, update spatial rank each decision."""
     if getattr(planner,"_mention_instruction",None)!=instruction:
         groups=getattr(planner,"data",{}).get("semantic",{}).get("region_groups",{})
-        entities=planner.entities
-        if getattr(planner,"trusted_navigation_only",False):
-            entities={eid:obj for eid,obj in entities.items() if object_trust(obj) in {"verified","reliable"}}
-        planner._instruction_mentions=instruction_mentions(instruction,entities,planner.regions,groups)
+        planner._instruction_mentions=instruction_mentions(instruction,planner.entities,planner.regions,groups)
         planner._mention_instruction=instruction
     return planner._instruction_mentions
 
@@ -185,9 +182,6 @@ def rank(worker, payload, options, image):
         "system": ("Select one action letter to follow the indoor instruction. Use the current context, "
                    "executed history, routes, and current RGB. A possible object is an unconfirmed clue, not proof "
                    "of arrival; use current RGB to resolve it. An observe_landmark is a distant view, not an approach or arrival. A candidate_landmark is a reachable waypoint with unverified object visibility; confirm it using current RGB before deciding arrival. "
-                   "Match the ordered instructions against actual executed history, not proposed route events. "
-                   "A matching room or object alone does not complete required movements. Distinguish repeated "
-                   "landmarks by route order and current region; do not restart completed steps merely for another name match. "
                    "Choose STOP if you judge that the instruction is complete "
                    "at the current position, or REPLAN to request different executable options."),
         "prompt": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))+"\nBest letter:",

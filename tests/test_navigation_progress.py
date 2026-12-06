@@ -29,6 +29,12 @@ class NavigationProgressTests(unittest.TestCase):
                                      "portal":"p","s_m":.5,
                                      "confidence":"executed_region_transition"}])
 
+    def test_map_only_historical_receipt_omits_new_portal_inference(self):
+        steps=[{"position":[x,0.,0.]} for x in [-.5,-.25,0.,.25,.5]]
+        result=record_history(fixture(),steps,"arrived","right",observed_portal_history=False)
+        self.assertFalse(any(e.get("confidence")=="executed_region_transition" for e in result["events"]))
+        self.assertEqual(result["regions"],["a","b"])
+
     def test_approach_without_crossing_is_not_execution(self):
         for xs,y in (([-.5,-.25,0.],0.),([-.5,-.25,-.1,-.25,-.5],0.),
                      ([-.5,-.25,0.,.25,.5],1.)):
@@ -53,6 +59,7 @@ class NavigationProgressTests(unittest.TestCase):
             self.assertEqual(log["input_tokens"],100)
             self.assertEqual(requests[0]["ids"],["A","B","C"])
             self.assertNotIn("stop_review",log)
+            self.assertNotIn("Match the ordered instructions",requests[0]["system"])
 
     def test_invalid_scores_are_not_retried(self):
         opts=[{"id":"A","kind":"known"},{"id":"B","kind":"stop"}]

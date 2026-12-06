@@ -268,7 +268,7 @@ def policy_protocol(policy):
             "live_perception":"instruction_wide_pose_throttled_instance_overlay_v2" if extended else "disabled",
             "decision_history":"sampled_earlier_and_recent_executed_facts" if extended else "historical_recent_executed_facts",
             "visual_decision":"current_rgb_only",
-            "executed_portal_history":"observed_region_transition_and_geometry_v1",
+            "executed_portal_history":"observed_region_transition_and_geometry_v1" if extended else "historical_route_evidence",
             **({"semantic_confidence":"explicit_v2",
                 "unmoved_stop_review":"disabled",
                 "entity_binding":ENTITY_BINDING_PROTOCOL} if not extended else {}),

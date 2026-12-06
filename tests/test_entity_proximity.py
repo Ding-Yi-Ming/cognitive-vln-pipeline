@@ -1,8 +1,8 @@
-"""Trusted archival bindings are preserved; pending detections are never targets."""
+"""Only trusted verified primaries may change; original clue eligibility is preserved."""
 from copy import deepcopy
 import unittest
 
-from cognitive_vln.v3.entity_proximity import retain_trusted_bindings, restore_entity_approaches
+from cognitive_vln.v3.entity_proximity import prefer_closer_verified_bindings, restore_entity_approaches
 from cognitive_vln.v3.navigation import Planner
 from cognitive_vln.v3.map_only_policy import cached_mentions, query_anchors
 from cognitive_vln.v3.candidate_ranker import passage_text
@@ -52,7 +52,7 @@ class EntityProximityTests(unittest.TestCase):
         original=deepcopy((nodes,edges,entities))
         overlay={eid:dict(e) for eid,e in entities.items()}
         mapped=dict(nodes)
-        audit=retain_trusted_bindings(mapped,edges,overlay,{"far","near"})
+        audit=prefer_closer_verified_bindings(mapped,edges,overlay,{"far","near"})
         changed=overlay["trusted"]
         self.assertEqual(changed["anchor"],"near")
         self.assertEqual(changed["decision_anchor"],"near")
@@ -66,7 +66,7 @@ class EntityProximityTests(unittest.TestCase):
         self.assertEqual(audit["primary_changes"][0]["after_m"],0.)
         self.assertEqual((nodes,edges,entities),original)
         self.assertEqual(set(mapped),set(nodes))
-        self.assertEqual(retain_trusted_bindings(mapped,edges,overlay,{"far","near"})["rebound"],0)
+        self.assertEqual(prefer_closer_verified_bindings(mapped,edges,overlay,{"far","near"})["rebound"],0)
 
     def test_non_high_primary_does_not_promote_geometry(self):
         nodes,edges,entities=fixture()
@@ -74,7 +74,7 @@ class EntityProximityTests(unittest.TestCase):
         supported(obj["targets"][1])
         obj.update(navigation_role="global_landmark",decision_anchor="far")
         high={"far"}
-        retain_trusted_bindings(nodes,edges,entities,high)
+        prefer_closer_verified_bindings(nodes,edges,entities,high)
         self.assertEqual(obj["anchor"],"near")
         self.assertIsNone(obj["decision_anchor"])
         self.assertEqual(obj["coarse_anchor"],"far")
@@ -96,51 +96,54 @@ class EntityProximityTests(unittest.TestCase):
                 if reason=="cannot_traverse": nodes["near"]["navigation_attributes"]["can_traverse"]=False
                 if reason=="unreachable": nodes["far"]["adjacent"]=[]
                 if reason=="outside_near_range": target["approach_range_m"]=1.2
-                audit=retain_trusted_bindings(nodes,edges,entities,{"far"})
+                audit=prefer_closer_verified_bindings(nodes,edges,entities,{"far"})
                 self.assertEqual(obj["anchor"],"far")
                 self.assertEqual(audit["rebound"],0)
 
-    def test_retain_trusted_original_landings_and_share_station(self):
+    def test_retain_original_landings_and_shared_station(self):
         nodes,edges,entities=fixture()
-        old=deepcopy(entities)
-        audit=retain_trusted_bindings(nodes,edges,entities,{"far"})
-        self.assertEqual(entities["trusted"],old["trusted"])
-        self.assertEqual(entities["reliable"],old["reliable"])
-        self.assertEqual(nodes["near"]["entities"],["reliable","trusted"])
-        self.assertEqual(nodes["near"]["navigation_attributes"]["approach_entities"],["reliable","trusted"])
-        self.assertEqual(entities["no_landing"]["targets"],[])
-        self.assertEqual(audit["retained_near_records"],3)
+        old=deepcopy((nodes,edges,entities))
+        audit=prefer_closer_verified_bindings(nodes,edges,entities,{"far"})
+        self.assertEqual((nodes,edges,entities),old)
+        self.assertEqual(audit["retained_near_records"],6)
         self.assertEqual(audit["added"],0)
         self.assertEqual(audit["rebound"],0)
 
-    def test_defer_unconfirmed_even_high_score_and_pending_review(self):
+    def test_unconfirmed_even_high_score_is_never_rebound(self):
         nodes,edges,entities=fixture()
-        old=deepcopy(entities)
-        audit=retain_trusted_bindings(nodes,edges,entities,{"far"})
-        self.assertEqual(audit["deferred_entities"],2)
-        for eid in ("pending","risk"):
-            obj=entities[eid]
-            self.assertEqual(obj["targets"],[])
-            self.assertIsNone(obj["anchor"])
-            self.assertIsNone(obj["coarse_anchor"])
-            self.assertEqual(obj["deferred_navigation_binding"]["targets"],old[eid]["targets"])
-            self.assertEqual(obj["position"],old[eid]["position"])
-        self.assertEqual(nodes["only_pending"]["entities"],[])
-        self.assertEqual(nodes["only_pending"]["roles"],["junction"])
-        restore_entity_approaches(entities)
-        self.assertEqual(entities,old)
+        obj=entities["pending"]
+        obj.update(anchor="far",targets=[{"node":"far","kind":"near_landmark","approach_quality":"near"},*obj["targets"]])
+        supported(obj["targets"][1])
+        old=deepcopy((nodes,entities))
+        audit=prefer_closer_verified_bindings(nodes,edges,entities,{"far"})
+        self.assertEqual((nodes,entities),old)
+        self.assertEqual(audit["rebound"],0)
+
+    def test_restore_deferred_clues_from_retired_overlay(self):
+        nodes,edges,entities=fixture()
+        raw=deepcopy(entities["pending"])
+        obj=entities["pending"]
+        obj["deferred_navigation_binding"]={k:v for k,v in raw.items() if k in
+            {"targets","anchor","coarse_anchor","decision_anchor","threshold","connections"}}
+        obj.update(targets=[],anchor=None,coarse_anchor=None,decision_anchor=None,threshold=None,connections=[])
+        nodes["only_pending"].update(entities=[],roles=["junction"],navigation_attributes={"approach_entities":[]})
+        audit=prefer_closer_verified_bindings(nodes,edges,entities,{"far"})
+        self.assertEqual(obj,raw)
+        self.assertIn("pending",nodes["only_pending"]["entities"])
+        self.assertEqual(audit["restored_deferred_entities"],1)
+        self.assertEqual(audit["added"],0)
 
     def test_overlay_isolation_idempotence_and_later_confirmation(self):
         nodes,edges,entities=fixture()
         before=deepcopy((nodes,entities))
         overlay,es=dict(nodes),{eid:dict(e) for eid,e in entities.items()}
-        retain_trusted_bindings(overlay,edges,es,{"far"})
+        prefer_closer_verified_bindings(overlay,edges,es,{"far"})
         self.assertEqual((nodes,entities),before)
         after=deepcopy((overlay,es))
-        retain_trusted_bindings(overlay,edges,es,{"far"})
+        prefer_closer_verified_bindings(overlay,edges,es,{"far"})
         self.assertEqual((overlay,es),after)
         es["pending"]["status"]="confirmed"
-        retain_trusted_bindings(overlay,edges,es,{"far"})
+        prefer_closer_verified_bindings(overlay,edges,es,{"far"})
         self.assertIn("pending",overlay["only_pending"]["entities"])
         self.assertEqual(es["pending"]["targets"],entities["pending"]["targets"])
         self.assertNotIn("deferred_navigation_binding",es["pending"])
@@ -152,21 +155,21 @@ class EntityProximityTests(unittest.TestCase):
         obj.update(approach_evidence=old,observation_anchor="far",navigation_anchor="near",
                    anchor="near",targets=[{"node":"near","kind":"candidate_landmark","proximity_link":True}])
         nodes["far"].update(entities=[],roles=["junction"],navigation_attributes={"approach_entities":[]})
-        audit=retain_trusted_bindings(nodes,edges,entities,{"far"})
+        audit=prefer_closer_verified_bindings(nodes,edges,entities,{"far"})
         self.assertEqual(obj["targets"],old)
         self.assertEqual(obj["anchor"],"far")
         self.assertEqual(obj["coarse_anchor"],"far")
         self.assertIn("trusted",nodes["far"]["entities"])
         self.assertEqual(audit["restored_legacy_entities"],1)
 
-    def test_exact_pending_label_cannot_reactivate_navigation_target(self):
+    def test_exact_pending_label_keeps_historical_scoped_clue(self):
         nodes,edges,entities=fixture()
-        retain_trusted_bindings(nodes,edges,entities,{"far"})
+        prefer_closer_verified_bindings(nodes,edges,entities,{"far"})
         planner=Planner.__new__(Planner)
         planner.nodes,planner.edges,planner.entities=nodes,edges,entities
         planner.regions={"room":{"category":"room","label":"room","anchors":["far"]}}
         planner.high={"far"}
-        planner.policy="map_only";planner.layered_landmarks=True;planner.trusted_navigation_only=True
+        planner.policy="map_only";planner.layered_landmarks=True
         planner.local_object_activation_m=2.3;planner.flight_connections={}
         planner.targets={}
         for eid,obj in entities.items():
@@ -175,15 +178,20 @@ class EntityProximityTests(unittest.TestCase):
         instruction="Walk past the sofa and stop by the bed."
         mentions=cached_mentions(planner,instruction)
         planner.possible_target_ids={eid for m in mentions for eid in m["objects"]}
-        self.assertNotIn("pending",planner.possible_target_ids)
-        self.assertNotIn("risk",planner.possible_target_ids)
+        self.assertIn("pending",planner.possible_target_ids)
+        self.assertIn("risk",planner.possible_target_ids)
         planner.update_target_scope({"near":1.,"far":0.,"only_pending":2.},"far")
         _,goals=query_anchors(planner,instruction,distances={"near":1.,"far":0.,"only_pending":2.},current="far")
-        self.assertEqual(goals,{"near","far"})
-        self.assertEqual(planner.place("only_pending")["targets"],[])
+        self.assertIn("only_pending",goals)
+        target=planner.place("only_pending")["targets"][0]
+        self.assertEqual(target["semantic_confidence"],"possible")
+        self.assertTrue(target["requires_visual_confirmation"])
         option={"direction":"straight","distance_m":1.,"regions":["room"],"destination":planner.place("near"),"evidence":[]}
         self.assertIn("sofa",passage_text(planner,option))
-        self.assertNotIn("bed",passage_text(planner,option))
+        self.assertNotIn("bed",passage_text(planner,option))  # Blink still scores trusted route semantics only.
+        planner.possible_target_ids={eid for m in cached_mentions(planner,"Walk past the sofa.") for eid in m["objects"]}
+        planner.update_target_scope({"near":1.,"far":0.,"only_pending":2.},"far")
+        self.assertEqual(planner.place("only_pending")["targets"],[])
 
 
 if __name__=="__main__":

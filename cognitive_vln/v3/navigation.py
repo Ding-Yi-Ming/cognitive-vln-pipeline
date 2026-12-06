@@ -30,7 +30,7 @@ from .annotation import approach_clear
 from .task_query import region_matches, matches_target, target_approaches
 from .visual_evidence import save_current, decision_visual
 from .evidence_trust import usable_object, semantic_hint, object_trust
-from .entity_proximity import retain_trusted_bindings
+from .entity_proximity import prefer_closer_verified_bindings
 
 
 DEFAULT_START_SNAP_M = .94
@@ -104,7 +104,7 @@ def executed_portal_events(data, points, trace):
     return events
 
 
-def record_history(data, steps, result, goal):
+def record_history(data, steps, result, goal, *, observed_portal_history=True):
     points=[]
     yaw=travel=0.
     turns=[]
@@ -147,9 +147,10 @@ def record_history(data, steps, result, goal):
                 traversed_edges.append(eid)
     events=[e for e in route_evidence(data,points,ids,traversed_edges,flight_edges=flight_edges)
             if e["type"] not in {"turn","visible_landmark"}]
-    for event in executed_portal_events(data,points,trace):
-        if not any(e.get("portal")==event["portal"] and abs(e["s_m"]-event["s_m"])<.25 for e in events):
-            events.append(event)
+    if observed_portal_history:
+        for event in executed_portal_events(data,points,trace):
+            if not any(e.get("portal")==event["portal"] and abs(e["s_m"]-event["s_m"])<.25 for e in events):
+                events.append(event)
     for event in events:
         if event["type"]=="elevation_transition": event["confidence"]="executed_actions"
     events=sorted([*events,*turns],key=lambda event:event["s_m"])
@@ -218,14 +219,11 @@ class Planner:
         self.blocked=set()
         self.layered_landmarks=(policy=="map_only" and
             data.get("source",{}).get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL)
-        # Prefer closer verified primary approaches in a copy-on-write overlay.
-        # Unconfirmed detections are not navigation bindings, even on a
-        # lexical match. No proximity-only links or changes to geometry.
-        self.trusted_navigation_only = policy == "map_only"
-        if self.trusted_navigation_only:
-            self.entity_proximity_audit=retain_trusted_bindings(
+        # Change only the primary of trusted, observation-supported landings.
+        # Keep all historical semantic clues and the frozen graph intact.
+        if policy == "map_only":
+            self.entity_proximity_audit=prefer_closer_verified_bindings(
                 self.nodes,self.edges,self.entities,self.high)
-            self.data["trusted_navigation_only"]=True
         self.targets={}
         for eid,e in self.entities.items():
             for target in e["targets"]:
@@ -1047,7 +1045,8 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
         result=motor.execute(execution)
         log["result"]=result
         log["action_index_end"]=len(motor.steps)-1
-        receipt=record_history(planner.data,motor.steps[log["action_index_start"]:],result,chosen["goal"])
+        receipt=record_history(planner.data,motor.steps[log["action_index_start"]:],result,chosen["goal"],
+                               observed_portal_history=policy!="map_only")
         history["movements"].append(receipt)
         log["executed"]=receipt
         if result=="budget":

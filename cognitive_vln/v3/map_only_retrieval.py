@@ -74,7 +74,7 @@ def environment(planner,anchor,point,forward,compact):
     if anchor is None:
         return {"node":None,"region":"unmapped","nearby":[],"map_visibility":[],"doors":[],"relations":[]}
     current=planner.nodes[anchor]
-    associated=set(current["entities"]) | set(current.get("observation_entities",[]))
+    associated=set(current["entities"])
     close,visible,doors=[],[],[]
     for eid,obj in planner.entities.items():
         if not usable_object(obj,getattr(planner,"possible_target_ids",()),eid):

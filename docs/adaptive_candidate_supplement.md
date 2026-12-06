@@ -174,3 +174,14 @@ checkout of the inaccessible old server commit. Evaluate a fresh output
 directory to measure actual closed-loop performance with the current map
 semantics. No scene name, benchmark ID, official goal or historical choice
 is used to select candidates.
+
+## Binding-only historical map-only protocol (current)
+
+Keep the restored route-only Blink implementation. Restore the historical
+map-only prompt and executed-route evidence history; do not add independent
+portal inference or STOP rechecks to map-only decisions. Retain the original
+instruction-scoped unconfirmed clues instead of globally filtering them.
+The sole intended navigation-semantic change relative to the historical
+baseline is a closer primary on an already observation-supported trusted
+object approach; no new physical nodes, edges, or observation links.
+Extended perception and newer mapping/verification code remain intact.

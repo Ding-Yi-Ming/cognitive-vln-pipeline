@@ -110,11 +110,12 @@ independent measurement, not Qwen/GPT agreement or self-reported confidence.
 
 ### Closest verified primary navigation binding (frozen-map compatible)
 
-Use the historical semantic trust policy: GPT-confirmed/corrected/observed
-objects and reliable multi-view detections may retain their original
-evidence-grounded approach records. Unconfirmed, pending-review or rejected
-labels do not have active navigation bindings, even on an exact lexical match.
-Retain raw observations and deferred records for later visual confirmation.
+Keep the historical semantic trust and instruction-scoped retrieval policy.
+All original approach records retain their evidence. Only GPT-confirmed,
+corrected/observed objects or reliable multi-view detections may change their
+primary binding. Unconfirmed objects retain their original low-confidence
+clues when instruction-relevant, without gaining trust or new bindings.
+Rejected labels are still excluded by normal retrieval.
 
 Prefer a closer horizontal-center-distance primary anchor only among existing
 verified near approaches with observation evidence, a same-floor/same-room
@@ -124,10 +125,10 @@ approach records remain as alternatives. Multiple objects may share a station.
 A non-high-level primary uses an existing graph travel proxy rather than adding
 a high-level node.
 
-The map-only planner applies this semantic filter copy-on-write on the frozen
+The map-only planner applies this binding-only refinement copy-on-write on the frozen
 map: no changes to physical geometry, edges, or the high-level graph. The
 mapping and episode audit `entity_proximity` records the
-`trusted_nearest_verified_primary_v2` protocol, trust counts, retained approach
-records, deferred entities, zero added bindings and old/new primary distances. Legacy
+`nearest_verified_primary_only_v3` protocol, trust counts, retained approach
+records, restored deferred evidence, zero added bindings and old/new primary distances. Legacy
 proximity-only bindings are retired, and observations remain available for
 future map rebuilding. Blink remains the original additive route supplement.
