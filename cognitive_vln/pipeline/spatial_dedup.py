@@ -88,7 +88,7 @@ def continuous_furniture_replay_match(item, reviewed, policy):
             and not _distinct(_observations(item)[0], _observations(prior)[0]))
 
 
-def consolidate_spatial_entities(entities, policy, radius_m=SAM31_SPATIAL_MERGE_M):
+def consolidate_spatial_entities(entities, policy, radius_m=SAM31_SPATIAL_MERGE_M, *, method="legacy"):
     """Conservatively fuse only measured, repeatedly overlapping large surfaces.
 
     No AABB-only association, distance fallback, fixed furniture-size cap or
@@ -97,6 +97,9 @@ def consolidate_spatial_entities(entities, policy, radius_m=SAM31_SPATIAL_MERGE_
     """
     if not isfinite(radius_m) or radius_m <= 0:
         raise ValueError("spatial merge radius must be finite and positive")
+    if method != "legacy":
+        from .mask_graph_fusion import consolidate_mask_graph
+        return consolidate_mask_graph(entities, policy, method=method)
     groups = defaultdict(list)
     for eid, row in sorted(entities.items()):
         if row.get("source") not in {"sam31_rgbd", "yoloe_rgbd"} or row.get("kind") != "landmark":

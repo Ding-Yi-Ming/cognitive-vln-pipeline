@@ -289,6 +289,14 @@ def landmark_extent(row):
     observations = row.get("attributes")
     if not isinstance(observations, list) or not observations:
         observations = row.get("detections", [])
+    from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface, voxel_centers
+    fine_cells = set().union(*(decode_surface(obs.get("values",{}).get(GRAPH_FIELD) or "")
+                              for obs in observations if not obs.get("values",{}).get("possible_reflection")))
+    if fine_cells:
+        lo, hi = np.quantile(voxel_centers(fine_cells, GRAPH_VOXEL_M), [.05,.95], axis=0)
+        return {"bounds_xyz":[lo.tolist(),hi.tolist()],"size_xyz_m":(hi-lo).tolist(),
+                "footprint_xz":[lo[[0,2]].tolist(),hi[[0,2]].tolist()],
+                "source":"observed_rgbd_mask_graph_surface_union","is_observed_extent":True}
     for obs in observations:
         try:
             b=np.asarray(obs["values"].get("bounds_xyz"),dtype=float)

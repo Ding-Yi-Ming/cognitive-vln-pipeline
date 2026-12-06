@@ -118,8 +118,13 @@ def automatic_mode(mapping):
 
 def representative_observations(row):
     """Rank clear depth-backed observations; prefer distinct viewing angles."""
+    from ..pipeline.surface_voxels import GRAPH_FIELD, decode_surface
     chosen, candidates = [], {}
-    for obs in row.get("attributes", []):
+    observations = row.get("attributes", [])
+    surface = set().union(*(decode_surface(obs["values"].get(GRAPH_FIELD) or "")
+                           for obs in observations if not obs["values"].get("possible_reflection")))
+    seen_surface = set()
+    for obs in observations:
         v = obs["values"]
         ref, poly = obs["frame"], v.get("polygon")
         if ref not in row["views"] or not isinstance(poly, list) or len(poly) < 3:
@@ -136,6 +141,11 @@ def representative_observations(row):
         fraction = min(1., n/max(1, v.get("mask_pixels", n)))
         clipped = any(x <= .01 or x >= .99 or y <= .01 or y >= .99 for x,y in poly)
         quality = (min(n, 20000)/20000.)**.5 * fraction * (.70 if clipped else 1.)
+        observed = decode_surface(v.get(GRAPH_FIELD) or "") if not v.get("possible_reflection") else frozenset()
+        if surface:
+            # Complete far views should outrank very large but clipped close-ups.
+            coverage = len(observed) / len(surface)
+            quality = .65*coverage + .35*quality
         rank = (quality, v.get("proposal_source") == "text", n, v.get("confidence", 0))
         direction = None
         if v.get("camera_xyz") is not None and v.get("center_xyz") is not None:
@@ -143,15 +153,19 @@ def representative_observations(row):
             if np.linalg.norm(d) > 1e-6:
                 direction = d/np.linalg.norm(d)
         if ref not in candidates or rank > candidates[ref][0]:
-            candidates[ref] = (rank, direction, poly)
+            candidates[ref] = (rank, direction, poly, observed)
     while candidates:
         def key(ref):
-            rank, direction, _ = candidates[ref]
+            rank, direction, _, observed = candidates[ref]
             diversity = min((1-float(np.dot(direction, d)) for _,d,_ in chosen
                              if direction is not None and d is not None), default=1.)
+            if surface:
+                novelty = len(observed - seen_surface) / len(surface)
+                return (rank[0] + .35*novelty + .05*(diversity >= .13), rank, diversity, ref)
             return (diversity >= .13, rank, diversity, ref)
         ref = max(candidates, key=key)
-        _, direction, poly = candidates.pop(ref)
+        _, direction, poly, observed = candidates.pop(ref)
+        seen_surface.update(observed)
         chosen.append((ref, direction, poly))
     return [(ref, poly) for ref, _, poly in chosen]
 

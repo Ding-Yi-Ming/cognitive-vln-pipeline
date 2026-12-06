@@ -93,6 +93,8 @@ def map_scene(argv):
                     and source.get("object_label_source")==label_source
                     and source.get("object_candidate_classes")==expected_classes and detector_match
                     and source.get("instance_fusion_protocol")==build.INSTANCE_FUSION_PROTOCOL
+                    and (args.no_detector or source.get("instance_fusion_method","legacy")
+                         ==mapping.get("instance_fusion_method","legacy"))
                     and source.get("object_vocabulary_revision")==VOCABULARY_REVISION
                     and source.get("object_evidence_policy")==evidence_policy(cfg["mapping"])
                     and source.get("mapping_evidence_protocol")==EVIDENCE_PROTOCOL

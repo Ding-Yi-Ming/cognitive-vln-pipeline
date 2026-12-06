@@ -372,7 +372,8 @@ def build(args,cfg):
                           and (independent or not mapping.get("detector_expand_observed_cues", False)))
         spatial = None
         if detector_meta is not None:
-            spatial = consolidate_spatial_entities(semantic.entities, semantic.object_policy)
+            spatial = consolidate_spatial_entities(semantic.entities, semantic.object_policy,
+                                                    method=semantic.instance_fusion_method)
             write_json(root/"spatial-merge-audit.json", spatial)
         if independent:
             # Release SAM CUDA memory before loading the larger label model.
@@ -390,7 +391,8 @@ def build(args,cfg):
         connectors=connector_catalog(nodes)
         validation["verified_elevation_connectors"]=len(connectors)
         write_json(root/"exploration_audit.json",validation)
-        meta={**meta,"instance_fusion_protocol":INSTANCE_FUSION_PROTOCOL,"object_vocabulary_protocol":OBJECT_PROTOCOL,
+        meta={**meta,"instance_fusion_protocol":INSTANCE_FUSION_PROTOCOL,
+              "instance_fusion_method":semantic.instance_fusion_method,"object_vocabulary_protocol":OBJECT_PROTOCOL,
               "object_vocabulary_revision":VOCABULARY_REVISION,"object_evidence_policy":semantic.object_policy,
               "object_detector":detector_meta,"object_candidate_classes":classes,"semantic_sampling":sampling_report,
               "sam31_range_filter":range_report, "sam31_proposal_audit":dict(proposal_report),

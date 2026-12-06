@@ -226,6 +226,8 @@ def main(argv=None):
     parser.add_argument("--frozen-instances", help="Reuse exact class-agnostic 3D instances and visual sheets; no SAM rerun")
     parser.add_argument("--detector-weights", help="SAM 3.1 checkpoint path (sam3.1_multiplex.pt)")
     parser.add_argument("--detector-python", help="Separate SAM 3.1 Python interpreter")
+    parser.add_argument("--instance-fusion", choices=("legacy", "conceptgraphs_geometry", "maskclustering"),
+                        help="Override the mapping fusion backend; default is the config setting")
     parser.add_argument("--sam31-merge-m", type=float, default=None,
                         help="SAM same-category XYZ merge radius in metres (default 0.40)")
     parser.add_argument("--sam31-all-views", action="store_true",
@@ -259,6 +261,7 @@ def main(argv=None):
             detector_rgb_resolution=detector_cfg.get("detector_rgb_resolution"),
             detector_imgsz=IMAGE_SIZE,
             object_evidence=detector_cfg.get("object_evidence", {}),
+            instance_fusion_method=args.instance_fusion or detector_cfg.get("instance_fusion_method", "legacy"),
             semantic_keyframes=detector_cfg.get("semantic_keyframes", {}),
             detector_expand_observed_cues=False,
             detector_vocabulary_tier=args.vocabulary_tier or detector_cfg.get("detector_vocabulary_tier", "core"),
@@ -273,6 +276,10 @@ def main(argv=None):
             if args.sam31_mode and args.sam31_mode != saved_mode:
                 raise ValueError("--sam31-mode does not match frozen instance provenance")
             mapping["sam31_mode"] = saved_mode
+            saved_fusion = (saved["metadata"].get("spatial_audit") or {}).get("method", "legacy")
+            if args.instance_fusion and args.instance_fusion != saved_fusion:
+                raise ValueError("--instance-fusion cannot change already frozen instance geometry; replay the raw SAM cache")
+            mapping["instance_fusion_method"] = saved_fusion
         independent = independent_labeling(mapping)
         if args.freeze_only and (not independent or args.frozen_instances):
             raise ValueError("--freeze-only requires fresh hybrid or automatic SAM mode")
@@ -423,7 +430,8 @@ def main(argv=None):
                 write_json(output/"sam31_range_audit.json", range_report)
                 spatial_audit = consolidate_spatial_entities(
                     world.entities, world.object_policy,
-                    args.sam31_merge_m if args.sam31_merge_m is not None else SAM31_SPATIAL_MERGE_M)
+                    args.sam31_merge_m if args.sam31_merge_m is not None else SAM31_SPATIAL_MERGE_M,
+                    method=world.instance_fusion_method)
                 write_json(output/"spatial-merge-audit.json", spatial_audit)
                 detector_meta={**detector.meta, "backend":backend, "input":images.metadata()}
                 if independent:
@@ -456,6 +464,7 @@ def main(argv=None):
             meta = detector_meta
             data["source"]["object_detector"] = meta
             data["source"].update(instance_fusion_protocol=PROTOCOL,
+                instance_fusion_method=world.instance_fusion_method,
                 object_vocabulary_revision=VOCABULARY_REVISION, object_evidence_policy=world.object_policy,
                 object_candidate_classes=classes, object_prompt_reference_audit=object_prompt_audit(classes),
                 object_prompt_classes=classes, object_prompt_policy=prompt_policy(mapping),

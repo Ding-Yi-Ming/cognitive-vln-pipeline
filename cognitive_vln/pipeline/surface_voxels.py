@@ -9,24 +9,34 @@ from .object_fusion import LARGE_OBJECTS
 
 VOXEL_M = .05
 FIELD = "surface_voxels_5cm"
+GRAPH_VOXEL_M = .025
+GRAPH_FIELD = "surface_voxels_25mm"
 VOXEL_CATEGORIES = LARGE_OBJECTS | {"chair", "armchair"}
 # Signed grid coordinates mapped to three 21-bit fields, in a fixed world grid.
 _OFFSET = 1 << 20
 _LIMIT = 1 << 21
 
 
-def encode_surface(points):
+def encode_surface(points, voxel_m=VOXEL_M):
     p = np.asarray(points, dtype=float)
     if p.ndim != 2 or p.shape[1] != 3:
         raise ValueError("surface points must have shape (N,3)")
     p = p[np.isfinite(p).all(axis=1)]
-    q = np.floor(p / VOXEL_M).astype(np.int64) + _OFFSET
+    q = np.floor(p / voxel_m).astype(np.int64) + _OFFSET
     if np.any(q < 0) or np.any(q >= _LIMIT):
         raise ValueError("surface outside voxel coordinate range")
     if not len(q):
         return ""
     packed = np.unique((q[:, 0] << 42) | (q[:, 1] << 21) | q[:, 2]).astype("<i8")
     return base64.b64encode(zlib.compress(packed.tobytes(), 3)).decode("ascii")
+
+
+def voxel_centers(cells, voxel_m=VOXEL_M):
+    """Decode packed signed cell coordinates into world-space cell centers."""
+    ids = np.asarray(sorted(cells), dtype=np.int64)
+    mask = _LIMIT - 1
+    q = np.column_stack((ids >> 42, (ids >> 21) & mask, ids & mask)) - _OFFSET
+    return (q + .5) * voxel_m
 
 
 @lru_cache(maxsize=256)

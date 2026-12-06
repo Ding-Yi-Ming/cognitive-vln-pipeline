@@ -12,7 +12,7 @@ from ..habitat import camera_points, direction, signed_turn
 from ..io import file_digest, read_json, relpath, write_json
 from ..sam31_detector import UNLABELED
 from .object_fusion import LARGE_OBJECTS, evidence_policy, geometry_match, summarize_observations, supported, landmark_hint_conflict
-from .surface_voxels import FIELD as SURFACE_FIELD, VOXEL_CATEGORIES, encode_surface, observed_voxels, strong_surface_match
+from .surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, FIELD as SURFACE_FIELD, VOXEL_CATEGORIES, encode_surface, observed_voxels, strong_surface_match
 
 
 VERSION = 1
@@ -209,6 +209,12 @@ class World:
         self.sam31_range_counts = Counter()
         self.object_depth_limit = sensor.get("depth_max_m", 10.)
         self.legacy_fusion = legacy_fusion
+        from .mask_graph_fusion import METHODS
+        self.instance_fusion_method = settings.get("instance_fusion_method", "legacy")
+        if self.instance_fusion_method not in METHODS:
+            raise ValueError("invalid mapping.instance_fusion_method")
+        if legacy_fusion:
+            self.instance_fusion_method = "legacy"
         self.grid = Grid(settings["cell_m"], settings["floor_bin_m"], sensor["radius_m"])
         self.observations, self.nodes, self.edges, self.entities = {}, {}, {}, {}
         self.relations, self.hypotheses = [], []
@@ -273,7 +279,11 @@ class World:
         detector_source = source in {"sam31_rgbd", "yoloe_rgbd"}
         modern = detector_source and not self.legacy_fusion
         candidates = []
-        for ident, row in self.entities.items():
+        # The offline graph starts from individual mask nodes, not an
+        # irreversible greedy pre-clustering of visible-surface centers.
+        raw_mask = (source == "sam31_rgbd" and kind == "landmark" and
+                    self.instance_fusion_method != "legacy")
+        for ident, row in (() if raw_mask else self.entities.items()):
             if (row["kind"], row["source"]) != (kind, source):
                 continue
             if not modern and row["category"] != category:
@@ -440,6 +450,7 @@ class World:
             center = None
             bounds = None
             surface = None
+            graph_surface = None
             median_range = None
             median_near_range = None
             range_details = {}
@@ -507,6 +518,11 @@ class World:
                     bounds = np.quantile(support, [.05,.95], axis=0).tolist()
                     if source == "sam31_rgbd" and not self.legacy_fusion and item["category"].lower() in VOXEL_CATEGORIES | {UNLABELED}:
                         surface = encode_surface(support)
+                    if (source == "sam31_rgbd" and self.instance_fusion_method != "legacy"
+                            and item["category"].lower() not in {"door", "doorway"}):
+                        graph_surface = encode_surface(support, GRAPH_VOXEL_M)
+                        if not surface:
+                            surface = encode_surface(support)
             # Fail closed for mapping: no unlocalized entities from SAM masks.
             if filter_range and center is None:
                 reject(item, "insufficient_near_depth_support", mask_pixels=len(u),
@@ -526,6 +542,7 @@ class World:
                                         "proposal_alternatives":item.get("proposal_alternatives", [])}
                                        if item.get("proposal_source") == "text" and item.get("proposal_hint") else {}),
                                     **({SURFACE_FIELD: surface} if surface else {}),
+                                    **({GRAPH_FIELD: graph_surface} if graph_surface else {}),
                                     **({"median_range_m":median_range,
                                         "median_near_range_m":median_near_range,
                                         "near_range_pixels":range_details.get("near_range_pixels", 0),
