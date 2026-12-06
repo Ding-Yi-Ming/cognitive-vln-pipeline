@@ -11,9 +11,9 @@ from cognitive_vln.v3.evidence_trust import object_trust
 from cognitive_vln.v3.instance_labeler import apply_labels, freeze_instances, load_frozen
 from cognitive_vln.v3.landmark_mapping import (
     AUDIT_PROMPT, LANDMARK_PROTOCOL, attach_discovery, annotate_landmarks,
-    landmark_extent, prepare_discovery, prompts_for_view, validate_discovery,
+    landmark_extent, prepare_discovery, prompts_for_view, validate_discovery, parse_discovery,
 )
-from cognitive_vln.v3.large_instance_review import validate_partition
+from cognitive_vln.v3.large_instance_review import validate_partition, _discovery_distinct
 from test_instance_labeler import row
 
 
@@ -65,7 +65,9 @@ class LandmarkMappingTests(unittest.TestCase):
                     return self
                 def call(self, request):
                     Discovery.calls+=1
-                    return {"text":json.dumps({"objects":[{"category":"chair","bbox":[100,100,800,800]}]})}
+                    assert request["max_new_tokens"] == 128
+                    assert request["enable_thinking"] is False
+                    return {"text":json.dumps(["chair", "chair"])}
             camera={"position":[0,0,0],"rotation_xyzw":[0,0,0,1]}
             frames={eid:{"id":eid,"views":{"front":{"camera":camera}}} for eid in ("a","b")}
             cfg={"mapping":{"sam31_mode":"hybrid"},"instance_labeling":{"strategy":"landmark"}}
@@ -73,28 +75,72 @@ class LandmarkMappingTests(unittest.TestCase):
             paths, found=prepare_discovery(cfg,frames,images,root,out,dense=True,
                 depth_loader=None,worker_factory=Discovery)
             self.assertEqual(set(paths),{"a:front"})
-            self.assertEqual(found["a:front"][0]["category"],"chair")
+            self.assertEqual(found["a:front"],["chair"])
             self.assertEqual(Discovery.calls,1)
             out2=root/"run2";out2.mkdir()
             prepare_discovery(cfg,frames,images,root,out2,dense=True,
                 depth_loader=None,worker_factory=Discovery)
             self.assertEqual(Discovery.calls,1)
 
-    def test_discovery_distinct_and_unmatched(self):
-        rows=validate_discovery({"objects":[{"category":"chair","bbox":[100,100,400,500]},
-            {"category":"chair","bbox":[600,100,900,500]},
-            {"category":"table","bbox":[200,600,800,900]}]})
-        response={"detections":[{"polygon":[[.1,.1],[.4,.1],[.4,.5],[.1,.5]]},
-                                {"polygon":[[.6,.1],[.9,.1],[.9,.5],[.6,.5]]}]}
-        out,unmatched=attach_discovery(response,rows)
-        a,b=out["detections"]
-        self.assertEqual([a["discovery_instance"],b["discovery_instance"]],[0,1])
-        self.assertTrue(landmark_hint_conflict(a,b,same_view=True))
-        self.assertFalse(landmark_hint_conflict(a,b,same_view=False))
-        self.assertEqual([r["category"] for r in unmatched],["table"])
-        self.assertEqual(prompts_for_view(["chair","sofa"],rows),["chair","table","sofa"])
-        with self.assertRaises(ValueError):
-            validate_discovery({"objects":[{"category":"chair","bbox":[100,100,0,0]}]})
+    def test_discovery_category_only_and_unmatched(self):
+        categories = parse_discovery('["chair","chair","table","tv","television","wall"]')
+        self.assertEqual(categories, ["chair","table","television"])
+        self.assertEqual(parse_discovery("chair, table, chair"), ["chair","table"])
+        self.assertEqual(parse_discovery('```json\n["chair"]\n```'), ["chair"])
+        self.assertEqual(validate_discovery({"categories":["chair","chair"]}), ["chair"])
+        self.assertEqual(parse_discovery("[]"), [])
+        for invalid in ('[{"category":"chair","bbox":[0,0,1,1]}]',
+                        '["chair",', "There is a chair", "Objects include: chair"):
+            with self.assertRaises(ValueError):
+                parse_discovery(invalid)
+        response = {"detections":[{"proposal_hint":"chair","polygon":[[.1,.1],[.4,.1],[.4,.5],[.1,.5]]},
+                                  {"proposal_hint":"chair","polygon":[[.6,.1],[.9,.1],[.9,.5],[.6,.5]]},
+                                  {"proposal_source":"automatic","polygon":[[.3,.1],[.4,.1],[.4,.2],[.3,.2]]}]}
+        out, unmatched = attach_discovery(response, categories)
+        a,b,auto = out["detections"]
+        self.assertEqual([a["discovery_category"],b["discovery_category"]], ["chair","chair"])
+        self.assertNotIn("discovery_instance", a)
+        self.assertNotIn("discovery_category", auto)
+        self.assertEqual(unmatched, ["table","television"])
+        self.assertEqual(len(out["detections"]),3)
+        self.assertEqual(prompts_for_view(["chair","sofa"],categories),["chair","sofa","table","television"])
+        self.assertEqual(prompts_for_view(["sofa","chair"],["chair","sofa"]), ["sofa","chair"])
+        # Two SAM masks of the same category in a single image remain
+        # distinct when measured 2D and 3D support separates them.
+        a["bounds_xyz"] = [[0,0,0],[.1,.1,.1]]
+        b["bounds_xyz"] = [[.3,0,0],[.4,.1,.1]]
+        ar = {"detections":[{"frame":"f:front","values":a}]}
+        br = {"detections":[{"frame":"f:front","values":b}]}
+        self.assertTrue(_discovery_distinct(ar,br))
+        # Nested or overlapping masks are not declared distinct by label alone.
+        br["detections"][0]["values"] = dict(a)
+        self.assertFalse(_discovery_distinct(ar,br))
+
+    def test_discovery_failure_preserves_sam_recall(self):
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp); out=root/"run"; out.mkdir()
+            image=root/"rgb.jpg"; Image.new("RGB",(8,8)).save(image)
+            class Images:
+                def path(self,*args): return image
+                def __exit__(self,*args): pass
+            class Malformed(Local):
+                calls=0
+                def call(self,request):
+                    Malformed.calls+=1
+                    assert request["max_new_tokens"] == 256
+                    return {"text":'["chair",', "reached_token_cap":True}
+            camera={"position":[0,0,0],"rotation_xyzw":[0,0,0,1]}
+            frames={"a":{"id":"a","views":{"front":{"camera":camera}}}}
+            cfg={"mapping":{"sam31_mode":"hybrid"},"instance_labeling":{"strategy":"landmark","discovery_max_new_tokens":4096}}
+            paths, found=prepare_discovery(cfg,frames,Images(),root,out,dense=True,
+                                         depth_loader=None,worker_factory=Malformed)
+            self.assertEqual(set(paths), {"a:front"})
+            self.assertEqual(found,{})
+            self.assertEqual(Malformed.calls,2)
+            self.assertEqual(prompts_for_view(["chair"],found.get("a:front",[])),["chair"])
+            audit=json.loads((out/"vlm_discovery.json").read_text())
+            self.assertEqual(audit["fallback_views"],1)
+            self.assertEqual(audit["stats"]["discovery_token_cap"],2)
 
     def test_audit_all_candidates_external_correction_and_pending(self):
         with TemporaryDirectory() as tmp:

@@ -301,7 +301,7 @@ def build(args,cfg):
                         active, excluded=sam31_mapping_detections(response,view_classes)
                         if landmark_enabled(cfg):
                             active, unmatched=attach_discovery(active,discovery.get(ref,[]))
-                            append_jsonl(root/"vlm_localization_audit.jsonl",{"view":ref,"unmatched":unmatched})
+                            append_jsonl(root/"vlm_localization_audit.jsonl",{"view":ref,"unmatched_categories":unmatched})
                         proposal_report.update(raw_proposals=response.get("raw_proposal_count",0),
                             invalid_masks=response.get("invalid_masks",0),
                             low_confidence_excluded=response.get("low_confidence_excluded",0),

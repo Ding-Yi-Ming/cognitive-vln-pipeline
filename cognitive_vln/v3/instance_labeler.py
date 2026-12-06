@@ -67,7 +67,7 @@ def settings(config):
            "review_views": 3, "arbitration_views": 5,
            "arbitration_thinking": True, "arbitration_max_new_tokens": 4096,
            "require_gpt_core_review": True, "checkpoint_every": 16,
-           "discovery_max_new_tokens": 4096, "landmark_audit_max_new_tokens": 4096,
+           "discovery_max_new_tokens": 128, "landmark_audit_max_new_tokens": 4096,
            "landmark_gpt_review": True, "landmark_gpt_model": "gpt-6.2-astra",
            **config.get("instance_labeling", {})}
     if cfg["model"] not in MODELS:

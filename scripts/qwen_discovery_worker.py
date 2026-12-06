@@ -1,4 +1,4 @@
-"""An opt-in discovery worker that stops JSON arrays rejected by the mapper."""
+"""Opt-in discovery worker that stops legacy arrays of bbox records."""
 
 import torch
 from transformers import StoppingCriteria, StoppingCriteriaList
@@ -7,7 +7,7 @@ from cognitive_vln import instance_label_worker, model_worker
 
 
 class StopOnDiscoveryArray(StoppingCriteria):
-    """A leading JSON array cannot pass the existing discovery validator."""
+    """Category arrays are valid; only an array of instance records is invalid."""
 
     def __init__(self, processor, prefix_tokens):
         self.processor = processor
@@ -24,8 +24,11 @@ class StopOnDiscoveryArray(StoppingCriteria):
                 _, separator, text = text.partition("\n")
                 text = text.lstrip() if separator else ""
             if text.startswith("["):
-                self.stopped = True
-            self.finished_checking = bool(text) or count >= 64
+                tail = text[1:].lstrip()
+                self.stopped = tail.startswith("{")
+                self.finished_checking = bool(tail) or count >= 64
+            else:
+                self.finished_checking = bool(text) or count >= 64
         return torch.full((input_ids.shape[0],), self.stopped, device=input_ids.device, dtype=torch.bool)
 
 
@@ -44,7 +47,7 @@ def infer_with_array_stop(worker, infer, request):
     finally:
         worker.model.generate = original
     if criterion is not None and criterion.stopped:
-        response["early_stop_reason"] = "invalid_discovery_array"
+        response["early_stop_reason"] = "invalid_discovery_instance_array"
     return response
 
 

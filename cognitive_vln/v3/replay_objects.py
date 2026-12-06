@@ -380,7 +380,7 @@ def main(argv=None):
                         active, removed = sam31_mapping_detections(raw, view_classes)
                         if landmark_enabled(discovery_cfg):
                             active, unmatched=attach_discovery(active,discovery.get(ref,[]))
-                            append_jsonl(output/"vlm_localization_audit.jsonl",{"view":ref,"unmatched":unmatched})
+                            append_jsonl(output/"vlm_localization_audit.jsonl",{"view":ref,"unmatched_categories":unmatched})
                         ref = f"{fid}:{view}"
                         image_paths[ref] = image
                         t = perf_counter()

@@ -170,7 +170,7 @@
     "model_python": ".model/bin/python",
     "model_root": "models",
     "strategy": "landmark",
-    "discovery_max_new_tokens": 4096,
+    "discovery_max_new_tokens": 128,
     "landmark_audit_max_new_tokens": 4096,
     "landmark_gpt_review": true,
     "landmark_gpt_model": "gpt-6.2-astra",

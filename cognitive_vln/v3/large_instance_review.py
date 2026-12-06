@@ -13,6 +13,7 @@ from PIL import Image, ImageDraw
 from ..io import write_json
 from ..pipeline.object_fusion import LARGE_OBJECTS, evidence_policy, summarize_observations
 from ..pipeline.surface_voxels import profile, overlap
+from ..pipeline.spatial_dedup import _distinct, _observations
 from ..pipeline.teacher import TeacherError
 from ..v2.landmark_tiers import CORE_OBJECTS
 from ..v2.teacher_mapping import MappingTeacher
@@ -96,7 +97,11 @@ def _descriptor(row):
 
 
 def _discovery_distinct(a, b):
-    """Hard cannot-link: two separate Qwen instances in the same RGB view."""
+    """Cannot-link from co-visible measured SAM support or legacy discovery IDs."""
+    aa = [x for x in a.get("detections", []) if x["values"].get("landmark_proposal")]
+    bb = [x for x in b.get("detections", []) if x["values"].get("landmark_proposal")]
+    if _distinct(_observations({"attributes": aa})[0], _observations({"attributes": bb})[0]):
+        return True
     for x in a.get("detections", []):
         for y in b.get("detections", []):
             u, v = x["values"], y["values"]
@@ -313,7 +318,7 @@ def validate_partition(response, presented):
                     raise ValueError("unsupplied evidence")
             if action=="merge":
                 if any(set(pair) <= set(ids) for pair in context.get("cannot_link", [])):
-                    raise ValueError("merge joins distinct co-visible discovery instances")
+                    raise ValueError("merge joins distinct co-visible measured instances")
                 if len({members[k].get("floor") for k in ids if members[k].get("floor") is not None})>1:
                     raise ValueError("merge crosses known floors")
                 if len({r for rr in refs.values() for r in rr})<2:

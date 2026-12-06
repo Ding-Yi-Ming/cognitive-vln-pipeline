@@ -4,10 +4,11 @@ The only metric authority is the acquired RGB-D geometry. Local and external
 VLMs can propose labels and flag identity/extent problems, never fabricate XYZ.
 """
 from collections import Counter
-from math import isfinite, ceil
+from math import ceil
 from pathlib import Path
 from time import perf_counter
 import json
+import re
 
 import numpy as np
 
@@ -22,15 +23,13 @@ from .verified_instance_labeling import _category, validate_verdict, sam_evidenc
 from .instance_labeler import settings, load_frozen, annotation_settings_sha256, PROTOCOL
 
 LANDMARK_PROTOCOL = "vlm_discovery_metric_landmarks_v1"
-DISCOVERY_PROMPT = """Inventory the independent physical objects actually visible in this
-indoor RGB image, emphasizing navigation landmarks and nearby furniture/fixtures.
-Return one record for EACH distinct instance, including identical chairs. Ignore
-walls, floor, ceiling, furniture parts and reflected/printed objects (a physical
-mirror or picture itself is valid). Do not infer hidden objects. Use short
-ordinary English category nouns. Give an approximate visible bounding box in
-integer or numeric coordinates normalized to 0..1000, xyxy. Do not guess.
-Return JSON only: {"objects":[{"category":"chair","bbox":[100,200,300,800]}]}.
-An empty list is valid if no objects are visible."""
+DISCOVERY_PROTOCOL = "vlm_category_inventory_v1"
+DISCOVERY_HARD_TOKEN_CAP = 256
+DISCOVERY_PROMPT = """Which types of physical objects are visible in this indoor image?
+List only distinct short English object category names, once per type.
+Return a compact JSON array of strings, for example ["bed","chair","television"].
+No boxes, coordinates, counts, instance IDs, descriptions or reasoning.
+Ignore walls, floors, ceilings, reflections and parts. Return [] if none."""
 
 AUDIT_PROMPT = """Audit an indoor navigation LANDMARK map after metric association,
 not a segmentation benchmark. Each candidate ID has measured XYZ and coarse observed
@@ -72,21 +71,36 @@ def decode_json(text):
 
 
 def validate_discovery(value):
-    if not isinstance(value, dict) or set(value) != {"objects"} or not isinstance(value["objects"], list):
-        raise ValueError("invalid discovery response")
-    rows = []
-    for i, row in enumerate(value["objects"]):
-        if not isinstance(row, dict) or set(row) != {"category","bbox"}:
-            raise ValueError("invalid discovery record")
-        category, box = _category(row["category"]), row["bbox"]
-        if not category:
-            continue
-        if (not isinstance(box,list) or len(box)!=4 or any(type(v) not in (int,float)
-                or not isfinite(v) or not 0<=v<=1000 for v in box)
-                or box[0]>=box[2] or box[1]>=box[3]):
-            raise ValueError("invalid discovery bbox")
-        rows.append({"id": i, "category": category, "bbox": [v/1000 for v in box]})
-    return rows
+    """Normalize category-only inventories; never infer instance counts or boxes."""
+    if isinstance(value, dict) and set(value) == {"categories"}:
+        value = value["categories"]
+    if not isinstance(value, list) or any(not isinstance(x, str) for x in value):
+        raise ValueError("expected a list of category names")
+    categories = []
+    for name in value:
+        category = _category(name)
+        if category and category not in categories:
+            categories.append(category)
+    return categories
+
+
+def parse_discovery(text):
+    """Accept the requested string array, a category wrapper, or plain CSV.
+    Reject prose and old bbox records instead of assigning them to real masks.
+    """
+    text = text.strip()
+    try:
+        return validate_discovery(decode_json(text))
+    except (TypeError, ValueError):
+        if text.startswith(("[", "{", "```")):
+            raise
+    if not re.fullmatch(r"[A-Za-z][A-Za-z '\-]*(?:,\s*[A-Za-z][A-Za-z '\-]*)*", text):
+        raise ValueError("invalid category inventory")
+    names = [name.strip() for name in text.split(",")]
+    if any(len(name.split()) > 5 or re.match(r"(?i)^(i |there |here |the image |visible objects|objects include|no objects)", name)
+           for name in names):
+        raise ValueError("expected category names, not prose")
+    return validate_discovery(names)
 
 
 def cached_call(worker, request, cache, stats):
@@ -136,15 +150,26 @@ def prepare_discovery(config, frames, images, capture, output, *, dense, depth_l
     cache.mkdir(parents=True,exist_ok=True)
     stats, records, errors = Counter(), {}, {}
     started = perf_counter()
+    # Old configs used 4096 tokens for bounding boxes. Do not let a stale
+    # config resurrect that cost for the new category-only protocol.
+    token_cap = min(cfg["discovery_max_new_tokens"], DISCOVERY_HARD_TOKEN_CAP)
     if paths:
         with worker_factory(cfg["model_python"],"instance-label",Path(cfg["model_root"])/cfg["model"],
                             output/"discovery-model.log",timeout=cfg["timeout_s"]) as worker:
             for index,(ref,path) in enumerate(paths.items(),1):
                 for attempt in range(2):
-                    request = {"images":[path],"prompt":DISCOVERY_PROMPT+("\nUse exact JSON schema." if attempt else ""),
-                               "max_new_tokens":cfg["discovery_max_new_tokens"],"enable_thinking":False}
+                    request = {"images":[path],"prompt":DISCOVERY_PROMPT+("\nOnly the category name array. Each type once." if attempt else ""),
+                               "max_new_tokens":token_cap,"enable_thinking":False}
                     try:
-                        records[ref] = validate_discovery(decode_json(cached_call(worker,request,cache,stats)["text"]))
+                        response = cached_call(worker,request,cache,stats)
+                        if response.get("reached_token_cap"):
+                            stats["discovery_token_cap"] += 1
+                            # The complete structured array is still usable if its
+                            # closing bracket was generated at the cap; an incomplete
+                            # CSV/JSON response is not an invented inventory.
+                            records[ref] = validate_discovery(decode_json(response["text"]))
+                        else:
+                            records[ref] = parse_discovery(response["text"])
                     except (ValueError,TypeError,KeyError) as error:
                         errors[ref] = str(error)
                         continue
@@ -152,49 +177,40 @@ def prepare_discovery(config, frames, images, capture, output, *, dense, depth_l
                     break
                 if index%25==0 or index==len(paths):
                     print(f"Qwen discovery: {index}/{len(paths)} views; {len(errors)} invalid; {stats['cache_hits']} cached",flush=True)
-    audit = {"protocol":LANDMARK_PROTOCOL,"model":cfg["model"],"selected_views":len(paths),
-             "valid_views":len(records),"errors":errors,"objects":records,"stats":dict(stats),
+    audit = {"protocol":LANDMARK_PROTOCOL,"discovery_protocol":DISCOVERY_PROTOCOL,"model":cfg["model"],"selected_views":len(paths),
+             "max_new_tokens":token_cap,"valid_views":len(records),"fallback_views":len(paths)-len(records),"errors":errors,"categories":records,"stats":dict(stats),
              "wall_seconds":perf_counter()-started}
     write_json(output/"vlm_discovery.json",audit)
-    record_details("vlm_discovery",{k:v for k,v in audit.items() if k not in {"objects","errors"}})
+    record_details("vlm_discovery",{k:v for k,v in audit.items() if k not in {"categories","errors"}})
     if paths and not records:
-        raise RuntimeError("Qwen discovery produced no valid inventories; inspect vlm_discovery.json")
+        print("Qwen category discovery failed for all views; continuing with fixed SAM prompts and automatic recall. See vlm_discovery.json.", flush=True)
     return paths, records
 
 
 def prompts_for_view(base, discovery):
-    # Preserve the existing core recall branch, plus discovered open-vocabulary classes.
-    return list(dict.fromkeys([*(r["category"] for r in discovery), *base]))
+    # Keep the fixed prompt sequence exactly unchanged when discovery only
+    # finds known categories; this also preserves existing SAM text cache keys.
+    return list(dict.fromkeys([*base, *sorted(set(discovery) - set(base))]))
 
 
-def _iou(a,b):
-    ax,ay,bx,by = a
-    cx,cy,dx,dy = b
-    inter = max(0,min(bx,dx)-max(ax,cx))*max(0,min(by,dy)-max(ay,cy))
-    return inter/max(1e-9,(bx-ax)*(by-ay)+(dx-cx)*(dy-cy)-inter)
-
-
-def attach_discovery(response, rows):
-    """Match SAM localizations to observed Qwen instances, not a category count.
-    An unmatched Qwen box remains an audit item, never a fabricated metric object.
+def attach_discovery(response, categories):
+    """Record category corroboration only; SAM supplies the distinct masks.
+    Do not assign a view-level class to an unlabelled automatic proposal.
     """
-    result = {**response,"detections":[]}
-    matched=set()
+    result = {**response, "detections": []}
+    matched = set()
     for original in response["detections"]:
-        item = {**original,"landmark_proposal":True}
-        poly = np.asarray(item["polygon"])
-        if poly.ndim==2 and len(poly)>=3:
-            box = [*poly.min(axis=0),*poly.max(axis=0)]
-            hint = item.get("proposal_hint")
-            candidates = sorted([(_iou(box,r["bbox"]),r["id"],r) for r in rows
-                if not hint or object_category_relation(hint,r["category"])],key=lambda x:(-x[0],x[1]))
-            if candidates and candidates[0][0]>=.35 and (len(candidates)==1 or
-                   candidates[0][0]-candidates[1][0]>=.10):
-                _,ident,row = candidates[0]
-                item.update(discovery_category=row["category"],discovery_instance=ident)
-                matched.add(ident)
+        item = {**original, "landmark_proposal": True}
+        hint = item.get("proposal_hint")
+        if hint:
+            # Exact category equivalence is semantic evidence, not an
+            # instance association; family relations are not identity.
+            matching = [c for c in categories if object_category_relation(hint, c) == "exact"]
+            if matching:
+                item["discovery_category"] = matching[0]
+                matched.update(matching)
         result["detections"].append(item)
-    return result,[r for r in rows if r["id"] not in matched]
+    return result, [c for c in categories if c not in matched]
 
 
 def validate_batch(value, presented):
