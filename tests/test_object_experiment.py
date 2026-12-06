@@ -124,6 +124,25 @@ class ExperimentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"every pair"):
             validate_partition(res,ctx)
 
+    def test_selected_pipeline_cannot_be_switched_to_local_only(self):
+        from argparse import Namespace
+        conf=read_json(Path(__file__).resolve().parents[1]/"configs/main.json")
+        conf["instance_labeling"].update(strategy="single_pass", review_model="Qwen3.5-9B",
+                                         landmark_local_response="json", landmark_gpt_review=False,
+                                         require_gpt_core_review=False)
+        args=Namespace(archived_rgb=True, frozen_rgb=None, detector_python=None,
+                       detector_weights=None, model=None, model_python=None, model_root=None)
+        selected=exp.experiment_config(conf,conf,args)
+        label=selected["instance_labeling"]
+        self.assertEqual(label["strategy"],"landmark")
+        self.assertEqual(label["landmark_local_response"],"compact")
+        self.assertIsNone(label["review_model"])
+        self.assertTrue(label["landmark_gpt_review"])
+        self.assertTrue(label["require_gpt_core_review"])
+        self.assertTrue(selected["object_experiment"]["group_review"])
+        self.assertIsNone(selected["mapping"]["object_evidence"]["sam31_max_range_m"])
+        self.assertEqual(selected["mapping"]["object_evidence"]["min_mask_area_fraction"],.003)
+
     def test_full_pipeline_with_mock_model_workers(self):
         # Exercises actual manifest, source bytes, raw geometry, freeze JPEGs,
         # local annotation parser, metrics and resume. No hardware/model claim.
@@ -149,7 +168,20 @@ class ExperimentTests(unittest.TestCase):
             m.pop("experiment_mask_id");m.pop("discovery_category")
             return {"class_agnostic":True,"detections":[m],"raw_proposal_count":1}
         def discover(*a,**kw):return lm.prepare_discovery(*a,**kw,worker_factory=Discovery)
-        def annotate(*a,**kw):return lm.annotate_landmarks(*a,**kw,worker_factory=LocalAudit)
+        class GPT:
+            calls=0
+            cache_hits=0
+            model="test-gpt"
+            def __init__(self,*a,**kw):pass
+            def json_request(self,prompt,context,images):
+                self.calls+=1
+                return {"objects":{k:{"status":"confirmed","category":"vase",
+                    "object_type":"independent_object","alternative_categories":[],
+                    "evidence_refs":v["allowed_refs"],"visual_cues":{r:"visible vase" for r in v["allowed_refs"]},
+                    "issues":[],"remove_refs":{}} for k,v in context["entities"].items()}}
+            def accept_review(self,*a):pass
+            def reject_review(self,*a):pass
+        def annotate(*a,**kw):return lm.annotate_landmarks(*a,**kw,worker_factory=LocalAudit,teacher_factory=GPT)
         with tempfile.TemporaryDirectory() as root:
             root=Path(root);capture=root/"capture";capture.mkdir();out=root/"out"
             conf=read_json(Path(__file__).resolve().parents[1]/"configs/main.json")
@@ -165,13 +197,16 @@ class ExperimentTests(unittest.TestCase):
                 frames.append({"id":ref,"episode_id":"1","pose":{"position":c["position"],"rotation_xyzw":c["rotation_xyzw"]},
                                "views":{"front":{"rgb":rgb,"depth":dep,"camera":c}}})
             write_json(capture/"frames.json",frames)
-            args=["--capture",str(capture),"--output",str(out),"--archived-rgb","--skip-gpt"]
+            args=["--capture",str(capture),"--output",str(out),"--archived-rgb"]
             with patch.object(exp,"prepare_discovery",discover),patch.object(exp,"open_detector",open_mock),\
                  patch.object(exp,"cached_sam_detection",segment),patch.object(exp,"annotate",annotate):
                 exp.main(args)
             summary=read_json(out/"summary.json")
             self.assertEqual(summary["raw_sam_masks"],3)
             self.assertEqual(set(summary["variants"]),{exp.RESULT_DIR})
+            self.assertGreater(summary["variants"][exp.RESULT_DIR]["gpt_reviewed"],0)
+            self.assertTrue((out/exp.RESULT_DIR/"group-review/audit.json").is_file())
+            self.assertGreater(summary["pipeline_wall_seconds"],0)
             for name in (exp.RESULT_DIR,):
                 self.assertTrue((out/name/"objects-3d.json").is_file())
                 self.assertTrue((out/name/"objects-3d.ply").read_bytes().startswith(b"ply\n"))
@@ -181,16 +216,19 @@ class ExperimentTests(unittest.TestCase):
                                 "view_objects":{v["ref"]:["v"] for v in idx.values()}})
             self.assertEqual(report["inventory_recall"],1.)
             self.assertEqual(report["sam_visible_object_recall"],1.)
-            # A resumed geometry-only replay uses no Qwen/SAM worker.
-            with patch.object(exp,"prepare_discovery",side_effect=AssertionError("reran Qwen")):
-                exp.main(args+["--stage","geometry"])
+            # Resume/reuse original vision inference but always complete all reviews.
+            with patch.object(exp,"prepare_discovery",side_effect=AssertionError("reran Qwen")),\
+                 patch.object(exp,"annotate",annotate):
+                exp.main(args)
                 dest=root/"reuse"
-                replay_args=[*args,"--output",str(dest),"--reuse-inference",str(out),"--stage","geometry"]
+                replay_args=[*args,"--output",str(dest),"--reuse-inference",str(out)]
                 exp.main(replay_args)
                 replay=read_json(dest/"summary.json")
                 self.assertEqual(replay["variants"]["quality"]["raw_instances"],3)
                 self.assertEqual(replay["variants"]["quality"]["fused_instances"],1)
                 self.assertEqual(replay["reused_inference"],str(out))
+                self.assertGreater(replay["variants"][exp.RESULT_DIR]["gpt_reviewed"],0)
+                self.assertTrue((dest/exp.RESULT_DIR/"group-review/audit.json").is_file())
                 self.assertEqual(read_json(dest/"quality/admission-policy.json")["depth_quality"],"local_surface_quality_v1")
 
 

@@ -42,16 +42,14 @@
 CAP=artifacts/scene1-continuation-20261205/capture
 MAP=artifacts/scene1-latest-3f1d59e/map/map.json
 OUT=artifacts/object-e2e-100-far-qwen27b
-ARGS=(--capture "$CAP" --map "$MAP" --refs configs/experiments/17DRP5sb8fy_objects_100views_far.json --output "$OUT" --model Qwen3.8-27B)
-.sim/bin/python -u -m cognitive_vln.v3.object_experiment "${ARGS[@]}" --stage prepare
-.sim/bin/python -u -m cognitive_vln.v3.object_experiment "${ARGS[@]}" --stage inference
-# CPU: 读取同一次冻结的视觉输出、原始 RGB 和原始深度；无需重新加载模型。
+# 单一完整流程，远景仅作为额外输入照片。
+.sim/bin/python -u -m cognitive_vln.v3.object_experiment --capture "$CAP" --map "$MAP" \
+  --refs configs/experiments/17DRP5sb8fy_objects_100views_far.json --output "$OUT"
+# 若需要检查已完成的地图，CPU 审计仅统计输出，不改变流程。
 .sim/bin/python -m cognitive_vln.v3.object_far_audit --capture "$CAP" --output "$OUT"
-# 完成统一 Quality 正式流程，直接复用本实验推理及图像。
-.sim/bin/python -u -m cognitive_vln.v3.object_experiment "${ARGS[@]}" --stage full
 ```
 
-如果原 80 视角已经运行完整，不必重跑 80：可以先在其 OUT 上执行 object_far_audit；另建输出只用新增20个 ID 做远景诊断。100视角版本则用于需要所有近远视角共同参与全局融合的完整对照。不要修改已有 OUT 的 manifest。
+如果原 80 视角已经运行完整，不必重跑 80：可以先在其 OUT 上执行 object_far_audit；另建输出只用新增20个 ID 做远景诊断。100视角输入则让所有近远视角共同参与同一个完整流程。不要修改已有 OUT 的 manifest。
 
 far-audit/measurements.json：逐个去重后、距离过滤前的真实提议，记录原始 RGB 像素面积、短边与相对尺寸、有效深度比例、0.1/0.5/0.9 距离分位数、>3m 像素比例和未校准 SAM mask score。
 按 0–3、3–5、>5m 及 648 等效短边 24、64 像素分层（仅用于统计，不作为验收门槛）；默认每层最多抽12个。sample.json 固定样本，panels 提供实际原图红轮廓和局部裁剪，裁剪放大用于人工看图而非增加模型信息。审核人员看图后独立填写：
@@ -67,8 +65,8 @@ cp "$OUT/far-audit/review-template.json" "$OUT/far-audit/review.json"
 .sim/bin/python -m cognitive_vln.v3.object_far_audit --capture "$CAP" --output "$OUT" --review "$OUT/far-audit/review.json" --truth "$OUT/truth.json"
 ```
 
-summary.json 显示每层提议总数、已审核有效局部比例/标签正确比例、三个几何臂接纳的错误标签/错误区域与丢失的可用观察，可选真值分别统计 Qwen 未发现类别、SAM 在类别已发现条件下仍未分割出的独立物体。未知不得被计为正确，也不能将未出掩膜的对象从召回分母消去。结合原实验 evaluation.json 统计实例误并、漏并、占地/中心误差和最终审核后的结果。
+summary.json 显示每层提议总数、已审核有效局部比例/标签正确比例、实际几何流程接纳的错误标签/错误区域与丢失的可用观察，可选真值分别统计 Qwen 未发现类别、SAM 在类别已发现条件下仍未分割出的独立物体。未知不得被计为正确，也不能将未出掩膜的对象从召回分母消去。结合原实验 evaluation.json 统计实例误并、漏并、占地/中心误差和最终审核后的结果。
 
 ## 结果之后才决定正式策略
 
-若远景大轮廓正确：让其提供跨视角完整范围，但深度/遮挡仍必须一致。远景轮廓错、类别错或太小：保留候选，优先同一实际空间中看得清的另一真实视角验证；禁止将未验证孤立远景候选直接作为正式地标或融合桥梁。若同一相机真实高清 RGB 有细节，可对少数疑难区域做原图裁剪后重跑 SAM3.1（用全图 Qwen 上下文避免语义脱离，映射轮廓回原深度坐标）。数字放大不创造真实细节。仍无可辨可靠证据的对象应待审，必要时补拍，而不是强行输出标签。区分 Qwen 漏报类别、SAM 区域错误、深度污染和跨视角错误融合；优先修复当前实验中实测占主导的问题。不在本次专项中调整生产 3m 默认值或增加所有帧的重复推理。
+若远景大轮廓正确：让其提供跨视角完整范围，但深度/遮挡仍必须一致。远景轮廓错、类别错或太小：保留候选，优先同一实际空间中看得清的另一真实视角验证；禁止将未验证孤立远景候选直接作为正式地标或融合桥梁。若同一相机真实高清 RGB 有细节，可对少数疑难区域做原图裁剪后重跑 SAM3.1（用全图 Qwen 上下文避免语义脱离，映射轮廓回原深度坐标）。数字放大不创造真实细节。仍无可辨可靠证据的对象应待审，必要时补拍，而不是强行输出标签。区分 Qwen 漏报类别、SAM 区域错误、深度污染和跨视角错误融合；优先修复当前实验中实测占主导的问题。当前正式流程已取消统一 3m 距离限制；审计不修改正式过滤规则或增加重复推理。

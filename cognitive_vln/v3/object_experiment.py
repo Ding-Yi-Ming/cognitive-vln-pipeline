@@ -1,7 +1,7 @@
 """Small end-to-end offline object experiment on original mapping observations.
 
 No navigation or held-out poses, no old predictions, no GT at inference.
-One production-quality discovery/SAM/geometry/review pipeline.
+Run the single complete discovery/SAM/geometry/Qwen/GPT pipeline.
 """
 import argparse
 from collections import Counter
@@ -168,18 +168,15 @@ def experiment_config(config, capture_cfg, args):
         mapping["detector_weights"]=args.detector_weights
     mapping["object_evidence"]=evidence_policy(mapping)
     c["mapping"]=mapping
-    c.setdefault("instance_labeling",{}).update(strategy="landmark")
+    c.setdefault("instance_labeling",{}).update(strategy="landmark", review_model=None,
+        landmark_local_response="compact", landmark_gpt_review=True, require_gpt_core_review=True)
     if args.model:
         c["instance_labeling"]["model"]=args.model
-    if args.review_model:
-        c["instance_labeling"]["review_model"]=args.review_model
     if args.model_python:
         c["instance_labeling"]["model_python"]=args.model_python
     if args.model_root:
         c["instance_labeling"]["model_root"]=args.model_root
-    if args.skip_gpt:
-        c["instance_labeling"]["landmark_gpt_review"]=False
-    c["object_experiment"]={"group_review":not args.skip_group_review}
+    c["object_experiment"]={"group_review":True}
     settings(c)
     return c
 
@@ -413,16 +410,13 @@ def run(args):
         raise ValueError("output must be separate from immutable capture/map")
     output.mkdir(parents=True,exist_ok=True)
     with locked(output):
+        started=perf_counter()
         cc=read_json(capture/"config.json")
         conf=experiment_config(read_json(args.config),cc,args)
         quality=DepthQuality(min_depth_m=max(.15,cc["sensors"].get("depth_min_m",0.)))
         identity,frames,all_views,cc=prepare(args,output,capture,conf,quality)
         print(f"Frozen subset: {len(identity['refs'])} acquired views",flush=True)
-        if args.stage=="prepare":
-            return
         shared=run_inference(output,capture,identity,frames,cc,conf,reuse=args.reuse_inference)
-        if args.stage=="inference":
-            return
         views={ref:(np.asarray(load_depth(relpath(capture,all_views[ref]["depth"]))).squeeze(),
                     all_views[ref]["camera"]) for ref in identity["refs"]}
         summary={"protocol":PROTOCOL,"views":len(views),"shared":{k:shared[k] for k in
@@ -432,43 +426,40 @@ def run(args):
                 "sam_proposals_before_2d_filter":sum(r["raw"].get("raw_proposal_count",0) for r in shared["rows"].values()),
                 "variants":{}}
         dest=output/RESULT_DIR;dest.mkdir(exist_ok=True)
-        if args.stage=="geometry" and (dest/"objects-3d.json").exists():
-            print("Existing complete Quality result preserved",flush=True)
-            return
         print("Production Quality geometry/review",flush=True)
         world,raw,stats=geometry(dest,cc,conf,shared,views)
-        if args.stage=="full":
-            frozen=freeze_instances(world.entities,lambda ref:shared["images"][ref],dest,conf,
-                identity=identity,metadata={"experiment_variant":RESULT_DIR})
-            audit=annotate(frozen,dest/"review",conf)
-            reviewed=apply_labels(read_json(frozen),audit)
-            provisional=public_objects(reviewed,audit["objects"],only_verified=False)
-            verified=public_objects(reviewed,audit["objects"],only_verified=True)
-            write_json(dest/"provisional-objects.json",provisional)
-            write_json(dest/"before-group-objects.json",verified)
-            final_rows=reviewed
-            if settings(conf)["landmark_gpt_review"] and not args.skip_group_review:
-                from .experimental_group_review import review_groups
-                grouped,verdicts,group_audit=review_groups(read_json(frozen),raw,audit,capture,conf,
-                   dest/"group-review",shared["images"],cc["scene"])
-                verified=public_objects(grouped,verdicts,only_verified=True)
-                final_rows=grouped
-                stats.update(group_review_status=group_audit["status"],group_review_calls=group_audit["api_attempts"],
-                             group_merges=len(group_audit["merged"]),group_pending=len(group_audit["pending_entities"]))
-            write_json(dest/"objects-3d.json",verified)
-            export_instances(dest/"objects-3d.ply",{k:final_rows[k] for k in verified})
-            stats.update(final_confirmed=len(verified),provisional=len(provisional),
-                         local_reviewed=audit.get("local_reviewed_count"),
-                         local_status_counts=dict(Counter(v["status"] for v in audit.get("local_verdicts",{}).values())),
-                         gpt_status=audit.get("gpt_status"),
-                         gpt_required=audit.get("gpt_required_count"),
-                         gpt_required_reason_counts=audit.get("gpt_required_reason_counts",{}),
-                         pending_confirmed_local=sum(v["status"]=="confirmed" and v.get("requires_external_review",False) for v in audit["objects"].values()),
-                         gpt_reviewed=audit.get("gpt_reviewed_count"),unresolved=len(audit["unresolved"]),
-                         repaired_instance_count=audit.get("repaired_instance_count",0),
-                         removed_observation_count=audit.get("removed_observation_count",0),
-                         review_seconds=audit.get("seconds"),review_tokens={
-                             k:audit.get(k) for k in ("input_tokens","output_tokens")})
+        frozen=freeze_instances(world.entities,lambda ref:shared["images"][ref],dest,conf,
+            identity=identity,metadata={"experiment_variant":RESULT_DIR})
+        audit=annotate(frozen,dest/"review",conf)
+        reviewed=apply_labels(read_json(frozen),audit)
+        provisional=public_objects(reviewed,audit["objects"],only_verified=False)
+        verified=public_objects(reviewed,audit["objects"],only_verified=True)
+        write_json(dest/"provisional-objects.json",provisional)
+        write_json(dest/"before-group-objects.json",verified)
+        from .experimental_group_review import review_groups
+        group_started=perf_counter()
+        grouped,verdicts,group_audit=review_groups(read_json(frozen),raw,audit,capture,conf,
+            dest/"group-review",shared["images"],cc["scene"])
+        verified=public_objects(grouped,verdicts,only_verified=True)
+        final_rows=grouped
+        stats.update(group_review_status=group_audit["status"],group_review_calls=group_audit["api_attempts"],
+                     group_merges=len(group_audit["merged"]),group_pending=len(group_audit["pending_entities"]),
+                     group_review_seconds=perf_counter()-group_started)
+        write_json(dest/"objects-3d.json",verified)
+        export_instances(dest/"objects-3d.ply",{k:final_rows[k] for k in verified})
+        stats.update(final_confirmed=len(verified),provisional=len(provisional),
+                     local_reviewed=audit.get("local_reviewed_count"),
+                     local_status_counts=dict(Counter(v["status"] for v in audit.get("local_verdicts",{}).values())),
+                     gpt_status=audit.get("gpt_status"),
+                     gpt_required=audit.get("gpt_required_count"),
+                     gpt_required_reason_counts=audit.get("gpt_required_reason_counts",{}),
+                     pending_confirmed_local=sum(v["status"]=="confirmed" and v.get("requires_external_review",False) for v in audit["objects"].values()),
+                     gpt_reviewed=audit.get("gpt_reviewed_count"),unresolved=len(audit["unresolved"]),
+                     repaired_instance_count=audit.get("repaired_instance_count",0),
+                     removed_observation_count=audit.get("removed_observation_count",0),
+                     review_seconds=audit.get("seconds"),review_tokens={
+                         k:audit.get(k) for k in ("input_tokens","output_tokens")})
+        summary["pipeline_wall_seconds"]=perf_counter()-started
         summary["variants"][RESULT_DIR]=stats
         write_json(output/"summary.json",summary)
         if args.truth:
@@ -481,7 +472,6 @@ def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--capture",required=True);p.add_argument("--map")
     p.add_argument("--config",default="configs/main.json");p.add_argument("--output",required=True)
-    p.add_argument("--stage",choices=("prepare","inference","geometry","full"),default="full")
     p.add_argument("--count",type=int,default=64);p.add_argument("--zones",type=int,default=2)
     p.add_argument("--center",type=float,nargs=3,action="append",default=[])
     p.add_argument("--neighborhood-m",type=float,default=2.5,help="Subset camera radius only, not a depth limit")
@@ -491,11 +481,9 @@ def main(argv=None):
     rgb.add_argument("--frozen-rgb",help="Previously rendered detector_rgb directory from the SAME capture (frame/view.jpg)")
     p.add_argument("--allow-archived-rgb-fallback",action="store_true",help="Explicitly permit original RGB when a frozen native image is absent")
     p.add_argument("--reuse-inference",help="Reuse verified original Qwen/SAM outputs from a completed experiment; use a new output directory")
-    p.add_argument("--model",choices=MODELS);p.add_argument("--review-model",choices=MODELS)
+    p.add_argument("--model",choices=MODELS,help="One Qwen model for both discovery and review; defaults to configs/main.json")
     p.add_argument("--detector-weights");p.add_argument("--detector-python")
     p.add_argument("--model-python");p.add_argument("--model-root")
-    p.add_argument("--skip-gpt",action="store_true",help="Explicit local-only diagnostic; required external review stays pending")
-    p.add_argument("--skip-group-review",action="store_true",help="Disable only the final measured GPT partition stage")
     p.add_argument("--truth",help="Manual truth JSON, evaluation only; never passed to models")
     run(p.parse_args(argv))
 
