@@ -186,11 +186,6 @@ def rank(worker, payload, options, image):
                    "at the current position, or REPLAN to request different executable options."),
         "prompt": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))+"\nBest letter:",
     }
-    if "semantic_retrieval" in payload:
-        request["system"] += (" Blink related_evidence is text relevance only. "
-                              "Do not treat related words as identical, infer an unobserved object, "
-                              "or infer arrival from a retrieval hint. Interpret the original instruction, "
-                              "actual evidence, region instances, ordered route, history and current RGB yourself.")
     request["image"]=image
     out = worker.call(request)
     logits = out["scores"]

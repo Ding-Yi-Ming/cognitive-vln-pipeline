@@ -11,12 +11,12 @@ import numpy as np
 
 from ..io import file_digest
 from .candidate_ranker import query_text, passage_text, EttinRanker
+from .blink_recall import rank_atomic, merge_goals, distinct_goals, PROTOCOL as ATOMIC_RECALL_PROTOCOL
 
 MODEL_ID = "minishlab/blink-8M-int8"
 REVISION = "77b76fc18377f652b55eced0e361fe17f72ea71d"
 FILES = ("tokenizer.json", "model.safetensors", "config.json")
 PROTOCOL = "tiny_adaptive_clause_supplement_v2"
-SEMANTIC_EVIDENCE_PROTOCOL = "blink_atomic_related_evidence_v1"
 STATIC_MODELS = {
     "blink-8m-int8": (MODEL_ID, REVISION),
     "potion-2m": ("minishlab/potion-base-2M", "389b9f64be5aa4ae7a6bc6fe95ef20ce485ae5da"),
@@ -57,7 +57,7 @@ class BlinkSupplement:
         self.meta = {"model": model_id, "revision": revision, "protocol": PROTOCOL,
                      "gap": gap, "strategy": strategy, "files_sha256": {f:file_digest(root/f) for f in FILES}}
         if model_name == "blink-8m-int8":
-            self.meta["semantic_evidence_protocol"] = SEMANTIC_EVIDENCE_PROTOCOL
+            self.meta["atomic_recall_protocol"] = ATOMIC_RECALL_PROTOCOL
 
     def score(self, query, passages):
         vectors = self.model.encode([query, *passages], normalize=True)
@@ -101,12 +101,22 @@ def rank_clauses(ranker, instruction, query, nodes, passages, *, gap=DEFAULT_GAP
     rows = []
     if not nodes:
         return rows
+    queries = []
     for i, clause in enumerate(clauses):
         q = "Navigation instruction: " + clause
         if i:
             # Linguistic context only; not a claim the earlier action occurred.
             q += ". Previous instruction step: " + clauses[i-1]
-        scores = np.asarray(ranker.score(q+context, passages), dtype=float)
+        queries.append(q+context)
+    batch = getattr(ranker, "score_many", None)
+    if queries and callable(batch):
+        matrix = np.asarray(batch(queries, passages), dtype=float)
+        if matrix.shape != (len(queries), len(nodes)):
+            raise ValueError("invalid batched route score matrix")
+    else:
+        matrix = [ranker.score(q, passages) for q in queries]
+    for clause, q, raw in zip(clauses, queries, matrix):
+        scores = np.asarray(raw, dtype=float)
         if scores.shape != (len(nodes),) or not np.isfinite(scores).all():
             raise ValueError("supplement yielded missing or non-finite scores")
         order = sorted(range(len(nodes)), key=lambda j: (-scores[j], nodes[j]))
@@ -119,7 +129,7 @@ def rank_clauses(ranker, instruction, query, nodes, passages, *, gap=DEFAULT_GAP
         eligible = [j for j in order if scores[j]>=threshold] if informative else []
         if gap == 0:
             eligible = eligible[:1]
-        rows.append({"clause":clause,"query":q+context,"peak":peak,"median":median,
+        rows.append({"clause":clause,"query":q,"peak":peak,"median":median,
                      "mad":mad,"threshold":threshold,
                      "eligible":[{"goal":nodes[j],"score":float(scores[j])} for j in eligible]})
     return rows
@@ -163,5 +173,41 @@ def propose(ranker, planner, current, instruction, history, pool, baseline, prev
     clauses = rank_clauses(ranker,instruction,query_text(planner,instruction,current,history),
                            nodes,[passage_text(planner,o) for o in pool],gap=log["gap"],strategy=log["strategy"]) if capacity else []
     additions = supplement_ids(clauses,original,capacity,previous)
+    # Preserve the original path retrieval channel. Blink now also retrieves
+    # short map labels from the *expanded checked pool*, not the final prompt.
+    if capacity and getattr(ranker, "meta", {}).get("model") == MODEL_ID:
+        started = perf_counter()
+        atomic_log = {"protocol": ATOMIC_RECALL_PROTOCOL}
+        try:
+            atomic, stats = rank_atomic(ranker, planner, pool, [r["clause"] for r in clauses],
+                                        gap=log["gap"], original=original, previous=previous)
+            atomic_goals = supplement_ids(atomic, original, len(pool), previous)
+            route_goals = supplement_ids(clauses, original, len(pool), previous)
+            accept, duplicates = distinct_goals(planner, pool, baseline, atomic)
+            picked = merge_goals(atomic_goals, route_goals, capacity, accept=accept)
+            selected_atomic = {g for g, source in picked.items() if source == "atomic"}
+            selected_evidence = {}
+            for row in atomic:
+                for fact in row["matched_objects"]:
+                    if fact["goal"] in picked:
+                        matches = selected_evidence.setdefault(fact["goal"], [])
+                        if fact not in matches:
+                            matches.append(fact)
+            additions = list(picked)
+            atomic_log.update(stats, status="ok", clauses=atomic,
+                              eligible_goals=len(atomic_goals),
+                              selected_goals=[g for g in picked if g in selected_atomic],
+                              selected_evidence=selected_evidence, sources=picked,
+                              duplicate_goals_skipped=duplicates)
+        except Exception as error:
+            # A failed additional search must not disable the original Blink
+            # path retrieval or remove any rule candidates.
+            accept, duplicates = distinct_goals(planner, pool, baseline, [])
+            route_goals = supplement_ids(clauses, original, len(pool), previous)
+            additions = list(merge_goals([], route_goals, capacity, accept=accept))
+            atomic_log.update(status="error", error=f"{type(error).__name__}: {error}",
+                              eligible_goals=0, selected_goals=[], selected_evidence={}, duplicate_goals_skipped=duplicates)
+        atomic_log["seconds"] = perf_counter()-started
+        log["atomic_recall"] = atomic_log
     elapsed=perf_counter()-start
     return additions,{**log,"clauses":clauses,"supplement_goals":additions,"score_seconds":elapsed,"seconds":elapsed}

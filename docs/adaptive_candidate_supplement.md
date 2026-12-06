@@ -2,7 +2,7 @@
 
 The old rule options, including STOP and REPLAN, are an immutable prefix in
 each decision. The optional Blink model proposes additional checked
-routes and retrieves relevant, existing semantic evidence for the final options. No fixed eight-point target or one-point-per-clause quota. The
+routes using both path and atomic map-label retrieval. No fixed eight-point target or one-point-per-clause quota. The
 existing model worker permits A–P, so additional options may consume only
 remaining action labels. No map edits, fine-tuning or new GPT call. Original
 rule mode remains default.
@@ -15,29 +15,46 @@ prioritizes first/final then other clauses, deduplicates IDs and never fills
 with below-threshold selections. REPLAN's rule history remains independent
 of supplementary proposal history.
 
-## Blink semantic evidence (current)
+## Blink atomic candidate recall (current)
 
-For Blink-8M INT8 only, after all candidates have been generated, the same
-encoder compares each original instruction clause against deduplicated map
-labels from the offered options. Region, landmark, region feature and portal
-channels are ranked separately, so a related room does not have to compete
-directly against an exact object name. The existing relative gap is reused;
-flat channels do not produce hints. Compact mode emits at most two hints per
-option (full mode four), independently of the number of movement candidates.
+Blink compares each original instruction clause directly against deduplicated
+region names, mapped object names and region features in the expanded checked
+candidate pool, **before** truncation. Separate semantic channels reuse the
+relative .15 cutoff with channel/global median background, not a fixed count or a calibrated probability. Distinct
+physical instances are prioritized before alternative approach nodes; property
+labels never constitute proof of object identity or synonymy.
 
-Each hint exposes the original label, the clause index, and the actual scope
-(destination region/landmark/feature, route event, onward region or coarse
-travel hint); available region IDs, event distances and semantic-confidence
-fields are preserved. No synonym, inferred object, path validity, progress or
-STOP assertion is generated. The scores are logged only, not used as Qwen
-decision weights. The complete original evidence and candidate IDs remain
-unchanged, including STOP and REPLAN. Qwen receives the original instruction,
-history, current RGB and these related facts and retains final authority.
+Atomic recall and the existing contextual path ranking contribute additional
+goals in alternating order with the existing first/final/middle clause
+allocation. All original rule moves, STOP and REPLAN retain their IDs and
+paths. The total A–P action budget remains unchanged (at most 14 moves plus
+STOP/REPLAN), without filling weak scores. Deduplicate IDs and coincident
+poses. For supplemental goals close to the robot, suppress same-evidence
+duplicates within 0.31 m. Distant goals beyond local activation (2.3 m by
+default) may use a single representative if they share the same region,
+floor and structural route, the representative covers their landmark
+evidence, and their checked graph distance is at most half the local
+activation range (1.15 m by default). Never cluster across a blocked link,
+different mapped room, or unique target evidence. Base moves remain intact;
+skipped goals free slots for other eligible choices. Only already checked routes may
+be offered; no new map points, routes, or inferred objects are generated.
 
-Native Blink batches unique labels and clauses in one encoder call; failures
-keep the original prompt. Existing alternative rankers and rules-only mode
-are unchanged. Decision logs record semantic_evidence matches, scores, error
-and elapsed time; summary/comparison reports expose hint and timing counts.
+If lexically filtered object labels are semantically retrieved, only the new
+candidate receives its existing map record in the normal at_destination or
+coarse_target_hints field, with the original trust and local/coarse scope.
+Rejected objects are excluded, unconfirmed objects remain possible, and a
+far low-level object's existing coarse anchor is not an object approach.
+No match annotation, clause association, similarity score, or additional
+system prompt is sent to Qwen. Qwen decides the action using the unchanged
+evidence schema and current RGB, including STOP. The stop evidence and
+original rule options are untouched.
+
+Native Blink batches route passages and deduplicated labels. On atomic recall
+failure, the previous route-only supplemental selection remains available.
+Decision logs record atomic_recall, selected goals, source, matches, timings
+and errors. Summary/comparison reports count atomic additions and final
+selections. Older adaptive archive results below measure route-only retrieval,
+not the new combined strategy.
 
 ## Frozen archive: initial-pose offline results
 

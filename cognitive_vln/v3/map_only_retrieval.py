@@ -11,7 +11,6 @@ from ..v2.semantic import concepts
 from .portal_review import portal_names_at, structural_door_hints
 from .semantic_atoms import GENERIC, REGION_NAMING_PROTOCOL, relevant_features
 from .evidence_trust import usable_object, semantic_hint, object_trust
-from .blink_evidence import enrich as enrich_blink_evidence
 
 
 IGNORED=set(("a an the and or of with next near to into in on go walk move head stop wait turn right left there "
@@ -280,5 +279,4 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
     payload={"instruction":instruction,"environment":now,
              "history":live_history,"local_topology":network,
              "candidates":all_options}
-    enrich_blink_evidence(planner,candidates,payload,instruction,events_by_id,compact=compact)
     return payload

@@ -408,21 +408,46 @@ class Planner:
             return start["node_position"]
         return p
 
+    def map_target(self, eid, kind, node):
+        """Existing map evidence schema, also used by semantic recall."""
+        obj=self.entities[eid]
+        item={"entity":eid,"name":obj["name"],"kind":kind,**semantic_hint(obj)}
+        if kind=="candidate_landmark":
+            approach=next((t for t in obj["targets"] if t["node"]==node and t["kind"]==kind),{})
+            item.update(requires_visual_confirmation=True,
+                        approach_quality=approach.get("approach_quality"),
+                        approach_range_m=approach.get("approach_range_m"))
+        return item
+
+    def recalled_targets(self, option, facts):
+        """Expose original mapped target records only for new recalled moves.
+
+        No model score, synonym, fact synthesis or global target-scope change.
+        A distant coarse waypoint remains a travel hint, not an approach.
+        """
+        goal=option["goal"]
+        targets=option["destination"]["targets"]
+        for fact in facts:
+            eid=fact["entity"]
+            obj=self.entities[eid]
+            if fact["mode"]=="destination":
+                kind=fact["kind"]
+                if not any(t["node"]==goal and t["kind"]==kind for t in obj["targets"]):
+                    continue
+                if not any(t.get("entity")==eid and t.get("kind")==kind for t in targets):
+                    targets.append(self.map_target(eid,kind,goal))
+            elif fact["mode"]=="coarse" and obj.get("coarse_anchor")==goal:
+                hint={"object":obj["name"],"region":self.regions.get(obj.get("region"),{}).get("label","unknown"),
+                      "meaning":"coarse travel waypoint toward object; not an object approach or arrival",**semantic_hint(obj)}
+                if hint not in self.coarse_object_hints.setdefault(goal,[]):
+                    self.coarse_object_hints[goal].append(hint)
+
     def place(self,n):
         row=self.nodes[n]
         roles=[role for role in row["roles"] if role!="transit" and
                (n in self.flight_connections or role not in {"lower_elevation_anchor","upper_elevation_anchor"})]
         if self.policy=="map_only":
-            targets=[]
-            for e,k in self.decision_targets.get(n,[]):
-                obj=self.entities[e]
-                item={"entity":e,"name":obj["name"],"kind":k,**semantic_hint(obj)}
-                if k=="candidate_landmark":
-                    approach=next((t for t in obj["targets"] if t["node"]==n and t["kind"]==k),{})
-                    item.update(requires_visual_confirmation=True,
-                                approach_quality=approach.get("approach_quality"),
-                                approach_range_m=approach.get("approach_range_m"))
-                targets.append(item)
+            targets=[self.map_target(e,k,n) for e,k in self.decision_targets.get(n,[])]
             return {"node":n,"roles":roles,
                     "regions":row["regions"],"targets":targets}
         return {"node":n,"roles":roles,
@@ -748,6 +773,10 @@ class Planner:
                 extra_ids,info = propose(self.candidate_supplement,self,current,instruction,history,
                                          descriptions,options,supplement_previous_options)
                 added = [materialize(pool[node],mapped=expanded) for node in extra_ids]
+                recalled=info.get("atomic_recall",{}).get("selected_evidence",{})
+                for row in added:
+                    if row["goal"] in recalled:
+                        self.recalled_targets(row,recalled[row["goal"]])
                 for i,row in enumerate(added,len(options)):
                     row["id"] = chr(65+i)
                 options.extend(added)

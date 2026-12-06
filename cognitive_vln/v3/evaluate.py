@@ -174,13 +174,19 @@ def summarize(out, rows):
               "base_actions_mean":mean(r["base_action_count"] for r in supplements),
               "added_mean":mean(len(r["supplement_goals"]) for r in supplements),
               "added_counts":dict(Counter(len(r["supplement_goals"]) for r in supplements))}
-    semantic_evidence=[r["semantic_evidence"] for r in supplements if "semantic_evidence" in r]
-    if semantic_evidence:
-        summary["blink_semantic_evidence"]={"protocol":semantic_evidence[0]["protocol"],
-              "calls":len(semantic_evidence),"errors":sum(r["status"]=="error" for r in semantic_evidence),
-              "hint_count":sum(r["hint_count"] for r in semantic_evidence),
-              "seconds_total":sum(r["seconds"] for r in semantic_evidence),
-              "seconds_mean":mean(r["seconds"] for r in semantic_evidence)}
+    atomic_recall=[r["atomic_recall"] for r in supplements if "atomic_recall" in r]
+    if atomic_recall:
+        summary["blink_atomic_recall"]={"protocol":atomic_recall[0]["protocol"],
+              "calls":len(atomic_recall),"errors":sum(r["status"]=="error" for r in atomic_recall),
+              "eligible_goals_total":sum(r["eligible_goals"] for r in atomic_recall),
+              "duplicates_skipped_total":sum(len(r.get("duplicate_goals_skipped",{})) for r in atomic_recall),
+              "coarse_clusters_total":sum(v["reason"]=="coarse_cluster" for r in atomic_recall for v in r.get("duplicate_goals_skipped",{}).values()),
+              "added_total":sum(len(r["selected_goals"]) for r in atomic_recall),
+              "selected_count":sum(any(o["id"]==d.get("selected_id") and o["goal"] in
+                 (d.get("candidate_ranking") or {}).get("atomic_recall",{}).get("selected_goals",[])
+                 for o in d["candidates"]) for r in rows for d in r["decisions"]),
+              "seconds_total":sum(r["seconds"] for r in atomic_recall),
+              "seconds_mean":mean(r["seconds"] for r in atomic_recall)}
     write_json(out/"summary.json",summary)
     csv_rows=[]
     for r in rows:

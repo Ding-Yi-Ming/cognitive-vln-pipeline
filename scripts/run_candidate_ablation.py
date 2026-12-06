@@ -126,13 +126,21 @@ def main():
                 result["supplement_missing"]=len(decisions)-len(logs)
                 result["supplement_seconds_mean"]=sum(log["seconds"] for log in logs)/max(1,len(logs))
                 result["score_seconds_mean"]=sum(log.get("score_seconds",0.) for log in logs)/max(1,len(logs))
-                evidence=[log["semantic_evidence"] for log in logs if "semantic_evidence" in log]
-                if evidence:
-                    result["blink_semantic_evidence"]={"protocol":evidence[0]["protocol"],
-                        "calls":len(evidence),"errors":sum(row["status"]=="error" for row in evidence),
-                        "hint_count":sum(row["hint_count"] for row in evidence),
-                        "seconds_total":sum(row["seconds"] for row in evidence),
-                        "seconds_mean":sum(row["seconds"] for row in evidence)/len(evidence)}
+                atomic=[log["atomic_recall"] for log in logs if "atomic_recall" in log]
+                if atomic:
+                    result["blink_atomic_recall"]={"protocol":atomic[0]["protocol"],
+                        "calls":len(atomic),"errors":sum(row["status"]=="error" for row in atomic),
+                        "eligible_goals_total":sum(row["eligible_goals"] for row in atomic),
+                        "duplicates_skipped_total":sum(len(row.get("duplicate_goals_skipped",{})) for row in atomic),
+                        "coarse_clusters_total":sum(v["reason"]=="coarse_cluster" for row in atomic for v in row.get("duplicate_goals_skipped",{}).values()),
+                        "added_total":sum(len(row["selected_goals"]) for row in atomic),
+                        "selected_count":sum(any(o.get("id")==d.get("selected_id") and o.get("goal") in
+                            (d.get("candidate_ranking") or {}).get("atomic_recall",{}).get("selected_goals",[])
+                            for o in d["candidates"]) for d in decisions),
+                        "seconds_total":sum(row["seconds"] for row in atomic),
+                        "seconds_mean":sum(row["seconds"] for row in atomic)/len(atomic)}
+                    if result["blink_atomic_recall"]["errors"]:
+                        result["pass"]=False
 
                 if not result["supplement_calls"] or result["supplement_errors"] or result["supplement_missing"]:
                     result["pass"]=False
