@@ -3,7 +3,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 import unittest
 
-from cognitive_vln.v3.entity_proximity import complete_entity_proximity
+from cognitive_vln.v3.entity_proximity import complete_entity_proximity, restore_entity_approaches
 from cognitive_vln.v3.navigation import Planner
 from cognitive_vln.v3.blink_recall import _records, select_unified_goals
 from cognitive_vln.v3.map_only_policy import query_anchors
@@ -33,7 +33,7 @@ def fixture():
 
 
 class EntityProximityTests(unittest.TestCase):
-    def test_preserve_old_links_and_use_same_room_not_closer_other_or_isolated(self):
+    def test_unique_binding_with_shared_station_and_retained_observation(self):
         nodes, edges, regions, obj = fixture()
         original = deepcopy(nodes)
         old = deepcopy(obj["targets"])
@@ -43,15 +43,52 @@ class EntityProximityTests(unittest.TestCase):
                     "upper": {**obj,"region":"upper"}}
         audit = complete_entity_proximity(nodes, edges, entities, regions, {"a","other"})
         self.assertEqual((audit["localized"],audit["covered_before"],audit["covered_after"],audit["added"]),(4,1,2,1))
-        self.assertEqual(obj["targets"][:-1],old)
+        self.assertEqual(obj["approach_evidence"], old)
+        self.assertEqual(len(obj["targets"]), 1)
+        self.assertEqual(obj["navigation_anchor"], "near")
+        self.assertEqual(obj["anchor"], "near")
+        self.assertEqual(obj["coarse_anchor"], "a")
         t=obj["targets"][-1]
         self.assertEqual((t["node"], t["coarse_proxy"], t["kind"]),("near","a","candidate_landmark"))
         self.assertTrue(t["requires_visual_confirmation"])
-        self.assertEqual(nodes["near"]["entities"],["x"])
-        self.assertEqual(nodes["near"]["roles"],original["near"]["roles"])
-        self.assertEqual(nodes["near"]["navigation_attributes"],original["near"]["navigation_attributes"])
+        self.assertEqual(nodes["near"]["entities"],["covered","x"])
+        self.assertEqual(nodes["other"]["entities"],[])
+        self.assertIn("x", nodes["other"]["observation_entities"])
+        self.assertEqual(nodes["near"]["navigation_attributes"]["approach_entities"],["covered"])
+        self.assertEqual(entities["outside"]["targets"],[])
+        self.assertIsNone(entities["outside"]["navigation_anchor"])
+        self.assertEqual(audit["shared_stations"],1)
         self.assertEqual(set(nodes),set(original))
+        after=deepcopy((nodes,entities))
         self.assertEqual(complete_entity_proximity(nodes,edges,entities,regions,{"a","other"})["added"],0)
+        self.assertEqual((nodes,entities),after)
+        restore_entity_approaches(entities)
+        self.assertEqual(obj["targets"],old)
+        self.assertNotIn("navigation_anchor",obj)
+        self.assertNotIn("approach_evidence",obj)
+
+    def test_closest_supported_landing_wins_independent_of_old_primary(self):
+        nodes, edges, regions, obj = fixture()
+        obj.update(status="confirmed", anchor="a", targets=[
+            {"node":"a","kind":"near_landmark","approach_role":"primary"},
+            {"node":"near","kind":"near_landmark","approach_role":"alternative"},
+            {"node":"other","kind":"observe_landmark","approach_role":"alternative"}])
+        original=deepcopy(obj["targets"])
+        complete_entity_proximity(nodes,edges,{"x":obj},regions,{"a","other"})
+        self.assertEqual(obj["navigation_anchor"],"near")
+        self.assertEqual(obj["targets"],[{**original[1],"approach_role":"primary"}])
+        self.assertEqual(obj["approach_evidence"],original)
+        self.assertEqual(nodes["near"]["entities"],["x"])
+        self.assertEqual(nodes["a"]["entities"],[])
+        self.assertEqual(nodes["a"]["observation_entities"],["x"])
+
+    def test_supported_near_landing_preferred_to_unverified_guess(self):
+        nodes, edges, regions, obj = fixture()
+        obj.update(status="confirmed", anchor="a", targets=[
+            {"node":"a","kind":"near_landmark","approach_role":"primary"}])
+        complete_entity_proximity(nodes,edges,{"x":obj},regions,{"a","other"})
+        self.assertEqual(obj["navigation_anchor"],"a")
+        self.assertEqual(obj["targets"][0]["kind"],"near_landmark")
 
     def test_overlay_isolation_and_explicit_candidate_evidence_not_stop(self):
         nodes, edges, regions, obj = fixture()
@@ -63,11 +100,11 @@ class EntityProximityTests(unittest.TestCase):
         planner.nodes,planner.edges,planner.regions,planner.entities=overlay,edges,regions,entities
         planner.high={"a","other"};planner.layered_landmarks=True;planner.local_object_activation_m=2.3
         planner.policy="map_only";planner.cfg={"nearby_approach_m":1.0};planner.blocked=set()
-        planner.targets={"near":[("x","candidate_landmark")],"other":[("x","observe_landmark")]}
+        planner.targets={"near":[("x","candidate_landmark")]}
         planner.possible_target_ids={"x"};planner.flight_connections={}
         planner.update_target_scope({"a":0.,"near":2.8,"other":3.0},"a")
-        self.assertNotIn("near",planner.decision_targets)
-        self.assertIn(("x","candidate_landmark"),planner.proximity_decision_targets["near"])
+        self.assertIn(("x","candidate_landmark"),planner.decision_targets["near"])
+        self.assertEqual(planner.place("other")["targets"],[])
         fact=planner.place("near")["targets"][0]
         self.assertEqual(fact["kind"],"candidate_landmark")
         self.assertTrue(fact["requires_visual_confirmation"])
@@ -75,7 +112,7 @@ class EntityProximityTests(unittest.TestCase):
         self.assertFalse(any(f.get("entity")=="x" for f in planner.nearby_approaches([1.,0.,0.],"near")))
         planner.possible_target_ids=set()
         planner.update_target_scope({"near":.1},"a")
-        self.assertNotIn("near",planner.proximity_decision_targets)
+        self.assertNotIn("near",planner.decision_targets)
 
     def test_blink_synonym_recalls_correct_proximity_and_coarse_proxy(self):
         nodes,edges,regions,obj=fixture()

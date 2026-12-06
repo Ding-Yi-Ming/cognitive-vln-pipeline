@@ -234,8 +234,8 @@ class Planner:
         self.blocked=set()
         self.layered_landmarks=(policy=="map_only" and
             data.get("source",{}).get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL)
-        # Old frozen maps receive the same additive, in-memory association
-        # repair; never rewrite the archive or change its geometry and anchors.
+        # Old frozen maps receive the same in-memory canonical binding pass;
+        # never rewrite the archive or change geometry / high graph.
         if self.layered_landmarks:
             self.entity_proximity_audit=complete_entity_proximity(
                 self.nodes,self.edges,self.entities,self.regions,self.high)
@@ -261,7 +261,6 @@ class Planner:
             self.decision_targets=self.targets
             return
         self.decision_targets={}
-        self.proximity_decision_targets={}
         self.current_region_ids=set(getattr(self,"nodes",{}).get(current,{}).get("regions",[]))
         for n,approaches in self.targets.items():
             near=not self.layered_landmarks or distances.get(n,float("inf"))<=self.local_object_activation_m
@@ -275,14 +274,10 @@ class Planner:
                 proximity=kind=="candidate_landmark" and any(
                     t["node"]==n and t.get("proximity_link") for t in obj["targets"])
                 same_region=obj.get("region") in self.current_region_ids
-                if proximity:
-                    # Do not change the rule planner's movement shortlist or
-                    # resolution. Expose task-related evidence on an existing
-                    # option; Blink independently recalls missing stations.
-                    if near or (same_region and n in distances):
-                        self.proximity_decision_targets.setdefault(n,[]).append((eid,kind))
-                    continue
-                if near or (object_trust(obj)!="possible" and obj.get("decision_anchor")==n):
+                # A canonical geometry-only binding is a movement option, not
+                # an arrival fact. Lexical activation still gates uncertain
+                # labels, and Blink recalls semantic matches independently.
+                if near or (proximity and same_region and n in distances) or (object_trust(obj)!="possible" and obj.get("decision_anchor")==n):
                     active.append((eid,kind))
             if active:
                 self.decision_targets[n]=active
@@ -538,7 +533,7 @@ class Planner:
         roles=[role for role in row["roles"] if role!="transit" and
                (n in self.flight_connections or role not in {"lower_elevation_anchor","upper_elevation_anchor"})]
         if self.policy=="map_only":
-            approaches=[*self.decision_targets.get(n,[]), *getattr(self,"proximity_decision_targets",{}).get(n,[])]
+            approaches=self.decision_targets.get(n,[])
             targets=[self.map_target(e,k,n) for e,k in approaches]
             return {"node":n,"roles":roles,
                     "regions":row["regions"],"targets":targets}

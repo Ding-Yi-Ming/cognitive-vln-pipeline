@@ -25,7 +25,7 @@ from ..v2.landmark_tiers import core_risk_needs_visual_review
 from .portal_review import bind_structural_portals
 from .object_regions import bind_object_regions
 from .approach_refine import refine_object_approaches
-from .entity_proximity import complete_entity_proximity
+from .entity_proximity import complete_entity_proximity, restore_entity_approaches
 
 
 def horizontal(a, b):
@@ -548,16 +548,14 @@ def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None,prep
 def rebuild_semantics(result, floors, *, retained_base_anchors=(), require_object_regions=False, objects_already_bound=False):
     nodes=result["geometry"]["nodes"];edges=result["geometry"]["edges"]
     regions=result["semantic"]["regions"];entities=result["semantic"]["entities"]
+    restore_entity_approaches(entities)
     if not objects_already_bound:
         bind_object_regions(result, floors, require_bound=require_object_regions)
     for r in regions.values(): r["entities"]=[];r["portals"]=[]
-    for n in nodes.values(): n["entities"]=[]
+    for n in nodes.values():
+        n["entities"]=[];n.pop("observation_entities",None)
     from .landmark_mapping import landmark_extent, LANDMARK_PROTOCOL
     for eid,obj in entities.items():
-        # Regenerate our purely geometric links after the high graph is rebuilt;
-        # do not let an earlier pass treat them as observed landmark roles.
-        if any(t.get("proximity_link") for t in obj.get("targets",[])):
-            obj["targets"]=[t for t in obj["targets"] if not t.get("proximity_link")]
         if (obj.get("vlm_annotation") or {}).get("protocol") == LANDMARK_PROTOCOL:
             obj["landmark_extent"] = landmark_extent(obj)
         obj["connections"]=[]
@@ -593,8 +591,8 @@ def rebuild_semantics(result, floors, *, retained_base_anchors=(), require_objec
         if result["source"].get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL else []),
         core_landmarks=fixed, retained_base_anchors=retained_base_anchors,
         sam31_landmarks=result["source"].get("object_label_source")=="sam31_fixed")
-    # Supplement metric coverage after freezing the original high graph and
-    # route evidence. Proximity-only links never become new semantic goals.
+    # Canonicalize object bindings after freezing the high graph and route
+    # evidence. Geometry-only bindings never become verified semantic goals.
     result.setdefault("semantic_observation_audit", {})["entity_proximity"] = complete_entity_proximity(
         nodes, edges, entities, regions, set(result["decision_graph"]["nodes"]))
     return result
@@ -703,6 +701,7 @@ def build_geometry_evidence(auto, review, capture, traces):
     floors=[Floor.load(r) for r in result["floor_maps"]]
     observer=Observations(result["frames"],capture,nodes,floors)
     regions=result["semantic"]["regions"];entities=result["semantic"]["entities"]
+    restore_entity_approaches(entities)
     for rid,patch in review["region_updates"].items():
         regions[rid].update(**region_fields(patch["category"],patch.get("features",[])),status=patch["status"],
                            label_evidence=patch["evidence_refs"],source="geometry_and_gpt_review")
