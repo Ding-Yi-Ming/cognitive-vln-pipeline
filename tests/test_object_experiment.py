@@ -39,6 +39,31 @@ def world():
 
 
 class ExperimentTests(unittest.TestCase):
+    def test_current_manifest_includes_all_prior_and_added_views(self):
+        root=Path(__file__).resolve().parents[1]/"configs"/"experiments"
+        base="17DRP5sb8fy_objects_"
+        old=json.loads((root/(base+"80views.json")).read_text())
+        far=json.loads((root/(base+"100views_far.json")).read_text())
+        path=root/(base+"120views.json")
+        current=json.loads(path.read_text())
+        refs=current["refs"]
+        self.assertEqual(len(refs),120)
+        self.assertEqual(len(set(refs)),120)
+        self.assertEqual(exp.read_refs(path),refs)
+        self.assertEqual(current["scene"],far["scene"])
+        self.assertEqual(current["capture_hint"],far["capture_hint"])
+        self.assertEqual(current["map_hint"],far["map_hint"])
+        self.assertEqual(current["zones"],old["zones"])
+        self.assertEqual(current["far_challenge"],far["far_challenge"])
+        self.assertTrue(set(old["refs"]) <= set(far["refs"]) <= set(refs))
+        groups=current["additional_objects"]
+        self.assertEqual({k:len(v["views"]) for k,v in groups.items()},
+                         {"dining":4,"kitchen":4,"vanity":4,"bathroom":4,
+                          "west_sofa":2,"east_sofa":2})
+        added=[v["ref"] for g in groups.values() for v in g["views"]]
+        self.assertEqual(len(set(added)),20)
+        self.assertEqual(set(refs)-set(far["refs"]),set(added))
+
     def test_continuous_far_surface_and_depth_discontinuity(self):
         d=np.tile(np.linspace(2.,5.5,128),(128,1))
         d[35:90,105:]=8.

@@ -29,27 +29,24 @@
 
 ## 专项测试：先看实际问题，再决定门槛
 
-保持 [80视角实验](object_e2e_experiment.md) 不变，新增
-`configs/experiments/17DRP5sb8fy_objects_100views_far.json`，
-附加 20 个实际已采集的不同位姿。检查原 RGB 和相机投影后选取：
-西侧沙发 6，床 6，东侧沙发 3，走廊开关区域/遮挡对照 5。
-约 3–8m 的目标中心距离仅用于选样，既不是掩膜深度也不保证中心可见；
-特别是走廊小物体和隔墙目标，人工标注时不得将不可见对象算成漏检。
+当前统一采用 [120视角完整实验](object_e2e_experiment.md)：
+`configs/experiments/17DRP5sb8fy_objects_120views.json`。
+历史100张清单的20张远景/遮挡照片全部保留（西侧沙发6、床6、东侧沙发3、走廊开关区域5），再增加两侧沙发各2张，以及餐厅、厨房、梳妆台、卫生间各4张。选取原始 RGB 后确认新增区域具有实际对象观察；同时保留门框、墙面、床等遮挡和反射干扰。相机至目标中心约3–8m的距离仅用于选样，不是实测表面距离或接受标准。部分可见是真实有效观察，完全不可见的目标不算漏检；虚构不可见物体或将遮挡物误并则需记录为错误。
 
-在原 A100 机器运行（需要同一 capture 和 map，不能拿导出后被裁过的 mask 替代原始推理）：
+在原 A100 机器运行（同一 capture 和 map，无旧模型预测）：
 
 ```bash
 CAP=artifacts/scene1-continuation-20261205/capture
 MAP=artifacts/scene1-latest-3f1d59e/map/map.json
-OUT=artifacts/object-e2e-100-far-qwen27b
-# 单一完整流程，远景仅作为额外输入照片。
+OUT=artifacts/object-e2e-120-qwen27b
+# 单一完整流程，所有近远和遮挡照片共同参与融合。
 .sim/bin/python -u -m cognitive_vln.v3.object_experiment --capture "$CAP" --map "$MAP" \
-  --refs configs/experiments/17DRP5sb8fy_objects_100views_far.json --output "$OUT"
-# 若需要检查已完成的地图，CPU 审计仅统计输出，不改变流程。
+  --refs configs/experiments/17DRP5sb8fy_objects_120views.json --output "$OUT"
+# CPU 审计仅统计同一次实验的结果，不改变流程。
 .sim/bin/python -m cognitive_vln.v3.object_far_audit --capture "$CAP" --output "$OUT"
 ```
 
-如果原 80 视角已经运行完整，不必重跑 80：可以先在其 OUT 上执行 object_far_audit；另建输出只用新增20个 ID 做远景诊断。100视角输入则让所有近远视角共同参与同一个完整流程。不要修改已有 OUT 的 manifest。
+80/100张清单只保留历史可复现性。不要单独跑新增视角作为替代，不要修改已有 OUT 的 manifest；本次从固定120张共同推理、投影、融合和复核。
 
 far-audit/measurements.json：逐个去重后、距离过滤前的真实提议，记录原始 RGB 像素面积、短边与相对尺寸、有效深度比例、0.1/0.5/0.9 距离分位数、>3m 像素比例和未校准 SAM mask score。
 按 0–3、3–5、>5m 及 648 等效短边 24、64 像素分层（仅用于统计，不作为验收门槛）；默认每层最多抽12个。sample.json 固定样本，panels 提供实际原图红轮廓和局部裁剪，裁剪放大用于人工看图而非增加模型信息。审核人员看图后独立填写：

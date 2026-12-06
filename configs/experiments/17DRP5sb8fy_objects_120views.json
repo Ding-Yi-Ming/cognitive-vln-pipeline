@@ -1,0 +1,666 @@
+{
+  "scene": "17DRP5sb8fy",
+  "capture_hint": "artifacts/scene1-continuation-20261205/capture",
+  "map_hint": "artifacts/scene1-latest-3f1d59e/map/map.json",
+  "note": "Original 80 acquired near/overlap poses plus all 20 archived far/occlusion poses, plus 20 visually screened acquired views (16 across four added object areas, four further sofa views). Archived raw RGB and camera projection used only to select diverse test inputs; inspection_focus is not an inference prompt or ground truth. Center ranges are selection aids, not measured visible depth or acceptance gates. Keep partial and fully occluded challenges: count visible partial objects for recall and fully hidden objects as negatives, not misses. Use only acquired mapping views.",
+  "refs": [
+    "f00007:left",
+    "f00007:right",
+    "f00012:back",
+    "f00017:back",
+    "f00021:back",
+    "f00022:front",
+    "f00024:back",
+    "f00030:back",
+    "f00037:right",
+    "f00040:back",
+    "f00040:front",
+    "f00042:right",
+    "f00046:left",
+    "f00046:right",
+    "f00048:back",
+    "f00052:back",
+    "f00057:left",
+    "f00062:back",
+    "f00073:back",
+    "f00075:left",
+    "f00093:front",
+    "f00100:right",
+    "f00101:front",
+    "f00113:front",
+    "f00114:back",
+    "f00123:back",
+    "f00124:back",
+    "f00128:back",
+    "f00133:right",
+    "f00147:left",
+    "f00154:left",
+    "f00175:left",
+    "f00183:front",
+    "f00189:left",
+    "f00195:front",
+    "f00206:front",
+    "f00207:right",
+    "f00209:front",
+    "f00218:back",
+    "f00222:back",
+    "f00245:back",
+    "f00301:left",
+    "f00305:left",
+    "f00309:back",
+    "f00314:left",
+    "f00316:left",
+    "f00319:front",
+    "f00322:left",
+    "f00323:left",
+    "f00324:front",
+    "f00327:left",
+    "f00329:left",
+    "f00335:back",
+    "f00337:left",
+    "f00338:back",
+    "f00354:back",
+    "f00356:back",
+    "f00363:back",
+    "f00363:right",
+    "f00366:right",
+    "f00367:front",
+    "f00370:right",
+    "f00371:front",
+    "f00372:front",
+    "f00375:right",
+    "f00378:back",
+    "f00381:front",
+    "f00382:right",
+    "f00387:back",
+    "f00387:right",
+    "f00389:right",
+    "f00395:back",
+    "f00399:back",
+    "f00403:back",
+    "f00408:back",
+    "f00408:left",
+    "f00409:left",
+    "f00420:left",
+    "f00423:left",
+    "f00428:left",
+    "f00439:back",
+    "f00441:back",
+    "f00447:right",
+    "f00448:back",
+    "f00481:front",
+    "f00496:front",
+    "f00500:front",
+    "f00510:front",
+    "f00510:left",
+    "f00517:front",
+    "f00525:left",
+    "f00550:back",
+    "f00564:left",
+    "f00575:left",
+    "f00590:left",
+    "f00612:right",
+    "f00637:right",
+    "f00642:right",
+    "f00643:left",
+    "f00644:right",
+    "f00648:left",
+    "f00648:right",
+    "f00649:right",
+    "f00653:left",
+    "f00656:left",
+    "f00656:right",
+    "f00659:left",
+    "f00668:left",
+    "f00670:right",
+    "f00671:left",
+    "f00675:right",
+    "f00684:back",
+    "f00685:left",
+    "f00687:right",
+    "f00700:left",
+    "f00700:right",
+    "f00708:back",
+    "f00709:back",
+    "f00729:front",
+    "f00730:front"
+  ],
+  "zones": {
+    "west_lounge": {
+      "target_xyz": [
+        -10.3,
+        0.55,
+        2.6
+      ],
+      "refs": [
+        "f00007:right",
+        "f00012:back",
+        "f00017:back",
+        "f00021:back",
+        "f00024:back",
+        "f00030:back",
+        "f00037:right",
+        "f00040:back",
+        "f00042:right",
+        "f00046:right",
+        "f00048:back",
+        "f00052:back",
+        "f00643:left",
+        "f00648:left",
+        "f00659:left",
+        "f00670:right",
+        "f00684:back",
+        "f00687:right",
+        "f00708:back",
+        "f00730:front"
+      ]
+    },
+    "bed_area": {
+      "target_xyz": [
+        -8.18,
+        0.52,
+        -4.95
+      ],
+      "refs": [
+        "f00073:back",
+        "f00075:left",
+        "f00147:left",
+        "f00154:left",
+        "f00481:front",
+        "f00496:front",
+        "f00510:front",
+        "f00517:front",
+        "f00550:back",
+        "f00564:left",
+        "f00575:left",
+        "f00590:left",
+        "f00612:right",
+        "f00637:right",
+        "f00642:right",
+        "f00648:right",
+        "f00656:right",
+        "f00668:left",
+        "f00685:left",
+        "f00700:left"
+      ]
+    },
+    "east_lounge": {
+      "target_xyz": [
+        3.87,
+        0.4,
+        -2.81
+      ],
+      "refs": [
+        "f00209:front",
+        "f00218:back",
+        "f00301:left",
+        "f00305:left",
+        "f00323:left",
+        "f00327:left",
+        "f00337:left",
+        "f00338:back",
+        "f00367:front",
+        "f00370:right",
+        "f00372:front",
+        "f00381:front",
+        "f00387:right",
+        "f00399:back",
+        "f00408:back",
+        "f00409:left",
+        "f00420:left",
+        "f00423:left",
+        "f00428:left",
+        "f00441:back"
+      ]
+    },
+    "hall_switch_area": {
+      "target_xyz": [
+        2.83,
+        1.06,
+        -0.06
+      ],
+      "refs": [
+        "f00101:front",
+        "f00113:front",
+        "f00123:back",
+        "f00195:front",
+        "f00206:front",
+        "f00207:right",
+        "f00322:left",
+        "f00329:left",
+        "f00335:back",
+        "f00363:back",
+        "f00366:right",
+        "f00375:right",
+        "f00378:back",
+        "f00382:right",
+        "f00387:back",
+        "f00389:right",
+        "f00395:back",
+        "f00403:back",
+        "f00408:left",
+        "f00448:back"
+      ]
+    }
+  },
+  "far_challenge": {
+    "west_lounge": [
+      {
+        "ref": "f00729:front",
+        "center_range_m": 3.3131448214104364,
+        "projected": [
+          0.49584738872545453,
+          0.6179247390849754
+        ]
+      },
+      {
+        "ref": "f00709:back",
+        "center_range_m": 3.812754152320762,
+        "projected": [
+          0.6121742429131924,
+          0.6041502832398323
+        ]
+      },
+      {
+        "ref": "f00656:left",
+        "center_range_m": 3.653709113653774,
+        "projected": [
+          0.5513623598206245,
+          0.6068118468784273
+        ]
+      },
+      {
+        "ref": "f00653:left",
+        "center_range_m": 3.805267250333646,
+        "projected": [
+          0.6569666568274997,
+          0.6068118468784273
+        ]
+      },
+      {
+        "ref": "f00525:left",
+        "center_range_m": 7.674179659142497,
+        "projected": [
+          0.5121450194160581,
+          0.548651545249545
+        ]
+      },
+      {
+        "ref": "f00510:left",
+        "center_range_m": 7.158789033050543,
+        "projected": [
+          0.3378318820700879,
+          0.555032585543837
+        ]
+      }
+    ],
+    "bed_area": [
+      {
+        "ref": "f00671:left",
+        "center_range_m": 4.8905327139523145,
+        "projected": [
+          0.5520028769094384,
+          0.581697781297471
+        ]
+      },
+      {
+        "ref": "f00649:right",
+        "center_range_m": 4.078732899667398,
+        "projected": [
+          0.4969658936799474,
+          0.5983776364346576
+        ]
+      },
+      {
+        "ref": "f00500:front",
+        "center_range_m": 3.0569626187095933,
+        "projected": [
+          0.4307289291935963,
+          0.6352930583260314
+        ]
+      },
+      {
+        "ref": "f00644:right",
+        "center_range_m": 4.201589399165837,
+        "projected": [
+          0.3719348900866725,
+          0.5983776364346576
+        ]
+      },
+      {
+        "ref": "f00007:left",
+        "center_range_m": 7.040971930672696,
+        "projected": [
+          0.5044571362947265,
+          0.5554094211424385
+        ]
+      },
+      {
+        "ref": "f00022:front",
+        "center_range_m": 6.167515216605755,
+        "projected": [
+          0.5729062697150799,
+          0.5643902128938592
+        ]
+      }
+    ],
+    "east_lounge": [
+      {
+        "ref": "f00314:left",
+        "center_range_m": 3.862713489246787,
+        "projected": [
+          0.6298064840672241,
+          0.6252062990544878
+        ]
+      },
+      {
+        "ref": "f00371:front",
+        "center_range_m": 3.0004464556160455,
+        "projected": [
+          0.8294209265183645,
+          0.691845793978302
+        ]
+      },
+      {
+        "ref": "f00363:right",
+        "center_range_m": 3.4761263841386913,
+        "projected": [
+          0.438849214400859,
+          0.6366251200813339
+        ]
+      }
+    ],
+    "hall_switch_area": [
+      {
+        "ref": "f00124:back",
+        "center_range_m": 4.243414124536489,
+        "projected": [
+          0.48904074176915935,
+          0.5290352561682807
+        ]
+      },
+      {
+        "ref": "f00222:back",
+        "center_range_m": 3.0635952253359533,
+        "projected": [
+          0.29152444114799386,
+          0.5445610386683281
+        ]
+      },
+      {
+        "ref": "f00128:back",
+        "center_range_m": 4.9733435341295085,
+        "projected": [
+          0.6032227305634624,
+          0.5250472962197406
+        ]
+      },
+      {
+        "ref": "f00183:front",
+        "center_range_m": 5.184824404488205,
+        "projected": [
+          0.4651939971972671,
+          0.5234431595405539
+        ]
+      },
+      {
+        "ref": "f00093:front",
+        "center_range_m": 6.693790859173754,
+        "projected": [
+          0.44365694244203424,
+          0.5177814619348405
+        ]
+      }
+    ]
+  },
+  "additional_objects": {
+    "dining": {
+      "target_xyz": [
+        -0.7,
+        0.86,
+        -2.8
+      ],
+      "inspection_focus": [
+        "dining table",
+        "chairs",
+        "ceiling light",
+        "painting"
+      ],
+      "views": [
+        {
+          "ref": "f00189:left",
+          "center_range_m": 1.874,
+          "projected": [
+            0.5207155803288269,
+            0.6255347778687811
+          ]
+        },
+        {
+          "ref": "f00175:left",
+          "center_range_m": 2.881,
+          "projected": [
+            0.5588746514350789,
+            0.5799503269662005
+          ]
+        },
+        {
+          "ref": "f00447:right",
+          "center_range_m": 2.785,
+          "projected": [
+            0.3011899172954682,
+            0.5885393294218333
+          ]
+        },
+        {
+          "ref": "f00133:right",
+          "center_range_m": 2.552,
+          "projected": [
+            0.513884487039173,
+            0.5902182395911754
+          ]
+        }
+      ]
+    },
+    "kitchen": {
+      "target_xyz": [
+        -2.24,
+        0.9,
+        0.91
+      ],
+      "inspection_focus": [
+        "countertop",
+        "cabinets",
+        "bar stools"
+      ],
+      "views": [
+        {
+          "ref": "f00100:right",
+          "center_range_m": 2.037,
+          "projected": [
+            0.48799469479117147,
+            0.6040657224935446
+          ]
+        },
+        {
+          "ref": "f00309:back",
+          "center_range_m": 3.025,
+          "projected": [
+            0.28335718694607454,
+            0.5747949531789667
+          ]
+        },
+        {
+          "ref": "f00114:back",
+          "center_range_m": 2.394,
+          "projected": [
+            0.43452230770395517,
+            0.588407247681425
+          ]
+        },
+        {
+          "ref": "f00245:back",
+          "center_range_m": 3.101,
+          "projected": [
+            0.5565553877626,
+            0.5672742229257006
+          ]
+        }
+      ]
+    },
+    "vanity": {
+      "target_xyz": [
+        -6.48,
+        1.35,
+        -0.53
+      ],
+      "inspection_focus": [
+        "mirror",
+        "vanity table",
+        "decor",
+        "reflection negatives"
+      ],
+      "views": [
+        {
+          "ref": "f00057:left",
+          "center_range_m": 1.209,
+          "projected": [
+            0.5141706319764962,
+            0.48664720728854893
+          ]
+        },
+        {
+          "ref": "f00040:front",
+          "center_range_m": 1.53,
+          "projected": [
+            0.24423325630813147,
+            0.48794660499117887
+          ]
+        },
+        {
+          "ref": "f00062:back",
+          "center_range_m": 1.55,
+          "projected": [
+            0.8407843610412502,
+            0.4872712679747393
+          ]
+        },
+        {
+          "ref": "f00046:left",
+          "center_range_m": 1.157,
+          "projected": [
+            0.6806521755380411,
+            0.5131464368932588
+          ]
+        }
+      ]
+    },
+    "bathroom": {
+      "target_xyz": [
+        3.91,
+        0.45,
+        0.84
+      ],
+      "inspection_focus": [
+        "toilet",
+        "sink",
+        "vanity cabinet",
+        "mirror"
+      ],
+      "views": [
+        {
+          "ref": "f00356:back",
+          "center_range_m": 1.908,
+          "projected": [
+            0.5007356715831603,
+            0.7551923342393999
+          ]
+        },
+        {
+          "ref": "f00354:back",
+          "center_range_m": 1.481,
+          "projected": [
+            0.5018594264646536,
+            0.8626580820545522
+          ]
+        },
+        {
+          "ref": "f00319:front",
+          "center_range_m": 2.543,
+          "projected": [
+            0.37953440619023254,
+            0.6857524331284636
+          ]
+        },
+        {
+          "ref": "f00324:front",
+          "center_range_m": 2.121,
+          "projected": [
+            0.46687436783041836,
+            0.7241432170430826
+          ]
+        }
+      ]
+    },
+    "west_sofa": {
+      "target_xyz": [
+        -10.3,
+        0.55,
+        2.6
+      ],
+      "inspection_focus": [
+        "L-shaped sofa",
+        "coffee table",
+        "nearby armchair",
+        "painting"
+      ],
+      "views": [
+        {
+          "ref": "f00700:right",
+          "center_range_m": 3.705,
+          "projected": [
+            0.44867554738146675,
+            0.6051503829675013
+          ]
+        },
+        {
+          "ref": "f00675:right",
+          "center_range_m": 3.209,
+          "projected": [
+            0.4687149076711052,
+            0.6222449558682233
+          ]
+        }
+      ]
+    },
+    "east_sofa": {
+      "target_xyz": [
+        3.87,
+        0.4,
+        -2.81
+      ],
+      "inspection_focus": [
+        "curved sofa",
+        "nearby cushions",
+        "upholstered wall"
+      ],
+      "views": [
+        {
+          "ref": "f00439:back",
+          "center_range_m": 3.509,
+          "projected": [
+            0.4883676550931853,
+            0.6342864788695055
+          ]
+        },
+        {
+          "ref": "f00316:left",
+          "center_range_m": 3.809,
+          "projected": [
+            0.4631869904120383,
+            0.6231680100324438
+          ]
+        }
+      ]
+    }
+  }
+}
