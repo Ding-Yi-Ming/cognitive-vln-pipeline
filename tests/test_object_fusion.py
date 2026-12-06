@@ -13,21 +13,29 @@ from cognitive_vln.pipeline.object_fusion import detector_status
 
 
 class DirectedFusionTests(unittest.TestCase):
-    def test_corrobated_small_label_needs_measured_overlap_and_distinct_views(self):
+    def test_directed_small_masks_remain_raw_until_graph_fusion(self):
         from cognitive_vln.sam31_detector import UNLABELED
+        from cognitive_vln.pipeline.mask_graph_fusion import consolidate_mask_graph
+        from cognitive_vln.pipeline.surface_voxels import FIELD, encode_surface
         world=World("test", {"cell_m":.1,"floor_bin_m":.5}, {"radius_m":.1})
         def add(ref, label, x):
             center=[x,0.,0.]
+            points=[[x+i*.05+.012,j*.05+.012,0.] for i in range(3) for j in range(4)]
             obs={"landmark_proposal":True,"discovery_category":label,"proposal_hint":label,
                  "proposal_source":"text","center_xyz":center,"bounds_xyz":[[x-.05,-.05,-.01],[x+.05,.05,.01]],
-                 "depth_supported_pixels":25,"mask_pixels":30,"camera_xyz":[0.,0.,1.]}
+                 "depth_supported_pixels":25,"mask_pixels":30,"camera_xyz":[0.,0.,1.],
+                 FIELD:encode_surface(points)}
             return world.entity(UNLABELED,"landmark",ref,center,"sam31_rgbd",.9,obs)
         first=add("a:front","light switch",0.)
-        self.assertEqual(add("b:front","light switch",.002),first)
-        self.assertNotEqual(add("c:front","light switch",.20),first)
-        self.assertNotEqual(add("d:front","electrical outlet",0.),first)
-        self.assertNotEqual(add("b:front","light switch",0.),first)
-        self.assertNotEqual(add("far:front","light switch",2.),first)
+        same=add("b:front","light switch",.002)
+        other=add("c:front","light switch",.20)
+        conflict=add("d:front","electrical outlet",0.)
+        self.assertEqual(len({first,same,other,conflict}),4)
+        audit=consolidate_mask_graph(world.entities,world.object_policy)
+        self.assertEqual(audit["after"],3)
+        self.assertIn(other,world.entities)
+        self.assertIn(conflict,world.entities)
+        self.assertEqual(len(world.entities[first]["attributes"]),2)
 
 class VocabularyTests(unittest.TestCase):
     def test_fixed_landmark_tiers_partition_full_vocabulary(self):
@@ -256,13 +264,6 @@ class InstanceTests(unittest.TestCase):
         self.assertNotEqual(a,b)
         self.assertIn("insufficient_depth_support",self.world.entities[a]["detector_evidence"]["reasons"])
 
-    def test_legacy_replay_keeps_original_class_and_max_score(self):
-        self.world.legacy_fusion = True
-        a = self.add("f0","chair",.7,[0,1,2])
-        self.assertEqual(a,self.add("f1","chair",.95,[2,1,0]))
-        self.assertNotEqual(a,self.add("f2","sofa",.8,[2,1,0]))
-        self.assertEqual(self.world.entities[a]["confidence"],.95)
-        self.assertNotIn("detector_evidence",self.world.entities[a])
 
 
 if __name__ == "__main__":

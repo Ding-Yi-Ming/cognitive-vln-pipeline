@@ -10,7 +10,7 @@ import numpy as np
 from ..habitat import camera_points, direction, signed_turn
 from ..io import file_digest, read_json, relpath, write_json
 from ..pipeline.world import length, vector
-from ..v2.build import load_depth, read_traces, INSTANCE_FUSION_PROTOCOL
+from ..v2.build import load_depth, read_traces, INSTANCE_FUSION_PROTOCOL, INSTANCE_FUSION_METHOD
 from ..v2.object_vocabulary import OBJECT_PROTOCOL, object_category
 from ..v2.geometry import Floor, edge_route, graph_distances
 from ..v2.semantic import route_points, decision_graph, refresh_dimensions, LANDMARK_HIERARCHY_PROTOCOL, CORE_LANDMARK_POLICY
@@ -836,6 +836,8 @@ def main(argv=None):
             or audit.get("completion_claim")!="local_then_global_sensor_evidence_only"):
         raise ValueError("current reference-free geometry must pass the final global sensor evidence gate")
     if (old["source"].get("instance_fusion_protocol")!=INSTANCE_FUSION_PROTOCOL
+            or (old["source"].get("object_detector") is not None
+                and old["source"].get("instance_fusion_method")!=INSTANCE_FUSION_METHOD)
             or old["source"].get("elevation_connector_protocol")!=ELEVATION_CONNECTOR_PROTOCOL):
         raise ValueError("rebuild the intermediate map with current instance fusion and paired elevation anchors")
     for key, filename in (("frames_sha256","frames.json"),("teacher_trace_sha256","teacher_trajectories.jsonl")):

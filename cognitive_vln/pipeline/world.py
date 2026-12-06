@@ -203,18 +203,11 @@ def _continuous_partial_surface(depth, v, u, support, far, mask_pixels):
 
 
 class World:
-    def __init__(self, scene, settings, sensor, identity=None, *, legacy_fusion=False):
+    def __init__(self, scene, settings, sensor, identity=None):
         self.scene, self.identity = scene, identity
         self.object_policy = evidence_policy(settings)
         self.sam31_range_counts = Counter()
         self.object_depth_limit = sensor.get("depth_max_m", 10.)
-        self.legacy_fusion = legacy_fusion
-        from .mask_graph_fusion import METHODS
-        self.instance_fusion_method = settings.get("instance_fusion_method", "legacy")
-        if self.instance_fusion_method not in METHODS:
-            raise ValueError("invalid mapping.instance_fusion_method")
-        if legacy_fusion:
-            self.instance_fusion_method = "legacy"
         self.grid = Grid(settings["cell_m"], settings["floor_bin_m"], sensor["radius_m"])
         self.observations, self.nodes, self.edges, self.entities = {}, {}, {}, {}
         self.relations, self.hypotheses = [], []
@@ -277,12 +270,11 @@ class World:
     def entity(self, category, kind, frame, position, source, confidence, attributes=None, anchor=None):
         category = category.strip().lower()
         detector_source = source in {"sam31_rgbd", "yoloe_rgbd"}
-        modern = detector_source and not self.legacy_fusion
+        modern = detector_source
         candidates = []
         # The offline graph starts from individual mask nodes, not an
         # irreversible greedy pre-clustering of visible-surface centers.
-        raw_mask = (source == "sam31_rgbd" and kind == "landmark" and
-                    self.instance_fusion_method != "legacy")
+        raw_mask = source == "sam31_rgbd" and kind == "landmark"
         for ident, row in (() if raw_mask else self.entities.items()):
             if (row["kind"], row["source"]) != (kind, source):
                 continue
@@ -342,24 +334,6 @@ class World:
                                               previous.get("bounds_xyz"), same_label=same_label)
                         if rank is not None:
                             candidates.append((rank, ident))
-                elif detector_source:
-                    # Archived resolution-only ablation uses its original association.
-                    bounds=(attributes or {}).get("bounds_xyz")
-                    past=[a["values"].get("bounds_xyz") for a in row["attributes"] if a["values"].get("bounds_xyz")]
-                    if bounds and past:
-                        # Associate only compatible 3-D support. Scale tolerance with
-                        # the object size, so two small adjacent objects stay distinct.
-                        compatible=False
-                        lo,hi=np.asarray(bounds)
-                        for other in past:
-                            a,b=np.asarray(other)
-                            size=max(np.linalg.norm(hi-lo),np.linalg.norm(b-a))
-                            tolerance=min(.50,max(.10,.12+.30*size))
-                            separation=np.maximum(np.maximum(a-hi,lo-b),0.)
-                            if gap<=tolerance and np.linalg.norm(separation)<=.10:
-                                compatible=True;break
-                        if compatible: candidates.append((gap,ident))
-                    elif gap<.15: candidates.append((gap,ident))
                 elif gap<.50:
                     candidates.append((gap,ident))
             elif kind == "room" and anchor and any(
@@ -516,9 +490,9 @@ class World:
                     support = camera_points(u[valid], v[valid], values[valid], camera)
                     center = np.median(support, axis=0).tolist()
                     bounds = np.quantile(support, [.05,.95], axis=0).tolist()
-                    if source == "sam31_rgbd" and not self.legacy_fusion and item["category"].lower() in VOXEL_CATEGORIES | {UNLABELED}:
+                    if source == "sam31_rgbd" and item["category"].lower() in VOXEL_CATEGORIES | {UNLABELED}:
                         surface = encode_surface(support)
-                    if (source == "sam31_rgbd" and self.instance_fusion_method != "legacy"
+                    if (source == "sam31_rgbd"
                             and item["category"].lower() not in {"door", "doorway"}):
                         graph_surface = encode_surface(support, GRAPH_VOXEL_M)
                         if not surface:
@@ -551,7 +525,7 @@ class World:
                                         "partial_range_rescue":partial_rescue,
                                         "median_mask_range_m":range_details.get("median_mask_range_m")}
                                        if filter_range else {}),
-                                    **({} if self.legacy_fusion else {"camera_xyz":camera["position"],
+                                    **({"camera_xyz":camera["position"],
                                         "raw_category":item.get("raw_category",cat),
                                         "alternative_categories":item.get("alternative_categories", []),
                                         "possible_reflection":bool(cat != "mirror" and len(u) and

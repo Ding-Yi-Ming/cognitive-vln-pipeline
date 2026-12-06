@@ -75,7 +75,7 @@ class MaskGraphFusionTests(unittest.TestCase):
         self.assertGreater(stats["blocked_distinct_count"],0)
 
     def test_fine_voxel_grid_and_raw_world_integration(self):
-        world=World("test",{"cell_m":.1,"floor_bin_m":.48,"instance_fusion_method":"maskclustering"},
+        world=World("test",{"cell_m":.1,"floor_bin_m":.48},
                     {"radius_m":.1})
         p=patch(0)
         for ref in ("a","b"):
@@ -89,7 +89,7 @@ class MaskGraphFusionTests(unittest.TestCase):
         self.assertTrue(np.isfinite(voxel_centers(decode_surface(data[GRAPH_FIELD]),GRAPH_VOXEL_M)).all())
 
     def test_world_detect_produces_fine_measured_graph_surfaces(self):
-        world=World("test",{"cell_m":.1,"floor_bin_m":.48,"instance_fusion_method":"maskclustering"},
+        world=World("test",{"cell_m":.1,"floor_bin_m":.48},
                     {"radius_m":.1,"depth_max_m":10.})
         cam={"position":[0.,1.,0.],"rotation_xyzw":[0.,0.,0.,1.],
              "fx":32.,"fy":32.,"cx":31.5,"cy":31.5,"width":64,"height":64}
@@ -116,9 +116,27 @@ class MaskGraphFusionTests(unittest.TestCase):
         self.assertEqual(representative_observations(obj)[0][0],"far")
         self.assertGreater(landmark_extent(obj)["size_xyz_m"][0],1.4)
 
-    def test_incompatible_methods_and_prefused_rows_fail_closed(self):
-        with self.assertRaises(ValueError):
-            consolidate_mask_graph({},evidence_policy({}),method="wrong")
+    def test_stale_configuration_cannot_select_old_algorithm(self):
+        world=World("test",{"cell_m":.1,"floor_bin_m":.48,"instance_fusion_method":"legacy"},
+                    {"radius_m":.1})
+        p=patch(0)
+        for ref in ("a","b"):
+            data=row(ref,p)["attributes"][0]["values"]
+            world.entity(UNLABELED,"landmark",ref,data["center_xyz"],"sam31_rgbd",.9,data)
+        self.assertEqual(len(world.entities),2)
+        audit=consolidate_mask_graph(world.entities,world.object_policy)
+        self.assertEqual(audit["method"],"maskclustering")
+        self.assertEqual(audit["after"],1)
+
+    def test_empty_graph_retains_unrelated_entities(self):
+        rows={"room":{"source":"teacher","kind":"room"},
+              "other":{"source":"yoloe_rgbd","kind":"landmark"}}
+        prior=copy.deepcopy(rows)
+        audit=consolidate_mask_graph(rows,evidence_policy({}))
+        self.assertEqual(rows,prior)
+        self.assertEqual(audit["observations"],0)
+
+    def test_prefused_rows_fail_closed(self):
         r=row("a",patch(0))
         r["attributes"].append(copy.deepcopy(r["attributes"][0]))
         with self.assertRaises(ValueError):

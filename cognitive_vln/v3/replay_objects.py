@@ -3,7 +3,6 @@ import argparse
 from collections import Counter
 from json import dumps
 from contextlib import ExitStack
-from math import dist
 from pathlib import Path
 from time import perf_counter
 
@@ -20,9 +19,8 @@ from ..v2.geometry import Floor
 from ..v2.semantic import previous_base_anchors, LANDMARK_HIERARCHY_PROTOCOL, SPARSE_DECISION_ANCHOR_POLICY
 from ..v2.object_vocabulary import detector_request, sam31_mapping_detections, prompt_vocabulary, VOCABULARY_REVISION, object_category, object_prompt_audit
 from ..pipeline.object_fusion import PROTOCOL, detector_status, LARGE_OBJECTS
-from ..pipeline.spatial_dedup import (
-    consolidate_spatial_entities, SAM31_SPATIAL_MERGE_M, continuous_furniture_replay_match,
-)
+from ..pipeline.spatial_dedup import continuous_furniture_replay_match
+from ..pipeline.mask_graph_fusion import consolidate_mask_graph, METHOD, PROTOCOL as MASK_GRAPH_PROTOCOL
 from .annotation import audit_region_connectivity
 from .map import Observations, make_entity, rebuild_semantics, summarize
 from .approach_refine import refine_object_approaches
@@ -114,28 +112,21 @@ def replace_objects(data, world, capture, *, reviewer=None, independent_labels=F
     reviewed_furniture_links = []
     for eid, item in world.entities.items():
         pos = item["position"]
-        if pos is None and world.legacy_fusion:
-            continue
         category = item["category"]
-        if not world.legacy_fusion:
-            # Do not reintroduce a duplicate after consolidating a large sofa:
-            # its new median may be >0.5m from the reviewed fragment.
-            matches = [(ident, entity) for ident, entity, prior in reviewed_furniture
-                       if continuous_furniture_replay_match(item, prior, world.object_policy)]
-            if len(matches) == 1:
-                ident, entity = matches[0]
-                _extend_reviewed_furniture(entity, item, eid, observer)
-                reviewed_furniture_links.append({"reviewed_id": ident, "replay_id": eid,
-                                                 "category": category})
-                continue
-        if world.legacy_fusion:
-            duplicate = any(e["category"] == category and e["position"] is not None
-                            and pos is not None and dist(e["position"], pos) < .35 for e in verified)
-        else:
-            duplicate = any(same_instance(item,e,.15,
-                             same_label=object_category(category)==object_category(e["category"]),
-                             policy=world.object_policy) for e in verified
-                             if category not in LARGE_OBJECTS and e["category"] not in LARGE_OBJECTS)
+        # Do not reintroduce a duplicate after consolidating a large sofa:
+        # its new median may be >0.5m from the reviewed fragment.
+        matches = [(ident, entity) for ident, entity, prior in reviewed_furniture
+                   if continuous_furniture_replay_match(item, prior, world.object_policy)]
+        if len(matches) == 1:
+            ident, entity = matches[0]
+            _extend_reviewed_furniture(entity, item, eid, observer)
+            reviewed_furniture_links.append({"reviewed_id": ident, "replay_id": eid,
+                                             "category": category})
+            continue
+        duplicate = any(same_instance(item,e,.15,
+                         same_label=object_category(category)==object_category(e["category"]),
+                         policy=world.object_policy) for e in verified
+                         if category not in LARGE_OBJECTS and e["category"] not in LARGE_OBJECTS)
         if duplicate:
             continue
         ident = "resolution_" + eid
@@ -226,10 +217,6 @@ def main(argv=None):
     parser.add_argument("--frozen-instances", help="Reuse exact class-agnostic 3D instances and visual sheets; no SAM rerun")
     parser.add_argument("--detector-weights", help="SAM 3.1 checkpoint path (sam3.1_multiplex.pt)")
     parser.add_argument("--detector-python", help="Separate SAM 3.1 Python interpreter")
-    parser.add_argument("--instance-fusion", choices=("legacy", "conceptgraphs_geometry", "maskclustering"),
-                        help="Override the mapping fusion backend; default is the config setting")
-    parser.add_argument("--sam31-merge-m", type=float, default=None,
-                        help="SAM same-category XYZ merge radius in metres (default 0.40)")
     parser.add_argument("--sam31-all-views", action="store_true",
                         help="Historical dense pose sampling instead of semantic keyframes")
     parser.add_argument("--sam31-cache-dir", help="Exact-image inference cache (default: sibling sam31-view-cache)")
@@ -240,8 +227,6 @@ def main(argv=None):
                                 help="Detector-only ablation; SAM normally enables targeted review")
     parser.set_defaults(targeted_review=True)
     args = parser.parse_args(argv)
-    if args.sam31_merge_m is not None and not (0 < args.sam31_merge_m < float("inf")):
-        parser.error("--sam31-merge-m must be finite and positive")
     baseline, capture, output = Path(args.map).resolve(), Path(args.capture).resolve(), Path(args.output).resolve()
     if output == capture or capture in output.parents or output == baseline.parent or (output.exists() and any(output.iterdir())):
         raise FileExistsError("object replay requires a fresh output directory outside the capture")
@@ -261,25 +246,24 @@ def main(argv=None):
             detector_rgb_resolution=detector_cfg.get("detector_rgb_resolution"),
             detector_imgsz=IMAGE_SIZE,
             object_evidence=detector_cfg.get("object_evidence", {}),
-            instance_fusion_method=args.instance_fusion or detector_cfg.get("instance_fusion_method", "legacy"),
             semantic_keyframes=detector_cfg.get("semantic_keyframes", {}),
             detector_expand_observed_cues=False,
             detector_vocabulary_tier=args.vocabulary_tier or detector_cfg.get("detector_vocabulary_tier", "core"),
         )
         mapping.pop("detector_classes", None)
+        mapping.pop("instance_fusion_method", None)
         mapping["sam31_mode"] = args.sam31_mode or detector_cfg.get("sam31_mode", "text")
         identity={"scene":cfg["scene"],"frames_sha256":file_digest(capture/"frames.json")}
-        # Old frozen automatic artifacts remain replayable after changing the default.
+        # Only reuse geometry already frozen by MaskClustering.
         if args.frozen_instances:
             saved = load_frozen(args.frozen_instances,identity=identity)
             saved_mode = detector_mode(saved["metadata"]["detector"])
             if args.sam31_mode and args.sam31_mode != saved_mode:
                 raise ValueError("--sam31-mode does not match frozen instance provenance")
             mapping["sam31_mode"] = saved_mode
-            saved_fusion = (saved["metadata"].get("spatial_audit") or {}).get("method", "legacy")
-            if args.instance_fusion and args.instance_fusion != saved_fusion:
-                raise ValueError("--instance-fusion cannot change already frozen instance geometry; replay the raw SAM cache")
-            mapping["instance_fusion_method"] = saved_fusion
+            saved_audit = saved["metadata"].get("spatial_audit") or {}
+            if saved_audit.get("method") != METHOD or saved_audit.get("protocol") != MASK_GRAPH_PROTOCOL:
+                raise ValueError("frozen instances were not fused by MaskClustering; replay the raw SAM cache")
         independent = independent_labeling(mapping)
         if args.freeze_only and (not independent or args.frozen_instances):
             raise ValueError("--freeze-only requires fresh hybrid or automatic SAM mode")
@@ -303,7 +287,7 @@ def main(argv=None):
         if not frames or any(str(f["episode_id"]) not in mapping_ids for f in frames.values()):
             raise ValueError("object replay is restricted to original mapping task observations")
         before = object_stats(data["semantic"]["entities"])
-        world = World(cfg["scene"], mapping, cfg["sensors"], legacy_fusion=False)
+        world = World(cfg["scene"], mapping, cfg["sensors"])
         seen, refs = set(), []
         kept, excluded = Counter(), Counter()
         sam_audit = Counter()
@@ -428,10 +412,7 @@ def main(argv=None):
                                   f"{perf_counter()-replay_start:.1f}s elapsed", flush=True)
                 range_report = world.sam31_range_report()
                 write_json(output/"sam31_range_audit.json", range_report)
-                spatial_audit = consolidate_spatial_entities(
-                    world.entities, world.object_policy,
-                    args.sam31_merge_m if args.sam31_merge_m is not None else SAM31_SPATIAL_MERGE_M,
-                    method=world.instance_fusion_method)
+                spatial_audit = consolidate_mask_graph(world.entities, world.object_policy)
                 write_json(output/"spatial-merge-audit.json", spatial_audit)
                 detector_meta={**detector.meta, "backend":backend, "input":images.metadata()}
                 if independent:
@@ -464,7 +445,7 @@ def main(argv=None):
             meta = detector_meta
             data["source"]["object_detector"] = meta
             data["source"].update(instance_fusion_protocol=PROTOCOL,
-                instance_fusion_method=world.instance_fusion_method,
+                instance_fusion_method=METHOD,
                 object_vocabulary_revision=VOCABULARY_REVISION, object_evidence_policy=world.object_policy,
                 object_candidate_classes=classes, object_prompt_reference_audit=object_prompt_audit(classes),
                 object_prompt_classes=classes, object_prompt_policy=prompt_policy(mapping),

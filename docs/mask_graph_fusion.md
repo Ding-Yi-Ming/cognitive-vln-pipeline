@@ -1,6 +1,7 @@
 # RGB-D mask graph fusion (offline)
 
-Default in `configs/main.json`: `mapping.instance_fusion_method = "maskclustering"`.
+MaskClustering is the only offline SAM instance fusion algorithm; no configuration
+selector is required.
 No changes to Qwen discovery, SAM 3.1 prompts, the navigation controller, or
 the trusted depth-range filtering policy.
 
@@ -17,11 +18,6 @@ revisions during implementation:
   (3 cm scene-point ball query), `configs/matterport3d.json`.
   Upstream has no license file at that revision; the new sparse module is an
   independent implementation of the documented algorithm, not a vendored copy.
-- [ConceptGraphs, ICRA 2024](https://github.com/concept-graphs/concept-graphs/tree/93277a02bd89171f8121e84203121cf7af9ebb5d):
-  `conceptgraph/slam/utils.py::compute_overlap_matrix_2set`,
-  `conceptgraph/slam/mapping.py::compute_spatial_similarities`.
-  `conceptgraphs_geometry` is an explicitly geometry-only ablation;
-  it does not reproduce CLIP visual embeddings and full ConceptGraphs SLAM.
 
 ## Implementation and intentional differences
 
@@ -60,19 +56,20 @@ Use the original capture and same raw SAM cache in new directories:
 ```bash
 .sim/bin/python -m cognitive_vln.cli replay-objects \
   --map BASE_MAP/map.json --capture CAPTURE --config configs/main.json \
-  --sam31-cache-dir EXISTING_SAM_CACHE --instance-fusion maskclustering \
+  --sam31-cache-dir EXISTING_SAM_CACHE \
   --output REPLAY_MASK_GRAPH
 ```
 
-Use `--instance-fusion legacy` or `--instance-fusion conceptgraphs_geometry`
-for matched ablations. Do not use `--frozen-instances` to compare algorithms:
-it contains already-fused instances; its fusion provenance is preserved.
+The fusion method is recorded as `maskclustering` in map and audit metadata.
+Already frozen MaskClustering instances can be relabeled with
+`--frozen-instances`. Frozen instances produced by older algorithms must be
+rebuilt from the raw SAM cache; they are not silently treated as MaskClustering.
 
 For archived exported observations only (no SAM/VLM invocation):
 
 ```bash
 python scripts/benchmark_mask_fusion.py --map EXPORTED_MAP/map.json \
-  --output fusion_comparison.json
+  --output fusion_replay.json
 ```
 
 The selected archived observations are not all raw proposals, labels are
@@ -81,7 +78,7 @@ multi-view coverage and mixed prior labels are diagnostics, **not accuracy**.
 Inspect `spatial-merge-audit.json` for supporters, observers, vetoes, and
 removed under-segmented mask IDs before trusting the map.
 
-## Initial archived replay (17DRP5sb8fy)
+## Historical archived comparison (17DRP5sb8fy; before removing other backends)
 
 7,873 measured mask observations taken from 1,711 prior exported entities.
 No detector or labeling ran. These observations were replayed from

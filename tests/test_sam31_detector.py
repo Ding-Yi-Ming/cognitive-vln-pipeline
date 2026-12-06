@@ -215,7 +215,8 @@ def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path, skip
     assert result["source"]["object_resolution_replay"]["gpt_object_review"] == (not skip_review)
     assert read_json(output / "comparison.json")["processed_views"] == 1
     assert read_json(output / "vocabulary.json") == expected
-    assert read_json(output / "spatial-merge-audit.json")["radius_m"] == .40
+    assert read_json(output / "spatial-merge-audit.json")["method"] == "maskclustering"
+    assert result["source"]["instance_fusion_method"] == "maskclustering"
     assert read_json(output / "comparison.json")["sam31_spatial_merge"]["removed_entities"] == 0
 
 

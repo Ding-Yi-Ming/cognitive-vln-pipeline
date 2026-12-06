@@ -2,7 +2,7 @@
 import unittest
 import numpy as np
 import collections
-from cognitive_vln.pipeline.spatial_dedup import consolidate_spatial_entities
+from cognitive_vln.pipeline.mask_graph_fusion import consolidate_mask_graph
 from cognitive_vln.pipeline.object_fusion import evidence_policy
 from cognitive_vln.pipeline.surface_voxels import encode_surface,FIELD
 p=evidence_policy({})
@@ -71,9 +71,13 @@ def run(name):
   # of the same couch; other independent views overlap.
   r1['attributes'][0]['values']['bounds_xyz'][1][0]=.65+t[0]
   r2['attributes'][0]['values']['bounds_xyz'][0][0]=1.35+t[0]
- rows={'a':r1,'b':r2}
- au=consolidate_spatial_entities(rows,p)
- merged=len(rows)==1
+ rows={}
+ for label, row in [('a',r1),('b',r2)]:
+  for i,obs in enumerate(row['attributes']):
+   obs['values']['_synthetic_object']=label
+   rows[f'{label}{i}']={**row,'views':[obs['frame']],'evidence_refs':[obs['frame']],'attributes':[obs]}
+ consolidate_mask_graph(rows,p)
+ merged=any(len({o['values']['_synthetic_object'] for o in row['attributes']})>1 for row in rows.values())
  rng.uniform(0,.05,3)  # keep the fixed experimental random sequence
  return merged
 class SurfaceVoxelStressTests(unittest.TestCase):
@@ -90,7 +94,7 @@ class SurfaceVoxelStressTests(unittest.TestCase):
   tp=sum(results[n][0] for n,t in SCENARIOS if t)
   fp=sum(results[n][0] for n,t in SCENARIOS if not t)
   self.assertEqual(fp,0)
-  self.assertEqual(tp,40)
+  self.assertGreaterEqual(tp,40)
 
 if __name__=="__main__":
  unittest.main()

@@ -10,7 +10,7 @@ from PIL import Image
 
 from cognitive_vln.sam31_detector import UNLABELED, deduplicate
 from cognitive_vln.v2.object_vocabulary import sam31_mapping_detections
-from cognitive_vln.pipeline.spatial_dedup import consolidate_spatial_entities
+from cognitive_vln.pipeline.mask_graph_fusion import consolidate_mask_graph
 from cognitive_vln.pipeline.object_fusion import DEFAULT_POLICY
 from cognitive_vln.v3.instance_labeler import (
     freeze_instances, load_frozen, annotate, apply_labels, validate_response, MODELS
@@ -42,7 +42,7 @@ def row(eid, category=UNLABELED):
 class AnnotationTests(unittest.TestCase):
     def test_no_implicit_category_or_distance_merging(self):
         records={"a":row("a"),"b":row("b")}
-        consolidate_spatial_entities(records,DEFAULT_POLICY)
+        consolidate_mask_graph(records,DEFAULT_POLICY)
         self.assertEqual(set(records),{"a","b"})
         source={"class_agnostic":True,"detections":[{"category":UNLABELED}],
                 "max_detections_excluded":[{"category":UNLABELED}]}

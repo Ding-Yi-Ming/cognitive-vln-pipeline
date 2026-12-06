@@ -4,8 +4,6 @@ Algorithm reference: PKU-EPIC/MaskClustering (CVPR 2024), commit
 eb2d41c2267cde21966f4340c37b8cf94b05c23c, graph/construction.py,
 graph/iterative_clustering.py, graph/node.py and utils/mask_backprojection.py.
 This is an independent sparse implementation, not redistributed upstream code.
-The alternative nearest-neighbour geometry ablation follows ConceptGraphs'
-compute_overlap_matrix_2set (commit 93277a02bd89171f8121e84203121cf7af9ebb5d).
 
 No inferred bounding-box interiors, category-only merge, or centroid cutoff.
 """
@@ -21,7 +19,7 @@ from .object_fusion import summarize_observations, landmark_hint_conflict
 from .surface_voxels import FIELD, GRAPH_FIELD, GRAPH_VOXEL_M, VOXEL_M, decode_surface, voxel_centers
 
 PROTOCOL = "maskclustering_sparse_rgbd_v1"
-METHODS = ("legacy", "maskclustering", "conceptgraphs_geometry")
+METHOD = "maskclustering"
 
 
 @dataclass
@@ -175,21 +173,6 @@ def _edges(nodes, frame_ids, threshold, min_obs):
     return sorted(edges, key=lambda e:(-e[0],-e[1],e[2],e[3]))
 
 
-def _nearest_geometry(points, counts):
-    """Directional overlap geometry ablation following ConceptGraphs."""
-    edges=[]
-    for i, cells in enumerate(points):
-        start,end=counts.indptr[i:i+2]
-        for j,count in zip(counts.indices[start:end],counts.data[start:end]):
-            if j <= i:
-                continue
-            smaller, larger = sorted((len(cells), len(points[j])))
-            if (smaller and count >= min(12, smaller) and count / smaller >= .65
-                    and count / larger >= .25):
-                edges.append((count / smaller, int(count), i, int(j)))
-    return sorted(edges, reverse=True)
-
-
 def _contradicts(a, b, observations, visible, contained, frame_ids):
     """Hard veto explicit discovery conflicts and repeated disjoint masks.
 
@@ -210,10 +193,8 @@ def _contradicts(a, b, observations, visible, contained, frame_ids):
     return False
 
 
-def consolidate_mask_graph(entities, policy, *, method="maskclustering"):
+def consolidate_mask_graph(entities, policy):
     """Fuse one raw observation per SAM landmark row and retain audit evidence."""
-    if method not in METHODS[1:]:
-        raise ValueError(f"unsupported fusion method {method}")
     started = perf_counter()
     ids = sorted(eid for eid, row in entities.items()
                  if row.get("source") == "sam31_rgbd" and row.get("kind") == "landmark")
@@ -235,8 +216,6 @@ def consolidate_mask_graph(entities, policy, *, method="maskclustering"):
     counts = _overlap_counts(canonical, owners)
     visible, contained, bad, splits = _mask_memberships(canonical, counts, frame_ids)
     del owners
-    if method == "conceptgraphs_geometry":
-        bad = set()
     nodes = {i: _Node({i}, set(visible[i]), set(contained[i]))
              for i in range(len(ids)) if i not in bad}
     initial = len(entities)
@@ -244,74 +223,51 @@ def consolidate_mask_graph(entities, policy, *, method="maskclustering"):
     blocked_count = 0
     merges = []
     iterations = []
-    if method == "maskclustering":
-        # The original schedule is derived from all nonzero observer counts,
-        # including pairs with no supporting masks. Recompute after clustering.
-        vv = _incidence(visible, len(refs))
-        positive = (vv @ vv.T).data
-        schedule = (sorted({max(1, int(x)) for x in np.percentile(
-            positive, list(range(95, -1, -5)))}, reverse=True) if len(positive) else [])
-        del vv, positive
-        for min_obs in schedule:
-            before = len(nodes)
-            edges = _edges(nodes, frame_ids, .90, min_obs)
-            parents = {i:i for i in nodes}
-            def root(i):
-                while parents[i] != i:
-                    i=parents[i]
-                return i
-            for _, _, i, j in edges:
-                i,j=root(i),root(j)
-                if i==j:
-                    continue
-                a,b=nodes[i],nodes[j]
-                n,support,witnesses=_pair_consensus(a,b,frame_ids)
-                if n < min_obs or support/n < .90:
-                    continue
-                if support < 2:
-                    # Only allow a singleton witness with direct bilateral
-                    # measured surface overlap; never a one-frame bridge alone.
-                    pa = set().union(*(points[k] for k in a.members))
-                    pb = set().union(*(points[k] for k in b.members))
-                    common = len(pa & pb)
-                    if (common < min(12, min(len(pa), len(pb))) or
-                        common / max(1, min(len(pa), len(pb))) < .65 or
-                        common / max(1, max(len(pa), len(pb))) < .25):
-                        continue
-                if _contradicts(a.members, b.members, observations, visible, contained, frame_ids):
-                    blocked_count += 1
-                    if len(blocked) < 10000:
-                        blocked.append([ids[i], ids[j]])
-                    continue
-                nodes[i] = _Node(a.members | b.members, a.visible | b.visible, a.contained | b.contained)
-                parents[j]=i
-                del nodes[j]
-                merges.append({"left": ids[i], "right": ids[j], "observers": n,
-                               "supporters": support, "consensus": support/n,
-                               "witness_views": [refs[f] for f in sorted(witnesses)]})
-            iterations.append({"min_observers": min_obs, "before": before, "after": len(nodes)})
-    else:
-        # Geometry-only ConceptGraphs-style baseline, not a claim of reproducing
-        # the CLIP + Faiss upstream end-to-end system.
-        parent = {i:i for i in nodes}
+    # The original schedule is derived from all nonzero observer counts,
+    # including pairs with no supporting masks. Recompute after clustering.
+    vv = _incidence(visible, len(refs))
+    positive = (vv @ vv.T).data
+    schedule = (sorted({max(1, int(x)) for x in np.percentile(
+        positive, list(range(95, -1, -5)))}, reverse=True) if len(positive) else [])
+    del vv, positive
+    for min_obs in schedule:
+        before = len(nodes)
+        edges = _edges(nodes, frame_ids, .90, min_obs)
+        parents = {i:i for i in nodes}
         def root(i):
-            while parent[i] != i:
-                i = parent[i]
+            while parents[i] != i:
+                i=parents[i]
             return i
-        for score, _, i, j in _nearest_geometry(canonical, counts):
-            a, b = root(i), root(j)
-            if a == b:
+        for _, _, i, j in edges:
+            i,j=root(i),root(j)
+            if i==j:
                 continue
-            na, nb = nodes[a], nodes[b]
-            if _contradicts(na.members, nb.members, observations, visible, contained, frame_ids):
+            a,b=nodes[i],nodes[j]
+            n,support,witnesses=_pair_consensus(a,b,frame_ids)
+            if n < min_obs or support/n < .90:
+                continue
+            if support < 2:
+                # Only allow a singleton witness with direct bilateral
+                # measured surface overlap; never a one-frame bridge alone.
+                pa = set().union(*(points[k] for k in a.members))
+                pb = set().union(*(points[k] for k in b.members))
+                common = len(pa & pb)
+                if (common < min(12, min(len(pa), len(pb))) or
+                    common / max(1, min(len(pa), len(pb))) < .65 or
+                    common / max(1, max(len(pa), len(pb))) < .25):
+                    continue
+            if _contradicts(a.members, b.members, observations, visible, contained, frame_ids):
                 blocked_count += 1
                 if len(blocked) < 10000:
-                    blocked.append([ids[a],ids[b]])
+                    blocked.append([ids[i], ids[j]])
                 continue
-            nodes[a] = _Node(na.members|nb.members, na.visible|nb.visible, na.contained|nb.contained)
-            parent[b] = a
-            del nodes[b]
-            merges.append({"left":ids[a], "right":ids[b], "geometry_containment":score})
+            nodes[i] = _Node(a.members | b.members, a.visible | b.visible, a.contained | b.contained)
+            parents[j]=i
+            del nodes[j]
+            merges.append({"left": ids[i], "right": ids[j], "observers": n,
+                           "supporters": support, "consensus": support/n,
+                           "witness_views": [refs[f] for f in sorted(witnesses)]})
+        iterations.append({"min_observers": min_obs, "before": before, "after": len(nodes)})
     clusters = []
     for i, node in sorted(nodes.items()):
         members = sorted(node.members)
@@ -349,7 +305,7 @@ def consolidate_mask_graph(entities, policy, *, method="maskclustering"):
                          "category_hint": observations[i]["values"].get("discovery_category"),
                          "reason": "repeated_undersegmentation"})
         del entities[ids[i]]
-    return {"protocol": PROTOCOL, "method": method, "before": initial,
+    return {"protocol": PROTOCOL, "method": METHOD, "before": initial,
             "after": len(entities), "removed_entities": initial-len(entities),
             "merged_clusters": len(clusters), "clusters": clusters,
             "surface_merge_count": len(merges), "surface_merge_edges": merges,

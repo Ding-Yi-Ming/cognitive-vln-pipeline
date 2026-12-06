@@ -9,7 +9,7 @@ import numpy as np
 from PIL import Image
 
 from cognitive_vln.pipeline.object_fusion import evidence_policy, summarize_observations
-from cognitive_vln.pipeline.spatial_dedup import consolidate_spatial_entities
+from cognitive_vln.pipeline.mask_graph_fusion import consolidate_mask_graph
 from cognitive_vln.pipeline.world import World
 from cognitive_vln.v2.object_vocabulary import sam31_mapping_detections
 from cognitive_vln.v3 import targeted_object_review as targeted
@@ -48,35 +48,35 @@ def review_obj(cat, ref="f:front"):
 
 
 class MappingRepairs(unittest.TestCase):
-    def test_40cm_merge_kept_if_no_distinct_evidence(self):
+    def test_40cm_distance_alone_does_not_merge(self):
         rows={"a":chair(0,"f0",polygon(.1,.3)), "b":chair(.35,"f1",polygon(.1,.3))}
-        a=consolidate_spatial_entities(rows,evidence_policy({}))
-        self.assertEqual(a["removed_entities"],1)
+        a=consolidate_mask_graph(rows,evidence_policy({}))
+        self.assertEqual(a["removed_entities"],0)
 
     def test_contradictory_same_frame_masks_not_merged(self):
         rows={"a":chair(0,"f0",polygon(.1,.3)), "b":chair(.30,"f0",polygon(.5,.7))}
-        a=consolidate_spatial_entities(rows,evidence_policy({}))
+        a=consolidate_mask_graph(rows,evidence_policy({}))
         self.assertEqual(len(rows),2)
-        self.assertEqual(a["blocked_distinct_count"],1)
+        self.assertEqual(a["surface_merge_count"],0)
 
     def test_transitive_merge_cannot_bypass_distinct_evidence(self):
         rows={"a":chair(0,"f0",polygon(.1,.3)), "b":chair(.30,"f0",polygon(.5,.7)),
               "c":chair(.15,"f1",polygon(.2,.5))}
-        a=consolidate_spatial_entities(rows,evidence_policy({}))
-        self.assertEqual(len(rows),2)
-        self.assertTrue(a["blocked_distinct_count"])
+        a=consolidate_mask_graph(rows,evidence_policy({}))
+        self.assertEqual(len(rows),3)
+        self.assertEqual(a["surface_merge_count"],0)
 
-    def test_large_same_object_beyond_40cm_but_no_unbounded_chain(self):
+    def test_large_overlapping_boxes_without_surfaces_do_not_merge(self):
         rows={"a":sofa(0,"f0"),"b":sofa(.55,"f1"),"c":sofa(1.10,"f2")}
-        a=consolidate_spatial_entities(rows,evidence_policy({}))
-        self.assertEqual(a["extent_merge_count"],1)
-        self.assertEqual(len(rows),2)
+        a=consolidate_mask_graph(rows,evidence_policy({}))
+        self.assertEqual(a["surface_merge_count"],0)
+        self.assertEqual(len(rows),3)
 
     def test_large_nearby_nonoverlapping_objects_remain_separate(self):
         a,b=sofa(0,"f0"),sofa(.55,"f1")
         b["attributes"][0]["values"]["bounds_xyz"]=[[.2,.1,1.],[1.5,.8,1.8]]
         rows={"a":a,"b":b}
-        self.assertEqual(consolidate_spatial_entities(rows,evidence_policy({}))["removed_entities"],0)
+        self.assertEqual(consolidate_mask_graph(rows,evidence_policy({}))["removed_entities"],0)
 
     def test_suppressed_alternative_not_an_independent_vote_and_blocks_reliability(self):
         a=sofa(0,"f0")["attributes"][0]

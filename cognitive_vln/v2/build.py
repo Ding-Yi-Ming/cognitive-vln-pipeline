@@ -12,7 +12,7 @@ from scipy.spatial import cKDTree
 from ..io import append_jsonl, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
 from ..pipeline.world import World
-from ..pipeline.spatial_dedup import consolidate_spatial_entities
+from ..pipeline.mask_graph_fusion import consolidate_mask_graph, METHOD as INSTANCE_FUSION_METHOD
 from ..sam31_detector import cached_sam_detection, open_detector, segmentation_mode, independent_labeling, prompt_policy
 from ..v3.instance_labeler import freeze_instances, label_world
 from ..v3.landmark_mapping import enabled as landmark_enabled, prepare_discovery, prompts_for_view, attach_discovery
@@ -372,8 +372,7 @@ def build(args,cfg):
                           and (independent or not mapping.get("detector_expand_observed_cues", False)))
         spatial = None
         if detector_meta is not None:
-            spatial = consolidate_spatial_entities(semantic.entities, semantic.object_policy,
-                                                    method=semantic.instance_fusion_method)
+            spatial = consolidate_mask_graph(semantic.entities, semantic.object_policy)
             write_json(root/"spatial-merge-audit.json", spatial)
         if independent:
             # Release SAM CUDA memory before loading the larger label model.
@@ -392,7 +391,7 @@ def build(args,cfg):
         validation["verified_elevation_connectors"]=len(connectors)
         write_json(root/"exploration_audit.json",validation)
         meta={**meta,"instance_fusion_protocol":INSTANCE_FUSION_PROTOCOL,
-              "instance_fusion_method":semantic.instance_fusion_method,"object_vocabulary_protocol":OBJECT_PROTOCOL,
+              "instance_fusion_method":INSTANCE_FUSION_METHOD,"object_vocabulary_protocol":OBJECT_PROTOCOL,
               "object_vocabulary_revision":VOCABULARY_REVISION,"object_evidence_policy":semantic.object_policy,
               "object_detector":detector_meta,"object_candidate_classes":classes,"semantic_sampling":sampling_report,
               "sam31_range_filter":range_report, "sam31_proposal_audit":dict(proposal_report),

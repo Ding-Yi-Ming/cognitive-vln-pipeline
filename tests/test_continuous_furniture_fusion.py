@@ -6,9 +6,8 @@ import numpy as np
 
 from cognitive_vln.pipeline.object_fusion import evidence_policy
 from cognitive_vln.pipeline.surface_voxels import encode_surface, FIELD
-from cognitive_vln.pipeline.spatial_dedup import (
-    consolidate_spatial_entities, continuous_furniture_replay_match,
-)
+from cognitive_vln.pipeline.spatial_dedup import continuous_furniture_replay_match
+from cognitive_vln.pipeline.mask_graph_fusion import consolidate_mask_graph
 
 
 def entity(label, bounds, name, *, labels=None, frames=None, status=None):
@@ -40,7 +39,15 @@ class ContinuousFurnitureTests(unittest.TestCase):
         self.policy = evidence_policy({})
 
     def merge(self, rows):
-        return consolidate_spatial_entities(rows, self.policy)
+        # The graph starts with raw observations, not prefused entities.
+        raw={}
+        for ident, row in rows.items():
+            for i, obs in enumerate(row["attributes"]):
+                raw[f"{ident}:{i}"]={**row, "views":[obs["frame"]],
+                    "evidence_refs":[obs["frame"]], "attributes":[obs]}
+        rows.clear()
+        rows.update(raw)
+        return consolidate_mask_graph(rows, self.policy)
 
     def test_sectional_boxes_without_surface_are_not_auto_merged(self):
         rows = {"a": entity("sofa", bbox(0.,1.3), "a"),
@@ -48,8 +55,8 @@ class ContinuousFurnitureTests(unittest.TestCase):
                 "c": entity("sofa", bbox(1.8,3.2), "c")}
         audit = self.merge(rows)
         self.assertEqual(audit["surface_merge_count"], 0)
-        self.assertEqual(audit["large_entities_without_surface"], 3)
-        self.assertEqual(len(rows), 3)
+        self.assertEqual(audit["missing_surface"], 6)
+        self.assertEqual(len(rows), 6)
 
     def test_repeated_measured_surface_merges_and_keeps_masks(self):
         a=entity("sofa", bbox(0.,1.5), "a")
@@ -60,7 +67,7 @@ class ContinuousFurnitureTests(unittest.TestCase):
                 obs["values"][FIELD]=encode_surface(points)
         rows={"a":a,"b":b}
         audit=self.merge(rows)
-        self.assertEqual(audit["surface_merge_count"],1)
+        self.assertEqual(audit["surface_merge_count"],3)
         self.assertEqual(len(rows),1)
         self.assertEqual(len(next(iter(rows.values()))["attributes"]),4)
 
@@ -79,7 +86,7 @@ class ContinuousFurnitureTests(unittest.TestCase):
         }
         rows["c"]["attributes"][0]["values"]["polygon"] = [[.6,.1],[.9,.1],[.9,.4],[.6,.4]]
         audit = self.merge(rows)
-        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(rows), 6)
 
     def test_whole_component_span_prevents_unbounded_chaining(self):
         rows = {str(i): entity("sofa", bbox(i*.9, i*.9+1.5), str(i)) for i in range(7)}
@@ -111,9 +118,8 @@ class ContinuousFurnitureTests(unittest.TestCase):
                                labels=["sofa", "sofa", "sofa", "bed"]),
         }
         result = self.merge(rows)
-        self.assertEqual(result["ambiguous_sofa_merge_count"], 0)
-        self.assertEqual(set(rows), {"sofa", "wrong_bed", "true_bed"})
-        self.assertEqual(rows["sofa"]["category"], "sofa")
+        self.assertEqual(result["surface_merge_count"], 0)
+        self.assertEqual(len(rows), 10)
 
     def test_ambiguous_fragment_cannot_bridge_independent_sofas(self):
         rows = {
@@ -123,14 +129,14 @@ class ContinuousFurnitureTests(unittest.TestCase):
                             labels=["sofa", "sofa", "sofa", "bed"]),
         }
         result = self.merge(rows)
-        self.assertEqual(result["ambiguous_sofa_merge_count"], 0)
-        self.assertEqual(len(rows), 3)
+        self.assertEqual(result["surface_merge_count"], 0)
+        self.assertEqual(len(rows), 8)
 
     def test_bed_uses_depth_backed_fragment_merge(self):
         rows = {"a": entity("bed", bbox(0., 1.4, 0., 1.8), "a"),
                 "b": entity("bed", bbox(.8, 2.2, 0., 1.8), "b")}
-        self.assertEqual(self.merge(rows)["continuous_furniture_merge_count"], 0)
-        self.assertEqual(len(rows), 2)
+        self.assertEqual(self.merge(rows)["surface_merge_count"], 0)
+        self.assertEqual(len(rows), 4)
 
     def test_reviewed_sofa_matches_new_larger_footprint_despite_center_shift(self):
         old = entity("sofa", bbox(0., 1.1), "old")
@@ -167,10 +173,10 @@ class ContinuousFurnitureTests(unittest.TestCase):
             self.assertEqual(obj["position"], old["position"])
             self.assertEqual(obj["merged_entity_ids"], ["resolution_new"])
 
-    def test_other_categories_keep_40cm_behavior(self):
+    def test_other_categories_require_measured_surface(self):
         rows = {"a": entity("chair", bbox(0., .3), "a"),
                 "b": entity("chair", bbox(.35, .65), "b")}
-        self.assertEqual(self.merge(rows)["removed_entities"], 1)
+        self.assertEqual(self.merge(rows)["removed_entities"], 0)
 
 
 if __name__ == "__main__":
