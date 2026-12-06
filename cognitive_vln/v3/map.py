@@ -374,12 +374,42 @@ def _prepared_projection(path):
             segments.append((a,b,tuple(map(float,a)),tuple(map(float,ab)),normal,segment,offset))
         offset += segment
 
+    # Long routes dominate the expanded Blink pool. Vectorize the distance
+    # screening, then evaluate the original scalar arithmetic for every
+    # near-tie (including shared endpoints), preserving arc/tie ordering.
+    # Short routes are faster with the existing scalar loop.
+    if len(segments) >= 16:
+        starts=np.asarray([seg[2] for seg in segments],dtype=np.float64)
+        deltas=np.asarray([seg[3] for seg in segments],dtype=np.float64)
+        normals=np.asarray([seg[4] for seg in segments],dtype=np.float64)
+        scale=max(1.,float(np.max(np.abs(starts))),float(np.max(np.abs(deltas))))
+    else:
+        starts=deltas=normals=None
+        scale=1.
+
     def project(point, *, height_aware=False):
         px,py,pz = map(float,point)
         if not all(np.isfinite((px,py,pz))):
             return project_on_path(path,point,height_aware=height_aware)
+        selected=segments
+        if starts is not None:
+            # No squared distances: use hypot to avoid numerical overflow.
+            magnitude=max(scale,abs(px),abs(py),abs(pz))
+            if magnitude < 1e100:
+                delta=np.asarray([px,py,pz])-starts
+                t=np.clip((delta[:,0]*deltas[:,0]+delta[:,2]*deltas[:,2])/normals,0.,1.)
+                relative=(starts+t[:,None]*deltas)-np.asarray([px,py,pz])
+                approximate=np.hypot(relative[:,0],relative[:,2])
+                if height_aware:
+                    approximate=np.hypot(approximate,relative[:,1])
+                # A deliberately conservative absolute error envelope around
+                # the vector minimum includes all numerically tied segments.
+                best_distance=float(np.min(approximate))
+                tolerance=1e-10*max(magnitude,best_distance)
+                if np.isfinite(best_distance) and np.isfinite(tolerance):
+                    selected=[segments[int(i)] for i in np.flatnonzero(approximate<=best_distance+tolerance)]
         best = best_rank = None
-        for a,b,(ax,ay,az),(dx,dy,dz),normal,segment,offset in segments:
+        for a,b,(ax,ay,az),(dx,dy,dz),normal,segment,offset in selected:
             t = min(1.,max(0.,((px-ax)*dx+(pz-az)*dz)/normal))
             projected = [ax+t*dx,ay+t*dy,az+t*dz]
             gap = horizontal(projected,point)

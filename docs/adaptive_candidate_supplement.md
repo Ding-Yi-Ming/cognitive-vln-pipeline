@@ -112,3 +112,35 @@ and H respectively. Supplementary route materialization and ranking took
 2.09–2.56 s per decision on this CPU; this includes more than model inference.
 
 Latest single frozen-map pilot selects .15 and keeps the existing clause merge order; see [frozen-map pilot](frozen_candidate_ablation.md#selected-single-closed-loop-pilot-latest).
+
+## Execution-progress and latency follow-up
+
+The subsequent navigation protocol records structural doorway crossings from
+the **executed** polyline, requiring observed transitions between the portal's
+connected regions and distance/height support. Planned crossings are not
+copied into history. For map-only Qwen decisions, an initial STOP without
+actual movement is independently verified once per episode if a movement
+option exists. The second raw-logit argmax may still choose STOP or REPLAN;
+no option is masked and Blink never decides when to stop. This is a new
+decision protocol, not an exact historical E4 repeat.
+
+Route evidence uses vectorized long-polyline projection screening with exact
+scalar ranking of near-ties. The frozen map, original candidate rule selection,
+Blink threshold, and semantic recall/cluster settings are unchanged. On the
+81 archived initial poses with controlled synthetic retrieval scores, the
+candidate objects and pre-model payloads were identical before/after this
+projection change (39.4 s to 30.7 s on the test CPU). This is a CPU replay,
+not an A100 end-to-end speed or success-rate measurement. Replay of 141
+archived executed movements reconstructed all 48 planned structural portal
+events and five additional geometry-supported crossings; the original
+receipts had none.
+
+New summary diagnostics: executed_structural_portals, unmoved_stop_reviews,
+unmoved_stop_review_changes, unmoved_stop_review_errors, total_episode_seconds,
+and candidate_supplement's pool_prepare_seconds_total, retrieval_seconds_total,
+selected_prepare_seconds_total and seconds_total. model_calls includes review
+attempts; rank_calls counts navigation decisions. Per-episode JSON and live
+summary/CSV remain checkpoints; the combined student_trajectories.jsonl is
+rebuilt at mode completion or graceful interruption rather than rewritten for
+every episode. Use a **new output directory** for this protocol and run the
+same 81 tasks on the frozen map before claiming any change in SR@3m.

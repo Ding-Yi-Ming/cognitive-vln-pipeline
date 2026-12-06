@@ -143,7 +143,15 @@ def summarize(out, rows):
              "eligible_decisions":eligibility,"offered_decisions":offered,"selected_decisions":selected,
              "arrivals":{k:sums("arrivals",k) for k in ("attempted_movement","attempted_known","arrived_movement","arrived_known")},
              "total_input_tokens":sums("llm","input_tokens"),"total_model_seconds":sums("llm","compute_seconds"),
-             "model_calls":len(rank_prompts),"rank_calls":len(rank_prompts),
+             "total_episode_seconds":sum(r.get("seconds",0.) for r in rows),
+             "model_calls":sum(x.get("calls",1) for x in rank_prompts),"rank_calls":len(rank_prompts),
+             "unmoved_stop_reviews":sum("stop_review" in x for x in rank_prompts),
+             "unmoved_stop_review_changes":sum(x["stop_review"]["initial_id"]!=x["stop_review"]["final_id"]
+                    for x in rank_prompts if "stop_review" in x),
+             "unmoved_stop_review_errors":sum(x["stop_review"]["status"]=="error"
+                    for x in rank_prompts if "stop_review" in x),
+             "executed_structural_portals":sum(e["type"]=="cross_portal" and "portal" in e
+                    for r in rows for m in r.get("history",{}).get("movements",[]) for e in m["events"]),
              "embedding_calls":sums("embedding","calls"),
              "embedding_input_tokens":sums("embedding","input_tokens"),
              "embedding_compute_seconds":sums("embedding","compute_seconds"),
@@ -173,7 +181,11 @@ def summarize(out, rows):
               "errors":sum("error" in r for r in supplements),
               "base_actions_mean":mean(r["base_action_count"] for r in supplements),
               "added_mean":mean(len(r["supplement_goals"]) for r in supplements),
-              "added_counts":dict(Counter(len(r["supplement_goals"]) for r in supplements))}
+              "added_counts":dict(Counter(len(r["supplement_goals"]) for r in supplements)),
+              "seconds_total":sum(r["seconds"] for r in supplements),
+              "pool_prepare_seconds_total":sum(r.get("pool_prepare_seconds",0.) for r in supplements),
+              "retrieval_seconds_total":sum(r.get("score_seconds",0.) for r in supplements),
+              "selected_prepare_seconds_total":sum(r.get("selected_prepare_seconds",0.) for r in supplements)}
     atomic_recall=[r["atomic_recall"] for r in supplements if "atomic_recall" in r]
     if atomic_recall:
         summary["blink_atomic_recall"]={"protocol":atomic_recall[0]["protocol"],
@@ -238,7 +250,9 @@ def policy_protocol(policy):
             "live_perception":"instruction_wide_pose_throttled_instance_overlay_v2" if extended else "disabled",
             "decision_history":"sampled_earlier_and_recent_executed_facts" if extended else "historical_recent_executed_facts",
             "visual_decision":"current_rgb_only",
-            **({"semantic_confidence":"explicit_v2"} if not extended else {}),
+            "executed_portal_history":"observed_region_transition_and_geometry_v1",
+            **({"semantic_confidence":"explicit_v2",
+                "unmoved_stop_review":"once_per_episode_unmasked_qwen_v1"} if not extended else {}),
             "scan_action":extended}
 
 
@@ -333,16 +347,24 @@ def main(argv=None):
             out=root/mode
             with locked(out):
                 rows=[]
-                for episode in split["evaluation"]:
-                    eid=episode["id"]
-                    target=out/"episodes"/f"{eid}.json"
-                    if target.is_file():
-                        row=read_json(target)
-                    else:
-                        run=navigate(sim,task_from(episode),data,floors,cfg,worker,mode,detector,out/"live_semantics"/eid,search=search,policy=args.navigation_policy,candidate_ranker=candidate_ranker,candidate_supplement=candidate_supplement)
-                        row=per_episode(sim,run,episode,goals,references,cfg)
-                        write_json(target,row)
-                    rows.append(row)
-                    summarize(out,rows)
-                    write_jsonl(out/"student_trajectories.jsonl",rows)
-                    print(f"{mode:8} {eid} {row['terminal']:24} SR3={row['metrics']['sr']} calls={row['llm']['calls']}",flush=True)
+                # Each episode JSON remains an atomic recovery checkpoint.
+                # Avoid reserializing the entire growing trajectory archive on
+                # every task (quadratic I/O); summary and CSV still update live.
+                try:
+                    for episode in split["evaluation"]:
+                        eid=episode["id"]
+                        target=out/"episodes"/f"{eid}.json"
+                        if target.is_file():
+                            row=read_json(target)
+                        else:
+                            run=navigate(sim,task_from(episode),data,floors,cfg,worker,mode,detector,out/"live_semantics"/eid,search=search,policy=args.navigation_policy,candidate_ranker=candidate_ranker,candidate_supplement=candidate_supplement)
+                            row=per_episode(sim,run,episode,goals,references,cfg)
+                            write_json(target,row)
+                        rows.append(row)
+                        summarize(out,rows)
+                        print(f"{mode:8} {eid} {row['terminal']:24} SR3={row['metrics']['sr']} calls={row['llm']['calls']}",flush=True)
+                finally:
+                    if rows:
+                        write_jsonl(out/"student_trajectories.jsonl",rows)
+
+

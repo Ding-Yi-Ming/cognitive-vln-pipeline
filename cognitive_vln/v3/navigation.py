@@ -48,13 +48,59 @@ def resolution(distance_to_target, has_region_target, recover=False):
     return "topology"
 
 
+def traversed_trace(points,nodes):
+    """Observed nearest map nodes and their chronological executed arc lengths."""
+    trace=[]
+    arc=0.
+    for i,point in enumerate(points):
+        if i:
+            arc+=dist(points[i-1],point)
+        if ident:=nearest(nodes,point,.35):
+            trace.append((ident,arc))
+    return trace
+
+
 def traversed_nodes(points,nodes):
     ordered=[]
-    for point in points:
-        ident=nearest(nodes,point,.35)
-        if ident and (not ordered or ident!=ordered[-1]):
+    for ident,_ in traversed_trace(points,nodes):
+        if not ordered or ident!=ordered[-1]:
             ordered.append(ident)
     return ordered
+
+
+def executed_portal_events(data, points, trace):
+    """Infer crossings from actual movement, never from the proposed route.
+
+    A verified portal must be near the executed path and bracketed by
+    observations in opposite connected regions. Approaching a doorway,
+    terminating there, or passing near it on the same side is insufficient.
+    """
+    if len(points)<2:
+        return []
+    nodes=data["geometry"]["nodes"]
+    total=length(points)
+    events=[]
+    previous=None
+    for ident,arc in trace:
+        regions=set(nodes[ident]["regions"])
+        if not regions:
+            continue
+        if previous:
+            old,old_arc=previous
+            left,entered=old-regions,regions-old
+            for pid,portal in data["semantic"].get("portals",{}).items():
+                connections=portal.get("connections",[])
+                if len(connections)!=2 or not any(a in left and b in entered
+                        for a,b in (connections,connections[::-1])):
+                    continue
+                where=project_on_path(points,portal["position"],height_aware=True,
+                                      min_s=max(0.,old_arc-.25),max_s=min(total,arc+.25))
+                if (where and where[0]<=.30 and abs(where[2][1]-portal["position"][1])<=.25
+                        and .07<where[1]<total-.07):
+                    events.append({"type":"cross_portal","label":portal["kind"],"portal":pid,
+                                   "s_m":round(where[1],4),"confidence":"executed_region_transition"})
+        previous=(regions,arc)
+    return events
 
 
 def record_history(data, steps, result, goal):
@@ -78,7 +124,9 @@ def record_history(data, steps, result, goal):
     if abs(yaw)>=30:
         turns.append({"type":"turn","label":direction(yaw),"s_m":round(travel,3),
                       "confidence":"executed_actions"})
-    ids=traversed_nodes(points,data["geometry"]["nodes"])
+    trace=traversed_trace(points,data["geometry"]["nodes"])
+    ids=[ident for ident,_ in trace]
+    ids=[ident for i,ident in enumerate(ids) if i==0 or ident!=ids[i-1]]
     # Native actions may skip a short graph seam, so match the actual executed
     # polyline to verified cross-layer edges instead of relying on nearest IDs.
     nodes,edges=data["geometry"]["nodes"],data["geometry"]["edges"]
@@ -98,6 +146,9 @@ def record_history(data, steps, result, goal):
                 traversed_edges.append(eid)
     events=[e for e in route_evidence(data,points,ids,traversed_edges,flight_edges=flight_edges)
             if e["type"] not in {"turn","visible_landmark"}]
+    for event in executed_portal_events(data,points,trace):
+        if not any(e.get("portal")==event["portal"] and abs(e["s_m"]-event["s_m"])<.25 for e in events):
+            events.append(event)
     for event in events:
         if event["type"]=="elevation_transition": event["confidence"]="executed_actions"
     events=sorted([*events,*turns],key=lambda event:event["s_m"])
@@ -770,8 +821,10 @@ class Planner:
                 expanded,_ = self.mapped_routes(p,forward,local,current,goals,objective_nodes,level,expand=True,**route_kwargs)
                 pool = {row["node"]:row for row in [*expanded.values(), *short]}
                 descriptions = [materialize(row,ranking=True,mapped=expanded) for row in pool.values()]
+                pool_seconds=perf_counter()-started
                 extra_ids,info = propose(self.candidate_supplement,self,current,instruction,history,
                                          descriptions,options,supplement_previous_options)
+                selected_started=perf_counter()
                 added = [materialize(pool[node],mapped=expanded) for node in extra_ids]
                 recalled=info.get("atomic_recall",{}).get("selected_evidence",{})
                 for row in added:
@@ -780,7 +833,9 @@ class Planner:
                 for i,row in enumerate(added,len(options)):
                     row["id"] = chr(65+i)
                 options.extend(added)
-                self.candidate_ranking = {**info,"seconds":perf_counter()-started}
+                self.candidate_ranking = {**info,"pool_prepare_seconds":pool_seconds,
+                                          "selected_prepare_seconds":perf_counter()-selected_started,
+                                          "seconds":perf_counter()-started}
             except Exception as error:
                 # A failed optional model must not remove an executable rule
                 # candidate. Record it so failure isn't mistaken for abstention.
@@ -915,6 +970,7 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
     supplement_previous_options=set()
     logs=[]
     stopped=False
+    stop_reviewed=False
     unattached=ready and planner.start_attachment["kind"]=="unattached"
     terminal="start_unattached" if unattached else "decision_budget" if ready else "invalid_observation"
     for index in range(cfg["decision"]["max_decisions"] if ready and not unattached else 0):
@@ -950,7 +1006,10 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
         try:
             if not image and not extended:
                 raise ValueError("missing current RGB; refusing a silent text-only decision") from image_error
-            selected,scoring=(rank(worker,payload,options,image) if extended else map_only_policy.rank(worker,payload,options,image))
+            selected,scoring=(rank(worker,payload,options,image) if extended else map_only_policy.rank(
+                worker,payload,options,image,review_unmoved_stop=not stop_reviewed and
+                not any(m["moved_m"]>.02 for m in history["movements"])))
+            stop_reviewed=stop_reviewed or "stop_review" in scoring
         except (RuntimeError,TimeoutError,OSError,ValueError) as error:
             terminal="model_error"
             logs.append({"index":index,"position":pose["position"],"decision_input":payload,"candidates":options,
@@ -1019,7 +1078,7 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
             previous_options.clear()
             supplement_previous_options.clear()
     calls=[r["scoring"] for r in logs if r["scoring"]["mode"]=="qwen_logits"]
-    values={"calls":len(calls),"input_tokens":sum(x["input_tokens"] for x in calls),
+    values={"calls":sum(x.get("calls",1) for x in calls),"input_tokens":sum(x["input_tokens"] for x in calls),
             "output_tokens":sum(x["output_tokens"] for x in calls),"compute_seconds":sum(x["seconds"] for x in calls),
             "bypasses":0}
     fails=Counter(r["result"] for r in logs if r["result"] not in {"arrived","stop","replan","budget","scanned","target_observed"})

@@ -1,6 +1,7 @@
 """Frozen-map navigation policy, separate from the extended policy."""
 import json
 from math import isfinite
+from time import perf_counter
 
 from ..v2.geometry import edge_route, graph_distances
 from ..v2.semantic import SPARSE_DECISION_ANCHOR_POLICY
@@ -173,7 +174,7 @@ def query_anchors(self, instruction, *, goals=None, distances=None, current=None
     return regions,nodes
 
 
-def rank(worker, payload, options, image):
+def rank(worker, payload, options, image, *, review_unmoved_stop=False):
     if not image:
         raise ValueError("current RGB is required")
     ids = [row["id"] for row in options]
@@ -182,14 +183,42 @@ def rank(worker, payload, options, image):
         "system": ("Select one action letter to follow the indoor instruction. Use the current context, "
                    "executed history, routes, and current RGB. A possible object is an unconfirmed clue, not proof "
                    "of arrival; use current RGB to resolve it. An observe_landmark is a distant view, not an approach or arrival. A candidate_landmark is a reachable waypoint with unverified object visibility; confirm it using current RGB before deciding arrival. "
+                   "Match the ordered instructions against actual executed history, not proposed route events. "
+                   "A matching room or object alone does not complete required movements. Distinguish repeated "
+                   "landmarks by route order and current region; do not restart completed steps merely for another name match. "
                    "Choose STOP if you judge that the instruction is complete "
                    "at the current position, or REPLAN to request different executable options."),
         "prompt": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))+"\nBest letter:",
     }
     request["image"]=image
-    out = worker.call(request)
-    logits = out["scores"]
-    if set(logits) != set(ids) or not all(map(isfinite, logits.values())):
-        raise ValueError("invalid Qwen response")
-    selected = max(ids, key=logits.__getitem__)
-    return selected, {"mode": "qwen_logits", "input": request, "rule": "raw_logit_argmax", **out}
+    def score(req):
+        out=worker.call(req)
+        logits=out["scores"]
+        if set(logits)!=set(ids) or not all(map(isfinite,logits.values())):
+            raise ValueError("invalid Qwen response")
+        return max(ids,key=logits.__getitem__), {"mode":"qwen_logits","input":req,"rule":"raw_logit_argmax",**out}
+
+    selected,log=score(request)
+    if (review_unmoved_stop and any(o["id"]==selected and o.get("kind")=="stop" for o in options)
+            and any(o.get("kind") in {"known","local"} for o in options)):
+        # One independent verification per episode; all letters, including STOP,
+        # remain unmasked. Qwen, not the retrieval model or a rule, decides.
+        review={**request,"system":request["system"]+
+                " Verify whether there is actual evidence that the requested movements have already occurred. "
+                "If the instruction is satisfied at the current position, STOP is valid. Otherwise select the best next action."}
+        started=perf_counter()
+        try:
+            picked,checked=score(review)
+        except (RuntimeError,TimeoutError,OSError,ValueError) as error:
+            log.update(calls=2,stop_review={"initial_id":selected,"final_id":selected,
+                       "status":"error","error":type(error).__name__},
+                       seconds=log.get("seconds",0.)+perf_counter()-started)
+        else:
+            checked["stop_review"]={"initial_id":selected,"final_id":picked,
+                                    "status":"ok","initial_scoring":log}
+            for key in ("input_tokens","output_tokens","seconds"):
+                if key in log or key in checked:
+                    checked[key]=log.get(key,0)+checked.get(key,0)
+            checked["calls"]=2
+            selected,log=picked,checked
+    return selected,log
