@@ -6,7 +6,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from ..sam31_detector import UNLABELED
-from .object_fusion import LARGE_OBJECTS, summarize_observations
+from .object_fusion import LARGE_OBJECTS, summarize_observations, landmark_hint_conflict
 from .surface_voxels import profile, repeated_surface_match, overlap
 
 
@@ -158,7 +158,10 @@ def consolidate_spatial_entities(entities, policy, radius_m=SAM31_SPATIAL_MERGE_
             if large and any(tuple(sorted((x,y))) not in compatible for x in members[a] for y in members[b]):
                 continue
             conflict = next(((x,y) for x in sorted(members[a]) for y in sorted(members[b])
-                             if _distinct(evidence[x][0], evidence[y][0])), None)
+                             if _distinct(evidence[x][0], evidence[y][0]) or any(
+                                 landmark_hint_conflict(u["values"],v["values"],same_view=u["frame"]==v["frame"])
+                                 for u in entities[rows[x][0]].get("attributes",[])
+                                 for v in entities[rows[y][0]].get("attributes",[]))), None)
             if conflict is not None:
                 x,y=conflict
                 blocked.append({"category": label, "pair": [rows[i][0], rows[j][0]],

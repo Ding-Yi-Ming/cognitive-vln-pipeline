@@ -95,6 +95,19 @@ def _descriptor(row):
     return extent, labels
 
 
+def _discovery_distinct(a, b):
+    """Hard cannot-link: two separate Qwen instances in the same RGB view."""
+    for x in a.get("detections", []):
+        for y in b.get("detections", []):
+            u, v = x["values"], y["values"]
+            if (x.get("frame") == y.get("frame") and u.get("landmark_proposal")
+                    and v.get("landmark_proposal") and u.get("discovery_instance") is not None
+                    and v.get("discovery_instance") is not None
+                    and u["discovery_instance"] != v["discovery_instance"]):
+                return True
+    return False
+
+
 def candidate_groups(data):
     """Loose spatial candidates; identity decisions remain separate.
 
@@ -119,6 +132,8 @@ def candidate_groups(data):
     edges=[]
     for a,b in combinations(ids,2):
         ra,rb=es[a],es[b];ca,cb=ra["category"],rb["category"]
+        if _discovery_distinct(ra,rb):
+            continue
         aa,la=ds[a];bb,lb=ds[b]
         if not (({ca,cb} | (la & lb)) & INSTANCE_OBJECTS):
             continue
@@ -268,7 +283,8 @@ def _render(gid, group, es, image_for, dest, cfg):
             return None, [], "image_render_error"
     if any(not m["views"] for m in members.values()):
         return None, [], "unpresented_member"
-    return {"members":members,"edges":edges,"image_refs":chosen},files,None
+    cannot_link=[list(pair) for pair in combinations(members,2) if _discovery_distinct(es[pair[0]],es[pair[1]])]
+    return {"members":members,"edges":edges,"image_refs":chosen,"cannot_link":cannot_link},files,None
 
 
 def validate_partition(response, presented):
@@ -296,6 +312,8 @@ def validate_partition(response, presented):
                 if not isinstance(rr,list) or not rr or any(not isinstance(r,str) or r not in members[k]["views"] for r in rr):
                     raise ValueError("unsupplied evidence")
             if action=="merge":
+                if any(set(pair) <= set(ids) for pair in context.get("cannot_link", [])):
+                    raise ValueError("merge joins distinct co-visible discovery instances")
                 if len({members[k].get("floor") for k in ids if members[k].get("floor") is not None})>1:
                     raise ValueError("merge crosses known floors")
                 if len({r for rr in refs.values() for r in rr})<2:

@@ -103,6 +103,11 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True, atomic_object
             row["vlm_annotation"] = obj["vlm_annotation"]
             row["mask_geometry_evidence"] = obj.get("mask_geometry_evidence", {})
             row["review_evidence"] = obj["vlm_annotation"]["evidence_refs"]
+            from ..v3.landmark_mapping import landmark_extent, LANDMARK_PROTOCOL
+            if obj["vlm_annotation"].get("protocol") == LANDMARK_PROTOCOL:
+                row["landmark_extent"] = landmark_extent(obj)
+            if obj.get("gpt_object_review") == "confirmed":
+                row["gpt_object_review"] = "confirmed"
         entities[eid] = row
         for ref in row["evidence_refs"]:
             view_to_entities[ref].append(eid)
@@ -191,7 +196,10 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True, atomic_object
     for obj in entities.values():
         observations=len(set(obj["evidence_refs"]))
         if obj.get("vlm_annotation", {}).get("status") == "confirmed":
-            obj["semantic_status"] = "confirmed"
+            annotation = obj["vlm_annotation"]
+            obj["semantic_status"] = ("uncertain" if annotation.get("protocol") == "vlm_discovery_metric_landmarks_v1"
+                and annotation.get("requires_external_review") and obj.get("gpt_object_review") != "confirmed"
+                else "confirmed")
             continue
         obj["semantic_status"]=("gpt_visual_cue_unconfirmed" if obj["source"].startswith("codex") else
             detector_status(obj["detector_evidence"]) if "detector_evidence" in obj else

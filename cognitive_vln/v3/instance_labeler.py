@@ -67,20 +67,25 @@ def settings(config):
            "review_views": 3, "arbitration_views": 5,
            "arbitration_thinking": True, "arbitration_max_new_tokens": 4096,
            "require_gpt_core_review": True, "checkpoint_every": 16,
+           "discovery_max_new_tokens": 4096, "landmark_audit_max_new_tokens": 4096,
+           "landmark_gpt_review": True, "landmark_gpt_model": "gpt-6.2-astra",
            **config.get("instance_labeling", {})}
     if cfg["model"] not in MODELS:
         raise ValueError("instance_labeling.model must be Qwen3.8-27B or Qwen3.5-9B")
-    if cfg["strategy"] not in {"verified", "single_pass"}:
+    if cfg["strategy"] not in {"verified", "single_pass", "landmark"}:
         raise ValueError("invalid instance_labeling.strategy")
     if cfg["review_model"] is not None and cfg["review_model"] not in MODELS:
         raise ValueError("invalid instance_labeling.review_model")
-    for key in ("arbitration_thinking", "require_gpt_core_review"):
+    if not isinstance(cfg["landmark_gpt_model"], str) or not cfg["landmark_gpt_model"].strip():
+        raise ValueError("invalid instance_labeling.landmark_gpt_model")
+    for key in ("arbitration_thinking", "require_gpt_core_review", "landmark_gpt_review"):
         if type(cfg[key]) is not bool:
             raise ValueError(f"invalid instance_labeling.{key}")
     for key in ("batch_size", "views_per_instance", "context_resolution",
                 "crop_resolution", "max_new_tokens", "timeout_s",
                 "primary_views", "review_views", "arbitration_views",
-                "arbitration_max_new_tokens", "checkpoint_every"):
+                "arbitration_max_new_tokens", "checkpoint_every",
+                "discovery_max_new_tokens", "landmark_audit_max_new_tokens"):
         if type(cfg[key]) is not int or cfg[key] <= 0:
             raise ValueError(f"invalid instance_labeling.{key}")
     return cfg
@@ -316,6 +321,9 @@ def _annotate_single_pass(path, output, config, *, worker_factory=ModelWorker):
 
 @timed("vlm_instance_labeling")
 def annotate(path, output, config, *, worker_factory=ModelWorker):
+    if settings(config)["strategy"] == "landmark":
+        from .landmark_mapping import annotate_landmarks
+        return annotate_landmarks(path, output, config, worker_factory=worker_factory)
     if settings(config)["strategy"] == "single_pass":
         return _annotate_single_pass(path, output, config, worker_factory=worker_factory)
     from .verified_instance_labeling import annotate_verified
@@ -349,6 +357,8 @@ def apply_labels(frozen, audit):
         row["mask_geometry_evidence"]=old
         row["detector_evidence"]={"tier":"candidate","reasons":["mask_score_not_semantic_confidence"],
                                   "category_source":"vlm","confidence_is_calibrated":False}
+        if verdict.get("review_stage") == "gpt":
+            row["gpt_object_review"] = "confirmed"
         result[eid]=row
     return result
 
@@ -360,7 +370,7 @@ def label_world(world, frozen_path, output, config, *, identity=None):
         raise RuntimeError("No valid VLM verdicts; frozen instances retained, check annotation_audit.json")
     world.entities=apply_labels(frozen,audit)
     return {k:v for k,v in audit.items() if k not in {"objects","errors","missing_images","unresolved",
-                "passes","sam_evidence","stage_errors"}} | {
+                "passes","sam_evidence","stage_errors","local_verdicts","gpt_verdicts","gpt_required_ids"}} | {
         "frozen_instances":str(frozen_path),"unresolved_count":len(audit["unresolved"]),
         "missing_images_count":len(audit["missing_images"])}
 
@@ -371,7 +381,7 @@ def main(argv=None):
     parser.add_argument("--output",required=True)
     parser.add_argument("--config",default="configs/main.json")
     parser.add_argument("--model",choices=MODELS)
-    parser.add_argument("--strategy", choices=("verified","single_pass"))
+    parser.add_argument("--strategy", choices=("landmark","verified","single_pass"))
     parser.add_argument("--review-model", choices=MODELS)
     args=parser.parse_args(argv)
     config=read_json(args.config)

@@ -521,7 +521,10 @@ def rebuild_semantics(result, floors, *, retained_base_anchors=(), require_objec
         bind_object_regions(result, floors, require_bound=require_object_regions)
     for r in regions.values(): r["entities"]=[];r["portals"]=[]
     for n in nodes.values(): n["entities"]=[]
+    from .landmark_mapping import landmark_extent, LANDMARK_PROTOCOL
     for eid,obj in entities.items():
+        if (obj.get("vlm_annotation") or {}).get("protocol") == LANDMARK_PROTOCOL:
+            obj["landmark_extent"] = landmark_extent(obj)
         obj["connections"]=[]
         if obj.get("status")=="rejected":
             obj["targets"]=[];obj["threshold"]=None;obj["connections"]=[]
@@ -623,7 +626,7 @@ def build_automatic_evidence(old,capture,traces, *, region_mode="physical"):
             row["detector_evidence"]=obj["detector_evidence"]
         if "merged_entity_ids" in obj:
             row["merged_entity_ids"]=obj["merged_entity_ids"]
-        for key in ("vlm_annotation", "review_evidence", "mask_geometry_evidence"):
+        for key in ("vlm_annotation", "review_evidence", "mask_geometry_evidence", "gpt_object_review"):
             if key in obj:
                 row[key] = deepcopy(obj[key])
         row["instance_observations"]=len(set(row["evidence_refs"]))

@@ -1,5 +1,7 @@
 # Hybrid SAM 3.1 + verified offline VLM annotation
 
+The current default is [discovery-first metric landmark mapping](landmark_mapping.md). This document describes the retained SAM-first verified/single-pass ablations.
+
 ## Contract
 
 - SAM 3.1 hybrid mode combines text-prompt whole-object masks with point-grid
@@ -20,7 +22,7 @@
   available for legacy comparisons. No ground-truth annotations or evaluation
   instructions enter the evidence.
 
-## Default: verified annotation
+## Legacy ablation: verified annotation
 
 The `instance_labeling.strategy=verified` setting replaces one-shot semantic
 admission with a multi-pass policy:

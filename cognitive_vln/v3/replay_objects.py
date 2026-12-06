@@ -12,6 +12,7 @@ from ..pipeline.cli import locked
 from ..pipeline.world import World
 from ..sam31_detector import IMAGE_SIZE, cached_sam_detection, open_detector, segmentation_mode, independent_labeling, detector_mode, prompt_policy
 from .instance_labeler import freeze_instances, load_frozen, label_world, MODELS
+from .landmark_mapping import enabled as landmark_enabled, prepare_discovery, prompts_for_view, attach_discovery
 from ..v2.build import load_depth
 from ..v2.coverage import assert_connected_graph
 from ..v2.detector_images import DetectorImages
@@ -153,7 +154,12 @@ def replace_objects(data, world, capture, *, reviewer=None, independent_labels=F
             entity["vlm_annotation"] = item["vlm_annotation"]
             entity["mask_geometry_evidence"] = item.get("mask_geometry_evidence", {})
             entity["review_evidence"] = item["vlm_annotation"]["evidence_refs"]
-            entity["status"] = "confirmed"
+            annotation = item["vlm_annotation"]
+            entity["status"] = ("uncertain" if annotation.get("protocol") == "vlm_discovery_metric_landmarks_v1"
+                and annotation.get("requires_external_review") and item.get("gpt_object_review") != "confirmed"
+                else "confirmed")
+            if item.get("gpt_object_review") == "confirmed":
+                entity["gpt_object_review"] = "confirmed"
         entity["instance_observations"] = len(refs)
         if "merged_entity_ids" in item:
             entity["merged_entity_ids"] = ["resolution_" + i for i in item["merged_entity_ids"]]
@@ -216,7 +222,7 @@ def main(argv=None):
                         help="Run SAM 3.1 text-prompt segmentation")
     parser.add_argument("--sam31-mode", choices=("hybrid","automatic","text"))
     parser.add_argument("--label-model", choices=MODELS)
-    parser.add_argument("--freeze-only", action="store_true", help="Export class-agnostic instances and visual sheets without loading Qwen")
+    parser.add_argument("--freeze-only", action="store_true", help="Export measured instances and visual sheets without final labeling (landmark discovery still runs Qwen)")
     parser.add_argument("--frozen-instances", help="Reuse exact class-agnostic 3D instances and visual sheets; no SAM rerun")
     parser.add_argument("--detector-weights", help="SAM 3.1 checkpoint path (sam3.1_multiplex.pt)")
     parser.add_argument("--detector-python", help="Separate SAM 3.1 Python interpreter")
@@ -274,6 +280,9 @@ def main(argv=None):
             raise ValueError("--frozen-instances requires hybrid or automatic SAM mode")
         if args.label_model:
             config.setdefault("instance_labeling",{})["model"]=args.label_model
+        if not args.targeted_review:
+            config.setdefault("instance_labeling",{})["landmark_gpt_review"]=False
+        discovery_cfg={**config,"mapping":mapping}
         classes = (saved["metadata"].get("prompt_classes", []) if args.frozen_instances else
                    [] if segmentation_mode(mapping) == "automatic" else prompt_vocabulary(mapping, [], {}))
         backend = "sam31"
@@ -322,6 +331,8 @@ def main(argv=None):
                 write_json(output/"spatial-merge-audit.json",spatial_audit)
             else:
                 images = stack.enter_context(DetectorImages(cfg, frames, capture, output, data["source"]["scene_identity"]))
+                discovery_paths, discovery = prepare_discovery(discovery_cfg,frames,images,capture,output,
+                    dense=args.sam31_all_views,depth_loader=load_depth) if landmark_enabled(discovery_cfg) else ({}, {})
                 detector = stack.enter_context(open_detector(mapping, output/"detector.log"))
                 sampling_path=output/"semantic_sampling.jsonl"
                 sampling_path.write_text("",encoding="utf-8")
@@ -349,9 +360,11 @@ def main(argv=None):
                                 append_jsonl(sampling_path,{"view":ref,"reason":reason})
                                 continue
                         t = perf_counter()
-                        image = images.path(frame, view, record)
+                        ref = f"{fid}:{view}"
+                        image = discovery_paths[ref] if landmark_enabled(discovery_cfg) else images.path(frame, view, record)
                         timings["image_render_seconds"] += perf_counter()-t
-                        request = detector_request(image, detector.meta["weights"], classes, imgsz=images.imgsz)
+                        view_classes=prompts_for_view(classes,discovery.get(ref,[])) if landmark_enabled(discovery_cfg) else classes
+                        request = detector_request(image, detector.meta["weights"], view_classes, imgsz=images.imgsz)
                         t = perf_counter()
                         old_calls = sampling["model_calls"]
                         raw = cached_sam_detection(detector,request,cache,sampling)
@@ -364,7 +377,10 @@ def main(argv=None):
                                          same_mask_suppressed=len(raw["same_mask_suppressed"]),
                                          max_detections_excluded=len(raw["max_detections_excluded"]))
                         sam_audit.update(raw.get("hybrid_counts",{}))
-                        active, removed = sam31_mapping_detections(raw, classes)
+                        active, removed = sam31_mapping_detections(raw, view_classes)
+                        if landmark_enabled(discovery_cfg):
+                            active, unmatched=attach_discovery(active,discovery.get(ref,[]))
+                            append_jsonl(output/"vlm_localization_audit.jsonl",{"view":ref,"unmatched":unmatched})
                         ref = f"{fid}:{view}"
                         image_paths[ref] = image
                         t = perf_counter()

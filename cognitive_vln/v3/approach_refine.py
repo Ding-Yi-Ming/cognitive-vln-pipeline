@@ -16,6 +16,11 @@ PROTOCOL = "geometry_first_multiview_landing_v4"
 
 def footprint(obj):
     center = np.asarray(obj["position"], dtype=float)[[0, 2]]
+    if (obj.get("vlm_annotation") or {}).get("protocol") == "vlm_discovery_metric_landmarks_v1":
+        from .landmark_mapping import landmark_extent
+        extent = landmark_extent(obj)
+        if extent is not None:
+            return tuple(np.asarray(extent["footprint_xz"], dtype=float))
     bounds = []
     for d in obj.get("detections", []):
         box = np.asarray(d.get("values", {}).get("bounds_xyz"), dtype=float)

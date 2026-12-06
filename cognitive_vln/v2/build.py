@@ -15,6 +15,7 @@ from ..pipeline.world import World
 from ..pipeline.spatial_dedup import consolidate_spatial_entities
 from ..sam31_detector import cached_sam_detection, open_detector, segmentation_mode, independent_labeling, prompt_policy
 from ..v3.instance_labeler import freeze_instances, label_world
+from ..v3.landmark_mapping import enabled as landmark_enabled, prepare_discovery, prompts_for_view, attach_discovery
 from ..v3.semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
 from ..worker import WorkerUnavailable
 from .geometry import Floor, component_sets, geometry
@@ -257,8 +258,10 @@ def build(args,cfg):
             sampling_path=root/"semantic_sampling.jsonl"
             sampling_path.write_text("",encoding="utf-8")
             seen_views=set()
-            detector=stack.enter_context(open_detector(mapping,root/"detector.log"))
             images=stack.enter_context(DetectorImages(cfg,frames,capture,root,meta["scene_identity"]))
+            discovery_paths, discovery = prepare_discovery(cfg,frames,images,capture,root,dense=dense,
+                depth_loader=load_depth) if landmark_enabled(cfg) else ({}, {})
+            detector=stack.enter_context(open_detector(mapping,root/"detector.log"))
             detector_meta={**detector.meta,"input":images.metadata()}
             cache=root.parent/"sam31-view-cache"
             consecutive_errors=0
@@ -289,12 +292,16 @@ def build(args,cfg):
                                 append_jsonl(sampling_path,{"view":ref,"reason":reason})
                                 continue
                         detector_start=perf_counter()
-                        request=detector_request(images.path(frame,view,record),detector.meta["weights"],
-                                                 classes,imgsz=images.imgsz)
+                        view_classes=prompts_for_view(classes,discovery.get(ref,[])) if landmark_enabled(cfg) else classes
+                        image=discovery_paths[ref] if landmark_enabled(cfg) else images.path(frame,view,record)
+                        request=detector_request(image,detector.meta["weights"],view_classes,imgsz=images.imgsz)
                         if independent:
                             label_images[ref]=request["image"]
                         response=cached_sam_detection(detector,request,cache,sampling)
-                        active, excluded=sam31_mapping_detections(response,classes)
+                        active, excluded=sam31_mapping_detections(response,view_classes)
+                        if landmark_enabled(cfg):
+                            active, unmatched=attach_discovery(active,discovery.get(ref,[]))
+                            append_jsonl(root/"vlm_localization_audit.jsonl",{"view":ref,"unmatched":unmatched})
                         proposal_report.update(raw_proposals=response.get("raw_proposal_count",0),
                             invalid_masks=response.get("invalid_masks",0),
                             low_confidence_excluded=response.get("low_confidence_excluded",0),

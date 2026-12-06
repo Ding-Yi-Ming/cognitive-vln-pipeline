@@ -1,5 +1,5 @@
 """Semantic trust is distinct from a geometrically verified approach."""
-from ..v2.landmark_tiers import core_risk_needs_visual_review
+from ..v2.landmark_tiers import core_risk_needs_visual_review, gpt_visual_confirmation
 
 VERIFIED = {"confirmed", "corrected", "gpt_observed"}
 
@@ -8,6 +8,13 @@ def object_trust(obj, *, apply_core_policy=True):
     if status == "rejected":
         return "rejected"
     if obj.get("requires_instance_review") or (apply_core_policy and core_risk_needs_visual_review(obj)):
+        return "possible"
+    # The discovery-first audit may have a usable local label but still
+    # require external review. Do not silently promote it to verified.
+    annotation = obj.get("vlm_annotation") or {}
+    if (annotation.get("protocol") == "vlm_discovery_metric_landmarks_v1"
+            and annotation.get("requires_external_review")
+            and not gpt_visual_confirmation(obj)):
         return "possible"
     if status in VERIFIED:
         return "verified"

@@ -11,7 +11,7 @@ from PIL import Image, ImageDraw
 from ..habitat import camera_points, direction, signed_turn
 from ..io import file_digest, read_json, relpath, write_json
 from ..sam31_detector import UNLABELED
-from .object_fusion import LARGE_OBJECTS, evidence_policy, geometry_match, summarize_observations, supported
+from .object_fusion import LARGE_OBJECTS, evidence_policy, geometry_match, summarize_observations, supported, landmark_hint_conflict
 from .surface_voxels import FIELD as SURFACE_FIELD, VOXEL_CATEGORIES, encode_surface, observed_voxels, strong_surface_match
 
 
@@ -283,6 +283,8 @@ class World:
                 gap=dist(position,row["position"])
                 if modern:
                     current = attributes or {}
+                    if any(landmark_hint_conflict(current, o["values"]) for o in row["attributes"]):
+                        continue
                     for observed in row["attributes"]:
                         previous = observed["values"]
                         other = previous.get("center_xyz")
@@ -497,6 +499,7 @@ class World:
                         attributes={"polygon":polygon,"depth_supported_pixels":int(valid.sum()),"mask_pixels":len(u),
                                     "confidence":item["confidence"],"center_xyz":center,"bounds_xyz":bounds,
                                     "from_detection_cap":bool(item.get("from_detection_cap")),
+                                    **{k:item[k] for k in ("landmark_proposal","discovery_category","discovery_instance") if k in item},
                                     **({"proposal_source":item["proposal_source"]} if item.get("proposal_source") else {}),
                                     # Separate from category/alternative_categories: these are
                                     # hints for later semantic review, not fusion votes.
