@@ -170,3 +170,45 @@ def encountered_mentions(mentions, planner, current, history):
         recent_objects=objects
     for r in getattr(planner,"nodes",{}).get(current,{}).get("regions",[]): visit_region(r)
     return seen
+
+
+def completed_region_occurrences(mentions, planner, current_regions, history):
+    """Conservative progress evidence, not an instruction-completion classifier.
+
+    A prior region can be deprioritized only after actual movement into a
+    distinct, explicitly later mentioned region. Avoid consuming a repeated
+    occurrence of that region or counting merely proposed route events.
+    """
+    trace = []
+    for row in (history or {}).get("movements", []):
+        if row.get("moved_m", 0.) <= .02:
+            continue
+        traversed = [rid for n in row.get("nodes", [])
+                     for rid in getattr(planner, "nodes", {}).get(n, {}).get("regions", [])]
+        for rid in row.get("region_ids") or traversed or row.get("regions", []):
+            if not trace or trace[-1] != rid:
+                trace.append(rid)
+    current_regions = set(current_regions)
+    if len(trace) < 2 or trace[-1] not in current_regions:
+        return {}
+    regions = [m for m in mentions if m.get("regions")]
+    # Match a physical entry to at most one occurrence, chronologically.
+    # A later repeated mention is not consumed until a real re-entry.
+    matched = []
+    cursor = 0
+    for step,rid in enumerate(trace):
+        if step == 0 and (not regions or rid not in regions[0]["regions"]):
+            continue
+        j=next((j for j in range(cursor,len(regions)) if rid in regions[j]["regions"]),None)
+        if j is not None:
+            matched.append((step,j,rid))
+            cursor=j+1
+    if not matched or matched[-1][0]!=len(trace)-1:
+        return {}
+    _,j,_=matched[-1]
+    passed = {}
+    for _,i,rid in matched[:-1]:
+        if rid in current_regions or any(rid in m["regions"] for m in regions[j+1:]):
+            continue
+        passed[rid]=regions[j]["word_index"]
+    return passed

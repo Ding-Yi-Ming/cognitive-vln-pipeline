@@ -70,6 +70,32 @@ def rank_diagnostics(decisions,reference):
 
 
 
+def goal_candidate_coverage(sim, decisions, goal, radius=3.):
+    """Post-navigation oracle diagnostic only; never enters planner inputs.
+
+    Count checked movement endpoints within the official geodesic success
+    radius when the robot is still outside it. This measures direct endpoint
+    coverage, not every potentially correct intermediate waypoint.
+    """
+    cache={}
+    def distance(point):
+        key=tuple(point)
+        if key not in cache:
+            cache[key]=sim.path(point,goal)[0]
+        return cache[key]
+    result={"outside_goal_decisions":0,"goal_endpoint_offered":0,"goal_endpoint_selected":0}
+    for decision in decisions:
+        if distance(decision["position"]) < radius:
+            continue
+        result["outside_goal_decisions"]+=1
+        close={o["id"] for o in decision["candidates"]
+               if o["kind"] in {"known","local"} and len(o.get("path",[]))>1
+               and distance(o["path"][-1]) < radius}
+        result["goal_endpoint_offered"]+=bool(close)
+        result["goal_endpoint_selected"]+=decision.get("selected_id") in close
+    return result
+
+
 def evaluate_trajectory(sim, run, goal, reference):
     steps=run["steps"]
     points={tuple(row["position"]) for row in steps}
@@ -113,6 +139,7 @@ def per_episode(sim,raw,episode,goals,references,cfg):
     criterion=evaluate_trajectory(sim,raw,goals[eid]["goals"][0]["position"],ref)
     return {**raw,"episode_id":eid,"instruction":episode["instruction"],"trajectory_id":episode["trajectory_id"],
             "metrics":criterion["3"],"threshold_metrics":criterion,"reference_diagnostics":rank_diagnostics(raw["decisions"],ref),
+            "goal_candidate_coverage_3m":goal_candidate_coverage(sim,raw["decisions"],goals[eid]["goals"][0]["position"]),
             "arrivals":arrivals(raw,cfg["evidence"]["arrival_m"])}
 
 
@@ -171,6 +198,19 @@ def summarize(out, rows):
              "replans":sum(d.get("result")=="replan" for r in rows for d in r["decisions"]),
              "execution_failures":dict(Counter(d["result"] for r in rows for d in r["decisions"]
                                                if d["result"] not in {"arrived","stop","replan","budget","scanned","target_observed"}))}
+    coverage=[r["goal_candidate_coverage_3m"] for r in rows if "goal_candidate_coverage_3m" in r]
+    if coverage:
+        summary["goal_candidate_coverage_3m"]={k:sum(c[k] for c in coverage) for k in coverage[0]}
+    unified=[d["candidate_ranking"]["atomic_recall"] for r in rows for d in r["decisions"]
+             if "progress" in (d.get("candidate_ranking") or {}).get("atomic_recall",{})]
+    if unified:
+        summary["blink_unified"]={
+            "decisions":len(unified),
+            "encoder_calls":sum(x["scoring_calls"] for x in unified),
+            "protected_route_total":sum(len(x["protected_route_goals"]) for x in unified),
+            "deferred_total":sum(len(x["progress"]["deferred_goals"]) for x in unified),
+            "overflow_total":sum(len(x["overflow_goals"]) for x in unified),
+            "overflow_decisions":sum(bool(x["overflow_goals"]) for x in unified)}
     rankings=[d["candidate_ranking"] for r in rows for d in r["decisions"] if d.get("candidate_ranking") is not None]
     if rankings:
         summary["candidate_ranker"]={"protocol":rankings[0]["protocol"],"calls":len(rankings),

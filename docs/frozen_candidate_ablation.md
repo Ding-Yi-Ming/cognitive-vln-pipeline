@@ -96,7 +96,7 @@ priority gave no additional coverage at .15. Full 214-state replay for E4
 offered 11.18 movement choices per decision on average and covered 7/9 precise
 sibling endpoint neighborhoods at the historical wrong STOP states.
 
-Freeze Blink-8M INT8, clauses, gap .15 (E4), existing balanced merge and
+Freeze Blink-8M INT8, clauses, gap .15 (E4), unified protected-route/semantic-gap allocation and
 the original Qwen3.5-9B. Run only E4, no new rule-only/model/threshold
 ablations. The optional supplement's default gap is now .15, but the
 main planner still defaults to no supplement.
@@ -120,3 +120,21 @@ in `artifacts/blink8m-frozen-pilot/comparison.json`. Existing prior ablations
 remain explicitly callable via `--variants`. For a preflight command check
 only, append `--dry-run`. Candidate coverage is not a claim about success
 rate; the A100 run is needed to establish that.
+
+
+## Unified Blink progress-aware candidate allocation
+
+The previous two interleaved evidence streams now use one encoder and one
+joint score matrix. Original rule and route-recall candidates keep their
+order; map-label matches fill missing physical instances or primary approaches.
+Progress uses executed node traces and ordered region occurrences, never
+proposed paths. Leaving a region does not mark a whole instruction complete:
+distinct later semantic evidence and explicit returns remain eligible.
+Only added semantic candidates are deprioritized; Qwen retains STOP/REPLAN.
+
+The A–P budget is unchanged. `overflow_goals` explicitly reports strongly
+matched but unoffered semantic alternatives; REPLAN refreshes the checked
+pool. This is not a guarantee of full recall under finite capacity. The
+`goal_candidate_coverage_3m` post-run diagnostic checks geodesic distances to
+official goals only after navigation; it reports direct endpoint availability
+when still outside 3m, not reference waypoint recall or success rate.

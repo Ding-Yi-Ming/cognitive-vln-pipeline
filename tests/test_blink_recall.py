@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import unittest
 import numpy as np
 
-from cognitive_vln.v3.blink_recall import rank_atomic, merge_goals, distinct_goals
+from cognitive_vln.v3.blink_recall import distinct_goals
 from cognitive_vln.v3.candidate_supplement import MODEL_ID, BlinkSupplement, propose
 from cognitive_vln.v3.map_only_policy import rank
 from cognitive_vln.v3.map_only_retrieval import decision_input
@@ -77,9 +77,10 @@ class BlinkRecallTests(unittest.TestCase):
         self.assertEqual(set(log["atomic_recall"]["selected_goals"]), set(additions))
         self.assertEqual(log["atomic_recall"]["scoring_calls"], 1)
         self.assertEqual(len(additions), len(set(additions)))
-        self.assertLess(additions.index("b1"), additions.index("b1x"))
+        self.assertNotIn("b1x", additions)
         # Same physical region labels do not erase distinct room instances.
-        self.assertLess(additions.index("b2"), additions.index("b1x"))
+        self.assertIn("b1", additions)
+        self.assertIn("b2", additions)
 
     def test_real_map_record_only_no_similarity_or_synonym_in_qwen(self):
         model, planner, pool, base = fixture()
@@ -140,11 +141,6 @@ class BlinkRecallTests(unittest.TestCase):
         self.assertEqual(added, ["b1"])
         self.assertEqual(log["atomic_recall"]["status"], "error")
 
-    def test_budget_and_route_channel(self):
-        self.assertEqual(merge_goals(["a","b","c"],["d","b","e"],4),
-                         {"a":"atomic","d":"route","b":"atomic","e":"route"})
-        self.assertEqual(merge_goals(["a"],["b"],0), {})
-
     def test_duplicate_location_does_not_consume_extra_slot(self):
         model, planner, pool, base = fixture()
         b1 = next(o for o in pool if o["goal"] == "b1")
@@ -155,8 +151,9 @@ class BlinkRecallTests(unittest.TestCase):
         other.update(id="other", goal="other", regions=["bath2"])
         other["path"][-1][0] += .04
         accept, skipped = distinct_goals(planner, pool+[alias,other], base+[b1], [])
-        self.assertEqual(merge_goals(["alias", "other", "t"],[],2,accept=accept),
-                         {"other":"atomic", "t":"atomic"})
+        self.assertFalse(accept("alias", {}))
+        self.assertTrue(accept("other", {}))
+        self.assertTrue(accept("t", {"other":None}))
         self.assertEqual(skipped["alias"]["representative"], "b1")
 
     def test_distant_clustering_uses_graph_and_preserves_near_fine_options(self):
