@@ -70,7 +70,7 @@ def main():
             new,ranking,new_seconds=run(data,floors,cfg,row,None if args.supplement else ranker,
                                        supplement=ranker if args.supplement else None)
             if args.supplement and old is not None:
-                if ranking.get("error") or new[:len(old)]!=old:
+                if ranking.get("error") or not set(old)<=set(new):
                     raise RuntimeError(f"supplement replay failed on {eid}: {ranking}")
             first=row["decisions"][0]; chosen=next((c for c in first["candidates"] if c["id"]==first.get("selected_id")),None)
             result={"episode":eid,"instruction":row["instruction"],"historical_success_3m":row["metrics"]["sr"],

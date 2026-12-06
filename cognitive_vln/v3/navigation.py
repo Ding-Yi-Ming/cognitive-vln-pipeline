@@ -174,6 +174,22 @@ def route_step_candidates(path,p,forward,best,projection):
     return sorted(options,key=lambda x:-x[0])
 
 
+def order_supplemented_options(options, info):
+    """Display ranked moves and controls, preserving the goal-ID audit mapping."""
+    ordered = info.get("atomic_recall", {}).get("ordered_move_goals")
+    if ordered is None:
+        return options
+    order = {g: i for i, g in enumerate(ordered)}
+    # Build a fresh list so the optional supplement can safely abstain.
+    ranked = [{**o, "id": chr(65+i)} for i, o in enumerate(sorted(
+        options, key=lambda o: (o["kind"] not in {"known","local"},
+                               order.get(o["goal"], len(order)))))]
+    ids = {o["goal"]: o["id"] for o in ranked}
+    info["base_action_ids"] = [ids[g] for g in info["base_goals"]]
+    info["ordered_goals"] = [o["goal"] for o in ranked]
+    return ranked
+
+
 class Planner:
     def __init__(self,data,floors,cfg,*,policy="extended",candidate_ranker=None,candidate_supplement=None):
         if policy not in {"map_only","extended"}:
@@ -814,8 +830,9 @@ class Planner:
         for i, row in enumerate(options):
             row["id"] = chr(65+i)
         if self.candidate_supplement is not None:
-            # Never recompute or truncate the original rule selection. STOP,
-            # REPLAN and every original movement retain their original letters.
+            # Never recompute or truncate the original rule selection. Unified
+            # Blink may reorder checked moves; IDs are assigned after sorting.
+            # STOP and REPLAN always remain available.
             started = perf_counter()
             try:
                 expanded,_ = self.mapped_routes(p,forward,local,current,goals,objective_nodes,level,expand=True,**route_kwargs)
@@ -832,7 +849,7 @@ class Planner:
                         self.recalled_targets(row,recalled[row["goal"]])
                 for i,row in enumerate(added,len(options)):
                     row["id"] = chr(65+i)
-                options.extend(added)
+                options = order_supplemented_options([*options, *added], info)
                 self.candidate_ranking = {**info,"pool_prepare_seconds":pool_seconds,
                                           "selected_prepare_seconds":perf_counter()-selected_started,
                                           "seconds":perf_counter()-started}
@@ -1034,9 +1051,9 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
             log["action_index_end"]=len(motor.steps)-1
             break
         if chosen["kind"]=="replan":
-            base_count = planner.candidate_ranking["base_action_count"] if candidate_supplement is not None else len(options)
-            previous_options.update(o["goal"] for o in options[:base_count] if o["kind"] in {"known","local"})
-            supplement_previous_options.update(o["goal"] for o in options[base_count:] if o["kind"] in {"known","local"})
+            base_goals = set(planner.candidate_ranking["base_goals"]) if candidate_supplement is not None else {o["goal"] for o in options}
+            previous_options.update(o["goal"] for o in options if o["goal"] in base_goals and o["kind"] in {"known","local"})
+            supplement_previous_options.update(o["goal"] for o in options if o["goal"] not in base_goals and o["kind"] in {"known","local"})
             history["replans"]+=1
             history["movements"].append({"result":"requested_replan","nodes":[],"regions":[],"events":[],
                                          "target":"REPLAN","moved_m":0.})

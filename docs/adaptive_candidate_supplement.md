@@ -1,5 +1,7 @@
 # Additive variable-length candidate experiment
 
+**Current protocol:** see [Compact unified Blink selection (v4)](#compact-unified-blink-selection-v4) below. The preceding sections describe historical experiments and their original ordering/budget rules.
+
 The old rule options, including STOP and REPLAN, are an immutable prefix in
 each decision. The optional Blink model proposes additional checked
 routes using both path and atomic map-label retrieval. No fixed eight-point target or one-point-per-clause quota. The
@@ -15,7 +17,7 @@ prioritizes first/final then other clauses, deduplicates IDs and never fills
 with below-threshold selections. REPLAN's rule history remains independent
 of supplementary proposal history.
 
-## Blink atomic candidate recall (current)
+## Blink atomic candidate recall (historical)
 
 Blink compares each original instruction clause directly against deduplicated
 region names, mapped object names and region features in the expanded checked
@@ -144,3 +146,44 @@ summary/CSV remain checkpoints; the combined student_trajectories.jsonl is
 rebuilt at mode completion or graceful interruption rather than rewritten for
 every episode. Use a **new output directory** for this protocol and run the
 same 81 tasks on the frozen map before claiming any change in SR@3m.
+
+## Compact unified Blink selection (v4)
+
+The standard Blink path now uses **one** joint encoding batch, independent
+relative score bands for route text, room/function labels, landmarks and
+features, and one shared selection. Scores are retrieval signals, not success
+probabilities. The ordering heuristic combines within-channel ranks, actual
+mapped target trust and primary approaches, checked path distance, and the
+existing geometry/rule ordering as a prior. The same policy applies to every
+scene; it does not use scene names, task IDs, reference routes, goal coordinates,
+historical success or Qwen logits.
+
+All baseline moves and STOP/REPLAN remain executable. Normally target 12
+actions including controls, at most 4 additional moves; one extra slot (up to
+13 total) is allowed for a missing strong route winner or canonical room anchor.
+REPLAN may explore alternatives using up to 4 extra moves and the original A–P
+capacity. If the baseline itself is larger, do not truncate it. No fixed quota
+is filled with weak matches. Group distinct physical instances independently,
+suppress redundant checked routes and repeated/near-duplicate supplement nodes,
+and retain a canonical functional room alternative when warranted. Progress is
+derived from actual movements; repeated visits are demoted, not permanently
+forbidden. Route and atomic matches on the same added node retain existing
+map evidence irrespective of which source won a budget slot.
+
+Move options are ranked before assigning action letters; controls follow the
+moves. Replan bookkeeping uses goal IDs instead of assuming a baseline list
+prefix. Qwen's system prompt and scoring rule, map generation, and motor
+control are unchanged. No new score or instruction interpretation is sent to
+Qwen.
+
+For a score-log-only diagnostic replay (any frozen map with matching input
+protocol/hash):
+```bash
+python scripts/replay_compact_candidates.py --archive latest-logs.zip \
+  --map frozen/map.json --reference prior-logs.zip --output artifacts/compact-replay.json
+```
+This reconstructs checked geometry without live depth and uses logged qualified
+scores, not a fresh Blink or Qwen inference. It measures action retention and
+rank, never closed-loop SR. Validate the fixed policy on additional maps without
+adjusting it to individual benchmark tasks; run the normal E4 evaluation for
+actual success rates.

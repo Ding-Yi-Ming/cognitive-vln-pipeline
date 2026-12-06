@@ -1,7 +1,8 @@
 """Experimental additive, variable-length candidate retrieval using tiny CPU models.
 
 A score gap is a retrieval heuristic, not a calibrated probability of success.
-The primary planner always runs first and owns its candidates and action IDs.
+The primary planner always runs first and retains its candidates. Unified Blink
+may reorder movements before final action IDs are assigned.
 """
 import re
 from pathlib import Path
@@ -16,7 +17,7 @@ from .blink_recall import _records, decode_label_matches, select_unified_goals, 
 MODEL_ID = "minishlab/blink-8M-int8"
 REVISION = "77b76fc18377f652b55eced0e361fe17f72ea71d"
 FILES = ("tokenizer.json", "model.safetensors", "config.json")
-PROTOCOL = "tiny_adaptive_clause_supplement_v3_unified"
+PROTOCOL = "tiny_adaptive_clause_supplement_v4_compact"
 STATIC_MODELS = {
     "blink-8m-int8": (MODEL_ID, REVISION),
     "potion-2m": ("minishlab/potion-base-2M", "389b9f64be5aa4ae7a6bc6fe95ef20ce485ae5da"),
@@ -27,6 +28,9 @@ SUPPLEMENT_MODELS = (*STATIC_MODELS, "ettin-17m")
 # Frozen-map pilot selected .15; keep earlier values available for reproducible ablations.
 DEFAULT_GAP = .15
 ACTION_LABELS = "ABCDEFGHIJKLMNOP"
+# Includes STOP/REPLAN. Never truncate original rule candidates.
+BLINK_TARGET_ACTIONS = 12
+BLINK_MAX_ADDITIONS = 4
 
 _ACTIONS = r'walk|go|move|head|turn|veer|take|continue|follow|pass|cross|enter|exit|leave|stop|wait|stand|proceed|return|keep|step|bear'
 _BREAK = re.compile(r'[.!?;]+|(?:,\s*)?\b(?:and\s+then|then|afterwards)\b\s*|(?:,\s*)?\band\s+(?=(?:'+_ACTIONS+r')\b)|,\s*(?=(?:'+_ACTIONS+r')\b)', re.IGNORECASE)
@@ -206,27 +210,29 @@ def propose(ranker, planner, current, instruction, history, pool, baseline, prev
                     original=original, previous=previous)
             else:
                 atomic, stats, scoring_calls = [], {"labels":len(labels)}, 0
-            protected = supplement_ids(clauses,original,capacity,previous)
+            compact_capacity = max(0, min(capacity, BLINK_TARGET_ACTIONS-len(baseline),
+                                          BLINK_MAX_ADDITIONS))
+            # A requested replan may use the remaining letters for distinct
+            # alternatives; normal decisions remain compact.
+            if previous:
+                compact_capacity = min(capacity, BLINK_MAX_ADDITIONS)
             additions, coverage = select_unified_goals(planner,current,instruction,history,
-                pool,baseline,protected,atomic,capacity,previous,gap=log["gap"])
-            selected_atomic = [g for g in additions if g not in protected]
-            selected_evidence = {}
-            for row in atomic:
-                for fact in row["matched_objects"]:
-                    if fact["goal"] in selected_atomic or fact["goal"] in coverage["overflow_goals"]:
-                        matches = selected_evidence.setdefault(fact["goal"], [])
-                        if fact not in matches:
-                            matches.append(fact)
+                pool,baseline,clauses,atomic,compact_capacity,previous,gap=log["gap"],
+                reserve=int(len(baseline)<=BLINK_TARGET_ACTIONS and
+                            compact_capacity < min(capacity, BLINK_MAX_ADDITIONS)))
+            selected_atomic = [g for g in additions if coverage["sources"][g] == "atomic"]
+            route_added = [g for g in additions if coverage["sources"][g] == "route"]
             audit.update(stats, scoring_calls=scoring_calls, status="ok", clauses=[{k:v for k,v in row.items() if k!="matches"} for row in atomic],
                          eligible_goals=len(supplement_ids(atomic,original,len(pool),previous)),
-                         selected_goals=selected_atomic, selected_evidence=selected_evidence,
-                         sources={g:"route" if g in protected else "atomic" for g in additions},
-                         protected_route_goals=protected, **coverage)
+                         selected_goals=selected_atomic,
+                         protected_route_goals=route_added, # legacy metric: selected route additions
+                         compact_capacity=compact_capacity, **coverage)
         except Exception as error:
             # Preserve the old route-only behavior if joint encoding/decoding fails.
             clauses = rank_clauses(ranker,instruction,query,nodes,passages,gap=log["gap"],
                                    strategy=log["strategy"]) if capacity else []
-            additions = supplement_ids(clauses,original,capacity,previous)
+            additions = supplement_ids(clauses,original,max(0,min(capacity,BLINK_MAX_ADDITIONS,
+                            BLINK_TARGET_ACTIONS-len(baseline))),previous)
             audit.update(status="error",error=f"{type(error).__name__}: {error}",
                          eligible_goals=0,selected_goals=[],selected_evidence={},
                          protected_route_goals=additions,overflow_goals=[],duplicate_goals_skipped={})
