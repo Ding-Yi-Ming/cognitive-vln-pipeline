@@ -71,7 +71,11 @@ def gpt_visual_confirmation(obj):
     # explicitly requesting external review may enter the candidate layer,
     # but cannot bypass the existing high-value landmark gate.
     requires_external = (obj.get("vlm_annotation") or {}).get("requires_external_review", False)
-    if (not requires_external or obj.get("gpt_object_review") == "confirmed") and (
+    annotation = obj.get("vlm_annotation") or {}
+    local_only = (annotation.get("validation_protocol") == "fixed_category_visual_validation_v1"
+                  and annotation.get("review_stage") == "qwen"
+                  and obj.get("gpt_object_review") != "confirmed")
+    if not local_only and (not requires_external or obj.get("gpt_object_review") == "confirmed") and (
             isinstance(review, list) and review and all(isinstance(r,str) and r in refs for r in review)):
         return True
     # A validated instance partition already judged both category and identity.
@@ -83,10 +87,26 @@ def gpt_visual_confirmation(obj):
     return False
 
 
+def local_visual_confirmation(obj):
+    """A locally validated label is trusted by the routing policy, not a GPT verdict."""
+    ann=obj.get("vlm_annotation") or {}
+    checks=ann.get("checks") or {}
+    refs=set(ann.get("evidence_refs") or [])
+    actual=set(obj.get("evidence_refs") or obj.get("views") or [])
+    return (ann.get("validation_protocol")=="fixed_category_visual_validation_v1"
+            and ann.get("local_validation_passed") is True
+            and ann.get("review_stage")=="qwen" and ann.get("status")=="confirmed"
+            and ann.get("requires_external_review") is False
+            and ann.get("proposed_category")==obj.get("category")==ann.get("category")
+            and all(checks.get(k) is True for k in ("category_correct","mask_correct","instance_consistent"))
+            and not ann.get("issues") and not ann.get("suspect_refs")
+            and bool(refs) and refs<=actual)
+
+
 def core_risk_needs_visual_review(obj, *, sam31=False):
     """Fail closed for risky SAM landmarks, including maps without a review run."""
     return ((sam31 or str(obj.get("source","")).startswith("sam31"))
             and (obj.get("category") in SAM_CORE_RISK_OBJECTS or
                  (obj.get("category") in CORE_OBJECTS and
                   (obj.get("vlm_annotation") or {}).get("requires_external_review", False)))
-            and not gpt_visual_confirmation(obj))
+            and not gpt_visual_confirmation(obj) and not local_visual_confirmation(obj))

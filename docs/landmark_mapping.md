@@ -15,46 +15,50 @@ observed footprint, and physically feasible viewpoints/approach anchors.
    e.g. `["bed","chair","television"]`. No instance counts, boxes, coordinates,
    or descriptions. Open categories are normalized and deduplicated with the
    existing object vocabulary. The default discovery budget is 128 tokens,
-   with one bounded retry for malformed output (hard ceiling 256 tokens, even
-   for stale configs). Cache by model identity,
+   with one bounded retry for malformed output (up to 256 tokens on truncation). Cache by model identity,
    image content and prompt.
-3. Release Qwen. SAM 3.1 hybrid runs the union of the view's discovered
-   categories and existing fixed prompts, plus its automatic proposals for
-   recall. The fixed prompt order is unchanged and novel categories are added
-   deterministically so existing fixed-prompt caches remain reusable where
-   applicable. SAM supplies distinct instances, including multiple chairs;
-   a matching category is only a hint, not spatial evidence. Preserve all
-   valid metric proposals. If discovery fails, use fixed prompts + automatic
-   recall and log the failure. Record unmatched discovered categories.
-4. RGB-D back-projection and existing range checks supply measured
-   centers, surface evidence and bounds. Multi-view association must satisfy
-   existing geometry rules; conflicting discovery/SAM hints veto proposed
-   associations. Disjoint co-visible SAM image support and distinct measured
-   3D support veto mistaken fusion, including later GPT group review.
-   Legacy frozen discovery IDs retain their existing veto. A matching name alone
-   does not authorize association. Complete-link spatial safeguards remain.
-5. Freeze instances and diverse real RGB evidence; release SAM before
-   loading Qwen again. **Review all renderable fused instances**, in spatial
-   batches of four using up to two representative views per instance.
-   Review independently names the physical entity and flags wrong category,
-   mixed/duplicate identities, reflections, fragments, wrong position,
-   implausible extent, weak evidence or possible misses. Partial contours
-   are acceptable where the observed object is identifiable.
-6. External GPT reviews uncertain, inconsistent, weakly evidenced or
-   high-risk/core objects using up to five real views. The configured
-   model ID is `gpt-6.2-astra` (override
+3. Release Qwen. SAM 3.1 runs text segmentation **only for the categories
+   Qwen discovered in that view**. An empty inventory skips SAM. A failed
+   discovery is logged, not replaced with fixed-category or automatic proposals.
+   SAM supplies distinct instances, including multiple chairs; category is a
+   hint, not spatial evidence. Record unmatched discovered categories.
+4. RGB-D back-projection and observation quality checks supply measured
+   centers, surface evidence and bounds. The selected MaskClustering pipeline
+   uses measured multi-view geometry; a matching category alone is not a
+   license to merge. Distinct co-visible image/3D support also constrains later
+   GPT group review. No uniform 3m or 6m observation cutoff is introduced here.
+5. Freeze instances and real RGB evidence; release SAM before loading Qwen
+   again. Derive the proposed category deterministically from normalized
+   discovery/SAM hints (one vote per view). **Qwen validates that fixed
+   category, not a new name**: `category_correct`, `mask_correct`, and
+   `instance_consistent` each return true, false, or null (uncertain).
+   Optional `suspect_refs` identify problematic real observations. Partial
+   contours and occlusion are permitted when the coverage is correct for the
+   visible portion. All three checks must be true for a positive local verdict.
+   Use representative images and a survey of the other observations; retry
+   only missing/malformed instance responses once.
+6. External GPT reviews a candidate when Qwen returns false/null, flags a
+   suspect observation, is missing/invalid, or there is no proposed category;
+   also when geometry remains pending, there is a reflection hint, a dominant
+   unsupported surface (over 50% unique surface in one observation), too few
+   independent supporting camera positions (fewer than two), or unresolved
+   label disagreement. Core objects no longer automatically require GPT when
+   local checks pass and both reviewed/global hints have at least 80%
+   agreement, with at least three independent supporting camera positions
+   spanning 0.3m in the reviewed evidence. These are conservative review-routing
+   criteria, not distance cutoffs or calibrated confidence estimates.
+   The configured model ID is `gpt-6.2-astra` (override
    `instance_labeling.landmark_gpt_model` for a deployed API checkpoint).
-   The queue is sized by required instances, not a fixed small call quota;
-   invalid responses receive one retry. The existing mapping teacher
-   supports configured API credentials or Codex interactive response
-   directories. The model cannot alter XYZ or perform a merge/split in
-   this stage. Geometry doubts stay pending for later measured repair.
-   The existing targeted/group review further validates spatial ownership;
+   GPT receives the proposed label, Qwen checks, reasons, actual images and
+   high-resolution suspect/risky observations; it can correct semantic labels
+   and request removal of verified bad observations with measured re-fusion.
+   It cannot invent 3D coordinates. Retry only unresolved results. The separate
+   targeted/group review still checks measured spatial conflict or duplicates;
    distinct co-visible measured SAM instances cannot be consolidated by that reviewer.
-7. Keep confirmed categories in the semantic graph. Missing external review
-   leaves locally named candidates **possible**, not verified; unresolved
-   mixed/unknown instances do not enter the trusted graph. Preserve raw
-   geometry, errors, and hypotheses in the frozen manifest and pending ledger.
+7. Locally validated candidates with no escalation are eligible for the trusted
+   graph. Missing required external review leaves candidates pending; unresolved
+   mixed/unknown instances do not enter the trusted graph. Preserve raw geometry,
+   local verdicts, escalation reasons and hypotheses in audit and pending ledger.
 8. Publish `landmark_extent`: robust observed RGB-D AABB, XYZ dimensions,
    horizontal XZ bounds, and provenance. It is approximate and may omit
    occluded surfaces. Approach and visibility candidates still come from
@@ -69,7 +73,7 @@ observed footprint, and physically feasible viewpoints/approach anchors.
 | `vlm_localization_audit.jsonl` | Discovered categories without a matching SAM text proposal |
 | `sam31_range_audit.json` / `spatial-merge-audit.json` | Existing range and association evidence |
 | Frozen manifest | Unchanged measured instances, observations, image digests |
-| `instance_labels/annotation_audit.json` | All Qwen/GPT verdicts, required queue, actual reviews/errors, model and resource counters |
+| `instance_labels/annotation_audit.json` | Proposed categories, boolean checks, escalation reasons/counts, Qwen/GPT verdicts, observation repairs, actual reviews/errors, model and resource counters |
 | `instance_labels/pending_landmarks.json` | Original rows and verdicts for unresolved/rejected/missing or externally unverified items |
 
 Unmatched discovery categories and possible misses are auditable, not yet a
@@ -96,9 +100,8 @@ For final-label-only comparisons, use `--freeze-only` once (discovery still
 runs in landmark mode), then pass the printed manifest using
 `--frozen-instances` to both runs. This controls geometry and view evidence,
 but does not compare discovery recall. Use `--skip-targeted-object-review` to
-disable external GPT for the local-only ablation. Keep legacy SAM-first
-`verified` and `single_pass` strategies available in a separate copied
-config. A legacy frozen manifest lacks discovery-first association evidence.
+disable external GPT for the local-only ablation. A legacy frozen manifest without discovery-first association evidence may
+require extra external review.
 
 Compare the same ground-truth real physical instances, including a
 one-to-one instance match, category accuracy, object recall and duplicates,

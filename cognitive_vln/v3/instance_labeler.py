@@ -68,7 +68,7 @@ def settings(config):
            "arbitration_thinking": True, "arbitration_max_new_tokens": 4096,
            "require_gpt_core_review": True, "checkpoint_every": 16,
            "discovery_max_new_tokens": 128, "landmark_audit_max_new_tokens": 4096,
-           "landmark_local_response": "compact",
+           "landmark_local_response": "validate",
            "landmark_gpt_review": True, "landmark_gpt_model": "gpt-6.2-astra",
            **config.get("instance_labeling", {})}
     if cfg["model"] not in MODELS:
@@ -76,9 +76,9 @@ def settings(config):
     if cfg["strategy"] not in {"verified", "single_pass", "landmark"}:
         raise ValueError("invalid instance_labeling.strategy")
     # Historical run configs can be replayed, but letter-constrained decoding is retired.
-    if cfg["landmark_local_response"] == "choice":
-        cfg["landmark_local_response"] = "compact"
-    if cfg["landmark_local_response"] not in {"json", "compact"}:
+    if cfg["landmark_local_response"] in {"choice", "compact", "json"}:
+        cfg["landmark_local_response"] = "validate"
+    if cfg["landmark_local_response"] != "validate":
         raise ValueError("invalid instance_labeling.landmark_local_response")
     if cfg["review_model"] is not None and cfg["review_model"] not in MODELS:
         raise ValueError("invalid instance_labeling.review_model")
@@ -104,10 +104,10 @@ def annotation_settings_sha256(config):
         # The same model/config with changed visual instructions is a different
         # semantic map. Prompt text already participates in per-request caching.
         from .landmark_mapping import (DISCOVERY_PROTOCOL, DISCOVERY_PROMPT,
-                                       COMPACT_AUDIT_PROMPT, AUDIT_PROMPT, GPT_REPAIR_PROMPT)
+                                       VALIDATION_PROTOCOL, VALIDATION_PROMPT, GPT_REPAIR_PROMPT)
         payload["landmark_prompt_sha256"] = digest({
             "protocol": DISCOVERY_PROTOCOL, "discovery": DISCOVERY_PROMPT,
-            "compact_review": COMPACT_AUDIT_PROMPT, "full_review": AUDIT_PROMPT, "repair":GPT_REPAIR_PROMPT})
+            "validation_protocol": VALIDATION_PROTOCOL, "validation": VALIDATION_PROMPT, "repair":GPT_REPAIR_PROMPT})
     return digest(payload)
 
 

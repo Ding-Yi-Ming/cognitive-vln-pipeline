@@ -169,7 +169,7 @@ def experiment_config(config, capture_cfg, args):
     mapping["object_evidence"]=evidence_policy(mapping)
     c["mapping"]=mapping
     c.setdefault("instance_labeling",{}).update(strategy="landmark", review_model=None,
-        landmark_local_response="compact", landmark_gpt_review=True, require_gpt_core_review=True)
+        landmark_local_response="validate", landmark_gpt_review=True, require_gpt_core_review=True)
     if args.model:
         c["instance_labeling"]["model"]=args.model
     if args.model_python:

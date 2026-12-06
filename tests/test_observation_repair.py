@@ -9,7 +9,7 @@ from PIL import Image
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
 from cognitive_vln.sam31_detector import UNLABELED
 from cognitive_vln.v3.instance_labeler import freeze_instances,load_frozen,apply_labels
-from cognitive_vln.v3.landmark_mapping import annotate_landmarks, COMPACT_AUDIT_PROMPT, landmark_extent
+from cognitive_vln.v3.landmark_mapping import annotate_landmarks, VALIDATION_PROMPT, landmark_extent
 from cognitive_vln.v3.observation_repair import repair_plan, observation_key
 
 
@@ -19,7 +19,7 @@ def make_row():
     for i in range(8):
         pts=np.vstack([base,base+[0.,2.,0.]]) if i==0 else base
         attrs.append({"frame":f"f{i}:front","values":{
-            "category":UNLABELED,"polygon":[[.1,.1],[.8,.1],[.8,.8],[.1,.8]],
+            "category":UNLABELED,"proposal_hint":"sofa","proposal_source":"text","discovery_category":"sofa","polygon":[[.1,.1],[.8,.1],[.8,.8],[.1,.8]],
             "depth_supported_pixels":len(pts),"mask_pixels":len(pts),"center_xyz":pts.mean(0).tolist(),
             "bounds_xyz":[pts.min(0).tolist(),pts.max(0).tolist()],"camera_xyz":[i*.1,1.,1.],
             "confidence":.95,GRAPH_FIELD:encode_surface(pts,GRAPH_VOXEL_M)}})
@@ -45,11 +45,11 @@ class ObservationRepairTests(unittest.TestCase):
                 def __enter__(self):return self
                 def __exit__(self,*a):pass
                 def call(self,req):
-                    ctx=json.loads(req["prompt"][len(COMPACT_AUDIT_PROMPT)+1:])
+                    ctx=json.loads(req["prompt"][len(VALIDATION_PROMPT)+1:])
                     assert extra in ctx["s"]["allowed_refs"]
                     assert any(p["role"]=="remaining_mask_survey" for p in ctx["s"]["image_layout"])
-                    return {"text":json.dumps({"objects":{"s":{"category":"sofa","object_type":"independent_object",
-                                "issues":[],"suspect_refs":["f0:front",extra]}}})}
+                    return {"text":json.dumps({"objects":{"s":{"category_correct":True,"mask_correct":False,"instance_consistent":True,
+                                "suspect_refs":["f0:front",extra]}}})}
             class Teacher:
                 def __init__(self,*a,**kw):self.calls=0;self.cache_hits=0
                 def json_request(self,prompt,ctx,images):

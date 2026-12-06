@@ -11,11 +11,19 @@ from cognitive_vln.pipeline.object_fusion import landmark_hint_conflict
 from cognitive_vln.v3.evidence_trust import object_trust
 from cognitive_vln.v3.instance_labeler import apply_labels, freeze_instances, load_frozen, annotation_settings_sha256
 from cognitive_vln.v3.landmark_mapping import (
-    AUDIT_PROMPT, COMPACT_AUDIT_PROMPT, DISCOVERY_PROMPT, DISCOVERY_PROTOCOL, PHYSICAL_OBJECT_RULES, LANDMARK_PROTOCOL, attach_discovery, annotate_landmarks,
-    landmark_extent, prepare_discovery, prompts_for_view, validate_discovery, parse_discovery, validate_compact_batch,
+    AUDIT_PROMPT, VALIDATION_PROMPT, DISCOVERY_PROMPT, DISCOVERY_PROTOCOL, PHYSICAL_OBJECT_RULES, LANDMARK_PROTOCOL, attach_discovery, annotate_landmarks,
+    landmark_extent, prepare_discovery, prompts_for_view, validate_discovery, parse_discovery, validate_visual_batch, proposed_label_evidence, gpt_review_reasons,
 )
 from cognitive_vln.v3.large_instance_review import validate_partition, _discovery_distinct
-from test_instance_labeler import row
+from test_instance_labeler import row as raw_row
+
+def row(eid, label="chair"):
+    r=raw_row(eid)
+    r["attributes"][0]["values"].update(proposal_source="text",proposal_hint=label,discovery_category=label)
+    return r
+
+def checks(category=True, mask=True, instance=True, suspects=()):
+    return {"category_correct":category,"mask_correct":mask,"instance_consistent":instance,"suspect_refs":list(suspects)}
 
 
 def verdict(refs, category, issues=()):
@@ -32,10 +40,9 @@ class Local:
     def __enter__(self): return self
     def __exit__(self, *args): pass
     def call(self, request):
-        context = json.loads(request["prompt"][len(AUDIT_PROMPT)+1:].split("\nReturn every")[0])
+        context = json.loads(request["prompt"][len(VALIDATION_PROMPT)+1:].split("\nReturn every")[0])
         self.seen.extend(context)
-        return {"text":json.dumps({"objects":{eid:verdict(info["allowed_refs"],"chair",
-                    ["mixed_instances"] if eid=="b" else []) for eid,info in context.items()}})}
+        return {"text":json.dumps({"objects":{eid:checks(instance=eid!="b") for eid in context}})}
 
 
 class External:
@@ -84,7 +91,7 @@ class LandmarkMappingTests(unittest.TestCase):
             self.assertEqual(Discovery.calls,1)
 
     def test_physical_scene_rules_preserve_open_vocabulary_and_revision(self):
-        for prompt in (DISCOVERY_PROMPT, COMPACT_AUDIT_PROMPT, AUDIT_PROMPT):
+        for prompt in (DISCOVERY_PROMPT, AUDIT_PROMPT):
             self.assertIn(PHYSICAL_OBJECT_RULES, prompt)
         self.assertIn("depicted on it or seen only in reflections", DISCOVERY_PROMPT)
         self.assertIn("including partly visible ones", DISCOVERY_PROMPT)
@@ -162,68 +169,101 @@ class LandmarkMappingTests(unittest.TestCase):
             self.assertEqual(audit["empty_inventory_views"],0)
             self.assertEqual(audit["stats"]["discovery_token_cap"],2)
 
-    def test_compact_audit_migrates_old_configs_retries_only_failed_ids(self):
+    def test_validation_migrates_old_configs_retries_only_failed_ids(self):
         with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for eid, color in zip(("a", "b", "c"), ("white", "gray", "black")):
-                Image.new("RGB", (100, 100), color).save(root / f"{eid}.jpg")
-            manifest = freeze_instances({eid: row(eid) for eid in ("a", "b", "c")},
-                                        lambda ref: root / f"{ref.split(':')[0]}.jpg",
-                                        root, {}, identity={"scene": "test"}, metadata={})
-
-            class CompactWorker(Local):
+            root=Path(tmp)
+            for eid,color in zip(("a","b","c"),("white","gray","black")):
+                Image.new("RGB",(100,100),color).save(root/f"{eid}.jpg")
+            manifest=freeze_instances({eid:row(eid,"television") for eid in ("a","b","c")},
+                lambda ref:root/f"{ref.split(':')[0]}.jpg",root,{},identity={"scene":"test"},metadata={})
+            class Worker(Local):
                 calls=[]
-                def call(self, request):
-                    assert "review_choices" not in request
-                    assert request["max_new_tokens"] <= 288
-                    context = json.loads(request["prompt"][len(COMPACT_AUDIT_PROMPT)+1:].split("\nReturn every")[0])
-                    assert all("position" in x and x["extent"] for x in context.values())
+                def call(self,request):
+                    context=json.loads(request["prompt"][len(VALIDATION_PROMPT)+1:].split("\nReturn every")[0])
+                    assert all(x["proposed_category"]=="television" for x in context.values())
                     self.calls.append(list(context))
-                    payload = {"a":{"category":"chair","object_type":"independent_object","issues":[]},
-                               "b":{"category":None,"object_type":"component","issues":[]},
-                               "c":{"category":"one recognizable independent physical object",
-                                    "object_type":"independent_object","issues":[]}}
-                    if len(self.calls)>1:
-                        payload["c"]={"category":None,"object_type":"unclear","issues":[]}
+                    payload={"a":checks(),"b":checks(category=False),
+                             "c":{**checks(),"category":"curtain"} if len(self.calls)==1 else checks(mask=None)}
                     return {"text":json.dumps({"objects":{eid:payload[eid] for eid in context}})}
-
-            # A saved historical 'choice' config is silently migrated to compact open naming.
-            config = {"instance_labeling": {"strategy": "landmark", "landmark_local_response": "choice",
-                                            "landmark_gpt_review": False}}
-            out = root / "review"
-            audit = annotate_landmarks(manifest, out, config, worker_factory=CompactWorker)
-            self.assertEqual(audit["local_response"], "compact")
+            config={"instance_labeling":{"strategy":"landmark","landmark_local_response":"choice","landmark_gpt_review":False}}
+            audit=annotate_landmarks(manifest,root/"review",config,worker_factory=Worker)
+            self.assertEqual(audit["local_response"],"validate")
             self.assertFalse(audit["errors"])
-            self.assertEqual(CompactWorker.calls,[["a","b","c"],["c"]])
-            self.assertEqual(audit["counts"], {"confirmed": 1, "rejected": 1, "uncertain": 1})
-            self.assertEqual(audit["objects"]["a"]["category"], "chair")
+            self.assertEqual(Worker.calls,[["a","b","c"],["c"]])
+            self.assertEqual(audit["objects"]["a"]["category"],"television")
+            self.assertIsNone(audit["objects"]["b"]["category"])
             self.assertIsNone(audit["objects"]["c"]["category"])
-            replay = annotate_landmarks(manifest, out, config, worker_factory=CompactWorker)
-            self.assertEqual(replay["cache_hits"], 2)
-            self.assertEqual(replay["objects"], audit["objects"])
+            self.assertIn("qwen_validation:category_correct:false",audit["gpt_required_reasons"]["b"])
+            self.assertIn("qwen_validation:mask_correct:uncertain",audit["gpt_required_reasons"]["c"])
+            replay=annotate_landmarks(manifest,root/"review",config,worker_factory=Worker)
+            self.assertEqual(replay["cache_hits"],2)
+            self.assertEqual(replay["objects"],audit["objects"])
 
-    def test_compact_rejects_generic_labels_and_unexpected_ids(self):
-        records, errors = validate_compact_batch({"objects":{
-            "a":{"category":"one recognizable independent physical object","object_type":"independent_object","issues":[]},
-            "b":{"category":"bathrobe","object_type":"partial_object","issues":[]},
-            "fake":{"category":"chair","object_type":"independent_object","issues":[]}
-        }},{"a":["a:front"],"b":["b:front"]})
+    def test_validation_schema_never_accepts_new_category(self):
+        refs={"a":["a:front"],"b":["b:front"]}
+        proposed={"a":"television","b":"mirror"}
+        records,errors=validate_visual_batch({"objects":{"a":{**checks(),"category":"curtain"},
+            "b":checks(),"fake":checks()}},refs,proposed)
         self.assertEqual(set(records),{"b"})
-        self.assertEqual(records["b"]["category"],"bathrobe")
+        self.assertEqual(records["b"]["category"],"mirror")
         self.assertIn("a",errors)
         self.assertIn("_unexpected_ids",errors)
-
-    def test_compact_envelope_recovery_does_not_relax_records(self):
-        from cognitive_vln.v3.landmark_mapping import validate_compact_batch
-        row={"category":"sofa","object_type":"independent_object","issues":[]}
-        records,errors=validate_compact_batch({"a":row},{"a":["f:front"]})
-        self.assertEqual(records["a"]["category"],"sofa")
+        for bad in ({**checks(),"category_correct":"true"},checks(suspects=["fake:front"]),
+                    {"category_correct":True,"mask_correct":True}):
+            records,errors=validate_visual_batch({"a":bad},{"a":["a:front"]},{"a":"television"})
+            self.assertFalse(records);self.assertIn("a",errors)
+        ok,errors=validate_visual_batch({"a":checks()},{"a":["a:front"]},{"a":"television"})
+        self.assertEqual(ok["a"]["category"],"television")
         self.assertFalse(errors)
-        with self.assertRaises(ValueError):
-            validate_compact_batch({"fake":row},{"a":["f:front"]})
-        records,errors=validate_compact_batch({"a":{**row,"issues":["not_allowed"]}},{"a":["f:front"]})
-        self.assertFalse(records)
-        self.assertIn("a",errors)
+
+    def test_routing_strong_core_and_conflicting_or_weak_evidence(self):
+        from copy import deepcopy
+        from cognitive_vln.v3.instance_labeler import settings
+        from cognitive_vln.v2.landmark_tiers import core_risk_needs_visual_review, gpt_visual_confirmation
+        r=row("a","television")
+        for i in range(1,4):
+            q=deepcopy(r["attributes"][0]);q["frame"]=f"f{i}:front";q["values"]["camera_xyz"]=[.2*i,0,1]
+            r["attributes"].append(q);r["views"].append(q["frame"])
+        refs=r["views"]; cfg=settings({"instance_labeling":{"strategy":"landmark"}})
+        def check(value=checks()):
+            v,_=validate_visual_batch({"a":value},{"a":refs},{"a":"television"})
+            return v["a"]
+        v=check()
+        self.assertEqual(proposed_label_evidence(r)["independent_positions"],4)
+        self.assertEqual(gpt_review_reasons(r,v,cfg),[])
+        # Local validation is NOT a GPT review, but downstream core override is allowed.
+        annotated={"category":"television","status":"confirmed","source":"sam31_rgbd","evidence_refs":refs,
+            "review_evidence":refs,"vlm_annotation":{**v,"review_stage":"qwen","local_validation_passed":True,
+            "requires_external_review":False}}
+        self.assertFalse(core_risk_needs_visual_review(annotated))
+        self.assertFalse(gpt_visual_confirmation(annotated))
+        self.assertIn("qwen_validation:mask_correct:false",gpt_review_reasons(r,check(checks(mask=False)),cfg))
+        r["attributes"][-1]["values"].update(proposal_hint="curtain",discovery_category="curtain")
+        self.assertIn("discovery_label_conflict",gpt_review_reasons(r,v,cfg))
+        r["attributes"][-1]["values"].update(proposal_hint="television",discovery_category="television",possible_reflection_hint=True)
+        self.assertIn("reflection_hint",gpt_review_reasons(r,v,cfg))
+        for o in r["attributes"]:o["values"]["camera_xyz"]=[0,0,1]
+        self.assertIn("single_view",gpt_review_reasons(r,v,cfg))
+        self.assertIn("weak_core_evidence",gpt_review_reasons(r,v,cfg))
+
+    def test_discovery_truncated_retry_expands_only_retry(self):
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp);out=root/"run";out.mkdir();image=root/"rgb.jpg"
+            Image.new("RGB",(8,8)).save(image)
+            class Images:
+                def path(self,*a):return image
+                def __exit__(self,*a):pass
+            class Worker(Local):
+                caps=[]
+                def call(self,request):
+                    self.caps.append(request["max_new_tokens"])
+                    return {"text":'["chair",',"reached_token_cap":True} if len(self.caps)==1 else {"text":'["chair","television"]'}
+            camera={"position":[0,0,0],"rotation_xyzw":[0,0,0,1]}
+            frames={"a":{"id":"a","views":{"front":{"camera":camera}}}}
+            cfg={"mapping":{"sam31_mode":"hybrid"},"instance_labeling":{"strategy":"landmark"}}
+            _,found=prepare_discovery(cfg,frames,Images(),root,out,dense=True,depth_loader=None,worker_factory=Worker)
+            self.assertEqual(Worker.caps,[128,256])
+            self.assertEqual(found["a:front"],["chair","television"])
 
     def test_exported_map_extent_uses_actual_detection_observations(self):
         raw=row("a")

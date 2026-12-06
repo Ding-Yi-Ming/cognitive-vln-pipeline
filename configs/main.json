@@ -175,7 +175,7 @@
     "strategy": "landmark",
     "discovery_max_new_tokens": 128,
     "landmark_audit_max_new_tokens": 4096,
-    "landmark_local_response": "compact",
+    "landmark_local_response": "validate",
     "landmark_gpt_review": true,
     "landmark_gpt_model": "gpt-6.2-astra",
     "review_model": null,

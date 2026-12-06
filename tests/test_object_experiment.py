@@ -160,7 +160,7 @@ class ExperimentTests(unittest.TestCase):
         selected=exp.experiment_config(conf,conf,args)
         label=selected["instance_labeling"]
         self.assertEqual(label["strategy"],"landmark")
-        self.assertEqual(label["landmark_local_response"],"compact")
+        self.assertEqual(label["landmark_local_response"],"validate")
         self.assertIsNone(label["review_model"])
         self.assertTrue(label["landmark_gpt_review"])
         self.assertTrue(label["require_gpt_core_review"])
@@ -180,7 +180,7 @@ class ExperimentTests(unittest.TestCase):
         class LocalAudit(Discovery):
             def call(self,request):
                 context=json.loads(request["prompt"].splitlines()[-1])
-                return {"text":json.dumps({"objects":{k:{"category":"vase","object_type":"independent_object","issues":[]} for k in context}})}
+                return {"text":json.dumps({"objects":{k:{"category_correct":True,"mask_correct":None,"instance_consistent":True,"suspect_refs":[]} for k in context}})}
         class Detector:
             meta={"weights":"/test/sam3.1_multiplex.pt","imgsz":exp.IMAGE_SIZE,"directed_only":True}
         @contextmanager
