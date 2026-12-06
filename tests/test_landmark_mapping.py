@@ -12,7 +12,7 @@ from cognitive_vln.v3.evidence_trust import object_trust
 from cognitive_vln.v3.instance_labeler import apply_labels, freeze_instances, load_frozen, annotation_settings_sha256
 from cognitive_vln.v3.landmark_mapping import (
     AUDIT_PROMPT, VALIDATION_PROMPT, DISCOVERY_PROMPT, DISCOVERY_PROTOCOL, PHYSICAL_OBJECT_RULES, LANDMARK_PROTOCOL, attach_discovery, annotate_landmarks,
-    landmark_extent, prepare_discovery, prompts_for_view, validate_discovery, parse_discovery, validate_visual_batch, proposed_label_evidence, gpt_review_reasons,
+    landmark_extent, prepare_discovery, prompts_for_view, validate_discovery, parse_discovery, validate_visual_batch, proposed_label_evidence, gpt_review_reasons, compact_validation_context,
 )
 from cognitive_vln.v3.large_instance_review import validate_partition, _discovery_distinct
 from test_instance_labeler import row as raw_row
@@ -224,7 +224,11 @@ class LandmarkMappingTests(unittest.TestCase):
                     assert len(set(a_pair[1:]+b_pair[1:])) == 4
                     assert len(request["images"]) == 4
                     assert ctx["a"]["position_m"] == [.1,0,.2]
-                    assert all(set(record) == {"proposed_category","position_m","view_pairs"} for record in ctx.values())
+                    assert all(set(record) == {"proposed_category","position_m","bounds_xyz_m",
+                                               "size_xyz_m","aabb_volume_m3","view_pairs"} for record in ctx.values())
+                    assert ctx["a"]["bounds_xyz_m"] == [[0.,0.,0.],[.1,.1,.1]]
+                    assert ctx["a"]["size_xyz_m"] == [.1,.1,.1]
+                    assert ctx["a"]["aabb_volume_m3"] == .001
                     return {"text":json.dumps({"objects":{"a":checks(),
                                 "b":checks(mask=False,suspects=["shared:front"])}})}
             audit = annotate_landmarks(manifest,root/"review",
@@ -235,6 +239,23 @@ class LandmarkMappingTests(unittest.TestCase):
             self.assertEqual(audit["local_verdicts"]["a"]["suspect_refs"],[])
             self.assertEqual(audit["local_verdicts"]["b"]["suspect_refs"],["shared:front"])
             self.assertIsNone(audit["objects"]["b"]["category"])
+
+    def test_compact_validation_extent_is_coarse_observed_and_missing_is_null(self):
+        info={"position":[1.1234,2.,3.],"allowed_refs":["f:front"],
+              "image_layout":[{"role":"context","ref":"f:front","image":1},
+                              {"role":"outlined_crop","ref":"f:front","image":2}],
+              "observation_surface_evidence":{}}
+        extent={"bounds_xyz":[[1.1234,2.,3.],[1.2478,2.5,3.]],"size_xyz_m":[.1244,.5,0.]}
+        def context(e):
+            return compact_validation_context({"x":{**info,"extent":e}},
+                                               {"x":{"proposed_category":"picture"}})["x"]
+        self.assertEqual(context(extent)["bounds_xyz_m"],[[1.12,2.,3.],[1.25,2.5,3.]])
+        self.assertEqual(context(extent)["size_xyz_m"],[.12,.5,0.])
+        self.assertEqual(context(extent)["aabb_volume_m3"],0.)
+        self.assertIsNone(context(None)["bounds_xyz_m"])
+        self.assertIsNone(context(None)["size_xyz_m"])
+        self.assertIsNone(context(None)["aabb_volume_m3"])
+        self.assertEqual(context(None)["view_pairs"],[["f:front",1,2]])
 
     def test_validation_schema_never_accepts_new_category(self):
         refs={"a":["a:front"],"b":["b:front"]}

@@ -67,11 +67,15 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    visible portion. All three checks must be true for a positive local verdict.
    Use representative images and a survey of the other observations; retry
    only missing/malformed instance responses once. The local prompt includes
-   only the proposed category, rounded measured XYZ, compact per-ref image
-   indices, survey-page refs and any dominant-surface warning refs. The full
-   extent, repeated lists and numeric surface statistics remain internal or
-   available to GPT repair. No images or observations are removed by this
-   textual compression.
+   the proposed category, rounded measured XYZ, the observed coarse 3D box
+   (min/max XYZ and side lengths rounded to 0.01 m, Y vertical, and box
+   volume rounded to two significant digits), compact per-ref image indices,
+   survey-page refs and dominant-surface warning refs. Box volume is not the
+   physical solid volume; zero volume for thin surfaces is valid and missing
+   extent is null. Qwen uses these measurements as visual plausibility
+   evidence, not hard size thresholds. The detailed per-mask geometry, repeated
+   lists and surface statistics remain internal or available to GPT repair.
+   No images or observations are removed by this textual compression.
 6. External GPT reviews a candidate when Qwen returns false/null, flags a
    suspect observation, is missing/invalid, or there is no proposed category;
    also when geometry remains pending, there is a reflection hint, a dominant

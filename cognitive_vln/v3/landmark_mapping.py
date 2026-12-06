@@ -78,11 +78,18 @@ suspected problems; never perform a merge/split or modify geometry yourself.
 A suspected missing landmark must not be returned as an invented ID."""
 
 VALIDATION_PROTOCOL = "fixed_category_visual_validation_v1"
-VALIDATION_INPUT_PROTOCOL = "compact_per_instance_visual_context_v2"
+VALIDATION_INPUT_PROTOCOL = "compact_per_instance_visual_extent_v3"
 GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v2_no_single_view_gate"
 VALIDATION_PROMPT = """Validate each candidate ID separately, not the whole photograph.
 Even when several IDs share a source image or category, inspect only that ID's red outline.
 Input: proposed_category is fixed; position_m is measured XYZ for comparing nearby IDs.
+bounds_xyz_m is the approximate measured 3D box [min XYZ, max XYZ];
+size_xyz_m is its XYZ side lengths (Y vertical); aabb_volume_m3 is the
+approximate bounding-box volume, not solid object volume. Null means unavailable.
+Use this coarse observed extent with the images to check whether a candidate's
+physical size and location fit the marked object or include unrelated surfaces.
+Thin objects and partial/occluded observations can have small or zero box volume;
+do not reject them or infer hidden geometry from dimensions alone.
 Each view_pairs entry is [view_ref, context_image_number, crop_image_number].
 survey_pages/legacy_sheets entries are [image_number, view_refs]; inspect every labeled outline.
 risk_refs are geometric warnings, not proof of error. Image numbers start at 1.
@@ -520,6 +527,17 @@ def compact_validation_context(context, proposals):
             "position_m": [round(float(x), 2) for x in info["position"]],
             "view_pairs": [[ref, roles["context"], roles["outlined_crop"]] for ref, roles in pairs.items()],
         }
+        # Restore only a compact observed 3D box. The full per-mask geometry
+        # remains internal; never estimate a hidden or solid object volume.
+        extent = info.get("extent")
+        if extent is None:
+            row.update(bounds_xyz_m=None,size_xyz_m=None,aabb_volume_m3=None)
+        else:
+            bounds = np.asarray(extent["bounds_xyz"], dtype=float)
+            size = np.asarray(extent["size_xyz_m"], dtype=float)
+            row.update(bounds_xyz_m=[[round(float(x),2) for x in p] for p in bounds],
+                       size_xyz_m=[round(float(x),2) for x in size],
+                       aabb_volume_m3=float(f"{float(np.prod(size)):.2g}"))
         if surveys:
             row["survey_pages"] = surveys
         if legacy:
