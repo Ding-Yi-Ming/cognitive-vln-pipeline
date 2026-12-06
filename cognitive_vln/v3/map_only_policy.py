@@ -103,7 +103,9 @@ def query_anchors(self, instruction, *, goals=None, distances=None, current=None
         regions.update(explicit)
         for eid in m["objects"]:
             obj=self.entities[eid]
-            targets=obj.get("targets",[])
+            # Geometry-only coverage links are recall supplements: keep the
+            # historical rule candidate generator unchanged.
+            targets=[t for t in obj.get("targets",[]) if not t.get("proximity_link")]
             if not targets:
                 continue
             if obj.get("region"): regions.add(obj["region"])

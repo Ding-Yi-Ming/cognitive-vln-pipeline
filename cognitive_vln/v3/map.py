@@ -25,6 +25,7 @@ from ..v2.landmark_tiers import core_risk_needs_visual_review
 from .portal_review import bind_structural_portals
 from .object_regions import bind_object_regions
 from .approach_refine import refine_object_approaches
+from .entity_proximity import complete_entity_proximity
 
 
 def horizontal(a, b):
@@ -553,6 +554,10 @@ def rebuild_semantics(result, floors, *, retained_base_anchors=(), require_objec
     for n in nodes.values(): n["entities"]=[]
     from .landmark_mapping import landmark_extent, LANDMARK_PROTOCOL
     for eid,obj in entities.items():
+        # Regenerate our purely geometric links after the high graph is rebuilt;
+        # do not let an earlier pass treat them as observed landmark roles.
+        if any(t.get("proximity_link") for t in obj.get("targets",[])):
+            obj["targets"]=[t for t in obj["targets"] if not t.get("proximity_link")]
         if (obj.get("vlm_annotation") or {}).get("protocol") == LANDMARK_PROTOCOL:
             obj["landmark_extent"] = landmark_extent(obj)
         obj["connections"]=[]
@@ -588,6 +593,10 @@ def rebuild_semantics(result, floors, *, retained_base_anchors=(), require_objec
         if result["source"].get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL else []),
         core_landmarks=fixed, retained_base_anchors=retained_base_anchors,
         sam31_landmarks=result["source"].get("object_label_source")=="sam31_fixed")
+    # Supplement metric coverage after freezing the original high graph and
+    # route evidence. Proximity-only links never become new semantic goals.
+    result.setdefault("semantic_observation_audit", {})["entity_proximity"] = complete_entity_proximity(
+        nodes, edges, entities, regions, set(result["decision_graph"]["nodes"]))
     return result
 
 
@@ -792,6 +801,8 @@ def summarize(data):
                                                for obj in objects.values() for t in near(obj)),
             **({"approach_refinement":data["semantic_observation_audit"]["approach_refinement"]}
                if "approach_refinement" in data.get("semantic_observation_audit",{}) else {}),
+            **({"entity_proximity":data["semantic_observation_audit"]["entity_proximity"]}
+               if "entity_proximity" in data.get("semantic_observation_audit",{}) else {}),
             "regions":[{"id":k,"label":v["label"],"navigable_nodes":len(v["nodes"])} for k,v in data["semantic"]["regions"].items()],
             **({"region_groups":[{"id":k,"label":v["label"],"children":v["children"],
                                  "navigable_nodes":len(v["nodes"])} for k,v in data["semantic"]["region_groups"].items()]}

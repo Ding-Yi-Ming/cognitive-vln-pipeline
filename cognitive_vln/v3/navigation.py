@@ -30,6 +30,7 @@ from .annotation import approach_clear
 from .task_query import region_matches, matches_target, target_approaches
 from .visual_evidence import save_current, decision_visual
 from .evidence_trust import usable_object, semantic_hint, object_trust
+from .entity_proximity import complete_entity_proximity
 
 
 DEFAULT_START_SNAP_M = .94
@@ -231,12 +232,17 @@ class Planner:
         self.live_elevation=None
         self.collisions=set()
         self.blocked=set()
+        self.layered_landmarks=(policy=="map_only" and
+            data.get("source",{}).get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL)
+        # Old frozen maps receive the same additive, in-memory association
+        # repair; never rewrite the archive or change its geometry and anchors.
+        if self.layered_landmarks:
+            self.entity_proximity_audit=complete_entity_proximity(
+                self.nodes,self.edges,self.entities,self.regions,self.high)
         self.targets={}
         for eid,e in self.entities.items():
             for target in e["targets"]:
                 self.targets.setdefault(target["node"],[]).append((eid,target["kind"]))
-        self.layered_landmarks=(policy=="map_only" and
-            data.get("source",{}).get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL)
         self.local_object_activation_m=self.cfg.get("local_object_activation_m",LOCAL_OBJECT_ACTIVATION_M)
         if self.layered_landmarks and (not isfinite(self.local_object_activation_m) or
                                          self.local_object_activation_m<=0):
@@ -249,18 +255,35 @@ class Planner:
             if e["threshold"] and (self.policy!="map_only" or object_trust(e) not in {"possible","rejected"}):
                 self.adjoining.setdefault(e["threshold"],[]).append(eid)
 
-    def update_target_scope(self, distances):
+    def update_target_scope(self, distances, current=None):
         """Recompute visible approach nodes from verified travel distance each decision."""
         if not self.layered_landmarks and self.policy!="map_only":
             self.decision_targets=self.targets
             return
         self.decision_targets={}
+        self.proximity_decision_targets={}
+        self.current_region_ids=set(getattr(self,"nodes",{}).get(current,{}).get("regions",[]))
         for n,approaches in self.targets.items():
             near=not self.layered_landmarks or distances.get(n,float("inf"))<=self.local_object_activation_m
-            active=[(eid,kind) for eid,kind in approaches if
-                    usable_object(self.entities[eid],self.possible_target_ids,eid) and
-                    (kind!="candidate_landmark" or eid in self.possible_target_ids) and
-                    (near or (object_trust(self.entities[eid])!="possible" and self.entities[eid].get("decision_anchor")==n))]
+            active=[]
+            for eid,kind in approaches:
+                obj=self.entities[eid]
+                if not usable_object(obj,self.possible_target_ids,eid):
+                    continue
+                if kind=="candidate_landmark" and eid not in self.possible_target_ids:
+                    continue
+                proximity=kind=="candidate_landmark" and any(
+                    t["node"]==n and t.get("proximity_link") for t in obj["targets"])
+                same_region=obj.get("region") in self.current_region_ids
+                if proximity:
+                    # Do not change the rule planner's movement shortlist or
+                    # resolution. Expose task-related evidence on an existing
+                    # option; Blink independently recalls missing stations.
+                    if near or (same_region and n in distances):
+                        self.proximity_decision_targets.setdefault(n,[]).append((eid,kind))
+                    continue
+                if near or (object_trust(obj)!="possible" and obj.get("decision_anchor")==n):
+                    active.append((eid,kind))
             if active:
                 self.decision_targets[n]=active
         self.active_entity_ids={eid for rows in self.decision_targets.values() for eid,_ in rows}
@@ -503,7 +526,8 @@ class Planner:
                     continue
                 if not any(t.get("entity")==eid and t.get("kind")==kind for t in targets):
                     targets.append(self.map_target(eid,kind,goal))
-            elif fact["mode"]=="coarse" and obj.get("coarse_anchor")==goal:
+            elif fact["mode"]=="coarse" and (obj.get("coarse_anchor")==goal or any(
+                    t.get("proximity_link") and t.get("coarse_proxy")==goal for t in obj.get("targets",[]))):
                 hint={"object":obj["name"],"region":self.regions.get(obj.get("region"),{}).get("label","unknown"),
                       "meaning":"coarse travel waypoint toward object; not an object approach or arrival",**semantic_hint(obj)}
                 if hint not in self.coarse_object_hints.setdefault(goal,[]):
@@ -514,7 +538,8 @@ class Planner:
         roles=[role for role in row["roles"] if role!="transit" and
                (n in self.flight_connections or role not in {"lower_elevation_anchor","upper_elevation_anchor"})]
         if self.policy=="map_only":
-            targets=[self.map_target(e,k,n) for e,k in self.decision_targets.get(n,[])]
+            approaches=[*self.decision_targets.get(n,[]), *getattr(self,"proximity_decision_targets",{}).get(n,[])]
+            targets=[self.map_target(e,k,n) for e,k in approaches]
             return {"node":n,"roles":roles,
                     "regions":row["regions"],"targets":targets}
         return {"node":n,"roles":roles,
@@ -738,7 +763,7 @@ class Planner:
                     goals[n] = (distance, anchor, parents)
         if self.policy=="map_only":
             self.possible_target_ids={eid for m in map_only_policy.cached_mentions(self,instruction) for eid in m["objects"]}
-        self.update_target_scope(scope_distances)
+        self.update_target_scope(scope_distances,current)
         objective_regions, objective_nodes = (map_only_policy.query_anchors(self,instruction,goals=goals,
                                                                              distances=scope_distances,current=current,history=history)
                                               if self.policy=="map_only" else self.query_anchors())
@@ -847,6 +872,10 @@ class Planner:
                 for row in added:
                     if row["goal"] in recalled:
                         self.recalled_targets(row,recalled[row["goal"]])
+                for row in options:
+                    facts=[f for f in recalled.get(row["goal"],[]) if f.get("proximity_link")]
+                    if facts:
+                        self.recalled_targets(row,facts)
                 for i,row in enumerate(added,len(options)):
                     row["id"] = chr(65+i)
                 options = order_supplemented_options([*options, *added], info)
@@ -1105,6 +1134,7 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
     return {"navigation_policy":policy,"terminal":terminal,"stopped":stopped,"decisions":logs,"steps":motor.steps,"history":history,"gpt_calls":0,
             "start_attachment":planner.start_attachment,"live_semantics":supplement.report() if extended else {"enabled":False,"scans":[],"entities":{},"nodes":{},"frozen_map_modified":False},
              "semantic_retrieval":query_log,"task_queries":planner.task_queries,
+             "entity_proximity":getattr(planner,"entity_proximity_audit",None),
              "embedding":embedding,
             "llm":values,"execution_failures":dict(fails),"replans_after_failure":sum(fails.values()),
             "seconds":perf_counter()-started}

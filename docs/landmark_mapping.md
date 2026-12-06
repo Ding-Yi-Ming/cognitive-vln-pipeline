@@ -107,3 +107,29 @@ approach coverage, abstentions, external review rate and runtime. Report
 precision and recall separately: a higher precision on fewer objects is
 not necessarily a better map. A claimed 99% must be supported by held-out
 independent measurement, not Qwen/GPT agreement or self-reported confidence.
+
+### Same-room proximity coverage (frozen-map compatible)
+
+The final semantic-binding pass audits each non-rejected, localized entity for
+a connected, stoppable geometry node on the same floor and in its own region
+within 3.0 m horizontal distance of the object's recorded position. Existing
+near/observation/candidate targets are retained. Only when no such association
+exists, reuse the nearest valid station as a single additional
+`candidate_landmark` (`proximity_link: true`, `candidate_fallback`).
+It is not a sightline, confirmed approach, or arrival fact; current RGB must
+confirm it. Do not create a new geometry node, promote it to the decision
+graph, or change existing routes/anchors. If the geometry has no such station,
+record the entity as uncovered rather than inventing a position.
+
+The same pass runs on copy-on-write semantics at map-only planner start for
+older layered frozen maps; the archived map and its hash remain unchanged.
+The mapping audit and each evaluation episode record `entity_proximity`.
+Keep the original rule movement shortlist and resolution unchanged. A
+task-related entity can annotate an already-offered nearby station; Blink
+can additionally recall a missing station locally or an existing same-room
+coarse proxy while farther away. Semantically matched geometry-only records
+use the ordinary destination/coarse-hint schema, even when the rule planner
+already offered that node. They never contribute STOP
+or verified route-approach evidence. The 3 m radius is object-to-node spatial
+coverage, not the robot-to-node local activation distance or an official
+success criterion.

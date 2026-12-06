@@ -76,12 +76,21 @@ def _records(planner, pool):
             active = (eid, t["kind"]) in getattr(planner, "decision_targets", {}).get(node, [])
             direct = (active or not layered or checked[node]["distance_m"] <= radius or
                       trust != "possible" and obj.get("decision_anchor") == node)
-            goal = node if direct else obj.get("coarse_anchor")
+            proximity = t.get("proximity_link", False)
+            if proximity:
+                # Near the destination region, use the actual same-room
+                # station even if lexical activation missed the synonym.
+                direct = direct or obj.get("region") in getattr(planner,"current_region_ids",set())
+                proxy = t.get("coarse_proxy")
+            else:
+                proxy = obj.get("coarse_anchor")
+            goal = node if direct else proxy
             if goal not in checked or checked[goal]["kind"] != "known":
                 continue
             priority = (0 if t.get("approach_role") == "primary" else 1) if direct else 2
             add(goal, "landmark", eid, obj.get("name"), priority, trust,
-                entity=eid, kind=t["kind"], mode="destination" if direct else "coarse")
+                entity=eid, kind=t["kind"], mode="destination" if direct else "coarse",
+                **({"proximity_link": True} if proximity else {}))
     return checked, records
 
 
@@ -639,7 +648,8 @@ def select_unified_goals(planner, current, instruction, history, pool, baseline,
     evidence = defaultdict(list)
     for _, _, fs in active:
         for f in fs:
-            if (f["goal"] in selected and f.get("mode") in {"destination","coarse"} and
+            if ((f["goal"] in selected or (f.get("proximity_link") and f["goal"] in base))
+                    and f.get("mode") in {"destination","coarse"} and
                     "entity" in f and f not in evidence[f["goal"]]):
                 evidence[f["goal"]].append(f)
     return selected, {"overflow_goals": overflow,
