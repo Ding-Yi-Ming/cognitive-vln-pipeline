@@ -13,7 +13,7 @@ DEFAULT_POLICY = {
     "min_confidence": .45, "min_independent_views": 2,
     "min_label_share": .70, "min_label_margin": .20,
     "min_depth_fraction": .25, "min_depth_pixels": 5,
-    "sam31_max_range_m": 3.,
+    "sam31_max_range_m": 3., "min_mask_area_fraction": 0.,
     "view_angle_deg": 15.,
     "class_thresholds": {"mirror": .65, "curtain": .65, "thermostat": .65,
                          "bench": .60, "bathtub": .60, "aquarium": .60,
@@ -26,8 +26,11 @@ def evidence_policy(settings):
     policy = {**DEFAULT_POLICY, **overrides, "class_thresholds": {
         **DEFAULT_POLICY["class_thresholds"], **overrides.get("class_thresholds", {})}}
     radius = policy["sam31_max_range_m"]
-    if isinstance(radius, bool) or not isinstance(radius, (float, int)) or not isfinite(radius) or radius <= .15:
-        raise ValueError("object_evidence.sam31_max_range_m must be finite and greater than 0.15 m")
+    if radius is not None and (isinstance(radius, bool) or not isinstance(radius, (float, int)) or not isfinite(radius) or radius <= .15):
+        raise ValueError("object_evidence.sam31_max_range_m must be null or finite and greater than 0.15 m")
+    area = policy["min_mask_area_fraction"]
+    if isinstance(area, bool) or not isinstance(area, (int, float)) or not isfinite(area) or not 0 <= area <= 1:
+        raise ValueError("object_evidence.min_mask_area_fraction must be a finite fraction in [0, 1]")
     return policy
 
 

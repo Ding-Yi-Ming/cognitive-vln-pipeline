@@ -77,7 +77,8 @@ def similar_observation(a,b,range_m=3.):
         changed[common] = relevant[common] & (np.abs(x-y)>np.maximum(.35,.15*np.minimum(x,y)))
         if np.mean(changed[common])>.20 or local_change(changed): return False
         newly_near = np.zeros(common.shape, dtype=bool)
-        newly_near[common] = ((x <= range_m) != (y <= range_m)) & (np.abs(x-y) > .10)
+        if range_m is not None:
+            newly_near[common] = ((x <= range_m) != (y <= range_m)) & (np.abs(x-y) > .10)
         if local_change(newly_near): return False
     if rgb_a is not None and rgb_b is not None:
         changed = (np.max(np.abs(rgb_a-rgb_b),axis=-1)>.15) & relevant
@@ -87,12 +88,15 @@ def similar_observation(a,b,range_m=3.):
 
 class SemanticKeyframes:
     def __init__(self,distance=.55,angle=25.,height=.12, *, probe_every=0,max_probes=0, range_m=3., range_margin_m=.25, near_only=True):
-        if not isfinite(range_m) or range_m <= 0 or not isfinite(range_margin_m) or range_margin_m < 0:
+        if ((range_m is not None and (not isfinite(range_m) or range_m <= 0))
+                or not isfinite(range_margin_m) or range_margin_m < 0):
             raise ValueError("invalid semantic keyframe range or margin")
         if type(near_only) is not bool:
             raise ValueError("semantic keyframe near_only must be boolean")
-        self.range_m, self.range_margin_m, self.near_only = range_m, range_margin_m, near_only
-        self.policy = "rgbd_semantic_keyframes_v4_near" if near_only else "rgbd_semantic_keyframes_v3"
+        self.range_m, self.range_margin_m = range_m, range_margin_m
+        # An uncapped object policy must consider image changes at every depth.
+        self.near_only = near_only and range_m is not None
+        self.policy = "rgbd_semantic_keyframes_v4_near" if self.near_only else "rgbd_semantic_keyframes_v3"
         self.distance=distance
         self.dot=cos(radians(angle)/2.)
         self.height=height

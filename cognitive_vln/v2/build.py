@@ -7,6 +7,7 @@ from pathlib import Path
 from time import perf_counter
 
 import numpy as np
+from PIL import Image
 from scipy.spatial import cKDTree
 
 from ..io import append_jsonl, file_digest, read_json, relpath, write_json
@@ -320,7 +321,11 @@ def build(args,cfg):
                             append_jsonl(root/"excluded_detections.jsonl",
                                          {"view":f"{ident}:{view}","detections":excluded})
                         before_entities=len(semantic.entities)
-                        range_result=semantic.detect(active,f"{ident}:{view}",depth,camera,None,source="sam31_rgbd")
+                        rgb_size=None
+                        if mapping.get("object_evidence",{}).get("min_mask_area_fraction",0.):
+                            with Image.open(image) as rgb_image:
+                                rgb_size=rgb_image.size
+                        range_result=semantic.detect(active,f"{ident}:{view}",depth,camera,None,source="sam31_rgbd",rgb_size=rgb_size)
                         if range_result["rejected"]:
                             append_jsonl(root/"sam31_range_rejections.jsonl",
                                          {"view":f"{ident}:{view}","detections":range_result["rejected"]})
@@ -358,7 +363,7 @@ def build(args,cfg):
                          "dense_pose" if dense else keyframes.policy}
         if not args.no_detector and keyframes is not None:
             sampling_report.update(redundant_candidates=keyframes.redundant_candidates,
-                                   range_m=keyframes.range_m,range_margin_m=keyframes.range_margin_m,
+                                   range_m=keyframes.range_m,range_margin_m=keyframes.range_margin_m,near_only=keyframes.near_only,
                                    probe_every=keyframes.probe_every,max_probes=keyframes.max_probes,
                                    probe_views=sampling["probe_views"],
                                    probe_accepted_proposals=sampling["probe_accepted_proposals"],

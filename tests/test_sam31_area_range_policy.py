@@ -1,0 +1,126 @@
+"""Production RGB-mask area admission and uncapped metric localization."""
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from cognitive_vln.io import read_json
+from cognitive_vln.pipeline.world import World, rgb_mask_area
+from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, decode_surface
+from cognitive_vln.v3.semantic_keyframes import SemanticKeyframes
+
+CAM = {"position": [0., 1.25, 0.], "rotation_xyzw": [0., 0., 0., 1.],
+       "cx": 49.5, "cy": 49.5, "fx": 50., "fy": 50.}
+CENTER = [[.4, .4], [.6, .4], [.6, .6], [.4, .6]]
+RGB_SIZE = (648, 648)
+
+
+def world(**overrides):
+    mapping = read_json(Path("configs/main.json"))["mapping"]
+    mapping["object_evidence"].update(overrides)
+    return World("test", mapping, {"radius_m": .1, "depth_max_m": 10.})
+
+
+def item(category="sofa", polygon=CENTER, **fields):
+    return {"category": category, "confidence": .92, "polygon": polygon, **fields}
+
+
+def detect(w, depth, *items, frame="f0", rgb_size=RGB_SIZE, **kw):
+    if np.isscalar(depth):
+        depth = np.full((100, 100), depth, dtype=float)
+    return w.detect({"detections": list(items) or [item()]}, frame, depth, CAM, None,
+                    rgb_size=rgb_size, **kw)
+
+
+class AreaRangePolicy(unittest.TestCase):
+    def test_formal_default_uncapped_and_area_filtered(self):
+        w = world()
+        p = w.object_policy
+        self.assertIsNone(p["sam31_max_range_m"])
+        self.assertEqual(p["min_mask_area_fraction"], .003)
+        self.assertEqual(detect(w, 5.)["accepted_categories"], ["sofa"])
+        obs = next(iter(w.entities.values()))["attributes"][0]["values"]
+        self.assertGreater(obs["median_range_m"], 3.)
+        self.assertFalse(obs["distance_limit_applied"])
+        self.assertTrue(decode_surface(obs[GRAPH_FIELD]))
+        self.assertAlmostEqual(obs["mask_rgb_area_fraction"],
+                               rgb_mask_area(CENTER, RGB_SIZE)[1])
+        self.assertIsNone(w.sam31_range_report()["max_range_m"])
+        self.assertFalse(w.sam31_range_report()["distance_limit_applied"])
+        self.assertNotIn("median_near_range_m", obs)
+
+    def test_0_3_percent_hard_boundary_rgb_not_depth_or_box(self):
+        # 30 x 10 foreground RGB pixels on 100 x 100 = 3%, use a 1000x100
+        # image to get exactly 0.3%; no rounding on the fraction.
+        size = (1000, 100)
+        below = [[100/999, 20/99], [128/999, 20/99], [128/999, 29/99], [100/999, 29/99]]
+        equal = [[100/999, 20/99], [129/999, 20/99], [129/999, 29/99], [100/999, 29/99]]
+        self.assertEqual(rgb_mask_area(below, size)[0], 290)
+        self.assertEqual(rgb_mask_area(equal, size)[0], 300)
+        w = world(min_depth_pixels=3, min_depth_fraction=.25)
+        result = detect(w, 2., item("small", below), item("sofa", equal), rgb_size=size)
+        self.assertEqual(result["accepted_categories"], ["sofa"])
+        self.assertEqual(result["rejected"][0]["reason"], "mask_area_below_threshold")
+        self.assertEqual(result["rejected"][0]["mask_rgb_area_fraction"], .0029)
+        # A thin L contour has a large bounding box but small foreground area.
+        thin_l = [[0,0], [.5,0], [.5,.001], [.001,.001], [.001,.5], [0,.5]]
+        self.assertLess(rgb_mask_area(thin_l, (1000,1000))[1], .003)
+
+    def test_far_small_rejected_near_small_also_rejected(self):
+        tiny = [[.49,.49],[.51,.49],[.51,.51],[.49,.51]]
+        for z in (1., 5.):
+            w = world()
+            result = detect(w,z,item("switch",tiny))
+            self.assertEqual(result["rejected"][0]["reason"], "mask_area_below_threshold")
+            self.assertFalse(w.entities)
+
+    def test_sensor_validity_minimum_support_and_reflections_preserved(self):
+        w = world()
+        for val in (0., float("nan"), float("inf"), 10.):
+            self.assertEqual(detect(w,val)["rejected"][0]["reason"], "no_valid_depth")
+        depth = np.zeros((100,100))
+        depth[49:51,49:51] = 5.
+        self.assertEqual(detect(w,depth)["rejected"][0]["reason"], "insufficient_depth_support")
+        result = detect(w,5.,item("mirror"),item("sofa"))
+        self.assertEqual(result["accepted_categories"], ["mirror", "sofa"])
+        obs = next(e for e in w.entities.values() if e["category"]=="sofa")["attributes"][0]["values"]
+        self.assertTrue(obs["possible_reflection"])
+
+    def test_cross_3m_surface_not_artificially_truncated(self):
+        w = world()
+        depth = np.full((100,100), 3.15)
+        depth[40:60,40:49] = 2.8
+        self.assertEqual(detect(w,depth)["accepted_categories"], ["sofa"])
+        v = next(iter(w.entities.values()))["attributes"][0]["values"]
+        self.assertLess(v["bounds_xyz"][0][2], -3.0)
+        self.assertGreater(v["bounds_xyz"][1][2], -3.0)
+
+    def test_legacy_explicit_distance_cap_and_live_hints(self):
+        w = world(sam31_max_range_m=3.,min_mask_area_fraction=0.)
+        self.assertEqual(detect(w,5.)["rejected"][0]["reason"], "out_of_range")
+        w = world()
+        self.assertEqual(detect(w,0.,near_range_only=False,rgb_size=None)["accepted_categories"], ["sofa"])
+        self.assertIsNone(next(iter(w.entities.values()))["position"])
+
+    def test_full_view_keyframes_and_invalid_settings(self):
+        mapping = read_json(Path("configs/main.json"))["mapping"]
+        sampler = SemanticKeyframes.from_mapping(mapping)
+        self.assertFalse(sampler.near_only)
+        self.assertIsNone(sampler.range_m)
+        d = np.full((256,256), 5.)
+        rgb = np.zeros((32,32,3))
+        self.assertTrue(sampler.keep(CAM,d,rgb))
+        changed = rgb.copy()
+        changed[4:6,4:6] = 1.
+        self.assertTrue(sampler.keep(CAM,d,changed))
+        # Even an inherited near_only=true cannot revive the removed cutoff.
+        self.assertFalse(SemanticKeyframes.from_mapping({"object_evidence":{"sam31_max_range_m":None}}).near_only)
+        for value in (-.1,1.1,True,float("nan"),"0.3"):
+            with self.assertRaises(ValueError):
+                world(min_mask_area_fraction=value)
+        with self.assertRaises(ValueError):
+            detect(world(),2.,rgb_size=None)
+
+
+if __name__ == "__main__":
+    unittest.main()

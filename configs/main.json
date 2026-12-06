@@ -38,7 +38,8 @@
     "detector_imgsz": 1008,
     "semantic_keyframes": {
       "probe_every": 12,
-      "max_probes": 64
+      "max_probes": 64,
+      "near_only": false
     },
     "object_evidence": {
       "min_confidence": 0.45,
@@ -47,7 +48,8 @@
       "min_label_margin": 0.2,
       "min_depth_fraction": 0.25,
       "min_depth_pixels": 5,
-      "sam31_max_range_m": 3.0,
+      "sam31_max_range_m": null,
+      "min_mask_area_fraction": 0.003,
       "view_angle_deg": 15,
       "class_thresholds": {
         "mirror": 0.65, "curtain": 0.65, "thermostat": 0.65,

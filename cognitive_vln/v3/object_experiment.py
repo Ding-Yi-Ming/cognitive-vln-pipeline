@@ -318,8 +318,12 @@ def geometry_arm(name, output, cc, conf, shared, views, quality):
     admissions={};started=perf_counter()
     for ref,row in shared["rows"].items():
         depth,cam=views[ref]
+        rgb_size=None
+        if world.object_policy["min_mask_area_fraction"]:
+            with Image.open(shared["images"][ref]) as rgb_image:
+                rgb_size=rgb_image.size
         admissions[ref]=world.detect(row["response"],ref,depth,cam,None,
-               depth_support=None if name=="baseline" else quality)
+               depth_support=None if name=="baseline" else quality,rgb_size=rgb_size)
     raw_seconds=perf_counter()-started
     raw=deepcopy(world.entities)
     write_json(output/"raw-instances.json",raw)

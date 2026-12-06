@@ -5,6 +5,7 @@ from json import dumps
 from contextlib import ExitStack
 from pathlib import Path
 from time import perf_counter
+from PIL import Image
 
 from ..io import append_jsonl, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
@@ -385,7 +386,11 @@ def main(argv=None):
                         if depth is None:
                             depth = load_depth(relpath(capture, record["depth"]))
                         before_entities=len(world.entities)
-                        range_result = world.detect(active, ref, depth, record["camera"], None)
+                        rgb_size=None
+                        if mapping.get("object_evidence",{}).get("min_mask_area_fraction",0.):
+                            with Image.open(image) as rgb_image:
+                                rgb_size=rgb_image.size
+                        range_result = world.detect(active, ref, depth, record["camera"], None, rgb_size=rgb_size)
                         new_entities=len(world.entities)-before_entities
                         accepted=range_result["accepted_categories"]
                         if reason=="coverage_probe":

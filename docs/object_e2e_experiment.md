@@ -30,7 +30,7 @@ Qwen 与 SAM 串行加载，避免显存冲突；同一 OUT 重新执行可复�
 ## 三条核心实验臂
 | 名称 | 深度 | 融合 | 复核 |
 |---|---|---|---|
-| baseline | 当前 3m + 全局中值 | 当前 MaskClustering | Qwen + GPT + 有实测证据的组级复核 |
+| baseline | 配置中的距离/面积规则 + 全局中值（旧实验为 3m、面积不过滤） | 当前 MaskClustering | Qwen + GPT + 有实测证据的组级复核 |
 | quality | 传感器有效深度 + 投影采样质量 + 局部三维连通去噪 | 当前 MaskClustering | 同上 |
 | scene | quality 同样的输入 | 独立 RGB-D 场景表面 + 共视投影 + MaskClustering + 疑似欠分割保留/恢复 | 同上 |
 

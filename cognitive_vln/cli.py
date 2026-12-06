@@ -12,6 +12,7 @@ from .sam31_detector import CHECKPOINT, IMAGE_SIZE, checkpoint, segmentation_mod
 from .v2.range_observations import EVIDENCE_PROTOCOL
 from .v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL
 from .v3 import evaluate, map as review, region_refine, replay_objects, instance_labeler
+from .v3.semantic_keyframes import SemanticKeyframes
 
 CONFIG = "configs/main.json"
 
@@ -82,8 +83,9 @@ def map_scene(argv):
                             and source.get("sam31_spatial_merge") is not None)
             expanded=cfg["mapping"].get("detector_expand_observed_cues", False)
             label_source=("sam31_fixed" if not args.no_detector and (independent or not expanded) else "mixed_visual")
+            keyframes = SemanticKeyframes.from_mapping(mapping) if not (args.no_detector or args.sam31_all_views) else None
             sampling_policy=("disabled" if args.no_detector else
-                             "dense_pose" if args.sam31_all_views else "rgbd_semantic_keyframes_v3")
+                             "dense_pose" if args.sam31_all_views else keyframes.policy)
             label_cfg = {**cfg, "instance_labeling": {**cfg.get("instance_labeling", {}),
                          **({"model": args.label_model} if args.label_model else {})}}
             return (source.get("object_vocabulary_protocol")==OBJECT_PROTOCOL
@@ -100,9 +102,9 @@ def map_scene(argv):
                     and source.get("mapping_evidence_protocol")==EVIDENCE_PROTOCOL
                     and source.get("elevation_connector_protocol")==ELEVATION_CONNECTOR_PROTOCOL
                     and source.get("semantic_sampling",{}).get("policy",sampling_policy)==sampling_policy
-                    and (sampling_policy!="rgbd_semantic_keyframes_v3" or all(
-                        source.get("semantic_sampling",{}).get(k)==cfg["mapping"].get("semantic_keyframes",{}).get(k,default)
-                        for k,default in (("probe_every",12),("max_probes",64))))
+                    and (keyframes is None or all(
+                        source.get("semantic_sampling",{}).get(k)==getattr(keyframes,k)
+                        for k in ("probe_every","max_probes","range_m","range_margin_m","near_only")))
                     and source.get("frames_sha256")==file_digest(capture/"frames.json")
                     and source.get("teacher_trace_sha256")==file_digest(capture/"teacher_trajectories.jsonl"))
         if (geometry/"map.json").exists() and not compatible(geometry/"map.json"):

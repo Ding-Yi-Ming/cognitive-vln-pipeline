@@ -79,7 +79,8 @@ class DetectorResolution(unittest.TestCase):
             old["mapping"]["detector_rgb_resolution"] = 224
             old["mapping"]["detector_imgsz"] = 480
             old["mapping"]["cell_m"] = .17
-            old["mapping"]["semantic_keyframes"] = {"probe_every":0,"max_probes":0}
+            old["mapping"]["semantic_keyframes"] = {"probe_every":0,"max_probes":0,"near_only":True}
+            old["mapping"]["object_evidence"] = {"sam31_max_range_m":3.,"min_mask_area_fraction":0.}
             old["targeted_object_review"] = {"max_calls":4,"batch_size":12}
             old["review"]["max_visual_review_views"]=24
             write_json(capture/"config.json", old)
@@ -89,7 +90,9 @@ class DetectorResolution(unittest.TestCase):
             self.assertEqual(effective["mapping"]["detector_rgb_resolution"], 648)
             self.assertEqual(effective["mapping"]["detector_imgsz"], IMAGE_SIZE)
             self.assertEqual(effective["mapping"]["cell_m"], .17)
-            self.assertEqual(effective["mapping"]["semantic_keyframes"], {"probe_every":12,"max_probes":64})
+            self.assertEqual(effective["mapping"]["semantic_keyframes"], {"probe_every":12,"max_probes":64,"near_only":False})
+            self.assertIsNone(effective["mapping"]["object_evidence"]["sam31_max_range_m"])
+            self.assertEqual(effective["mapping"]["object_evidence"]["min_mask_area_fraction"],.003)
             self.assertEqual(effective["targeted_object_review"]["max_calls"], 12)
             self.assertEqual(effective["targeted_object_review"]["crop_resolution"], 512)
             self.assertEqual(effective["review"], self.cfg["review"])
