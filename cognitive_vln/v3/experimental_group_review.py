@@ -1,0 +1,118 @@
+"""A final visual identity review with measured association gates.
+
+Reuses large_instance_review's actual marked original views, partition validator
+and GPT interface. AABB proximity may schedule production reviews; in this
+experiment it cannot authorize a pair, and transitive chains are disallowed.
+"""
+from copy import deepcopy
+
+from ..pipeline.surface_voxels import GRAPH_FIELD, decode_surface, strong_surface_match, voxel_centers, GRAPH_VOXEL_M
+from ..v2.object_vocabulary import object_category_relation
+from .large_instance_review import run_large_instance_review
+import numpy as np
+
+
+def surface(row):
+    return set().union(*(decode_surface(o["values"].get(GRAPH_FIELD,""))
+               for o in row["attributes"] if not o["values"].get("possible_reflection")
+               and not o["values"].get("possible_reflection_hint")))
+
+
+def pair_gate_factory(rows, raw):
+    pts={k:surface(r) for k,r in rows.items()}
+    observations=[]
+    for r in raw.values():
+        for o in r["attributes"]:
+            v=o["values"]
+            if v.get("possible_reflection") or v.get("possible_reflection_hint"):
+                continue
+            mask=decode_surface(v.get(GRAPH_FIELD,""))
+            hint=v.get("discovery_category") or v.get("proposal_hint")
+            if mask and hint:
+                observations.append((o["frame"],mask,hint))
+    def gate(a,b):
+        pa,pb=pts[a],pts[b]
+        if not pa or not pb:
+            return None
+        if len(set(rows[a]["views"])|set(rows[b]["views"]))<2:
+            return None
+        if strong_surface_match(pa,pb):
+            return {"kind":"bilateral_measured_surface_overlap","shared_voxels":len(pa&pb)}
+        # Different local visible pieces may have no literal overlap. A whole
+        # observed SAM mask can connect them, but require TWO distinct acquired
+        # views and substantial support on both, not a single composite mask.
+        witnesses=set()
+        for ref,mask,hint in observations:
+            if (not object_category_relation(rows[a]["category"],hint)
+                    or not object_category_relation(rows[b]["category"],hint)):
+                continue
+            na,nb=len(pa&mask),len(pb&mask)
+            if na>=min(12,len(pa)) and nb>=min(12,len(pb)) and na/len(pa)>=.30 and nb/len(pb)>=.30:
+                witnesses.add(ref)
+        if len(witnesses)>=2:
+            return {"kind":"repeated_whole_mask_witness","witness_refs":sorted(witnesses)}
+        return None
+    return gate
+
+
+def review_groups(frozen, raw, audit, capture, config, dest, images, scene):
+    """Return measured rows, including a pending list, never invent geometry."""
+    es={};working={};verdicts=deepcopy(audit["objects"])
+    originals=frozen["instances"]
+    for eid,row in originals.items():
+        final=verdicts.get(eid,{})
+        if final.get("status")=="rejected":
+            continue
+        physical=(audit.get("gpt_verdicts",{}).get(eid) or
+                  audit.get("local_verdicts",{}).get(eid) or final)
+        if physical.get("status")!="confirmed" or not physical.get("category"):
+            continue
+        cat=physical["category"]
+        status="confirmed" if final.get("status")=="confirmed" and not final.get("requires_external_review") else "uncertain"
+        candidate=deepcopy(row)
+        candidate["category"]=cat
+        candidate["status"]=status
+        candidate["vlm_annotation"]={**physical,"candidate_categories":[cat]}
+        # Use measured views only; adapt existing map-level review schema
+        # without importing the old map, topology, or prior object labels.
+        working[eid]=candidate
+        detections=deepcopy(row["attributes"])
+        for obs in detections:
+            obs["values"].update(category=cat,category_source="inherited_instance_vlm")
+        es[eid]={**candidate,"name":cat,"source":"sam31_experiment","detections":detections,
+                 "views":[{"frame":ref} for ref in row["views"]],"targets":[]}
+    data={"source":{"scene":scene},"semantic":{"entities":es,"regions":{}}}
+    cfg=deepcopy(config)
+    cfg.setdefault("review",{})["model"]=cfg["instance_labeling"].get("landmark_gpt_model","gpt-6.2-astra")
+    cfg.setdefault("large_instance_review",{})["max_calls"]=max(6,len(es))
+    gate=pair_gate_factory(working,raw)
+    group_audit=run_large_instance_review(data,capture,cfg,dest,lambda ref:(images[ref],"original_rgbd"),
+                 max_calls=max(6,len(es)),ensure_core=True,pair_gate=gate)
+    final={}
+    for eid,row in es.items():
+        # A group-level keep cannot clear a known geometry quarantine. Only
+        # a measured, validated merge can recover it; all rejected/pending
+        # evidence is still present in frozen/annotation/group audits.
+        merged=row.get("gpt_instance_review")=="merged"
+        if (row.get("status")!="confirmed" or row.get("requires_instance_review")
+                or (row.get("experimental_geometry_pending") and not merged)):
+            continue
+        row["attributes"]=row["detections"]
+        row["views"]=[v["frame"] for v in row["views"]]
+        if merged:
+            row.pop("experimental_geometry_pending",None)
+            cells=surface(row)
+            if cells:
+                xyz=voxel_centers(cells,GRAPH_VOXEL_M)
+                # Keep a true observed surface point nearest the robust extent center.
+                center=np.quantile(xyz,[.05,.95],axis=0).mean(axis=0)
+                row["position"]=xyz[np.argmin(np.linalg.norm(xyz-center,axis=1))].tolist()
+            verdicts[eid]={"status":"confirmed","category":row["category"],"review_stage":"gpt_group",
+                           "requires_external_review":False,"evidence_refs":row["evidence_refs"]}
+        elif row.get("gpt_instance_review")=="kept":
+            verdicts[eid]={"status":"confirmed","category":row["category"],"review_stage":"gpt_group",
+                           "requires_external_review":False,"evidence_refs":row["evidence_refs"]}
+        if verdicts.get(eid,{}).get("requires_external_review"):
+            continue
+        final[eid]=row
+    return final,verdicts,group_audit

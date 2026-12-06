@@ -113,7 +113,7 @@ def _discovery_distinct(a, b):
     return False
 
 
-def candidate_groups(data):
+def candidate_groups(data, *, pair_gate=None):
     """Loose spatial candidates; identity decisions remain separate.
 
     Known different floors cannot join. Room membership is context, not a
@@ -151,7 +151,10 @@ def candidate_groups(data):
         gap=np.maximum(np.maximum(aa[0]-bb[1],bb[0]-aa[1]),0.)
         horizontal=float(np.linalg.norm(gap[[0,2]]))
         limit=1.0 if {ca,cb} & {"sofa","bed"} else .60 if ca==cb=="lamp" else .45
-        if gap[1] > .15 or horizontal > limit:
+        measured_gate = pair_gate(a,b) if pair_gate is not None else None
+        if pair_gate is not None and not measured_gate:
+            continue
+        if pair_gate is None and (gap[1] > .15 or horizontal > limit):
             continue
         if ca != cb and not any({ca,cb} <= f for f in FAMILIES):
             # Cross-family conflicts require both a shared candidate and
@@ -163,7 +166,7 @@ def candidate_groups(data):
             if n < 12 or small < .65 or large < .25:
                 continue
         # If neither member has a large label this is an ordinary object task.
-        edges.append((a,b,round(horizontal,3),round(float(gap[1]),3)))
+        edges.append((a,b,round(horizontal,3),round(float(gap[1]),3),measured_gate))
         parent[root(b)]=root(a)
     parts=defaultdict(list)
     for k in ids:
@@ -173,8 +176,9 @@ def candidate_groups(data):
         if len(members)<2:
             continue
         subset=set(members)
-        links=[{"a":a,"b":b,"gap_xz_m":x,"gap_y_m":y}
-               for a,b,x,y in edges if a in subset and b in subset]
+        links=[{"a":a,"b":b,"gap_xz_m":x,"gap_y_m":y,
+                **({"measured_gate":gate} if gate else {})}
+               for a,b,x,y,gate in edges if a in subset and b in subset]
         groups.append({"members":members,"edges":links,"floors":{k:regions.get(es[k].get("region"),{}).get("floor") for k in members}})
     def priority(g):
         cats={es[k]["category"] for k in g["members"]}
@@ -321,6 +325,9 @@ def validate_partition(response, presented):
                     raise ValueError("merge joins distinct co-visible measured instances")
                 if len({members[k].get("floor") for k in ids if members[k].get("floor") is not None})>1:
                     raise ValueError("merge crosses known floors")
+                if context.get("require_all_pair_links") and any(
+                        frozenset(pair) not in links for pair in combinations(ids,2)):
+                    raise ValueError("experimental merge lacks measured support for every pair")
                 if len({r for rr in refs.values() for r in rr})<2:
                     raise ValueError("merge requires multiple observed views")
                 reachable={ids[0]}
@@ -405,9 +412,9 @@ def apply_partition(data, partitions, policy, audit):
 from ..performance import timed
 
 @timed("large_instance_review")
-def run_large_instance_review(data,capture,config,dest,image_for,*,max_calls,apply_updates=True,ensure_core=False):
+def run_large_instance_review(data,capture,config,dest,image_for,*,max_calls,apply_updates=True,ensure_core=False,pair_gate=None):
     dest=Path(dest);dest.mkdir(parents=True,exist_ok=True);cfg=settings(config)
-    groups=candidate_groups(data)
+    groups=candidate_groups(data,pair_gate=pair_gate)
     if apply_updates: mark_pending(data,groups)
     es=data["semantic"]["entities"]
     base=min(max_calls,cfg["max_calls"])
@@ -453,6 +460,29 @@ def run_large_instance_review(data,capture,config,dest,image_for,*,max_calls,app
             context,images,error=_render(gid,g,es,image_for,dest,cfg)
             if error:
                 audit["deferred"][gid]=error;continue
+            if pair_gate is not None:
+                context["require_all_pair_links"]=True
+                # These original photos show the measured bridge views. The
+                # group members' own marked views remain the valid citations.
+                witness_refs=sorted({r for e in context["edges"] for r in
+                       e.get("measured_gate",{}).get("witness_refs",[])})
+                for ref in witness_refs:
+                    if ref in context["image_refs"] or len(images)>=cfg["max_views_per_group"]:
+                        continue
+                    try:
+                        path,source=image_for(ref)
+                        with Image.open(path) as im:
+                            im=im.convert("RGB")
+                        im.thumbnail((cfg["image_resolution"],cfg["image_resolution"]))
+                        canvas=Image.new("RGB",(im.width,im.height+22),"black")
+                        canvas.paste(im,(0,22))
+                        ImageDraw.Draw(canvas).text((5,5),f"{gid} | {ref} | measured bridge context",fill="white")
+                        dst=dest/f"{gid}-bridge-{len(images):02d}.jpg"
+                        canvas.save(dst,quality=92)
+                        images.append(dst)
+                        context["image_refs"].append(ref)
+                    except (OSError,KeyError,ValueError):
+                        continue
             presented[gid]=context;files.extend(images)
         if not presented:break
         presented_groups.update(presented)

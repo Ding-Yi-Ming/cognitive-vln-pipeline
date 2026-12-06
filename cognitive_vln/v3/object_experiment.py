@@ -1,0 +1,463 @@
+"""Small end-to-end offline object experiment on original mapping observations.
+
+No navigation or held-out poses, no old predictions, no GT at inference.
+One new discovery/SAM pass, then independent geometry/review arms.
+"""
+import argparse
+from collections import Counter
+from copy import deepcopy
+from dataclasses import asdict
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+from ..io import digest, file_digest, read_json, relpath, write_json
+from ..habitat import camera_points
+from ..pipeline.cli import locked
+from ..pipeline.world import World
+from ..pipeline.experimental_rgbd import DepthQuality, SceneEvidence
+from ..pipeline.mask_graph_fusion import consolidate_mask_graph
+from ..sam31_detector import IMAGE_SIZE, open_detector, cached_sam_detection
+from ..v2.build import load_depth
+from ..v2.detector_images import DetectorImages
+from ..v2.object_vocabulary import detector_request, sam31_mapping_detections, prompt_vocabulary
+from .semantic_keyframes import pose_signature
+from .landmark_mapping import prepare_discovery, prompts_for_view, attach_discovery, landmark_extent
+from .instance_labeler import freeze_instances, annotate, apply_labels, MODELS, settings
+from .object_experiment_export import export_instances, write_ply
+from ..pipeline.surface_voxels import voxel_centers, GRAPH_VOXEL_M
+
+PROTOCOL = "object_e2e_experiment_v1"
+VARIANTS = ("baseline", "quality", "scene")
+
+
+def eligible_views(frames, mapping_ids):
+    refs, seen = {}, set()
+    for fid, frame in sorted(frames.items()):
+        if str(frame["episode_id"]) not in mapping_ids or frame.get("geometry_reused_from"):
+            continue
+        for view, rec in sorted(frame["views"].items()):
+            signature=pose_signature(rec["camera"])
+            if signature in seen:
+                continue
+            seen.add(signature)
+            refs[f"{fid}:{view}"]=rec
+    return refs
+
+
+def select_views(views, count, *, centers=(), zones=2, radius=2.5):
+    """Choose local overlapping pose neighborhoods, independent of all labels.
+
+    The radius is for selecting a compact test dataset, NOT filtering depth.
+    Explicit refs are preferred when a human has selected known hard objects.
+    """
+    ids=sorted(views)
+    if not ids or count<1 or zones<1 or radius<=0:
+        raise ValueError("need eligible views and positive subset parameters")
+    if len(ids)<=count and not centers:
+        return ids
+    xyz=np.asarray([views[r]["camera"]["position"] for r in ids])
+    # Rotation sign does not matter. Camera forward is -Z in Habitat.
+    direction=np.asarray([camera_points(np.array([views[r]["camera"]["cx"]]),
+                np.array([views[r]["camera"]["cy"]]),np.array([1.]),views[r]["camera"])[0]-xyz[i]
+                for i,r in enumerate(ids)])
+    focused=bool(centers)
+    centers=[np.asarray(p,float) for p in centers]
+    if not centers:
+        # Deterministically choose dense local neighborhoods; different
+        # neighborhoods must have different centers. Avoid O(N^2) storage.
+        from scipy.spatial import cKDTree
+        tree=cKDTree(xyz)
+        density=tree.query_ball_point(xyz,radius,return_length=True)
+        for i in sorted(range(len(ids)),key=lambda j:(-density[j],ids[j])):
+            if all(np.linalg.norm(xyz[i]-p)>radius for p in centers):
+                centers.append(xyz[i])
+                if len(centers)>=zones:
+                    break
+    chosen=[]
+    for j,center in enumerate(centers):
+        remaining=count-len(chosen)
+        if remaining<=0:
+            break
+        budget=max(1, int(np.ceil(remaining/(len(centers)-j))))
+        dist=np.linalg.norm(xyz-center,axis=1)
+        candidates=[i for i in range(len(ids)) if dist[i]<=radius and i not in chosen]
+        if focused:
+            # Explicit target coordinates select cameras facing that target
+            # within their horizontal/vertical frustum, not just nearby rooms.
+            facing=[]
+            for i in candidates:
+                cam=views[ids[i]]["camera"]
+                q=np.asarray(cam["rotation_xyzw"],float)
+                local=center-xyz[i];axis=-q[:3]
+                local=local+2*np.cross(axis,np.cross(axis,local)+q[3]*local)
+                z=-local[2]
+                if z>0 and abs(local[0])*cam["fx"]<=z*cam["width"]/2 and abs(local[1])*cam["fy"]<=z*cam["height"]/2:
+                    facing.append(i)
+            candidates=facing
+        if not candidates:
+            continue
+        local=[]
+        while candidates and len(local)<budget:
+            def score(i):
+                if not local:
+                    return (-dist[i],ids[i])
+                nearest=min(np.linalg.norm(xyz[i]-xyz[k])/radius+
+                       .5*(1-float(np.clip(direction[i]@direction[k],-1,1))) for k in local)
+                return (nearest,-dist[i],ids[i])
+            best=max(candidates,key=score)
+            local.append(best)
+            candidates.remove(best)
+        chosen.extend(local)
+    return sorted(ids[i] for i in chosen)
+
+
+def selected_frames(frames, refs):
+    result={}
+    for ref in refs:
+        fid,view=ref.rsplit(":",1)
+        if fid not in result:
+            result[fid]={**frames[fid],"views":{}}
+        result[fid]["views"][view]=frames[fid]["views"][view]
+    return result
+
+
+def read_refs(path):
+    import json
+    text=Path(path).read_text()
+    try:
+        val=json.loads(text)
+    except ValueError:
+        val=[json.loads(line) for line in text.splitlines() if line.strip()]
+    if isinstance(val,dict):
+        val=val.get("refs",val.get("views"))
+    if not isinstance(val,list):
+        raise ValueError("refs file must be a list of frame:view IDs or JSONL records with view/ref")
+    refs=[r if isinstance(r,str) else r.get("view",r.get("ref")) for r in val]
+    if not all(isinstance(r,str) and ":" in r for r in refs):
+        raise ValueError("invalid explicit view IDs")
+    return list(dict.fromkeys(refs))
+
+
+def sheet(paths, dest):
+    """Small contact pages to choose/annotate test scenes before running models."""
+    items=list(paths.items())
+    for page,offset in enumerate(range(0,len(items),24)):
+        canvas=Image.new("RGB",(4*240,6*210),"#202020")
+        draw=ImageDraw.Draw(canvas)
+        for idx,(ref,path) in enumerate(items[offset:offset+24]):
+            x,y=(idx%4)*240,(idx//4)*210
+            with Image.open(path) as im:
+                im=im.convert("RGB");im.thumbnail((238,185))
+                canvas.paste(im,(x,y+20))
+            draw.text((x+3,y+3),ref,fill="white")
+        canvas.save(dest/f"views-{page:02d}.jpg",quality=90)
+
+
+def experiment_config(config, capture_cfg, args):
+    c=deepcopy(config)
+    mapping={**capture_cfg["mapping"],**c["mapping"],"sam31_mode":"hybrid",
+             "detector_imgsz":IMAGE_SIZE,"detector_expand_observed_cues":False}
+    if args.archived_rgb or args.frozen_rgb:
+        mapping["detector_rgb_resolution"]=None
+    if args.detector_python:
+        mapping["detector_python"]=args.detector_python
+    if args.detector_weights:
+        mapping["detector_weights"]=args.detector_weights
+    c["mapping"]=mapping
+    c.setdefault("instance_labeling",{}).update(strategy="landmark")
+    if args.model:
+        c["instance_labeling"]["model"]=args.model
+    if args.review_model:
+        c["instance_labeling"]["review_model"]=args.review_model
+    if args.model_python:
+        c["instance_labeling"]["model_python"]=args.model_python
+    if args.model_root:
+        c["instance_labeling"]["model_root"]=args.model_root
+    if args.skip_gpt:
+        c["instance_labeling"]["landmark_gpt_review"]=False
+    c["object_experiment"]={"group_review":not args.skip_group_review}
+    settings(c)
+    return c
+
+
+def prepare(args, output, capture, conf, quality):
+    cc=read_json(capture/"config.json")
+    frames={f["id"]:f for f in read_json(capture/"frames.json")}
+    split=read_json(capture/"split.json")
+    mapping_ids={str(t["id"]) for t in split["mapping"]}
+    map_file=Path(args.map).resolve() if args.map else None
+    map_data=read_json(map_file) if map_file else None
+    if map_data:
+        if map_data["source"]["scene"]!=cc["scene"]:
+            raise ValueError("map and capture refer to different scenes")
+        if any(frames.get(k)!=v for k,v in map_data["frames"].items()):
+            raise ValueError("map frames do not match acquired capture")
+        frames=map_data["frames"]
+    if (args.frozen_rgb or conf["mapping"].get("detector_rgb_resolution") is not None) and not map_data:
+        raise ValueError("native/frozen detector RGB requires --map for capture identity; otherwise use --archived-rgb")
+    all_views=eligible_views(frames,mapping_ids)
+    existing=output/"manifest.json"
+    refs=(read_refs(args.refs) if args.refs else
+          read_json(existing)["refs"] if existing.exists() else
+          select_views(all_views,args.count,centers=args.center,zones=args.zones,radius=args.neighborhood_m))
+    if not refs or not set(refs)<=set(all_views):
+        raise ValueError(f"empty or non-acquired/duplicate poses: {sorted(set(refs)-set(all_views))[:10]}")
+    frame_subset=selected_frames(frames,refs)
+    archive={ref:relpath(capture,all_views[ref]["rgb"]) for ref in refs}
+    photo_paths={}
+    if args.frozen_rgb:
+        for ref in refs:
+            fid,view=ref.rsplit(":",1)
+            image=relpath(args.frozen_rgb,f"{fid}/{view}.jpg")
+            if not image.is_file():
+                if not args.allow_archived_rgb_fallback:
+                    raise FileNotFoundError(f"missing previously rendered RGB: {image}; rerender or explicitly allow archived fallback")
+                image=archive[ref]
+            with Image.open(image) as im:
+                w,h=im.size
+                camera=all_views[ref]["camera"]
+                if w*camera["height"]!=h*camera["width"]:
+                    raise ValueError(f"RGB/depth aspect mismatch: {ref}")
+            photo_paths[ref]=image
+    inputs={ref:{"camera":all_views[ref]["camera"],
+                 "rgb_sha256":file_digest(archive[ref]),
+                 "depth_sha256":file_digest(relpath(capture,all_views[ref]["depth"]))}
+            for ref in refs}
+    for ref,image in photo_paths.items():
+        inputs[ref]["selected_rgb_path"]=str(image)
+        inputs[ref]["selected_rgb_sha256"]=file_digest(image)
+    identity={"protocol":PROTOCOL,"scene":cc["scene"],"capture_frames_sha256":file_digest(capture/"frames.json"),
+              "refs":refs,"inputs":inputs,"config_sha256":digest(conf),"quality":asdict(quality),
+              "rgb_source":"frozen_detector_rgb" if args.frozen_rgb else "archived" if conf["mapping"].get("detector_rgb_resolution") is None else "native_same_pose",
+              "scene_identity":map_data["source"]["scene_identity"] if map_data else None}
+    if existing.exists() and read_json(existing)!=identity:
+        raise ValueError("experiment input/config differs from frozen manifest; use a new output or original arguments")
+    if not existing.exists():
+        if any(p.name!=".run.lock" for p in output.iterdir()):
+            raise FileExistsError("choose an empty experiment output directory")
+        write_json(existing,identity)
+        sheet(photo_paths or archive,output)
+        write_json(output/"truth-template.json",{"objects":{},"view_objects":{},"masks":{},
+                   "note":"Objects: physical_id -> {category, center_xyz?, footprint_xz?}; view_objects: ref -> [physical_ids]; masks: mask_id -> physical_id or null for false detection. Omit unknown IDs."})
+    return identity,frame_subset,all_views,cc
+
+
+def run_inference(output,capture,identity,frames,cc,conf):
+    shared=output/"shared"
+    shared.mkdir(exist_ok=True)
+    final=shared/"inference.json"
+    if final.exists():
+        data=read_json(final)
+        if data["identity_sha256"]!=digest(identity):
+            raise ValueError("inference belongs to another experiment")
+        for ref,path in data["images"].items():
+            if not Path(path).is_file() or file_digest(path)!=data["image_sha256"][ref]:
+                raise ValueError(f"missing/changed frozen inference image: {path}")
+        return data
+    cfg={**cc,"mapping":conf["mapping"]}
+    t=perf_counter()
+    class ExperimentImages(DetectorImages):
+        def path(self,frame,view,record):
+            ref=f"{frame['id']}:{view}"
+            frozen=identity["inputs"][ref].get("selected_rgb_path")
+            return Path(frozen) if frozen else super().path(frame,view,record)
+    with ExperimentImages(cfg,frames,capture,shared,identity.get("scene_identity") or {}) as imgs:
+        paths,inventory=prepare_discovery(conf,frames,imgs,capture,shared,dense=True,depth_loader=load_depth)
+        if set(paths)!=set(identity["refs"]):
+            raise ValueError("discovery unexpectedly changed the frozen view subset")
+        rows,stats={},Counter()
+        base=prompt_vocabulary(conf["mapping"],[],{})
+        # A failed inventory is not an empty valid view. Report it separately;
+        # only Qwen-discovered classes are ever sent to SAM.
+        with open_detector(conf["mapping"],shared/"sam.log",directed_only=True) as detector:
+            meta=detector.meta
+            for idx,ref in enumerate(identity["refs"],1):
+                classes=prompts_for_view(base,inventory.get(ref))
+                request=detector_request(paths[ref],meta["weights"],classes,imgsz=imgs.imgsz,hybrid_auto_policy="never")
+                raw=cached_sam_detection(detector,request,output/"sam-cache",stats)
+                active,removed=sam31_mapping_detections(raw,classes)
+                active,missing=attach_discovery(active,inventory.get(ref,[]))
+                for index,item in enumerate(active["detections"]):
+                    item["experiment_mask_id"]="m"+digest([ref,index,item["polygon"],item.get("proposal_hint")])[:16]
+                rows[ref]={"response":active,"raw":raw,"excluded":removed,
+                           "unmatched_categories":missing,"classes":classes,"inventory_valid":ref in inventory}
+                if idx%10==0 or idx==len(identity["refs"]):
+                    print(f"SAM directed masks: {idx}/{len(identity['refs'])} views",flush=True)
+        result={"identity_sha256":digest(identity),"images":paths,"inventory":inventory,"rows":rows,
+                "image_sha256":{ref:file_digest(path) for ref,path in paths.items()},
+                "discovery_audit":read_json(shared/"vlm_discovery.json"),"sam_meta":meta,
+                "sam_stats":dict(stats),"wall_seconds":perf_counter()-t}
+    index={item["experiment_mask_id"]:{"ref":ref,"hint":item.get("proposal_hint"),
+            "polygon":item["polygon"],"mask_score":item["confidence"]}
+           for ref,row in rows.items() for item in row["response"]["detections"]}
+    write_json(shared/"mask-index.json",index)
+    # Annotating a raw mask is easier with a visible stable ID; retain full
+    # polygons in the index for custom annotation/reprojection.
+    outlines=shared/"mask-overlays";outlines.mkdir(exist_ok=True)
+    for ri,(ref,row) in enumerate(rows.items()):
+        with Image.open(paths[ref]) as src:
+            im=src.convert("RGB")
+        im.thumbnail((960,960));draw=ImageDraw.Draw(im);w,h=im.size
+        for item in row["response"]["detections"]:
+            points=[(x*(w-1),y*(h-1)) for x,y in item["polygon"]]
+            if len(points)<3:
+                continue
+            draw.line(points+[points[0]],fill="#ff4444",width=2)
+            draw.text(points[0],item["experiment_mask_id"]+" "+str(item.get("proposal_hint","")),
+                      fill="yellow",stroke_width=1,stroke_fill="black")
+        im.save(outlines/f"{ri:03d}.jpg",quality=90)
+    write_json(final,result)
+    return result
+
+
+def geometry_arm(name, output, cc, conf, shared, views, quality):
+    world=World(cc["scene"],conf["mapping"],cc["sensors"])
+    admissions={};started=perf_counter()
+    for ref,row in shared["rows"].items():
+        depth,cam=views[ref]
+        admissions[ref]=world.detect(row["response"],ref,depth,cam,None,
+               depth_support=None if name=="baseline" else quality)
+    raw_seconds=perf_counter()-started
+    raw=deepcopy(world.entities)
+    write_json(output/"raw-instances.json",raw)
+    write_json(output/"admissions.json",admissions)
+    started=perf_counter()
+    scene=None
+    if name=="scene":
+        scene=SceneEvidence(views,quality,sensor_min=max(.15,cc["sensors"].get("depth_min_m",0)),
+                            sensor_max=cc["sensors"].get("depth_max_m",10.))
+    scene_seconds=perf_counter()-started
+    if scene is not None:
+        write_ply(output/"scene-cloud.ply",[(voxel_centers(scene.cells,GRAPH_VOXEL_M),(150,150,150),0)])
+    started=perf_counter()
+    audit=consolidate_mask_graph(world.entities,world.object_policy,scene_evidence=scene)
+    graph_seconds=perf_counter()-started
+    write_json(output/"fusion.json",audit)
+    write_json(output/"fused-instances.json",world.entities)
+    export_instances(output/"fused-instances.ply",world.entities)
+    return world,raw,{"admission_seconds":raw_seconds,"scene_seconds":scene_seconds,
+                      "fusion_seconds":graph_seconds,"raw_instances":len(raw),"fused_instances":len(world.entities),
+                      "rejected_depth":sum(len(a["rejected"]) for a in admissions.values()),
+                      "geometry_pending":sum(bool(r.get("experimental_geometry_pending")) for r in world.entities.values())}
+
+
+def public_objects(rows, verdicts, *, only_verified):
+    result={}
+    for eid,r in rows.items():
+        verdict=verdicts.get(eid,{})
+        pending=bool(verdict.get("requires_external_review") or r.get("experimental_geometry_pending"))
+        if only_verified and pending:
+            continue
+        extent=landmark_extent(r)
+        if extent is None:
+            continue
+        result[eid]={"category":r["category"],"position":r["position"],"extent":extent,
+                     "observed_from":[{"ref":o["frame"],"camera_xyz":o["values"].get("camera_xyz")}
+                                      for o in r["attributes"]],
+                     "mask_ids":[o["values"].get("experiment_mask_id") for o in r["attributes"]],
+                     "review_status":"pending" if pending else "confirmed","verdict":verdict}
+    return result
+
+
+def run(args):
+    capture,output=Path(args.capture).resolve(),Path(args.output).resolve()
+    if output==capture or capture in output.parents or (args.map and (output==Path(args.map).resolve().parent or Path(args.map).resolve().parent in output.parents)):
+        raise ValueError("output must be separate from immutable capture/map")
+    output.mkdir(parents=True,exist_ok=True)
+    with locked(output):
+        cc=read_json(capture/"config.json")
+        conf=experiment_config(read_json(args.config),cc,args)
+        quality=DepthQuality(min_pixels=args.min_pixels,sigma_constant_m=args.sigma_constant,
+                             sigma_quadratic=args.sigma_quadratic,
+                             min_depth_m=max(.15,cc["sensors"].get("depth_min_m",0.)))
+        identity,frames,all_views,cc=prepare(args,output,capture,conf,quality)
+        print(f"Frozen subset: {len(identity['refs'])} acquired views",flush=True)
+        if args.stage=="prepare":
+            return
+        shared=run_inference(output,capture,identity,frames,cc,conf)
+        if args.stage=="inference":
+            return
+        views={ref:(np.asarray(load_depth(relpath(capture,all_views[ref]["depth"]))).squeeze(),
+                    all_views[ref]["camera"]) for ref in identity["refs"]}
+        summary={"protocol":PROTOCOL,"views":len(views),"shared":{k:shared[k] for k in
+                ("sam_stats","wall_seconds")},"inventory_failed":len(views)-len(shared["inventory"]),
+                "raw_sam_masks":sum(len(r["response"]["detections"]) for r in shared["rows"].values()),
+                "sam_proposals_before_2d_filter":sum(r["raw"].get("raw_proposal_count",0) for r in shared["rows"].values()),
+                "variants":{}}
+        previous=output/"summary.json"
+        if previous.exists():
+            summary["variants"].update(read_json(previous).get("variants",{}))
+        for name in args.variants:
+            dest=output/name;dest.mkdir(exist_ok=True)
+            if args.stage=="geometry" and (dest/"objects-3d.json").exists():
+                # Identical input already has a complete end-to-end result.
+                # Keep it intact; use a new output for another geometry run.
+                continue
+            print(f"Geometry/review arm: {name}",flush=True)
+            world,raw,stats=geometry_arm(name,dest,cc,conf,shared,views,quality)
+            if args.stage=="full":
+                frozen=freeze_instances(world.entities,lambda ref:shared["images"][ref],dest,conf,
+                    identity=identity,metadata={"experiment_variant":name})
+                audit=annotate(frozen,dest/"review",conf)
+                reviewed=apply_labels(read_json(frozen),audit)
+                provisional=public_objects(reviewed,audit["objects"],only_verified=False)
+                verified=public_objects(reviewed,audit["objects"],only_verified=True)
+                write_json(dest/"provisional-objects.json",provisional)
+                write_json(dest/"before-group-objects.json",verified)
+                final_rows=reviewed
+                if settings(conf)["landmark_gpt_review"] and not args.skip_group_review:
+                    from .experimental_group_review import review_groups
+                    grouped,verdicts,group_audit=review_groups(read_json(frozen),raw,audit,capture,conf,
+                       dest/"group-review",shared["images"],cc["scene"])
+                    verified=public_objects(grouped,verdicts,only_verified=True)
+                    final_rows=grouped
+                    stats.update(group_review_status=group_audit["status"],group_review_calls=group_audit["api_attempts"],
+                                 group_merges=len(group_audit["merged"]),group_pending=len(group_audit["pending_entities"]))
+                write_json(dest/"objects-3d.json",verified)
+                export_instances(dest/"objects-3d.ply",{k:final_rows[k] for k in verified})
+                stats.update(final_confirmed=len(verified),provisional=len(provisional),
+                             local_reviewed=audit.get("local_reviewed_count"),
+                             local_status_counts=dict(Counter(v["status"] for v in audit.get("local_verdicts",{}).values())),
+                             gpt_status=audit.get("gpt_status"),
+                             gpt_reviewed=audit.get("gpt_reviewed_count"),unresolved=len(audit["unresolved"]),
+                             review_seconds=audit.get("seconds"),review_tokens={
+                                 k:audit.get(k) for k in ("input_tokens","output_tokens")})
+            summary["variants"][name]=stats
+            write_json(output/"summary.json",summary)
+        if args.truth:
+            from .object_experiment_eval import evaluate
+            write_json(output/"evaluation.json",evaluate(output,read_json(args.truth)))
+        print(f"Experiment summary: {output/'summary.json'}",flush=True)
+
+
+def main(argv=None):
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--capture",required=True);p.add_argument("--map")
+    p.add_argument("--config",default="configs/main.json");p.add_argument("--output",required=True)
+    p.add_argument("--stage",choices=("prepare","inference","geometry","full"),default="full")
+    p.add_argument("--count",type=int,default=64);p.add_argument("--zones",type=int,default=2)
+    p.add_argument("--center",type=float,nargs=3,action="append",default=[])
+    p.add_argument("--neighborhood-m",type=float,default=2.5,help="Subset camera radius only, not a depth limit")
+    p.add_argument("--refs",help="Explicit acquired frame:view JSON list or JSONL view/ref records")
+    rgb=p.add_mutually_exclusive_group()
+    rgb.add_argument("--archived-rgb",action="store_true",help="Use captured RGB; default rerenders same pose at configured native resolution")
+    rgb.add_argument("--frozen-rgb",help="Previously rendered detector_rgb directory from the SAME capture (frame/view.jpg)")
+    p.add_argument("--allow-archived-rgb-fallback",action="store_true",help="Explicitly permit original RGB when a frozen native image is absent")
+    p.add_argument("--variants",nargs="+",choices=VARIANTS,default=list(VARIANTS))
+    p.add_argument("--model",choices=MODELS);p.add_argument("--review-model",choices=MODELS)
+    p.add_argument("--detector-weights");p.add_argument("--detector-python")
+    p.add_argument("--model-python");p.add_argument("--model-root")
+    p.add_argument("--skip-gpt",action="store_true",help="Explicit local-only diagnostic; required external review stays pending")
+    p.add_argument("--skip-group-review",action="store_true",help="Disable only the final measured GPT partition stage")
+    p.add_argument("--min-pixels",type=int,default=9)
+    p.add_argument("--sigma-constant",type=float,default=0.)
+    p.add_argument("--sigma-quadratic",type=float,default=0.)
+    p.add_argument("--truth",help="Manual truth JSON, evaluation only; never passed to models")
+    run(p.parse_args(argv))
+
+
+if __name__=="__main__":
+    main()

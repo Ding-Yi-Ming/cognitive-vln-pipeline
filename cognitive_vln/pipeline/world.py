@@ -381,7 +381,7 @@ class World:
                 "counts": dict(self.sam31_range_counts)}
 
     def detect(self, response, frame, depth, camera, anchor, *, source="sam31_rgbd",
-               near_range_only=True):
+               near_range_only=True, depth_support=None):
         """Fuse landmark masks; mapping SAM evidence must be near and depth-supported.
 
         Live instruction grounding may retain visual-only hints (not map entities).
@@ -397,7 +397,7 @@ class World:
         def reject(item, reason, **details):
             self.sam31_range_counts[reason] += 1
             report["rejected"].append({"category": item["category"], "reason": reason,
-                                       **details})
+                **({"experiment_mask_id": item["experiment_mask_id"]} if "experiment_mask_id" in item else {}), **details})
 
         # Mask-level containment is only a review trigger, not automatic rejection.
         mirrors, mirror_hints = [], []
@@ -429,7 +429,13 @@ class World:
             median_near_range = None
             range_details = {}
             partial_rescue = False
-            if filter_range:
+            if filter_range and depth_support is not None:
+                valid, range_details, problem = depth_support(depth, v, u, valid, camera, self.object_policy)
+                median_range = range_details.get("median_range_m")
+                if problem:
+                    reject(item, problem, **range_details)
+                    continue
+            elif filter_range:
                 if not valid.any():
                     reject(item, "no_valid_depth", mask_pixels=len(u), valid_depth_pixels=0)
                     continue
@@ -508,7 +514,7 @@ class World:
                         attributes={"polygon":polygon,"depth_supported_pixels":int(valid.sum()),"mask_pixels":len(u),
                                     "confidence":item["confidence"],"center_xyz":center,"bounds_xyz":bounds,
                                     "from_detection_cap":bool(item.get("from_detection_cap")),
-                                    **{k:item[k] for k in ("landmark_proposal","discovery_category","discovery_instance") if k in item},
+                                    **{k:item[k] for k in ("landmark_proposal","discovery_category","discovery_instance","experiment_mask_id") if k in item},
                                     **({"proposal_source":item["proposal_source"]} if item.get("proposal_source") else {}),
                                     # Separate from category/alternative_categories: these are
                                     # hints for later semantic review, not fusion votes.
@@ -517,6 +523,9 @@ class World:
                                        if item.get("proposal_source") == "text" and item.get("proposal_hint") else {}),
                                     **({SURFACE_FIELD: surface} if surface else {}),
                                     **({GRAPH_FIELD: graph_surface} if graph_surface else {}),
+                                    **({"depth_quality":range_details,"median_range_m":median_range,
+                                         "median_mask_range_m":range_details.get("median_mask_range_m")}
+                                        if filter_range and depth_support is not None else {}),
                                     **({"median_range_m":median_range,
                                         "median_near_range_m":median_near_range,
                                         "near_range_pixels":range_details.get("near_range_pixels", 0),
@@ -524,7 +533,7 @@ class World:
                                         "near_range_fraction":range_details.get("near_range_fraction", 0.),
                                         "partial_range_rescue":partial_rescue,
                                         "median_mask_range_m":range_details.get("median_mask_range_m")}
-                                       if filter_range else {}),
+                                       if filter_range and depth_support is None else {}),
                                     **({"camera_xyz":camera["position"],
                                         "raw_category":item.get("raw_category",cat),
                                         "alternative_categories":item.get("alternative_categories", []),

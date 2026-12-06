@@ -416,6 +416,8 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
 
 def needs_gpt(row, verdict, cfg):
     hints=_hint_categories(row)
+    if row.get("experimental_geometry_pending"):
+        return True
     # Clear unlabelled automatic fragments need no expensive second opinion.
     # A named discovery/SAM proposal, however, is a recall risk if rejected.
     if verdict and verdict["status"]=="rejected" and not hints and not verdict["issues"]:
@@ -502,7 +504,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
         v["requires_external_review"]=eid in queue and eid not in external
         # Geometry doubts are not resolvable by a text-only label correction.
         # Preserve the original measured instance for replay; do not activate it.
-        if set(v["issues"]) & (GEOMETRY_ISSUES | {"weak_evidence"}):
+        if rows[eid].get("experimental_geometry_pending") or set(v["issues"]) & (GEOMETRY_ISSUES | {"weak_evidence"}):
             v.update(status="uncertain",category=None,requires_external_review=True)
         result[eid]=v
     audit["gpt_reviewed_count"]=len(external)
