@@ -142,6 +142,37 @@ class LandmarkMappingTests(unittest.TestCase):
             self.assertEqual(audit["fallback_views"],1)
             self.assertEqual(audit["stats"]["discovery_token_cap"],2)
 
+    def test_choice_audit_records_verdicts_without_generated_json(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for eid, color in zip(("a", "b", "c"), ("white", "gray", "black")):
+                Image.new("RGB", (100, 100), color).save(root / f"{eid}.jpg")
+            manifest = freeze_instances({eid: row(eid) for eid in ("a", "b", "c")},
+                                        lambda ref: root / f"{ref.split(':')[0]}.jpg",
+                                        root, {}, identity={"scene": "test"}, metadata={})
+
+            class ChoiceWorker(Local):
+                replies = iter([("A", "chair"), ("C", ""), ("A", "ceiling")])
+
+                def call(self, request):
+                    assert request["review_choices"]["name_required"] == ["A", "B"]
+                    assert len(request["images"]) == 2
+                    choice, category = next(self.replies)
+                    return {"text": f"{choice} {category}", "review_choice": choice,
+                            "category_text": category, "reached_token_cap": False}
+
+            config = {"instance_labeling": {"strategy": "landmark", "landmark_local_response": "choice",
+                                            "landmark_gpt_review": False}}
+            out = root / "review"
+            audit = annotate_landmarks(manifest, out, config, worker_factory=ChoiceWorker)
+            self.assertFalse(audit["errors"])
+            self.assertEqual(audit["counts"], {"confirmed": 1, "rejected": 1, "uncertain": 1})
+            self.assertEqual(audit["objects"]["a"]["category"], "chair")
+            self.assertIsNone(audit["objects"]["c"]["category"])
+            replay = annotate_landmarks(manifest, out, config, worker_factory=ChoiceWorker)
+            self.assertEqual(replay["cache_hits"], 3)
+            self.assertEqual(replay["objects"], audit["objects"])
+
     def test_audit_all_candidates_external_correction_and_pending(self):
         with TemporaryDirectory() as tmp:
             root=Path(tmp)

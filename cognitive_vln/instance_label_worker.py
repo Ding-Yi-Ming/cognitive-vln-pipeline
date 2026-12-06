@@ -50,6 +50,41 @@ class InstanceLabelWorker:
         if not self.meta["weights"]:
             raise ValueError("expected local safetensors weights")
 
+    def choice_decoder(self, options, prefix):
+        from transformers import LogitsProcessor, LogitsProcessorList
+
+        tokenizer = self.processor.tokenizer
+        tokens = {}
+        for choice in options["allowed"]:
+            for spelling in (choice, " " + choice):
+                ids = tokenizer.encode(spelling, add_special_tokens=False)
+                if len(ids) == 1:
+                    tokens[ids[0]] = choice
+        if set(tokens.values()) != set(options["allowed"]):
+            raise ValueError("Review options must be expressible as single tokens")
+        names = {token for token, choice in tokens.items() if choice in options["name_required"]}
+        eos = self.model.generation_config.eos_token_id
+        eos = eos[0] if isinstance(eos, (list, tuple)) else eos
+        if eos is None:
+            raise ValueError("Review generation requires an end token")
+
+        allowed = list(tokens)
+
+        class ReviewChoice(LogitsProcessor):
+            def __call__(self, input_ids, scores):
+                step = input_ids.shape[-1] - prefix
+                if step == 0:
+                    constrained = scores.new_full(scores.shape, float("-inf"))
+                    constrained[:, allowed] = scores[:, allowed]
+                    return constrained
+                if step == 1 and input_ids[0, -1].item() not in names:
+                    constrained = scores.new_full(scores.shape, float("-inf"))
+                    constrained[:, eos] = 0
+                    return constrained
+                return scores
+
+        return LogitsProcessorList([ReviewChoice()]), tokens
+
     def infer(self, request):
         torch = self.torch
         start = perf_counter()
@@ -66,11 +101,18 @@ class InstanceLabelWorker:
                     enable_thinking=thinking, return_dict=True, return_tensors="pt").to(self.model.device)
         if "pixel_values" not in inputs:
             raise ValueError("missing visual tensors")
-        with torch.inference_mode():
-            result = self.model.generate(**inputs, do_sample=False, max_new_tokens=request["max_new_tokens"])
         n = inputs["input_ids"].shape[-1]
+        generation = {}
+        if options := request.get("review_choices"):
+            generation["logits_processor"], choice_tokens = self.choice_decoder(options, n)
+        with torch.inference_mode():
+            result = self.model.generate(**inputs, do_sample=False,
+                                         max_new_tokens=request["max_new_tokens"], **generation)
         generated = result[0, n:].tolist()
         text = decode_final_answer(self.processor, generated, thinking)
-        return {"text": text, "input_tokens": int(n), "output_tokens": len(generated),
-                "thinking_enabled": thinking, "reached_token_cap": len(generated) >= request["max_new_tokens"],
-                "seconds": perf_counter()-start}
+        response = {"text": text, "input_tokens": int(n), "output_tokens": len(generated),
+                    "thinking_enabled": thinking, "reached_token_cap": len(generated) >= request["max_new_tokens"]}
+        if options:
+            response["review_choice"] = choice_tokens[generated[0]]
+            response["category_text"] = self.processor.decode(generated[1:], skip_special_tokens=True).strip()
+        return {**response, "seconds": perf_counter()-start}

@@ -53,6 +53,29 @@ wrong_position, wrong_extent, weak_evidence, possible_missing. Use issues for
 suspected problems; never perform a merge/split or modify geometry yourself.
 A suspected missing landmark must not be returned as an invented ID."""
 
+CHOICE_AUDIT_PROMPT = """All images show the same map candidate. A red outline marks the
+target. A room view and crop may appear for each available viewpoint. Judge only the
+marked target and compare the available views. Choose the best option:
+A: one recognizable independent physical object
+B: an identifiable physical object with only part of it visible
+C: a structural surface, such as a wall, floor, or ceiling
+D: only a component of another object
+E: a reflection
+F: a mixture of distinct objects or conflicting views
+G: unclear evidence
+Start with the option letter. For A or B, follow it with one short English object
+category, for example "A chair". For C through G, give only the letter."""
+
+CHOICE_AUDIT_TYPES = {
+    "A": ("confirmed", "independent_object"),
+    "B": ("confirmed", "partial_object"),
+    "C": ("rejected", "structure"),
+    "D": ("rejected", "component"),
+    "E": ("rejected", "reflection"),
+    "F": ("uncertain", "mixed"),
+    "G": ("uncertain", "unclear"),
+}
+
 ISSUES = {"wrong_label", "mixed_instances", "duplicate", "wrong_position",
           "wrong_extent", "weak_evidence", "possible_missing"}
 GEOMETRY_ISSUES = {"mixed_instances", "duplicate", "wrong_position", "wrong_extent"}
@@ -277,6 +300,40 @@ def _hint_categories(row):
                    (v:=o["values"]).get("discovery_category")})
 
 
+def choice_verdict(response, refs):
+    status, kind = CHOICE_AUDIT_TYPES[response["review_choice"]]
+    category = None
+    issues = {"mixed": ["mixed_instances"], "unclear": ["weak_evidence"]}.get(kind, [])
+    if status == "confirmed":
+        name = response["category_text"].strip(" .:-*\"'").lower()
+        for article in ("a ", "an ", "the "):
+            if name.startswith(article):
+                name = name[len(article):]
+                break
+        category = None if response["reached_token_cap"] else _category(name)
+        if category is None:
+            status, kind, issues = "uncertain", "unclear", ["weak_evidence"]
+    return {"status": status, "category": category, "object_type": kind,
+            "alternative_categories": [], "evidence_refs": refs,
+            "evidence_ref_source": "provided_views", "visual_cues": {}, "issues": issues}
+
+
+def review_landmark_choices(worker, path, frozen, pending, cfg, cache, stats, output, local):
+    options = {"allowed": list(CHOICE_AUDIT_TYPES), "name_required": ["A", "B"]}
+    counts = Counter()
+    for index, eid in enumerate(pending, 1):
+        refs, images, _ = _batch_evidence(frozen, path, [eid], cfg["review_views"])
+        request = {"images": images, "prompt": CHOICE_AUDIT_PROMPT, "enable_thinking": False,
+                   "max_new_tokens": 24, "review_choices": options}
+        verdict = choice_verdict(cached_call(worker, request, cache, stats), refs[eid])
+        local[eid] = verdict
+        counts[verdict["status"]] += 1
+        if index == 1 or index % cfg["checkpoint_every"] == 0 or index == len(pending):
+            write_json(output/"landmark_review_progress.json",
+                       {"reviewed": list(local), "errors": {}, "counts": dict(counts)})
+            print(f"Qwen landmark review: {index}/{len(pending)} instances; {dict(counts)}", flush=True)
+
+
 def needs_gpt(row, verdict, cfg):
     hints=_hint_categories(row)
     # Clear unlabelled automatic fragments need no expensive second opinion.
@@ -306,6 +363,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     audit={"protocol":PROTOCOL,"annotation_protocol":LANDMARK_PROTOCOL,
            "settings_sha256":annotation_settings_sha256(config),"input_sha256":file_digest(path),
            "model":cfg["model"],"review_model":cfg["review_model"] or cfg["model"],
+           "local_response":cfg["landmark_local_response"],
            "gpt_model_requested":cfg["landmark_gpt_model"],"local_verdicts":local,"gpt_verdicts":external,"errors":errors,
            "missing_images":sorted(set(ids)-set(pending))}
     if pending:
@@ -313,25 +371,28 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                             output/"landmark-review-model.log",timeout=cfg["timeout_s"]) as worker:
             audit["model_meta"]=worker.meta
             audit["review_model_meta"]=worker.meta
-            for i in range(0,len(pending),cfg["batch_size"]):
-                batch=pending[i:i+cfg["batch_size"]]
-                refs,images,context=_batch_evidence(frozen,path,batch,cfg["review_views"])
-                request={"images":images,"prompt":AUDIT_PROMPT+"\n"+json.dumps(context),
-                         "enable_thinking":False,"max_new_tokens":cfg["landmark_audit_max_new_tokens"]}
-                # Retry incomplete batches once. Invalid records are never silently confirmed.
-                for attempt in range(2):
-                    try:
-                        value=decode_json(cached_call(worker,{**request,"prompt":request["prompt"]+
-                            ("\nReturn every requested ID with valid evidence." if attempt else "")},cache,stats)["text"])
-                        valid,bad=validate_batch(value,refs)
-                        local.update(valid)
-                        errors.update(bad)
-                        for eid in valid: errors.pop(eid,None)
-                        if all(eid in local for eid in batch): break
-                    except (ValueError,TypeError,KeyError) as error:
-                        for eid in batch:
-                            if eid not in local: errors[eid]=str(error)
-                write_json(output/"landmark_review_progress.json",{"reviewed":list(local),"errors":errors})
+            if cfg["landmark_local_response"] == "choice":
+                review_landmark_choices(worker, path, frozen, pending, cfg, cache, stats, output, local)
+            else:
+                for i in range(0,len(pending),cfg["batch_size"]):
+                    batch=pending[i:i+cfg["batch_size"]]
+                    refs,images,context=_batch_evidence(frozen,path,batch,cfg["review_views"])
+                    request={"images":images,"prompt":AUDIT_PROMPT+"\n"+json.dumps(context),
+                             "enable_thinking":False,"max_new_tokens":cfg["landmark_audit_max_new_tokens"]}
+                    # Retry incomplete batches once. Invalid records are never silently confirmed.
+                    for attempt in range(2):
+                        try:
+                            value=decode_json(cached_call(worker,{**request,"prompt":request["prompt"]+
+                                ("\nReturn every requested ID with valid evidence." if attempt else "")},cache,stats)["text"])
+                            valid,bad=validate_batch(value,refs)
+                            local.update(valid)
+                            errors.update(bad)
+                            for eid in valid: errors.pop(eid,None)
+                            if all(eid in local for eid in batch): break
+                        except (ValueError,TypeError,KeyError) as error:
+                            for eid in batch:
+                                if eid not in local: errors[eid]=str(error)
+                    write_json(output/"landmark_review_progress.json",{"reviewed":list(local),"errors":errors})
     queue=[eid for eid in pending if needs_gpt(rows[eid],local.get(eid),cfg)]
     audit["gpt_required_ids"]=queue
     audit["gpt_required_count"]=len(queue)
