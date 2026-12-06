@@ -1,0 +1,106 @@
+"""Cross-category conflicts require visual evidence; never merge or edit masks."""
+import json
+import unittest
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+from PIL import Image
+
+from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
+from cognitive_vln.v3.instance_labeler import freeze_instances, load_frozen, apply_labels
+from cognitive_vln.v3.landmark_mapping import annotate_landmarks, proposed_label_evidence, VALIDATION_PROMPT
+from cognitive_vln.v3.cross_category_review import find_conflicts, PROMPT, pair_request, apply_pair_verdicts, validate_pair_verdicts
+from cognitive_vln.v3.instance_labeler import settings
+from test_landmark_mapping import row, checks
+
+
+def make(eid, category, points, polygon, ref="shared:front"):
+    r=row(eid,category)
+    r["views"]=[ref]
+    r["attributes"][0]["frame"]=ref
+    r["attributes"][0]["values"].update({GRAPH_FIELD:encode_surface(points,GRAPH_VOXEL_M),
+                                              "polygon":polygon})
+    return r
+
+
+class CrossCategoryTests(unittest.TestCase):
+    def test_visual_component_suppressed_but_touching_cushion_kept_and_no_merge(self):
+        pts=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(24) for y in range(24)])
+        rows={
+            "screen_fragment":make("screen_fragment","pillow",pts[:24],[[.1,.1],[.2,.1],[.2,.4],[.1,.4]]),
+            "tv":make("tv","television",pts,[[.08,.08],[.9,.08],[.9,.9],[.08,.9]]),
+            "cushion":make("cushion","pillow",(pts+3.)[:48],[[.1,.1],[.2,.1],[.2,.4],[.1,.4]],"sofa:front"),
+            "sofa":make("sofa","sofa",pts+3.,[[.08,.08],[.9,.08],[.9,.9],[.08,.9]],"sofa:front"),
+            "nearby":make("nearby","chair",pts+[1.,0.,0.],[[.91,.1],[.99,.1],[.99,.8],[.91,.8]]),
+        }
+        original=deepcopy(rows)
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp);photo=root/"photo.jpg";Image.new("RGB",(128,128),"white").save(photo)
+            cfg={"instance_labeling":{"strategy":"landmark","require_gpt_core_review":False,
+                                       "landmark_gpt_review":False,"batch_size":4}}
+            path=freeze_instances(rows,lambda _:photo,root,cfg,identity={},metadata={})
+            frozen=load_frozen(path)
+            proposals={k:proposed_label_evidence(v) for k,v in rows.items()}
+            pairs=find_conflicts(frozen,proposals,list(rows))
+            self.assertEqual({p["target"] for p in pairs.values()},{"screen_fragment","cushion"})
+            class Local:
+                def __init__(self,*a,**kw):self.meta={}
+                def __enter__(self):return self
+                def __exit__(self,*a):pass
+                def call(self,request):
+                    if request["prompt"].startswith(VALIDATION_PROMPT):
+                        context=json.loads(request["prompt"][len(VALIDATION_PROMPT)+1:])
+                        answer={"objects":{eid:checks() for eid in context}}
+                    else:
+                        assert request["prompt"].startswith(PROMPT)
+                        context=json.loads(request["prompt"][len(PROMPT)+1:])
+                        answer={"pairs":{}}
+                        for pid,p in context.items():
+                            assert p["target"]["view_pairs"][0][0]==p["reference"]["view_pairs"][0][0]
+                            for side in ("target","reference"):
+                                assert all(1<=n<=len(request["images"]) for _,*ns in p[side]["view_pairs"] for n in ns)
+                            is_fragment=p["target_id"]=="screen_fragment"
+                            answer["pairs"][pid]={"relation":"component" if is_fragment else "distinct",
+                                "target_category_correct":not is_fragment,"reference_category_correct":True,
+                                "evidence":"flat screen within TV" if is_fragment else "loose cushion on sofa"}
+                    return {"text":json.dumps(answer),"input_tokens":10,"output_tokens":10}
+            audit=annotate_landmarks(path,root/"review",cfg,worker_factory=Local)
+            self.assertEqual(audit["cross_category_review"]["suppressed_components"],{"screen_fragment":"tv"})
+            self.assertEqual(audit["primary_local_verdicts"]["screen_fragment"]["status"],"confirmed")
+            self.assertEqual(audit["objects"]["screen_fragment"]["status"],"rejected")
+            self.assertEqual(audit["objects"]["screen_fragment"]["component_of"],"tv")
+            self.assertNotIn("screen_fragment",audit["gpt_required_ids"])
+            self.assertNotIn("screen_fragment",audit["unresolved"])
+            self.assertEqual(audit["objects"]["cushion"]["status"],"confirmed")
+            self.assertEqual(set(apply_labels(frozen,audit)),{"tv","cushion","sofa","nearby"})
+            self.assertEqual(frozen["instances"],original)
+            self.assertEqual(audit["observation_repairs"],{})
+            self.assertEqual(audit["cross_category_review"]["performance"]["calls"],1)
+
+    def test_incomplete_evidence_or_invalid_parent_never_suppresses(self):
+        l={"small":{"status":"confirmed","category":"pillow"},"large":{"status":"confirmed","category":"television"}}
+        p={"target":"small","reference":"large","target_voxels":12}
+        v={"relation":"component","target_category_correct":False,"reference_category_correct":True,"evidence":"screen"}
+        review={"pairs":{"p":p},"verdicts":{"p":v},"coverage":{"p":{"complete_target_evidence":False,"paired_high_resolution":True}}}
+        effective,suppressed=apply_pair_verdicts(l,review)
+        self.assertEqual(suppressed,{})
+        self.assertEqual(effective["small"]["status"],"uncertain")
+        review["coverage"]["p"]["complete_target_evidence"]=True
+        l["large"]["status"]="uncertain"
+        effective,suppressed=apply_pair_verdicts(l,review)
+        self.assertEqual(suppressed,{})
+        self.assertEqual(effective["small"]["status"],"uncertain")
+        l["large"]["status"]="confirmed"
+        review["verdicts"]["p"]={**v,"relation":"same_object"}
+        effective,suppressed=apply_pair_verdicts(l,review)
+        self.assertEqual(suppressed,{})
+        self.assertEqual(effective["small"]["issues"],["duplicate"])
+        self.assertEqual(l["small"]["status"],"confirmed")
+
+    def test_schema_rejects_invented_categories_and_missing_verdicts(self):
+        record={"relation":"distinct","target_category_correct":True,"reference_category_correct":True,"evidence":"separate item"}
+        valid,errors=validate_pair_verdicts({"pairs":{"a":record,"b":{**record,"category":"chair"},"invented":record}},{"a","b","c"})
+        self.assertEqual(set(valid),{"a"})
+        self.assertEqual(set(errors),{"b","c","_unexpected_pairs"})

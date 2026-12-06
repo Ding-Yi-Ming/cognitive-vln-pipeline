@@ -76,7 +76,26 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    evidence, not hard size thresholds. The detailed per-mask geometry, repeated
    lists and surface statistics remain internal or available to GPT repair.
    No images or observations are removed by this textual compression.
-6. External GPT reviews a candidate when Qwen returns false/null, flags a
+6. Cross-category identity check uses measured 2.5 cm surface cells across
+   fused candidates, irrespective of their proposed labels. The existing
+   strong-surface gate requires at least 12 common cells, 65% smaller-surface
+   and 25% larger-surface containment; exact smaller-surface containment
+   in a common acquired view is also considered (e.g. a small fragment of a TV).
+   Neither overlap nor bounding-box proximity proves identity. For an otherwise
+   confirmed smaller candidate, Qwen compares all of its normal marked views
+   and the reference's marked context/crop, preferring the identical acquired
+   frame. It judges component / same object / distinct / uncertain and the two
+   category checks. A definite non-independent component is excluded from the
+   semantic map only when the target category fails, the reference is a
+   confirmed physical carrier, every target observation is accounted for and
+   a common high-resolution view is shown. Distinct items are retained;
+   missing, ambiguous or same-object decisions remain pending, never merge
+   geometry. A rejected carrier cannot authorize suppression. Primary verdicts,
+   geometry pairs, visual decisions, evidence completeness and extra Qwen
+   inference costs are logged. No additional Qwen model load is needed.
+   The existing external review path may handle unresolved candidates if
+   enabled; verified components do not require external review.
+7. External GPT reviews a candidate when Qwen returns false/null, flags a
    suspect observation, is missing/invalid, or there is no proposed category;
    also when geometry remains pending, there is a reflection hint, a dominant
    unsupported surface (over 50% unique surface in one observation), or unresolved
@@ -96,11 +115,11 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    It cannot invent 3D coordinates. Retry only unresolved results. The separate
    targeted/group review still checks measured spatial conflict or duplicates;
    distinct co-visible measured SAM instances cannot be consolidated by that reviewer.
-7. Locally validated candidates with no escalation are eligible for the trusted
+8. Locally validated candidates with no escalation are eligible for the trusted
    graph. Missing required external review leaves candidates pending; unresolved
    mixed/unknown instances do not enter the trusted graph. Preserve raw geometry,
    local verdicts, escalation reasons and hypotheses in audit and pending ledger.
-8. Publish `landmark_extent`: robust observed RGB-D AABB, XYZ dimensions,
+9. Publish `landmark_extent`: robust observed RGB-D AABB, XYZ dimensions,
    horizontal XZ bounds, and provenance. It is approximate and may omit
    occluded surfaces. Approach and visibility candidates still come from
    geometric traversability, not model guesses. Occupancy/floor geometry,
@@ -114,7 +133,7 @@ This does not change SAM, MaskClustering, review routing or online navigation.
 | `vlm_localization_audit.jsonl` | Discovered categories without a matching SAM text proposal |
 | `sam31_range_audit.json` / `spatial-merge-audit.json` | Existing range and association evidence |
 | Frozen manifest | Unchanged measured instances, observations, image digests |
-| `instance_labels/annotation_audit.json` | Proposed categories, boolean checks, escalation reasons/counts, Qwen/GPT verdicts, observation repairs, actual reviews/errors, model and resource counters |
+| `instance_labels/annotation_audit.json` | Proposed categories, primary boolean checks, cross-category pair judgments, suppressed components, escalation reasons/counts, Qwen/GPT verdicts, observation repairs, actual reviews/errors, model and resource counters |
 | `instance_labels/pending_landmarks.json` | Original rows and verdicts for unresolved/rejected/missing or externally unverified items |
 
 Unmatched discovery categories and possible misses are auditable, not yet a

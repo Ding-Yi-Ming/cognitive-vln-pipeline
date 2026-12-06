@@ -358,11 +358,12 @@ def landmark_extent(row):
             "source":"observed_rgbd_robust_aabb","is_observed_extent":True}
 
 
-def _batch_evidence(frozen,path,ids,views, *, survey=False, suspects=None, repair_dir=None, cfg=None):
+def _batch_evidence(frozen,path,ids,views, *, survey=False, suspects=None, repair_dir=None, cfg=None, preferred_refs=None):
     refs,images,context = {},[],{}
     for eid in ids:
         rec=frozen["evidence"][eid]
-        refs[eid]=rec["views"][:views]
+        ordered=list(dict.fromkeys([*(preferred_refs or {}).get(eid,[]),*rec["views"]]))
+        refs[eid]=[ref for ref in ordered if ref in rec["views"]][:views]
         layout=[]
         if rec.get("view_images"):
             for ref in refs[eid]:
@@ -623,6 +624,7 @@ def needs_gpt(row, verdict, cfg):
 
 def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_factory=None):
     from ..v2.teacher_mapping import MappingTeacher
+    from .cross_category_review import find_conflicts, review_pairs, apply_pair_verdicts, PROTOCOL as CONFLICT_PROTOCOL
     path,output=Path(path).resolve(),Path(output)
     output.mkdir(parents=True,exist_ok=True)
     cache=output/"landmark-audit-cache";cache.mkdir(exist_ok=True)
@@ -645,19 +647,33 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
            "proposed_labels":proposals,
            "gpt_model_requested":cfg["landmark_gpt_model"],"local_verdicts":local,"gpt_verdicts":external,"errors":errors,
            "missing_images":sorted(set(ids)-set(pending))}
+    conflicts=find_conflicts(frozen,proposals,validation_pending)
+    conflict_review={"protocol":CONFLICT_PROTOCOL,"pairs":{},"verdicts":{},"coverage":{},"errors":{}}
+    suppressed={}
     if validation_pending:
         with worker_factory(cfg["model_python"],"instance-label",Path(cfg["model_root"])/audit["review_model"],
                             output/"landmark-review-model.log",timeout=cfg["timeout_s"]) as worker:
             audit["model_meta"]=worker.meta
             audit["review_model_meta"]=worker.meta
             review_landmark_batches(worker, path, frozen, validation_pending, cfg, cache, stats, output, local, errors, proposals)
-    reasons={eid:gpt_review_reasons(rows[eid],local.get(eid),cfg) for eid in pending}
+            before=stats.copy()
+            conflict_review=review_pairs(worker,path,frozen,conflicts,cfg,proposals,local,cache,stats)
+            conflict_review["performance"]={k:stats[k]-before[k] for k in ("calls","cache_hits","input_tokens","output_tokens","generation_seconds")}
+    audit["primary_local_verdicts"]=dict(local)
+    effective,suppressed=apply_pair_verdicts(local,conflict_review)
+    local.update(effective)
+    audit["cross_category_review"]={**conflict_review,"geometric_candidates":conflicts,"suppressed_components":suppressed}
+    reasons={eid:[] if eid in suppressed else gpt_review_reasons(rows[eid],local.get(eid),cfg) for eid in pending}
+    affected={p["target"] for p in conflict_review["pairs"].values()}
+    for eid in affected:
+        if local[eid]["status"]=="uncertain":
+            reasons[eid].append("cross_category_identity_unresolved")
     # Independently route dominant unsupported surfaces for review even if Qwen missed them.
     risk_refs={}
     for eid in pending:
         risk={**frozen["evidence"][eid].get("survey_views",{}),**frozen["evidence"][eid].get("view_images",{})}
         risk_refs[eid]=[ref for ref,r in risk.items() if r.get("surface_risk",{}).get("unique_fraction",0)>.5] if len(rows[eid]["attributes"])>1 else []
-        if risk_refs[eid]: reasons[eid].append("dominant_unsupported_surface")
+        if risk_refs[eid] and eid not in suppressed: reasons[eid].append("dominant_unsupported_surface")
     queue=[eid for eid in pending if reasons[eid]]
     audit["gpt_required_reasons"]={eid:reasons[eid] for eid in queue}
     audit["gpt_required_reason_counts"]=dict(Counter(reason for eid in queue for reason in reasons[eid]))
@@ -742,10 +758,16 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
         v["local_validation_passed"]=eid not in queue and v.get("validation_protocol")==VALIDATION_PROTOCOL and v["status"]=="confirmed"
         # Geometry doubts are not resolvable by a text-only label correction.
         # Preserve the original measured instance for replay; do not activate it.
-        if (rows[eid].get("experimental_geometry_pending") or set(v["issues"]) & (GEOMETRY_ISSUES | {"weak_evidence", "wrong_label"})
-                or v.get("suspect_refs")):
+        if (eid not in suppressed and (rows[eid].get("experimental_geometry_pending") or set(v["issues"]) & (GEOMETRY_ISSUES | {"weak_evidence", "wrong_label"})
+                or v.get("suspect_refs"))):
             v.update(status="uncertain",category=None,requires_external_review=True)
         result[eid]=v
+    for eid,ref in list(suppressed.items()):
+        if result.get(ref,{}).get("status")!="confirmed":
+            result[eid].update(status="uncertain",category=None,object_type="unclear",
+                               issues=["weak_evidence"],requires_external_review=True)
+            result[eid].pop("component_of",None)
+            suppressed.pop(eid)
     audit["observation_repairs"]=repairs
     audit["repaired_instance_count"]=len(repairs)
     audit["removed_observation_count"]=sum(len(v["removed"]) for v in repairs.values())
@@ -754,8 +776,9 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     audit["local_reviewed_count"]=len(local)
     audit["total_instances"]=len(ids)
     audit.update(objects=result,counts=dict(Counter(v["status"] for v in result.values())),
-                 unresolved=sorted(eid for eid in ids if result.get(eid,{}).get("status")!="confirmed" or
-                                   result.get(eid,{}).get("requires_external_review")),
+                 unresolved=sorted(eid for eid in ids if eid not in suppressed and
+                                   (result.get(eid,{}).get("status")!="confirmed" or
+                                    result.get(eid,{}).get("requires_external_review"))),
                  seconds=perf_counter()-started,**{k:stats[k] for k in ("calls","cache_hits","input_tokens","output_tokens","preprocess_seconds","generation_seconds")})
     write_json(output/"annotation_audit.json",audit)
     write_json(output/"pending_landmarks.json",{"protocol":LANDMARK_PROTOCOL,
