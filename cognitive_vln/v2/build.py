@@ -321,10 +321,8 @@ def build(args,cfg):
                             append_jsonl(root/"excluded_detections.jsonl",
                                          {"view":f"{ident}:{view}","detections":excluded})
                         before_entities=len(semantic.entities)
-                        rgb_size=None
-                        if mapping.get("object_evidence",{}).get("min_mask_area_fraction",0.):
-                            with Image.open(image) as rgb_image:
-                                rgb_size=rgb_image.size
+                        with Image.open(image) as rgb_image:
+                            rgb_size=rgb_image.size
                         range_result=semantic.detect(active,f"{ident}:{view}",depth,camera,None,source="sam31_rgbd",rgb_size=rgb_size)
                         if range_result["rejected"]:
                             append_jsonl(root/"sam31_range_rejections.jsonl",

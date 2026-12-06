@@ -213,6 +213,18 @@ class LandmarkMappingTests(unittest.TestCase):
         self.assertIn("a",errors)
         self.assertIn("_unexpected_ids",errors)
 
+    def test_compact_envelope_recovery_does_not_relax_records(self):
+        from cognitive_vln.v3.landmark_mapping import validate_compact_batch
+        row={"category":"sofa","object_type":"independent_object","issues":[]}
+        records,errors=validate_compact_batch({"a":row},{"a":["f:front"]})
+        self.assertEqual(records["a"]["category"],"sofa")
+        self.assertFalse(errors)
+        with self.assertRaises(ValueError):
+            validate_compact_batch({"fake":row},{"a":["f:front"]})
+        records,errors=validate_compact_batch({"a":{**row,"issues":["not_allowed"]}},{"a":["f:front"]})
+        self.assertFalse(records)
+        self.assertIn("a",errors)
+
     def test_exported_map_extent_uses_actual_detection_observations(self):
         raw=row("a")
         exported={"attributes":{}, "detections":raw["attributes"]}

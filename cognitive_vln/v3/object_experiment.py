@@ -1,7 +1,7 @@
 """Small end-to-end offline object experiment on original mapping observations.
 
 No navigation or held-out poses, no old predictions, no GT at inference.
-One new discovery/SAM pass, then independent geometry/review arms.
+One production-quality discovery/SAM/geometry/review pipeline.
 """
 import argparse
 from collections import Counter
@@ -17,7 +17,8 @@ from ..io import digest, file_digest, read_json, relpath, write_json
 from ..habitat import camera_points
 from ..pipeline.cli import locked
 from ..pipeline.world import World
-from ..pipeline.experimental_rgbd import DepthQuality, SceneEvidence
+from ..pipeline.depth_quality import DepthQuality
+from ..pipeline.object_fusion import evidence_policy
 from ..pipeline.mask_graph_fusion import consolidate_mask_graph
 from ..sam31_detector import IMAGE_SIZE, open_detector, cached_sam_detection
 from ..v2.build import load_depth
@@ -26,11 +27,10 @@ from ..v2.object_vocabulary import detector_request, sam31_mapping_detections, p
 from .semantic_keyframes import pose_signature
 from .landmark_mapping import prepare_discovery, prompts_for_view, attach_discovery, landmark_extent
 from .instance_labeler import freeze_instances, annotate, apply_labels, MODELS, settings
-from .object_experiment_export import export_instances, write_ply
-from ..pipeline.surface_voxels import voxel_centers, GRAPH_VOXEL_M
+from .object_experiment_export import export_instances
 
-PROTOCOL = "object_e2e_experiment_v1"
-VARIANTS = ("baseline", "quality", "scene")
+PROTOCOL = "object_e2e_experiment_v2"
+RESULT_DIR = "quality"
 
 
 def eligible_views(frames, mapping_ids):
@@ -166,6 +166,7 @@ def experiment_config(config, capture_cfg, args):
         mapping["detector_python"]=args.detector_python
     if args.detector_weights:
         mapping["detector_weights"]=args.detector_weights
+    mapping["object_evidence"]=evidence_policy(mapping)
     c["mapping"]=mapping
     c.setdefault("instance_labeling",{}).update(strategy="landmark")
     if args.model:
@@ -202,6 +203,7 @@ def prepare(args, output, capture, conf, quality):
     existing=output/"manifest.json"
     refs=(read_refs(args.refs) if args.refs else
           read_json(existing)["refs"] if existing.exists() else
+          read_json(Path(args.reuse_inference)/"manifest.json")["refs"] if args.reuse_inference else
           select_views(all_views,args.count,centers=args.center,zones=args.zones,radius=args.neighborhood_m))
     if not refs or not set(refs)<=set(all_views):
         raise ValueError(f"empty or non-acquired/duplicate poses: {sorted(set(refs)-set(all_views))[:10]}")
@@ -233,6 +235,10 @@ def prepare(args, output, capture, conf, quality):
               "refs":refs,"inputs":inputs,"config_sha256":digest(conf),"quality":asdict(quality),
               "rgb_source":"frozen_detector_rgb" if args.frozen_rgb else "archived" if conf["mapping"].get("detector_rgb_resolution") is None else "native_same_pose",
               "scene_identity":map_data["source"]["scene_identity"] if map_data else None}
+    if args.reuse_inference:
+        origin=Path(args.reuse_inference).resolve()
+        identity["reused_inference_manifest_sha256"]=file_digest(origin/"manifest.json")
+        identity["reused_inference_sha256"]=file_digest(origin/"shared/inference.json")
     if existing.exists() and read_json(existing)!=identity:
         raise ValueError("experiment input/config differs from frozen manifest; use a new output or original arguments")
     if not existing.exists():
@@ -245,7 +251,41 @@ def prepare(args, output, capture, conf, quality):
     return identity,frame_subset,all_views,cc
 
 
-def run_inference(output,capture,identity,frames,cc,conf):
+def reuse_recorded_inference(origin, identity, conf):
+    """Explicit reuse of captured model outputs; validate original observation bytes."""
+    origin=Path(origin).resolve()
+    old=read_json(origin/"manifest.json")
+    data=read_json(origin/"shared/inference.json")
+    if data["identity_sha256"]!=digest(old):
+        raise ValueError("recorded inference differs from its original manifest")
+    for key in ("scene","capture_frames_sha256","scene_identity","refs","inputs","rgb_source"):
+        if old.get(key)!=identity.get(key):
+            raise ValueError(f"recorded inference input mismatch: {key}")
+    if set(data["rows"])!=set(identity["refs"]) or set(data["images"])!=set(identity["refs"]):
+        raise ValueError("recorded inference has different observation IDs")
+    cfg=settings(conf)
+    audit=data["discovery_audit"]
+    meta=data["sam_meta"]
+    if audit.get("model")!=cfg["model"] or audit.get("max_new_tokens")!=cfg["discovery_max_new_tokens"]:
+        raise ValueError("recorded Qwen model or discovery token budget differs")
+    if meta.get("imgsz")!=IMAGE_SIZE or not meta.get("directed_only") or data["sam_stats"].get("hybrid_auto_masks",0):
+        raise ValueError("recorded SAM results are not the directed-only policy")
+    weight=Path(conf["mapping"]["detector_weights"])
+    if weight.is_file() and file_digest(weight)!=meta.get("weights_sha256"):
+        raise ValueError("recorded SAM weight fingerprint differs")
+    for ref,old_path in data["images"].items():
+        path=Path(old_path)
+        if not path.is_file():
+            path=origin/"shared/detector_rgb"/(ref.replace(":","/")+".jpg")
+        if not path.is_file() or file_digest(path)!=data["image_sha256"][ref]:
+            raise ValueError(f"recorded inference RGB missing or changed: {ref}")
+        data["images"][ref]=str(path)
+    data["reused_from"]=str(origin)
+    data["identity_sha256"]=digest(identity)
+    return data
+
+
+def run_inference(output,capture,identity,frames,cc,conf, reuse=None):
     shared=output/"shared"
     shared.mkdir(exist_ok=True)
     final=shared/"inference.json"
@@ -257,6 +297,15 @@ def run_inference(output,capture,identity,frames,cc,conf):
             if not Path(path).is_file() or file_digest(path)!=data["image_sha256"][ref]:
                 raise ValueError(f"missing/changed frozen inference image: {path}")
         return data
+    if reuse:
+        result=reuse_recorded_inference(reuse,identity,conf)
+        index={item["experiment_mask_id"]:{"ref":ref,"hint":item.get("proposal_hint"),
+               "polygon":item["polygon"],"mask_score":item["confidence"]}
+               for ref,row in result["rows"].items() for item in row["response"]["detections"]}
+        write_json(shared/"mask-index.json",index)
+        write_json(shared/"vlm_discovery.json",result["discovery_audit"])
+        write_json(final,result)
+        return result
     cfg={**cc,"mapping":conf["mapping"]}
     t=perf_counter()
     class ExperimentImages(DetectorImages):
@@ -313,39 +362,31 @@ def run_inference(output,capture,identity,frames,cc,conf):
     return result
 
 
-def geometry_arm(name, output, cc, conf, shared, views, quality):
+def geometry(output, cc, conf, shared, views):
     world=World(cc["scene"],conf["mapping"],cc["sensors"])
     admissions={};started=perf_counter()
     for ref,row in shared["rows"].items():
         depth,cam=views[ref]
-        rgb_size=None
-        if world.object_policy["min_mask_area_fraction"]:
-            with Image.open(shared["images"][ref]) as rgb_image:
-                rgb_size=rgb_image.size
-        admissions[ref]=world.detect(row["response"],ref,depth,cam,None,
-               depth_support=None if name=="baseline" else quality,rgb_size=rgb_size)
+        with Image.open(shared["images"][ref]) as rgb_image:
+            rgb_size=rgb_image.size
+        admissions[ref]=world.detect(row["response"],ref,depth,cam,None,rgb_size=rgb_size)
     raw_seconds=perf_counter()-started
     raw=deepcopy(world.entities)
     write_json(output/"raw-instances.json",raw)
     write_json(output/"admissions.json",admissions)
+    write_json(output/"admission-policy.json",world.sam31_range_report())
     started=perf_counter()
-    scene=None
-    if name=="scene":
-        scene=SceneEvidence(views,quality,sensor_min=max(.15,cc["sensors"].get("depth_min_m",0)),
-                            sensor_max=cc["sensors"].get("depth_max_m",10.))
-    scene_seconds=perf_counter()-started
-    if scene is not None:
-        write_ply(output/"scene-cloud.ply",[(voxel_centers(scene.cells,GRAPH_VOXEL_M),(150,150,150),0)])
-    started=perf_counter()
-    audit=consolidate_mask_graph(world.entities,world.object_policy,scene_evidence=scene)
+    audit=consolidate_mask_graph(world.entities,world.object_policy)
     graph_seconds=perf_counter()-started
     write_json(output/"fusion.json",audit)
     write_json(output/"fused-instances.json",world.entities)
     export_instances(output/"fused-instances.ply",world.entities)
-    return world,raw,{"admission_seconds":raw_seconds,"scene_seconds":scene_seconds,
-                      "fusion_seconds":graph_seconds,"raw_instances":len(raw),"fused_instances":len(world.entities),
-                      "rejected_depth":sum(len(a["rejected"]) for a in admissions.values()),
-                      "geometry_pending":sum(bool(r.get("experimental_geometry_pending")) for r in world.entities.values())}
+    counts=Counter(r["reason"] for a in admissions.values() for r in a["rejected"])
+    return world,raw,{"admission_seconds":raw_seconds,"fusion_seconds":graph_seconds,
+                      "raw_instances":len(raw),"fused_instances":len(world.entities),
+                      "rejected_area":counts["mask_area_below_threshold"],
+                      "rejected_depth":sum(n for k,n in counts.items() if k!="mask_area_below_threshold"),
+                      "rejection_reasons":dict(counts)}
 
 
 def public_objects(rows, verdicts, *, only_verified):
@@ -374,63 +415,60 @@ def run(args):
     with locked(output):
         cc=read_json(capture/"config.json")
         conf=experiment_config(read_json(args.config),cc,args)
-        quality=DepthQuality(min_pixels=args.min_pixels,sigma_constant_m=args.sigma_constant,
-                             sigma_quadratic=args.sigma_quadratic,
-                             min_depth_m=max(.15,cc["sensors"].get("depth_min_m",0.)))
+        quality=DepthQuality(min_depth_m=max(.15,cc["sensors"].get("depth_min_m",0.)))
         identity,frames,all_views,cc=prepare(args,output,capture,conf,quality)
         print(f"Frozen subset: {len(identity['refs'])} acquired views",flush=True)
         if args.stage=="prepare":
             return
-        shared=run_inference(output,capture,identity,frames,cc,conf)
+        shared=run_inference(output,capture,identity,frames,cc,conf,reuse=args.reuse_inference)
         if args.stage=="inference":
             return
         views={ref:(np.asarray(load_depth(relpath(capture,all_views[ref]["depth"]))).squeeze(),
                     all_views[ref]["camera"]) for ref in identity["refs"]}
         summary={"protocol":PROTOCOL,"views":len(views),"shared":{k:shared[k] for k in
                 ("sam_stats","wall_seconds")},"inventory_failed":len(views)-len(shared["inventory"]),
+                "reused_inference":shared.get("reused_from"),
                 "raw_sam_masks":sum(len(r["response"]["detections"]) for r in shared["rows"].values()),
                 "sam_proposals_before_2d_filter":sum(r["raw"].get("raw_proposal_count",0) for r in shared["rows"].values()),
                 "variants":{}}
-        previous=output/"summary.json"
-        if previous.exists():
-            summary["variants"].update(read_json(previous).get("variants",{}))
-        for name in args.variants:
-            dest=output/name;dest.mkdir(exist_ok=True)
-            if args.stage=="geometry" and (dest/"objects-3d.json").exists():
-                # Identical input already has a complete end-to-end result.
-                # Keep it intact; use a new output for another geometry run.
-                continue
-            print(f"Geometry/review arm: {name}",flush=True)
-            world,raw,stats=geometry_arm(name,dest,cc,conf,shared,views,quality)
-            if args.stage=="full":
-                frozen=freeze_instances(world.entities,lambda ref:shared["images"][ref],dest,conf,
-                    identity=identity,metadata={"experiment_variant":name})
-                audit=annotate(frozen,dest/"review",conf)
-                reviewed=apply_labels(read_json(frozen),audit)
-                provisional=public_objects(reviewed,audit["objects"],only_verified=False)
-                verified=public_objects(reviewed,audit["objects"],only_verified=True)
-                write_json(dest/"provisional-objects.json",provisional)
-                write_json(dest/"before-group-objects.json",verified)
-                final_rows=reviewed
-                if settings(conf)["landmark_gpt_review"] and not args.skip_group_review:
-                    from .experimental_group_review import review_groups
-                    grouped,verdicts,group_audit=review_groups(read_json(frozen),raw,audit,capture,conf,
-                       dest/"group-review",shared["images"],cc["scene"])
-                    verified=public_objects(grouped,verdicts,only_verified=True)
-                    final_rows=grouped
-                    stats.update(group_review_status=group_audit["status"],group_review_calls=group_audit["api_attempts"],
-                                 group_merges=len(group_audit["merged"]),group_pending=len(group_audit["pending_entities"]))
-                write_json(dest/"objects-3d.json",verified)
-                export_instances(dest/"objects-3d.ply",{k:final_rows[k] for k in verified})
-                stats.update(final_confirmed=len(verified),provisional=len(provisional),
-                             local_reviewed=audit.get("local_reviewed_count"),
-                             local_status_counts=dict(Counter(v["status"] for v in audit.get("local_verdicts",{}).values())),
-                             gpt_status=audit.get("gpt_status"),
-                             gpt_reviewed=audit.get("gpt_reviewed_count"),unresolved=len(audit["unresolved"]),
-                             review_seconds=audit.get("seconds"),review_tokens={
-                                 k:audit.get(k) for k in ("input_tokens","output_tokens")})
-            summary["variants"][name]=stats
-            write_json(output/"summary.json",summary)
+        dest=output/RESULT_DIR;dest.mkdir(exist_ok=True)
+        if args.stage=="geometry" and (dest/"objects-3d.json").exists():
+            print("Existing complete Quality result preserved",flush=True)
+            return
+        print("Production Quality geometry/review",flush=True)
+        world,raw,stats=geometry(dest,cc,conf,shared,views)
+        if args.stage=="full":
+            frozen=freeze_instances(world.entities,lambda ref:shared["images"][ref],dest,conf,
+                identity=identity,metadata={"experiment_variant":RESULT_DIR})
+            audit=annotate(frozen,dest/"review",conf)
+            reviewed=apply_labels(read_json(frozen),audit)
+            provisional=public_objects(reviewed,audit["objects"],only_verified=False)
+            verified=public_objects(reviewed,audit["objects"],only_verified=True)
+            write_json(dest/"provisional-objects.json",provisional)
+            write_json(dest/"before-group-objects.json",verified)
+            final_rows=reviewed
+            if settings(conf)["landmark_gpt_review"] and not args.skip_group_review:
+                from .experimental_group_review import review_groups
+                grouped,verdicts,group_audit=review_groups(read_json(frozen),raw,audit,capture,conf,
+                   dest/"group-review",shared["images"],cc["scene"])
+                verified=public_objects(grouped,verdicts,only_verified=True)
+                final_rows=grouped
+                stats.update(group_review_status=group_audit["status"],group_review_calls=group_audit["api_attempts"],
+                             group_merges=len(group_audit["merged"]),group_pending=len(group_audit["pending_entities"]))
+            write_json(dest/"objects-3d.json",verified)
+            export_instances(dest/"objects-3d.ply",{k:final_rows[k] for k in verified})
+            stats.update(final_confirmed=len(verified),provisional=len(provisional),
+                         local_reviewed=audit.get("local_reviewed_count"),
+                         local_status_counts=dict(Counter(v["status"] for v in audit.get("local_verdicts",{}).values())),
+                         gpt_status=audit.get("gpt_status"),
+                         gpt_required=audit.get("gpt_required_count"),
+                         gpt_required_reason_counts=audit.get("gpt_required_reason_counts",{}),
+                         pending_confirmed_local=sum(v["status"]=="confirmed" and v.get("requires_external_review",False) for v in audit["objects"].values()),
+                         gpt_reviewed=audit.get("gpt_reviewed_count"),unresolved=len(audit["unresolved"]),
+                         review_seconds=audit.get("seconds"),review_tokens={
+                             k:audit.get(k) for k in ("input_tokens","output_tokens")})
+        summary["variants"][RESULT_DIR]=stats
+        write_json(output/"summary.json",summary)
         if args.truth:
             from .object_experiment_eval import evaluate
             write_json(output/"evaluation.json",evaluate(output,read_json(args.truth)))
@@ -450,15 +488,12 @@ def main(argv=None):
     rgb.add_argument("--archived-rgb",action="store_true",help="Use captured RGB; default rerenders same pose at configured native resolution")
     rgb.add_argument("--frozen-rgb",help="Previously rendered detector_rgb directory from the SAME capture (frame/view.jpg)")
     p.add_argument("--allow-archived-rgb-fallback",action="store_true",help="Explicitly permit original RGB when a frozen native image is absent")
-    p.add_argument("--variants",nargs="+",choices=VARIANTS,default=list(VARIANTS))
+    p.add_argument("--reuse-inference",help="Reuse verified original Qwen/SAM outputs from a completed experiment; use a new output directory")
     p.add_argument("--model",choices=MODELS);p.add_argument("--review-model",choices=MODELS)
     p.add_argument("--detector-weights");p.add_argument("--detector-python")
     p.add_argument("--model-python");p.add_argument("--model-root")
     p.add_argument("--skip-gpt",action="store_true",help="Explicit local-only diagnostic; required external review stays pending")
     p.add_argument("--skip-group-review",action="store_true",help="Disable only the final measured GPT partition stage")
-    p.add_argument("--min-pixels",type=int,default=9)
-    p.add_argument("--sigma-constant",type=float,default=0.)
-    p.add_argument("--sigma-quadratic",type=float,default=0.)
     p.add_argument("--truth",help="Manual truth JSON, evaluation only; never passed to models")
     run(p.parse_args(argv))
 

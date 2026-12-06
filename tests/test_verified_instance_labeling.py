@@ -23,7 +23,7 @@ from cognitive_vln.v2.landmark_tiers import gpt_visual_confirmation
 from cognitive_vln.v3.evidence_trust import object_trust
 from cognitive_vln.v3.targeted_object_review import mandatory_core_review
 from test_instance_labeler import row
-from test_sam31_near_range import CAMERA
+from test_sam31_area_range_policy import CAM as CAMERA
 
 
 def verdict(category, refs=("f:front",), *, kind="independent_object", status="confirmed"):
@@ -46,7 +46,7 @@ class VerifiedLabelingTests(unittest.TestCase):
         self.assertEqual(proposals["detections"][0]["proposal_alternatives"][0]["category"],"picture")
         self.assertNotIn("alternative_categories",proposals["detections"][0])
         world=World("test",{"cell_m":.1,"floor_bin_m":.48},{"radius_m":.1,"depth_max_m":10.})
-        world.detect(proposals,"f:front",np.full((100,100),1.5),CAMERA,None)
+        world.detect(proposals,"f:front",np.full((100,100),1.5),CAMERA,None,rgb_size=(100,100))
         self.assertEqual(len(world.entities),2)
         values=[r["attributes"][0]["values"] for r in world.entities.values()]
         text_values=next(v for v in values if v.get("proposal_hint")=="mirror")

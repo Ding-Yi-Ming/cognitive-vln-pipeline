@@ -58,7 +58,7 @@ class AreaRangePolicy(unittest.TestCase):
         self.assertEqual(rgb_mask_area(below, size)[0], 290)
         self.assertEqual(rgb_mask_area(equal, size)[0], 300)
         w = world(min_depth_pixels=3, min_depth_fraction=.25)
-        result = detect(w, 2., item("small", below), item("sofa", equal), rgb_size=size)
+        result = detect(w, np.full((100,1000),2.), item("small", below), item("sofa", equal), rgb_size=size)
         self.assertEqual(result["accepted_categories"], ["sofa"])
         self.assertEqual(result["rejected"][0]["reason"], "mask_area_below_threshold")
         self.assertEqual(result["rejected"][0]["mask_rgb_area_fraction"], .0029)
@@ -80,7 +80,7 @@ class AreaRangePolicy(unittest.TestCase):
             self.assertEqual(detect(w,val)["rejected"][0]["reason"], "no_valid_depth")
         depth = np.zeros((100,100))
         depth[49:51,49:51] = 5.
-        self.assertEqual(detect(w,depth)["rejected"][0]["reason"], "insufficient_depth_support")
+        self.assertEqual(detect(w,depth)["rejected"][0]["reason"], "insufficient_resolved_surface")
         result = detect(w,5.,item("mirror"),item("sofa"))
         self.assertEqual(result["accepted_categories"], ["mirror", "sofa"])
         obs = next(e for e in w.entities.values() if e["category"]=="sofa")["attributes"][0]["values"]
@@ -95,11 +95,13 @@ class AreaRangePolicy(unittest.TestCase):
         self.assertLess(v["bounds_xyz"][0][2], -3.0)
         self.assertGreater(v["bounds_xyz"][1][2], -3.0)
 
-    def test_legacy_explicit_distance_cap_and_live_hints(self):
+    def test_old_config_cannot_restore_distance_cap_or_disable_area_and_live_hints(self):
         w = world(sam31_max_range_m=3.,min_mask_area_fraction=0.)
-        self.assertEqual(detect(w,5.)["rejected"][0]["reason"], "out_of_range")
+        self.assertEqual(detect(w,5.)["accepted_categories"], ["sofa"])
+        self.assertEqual(w.object_policy["min_mask_area_fraction"],.003)
+        self.assertIsNone(w.object_policy["sam31_max_range_m"])
         w = world()
-        self.assertEqual(detect(w,0.,near_range_only=False,rgb_size=None)["accepted_categories"], ["sofa"])
+        self.assertEqual(detect(w,0.,mapping_admission=False,rgb_size=None)["accepted_categories"], ["sofa"])
         self.assertIsNone(next(iter(w.entities.values()))["position"])
 
     def test_full_view_keyframes_and_invalid_settings(self):
@@ -115,9 +117,8 @@ class AreaRangePolicy(unittest.TestCase):
         self.assertTrue(sampler.keep(CAM,d,changed))
         # Even an inherited near_only=true cannot revive the removed cutoff.
         self.assertFalse(SemanticKeyframes.from_mapping({"object_evidence":{"sam31_max_range_m":None}}).near_only)
-        for value in (-.1,1.1,True,float("nan"),"0.3"):
-            with self.assertRaises(ValueError):
-                world(min_mask_area_fraction=value)
+        for value in (0.,.001,.01):
+            self.assertEqual(world(min_mask_area_fraction=value).object_policy["min_mask_area_fraction"],.003)
         with self.assertRaises(ValueError):
             detect(world(),2.,rgb_size=None)
 

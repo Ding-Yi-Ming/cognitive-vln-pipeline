@@ -343,6 +343,10 @@ def _hint_categories(row):
 def validate_compact_batch(value, presented):
     """Validate free categories and explicit evidence provenance, fail closed."""
     from .verified_instance_labeling import PHYSICAL, NON_OBJECT, OBJECT_TYPES
+    # Qwen occasionally omits only the outer JSON envelope. Accept a direct
+    # mapping of requested IDs, but never relax the record/evidence validation.
+    if isinstance(value,dict) and value and "objects" not in value and set(value)<=set(presented):
+        value={"objects":value}
     if not isinstance(value, dict) or set(value) != {"objects"} or not isinstance(value["objects"], dict):
         raise ValueError("invalid compact landmark audit batch")
     records, errors = {}, {}
@@ -414,20 +418,34 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
             print(f"Qwen landmark review: {done}/{len(pending)} instances; {len(errors)} invalid; {stats['cache_hits']} cached", flush=True)
 
 
-def needs_gpt(row, verdict, cfg):
+def gpt_review_reasons(row, verdict, cfg):
     hints=_hint_categories(row)
     if row.get("experimental_geometry_pending"):
-        return True
-    # Clear unlabelled automatic fragments need no expensive second opinion.
-    # A named discovery/SAM proposal, however, is a recall risk if rejected.
+        return ["geometry_pending"]
     if verdict and verdict["status"]=="rejected" and not hints and not verdict["issues"]:
-        return False
-    if verdict is None or verdict["status"]!="confirmed" or verdict["issues"]:
-        return True
-    return (len(verdict["evidence_refs"])<2 or
-            any(not object_category_relation(verdict["category"],h) for h in hints) or
-            any(o["values"].get("possible_reflection_hint") for o in row["attributes"]) or
-            (cfg["require_gpt_core_review"] and verdict["category"] in CORE_OBJECTS))
+        return []
+    if verdict is None:
+        return ["missing_or_invalid_qwen_verdict"]
+    reasons=[]
+    if verdict["status"]!="confirmed":
+        reasons.append("qwen_uncertain_or_rejected")
+    if verdict["issues"]:
+        reasons.extend("qwen_issue:"+issue for issue in verdict["issues"])
+    if verdict["status"]!="confirmed" or verdict["issues"]:
+        return reasons
+    if len(verdict["evidence_refs"])<2:
+        reasons.append("single_view")
+    if any(not object_category_relation(verdict["category"],h) for h in hints):
+        reasons.append("discovery_label_conflict")
+    if any(o["values"].get("possible_reflection_hint") for o in row["attributes"]):
+        reasons.append("reflection_hint")
+    if cfg["require_gpt_core_review"] and verdict["category"] in CORE_OBJECTS:
+        reasons.append("mandatory_core_review")
+    return reasons
+
+
+def needs_gpt(row, verdict, cfg):
+    return bool(gpt_review_reasons(row,verdict,cfg))
 
 
 def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_factory=None):
@@ -454,7 +472,10 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
             audit["model_meta"]=worker.meta
             audit["review_model_meta"]=worker.meta
             review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, output, local, errors)
-    queue=[eid for eid in pending if needs_gpt(rows[eid],local.get(eid),cfg)]
+    reasons={eid:gpt_review_reasons(rows[eid],local.get(eid),cfg) for eid in pending}
+    queue=[eid for eid in pending if reasons[eid]]
+    audit["gpt_required_reasons"]={eid:reasons[eid] for eid in queue}
+    audit["gpt_required_reason_counts"]=dict(Counter(reason for eid in queue for reason in reasons[eid]))
     audit["gpt_required_ids"]=queue
     audit["gpt_required_count"]=len(queue)
     audit["gpt_status"]="disabled" if not cfg["landmark_gpt_review"] else "not_needed"

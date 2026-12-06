@@ -166,17 +166,17 @@ class MappingRepairs(unittest.TestCase):
         response={"detections":[{"category":"bed","polygon":polygon(.2,.8,.2,.8),"confidence":.92}]}
         def run(depth):
             w=World("test",{"cell_m":.1,"floor_bin_m":.5},{"radius_m":.1,"depth_max_m":10.})
-            return w,w.detect(response,"f",depth,camera,None)
+            return w,w.detect(response,"f",depth,camera,None,rgb_size=(100,100))
         depth=np.full((100,100),3.10)
         depth[20:81,20:30]=2.95
         w,out=run(depth)
         self.assertEqual(out["accepted_categories"],["bed"])
-        self.assertEqual(w.sam31_range_report()["counts"]["accepted_partial_range_rescue"],1)
+        self.assertEqual(w.sam31_range_report()["counts"]["accepted"],1)
         self.assertEqual(next(iter(w.entities.values()))["detector_evidence"]["tier"],"candidate")
         depth[20:81,20:30]=1.7
         w,out=run(depth)
-        self.assertEqual(out["rejected"][0]["reason"],"insufficient_near_depth_support")
-        self.assertFalse(w.entities)
+        self.assertEqual(out["accepted_categories"],["bed"])
+        self.assertLess(next(iter(w.entities.values()))["position"][2],-3.)
 
     def test_mirror_containment_flags_physical_review(self):
         camera={"position":[0,1.25,0],"rotation_xyzw":[0,0,0,1],
@@ -184,7 +184,7 @@ class MappingRepairs(unittest.TestCase):
         w=World("test",{"cell_m":.1,"floor_bin_m":.5},{"radius_m":.1,"depth_max_m":10.})
         w.detect({"detections":[{"category":"mirror","polygon":polygon(.2,.8,.2,.8),"confidence":.9},
                                 {"category":"chair","polygon":polygon(.4,.6),"confidence":.95}]},
-                 "f",np.ones((100,100))*1.8,camera,None)
+                 "f",np.ones((100,100))*1.8,camera,None,rgb_size=(100,100))
         chair=next(r for r in w.entities.values() if r["category"]=="chair")
         self.assertTrue(chair["detector_evidence"]["possible_reflection"])
         self.assertEqual(chair["detector_evidence"]["tier"],"candidate")

@@ -47,7 +47,7 @@ ARGS=(--capture "$CAP" --map "$MAP" --refs configs/experiments/17DRP5sb8fy_objec
 .sim/bin/python -u -m cognitive_vln.v3.object_experiment "${ARGS[@]}" --stage inference
 # CPU: 读取同一次冻结的视觉输出、原始 RGB 和原始深度；无需重新加载模型。
 .sim/bin/python -m cognitive_vln.v3.object_far_audit --capture "$CAP" --output "$OUT"
-# 完成 baseline / quality / scene 三臂，直接复用本实验推理及图像。
+# 完成统一 Quality 正式流程，直接复用本实验推理及图像。
 .sim/bin/python -u -m cognitive_vln.v3.object_experiment "${ARGS[@]}" --stage full
 ```
 

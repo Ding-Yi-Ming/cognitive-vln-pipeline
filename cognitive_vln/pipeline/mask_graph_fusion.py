@@ -193,7 +193,7 @@ def _contradicts(a, b, observations, visible, contained, frame_ids):
     return False
 
 
-def consolidate_mask_graph(entities, policy, *, scene_evidence=None):
+def consolidate_mask_graph(entities, policy):
     """Fuse one raw observation per SAM landmark row and retain audit evidence."""
     started = perf_counter()
     ids = sorted(eid for eid, row in entities.items()
@@ -212,13 +212,10 @@ def consolidate_mask_graph(entities, policy, *, scene_evidence=None):
     refs = sorted({o["frame"] for o in observations})
     frame_lookup = {ref: i for i, ref in enumerate(refs)}
     frame_ids = [frame_lookup[o["frame"]] for o in observations]
-    if scene_evidence is None:
-        canonical, owners = _index(points, frame_ids, resolution)
-        counts = _overlap_counts(canonical, owners)
-        visible, contained, bad, splits = _mask_memberships(canonical, counts, frame_ids)
-        del owners
-    else:
-        visible, contained, bad, splits = scene_evidence.memberships(points, refs, frame_ids, resolution)
+    canonical, owners = _index(points, frame_ids, resolution)
+    counts = _overlap_counts(canonical, owners)
+    visible, contained, bad, splits = _mask_memberships(canonical, counts, frame_ids)
+    del owners
     nodes = {i: _Node({i}, set(visible[i]), set(contained[i]))
              for i in range(len(ids)) if i not in bad}
     initial = len(entities)
@@ -271,35 +268,6 @@ def consolidate_mask_graph(entities, policy, *, scene_evidence=None):
                            "supporters": support, "consensus": support/n,
                            "witness_views": [refs[f] for f in sorted(witnesses)]})
         iterations.append({"min_observers": min_obs, "before": before, "after": len(nodes)})
-    recovered = []
-    if scene_evidence is not None:
-        # The original implementation removes under-segmented proposals.
-        # Directed SAM masks can instead over-segment the object in other views.
-        # Restore a split mask only to a uniquely supported cluster, never use
-        # it as a bridge between two clusters; otherwise retain for review.
-        for k in sorted(bad):
-            candidate = _Node({k}, visible[k], contained[k])
-            matches = []
-            for i,node in nodes.items():
-                n,support,witnesses = _pair_consensus(candidate,node,frame_ids)
-                if support < 2 or support/max(1,n) < .90:
-                    continue
-                a=points[k]
-                b=set().union(*(points[m] for m in node.members))
-                common=len(a & b)
-                if (common < min(12,len(a),len(b)) or common/max(1,min(len(a),len(b))) < .65
-                        or common/max(1,max(len(a),len(b))) < .25):
-                    continue
-                if _contradicts({k},node.members,observations,visible,contained,frame_ids):
-                    continue
-                matches.append((i,witnesses))
-            if len(matches)==1:
-                i,witnesses=matches[0]
-                # Only extend membership: do not newly create merge witnesses.
-                nodes[i].members.add(k)
-                recovered.append({"id":ids[k],"retained_id":ids[i],
-                                  "witness_views":[refs[f] for f in sorted(witnesses)]})
-        bad = bad - {ids.index(r["id"]) for r in recovered}
     clusters = []
     for i, node in sorted(nodes.items()):
         members = sorted(node.members)
@@ -336,20 +304,14 @@ def consolidate_mask_graph(entities, policy, *, scene_evidence=None):
                          "split_views": split, "observed_views": n,
                          "category_hint": observations[i]["values"].get("discovery_category"),
                          "reason": "repeated_undersegmentation"})
-        if scene_evidence is None:
-            del entities[ids[i]]
-        else:
-            entities[ids[i]]["experimental_geometry_pending"] = "repeated_undersegmentation"
+        del entities[ids[i]]
     return {"protocol": PROTOCOL, "method": METHOD, "before": initial,
             "after": len(entities), "removed_entities": initial-len(entities),
             "merged_clusters": len(clusters), "clusters": clusters,
             "surface_merge_count": len(merges), "surface_merge_edges": merges,
             "blocked_distinct_count": blocked_count, "blocked_distinct_pairs": blocked,
             "blocked_distinct_samples_truncated": blocked_count > len(blocked),
-            "undersegment_removed": len(rejected) if scene_evidence is None else 0, "undersegment_observations": rejected,
-            **({"scene_evidence": scene_evidence.stats,
-                "undersegment_pending": len(rejected), "undersegment_recovered": recovered}
-               if scene_evidence is not None else {}),
+            "undersegment_removed": len(rejected), "undersegment_observations": rejected,
             "missing_surface": sum(not p for p in points), "surface_field":field,
             "surface_resolution_m": resolution, "observations":len(ids),
             "observer_views":len(refs), "iterations":iterations,

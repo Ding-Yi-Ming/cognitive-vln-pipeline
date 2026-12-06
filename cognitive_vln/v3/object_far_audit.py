@@ -14,7 +14,6 @@ from PIL import Image, ImageDraw
 from ..io import read_json, write_json, file_digest, digest, relpath
 from ..v2.build import load_depth
 from ..v2.object_vocabulary import object_category
-from .object_experiment import VARIANTS
 
 CATEGORY = {"correct", "incorrect", "unclear"}
 REGION = {"whole_visible", "valid_partial", "mixed_or_wrong", "not_physical", "unclear"}
@@ -101,8 +100,9 @@ def render_panel(path, polygon, destination, label):
 
 def admission_sets(output):
     result={}
-    for variant in VARIANTS:
-        f=output/variant/"raw-instances.json"
+    for path in sorted(output.iterdir()):
+        variant=path.name
+        f=path/"raw-instances.json"
         if f.is_file():
             result[variant]={o["values"]["experiment_mask_id"] for e in read_json(f).values()
                              for o in e["attributes"] if "experiment_mask_id" in o["values"]}

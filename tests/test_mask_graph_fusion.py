@@ -96,7 +96,7 @@ class MaskGraphFusionTests(unittest.TestCase):
         mask={"category":UNLABELED,"confidence":.9,"polygon":[[.25,.25],[.75,.25],[.75,.75],[.25,.75]],
               "landmark_proposal":True,"proposal_source":"text","proposal_hint":"sofa"}
         for ref in ("f001:front","f002:front"):
-            world.detect({"detections":[mask]},ref,np.full((64,64),1.5),cam,None)
+            world.detect({"detections":[mask]},ref,np.full((64,64),1.5),cam,None,rgb_size=(64,64))
         self.assertEqual(len(world.entities),2)
         self.assertTrue(all(r["attributes"][0]["values"].get(GRAPH_FIELD) for r in world.entities.values()))
         audit=consolidate_mask_graph(world.entities,world.object_policy)

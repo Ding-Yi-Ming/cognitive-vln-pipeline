@@ -8,7 +8,7 @@ import numpy as np
 from PIL import Image
 
 from cognitive_vln.habitat import camera_points
-from cognitive_vln.pipeline.experimental_rgbd import DepthQuality, SceneEvidence, project_visible
+from cognitive_vln.pipeline.depth_quality import DepthQuality
 from cognitive_vln.pipeline.mask_graph_fusion import consolidate_mask_graph
 from cognitive_vln.pipeline.world import World
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, decode_surface
@@ -40,75 +40,30 @@ def world():
 
 class ExperimentTests(unittest.TestCase):
     def test_continuous_far_surface_and_depth_discontinuity(self):
-        # A continuous sloping surface has no single narrow median depth.
         d=np.tile(np.linspace(2.,5.5,128),(128,1))
-        d[35:90,105:]=8.0  # off-object background region, separated in depth
-        m=mask(10,110)
-        b,q=world(),world()
-        b.detect({"detections":[m]},"f:front",d,camera(),None)
-        q.detect({"detections":[m]},"f:front",d,camera(),None,depth_support=DepthQuality())
-        a=next(iter(q.entities.values()))["attributes"][0]["values"]
-        old_pixels=sum(o["values"]["depth_supported_pixels"] for r in b.entities.values() for o in r["attributes"])
-        self.assertGreater(a["depth_supported_pixels"],old_pixels*2)
+        d[35:90,105:]=8.
+        w=world()
+        w.detect({"detections":[mask(10,110)]},"f:front",d,camera(),None,rgb_size=(128,128))
+        a=next(iter(w.entities.values()))["attributes"][0]["values"]
         self.assertGreater(a["depth_quality"]["rejected_depth_pixels"],0)
         self.assertGreater(a["depth_quality"]["median_range_m"],3)
         self.assertEqual(a["experiment_mask_id"],"mask")
         self.assertLess(a["bounds_xyz"][0][2]*-1,6.)
+        self.assertGreater(a["depth_supported_pixels"],4000)
 
-    def test_unresolved_tiny_far_mask_rejects_by_support_not_range(self):
-        d=np.full((128,128),5.)
+    def test_quality_rejects_unresolved_surface(self):
+        d=np.zeros((128,128))
+        d[50:52,50:52]=5.
         w=world()
-        small=mask(62,63,62,63,"tiny")
-        big=mask(20,95,20,95,"big")
-        result=w.detect({"detections":[small,big]},"f:front",d,camera(),None,depth_support=DepthQuality())
-        self.assertEqual(result["rejected"][0]["experiment_mask_id"],"tiny")
-        self.assertEqual(len(w.entities),1)
-
-    def test_occlusion_check_and_scene_point_cloud(self):
-        d=np.full((128,128),2.)
-        cam=camera()
-        xyz=camera_points(np.array([63,40]),np.array([63,40]),np.array([2.,3.]),cam)
-        ids=project_visible(xyz,d,cam,DepthQuality())
-        self.assertEqual(ids.tolist(),[0])
-        # Multiple nearby captured poses, separate objects approx .2m gap.
-        views={};w=world()
-        for i,x in enumerate([0.,.125,.25]):
-            c=camera(x);ref=f"f{i}:front";views[ref]=(d,c)
-            offset=int(round(x/2*64))
-            masks=[mask(25-offset,49-offset,35,80,f"a{i}",hint="sofa"),
-                   mask(56-offset,80-offset,35,80,f"b{i}",hint="sofa")]
-            w.detect({"detections":masks},ref,d,c,None,depth_support=DepthQuality())
-        se=SceneEvidence(views,DepthQuality())
-        stats=consolidate_mask_graph(w.entities,w.object_policy,scene_evidence=se)
-        self.assertEqual(len(w.entities),2)
-        self.assertEqual(sorted(len(r["attributes"]) for r in w.entities.values()),[3,3])
-        self.assertGreater(stats["scene_evidence"]["scene_surface_voxels"],stats["scene_evidence"]["mask_surface_voxels"])
-
-    def test_ambiguous_whole_mask_quarantined_not_deleted(self):
-        d=np.full((128,128),2.);views={};w=world()
-        for i,x in enumerate([0.,.125,.25,.375]):
-            c=camera(x);ref=f"f{i}:front";views[ref]=(d,c)
-            offset=int(round(x/2*64))
-            masks=([mask(25-offset,80-offset,35,80,"whole")] if i==3 else
-                   [mask(25-offset,50-offset,35,80,f"a{i}"),
-                    mask(55-offset,80-offset,35,80,f"b{i}")])
-            w.detect({"detections":masks},ref,d,c,None,depth_support=DepthQuality())
-        stats=consolidate_mask_graph(w.entities,w.object_policy,scene_evidence=SceneEvidence(views,DepthQuality()))
-        self.assertEqual(stats["undersegment_removed"],0)
-        self.assertEqual(sum(len(r["attributes"]) for r in w.entities.values()),7)
-        self.assertTrue(any(r.get("experimental_geometry_pending") for r in w.entities.values()))
-
-    def test_empty_scene_has_no_invented_objects(self):
-        w=world()
-        se=SceneEvidence({"empty":(np.full((128,128),2.),camera())},DepthQuality())
-        stats=consolidate_mask_graph(w.entities,w.object_policy,scene_evidence=se)
-        self.assertEqual(stats["after"],0)
-        self.assertEqual(stats["scene_evidence"]["mask_surface_voxels"],0)
+        r=w.detect({"detections":[mask(20,90)]},"f:front",d,camera(),None,rgb_size=(128,128))
+        self.assertEqual(r["rejected"][0]["reason"],"insufficient_resolved_surface")
+        self.assertFalse(w.entities)
+        self.assertEqual(w.sam31_range_report()["min_depth_pixels"],9)
 
     def test_pair_gate_no_proximity_only(self):
         d=np.full((128,128),2.);w=world()
-        w.detect({"detections":[mask(25,49,35,80,"a")]},"f1:front",d,camera(),None,depth_support=DepthQuality())
-        w.detect({"detections":[mask(56,80,35,80,"b")]},"f2:front",d,camera(),None,depth_support=DepthQuality())
+        w.detect({"detections":[mask(25,49,35,80,"a")]},"f1:front",d,camera(),None,rgb_size=(128,128))
+        w.detect({"detections":[mask(56,80,35,80,"b")]},"f2:front",d,camera(),None,rgb_size=(128,128))
         for row in w.entities.values():
             row["category"]="sofa"
         a,b=list(w.entities)
@@ -116,7 +71,7 @@ class ExperimentTests(unittest.TestCase):
         extra=world()
         for i in range(2):
             extra.detect({"detections":[mask(25,80,35,80,"bridge"+str(i))]},f"full{i}:front",
-                         d,camera(),None,depth_support=DepthQuality())
+                         d,camera(),None,rgb_size=(128,128))
         self.assertEqual(pair_gate_factory(w.entities,extra.entities)(a,b)["kind"],"repeated_whole_mask_witness")
 
     def test_evaluation_penalizes_dropped_and_wrongly_joined_masks(self):
@@ -135,7 +90,7 @@ class ExperimentTests(unittest.TestCase):
         for i,x in enumerate([0.,.25]):
             offset=int(x*32)
             w.detect({"detections":[mask(25-offset,75-offset,30,85,f"m{i}")]},
-                     f"f{i}:front",d,camera(x),None,depth_support=DepthQuality())
+                     f"f{i}:front",d,camera(x),None,rgb_size=(128,128))
         frozen={"instances":w.entities}
         verdicts={k:{"status":"confirmed","category":"sofa","requires_external_review":False}
                   for k in w.entities}
@@ -183,7 +138,7 @@ class ExperimentTests(unittest.TestCase):
                 context=json.loads(request["prompt"].splitlines()[-1])
                 return {"text":json.dumps({"objects":{k:{"category":"vase","object_type":"independent_object","issues":[]} for k in context}})}
         class Detector:
-            meta={"weights":"/test/sam3.1_multiplex.pt"}
+            meta={"weights":"/test/sam3.1_multiplex.pt","imgsz":exp.IMAGE_SIZE,"directed_only":True}
         @contextmanager
         def open_mock(*a,**kw):yield Detector()
         def segment(detector,request,cache,stats):
@@ -216,8 +171,8 @@ class ExperimentTests(unittest.TestCase):
                 exp.main(args)
             summary=read_json(out/"summary.json")
             self.assertEqual(summary["raw_sam_masks"],3)
-            self.assertEqual(set(summary["variants"]),set(exp.VARIANTS))
-            for name in exp.VARIANTS:
+            self.assertEqual(set(summary["variants"]),{exp.RESULT_DIR})
+            for name in (exp.RESULT_DIR,):
                 self.assertTrue((out/name/"objects-3d.json").is_file())
                 self.assertTrue((out/name/"objects-3d.ply").read_bytes().startswith(b"ply\n"))
                 self.assertTrue((out/name/"review/annotation_audit.json").is_file())
@@ -228,7 +183,16 @@ class ExperimentTests(unittest.TestCase):
             self.assertEqual(report["sam_visible_object_recall"],1.)
             # A resumed geometry-only replay uses no Qwen/SAM worker.
             with patch.object(exp,"prepare_discovery",side_effect=AssertionError("reran Qwen")):
-                exp.main(args+["--stage","geometry","--variants","quality"])
+                exp.main(args+["--stage","geometry"])
+                dest=root/"reuse"
+                replay_args=[*args,"--output",str(dest),"--reuse-inference",str(out),"--stage","geometry"]
+                exp.main(replay_args)
+                replay=read_json(dest/"summary.json")
+                self.assertEqual(replay["variants"]["quality"]["raw_instances"],3)
+                self.assertEqual(replay["variants"]["quality"]["fused_instances"],1)
+                self.assertEqual(replay["reused_inference"],str(out))
+                self.assertEqual(read_json(dest/"quality/admission-policy.json")["depth_quality"],"local_surface_quality_v1")
+
 
 
 if __name__=="__main__":

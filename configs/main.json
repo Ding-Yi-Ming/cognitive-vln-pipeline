@@ -50,6 +50,7 @@
       "min_depth_pixels": 5,
       "sam31_max_range_m": null,
       "min_mask_area_fraction": 0.003,
+      "depth_quality": "local_surface_quality_v1",
       "view_angle_deg": 15,
       "class_thresholds": {
         "mirror": 0.65, "curtain": 0.65, "thermostat": 0.65,

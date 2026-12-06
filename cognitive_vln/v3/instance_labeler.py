@@ -400,7 +400,7 @@ def label_world(world, frozen_path, output, config, *, identity=None):
         raise RuntimeError("No valid VLM verdicts; frozen instances retained, check annotation_audit.json")
     world.entities=apply_labels(frozen,audit)
     return {k:v for k,v in audit.items() if k not in {"objects","errors","missing_images","unresolved",
-                "passes","sam_evidence","stage_errors","local_verdicts","gpt_verdicts","gpt_required_ids"}} | {
+                "passes","sam_evidence","stage_errors","local_verdicts","gpt_verdicts","gpt_required_ids","gpt_required_reasons"}} | {
         "frozen_instances":str(frozen_path),"unresolved_count":len(audit["unresolved"]),
         "missing_images_count":len(audit["missing_images"])}
 
