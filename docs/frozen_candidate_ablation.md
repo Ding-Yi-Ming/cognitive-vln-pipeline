@@ -96,7 +96,7 @@ priority gave no additional coverage at .15. Full 214-state replay for E4
 offered 11.18 movement choices per decision on average and covered 7/9 precise
 sibling endpoint neighborhoods at the historical wrong STOP states.
 
-Freeze Blink-8M INT8, clauses, gap .15 (E4), unified protected-route/semantic-gap allocation and
+Freeze Blink-8M INT8, clauses, gap .15 (E4), original route-only additive allocation and
 the original Qwen3.5-9B. Run only E4, no new rule-only/model/threshold
 ablations. The optional supplement's default gap is now .15, but the
 main planner still defaults to no supplement.
@@ -122,7 +122,7 @@ only, append `--dry-run`. Candidate coverage is not a claim about success
 rate; the A100 run is needed to establish that.
 
 
-## Unified Blink progress-aware candidate allocation
+## Historical experiment: unified Blink progress-aware candidate allocation
 
 The previous two interleaved evidence streams now use one encoder and one
 joint score matrix. Original rule and route-recall candidates keep their
@@ -138,3 +138,5 @@ pool. This is not a guarantee of full recall under finite capacity. The
 `goal_candidate_coverage_3m` post-run diagnostic checks geodesic distances to
 official goals only after navigation; it reports direct endpoint availability
 when still outside 3m, not reference waypoint recall or success rate.
+
+The unified/compact allocation described above has been retired in favor of the original route-only protocol. See [restored Blink](adaptive_candidate_supplement.md#restored-route-only-blink-selection-current).

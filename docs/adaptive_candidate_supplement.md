@@ -1,6 +1,6 @@
 # Additive variable-length candidate experiment
 
-**Current protocol:** see [Compact unified Blink selection (v4)](#compact-unified-blink-selection-v4) below. The preceding sections describe historical experiments and their original ordering/budget rules.
+**Current protocol:** restored original route-only `tiny_adaptive_clause_supplement_v2`. The atomic/combined protocols below are historical experiments only and are no longer selectable.
 
 The old rule options, including STOP and REPLAN, are an immutable prefix in
 each decision. The optional Blink model proposes additional checked
@@ -147,43 +147,30 @@ rebuilt at mode completion or graceful interruption rather than rewritten for
 every episode. Use a **new output directory** for this protocol and run the
 same 81 tasks on the frozen map before claiming any change in SR@3m.
 
-## Compact unified Blink selection (v4)
+## Restored route-only Blink selection (current)
 
-The standard Blink path now uses **one** joint encoding batch, independent
-relative score bands for route text, room/function labels, landmarks and
-features, and one shared selection. Scores are retrieval signals, not success
-probabilities. The ordering heuristic combines within-channel ranks, actual
-mapped target trust and primary approaches, checked path distance, and the
-existing geometry/rule ordering as a prior. The same policy applies to every
-scene; it does not use scene names, task IDs, reference routes, goal coordinates,
-historical success or Qwen logits.
+Restore the route-only retrieval implementation from `0ce4a20`, with
+Blink-8M INT8, adaptive gap 0.15, first/final/middle clause interleaving,
+and the original A–P capacity. All rule actions, their letters, and
+STOP/REPLAN are an immutable prefix. Added moves are deduplicated by node
+ID and appended. There is no separately scored atomic semantic channel,
+progress-based region suppression, spatial clustering, fixed 12-action
+target, four-addition limit, or global option reranking.
 
-All baseline moves and STOP/REPLAN remain executable. Normally target 12
-actions including controls, at most 4 additional moves; one extra slot (up to
-13 total) is allowed for a missing strong route winner or canonical room anchor.
-REPLAN may explore alternatives using up to 4 extra moves and the original A–P
-capacity. If the baseline itself is larger, do not truncate it. No fixed quota
-is filled with weak matches. Group distinct physical instances independently,
-suppress redundant checked routes and repeated/near-duplicate supplement nodes,
-and retain a canonical functional room alternative when warranted. Progress is
-derived from actual movements; repeated visits are demoted, not permanently
-forbidden. Route and atomic matches on the same added node retain existing
-map evidence irrespective of which source won a budget slot.
+The original best available Qwen3.5-9B E4 archive recorded server commit
+`8be3b48e5764ea58f21a311519fb9fb76315d978` (not available on remote
+GitHub) and the v2 route-only protocol. Its 81 frozen-map tasks achieved
+SR@3m 61/81 (75.31%), SPL@3m 67.81%, and SR@0.75m 26/81 (32.10%).
+Applying the retrieved route-only merge implementation to its logged score
+bands and actual REPLAN history reproduced all 222 supplementary goal
+lists exactly. This is score-log replay, not inference or a new SR result.
 
-Move options are ranked before assigning action letters; controls follow the
-moves. Replan bookkeeping uses goal IDs instead of assuming a baseline list
-prefix. Qwen's system prompt and scoring rule, map generation, and motor
-control are unchanged. No new score or instruction interpretation is sent to
-Qwen.
-
-For a score-log-only diagnostic replay (any frozen map with matching input
-protocol/hash):
-```bash
-python scripts/replay_compact_candidates.py --archive latest-logs.zip \
-  --map frozen/map.json --reference prior-logs.zip --output artifacts/compact-replay.json
-```
-This reconstructs checked geometry without live depth and uses logged qualified
-scores, not a fresh Blink or Qwen inference. It measures action retention and
-rank, never closed-loop SR. Validate the fixed policy on additional maps without
-adjusting it to individual benchmark tasks; run the normal E4 evaluation for
-actual success rates.
+Keep independent geometry/path-check speed improvements, actual executed
+doorway history, evaluation timing/official goal coverage diagnostics, and
+single navigation binding per entity. The existing Qwen decision prompt
+and STOP review remain unchanged by this rollback. Hence this is a
+controlled rollback of Blink candidate selection, not a byte-identical
+checkout of the inaccessible old server commit. Evaluate a fresh output
+directory to measure actual closed-loop performance with the current map
+semantics. No scene name, benchmark ID, official goal or historical choice
+is used to select candidates.

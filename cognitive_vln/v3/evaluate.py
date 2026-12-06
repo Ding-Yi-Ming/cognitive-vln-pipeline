@@ -201,16 +201,6 @@ def summarize(out, rows):
     coverage=[r["goal_candidate_coverage_3m"] for r in rows if "goal_candidate_coverage_3m" in r]
     if coverage:
         summary["goal_candidate_coverage_3m"]={k:sum(c[k] for c in coverage) for k in coverage[0]}
-    unified=[d["candidate_ranking"]["atomic_recall"] for r in rows for d in r["decisions"]
-             if "progress" in (d.get("candidate_ranking") or {}).get("atomic_recall",{})]
-    if unified:
-        summary["blink_unified"]={
-            "decisions":len(unified),
-            "encoder_calls":sum(x["scoring_calls"] for x in unified),
-            "protected_route_total":sum(len(x["protected_route_goals"]) for x in unified),
-            "deferred_total":sum(len(x["progress"]["deferred_goals"]) for x in unified),
-            "overflow_total":sum(len(x["overflow_goals"]) for x in unified),
-            "overflow_decisions":sum(bool(x["overflow_goals"]) for x in unified)}
     rankings=[d["candidate_ranking"] for r in rows for d in r["decisions"] if d.get("candidate_ranking") is not None]
     if rankings:
         summary["candidate_ranker"]={"protocol":rankings[0]["protocol"],"calls":len(rankings),
@@ -226,19 +216,6 @@ def summarize(out, rows):
               "pool_prepare_seconds_total":sum(r.get("pool_prepare_seconds",0.) for r in supplements),
               "retrieval_seconds_total":sum(r.get("score_seconds",0.) for r in supplements),
               "selected_prepare_seconds_total":sum(r.get("selected_prepare_seconds",0.) for r in supplements)}
-    atomic_recall=[r["atomic_recall"] for r in supplements if "atomic_recall" in r]
-    if atomic_recall:
-        summary["blink_atomic_recall"]={"protocol":atomic_recall[0]["protocol"],
-              "calls":len(atomic_recall),"errors":sum(r["status"]=="error" for r in atomic_recall),
-              "eligible_goals_total":sum(r["eligible_goals"] for r in atomic_recall),
-              "duplicates_skipped_total":sum(len(r.get("duplicate_goals_skipped",{})) for r in atomic_recall),
-              "coarse_clusters_total":sum(v["reason"]=="coarse_cluster" for r in atomic_recall for v in r.get("duplicate_goals_skipped",{}).values()),
-              "added_total":sum(len(r["selected_goals"]) for r in atomic_recall),
-              "selected_count":sum(any(o["id"]==d.get("selected_id") and o["goal"] in
-                 (d.get("candidate_ranking") or {}).get("atomic_recall",{}).get("selected_goals",[])
-                 for o in d["candidates"]) for r in rows for d in r["decisions"]),
-              "seconds_total":sum(r["seconds"] for r in atomic_recall),
-              "seconds_mean":mean(r["seconds"] for r in atomic_recall)}
     write_json(out/"summary.json",summary)
     csv_rows=[]
     for r in rows:

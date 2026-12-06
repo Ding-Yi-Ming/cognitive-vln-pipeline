@@ -1,13 +1,10 @@
 """Same-room proximity links are navigable hints, not arrival evidence."""
 from copy import deepcopy
-from types import SimpleNamespace
 import unittest
 
 from cognitive_vln.v3.entity_proximity import complete_entity_proximity, restore_entity_approaches
 from cognitive_vln.v3.navigation import Planner
-from cognitive_vln.v3.blink_recall import _records, select_unified_goals
 from cognitive_vln.v3.map_only_policy import query_anchors
-from test_blink_recall import option
 
 
 def fixture():
@@ -114,31 +111,26 @@ class EntityProximityTests(unittest.TestCase):
         planner.update_target_scope({"near":.1},"a")
         self.assertNotIn("near",planner.decision_targets)
 
-    def test_blink_synonym_recalls_correct_proximity_and_coarse_proxy(self):
+    def test_canonical_binding_retrieved_by_rules_and_visible_in_route_passage(self):
+        from cognitive_vln.v3.candidate_ranker import passage_text
         nodes,edges,regions,obj=fixture()
+        obj.update(name="chair",category="chair",status="confirmed",aliases=[])
         complete_entity_proximity(nodes,edges,{"x":obj},regions,{"a","other"})
         planner=Planner.__new__(Planner)
         planner.nodes,planner.edges,planner.regions,planner.entities=nodes,edges,regions,{"x":obj}
         planner.layered_landmarks=True;planner.local_object_activation_m=2.3
-        planner.current_region_ids={"room"};planner.decision_targets={};planner.coarse_object_hints={}
-        pool=[option("near","room",distance=2.8),option("a","room",distance=3.),option("other","other",distance=3.2)]
-        direct=[f for f in _records(planner,pool)[1] if f.get("proximity_link")]
-        self.assertEqual([(f["goal"],f["mode"]) for f in direct],[("near","destination")])
-        # Already retained by the rule planner: add semantics, not a second node.
-        base=[pool[0],{"goal":"STOP","kind":"stop"},{"goal":"REPLAN","kind":"replan"}]
-        rows=[{"clause":"Find the toilet","eligible":[{**direct[0],"score":.9}],"matched_objects":[]}]
-        added,audit=select_unified_goals(planner,"a","Find the toilet",{"movements":[]},pool,base,[],rows,1,(),gap=.15)
-        self.assertNotIn("near",added)
-        self.assertIn("near",audit["selected_evidence"])
-        planner.recalled_targets(pool[0],audit["selected_evidence"]["near"])
-        self.assertEqual(pool[0]["destination"]["targets"][0]["kind"],"candidate_landmark")
-        self.assertTrue(pool[0]["destination"]["targets"][0]["requires_visual_confirmation"])
-        planner.current_region_ids={"other"}
-        coarse=[f for f in _records(planner,pool)[1] if f.get("proximity_link")]
-        self.assertEqual([(f["goal"],f["mode"]) for f in coarse],[("a","coarse")])
-        planner.recalled_targets(pool[1],coarse)
-        self.assertIn("not an object approach or arrival",planner.coarse_object_hints["a"][0]["meaning"])
-        self.assertEqual(pool[1]["destination"]["targets"],[])
+        planner.policy="map_only";planner.flight_connections={};planner.high={"a","other"}
+        planner.targets={"near":[("x","candidate_landmark")]}
+        planner.possible_target_ids={"x"}
+        planner.update_target_scope({"near":1.,"a":0.,"other":2.},"a")
+        _, goals = query_anchors(planner,"Wait by the chair.",distances={"near":1.,"a":0.,"other":2.},current="a")
+        self.assertEqual(goals,{"near"})
+        self.assertEqual(planner.place("other")["targets"],[])
+        option={"direction":"straight","distance_m":1.,"regions":["room"],
+                "destination":planner.place("near"),"evidence":[]}
+        self.assertIn("Destination landmarks: chair.",passage_text(planner,option))
+        self.assertEqual(planner.place("near")["targets"][0]["kind"],"candidate_landmark")
+        self.assertTrue(planner.place("near")["targets"][0]["requires_visual_confirmation"])
 
 
 if __name__ == "__main__":

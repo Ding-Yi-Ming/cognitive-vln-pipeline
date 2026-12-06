@@ -175,22 +175,6 @@ def route_step_candidates(path,p,forward,best,projection):
     return sorted(options,key=lambda x:-x[0])
 
 
-def order_supplemented_options(options, info):
-    """Display ranked moves and controls, preserving the goal-ID audit mapping."""
-    ordered = info.get("atomic_recall", {}).get("ordered_move_goals")
-    if ordered is None:
-        return options
-    order = {g: i for i, g in enumerate(ordered)}
-    # Build a fresh list so the optional supplement can safely abstain.
-    ranked = [{**o, "id": chr(65+i)} for i, o in enumerate(sorted(
-        options, key=lambda o: (o["kind"] not in {"known","local"},
-                               order.get(o["goal"], len(order)))))]
-    ids = {o["goal"]: o["id"] for o in ranked}
-    info["base_action_ids"] = [ids[g] for g in info["base_goals"]]
-    info["ordered_goals"] = [o["goal"] for o in ranked]
-    return ranked
-
-
 class Planner:
     def __init__(self,data,floors,cfg,*,policy="extended",candidate_ranker=None,candidate_supplement=None):
         if policy not in {"map_only","extended"}:
@@ -503,30 +487,6 @@ class Planner:
                         approach_quality=approach.get("approach_quality"),
                         approach_range_m=approach.get("approach_range_m"))
         return item
-
-    def recalled_targets(self, option, facts):
-        """Expose original mapped target records only for new recalled moves.
-
-        No model score, synonym, fact synthesis or global target-scope change.
-        A distant coarse waypoint remains a travel hint, not an approach.
-        """
-        goal=option["goal"]
-        targets=option["destination"]["targets"]
-        for fact in facts:
-            eid=fact["entity"]
-            obj=self.entities[eid]
-            if fact["mode"]=="destination":
-                kind=fact["kind"]
-                if not any(t["node"]==goal and t["kind"]==kind for t in obj["targets"]):
-                    continue
-                if not any(t.get("entity")==eid and t.get("kind")==kind for t in targets):
-                    targets.append(self.map_target(eid,kind,goal))
-            elif fact["mode"]=="coarse" and (obj.get("coarse_anchor")==goal or any(
-                    t.get("proximity_link") and t.get("coarse_proxy")==goal for t in obj.get("targets",[]))):
-                hint={"object":obj["name"],"region":self.regions.get(obj.get("region"),{}).get("label","unknown"),
-                      "meaning":"coarse travel waypoint toward object; not an object approach or arrival",**semantic_hint(obj)}
-                if hint not in self.coarse_object_hints.setdefault(goal,[]):
-                    self.coarse_object_hints[goal].append(hint)
 
     def place(self,n):
         row=self.nodes[n]
@@ -850,9 +810,8 @@ class Planner:
         for i, row in enumerate(options):
             row["id"] = chr(65+i)
         if self.candidate_supplement is not None:
-            # Never recompute or truncate the original rule selection. Unified
-            # Blink may reorder checked moves; IDs are assigned after sorting.
-            # STOP and REPLAN always remain available.
+            # Original route-only additive Blink: preserve all rule options,
+            # their ordering and action letters, including STOP and REPLAN.
             started = perf_counter()
             try:
                 expanded,_ = self.mapped_routes(p,forward,local,current,goals,objective_nodes,level,expand=True,**route_kwargs)
@@ -863,17 +822,9 @@ class Planner:
                                          descriptions,options,supplement_previous_options)
                 selected_started=perf_counter()
                 added = [materialize(pool[node],mapped=expanded) for node in extra_ids]
-                recalled=info.get("atomic_recall",{}).get("selected_evidence",{})
-                for row in added:
-                    if row["goal"] in recalled:
-                        self.recalled_targets(row,recalled[row["goal"]])
-                for row in options:
-                    facts=[f for f in recalled.get(row["goal"],[]) if f.get("proximity_link")]
-                    if facts:
-                        self.recalled_targets(row,facts)
                 for i,row in enumerate(added,len(options)):
                     row["id"] = chr(65+i)
-                options = order_supplemented_options([*options, *added], info)
+                options.extend(added)
                 self.candidate_ranking = {**info,"pool_prepare_seconds":pool_seconds,
                                           "selected_prepare_seconds":perf_counter()-selected_started,
                                           "seconds":perf_counter()-started}

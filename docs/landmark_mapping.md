@@ -136,7 +136,8 @@ The final semantic-building pass and copy-on-write frozen map-only planner
 overlay use the same policy. The archived map and its hash are unchanged.
 The mapping audit and evaluation episodes record `entity_proximity`,
 including rebound entities, former multi-station bindings and shared stations.
-The rule planner and Blink both retrieve the canonical binding; local
+The rule planner retrieves the canonical binding; route-only Blink scores
+checked routes with their existing trusted landmark evidence. Local
 geometry candidates remain unverified and must not produce a verified
 approach/STOP fact. The original camera view evidence remains separate. The 3 m radius measures horizontal object-to-node spatial coverage,
 not the robot-to-node local activation distance or an official success metric.

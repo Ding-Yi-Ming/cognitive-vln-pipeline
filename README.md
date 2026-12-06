@@ -151,7 +151,7 @@ $SIM -m cognitive_vln.cli evaluate --config "$CONFIG" --map "$NEW_MAP" \
 $SIM scripts/check_candidate_regression.py --baseline "$EVAL_ZIP" --new artifacts/blink_adaptive_9B
 ```
 
-启用 Blink 时，仅加载一个 Blink-8M INT8 编码器，对整个已验证可达候选池的路径描述和原子地图语义（房间名称、区域特征、物体名称）进行一次联合批量打分。统一候选分配先保留原规则和历史路径检索的候选及顺序，再补充强匹配、尚未覆盖的物理实例或主要接近点；明确纯运动子指令不触发额外语义补点。由实际移动轨迹和指令中的有序区域出现位置推断进度，只有已离开较早区域、实际进入后续区域且不存在后续明确返回要求时，才对早期区域的新增节点降级；后续独有目标、同一区域未完成目标及原候选不屏蔽。保持 A–P 容量及 STOP/REPLAN 原机制；容量外强候选记录为 overflow，不能视为已提供给 Qwen，REPLAN 时重新检索。原有重复位置/远程图距离聚类仅用于新增候选，不以访问历史永久删除节点。模型、阈值 0.15、当前 RGB、Qwen 输入协议、建图和执行策略不变。日志仍兼容 atomic_recall 键，统一记录 protected_route_goals、novel_semantic_goals、overflow_goals、progress、scoring_calls；评测额外统计官方终点 3m 的候选覆盖（仅离线评测，不进入导航决策）。
+当前恢复最初的路径级 Blink 补充协议 `tiny_adaptive_clause_supplement_v2`：对真实可达路线的方向、距离、目标区域、可信地标和沿途事件按子指令打分，保留相对峰值 0.15 分数带，首段、末段、中段轮流补充。只按真实节点 ID 去重，不再使用独立原子语义召回、历史完成区域降级、距离聚类、固定 12 项/4 个补点预算或重新排序原选项。实体唯一导航绑定和后续通用几何/执行效率优化保留。官方终点覆盖仅在导航结束后统计，不参与选点。
 
 原规则候选保留仅意味着同状态下旧动作仍可选择，不能保证新增候选不改变 Qwen 决策。默认不启用，须用同地图、同模型和同任务闭环对照验证。实验见 [自适应候选对照](docs/adaptive_candidate_supplement.md)。
 
