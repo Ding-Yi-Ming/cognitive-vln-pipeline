@@ -67,9 +67,11 @@ This does not change SAM, MaskClustering, review routing or online navigation.
 6. External GPT reviews a candidate when Qwen returns false/null, flags a
    suspect observation, is missing/invalid, or there is no proposed category;
    also when geometry remains pending, there is a reflection hint, a dominant
-   unsupported surface (over 50% unique surface in one observation), too few
-   independent supporting camera positions (fewer than two), or unresolved
-   label disagreement. Core objects no longer automatically require GPT when
+   unsupported surface (over 50% unique surface in one observation), or unresolved
+   label disagreement. An instance observed from a single independent camera
+   position does not by itself require GPT. A positive Qwen validation can
+   accept it; keep all independent label, geometry and core-object risk gates.
+   Core objects no longer automatically require GPT when
    local checks pass and both reviewed/global hints have at least 80%
    agreement, with at least three independent supporting camera positions
    spanning 0.3m in the reviewed evidence. These are conservative review-routing

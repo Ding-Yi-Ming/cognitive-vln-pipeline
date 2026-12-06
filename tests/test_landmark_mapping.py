@@ -243,8 +243,57 @@ class LandmarkMappingTests(unittest.TestCase):
         r["attributes"][-1]["values"].update(proposal_hint="television",discovery_category="television",possible_reflection_hint=True)
         self.assertIn("reflection_hint",gpt_review_reasons(r,v,cfg))
         for o in r["attributes"]:o["values"]["camera_xyz"]=[0,0,1]
-        self.assertIn("single_view",gpt_review_reasons(r,v,cfg))
+        self.assertNotIn("single_view",gpt_review_reasons(r,v,cfg))
         self.assertIn("weak_core_evidence",gpt_review_reasons(r,v,cfg))
+
+    def test_single_position_is_not_a_standalone_gpt_reason(self):
+        from cognitive_vln.v3.instance_labeler import settings
+        cfg = settings({"instance_labeling":{"strategy":"landmark"}})
+        r = row("a", "pillow")
+        refs = r["views"]
+        self.assertEqual(proposed_label_evidence(r)["independent_positions"], 1)
+
+        def verdict_for(value):
+            verdicts, errors = validate_visual_batch({"a":value}, {"a":refs}, {"a":"pillow"})
+            self.assertFalse(errors)
+            return verdicts["a"]
+
+        self.assertEqual(gpt_review_reasons(r, verdict_for(checks()), cfg), [])
+        self.assertIn("qwen_validation:category_correct:false",
+                      gpt_review_reasons(r, verdict_for(checks(category=False)), cfg))
+        self.assertIn("qwen_validation:mask_correct:uncertain",
+                      gpt_review_reasons(r, verdict_for(checks(mask=None)), cfg))
+        self.assertIn("qwen_validation:instance_consistent:false",
+                      gpt_review_reasons(r, verdict_for(checks(instance=False)), cfg))
+        self.assertIn("qwen_suspect_observation",
+                      gpt_review_reasons(r, verdict_for(checks(suspects=refs)), cfg))
+        self.assertIn("missing_or_invalid_qwen_verdict", gpt_review_reasons(r, None, cfg))
+        r["experimental_geometry_pending"] = True
+        self.assertIn("geometry_pending", gpt_review_reasons(r, verdict_for(checks()), cfg))
+        r["experimental_geometry_pending"] = False
+        r["attributes"][0]["values"]["possible_reflection_hint"] = True
+        self.assertIn("reflection_hint", gpt_review_reasons(r, verdict_for(checks()), cfg))
+
+    def test_single_position_validated_noncore_accepted_without_gpt(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rgb = root / "rgb.jpg"
+            Image.new("RGB", (100,100), "white").save(rgb)
+            manifest = freeze_instances({"a":row("a","pillow")}, lambda ref:rgb, root, {},
+                                        identity={"scene":"test"}, metadata={})
+            config = {"instance_labeling":{"strategy":"landmark"}}
+            class ForbiddenTeacher:
+                def __init__(self,*args,**kwargs):
+                    raise AssertionError("single position must not trigger GPT")
+            result = annotate_landmarks(manifest,root/"review",config,worker_factory=Local,
+                                        teacher_factory=ForbiddenTeacher)
+            self.assertEqual(result["gpt_required_count"],0)
+            self.assertEqual(result["gpt_status"],"not_needed")
+            self.assertEqual(result["objects"]["a"]["category"],"pillow")
+            self.assertTrue(result["objects"]["a"]["local_validation_passed"])
+            self.assertFalse(result["objects"]["a"]["requires_external_review"])
+            self.assertIn("a",apply_labels(load_frozen(manifest),result))
+            self.assertIn("no_single_view_gate",result["gpt_routing_protocol"])
 
     def test_discovery_truncated_retry_expands_only_retry(self):
         with TemporaryDirectory() as tmp:

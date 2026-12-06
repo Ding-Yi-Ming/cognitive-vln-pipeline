@@ -78,6 +78,7 @@ suspected problems; never perform a merge/split or modify geometry yourself.
 A suspected missing landmark must not be returned as an invented ID."""
 
 VALIDATION_PROTOCOL = "fixed_category_visual_validation_v1"
+GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v2_no_single_view_gate"
 VALIDATION_PROMPT = """Validate the EXISTING proposed_category for each candidate ID.
 Do not name, replace or suggest a different category. Answer three questions:
 1. category_correct: Is the red-marked physical item actually the proposed category,
@@ -541,7 +542,8 @@ def gpt_review_reasons(row, verdict, cfg):
         strong=(shown["proposed_category"]==proposal["proposed_category"] and
                 shown["independent_positions"]>=3 and shown["camera_span_m"]>=.3 and
                 shown["hint_agreement"]>=.8 and proposal["hint_agreement"]>=.8)
-        if shown["independent_positions"]<2: reasons.append("single_view")
+        # A single acquired position is a valid observation, not a stand-alone
+        # semantic error. Keep independent positions only for core/conflict risk.
         if (shown["proposed_category"]!=proposal["proposed_category"] or
                 proposal["hint_agreement"]<1 or shown["hint_agreement"]<1):
             if not strong: reasons.append("discovery_label_conflict")
@@ -576,6 +578,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
            "settings_sha256":annotation_settings_sha256(config),"input_sha256":file_digest(path),
            "model":cfg["model"],"review_model":cfg["review_model"] or cfg["model"],
            "local_response":cfg["landmark_local_response"], "validation_protocol":VALIDATION_PROTOCOL,
+           "gpt_routing_protocol":GPT_ROUTING_PROTOCOL,
            "proposed_labels":proposals,
            "gpt_model_requested":cfg["landmark_gpt_model"],"local_verdicts":local,"gpt_verdicts":external,"errors":errors,
            "missing_images":sorted(set(ids)-set(pending))}
