@@ -23,13 +23,36 @@ from .verified_instance_labeling import _category, validate_verdict, sam_evidenc
 from .instance_labeler import settings, load_frozen, annotation_settings_sha256, PROTOCOL
 
 LANDMARK_PROTOCOL = "vlm_discovery_metric_landmarks_v1"
-DISCOVERY_PROTOCOL = "vlm_category_inventory_v1"
+DISCOVERY_PROTOCOL = "vlm_category_inventory_v2"
 DISCOVERY_HARD_TOKEN_CAP = 256
-DISCOVERY_PROMPT = """Which types of physical objects are visible in this indoor image?
-List only distinct short English object category names, once per type.
-Return a compact JSON array of strings, for example ["bed","chair","television"].
-No boxes, coordinates, counts, instance IDs, descriptions or reasoning.
-Ignore walls, floors, ceilings, reflections and parts. Return [] if none."""
+
+# Shared visual admission rules, not a closed vocabulary. Keep the examples
+# about observable evidence rather than disallowing any genuine object class.
+PHYSICAL_OBJECT_RULES = """Name actual physical items in the mapped indoor scene.
+A painting, poster, mirror or TV is a real item; people, animals and objects
+depicted on it or seen only in reflections are NOT extra objects. Ignore
+reflected scanning cameras/tripods and reconstruction artifacts.
+Omit structural background (walls, floors, ceilings, fixed wall cladding,
+vents) and integral parts such as door frames, handles, hinges and bedposts.
+Keep identifiable whole objects, including partly visible ones. Small objects,
+wall-mounted fixtures, light switches, signs, rugs, loose pillows and towels
+are valid objects, even when on or near a larger object.
+Use visible distinguishing features: upholstery alone is not a bed or sofa;
+a vent or chandelier is not a fan; door glazing is not a mirror. Do not guess
+from room type or hidden objects. Use a broader ordinary noun if fine type is
+uncertain but the physical object is clear."""
+DISCOVERY_PROMPT = """List all recognizable physical object types visible in this image,
+including small and partially visible objects. Use an open vocabulary and
+list each distinct type only once.
+""" + PHYSICAL_OBJECT_RULES + """
+Return only a compact JSON array of short English category names, e.g.
+["bed","chair","television"]. No boxes, coordinates, counts, instance IDs,
+descriptions or reasoning. Return [] only if no eligible object is recognizable."""
+
+MARKED_TARGET_RULES = """A mask that isolates only painted/printed/displayed content
+is a component, not a separate depicted object. If the marked target and
+metric evidence genuinely represent the physical carrier, name that carrier.
+A reflected object remains a reflection even when repeated across views."""
 
 AUDIT_PROMPT = """Audit an indoor navigation LANDMARK map after metric association,
 not a segmentation benchmark. Each candidate ID has measured XYZ and coarse observed
@@ -42,6 +65,7 @@ objects, implausible extent and duplicate IDs. Look at neighboring candidates to
 A wrong proposed category is NOT grounds for rejecting a real object: correct it.
 If identity/geometry is ambiguous report uncertain, not rejected; reject only
 clear component, structure or reflection. Use short ordinary English nouns.
+""" + PHYSICAL_OBJECT_RULES + "\n" + MARKED_TARGET_RULES + """
 Return JSON only, one record per requested ID:
 {"objects":{"ID":{"status":"confirmed|uncertain|rejected","category":null,
 "object_type":"independent_object|partial_object|component|structure|reflection|mixed|unclear",
@@ -61,7 +85,9 @@ Partial visibility and imperfect mask edges are fine when identity is clear.
 A clear component, structure or reflection is rejected; uncertain or mixed
 evidence must stay uncertain. Do not guess a category or invent geometry.
 Use a short ordinary English noun for any identifiable whole object, not a
-description of the task or a fixed category list. Return compact JSON only:
+description of the task or a fixed category list.
+""" + PHYSICAL_OBJECT_RULES + "\n" + MARKED_TARGET_RULES + """
+Return compact JSON only:
 {"objects":{"ID":{"category":"sofa","object_type":"independent_object","issues":[]}}}
 Use null category for nonphysical or unclear candidates. object_type is
 independent_object, partial_object, component, structure, reflection, mixed,

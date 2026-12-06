@@ -3,14 +3,15 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
 from cognitive_vln.pipeline.object_fusion import landmark_hint_conflict
 from cognitive_vln.v3.evidence_trust import object_trust
-from cognitive_vln.v3.instance_labeler import apply_labels, freeze_instances, load_frozen
+from cognitive_vln.v3.instance_labeler import apply_labels, freeze_instances, load_frozen, annotation_settings_sha256
 from cognitive_vln.v3.landmark_mapping import (
-    AUDIT_PROMPT, COMPACT_AUDIT_PROMPT, LANDMARK_PROTOCOL, attach_discovery, annotate_landmarks,
+    AUDIT_PROMPT, COMPACT_AUDIT_PROMPT, DISCOVERY_PROMPT, DISCOVERY_PROTOCOL, PHYSICAL_OBJECT_RULES, LANDMARK_PROTOCOL, attach_discovery, annotate_landmarks,
     landmark_extent, prepare_discovery, prompts_for_view, validate_discovery, parse_discovery, validate_compact_batch,
 )
 from cognitive_vln.v3.large_instance_review import validate_partition, _discovery_distinct
@@ -81,6 +82,23 @@ class LandmarkMappingTests(unittest.TestCase):
             prepare_discovery(cfg,frames,images,root,out2,dense=True,
                 depth_loader=None,worker_factory=Discovery)
             self.assertEqual(Discovery.calls,1)
+
+    def test_physical_scene_rules_preserve_open_vocabulary_and_revision(self):
+        for prompt in (DISCOVERY_PROMPT, COMPACT_AUDIT_PROMPT, AUDIT_PROMPT):
+            self.assertIn(PHYSICAL_OBJECT_RULES, prompt)
+        self.assertIn("depicted on it or seen only in reflections", DISCOVERY_PROMPT)
+        self.assertIn("including partly visible ones", DISCOVERY_PROMPT)
+        self.assertIn("Return only a compact JSON array", DISCOVERY_PROMPT)
+        # Context-sensitive errors are not a blanket category blacklist.
+        self.assertEqual(parse_discovery('["painting","camera","fan","person","fish","rug","light switch","wall"]'),
+                         ["painting", "camera", "fan", "person", "fish", "rug", "light switch"])
+        cfg = {"instance_labeling": {"strategy": "landmark"}}
+        current = annotation_settings_sha256(cfg)
+        baseline = annotation_settings_sha256({})
+        with patch("cognitive_vln.v3.landmark_mapping.DISCOVERY_PROMPT", "old prompt"):
+            self.assertNotEqual(current, annotation_settings_sha256(cfg))
+            self.assertEqual(baseline, annotation_settings_sha256({}))
+        self.assertEqual(DISCOVERY_PROTOCOL, "vlm_category_inventory_v2")
 
     def test_discovery_category_only_and_unmatched(self):
         categories = parse_discovery('["chair","chair","table","tv","television","wall"]')

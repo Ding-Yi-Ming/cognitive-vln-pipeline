@@ -98,7 +98,17 @@ def settings(config):
 
 
 def annotation_settings_sha256(config):
-    return digest({"annotation_protocol": ANNOTATION_PROTOCOL, "settings": settings(config)})
+    cfg = settings(config)
+    payload = {"annotation_protocol": ANNOTATION_PROTOCOL, "settings": cfg}
+    if cfg["strategy"] == "landmark":
+        # The same model/config with changed visual instructions is a different
+        # semantic map. Prompt text already participates in per-request caching.
+        from .landmark_mapping import (DISCOVERY_PROTOCOL, DISCOVERY_PROMPT,
+                                       COMPACT_AUDIT_PROMPT, AUDIT_PROMPT)
+        payload["landmark_prompt_sha256"] = digest({
+            "protocol": DISCOVERY_PROTOCOL, "discovery": DISCOVERY_PROMPT,
+            "compact_review": COMPACT_AUDIT_PROMPT, "full_review": AUDIT_PROMPT})
+    return digest(payload)
 
 
 def automatic_mode(mapping):
