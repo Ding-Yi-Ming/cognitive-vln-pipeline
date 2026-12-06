@@ -68,14 +68,17 @@ def settings(config):
            "arbitration_thinking": True, "arbitration_max_new_tokens": 4096,
            "require_gpt_core_review": True, "checkpoint_every": 16,
            "discovery_max_new_tokens": 128, "landmark_audit_max_new_tokens": 4096,
-           "landmark_local_response": "json",
+           "landmark_local_response": "compact",
            "landmark_gpt_review": True, "landmark_gpt_model": "gpt-6.2-astra",
            **config.get("instance_labeling", {})}
     if cfg["model"] not in MODELS:
         raise ValueError("instance_labeling.model must be Qwen3.8-27B or Qwen3.5-9B")
     if cfg["strategy"] not in {"verified", "single_pass", "landmark"}:
         raise ValueError("invalid instance_labeling.strategy")
-    if cfg["landmark_local_response"] not in {"json", "choice"}:
+    # Historical run configs can be replayed, but letter-constrained decoding is retired.
+    if cfg["landmark_local_response"] == "choice":
+        cfg["landmark_local_response"] = "compact"
+    if cfg["landmark_local_response"] not in {"json", "compact"}:
         raise ValueError("invalid instance_labeling.landmark_local_response")
     if cfg["review_model"] is not None and cfg["review_model"] not in MODELS:
         raise ValueError("invalid instance_labeling.review_model")

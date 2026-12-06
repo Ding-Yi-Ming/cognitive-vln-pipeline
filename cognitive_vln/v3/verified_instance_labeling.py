@@ -83,6 +83,13 @@ doesn't distinguish candidates."""
 def _category(value):
     if not isinstance(value, str) or normalize_label(value) in STRUCTURAL_CATEGORIES:
         return None
+    # A generic object description is not an open-vocabulary physical category.
+    # In particular, do not turn a copied audit instruction into a map landmark.
+    name = normalize_label(value)
+    if ("recognizable independent physical object" in name or
+            "identifiable physical object" in name or
+            name.split()[-1:] in (["object"], ["item"], ["thing"], ["fragment"], ["component"])):
+        return None
     cat = object_category(value)
     return cat if cat not in {None, "object", "item", "part", "surface", "reflection",
                               "wall", "floor", "ceiling"} else None

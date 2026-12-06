@@ -53,28 +53,23 @@ wrong_position, wrong_extent, weak_evidence, possible_missing. Use issues for
 suspected problems; never perform a merge/split or modify geometry yourself.
 A suspected missing landmark must not be returned as an invented ID."""
 
-CHOICE_AUDIT_PROMPT = """All images show the same map candidate. A red outline marks the
-target. A room view and crop may appear for each available viewpoint. Judge only the
-marked target and compare the available views. Choose the best option:
-A: one recognizable independent physical object
-B: an identifiable physical object with only part of it visible
-C: a structural surface, such as a wall, floor, or ceiling
-D: only a component of another object
-E: a reflection
-F: a mixture of distinct objects or conflicting views
-G: unclear evidence
-Start with the option letter. For A or B, follow it with one short English object
-category, for example "A chair". For C through G, give only the letter."""
-
-CHOICE_AUDIT_TYPES = {
-    "A": ("confirmed", "independent_object"),
-    "B": ("confirmed", "partial_object"),
-    "C": ("rejected", "structure"),
-    "D": ("rejected", "component"),
-    "E": ("rejected", "reflection"),
-    "F": ("uncertain", "mixed"),
-    "G": ("uncertain", "unclear"),
-}
+COMPACT_AUDIT_PROMPT = """Independently name the physical object outlined in red in each candidate.
+Use the supplied room views and crops, measured XYZ and observed bounds. Images
+with the same candidate ID show the same target. Compare nearby IDs in this
+batch for duplicate objects. Name the marked object, not its surroundings.
+Partial visibility and imperfect mask edges are fine when identity is clear.
+A clear component, structure or reflection is rejected; uncertain or mixed
+evidence must stay uncertain. Do not guess a category or invent geometry.
+Use a short ordinary English noun for any identifiable whole object, not a
+description of the task or a fixed category list. Return compact JSON only:
+{"objects":{"ID":{"category":"sofa","object_type":"independent_object","issues":[]}}}
+Use null category for nonphysical or unclear candidates. object_type is
+independent_object, partial_object, component, structure, reflection, mixed,
+or unclear. Issues may include wrong_label, mixed_instances, duplicate,
+wrong_position, wrong_extent, weak_evidence, possible_missing. For suspected
+duplicates use the duplicate issue; never merge or change geometry yourself.
+Return every supplied ID exactly once, with no prose or reasoning.
+"""
 
 ISSUES = {"wrong_label", "mixed_instances", "duplicate", "wrong_position",
           "wrong_extent", "weak_evidence", "possible_missing"}
@@ -201,19 +196,25 @@ def prepare_discovery(config, frames, images, capture, output, *, dense, depth_l
                 if index%25==0 or index==len(paths):
                     print(f"Qwen discovery: {index}/{len(paths)} views; {len(errors)} invalid; {stats['cache_hits']} cached",flush=True)
     audit = {"protocol":LANDMARK_PROTOCOL,"discovery_protocol":DISCOVERY_PROTOCOL,"model":cfg["model"],"selected_views":len(paths),
-             "max_new_tokens":token_cap,"valid_views":len(records),"fallback_views":len(paths)-len(records),"errors":errors,"categories":records,"stats":dict(stats),
+             "max_new_tokens":token_cap,"valid_views":len(records),"fallback_views":0,
+             "failed_views":len(paths)-len(records),"empty_inventory_views":sum(not categories for categories in records.values()),
+             "errors":errors,"categories":records,"stats":dict(stats),
              "wall_seconds":perf_counter()-started}
     write_json(output/"vlm_discovery.json",audit)
     record_details("vlm_discovery",{k:v for k,v in audit.items() if k not in {"categories","errors"}})
     if paths and not records:
-        print("Qwen category discovery failed for all views; continuing with fixed SAM prompts and automatic recall. See vlm_discovery.json.", flush=True)
+        raise RuntimeError("Qwen category discovery failed for all views; refusing to publish an empty semantic map. See vlm_discovery.json.")
     return paths, records
 
 
 def prompts_for_view(base, discovery):
-    # Keep the fixed prompt sequence exactly unchanged when discovery only
-    # finds known categories; this also preserves existing SAM text cache keys.
-    return list(dict.fromkeys([*base, *sorted(set(discovery) - set(base))]))
+    """Only Qwen-observed categories, including novel categories.
+    The base vocabulary orders known categories deterministically, never adds
+    classes. Missing or empty inventories produce zero prompts.
+    """
+    found = set(discovery or ())
+    return list(dict.fromkeys([*(category for category in base if category in found),
+                              *sorted(found - set(base))]))
 
 
 def attach_discovery(response, categories):
@@ -257,7 +258,12 @@ def validate_batch(value, presented):
 def landmark_extent(row):
     """Observed robust AABB, not a collision polygon; y is vertical."""
     boxes=[]
-    for obs in row.get("attributes",row.get("detections",[])):
+    # World rows use a list of observations; exported entities use a metadata
+    # dict named attributes and the actual observations live in detections.
+    observations = row.get("attributes")
+    if not isinstance(observations, list) or not observations:
+        observations = row.get("detections", [])
+    for obs in observations:
         try:
             b=np.asarray(obs["values"].get("bounds_xyz"),dtype=float)
             if b.shape==(2,3) and np.isfinite(b).all() and (b[1]>=b[0]).all():
@@ -300,38 +306,78 @@ def _hint_categories(row):
                    (v:=o["values"]).get("discovery_category")})
 
 
-def choice_verdict(response, refs):
-    status, kind = CHOICE_AUDIT_TYPES[response["review_choice"]]
-    category = None
-    issues = {"mixed": ["mixed_instances"], "unclear": ["weak_evidence"]}.get(kind, [])
-    if status == "confirmed":
-        name = response["category_text"].strip(" .:-*\"'").lower()
-        for article in ("a ", "an ", "the "):
-            if name.startswith(article):
-                name = name[len(article):]
+def validate_compact_batch(value, presented):
+    """Validate free categories and explicit evidence provenance, fail closed."""
+    from .verified_instance_labeling import PHYSICAL, NON_OBJECT, OBJECT_TYPES
+    if not isinstance(value, dict) or set(value) != {"objects"} or not isinstance(value["objects"], dict):
+        raise ValueError("invalid compact landmark audit batch")
+    records, errors = {}, {}
+    for eid, refs in presented.items():
+        try:
+            row = value["objects"][eid]
+            if not isinstance(row, dict) or set(row) != {"category", "object_type", "issues"}:
+                raise ValueError("invalid compact landmark record")
+            kind = row["object_type"]
+            if not isinstance(kind, str) or kind not in OBJECT_TYPES:
+                raise ValueError("invalid object type")
+            issues = row["issues"]
+            if not isinstance(issues, list) or any(not isinstance(i, str) or i not in ISSUES for i in issues):
+                raise ValueError("invalid landmark issues")
+            category = _category(row["category"])
+            if kind in PHYSICAL:
+                if category is None:
+                    raise ValueError("physical object needs a specific category")
+                status = "confirmed"
+            else:
+                if row["category"] is not None:
+                    raise ValueError("nonphysical or unclear object must have null category")
+                status = "rejected" if kind in NON_OBJECT else "uncertain"
+                if kind == "mixed":
+                    issues = [*issues, "mixed_instances"]
+                elif kind == "unclear":
+                    issues = [*issues, "weak_evidence"]
+            records[eid] = {"status":status, "category":category, "object_type":kind,
+                "alternative_categories":[], "evidence_refs":list(refs),
+                "evidence_ref_source":"provided_views", "visual_cues":{}, "issues":sorted(set(issues))}
+        except (ValueError, TypeError, KeyError) as error:
+            errors[eid] = str(error)
+    if set(value["objects"]) - set(presented):
+        errors["_unexpected_ids"] = "unexpected landmark IDs ignored"
+    return records, errors
+
+
+def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, output, local, errors):
+    compact = cfg["landmark_local_response"] == "compact"
+    prompt = COMPACT_AUDIT_PROMPT if compact else AUDIT_PROMPT
+    validator = validate_compact_batch if compact else validate_batch
+    batch_size = cfg["batch_size"]
+    for i in range(0, len(pending), batch_size):
+        batch = pending[i:i+batch_size]
+        remaining = list(batch)
+        # Retry only missing/invalid IDs, never regenerate valid answers.
+        for attempt in range(2):
+            refs, images, context = _batch_evidence(frozen, path, remaining, cfg["review_views"])
+            cap = min(cfg["landmark_audit_max_new_tokens"], 48 + 80*len(remaining)) if compact else cfg["landmark_audit_max_new_tokens"]
+            request = {"images":images, "prompt":prompt+"\n"+json.dumps(context, separators=(",",":"))+
+                       ("\nReturn every requested ID with valid evidence." if attempt else ""),
+                       "enable_thinking":False, "max_new_tokens":cap}
+            try:
+                response = cached_call(worker, request, cache, stats)
+                valid, bad = validator(decode_json(response["text"]), refs)
+                local.update(valid)
+                errors.update(bad)
+                for eid in valid:
+                    errors.pop(eid, None)
+            except (ValueError, TypeError, KeyError) as error:
+                for eid in remaining:
+                    errors[eid] = str(error)
+            remaining = [eid for eid in batch if eid not in local]
+            if not remaining:
                 break
-        category = None if response["reached_token_cap"] else _category(name)
-        if category is None:
-            status, kind, issues = "uncertain", "unclear", ["weak_evidence"]
-    return {"status": status, "category": category, "object_type": kind,
-            "alternative_categories": [], "evidence_refs": refs,
-            "evidence_ref_source": "provided_views", "visual_cues": {}, "issues": issues}
-
-
-def review_landmark_choices(worker, path, frozen, pending, cfg, cache, stats, output, local):
-    options = {"allowed": list(CHOICE_AUDIT_TYPES), "name_required": ["A", "B"]}
-    counts = Counter()
-    for index, eid in enumerate(pending, 1):
-        refs, images, _ = _batch_evidence(frozen, path, [eid], cfg["review_views"])
-        request = {"images": images, "prompt": CHOICE_AUDIT_PROMPT, "enable_thinking": False,
-                   "max_new_tokens": 24, "review_choices": options}
-        verdict = choice_verdict(cached_call(worker, request, cache, stats), refs[eid])
-        local[eid] = verdict
-        counts[verdict["status"]] += 1
-        if index == 1 or index % cfg["checkpoint_every"] == 0 or index == len(pending):
-            write_json(output/"landmark_review_progress.json",
-                       {"reviewed": list(local), "errors": {}, "counts": dict(counts)})
-            print(f"Qwen landmark review: {index}/{len(pending)} instances; {dict(counts)}", flush=True)
+        done = min(i+batch_size, len(pending))
+        if i == 0 or done == len(pending) or done//cfg["checkpoint_every"] != i//cfg["checkpoint_every"]:
+            write_json(output/"landmark_review_progress.json", {"reviewed":list(local), "errors":errors})
+            print(f"Qwen landmark review: {done}/{len(pending)} instances; {len(errors)} invalid; {stats['cache_hits']} cached", flush=True)
 
 
 def needs_gpt(row, verdict, cfg):
@@ -371,28 +417,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                             output/"landmark-review-model.log",timeout=cfg["timeout_s"]) as worker:
             audit["model_meta"]=worker.meta
             audit["review_model_meta"]=worker.meta
-            if cfg["landmark_local_response"] == "choice":
-                review_landmark_choices(worker, path, frozen, pending, cfg, cache, stats, output, local)
-            else:
-                for i in range(0,len(pending),cfg["batch_size"]):
-                    batch=pending[i:i+cfg["batch_size"]]
-                    refs,images,context=_batch_evidence(frozen,path,batch,cfg["review_views"])
-                    request={"images":images,"prompt":AUDIT_PROMPT+"\n"+json.dumps(context),
-                             "enable_thinking":False,"max_new_tokens":cfg["landmark_audit_max_new_tokens"]}
-                    # Retry incomplete batches once. Invalid records are never silently confirmed.
-                    for attempt in range(2):
-                        try:
-                            value=decode_json(cached_call(worker,{**request,"prompt":request["prompt"]+
-                                ("\nReturn every requested ID with valid evidence." if attempt else "")},cache,stats)["text"])
-                            valid,bad=validate_batch(value,refs)
-                            local.update(valid)
-                            errors.update(bad)
-                            for eid in valid: errors.pop(eid,None)
-                            if all(eid in local for eid in batch): break
-                        except (ValueError,TypeError,KeyError) as error:
-                            for eid in batch:
-                                if eid not in local: errors[eid]=str(error)
-                    write_json(output/"landmark_review_progress.json",{"reviewed":list(local),"errors":errors})
+            review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, output, local, errors)
     queue=[eid for eid in pending if needs_gpt(rows[eid],local.get(eid),cfg)]
     audit["gpt_required_ids"]=queue
     audit["gpt_required_count"]=len(queue)

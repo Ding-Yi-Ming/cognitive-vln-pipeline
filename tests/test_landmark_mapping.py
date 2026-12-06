@@ -10,8 +10,8 @@ from cognitive_vln.pipeline.object_fusion import landmark_hint_conflict
 from cognitive_vln.v3.evidence_trust import object_trust
 from cognitive_vln.v3.instance_labeler import apply_labels, freeze_instances, load_frozen
 from cognitive_vln.v3.landmark_mapping import (
-    AUDIT_PROMPT, LANDMARK_PROTOCOL, attach_discovery, annotate_landmarks,
-    landmark_extent, prepare_discovery, prompts_for_view, validate_discovery, parse_discovery,
+    AUDIT_PROMPT, COMPACT_AUDIT_PROMPT, LANDMARK_PROTOCOL, attach_discovery, annotate_landmarks,
+    landmark_extent, prepare_discovery, prompts_for_view, validate_discovery, parse_discovery, validate_compact_batch,
 )
 from cognitive_vln.v3.large_instance_review import validate_partition, _discovery_distinct
 from test_instance_labeler import row
@@ -103,7 +103,7 @@ class LandmarkMappingTests(unittest.TestCase):
         self.assertNotIn("discovery_category", auto)
         self.assertEqual(unmatched, ["table","television"])
         self.assertEqual(len(out["detections"]),3)
-        self.assertEqual(prompts_for_view(["chair","sofa"],categories),["chair","sofa","table","television"])
+        self.assertEqual(prompts_for_view(["chair","sofa"],categories),["chair","table","television"])
         self.assertEqual(prompts_for_view(["sofa","chair"],["chair","sofa"]), ["sofa","chair"])
         # Two SAM masks of the same category in a single image remain
         # distinct when measured 2D and 3D support separates them.
@@ -116,7 +116,7 @@ class LandmarkMappingTests(unittest.TestCase):
         br["detections"][0]["values"] = dict(a)
         self.assertFalse(_discovery_distinct(ar,br))
 
-    def test_discovery_failure_preserves_sam_recall(self):
+    def test_discovery_failure_never_adds_unobserved_sam_prompts(self):
         with TemporaryDirectory() as tmp:
             root=Path(tmp); out=root/"run"; out.mkdir()
             image=root/"rgb.jpg"; Image.new("RGB",(8,8)).save(image)
@@ -132,17 +132,19 @@ class LandmarkMappingTests(unittest.TestCase):
             camera={"position":[0,0,0],"rotation_xyzw":[0,0,0,1]}
             frames={"a":{"id":"a","views":{"front":{"camera":camera}}}}
             cfg={"mapping":{"sam31_mode":"hybrid"},"instance_labeling":{"strategy":"landmark","discovery_max_new_tokens":4096}}
-            paths, found=prepare_discovery(cfg,frames,Images(),root,out,dense=True,
-                                         depth_loader=None,worker_factory=Malformed)
-            self.assertEqual(set(paths), {"a:front"})
-            self.assertEqual(found,{})
+            with self.assertRaisesRegex(RuntimeError,"failed for all views"):
+                prepare_discovery(cfg,frames,Images(),root,out,dense=True,
+                                  depth_loader=None,worker_factory=Malformed)
             self.assertEqual(Malformed.calls,2)
-            self.assertEqual(prompts_for_view(["chair"],found.get("a:front",[])),["chair"])
+            self.assertEqual(prompts_for_view(["chair"],[]),[])
+            self.assertEqual(prompts_for_view(["chair"],None),[])
             audit=json.loads((out/"vlm_discovery.json").read_text())
-            self.assertEqual(audit["fallback_views"],1)
+            self.assertEqual(audit["fallback_views"],0)
+            self.assertEqual(audit["failed_views"],1)
+            self.assertEqual(audit["empty_inventory_views"],0)
             self.assertEqual(audit["stats"]["discovery_token_cap"],2)
 
-    def test_choice_audit_records_verdicts_without_generated_json(self):
+    def test_compact_audit_migrates_old_configs_retries_only_failed_ids(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             for eid, color in zip(("a", "b", "c"), ("white", "gray", "black")):
@@ -151,27 +153,53 @@ class LandmarkMappingTests(unittest.TestCase):
                                         lambda ref: root / f"{ref.split(':')[0]}.jpg",
                                         root, {}, identity={"scene": "test"}, metadata={})
 
-            class ChoiceWorker(Local):
-                replies = iter([("A", "chair"), ("C", ""), ("A", "ceiling")])
-
+            class CompactWorker(Local):
+                calls=[]
                 def call(self, request):
-                    assert request["review_choices"]["name_required"] == ["A", "B"]
-                    assert len(request["images"]) == 2
-                    choice, category = next(self.replies)
-                    return {"text": f"{choice} {category}", "review_choice": choice,
-                            "category_text": category, "reached_token_cap": False}
+                    assert "review_choices" not in request
+                    assert request["max_new_tokens"] <= 288
+                    context = json.loads(request["prompt"][len(COMPACT_AUDIT_PROMPT)+1:].split("\nReturn every")[0])
+                    assert all("position" in x and x["extent"] for x in context.values())
+                    self.calls.append(list(context))
+                    payload = {"a":{"category":"chair","object_type":"independent_object","issues":[]},
+                               "b":{"category":None,"object_type":"component","issues":[]},
+                               "c":{"category":"one recognizable independent physical object",
+                                    "object_type":"independent_object","issues":[]}}
+                    if len(self.calls)>1:
+                        payload["c"]={"category":None,"object_type":"unclear","issues":[]}
+                    return {"text":json.dumps({"objects":{eid:payload[eid] for eid in context}})}
 
+            # A saved historical 'choice' config is silently migrated to compact open naming.
             config = {"instance_labeling": {"strategy": "landmark", "landmark_local_response": "choice",
                                             "landmark_gpt_review": False}}
             out = root / "review"
-            audit = annotate_landmarks(manifest, out, config, worker_factory=ChoiceWorker)
+            audit = annotate_landmarks(manifest, out, config, worker_factory=CompactWorker)
+            self.assertEqual(audit["local_response"], "compact")
             self.assertFalse(audit["errors"])
+            self.assertEqual(CompactWorker.calls,[["a","b","c"],["c"]])
             self.assertEqual(audit["counts"], {"confirmed": 1, "rejected": 1, "uncertain": 1})
             self.assertEqual(audit["objects"]["a"]["category"], "chair")
             self.assertIsNone(audit["objects"]["c"]["category"])
-            replay = annotate_landmarks(manifest, out, config, worker_factory=ChoiceWorker)
-            self.assertEqual(replay["cache_hits"], 3)
+            replay = annotate_landmarks(manifest, out, config, worker_factory=CompactWorker)
+            self.assertEqual(replay["cache_hits"], 2)
             self.assertEqual(replay["objects"], audit["objects"])
+
+    def test_compact_rejects_generic_labels_and_unexpected_ids(self):
+        records, errors = validate_compact_batch({"objects":{
+            "a":{"category":"one recognizable independent physical object","object_type":"independent_object","issues":[]},
+            "b":{"category":"bathrobe","object_type":"partial_object","issues":[]},
+            "fake":{"category":"chair","object_type":"independent_object","issues":[]}
+        }},{"a":["a:front"],"b":["b:front"]})
+        self.assertEqual(set(records),{"b"})
+        self.assertEqual(records["b"]["category"],"bathrobe")
+        self.assertIn("a",errors)
+        self.assertIn("_unexpected_ids",errors)
+
+    def test_exported_map_extent_uses_actual_detection_observations(self):
+        raw=row("a")
+        exported={"attributes":{}, "detections":raw["attributes"]}
+        self.assertEqual(landmark_extent(exported),landmark_extent(raw))
+        self.assertEqual(landmark_extent(exported)["footprint_xz"],[[0.,0.],[.1,.1]])
 
     def test_audit_all_candidates_external_correction_and_pending(self):
         with TemporaryDirectory() as tmp:
@@ -183,7 +211,7 @@ class LandmarkMappingTests(unittest.TestCase):
                 return image
             manifest=freeze_instances(raw,image_for,
                                       root,{},identity={"scene":"test"},metadata={})
-            config={"instance_labeling":{"strategy":"landmark","batch_size":1}}
+            config={"instance_labeling":{"strategy":"landmark","batch_size":1,"landmark_local_response":"json"}}
             Local.seen=[]
             audit=annotate_landmarks(manifest,root/"review",config,worker_factory=Local,teacher_factory=External)
             self.assertEqual(set(Local.seen),{"a","b"})

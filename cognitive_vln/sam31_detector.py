@@ -81,23 +81,41 @@ class SAM31Worker(ModelWorker):
 
 class HybridSAM31Worker:
     """Independent text/auto cache identities; no VLM loaded until both close."""
-    def __init__(self, python, weights, log):
+    def __init__(self, python, weights, log, *, directed_only=False):
         self.text = SAM31Worker(python, weights, log, automatic=False)
         try:
-            self.auto = SAM31Worker(python, weights, Path(log).with_name("detector-auto.log"), automatic=True)
+            self.auto = None if directed_only else SAM31Worker(python, weights, Path(log).with_name("detector-auto.log"), automatic=True)
         except BaseException:
             self.text.close()
             raise
         self.meta = {**self.text.meta, "segmentation_mode": "hybrid",
                      "hybrid_protocol": HYBRID_PROTOCOL, "cross_mode_iou": HYBRID_MASK_IOU,
-                     "components": {"text": self.text.meta, "automatic": self.auto.meta}}
+                     "components": {"text": self.text.meta, "automatic": self.auto.meta if self.auto is not None else None},
+                     "directed_only": directed_only}
 
     def cached_call(self, request, cache, stats):
+        # Discovery-directed mapping only segments categories from Qwen.
+        # Do not include scheduling flags in component prediction cache keys.
+        request = dict(request)
+        policy = request.pop("hybrid_auto_policy", "always")
+        if policy not in {"always", "never"}:
+            raise ValueError("invalid hybrid automatic supplement policy")
         calls = stats.get("model_calls",0)
-        text = cached_sam_detection(self.text, request, cache, stats)
+        if request["classes"]:
+            text = cached_sam_detection(self.text, request, cache, stats)
+        else:
+            text = {"detections": [], "raw_proposal_count": 0}
+            stats["hybrid_text_skipped_views"] += 1
         text_fresh = stats.get("model_calls",0) > calls
         calls = stats.get("model_calls",0)
-        auto = cached_sam_detection(self.auto, {**request, "classes": []}, cache, stats)
+        if policy == "always":
+            if self.auto is None:
+                raise ValueError("discovery-directed detector cannot run automatic masks")
+            auto = cached_sam_detection(self.auto, {**request, "classes": []}, cache, stats)
+            stats["hybrid_auto_views"] += 1
+        else:
+            auto = {"detections": [], "raw_proposal_count": 0}
+            stats["hybrid_auto_skipped_views"] += 1
         auto_fresh = stats.get("model_calls",0) > calls
         merged = hybrid_proposals(text, auto)
         merged["seconds"] = ((text.get("seconds",0.) if text_fresh else 0.)+
@@ -116,17 +134,18 @@ class HybridSAM31Worker:
         try:
             self.text.close()
         finally:
-            self.auto.close()
+            if self.auto is not None:
+                self.auto.close()
 
 
-def open_detector(settings, log, *, automatic=None):
+def open_detector(settings, log, *, automatic=None, directed_only=False):
     weights = checkpoint(settings)
     if not weights.is_file():
         raise FileNotFoundError(f"{weights}; run scripts/download_models.sh --sam31-only")
     mode = segmentation_mode(settings) if automatic is None else ("automatic" if automatic else "text")
     python = settings.get("detector_python", ".sam31/bin/python")
     if mode == "hybrid":
-        return HybridSAM31Worker(python, weights, log)
+        return HybridSAM31Worker(python, weights, log, directed_only=directed_only)
     return SAM31Worker(python, weights, log, automatic=mode == "automatic")
 
 

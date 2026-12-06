@@ -282,6 +282,8 @@ class World:
             if position is not None and row["position"] is not None:
                 gap=dist(position,row["position"])
                 if modern:
+                    if gap > .50:  # existing hard limit; check before per-observation work
+                        continue
                     current = attributes or {}
                     if any(landmark_hint_conflict(current, o["values"]) for o in row["attributes"]):
                         continue
@@ -292,7 +294,26 @@ class World:
                             other = row["position"]
                         same_label = previous.get("category", row["category"]) == category
                         if category == UNLABELED:
-                            # No category equality shortcut for unnamed masks.
+                            # Agreeing Qwen inventory and SAM text observations may
+                            # corroborate a small object, but only with strong
+                            # *bilateral* measured overlap; never a proximity-only
+                            # merge. Large furniture and automatic masks retain
+                            # the conservative measured-surface requirement.
+                            hint = current.get("discovery_category")
+                            if (hint and hint == previous.get("discovery_category")
+                                    and hint not in LARGE_OBJECTS
+                                    and current.get("proposal_source") == previous.get("proposal_source") == "text"
+                                    and not any(v.get("possible_reflection") or v.get("possible_reflection_hint")
+                                                for v in (current, previous))
+                                    and supported(current, self.object_policy)
+                                    and supported(previous, self.object_policy)
+                                    and dist(position, other) <= .10):
+                                boxes = [np.asarray(v["bounds_xyz"]) for v in (current, previous)]
+                                if all(np.linalg.norm(b[1]-b[0]) <= .60 for b in boxes):
+                                    rank = geometry_match(position, boxes[0], other, boxes[1], same_label=True)
+                                    if rank is not None and rank[0] == 0:
+                                        candidates.append((rank, ident))
+                                        continue
                             if not strong_surface_match(observed_voxels(current), observed_voxels(previous)):
                                 continue
                             same_label = False
@@ -306,8 +327,6 @@ class World:
                                 continue
                         if not same_label and not (supported(current, self.object_policy) and
                                                    supported(previous, self.object_policy)):
-                            continue
-                        if gap > .50:  # avoid a chain of associations drifting between objects
                             continue
                         rank = geometry_match(position, current.get("bounds_xyz"), other,
                                               previous.get("bounds_xyz"), same_label=same_label)

@@ -12,6 +12,23 @@ from cognitive_vln.v2.object_vocabulary import (
 from cognitive_vln.pipeline.object_fusion import detector_status
 
 
+class DirectedFusionTests(unittest.TestCase):
+    def test_corrobated_small_label_needs_measured_overlap_and_distinct_views(self):
+        from cognitive_vln.sam31_detector import UNLABELED
+        world=World("test", {"cell_m":.1,"floor_bin_m":.5}, {"radius_m":.1})
+        def add(ref, label, x):
+            center=[x,0.,0.]
+            obs={"landmark_proposal":True,"discovery_category":label,"proposal_hint":label,
+                 "proposal_source":"text","center_xyz":center,"bounds_xyz":[[x-.05,-.05,-.01],[x+.05,.05,.01]],
+                 "depth_supported_pixels":25,"mask_pixels":30,"camera_xyz":[0.,0.,1.]}
+            return world.entity(UNLABELED,"landmark",ref,center,"sam31_rgbd",.9,obs)
+        first=add("a:front","light switch",0.)
+        self.assertEqual(add("b:front","light switch",.002),first)
+        self.assertNotEqual(add("c:front","light switch",.20),first)
+        self.assertNotEqual(add("d:front","electrical outlet",0.),first)
+        self.assertNotEqual(add("b:front","light switch",0.),first)
+        self.assertNotEqual(add("far:front","light switch",2.),first)
+
 class VocabularyTests(unittest.TestCase):
     def test_fixed_landmark_tiers_partition_full_vocabulary(self):
         self.assertEqual(len(CORE_OBJECTS), 37)

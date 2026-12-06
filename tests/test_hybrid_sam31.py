@@ -73,6 +73,30 @@ class HybridTests(unittest.TestCase):
             self.assertEqual(stats["cache_hits"],3)
             self.assertEqual(stats["model_calls"],2)
 
+    def test_directed_detection_does_not_load_auto_or_segment_empty_inventory(self):
+        class Fake:
+            meta={"prompt_free":False}
+            def __init__(self): self.calls=[]
+            def call(self,request):
+                self.calls.append(request)
+                return {"detections":[mask("chair",.1,.1,.8,.8)],"raw_proposal_count":1}
+        hybrid=HybridSAM31Worker.__new__(HybridSAM31Worker)
+        hybrid.text,hybrid.auto=Fake(),None
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp); image=root/"image.jpg"; Image.new("RGB",(20,20)).save(image)
+            stats=Counter()
+            req={"image":str(image),"classes":["chair"],"imgsz":1008,"hybrid_auto_policy":"never"}
+            raw=cached_sam_detection(hybrid,req,root,stats)
+            self.assertEqual([d["proposal_hint"] for d in raw["detections"]],["chair"])
+            self.assertNotIn("hybrid_auto_policy",hybrid.text.calls[0])
+            cached_sam_detection(hybrid,req,root,stats)
+            empty=cached_sam_detection(hybrid,{**req,"classes":[]},root,stats)
+            self.assertEqual(empty["detections"],[])
+            self.assertEqual(len(hybrid.text.calls),1)
+            self.assertEqual(stats["cache_hits"],1)
+            self.assertEqual(stats["hybrid_auto_skipped_views"],3)
+            self.assertEqual(stats["hybrid_text_skipped_views"],1)
+
     def test_modes(self):
         self.assertEqual(segmentation_mode({"sam31_mode":"hybrid"}),"hybrid")
         self.assertTrue(independent_labeling({"sam31_mode":"hybrid"}))

@@ -333,7 +333,7 @@ def main(argv=None):
                 images = stack.enter_context(DetectorImages(cfg, frames, capture, output, data["source"]["scene_identity"]))
                 discovery_paths, discovery = prepare_discovery(discovery_cfg,frames,images,capture,output,
                     dense=args.sam31_all_views,depth_loader=load_depth) if landmark_enabled(discovery_cfg) else ({}, {})
-                detector = stack.enter_context(open_detector(mapping, output/"detector.log"))
+                detector = stack.enter_context(open_detector(mapping, output/"detector.log", **({"directed_only": True} if landmark_enabled(discovery_cfg) else {})))
                 sampling_path=output/"semantic_sampling.jsonl"
                 sampling_path.write_text("",encoding="utf-8")
                 for fid, frame in frames.items():
@@ -363,8 +363,15 @@ def main(argv=None):
                         ref = f"{fid}:{view}"
                         image = discovery_paths[ref] if landmark_enabled(discovery_cfg) else images.path(frame, view, record)
                         timings["image_render_seconds"] += perf_counter()-t
-                        view_classes=prompts_for_view(classes,discovery.get(ref,[])) if landmark_enabled(discovery_cfg) else classes
-                        request = detector_request(image, detector.meta["weights"], view_classes, imgsz=images.imgsz)
+                        view_classes, extra = classes, {}
+                        if landmark_enabled(discovery_cfg):
+                            view_classes = prompts_for_view(classes, discovery.get(ref))
+                            sampling["landmark_selected_views"] += 1
+                            sampling["landmark_text_prompts"] += len(view_classes)
+                            sampling["landmark_empty_inventory_views"] += int(ref in discovery and not view_classes)
+                            sampling["landmark_failed_inventory_views"] += int(ref not in discovery)
+                            extra = {"hybrid_auto_policy": "never"}
+                        request = detector_request(image, detector.meta["weights"], view_classes, imgsz=images.imgsz, **extra)
                         t = perf_counter()
                         old_calls = sampling["model_calls"]
                         raw = cached_sam_detection(detector,request,cache,sampling)

@@ -261,7 +261,7 @@ def build(args,cfg):
             images=stack.enter_context(DetectorImages(cfg,frames,capture,root,meta["scene_identity"]))
             discovery_paths, discovery = prepare_discovery(cfg,frames,images,capture,root,dense=dense,
                 depth_loader=load_depth) if landmark_enabled(cfg) else ({}, {})
-            detector=stack.enter_context(open_detector(mapping,root/"detector.log"))
+            detector=stack.enter_context(open_detector(mapping,root/"detector.log", **({"directed_only": True} if landmark_enabled(cfg) else {})))
             detector_meta={**detector.meta,"input":images.metadata()}
             cache=root.parent/"sam31-view-cache"
             consecutive_errors=0
@@ -292,9 +292,16 @@ def build(args,cfg):
                                 append_jsonl(sampling_path,{"view":ref,"reason":reason})
                                 continue
                         detector_start=perf_counter()
-                        view_classes=prompts_for_view(classes,discovery.get(ref,[])) if landmark_enabled(cfg) else classes
+                        view_classes, extra = classes, {}
+                        if landmark_enabled(cfg):
+                            view_classes = prompts_for_view(classes, discovery.get(ref))
+                            sampling["landmark_selected_views"] += 1
+                            sampling["landmark_text_prompts"] += len(view_classes)
+                            sampling["landmark_empty_inventory_views"] += int(ref in discovery and not view_classes)
+                            sampling["landmark_failed_inventory_views"] += int(ref not in discovery)
+                            extra = {"hybrid_auto_policy": "never"}
                         image=discovery_paths[ref] if landmark_enabled(cfg) else images.path(frame,view,record)
-                        request=detector_request(image,detector.meta["weights"],view_classes,imgsz=images.imgsz)
+                        request=detector_request(image,detector.meta["weights"],view_classes,imgsz=images.imgsz,**extra)
                         if independent:
                             label_images[ref]=request["image"]
                         response=cached_sam_detection(detector,request,cache,sampling)
