@@ -1,14 +1,16 @@
 """Keep evidence-grounded object navigation bindings; defer uncertain detections.
 
-No nearest-node repair is performed here. The original mapping approach
-refinement owns the landing geometry and visibility evidence.
+Prefer the closest already verified approach as the primary station. Never
+invent a landing from geometric proximity alone.
 """
 from collections import Counter, defaultdict
+from math import hypot, isfinite
 
 from ..v2.geometry import graph_distances
 from .evidence_trust import object_trust
+from .approach_refine import NEAR_M
 
-PROTOCOL = "trusted_archived_approaches_v1"
+PROTOCOL = "trusted_nearest_verified_primary_v2"
 APPROACH_KINDS = {"near_landmark", "observe_landmark", "candidate_landmark"}
 BINDING_FIELDS = ("targets", "anchor", "coarse_anchor", "decision_anchor",
                   "navigation_anchor", "threshold", "connections")
@@ -34,14 +36,75 @@ def restore_entity_approaches(entities):
             obj["targets"] = [t for t in obj["targets"] if not t.get("proximity_link")]
 
 
+def _center_distance(obj, node):
+    a, b = obj.get("position"), node.get("position")
+    if a is None or b is None:
+        return float("inf")
+    return hypot(a[0]-b[0], a[2]-b[2])
+
+
+def _prefer_closer_primary(obj, nodes, edges, high):
+    """Choose only a closer, same-room and already observation-supported landing."""
+    old = obj.get("anchor")
+    if old not in nodes or not obj.get("region"):
+        return None
+    old_gap = _center_distance(obj, nodes[old])
+    if not isfinite(old_gap):
+        return None
+    choices = []
+    for i, t in enumerate(obj.get("targets", [])):
+        n = t.get("node")
+        if n not in nodes or n == old:
+            continue
+        row = nodes[n]
+        attrs = row.get("navigation_attributes", {})
+        gap = t.get("approach_range_m")
+        if (t.get("kind") != "near_landmark" or t.get("approach_quality") != "near"
+                or t.get("status") not in {"observation_supported_landing", "verified_landing_near_observed_object"}
+                or not t.get("evidence_ref")
+                or t.get("visibility_method") not in {"registered_observation", "rgbd_sightline", "rgbd_multiview_sightline"}
+                or not isinstance(gap, (int, float)) or not 0 <= gap <= NEAR_M
+                or row.get("floor") != nodes[old].get("floor")
+                or obj["region"] not in row.get("regions", [])
+                or not attrs.get("can_stop", True) or not attrs.get("can_traverse", True)):
+            continue
+        distance = _center_distance(obj, row)
+        if distance < old_gap - 1e-6:
+            choices.append((distance, n, i))
+    if not choices:
+        return None
+    reachable, _ = graph_distances(nodes, edges, old)
+    choices = [c for c in choices if c[1] in reachable]
+    if not choices:
+        return None
+    distance, primary, index = min(choices)
+    # Select one primary binding without discarding genuine approach evidence.
+    # Copy target rows so an episode cannot modify the source frozen map.
+    targets = obj["targets"]
+    obj["targets"] = [{**targets[index], "approach_role": "primary"}] + [
+        ({**t, "approach_role": "alternative"} if t.get("kind") in APPROACH_KINDS else t)
+        for i, t in enumerate(targets) if i != index]
+    obj["anchor"] = primary
+    obj["approach_state"] = "near"
+    obj.pop("approach_refinement_reason", None)
+    # A physical station need not be a high-level node. Existing graph proxies
+    # remain travel waypoints, not physical object arrival locations.
+    obj["decision_anchor"] = primary if primary in high and obj.get("navigation_role") == "global_landmark" else None
+    costs, _ = graph_distances(nodes, edges, primary)
+    proxies = [(costs[n], n) for n in high if n in costs]
+    obj["coarse_anchor"] = min(proxies)[1] if proxies else None
+    return {"old_node": old, "new_node": primary,
+            "before_m": round(old_gap, 3), "after_m": round(distance, 3)}
+
+
 def retain_trusted_bindings(nodes, edges, entities, high):
-    """Copy-on-write semantic overlay; retain original trusted landings verbatim.
+    """Copy-on-write overlay; refine the primary of trusted original landings.
 
     Pending labels stay in the map for later review (with their raw views and
     archived approach evidence), but cannot advertise a navigation target.
-    Existing physical/high-level nodes, edges and trusted old bindings are
-    never replaced or pruned. Legacy canonicalized maps can recover the
-    archived approaches; their lost coarse proxy is derived from the existing
+    Existing physical/high-level nodes, edges and verified approach records
+    are never added or pruned. Only the preferred primary may change. Legacy
+    canonicalized maps can recover the archived approaches; their lost coarse proxy is derived from the existing
     high graph, not from a new geometric association.
     """
     legacy = {eid for eid, obj in entities.items() if "approach_evidence" in obj}
@@ -52,7 +115,8 @@ def retain_trusted_bindings(nodes, edges, entities, high):
              "trusted_entities": len(active), "deferred_entities": 0,
              "deferred_approach_records": 0, "trusted_with_bindings": 0,
              "retained_approach_records": 0, "retained_near_records": 0,
-             "restored_legacy_entities": len(active & legacy), "added": 0, "rebound": 0}
+             "restored_legacy_entities": len(active & legacy), "added": 0, "rebound": 0,
+             "primary_changes": []}
     associated, approaches, portals = defaultdict(set), defaultdict(set), defaultdict(set)
 
     for eid, obj in entities.items():
@@ -76,6 +140,10 @@ def retain_trusted_bindings(nodes, edges, entities, high):
                 distances, _ = graph_distances(nodes, edges, n)
                 choices.extend((distances[h], h, n) for h in high if h in distances)
             obj["coarse_anchor"] = obj["decision_anchor"] or (min(choices)[1] if choices else None)
+        if change := _prefer_closer_primary(obj, nodes, edges, high):
+            audit["rebound"] += 1
+            audit["primary_changes"].append({"entity": eid, **change})
+            targets = obj["targets"]
         audit["trusted_with_bindings"] += bool(targets)
         audit["retained_approach_records"] += len(targets)
         for t in targets:

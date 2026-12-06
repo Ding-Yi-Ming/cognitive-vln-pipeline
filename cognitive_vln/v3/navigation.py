@@ -218,9 +218,9 @@ class Planner:
         self.blocked=set()
         self.layered_landmarks=(policy=="map_only" and
             data.get("source",{}).get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL)
-        # Keep the original trusted approaches in a copy-on-write overlay.
+        # Prefer closer verified primary approaches in a copy-on-write overlay.
         # Unconfirmed detections are not navigation bindings, even on a
-        # lexical match. No nearest-node rewrites of the frozen map.
+        # lexical match. No proximity-only links or changes to geometry.
         self.trusted_navigation_only = policy == "map_only"
         if self.trusted_navigation_only:
             self.entity_proximity_audit=retain_trusted_bindings(

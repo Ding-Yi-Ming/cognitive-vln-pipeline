@@ -108,7 +108,7 @@ precision and recall separately: a higher precision on fewer objects is
 not necessarily a better map. A claimed 99% must be supported by held-out
 independent measurement, not Qwen/GPT agreement or self-reported confidence.
 
-### Trusted original navigation bindings (frozen-map compatible)
+### Closest verified primary navigation binding (frozen-map compatible)
 
 Use the historical semantic trust policy: GPT-confirmed/corrected/observed
 objects and reliable multi-view detections may retain their original
@@ -116,16 +116,18 @@ evidence-grounded approach records. Unconfirmed, pending-review or rejected
 labels do not have active navigation bindings, even on an exact lexical match.
 Retain raw observations and deferred records for later visual confirmation.
 
-Do not replace a trusted original primary anchor or its observed approach
-records with the nearest geometric station; no proximity-only links are added.
-The original approach refinement owns the 1.1 m near-approach criterion and
-visibility evidence. Existing distant observations are not promoted to verified
-near approaches. Multiple objects can share an existing station.
+Prefer a closer horizontal-center-distance primary anchor only among existing
+verified near approaches with observation evidence, a same-floor/same-room
+reachable and stoppable station, and verified footprint distance at most 1.1 m.
+Never add a proximity-only link or promote a remote observation. Other genuine
+approach records remain as alternatives. Multiple objects may share a station.
+A non-high-level primary uses an existing graph travel proxy rather than adding
+a high-level node.
 
 The map-only planner applies this semantic filter copy-on-write on the frozen
 map: no changes to physical geometry, edges, or the high-level graph. The
 mapping and episode audit `entity_proximity` records the
-`trusted_archived_approaches_v1` protocol, trust counts, retained approach
-records, deferred entities and zero added/rebound bindings. Legacy
+`trusted_nearest_verified_primary_v2` protocol, trust counts, retained approach
+records, deferred entities, zero added bindings and old/new primary distances. Legacy
 proximity-only bindings are retired, and observations remain available for
 future map rebuilding. Blink remains the original additive route supplement.

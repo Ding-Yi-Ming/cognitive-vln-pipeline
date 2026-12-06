@@ -24,6 +24,7 @@ from .embedding_search import EmbeddingSearch
 from .ordered_retrieval import ORDERED_RETRIEVAL_PROTOCOL
 from .candidate_ranker import EttinRanker
 from .candidate_supplement import load_supplement, DEFAULT_GAP, SUPPLEMENT_MODELS
+from .entity_proximity import PROTOCOL as ENTITY_BINDING_PROTOCOL
 
 
 RADII=(3.,.75)
@@ -270,7 +271,7 @@ def policy_protocol(policy):
             "executed_portal_history":"observed_region_transition_and_geometry_v1",
             **({"semantic_confidence":"explicit_v2",
                 "unmoved_stop_review":"disabled",
-                "entity_binding":"trusted_archived_approaches_v1"} if not extended else {}),
+                "entity_binding":ENTITY_BINDING_PROTOCOL} if not extended else {}),
             "scan_action":extended}
 
 

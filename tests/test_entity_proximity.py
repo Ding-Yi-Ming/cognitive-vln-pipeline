@@ -38,7 +38,68 @@ def fixture():
     return nodes,edges,es
 
 
+def supported(target, **changes):
+    target.update(status="observation_supported_landing", evidence_ref="frame:right",
+                  visibility_method="rgbd_sightline", approach_range_m=.5, **changes)
+
+
 class EntityProximityTests(unittest.TestCase):
+    def test_closer_verified_primary_keeps_other_evidence_and_frozen_geometry(self):
+        nodes,edges,entities=fixture()
+        obj=entities["trusted"]
+        supported(obj["targets"][1])
+        obj.update(navigation_role="global_landmark",decision_anchor="far")
+        original=deepcopy((nodes,edges,entities))
+        overlay={eid:dict(e) for eid,e in entities.items()}
+        mapped=dict(nodes)
+        audit=retain_trusted_bindings(mapped,edges,overlay,{"far","near"})
+        changed=overlay["trusted"]
+        self.assertEqual(changed["anchor"],"near")
+        self.assertEqual(changed["decision_anchor"],"near")
+        self.assertEqual(changed["coarse_anchor"],"near")
+        self.assertEqual([t["approach_role"] for t in changed["targets"]],["primary","alternative"])
+        self.assertEqual({t["node"] for t in changed["targets"]},{"far","near"})
+        self.assertEqual(changed["targets"][0]["evidence_ref"],"frame:right")
+        self.assertEqual(audit["rebound"],1)
+        self.assertEqual(audit["added"],0)
+        self.assertEqual(audit["primary_changes"][0]["before_m"],1.)
+        self.assertEqual(audit["primary_changes"][0]["after_m"],0.)
+        self.assertEqual((nodes,edges,entities),original)
+        self.assertEqual(set(mapped),set(nodes))
+        self.assertEqual(retain_trusted_bindings(mapped,edges,overlay,{"far","near"})["rebound"],0)
+
+    def test_non_high_primary_does_not_promote_geometry(self):
+        nodes,edges,entities=fixture()
+        obj=entities["trusted"]
+        supported(obj["targets"][1])
+        obj.update(navigation_role="global_landmark",decision_anchor="far")
+        high={"far"}
+        retain_trusted_bindings(nodes,edges,entities,high)
+        self.assertEqual(obj["anchor"],"near")
+        self.assertIsNone(obj["decision_anchor"])
+        self.assertEqual(obj["coarse_anchor"],"far")
+        self.assertEqual(high,{"far"})
+
+    def test_reject_unsupported_or_unsafe_closer_primary(self):
+        for reason in ("no_evidence","candidate","observation_only","cross_room","cross_floor","cannot_stop","cannot_traverse","unreachable","outside_near_range"):
+            with self.subTest(reason=reason):
+                nodes,edges,entities=fixture()
+                obj=entities["trusted"]
+                target=obj["targets"][1]
+                supported(target)
+                if reason=="no_evidence": target.pop("evidence_ref")
+                if reason=="candidate": target["kind"]="candidate_landmark"
+                if reason=="observation_only": target["approach_quality"]="observation_only"
+                if reason=="cross_room": nodes["near"]["regions"]=["other"]
+                if reason=="cross_floor": nodes["near"]["floor"]=1
+                if reason=="cannot_stop": nodes["near"]["navigation_attributes"]["can_stop"]=False
+                if reason=="cannot_traverse": nodes["near"]["navigation_attributes"]["can_traverse"]=False
+                if reason=="unreachable": nodes["far"]["adjacent"]=[]
+                if reason=="outside_near_range": target["approach_range_m"]=1.2
+                audit=retain_trusted_bindings(nodes,edges,entities,{"far"})
+                self.assertEqual(obj["anchor"],"far")
+                self.assertEqual(audit["rebound"],0)
+
     def test_retain_trusted_original_landings_and_share_station(self):
         nodes,edges,entities=fixture()
         old=deepcopy(entities)
