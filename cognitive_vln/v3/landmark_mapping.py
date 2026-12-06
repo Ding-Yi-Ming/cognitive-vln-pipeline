@@ -177,7 +177,7 @@ def cached_call(worker, request, cache, stats):
     except (OSError, ValueError, TypeError, KeyError):
         pass
     response = worker.call(request)
-    for field in ("input_tokens","output_tokens","seconds"):
+    for field in ("input_tokens","output_tokens","seconds","preprocess_seconds","generation_seconds"):
         stats[field] += response.get(field,0)
     stats["calls"] += 1
     write_json(path,{"key":key,"sha256":digest(response),"response":response})
@@ -211,6 +211,7 @@ def prepare_discovery(config, frames, images, capture, output, *, dense, depth_l
     cache = output.parent/"vlm-discovery-cache"
     cache.mkdir(parents=True,exist_ok=True)
     stats, records, errors = Counter(), {}, {}
+    model_meta = None
     started = perf_counter()
     # Old configs used 4096 tokens for bounding boxes. Do not let a stale
     # config resurrect that cost for the new category-only protocol.
@@ -218,6 +219,7 @@ def prepare_discovery(config, frames, images, capture, output, *, dense, depth_l
     if paths:
         with worker_factory(cfg["model_python"],"instance-label",Path(cfg["model_root"])/cfg["model"],
                             output/"discovery-model.log",timeout=cfg["timeout_s"]) as worker:
+            model_meta = worker.meta
             for index,(ref,path) in enumerate(paths.items(),1):
                 truncated = False
                 for attempt in range(2):
@@ -247,7 +249,7 @@ def prepare_discovery(config, frames, images, capture, output, *, dense, depth_l
     audit = {"protocol":LANDMARK_PROTOCOL,"discovery_protocol":DISCOVERY_PROTOCOL,"model":cfg["model"],"selected_views":len(paths),
              "max_new_tokens":token_cap,"valid_views":len(records),"fallback_views":0,
              "failed_views":len(paths)-len(records),"empty_inventory_views":sum(not categories for categories in records.values()),
-             "errors":errors,"categories":records,"stats":dict(stats),
+             "errors":errors,"categories":records,"stats":dict(stats),"model_meta":model_meta,
              "wall_seconds":perf_counter()-started}
     write_json(output/"vlm_discovery.json",audit)
     record_details("vlm_discovery",{k:v for k,v in audit.items() if k not in {"categories","errors"}})
@@ -688,10 +690,10 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     audit.update(objects=result,counts=dict(Counter(v["status"] for v in result.values())),
                  unresolved=sorted(eid for eid in ids if result.get(eid,{}).get("status")!="confirmed" or
                                    result.get(eid,{}).get("requires_external_review")),
-                 seconds=perf_counter()-started,**{k:stats[k] for k in ("calls","cache_hits","input_tokens","output_tokens")})
+                 seconds=perf_counter()-started,**{k:stats[k] for k in ("calls","cache_hits","input_tokens","output_tokens","preprocess_seconds","generation_seconds")})
     write_json(output/"annotation_audit.json",audit)
     write_json(output/"pending_landmarks.json",{"protocol":LANDMARK_PROTOCOL,
         "instances":{eid:rows[eid] for eid in audit["unresolved"]},
         "verdicts":{eid:result.get(eid) for eid in audit["unresolved"]}})
-    record_details("landmark_audit",{k:audit[k] for k in ("counts","gpt_status","calls","cache_hits","input_tokens","output_tokens","seconds")})
+    record_details("landmark_audit",{k:audit[k] for k in ("counts","gpt_status","calls","cache_hits","input_tokens","output_tokens","preprocess_seconds","generation_seconds","seconds")})
     return audit

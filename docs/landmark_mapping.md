@@ -6,6 +6,33 @@ navigation landmark inventory, **not** a high-resolution segmentation dataset.
 Each published landmark needs an identity, its measured 3D position, coarse
 observed footprint, and physically feasible viewpoints/approach anchors.
 
+## Required accelerated Qwen inference (offline mapping)
+
+Qwen discovery and instance validation use the same local BF16 checkpoint and
+the existing Transformers worker, with explicit FlashAttention-2 for text and
+vision attention, Flash Linear Attention (Gated DeltaNet), causal-conv1d and
+generation KV cache. Once the worker loads, it checks the actual per-layer
+kernel bindings and attention configuration. Missing or incompatible kernels
+are fatal rather than silently falling back.
+
+Existing A100 environments: run `bash scripts/setup_env.sh qwen-accel` to
+install the pinned acceleration stack without changing the model weights.
+A fresh `bash scripts/setup_env.sh model` also installs it. CUDA extensions
+need a matching PyTorch/CUDA ABI and, if a compatible released wheel is not
+available, a CUDA toolkit with nvcc and a compiler. Run the kernel smoke test
+on the allocated GPU before a long experiment:
+
+```bash
+.model/bin/python -m cognitive_vln.qwen_acceleration
+```
+
+Discovery and validation audits record actual model acceleration metadata;
+per-request cache records contain preprocessing and generation times. Existing
+unaccelerated model caches are distinguished by the changed worker metadata.
+A replay of frozen inference is not a throughput measurement. Compare fresh
+accelerated calls with prior runs on the same GPU, weights, prompts and images.
+This does not change SAM, MaskClustering, review routing or online navigation.
+
 ## Pipeline
 
 1. Select acquired RGB-D keyframes using the existing sampling and range

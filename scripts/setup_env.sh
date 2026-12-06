@@ -2,7 +2,25 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p .bootstrap artifacts/logs
-case "${1:?usage: setup_env.sh sim|sim-bullet|model|sam31}" in
+install_qwen_accel() {
+  if [[ ! -x .model/bin/python ]]; then
+    echo "First run bash scripts/setup_env.sh model" >&2
+    exit 1
+  fi
+  .model/bin/python - <<'CHECK_STACK'
+import torch
+import transformers
+if torch.__version__.split("+")[0] != "2.8.0" or torch.version.cuda != "12.8" or transformers.__version__ != "5.3.0":
+    raise SystemExit("Qwen acceleration expects torch 2.8.0/cu128 and transformers 5.3.0; restore the project model environment first.")
+CHECK_STACK
+  .model/bin/python -m pip install setuptools wheel packaging psutil ninja einops
+  # CUDA extensions must build against the existing torch/cu128 ABI, not a
+  # different torch inside pip's isolated build environment.
+  MAX_JOBS="${MAX_JOBS:-4}" .model/bin/python -m pip install --no-build-isolation -r requirements-qwen-accel.txt
+  .model/bin/python -m pip check
+  .model/bin/python -m pip freeze > artifacts/logs/model-pip-freeze.txt
+}
+case "${1:?usage: setup_env.sh sim|sim-bullet|model|qwen-accel|sam31}" in
   sim|sim-bullet)
     if [[ ! -x .bootstrap/bin/micromamba ]]; then
       curl -fsSL --retry 3 https://micro.mamba.pm/api/micromamba/linux-64/2.5.0 |
@@ -26,7 +44,10 @@ case "${1:?usage: setup_env.sh sim|sim-bullet|model|sam31}" in
     python3 -m venv .model
     .model/bin/python -m pip install --index-url https://download.pytorch.org/whl/cu128 torch==2.8.0 torchvision==0.23.0
     .model/bin/python -m pip install -r requirements-model.txt
-    .model/bin/python -m pip freeze > artifacts/logs/model-pip-freeze.txt
+    install_qwen_accel
+    ;;
+  qwen-accel)
+    install_qwen_accel
     ;;
   sam31)
     python3 -m venv .sam31

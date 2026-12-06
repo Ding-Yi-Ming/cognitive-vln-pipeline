@@ -1,0 +1,7 @@
+# Preserve the project's existing model stack (PyTorch cu128 and Transformers 5.3).
+torch==2.8.0
+transformers==5.3.0
+flash-attn==2.8.3
+flash-linear-attention==0.4.2
+fla-core==0.4.2
+causal-conv1d==1.5.3.post1

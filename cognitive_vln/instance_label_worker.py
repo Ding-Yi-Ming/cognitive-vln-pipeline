@@ -2,8 +2,10 @@
 from pathlib import Path
 from time import perf_counter
 import json
+import sys
 
 from .io import file_digest
+from .qwen_acceleration import ATTENTION_BACKEND, require_qwen_acceleration, validate_loaded_qwen
 
 
 def decode_final_answer(processor, generated, thinking):
@@ -30,19 +32,21 @@ class InstanceLabelWorker:
     def __init__(self, model_path):
         import torch
         import transformers
-        from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
 
         path = Path(model_path).resolve()
         if not (path / "config.json").is_file():
             raise FileNotFoundError(f"Missing local label model {path}; download it first")
-        if not torch.cuda.is_available():
-            raise RuntimeError("CUDA is required for offline instance labeling")
+        acceleration = require_qwen_acceleration(torch)
+        from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
         self.torch = torch
         self.processor = AutoProcessor.from_pretrained(path, local_files_only=True)
         self.model = Qwen3_5ForConditionalGeneration.from_pretrained(
-            path, dtype=torch.bfloat16, local_files_only=True, device_map={"": "cuda:0"}
+            path, dtype=torch.bfloat16, local_files_only=True, device_map={"": "cuda:0"},
+            attn_implementation=ATTENTION_BACKEND
         ).eval()
-        self.meta = {"model": path.name, "model_path": str(path), "dtype": "bfloat16",
+        acceleration = validate_loaded_qwen(self.model, acceleration)
+        print("Qwen acceleration: " + json.dumps(acceleration, sort_keys=True), file=sys.stderr, flush=True)
+        self.meta = {"acceleration": acceleration, "model": path.name, "model_path": str(path), "dtype": "bfloat16",
                      "config_sha256": file_digest(path / "config.json"),
                      "weights": {p.name: file_digest(p) for p in sorted(path.glob("*.safetensors"))},
                      "transformers": transformers.__version__, "torch": torch.__version__,
@@ -67,11 +71,15 @@ class InstanceLabelWorker:
         if "pixel_values" not in inputs:
             raise ValueError("missing visual tensors")
         n = inputs["input_ids"].shape[-1]
+        torch.cuda.synchronize()
+        generation_start = perf_counter()
         with torch.inference_mode():
-            result = self.model.generate(**inputs, do_sample=False,
+            result = self.model.generate(**inputs, do_sample=False, use_cache=True,
                                          max_new_tokens=request["max_new_tokens"])
         generated = result[0, n:].tolist()
+        generation_seconds = perf_counter()-generation_start
         text = decode_final_answer(self.processor, generated, thinking)
         response = {"text": text, "input_tokens": int(n), "output_tokens": len(generated),
+                    "preprocess_seconds": generation_start-start, "generation_seconds": generation_seconds,
                     "thinking_enabled": thinking, "reached_token_cap": len(generated) >= request["max_new_tokens"]}
         return {**response, "seconds": perf_counter()-start}
