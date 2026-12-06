@@ -1,137 +1,129 @@
-"""Same-room proximity links are navigable hints, not arrival evidence."""
+"""Trusted archival bindings are preserved; pending detections are never targets."""
 from copy import deepcopy
 import unittest
 
-from cognitive_vln.v3.entity_proximity import complete_entity_proximity, restore_entity_approaches
+from cognitive_vln.v3.entity_proximity import retain_trusted_bindings, restore_entity_approaches
 from cognitive_vln.v3.navigation import Planner
-from cognitive_vln.v3.map_only_policy import query_anchors
+from cognitive_vln.v3.map_only_policy import cached_mentions, query_anchors
+from cognitive_vln.v3.candidate_ranker import passage_text
 
 
 def fixture():
-    nodes = {}
-    for n, x, r, floor in (("a", 0., "room", 0), ("near", 1., "room", 0),
-                           ("other", 1.1, "other", 0), ("floor1", 1.05, "upper", 1),
-                           ("isolated", 1.02, "room", 0), ("far", 5., "room", 0)):
-        nodes[n] = {"position": [x, float(floor)*3, 0.], "regions": [r], "floor": floor,
-                    "adjacent": [], "roles": [], "entities": [],
-                    "navigation_attributes": {"can_stop": True, "approach_entities": []}}
+    nodes = {
+        n: {"position": [float(i),0.,0.], "regions": ["room"], "floor":0,
+            "adjacent": [], "roles": ["junction", "landmark", "semantic_goal"],
+            "entities": ids, "navigation_attributes": {"can_stop": True, "approach_entities": ids}}
+        for i,(n,ids) in enumerate((("far",["trusted"]),
+                                    ("near",["trusted","reliable","pending"]),
+                                    ("only_pending",["pending"])))
+    }
     edges = {}
-    for a, b in (("a", "near"), ("near", "other"), ("near", "far")):
-        for u, v in ((a,b), (b,a)):
-            ident = u+">"+v
-            nodes[u]["adjacent"].append(ident)
-            edges[ident] = {"from": u, "to": v, "length_m": abs(nodes[u]["position"][0]-nodes[v]["position"][0])}
-    regions = {r: {"label": r, "category": r, "floor": f, "anchors": anchors, "features":[]}
-               for r, f, anchors in (("room", 0, ["a"]), ("other",0,["other"]), ("upper",1,["floor1"]))}
-    old = {"node":"other", "kind":"observe_landmark", "approach_quality":"observation_only", "approach_role":"primary"}
-    obj = {"name":"commode", "category":"commode", "region":"room", "position":[1.1,.5,0.],
-           "status":"unconfirmed_detection", "targets":[old], "coarse_anchor":"other", "views":[], "threshold":None}
-    return nodes, edges, regions, obj
+    for a,b in (("far","near"),("near","only_pending")):
+        for u,v in ((a,b),(b,a)):
+            e=u+">"+v
+            nodes[u]["adjacent"].append(e)
+            edges[e]={"from":u,"to":v,"length_m":1.}
+    def obj(name,status,targets,**kwargs):
+        return {"name":name,"category":name,"status":status,"region":"room",
+                "position":[1.,.5,0.],"targets":targets,"anchor":targets[0]["node"] if targets else None,
+                "coarse_anchor":"far","decision_anchor":None,"views":[],"threshold":None,"connections":[],**kwargs}
+    near=lambda node: {"node":node,"kind":"near_landmark","approach_quality":"near"}
+    es={
+        "trusted":obj("sofa","confirmed",[near("far"),{**near("near"),"approach_role":"alternative"}]),
+        "reliable":obj("stool","multi_view_detection",[near("near")],detector_evidence={"tier":"reliable"}),
+        "pending":obj("bed","unconfirmed_detection",[near("near"),near("only_pending")],confidence=.99),
+        "risk":obj("bed","confirmed",[near("near")],requires_instance_review=True),
+        "no_landing":obj("chair","confirmed",[]),
+    }
+    return nodes,edges,es
 
 
 class EntityProximityTests(unittest.TestCase):
-    def test_unique_binding_with_shared_station_and_retained_observation(self):
-        nodes, edges, regions, obj = fixture()
-        original = deepcopy(nodes)
-        old = deepcopy(obj["targets"])
-        entities = {"x": obj, "covered": {**obj,"targets":[{"node":"near","kind":"near_landmark"}]},
-                    "outside": {**obj,"position":[20.,.5,0.]},
-                    "rejected": {**obj,"status":"rejected"},
-                    "upper": {**obj,"region":"upper"}}
-        audit = complete_entity_proximity(nodes, edges, entities, regions, {"a","other"})
-        self.assertEqual((audit["localized"],audit["covered_before"],audit["covered_after"],audit["added"]),(4,1,2,1))
-        self.assertEqual(obj["approach_evidence"], old)
-        self.assertEqual(len(obj["targets"]), 1)
-        self.assertEqual(obj["navigation_anchor"], "near")
-        self.assertEqual(obj["anchor"], "near")
-        self.assertEqual(obj["coarse_anchor"], "a")
-        t=obj["targets"][-1]
-        self.assertEqual((t["node"], t["coarse_proxy"], t["kind"]),("near","a","candidate_landmark"))
-        self.assertTrue(t["requires_visual_confirmation"])
-        self.assertEqual(nodes["near"]["entities"],["covered","x"])
-        self.assertEqual(nodes["other"]["entities"],[])
-        self.assertIn("x", nodes["other"]["observation_entities"])
-        self.assertEqual(nodes["near"]["navigation_attributes"]["approach_entities"],["covered"])
-        self.assertEqual(entities["outside"]["targets"],[])
-        self.assertIsNone(entities["outside"]["navigation_anchor"])
-        self.assertEqual(audit["shared_stations"],1)
-        self.assertEqual(set(nodes),set(original))
-        after=deepcopy((nodes,entities))
-        self.assertEqual(complete_entity_proximity(nodes,edges,entities,regions,{"a","other"})["added"],0)
-        self.assertEqual((nodes,entities),after)
+    def test_retain_trusted_original_landings_and_share_station(self):
+        nodes,edges,entities=fixture()
+        old=deepcopy(entities)
+        audit=retain_trusted_bindings(nodes,edges,entities,{"far"})
+        self.assertEqual(entities["trusted"],old["trusted"])
+        self.assertEqual(entities["reliable"],old["reliable"])
+        self.assertEqual(nodes["near"]["entities"],["reliable","trusted"])
+        self.assertEqual(nodes["near"]["navigation_attributes"]["approach_entities"],["reliable","trusted"])
+        self.assertEqual(entities["no_landing"]["targets"],[])
+        self.assertEqual(audit["retained_near_records"],3)
+        self.assertEqual(audit["added"],0)
+        self.assertEqual(audit["rebound"],0)
+
+    def test_defer_unconfirmed_even_high_score_and_pending_review(self):
+        nodes,edges,entities=fixture()
+        old=deepcopy(entities)
+        audit=retain_trusted_bindings(nodes,edges,entities,{"far"})
+        self.assertEqual(audit["deferred_entities"],2)
+        for eid in ("pending","risk"):
+            obj=entities[eid]
+            self.assertEqual(obj["targets"],[])
+            self.assertIsNone(obj["anchor"])
+            self.assertIsNone(obj["coarse_anchor"])
+            self.assertEqual(obj["deferred_navigation_binding"]["targets"],old[eid]["targets"])
+            self.assertEqual(obj["position"],old[eid]["position"])
+        self.assertEqual(nodes["only_pending"]["entities"],[])
+        self.assertEqual(nodes["only_pending"]["roles"],["junction"])
         restore_entity_approaches(entities)
+        self.assertEqual(entities,old)
+
+    def test_overlay_isolation_idempotence_and_later_confirmation(self):
+        nodes,edges,entities=fixture()
+        before=deepcopy((nodes,entities))
+        overlay,es=dict(nodes),{eid:dict(e) for eid,e in entities.items()}
+        retain_trusted_bindings(overlay,edges,es,{"far"})
+        self.assertEqual((nodes,entities),before)
+        after=deepcopy((overlay,es))
+        retain_trusted_bindings(overlay,edges,es,{"far"})
+        self.assertEqual((overlay,es),after)
+        es["pending"]["status"]="confirmed"
+        retain_trusted_bindings(overlay,edges,es,{"far"})
+        self.assertIn("pending",overlay["only_pending"]["entities"])
+        self.assertEqual(es["pending"]["targets"],entities["pending"]["targets"])
+        self.assertNotIn("deferred_navigation_binding",es["pending"])
+
+    def test_restore_old_canonicalized_trusted_binding_without_guess(self):
+        nodes,edges,entities=fixture()
+        obj=entities["trusted"]
+        old=deepcopy(obj["targets"])
+        obj.update(approach_evidence=old,observation_anchor="far",navigation_anchor="near",
+                   anchor="near",targets=[{"node":"near","kind":"candidate_landmark","proximity_link":True}])
+        nodes["far"].update(entities=[],roles=["junction"],navigation_attributes={"approach_entities":[]})
+        audit=retain_trusted_bindings(nodes,edges,entities,{"far"})
         self.assertEqual(obj["targets"],old)
-        self.assertNotIn("navigation_anchor",obj)
-        self.assertNotIn("approach_evidence",obj)
+        self.assertEqual(obj["anchor"],"far")
+        self.assertEqual(obj["coarse_anchor"],"far")
+        self.assertIn("trusted",nodes["far"]["entities"])
+        self.assertEqual(audit["restored_legacy_entities"],1)
 
-    def test_closest_supported_landing_wins_independent_of_old_primary(self):
-        nodes, edges, regions, obj = fixture()
-        obj.update(status="confirmed", anchor="a", targets=[
-            {"node":"a","kind":"near_landmark","approach_role":"primary"},
-            {"node":"near","kind":"near_landmark","approach_role":"alternative"},
-            {"node":"other","kind":"observe_landmark","approach_role":"alternative"}])
-        original=deepcopy(obj["targets"])
-        complete_entity_proximity(nodes,edges,{"x":obj},regions,{"a","other"})
-        self.assertEqual(obj["navigation_anchor"],"near")
-        self.assertEqual(obj["targets"],[{**original[1],"approach_role":"primary"}])
-        self.assertEqual(obj["approach_evidence"],original)
-        self.assertEqual(nodes["near"]["entities"],["x"])
-        self.assertEqual(nodes["a"]["entities"],[])
-        self.assertEqual(nodes["a"]["observation_entities"],["x"])
-
-    def test_supported_near_landing_preferred_to_unverified_guess(self):
-        nodes, edges, regions, obj = fixture()
-        obj.update(status="confirmed", anchor="a", targets=[
-            {"node":"a","kind":"near_landmark","approach_role":"primary"}])
-        complete_entity_proximity(nodes,edges,{"x":obj},regions,{"a","other"})
-        self.assertEqual(obj["navigation_anchor"],"a")
-        self.assertEqual(obj["targets"][0]["kind"],"near_landmark")
-
-    def test_overlay_isolation_and_explicit_candidate_evidence_not_stop(self):
-        nodes, edges, regions, obj = fixture()
-        original = deepcopy((nodes,obj))
-        overlay, entities = dict(nodes), {"x":dict(obj)}
-        complete_entity_proximity(overlay,edges,entities,regions,{"a","other"})
-        self.assertEqual((nodes,obj),original)
-        planner = Planner.__new__(Planner)
-        planner.nodes,planner.edges,planner.regions,planner.entities=overlay,edges,regions,entities
-        planner.high={"a","other"};planner.layered_landmarks=True;planner.local_object_activation_m=2.3
-        planner.policy="map_only";planner.cfg={"nearby_approach_m":1.0};planner.blocked=set()
-        planner.targets={"near":[("x","candidate_landmark")]}
-        planner.possible_target_ids={"x"};planner.flight_connections={}
-        planner.update_target_scope({"a":0.,"near":2.8,"other":3.0},"a")
-        self.assertIn(("x","candidate_landmark"),planner.decision_targets["near"])
-        self.assertEqual(planner.place("other")["targets"],[])
-        fact=planner.place("near")["targets"][0]
-        self.assertEqual(fact["kind"],"candidate_landmark")
-        self.assertTrue(fact["requires_visual_confirmation"])
-        self.assertEqual(fact["approach_range_m"],.1)
-        self.assertFalse(any(f.get("entity")=="x" for f in planner.nearby_approaches([1.,0.,0.],"near")))
-        planner.possible_target_ids=set()
-        planner.update_target_scope({"near":.1},"a")
-        self.assertNotIn("near",planner.decision_targets)
-
-    def test_canonical_binding_retrieved_by_rules_and_visible_in_route_passage(self):
-        from cognitive_vln.v3.candidate_ranker import passage_text
-        nodes,edges,regions,obj=fixture()
-        obj.update(name="chair",category="chair",status="confirmed",aliases=[])
-        complete_entity_proximity(nodes,edges,{"x":obj},regions,{"a","other"})
+    def test_exact_pending_label_cannot_reactivate_navigation_target(self):
+        nodes,edges,entities=fixture()
+        retain_trusted_bindings(nodes,edges,entities,{"far"})
         planner=Planner.__new__(Planner)
-        planner.nodes,planner.edges,planner.regions,planner.entities=nodes,edges,regions,{"x":obj}
-        planner.layered_landmarks=True;planner.local_object_activation_m=2.3
-        planner.policy="map_only";planner.flight_connections={};planner.high={"a","other"}
-        planner.targets={"near":[("x","candidate_landmark")]}
-        planner.possible_target_ids={"x"}
-        planner.update_target_scope({"near":1.,"a":0.,"other":2.},"a")
-        _, goals = query_anchors(planner,"Wait by the chair.",distances={"near":1.,"a":0.,"other":2.},current="a")
-        self.assertEqual(goals,{"near"})
-        self.assertEqual(planner.place("other")["targets"],[])
-        option={"direction":"straight","distance_m":1.,"regions":["room"],
-                "destination":planner.place("near"),"evidence":[]}
-        self.assertIn("Destination landmarks: chair.",passage_text(planner,option))
-        self.assertEqual(planner.place("near")["targets"][0]["kind"],"candidate_landmark")
-        self.assertTrue(planner.place("near")["targets"][0]["requires_visual_confirmation"])
+        planner.nodes,planner.edges,planner.entities=nodes,edges,entities
+        planner.regions={"room":{"category":"room","label":"room","anchors":["far"]}}
+        planner.high={"far"}
+        planner.policy="map_only";planner.layered_landmarks=True;planner.trusted_navigation_only=True
+        planner.local_object_activation_m=2.3;planner.flight_connections={}
+        planner.targets={}
+        for eid,obj in entities.items():
+            for t in obj["targets"]:
+                planner.targets.setdefault(t["node"],[]).append((eid,t["kind"]))
+        instruction="Walk past the sofa and stop by the bed."
+        mentions=cached_mentions(planner,instruction)
+        planner.possible_target_ids={eid for m in mentions for eid in m["objects"]}
+        self.assertNotIn("pending",planner.possible_target_ids)
+        self.assertNotIn("risk",planner.possible_target_ids)
+        planner.update_target_scope({"near":1.,"far":0.,"only_pending":2.},"far")
+        _,goals=query_anchors(planner,instruction,distances={"near":1.,"far":0.,"only_pending":2.},current="far")
+        self.assertEqual(goals,{"near","far"})
+        self.assertEqual(planner.place("only_pending")["targets"],[])
+        option={"direction":"straight","distance_m":1.,"regions":["room"],"destination":planner.place("near"),"evidence":[]}
+        self.assertIn("sofa",passage_text(planner,option))
+        self.assertNotIn("bed",passage_text(planner,option))
 
 
-if __name__ == "__main__":
+if __name__=="__main__":
     unittest.main()

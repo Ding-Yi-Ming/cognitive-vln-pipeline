@@ -25,7 +25,8 @@ from ..v2.landmark_tiers import core_risk_needs_visual_review
 from .portal_review import bind_structural_portals
 from .object_regions import bind_object_regions
 from .approach_refine import refine_object_approaches
-from .entity_proximity import complete_entity_proximity, restore_entity_approaches
+from .entity_proximity import retain_trusted_bindings, restore_entity_approaches
+from .evidence_trust import object_trust
 
 
 def horizontal(a, b):
@@ -478,6 +479,8 @@ def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None,prep
                            "s_m":where[1],"confidence":"verified_geometry_and_visual"})
     for eid in route_entity_ids(data,path,node_ids,geometry_edges):
         obj=entities[eid]
+        if (data.get("trusted_navigation_only") or "deferred_navigation_binding" in obj) and object_trust(obj) not in {"verified","reliable"}:
+            continue
         if (obj.get("requires_instance_review") or obj.get("status") in {"rejected","uncertain"}
                 or core_risk_needs_visual_review(obj,sam31=data.get("source",{}).get("object_label_source")=="sam31_fixed")):
             continue
@@ -565,6 +568,10 @@ def rebuild_semantics(result, floors, *, retained_base_anchors=(), require_objec
         if obj.get("region") in regions: regions[obj["region"]]["entities"].append(eid)
         for n in {t["node"] for t in obj["targets"]}|{v["node"] for v in obj["views"]}:
             if n in nodes: nodes[n]["entities"].append(eid)
+    # Pending labels retain raw evidence for later review, but must not
+    # influence object-derived roles, relations, or high-level anchors.
+    result.setdefault("semantic_observation_audit", {})["entity_proximity"] = retain_trusted_bindings(
+        nodes, edges, entities, set(result.get("decision_graph",{}).get("nodes",[])))
     result["semantic"]["relations"]=bind_automatic_relations(nodes,edges,entities,regions)
     portal_anchors=bind_structural_portals(result)
     refresh_dimensions(nodes,edges,entities)
@@ -591,10 +598,6 @@ def rebuild_semantics(result, floors, *, retained_base_anchors=(), require_objec
         if result["source"].get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL else []),
         core_landmarks=fixed, retained_base_anchors=retained_base_anchors,
         sam31_landmarks=result["source"].get("object_label_source")=="sam31_fixed")
-    # Canonicalize object bindings after freezing the high graph and route
-    # evidence. Geometry-only bindings never become verified semantic goals.
-    result.setdefault("semantic_observation_audit", {})["entity_proximity"] = complete_entity_proximity(
-        nodes, edges, entities, regions, set(result["decision_graph"]["nodes"]))
     return result
 
 

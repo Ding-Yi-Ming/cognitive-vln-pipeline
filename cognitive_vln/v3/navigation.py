@@ -30,7 +30,7 @@ from .annotation import approach_clear
 from .task_query import region_matches, matches_target, target_approaches
 from .visual_evidence import save_current, decision_visual
 from .evidence_trust import usable_object, semantic_hint, object_trust
-from .entity_proximity import complete_entity_proximity
+from .entity_proximity import retain_trusted_bindings
 
 
 DEFAULT_START_SNAP_M = .94
@@ -218,11 +218,14 @@ class Planner:
         self.blocked=set()
         self.layered_landmarks=(policy=="map_only" and
             data.get("source",{}).get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL)
-        # Old frozen maps receive the same in-memory canonical binding pass;
-        # never rewrite the archive or change geometry / high graph.
-        if self.layered_landmarks:
-            self.entity_proximity_audit=complete_entity_proximity(
-                self.nodes,self.edges,self.entities,self.regions,self.high)
+        # Keep the original trusted approaches in a copy-on-write overlay.
+        # Unconfirmed detections are not navigation bindings, even on a
+        # lexical match. No nearest-node rewrites of the frozen map.
+        self.trusted_navigation_only = policy == "map_only"
+        if self.trusted_navigation_only:
+            self.entity_proximity_audit=retain_trusted_bindings(
+                self.nodes,self.edges,self.entities,self.high)
+            self.data["trusted_navigation_only"]=True
         self.targets={}
         for eid,e in self.entities.items():
             for target in e["targets"]:
@@ -245,7 +248,6 @@ class Planner:
             self.decision_targets=self.targets
             return
         self.decision_targets={}
-        self.current_region_ids=set(getattr(self,"nodes",{}).get(current,{}).get("regions",[]))
         for n,approaches in self.targets.items():
             near=not self.layered_landmarks or distances.get(n,float("inf"))<=self.local_object_activation_m
             active=[]
@@ -255,13 +257,7 @@ class Planner:
                     continue
                 if kind=="candidate_landmark" and eid not in self.possible_target_ids:
                     continue
-                proximity=kind=="candidate_landmark" and any(
-                    t["node"]==n and t.get("proximity_link") for t in obj["targets"])
-                same_region=obj.get("region") in self.current_region_ids
-                # A canonical geometry-only binding is a movement option, not
-                # an arrival fact. Lexical activation still gates uncertain
-                # labels, and Blink recalls semantic matches independently.
-                if near or (proximity and same_region and n in distances) or (object_trust(obj)!="possible" and obj.get("decision_anchor")==n):
+                if near or (object_trust(obj)!="possible" and obj.get("decision_anchor")==n):
                     active.append((eid,kind))
             if active:
                 self.decision_targets[n]=active
@@ -962,7 +958,6 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
     supplement_previous_options=set()
     logs=[]
     stopped=False
-    stop_reviewed=False
     unattached=ready and planner.start_attachment["kind"]=="unattached"
     terminal="start_unattached" if unattached else "decision_budget" if ready else "invalid_observation"
     for index in range(cfg["decision"]["max_decisions"] if ready and not unattached else 0):
@@ -998,10 +993,7 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
         try:
             if not image and not extended:
                 raise ValueError("missing current RGB; refusing a silent text-only decision") from image_error
-            selected,scoring=(rank(worker,payload,options,image) if extended else map_only_policy.rank(
-                worker,payload,options,image,review_unmoved_stop=not stop_reviewed and
-                not any(m["moved_m"]>.02 for m in history["movements"])))
-            stop_reviewed=stop_reviewed or "stop_review" in scoring
+            selected,scoring=(rank(worker,payload,options,image) if extended else map_only_policy.rank(worker,payload,options,image))
         except (RuntimeError,TimeoutError,OSError,ValueError) as error:
             terminal="model_error"
             logs.append({"index":index,"position":pose["position"],"decision_input":payload,"candidates":options,

@@ -151,7 +151,7 @@ $SIM -m cognitive_vln.cli evaluate --config "$CONFIG" --map "$NEW_MAP" \
 $SIM scripts/check_candidate_regression.py --baseline "$EVAL_ZIP" --new artifacts/blink_adaptive_9B
 ```
 
-当前恢复最初的路径级 Blink 补充协议 `tiny_adaptive_clause_supplement_v2`：对真实可达路线的方向、距离、目标区域、可信地标和沿途事件按子指令打分，保留相对峰值 0.15 分数带，首段、末段、中段轮流补充。只按真实节点 ID 去重，不再使用独立原子语义召回、历史完成区域降级、距离聚类、固定 12 项/4 个补点预算或重新排序原选项。实体唯一导航绑定和后续通用几何/执行效率优化保留。官方终点覆盖仅在导航结束后统计，不参与选点。
+当前恢复最初的路径级 Blink 补充协议 `tiny_adaptive_clause_supplement_v2`：对真实可达路线的方向、距离、目标区域、可信地标和沿途事件按子指令打分，保留相对峰值 0.15 分数带，首段、末段、中段轮流补充。只按真实节点 ID 去重，不再使用独立原子语义召回、历史完成区域降级、距离聚类、固定 12 项/4 个补点预算或重新排序原选项。保留原地图中可信实体的已有接近点，不做运行时最近点重新绑定；未确认实体保留观测但不作为导航目标。STOP 由 Qwen 一次评分直接决定。后续通用几何/执行效率优化保留。官方终点覆盖仅在导航结束后统计，不参与选点。
 
 原规则候选保留仅意味着同状态下旧动作仍可选择，不能保证新增候选不改变 Qwen 决策。默认不启用，须用同地图、同模型和同任务闭环对照验证。实验见 [自适应候选对照](docs/adaptive_candidate_supplement.md)。
 

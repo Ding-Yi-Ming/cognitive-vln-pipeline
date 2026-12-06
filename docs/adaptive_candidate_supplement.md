@@ -141,7 +141,7 @@ New summary diagnostics: executed_structural_portals, unmoved_stop_reviews,
 unmoved_stop_review_changes, unmoved_stop_review_errors, total_episode_seconds,
 and candidate_supplement's pool_prepare_seconds_total, retrieval_seconds_total,
 selected_prepare_seconds_total and seconds_total. model_calls includes review
-attempts; rank_calls counts navigation decisions. Per-episode JSON and live
+attempts in old logs; rank_calls counts navigation decisions. The current protocol disables the STOP recheck, so every decision uses one call. Per-episode JSON and live
 summary/CSV remain checkpoints; the combined student_trajectories.jsonl is
 rebuilt at mode completion or graceful interruption rather than rewritten for
 every episode. Use a **new output directory** for this protocol and run the

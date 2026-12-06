@@ -108,36 +108,24 @@ precision and recall separately: a higher precision on fewer objects is
 not necessarily a better map. A claimed 99% must be supported by held-out
 independent measurement, not Qwen/GPT agreement or self-reported confidence.
 
-### Single navigation binding per entity (frozen-map compatible)
+### Trusted original navigation bindings (frozen-map compatible)
 
-Each localized, non-rejected object has at most one canonical navigation
-station (`navigation_anchor`, also `anchor` and its single approach entry in
-`targets`). A station can bind any number of distinct object instances;
-the node's `entities` list is the reverse navigation index.
-Structural portal / explicitly annotated relation targets are separate from
-generic object-approach associations.
+Use the historical semantic trust policy: GPT-confirmed/corrected/observed
+objects and reliable multi-view detections may retain their original
+evidence-grounded approach records. Unconfirmed, pending-review or rejected
+labels do not have active navigation bindings, even on an exact lexical match.
+Retain raw observations and deferred records for later visual confirmation.
 
-Search same-room, same-floor, connected and stoppable stations within 3.0 m
-horizontal distance of the recorded object position. Prefer the closest
-verified near approach within 1.1 m; otherwise choose the nearest eligible
-station. When the chosen station has no observed approach, mark the
-station as a `candidate_landmark` (`proximity_link: true`), with
-`candidate_near` up to 1.1 m and `candidate_fallback` otherwise.
-The original approach records and camera views are retained independently
-in `approach_evidence`, `observation_anchor`, `views` and each node's
-`observation_entities`. They preserve original evidence for auditing and future map reconstruction,
-not alternative object destinations or extra retrieval waypoints. No existing geometry station,
-edge, or high-level graph node is added or removed. The coarse anchor is
-a same-room reachable travel proxy, not a second entity binding.
-If no safe station exists within 3 m, record the coverage gap rather than
-invent a position or retain a cross-room object destination.
+Do not replace a trusted original primary anchor or its observed approach
+records with the nearest geometric station; no proximity-only links are added.
+The original approach refinement owns the 1.1 m near-approach criterion and
+visibility evidence. Existing distant observations are not promoted to verified
+near approaches. Multiple objects can share an existing station.
 
-The final semantic-building pass and copy-on-write frozen map-only planner
-overlay use the same policy. The archived map and its hash are unchanged.
-The mapping audit and evaluation episodes record `entity_proximity`,
-including rebound entities, former multi-station bindings and shared stations.
-The rule planner retrieves the canonical binding; route-only Blink scores
-checked routes with their existing trusted landmark evidence. Local
-geometry candidates remain unverified and must not produce a verified
-approach/STOP fact. The original camera view evidence remains separate. The 3 m radius measures horizontal object-to-node spatial coverage,
-not the robot-to-node local activation distance or an official success metric.
+The map-only planner applies this semantic filter copy-on-write on the frozen
+map: no changes to physical geometry, edges, or the high-level graph. The
+mapping and episode audit `entity_proximity` records the
+`trusted_archived_approaches_v1` protocol, trust counts, retained approach
+records, deferred entities and zero added/rebound bindings. Legacy
+proximity-only bindings are retired, and observations remain available for
+future map rebuilding. Blink remains the original additive route supplement.

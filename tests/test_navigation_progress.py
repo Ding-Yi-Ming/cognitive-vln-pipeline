@@ -39,51 +39,30 @@ class NavigationProgressTests(unittest.TestCase):
                 if e["type"]=="cross_portal"]
         self.assertEqual(events,[.5,1.5])
 
-    def test_review_preserves_all_letters_and_accounts_for_tokens(self):
+    def test_every_action_including_unmoved_stop_uses_one_call(self):
         opts=[{"id":"A","kind":"known"},{"id":"B","kind":"stop"},{"id":"C","kind":"replan"}]
-        requests=[]
         for expected in ("A","B","C"):
-            requests.clear()
+            requests=[]
             def call(req):
                 requests.append(req)
-                choice="B" if len(requests)==1 else expected
-                return {"scores":{o["id"]:float(o["id"]==choice) for o in opts},
+                return {"scores":{o["id"]:float(o["id"]==expected) for o in opts},
                         "input_tokens":100,"output_tokens":1,"seconds":.5}
-            picked,log=rank(SimpleNamespace(call=call),{},opts,"rgb.jpg",review_unmoved_stop=True)
+            picked,log=rank(SimpleNamespace(call=call),{},opts,"rgb.jpg")
             self.assertEqual(picked,expected)
-            self.assertEqual(log["calls"],2)
-            self.assertEqual(log["input_tokens"],200)
-            self.assertEqual(log["seconds"],1.)
-            self.assertEqual(log["stop_review"]["initial_id"],"B")
-            self.assertEqual([r["ids"] for r in requests],[["A","B","C"]]*2)
-            self.assertEqual(requests[0]["prompt"],requests[1]["prompt"])
-            self.assertEqual(requests[0]["image"],requests[1]["image"])
-
-    def test_review_not_triggered_for_move_or_missing_movement(self):
-        for options,scores in (
-            ([{"id":"A","kind":"known"},{"id":"B","kind":"stop"}],{"A":1.,"B":0.}),
-            ([{"id":"A","kind":"stop"},{"id":"B","kind":"replan"}],{"A":1.,"B":0.})):
-            calls=[]
-            def worker(req):
-                calls.append(req)
-                return {"scores":scores}
-            _,log=rank(SimpleNamespace(call=worker),{},options,"rgb.jpg",review_unmoved_stop=True)
-            self.assertEqual(len(calls),1)
+            self.assertEqual(len(requests),1)
+            self.assertEqual(log["input_tokens"],100)
+            self.assertEqual(requests[0]["ids"],["A","B","C"])
             self.assertNotIn("stop_review",log)
 
-    def test_review_error_keeps_original_qwen_selection(self):
+    def test_invalid_scores_are_not_retried(self):
         opts=[{"id":"A","kind":"known"},{"id":"B","kind":"stop"}]
         calls=[]
         def worker(req):
             calls.append(req)
-            if len(calls)==2:
-                raise TimeoutError("fixture")
-            return {"scores":{"A":0.,"B":1.},"input_tokens":10,"output_tokens":1,"seconds":.1}
-        picked,log=rank(SimpleNamespace(call=worker),{},opts,"rgb.jpg",review_unmoved_stop=True)
-        self.assertEqual(picked,"B")
-        self.assertEqual(log["stop_review"]["status"],"error")
-        self.assertEqual(log["calls"],2)
-        self.assertEqual(log["scores"],{"A":0.,"B":1.})
+            return {"scores":{"A":float("nan"),"B":1.}}
+        with self.assertRaises(ValueError):
+            rank(SimpleNamespace(call=worker),{},opts,"rgb.jpg")
+        self.assertEqual(len(calls),1)
 
 
 if __name__=="__main__":

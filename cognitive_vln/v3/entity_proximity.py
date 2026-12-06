@@ -1,167 +1,127 @@
-"""One canonical navigation station per localized object, many objects per station.
+"""Keep evidence-grounded object navigation bindings; defer uncertain detections.
 
-Historical observations remain independent evidence, not alternative destinations.
-Only reuse existing connected, stoppable same-room/floor stations.
+No nearest-node repair is performed here. The original mapping approach
+refinement owns the landing geometry and visibility evidence.
 """
-from collections import defaultdict
-from math import hypot, isfinite
+from collections import Counter, defaultdict
 
 from ..v2.geometry import graph_distances
+from .evidence_trust import object_trust
 
-PROXIMITY_RADIUS_M = 3.0
-PREFERRED_RADIUS_M = 1.1
-PROTOCOL = "single_entity_navigation_binding_v2"
+PROTOCOL = "trusted_archived_approaches_v1"
 APPROACH_KINDS = {"near_landmark", "observe_landmark", "candidate_landmark"}
+BINDING_FIELDS = ("targets", "anchor", "coarse_anchor", "decision_anchor",
+                  "navigation_anchor", "threshold", "connections")
+TRUSTED = {"verified", "reliable"}
 
 
 def restore_entity_approaches(entities):
-    """Before rebuilding the map, recover original evidence for visual refinement."""
+    """Recover raw approach evidence before mapping/review, including old overlays."""
     for obj in entities.values():
+        if "deferred_navigation_binding" in obj:
+            saved = obj.pop("deferred_navigation_binding")
+            for key in BINDING_FIELDS:
+                if key in saved:
+                    obj[key] = saved[key]
+                else:
+                    obj.pop(key, None)
         if "approach_evidence" in obj:
             other = [t for t in obj.get("targets", []) if t.get("kind") not in APPROACH_KINDS]
             obj["targets"] = [*obj.pop("approach_evidence"), *other]
             obj["anchor"] = obj.pop("observation_anchor", None)
             obj.pop("navigation_anchor", None)
-        else:
-            obj["targets"] = [t for t in obj.get("targets", []) if not t.get("proximity_link")]
+        if any(t.get("proximity_link") for t in obj.get("targets", [])):
+            obj["targets"] = [t for t in obj["targets"] if not t.get("proximity_link")]
 
 
-def complete_entity_proximity(nodes, edges, entities, regions, high):
-    """Bind each localized entity to at most one safe navigation station.
+def retain_trusted_bindings(nodes, edges, entities, high):
+    """Copy-on-write semantic overlay; retain original trusted landings verbatim.
 
-    Prefer a verified near landing; otherwise use the closest
-    connected, stoppable station in the object's region. No point is created,
-    no unverified association becomes a STOP fact. The original approach
-    evidence and view records are retained for observation and map rebuilding.
-    Copy-on-write: an episode overlay cannot mutate the archived map.
+    Pending labels stay in the map for later review (with their raw views and
+    archived approach evidence), but cannot advertise a navigation target.
+    Existing physical/high-level nodes, edges and trusted old bindings are
+    never replaced or pruned. Legacy canonicalized maps can recover the
+    archived approaches; their lost coarse proxy is derived from the existing
+    high graph, not from a new geometric association.
     """
-    by_region = defaultdict(list)
-    for node, row in nodes.items():
-        attrs = row.get("navigation_attributes", {})
-        if (not attrs.get("can_stop", True) or not attrs.get("can_traverse", True)
-                or not any(e in edges and edges[e].get("from") == node and
-                           edges[e].get("to") in nodes for e in row.get("adjacent", []))):
-            continue
-        for rid in row.get("regions", []):
-            if rid in regions and row.get("floor") == regions[rid].get("floor"):
-                by_region[rid].append(node)
+    legacy = {eid for eid, obj in entities.items() if "approach_evidence" in obj}
+    pending = {eid for eid, obj in entities.items() if "deferred_navigation_binding" in obj}
+    restore_entity_approaches(entities)
+    active = {eid for eid, obj in entities.items() if object_trust(obj) in TRUSTED}
+    audit = {"protocol": PROTOCOL, "entities_by_trust": dict(Counter(map(object_trust, entities.values()))),
+             "trusted_entities": len(active), "deferred_entities": 0,
+             "deferred_approach_records": 0, "trusted_with_bindings": 0,
+             "retained_approach_records": 0, "retained_near_records": 0,
+             "restored_legacy_entities": len(active & legacy), "added": 0, "rebound": 0}
+    associated, approaches, portals = defaultdict(set), defaultdict(set), defaultdict(set)
 
-    coarse_cache = {}
-    def coarse(node, rid):
-        key = (node, rid)
-        if key not in coarse_cache:
-            # The proxy must be a high-level waypoint from which the actual
-            # station is reachable, not an observation in another room.
-            choices = [n for n in by_region[rid] if n in high]
-            if node in choices:
-                coarse_cache[key] = node
-            else:
-                distances, _ = graph_distances(nodes, edges, node)
-                reachable = [n for n in choices if n in distances]
-                coarse_cache[key] = min(reachable, key=lambda n: (distances[n], n)) if reachable else None
-        return coarse_cache[key]
-
-    audit = {"protocol": PROTOCOL, "radius_m": PROXIMITY_RADIUS_M,
-             "localized": 0, "covered_before": 0, "covered_after": 0,
-             "added": 0, "rebound": 0, "multi_before": 0,
-             "uncovered": [], "skipped": []}
-    valid = {r: set(ns) for r, ns in by_region.items()}
-    bound, observed, managed = defaultdict(set), defaultdict(set), set()
-    verified_approaches = defaultdict(set)
-    for eid, obj in sorted(entities.items()):
-        pos, rid = obj.get("position"), obj.get("region")
-        if obj.get("status") == "rejected":
+    for eid, obj in entities.items():
+        if eid not in active:
+            raw = {key: obj[key] for key in BINDING_FIELDS if key in obj}
+            obj["deferred_navigation_binding"] = raw
+            audit["deferred_entities"] += object_trust(obj) != "rejected"
+            audit["deferred_approach_records"] += len(obj.get("targets", []))
+            obj.update(targets=[], anchor=None, coarse_anchor=None,
+                       decision_anchor=None, navigation_anchor=None, threshold=None, connections=[])
             continue
-        if (pos is None or len(pos) != 3 or not all(isfinite(float(x)) for x in pos)
-                or rid not in regions or regions[rid].get("floor") is None):
-            audit["skipped"].append(eid)
-            continue
-        managed.add(eid)
-        audit["localized"] += 1
-        choices = valid.get(rid, set())
-        def gap(n):
-            p = nodes[n]["position"]
-            return hypot(p[0]-pos[0], p[2]-pos[2])
         targets = obj.get("targets", [])
-        old = [t for t in targets if t.get("kind") in APPROACH_KINDS]
-        other = [t for t in targets if t.get("kind") not in APPROACH_KINDS]
-        evidence = [t for t in obj.get("approach_evidence", old) if not t.get("proximity_link")]
-        obj["approach_evidence"] = evidence
-        if "observation_anchor" not in obj:
-            obj["observation_anchor"] = obj.get("anchor")
-        for n in {t.get("node") for t in evidence} | {v.get("node") for v in obj.get("views", [])}:
-            if n in nodes:
-                observed[n].add(eid)
-        for t in other:
-            if t.get("node") in nodes:
-                bound[t["node"]].add(eid)
-                if t.get("approach_quality") in {None, "near"}:
-                    verified_approaches[t["node"]].add(eid)
+        if eid in legacy:
+            # The old canonical pass overwrote coarse/decision anchors. Use
+            # the original primary approach and the unchanged decision graph.
+            primary = [t for t in targets if t.get("node") in nodes and t.get("approach_role") != "alternative"]
+            near = [t["node"] for t in primary if t.get("approach_quality") in {None, "near"}]
+            obj["decision_anchor"] = next((n for n in near if n in high), None) if obj.get("navigation_role") == "global_landmark" else None
+            choices = []
+            for n in near or [t["node"] for t in primary]:
+                distances, _ = graph_distances(nodes, edges, n)
+                choices.extend((distances[h], h, n) for h in high if h in distances)
+            obj["coarse_anchor"] = obj["decision_anchor"] or (min(choices)[1] if choices else None)
+        audit["trusted_with_bindings"] += bool(targets)
+        audit["retained_approach_records"] += len(targets)
+        for t in targets:
+            n = t.get("node")
+            if n not in nodes:
+                continue
+            associated[n].add(eid)
+            if t.get("approach_quality") in {None, "near"} and t.get("kind") != "observe_landmark":
+                approaches[n].add(eid)
+            audit["retained_near_records"] += t.get("kind") == "near_landmark"
+        for v in obj.get("views", []):
+            if v.get("node") in nodes:
+                associated[v["node"]].add(eid)
+        if obj.get("threshold") in nodes:
+            portals[obj["threshold"]].add(eid)
 
-        good = [t for t in old if t.get("node") in choices and gap(t["node"]) <= PROXIMITY_RADIUS_M + 1e-8]
-        audit["covered_before"] += bool(good)
-        audit["multi_before"] += len({t["node"] for t in old}) > 1
-        eligible = {n for n in choices if gap(n) <= PROXIMITY_RADIUS_M + 1e-8}
-        if not eligible:
-            issue = {"entity": eid, "reason": "no_station_within_radius" if choices else "no_same_region_station"}
-            if choices:
-                issue["nearest_m"] = round(min(map(gap, choices)), 6)
-            audit["uncovered"].append(issue)
-            obj.update(targets=other, navigation_anchor=None, anchor=None, decision_anchor=None, coarse_anchor=None)
-            continue
-
-        # Use only intrinsic evidence and geometry: a verified near
-        # landing is preferable to a purely geometric guess. Otherwise use
-        # the closest safe station, independent of previous navigation runs.
-        close = [t for t in evidence if t.get("node") in eligible and
-                 t.get("kind") == "near_landmark" and t.get("approach_quality") in {None, "near"} and
-                 gap(t["node"]) <= PREFERRED_RADIUS_M + 1e-8]
-        if close:
-            target = min(close, key=lambda t: (gap(t["node"]), t["node"]))
-            node = target["node"]
-        else:
-            node = min(eligible, key=lambda n: (gap(n), n))
-            existing = [t for t in evidence if t.get("node") == node]
-            target = min(existing, key=lambda t: (t.get("kind") == "candidate_landmark",
-                        t.get("kind") != "near_landmark")) if existing else None
-        proxy = coarse(node, rid)
-        if target is None:
-            target = {"node": node, "kind": "candidate_landmark",
-                      "status": "geometry_proximity_only", "visibility_method": "unverified",
-                      "approach_quality": "candidate_near" if gap(node) <= PREFERRED_RADIUS_M else "candidate_fallback",
-                      "approach_range_m": round(gap(node), 6), "requires_visual_confirmation": True,
-                      "proximity_link": True, "coarse_proxy": proxy}
-            audit["added"] += not any(t.get("node") == node and t.get("proximity_link") for t in old)
-        target = {**target, "approach_role": "primary"}
-        audit["rebound"] += obj.get("anchor") != node
-        obj.update(targets=[target, *other], navigation_anchor=node, anchor=node,
-                   coarse_anchor=proxy,
-                   decision_anchor=node if obj.get("decision_anchor") == node else None)
-        bound[node].add(eid)
-        if target.get("kind") == "near_landmark" and target.get("approach_quality") in {None, "near"}:
-            verified_approaches[node].add(eid)
-        audit["covered_after"] += 1
-
-    # The reverse binding is a list, not a slot: multiple entities may use
-    # exactly the same station. Observation relations are explicitly separate.
-    for node, row in nodes.items():
-        ids = sorted((set(row.get("entities", [])) - managed) | bound[node])
-        obs = sorted((set(row.get("observation_entities", [])) - managed) | observed[node])
+    # Preserve the historical reverse index for trusted objects. Only recover
+    # entries removed by the retired overlay, or by earlier pending status.
+    recover = (legacy | pending) & active
+    for n, row in nodes.items():
         attrs = row.get("navigation_attributes", {})
-        approaches = sorted((set(attrs.get("approach_entities", [])) - managed) | verified_approaches[node])
+        semantic = row.get("semantic_attributes", {})
+        old_ids = set(row.get("entities", []))
+        old_approaches = set(attrs.get("approach_entities", []))
+        old_portals = set(attrs.get("portal_entities", []))
+        old_observed = set(row.get("observation_entities", []))
+        ids = (old_ids & active - recover) | (associated[n] & recover)
+        near = (old_approaches & active - recover) | (approaches[n] & recover)
+        door_ids = (old_portals & active - recover) | (portals[n] & recover)
+        obs = old_observed & active - recover
+        if (ids, near, door_ids, obs) == (old_ids, old_approaches, old_portals, old_observed):
+            continue
         roles = list(row.get("roles", []))
-        if (set(row.get("entities", [])) | set(row.get("observation_entities", [])) |
-                set(attrs.get("approach_entities", [])) | bound[node]) & managed:
-            roles = [r for r in roles if r not in {"landmark", "semantic_goal"}]
-            if ids:
-                roles.append("landmark")
-            if approaches:
-                roles.append("semantic_goal")
-        nodes[node] = {**row, "entities": ids, "observation_entities": obs, "roles": roles,
-                       "semantic_attributes": {**row.get("semantic_attributes", {}), "entities": ids,
-                                               "observation_entities": obs,
-                                               "roles": [r for r in roles if r in {"landmark", "semantic_goal", "portal"}]},
-                       "navigation_attributes": {**attrs, "approach_entities": approaches}}
-    audit["bound_stations"] = sum(bool(ids & managed) for ids in bound.values())
-    audit["shared_stations"] = sum(len(ids & managed) > 1 for ids in bound.values())
+        # No geometry roles or structural portals are removed. Object roles
+        # with no remaining supporting entity must not advertise a landmark.
+        for role, before, after in (("landmark", old_ids, ids),
+                                    ("semantic_goal", old_approaches, near)):
+            if before and not after:
+                roles = [r for r in roles if r != role]
+            elif after and role not in roles:
+                roles.append(role)
+        nodes[n] = {**row, "entities": sorted(ids), "roles": roles,
+                    **({"observation_entities": sorted(obs)} if "observation_entities" in row else {}),
+                    "semantic_attributes": {**semantic, "entities": sorted(ids),
+                        **({"observation_entities": sorted(obs)} if "observation_entities" in semantic else {}),
+                        "roles": [r for r in roles if r in {"landmark", "semantic_goal", "portal"}]},
+                    "navigation_attributes": {**attrs, "approach_entities": sorted(near),
+                                               "portal_entities": sorted(door_ids)}}
     return audit

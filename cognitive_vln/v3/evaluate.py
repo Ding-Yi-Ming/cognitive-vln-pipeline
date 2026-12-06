@@ -269,7 +269,8 @@ def policy_protocol(policy):
             "visual_decision":"current_rgb_only",
             "executed_portal_history":"observed_region_transition_and_geometry_v1",
             **({"semantic_confidence":"explicit_v2",
-                "unmoved_stop_review":"once_per_episode_unmasked_qwen_v1"} if not extended else {}),
+                "unmoved_stop_review":"disabled",
+                "entity_binding":"trusted_archived_approaches_v1"} if not extended else {}),
             "scan_action":extended}
 
 
