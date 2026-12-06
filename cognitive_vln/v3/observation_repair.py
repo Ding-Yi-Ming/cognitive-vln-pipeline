@@ -1,0 +1,152 @@
+"""Auditable mask-level corrections; VLMs select evidence, never invent geometry."""
+from collections import Counter
+from copy import deepcopy
+
+import numpy as np
+
+from ..io import digest
+from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface, voxel_centers
+
+
+def observation_key(obs):
+    return digest([obs["frame"], obs["values"].get("polygon")])
+
+
+def surface_risks(row):
+    """A large unsupported surface is a review cue, not a rejection rule."""
+    obs = row.get("attributes", [])
+    cells = [decode_surface(o["values"].get(GRAPH_FIELD) or "") for o in obs]
+    counts = Counter(c for ps in cells for c in ps)
+    risks = {}
+    for i, ps in enumerate(cells):
+        unique = sum(counts[c] == 1 for c in ps)
+        risks[i] = {"surface_voxels": len(ps), "unique_voxels": unique,
+                    "unique_fraction": unique / max(1, len(ps))}
+    return risks
+
+
+def selected_index(row, ref, polygon):
+    matches=[i for i,o in enumerate(row["attributes"])
+             if o["frame"]==ref and o["values"].get("polygon")==polygon]
+    return matches[0] if len(matches)==1 else None
+
+
+def repair_plan(row, evidence, verdict, presented):
+    """Validate removal IDs are exactly the shown outline, not an unseen mask."""
+    removals=verdict.get("remove_refs",{})
+    if not removals:
+        return None
+    if verdict["status"]!="confirmed":
+        raise ValueError("mask repair needs a confirmed surviving object")
+    if set(removals) & set(verdict["evidence_refs"]):
+        raise ValueError("removed view cannot support the repaired label")
+    entries={**evidence.get("survey_views",{}),**evidence.get("view_images",{})}
+    indices={}
+    for ref, reason in removals.items():
+        if ref not in presented or ref not in entries:
+            raise ValueError("cannot remove an unseen observation")
+        idx=entries[ref].get("observation_index")
+        if type(idx) is not int or not 0<=idx<len(row["attributes"]):
+            raise ValueError("missing exact frozen mask identity; refreeze observations")
+        obs=row["attributes"][idx]
+        if obs["frame"]!=ref or entries[ref].get("observation_key")!=observation_key(obs):
+            raise ValueError("frozen mask identity does not match observation")
+        indices[idx]={"index":idx,"ref":ref,"key":observation_key(obs),"reason":reason}
+    retained=[o for i,o in enumerate(row["attributes"]) if i not in indices]
+    if not retained or not set(verdict["evidence_refs"]) <= {o["frame"] for o in retained}:
+        raise ValueError("repair must retain cited evidence")
+    # Only the remaining measured RGB-D surface can determine the new position.
+    repaired=trim_observations(row, list(indices.values()))
+    # If the removed mask was the sole bridge between different instances,
+    # the remaining masks must not be falsely certified as one object.
+    if len(retained)>1:
+        from ..pipeline.mask_graph_fusion import consolidate_mask_graph
+        from ..pipeline.object_fusion import evidence_policy
+        raw={}
+        for n,o in enumerate(retained):
+            ref=o["frame"];v=o["values"]
+            raw[str(n)]={**row,"attributes":[deepcopy(o)],"views":[ref],
+                         "evidence_refs":[ref],"anchors":[],"position":v["center_xyz"],
+                         "confidence":v.get("confidence",0.)}
+        consolidate_mask_graph(raw,evidence_policy({}))
+        if len(raw)!=1 or sum(len(r["attributes"]) for r in raw.values())!=len(retained):
+            raise ValueError("retained observations need identity split/review after removal")
+    return {"removed":list(indices.values()),"before_position":row["position"],
+            "after_position":repaired["position"],"before_count":len(row["attributes"]),
+            "after_count":len(repaired["attributes"])}
+
+
+def trim_observations(row, removed):
+    """Rebuild a fresh row without the rejected observations. Original stays immutable."""
+    out=deepcopy(row)
+    old=out["attributes"]
+    indices=set()
+    for deletion in removed:
+        i=deletion["index"]
+        if type(i) is not int or not 0<=i<len(old) or observation_key(old[i])!=deletion["key"]:
+            raise ValueError("repair evidence changed")
+        indices.add(i)
+    kept=[o for i,o in enumerate(old) if i not in indices]
+    cells=set().union(*(decode_surface(o["values"].get(GRAPH_FIELD) or "") for o in kept
+                         if not o["values"].get("possible_reflection")))
+    if not cells:
+        raise ValueError("repair has no remaining measured 3D surface")
+    bounds=np.quantile(voxel_centers(cells,GRAPH_VOXEL_M),[.05,.95],axis=0)
+    refs=sorted({o["frame"] for o in kept})
+    out.update(attributes=kept,views=refs,evidence_refs=refs,
+               position=bounds.mean(axis=0).tolist(),instance_observations=len(refs),
+               confidence=max(o["values"].get("confidence",0.) for o in kept),anchors=[])
+    if len(out.get("merged_entity_ids",[]))==len(old):
+        out["merged_entity_ids"]=[eid for i,eid in enumerate(out["merged_entity_ids"]) if i not in indices]
+    out.pop("region_binding",None)
+    out["observation_repair"]={"removed":deepcopy(removed),"bounds_xyz":bounds.tolist()}
+    return out
+
+
+def repaired_rows(frozen,audit):
+    rows=dict(frozen["instances"])
+    for eid,plan in audit.get("observation_repairs",{}).items():
+        rows[eid]=trim_observations(rows[eid],plan["removed"])
+    return rows
+
+
+def survey_evidence(row, ordered, image_for, root, eid, primary_refs, risks):
+    """Small sheets show other observations in the existing Qwen request."""
+    from pathlib import Path
+    from PIL import Image, ImageDraw
+    from ..io import file_digest
+    root=Path(root)
+    views={}
+    images=[]
+    for ref,poly in ordered:
+        if ref in primary_refs:
+            continue
+        idx=selected_index(row,ref,poly)
+        if idx is None:
+            continue
+        try:
+            path=Path(image_for(ref)).resolve()
+            with Image.open(path) as src:
+                thumb=src.convert("RGB")
+            thumb.thumbnail((224,224))
+        except (OSError,ValueError,KeyError):
+            continue
+        w,h=thumb.size
+        pts=[(x*(w-1),y*(h-1)) for x,y in poly]
+        ImageDraw.Draw(thumb).line(pts+[pts[0]],fill="red",width=2)
+        views[ref]={"observation_index":idx,"observation_key":observation_key(row["attributes"][idx]),
+                    "source_path":str(path),"source_sha256":file_digest(path),"surface_risk":risks.get(idx,{})}
+        images.append((ref,thumb))
+    pages=[]
+    for offset in range(0,len(images),12):
+        batch=images[offset:offset+12]
+        page=Image.new("RGB",(224*3,246*((len(batch)+2)//3)),"#202020")
+        draw=ImageDraw.Draw(page)
+        for i,(ref,thumb) in enumerate(batch):
+            x,y=(i%3)*224,(i//3)*246
+            draw.text((x+2,y+2),ref,fill="white")
+            page.paste(thumb,(x,y+20))
+        path=root/f"{eid}-survey-{offset//12:02d}.jpg"
+        page.save(path,quality=85)
+        pages.append({"path":str(path),"sha256":file_digest(path),"refs":[r for r,_ in batch]})
+    return views,pages

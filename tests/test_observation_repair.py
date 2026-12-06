@@ -1,0 +1,99 @@
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from copy import deepcopy
+import numpy as np
+from PIL import Image
+
+from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
+from cognitive_vln.sam31_detector import UNLABELED
+from cognitive_vln.v3.instance_labeler import freeze_instances,load_frozen,apply_labels
+from cognitive_vln.v3.landmark_mapping import annotate_landmarks, COMPACT_AUDIT_PROMPT, landmark_extent
+from cognitive_vln.v3.observation_repair import repair_plan, observation_key
+
+
+def make_row():
+    base=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(12) for y in range(12)])
+    attrs=[]
+    for i in range(8):
+        pts=np.vstack([base,base+[0.,2.,0.]]) if i==0 else base
+        attrs.append({"frame":f"f{i}:front","values":{
+            "category":UNLABELED,"polygon":[[.1,.1],[.8,.1],[.8,.8],[.1,.8]],
+            "depth_supported_pixels":len(pts),"mask_pixels":len(pts),"center_xyz":pts.mean(0).tolist(),
+            "bounds_xyz":[pts.min(0).tolist(),pts.max(0).tolist()],"camera_xyz":[i*.1,1.,1.],
+            "confidence":.95,GRAPH_FIELD:encode_surface(pts,GRAPH_VOXEL_M)}})
+    return {"category":UNLABELED,"kind":"landmark","source":"sam31_rgbd","position":[.15,1.15,0.],
+            "attributes":attrs,"views":[o["frame"] for o in attrs],"evidence_refs":[o["frame"] for o in attrs],
+            "confidence":.95,"anchors":[]}
+
+
+class ObservationRepairTests(unittest.TestCase):
+    def test_qwen_survey_and_gpt_actual_geometry_correction(self):
+        with TemporaryDirectory() as td:
+            root=Path(td); photo=root/"photo.jpg"; Image.new("RGB",(128,128),"white").save(photo)
+            row=make_row()
+            cfg={"instance_labeling":{"strategy":"landmark","batch_size":1,"review_views":2,
+                    "views_per_instance":5,"arbitration_views":5,"require_gpt_core_review":False}}
+            path=freeze_instances({"s":row},lambda r:photo,root,cfg,identity={},metadata={})
+            frozen=load_frozen(path)
+            record=frozen["evidence"]["s"]
+            self.assertIn("f0:front",record["views"][:2])
+            extra=next(r for r in record["survey_views"] if r not in record["views"])
+            class Local:
+                def __init__(self,*a,**kw):self.meta={}
+                def __enter__(self):return self
+                def __exit__(self,*a):pass
+                def call(self,req):
+                    ctx=json.loads(req["prompt"][len(COMPACT_AUDIT_PROMPT)+1:])
+                    assert extra in ctx["s"]["allowed_refs"]
+                    assert any(p["role"]=="remaining_mask_survey" for p in ctx["s"]["image_layout"])
+                    return {"text":json.dumps({"objects":{"s":{"category":"sofa","object_type":"independent_object",
+                                "issues":[],"suspect_refs":["f0:front",extra]}}})}
+            class Teacher:
+                def __init__(self,*a,**kw):self.calls=0;self.cache_hits=0
+                def json_request(self,prompt,ctx,images):
+                    self.calls+=1; info=ctx["entities"]["s"]
+                    assert set(info["qwen_suspect_refs"])=={"f0:front",extra}
+                    assert any(p.get("ref")==extra and p["role"]=="outlined_crop" for p in info["image_layout"])
+                    evidence=next(r for r in info["allowed_refs"] if r not in {"f0:front",extra})
+                    return {"objects":{"s":{"status":"confirmed","category":"sofa","object_type":"independent_object",
+                              "alternative_categories":[],"evidence_refs":[evidence],
+                              "visual_cues":{evidence:"visible sofa seat"},"issues":[],
+                              "remove_refs":{"f0:front":"includes wall",extra:"wrong region"}}}}
+                def accept_review(self,*a):pass
+                def reject_review(self,*a):pass
+            audit=annotate_landmarks(path,root/"review",cfg,worker_factory=Local,teacher_factory=Teacher)
+            self.assertEqual(audit["removed_observation_count"],2,audit)
+            labelled=apply_labels(frozen,audit)["s"]
+            self.assertEqual(len(labelled["attributes"]),6)
+            self.assertNotIn("f0:front",labelled["views"])
+            self.assertNotIn(extra,labelled["views"])
+            self.assertEqual(len(frozen["instances"]["s"]["attributes"]),8)
+            self.assertLess(landmark_extent(labelled)["size_xyz_m"][1],.5)
+            self.assertLess(labelled["position"][1],.5)
+            self.assertEqual(labelled["gpt_object_review"],"confirmed")
+
+    def test_repair_cannot_remove_unseen_or_cited_support(self):
+        row=make_row(); ref="f0:front"
+        evidence={"view_images":{ref:{"observation_index":0,"observation_key":observation_key(row["attributes"][0])}}}
+        v={"status":"confirmed","evidence_refs":["f1:front"],"remove_refs":{ref:"wrong mask"}}
+        with self.assertRaisesRegex(ValueError,"unseen"):
+            repair_plan(row,evidence,v,["f1:front"])
+        with self.assertRaisesRegex(ValueError,"support"):
+            repair_plan(row,evidence,{**v,"evidence_refs":[ref]},[ref])
+        plan=repair_plan(row,evidence,v,[ref,"f1:front"])
+        self.assertEqual(plan["after_count"],7)
+
+    def test_repair_does_not_confirm_disconnected_surfaces(self):
+        row=make_row()
+        for o in row["attributes"][4:]:
+            v=o["values"]
+            pts=np.array([[x*.025+5.,y*.025,0.] for x in range(12) for y in range(12)])
+            v[GRAPH_FIELD]=encode_surface(pts,GRAPH_VOXEL_M)
+            v["center_xyz"]=pts.mean(0).tolist()
+        ref="f0:front"
+        evidence={"view_images":{ref:{"observation_index":0,"observation_key":observation_key(row["attributes"][0])}}}
+        with self.assertRaisesRegex(ValueError,"identity split"):
+            repair_plan(row,evidence,{"status":"confirmed","evidence_refs":["f1:front"],
+                "remove_refs":{ref:"bad bridge"}},[ref,"f1:front"])

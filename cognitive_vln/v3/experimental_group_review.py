@@ -58,7 +58,13 @@ def pair_gate_factory(rows, raw):
 def review_groups(frozen, raw, audit, capture, config, dest, images, scene):
     """Return measured rows, including a pending list, never invent geometry."""
     es={};working={};verdicts=deepcopy(audit["objects"])
-    originals=frozen["instances"]
+    from .observation_repair import repaired_rows, observation_key
+    originals=repaired_rows(frozen,audit)
+    removed={r["key"] for plan in audit.get("observation_repairs",{}).values() for r in plan["removed"]}
+    if removed:
+        raw={eid:{**row,"attributes":[obs for obs in row["attributes"] if observation_key(obs) not in removed]}
+             for eid,row in raw.items()}
+        raw={eid:row for eid,row in raw.items() if row["attributes"]}
     for eid,row in originals.items():
         final=verdicts.get(eid,{})
         if final.get("status")=="rejected":

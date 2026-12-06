@@ -104,10 +104,10 @@ def annotation_settings_sha256(config):
         # The same model/config with changed visual instructions is a different
         # semantic map. Prompt text already participates in per-request caching.
         from .landmark_mapping import (DISCOVERY_PROTOCOL, DISCOVERY_PROMPT,
-                                       COMPACT_AUDIT_PROMPT, AUDIT_PROMPT)
+                                       COMPACT_AUDIT_PROMPT, AUDIT_PROMPT, GPT_REPAIR_PROMPT)
         payload["landmark_prompt_sha256"] = digest({
             "protocol": DISCOVERY_PROTOCOL, "discovery": DISCOVERY_PROMPT,
-            "compact_review": COMPACT_AUDIT_PROMPT, "full_review": AUDIT_PROMPT})
+            "compact_review": COMPACT_AUDIT_PROMPT, "full_review": AUDIT_PROMPT, "repair":GPT_REPAIR_PROMPT})
     return digest(payload)
 
 
@@ -116,7 +116,7 @@ def automatic_mode(mapping):
     return segmentation_mode(mapping) == "automatic"
 
 
-def representative_observations(row):
+def representative_observations(row, *, challenge=False, risks=None):
     """Rank clear depth-backed observations; prefer distinct viewing angles."""
     from ..pipeline.surface_voxels import GRAPH_FIELD, decode_surface
     chosen, candidates = [], {}
@@ -167,7 +167,19 @@ def representative_observations(row):
         _, direction, poly, observed = candidates.pop(ref)
         seen_surface.update(observed)
         chosen.append((ref, direction, poly))
-    return [(ref, poly) for ref, _, poly in chosen]
+    ordered=[(ref,poly) for ref,_,poly in chosen]
+    if challenge and len(ordered)>2:
+        from .observation_repair import surface_risks, selected_index
+        risks=surface_risks(row) if risks is None else risks
+        def risk(item):
+            i=selected_index(row,*item)
+            r=risks.get(i,{})
+            return (r.get("unique_fraction",0),r.get("unique_voxels",0))
+        suspect=max(ordered,key=risk)
+        if risk(suspect)[1]>0:
+            ordered.remove(suspect)
+            ordered.insert(1,suspect)
+    return ordered
 
 
 @timed("freeze_semantic_instances")
@@ -182,7 +194,10 @@ def freeze_instances(entities, image_for, output, config, *, identity, metadata)
         if row["category"] != UNLABELED:
             raise ValueError("cannot freeze a semantically pre-labeled instance")
         actual, panels, view_images = [], [], {}
-        for ref, poly in representative_observations(row):
+        from .observation_repair import selected_index, observation_key, surface_risks
+        risks=surface_risks(row) if cfg["strategy"]=="landmark" else {}
+        ordered=representative_observations(row,challenge=cfg["strategy"]=="landmark",risks=risks)
+        for ref, poly in ordered:
             try:
                 source = image_for(ref)
                 full, crop, details, outline = panel(source, poly, cfg["context_resolution"],
@@ -196,11 +211,22 @@ def freeze_instances(entities, image_for, output, config, *, identity, metadata)
                 paths[role] = {"path": str(path.relative_to(root)), "sha256": file_digest(path)}
             view_images[ref] = {"images": paths, "native_pixels": details["source_pixels"],
                                 "native_crop_pixels": details["native_crop_pixels"]}
+            index=selected_index(row,ref,poly)
+            if index is not None:
+                view_images[ref].update(observation_index=index,
+                    observation_key=observation_key(row["attributes"][index]),
+                    surface_risk=risks.get(index,{}))
             actual.append(ref)
             panels.append((full,crop))
             if len(actual) == cfg["views_per_instance"]:
                 break
         record = {"views": actual, "view_images": view_images}
+        if cfg["strategy"]=="landmark":
+            from .observation_repair import survey_evidence
+            survey,pages=survey_evidence(row,ordered,image_for,sheets,eid,actual[:cfg["review_views"]],risks)
+            for page in pages:
+                page["path"]=str(Path(page["path"]).relative_to(root))
+            record.update(survey_views=survey,survey_pages=pages)
         if panels:
             width = cfg["context_resolution"]+cfg["crop_resolution"]
             h = max(cfg["context_resolution"], cfg["crop_resolution"])+24
@@ -236,6 +262,12 @@ def load_frozen(path, *, identity=None):
             image = (path.parent/rec["image"]).resolve()
             if path.parent not in image.parents or file_digest(image) != rec["image_sha256"]:
                 raise ValueError("frozen instance evidence changed")
+        for page in rec.get("survey_pages",[]):
+            image=(path.parent/page["path"]).resolve()
+            if path.parent not in image.parents or file_digest(image)!=page["sha256"]:
+                raise ValueError("frozen survey evidence changed")
+            if not set(page["refs"]) <= set(rec.get("survey_views",{})):
+                raise ValueError("invalid frozen survey references")
         if "view_images" in rec or frozen.get("evidence_style") == EVIDENCE_STYLE:
             image_sets = rec.get("view_images", {})
             if set(image_sets) != set(rec["views"]):
@@ -362,11 +394,13 @@ def annotate(path, output, config, *, worker_factory=ModelWorker):
 
 def apply_labels(frozen, audit):
     """Only confirmed semantics enter the active graph; raw geometry is untouched."""
+    from .observation_repair import repaired_rows
+    rows=repaired_rows(frozen,audit)
     result={}
     for eid, verdict in audit["objects"].items():
         if verdict["status"] != "confirmed":
             continue
-        row=deepcopy(frozen["instances"][eid])
+        row=deepcopy(rows[eid])
         category=verdict["category"]
         row["category"]=category
         row["kind"]="portal" if category in {"door","doorway"} else "landmark"
@@ -400,7 +434,7 @@ def label_world(world, frozen_path, output, config, *, identity=None):
         raise RuntimeError("No valid VLM verdicts; frozen instances retained, check annotation_audit.json")
     world.entities=apply_labels(frozen,audit)
     return {k:v for k,v in audit.items() if k not in {"objects","errors","missing_images","unresolved",
-                "passes","sam_evidence","stage_errors","local_verdicts","gpt_verdicts","gpt_required_ids","gpt_required_reasons"}} | {
+                "passes","sam_evidence","stage_errors","local_verdicts","gpt_verdicts","gpt_required_ids","gpt_required_reasons","observation_repairs"}} | {
         "frozen_instances":str(frozen_path),"unresolved_count":len(audit["unresolved"]),
         "missing_images_count":len(audit["missing_images"])}
 

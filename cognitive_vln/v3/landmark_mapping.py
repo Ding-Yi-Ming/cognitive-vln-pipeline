@@ -87,14 +87,36 @@ evidence must stay uncertain. Do not guess a category or invent geometry.
 Use a short ordinary English noun for any identifiable whole object, not a
 description of the task or a fixed category list.
 """ + PHYSICAL_OBJECT_RULES + "\n" + MARKED_TARGET_RULES + """
+Check EACH supplied red outline separately, not just whether the category is
+present somewhere in the scene. A real sofa does not validate an outline that
+also includes a padded wall, another seat, floor or unrelated structure.
+Flag specific supplied view refs (including labeled survey thumbnails) with wrong/mixed masks in suspect_refs,
+even if the other view clearly shows a real object. Do not delete anything.
 Return compact JSON only:
-{"objects":{"ID":{"category":"sofa","object_type":"independent_object","issues":[]}}}
+{"objects":{"ID":{"category":"sofa","object_type":"independent_object","issues":[],"suspect_refs":[]}}}
 Use null category for nonphysical or unclear candidates. object_type is
 independent_object, partial_object, component, structure, reflection, mixed,
 or unclear. Issues may include wrong_label, mixed_instances, duplicate,
 wrong_position, wrong_extent, weak_evidence, possible_missing. For suspected
 duplicates use the duplicate issue; never merge or change geometry yourself.
 Return every supplied ID exactly once, with no prose or reasoning.
+"""
+
+GPT_REPAIR_PROMPT = AUDIT_PROMPT + """
+Additional authority: You may correct a measured instance by removing specific
+bad SAM observations while keeping the object. Inspect EACH outlined view
+independently, especially the Qwen suspect views and surface outliers.
+A padded wall is not a sofa back; a real sofa can coexist with a wrong mask.
+If a particular displayed outline includes unrelated structures, reflections
+or another object, but other views establish the target, return a confirmed
+verdict with the accurate category and remove_refs mapping exact displayed
+mask refs to short visible reasons. Cite only surviving supporting views in
+evidence_refs. Use issues for problems that still remain AFTER the correction.
+Example: "remove_refs":{"f00001:right":"outline includes padded wall"}.
+Return remove_refs={} when no correction is necessary. Do not invent
+coordinates, polygons, unshown refs or identities. If no surviving evidence
+supports the object, mark it rejected or uncertain instead. Minor clipping
+or a legitimate unseen surface is not sufficient reason to remove a mask.
 """
 
 ISSUES = {"wrong_label", "mixed_instances", "duplicate", "wrong_position",
@@ -263,7 +285,7 @@ def attach_discovery(response, categories):
     return result, [c for c in categories if c not in matched]
 
 
-def validate_batch(value, presented):
+def validate_batch(value, presented, *, allow_repair=False):
     if not isinstance(value,dict) or set(value)!={"objects"} or not isinstance(value["objects"],dict):
         raise ValueError("invalid landmark audit batch")
     records, errors = {}, {}
@@ -271,9 +293,18 @@ def validate_batch(value, presented):
         try:
             row = dict(value["objects"][eid])
             issues = row.pop("issues")
+            suspects=row.pop("suspect_refs",[])
+            if not isinstance(suspects,list) or any(not isinstance(r,str) or r not in refs for r in suspects):
+                raise ValueError("invalid suspect observation refs")
+            explicit_repair="remove_refs" in row
+            edits=row.pop("remove_refs",{}) if allow_repair else {}
+            if not isinstance(edits,dict) or any(r not in refs or not isinstance(reason,str) or not reason.strip()
+                                                for r,reason in edits.items()):
+                raise ValueError("invalid observation removal")
             if not isinstance(issues,list) or any(not isinstance(x,str) or x not in ISSUES for x in issues):
                 raise ValueError("invalid landmark issues")
-            records[eid] = {**validate_verdict(row,refs),"issues":sorted(set(issues))}
+            records[eid] = {**validate_verdict(row,refs),"issues":sorted(set(issues)),
+                            "suspect_refs":sorted(set(suspects)), **({"remove_refs":edits,"repair_decision_present":explicit_repair} if allow_repair else {})}
         except (ValueError,TypeError,KeyError) as error:
             errors[eid]=str(error)
     if set(value["objects"])-set(presented):
@@ -313,7 +344,7 @@ def landmark_extent(row):
             "source":"observed_rgbd_robust_aabb","is_observed_extent":True}
 
 
-def _batch_evidence(frozen,path,ids,views):
+def _batch_evidence(frozen,path,ids,views, *, survey=False, suspects=None, repair_dir=None, cfg=None):
     refs,images,context = {},[],{}
     for eid in ids:
         rec=frozen["evidence"][eid]
@@ -329,8 +360,46 @@ def _batch_evidence(frozen,path,ids,views):
             images.append(str(path.parent/rec["image"]))
             layout.append({"image":len(images),"refs":refs[eid],"role":"legacy_sheet"})
         row=frozen["instances"][eid]
+        primary=list(refs[eid])
+        if survey:
+            for page in rec.get("survey_pages",[]):
+                images.append(str(path.parent/page["path"]))
+                layout.append({"image":len(images),"refs":page["refs"],"role":"remaining_mask_survey"})
+                refs[eid]=list(dict.fromkeys([*refs[eid],*page["refs"]]))
+        if suspects:
+            from .targeted_object_review import panel
+            for ref in suspects.get(eid,[]):
+                if ref in refs[eid]:
+                    continue
+                if ref in rec.get("view_images",{}):
+                    entry=rec["view_images"][ref]
+                    for role in ("context","outlined_crop"):
+                        images.append(str(path.parent/entry["images"][role]["path"]))
+                        layout.append({"image":len(images),"ref":ref,"role":role})
+                elif ref in rec.get("survey_views",{}):
+                    entry=rec["survey_views"][ref]
+                    source=Path(entry["source_path"])
+                    if not source.is_file() or file_digest(source)!=entry["source_sha256"]:
+                        raise ValueError("original suspect observation image changed or missing")
+                    obs=row["attributes"][entry["observation_index"]]
+                    from .observation_repair import observation_key
+                    if observation_key(obs)!=entry["observation_key"] or obs["frame"]!=ref:
+                        raise ValueError("suspect observation identity changed")
+                    full,_,_,outline=panel(source,obs["values"]["polygon"],cfg["context_resolution"],
+                                           cfg["crop_resolution"],dim_crop_background=True,include_undimmed_crop=True)
+                    repair_dir.mkdir(parents=True,exist_ok=True)
+                    for role,im in (("context",full),("outlined_crop",outline)):
+                        name=repair_dir/f"{eid}-{entry['observation_index']}-{role}.jpg"
+                        im.save(name,quality=95)
+                        images.append(str(name));layout.append({"image":len(images),"ref":ref,"role":role})
+                else:
+                    continue
+                refs[eid].append(ref)
+        entries={**rec.get("survey_views",{}),**rec.get("view_images",{})}
         context[eid]={"position":row["position"],"extent":landmark_extent(row),"image_layout":layout,
-                      "allowed_refs":refs[eid]}
+                      "allowed_refs":refs[eid],"primary_refs":primary,
+                      "observation_surface_evidence":{ref:entries.get(ref,{}).get("surface_risk",{})
+                                                      for ref in refs[eid]}}
     return refs,images,context
 
 
@@ -353,8 +422,11 @@ def validate_compact_batch(value, presented):
     for eid, refs in presented.items():
         try:
             row = value["objects"][eid]
-            if not isinstance(row, dict) or set(row) != {"category", "object_type", "issues"}:
+            if not isinstance(row, dict) or not {"category", "object_type", "issues"} <= set(row) <= {"category", "object_type", "issues","suspect_refs"}:
                 raise ValueError("invalid compact landmark record")
+            suspects=row.get("suspect_refs",[])
+            if not isinstance(suspects,list) or any(not isinstance(r,str) or r not in refs for r in suspects):
+                raise ValueError("invalid suspect observation refs")
             kind = row["object_type"]
             if not isinstance(kind, str) or kind not in OBJECT_TYPES:
                 raise ValueError("invalid object type")
@@ -376,7 +448,7 @@ def validate_compact_batch(value, presented):
                     issues = [*issues, "weak_evidence"]
             records[eid] = {"status":status, "category":category, "object_type":kind,
                 "alternative_categories":[], "evidence_refs":list(refs),
-                "evidence_ref_source":"provided_views", "visual_cues":{}, "issues":sorted(set(issues))}
+                "evidence_ref_source":"provided_views", "visual_cues":{}, "issues":sorted(set(issues)), "suspect_refs":sorted(set(suspects))}
         except (ValueError, TypeError, KeyError) as error:
             errors[eid] = str(error)
     if set(value["objects"]) - set(presented):
@@ -394,14 +466,17 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
         remaining = list(batch)
         # Retry only missing/invalid IDs, never regenerate valid answers.
         for attempt in range(2):
-            refs, images, context = _batch_evidence(frozen, path, remaining, cfg["review_views"])
-            cap = min(cfg["landmark_audit_max_new_tokens"], 48 + 80*len(remaining)) if compact else cfg["landmark_audit_max_new_tokens"]
+            refs, images, context = _batch_evidence(frozen, path, remaining, cfg["review_views"],survey=compact)
+            cap = min(cfg["landmark_audit_max_new_tokens"], 48 + 80*len(remaining) + 12*sum(max(0,len(r)-2) for r in refs.values())) if compact else cfg["landmark_audit_max_new_tokens"]
             request = {"images":images, "prompt":prompt+"\n"+json.dumps(context, separators=(",",":"))+
                        ("\nReturn every requested ID with valid evidence." if attempt else ""),
                        "enable_thinking":False, "max_new_tokens":cap}
             try:
                 response = cached_call(worker, request, cache, stats)
                 valid, bad = validator(decode_json(response["text"]), refs)
+                if compact:
+                    for eid,v in valid.items():
+                        v["evidence_refs"]=[ref for ref in context[eid]["primary_refs"] if ref not in v.get("suspect_refs",[])]
                 local.update(valid)
                 errors.update(bad)
                 for eid in valid:
@@ -429,6 +504,8 @@ def gpt_review_reasons(row, verdict, cfg):
     reasons=[]
     if verdict["status"]!="confirmed":
         reasons.append("qwen_uncertain_or_rejected")
+    if verdict.get("suspect_refs"):
+        reasons.append("qwen_suspect_observation")
     if verdict["issues"]:
         reasons.extend("qwen_issue:"+issue for issue in verdict["issues"])
     if verdict["status"]!="confirmed" or verdict["issues"]:
@@ -458,6 +535,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     ids=sorted(rows,key=lambda eid:(tuple(int(x//3) for x in rows[eid]["position"]),eid))
     pending=[eid for eid in ids if frozen["evidence"][eid]["views"]]
     local,external,errors={}, {}, {}
+    repairs={}
     stats=Counter()
     started=perf_counter()
     audit={"protocol":PROTOCOL,"annotation_protocol":LANDMARK_PROTOCOL,
@@ -473,6 +551,12 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
             audit["review_model_meta"]=worker.meta
             review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, output, local, errors)
     reasons={eid:gpt_review_reasons(rows[eid],local.get(eid),cfg) for eid in pending}
+    # Independently route dominant unsupported surfaces for review even if Qwen missed them.
+    for eid in pending:
+        risk={**frozen["evidence"][eid].get("survey_views",{}),**frozen["evidence"][eid].get("view_images",{})}
+        if len(rows[eid]["attributes"])>1 and any(
+            r.get("surface_risk",{}).get("unique_fraction",0)>.5 for r in risk.values()):
+            reasons[eid].append("dominant_unsupported_surface")
     queue=[eid for eid in pending if reasons[eid]]
     audit["gpt_required_reasons"]={eid:reasons[eid] for eid in queue}
     audit["gpt_required_reason_counts"]=dict(Counter(reason for eid in queue for reason in reasons[eid]))
@@ -494,17 +578,43 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
             audit["gpt_status"]="completed"
             for i in range(0,len(queue),cfg["batch_size"]):
                 batch=queue[i:i+cfg["batch_size"]]
-                refs,images,context=_batch_evidence(frozen,path,batch,cfg["arbitration_views"])
+                try:
+                    refs,images,context=_batch_evidence(frozen,path,batch,cfg["arbitration_views"],
+                        suspects={eid:local.get(eid,{}).get("suspect_refs",[]) for eid in batch},
+                        repair_dir=dest/"suspect-evidence",cfg=cfg)
+                except (OSError,ValueError,KeyError) as error:
+                    audit.setdefault("gpt_errors",[]).append(str(error))
+                    continue
+                for eid in batch:
+                    context[eid]["qwen_suspect_refs"]=local.get(eid,{}).get("suspect_refs",[])
+                    context[eid]["review_reasons"]=reasons[eid]
                 for attempt in range(2):
                     try:
                         payload={"phase":"landmark_final_review","entities":context,"attempt":attempt}
-                        value=teacher.json_request(AUDIT_PROMPT,payload,images)
-                        valid,bad=validate_batch(value,refs)
+                        value=teacher.json_request(GPT_REPAIR_PROMPT,payload,images)
+                        valid,bad=validate_batch(value,refs,allow_repair=True)
+                        from .observation_repair import repair_plan
+                        for eid in list(valid):
+                            if eid in external:
+                                valid.pop(eid)
+                                continue
+                            try:
+                                # Never silently clear a flagged observation with an old label-only reply.
+                                if (local.get(eid,{}).get("suspect_refs") or "dominant_unsupported_surface" in reasons[eid]) and not valid[eid].get("repair_decision_present"):
+                                    raise ValueError("missing explicit GPT observation repair decision")
+                                plan=repair_plan(rows[eid],frozen["evidence"][eid],valid[eid],refs[eid])
+                                if plan: repairs[eid]=plan
+                                else: repairs.pop(eid,None)
+                            except ValueError as error:
+                                bad[eid]=str(error);valid.pop(eid)
                         external.update(valid)
+                        for eid in valid:
+                            audit.get("gpt_validation_errors",{}).pop(eid,None)
                         if bad:
-                            teacher.reject_review(AUDIT_PROMPT,payload,images)
+                            audit.setdefault("gpt_validation_errors",{}).update(bad)
+                            teacher.reject_review(GPT_REPAIR_PROMPT,payload,images)
                         else:
-                            teacher.accept_review(AUDIT_PROMPT,payload,images,value)
+                            teacher.accept_review(GPT_REPAIR_PROMPT,payload,images,value)
                         if all(eid in external for eid in batch): break
                     except (TeacherError,OSError,ValueError,TypeError,KeyError) as error:
                         audit.setdefault("gpt_errors",[]).append(str(error))
@@ -525,9 +635,14 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
         v["requires_external_review"]=eid in queue and eid not in external
         # Geometry doubts are not resolvable by a text-only label correction.
         # Preserve the original measured instance for replay; do not activate it.
-        if rows[eid].get("experimental_geometry_pending") or set(v["issues"]) & (GEOMETRY_ISSUES | {"weak_evidence"}):
+        if (rows[eid].get("experimental_geometry_pending") or set(v["issues"]) & (GEOMETRY_ISSUES | {"weak_evidence"})
+                or v.get("suspect_refs")):
             v.update(status="uncertain",category=None,requires_external_review=True)
         result[eid]=v
+    audit["observation_repairs"]=repairs
+    audit["repaired_instance_count"]=len(repairs)
+    audit["removed_observation_count"]=sum(len(v["removed"]) for v in repairs.values())
+    write_json(output/"observation_repairs.json",repairs)
     audit["gpt_reviewed_count"]=len(external)
     audit["local_reviewed_count"]=len(local)
     audit["total_instances"]=len(ids)

@@ -465,6 +465,8 @@ def run(args):
                          gpt_required_reason_counts=audit.get("gpt_required_reason_counts",{}),
                          pending_confirmed_local=sum(v["status"]=="confirmed" and v.get("requires_external_review",False) for v in audit["objects"].values()),
                          gpt_reviewed=audit.get("gpt_reviewed_count"),unresolved=len(audit["unresolved"]),
+                         repaired_instance_count=audit.get("repaired_instance_count",0),
+                         removed_observation_count=audit.get("removed_observation_count",0),
                          review_seconds=audit.get("seconds"),review_tokens={
                              k:audit.get(k) for k in ("input_tokens","output_tokens")})
         summary["variants"][RESULT_DIR]=stats
