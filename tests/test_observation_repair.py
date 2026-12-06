@@ -46,8 +46,9 @@ class ObservationRepairTests(unittest.TestCase):
                 def __exit__(self,*a):pass
                 def call(self,req):
                     ctx=json.loads(req["prompt"][len(VALIDATION_PROMPT)+1:])
-                    assert extra in ctx["s"]["allowed_refs"]
-                    assert any(p["role"]=="remaining_mask_survey" for p in ctx["s"]["image_layout"])
+                    assert any(extra in page[1] for page in ctx["s"]["survey_pages"])
+                    assert all(len(pair)==3 for pair in ctx["s"]["view_pairs"])
+                    assert "observation_surface_evidence" not in ctx["s"]
                     return {"text":json.dumps({"objects":{"s":{"category_correct":True,"mask_correct":False,"instance_consistent":True,
                                 "suspect_refs":["f0:front",extra]}}})}
             class Teacher:

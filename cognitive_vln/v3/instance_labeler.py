@@ -104,11 +104,11 @@ def annotation_settings_sha256(config):
         # The same model/config with changed visual instructions is a different
         # semantic map. Prompt text already participates in per-request caching.
         from .landmark_mapping import (DISCOVERY_PROTOCOL, DISCOVERY_PROMPT,
-                                       VALIDATION_PROTOCOL, VALIDATION_PROMPT, GPT_REPAIR_PROMPT, GPT_ROUTING_PROTOCOL)
+                                       VALIDATION_PROTOCOL, VALIDATION_INPUT_PROTOCOL, VALIDATION_PROMPT, GPT_REPAIR_PROMPT, GPT_ROUTING_PROTOCOL)
         payload["gpt_routing_protocol"] = GPT_ROUTING_PROTOCOL
         payload["landmark_prompt_sha256"] = digest({
             "protocol": DISCOVERY_PROTOCOL, "discovery": DISCOVERY_PROMPT,
-            "validation_protocol": VALIDATION_PROTOCOL, "validation": VALIDATION_PROMPT, "repair":GPT_REPAIR_PROMPT})
+            "validation_protocol": VALIDATION_PROTOCOL, "validation_input_protocol": VALIDATION_INPUT_PROTOCOL, "validation": VALIDATION_PROMPT, "repair":GPT_REPAIR_PROMPT})
     return digest(payload)
 
 

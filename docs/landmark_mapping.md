@@ -59,11 +59,19 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    discovery/SAM hints (one vote per view). **Qwen validates that fixed
    category, not a new name**: `category_correct`, `mask_correct`, and
    `instance_consistent` each return true, false, or null (uncertain).
-   Optional `suspect_refs` identify problematic real observations. Partial
+   Every candidate ID is validated independently, even when several masks
+   originate from the same RGB photo. Optional `suspect_refs` identify problematic
+   real observations for that specific candidate. See every marked outline;
+   one definite wrong observation makes the corresponding check false. Partial
    contours and occlusion are permitted when the coverage is correct for the
    visible portion. All three checks must be true for a positive local verdict.
    Use representative images and a survey of the other observations; retry
-   only missing/malformed instance responses once.
+   only missing/malformed instance responses once. The local prompt includes
+   only the proposed category, rounded measured XYZ, compact per-ref image
+   indices, survey-page refs and any dominant-surface warning refs. The full
+   extent, repeated lists and numeric surface statistics remain internal or
+   available to GPT repair. No images or observations are removed by this
+   textual compression.
 6. External GPT reviews a candidate when Qwen returns false/null, flags a
    suspect observation, is missing/invalid, or there is no proposed category;
    also when geometry remains pending, there is a reflection hint, a dominant

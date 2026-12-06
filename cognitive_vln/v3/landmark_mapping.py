@@ -78,25 +78,28 @@ suspected problems; never perform a merge/split or modify geometry yourself.
 A suspected missing landmark must not be returned as an invented ID."""
 
 VALIDATION_PROTOCOL = "fixed_category_visual_validation_v1"
+VALIDATION_INPUT_PROTOCOL = "compact_per_instance_visual_context_v2"
 GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v2_no_single_view_gate"
-VALIDATION_PROMPT = """Validate the EXISTING proposed_category for each candidate ID.
-Do not name, replace or suggest a different category. Answer three questions:
-1. category_correct: Is the red-marked physical item actually the proposed category,
-rather than a nearby item, a component, background, depicted content or reflection?
-2. mask_correct: Does each shown red outline cover the visible target without
-substantial unrelated surface or other objects? Minor edge errors, occlusion
-and partial visibility are fine; do NOT require the whole hidden object.
-3. instance_consistent: Do the marked observations belong to the same physical
-instance, without mixing distinct objects or an obvious duplicate nearby ID?
-Check the survey thumbnails as well as full-size views. Do not answer yes
-merely because the proposed category appears somewhere in the photograph.
-Use true only when the visible evidence supports the answer, false for a clear
-failure, null when there is insufficient evidence to decide. List exact supplied
-view refs with suspect masks; never invent refs or change geometry.
-""" + PHYSICAL_OBJECT_RULES.replace("Name actual physical items", "Consider only actual physical items").replace("Use a broader ordinary noun if fine type is\nuncertain but the physical object is clear.", "If fine type is uncertain, return null for the category check.") + "\n" + MARKED_TARGET_RULES.replace("name that carrier.", "validate only the physical carrier.") + """
-Return one compact JSON record per requested ID, with no category field:
+VALIDATION_PROMPT = """Validate each candidate ID separately, not the whole photograph.
+Even when several IDs share a source image or category, inspect only that ID's red outline.
+Input: proposed_category is fixed; position_m is measured XYZ for comparing nearby IDs.
+Each view_pairs entry is [view_ref, context_image_number, crop_image_number].
+survey_pages/legacy_sheets entries are [image_number, view_refs]; inspect every labeled outline.
+risk_refs are geometric warnings, not proof of error. Image numbers start at 1.
+For each ID answer:
+category_correct: Is the marked real item the proposed category, not a nearby item?
+mask_correct: Does EVERY shown outline cover the visible target without substantial unrelated surfaces or other objects?
+instance_consistent: Do the outlines depict one physical instance, without mixing objects or duplicating a nearby ID?
+Partial visibility and minor edge errors are fine; a single clear observation can pass.
+Reject depicted/reflected content, scan artifacts, background (wall/floor/ceiling/vent) and integral parts (frames, handles, hinges, bedposts).
+Accept real carriers (painting/mirror/TV), identifiable partly visible objects, switches, fixtures, signs,
+loose pillows and towels. Upholstery alone is not a bed/sofa; door glazing is not a mirror.
+A vent or chandelier is not a fan. Do not infer a hidden category from room type.
+Use true only if supported, false for any definite failure, null if unclear.
+For wrong or unclear specific outlines, list their exact view_ref in suspect_refs for that ID.
+Never mark an ID correct merely because its category appears elsewhere in the image.
+Do not rename, merge, invent geometry/refs, or give reasoning. Return JSON only, one record per ID:
 {"objects":{"ID":{"category_correct":true,"mask_correct":true,"instance_consistent":true,"suspect_refs":[]}}}
-No prose, no reasoning, no new labels. If unsure use null, not true.
 """
 
 GPT_REPAIR_PROMPT = AUDIT_PROMPT + """
@@ -489,6 +492,48 @@ def validate_visual_batch(value, presented, proposed):
     return records,errors
 
 
+def compact_validation_context(context, proposals):
+    """Model-facing layout only; leave metric evidence and GPT repair context intact.
+
+    A frame ref may appear under several ID-specific masks. Preserve the explicit
+    image indices for every mask, and never collapse distinct targets by frame.
+    """
+    compact = {}
+    for eid, info in context.items():
+        pairs = {}
+        surveys, legacy = [], []
+        for item in info["image_layout"]:
+            role = item["role"]
+            if role in {"context", "outlined_crop"}:
+                pairs.setdefault(item["ref"], {})[role] = item["image"]
+            elif role == "remaining_mask_survey":
+                surveys.append([item["image"], item["refs"]])
+            elif role == "legacy_sheet":
+                legacy.append([item["image"], item["refs"]])
+            else:
+                raise ValueError(f"unknown local visual evidence role: {role}")
+        visible_refs = set(pairs) | {ref for _, page_refs in surveys + legacy for ref in page_refs}
+        if visible_refs != set(info["allowed_refs"]):
+            raise ValueError(f"local visual evidence refs changed for {eid}")
+        row = {
+            "proposed_category": proposals[eid]["proposed_category"],
+            "position_m": [round(float(x), 2) for x in info["position"]],
+            "view_pairs": [[ref, roles["context"], roles["outlined_crop"]] for ref, roles in pairs.items()],
+        }
+        if surveys:
+            row["survey_pages"] = surveys
+        if legacy:
+            row["legacy_sheets"] = legacy
+        # The full numeric surface evidence is still available to deterministic
+        # routing and GPT. A single unique surface is not by itself an outlier.
+        risks = [ref for ref, surface in info["observation_surface_evidence"].items()
+                 if surface.get("unique_fraction", 0) > .5] if len(info["allowed_refs"]) > 1 else []
+        if risks:
+            row["risk_refs"] = risks
+        compact[eid] = row
+    return compact
+
+
 def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, output, local, errors, proposals):
     batch_size=cfg["batch_size"]
     for i in range(0,len(pending),batch_size):
@@ -496,11 +541,10 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
         remaining=list(batch)
         for attempt in range(2):
             refs,images,context=_batch_evidence(frozen,path,remaining,cfg["review_views"],survey=True)
-            for eid in remaining:
-                context[eid]["proposed_category"]=proposals[eid]["proposed_category"]
+            local_context=compact_validation_context(context,proposals)
             # No re-naming, no verbose cues. Leave room for suspect refs.
             cap=min(cfg["landmark_audit_max_new_tokens"],48+48*len(remaining)+12*sum(len(r) for r in refs.values()))
-            request={"images":images,"prompt":VALIDATION_PROMPT+"\n"+json.dumps(context,separators=(",",":"))+
+            request={"images":images,"prompt":VALIDATION_PROMPT+"\n"+json.dumps(local_context,separators=(",",":"))+
                      ("\nReturn every requested ID with valid evidence." if attempt else ""),
                      "enable_thinking":False,"max_new_tokens":cap}
             try:
@@ -578,6 +622,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
            "settings_sha256":annotation_settings_sha256(config),"input_sha256":file_digest(path),
            "model":cfg["model"],"review_model":cfg["review_model"] or cfg["model"],
            "local_response":cfg["landmark_local_response"], "validation_protocol":VALIDATION_PROTOCOL,
+           "validation_input_protocol":VALIDATION_INPUT_PROTOCOL,
            "gpt_routing_protocol":GPT_ROUTING_PROTOCOL,
            "proposed_labels":proposals,
            "gpt_model_requested":cfg["landmark_gpt_model"],"local_verdicts":local,"gpt_verdicts":external,"errors":errors,

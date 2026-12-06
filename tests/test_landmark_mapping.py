@@ -199,6 +199,43 @@ class LandmarkMappingTests(unittest.TestCase):
             self.assertEqual(replay["cache_hits"],2)
             self.assertEqual(replay["objects"],audit["objects"])
 
+    def test_shared_source_photo_keeps_masks_and_validation_independent(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            photo = root / "room.jpg"
+            Image.new("RGB", (128,128),"white").save(photo)
+            a, b = row("a","pillow"), row("b","pillow")
+            for entity, poly, xyz in ((a,[[.1,.1],[.3,.1],[.3,.3],[.1,.3]],[.101,0,.2]),
+                                       (b,[[.6,.6],[.9,.6],[.9,.9],[.6,.9]],[.75,0,.8])):
+                entity["views"] = ["shared:front"]
+                entity["evidence_refs"] = ["shared:front"]
+                entity["position"] = xyz
+                entity["attributes"][0]["frame"] = "shared:front"
+                entity["attributes"][0]["values"]["polygon"] = poly
+            manifest = freeze_instances({"a":a,"b":b}, lambda ref:photo,root,{},
+                                        identity={"scene":"test"},metadata={})
+            class Worker(Local):
+                def call(self,request):
+                    ctx = json.loads(request["prompt"][len(VALIDATION_PROMPT)+1:])
+                    assert set(ctx) == {"a","b"}
+                    assert ctx["a"]["proposed_category"] == ctx["b"]["proposed_category"] == "pillow"
+                    a_pair,b_pair = ctx["a"]["view_pairs"][0],ctx["b"]["view_pairs"][0]
+                    assert a_pair[0] == b_pair[0] == "shared:front"
+                    assert len(set(a_pair[1:]+b_pair[1:])) == 4
+                    assert len(request["images"]) == 4
+                    assert ctx["a"]["position_m"] == [.1,0,.2]
+                    assert all(set(record) == {"proposed_category","position_m","view_pairs"} for record in ctx.values())
+                    return {"text":json.dumps({"objects":{"a":checks(),
+                                "b":checks(mask=False,suspects=["shared:front"])}})}
+            audit = annotate_landmarks(manifest,root/"review",
+                         {"instance_labeling":{"strategy":"landmark","landmark_gpt_review":False}},worker_factory=Worker)
+            self.assertEqual(audit["objects"]["a"]["category"],"pillow")
+            self.assertTrue(audit["objects"]["a"]["local_validation_passed"])
+            self.assertEqual(audit["gpt_required_ids"],["b"])
+            self.assertEqual(audit["local_verdicts"]["a"]["suspect_refs"],[])
+            self.assertEqual(audit["local_verdicts"]["b"]["suspect_refs"],["shared:front"])
+            self.assertIsNone(audit["objects"]["b"]["category"])
+
     def test_validation_schema_never_accepts_new_category(self):
         refs={"a":["a:front"],"b":["b:front"]}
         proposed={"a":"television","b":"mirror"}
