@@ -156,9 +156,11 @@ def hybrid_proposals(text, auto):
         raise ValueError("SAM hybrid component response does not match its mode")
     anchors = [(r, _mask_grid(r)) for r in trows]
     anchors = [(r,m,int(m.sum())) for r,m in anchors]
+    # Keep semantic proposals as evidence, never as geometry-fusion class votes.
     kept = [{**{k:v for k,v in r.items() if k != "alternative_categories"},
-             "proposal_hint":r["category"], "category":UNLABELED,
-             "proposal_source":"text"} for r in trows]
+             "proposal_hint":r["category"],
+             "proposal_alternatives":[dict(a) for a in r.get("alternative_categories", [])],
+             "category":UNLABELED, "proposal_source":"text"} for r in trows]
     suppressed = []
     for row in arows:
         m = _mask_grid(row)

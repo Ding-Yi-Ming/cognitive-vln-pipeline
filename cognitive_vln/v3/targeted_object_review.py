@@ -49,6 +49,9 @@ independent real object of the stated category, rather than another object, a
 reflection, a wall, or a fragment misidentified as a separate object.
 The entity category is the label being verified; other detector-proposed
 labels and observations are conflicting evidence, not requests to relabel.
+For VLM-labeled instances, local VLM category and SAM hypotheses are fallible;
+inherited observation labels are not independent votes. Compare the actual
+pixels and explicitly consider the supplied alternative hypotheses.
 A mirror reflection is not a second physical landmark. Confirm only if the
 stated label and independent physical instance are clear across the evidence.
 When credible_conflict is true, a confirmed result must cite the supplied views
@@ -222,7 +225,7 @@ def select_observations(obj, limit, conflict_threshold=.50):
                    for x in p) for p in poly):
             continue
         label = v.get("category", obj["category"])
-        if v.get("possible_reflection"):
+        if v.get("possible_reflection") or v.get("possible_reflection_hint"):
             reflection_refs.add(ref)
         rank = (v.get("depth_supported_pixels", 0) >= 5, v.get("confidence", 0.), v.get("mask_pixels", 0))
         key = (ref, label)
@@ -246,7 +249,8 @@ def select_observations(obj, limit, conflict_threshold=.50):
     return result
 
 
-def panel(path, polygon, context_size=320, crop_size=512, *, dim_crop_background=False):
+def panel(path, polygon, context_size=320, crop_size=512, *, dim_crop_background=False,
+          include_undimmed_crop=False):
     """Crop native source pixels before downsampling; retain the actual pixel count."""
     with Image.open(path) as original:
         image = original.convert("RGB")
@@ -258,6 +262,7 @@ def panel(path, polygon, context_size=320, crop_size=512, *, dim_crop_background
     box = (max(0, int(left-pad)), max(0, int(top-pad)),
            min(w, int(right+pad)+1), min(h, int(bottom+pad)+1))
     crop = image.crop(box)
+    original_crop = crop
     if dim_crop_background:
         mask = Image.new("L",crop.size)
         ImageDraw.Draw(mask).polygon([(x-box[0], y-box[1]) for x,y in points],fill=255)
@@ -273,9 +278,12 @@ def panel(path, polygon, context_size=320, crop_size=512, *, dim_crop_background
         outline = [(u*scale+x,v*scale+y) for u,v in contour]
         ImageDraw.Draw(tile).line(outline+[outline[0]], fill="#ff3030", width=2)
         return tile
-    return (letterbox(image, context_size, points),
-            letterbox(crop, crop_size, [(x-box[0],y-box[1]) for x,y in points]),
-            {"source_pixels":[w,h], "native_crop_pixels":list(crop.size)})
+    local_points = [(x-box[0],y-box[1]) for x,y in points]
+    result = (letterbox(image, context_size, points), letterbox(crop, crop_size, local_points),
+              {"source_pixels":[w,h], "native_crop_pixels":list(crop.size)})
+    if include_undimmed_crop:
+        return (*result, letterbox(original_crop, crop_size, local_points))
+    return result
 
 
 def boundary_panel(row, data, width):
@@ -378,7 +386,8 @@ def render_batch(batch, entities, image_for, dest, number, views_per_entity,
             observation={"view":ref, "category":label,
                          "confidence":values.get("confidence"), **metadata,
                          "image_source":origin,
-                         **{k:values[k] for k in ("camera_xyz", "center_xyz", "bounds_xyz") if k in values}}
+                         **{k:values[k] for k in ("camera_xyz", "center_xyz", "bounds_xyz",
+                         "proposal_hint","proposal_alternatives","possible_reflection_hint","category_source") if k in values}}
             if replace_index is None:
                 actual.append(observation);panels.append((full,crop))
             else:
@@ -408,7 +417,10 @@ def render_batch(batch, entities, image_for, dest, number, views_per_entity,
                           "credible_conflict":bool(conflicting_labels(row, conflict_threshold)),
                           "alternative_labels":(row.get("detector_evidence") or {}).get("alternative_labels",[]),
                           "observed_labels":(row.get("detector_evidence") or {}).get("observed_labels",[]),
-                          "possible_reflection":bool((row.get("detector_evidence") or {}).get("possible_reflection"))}
+                          "possible_reflection":bool((row.get("detector_evidence") or {}).get("possible_reflection")
+                              or any(o.get("possible_reflection_hint") for o in actual)),
+                          **({"vlm_candidate_categories":row["vlm_annotation"]["candidate_categories"]}
+                             if (row.get("vlm_annotation") or {}).get("candidate_categories") else {})}
         if choices:
             presented[eid].update(region_candidates=choices,object_xyz=row["position"])
             for obs in actual:
@@ -671,7 +683,9 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
              "large_instance_review":{k:v for k,v in instance.items() if k not in {"groups","merged","rejected","uncertain","presented_refs","image_manifest","errors"}},
              "structural_portal_review":{k:v for k,v in structural.items() if k not in {"updates","selected","errors"}},
              "shared_max_calls":cfg["max_calls"],"object_max_calls":object_calls,
-             "mandatory_core_review":{"categories":sorted(CORE_RISK_REVIEW) if backend=="sam31" else [],
+             "mandatory_core_review":{"categories":sorted(set(CORE_RISK_REVIEW) |
+                    {row["category"] for row in entities.values()
+                     if (row.get("vlm_annotation") or {}).get("requires_external_review")}) if backend=="sam31" else [],
                 "required_ids":mandatory,"required_count":len(mandatory),
                 "already_verified_ids":already_verified,"already_verified_count":len(already_verified),
                 "required_by_category":dict(Counter(entities[eid]["category"] for eid in mandatory)),

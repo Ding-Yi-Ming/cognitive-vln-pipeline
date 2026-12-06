@@ -6,6 +6,26 @@ import json
 from .io import file_digest
 
 
+def decode_final_answer(processor, generated, thinking):
+    """Read only the answer after the reasoning terminator when present."""
+    if not thinking:
+        return processor.decode(generated, skip_special_tokens=True).strip()
+    close = processor.tokenizer.convert_tokens_to_ids("</think>")
+    if close is not None and close != processor.tokenizer.unk_token_id and close in generated:
+        final_ids = generated[len(generated)-generated[::-1].index(close):]
+        return processor.decode(final_ids, skip_special_tokens=True).strip()
+    # Some snapshots emit a direct JSON answer despite the thinking flag.
+    # Only accept a complete standalone object, never a partial reasoning trace.
+    raw = processor.decode(generated, skip_special_tokens=False)
+    if "<think>" in raw or "</think>" in raw:
+        return ""
+    text = processor.decode(generated, skip_special_tokens=True).strip()
+    try:
+        return text if isinstance(json.loads(text), dict) else ""
+    except (ValueError, TypeError):
+        return ""
+
+
 class InstanceLabelWorker:
     def __init__(self, model_path):
         import torch
@@ -39,13 +59,18 @@ class InstanceLabelWorker:
         content = [{"type": "image", "image": str(Path(p).resolve())} for p in images]
         content.append({"type": "text", "text": request["prompt"]})
         messages = [{"role": "user", "content": content}]
+        thinking = request.get("enable_thinking", False)
+        if type(thinking) is not bool:
+            raise ValueError("enable_thinking must be boolean")
         inputs = self.processor.apply_chat_template(messages, tokenize=True, add_generation_prompt=True,
-                    enable_thinking=False, return_dict=True, return_tensors="pt").to(self.model.device)
+                    enable_thinking=thinking, return_dict=True, return_tensors="pt").to(self.model.device)
         if "pixel_values" not in inputs:
             raise ValueError("missing visual tensors")
         with torch.inference_mode():
             result = self.model.generate(**inputs, do_sample=False, max_new_tokens=request["max_new_tokens"])
         n = inputs["input_ids"].shape[-1]
-        text = self.processor.decode(result[0, n:], skip_special_tokens=True).strip()
-        return {"text": text, "input_tokens": int(n), "output_tokens": int(result.shape[-1]-n),
+        generated = result[0, n:].tolist()
+        text = decode_final_answer(self.processor, generated, thinking)
+        return {"text": text, "input_tokens": int(n), "output_tokens": len(generated),
+                "thinking_enabled": thinking, "reached_token_cap": len(generated) >= request["max_new_tokens"],
                 "seconds": perf_counter()-start}

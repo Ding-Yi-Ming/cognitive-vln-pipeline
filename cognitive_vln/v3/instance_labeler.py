@@ -22,7 +22,10 @@ from ..performance import timed, record_details
 from ..v2.object_vocabulary import object_category, normalize_label
 from .targeted_object_review import panel
 
+# The geometry/frozen contract is unchanged; old manifests are still readable.
 PROTOCOL = "sam31_geometry_then_vlm_v1"
+ANNOTATION_PROTOCOL = "sam31_vlm_evidence_review_v2"
+EVIDENCE_STYLE = "separate_context_outline_dimmed_crop_v2"
 MODELS = ("Qwen3.8-27B", "Qwen3.5-9B")
 PROMPT = """Independently identify ONLY the physical target inside the red mask outline.
 Each sheet shows one 3D candidate, with context and a close crop of each view.
@@ -57,17 +60,34 @@ STRUCTURAL_CATEGORIES = frozenset({
 
 def settings(config):
     cfg = {"model": MODELS[0], "model_python": ".model/bin/python",
-           "model_root": "models", "batch_size": 4, "views_per_instance": 3,
-           "context_resolution": 384, "crop_resolution": 512,
+           "model_root": "models", "batch_size": 4, "views_per_instance": 5,
+           "context_resolution": 648, "crop_resolution": 768,
            "max_new_tokens": 1024, "timeout_s": 900,
+           "strategy": "verified", "review_model": None, "primary_views": 3,
+           "review_views": 3, "arbitration_views": 5,
+           "arbitration_thinking": True, "arbitration_max_new_tokens": 4096,
+           "require_gpt_core_review": True, "checkpoint_every": 16,
            **config.get("instance_labeling", {})}
     if cfg["model"] not in MODELS:
         raise ValueError("instance_labeling.model must be Qwen3.8-27B or Qwen3.5-9B")
+    if cfg["strategy"] not in {"verified", "single_pass"}:
+        raise ValueError("invalid instance_labeling.strategy")
+    if cfg["review_model"] is not None and cfg["review_model"] not in MODELS:
+        raise ValueError("invalid instance_labeling.review_model")
+    for key in ("arbitration_thinking", "require_gpt_core_review"):
+        if type(cfg[key]) is not bool:
+            raise ValueError(f"invalid instance_labeling.{key}")
     for key in ("batch_size", "views_per_instance", "context_resolution",
-                "crop_resolution", "max_new_tokens", "timeout_s"):
+                "crop_resolution", "max_new_tokens", "timeout_s",
+                "primary_views", "review_views", "arbitration_views",
+                "arbitration_max_new_tokens", "checkpoint_every"):
         if type(cfg[key]) is not int or cfg[key] <= 0:
             raise ValueError(f"invalid instance_labeling.{key}")
     return cfg
+
+
+def annotation_settings_sha256(config):
+    return digest({"annotation_protocol": ANNOTATION_PROTOCOL, "settings": settings(config)})
 
 
 def automatic_mode(mapping):
@@ -76,7 +96,7 @@ def automatic_mode(mapping):
 
 
 def representative_observations(row):
-    """Rank depth-backed observations; greedily prefer distinct viewing angles."""
+    """Rank clear depth-backed observations; prefer distinct viewing angles."""
     chosen, candidates = [], {}
     for obs in row.get("attributes", []):
         v = obs["values"]
@@ -90,7 +110,12 @@ def representative_observations(row):
         n = v.get("depth_supported_pixels", 0)
         if n < 5:
             continue
-        rank = (v.get("proposal_source") == "text", n/max(1, v.get("mask_pixels", n)), min(n, 10000), v.get("confidence", 0))
+        # Prefer actual visible support and non-clipped, range-backed masks.
+        # Text proposals break ties, never outrank a substantially clearer view.
+        fraction = min(1., n/max(1, v.get("mask_pixels", n)))
+        clipped = any(x <= .01 or x >= .99 or y <= .01 or y >= .99 for x,y in poly)
+        quality = (min(n, 20000)/20000.)**.5 * fraction * (.70 if clipped else 1.)
+        rank = (quality, v.get("proposal_source") == "text", n, v.get("confidence", 0))
         direction = None
         if v.get("camera_xyz") is not None and v.get("center_xyz") is not None:
             d = np.asarray(v["camera_xyz"])-np.asarray(v["center_xyz"])
@@ -121,17 +146,26 @@ def freeze_instances(entities, image_for, output, config, *, identity, metadata)
     for eid, row in sorted(entities.items()):
         if row["category"] != UNLABELED:
             raise ValueError("cannot freeze a semantically pre-labeled instance")
-        actual, panels = [], []
+        actual, panels, view_images = [], [], {}
         for ref, poly in representative_observations(row):
             try:
-                full, crop, _ = panel(image_for(ref), poly, cfg["context_resolution"], cfg["crop_resolution"], dim_crop_background=True)
+                source = image_for(ref)
+                full, crop, details, outline = panel(source, poly, cfg["context_resolution"],
+                    cfg["crop_resolution"], dim_crop_background=True, include_undimmed_crop=True)
             except (OSError, KeyError, ValueError):
                 continue
+            paths = {}
+            for role, im in (("context", full), ("outlined_crop", outline), ("dimmed_crop", crop)):
+                path = sheets/f"{eid}-{len(actual):02d}-{role}.jpg"
+                im.save(path, quality=95)
+                paths[role] = {"path": str(path.relative_to(root)), "sha256": file_digest(path)}
+            view_images[ref] = {"images": paths, "native_pixels": details["source_pixels"],
+                                "native_crop_pixels": details["native_crop_pixels"]}
             actual.append(ref)
             panels.append((full,crop))
             if len(actual) == cfg["views_per_instance"]:
                 break
-        record = {"views": actual}
+        record = {"views": actual, "view_images": view_images}
         if panels:
             width = cfg["context_resolution"]+cfg["crop_resolution"]
             h = max(cfg["context_resolution"], cfg["crop_resolution"])+24
@@ -145,7 +179,7 @@ def freeze_instances(entities, image_for, output, config, *, identity, metadata)
             record.update(image=str(path.relative_to(root)), image_sha256=file_digest(path))
         records[eid] = record
     artifact = {"protocol": PROTOCOL, "identity": identity, "metadata": metadata,
-                "instances": entities, "evidence": records, "evidence_style":"context_and_mask_dimmed_crop_v1"}
+                "instances": entities, "evidence": records, "evidence_style":EVIDENCE_STYLE}
     path = root/"frozen_instances.json"
     write_json(path, artifact)
     return path
@@ -167,6 +201,17 @@ def load_frozen(path, *, identity=None):
             image = (path.parent/rec["image"]).resolve()
             if path.parent not in image.parents or file_digest(image) != rec["image_sha256"]:
                 raise ValueError("frozen instance evidence changed")
+        if "view_images" in rec or frozen.get("evidence_style") == EVIDENCE_STYLE:
+            image_sets = rec.get("view_images", {})
+            if set(image_sets) != set(rec["views"]):
+                raise ValueError("incomplete per-view evidence")
+            for entry in image_sets.values():
+                if set(entry["images"]) != {"context", "outlined_crop", "dimmed_crop"}:
+                    raise ValueError("incomplete visual evidence formats")
+                for value in entry["images"].values():
+                    image = (path.parent/value["path"]).resolve()
+                    if path.parent not in image.parents or file_digest(image) != value["sha256"]:
+                        raise ValueError("frozen per-view evidence changed")
     return frozen
 
 
@@ -208,14 +253,15 @@ def parse_response(value, expected):
     return validate_response(json.loads(value), expected)
 
 
-@timed("vlm_instance_labeling")
-def annotate(path, output, config, *, worker_factory=ModelWorker):
+def _annotate_single_pass(path, output, config, *, worker_factory=ModelWorker):
     path, output = Path(path).resolve(), Path(output)
     output.mkdir(parents=True, exist_ok=True)
     frozen = load_frozen(path)
     cfg = settings(config)
     pending = [eid for eid, r in sorted(frozen["evidence"].items()) if r["views"]]
-    audit = {"protocol":PROTOCOL,"input_sha256":file_digest(path),"model":cfg["model"],
+    audit = {"protocol":PROTOCOL,"annotation_protocol":"single_pass_v1",
+             "settings_sha256":annotation_settings_sha256(config),
+             "input_sha256":file_digest(path),"model":cfg["model"],
              "objects":{},"errors":{},"calls":0,"input_tokens":0,"output_tokens":0,
              "missing_images":sorted(set(frozen["instances"])-set(pending)), "seconds":0., "cache_hits":0}
     start = perf_counter()
@@ -268,6 +314,14 @@ def annotate(path, output, config, *, worker_factory=ModelWorker):
     return audit
 
 
+@timed("vlm_instance_labeling")
+def annotate(path, output, config, *, worker_factory=ModelWorker):
+    if settings(config)["strategy"] == "single_pass":
+        return _annotate_single_pass(path, output, config, worker_factory=worker_factory)
+    from .verified_instance_labeling import annotate_verified
+    return annotate_verified(path, output, config, worker_factory=worker_factory)
+
+
 def apply_labels(frozen, audit):
     """Only confirmed semantics enter the active graph; raw geometry is untouched."""
     result={}
@@ -278,12 +332,16 @@ def apply_labels(frozen, audit):
         category=verdict["category"]
         row["category"]=category
         row["kind"]="portal" if category in {"door","doorway"} else "landmark"
-        row["vlm_annotation"]={**verdict,"model":audit["model"],"protocol":PROTOCOL,
-                               "model_identity":digest(audit.get("model_meta",{}))}
+        row["vlm_annotation"]={**verdict,"model":audit["model"],"protocol":audit.get("annotation_protocol", PROTOCOL),
+                               "model_identity":digest(audit.get("model_meta",{})),
+                               **({"review_model":audit["review_model"],
+                                   "review_model_identity":digest(audit.get("review_model_meta",{}))}
+                                  if "review_model" in audit else {})}
         # Compatibility with existing geometric group/ownership review. These
         # are inherited labels, NOT independent SAM class votes.
         for obs in row["attributes"]:
             v=obs["values"]
+            # SAM proposal_hint/proposal_alternatives remain distinct evidence.
             v["raw_category"]=UNLABELED
             v["category"]=category
             v["category_source"]="inherited_instance_vlm"
@@ -301,7 +359,8 @@ def label_world(world, frozen_path, output, config, *, identity=None):
     if frozen["instances"] and not audit["objects"]:
         raise RuntimeError("No valid VLM verdicts; frozen instances retained, check annotation_audit.json")
     world.entities=apply_labels(frozen,audit)
-    return {k:v for k,v in audit.items() if k not in {"objects","errors","missing_images","unresolved"}} | {
+    return {k:v for k,v in audit.items() if k not in {"objects","errors","missing_images","unresolved",
+                "passes","sam_evidence","stage_errors"}} | {
         "frozen_instances":str(frozen_path),"unresolved_count":len(audit["unresolved"]),
         "missing_images_count":len(audit["missing_images"])}
 
@@ -312,10 +371,16 @@ def main(argv=None):
     parser.add_argument("--output",required=True)
     parser.add_argument("--config",default="configs/main.json")
     parser.add_argument("--model",choices=MODELS)
+    parser.add_argument("--strategy", choices=("verified","single_pass"))
+    parser.add_argument("--review-model", choices=MODELS)
     args=parser.parse_args(argv)
     config=read_json(args.config)
     if args.model:
         config.setdefault("instance_labeling",{})["model"]=args.model
+    if args.strategy:
+        config.setdefault("instance_labeling",{})["strategy"]=args.strategy
+    if args.review_model:
+        config.setdefault("instance_labeling",{})["review_model"]=args.review_model
     annotate(args.input,args.output,config)
 
 

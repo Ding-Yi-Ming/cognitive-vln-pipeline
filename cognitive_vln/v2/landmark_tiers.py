@@ -67,7 +67,12 @@ def gpt_visual_confirmation(obj):
         return False
     refs = set(obj.get("evidence_refs") or [])
     review = obj.get("review_evidence")
-    if isinstance(review, list) and review and all(isinstance(r,str) and r in refs for r in review):
+    # Local VLM review is not an independent GPT verdict. New annotations
+    # explicitly requesting external review may enter the candidate layer,
+    # but cannot bypass the existing high-value landmark gate.
+    requires_external = (obj.get("vlm_annotation") or {}).get("requires_external_review", False)
+    if (not requires_external or obj.get("gpt_object_review") == "confirmed") and (
+            isinstance(review, list) and review and all(isinstance(r,str) and r in refs for r in review)):
         return True
     # A validated instance partition already judged both category and identity.
     partition = obj.get("instance_review_evidence")
@@ -81,5 +86,7 @@ def gpt_visual_confirmation(obj):
 def core_risk_needs_visual_review(obj, *, sam31=False):
     """Fail closed for risky SAM landmarks, including maps without a review run."""
     return ((sam31 or str(obj.get("source","")).startswith("sam31"))
-            and obj.get("category") in SAM_CORE_RISK_OBJECTS
+            and (obj.get("category") in SAM_CORE_RISK_OBJECTS or
+                 (obj.get("category") in CORE_OBJECTS and
+                  (obj.get("vlm_annotation") or {}).get("requires_external_review", False)))
             and not gpt_visual_confirmation(obj))

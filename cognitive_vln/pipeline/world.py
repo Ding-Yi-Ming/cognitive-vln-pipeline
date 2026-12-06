@@ -395,14 +395,15 @@ class World:
                                        **details})
 
         # Mask-level containment is only a review trigger, not automatic rejection.
-        mirrors = []
+        mirrors, mirror_hints = [], []
         if filter_range:
             for row in response["detections"]:
-                if row["category"].lower() != "mirror" or len(row.get("polygon", [])) < 3:
+                if (row["category"].lower() != "mirror" and not (
+                        row.get("proposal_source") == "text" and row.get("proposal_hint") == "mirror")) or len(row.get("polygon", [])) < 3:
                     continue
                 mask = Image.new("1", (w, h))
                 ImageDraw.Draw(mask).polygon([(u*(w-1), v*(h-1)) for u,v in row["polygon"]], fill=1)
-                mirrors.append(np.asarray(mask, dtype=bool))
+                (mirrors if row["category"].lower() == "mirror" else mirror_hints).append(np.asarray(mask, dtype=bool))
         for item in response["detections"]:
             polygon = item["polygon"]
             if len(polygon) < 3:
@@ -497,6 +498,11 @@ class World:
                                     "confidence":item["confidence"],"center_xyz":center,"bounds_xyz":bounds,
                                     "from_detection_cap":bool(item.get("from_detection_cap")),
                                     **({"proposal_source":item["proposal_source"]} if item.get("proposal_source") else {}),
+                                    # Separate from category/alternative_categories: these are
+                                    # hints for later semantic review, not fusion votes.
+                                    **({"proposal_hint":item["proposal_hint"],
+                                        "proposal_alternatives":item.get("proposal_alternatives", [])}
+                                       if item.get("proposal_source") == "text" and item.get("proposal_hint") else {}),
                                     **({SURFACE_FIELD: surface} if surface else {}),
                                     **({"median_range_m":median_range,
                                         "median_near_range_m":median_near_range,
@@ -510,7 +516,10 @@ class World:
                                         "raw_category":item.get("raw_category",cat),
                                         "alternative_categories":item.get("alternative_categories", []),
                                         "possible_reflection":bool(cat != "mirror" and len(u) and
-                                            any(m[v,u].mean() >= .80 for m in mirrors))})},anchor=anchor)
+                                            any(m[v,u].mean() >= .80 for m in mirrors)),
+                                        # Unverified SAM hints schedule visual review, not geometry exclusion.
+                                        "possible_reflection_hint":bool(item.get("proposal_hint") != "mirror" and len(u) and
+                                            any(m[v,u].mean() >= .80 for m in mirror_hints))})},anchor=anchor)
             report["accepted_categories"].append(cat)
             if filter_range:
                 self.sam31_range_counts["accepted"] += 1

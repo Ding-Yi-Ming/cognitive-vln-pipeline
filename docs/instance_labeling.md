@@ -1,76 +1,108 @@
-# Hybrid SAM 3.1 + offline VLM annotation
+# Hybrid SAM 3.1 + verified offline VLM annotation
 
 ## Contract
 
-- Default hybrid mode uses text-prompt **SAM3SemanticPredictor** masks as whole-object
-  proposals and **SAM3Predictor** point-grid masks as supplements. The same SAM 3.1
-  checkpoint is used in both workers. Cross-mode mask IoU >= 0.75 at a 256-pixel
-  normalized raster keeps the text mask. Containment alone cannot suppress a nested
-  independent item. Overflow proposals also pass the metric range filter.
-  Mode-specific exact-image caches reuse previous text/automatic responses;
-  hybrid counters are recorded. Text and pure automatic modes remain baselines.
-  Text categories are proposals only: all hybrid candidates enter geometry as
-  unnamed masks and Qwen receives no SAM category hints.
-- Use only actual acquired mapping observations and existing near-range RGB-D
-  support. Unnamed masks cannot merge via name equality or the ordinary 40 cm
-  shortcut. Use measured surface overlap and the co-visible distinct-object veto.
-- Freeze fused instances, per-instance full/crop visual evidence (up to three
-  views with preference for text-proposal masks, depth quality and view diversity),
-  and image SHA256s. New sheets preserve full context and dim pixels outside the
-  target crop. The artifact contains no semantic assignment; model-independent
-  prompt vocabulary and detector provenance are kept in metadata.
-- `instance-label` local worker loads exactly one model in BF16. Default is
-  `Qwen3.8-27B`; `Qwen3.5-9B` uses the same interface. Both use the Qwen3.5
-  model architecture and multi-image processor. No navigation ranker changes.
-- Annotation output is validated against supplied IDs and views. A complete
-  first pass covers every renderable instance, with one retry for invalid
-  responses. A clear rejection or uncertainty is not a failed request.
-  Explicit structural/part categories are valid rejections rather than retry errors;
-  JSON fences and an unwrapped ID dictionary are accepted with strict row validation.
-  Unknown/invalid/missing evidence stays in the frozen instance/audit and
-  cannot become an active landmark. All-invalid output fails closed.
-- A recognized category is mapped to the existing atomic semantic vocabulary
-  where possible, with open-vocabulary object nouns allowed. SAM confidence
-  remains mask quality, not VLM classification probability. Inherited labels
-  on observations exist for downstream compatibility, not separate per-view
-  classifications. Model/weight identity and actual references are retained.
-- Ordinary instance, region boundary, object ownership and structural portal
-  GPT spatial review, and graph connectivity/approach checks remain. The
-  legacy `object_label_source=sam31_fixed` is the existing detector-owned
-  layer admission contract, not the semantic model name; see
-  `object_prompt_policy=hybrid_instance_masks` (or `automatic_instance_masks`) and `instance_labeling`
-  for actual label provenance. Existing core landmark tiers still decide
-  navigation importance. No held-out instruction or official annotation used.
+- SAM 3.1 hybrid mode combines text-prompt whole-object masks with point-grid
+  automatic proposals. Text wins cross-mode mask IoU >= 0.75; containment alone
+  cannot suppress a nested object. Overflow proposals still pass the metric
+  range filter. Raw text/automatic inference caches remain compatible.
+- Hybrid candidates are unnamed for RGB-D association. Preserve the original
+  SAM text prompt and alternatives in `proposal_hint` / `proposal_alternatives`,
+  separately from the semantic label used by geometry. The mirror hypothesis
+  becomes `possible_reflection_hint`: a visual-review trigger, not permission
+  to erase measured voxels. Unnamed masks still require measured surface
+  overlap and the co-visible distinct-object veto.
+- Freeze immutable 3D instances and up to five quality/diversity-ranked views.
+  Save three separate images per view: full scene with mask boundary (648 px
+  default), local outlined crop and dimmed-background crop (768 px default).
+  Native crop dimensions and evidence file SHA256s are recorded; enlarging a
+  crop does not create native detail. The original per-candidate sheet remains
+  available for legacy comparisons. No ground-truth annotations or evaluation
+  instructions enter the evidence.
 
-## Interface
+## Default: verified annotation
 
-`configs/main.json`: `mapping.sam31_mode` is hybrid (default)/automatic/text; `instance_labeling`
-contains model, local Python, model root, batch size, views, crop/context sizes,
-maximum generated tokens, timeout. SAM and rendering resources close before
-the local label model loads, and the label model exits before GPT spatial review.
-Hybrid keeps two SAM workers resident during segmentation only; validate GPU memory
-on the first A100 run. No SAM2 is needed.
+The `instance_labeling.strategy=verified` setting replaces one-shot semantic
+admission with a multi-pass policy:
 
-`map` and `rebuild-map` accept `--sam31-mode`, `--label-model`.
-`replay-objects --freeze-only` exports the frozen input, and
-`replay-objects --frozen-instances PATH --label-model MODEL` skips all SAM
-inference and geometry fusion, infers the frozen mode from detector provenance
-(unless explicitly supplied, in which case it must match), validates capture identity and image hashes,
-and creates a fresh object layer from the selected model. The prior map's
-object labels are not inherited in this ablation. Use the same baseline map
-and capture for both models. Structural/base anchor preservation remains.
+1. **Primary:** Qwen3.8-27B independently recognizes one candidate at a time
+   using up to three separate RGB views (three images each). SAM hypotheses
+   are hidden. It categorizes physical independence, parts, structure,
+   reflection and mixed/unclear masks, and returns a short label, alternatives,
+   visual cues and exact observed refs. The schema disallows coordinate edits.
+2. **Review:** a fresh request examines the pixels and checks the primary
+   verdict together with SAM hints. It uses additional selected viewpoints
+   when present and can propose a new category or reject/abstain. SAM scores are
+   not calibrated classification probabilities and do not decide the label.
+3. **Arbitration:** any non-conclusive or disagreeing passes, conflicting SAM
+   hint, suspicious reflection, weak cited multi-view support, or conflicting
+   rejection triggers a detailed third pass. It sees up to five selected views.
+   Thinking is enabled for this stage by default, with a separate token cap;
+   only the final structured answer is validated. All confirmed or definitive
+   rejected decisions need two matching valid verdicts including the final
+   required pass. A new uncorroborated category, invalid response or unresolved
+   disagreement stays uncertain, never promoted by majority of raw SAM masks.
+4. **Publication:** only corroborated physical categories enter the semantic
+   graph. Uncertain, rejected and missing-evidence candidates retain immutable
+   geometry in the frozen manifest, plus hypotheses in the annotation audit.
+   Candidate categories can schedule existing GPT large-instance group review
+   across conflicting labels, but only measured spatial evidence and validated
+   visual partition decisions permit merging. No VLM changes metric geometry.
+   Default `require_gpt_core_review=true` also requires the existing external
+   GPT category/instance verification before a locally labeled *core* object
+   is admitted as a trusted high-level navigation landmark. The mandatory
+   queue covers the required entities, not just a fixed ordinary budget.
+   If external review is skipped or inconclusive, they remain possible
+   evidence, not verified high-level anchors.
 
-`label-instances --input PATH --output DIR --model MODEL` directly runs the
-label stage only. The result contract is `annotation_audit.json` with
-`objects[instance_id] = {status, category, evidence_refs}`. No coordinates or
-region edits may be returned by the annotator. Logs record actual local input
-and output tokens, cache hits and time separately from GPT provider usage.
-Model-specific caches are keyed by frozen input, prompt, evidence and weight
-identity. Stage timings are included in the mapping performance instrumentation.
+By default both local passes use the selected model (fresh requests, **not**
+statistically independent models). Set `review_model` to an alternative local
+model to compare; the two workers are loaded sequentially, never together.
+Local model agreement, model self-reported cues and SAM scores are not
+ground truth or calibrated probabilities. No 99% accuracy claim until an
+independent held-out physical-instance evaluation reports precision, recall,
+abstention/coverage and duplicates. See `annotation_audit.json` for per-stage
+decisions, hypotheses, errors, required-review flags, actual tokens, timing and
+cache counts. Per-request caches enable resumption; the growing summary is
+checkpointed periodically rather than rewritten each call.
 
-The first GPU smoke test should check the pinned Ultralytics SAM3 visual
-predictor against the gated SAM 3.1 checkpoint, image mask alignment, Qwen3.8
-generation with the local Transformers environment, memory and runtime. No
-claim of higher segmentation accuracy, labeling accuracy, or successful
-navigation until the actual A100 experiment. Compare the two annotation
-audits before spatial review to isolate VLM recognition quality.
+## Interface / A100 experiment
+
+- `mapping.sam31_mode` is hybrid (default), automatic or text (SAM labels only).
+- `map` and `rebuild-map` accept `--sam31-mode`, `--label-model`.
+- `replay-objects --freeze-only` exports a model-independent input. To obtain
+  new separate images and SAM hints for old captures, run a fresh freeze with
+  the existing `--sam31-cache-dir`; matching raw SAM responses are reused.
+  Old frozen artifacts remain readable, but use their stored legacy sheet and
+  only the hints they actually contain — no fabricated additional views.
+- `replay-objects --frozen-instances PATH --label-model MODEL` skips segmentation
+  and geometry fusion, checks capture identity and evidence hashes, and creates
+  a fresh object layer. Existing region/topology geometry is retained.
+- `label-instances --input PATH --output DIR --model MODEL` runs local
+  annotation only, without GPT final-map review. Use `--strategy single_pass`
+  for the original single-call sheet prompt baseline on the same input;
+  use `--review-model Qwen3.5-9B` for an optional mixed-model experiment.
+
+Example from the repository root (replace paths with actual artifacts):
+
+```bash
+python -m cognitive_vln.cli replay-objects --map BASELINE/map.json \
+  --capture CAPTURE --output NEW_FROZEN --sam31-mode hybrid \
+  --sam31-cache-dir EXISTING_SAM_CACHE --freeze-only
+python -m cognitive_vln.cli label-instances --input NEW_FROZEN/frozen_instances.json \
+  --output LABELS_27B --model Qwen3.8-27B
+python -m cognitive_vln.cli label-instances --input NEW_FROZEN/frozen_instances.json \
+  --output LABELS_27B_SINGLE --model Qwen3.8-27B --strategy single_pass
+```
+
+Then run a full `replay-objects --frozen-instances ...` with targeted review
+enabled to obtain the final map. Use a fresh output directory; old completed
+map outputs are not overwritten. The production default uses the new labeling
+configuration digest to avoid accidentally reusing a previous one-shot map.
+
+The real A100 smoke test still needs to validate Qwen's multi-image processing,
+thinking output format, memory use and runtime with local weights. For an
+initial constrained-memory run, reduce primary/review/arbitration view caps
+or disable arbitration thinking in a separate config, not by silently
+dropping the evidence during the run. Actual recognition improvement must be
+measured; these changes alone do not establish it.

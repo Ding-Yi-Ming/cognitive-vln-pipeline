@@ -84,9 +84,12 @@ def map_scene(argv):
             label_source=("sam31_fixed" if not args.no_detector and (independent or not expanded) else "mixed_visual")
             sampling_policy=("disabled" if args.no_detector else
                              "dense_pose" if args.sam31_all_views else "rgbd_semantic_keyframes_v3")
+            label_cfg = {**cfg, "instance_labeling": {**cfg.get("instance_labeling", {}),
+                         **({"model": args.label_model} if args.label_model else {})}}
             return (source.get("object_vocabulary_protocol")==OBJECT_PROTOCOL
                     and source.get("object_prompt_policy")==prompt_policy(mapping)
-                    and (not independent or (source.get("instance_labeling") or {}).get("model") == (args.label_model or instance_labeler.settings(cfg)["model"]))
+                    and (not independent or (source.get("instance_labeling") or {}).get("settings_sha256")
+                         == instance_labeler.annotation_settings_sha256(label_cfg))
                     and source.get("object_label_source")==label_source
                     and source.get("object_candidate_classes")==expected_classes and detector_match
                     and source.get("instance_fusion_protocol")==build.INSTANCE_FUSION_PROTOCOL

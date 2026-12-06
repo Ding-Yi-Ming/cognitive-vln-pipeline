@@ -87,6 +87,9 @@ def _descriptor(row):
             labels.add(v["category"])
     if not boxes:
         return None
+    # New VLM candidates and SAM hints may schedule a group review, but are
+    # not independent votes and cannot authorize a merge.
+    labels.update((row.get("vlm_annotation") or {}).get("candidate_categories", []))
     boxes = np.asarray(label_boxes or boxes)
     extent = np.array([np.quantile(boxes[:,0],.10,axis=0),np.quantile(boxes[:,1],.90,axis=0)])
     return extent, labels
@@ -100,9 +103,13 @@ def candidate_groups(data):
     """
     es = data["semantic"]["entities"]
     regions = data["semantic"].get("regions", {})
-    ds = {k:d for k,r in es.items() if (r["category"] in INSTANCE_OBJECTS
-                 or any(r["category"] in f for f in FAMILIES)) and (d:=_descriptor(r)) is not None}
+    def eligible(r):
+        possible = set((r.get("vlm_annotation") or {}).get("candidate_categories", []))
+        return (r["category"] in INSTANCE_OBJECTS or any(r["category"] in f for f in FAMILIES)
+                or bool(possible & INSTANCE_OBJECTS))
+    ds = {k:d for k,r in es.items() if eligible(r) and (d:=_descriptor(r)) is not None}
     ids=sorted(ds)
+    profiles={k:profile(es[k].get("detections",[]),es[k]["category"]) for k in ids}
     parent = {k:k for k in ids}
     def root(k):
         while parent[k] != k:
@@ -112,10 +119,10 @@ def candidate_groups(data):
     edges=[]
     for a,b in combinations(ids,2):
         ra,rb=es[a],es[b];ca,cb=ra["category"],rb["category"]
-        if not ({ca,cb} & INSTANCE_OBJECTS):
-            continue
         aa,la=ds[a];bb,lb=ds[b]
-        if ca != cb and (not any({ca,cb} <= f for f in FAMILIES) or not (la & lb)):
+        if not (({ca,cb} | (la & lb)) & INSTANCE_OBJECTS):
+            continue
+        if ca != cb and not (la & lb):
             continue
         fa=regions.get(ra.get("region"),{}).get("floor")
         fb=regions.get(rb.get("region"),{}).get("floor")
@@ -126,6 +133,15 @@ def candidate_groups(data):
         limit=1.0 if {ca,cb} & {"sofa","bed"} else .60 if ca==cb=="lamp" else .45
         if gap[1] > .15 or horizontal > limit:
             continue
+        if ca != cb and not any({ca,cb} <= f for f in FAMILIES):
+            # Cross-family conflicts require both a shared candidate and
+            # measured surface overlap. This merely schedules GPT review.
+            if not ((ra.get("vlm_annotation") or {}).get("candidate_categories") or
+                    (rb.get("vlm_annotation") or {}).get("candidate_categories")):
+                continue
+            n,small,large,_ = overlap(profiles[a][0],profiles[b][0])
+            if n < 12 or small < .65 or large < .25:
+                continue
         # If neither member has a large label this is an ordinary object task.
         edges.append((a,b,round(horizontal,3),round(float(gap[1]),3)))
         parent[root(b)]=root(a)
@@ -241,7 +257,8 @@ def _render(gid, group, es, image_for, dest, cfg):
                 members[eid]["views"].append(ref)
                 members[eid]["observation_evidence"][ref]={
                     key:v[key] for key in ("category","confidence","center_xyz","bounds_xyz",
-                                           "camera_xyz","depth_supported_pixels","possible_reflection") if key in v}
+                                           "camera_xyz","depth_supported_pixels","possible_reflection","possible_reflection_hint",
+                                           "proposal_hint","proposal_alternatives") if key in v}
             # Visible reference header keeps cited IDs grounded in image order.
             canvas=Image.new("RGB",(w,h+22),"black");canvas.paste(im,(0,22))
             ImageDraw.Draw(canvas).text((5,5),f"{gid} | {ref} | {source}",fill="white")
