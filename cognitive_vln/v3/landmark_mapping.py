@@ -46,7 +46,8 @@ including small and partially visible objects. Use an open vocabulary and
 list each distinct type only once.
 """ + PHYSICAL_OBJECT_RULES + """
 Return only a compact JSON array of short English category names, e.g.
-["bed","chair","television"]. No boxes, coordinates, counts, instance IDs,
+["bed","chair","television"]. Start with [ and end with ]. No Markdown fences.
+No boxes, coordinates, counts, instance IDs,
 descriptions or reasoning. Return [] only if no eligible object is recognizable."""
 
 MARKED_TARGET_RULES = """A mask that isolates only painted/printed/displayed content
@@ -105,8 +106,9 @@ A vent or chandelier is not a fan. Do not infer a hidden category from room type
 Use true only if supported, false for any definite failure, null if unclear.
 For wrong or unclear specific outlines, list their exact view_ref in suspect_refs for that ID.
 Never mark an ID correct merely because its category appears elsewhere in the image.
-Do not rename, merge, invent geometry/refs, or give reasoning. Return JSON only, one record per ID:
-{"objects":{"ID":{"category_correct":true,"mask_correct":true,"instance_consistent":true,"suspect_refs":[]}}}
+Do not rename, merge, invent geometry/refs, or give reasoning. Return one compact JSON object keyed directly by the actual input IDs:
+{"ID":{"category_correct":true,"mask_correct":true,"instance_consistent":true,"suspect_refs":[]}}
+Replace ID with the real input key. No outer wrapper, Markdown or prose. Copy exact view_ref strings (not image numbers); use [] if none. Include every requested ID once.
 """
 
 GPT_REPAIR_PROMPT = AUDIT_PROMPT + """
@@ -136,11 +138,66 @@ def enabled(config):
             config["mapping"].get("sam31_mode", "text") == "hybrid")
 
 
+def _unique_json_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key: " + key)
+        result[key] = value
+    return result
+
+
 def decode_json(text):
-    text = text.strip()
-    if text.startswith("```") and text.endswith("```"):
-        text = text.partition("\n")[2].removesuffix("```").strip()
-    return json.loads(text)
+    """Decode one complete payload, tolerating only unambiguous formatting noise.
+
+    Never invent missing JSON, turn prose into a verdict, accept duplicate
+    IDs, or choose between competing responses.
+    """
+    text = text.strip().lstrip("\ufeff").strip()
+    # A single explicit JSON fence may be surrounded by harmless whitespace.
+    fenced = re.fullmatch(r"```(?:json)?\s*([\s\S]*?)\s*```", text, re.IGNORECASE)
+    if fenced:
+        text = fenced.group(1).strip()
+    decoder = json.JSONDecoder(object_pairs_hook=_unique_json_keys)
+    value, end = decoder.raw_decode(text)
+    tail = text[end:].strip()
+    # Some models emit one surplus closing brace after a complete object.
+    # Unlike repairing truncated JSON this does not modify any field.
+    if tail and not (isinstance(value, dict) and tail == "}"):
+        raise ValueError("unexpected data after complete JSON payload")
+    return value
+
+
+def normalize_id_map(value, wrapper, expected):
+    """Accept the canonical direct map and the legacy wrapped response.
+
+    Unknown rows are never assigned to an instance. Keep them for the caller
+    to report, and do not accept mixed wrapper/direct forms.
+    """
+    if not isinstance(value, dict):
+        raise ValueError("expected a JSON object keyed by IDs")
+    if wrapper in value:
+        if set(value) != {wrapper} or not isinstance(value[wrapper], dict):
+            raise ValueError("invalid " + wrapper + " response wrapper")
+        return value[wrapper]
+    if value and not set(value).intersection(expected):
+        raise ValueError("response contains no requested IDs")
+    return value
+
+
+def validation_image_refs(context):
+    """Map only the ID's actually presented image numbers to view refs."""
+    result = {}
+    for eid, entry in context.items():
+        mapping = {}
+        for ref, *numbers in entry.get("view_pairs", []):
+            for number in numbers:
+                mapping.setdefault(number, set()).add(ref)
+        for field in ("survey_pages", "legacy_sheets"):
+            for number, refs in entry.get(field, []):
+                mapping.setdefault(number, set()).update(refs)
+        result[eid] = mapping
+    return result
 
 
 def validate_discovery(value):
@@ -300,8 +357,7 @@ def attach_discovery(response, categories):
 
 
 def validate_batch(value, presented, *, allow_repair=False):
-    if not isinstance(value,dict) or set(value)!={"objects"} or not isinstance(value["objects"],dict):
-        raise ValueError("invalid landmark audit batch")
+    value = {"objects": normalize_id_map(value, "objects", presented)}
     records, errors = {}, {}
     for eid, refs in presented.items():
         try:
@@ -459,12 +515,9 @@ def proposed_label_evidence(row, refs=None):
             "observed_refs":len(by_ref), "independent_positions":len(positions), "camera_span_m":span}
 
 
-def validate_visual_batch(value, presented, proposed):
+def validate_visual_batch(value, presented, proposed, *, image_refs=None):
     """Only boolean/null checks are accepted; Qwen cannot output a category."""
-    if isinstance(value,dict) and value and "objects" not in value and set(value)<=set(presented):
-        value={"objects":value}
-    if not isinstance(value,dict) or set(value)!={"objects"} or not isinstance(value["objects"],dict):
-        raise ValueError("invalid fixed-category validation batch")
+    value = {"objects": normalize_id_map(value, "objects", presented)}
     records, errors = {}, {}
     keys = {"category_correct", "mask_correct", "instance_consistent"}
     for eid, refs in presented.items():
@@ -474,9 +527,22 @@ def validate_visual_batch(value, presented, proposed):
                 raise ValueError("invalid validation fields; category replacement forbidden")
             if any(row[k] is not None and type(row[k]) is not bool for k in keys):
                 raise ValueError("checks must be boolean or null")
-            suspects=row.get("suspect_refs",[])
-            if not isinstance(suspects,list) or any(not isinstance(r,str) or r not in refs for r in suspects):
+            raw_suspects=row.get("suspect_refs",[])
+            if not isinstance(raw_suspects,list):
                 raise ValueError("invalid suspect observation refs")
+            suspects=[]
+            for ref in raw_suspects:
+                if isinstance(ref,str) and ref in refs:
+                    suspects.append(ref)
+                    continue
+                # Numeric references are an observed model formatting error.
+                # For a survey page, flag all its displayed refs for GPT to
+                # inspect individually; this is NOT an observation removal.
+                index = int(ref) if isinstance(ref,str) and re.fullmatch(r"[1-9][0-9]*",ref) and len(ref)<=9 else ref
+                mapped = (image_refs or {}).get(eid,{}).get(index) if type(index) is int else None
+                if not mapped or not set(mapped)<=set(refs):
+                    raise ValueError("invalid suspect observation refs")
+                suspects.extend(mapped)
             checks={k:row[k] for k in sorted(keys)}
             issues=[]
             for key, issue in (("category_correct","wrong_label"),("mask_correct","wrong_extent"),
@@ -569,7 +635,8 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
             try:
                 response=cached_call(worker,request,cache,stats)
                 valid,bad=validate_visual_batch(decode_json(response["text"]),refs,
-                    {eid:proposals[eid]["proposed_category"] for eid in remaining})
+                    {eid:proposals[eid]["proposed_category"] for eid in remaining},
+                    image_refs=validation_image_refs(local_context))
                 for eid,v in valid.items():
                     v["judged_refs"]=list(refs[eid])
                     v["evidence_refs"]=[ref for ref in context[eid]["primary_refs"] if ref not in v["suspect_refs"]]

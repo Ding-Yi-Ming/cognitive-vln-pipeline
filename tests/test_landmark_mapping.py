@@ -12,7 +12,7 @@ from cognitive_vln.v3.evidence_trust import object_trust
 from cognitive_vln.v3.instance_labeler import apply_labels, freeze_instances, load_frozen, annotation_settings_sha256
 from cognitive_vln.v3.landmark_mapping import (
     AUDIT_PROMPT, VALIDATION_PROMPT, DISCOVERY_PROMPT, DISCOVERY_PROTOCOL, PHYSICAL_OBJECT_RULES, LANDMARK_PROTOCOL, attach_discovery, annotate_landmarks,
-    landmark_extent, prepare_discovery, prompts_for_view, validate_discovery, parse_discovery, validate_visual_batch, proposed_label_evidence, gpt_review_reasons, compact_validation_context,
+    landmark_extent, prepare_discovery, prompts_for_view, validate_discovery, parse_discovery, decode_json, validation_image_refs, validate_visual_batch, proposed_label_evidence, gpt_review_reasons, compact_validation_context,
 )
 from cognitive_vln.v3.large_instance_review import validate_partition, _discovery_distinct
 from test_instance_labeler import row as raw_row
@@ -273,6 +273,31 @@ class LandmarkMappingTests(unittest.TestCase):
         ok,errors=validate_visual_batch({"a":checks()},{"a":["a:front"]},{"a":"television"})
         self.assertEqual(ok["a"]["category"],"television")
         self.assertFalse(errors)
+
+    def test_json_format_recovery_is_not_semantic_repair(self):
+        self.assertEqual(decode_json('\ufeff ```JSON\n{"x":true}}\n```'), {"x":True})
+        for invalid in ('{"x":true', '{"x":true,"x":false}', '{"x":true}{"x":false}',
+                        'answer: {"x":true}', '{"x":true} trailing'):
+            with self.assertRaises(ValueError):
+                decode_json(invalid)
+
+    def test_numeric_suspects_resolve_only_within_presented_id(self):
+        context={"a":{"view_pairs":[["f:front",1,2]],"survey_pages":[[3,["g:left","h:right"]]]},
+                 "b":{"view_pairs":[["j:front",4,5]]}}
+        refs={"a":["f:front","g:left","h:right"],"b":["j:front"]}
+        proposed={"a":"chair","b":"table"}
+        image_refs=validation_image_refs(context)
+        records,errors=validate_visual_batch({"a":checks(mask=False,suspects=[1,"2",3]),"b":checks()},
+                                             refs,proposed,image_refs=image_refs)
+        self.assertFalse(errors)
+        self.assertEqual(records["a"]["suspect_refs"],["f:front","g:left","h:right"])
+        self.assertEqual(records["a"]["status"],"uncertain")
+        self.assertEqual(records["b"]["status"],"confirmed")
+        for bad in (4,True,99,"fake:front"):
+            records,errors=validate_visual_batch({"a":checks(suspects=[bad]),"b":checks()},
+                                                 refs,proposed,image_refs=image_refs)
+            self.assertIn("a",errors)
+            self.assertEqual(set(records),{"b"})
 
     def test_routing_strong_core_and_conflicting_or_weak_evidence(self):
         from copy import deepcopy

@@ -27,11 +27,13 @@ Do not dismiss partly visible whole objects, or infer components from overlap,
 size, room type or category alone. If any target views disagree or identity is
 unclear, use uncertain. Check whether each proposed category fits the actual
 marked physical item. Do not rename, merge or alter geometry.
-Return JSON only, one record per pair ID:
-{"pairs":{"p00001":{"relation":"component|same_object|distinct|uncertain",
-"target_category_correct":true,"reference_category_correct":true,
-"evidence":"brief concrete distinguishing visible feature"}}}
-Use true/false/null for the category checks; null when evidence insufficient.
+Output one compact JSON object keyed directly by the actual input pair IDs.
+Example: {"ID":{"relation":"distinct","target_category_correct":true,
+"reference_category_correct":true,"evidence":"separate visible objects"}}
+Replace ID with the real input key. Use one relation: component, same_object,
+distinct, uncertain. Use true/false/null for category checks. Include each ID
+once. Keep evidence to one short visible feature. No wrapper, Markdown or prose.
+Start with { and end with }. Do NOT explain before or after the JSON.
 For component, reference must be the identifiable physical carrier, and all
 shown target outlines must be its integral part, not a separate object.
 """
@@ -78,8 +80,8 @@ def find_conflicts(frozen, proposals, pending):
 
 def validate_pair_verdicts(value, expected):
     keys={"relation","target_category_correct","reference_category_correct","evidence"}
-    if not isinstance(value,dict) or set(value)!={"pairs"} or not isinstance(value["pairs"],dict):
-        raise ValueError("invalid cross-category review batch")
+    from .landmark_mapping import normalize_id_map
+    value = {"pairs": normalize_id_map(value, "pairs", expected)}
     valid,errors={},{}
     for key in expected:
         v=value["pairs"].get(key)
@@ -158,23 +160,28 @@ def review_pairs(worker,path,frozen,pairs,cfg,proposals,local,cache,stats):
     started=perf_counter()
     verdicts,errors,coverage={}, {}, {}
     ids=list(pairs)
+    def attempt(remaining, retry=False):
+        try:
+            images,context,seen=pair_request(frozen,path,remaining,cfg,proposals)
+            coverage.update(seen)
+            req={"images":images,"prompt":PROMPT+"\n"+json.dumps(context,separators=(",",":"))+
+                 ("\nReturn the requested pair ID as compact JSON only." if retry else ""),
+                 "enable_thinking":False,
+                 "max_new_tokens":min(cfg["landmark_audit_max_new_tokens"],64+128*len(remaining))}
+            valid,bad=validate_pair_verdicts(decode_json(cached_call(worker,req,cache,stats)["text"]),remaining)
+            verdicts.update(valid);errors.update(bad)
+            for pid in valid:errors.pop(pid,None)
+        except (OSError,ValueError,TypeError,KeyError) as e:
+            for pid in remaining:errors[pid]=str(e)
+
     for i in range(0,len(ids),cfg["batch_size"]):
         batch=ids[i:i+cfg["batch_size"]]
-        for attempt in range(2):
-            remaining={pid:pairs[pid] for pid in batch if pid not in verdicts}
-            if not remaining: break
-            try:
-                images,context,seen=pair_request(frozen,path,remaining,cfg,proposals)
-                coverage.update(seen)
-                req={"images":images,"prompt":PROMPT+"\n"+json.dumps(context,separators=(",",":"))+
-                     ("\nReturn all requested pair IDs." if attempt else ""),
-                     "enable_thinking":False,
-                     "max_new_tokens":min(cfg["landmark_audit_max_new_tokens"],64+128*len(remaining))}
-                valid,bad=validate_pair_verdicts(decode_json(cached_call(worker,req,cache,stats)["text"]),remaining)
-                verdicts.update(valid);errors.update(bad)
-                for pid in valid:errors.pop(pid,None)
-            except (OSError,ValueError,TypeError,KeyError) as e:
-                for pid in remaining:errors[pid]=str(e)
+        attempt({pid:pairs[pid] for pid in batch})
+        # Preserve valid rows. A malformed multi-pair response no longer forces
+        # all pairs to repeat together; retry only missing/invalid rows once.
+        for pid in batch:
+            if pid not in verdicts:
+                attempt({pid:pairs[pid]},retry=True)
     if pairs:
         print(f"Qwen cross-category review: {len(verdicts)}/{len(pairs)} pairs; {len(errors)} invalid",flush=True)
     return {"protocol":PROTOCOL,"pairs":pairs,"verdicts":verdicts,"coverage":coverage,"errors":errors,

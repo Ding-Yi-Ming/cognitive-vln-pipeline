@@ -2,6 +2,7 @@
 import json
 import unittest
 from copy import deepcopy
+from unittest.mock import patch
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -11,7 +12,7 @@ from PIL import Image
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
 from cognitive_vln.v3.instance_labeler import freeze_instances, load_frozen, apply_labels
 from cognitive_vln.v3.landmark_mapping import annotate_landmarks, proposed_label_evidence, VALIDATION_PROMPT
-from cognitive_vln.v3.cross_category_review import find_conflicts, PROMPT, pair_request, apply_pair_verdicts, validate_pair_verdicts
+from cognitive_vln.v3.cross_category_review import find_conflicts, PROMPT, pair_request, apply_pair_verdicts, validate_pair_verdicts, review_pairs
 from cognitive_vln.v3.instance_labeler import settings
 from test_landmark_mapping import row, checks
 
@@ -56,13 +57,13 @@ class CrossCategoryTests(unittest.TestCase):
                     else:
                         assert request["prompt"].startswith(PROMPT)
                         context=json.loads(request["prompt"][len(PROMPT)+1:])
-                        answer={"pairs":{}}
+                        answer={}
                         for pid,p in context.items():
                             assert p["target"]["view_pairs"][0][0]==p["reference"]["view_pairs"][0][0]
                             for side in ("target","reference"):
                                 assert all(1<=n<=len(request["images"]) for _,*ns in p[side]["view_pairs"] for n in ns)
                             is_fragment=p["target_id"]=="screen_fragment"
-                            answer["pairs"][pid]={"relation":"component" if is_fragment else "distinct",
+                            answer[pid]={"relation":"component" if is_fragment else "distinct",
                                 "target_category_correct":not is_fragment,"reference_category_correct":True,
                                 "evidence":"flat screen within TV" if is_fragment else "loose cushion on sofa"}
                     return {"text":json.dumps(answer),"input_tokens":10,"output_tokens":10}
@@ -104,3 +105,35 @@ class CrossCategoryTests(unittest.TestCase):
         valid,errors=validate_pair_verdicts({"pairs":{"a":record,"b":{**record,"category":"chair"},"invented":record}},{"a","b","c"})
         self.assertEqual(set(valid),{"a"})
         self.assertEqual(set(errors),{"b","c","_unexpected_pairs"})
+
+    def test_direct_pair_map_retains_good_rows_and_flags_unknown_ids(self):
+        record={"relation":"distinct","target_category_correct":True,
+                "reference_category_correct":True,"evidence":"separate item"}
+        valid,errors=validate_pair_verdicts({"p1":record,"p2":{**record,"relation":"maybe"},"invented":record},
+                                           {"p1","p2","p3"})
+        self.assertEqual(set(valid),{"p1"})
+        self.assertEqual(set(errors),{"p2","p3","_unexpected_pairs"})
+        with self.assertRaises(ValueError):
+            validate_pair_verdicts({"pairs":{"p1":record},"p1":record},{"p1"})
+
+    def test_invalid_batch_retries_only_missing_pair(self):
+        from collections import Counter
+        pairs={"p1":{"target":"a"},"p2":{"target":"b"}}
+        local={k:{"status":"confirmed"} for k in ("a","b")}
+        record={"relation":"distinct","target_category_correct":True,
+                "reference_category_correct":True,"evidence":"separate objects"}
+        seen=[]
+        def pair_request_fake(frozen,path,remaining,cfg,proposals):
+            seen.append(set(remaining))
+            return [],remaining,{}
+        def call_fake(worker,request,cache,stats):
+            if len(seen)==1:
+                return {"text":json.dumps({"p1":record})}
+            return {"text":json.dumps({"pairs":{"p2":record}})}
+        with patch("cognitive_vln.v3.cross_category_review.pair_request",side_effect=pair_request_fake), \
+             patch("cognitive_vln.v3.landmark_mapping.cached_call",side_effect=call_fake):
+            result=review_pairs(None,None,None,pairs,{"batch_size":4,"landmark_audit_max_new_tokens":576},
+                                {},local,None,Counter())
+        self.assertEqual(seen,[{"p1","p2"},{"p2"}])
+        self.assertEqual(set(result["verdicts"]),{"p1","p2"})
+        self.assertFalse(result["errors"])
