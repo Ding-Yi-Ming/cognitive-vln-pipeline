@@ -6,7 +6,8 @@ from ..v2.geometry import edge_route, graph_distances
 from ..v2.semantic import SPARSE_DECISION_ANCHOR_POLICY
 
 from .ordered_retrieval import instruction_mentions, encountered_mentions
-from .evidence_trust import semantic_hint
+from .evidence_trust import object_trust, semantic_hint
+from .approach_refine import verified_near_target
 
 
 def matched_target_ids(entities, instruction):
@@ -65,6 +66,40 @@ def sparse_local_waypoint(planner, obj, targets, proxy, goals, distances, curren
     return target if route else proxy
 
 
+def nearer_coarse_approach(planner, obj, targets, goals, distances, current):
+    """Offer one closer verified high-level approach, without moving the map anchor.
+
+    Only a trusted global landmark may expose a second coarse destination.
+    Distances come from the existing unblocked graph search, not straight-line
+    proximity. Final route feasibility is still checked by mapped_routes().
+    """
+    if (goals is None or distances is None or
+            obj.get("navigation_role") != "global_landmark" or
+            object_trust(obj) not in {"verified", "reliable"}):
+        return None
+    fixed = obj.get("decision_anchor")
+    if fixed not in planner.high:
+        return None
+    # The normal local retrieval already exposes nearby approaches.
+    if any(t["node"] in distances and distances[t["node"]] <= planner.local_object_activation_m
+           for t in targets if verified_near_target(t)):
+        return None
+    fixed_cost = goals[fixed][0] if fixed in goals else float("inf")
+    eligible = []
+    for t in targets:
+        n = t["node"]
+        if (n == fixed or n == current or n not in planner.high or n not in goals
+                or n not in distances or not verified_near_target(t)):
+            continue
+        attrs = planner.nodes[n].get("navigation_attributes", {})
+        if not attrs.get("can_stop", True) or not attrs.get("can_traverse", True):
+            continue
+        cost = goals[n][0]
+        if isfinite(cost) and cost < fixed_cost:
+            eligible.append((cost, n))
+    return min(eligible)[1] if eligible else None
+
+
 def query_anchors(self, instruction, *, goals=None, distances=None, current=None, history=None):
     """Retrieve every instruction mention in order, then by reachable distance.
 
@@ -76,6 +111,7 @@ def query_anchors(self, instruction, *, goals=None, distances=None, current=None
     encountered=encountered_mentions(mentions,self,current,history)
     groups=getattr(self,"data",{}).get("semantic",{}).get("region_groups",{})
     self.coarse_object_hints={}
+    dynamic_coarse=[]
     regions=set(); nodes=set(); ordered=[]; pending=set(); audit=[]
     alternate_rows=[]; preferred_rows=[]
     def cost(n):
@@ -124,6 +160,16 @@ def query_anchors(self, instruction, *, goals=None, distances=None, current=None
                           "meaning":"coarse travel waypoint toward object; not an object approach or arrival",**semantic_hint(obj)}
                     if hint not in self.coarse_object_hints.setdefault(proxy,[]):
                         self.coarse_object_hints[proxy].append(hint)
+                # Keep the historical representative. A closer high-level
+                # landing is merely another coarse candidate, never an arrival
+                # fact or a change to the frozen graph.
+                alternate=nearer_coarse_approach(self,obj,targets,goals,distances,current)
+                if alternate is not None and alternate not in active and index not in encountered:
+                    dynamic_coarse.append((index,cost(alternate),alternate))
+                    hint={"object":obj["name"],"region":self.regions.get(obj.get("region"),{}).get("label","unknown"),
+                          "meaning":"coarse travel waypoint toward object; not an object approach or arrival",**semantic_hint(obj)}
+                    if hint not in self.coarse_object_hints.setdefault(alternate,[]):
+                        self.coarse_object_hints[alternate].append(hint)
             else:
                 for t in targets: add(t["node"],cost(t["node"]),obj.get("region"),is_object=True)
         ranked=sorted(per_node,key=lambda n:(per_node[n],cost(n),n))
@@ -166,10 +212,15 @@ def query_anchors(self, instruction, *, goals=None, distances=None, current=None
     self.late_mention_nodes=next((row["ranked_nodes"] for row in reversed(audit) if row["ranked_nodes"]),[]) if len(audit)>1 else []
     self.region_hint_preferred=list(dict.fromkeys(row[-1] for row in sorted(preferred_rows)))
     self.region_hint_alternatives=list(dict.fromkeys(row[-1] for row in sorted(alternate_rows)))
+    # Separate from original retrieval priority and resolution. Navigation may
+    # append one extra checked candidate, without displacing rule/Blink actions.
+    self.dynamic_coarse_candidates=list(dict.fromkeys(row[2] for row in sorted(dynamic_coarse)))
     self.target_retrieval={"mentions":audit,"ordered_candidate_nodes":self.objective_node_priority,
                            "later_mention_alternatives":self.late_mention_nodes,
                            "region_hint_preferred":self.region_hint_preferred,
-                           "region_hint_alternatives":self.region_hint_alternatives}
+                           "region_hint_alternatives":self.region_hint_alternatives,
+                           **({"dynamic_coarse_candidates":self.dynamic_coarse_candidates}
+                              if self.dynamic_coarse_candidates else {})}
     return regions,nodes
 
 

@@ -24,7 +24,7 @@ from .map import horizontal, nearest, project_on_path, route_evidence
 from .retrieval import decision_input
 from . import map_only_policy, map_only_retrieval
 from .candidate_ranker import select_candidates
-from .candidate_supplement import propose, PROTOCOL as SUPPLEMENT_PROTOCOL
+from .candidate_supplement import propose, ACTION_LABELS, PROTOCOL as SUPPLEMENT_PROTOCOL
 from .live_semantics import LiveSemantic
 from .annotation import approach_clear
 from .task_query import region_matches, matches_target, target_approaches
@@ -829,6 +829,25 @@ class Planner:
                     "base_action_count":len(options),"base_action_ids":[o["id"] for o in options],
                     "base_goals":[o["goal"] for o in options],"supplement_goals":[],
                     "seconds":perf_counter()-started,"error":f"{type(error).__name__}: {error}"}
+        if self.policy == "map_only":
+            # The alternative is already an existing high-level proposal.
+            # Never displace a rule or Blink option or renumber any action.
+            # Reuse the same cap as the additive candidate supplement.
+            offered={row["goal"] for row in options}
+            for node in getattr(self,"dynamic_coarse_candidates",[]):
+                if node in offered:
+                    break  # best available alternative is already shown
+                if (len(options)>=len(ACTION_LABELS) or node not in proposals
+                        or node in previous_options or node in supplement_previous_options):
+                    continue
+                row=proposals[node]
+                if any(o["kind"] in {"known","local"} and
+                       dist(o["path"][-1],row["path"][-1])<.31 for o in options):
+                    continue
+                added=materialize(row)
+                added["id"]=ACTION_LABELS[len(options)]
+                options.append(added)
+                break
         return current, options, level
 
     def block(self,selected,point):

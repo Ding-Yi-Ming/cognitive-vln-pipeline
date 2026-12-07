@@ -206,6 +206,91 @@ class MapOnlyTests(unittest.TestCase):
         self.assertEqual(planner.region_hint_preferred,[])
         self.assertEqual(planner.target_retrieval["mentions"][0]["ranked_distance_m"],[1.,2.,3.,4.])
 
+    def test_dynamic_coarse_approach_keeps_fixed_representative(self):
+        def target(n, **overrides):
+            return {"node":n,"kind":"near_landmark","approach_quality":"near",
+                    "approach_range_m":.5,"status":"observation_supported_landing",
+                    "visibility_method":"registered_observation","evidence_ref":"frame:front",
+                    **overrides}
+        obj={"name":"bed","category":"bed","region":"room","status":"confirmed",
+             "navigation_role":"global_landmark","anchor":"fixed",
+             "decision_anchor":"fixed","coarse_anchor":"fixed",
+             "targets":[target("fixed"),target("west"),target("east"),
+                        target("unverified",evidence_ref=None),target("unsafe"),target("local")]}
+        planner=SimpleNamespace(entities={"bed":obj},regions={"room":{"category":"bedroom","label":"bedroom","anchors":[]}},
+            nodes={n:{"regions":["room"],"navigation_attributes":{"can_stop":n!="unsafe"}}
+                   for n in ("start","fixed","west","east","unverified","unsafe","local")},
+            high={"fixed","west","east","unverified","unsafe"},layered_landmarks=True,
+            decision_targets={"fixed":[("bed","near_landmark")]},local_object_activation_m=2.3)
+        before=copy.deepcopy(obj)
+        def query(costs):
+            goals={n:(v,"start",{}) for n,v in costs.items()}
+            return query_anchors(planner,"Walk to the bed.",goals=goals,distances=costs,current="start")[1]
+        costs={"fixed":10.,"west":4.,"east":6.,"unverified":3.,"unsafe":3.,"local":3.}
+        self.assertEqual(query(costs),{"fixed"})
+        self.assertEqual(planner.objective_node_priority,["fixed"])
+        self.assertEqual(planner.dynamic_coarse_candidates,["west"])
+        self.assertIn("west",planner.coarse_object_hints)
+        self.assertEqual(planner.decision_targets,{"fixed":[("bed","near_landmark")]})
+        self.assertIn("not an object approach or arrival",planner.coarse_object_hints["west"][0]["meaning"])
+        self.assertEqual(query({**costs,"east":3.5}),{"fixed"})
+        self.assertEqual(planner.dynamic_coarse_candidates,["east"])
+        self.assertEqual(query({k:v for k,v in costs.items() if k!="west"}),{"fixed"})
+        self.assertEqual(planner.dynamic_coarse_candidates,["east"])
+        self.assertEqual(query({k:v for k,v in costs.items() if k!="fixed"}),set())
+        self.assertEqual(planner.dynamic_coarse_candidates,["west"])
+        # Local retrieval, not the coarse heuristic, takes over on approach.
+        planner.decision_targets["east"]=[("bed","near_landmark")]
+        self.assertEqual(query({**costs,"east":1.}),{"fixed","east"})
+        self.assertFalse(planner.coarse_object_hints)
+        self.assertEqual(planner.dynamic_coarse_candidates,[])
+        self.assertEqual(obj,before)
+
+    def test_dynamic_coarse_compares_walked_route_not_straight_line(self):
+        from cognitive_vln.v2.geometry import graph_distances
+        from cognitive_vln.v3.map_only_policy import nearer_coarse_approach
+        positions={"start":[0.,0.,0.],"near_across_wall":[1.,0.,0.],
+                   "detour":[0.,0.,4.],"open_side":[4.,0.,0.],"fixed":[6.,0.,0.]}
+        nodes={n:{"position":pos,"adjacent":[]} for n,pos in positions.items()}
+        edges={}
+        for a,b,d in (("start","detour",4.),("detour","near_across_wall",5.),
+                      ("start","open_side",4.),("start","fixed",6.)):
+            for x,y in ((a,b),(b,a)):
+                e=x+">"+y
+                edges[e]={"from":x,"to":y,"length_m":d}
+                nodes[x]["adjacent"].append(e)
+        obj={"category":"bed","status":"confirmed","navigation_role":"global_landmark",
+             "decision_anchor":"fixed"}
+        targets=[{"node":n,"kind":"near_landmark","approach_quality":"near",
+                  "approach_range_m":.5,"status":"observation_supported_landing",
+                  "visibility_method":"registered_observation","evidence_ref":"frame:front"}
+                 for n in ("near_across_wall","open_side","fixed")]
+        planner=SimpleNamespace(high={"fixed","near_across_wall","open_side"},
+                                nodes=nodes,local_object_activation_m=2.3)
+        distances,parents=graph_distances(nodes,edges,"start")
+        goals={n:(d,"start",parents) for n,d in distances.items() if d>.6}
+        self.assertEqual(distances["near_across_wall"],9.)
+        self.assertEqual(distances["open_side"],4.)
+        self.assertEqual(nearer_coarse_approach(planner,obj,targets,goals,distances,"start"),"open_side")
+        # A now-blocked shortcut must not remain available in the next decision.
+        distances,parents=graph_distances(nodes,edges,"start",{"start>open_side"})
+        goals={n:(d,"start",parents) for n,d in distances.items() if d>.6}
+        self.assertIsNone(nearer_coarse_approach(planner,obj,targets,goals,distances,"start"))
+
+    def test_dynamic_coarse_rejects_untrusted_or_non_global_objects(self):
+        from cognitive_vln.v3.map_only_policy import nearer_coarse_approach
+        target={"node":"alt","kind":"near_landmark","approach_quality":"near",
+                "approach_range_m":.5,"status":"observation_supported_landing",
+                "visibility_method":"registered_observation","evidence_ref":"frame:front"}
+        planner=SimpleNamespace(high={"fixed","alt"},nodes={"alt":{}},local_object_activation_m=2.3)
+        obj={"category":"bed","status":"unconfirmed_detection","navigation_role":"global_landmark",
+             "decision_anchor":"fixed"}
+        goals={"fixed":(8.,None,{}),"alt":(4.,None,{})}
+        distances={"fixed":8.,"alt":4.}
+        self.assertIsNone(nearer_coarse_approach(planner,obj,[target],goals,distances,None))
+        self.assertIsNone(nearer_coarse_approach(planner,{**obj,"status":"confirmed","navigation_role":"local_object"},
+                                               [target],goals,distances,None))
+
     def test_region_hint_both_sides_in_executable_candidate_groups(self):
         from cognitive_vln.v2.geometry import graph_distances
         data=minimal_map();nodes=data["geometry"]["nodes"];edges=data["geometry"]["edges"]
