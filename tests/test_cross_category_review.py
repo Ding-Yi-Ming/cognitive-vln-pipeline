@@ -366,6 +366,117 @@ class CrossCategoryTests(unittest.TestCase):
         _,merges=geometry_identity_merges(rows,result,pairs,set(result),set())
         self.assertFalse(merges)
 
+    def test_conflicting_clock_mirror_both_get_initial_gpt_review(self):
+        """Replay real overlap 319/407 vs 319/781 and the directional Qwen verdict.
+
+        The Qwen-only clock used to bypass GPT, while the corrected mirror could
+        be withheld. Both are now independently reviewed in the original batch.
+        """
+        from test_landmark_mapping import verdict
+        pts=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(50) for y in range(40)])
+        poly=[[.1,.1],[.8,.1],[.8,.8],[.1,.8]]
+        rows={"clock":make("clock","sunburst clock",pts[:407],poly,"clock:front"),
+              "mirror":make("mirror","painting",np.vstack([pts[:319],pts[407:869]]),
+                            poly,"mirror:front")}
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp);photo=root/"photo.jpg";Image.new("RGB",(128,128),"white").save(photo)
+            cfg={"instance_labeling":{"strategy":"landmark","require_gpt_core_review":False,
+                                     "landmark_gpt_review":True,"batch_size":4}}
+            path=freeze_instances(rows,lambda _:photo,root,cfg,identity={},metadata={})
+            class Local:
+                def __init__(self,*a,**kw):self.meta={}
+                def __enter__(self):return self
+                def __exit__(self,*a):pass
+                def call(self,req):
+                    if req["prompt"].startswith(VALIDATION_PROMPT):
+                        ctx=json.loads(req["prompt"][len(VALIDATION_PROMPT)+1:])
+                        result={eid:checks(category=eid=="clock",mask=eid=="clock",
+                                           instance=eid=="clock") for eid in ctx}
+                    else:
+                        ctx=json.loads(req["prompt"][len(PROMPT)+1:])
+                        result={pid:{"relation":"distinct","target_category_correct":True,
+                            "reference_category_correct":False,
+                            "evidence":"sunburst wall decor vs large canvas painting"} for pid in ctx}
+                    return {"text":json.dumps(result)}
+            class Teacher:
+                seen=[]
+                def __init__(self,*a,**kw):self.calls=0;self.cache_hits=0
+                def json_request(self,prompt,ctx,images):
+                    self.calls+=1
+                    self.seen.append(ctx["phase"])
+                    assert ctx["phase"]=="landmark_final_review"
+                    assert set(ctx["entities"])=={"clock","mirror"}
+                    return {"objects":{eid:{**verdict(info["primary_refs"],"mirror"),
+                        "remove_refs":{}} for eid,info in ctx["entities"].items()}}
+                def accept_review(self,*a):pass
+                def reject_review(self,*a):pass
+            audit=annotate_landmarks(path,root/"review",cfg,worker_factory=Local,teacher_factory=Teacher)
+            pair=next(iter(audit["cross_category_review"]["pairs"].values()))
+            self.assertEqual((pair["shared_voxels"],pair["target_voxels"],pair["reference_voxels"]),
+                             (319,407,781))
+            self.assertEqual(set(audit["gpt_required_ids"]),{"clock","mirror"})
+            self.assertIn("cross_category_label_conflict",audit["gpt_required_reasons"]["clock"])
+            self.assertEqual(audit["gpt_calls"],1)
+            self.assertEqual(Teacher.seen,["landmark_final_review"])
+            self.assertEqual(audit["post_gpt_identity_review"]["gpt_calls"],0)
+            self.assertFalse(audit["post_gpt_identity_review"]["held_unresolved"])
+            # Imperfect overlap and a distinct verdict prohibit automatic merge.
+            # Both corrected categories are safe; do not sacrifice correct recall.
+            exported=apply_labels(load_frozen(path),audit)
+            self.assertEqual(set(exported),{"clock","mirror"})
+            self.assertEqual({a["category"] for a in audit["objects"].values()},{"mirror"})
+
+    def test_gpt_confirmed_cushion_is_not_removed_as_chair_duplicate(self):
+        """Replay 1518/1529 vs 1518/2721: high overlap is not physical identity."""
+        from test_landmark_mapping import verdict
+        pts=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(80) for y in range(55)])
+        poly=[[.1,.1],[.8,.1],[.8,.8],[.1,.8]]
+        rows={"cushion":make("cushion","cushion",pts[:1529],poly,"chair:front"),
+              "chair":make("chair","chair",np.vstack([pts[:1518],pts[1529:2732]]),
+                           poly,"chair:front")}
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp);photo=root/"photo.jpg";Image.new("RGB",(128,128),"white").save(photo)
+            cfg={"instance_labeling":{"strategy":"landmark","require_gpt_core_review":False,
+                                     "landmark_gpt_review":True,"batch_size":4}}
+            path=freeze_instances(rows,lambda _:photo,root,cfg,identity={},metadata={})
+            class Local:
+                def __init__(self,*a,**kw):self.meta={}
+                def __enter__(self):return self
+                def __exit__(self,*a):pass
+                def call(self,req):
+                    if req["prompt"].startswith(VALIDATION_PROMPT):
+                        ctx=json.loads(req["prompt"][len(VALIDATION_PROMPT)+1:])
+                        result={eid:checks() for eid in ctx}
+                    else:
+                        ctx=json.loads(req["prompt"][len(PROMPT)+1:])
+                        result={pid:{"relation":"component","target_category_correct":True,
+                            "reference_category_correct":True,
+                            "evidence":"blue cushion resting on the grey chaise lounge"} for pid in ctx}
+                    return {"text":json.dumps(result)}
+            class Teacher:
+                seen=[]
+                def __init__(self,*a,**kw):self.calls=0;self.cache_hits=0
+                def json_request(self,prompt,ctx,images):
+                    self.calls+=1
+                    self.seen.append(ctx["phase"])
+                    assert set(ctx["entities"])=={"cushion"}
+                    info=ctx["entities"]["cushion"]
+                    return {"objects":{"cushion":{**verdict(info["primary_refs"],"pillow"),
+                        "remove_refs":{}}}}
+                def accept_review(self,*a):pass
+                def reject_review(self,*a):pass
+            audit=annotate_landmarks(path,root/"review",cfg,worker_factory=Local,teacher_factory=Teacher)
+            pair=next(iter(audit["cross_category_review"]["pairs"].values()))
+            self.assertEqual((pair["shared_voxels"],pair["target_voxels"],pair["reference_voxels"]),
+                             (1518,1529,2721))
+            self.assertEqual(audit["gpt_required_ids"],["cushion"])
+            self.assertEqual(Teacher.seen,["landmark_final_review"])
+            self.assertFalse(audit["post_gpt_identity_review"]["held_unresolved"])
+            self.assertFalse(audit["post_gpt_identity_review"]["suppressed_duplicates"])
+            self.assertEqual(set(apply_labels(load_frozen(path),audit)),{"chair","cushion"})
+            self.assertEqual(audit["objects"]["cushion"]["category"],"pillow")
+            self.assertEqual(audit["gpt_calls"],1)
+
     def test_final_identity_rechecks_asymmetric_same_label_even_if_initial_pair_absent(self):
         from cognitive_vln.v3.cross_category_review import final_identity_candidates
         pts=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(24) for y in range(24)])

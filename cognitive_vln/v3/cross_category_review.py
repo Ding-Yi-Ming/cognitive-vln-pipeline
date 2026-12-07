@@ -250,7 +250,30 @@ def apply_pair_verdicts(local,review):
     return effective,suppressed
 
 
-GEOMETRY_IDENTITY_PROTOCOL = "measured_identity_merge_v2"
+def unresolved_category_conflicts(review, pending, suppressed):
+    """Route both sides of a contradictory label pair in the first GPT review.
+
+    A positive standalone Qwen verdict is not immunity: the pair review may
+    explicitly contradict one label while the other label is also unreliable
+    (e.g. different names for one physical item). Do not reopen already resolved
+    components or duplicates, or route a distinct pair whose labels both fit.
+    """
+    pending = set(pending)
+    by_id = defaultdict(list)
+    for pid, pair in review["pairs"].items():
+        target, ref = pair["target"], pair["reference"]
+        if (pair.get("same_category") or target not in pending or ref not in pending
+                or target in suppressed or ref in suppressed):
+            continue
+        v = review["verdicts"].get(pid, {})
+        if (v.get("target_category_correct") is False
+                or v.get("reference_category_correct") is False):
+            by_id[target].append(pid)
+            by_id[ref].append(pid)
+    return dict(by_id)
+
+
+GEOMETRY_IDENTITY_PROTOCOL = "measured_identity_merge_v3_distinct_veto"
 AUTO_DUPLICATE_CONTAINMENT = .995
 AUTO_DUPLICATE_REFERENCE_FRACTION = .25
 
@@ -273,8 +296,9 @@ def distinct_endpoints(review, *, verified=False):
         c = review["coverage"].get(pid,{})
         if v.get("relation") != "distinct":
             continue
-        # Any explicit distinct verdict vetoes an auto-merge. Only a fully
-        # supported verdict can also waive the unresolved identity gate.
+        # Any explicit distinct verdict vetoes both automatic merging and
+        # withholding an independently confirmed ID. Full coverage is useful
+        # only for auditing the strength of the identity evidence.
         if verified and not (c.get("complete_target_evidence") and c.get("paired_high_resolution")
                              and v.get("target_category_correct") is True
                              and v.get("reference_category_correct") is True):

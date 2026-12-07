@@ -97,12 +97,18 @@ wrong_position, wrong_extent, weak_evidence, possible_missing. Use issues for
 suspected problems; never perform a merge/split or modify geometry yourself.
 A suspected missing landmark must not be returned as an invented ID.
 identity_conflicts contains read-only reference candidates with indexed images.
-Compare physical identities; do not cite or modify reference-only views."""
+Compare physical identities; do not cite or modify reference-only views.
+Use the reference images to distinguish neighboring objects from different
+outlines of the same physical object. Name the real marked object accurately
+even if another candidate may represent it; if that identity is clear, do
+not flag duplicate solely because the other outline overlaps. The measured
+geometry stage handles confirmed duplicate IDs. Never confuse a separate
+loose object with the furniture supporting it."""
 
 VALIDATION_PROTOCOL = "fixed_category_visual_validation_v2_reason_schema"
 VALIDATION_REASON_MAX_CHARS = 96
 VALIDATION_INPUT_PROTOCOL = "compact_per_instance_visual_extent_v4_projected_context"
-GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v4_no_single_view_gate_geometry_merge_before_gpt"
+GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v5_no_single_view_gate_bidirectional_category_conflicts"
 VALIDATION_PROMPT = """Validate each candidate ID separately, not the whole photograph.
 Even when several IDs share a source image or category, inspect only that ID's red outline.
 Input: proposed_category is fixed; position_m is measured XYZ for comparing nearby IDs.
@@ -773,7 +779,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     from ..v2.teacher_mapping import MappingTeacher
     from .cross_category_review import (find_conflicts, review_pairs, apply_pair_verdicts,
         final_identity_candidates, geometry_identity_merges, distinct_endpoints, hold_unresolved_identity,
-        GEOMETRY_IDENTITY_PROTOCOL, PROTOCOL as CONFLICT_PROTOCOL)
+        unresolved_category_conflicts, GEOMETRY_IDENTITY_PROTOCOL, PROTOCOL as CONFLICT_PROTOCOL)
     path,output=Path(path).resolve(),Path(output)
     output.mkdir(parents=True,exist_ok=True)
     cache=output/"landmark-audit-cache";cache.mkdir(exist_ok=True)
@@ -827,6 +833,13 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
         risk={**frozen["evidence"][eid].get("survey_views",{}),**frozen["evidence"][eid].get("view_images",{})}
         risk_refs[eid]=[ref for ref,r in risk.items() if r.get("surface_risk",{}).get("unique_fraction",0)>.5] if len(rows[eid]["attributes"])>1 else []
         if risk_refs[eid] and eid not in suppressed: reasons[eid].append("dominant_unsupported_surface")
+    # A directional pair review can flag the reference label as wrong. Review
+    # both unresolved conflicting labels in the EXISTING GPT batch rather than
+    # allowing an earlier positive Qwen verdict to bypass correction.
+    category_conflicts=unresolved_category_conflicts(conflict_review,pending,suppressed)
+    for eid in category_conflicts:
+        reasons[eid].append("cross_category_label_conflict")
+    audit["gpt_category_conflict_pairs"]=category_conflicts
     # Near-identical measured fragments do not need a second semantic ID.
     # Reuse only a carrier that already passed local validation and routing.
     pre_pairs=find_conflicts(frozen,proposals,validation_pending,post_label=True)
@@ -972,7 +985,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     final_suppressed={eid:m["reference"] for eid,m in post_merges.items()}
     suppressed.update(final_suppressed)
     audit["cross_category_review"]["suppressed_duplicates"].update(final_suppressed)
-    held=hold_unresolved_identity(result,final_pairs,set(external),distinct_endpoints(conflict_review,verified=True),
+    held=hold_unresolved_identity(result,final_pairs,set(external),distinct,
                                   protected=set(suppressed.values()))
     final_review={"protocol":GEOMETRY_IDENTITY_PROTOCOL,"pairs":final_pairs,
                   "suppressed_duplicates":final_suppressed,"held_unresolved":held,
