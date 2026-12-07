@@ -8,12 +8,15 @@ import numpy as np
 
 from cognitive_vln.v2.coverage import assert_connected_graph
 from cognitive_vln.v2.geometry import Floor
+from cognitive_vln.v2.landmark_tiers import CORE_OBJECTS
+from cognitive_vln.v2.object_vocabulary import BASE_OBJECTS, known_object_category
 from cognitive_vln.v2.semantic import decision_graph, refresh_dimensions
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
 from cognitive_vln.v3.approach_refine import refine_object_approaches, navigation_attachment_candidates
 from cognitive_vln.v3.entity_proximity import prefer_closer_verified_bindings
 from cognitive_vln.v3.ordered_retrieval import instruction_mentions
 from cognitive_vln.v3.map_only_policy import query_anchors
+from cognitive_vln.v3.navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
 
 
 class Observer:
@@ -84,6 +87,89 @@ class DetailObserver:
 
 
 class SharedLandmarkApproaches(unittest.TestCase):
+    def test_expanded_policy_uses_exact_vocabulary_and_preserves_independent_landmarks(self):
+        self.assertLessEqual(set(DETAIL_CARRIERS) | CARRIER_CATEGORIES, set(BASE_OBJECTS))
+        self.assertEqual(set(DETAIL_CARRIERS) & set(CORE_OBJECTS),
+                         {"picture", "plant", "television", "lamp", "sculpture",
+                          "vase", "flower", "sink", "stove"})
+        self.assertTrue(all(child not in carriers for child, carriers in DETAIL_CARRIERS.items()))
+        self.assertTrue(all(known_object_category(c, strip_modifiers=False) == c
+                            for c in set(DETAIL_CARRIERS) | CARRIER_CATEGORIES))
+        for independent in ("chair", "bed", "sofa", "table", "cabinet", "mirror", "sign",
+                            "toilet", "shower", "refrigerator", "fire extinguisher", "runner carpet"):
+            self.assertNotIn(independent, DETAIL_CARRIERS)
+
+    def test_expanded_semantic_pairs_require_real_geometry(self):
+        positives = (
+            ("vase", "dining table"), ("table lamp", "nightstand"), ("lamp", "table"),
+            ("television", "cabinet"), ("picture frame", "side table"), ("flower", "vase"),
+            ("keyboard", "desk"), ("book", "bookshelf"), ("cup", "counter"),
+            ("pot", "stove"), ("microwave", "counter"), ("faucet", "sink"),
+            ("soap dispenser", "vanity"), ("shower head", "shower"), ("towel", "towel rack"),
+            ("clothing", "wardrobe"), ("blanket", "bunk bed"), ("ball", "pool table"),
+        )
+        negatives = (("vase", "chair"), ("picture", "sofa"), ("lamp", "bed"),
+                     ("stove", "vanity"), ("chair", "table"), ("mirror", "sink"),
+                     ("table", "coffee table"), ("sign", "cabinet"),
+                     ("refrigerator", "counter"), ("rug", "bed"), ("toilet", "sink"))
+        for child_category, parent_category in positives + negatives:
+            with self.subTest(child=child_category, parent=parent_category):
+                data, floor, parent, child = attachment_fixture()
+                parent["category"] = parent_category
+                child["category"] = child_category
+                entities, regions = data["semantic"]["entities"], data["semantic"]["regions"]
+                links = navigation_attachment_candidates(entities, regions)
+                self.assertEqual("b" in links, (child_category, parent_category) in positives)
+                if "b" in links:
+                    self.assertEqual(links["b"]["parent_entity"], "a")
+                # Same category pair but spatially unrelated objects must never bind.
+                child["detections"][0]["values"][GRAPH_FIELD] = encode_surface(
+                    [[10.001+i*.025, .801, .151] for i in range(40)], GRAPH_VOXEL_M)
+                self.assertEqual(navigation_attachment_candidates(entities, regions), {})
+
+    def test_core_detail_shares_node_without_losing_core_semantics(self):
+        data, floor, parent, child = attachment_fixture()
+        parent.update(category="table", name="table")
+        child.update(category="vase", name="vase", aliases=[])
+        refine_object_approaches(data, [floor], DetailObserver(floor))
+        shared = parent["anchor"]
+        self.assertEqual(shared, child["anchor"])
+        nodes, edges, entities = data["geometry"]["nodes"], data["geometry"]["edges"], data["semantic"]["entities"]
+        refresh_dimensions(nodes, edges, entities)
+        high = decision_graph(nodes, edges, entities, core_landmarks=True,
+                              region_anchors={"r": ["g00000"]})
+        self.assertEqual(parent["decision_anchor"], shared)
+        self.assertEqual(child["decision_anchor"], shared)
+        self.assertEqual(child["navigation_role"], "global_landmark")
+        self.assertEqual(instruction_mentions("Wait by the vase.", entities)[0]["objects"], ["b"])
+        assert_connected_graph(nodes, edges, high)
+
+    def test_multilevel_carriers_are_processed_before_dependents(self):
+        data, floor, root, middle = attachment_fixture()
+        leaf = deepcopy(middle)
+        # Disjoint height layers: pot is measurably supported by the stove
+        # but not the counter itself, so each relation is uniquely justified.
+        for obj, kind, height, nx, nz in (
+                (root, "counter", .751, 12, 10),
+                (middle, "stove", .801, 8, 8),
+                (leaf, "pot", .851, 5, 5)):
+            obj.update(category=kind, name=kind, aliases=[])
+            obj["detections"][0]["values"][GRAPH_FIELD] = encode_surface(
+                [[2.451+i*.025, height, .151+j*.025] for i in range(nx) for j in range(nz)], GRAPH_VOXEL_M)
+        data["semantic"]["entities"] = {"z": root, "y": middle, "a": leaf}
+        links = navigation_attachment_candidates(data["semantic"]["entities"], data["semantic"]["regions"])
+        self.assertEqual({e: row["parent_entity"] for e, row in links.items()}, {"a": "y", "y": "z"})
+        refine_object_approaches(data, [floor], Observer(floor.xyz((16, 1)), True))
+        self.assertEqual(root["anchor"], middle["anchor"])
+        self.assertEqual(root["anchor"], leaf["anchor"])
+        self.assertEqual(middle["navigation_attachment"]["parent_entity"], "z")
+        self.assertEqual(leaf["navigation_attachment"]["parent_entity"], "y")
+        self.assertEqual(len(data["geometry"]["nodes"]), 3)
+        prefer_closer_verified_bindings(data["geometry"]["nodes"], data["geometry"]["edges"],
+                                       data["semantic"]["entities"], set())
+        self.assertEqual(root["anchor"], leaf["anchor"])
+        self.assertIn("navigation_attachment", leaf)
+
     def test_share_primary_and_retain_child_identity(self):
         data, floor, parent, child = attachment_fixture()
         before = deepcopy(child)

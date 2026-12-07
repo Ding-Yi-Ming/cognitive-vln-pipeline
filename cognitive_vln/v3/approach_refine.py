@@ -9,22 +9,16 @@ from ..v2.navigation import line_checked
 from ..v2.coverage import pose_floor
 from .annotation import approach_fact
 from .evidence_trust import object_trust
+from .navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
 from ..v2.object_vocabulary import known_object_category
 from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface, voxel_centers
 
 NEAR_M = 1.10
-PROTOCOL = "geometry_first_multiview_landing_v5_shared_detail"
-ATTACHMENT_PROTOCOL = "measured_furniture_detail_shared_landing_v1"
+PROTOCOL = "geometry_first_multiview_landing_v6_shared_detail"
+ATTACHMENT_PROTOCOL = "measured_semantic_carrier_shared_landing_v2"
 ATTACHMENT_CONTAINMENT = .80
 ATTACHMENT_SUPPORT = .25
 ATTACHMENT_SUPPORT_GAP_CELLS = 3  # 7.5 cm in the measured 2.5 cm grid
-# Only unambiguous low-value furniture details, not all small objects.
-# A vase, sign, lamp or second chair must keep its own navigation identity.
-DETAIL_CARRIERS = {
-    "pillow": {"bed", "sofa", "chair", "armchair", "bench"},
-    "cushion": {"bed", "sofa", "chair", "armchair", "bench"},
-    "blanket": {"bed", "sofa", "chair", "armchair", "bench"},
-}
 TRUSTED_DETAIL = {"verified", "reliable"}
 
 
@@ -60,11 +54,10 @@ def navigation_attachment_candidates(entities, regions):
     Use surviving RGB-D surface cells, not merely AABB or center proximity.
     The detail remains an independent labeled entity and keeps its own XYZ.
     """
-    children, carriers = {}, {}
+    children, carriers = {}, defaultdict(list)
     for eid, obj in entities.items():
         category = known_object_category(obj.get("category", ""), strip_modifiers=False)
-        if (category not in DETAIL_CARRIERS and
-                not any(category in cs for cs in DETAIL_CARRIERS.values())):
+        if category not in DETAIL_CARRIERS and category not in CARRIER_CATEGORIES:
             continue
         if (object_trust(obj) not in TRUSTED_DETAIL or obj.get("position") is None
                 or obj.get("region") not in regions or obj.get("threshold")):
@@ -75,13 +68,18 @@ def navigation_attachment_candidates(entities, regions):
         surface = set().union(*(decode_surface(v.get(GRAPH_FIELD) or "") for v in values))
         if len(surface) < 12:
             continue
-        (children if category in DETAIL_CARRIERS else carriers)[eid] = (category, obj["region"], surface)
+        if category in DETAIL_CARRIERS:
+            children[eid] = (category, obj["region"], surface)
+        if category in CARRIER_CATEGORIES:
+            carriers[obj["region"], category].append((eid, surface))
     out, columns = {}, {}
     for eid, (category, region, surface) in children.items():
         choices = []
-        for parent, (carrier_category, carrier_region, carrier_surface) in carriers.items():
-            if (carrier_category not in DETAIL_CARRIERS[category] or carrier_region != region
-                    or len(carrier_surface) <= len(surface)):
+        possible = (row for c in DETAIL_CARRIERS[category] for row in carriers.get((region, c), ()))
+        for parent, carrier_surface in possible:
+            # Strictly increasing measured surface count prevents cycles even
+            # when a carrier is itself supported by another instance.
+            if parent == eid or len(carrier_surface) <= len(surface):
                 continue
             shared = len(surface & carrier_surface)
             relation = {"parent_entity": parent, "shared_voxels": shared,
@@ -102,6 +100,21 @@ def navigation_attachment_candidates(entities, regions):
         if len(choices) == 1:
             out[eid] = choices[0]
     return out
+
+
+def _attachment_order(entities, attachments):
+    """Process root carriers first, then supported objects in dependency order."""
+    depths = {}
+    for eid in entities:
+        chain, cursor = [], eid
+        while cursor in attachments and cursor not in depths:
+            chain.append(cursor)
+            cursor = attachments[cursor]["parent_entity"]
+        depth = depths.setdefault(cursor, 0)
+        for child in reversed(chain):
+            depth += 1
+            depths[child] = depth
+    return sorted(entities.items(), key=lambda item: (depths[item[0]], item[0]))
 
 
 def verified_near_target(target):
@@ -413,9 +426,9 @@ def refine_object_approaches(data, floors, observer):
         obj.pop("navigation_attachment", None)
     attachments = navigation_attachment_candidates(entities, regions)
     shared_links = {}
-    # Refine all possible carriers first, so their verified landing exists
-    # before a detail tries to reuse it. Preserve other entities' order.
-    for eid, obj in sorted(entities.items(), key=lambda item: (item[0] in attachments, item[0])):
+    # Refine carriers before their details, including a tray/vase which itself
+    # shares a larger furniture landing. Preserve independent entities' order.
+    for eid, obj in _attachment_order(entities, attachments):
         if obj.get("position") is None or object_trust(obj) == "rejected":
             continue
         bounds = footprint(obj)
@@ -507,6 +520,7 @@ def refine_object_approaches(data, floors, observer):
     data["source"]["object_approach_protocol"] = PROTOCOL
     data.setdefault("semantic_observation_audit", {})["navigation_attachments"] = {
         "protocol": ATTACHMENT_PROTOCOL, "containment": ATTACHMENT_CONTAINMENT,
+        "eligible_detail_categories": len(DETAIL_CARRIERS), "eligible_carrier_categories": len(CARRIER_CATEGORIES),
         "support_fraction": ATTACHMENT_SUPPORT, "support_gap_m": ATTACHMENT_SUPPORT_GAP_CELLS * GRAPH_VOXEL_M,
         "candidate_count": len(attachments), "shared_count": len(shared_links),
         "retained_independent_count": len(attachments)-len(shared_links),
