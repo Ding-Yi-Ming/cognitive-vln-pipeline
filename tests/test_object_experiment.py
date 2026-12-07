@@ -11,6 +11,7 @@ from cognitive_vln.habitat import camera_points
 from cognitive_vln.pipeline.depth_quality import DepthQuality
 from cognitive_vln.pipeline.mask_graph_fusion import consolidate_mask_graph
 from cognitive_vln.pipeline.world import World
+from cognitive_vln.v2.landmark_tiers import CORE_OBJECTS
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, decode_surface
 from cognitive_vln.sam31_detector import UNLABELED
 from cognitive_vln.v3 import object_experiment as exp
@@ -78,6 +79,22 @@ class ExperimentTests(unittest.TestCase):
         self.assertEqual(counts["invalid_views"],1)
         self.assertEqual(counts["empty_correct"],2)
         self.assertEqual(counts["cases_passed"],15)
+
+    def test_inference_reuse_requires_new_discovery_and_core_sam_policy(self):
+        conf={"mapping":{"detector_vocabulary_tier":"core"}}
+        data={"discovery_audit":{"discovery_protocol":lm.DISCOVERY_PROTOCOL},
+              "inventory":{"a:front":["pillow"],"b:front":[]},
+              "rows":{"a:front":{"classes":[*CORE_OBJECTS,"pillow"]},
+                      "b:front":{"classes":list(CORE_OBJECTS)},
+                      "c:front":{"classes":list(CORE_OBJECTS)}}}
+        exp.verify_inference_discovery_policy(data,conf)
+        data["discovery_audit"]["discovery_protocol"]="vlm_category_inventory_v6_precision_first_render_quality"
+        with self.assertRaisesRegex(ValueError,"discovery prompt policy differs"):
+            exp.verify_inference_discovery_policy(data,conf)
+        data["discovery_audit"]["discovery_protocol"]=lm.DISCOVERY_PROTOCOL
+        data["rows"]["b:front"]["classes"]=[]
+        with self.assertRaisesRegex(ValueError,"SAM prompt classes differ for b:front"):
+            exp.verify_inference_discovery_policy(data,conf)
 
     def test_discovery_only_returns_before_sam(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -244,7 +261,9 @@ class ExperimentTests(unittest.TestCase):
                     return {"control":"release_cuda_cache","allocated_mib":54000,"free_mib":24000}
                 if request["prompt"].startswith(lm.DISCOVERY_PROMPT):
                     events.append("discover")
-                    return {"text":'["vase"]',"input_tokens":10,"output_tokens":3}
+                    # One view deliberately misses a visible core vase.
+                    text = "[]" if Path(request["images"][0]).stem == "f1" else '["vase"]'
+                    return {"text":text,"input_tokens":10,"output_tokens":3}
                 events.append("review")
                 context=json.loads(request["prompt"].splitlines()[-1])
                 return {"text":json.dumps({"objects":{k:{"reason":"Vase visible but coverage unclear.","category_correct":True,"mask_correct":None,"instance_consistent":True,"suspect_refs":[]} for k in context}})}
@@ -258,7 +277,7 @@ class ExperimentTests(unittest.TestCase):
             finally:
                 events.append("sam_close")
         def segment(detector,request,cache,stats):
-            assert request["classes"]==["vase"]
+            assert request["classes"]==list(CORE_OBJECTS)
             assert request["hybrid_auto_policy"]=="never"
             stats["model_calls"]+=1
             m=mask(20,80,30,85,hint="vase")
@@ -287,7 +306,7 @@ class ExperimentTests(unittest.TestCase):
             frames=[]
             for i,x in enumerate([0.,.25,.5]):
                 ref=f"f{i}";rgb=f"{ref}.jpg";dep=f"{ref}.npy"
-                Image.new("RGB",(128,128),(50+i,40,90)).save(capture/rgb)
+                Image.new("RGB",(128,128),(50+i*40,40,90)).save(capture/rgb)
                 np.save(capture/dep,np.full((128,128),2.))
                 c=camera(x)
                 frames.append({"id":ref,"episode_id":"1","pose":{"position":c["position"],"rotation_xyzw":c["rotation_xyzw"]},
@@ -320,7 +339,11 @@ class ExperimentTests(unittest.TestCase):
             idx=read_json(out/"shared/mask-index.json")
             report=evaluate(out,{"objects":{"v":{"category":"vase"}},"masks":{k:"v" for k in idx},
                                 "view_objects":{v["ref"]:["v"] for v in idx.values()}})
-            self.assertEqual(report["inventory_recall"],1.)
+            self.assertAlmostEqual(report["inventory_recall"],2/3)
+            inferred=read_json(out/"shared/inference.json")
+            self.assertEqual(inferred["inventory"]["f1:front"],[])
+            self.assertEqual(inferred["rows"]["f1:front"]["classes"],list(CORE_OBJECTS))
+            self.assertNotIn("discovery_category", inferred["rows"]["f1:front"]["response"]["detections"][0])
             self.assertEqual(report["sam_visible_object_recall"],1.)
             # Resume/reuse original vision inference but always complete all reviews.
             with patch("cognitive_vln.worker.ModelWorker",Qwen),\

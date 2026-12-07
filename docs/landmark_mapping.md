@@ -43,28 +43,23 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    or descriptions. Open categories are normalized and deduplicated with the
    existing object vocabulary. The default discovery budget is 128 tokens,
    with one bounded retry for malformed output (up to 256 tokens on truncation). Cache by model identity,
-   image content and prompt. The discovery prompt performs conservative visual
-   admission **per recognizable object**, prioritizing precision over recall.
-   It omits items whose identity is unreliable due to warped geometry, smeared
-   textures, holes, severe blur or other rendering/reconstruction artifacts;
-   a distorted object part is not evidence for a different object category.
-   An unusable image with no reliable object evidence returns `[]`.
-   Bare walls and texture-only furniture close-ups do not justify a guessed
-   category. Only clearly identifiable categories are admitted. A supported
-   ordinary category such as table is valid when the precise subtype is unclear;
-   omit items whose category itself is unclear rather than guessing or using
-   generic placeholders. Recognizable
-   partial contours, occluded or distant objects with clear categories, and small
-   wall fixtures are retained. A poor region cannot veto unrelated recognizable
-   items in the same image. No extra inference, confidence cutoff, fixed
-   size/distance cutoff or new output fields. A valid empty list skips semantic
-   segmentation only, never deletes acquired RGB-D or navigation geometry;
-   failed inventories remain separate in the audit. See the 16-view visual
-   admission regression in [object_e2e_experiment.md](object_e2e_experiment.md).
+   image content and prompt. The discovery prompt provides the shared core
+   navigation vocabulary as a visual checklist and prioritizes recall for it:
+   keep recognizable partially visible, distant or small-in-image core items.
+   Secondary/open categories still require clear visual evidence. The checklist
+   is not an assertion that an object exists: do not infer from room type,
+   reflections, textures or unreadable reconstruction artifacts. Return `[]`
+   if nothing is recognizable. No additional Qwen call, output field or
+   per-view size/distance rule is introduced in discovery.
 3. Keep Qwen resident on CUDA; release only its unused CUDA allocator cache.
-   SAM 3.1 runs text segmentation **only for the categories
-   Qwen discovered in that view**. An empty inventory skips SAM. A failed
-   discovery is logged, not replaced with fixed-category or automatic proposals.
+   SAM 3.1 text segmentation uses **all fixed core prompts and the deduplicated
+   Qwen-discovered additional categories** for every selected mapping view.
+   Empty or individually failed inventories still run core prompts; discovery
+   failure for every selected view halts explicitly. No automatic-mask proposal
+   pass is added. Fixed SAM prompts are hypotheses, not Qwen evidence:
+   corroboration is attached only for categories actually returned by Qwen.
+   Previous discovery-only SAM archives cannot bypass the new policy on resume
+   or explicit reuse; the original RGB-D capture can be reused.
    SAM supplies distinct instances, including multiple chairs; category is a
    hint, not spatial evidence. Record unmatched discovered categories.
 4. RGB-D back-projection and observation quality checks supply measured

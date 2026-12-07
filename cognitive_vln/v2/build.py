@@ -301,7 +301,8 @@ def build(args,cfg):
                             view_classes = prompts_for_view(classes, discovery.get(ref))
                             sampling["landmark_selected_views"] += 1
                             sampling["landmark_text_prompts"] += len(view_classes)
-                            sampling["landmark_empty_inventory_views"] += int(ref in discovery and not view_classes)
+                            sampling["landmark_empty_inventory_views"] += int(ref in discovery and not discovery[ref])
+                            sampling["landmark_core_only_views"] += int(not discovery.get(ref))
                             sampling["landmark_failed_inventory_views"] += int(ref not in discovery)
                             extra = {"hybrid_auto_policy": "never"}
                         image=discovery_paths[ref] if landmark_enabled(cfg) else images.path(frame,view,record)
@@ -312,7 +313,9 @@ def build(args,cfg):
                         active, excluded=sam31_mapping_detections(response,view_classes)
                         if landmark_enabled(cfg):
                             active, unmatched=attach_discovery(active,discovery.get(ref,[]))
-                            append_jsonl(root/"vlm_localization_audit.jsonl",{"view":ref,"unmatched_categories":unmatched})
+                            append_jsonl(root/"vlm_localization_audit.jsonl",{"view":ref,"unmatched_categories":unmatched,
+                                "inventory_valid":ref in discovery,"sam_prompt_count":len(view_classes),
+                                "qwen_discovered_categories":discovery.get(ref,[])})
                         proposal_report.update(raw_proposals=response.get("raw_proposal_count",0),
                             invalid_masks=response.get("invalid_masks",0),
                             low_confidence_excluded=response.get("low_confidence_excluded",0),

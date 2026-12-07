@@ -26,7 +26,7 @@ from ..v2.build import load_depth
 from ..v2.detector_images import DetectorImages
 from ..v2.object_vocabulary import detector_request, sam31_mapping_detections, prompt_vocabulary
 from .semantic_keyframes import pose_signature
-from .landmark_mapping import prepare_discovery, prompts_for_view, attach_discovery, landmark_extent
+from .landmark_mapping import DISCOVERY_PROTOCOL, prepare_discovery, prompts_for_view, attach_discovery, landmark_extent
 from .instance_labeler import freeze_instances, annotate, apply_labels, MODELS, settings
 from .object_experiment_export import export_instances
 
@@ -253,6 +253,17 @@ def prepare(args, output, capture, conf, quality):
     return identity,frame_subset,all_views,cc
 
 
+def verify_inference_discovery_policy(data, conf):
+    """Prevent a pre-change discovery/SAM archive silently bypassing the core pass."""
+    if data["discovery_audit"].get("discovery_protocol") != DISCOVERY_PROTOCOL:
+        raise ValueError("recorded discovery prompt policy differs; rerun discovery and SAM from the same RGB-D capture")
+    base = prompt_vocabulary(conf["mapping"], [], {})
+    inventory = data["inventory"]
+    for ref, row in data["rows"].items():
+        if row["classes"] != prompts_for_view(base, inventory.get(ref)):
+            raise ValueError(f"recorded SAM prompt classes differ for {ref}; rerun SAM")
+
+
 def reuse_recorded_inference(origin, identity, conf):
     """Explicit reuse of captured model outputs; validate original observation bytes."""
     origin=Path(origin).resolve()
@@ -265,6 +276,7 @@ def reuse_recorded_inference(origin, identity, conf):
             raise ValueError(f"recorded inference input mismatch: {key}")
     if set(data["rows"])!=set(identity["refs"]) or set(data["images"])!=set(identity["refs"]):
         raise ValueError("recorded inference has different observation IDs")
+    verify_inference_discovery_policy(data, conf)
     cfg=settings(conf)
     audit=data["discovery_audit"]
     meta=data["sam_meta"]
@@ -297,6 +309,7 @@ def run_inference(output,capture,identity,frames,cc,conf, reuse=None, *, discove
         data=read_json(final)
         if data["identity_sha256"]!=digest(identity):
             raise ValueError("inference belongs to another experiment")
+        verify_inference_discovery_policy(data, conf)
         for ref,path in data["images"].items():
             if not Path(path).is_file() or file_digest(path)!=data["image_sha256"][ref]:
                 raise ValueError(f"missing/changed frozen inference image: {path}")
@@ -329,7 +342,7 @@ def run_inference(output,capture,identity,frames,cc,conf, reuse=None, *, discove
         rows,stats={},Counter()
         base=prompt_vocabulary(conf["mapping"],[],{})
         # A failed inventory is not an empty valid view. Report it separately;
-        # only Qwen-discovered classes are ever sent to SAM.
+        # both still run the fixed core shortlist; only extras require Qwen evidence.
         with open_detector(conf["mapping"],shared/"sam.log",directed_only=True) as detector:
             meta=detector.meta
             for idx,ref in enumerate(identity["refs"],1):

@@ -366,7 +366,8 @@ def main(argv=None):
                             view_classes = prompts_for_view(classes, discovery.get(ref))
                             sampling["landmark_selected_views"] += 1
                             sampling["landmark_text_prompts"] += len(view_classes)
-                            sampling["landmark_empty_inventory_views"] += int(ref in discovery and not view_classes)
+                            sampling["landmark_empty_inventory_views"] += int(ref in discovery and not discovery[ref])
+                            sampling["landmark_core_only_views"] += int(not discovery.get(ref))
                             sampling["landmark_failed_inventory_views"] += int(ref not in discovery)
                             extra = {"hybrid_auto_policy": "never"}
                         request = detector_request(image, detector.meta["weights"], view_classes, imgsz=images.imgsz, **extra)
@@ -385,7 +386,9 @@ def main(argv=None):
                         active, removed = sam31_mapping_detections(raw, view_classes)
                         if landmark_enabled(discovery_cfg):
                             active, unmatched=attach_discovery(active,discovery.get(ref,[]))
-                            append_jsonl(output/"vlm_localization_audit.jsonl",{"view":ref,"unmatched_categories":unmatched})
+                            append_jsonl(output/"vlm_localization_audit.jsonl",{"view":ref,"unmatched_categories":unmatched,
+                                "inventory_valid":ref in discovery,"sam_prompt_count":len(view_classes),
+                                "qwen_discovered_categories":discovery.get(ref,[])})
                         ref = f"{fid}:{view}"
                         image_paths[ref] = image
                         t = perf_counter()

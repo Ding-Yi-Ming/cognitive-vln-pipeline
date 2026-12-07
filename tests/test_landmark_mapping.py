@@ -8,6 +8,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from cognitive_vln.pipeline.object_fusion import landmark_hint_conflict
+from cognitive_vln.v2.landmark_tiers import CORE_OBJECTS
 from cognitive_vln.v3.evidence_trust import object_trust
 from cognitive_vln.v3.instance_labeler import apply_labels, freeze_instances, load_frozen, annotation_settings_sha256
 from cognitive_vln.v3.landmark_mapping import (
@@ -107,8 +108,13 @@ class LandmarkMappingTests(unittest.TestCase):
         with patch("cognitive_vln.v3.landmark_mapping.DISCOVERY_PROMPT", "old prompt"):
             self.assertNotEqual(current, annotation_settings_sha256(cfg))
             self.assertEqual(baseline, annotation_settings_sha256({}))
-        self.assertEqual(DISCOVERY_PROTOCOL, "vlm_category_inventory_v6_precision_first_render_quality")
-        self.assertIn("Precision is more important than recall", DISCOVERY_PROMPT)
+        self.assertEqual(DISCOVERY_PROTOCOL, "vlm_category_inventory_v7_core_recall_directed_sam")
+        self.assertIn("Prioritize recall for important navigation landmarks", DISCOVERY_PROMPT)
+        self.assertIn(", ".join(CORE_OBJECTS), DISCOVERY_PROMPT)
+        self.assertIn("prioritize precision", DISCOVERY_PROMPT)
+        self.assertIn("require actual visual evidence", DISCOVERY_PROMPT)
+        self.assertIn("showerheads/hoses", DISCOVERY_PROMPT)
+        self.assertIn("recessed basin shapes", DISCOVERY_PROMPT)
         self.assertIn("Reject visual evidence corrupted by reconstruction/rendering artifacts", DISCOVERY_PROMPT)
         self.assertIn("distorted\npart of one object as a different object", DISCOVERY_PROMPT)
         self.assertIn("image has reliable visual evidence, return []", DISCOVERY_PROMPT)
@@ -117,8 +123,8 @@ class LandmarkMappingTests(unittest.TestCase):
         self.assertIn("Keep partial objects with recognizable", DISCOVERY_PROMPT)
         self.assertIn("otherwise empty wall still counts", " ".join(DISCOVERY_PROMPT.split()))
         self.assertIn("Do not impose minimum size or distance", DISCOVERY_PROMPT)
-        self.assertIn("Output a category only when the visible", DISCOVERY_PROMPT)
-        self.assertIn("If the object category\nitself is unclear, omit", DISCOVERY_PROMPT)
+        self.assertIn("retain a plausible category when recognizable visual", DISCOVERY_PROMPT)
+        self.assertIn("If there are no recognizable cues, omit it", DISCOVERY_PROMPT)
         self.assertIn('use "table" if a table is clear', DISCOVERY_PROMPT)
         self.assertIn('do not guess or use generic placeholders', DISCOVERY_PROMPT)
         self.assertNotIn("Use a broader ordinary noun", DISCOVERY_PROMPT)
@@ -149,15 +155,33 @@ class LandmarkMappingTests(unittest.TestCase):
             self.assertEqual(set(paths),{f"{ref}:front" for ref in inventories})
             self.assertEqual(found,{f"{ref}:front":cats for ref,cats in inventories.items()})
             for ref,cats in found.items():
-                self.assertEqual(set(prompts_for_view(["bed","sofa"],cats)),set(cats))
+                self.assertEqual(set(prompts_for_view(["bed","sofa"],cats)),set(CORE_OBJECTS)|set(cats))
             audit=json.loads((out/"vlm_discovery.json").read_text())
             self.assertEqual(audit["empty_inventory_views"],2)
             self.assertEqual(audit["failed_views"],0)
             self.assertEqual(audit["valid_views"],6)
             self.assertEqual(prompts_for_view(["bed", "trash can", "table"],
-                found["distorted_bedside_table_clear_bed:front"]), ["bed"])
+                found["distorted_bedside_table_clear_bed:front"]), list(CORE_OBJECTS))
             self.assertEqual(prompts_for_view(["bed", "trash can", "table"],
-                found["unusable_render:front"]), [])
+                found["unusable_render:front"]), list(CORE_OBJECTS))
+
+    def test_core_prompt_union_does_not_invent_qwen_corroboration(self):
+        # User-facing core policy is driven exclusively by the shared training
+        # vocabulary. Secondary categories require actual discovery.
+        prompts = prompts_for_view(["pillow", "towel", "chair"], ["chair", "pillow", "novel fixture"])
+        self.assertEqual(prompts, [*CORE_OBJECTS, "pillow", "novel fixture"])
+        self.assertNotIn("towel", prompts)
+        self.assertEqual(len(prompts), len(set(prompts)))
+        self.assertTrue({"shower", "sink", "chair", "lamp", "toilet"} <= set(prompts))
+        raw = {"detections":[{"proposal_hint":"shower"},
+                              {"proposal_hint":"chair"},{"proposal_hint":"pillow"}]}
+        result, unmatched = attach_discovery(raw, ["chair", "pillow", "novel fixture"])
+        self.assertNotIn("discovery_category", result["detections"][0])
+        self.assertTrue(result["detections"][0]["landmark_proposal"])
+        self.assertEqual(result["detections"][0]["proposal_hint"],"shower")
+        self.assertEqual(result["detections"][1]["discovery_category"],"chair")
+        self.assertEqual(unmatched,["novel fixture"])
+        self.assertNotIn("discovery_category",raw["detections"][1])
 
     def test_discovery_category_only_and_unmatched(self):
         categories = parse_discovery('["chair","chair","table","tv","television","wall"]')
@@ -180,8 +204,8 @@ class LandmarkMappingTests(unittest.TestCase):
         self.assertNotIn("discovery_category", auto)
         self.assertEqual(unmatched, ["table","television"])
         self.assertEqual(len(out["detections"]),3)
-        self.assertEqual(prompts_for_view(["chair","sofa"],categories),["chair","table","television"])
-        self.assertEqual(prompts_for_view(["sofa","chair"],["chair","sofa"]), ["sofa","chair"])
+        self.assertEqual(prompts_for_view(["chair","sofa"],categories),list(CORE_OBJECTS))
+        self.assertEqual(prompts_for_view(["sofa","chair"],["chair","sofa"]), list(CORE_OBJECTS))
         # Two SAM masks of the same category in a single image remain
         # distinct when measured 2D and 3D support separates them.
         a["bounds_xyz"] = [[0,0,0],[.1,.1,.1]]
@@ -193,7 +217,7 @@ class LandmarkMappingTests(unittest.TestCase):
         br["detections"][0]["values"] = dict(a)
         self.assertFalse(_discovery_distinct(ar,br))
 
-    def test_discovery_failure_never_adds_unobserved_sam_prompts(self):
+    def test_all_discovery_failures_halt_and_individual_missing_inventories_keep_core_prompts(self):
         with TemporaryDirectory() as tmp:
             root=Path(tmp); out=root/"run"; out.mkdir()
             image=root/"rgb.jpg"; Image.new("RGB",(8,8)).save(image)
@@ -213,8 +237,8 @@ class LandmarkMappingTests(unittest.TestCase):
                 prepare_discovery(cfg,frames,Images(),root,out,dense=True,
                                   depth_loader=None,worker_factory=Malformed)
             self.assertEqual(Malformed.calls,2)
-            self.assertEqual(prompts_for_view(["chair"],[]),[])
-            self.assertEqual(prompts_for_view(["chair"],None),[])
+            self.assertEqual(prompts_for_view(["chair"],[]),list(CORE_OBJECTS))
+            self.assertEqual(prompts_for_view(["chair"],None),list(CORE_OBJECTS))
             audit=json.loads((out/"vlm_discovery.json").read_text())
             self.assertEqual(audit["fallback_views"],0)
             self.assertEqual(audit["failed_views"],1)

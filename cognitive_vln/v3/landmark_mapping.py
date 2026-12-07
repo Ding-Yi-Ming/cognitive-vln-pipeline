@@ -23,7 +23,7 @@ from .verified_instance_labeling import _category, validate_verdict, sam_evidenc
 from .instance_labeler import settings, load_frozen, annotation_settings_sha256, PROTOCOL
 
 LANDMARK_PROTOCOL = "vlm_discovery_metric_landmarks_v1"
-DISCOVERY_PROTOCOL = "vlm_category_inventory_v6_precision_first_render_quality"
+DISCOVERY_PROTOCOL = "vlm_category_inventory_v7_core_recall_directed_sam"
 DISCOVERY_HARD_TOKEN_CAP = 256
 
 # Shared visual admission rules, not a closed vocabulary. Keep the examples
@@ -40,8 +40,16 @@ are valid objects, even when on or near a larger object.
 Use visible distinguishing features: upholstery alone is not a bed or sofa;
 a vent or chandelier is not a fan; door glazing is not a mirror. Do not guess
 from room type or hidden objects."""
-DISCOVERY_PROMPT = """List only reliably identifiable physical object types in this image.
-Precision is more important than recall: prefer missing an item to naming a wrong one.
+DISCOVERY_PROMPT = """List visibly supported physical object types in this image.
+Prioritize recall for important navigation landmarks: deliberately scan the whole
+image, including occluded, distant, small-in-image and wall-mounted landmarks.
+The following fixed core vocabulary is a checklist, not a list of objects that
+are necessarily present:
+""" + ", ".join(CORE_OBJECTS) + """.
+For these core landmarks, retain a plausible category when recognizable visual
+features support it, even if the object is only partially visible or its exact
+subtype is uncertain. SAM and later metric/semantic reviews will verify candidates.
+For other objects, prioritize precision and list only clearly identifiable items.
 Use an open vocabulary and list each distinct type only once.
 """ + PHYSICAL_OBJECT_RULES + """
 Reject visual evidence corrupted by reconstruction/rendering artifacts: warped or
@@ -56,10 +64,14 @@ background. Ignore bare surfaces and texture-only regions (including padded wall
 and close-up upholstery). Keep partial objects with recognizable shape or
 distinctive structure, e.g. a sofa's seat/back/arm contour. Check small wall
 fixtures: a recognizable switch, outlet or TV on an otherwise empty wall still
-counts. Output a category only when the visible evidence clearly identifies it.
-A clear ordinary object category is sufficient even if its subtype is uncertain:
-use "table" if a table is clear but its subtype is not. If the object category
-itself is unclear, omit the item entirely; do not guess or use generic placeholders
+counts. Pay special attention to recessed basin shapes and taps of sinks,
+showerheads/hoses in shower areas, toilets, chair backs and legs partly hidden
+by tables, and lamp shades or wall-mounted light fixtures. Do not mistake a
+reflection, isolated component, texture or room-type expectation for an object.
+A recognizable ordinary object category is sufficient even if its subtype is
+uncertain: use "table" if a table is clear but its subtype is not. Never list
+a category solely because it is in the checklist; require actual visual evidence.
+If there are no recognizable cues, omit it; do not guess or use generic placeholders
 such as "furniture" or "object". Do not impose minimum size or distance.
 Return only a compact JSON array of short English category names, e.g.
 ["bed","chair","television"]. Start with [ and end with ]. No Markdown fences.
@@ -378,7 +390,10 @@ def prepare_discovery(config, frames, images, capture, output, *, dense, depth_l
                 if index%25==0 or index==len(paths):
                     print(f"Qwen discovery: {index}/{len(paths)} views; {len(errors)} invalid; {stats['cache_hits']} cached",flush=True)
     audit = {"protocol":LANDMARK_PROTOCOL,"discovery_protocol":DISCOVERY_PROTOCOL,"model":cfg["model"],"selected_views":len(paths),
-             "max_new_tokens":token_cap,"valid_views":len(records),"fallback_views":0,
+             "max_new_tokens":token_cap,"valid_views":len(records),
+             "fallback_views":len(paths)-len(records) if records else 0,
+             "core_prompt_classes":list(CORE_OBJECTS),
+             "core_prompts_independent_of_qwen":True,
              "failed_views":len(paths)-len(records),"empty_inventory_views":sum(not categories for categories in records.values()),
              "errors":errors,"categories":records,"stats":dict(stats),"model_meta":model_meta,
              "wall_seconds":perf_counter()-started}
@@ -390,12 +405,14 @@ def prepare_discovery(config, frames, images, capture, output, *, dense, depth_l
 
 
 def prompts_for_view(base, discovery):
-    """Only Qwen-observed categories, including novel categories.
-    The base vocabulary orders known categories deterministically, never adds
-    classes. Missing or empty inventories produce zero prompts.
+    """Always test the fixed core shortlist; add only Qwen-discovered extras.
+
+    Prompts are hypotheses, not positive observations. Even an empty/failed
+    inventory cannot veto a core test. The base only orders discovered extras.
     """
     found = set(discovery or ())
-    return list(dict.fromkeys([*(category for category in base if category in found),
+    return list(dict.fromkeys([*CORE_OBJECTS,
+                              *(category for category in base if category in found),
                               *sorted(found - set(base))]))
 
 
