@@ -271,6 +271,11 @@ def freeze_instances(entities, image_for, output, config, *, identity, metadata,
         records[eid] = record
     artifact = {"protocol": PROTOCOL, "identity": identity, "metadata": metadata,
                 "instances": entities, "evidence": records, "evidence_style":EVIDENCE_STYLE}
+    if cfg["strategy"]=="landmark" and view_catalog is not None:
+        from .mixed_instance_recovery import capture_recovery_views
+        refs = {ref for rec in records.values() for ref in
+                set(rec.get("view_images",{})) | set(rec.get("survey_views",{}))}
+        artifact["recovery_views"] = capture_recovery_views(view_catalog,image_for,refs)
     if projection_report is not None:
         projection_report["saved"]=sum(len(r.get("projected_contexts",[])) for r in records.values())
         artifact["projection_report"]=projection_report

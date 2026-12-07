@@ -447,9 +447,12 @@ def run(args):
         dest=output/RESULT_DIR;dest.mkdir(exist_ok=True)
         print("Production Quality geometry/review",flush=True)
         world,raw,stats=geometry(dest,cc,conf,shared,views)
+        def depth_for(ref):
+            return views[ref][0]
+        depth_for.depth_paths = {ref:relpath(capture,all_views[ref]["depth"]) for ref in views}
         frozen=freeze_instances(world.entities,lambda ref:shared["images"][ref],dest,conf,
             identity=identity,metadata={"experiment_variant":RESULT_DIR},
-            view_catalog=({ref:cam for ref,(_,cam) in views.items()},lambda ref:views[ref][0]))
+            view_catalog=({ref:cam for ref,(_,cam) in views.items()},depth_for))
         audit=annotate(frozen,dest/"review",conf,worker_factory=resident.acquire)
         resident.close()
         reviewed=apply_labels(read_json(frozen),audit)

@@ -61,11 +61,19 @@ def review_groups(frozen, raw, audit, capture, config, dest, images, scene):
     from .observation_repair import repaired_rows, observation_key
     originals=repaired_rows(frozen,audit)
     removed={r["key"] for plan in audit.get("observation_repairs",{}).values() for r in plan["removed"]}
+    # Do not let a subsequent group-level review revive rejected mixed
+    # candidates or use their original contaminated masks as merge witnesses.
+    mixed_ids=set(audit.get("mixed_instance_recovery",{})) | {
+        eid for eid,p in audit.get("observation_repairs",{}).items() if "retained_surfaces" in p}
+    removed.update(observation_key(obs) for eid in mixed_ids
+                   for obs in frozen["instances"][eid]["attributes"])
     if removed:
         raw={eid:{**row,"attributes":[obs for obs in row["attributes"] if observation_key(obs) not in removed]}
              for eid,row in raw.items()}
         raw={eid:row for eid,row in raw.items() if row["attributes"]}
     for eid,row in originals.items():
+        if eid in mixed_ids:
+            continue
         final=verdicts.get(eid,{})
         if final.get("status")=="rejected":
             continue
@@ -94,7 +102,11 @@ def review_groups(frozen, raw, audit, capture, config, dest, images, scene):
     gate=pair_gate_factory(working,raw)
     group_audit=run_large_instance_review(data,capture,cfg,dest,lambda ref:(images[ref],"original_rgbd"),
                  max_calls=max(6,len(es)),ensure_core=True,pair_gate=gate)
-    final={}
+    from .instance_labeler import apply_labels
+    final=({eid:row for eid,row in apply_labels(frozen,audit).items()
+            if eid in mixed_ids and not verdicts[eid].get("requires_external_review")}
+           if mixed_ids else {})
+    group_audit["mixed_recovery_excluded_ids"]=sorted(mixed_ids)
     for eid,row in es.items():
         # A group-level keep cannot clear a known geometry quarantine. Only
         # a measured, validated merge can recover it; all rejected/pending

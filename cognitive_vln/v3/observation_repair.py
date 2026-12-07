@@ -151,6 +151,8 @@ def repaired_rows(frozen,audit):
         else:
             rows[eid]=trim_observations(rows[eid],plan["removed"])
     for eid,plan in audit.get("identity_merges",{}).items():
+        if plan.get("preserve_reference"):
+            continue
         ref=plan["reference"]
         rows[ref]=merge_identity_observations(rows[ref],rows[eid],eid,plan)
     return rows

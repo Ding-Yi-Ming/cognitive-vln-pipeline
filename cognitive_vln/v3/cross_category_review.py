@@ -445,3 +445,96 @@ def hold_unresolved_identity(result, pairs, external_ids, distinct, protected=()
                            requires_external_review=True,local_validation_passed=False)
         held.setdefault(eid,[]).append(pid)
     return held
+
+
+def _measured_cells(row):
+    return set().union(*(decode_surface(o["values"].get(GRAPH_FIELD) or "")
+                        for o in row["attributes"] if not o["values"].get("possible_reflection")
+                        and not o["values"].get("possible_reflection_hint")))
+
+
+def covered_recovery(eid, recovered, trusted, hypotheses, distinct):
+    """Skip another GPT call if an existing trustworthy object covers the proposal.
+
+    This is abstention, NOT automatic semantic relabeling or a claim of identity.
+    Mere proximity, category agreement or partial overlap is insufficient.
+    """
+    cells = _measured_cells(recovered)
+    if len(cells)<12:
+        return []
+    covered=[]
+    for other,(row,category) in trusted.items():
+        if (other==eid or frozenset((eid,other)) in distinct or
+                not any(object_category_relation(h,category)=="exact" for h in hypotheses)):
+            continue
+        old=_measured_cells(row)
+        shared=len(cells&old)
+        # Use the existing stringent asymmetric duplicate containment values.
+        if (shared>=12 and shared>=AUTO_ASYMMETRIC_CONTAINMENT*len(cells)
+                and shared>=AUTO_ASYMMETRIC_REFERENCE_FRACTION*len(old)):
+            covered.append(other)
+    return sorted(covered)
+
+
+def protect_existing_from_recovery(rows, result, pairs, recovered, distinct):
+    """Incremental identity resolution: only a newly recovered ID may change.
+
+    Existing objects run through the ordinary pre-recovery policy separately.
+    No recovered observations are imported into an established carrier. A
+    previous distinct verdict is not discarded or interpreted as approval
+    of a different, trimmed geometry: hold the new conflicting ID instead.
+    """
+    merges, held = {}, {}
+    def active(eid):
+        v=result.get(eid,{})
+        return v.get("status")=="confirmed" and not v.get("requires_external_review")
+    def hold(eid, pids):
+        result[eid].update(status="uncertain",category=None,object_type="unclear",
+                           issues=sorted(set(result[eid]["issues"])|{"duplicate"}),
+                           requires_external_review=True,local_validation_passed=False)
+        held[eid]=pids
+    options=defaultdict(list)
+    for pid,p in pairs.items():
+        a,b=p["target"],p["reference"]
+        if (a in recovered)==(b in recovered):
+            continue
+        new,old=(a,b) if a in recovered else (b,a)
+        if active(new) and active(old):
+            options[new].append((pid,p,old))
+    for new,links in sorted(options.items()):
+        if not active(new):
+            continue
+        pid,p,old=links[0]
+        if (len(links)==1 and p["same_category"] and surface_contained(p)
+                and frozenset((new,old)) not in distinct
+                and all(not o["values"].get("possible_reflection") and
+                        not o["values"].get("possible_reflection_hint")
+                        for eid in (new,old) for o in rows[eid]["attributes"])):
+            # The original pair points from smaller to larger; preserve the old
+            # regardless of size. Replay must not alter the existing carrier.
+            target_fraction,ref_fraction=(p["target_surface_fraction"],p["reference_surface_fraction"])
+            if new!=p["target"]:
+                target_fraction,ref_fraction=ref_fraction,target_fraction
+            merges[new]={"reference":old,"reference_category":result[old]["category"],
+                         "pair_id":pid,"shared_voxels":p["shared_voxels"],
+                         "target_surface_fraction":target_fraction,"reference_surface_fraction":ref_fraction,
+                         "observation_keys":[],"preserve_reference":True}
+            result[new].update(status="rejected",category=None,object_type="partial_object",
+                               duplicate_of=old,issues=[],suspect_refs=[],requires_external_review=False,
+                               local_validation_passed=False,review_stage="geometry")
+        else:
+            hold(new,[pid for pid,_,_ in links])
+    # Conflicts between two newly recovered IDs still cannot change old IDs.
+    new_pairs={pid:p for pid,p in pairs.items()
+               if p["target"] in recovered and p["reference"] in recovered}
+    updated,new_merges=geometry_identity_merges(rows,result,new_pairs,recovered,distinct)
+    result.update(updated)
+    for eid,plan in new_merges.items():
+        plan.update(observation_keys=[],preserve_reference=True)
+    merges.update(new_merges)
+    # Any still-overlapping new pair with an undecided identity is held.
+    for pid,p in new_pairs.items():
+        a,b=p["target"],p["reference"]
+        if active(a) and active(b):
+            hold(a,[pid])
+    return merges,held

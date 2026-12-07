@@ -91,7 +91,10 @@ def acquired_catalog(frames, paths, capture, depth_loader):
     from ..io import relpath
     by_ref = {f"{f['id']}:{view}": record for f in frames.values() for view,record in f["views"].items()}
     cameras = {r: by_ref[r]["camera"] for r in paths if r in by_ref}
-    return cameras, lambda ref: depth_loader(relpath(capture, by_ref[ref]["depth"]))
+    def depth_for(ref):
+        return depth_loader(relpath(capture, by_ref[ref]["depth"]))
+    depth_for.depth_paths = {ref:relpath(capture, by_ref[ref]["depth"]) for ref in cameras}
+    return cameras, depth_for
 
 
 def best_projected_contexts(entities, cameras, depth_for, *, sigma_constant=0., sigma_quadratic=0.):
