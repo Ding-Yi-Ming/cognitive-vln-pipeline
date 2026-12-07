@@ -45,11 +45,14 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    with one bounded retry for malformed output (up to 256 tokens on truncation). Cache by model identity,
    image content and prompt. The discovery prompt provides the shared core
    navigation vocabulary as a visual checklist and prioritizes recall for it:
-   keep recognizable partially visible, distant or small-in-image core items.
-   Secondary/open categories still require clear visual evidence. The checklist
-   is not an assertion that an object exists: do not infer from room type,
-   reflections, textures or unreadable reconstruction artifacts. Return `[]`
-   if nothing is recognizable. No additional Qwen call, output field or
+   retain every visually plausible core category, even with weak cues, mild
+   blur, low confidence, partial occlusion, distance or small apparent size.
+   Uncertainty alone is not a reason to omit a core candidate; SAM and later
+   reviews verify it. Secondary/open categories still require clear visual
+   evidence. The checklist is not an assertion that an object exists: do not
+   infer from room type, reflections, textures or unreadable reconstruction
+   artifacts without meaningful visual cues. Return `[]` only if there is no
+   plausible core candidate and no clearly identifiable other object. No additional Qwen call, output field or
    per-view size/distance rule is introduced in discovery.
 3. Keep Qwen resident on CUDA; release only its unused CUDA allocator cache.
    SAM 3.1 text segmentation uses **all fixed core prompts and the deduplicated

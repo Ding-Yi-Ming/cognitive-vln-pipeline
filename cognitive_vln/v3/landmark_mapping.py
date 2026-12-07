@@ -23,7 +23,7 @@ from .verified_instance_labeling import _category, validate_verdict, sam_evidenc
 from .instance_labeler import settings, load_frozen, annotation_settings_sha256, PROTOCOL
 
 LANDMARK_PROTOCOL = "vlm_discovery_metric_landmarks_v1"
-DISCOVERY_PROTOCOL = "vlm_category_inventory_v7_core_recall_directed_sam"
+DISCOVERY_PROTOCOL = "vlm_category_inventory_v8_keep_uncertain_core"
 DISCOVERY_HARD_TOKEN_CAP = 256
 
 # Shared visual admission rules, not a closed vocabulary. Keep the examples
@@ -46,19 +46,25 @@ image, including occluded, distant, small-in-image and wall-mounted landmarks.
 The following fixed core vocabulary is a checklist, not a list of objects that
 are necessarily present:
 """ + ", ".join(CORE_OBJECTS) + """.
-For these core landmarks, retain a plausible category when recognizable visual
-features support it, even if the object is only partially visible or its exact
-subtype is uncertain. SAM and later metric/semantic reviews will verify candidates.
+Mandatory core-landmark retention: output every plausible core category supported
+by even weak but meaningful visual cues. Include core candidates even when slightly
+blurry, low-resolution, distant, partially occluded, incomplete or low-confidence.
+Uncertainty alone is NOT a reason to omit a core candidate. If in doubt about a
+visually plausible core landmark, keep it; when several core categories have
+plausible visual support, retain each rather than forcing a single guess.
+This is candidate discovery, NOT final verification. SAM and later metric/semantic
+reviews will verify candidates; do not require clear or complete identification now.
 For other objects, prioritize precision and list only clearly identifiable items.
 Use an open vocabulary and list each distinct type only once.
 """ + PHYSICAL_OBJECT_RULES + """
-Reject visual evidence corrupted by reconstruction/rendering artifacts: warped or
-stretched shapes, smeared textures, torn geometry, holes or severe blur. If these
-prevent reliable identification of an item, omit it; do not interpret a distorted
+Reject visual evidence corrupted by reconstruction/rendering artifacts when it
+provides no meaningful cue to a physical item: severe warping, smearing, torn
+geometry, holes or unreadable blur. Do not interpret a distorted
 part of one object as a different object. For example, an ambiguous distorted
-bedside-table base is not sufficient evidence for a trash can. If no item in the
-image has reliable visual evidence, return []. Judge each item independently:
-a corrupted region must not veto clear objects elsewhere in the same image.
+bedside-table base alone is not evidence for a trash can. Mild blur or imperfect
+reconstruction must NOT veto a plausible core candidate with real visual cues.
+Judge each item independently: a corrupted region must not veto clear objects
+elsewhere in the same image or plausible core landmarks with weak visual cues.
 Do not reject a photo solely because it is close, distant, occluded or mostly
 background. Ignore bare surfaces and texture-only regions (including padded walls
 and close-up upholstery). Keep partial objects with recognizable shape or
@@ -71,12 +77,17 @@ reflection, isolated component, texture or room-type expectation for an object.
 A recognizable ordinary object category is sufficient even if its subtype is
 uncertain: use "table" if a table is clear but its subtype is not. Never list
 a category solely because it is in the checklist; require actual visual evidence.
-If there are no recognizable cues, omit it; do not guess or use generic placeholders
-such as "furniture" or "object". Do not impose minimum size or distance.
+For core landmarks, omit only when no meaningful visual cue supports the category
+or when the evidence clearly indicates a reflection, non-object or another item.
+For other categories, omit when identification is unclear. Do not invent hidden
+objects or use generic placeholders such as "furniture" or "object".
+Do not impose minimum size or distance. Before answering, recheck the core
+checklist: keep every visually plausible core candidate, even if uncertain.
 Return only a compact JSON array of short English category names, e.g.
 ["bed","chair","television"]. Start with [ and end with ]. No Markdown fences.
 No boxes, coordinates, counts, instance IDs,
-descriptions or reasoning. Return [] only if no eligible object is recognizable."""
+descriptions or reasoning. Return [] only if there is no plausible core candidate
+and no clearly identifiable other object."""
 
 MARKED_TARGET_RULES = """A mask that isolates only painted/printed/displayed content
 is a component, not a separate depicted object. If the marked target and
