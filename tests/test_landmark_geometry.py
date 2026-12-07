@@ -173,6 +173,64 @@ class LandmarkGeometryTests(unittest.TestCase):
         # existing weak-core policy, not these multi-view shape priors.
         self.assertIsNone(landmark_shape_risk(candidate("one","table",grid(38,8,18)),"table"))
 
+    def test_expanded_core_geometry_policy_has_no_unclassified_labels(self):
+        from cognitive_vln.v2.landmark_tiers import CORE_OBJECTS, CORE_REVIEW_SUBTYPES
+        from cognitive_vln.v3.landmark_geometry import (
+            _BULKY_MIN, _VERTICAL_MIN, _FLOOR_COVERINGS, _VARIABLE_SHAPES,
+        )
+        reviewed = set(CORE_OBJECTS) | CORE_REVIEW_SUBTYPES
+        groups = [set(_BULKY_MIN), set(_VERTICAL_MIN), _FLOOR_COVERINGS, _VARIABLE_SHAPES]
+        self.assertFalse(reviewed - set().union(*groups))
+        self.assertEqual(sum(len(reviewed & g) for g in groups), len(reviewed))
+        tiny = measured_cells(candidate("tiny", "treadmill", grid(60, 1, 1)))
+        solid = measured_cells(candidate("solid", "treadmill", grid(40, 26, 24)))
+        panel = measured_cells(candidate("panel", "painting", grid(22, 28, 1)))
+        for label in reviewed & (set(_BULKY_MIN) | set(_VERTICAL_MIN)):
+            with self.subTest(label=label):
+                self.assertIsNotNone(shape_risk_from_cells(label, tiny))
+                self.assertIsNone(shape_risk_from_cells(label, solid))
+                if label in _VERTICAL_MIN:
+                    self.assertIsNone(shape_risk_from_cells(label, panel))
+        for label in _VARIABLE_SHAPES | {
+                "locker", "christmas tree", "urn", "tapestry", "hammock", "easel", "unicycle"}:
+            self.assertIsNone(shape_risk_from_cells(label, tiny), label)
+        self.assertEqual(shape_risk_from_cells("ping pong table", tiny),
+                         shape_risk_from_cells("table tennis table", tiny))
+        self.assertEqual(shape_risk_from_cells("water dispenser", tiny),
+                         shape_risk_from_cells("water cooler", tiny))
+
+    def test_expanded_specific_bodies_preserve_subtype_and_distinct_objects(self):
+        from cognitive_vln.v3.landmark_geometry import _SPECIFIC_BODY_CARRIERS
+        large = grid(40, 20, 12)
+        small = large[:300]
+        def run(small_label, large_label, points=small, poses=1, distinct=()):
+            rows = {"a": candidate("a", small_label, points, poses=poses),
+                    "b": candidate("b", large_label, large)}
+            pairs = nested_core_pairs(rows, labels(rows))
+            effective, merges = nested_core_merges(rows, accepted(rows), pairs, set(rows), set(distinct))
+            self.assertEqual(effective["b"]["category"], large_label)
+            return merges
+        for parent, subtypes in _SPECIFIC_BODY_CARRIERS.items():
+            for subtype in subtypes:
+                with self.subTest(parent=parent, subtype=subtype):
+                    self.assertIn("a", run(parent, subtype))
+                    self.assertFalse(run(subtype, parent))
+                    self.assertFalse(run(parent, subtype, distinct=[frozenset(("a", "b"))]))
+        # Different physical appliances/fixtures, independent decorations and
+        # fine-label siblings must not become disposable parts.
+        for a, b in (("oven", "cabinet"), ("treadmill", "table tennis table"),
+                     ("fire extinguisher", "cabinet"), ("wall clock", "picture"),
+                     ("table lamp", "side table"), ("potted plant", "nightstand"),
+                     ("clock", "table"), ("office chair", "rocking chair"),
+                     ("nightstand", "side table"), ("vanity", "counter")):
+            with self.subTest(small=a, large=b):
+                self.assertFalse(run(a, b))
+        self.assertFalse(run("chair", "office chair", small + [2., 0., 0.], poses=2))
+        residual = np.vstack((large[:980], grid(20, 1, 1, (5., 0., 0.))))
+        self.assertFalse(run("chair", "office chair", residual, poses=2))
+        self.assertIn("a", run("chair", "office chair", residual, poses=1))
+        self.assertIn("a", run("pillow", "bunk bed"))
+
     def test_final_group_export_rechecks_all_surfaces_and_keeps_attachment_metadata(self):
         from unittest.mock import patch
         from cognitive_vln.v3.experimental_group_review import review_groups
@@ -199,6 +257,8 @@ class LandmarkGeometryTests(unittest.TestCase):
     def test_pipeline_routes_shape_and_eliminates_fragment_without_gpt(self):
         rows = self.fixture()
         rows["decor"] = candidate("decor","table",grid(38,8,18,(10.,0.,0.)),poses=2)
+        rows["oven_bad"] = candidate("oven_bad", "oven", grid(38, 1, 18, (15.,0.,0.)), poses=2)
+        rows["oven_good"] = candidate("oven_good", "oven", grid(30, 26, 8, (20.,0.,0.)), poses=2)
         from cognitive_vln.sam31_detector import UNLABELED
         for r in rows.values():
             r["category"]=UNLABELED
@@ -222,10 +282,11 @@ class LandmarkGeometryTests(unittest.TestCase):
                 self.calls+=1
                 assert prompt==GPT_REPAIR_PROMPT
                 seen.extend(ctx["entities"])
-                assert set(ctx["entities"])=={"decor"}
-                info=ctx["entities"]["decor"]
-                assert info["geometry_shape_risks"]["cues"]
-                return {"objects":{"decor":{**verdict(info["allowed_refs"],"plant"),"remove_refs":{}}}}
+                assert set(ctx["entities"]) <= {"decor", "oven_bad"}
+                for info in ctx["entities"].values():
+                    assert info["geometry_shape_risks"]["cues"]
+                return {"objects": {eid: {**verdict(info["allowed_refs"], "plant"), "remove_refs": {}}
+                                    for eid, info in ctx["entities"].items()}}
             def accept_review(self,*a):pass
             def reject_review(self,*a):pass
         with TemporaryDirectory() as tmp:
@@ -234,12 +295,14 @@ class LandmarkGeometryTests(unittest.TestCase):
                                       "landmark_gpt_review":True,"batch_size":4}}
             path=freeze_instances(rows,lambda _:photo,root,cfg,identity={},metadata={})
             audit=annotate_landmarks(path,root/"review",cfg,worker_factory=Local,teacher_factory=Teacher)
-            self.assertEqual(audit["gpt_required_ids"],["decor"])
-            self.assertEqual(seen,["decor"])
-            self.assertIn("core_landmark_shape_risk",audit["gpt_required_reasons"]["decor"])
+            self.assertEqual(set(audit["gpt_required_ids"]), {"decor", "oven_bad"})
+            self.assertCountEqual(seen, ["decor", "oven_bad"])
+            for eid in ("decor", "oven_bad"):
+                self.assertIn("core_landmark_shape_risk", audit["gpt_required_reasons"][eid])
             self.assertEqual(set(audit["core_geometry_review"]["pre_gpt_nested_merges"]),{"seat_a","seat_b"})
             final=apply_labels(load_frozen(path),audit)
-            self.assertEqual(set(final),{"large","decor"})
+            self.assertEqual(set(final), {"large", "decor", "oven_bad", "oven_good"})
+            self.assertEqual(final["oven_good"]["category"], "oven")
             self.assertEqual(final["large"]["category"],"sofa")
             self.assertEqual(final["decor"]["category"],"plant")
             self.assertEqual(measured_cells(final["large"]),measured_cells(rows["large"]))

@@ -9,10 +9,10 @@ import numpy as np
 
 from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface, voxel_centers
 from ..v2.landmark_tiers import is_core_review_category
-from ..v2.object_vocabulary import object_category_relation
+from ..v2.object_vocabulary import known_object_category, object_category_relation
 from .navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
 
-PROTOCOL = "core_landmark_measured_geometry_v3_cross_label_95"
+PROTOCOL = "core_landmark_measured_geometry_v4_expanded_core_cross_label_95"
 NESTED_REVIEW_FRACTION = .95
 NESTED_CROSS_LABEL_AUTO_FRACTION = .95
 MIN_SHARED_CELLS = 12
@@ -22,6 +22,26 @@ _BODY_GROUPS = (
     frozenset({"sofa", "chair", "armchair", "stool", "bar stool", "bench"}),
     frozenset({"table", "coffee table", "dining table", "desk", "pool table"}),
 )
+# Newly promoted specific labels may absorb a generic fragment only when the
+# specific carrier is independently trusted. Do not make all siblings equal
+# or let a generic carrier erase the more informative specific label.
+_SPECIFIC_BODY_CARRIERS = {
+    "chair": frozenset({"recliner", "rocking chair", "office chair"}),
+    "table": frozenset({"side table", "nightstand", "table tennis table"}),
+    "cabinet": frozenset({"dresser", "wardrobe"}),
+    "bed": frozenset({"bunk bed"}),
+    "picture": frozenset({"painting"}),
+    "clock": frozenset({"wall clock"}),
+}
+
+
+def _compatible_body_fragment(small, large):
+    small = known_object_category(small, strip_modifiers=False)
+    large = known_object_category(large, strip_modifiers=False)
+    return (any({small, large} <= group for group in _BODY_GROUPS)
+            or large in _SPECIFIC_BODY_CARRIERS.get(small, ()))
+
+
 # Deliberately broad lower bounds on *observed* long/short horizontal span
 # and vertical span in metres. Even legitimate partial views may flag.
 _BULKY_MIN = {
@@ -36,12 +56,31 @@ _BULKY_MIN = {
     "washing machine": (.25, .05, .25), "sink": (.20, .10, .06),
     "toilet": (.20, .12, .20), "bathtub": (.45, .20, .12),
     "stove": (.25, .10, .04), "piano": (.45, .12, .25),
+    # Broader visible-surface bounds, not full physical dimensions. An oven
+    # attached to a cabinet may be visible almost entirely from the front.
+    "oven": (.25, .04, .20), "table tennis table": (.75, .35, .20),
+    "treadmill": (.55, .20, .12), "water cooler": (.16, .05, .25),
+    "side table": (.22, .10, .12), "nightstand": (.22, .10, .12),
+    "dresser": (.25, .04, .20), "wardrobe": (.30, .04, .40),
+    "recliner": (.30, .12, .18), "rocking chair": (.20, .10, .18),
+    "office chair": (.20, .10, .18), "vanity": (.25, .06, .12),
+    "bunk bed": (.65, .30, .12),
 }
 _VERTICAL_MIN = {
     "picture": (.10, .10), "mirror": (.10, .10), "television": (.20, .12),
     "curtain": (.15, .30), "shower": (.15, .30), "fireplace": (.25, .15),
     "shelf": (.15, .025), "bookshelf": (.20, .10), "sign": (.06, .06),
+    # Wall-mounted/flat objects need no horizontal depth minimum.
+    "clock": (.06, .06), "wall clock": (.06, .06), "painting": (.10, .10),
+    "fire extinguisher": (.04, .12),
 }
+_FLOOR_COVERINGS = frozenset({"runner carpet", "mat", "rug"})
+# Legitimate dimensions and shape vary too widely for a useful lower bound.
+# These still receive the normal core review and containment checks.
+_VARIABLE_SHAPES = frozenset({
+    "plant", "potted plant", "vase", "flower", "sculpture", "lamp",
+    "table lamp", "wall lamp", "chandelier", "fountain",
+})
 
 
 def is_core(category):
@@ -57,7 +96,8 @@ def measured_cells(row):
 
 def shape_risk_from_cells(category, cells):
     """Return auditable physical measurements and weak review cues, or None."""
-    if not is_core(category) or len(cells) < 48:
+    category = known_object_category(category, strip_modifiers=False)
+    if not is_core(category) or category in _VARIABLE_SHAPES or len(cells) < 48:
         return None
     # Horizontal PCA catches a thin diagonal wall falsely labelled furniture,
     # whereas world-aligned XYZ alone can make it look deep.
@@ -78,10 +118,8 @@ def shape_risk_from_cells(category, cells):
         for name, value, limit in zip(("horizontal_span", "vertical_span"), (long, height), _VERTICAL_MIN[category]):
             if value + GRAPH_VOXEL_M / 2 < limit:
                 reasons.append({"cue": "small_observed_" + name, "measured_m": round(value, 4), "review_below_m": limit})
-    elif category in {"runner carpet", "mat", "rug"} and height > .20 and height > short * .5:
+    elif category in _FLOOR_COVERINGS and height > .20 and height > short * .5:
         reasons.append({"cue": "unusually_large_vertical_span_for_floor_covering", "measured_m": round(height, 4)})
-    # Plants, vases, flowers, lamps and sculptures have highly variable shapes;
-    # do not impose a size/shape blacklist on them.
     return {"surface_voxels": len(cells), "horizontal_long_m": round(long, 4),
             "horizontal_short_m": round(short, 4), "vertical_span_m": round(height, 4),
             "cues": reasons} if reasons else None
@@ -197,7 +235,7 @@ def nested_core_merges(rows, result, pairs, trusted, distinct, *, protected=(), 
             fraction = (NESTED_REVIEW_FRACTION
                         if object_category_relation(small, large) == "family_hint"
                         else NESTED_CROSS_LABEL_AUTO_FRACTION)
-            if (not any({small, large} <= group for group in _BODY_GROUPS) or
+            if (not _compatible_body_fragment(small, large) or
                     pair["target_surface_fraction"] < fraction or
                     pair["reference_surface_fraction"] > .5):
                 continue
