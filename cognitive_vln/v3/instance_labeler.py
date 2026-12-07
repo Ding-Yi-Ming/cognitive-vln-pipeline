@@ -106,13 +106,18 @@ def annotation_settings_sha256(config):
         from .landmark_mapping import (DISCOVERY_PROTOCOL, DISCOVERY_PROMPT,
                                        VALIDATION_PROTOCOL, VALIDATION_INPUT_PROTOCOL, VALIDATION_PROMPT, GPT_REPAIR_PROMPT, GPT_ROUTING_PROTOCOL)
         from .cross_category_review import (PROTOCOL as CONFLICT_PROTOCOL, PROMPT as CONFLICT_PROMPT,
-                                            GEOMETRY_IDENTITY_PROTOCOL, AUTO_DUPLICATE_CONTAINMENT, AUTO_DUPLICATE_REFERENCE_FRACTION)
+                                            GEOMETRY_IDENTITY_PROTOCOL, AUTO_DUPLICATE_CONTAINMENT,
+                                            AUTO_DUPLICATE_REFERENCE_FRACTION, AUTO_ASYMMETRIC_CONTAINMENT,
+                                            AUTO_ASYMMETRIC_REFERENCE_FRACTION, OBSERVATION_INHERITANCE_CONTAINMENT)
         from .instance_view_selection import PROTOCOL as VIEW_PROTOCOL
         payload["instance_view_protocol"] = VIEW_PROTOCOL
         payload["cross_category_review"] = digest({"protocol":CONFLICT_PROTOCOL,"prompt":CONFLICT_PROMPT,
                                                   "final_protocol":GEOMETRY_IDENTITY_PROTOCOL,
                                                   "containment":AUTO_DUPLICATE_CONTAINMENT,
-                                                  "reference_fraction":AUTO_DUPLICATE_REFERENCE_FRACTION})
+                                                  "reference_fraction":AUTO_DUPLICATE_REFERENCE_FRACTION,
+                                                  "asymmetric_containment":AUTO_ASYMMETRIC_CONTAINMENT,
+                                                  "asymmetric_reference_fraction":AUTO_ASYMMETRIC_REFERENCE_FRACTION,
+                                                  "observation_inheritance_containment":OBSERVATION_INHERITANCE_CONTAINMENT})
         payload["gpt_routing_protocol"] = GPT_ROUTING_PROTOCOL
         payload["landmark_prompt_sha256"] = digest({
             "protocol": DISCOVERY_PROTOCOL, "discovery": DISCOVERY_PROMPT,

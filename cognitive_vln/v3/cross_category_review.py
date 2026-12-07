@@ -273,20 +273,36 @@ def unresolved_category_conflicts(review, pending, suppressed):
     return dict(by_id)
 
 
-GEOMETRY_IDENTITY_PROTOCOL = "measured_identity_merge_v3_distinct_veto"
-AUTO_DUPLICATE_CONTAINMENT = .995
+GEOMETRY_IDENTITY_PROTOCOL = "measured_identity_merge_v4_adaptive_containment"
+AUTO_DUPLICATE_CONTAINMENT = .90
 AUTO_DUPLICATE_REFERENCE_FRACTION = .25
+# A clean, independently named fragment can be much smaller than its carrier.
+# Lower the carrier support only when both labels agree exactly.
+AUTO_ASYMMETRIC_CONTAINMENT = .95
+AUTO_ASYMMETRIC_REFERENCE_FRACTION = .10
+# Do not transfer the newly tolerated non-overlapping surface into the map.
+# Keep the previous near-exact threshold for mask inheritance and failed masks.
+OBSERVATION_INHERITANCE_CONTAINMENT = .995
 
 
-def surface_contained(pair):
-    """Require both near-total fragment containment and substantial carrier support.
+def surface_contained(pair, *, same_category=None, strict=False):
+    """Require measured bilateral support, with a stricter asymmetric route.
 
     Use integer counts rather than the rounded display fractions. Center
     distance, bounding-box intersection and semantic similarity are not proof.
     """
     n = pair["shared_voxels"]
-    return (n >= 12 and n >= AUTO_DUPLICATE_CONTAINMENT * pair["target_voxels"]
-            and n >= AUTO_DUPLICATE_REFERENCE_FRACTION * pair["reference_voxels"])
+    if n < 12:
+        return False
+    def meets(small, large):
+        return n >= small * pair["target_voxels"] and n >= large * pair["reference_voxels"]
+    if strict:
+        return meets(OBSERVATION_INHERITANCE_CONTAINMENT, AUTO_DUPLICATE_REFERENCE_FRACTION)
+    if same_category is None:
+        same_category = pair.get("same_category", False)
+    return (meets(AUTO_DUPLICATE_CONTAINMENT, AUTO_DUPLICATE_REFERENCE_FRACTION)
+            or (same_category and meets(AUTO_ASYMMETRIC_CONTAINMENT,
+                                        AUTO_ASYMMETRIC_REFERENCE_FRACTION)))
 
 
 def distinct_endpoints(review, *, verified=False):
@@ -309,13 +325,14 @@ def distinct_endpoints(review, *, verified=False):
 
 def geometry_identity_merges(rows, result, pairs, trusted, distinct, *,
                              primary=None, protected=()):
-    """Resolve unambiguous, near-contained duplicates without another VLM call.
+    """Resolve unambiguous, strongly contained duplicates without another VLM call.
 
     Pre-GPT: the carrier must have passed local review and all routing gates.
     A fragment with a failed or uncertain category is eligible only when
     Qwen confirmed instance consistency; an affirmed different category is a veto. Post-GPT: both final
     categories must agree. Never merge distinct, reflected, pending, or
-    multiply-parented identities. Failed masks are not inherited.
+    multiply-parented identities. A failed/uncertain mask with a failed category
+    must still meet the old near-exact threshold. Failed masks are not inherited.
     """
     from .observation_repair import observation_key
     effective = {eid:dict(v) for eid,v in result.items()}
@@ -352,6 +369,13 @@ def geometry_identity_merges(rows, result, pairs, trusted, distinct, *,
         if not ((same and original.get("status") == "confirmed" and
                  (primary is not None or active(target))) or failed_category):
             continue
+        # Candidate generation deliberately includes all plausible parents.
+        # Only independently confirmed exact labels qualify for the lower
+        # reference fraction. An incorrect/unclear mask cannot use relaxation.
+        if not surface_contained(p,
+                same_category=bool(same and original.get("status") == "confirmed"),
+                strict=bool(failed_category and checks.get("mask_correct") is not True)):
+            continue
         candidates[target].append((pid,p))
     # Resolve larger fragments first; don't suppress into an inactive carrier.
     # Keep a carrier of a previous merge stable, even if it overlaps another.
@@ -376,7 +400,7 @@ def geometry_identity_merges(rows, result, pairs, trusted, distinct, *,
                                           for o in rows[ref]["attributes"]))
             for o in rows[target]["attributes"]:
                 cells = decode_surface(o["values"].get(GRAPH_FIELD) or "")
-                if cells and len(cells & reference_cells) >= AUTO_DUPLICATE_CONTAINMENT*len(cells):
+                if cells and len(cells & reference_cells) >= OBSERVATION_INHERITANCE_CONTAINMENT*len(cells):
                     keys.append(observation_key(o))
         merges[target] = {"reference":ref,"reference_category":effective[ref]["category"],
                           "pair_id":pid,"shared_voxels":p["shared_voxels"],

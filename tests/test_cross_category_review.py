@@ -333,7 +333,7 @@ class CrossCategoryTests(unittest.TestCase):
         pair={"target":"new","reference":"old","same_category":True,"target_voxels":400,
               "reference_voxels":576,"shared_voxels":400,"target_surface_fraction":1.,
               "reference_surface_fraction":400/576}
-        for n,distinct in ((400,set()),(380,set()),(400,{frozenset(rows)})):
+        for n,distinct in ((400,set()),(360,set()),(359,set()),(400,{frozenset(rows)})):
             pairs={"p":{**pair,"shared_voxels":n,"target_surface_fraction":n/400}}
             effective,merges=geometry_identity_merges(rows,result,pairs,set(result),distinct)
             held=hold_unresolved_identity(effective,pairs,{"new"},distinct)
@@ -342,7 +342,7 @@ class CrossCategoryTests(unittest.TestCase):
                 self.assertFalse(merges)
                 self.assertFalse(held)
                 self.assertEqual(effective["new"]["status"],"confirmed")
-            elif n==400:
+            elif n>=360:
                 self.assertEqual(merges["new"]["reference"],"old")
                 self.assertEqual(effective["new"]["status"],"rejected")
                 self.assertFalse(held)
@@ -365,6 +365,45 @@ class CrossCategoryTests(unittest.TestCase):
         pairs["q"]={**pair,"reference":"another"}
         _,merges=geometry_identity_merges(rows,result,pairs,set(result),set())
         self.assertFalse(merges)
+
+    def test_relaxed_containment_requires_label_and_keeps_bad_surface_out(self):
+        from cognitive_vln.v3.cross_category_review import geometry_identity_merges, surface_contained
+        pts=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(40) for y in range(30)])
+        poly=[[.1,.1],[.8,.1],[.8,.8],[.1,.8]]
+        # 95/100 of the fragment but only 95/900 of the carrier: the real
+        # chair fragments in the replay have similarly asymmetric support.
+        rows={"small":make("small","chair",np.vstack([pts[:95],pts[900:905]]),poly,"small:front"),
+              "large":make("large","chair",pts[:900],poly,"large:front")}
+        result={k:{"status":"confirmed","category":"chair","issues":[],
+                   "requires_external_review":False} for k in rows}
+        pair={"target":"small","reference":"large","same_category":True,
+              "target_voxels":100,"reference_voxels":900,"shared_voxels":95,
+              "target_surface_fraction":.95,"reference_surface_fraction":95/900}
+        def merge(p, verdicts=result, distinct=(), primary=None):
+            return geometry_identity_merges(rows,verdicts,{"p":p},{"small","large"},
+                                            set(distinct),primary=primary)[1]
+        merged=merge(pair)
+        self.assertEqual(merged["small"]["reference"],"large")
+        self.assertEqual(merged["small"]["observation_keys"],[]) # 5% unsupported surface
+        # These are strict integer boundaries, not rounded display scores.
+        self.assertFalse(surface_contained({**pair,"shared_voxels":94}))
+        self.assertFalse(surface_contained({**pair,"reference_voxels":951}))
+        self.assertFalse(merge(pair,distinct=[frozenset(rows)]))
+        wrong={**result,"small":{**result["small"],"category":"pillow"}}
+        self.assertFalse(merge({**pair,"same_category":False},wrong))
+        # Before GPT, a category failure cannot use the asymmetric route,
+        # and an uncertain/incorrect mask must meet the OLD threshold.
+        failed={**result,"small":{"status":"uncertain","category":None,"issues":["wrong_label"],
+                "checks":{"category_correct":False,"instance_consistent":True,"mask_correct":True}}}
+        self.assertFalse(merge(pair,failed,primary=failed))
+        ordinary={**pair,"same_category":False,"target_voxels":100,
+                  "reference_voxels":300,"shared_voxels":90}
+        self.assertTrue(merge(ordinary,failed,primary=failed))
+        for mask_correct in (False,None):
+            bad=deepcopy(failed)
+            bad["small"]["checks"]["mask_correct"]=mask_correct
+            self.assertFalse(merge(ordinary,bad,primary=bad))
+            self.assertTrue(merge({**ordinary,"shared_voxels":100},bad,primary=bad))
 
     def test_conflicting_clock_mirror_both_get_initial_gpt_review(self):
         """Replay real overlap 319/407 vs 319/781 and the directional Qwen verdict.
