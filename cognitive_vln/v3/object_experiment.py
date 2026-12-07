@@ -20,6 +20,7 @@ from ..pipeline.world import World
 from ..pipeline.depth_quality import DepthQuality
 from ..pipeline.object_fusion import evidence_policy
 from ..pipeline.mask_graph_fusion import consolidate_mask_graph
+from ..worker import ResidentLabelWorker
 from ..sam31_detector import IMAGE_SIZE, open_detector, cached_sam_detection
 from ..v2.build import load_depth
 from ..v2.detector_images import DetectorImages
@@ -286,7 +287,7 @@ def reuse_recorded_inference(origin, identity, conf):
     return data
 
 
-def run_inference(output,capture,identity,frames,cc,conf, reuse=None, *, discovery_only=False):
+def run_inference(output,capture,identity,frames,cc,conf, reuse=None, *, discovery_only=False, resident=None):
     shared=output/"shared"
     shared.mkdir(exist_ok=True)
     final=shared/"inference.json"
@@ -317,11 +318,14 @@ def run_inference(output,capture,identity,frames,cc,conf, reuse=None, *, discove
             frozen=identity["inputs"][ref].get("selected_rgb_path")
             return Path(frozen) if frozen else super().path(frame,view,record)
     with ExperimentImages(cfg,frames,capture,shared,identity.get("scene_identity") or {}) as imgs:
-        paths,inventory=prepare_discovery(conf,frames,imgs,capture,shared,dense=True,depth_loader=load_depth)
+        paths,inventory=prepare_discovery(conf,frames,imgs,capture,shared,dense=True,depth_loader=load_depth,
+            **({"worker_factory":resident.acquire} if resident else {}))
         if set(paths)!=set(identity["refs"]):
             raise ValueError("discovery unexpectedly changed the frozen view subset")
         if discovery_only:
             return read_json(shared/"vlm_discovery.json")
+        if resident:
+            resident.prepare_for_sam()
         rows,stats={},Counter()
         base=prompt_vocabulary(conf["mapping"],[],{})
         # A failed inventory is not an empty valid view. Report it separately;
@@ -420,7 +424,7 @@ def run(args):
     if output==capture or capture in output.parents or (args.map and (output==Path(args.map).resolve().parent or Path(args.map).resolve().parent in output.parents)):
         raise ValueError("output must be separate from immutable capture/map")
     output.mkdir(parents=True,exist_ok=True)
-    with locked(output):
+    with locked(output), ResidentLabelWorker(output/"qwen-residency.jsonl") as resident:
         started=perf_counter()
         cc=read_json(capture/"config.json")
         conf=experiment_config(read_json(args.config),cc,args)
@@ -428,7 +432,7 @@ def run(args):
         identity,frames,all_views,cc=prepare(args,output,capture,conf,quality)
         print(f"Frozen subset: {len(identity['refs'])} acquired views",flush=True)
         shared=run_inference(output,capture,identity,frames,cc,conf,reuse=args.reuse_inference,
-                             discovery_only=discovery_only)
+                             discovery_only=discovery_only,resident=resident)
         if discovery_only:
             print(f"Discovery-only audit: {output/'shared/vlm_discovery.json'}",flush=True)
             return
@@ -446,7 +450,8 @@ def run(args):
         frozen=freeze_instances(world.entities,lambda ref:shared["images"][ref],dest,conf,
             identity=identity,metadata={"experiment_variant":RESULT_DIR},
             view_catalog=({ref:cam for ref,(_,cam) in views.items()},lambda ref:views[ref][0]))
-        audit=annotate(frozen,dest/"review",conf)
+        audit=annotate(frozen,dest/"review",conf,worker_factory=resident.acquire)
+        resident.close()
         reviewed=apply_labels(read_json(frozen),audit)
         provisional=public_objects(reviewed,audit["objects"],only_verified=False)
         verified=public_objects(reviewed,audit["objects"],only_verified=True)

@@ -231,19 +231,32 @@ class ExperimentTests(unittest.TestCase):
         # Exercises actual manifest, source bytes, raw geometry, freeze JPEGs,
         # local annotation parser, metrics and resume. No hardware/model claim.
         from contextlib import contextmanager
-        class Discovery:
-            def __init__(self,*a,**kw):self.meta={"model":"test-qwen"}
+        events=[]
+        class Qwen:
+            def __init__(self,*a,**kw):
+                self.meta={"model":"test-qwen"}
+                events.append("load")
             def __enter__(self):return self
-            def __exit__(self,*a):pass
-            def call(self,request):return {"text":'["vase"]',"input_tokens":10,"output_tokens":3}
-        class LocalAudit(Discovery):
+            def __exit__(self,*a):events.append("unload")
             def call(self,request):
+                if request.get("control")=="release_cuda_cache":
+                    events.append("park")
+                    return {"control":"release_cuda_cache","allocated_mib":54000,"free_mib":24000}
+                if request["prompt"].startswith(lm.DISCOVERY_PROMPT):
+                    events.append("discover")
+                    return {"text":'["vase"]',"input_tokens":10,"output_tokens":3}
+                events.append("review")
                 context=json.loads(request["prompt"].splitlines()[-1])
                 return {"text":json.dumps({"objects":{k:{"reason":"Vase visible but coverage unclear.","category_correct":True,"mask_correct":None,"instance_consistent":True,"suspect_refs":[]} for k in context}})}
         class Detector:
             meta={"weights":"/test/sam3.1_multiplex.pt","imgsz":exp.IMAGE_SIZE,"directed_only":True}
         @contextmanager
-        def open_mock(*a,**kw):yield Detector()
+        def open_mock(*a,**kw):
+            events.append("sam_open")
+            try:
+                yield Detector()
+            finally:
+                events.append("sam_close")
         def segment(detector,request,cache,stats):
             assert request["classes"]==["vase"]
             assert request["hybrid_auto_policy"]=="never"
@@ -251,7 +264,6 @@ class ExperimentTests(unittest.TestCase):
             m=mask(20,80,30,85,hint="vase")
             m.pop("experiment_mask_id");m.pop("discovery_category")
             return {"class_agnostic":True,"detections":[m],"raw_proposal_count":1}
-        def discover(*a,**kw):return lm.prepare_discovery(*a,**kw,worker_factory=Discovery)
         class GPT:
             calls=0
             cache_hits=0
@@ -265,7 +277,7 @@ class ExperimentTests(unittest.TestCase):
                     "issues":[],"remove_refs":{}} for k,v in context["entities"].items()}}
             def accept_review(self,*a):pass
             def reject_review(self,*a):pass
-        def annotate(*a,**kw):return lm.annotate_landmarks(*a,**kw,worker_factory=LocalAudit,teacher_factory=GPT)
+        def annotate(*a,**kw):return lm.annotate_landmarks(*a,**kw,teacher_factory=GPT)
         with tempfile.TemporaryDirectory() as root:
             root=Path(root);capture=root/"capture";capture.mkdir();out=root/"out"
             conf=read_json(Path(__file__).resolve().parents[1]/"configs/main.json")
@@ -282,9 +294,19 @@ class ExperimentTests(unittest.TestCase):
                                "views":{"front":{"rgb":rgb,"depth":dep,"camera":c}}})
             write_json(capture/"frames.json",frames)
             args=["--capture",str(capture),"--output",str(out),"--archived-rgb"]
-            with patch.object(exp,"prepare_discovery",discover),patch.object(exp,"open_detector",open_mock),\
+            with patch("cognitive_vln.worker.ModelWorker",Qwen),patch.object(exp,"open_detector",open_mock),\
                  patch.object(exp,"cached_sam_detection",segment),patch.object(exp,"annotate",annotate):
                 exp.main(args)
+            self.assertEqual(events.count("load"),1)
+            self.assertEqual(events.count("unload"),1)
+            self.assertLess(events.index("discover"),events.index("park"))
+            self.assertLess(events.index("park"),events.index("sam_open"))
+            self.assertLess(events.index("sam_open"),events.index("sam_close"))
+            self.assertLess(events.index("sam_close"),events.index("review"))
+            self.assertLess(events.index("review"),events.index("unload"))
+            lifecycle=[json.loads(line) for line in (out/"qwen-residency.jsonl").read_text().splitlines()]
+            self.assertEqual([r["event"] for r in lifecycle], ["load","ready_for_sam","reuse","unload"])
+            self.assertEqual(len({r["session"] for r in lifecycle}),1)
             summary=read_json(out/"summary.json")
             self.assertEqual(summary["raw_sam_masks"],3)
             self.assertEqual(set(summary["variants"]),{exp.RESULT_DIR})
@@ -301,7 +323,8 @@ class ExperimentTests(unittest.TestCase):
             self.assertEqual(report["inventory_recall"],1.)
             self.assertEqual(report["sam_visible_object_recall"],1.)
             # Resume/reuse original vision inference but always complete all reviews.
-            with patch.object(exp,"prepare_discovery",side_effect=AssertionError("reran Qwen")),\
+            with patch("cognitive_vln.worker.ModelWorker",Qwen),\
+                 patch.object(exp,"prepare_discovery",side_effect=AssertionError("reran Qwen")),\
                  patch.object(exp,"annotate",annotate):
                 exp.main(args)
                 dest=root/"reuse"

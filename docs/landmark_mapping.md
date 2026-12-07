@@ -61,7 +61,8 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    segmentation only, never deletes acquired RGB-D or navigation geometry;
    failed inventories remain separate in the audit. See the 16-view visual
    admission regression in [object_e2e_experiment.md](object_e2e_experiment.md).
-3. Release Qwen. SAM 3.1 runs text segmentation **only for the categories
+3. Keep Qwen resident on CUDA; release only its unused CUDA allocator cache.
+   SAM 3.1 runs text segmentation **only for the categories
    Qwen discovered in that view**. An empty inventory skips SAM. A failed
    discovery is logged, not replaced with fixed-category or automatic proposals.
    SAM supplies distinct instances, including multiple chairs; category is a
@@ -71,8 +72,14 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    uses measured multi-view geometry; a matching category alone is not a
    license to merge. Distinct co-visible image/3D support also constrains later
    GPT group review. No uniform 3m or 6m observation cutoff is introduced here.
-5. Freeze instances and real RGB evidence; release SAM before loading Qwen
-   again. Derive the proposed category deterministically from normalized
+5. Freeze instances and real RGB evidence; release SAM and reuse the original
+   resident Qwen process for review, without reloading weights. The full build,
+   replay and end-to-end experiment own the worker until review completes,
+   then close it even on early return or failure. An explicitly different
+   review checkpoint requires a model switch. `qwen-residency.jsonl` records
+   loads, reuse, CUDA memory before SAM, and unloads (with process IDs).
+   This requires sufficient CUDA memory for Qwen and SAM to coexist; no
+   silent CPU offloading or quantization is performed. Derive the proposed category deterministically from normalized
    discovery/SAM hints (one vote per view). **Qwen validates that fixed
    category, not a new name**: `category_correct`, `mask_correct`, and
    `instance_consistent` each return true, false, or null (uncertain).

@@ -77,6 +77,19 @@ class InstanceLabelWorker:
 
     def infer(self, request):
         torch = self.torch
+        if request.get("control") == "release_cuda_cache":
+            # Generation has finished; inputs and request-local KV cache are
+            # no longer live. Keep the actual model and processor intact.
+            import gc
+            gc.collect()
+            torch.cuda.synchronize()
+            reserved_before = torch.cuda.memory_reserved()
+            torch.cuda.empty_cache()
+            free, total = torch.cuda.mem_get_info()
+            return {"control": "release_cuda_cache", "allocated_mib": torch.cuda.memory_allocated()/2**20,
+                    "reserved_before_mib": reserved_before/2**20,
+                    "reserved_mib": torch.cuda.memory_reserved()/2**20,
+                    "free_mib": free/2**20, "total_mib": total/2**20}
         start = perf_counter()
         images = request["images"]
         if not isinstance(images, list) or not images:

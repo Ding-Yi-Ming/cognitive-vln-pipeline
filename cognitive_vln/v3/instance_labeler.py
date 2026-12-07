@@ -463,9 +463,9 @@ def apply_labels(frozen, audit):
     return result
 
 
-def label_world(world, frozen_path, output, config, *, identity=None):
+def label_world(world, frozen_path, output, config, *, identity=None, worker_factory=ModelWorker):
     frozen=load_frozen(frozen_path,identity=identity)
-    audit=annotate(frozen_path,output,config)
+    audit=annotate(frozen_path,output,config,worker_factory=worker_factory)
     if frozen["instances"] and not audit["objects"]:
         raise RuntimeError("No valid VLM verdicts; frozen instances retained, check annotation_audit.json")
     world.entities=apply_labels(frozen,audit)

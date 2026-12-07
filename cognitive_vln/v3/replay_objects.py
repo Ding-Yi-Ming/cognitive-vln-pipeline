@@ -10,6 +10,7 @@ from PIL import Image
 from ..io import append_jsonl, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
 from ..pipeline.world import World
+from ..worker import ResidentLabelWorker
 from ..sam31_detector import IMAGE_SIZE, cached_sam_detection, open_detector, segmentation_mode, independent_labeling, detector_mode, prompt_policy
 from .instance_labeler import freeze_instances, load_frozen, label_world, MODELS
 from .landmark_mapping import enabled as landmark_enabled, prepare_discovery, prompts_for_view, attach_discovery
@@ -305,6 +306,7 @@ def main(argv=None):
         detector_seconds = 0.0
         with locked(output), ExitStack() as stack:
             label_summary=None
+            resident=stack.enter_context(ResidentLabelWorker(output/"qwen-residency.jsonl")) if landmark_enabled(discovery_cfg) else None
             if args.frozen_instances:
                 frozen_path=Path(args.frozen_instances).resolve()
                 meta_frozen=saved["metadata"]
@@ -324,7 +326,9 @@ def main(argv=None):
             else:
                 images = stack.enter_context(DetectorImages(cfg, frames, capture, output, data["source"]["scene_identity"]))
                 discovery_paths, discovery = prepare_discovery(discovery_cfg,frames,images,capture,output,
-                    dense=args.sam31_all_views,depth_loader=load_depth) if landmark_enabled(discovery_cfg) else ({}, {})
+                    dense=args.sam31_all_views,depth_loader=load_depth,worker_factory=resident.acquire) if resident else ({}, {})
+                if resident:
+                    resident.prepare_for_sam()
                 detector = stack.enter_context(open_detector(mapping, output/"detector.log", **({"directed_only": True} if landmark_enabled(discovery_cfg) else {})))
                 sampling_path=output/"semantic_sampling.jsonl"
                 sampling_path.write_text("",encoding="utf-8")
@@ -432,7 +436,10 @@ def main(argv=None):
                 print(f"Frozen instance evidence: {frozen_path}",flush=True)
                 return
             if independent:
-                label_summary=label_world(world,frozen_path,output/"instance_labels",config,identity=identity)
+                label_summary=label_world(world,frozen_path,output/"instance_labels",config,identity=identity,
+                    **({"worker_factory":resident.acquire} if resident else {}))
+            if resident:
+                resident.close()
             data["capture_root"] = str(capture)
             data["source"]["instance_labeling"]=label_summary
             data["source"]["object_label_source"] = "sam31_fixed"

@@ -284,7 +284,8 @@ def cached_call(worker, request, cache, stats):
 def prepare_discovery(config, frames, images, capture, output, *, dense, depth_loader,
                       worker_factory=ModelWorker):
     """Render only the same mapping keyframes as SAM, then close renderer before Qwen.
-    Never co-load Qwen and SAM; cache valid per-image requests for resume.
+    Cache valid per-image requests for resume. Full mapping supplies a resident
+    worker lease so the same Qwen process survives the following SAM stage.
     """
     from ..io import relpath
     cfg = settings(config)

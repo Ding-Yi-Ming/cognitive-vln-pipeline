@@ -80,7 +80,7 @@ class SAM31Worker(ModelWorker):
 
 
 class HybridSAM31Worker:
-    """Independent text/auto cache identities; no VLM loaded until both close."""
+    """Independent text/auto cache identities; directed mapping uses only text."""
     def __init__(self, python, weights, log, *, directed_only=False):
         self.text = SAM31Worker(python, weights, log, automatic=False)
         try:

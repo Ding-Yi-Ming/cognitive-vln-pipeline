@@ -18,7 +18,7 @@ from ..sam31_detector import cached_sam_detection, open_detector, segmentation_m
 from ..v3.instance_labeler import freeze_instances, label_world
 from ..v3.landmark_mapping import enabled as landmark_enabled, prepare_discovery, prompts_for_view, attach_discovery
 from ..v3.semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
-from ..worker import WorkerUnavailable
+from ..worker import WorkerUnavailable, ResidentLabelWorker
 from .geometry import Floor, component_sets, geometry
 from .stair_graph import ELEVATION_CONNECTOR_PROTOCOL, connector_catalog
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion, replay_clouds
@@ -251,6 +251,7 @@ def build(args,cfg):
         classes=[] if segmentation_mode(mapping) == "automatic" else prompt_vocabulary(mapping,traces,frames)
         label_images={}
         label_summary=None
+        resident=stack.enter_context(ResidentLabelWorker(root/"qwen-residency.jsonl")) if not args.no_detector and landmark_enabled(cfg) else None
         if not args.no_detector:
             # Resume replays the whole semantic pass from cached inference.
             # Keep the range audit aligned with this pass, not earlier attempts.
@@ -261,7 +262,9 @@ def build(args,cfg):
             seen_views=set()
             images=stack.enter_context(DetectorImages(cfg,frames,capture,root,meta["scene_identity"]))
             discovery_paths, discovery = prepare_discovery(cfg,frames,images,capture,root,dense=dense,
-                depth_loader=load_depth) if landmark_enabled(cfg) else ({}, {})
+                depth_loader=load_depth,worker_factory=resident.acquire) if resident else ({}, {})
+            if resident:
+                resident.prepare_for_sam()
             detector=stack.enter_context(open_detector(mapping,root/"detector.log", **({"directed_only": True} if landmark_enabled(cfg) else {})))
             detector_meta={**detector.meta,"input":images.metadata()}
             cache=root.parent/"sam31-view-cache"
@@ -378,7 +381,7 @@ def build(args,cfg):
             spatial = consolidate_mask_graph(semantic.entities, semantic.object_policy)
             write_json(root/"spatial-merge-audit.json", spatial)
         if independent:
-            # Release SAM CUDA memory before loading the larger label model.
+            # Release SAM CUDA memory before the resident Qwen reviews instances.
             detector.close()
             images.__exit__(None,None,None)
             identity={"scene":meta["scene"],"frames_sha256":file_digest(capture/"frames.json")}
@@ -388,7 +391,10 @@ def build(args,cfg):
             frozen=freeze_instances(semantic.entities,lambda ref:evidence_images[ref],root,cfg,view_catalog=catalog,
                 identity=identity,metadata={"detector":detector_meta,"refs":detector_refs,
                     "range_report":range_report,"spatial_audit":spatial,"object_policy":semantic.object_policy,"prompt_classes":classes,"proposal_audit":dict(proposal_report)})
-            label_summary=label_world(semantic,frozen,root/"instance_labels",cfg,identity=identity)
+            label_summary=label_world(semantic,frozen,root/"instance_labels",cfg,identity=identity,
+                **({"worker_factory":resident.acquire} if resident else {}))
+        if resident:
+            resident.close()
         rooms,entities,relations=bind(nodes,edges,frames,traces,semantic.entities,advanced=True,atomic_objects=True,
                                      include_gpt_object_cues=not detector_owned)
         high=decision_graph(nodes,edges,entities)
