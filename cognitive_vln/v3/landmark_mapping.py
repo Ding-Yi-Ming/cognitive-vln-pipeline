@@ -102,7 +102,7 @@ Compare physical identities; do not cite or modify reference-only views."""
 VALIDATION_PROTOCOL = "fixed_category_visual_validation_v2_reason_schema"
 VALIDATION_REASON_MAX_CHARS = 96
 VALIDATION_INPUT_PROTOCOL = "compact_per_instance_visual_extent_v4_projected_context"
-GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v2_no_single_view_gate"
+GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v3_no_single_view_gate_final_identity"
 VALIDATION_PROMPT = """Validate each candidate ID separately, not the whole photograph.
 Even when several IDs share a source image or category, inspect only that ID's red outline.
 Input: proposed_category is fixed; position_m is measured XYZ for comparing nearby IDs.
@@ -771,7 +771,9 @@ def needs_gpt(row, verdict, cfg):
 
 def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_factory=None):
     from ..v2.teacher_mapping import MappingTeacher
-    from .cross_category_review import find_conflicts, review_pairs, apply_pair_verdicts, PROTOCOL as CONFLICT_PROTOCOL
+    from .cross_category_review import (find_conflicts, review_pairs, apply_pair_verdicts,
+        final_identity_candidates, review_final_identity, apply_final_identity,
+        FINAL_IDENTITY_PROTOCOL, PROTOCOL as CONFLICT_PROTOCOL)
     path,output=Path(path).resolve(),Path(output)
     output.mkdir(parents=True,exist_ok=True)
     cache=output/"landmark-audit-cache";cache.mkdir(exist_ok=True)
@@ -812,9 +814,12 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     audit["cross_category_review"]={**conflict_review,"geometric_candidates":conflicts,"suppressed_components":{eid:ref for eid,ref in suppressed.items() if local[eid].get("component_of")},
         "suppressed_duplicates":{eid:ref for eid,ref in suppressed.items() if local[eid].get("duplicate_of")}}
     reasons={eid:[] if eid in suppressed else gpt_review_reasons(rows[eid],local.get(eid),cfg) for eid in pending}
-    affected={p["target"] for p in conflict_review["pairs"].values()}
+    # Keep geometric conflicts even when the initial Qwen category failed.
+    # review_pairs deliberately only sees locally confirmed targets; its
+    # filtered result must NOT determine what identity evidence GPT receives.
+    affected={p["target"] for p in conflicts.values()}
     for eid in affected:
-        if local[eid]["status"]=="uncertain":
+        if eid not in suppressed and local.get(eid,{}).get("status")!="confirmed":
             reasons[eid].append("cross_category_identity_unresolved")
     # Independently route dominant unsupported surfaces for review even if Qwen missed them.
     risk_refs={}
@@ -853,32 +858,32 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                     except (OSError,ValueError,KeyError) as error:
                         audit.setdefault("gpt_errors",[]).append(str(error))
                         continue
-                    for eid in remaining:
-                        # Blind independent GPT review: Qwen verdicts, labels,
-                        # suspect flags and routing reasons stay in the audit.
-                        # Its selected extra images are ordinary visual evidence,
-                        # not marked as failures in the model-facing context.
-                        context[eid]["geometry_risk_refs"]=risk_refs[eid]
-                        # Include the actual counterpart only for unresolved
-                        # physical identity pairs, not every adjacent object.
-                        identity_conflicts=[]
-                        for pid,pair in conflict_review["pairs"].items():
-                            if pair["target"]!=eid or "cross_category_identity_unresolved" not in reasons[eid]:
-                                continue
-                            reference=pair["reference"]
-                            _,ref_images,ref_ctx=_batch_evidence(frozen,path,[reference],1,
-                                preferred_refs={reference:[pair["shared_view_ref"]]} if pair["shared_view_ref"] else {},
-                                include_projected_context=False)
-                            info=ref_ctx[reference]
-                            for entry in info["image_layout"]:
-                                entry["image"]+=len(images)
-                            images.extend(ref_images)
-                            identity_conflicts.append({"reference_id":reference,
-                                "surface_fractions":[pair["target_surface_fraction"],pair["reference_surface_fraction"]],
-                                "reference_position":info["position"],"reference_image_layout":info["image_layout"]})
-                        if identity_conflicts:
-                            context[eid]["identity_conflicts"]=identity_conflicts
                     try:
+                        for eid in remaining:
+                            # Blind independent labeling: retain geometric conflict
+                            # evidence, not Qwen's labels or verdicts. Include either
+                            # endpoint if it is being reconsidered by GPT.
+                            context[eid]["geometry_risk_refs"]=risk_refs[eid]
+                            identity_conflicts=[]
+                            for pid,pair in conflicts.items():
+                                if eid not in (pair["target"],pair["reference"]):
+                                    continue
+                                forward=pair["target"]==eid
+                                reference=pair["reference"] if forward else pair["target"]
+                                _,ref_images,ref_ctx=_batch_evidence(frozen,path,[reference],1,
+                                    preferred_refs={reference:[pair["shared_view_ref"]]} if pair["shared_view_ref"] else {},
+                                    include_projected_context=False)
+                                info=ref_ctx[reference]
+                                for entry in info["image_layout"]:
+                                    entry["image"]+=len(images)
+                                images.extend(ref_images)
+                                fractions=[pair["target_surface_fraction"],pair["reference_surface_fraction"]]
+                                identity_conflicts.append({"pair_id":pid,"reference_id":reference,
+                                    "surface_fractions":fractions if forward else fractions[::-1],
+                                    "reference_position":info["position"],"reference_extent":info["extent"],
+                                    "reference_image_layout":info["image_layout"]})
+                            if identity_conflicts:
+                                context[eid]["identity_conflicts"]=identity_conflicts
                         payload={"phase":"landmark_final_review","entities":context,"attempt":attempt}
                         value=teacher.json_request(GPT_REPAIR_PROMPT,payload,images)
                         valid,bad=validate_batch(value,refs,allow_repair=True)
@@ -940,6 +945,52 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
             audit["cross_category_review"]["suppressed_components"].pop(eid,None)
             audit["cross_category_review"]["suppressed_duplicates"].pop(eid,None)
             suppressed.pop(eid)
+    # Final publication gate: recompute measured overlap AFTER GPT category
+    # correction and mask repair. A correct label alone cannot certify a new
+    # physical identity. Use a separate explicit pair verdict, not another
+    # single-candidate category vote.
+    identity_started=perf_counter()
+    final_rows,final_proposals,final_pairs=final_identity_candidates(frozen,result,repairs,set(external))
+    final_review={"protocol":FINAL_IDENTITY_PROTOCOL,"pairs":final_pairs,
+                  "verdicts":{},"coverage":{},"errors":{}}
+    if final_pairs:
+        try:
+            # Count-derived budget including one retry for each final pair batch.
+            # Reuse the ledger/cache root and add only the required pair budget.
+            pair_cfg={**teacher_cfg,"max_calls_total":teacher_cfg["max_calls_total"]+
+                      2*ceil(len(final_pairs)/cfg["batch_size"])}
+            identity_teacher=factory("gpt",pair_cfg,dest)
+            final_review=review_final_identity(identity_teacher,frozen,path,final_pairs,cfg,final_proposals,final_rows)
+            audit["gpt_calls"]=audit.get("gpt_calls",0)+identity_teacher.calls
+            audit["gpt_cache_hits"]=audit.get("gpt_cache_hits",0)+identity_teacher.cache_hits
+        except (TeacherError,OSError,ValueError,TypeError,KeyError) as error:
+            final_review["errors"]={pid:str(error) for pid in final_pairs}
+        result,final_suppressed,held=apply_final_identity(result,final_review,set(external))
+        final_review.update(suppressed_duplicates=final_suppressed,held_unresolved=held)
+        suppressed.update(final_suppressed)
+        audit["cross_category_review"]["suppressed_duplicates"].update(final_suppressed)
+        # Earlier component/duplicate resolutions must not point at a now
+        # inactive carrier. Retain unresolved raw evidence rather than chain
+        # an unverified identity relationship through a different object.
+        for eid,ref in list(suppressed.items()):
+            if result.get(ref,{}).get("status")=="confirmed" and not result[ref].get("requires_external_review"):
+                continue
+            result[eid].update(status="uncertain",category=None,object_type="unclear",
+                               issues=["weak_evidence"],requires_external_review=True)
+            result[eid].pop("component_of",None)
+            result[eid].pop("duplicate_of",None)
+            suppressed.pop(eid)
+            audit["cross_category_review"]["suppressed_components"].pop(eid,None)
+            audit["cross_category_review"]["suppressed_duplicates"].pop(eid,None)
+            final_suppressed.pop(eid,None)
+            held.setdefault(eid,[]).append("inactive_reference:"+ref)
+        if final_review["errors"] or held:
+            audit["gpt_status"]="partial"
+    audit["post_gpt_identity_review"]=final_review
+    audit["post_gpt_identity_pair_count"]=len(final_pairs)
+    audit["post_gpt_identity_duplicate_count"]=len(final_review.get("suppressed_duplicates",{}))
+    audit["post_gpt_identity_held_count"]=len(final_review.get("held_unresolved",{}))
+    audit["post_gpt_identity_seconds"]=perf_counter()-identity_started
     audit["observation_repairs"]=repairs
     audit["repaired_instance_count"]=len(repairs)
     audit["removed_observation_count"]=sum(len(v["removed"]) for v in repairs.values())
