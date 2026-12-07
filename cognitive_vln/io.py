@@ -17,6 +17,12 @@ def file_digest(path):
     return checksum.hexdigest()
 
 
+def file_metadata(path):
+    info = Path(path).stat()
+    return {"size_bytes": info.st_size, "mtime_ns": info.st_mtime_ns,
+            "ctime_ns": info.st_ctime_ns, "device": info.st_dev, "inode": info.st_ino}
+
+
 def read_json(path):
     with open(path, encoding="utf-8") as stream:
         return json.load(stream)

@@ -7,7 +7,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from time import perf_counter
 
-from .io import file_digest
+from .io import file_metadata
 
 
 class Qwen:
@@ -21,18 +21,18 @@ class Qwen:
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA is required for this frozen-model experiment")
         self.dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        weights = {p.name: file_metadata(p) for p in sorted(Path(model_path).glob("*.safetensors"))}
         self.processor = AutoProcessor.from_pretrained(model_path, local_files_only=True)
         self.model = Qwen3_5ForConditionalGeneration.from_pretrained(
             model_path, dtype=self.dtype, local_files_only=True,
         ).to("cuda").eval()
         torch.cuda.synchronize()
-        weights = sorted(Path(model_path).glob("*.safetensors"))
         self.meta = {"model": Path(model_path).name, "model_path": str(Path(model_path).resolve()),
                      "parameters": sum(p.numel() for p in self.model.parameters()),
                      "cuda": torch.version.cuda, "torch": torch.__version__, "transformers": transformers.__version__,
                      "device": torch.cuda.get_device_name(), "dtype": str(self.dtype),
-                     "weight_bytes": sum(w.stat().st_size for w in weights),
-                     "file_hashes": {w.name: file_digest(w) for w in weights},
+                     "weight_bytes": sum(w["size_bytes"] for w in weights.values()),
+                     "weight_files": weights,
                      "weights_allocated_mib": torch.cuda.memory_allocated() / 2**20,
                      "gpu_memory_scope": "PyTorch allocated bytes in worker; CUDA/driver memory excluded",
                      "rss_scope": "worker high-water resident set including loading and previous requests",
@@ -91,15 +91,15 @@ class TextEncoder:
 
         self.torch = torch
         torch.set_num_threads(min(4, os.cpu_count() or 1))
+        weights = {p.name: file_metadata(p) for p in sorted(Path(model_path).glob("*.safetensors"))}
         self.tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
         self.model = AutoModel.from_pretrained(model_path, local_files_only=True,
                                                use_safetensors=True).cpu().eval()
-        weights = sorted(Path(model_path).glob("*.safetensors"))
         self.meta = {"model": Path(model_path).name, "device": "cpu",
                      "parameters": sum(p.numel() for p in self.model.parameters()),
                      "dimensions": self.model.config.hidden_size,
                      "pooling": "attention-mask mean, L2 normalized",
-                     "file_hashes": {w.name: file_digest(w) for w in weights}}
+                     "weight_files": weights}
 
     def infer(self, request):
         texts = request["texts"]

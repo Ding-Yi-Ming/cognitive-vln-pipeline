@@ -8,7 +8,10 @@ from .performance import run_metrics
 from .v2 import build, manual, reference_audit
 from .v2.object_vocabulary import OBJECT_PROTOCOL, VOCABULARY_REVISION, prompt_vocabulary
 from .pipeline.object_fusion import evidence_policy
-from .sam31_detector import CHECKPOINT, IMAGE_SIZE, checkpoint, segmentation_mode, detector_mode, independent_labeling, prompt_policy
+from .sam31_detector import (
+    CHECKPOINT, IMAGE_SIZE, checkpoint, detector_mode, independent_labeling, matches_detector_weights,
+    prompt_policy, segmentation_mode,
+)
 from .v2.range_observations import EVIDENCE_PROTOCOL
 from .v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL
 from .v3 import evaluate, map as review, region_refine, replay_objects, instance_labeler
@@ -76,7 +79,7 @@ def map_scene(argv):
             detector_match=(detector is None if args.no_detector else
                             detector is not None and detector.get("backend")=="sam31"
                             and Path(detector.get("weights","")).resolve()==weights
-                            and (not weights.is_file() or detector.get("weights_sha256")==file_digest(weights))
+                            and (not weights.is_file() or matches_detector_weights(weights, detector, path))
                             and detector_mode(detector)==segmentation_mode(mapping)
                             and detector.get("input",{}).get("rgb_resolution")==cfg["mapping"].get("detector_rgb_resolution")
                             and detector.get("input",{}).get("imgsz")==cfg["mapping"].get("detector_imgsz",IMAGE_SIZE)

@@ -21,7 +21,7 @@ from ..pipeline.depth_quality import DepthQuality
 from ..pipeline.object_fusion import evidence_policy
 from ..pipeline.mask_graph_fusion import consolidate_mask_graph
 from ..worker import ResidentLabelWorker
-from ..sam31_detector import IMAGE_SIZE, open_detector, cached_sam_detection
+from ..sam31_detector import IMAGE_SIZE, open_detector, cached_sam_detection, matches_detector_weights
 from ..v2.build import load_depth
 from ..v2.detector_images import DetectorImages
 from ..v2.object_vocabulary import detector_request, sam31_mapping_detections, prompt_vocabulary
@@ -273,8 +273,8 @@ def reuse_recorded_inference(origin, identity, conf):
     if meta.get("imgsz")!=IMAGE_SIZE or not meta.get("directed_only") or data["sam_stats"].get("hybrid_auto_masks",0):
         raise ValueError("recorded SAM results are not the directed-only policy")
     weight=Path(conf["mapping"]["detector_weights"])
-    if weight.is_file() and file_digest(weight)!=meta.get("weights_sha256"):
-        raise ValueError("recorded SAM weight fingerprint differs")
+    if weight.is_file() and not matches_detector_weights(weight, meta, origin/"shared/inference.json"):
+        raise ValueError("recorded SAM weights differ from the current checkpoint")
     for ref,old_path in data["images"].items():
         path=Path(old_path)
         if not path.is_file():

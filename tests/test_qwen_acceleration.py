@@ -101,7 +101,10 @@ class QwenAccelerationTests(unittest.TestCase):
             root = Path(directory)
             (root / "config.json").write_text("{}")
             (root / "model.safetensors").write_bytes(b"dummy")
-            worker = InstanceLabelWorker(root)
+            with patch("builtins.open", side_effect=AssertionError("startup metadata must not read files")):
+                worker = InstanceLabelWorker(root)
+            self.assertEqual(worker.meta["config_file"]["size_bytes"], 2)
+            self.assertEqual(worker.meta["weights"]["model.safetensors"]["size_bytes"], 5)
             self.assertEqual(checkpoint.from_pretrained.call_args.kwargs["attn_implementation"], ATTENTION_BACKEND)
             result = worker.infer({"images":["view.jpg"], "prompt":"objects", "max_new_tokens":128})
             self.assertTrue(model.generate.call_args.kwargs["use_cache"])

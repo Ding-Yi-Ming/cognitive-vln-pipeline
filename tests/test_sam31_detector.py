@@ -1,11 +1,14 @@
+import os
 from types import SimpleNamespace
 
 import numpy as np
 from PIL import Image
 import pytest
 
+from cognitive_vln.io import file_metadata
 from cognitive_vln.sam31_detector import (
     CHECKPOINT, IMAGE_SIZE, PROMPT_BATCH_SIZE, CONFIDENCE, SAM31Detector, checkpoint, deduplicate,
+    matches_detector_weights,
 )
 
 
@@ -14,6 +17,30 @@ def proposal(category, confidence, ys, xs):
     mask[ys, xs] = True
     return {"category": category, "confidence": confidence,
             "polygon": [[0, 0], [1, 0], [1, 1]]}, mask
+
+
+def test_recorded_weights_match_without_reading_checkpoint(tmp_path, monkeypatch):
+    weights = tmp_path / CHECKPOINT
+    weights.write_bytes(b"first")
+    record = tmp_path / "inference.json"
+    record.write_text("{}")
+    actual = {"weights": str(weights), "weights_file": file_metadata(weights)}
+    legacy = {"weights": str(weights), "weights_sha256": "old-recording"}
+
+    def cannot_read(*args, **kwargs):
+        raise AssertionError("checkpoint matching must use filesystem metadata")
+
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"other")
+    with monkeypatch.context() as guard:
+        guard.setattr("builtins.open", cannot_read)
+        assert matches_detector_weights(weights, actual, record)
+        assert matches_detector_weights(weights, legacy, record)
+        replacement.replace(weights)
+        assert not matches_detector_weights(weights, actual, record)
+        recorded_at = record.stat().st_mtime_ns
+        os.utime(weights, ns=(recorded_at, recorded_at + 1_000_000_000))
+        assert not matches_detector_weights(weights, legacy, record)
 
 
 def test_near_identical_mask_with_different_prompts_is_audited():
@@ -188,11 +215,21 @@ def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path, skip
         world = world_cls.return_value
         world.object_policy = {}
         world.entities = {}
+        world.detect.return_value = {"accepted_categories": ["chair"], "rejected": []}
+        world.sam31_range_report.return_value = {}
         if not skip_review:
-            targeted.return_value={"protocol":"test","status":"completed","eligible":1,
+            review_counts = dict.fromkeys((
+                "conflict_eligible", "conflict_reviewed_count", "presented_count",
+                "api_attempts", "cache_hits", "region_boundary_eligible",
+                "region_boundary_selected", "region_boundary_resolved", "region_boundary_review",
+                "object_region_fallback", "structural_portal_review", "shared_max_calls",
+                "object_max_calls", "mandatory_core_review", "mandatory_spatial_review",
+                "effective_shared_max_calls", "total_requests", "total_api_attempts", "total_cache_hits",
+            ), 0)
+            targeted.return_value = {**review_counts,"protocol":"test","status":"completed","eligible":1,
                 "selected_count":1,"reviewed_count":1,"unreviewed_count":0,"counts":{"confirmed":1},
                 "requests":1,"updates":{"test":{"status":"confirmed"}}}
-            def replace_mock(data, _world, _capture, *, reviewer=None):
+            def replace_mock(data, _world, _capture, *, reviewer=None, independent_labels=False):
                 assert data["source"]["object_label_source"]=="sam31_fixed"
                 assert reviewer is not None
                 return reviewer(data)

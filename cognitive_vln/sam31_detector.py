@@ -6,7 +6,7 @@ from time import perf_counter
 import numpy as np
 from PIL import Image, ImageDraw
 
-from .io import digest, file_digest, read_json, write_json
+from .io import digest, file_digest, file_metadata, read_json, write_json
 from .worker import ModelWorker, WorkerUnavailable
 
 
@@ -52,6 +52,17 @@ def checkpoint(settings):
     if path.name != CHECKPOINT:
         raise ValueError(f"SAM 3.1 requires {CHECKPOINT}")
     return path
+
+
+def matches_detector_weights(path, meta, recording):
+    current = file_metadata(path)
+    if "weights_file" in meta:
+        return meta["weights_file"] == current
+    # Older recordings only stored a content digest. Reuse the recorded path
+    # if its local file timestamps predate that recording.
+    return (bool(meta.get("weights_sha256")) and bool(meta.get("weights"))
+            and Path(meta["weights"]).resolve() == path.resolve()
+            and max(current["mtime_ns"], current["ctime_ns"]) <= recording.stat().st_mtime_ns)
 
 
 class SAM31Worker(ModelWorker):
@@ -283,6 +294,7 @@ class SAM31Detector:
             raise FileNotFoundError(f"{path}; run scripts/download_models.sh --sam31-only")
         if path.name != CHECKPOINT:
             raise ValueError(f"SAM 3.1 requires {CHECKPOINT}, not a SAM 3 or YOLO checkpoint")
+        weights_file = file_metadata(path)
         import ultralytics
         from ultralytics.models.sam import SAM3SemanticPredictor
 
@@ -296,7 +308,7 @@ class SAM31Detector:
         self.predictor.setup_model()
         self.meta = {
             "backend": "sam31", "weights": str(path),
-            "weights_sha256": file_digest(path), "ultralytics": ultralytics.__version__,
+            "weights_file": weights_file, "ultralytics": ultralytics.__version__,
             "prompt_free": False, "imgsz": IMAGE_SIZE, "confidence_threshold": CONFIDENCE,
             "prompt_batch_size": PROMPT_BATCH_SIZE, "max_detections": MAX_DETECTIONS,
             "cross_prompt_mask_iou": SAME_MASK_IOU,
@@ -368,6 +380,7 @@ class SAM31AutomaticDetector:
         path = Path(weights).resolve()
         if path.name != CHECKPOINT or not path.is_file():
             raise ValueError(f"expected existing {CHECKPOINT}")
+        weights_file = file_metadata(path)
         self.predictor = SAM3Predictor(overrides={
             "model": str(path), "task": "segment", "mode": "predict",
             "imgsz": IMAGE_SIZE, "device": 0, "quantize": 16,
@@ -376,7 +389,7 @@ class SAM31AutomaticDetector:
         self.predictor.setup_model()
         self.meta = {"backend": "sam31", "prompt_free": True,
                      "interface": "SAM3Predictor.generate", "weights": str(path),
-                     "weights_sha256": file_digest(path), "ultralytics": ultralytics.__version__,
+                     "weights_file": weights_file, "ultralytics": ultralytics.__version__,
                      "imgsz": IMAGE_SIZE, "points_stride": 32, "crop_n_layers": 0,
                      "max_detections": MAX_DETECTIONS, "mask_iou": SAME_MASK_IOU}
 

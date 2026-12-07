@@ -4,7 +4,7 @@ from time import perf_counter
 import json
 import sys
 
-from .io import file_digest
+from .io import file_metadata
 from .qwen_acceleration import ATTENTION_BACKEND, require_qwen_acceleration, validate_loaded_qwen
 
 
@@ -34,8 +34,13 @@ class InstanceLabelWorker:
         import transformers
 
         path = Path(model_path).resolve()
-        if not (path / "config.json").is_file():
+        config = path / "config.json"
+        if not config.is_file():
             raise FileNotFoundError(f"Missing local label model {path}; download it first")
+        config_file = file_metadata(config)
+        weights = {p.name: file_metadata(p) for p in sorted(path.glob("*.safetensors"))}
+        if not weights:
+            raise ValueError("expected local safetensors weights")
         acceleration = require_qwen_acceleration(torch)
         from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
         self.torch = torch
@@ -47,12 +52,9 @@ class InstanceLabelWorker:
         acceleration = validate_loaded_qwen(self.model, acceleration)
         print("Qwen acceleration: " + json.dumps(acceleration, sort_keys=True), file=sys.stderr, flush=True)
         self.meta = {"acceleration": acceleration, "model": path.name, "model_path": str(path), "dtype": "bfloat16",
-                     "config_sha256": file_digest(path / "config.json"),
-                     "weights": {p.name: file_digest(p) for p in sorted(path.glob("*.safetensors"))},
+                     "config_file": config_file, "weights": weights,
                      "transformers": transformers.__version__, "torch": torch.__version__,
                      "device": torch.cuda.get_device_name(), "mode": "instance-label"}
-        if not self.meta["weights"]:
-            raise ValueError("expected local safetensors weights")
         self._grammar_compiler = None
 
     def _json_logits_processor(self, schema):
