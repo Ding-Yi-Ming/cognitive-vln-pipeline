@@ -8,7 +8,7 @@ from math import hypot, isfinite
 
 from ..v2.geometry import graph_distances
 from .evidence_trust import object_trust
-from .approach_refine import NEAR_M
+from .approach_refine import NEAR_M, verified_near_target
 
 PROTOCOL = "nearest_verified_primary_only_v3"
 APPROACH_KINDS = {"near_landmark", "observe_landmark", "candidate_landmark"}
@@ -109,6 +109,30 @@ def prefer_closer_verified_bindings(nodes, edges, entities, high):
     pending = {eid for eid, obj in entities.items() if "deferred_navigation_binding" in obj}
     restore_entity_approaches(entities)
     active = {eid for eid, obj in entities.items() if object_trust(obj) in TRUSTED}
+    # Keep a deliberately shared primary intact: its common, independently
+    # verified arrival is more useful than a marginally closer alternative.
+    # Invalidated attachments are just ordinary independent objects again.
+    shared = set()
+    for eid, obj in entities.items():
+        link = obj.get("navigation_attachment")
+        if not link:
+            continue
+        parent_id, station = link.get("parent_entity"), link.get("node")
+        parent = entities.get(parent_id, {})
+        row = nodes.get(station, {})
+        attrs = row.get("navigation_attributes", {})
+        if (eid in active and parent_id in active and station in nodes
+                and obj.get("anchor") == parent.get("anchor") == station
+                and obj.get("region") and obj["region"] == parent.get("region")
+                and obj["region"] in row.get("regions", [])
+                and obj.get("category") == link.get("detail_category")
+                and parent.get("category") == link.get("parent_category")
+                and attrs.get("can_stop", True) and attrs.get("can_traverse", True)
+                and all(any(t.get("node") == station and verified_near_target(t)
+                            for t in entity.get("targets", [])) for entity in (obj, parent))):
+            shared.update((eid, parent_id))
+        else:
+            obj.pop("navigation_attachment", None)
     audit = {"protocol": PROTOCOL, "entities_by_trust": dict(Counter(map(object_trust, entities.values()))),
              "trusted_entities": len(active), "trusted_with_bindings": 0,
              "retained_approach_records": 0, "retained_near_records": 0,
@@ -128,7 +152,7 @@ def prefer_closer_verified_bindings(nodes, edges, entities, high):
                 choices.extend((distances[h], h, n) for h in high if h in distances)
             obj["coarse_anchor"] = obj["decision_anchor"] or (min(choices)[1] if choices else None)
         if eid in active:
-            if change := _prefer_closer_primary(obj, nodes, edges, high):
+            if eid not in shared and (change := _prefer_closer_primary(obj, nodes, edges, high)):
                 audit["rebound"] += 1
                 audit["primary_changes"].append({"entity": eid, **change})
                 targets = obj["targets"]

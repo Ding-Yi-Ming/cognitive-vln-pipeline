@@ -9,9 +9,108 @@ from ..v2.navigation import line_checked
 from ..v2.coverage import pose_floor
 from .annotation import approach_fact
 from .evidence_trust import object_trust
+from ..v2.object_vocabulary import known_object_category
+from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface, voxel_centers
 
 NEAR_M = 1.10
-PROTOCOL = "geometry_first_multiview_landing_v4"
+PROTOCOL = "geometry_first_multiview_landing_v5_shared_detail"
+ATTACHMENT_PROTOCOL = "measured_furniture_detail_shared_landing_v1"
+ATTACHMENT_CONTAINMENT = .80
+ATTACHMENT_SUPPORT = .25
+ATTACHMENT_SUPPORT_GAP_CELLS = 3  # 7.5 cm in the measured 2.5 cm grid
+# Only unambiguous low-value furniture details, not all small objects.
+# A vase, sign, lamp or second chair must keep its own navigation identity.
+DETAIL_CARRIERS = {
+    "pillow": {"bed", "sofa", "chair", "armchair", "bench"},
+    "cushion": {"bed", "sofa", "chair", "armchair", "bench"},
+    "blanket": {"bed", "sofa", "chair", "armchair", "bench"},
+}
+TRUSTED_DETAIL = {"verified", "reliable"}
+
+
+def _surface_columns(surface):
+    """Measured heights in each world-grid XZ column, without filling gaps."""
+    points = np.floor(voxel_centers(surface, GRAPH_VOXEL_M) / GRAPH_VOXEL_M).astype(int)
+    columns = defaultdict(set)
+    for x, y, z in points:
+        columns[(x, z)].add(y)
+    return columns
+
+
+def _measured_support(detail, carrier):
+    """Require real surface below the detail, not mere bounding-box proximity."""
+    if not detail or not carrier:
+        return 0, 0.
+    xs, zs = zip(*carrier)
+    x0, x1, z0, z1 = min(xs), max(xs), min(zs), max(zs)
+    if sum(x0 <= x <= x1 and z0 <= z <= z1 for x, z in detail) < ATTACHMENT_CONTAINMENT * len(detail):
+        return 0, 0.
+    supported = 0
+    for column, heights in detail.items():
+        bottom = min(heights)
+        below = carrier.get(column, ())
+        if any(bottom - delta in below for delta in range(1, ATTACHMENT_SUPPORT_GAP_CELLS+1)):
+            supported += 1
+    return supported, supported / len(detail)
+
+
+def navigation_attachment_candidates(entities, regions):
+    """Find one measured carrier, without equating the two physical objects.
+
+    Use surviving RGB-D surface cells, not merely AABB or center proximity.
+    The detail remains an independent labeled entity and keeps its own XYZ.
+    """
+    children, carriers = {}, {}
+    for eid, obj in entities.items():
+        category = known_object_category(obj.get("category", ""), strip_modifiers=False)
+        if (category not in DETAIL_CARRIERS and
+                not any(category in cs for cs in DETAIL_CARRIERS.values())):
+            continue
+        if (object_trust(obj) not in TRUSTED_DETAIL or obj.get("position") is None
+                or obj.get("region") not in regions or obj.get("threshold")):
+            continue
+        values = [d.get("values", {}) for d in obj.get("detections", [])]
+        if any(v.get("possible_reflection") or v.get("possible_reflection_hint") for v in values):
+            continue
+        surface = set().union(*(decode_surface(v.get(GRAPH_FIELD) or "") for v in values))
+        if len(surface) < 12:
+            continue
+        (children if category in DETAIL_CARRIERS else carriers)[eid] = (category, obj["region"], surface)
+    out, columns = {}, {}
+    for eid, (category, region, surface) in children.items():
+        choices = []
+        for parent, (carrier_category, carrier_region, carrier_surface) in carriers.items():
+            if (carrier_category not in DETAIL_CARRIERS[category] or carrier_region != region
+                    or len(carrier_surface) <= len(surface)):
+                continue
+            shared = len(surface & carrier_surface)
+            relation = {"parent_entity": parent, "shared_voxels": shared,
+                        "detail_surface_fraction": round(shared/len(surface), 4)}
+            if shared >= 12 and shared >= ATTACHMENT_CONTAINMENT * len(surface):
+                choices.append({**relation, "geometry_method": "surface_containment"})
+                continue
+            # Correctly separated masks of a pillow and its chair need not
+            # overlap. Allow measured support immediately beneath the detail.
+            if eid not in columns:
+                columns[eid] = _surface_columns(surface)
+            if parent not in columns:
+                columns[parent] = _surface_columns(carrier_surface)
+            count, fraction = _measured_support(columns[eid], columns[parent])
+            if count >= 12 and fraction >= ATTACHMENT_SUPPORT:
+                choices.append({**relation, "geometry_method": "measured_support",
+                                "supported_columns": count, "support_fraction": round(fraction, 4)})
+        if len(choices) == 1:
+            out[eid] = choices[0]
+    return out
+
+
+def verified_near_target(target):
+    gap = target.get("approach_range_m")
+    return (target.get("kind") == "near_landmark" and target.get("approach_quality") == "near"
+            and isinstance(gap, (int, float)) and 0 <= gap <= NEAR_M
+            and target.get("status") in {"observation_supported_landing", "verified_landing_near_observed_object"}
+            and bool(target.get("evidence_ref"))
+            and target.get("visibility_method") in {"registered_observation", "rgbd_sightline", "rgbd_multiview_sightline"})
 
 
 def footprint(obj):
@@ -148,7 +247,7 @@ def refine_object_approaches(data, floors, observer):
                     heappush(queue, (total, p))
         return None, False
 
-    def recover(obj, bounds):
+    def recover(obj, bounds, *, preferred_node=None):
         views = defaultdict(list)
         evidence_views=[]
         surfaces = defaultdict(list)
@@ -268,6 +367,16 @@ def refine_object_approaches(data, floors, observer):
                     break
             return None
 
+        if preferred_node is not None:
+            # For a shared landmark, never manufacture visibility, a new
+            # station, or a pending arrival from the carrier's evidence.
+            # Fall back to the normal independent search if this fails.
+            for row in candidates:
+                if row[3] == preferred_node and row[7]:
+                    if proof := verify(row):
+                        return landing(row, proof)
+            return None
+
         # Try existing stations first, then real camera cells, then
         # other candidate sightlines. Never generate merely because the old
         # observation station was far away from a usable existing node.
@@ -299,7 +408,14 @@ def refine_object_approaches(data, floors, observer):
                 return target
         return None
 
-    for eid, obj in sorted(data["semantic"]["entities"].items()):
+    entities = data["semantic"]["entities"]
+    for obj in entities.values():
+        obj.pop("navigation_attachment", None)
+    attachments = navigation_attachment_candidates(entities, regions)
+    shared_links = {}
+    # Refine all possible carriers first, so their verified landing exists
+    # before a detail tries to reuse it. Preserve other entities' order.
+    for eid, obj in sorted(entities.items(), key=lambda item: (item[0] in attachments, item[0])):
         if obj.get("position") is None or object_trust(obj) == "rejected":
             continue
         bounds = footprint(obj)
@@ -330,13 +446,34 @@ def refine_object_approaches(data, floors, observer):
         audit["near_before"] += bool(near)
         audit["trusted_near_before"] += trusted and bool(near)
         recovered = None
+        shared = None
+        if eid in attachments:
+            relation = attachments[eid]
+            carrier = entities[relation["parent_entity"]]
+            station = carrier.get("anchor")
+            attrs = nodes.get(station, {}).get("navigation_attributes", {})
+            if (station in nodes and obj["region"] in nodes[station].get("regions", [])
+                    and nodes[station].get("floor") == regions[obj["region"]]["floor"]
+                    and attrs.get("can_stop", True) and attrs.get("can_traverse", True)
+                    and any(t.get("node") == station and verified_near_target(t) for t in carrier.get("targets", []))):
+                shared = next((t for t in near if t.get("node") == station and verified_near_target(t)), None)
+                if shared is None:
+                    shared = recover(obj, bounds, preferred_node=station)
+                    if shared:
+                        near = [t for t in near if t.get("node") != station] + [shared]
+                if shared:
+                    link = {**relation, "node": station, "parent_category": carrier["category"],
+                            "detail_category": obj["category"], "evidence_ref": shared["evidence_ref"]}
+                    obj["navigation_attachment"] = link
+                    shared_links[eid] = link
         if trusted and not near:
             recovered = recover(obj,bounds)
             if recovered is not None and recovered["approach_quality"]=="near":
                 near.append(recovered)
         if near:
             obj.pop("approach_refinement_reason", None)
-            near.sort(key=lambda t: (t["approach_range_m"], t["node"]))
+            near.sort(key=lambda t: (t is not shared if shared is not None else False,
+                                     t["approach_range_m"], t["node"]))
             for i, t in enumerate(near):
                 t["approach_role"] = "primary" if i == 0 else "alternative"
             obj["targets"] = near + others
@@ -368,6 +505,12 @@ def refine_object_approaches(data, floors, observer):
         "region":nodes[n]["regions"][0],"entities":rows,"reason":"verify_object_visibility"}
         for n,rows in sorted(revisits.items())]
     data["source"]["object_approach_protocol"] = PROTOCOL
+    data.setdefault("semantic_observation_audit", {})["navigation_attachments"] = {
+        "protocol": ATTACHMENT_PROTOCOL, "containment": ATTACHMENT_CONTAINMENT,
+        "support_fraction": ATTACHMENT_SUPPORT, "support_gap_m": ATTACHMENT_SUPPORT_GAP_CELLS * GRAPH_VOXEL_M,
+        "candidate_count": len(attachments), "shared_count": len(shared_links),
+        "retained_independent_count": len(attachments)-len(shared_links),
+        "links": shared_links}
     data.setdefault("semantic_observation_audit", {})["approach_refinement"] = {
         "near_threshold_m": NEAR_M, **{k: audit[k] for k in (
             "localized_entities", "trusted_entities", "near_before", "near_after",

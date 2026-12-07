@@ -2,13 +2,18 @@
 import unittest
 from copy import deepcopy
 from math import dist
+from types import SimpleNamespace
 
 import numpy as np
 
 from cognitive_vln.v2.coverage import assert_connected_graph
 from cognitive_vln.v2.geometry import Floor
 from cognitive_vln.v2.semantic import decision_graph, refresh_dimensions
-from cognitive_vln.v3.approach_refine import refine_object_approaches
+from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
+from cognitive_vln.v3.approach_refine import refine_object_approaches, navigation_attachment_candidates
+from cognitive_vln.v3.entity_proximity import prefer_closer_verified_bindings
+from cognitive_vln.v3.ordered_retrieval import instruction_mentions
+from cognitive_vln.v3.map_only_policy import query_anchors
 
 
 class Observer:
@@ -46,6 +51,133 @@ def fixture():
                     "cells": np.argwhere(nav).tolist(), "nodes": list(nodes), "anchors": ["g00000"]}},
                     region_groups={"suite": {"leaf_regions": ["r"], "nodes": list(nodes)}}))
     return data, f, obj
+
+
+def attachment_fixture():
+    data, f, parent = fixture()
+    points = [[2.451 + i * .025, .801 + j * .025, .151]
+              for i in range(12) for j in range(10)]
+    child = deepcopy(parent)
+    for obj, category, ref, surface in (
+            (parent, "chair", "chair:front", points),
+            (child, "cushion", "cushion:front", points[:40])):
+        obj.update(category=category, name=category, region="r",
+                   views=[{"node": "g00001", "frame": ref}], evidence_refs=[ref],
+                   detections=[{"frame": ref, "values": {GRAPH_FIELD: encode_surface(surface, GRAPH_VOXEL_M)}}])
+    child["position"] = [2.48, .8, .15]
+    child["aliases"] = ["gold cushions"]
+    data["semantic"]["entities"]["b"] = child
+    return data, f, parent, child
+
+
+class DetailObserver:
+    def __init__(self, floor, visible=True):
+        self.floor = floor
+        self.visible = visible
+
+    def pose(self, ref):
+        return self.floor.xyz((16 if ref == "chair:front" else 17, 1))
+
+    def depth_visible_at(self, ref, point, position):
+        return (self.visible and ref == "cushion:front"
+                and dist(point, self.pose("chair:front")) < .001)
+
+
+class SharedLandmarkApproaches(unittest.TestCase):
+    def test_share_primary_and_retain_child_identity(self):
+        data, floor, parent, child = attachment_fixture()
+        before = deepcopy(child)
+        refine_object_approaches(data, [floor], DetailObserver(floor))
+        self.assertEqual(parent["anchor"], child["anchor"])
+        self.assertEqual(len(data["geometry"]["nodes"]), 3)
+        link = child["navigation_attachment"]
+        self.assertEqual(link["parent_entity"], "a")
+        self.assertEqual(link["detail_surface_fraction"], 1.)
+        self.assertEqual(link["evidence_ref"], "cushion:front")
+        self.assertEqual(child["targets"][0]["visibility_method"], "rgbd_sightline")
+        for field in ("category", "name", "position", "detections", "evidence_refs"):
+            self.assertEqual(child[field], before[field])
+        self.assertEqual(instruction_mentions("Wait by gold cushions.", data["semantic"]["entities"])[0]["objects"], ["b"])
+        # The explicit detail mention retrieves the real shared landing, not
+        # a semantic alias that incorrectly substitutes the parent's label.
+        planner = SimpleNamespace(entities=data["semantic"]["entities"],
+            regions={"r": {"category": "living room", "anchors": ["g00000"]}},
+            layered_landmarks=True, decision_targets={child["anchor"]: [("b", "near_landmark")]})
+        self.assertEqual(query_anchors(planner, "Wait by gold cushions."), ({"r"}, {parent["anchor"]}))
+        self.assertEqual(planner.target_retrieval["mentions"][0]["objects"], ["b"])
+        self.assertEqual(data["semantic_observation_audit"]["navigation_attachments"]["shared_count"], 1)
+        assert_connected_graph(data["geometry"]["nodes"], data["geometry"]["edges"])
+
+    def test_no_child_visibility_falls_back_to_own_landing(self):
+        data, floor, parent, child = attachment_fixture()
+        refine_object_approaches(data, [floor], DetailObserver(floor, False))
+        self.assertNotEqual(parent["anchor"], child["anchor"])
+        self.assertNotIn("navigation_attachment", child)
+        self.assertEqual(child["targets"][0]["visibility_method"], "registered_observation")
+        self.assertEqual(len(data["geometry"]["nodes"]), 4)
+        self.assertEqual(data["semantic_observation_audit"]["navigation_attachments"]["retained_independent_count"], 1)
+
+    def test_disjoint_masks_require_measured_support_below_detail(self):
+        data, floor, parent, child = attachment_fixture()
+        for obj, points in (
+                (parent, [[2.451+i*.025, .751, .151+j*.025] for i in range(12) for j in range(10)]),
+                (child, [[2.451+i*.025, .801, .151+j*.025] for i in range(5) for j in range(5)])):
+            obj["detections"][0]["values"][GRAPH_FIELD] = encode_surface(points, GRAPH_VOXEL_M)
+        entities, regions = data["semantic"]["entities"], data["semantic"]["regions"]
+        link = navigation_attachment_candidates(entities, regions)["b"]
+        self.assertEqual(link["geometry_method"], "measured_support")
+        self.assertEqual(link["shared_voxels"], 0)
+        self.assertEqual(link["supported_columns"], 25)
+        refine_object_approaches(data, [floor], DetailObserver(floor))
+        self.assertEqual(child["anchor"], parent["anchor"])
+        self.assertEqual(child["navigation_attachment"]["geometry_method"], "measured_support")
+        # An object floating well above the chair or below it doesn't qualify.
+        for height in (.951, .701):
+            child["detections"][0]["values"][GRAPH_FIELD] = encode_surface(
+                [[2.451+i*.025, height, .151+j*.025] for i in range(5) for j in range(5)], GRAPH_VOXEL_M)
+            self.assertEqual(navigation_attachment_candidates(entities, regions), {})
+
+    def test_only_unique_trusted_same_room_measured_carrier(self):
+        for scenario in ("second_carrier", "different_room", "reflection", "uncertain", "vase", "second_chair", "low_overlap"):
+            with self.subTest(scenario=scenario):
+                data, floor, parent, child = attachment_fixture()
+                entities, regions = data["semantic"]["entities"], data["semantic"]["regions"]
+                if scenario == "second_carrier":
+                    entities["c"] = deepcopy(parent)
+                elif scenario == "different_room":
+                    regions["other"] = {"floor": 0}
+                    child["region"] = "other"
+                elif scenario == "reflection":
+                    child["detections"][0]["values"]["possible_reflection_hint"] = True
+                elif scenario == "uncertain":
+                    child["status"] = "uncertain"
+                elif scenario == "vase":
+                    child["category"] = "vase"
+                elif scenario == "second_chair":
+                    child["category"] = "chair"
+                elif scenario == "low_overlap":
+                    child["detections"][0]["values"][GRAPH_FIELD] = encode_surface(
+                        [[5.001 + i*.025, .801, .151] for i in range(40)], GRAPH_VOXEL_M)
+                self.assertEqual(navigation_attachment_candidates(entities, regions), {})
+
+    def test_shared_primary_survives_closer_alternative_and_invalidates(self):
+        data, floor, parent, child = attachment_fixture()
+        # A previous independently verified child landing must be retained.
+        nodes, edges = data["geometry"]["nodes"], data["geometry"]["edges"]
+        refine_object_approaches(data, [floor], DetailObserver(floor, False))
+        previous = child["anchor"]
+        refine_object_approaches(data, [floor], DetailObserver(floor))
+        shared = child["anchor"]
+        self.assertEqual(shared, parent["anchor"])
+        self.assertNotEqual(previous, shared)
+        self.assertIn(previous, [t["node"] for t in child["targets"]])
+        prefer_closer_verified_bindings(nodes, edges, data["semantic"]["entities"], set())
+        self.assertEqual(child["anchor"], shared)
+        self.assertIn("navigation_attachment", child)
+        parent["status"] = "rejected"
+        prefer_closer_verified_bindings(nodes, edges, data["semantic"]["entities"], set())
+        self.assertNotIn("navigation_attachment", child)
+        self.assertEqual(child["anchor"], previous)
 
 
 class NearApproaches(unittest.TestCase):
