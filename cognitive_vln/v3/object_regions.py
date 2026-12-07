@@ -7,6 +7,8 @@ from collections import Counter, defaultdict
 from hashlib import sha256
 import json
 
+from ..v2.landmark_tiers import is_core_review_category
+
 import numpy as np
 from scipy.spatial import cKDTree
 
@@ -20,6 +22,15 @@ BOUNDARY_MARGIN_M = .15
 MAX_OBJECT_HEIGHT_M = 3.0
 FLOOR_TOLERANCE_M = .20
 FLOOR_AMBIGUITY_M = .30
+PRIORITY_POLICY = "core_required_secondary_geometry_only_v1"
+
+
+def priority_region_policy(data):
+    return data.get("source", {}).get("object_label_source") == "sam31_fixed"
+
+
+def core_region_required(row):
+    return row.get("status") != "rejected" and is_core_review_category(row.get("category"))
 
 
 class ObjectRegionIndex:
@@ -146,8 +157,46 @@ class ObjectRegionIndex:
                 sort_keys=True).encode()).hexdigest()
         return (None if ambiguous else best["region"]), audit
 
-    def bind(self, entity):
+    def unsupported_review_candidates(self, position):
+        """Review-only alternatives when XYZ has no exclusive physical owner.
+
+        Nearby room cells are not ownership evidence. Include height-compatible
+        alternatives even outside the physical footprint so GPT can inspect
+        the actual views rather than silently dropping the landmark.
+        """
+        p = np.asarray(position, dtype=float)
+        if p.shape != (3,) or not np.isfinite(p).all():
+            return []
+        choices, height_mismatched = [], []
+        for rid, floor, cells, lookup, xy, heights, tree in self.entries:
+            valid = np.flatnonzero((heights <= p[1] + FLOOR_TOLERANCE_M)
+                                   & (p[1] - heights <= MAX_OBJECT_HEIGHT_M))
+            compatible = bool(len(valid))
+            if not compatible:
+                # A high chandelier or an inconsistent centre still needs
+                # review. Never treat height-mismatched alternatives as direct hits.
+                gaps = np.abs(heights-p[1])
+                valid = np.flatnonzero(gaps <= gaps.min()+FLOOR_AMBIGUITY_M)
+            distances = np.linalg.norm(np.maximum(np.abs(xy[valid] - p[[0, 2]]) - floor.cell/2, 0.), axis=1)
+            i = int(np.argmin(distances))
+            best = int(valid[i])
+            (choices if compatible else height_mismatched).append({"region":rid,"floor":floor.id,"cell":list(cells[best]),
+                            "distance_m":round(float(distances[i]),3),
+                            "ground_y_m":float(heights[best]),
+                            "height_gap_m":round(abs(float(p[1]-heights[best])),3),
+                            "direct":False,"review_only":True,"height_compatible":compatible})
+        return sorted(choices or height_mismatched,key=lambda c:(c["distance_m"],c["height_gap_m"],c["region"]))
+
+    def bind(self, entity, *, priority_policy=False):
         region, audit = self.locate(entity.get("position"))
+        if priority_policy and core_region_required(entity) and audit["method"] == "no_region_support":
+            choices = self.unsupported_review_candidates(entity.get("position"))
+            if choices:
+                audit["review_candidates"] = choices
+                audit["fallback_signature"] = sha256(json.dumps(
+                    [entity["position"],choices,
+                     [self.partition_signatures[c["region"]] for c in choices]],
+                    sort_keys=True).encode()).hexdigest()
         entity["region"], entity["region_binding"] = region, audit
         # The exclusive grid owner always wins. Only the new residual fallback
         # can resolve an otherwise ambiguous individual object; its verdict is
@@ -164,7 +213,7 @@ class ObjectRegionIndex:
 
 def region_fallback_choices(entity):
     binding=entity.get("region_binding") or {}
-    if entity.get("region") is not None or binding.get("method")!="ambiguous":
+    if entity.get("region") is not None or binding.get("method") not in {"ambiguous","no_region_support"}:
         return []
     return binding.get("review_candidates",[])
 
@@ -194,6 +243,7 @@ def record_region_fallback(entity, update):
     entity["region"]=record["region_id"]
     entity["region_binding"].update(method="gpt_object_region_fallback",
                                     selected_region=record["region_id"])
+    entity["region_binding"].pop("requires_gpt_region_review",None)
     return entity["region"]
 
 
@@ -219,9 +269,15 @@ def bind_object_regions(data, floors, *, require_bound=False):
     data["source"]["region_physical_footprint_protocol"]=FOOTPRINT_PROTOCOL
     data.setdefault("semantic_observation_audit",{})["region_physical_footprints"]=physical_audit
     counts = Counter()
+    priority = priority_region_policy(data)
+    pending_core, unbound_secondary = [], []
     entities = data["semantic"]["entities"]
     previous = data.setdefault("semantic_observation_audit", {}).get("object_region_binding", {})
+    historical = dict(previous.get("historical_exclusions", {}))
     excluded = dict(previous.get("excluded_entities", {}))
+    if priority:
+        historical.update(excluded)
+        excluded = {}
     for eid, obj in list(entities.items()):
         if obj.get("status") == "rejected":
             continue
@@ -230,10 +286,17 @@ def bind_object_regions(data, floors, *, require_bound=False):
                 not isinstance(fallback.get("evidence_refs"),list) or
                 not all(isinstance(ref,str) and ref in refs for ref in fallback["evidence_refs"])):
             obj.pop("object_region_fallback",None)
-        index.bind(obj)
+        index.bind(obj, priority_policy=priority)
+        if priority and obj["region"] is None:
+            if core_region_required(obj):
+                pending_core.append(eid)
+                obj["region_binding"]["requires_gpt_region_review"] = True
+            else:
+                unbound_secondary.append(eid)
+                obj["region_binding"]["requires_gpt_region_review"] = False
         method = obj["region_binding"]["method"]
         counts[method] += 1
-        if require_bound and obj["region"] is None:
+        if require_bound and not priority and obj["region"] is None:
             # Preserve unresolved evidence in the audit, but never expose it as
             # a navigable map object with an invented room assignment.
             excluded[eid] = {"category":obj.get("category"), "position":obj.get("position"),
@@ -244,6 +307,10 @@ def bind_object_regions(data, floors, *, require_bound=False):
             del entities[eid]
         else:
             excluded.pop(eid, None)
+    if priority:
+        data["source"]["object_region_priority_policy"] = PRIORITY_POLICY
+        if pending_core:
+            data["semantic_observation_audit"]["semantic_complete"] = False
     data["source"]["object_region_binding_protocol"] = PROTOCOL
     data["source"]["object_region_fallback_protocol"] = FALLBACK_PROTOCOL
     data["semantic_observation_audit"]["object_region_binding"] = {
@@ -252,7 +319,13 @@ def bind_object_regions(data, floors, *, require_bound=False):
         "max_object_height_m": MAX_OBJECT_HEIGHT_M,
         "floor_tolerance_m": FLOOR_TOLERANCE_M,
         "floor_ambiguity_m": FLOOR_AMBIGUITY_M,
-        "require_bound":require_bound,
+        "require_bound":require_bound and not priority,
+        **({"priority_policy":PRIORITY_POLICY,
+            "core_region_binding_complete":not pending_core,
+            "pending_core_ids":sorted(pending_core),
+            "unbound_secondary_ids":sorted(unbound_secondary),
+            "unbound_secondary_count":len(unbound_secondary),
+            "historical_exclusions":historical} if priority else {}),
         "excluded_count":len(excluded), "excluded_entities":excluded,
         "unbound_retained":sum(obj.get("region") is None and obj.get("status")!="rejected"
                                for obj in entities.values()),

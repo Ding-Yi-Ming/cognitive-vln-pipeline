@@ -694,7 +694,7 @@ def bind_approach_pins(row, patch, observer, edges):
 
 
 @timed("final_evidence")
-def build_geometry_evidence(auto, review, capture, traces):
+def build_geometry_evidence(auto, review, capture, traces, *, region_reviewer=None):
     """Apply GPT's semantic deltas, then refine landings on frozen free space."""
     validate_detector_owned_objects(review, auto)
     result=deepcopy(auto);nodes=result["geometry"]["nodes"]
@@ -762,6 +762,8 @@ def build_geometry_evidence(auto, review, capture, traces):
         entities[eid]=row
     require_bound=result["source"].get("object_label_source")=="sam31_fixed"
     bind_object_regions(result, floors, require_bound=require_bound)
+    if region_reviewer is not None and require_bound:
+        region_reviewer(result)
     refine_object_approaches(result, floors, observer)
     rebuild_semantics(result,floors,require_object_regions=require_bound,objects_already_bound=True)
     for index,row in enumerate(review.get("relations",[])):
@@ -863,7 +865,10 @@ def main(argv=None):
     write_json(review_path,review)
     if review["scene"]!=old["source"]["scene"]:
         raise ValueError("review scene differs from capture")
-    result=build_geometry_evidence(auto,review,capture,traces)
+    from .targeted_object_review import ensure_final_core_regions
+    result=build_geometry_evidence(auto,review,capture,traces,region_reviewer=lambda current:
+        ensure_final_core_regions(current,capture,cfg,dest/"gpt_final_core_regions",
+            image_paths=image_paths,earlier=auto["source"].get("targeted_object_review",{}).get("object_region_fallback")))
     request=read_json(dest/"gpt_review"/"review_request.json")["input"]
     selected=set(request["selected_view_refs"])
     result["semantic_observation_audit"].update(review_selected_views=len(selected),

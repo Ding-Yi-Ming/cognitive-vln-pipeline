@@ -19,7 +19,7 @@ from ..v2.teacher_mapping import MappingTeacher
 from .review_cache import review_settings
 from .large_instance_review import run_large_instance_review
 from .portal_review import run_portal_review
-from .object_regions import bind_object_regions
+from .object_regions import bind_object_regions, priority_region_policy, core_region_required
 from ..v2.geometry import Floor
 
 PROTOCOL = "targeted_detector_object_verification_v11"
@@ -68,14 +68,16 @@ entity, using only its supplied view references, as
 
 
 REGION_FALLBACK_PROMPT = """The shared room-boundary review has finished. Resolve
-ONLY the remaining ambiguous physical object locations. Each highlighted mask
+ONLY the remaining ambiguous or unsupported physical object locations. Each highlighted mask
 is an existing SAM observation of the identified object; its category and
 confidence are not being re-verified in this request. Examine its actual pixels,
 full scene, measured object XYZ, individual depth observation centers/bounds and
 camera poses, and the local color-labelled physical room map. Determine which
 side of the wall or functional boundary the actual object occupies. Choose the
 best-supported exact candidate region ID for each object even if its center
-lies in an unassigned boundary cell. Do not use the camera's room or a typical
+lies in an unassigned boundary or outside mapped physical coverage. Alternatives
+marked review_only are search candidates, not evidence of ownership. Do not
+choose the nearest room merely because no other candidate is close. Do not use the camera's room or a typical
 room category as the sole reason. Objects on opposite faces of the same wall
 can belong to different rooms. Do not change the region partition, object label,
 status, position, or geometry. Return null only when the supplied visual and
@@ -495,29 +497,43 @@ def validate_region_fallback(response, presented):
 from ..performance import timed
 
 @timed("object_ownership_review")
-def run_residual_region_fallback(data,capture,config,dest,cfg,image_for,max_calls,*,ensure_core=False):
+def run_residual_region_fallback(data,capture,config,dest,cfg,image_for,max_calls,*,ensure_core=False, attempted_signatures=None):
     """Only after shared boundary review, resolve individual remaining objects."""
     dest=Path(dest);dest.mkdir(parents=True,exist_ok=True)
     entities=data["semantic"]["entities"]
     unresolved={eid for eid,row in entities.items() if row.get("region") is None and
                 row.get("region_binding") and row.get("status")!="rejected"}
+    priority=priority_region_policy(data)
+    skipped_secondary={eid for eid in unresolved if priority and not core_region_required(entities[eid])}
+    unresolved-=skipped_secondary
+    prior=attempted_signatures or {}
+    already_attempted={eid for eid in unresolved if eid in prior and
+        prior[eid]==(entities[eid]["region_binding"].get("fallback_signature"))}
     supported={eid for eid in unresolved if region_fallback_choices(entities[eid])}
     deferred={eid for eid in supported if cfg.get("navigation_focused",True) and low_value_weak(entities[eid])
               and not (entities[eid].get("detector_evidence") or {}).get("tier")=="reliable"}
-    candidates=sorted(supported-deferred,key=lambda eid:(review_priority(entities[eid]),
+    if priority:
+        deferred=set()
+    candidates=sorted(supported-deferred-already_attempted,key=lambda eid:(review_priority(entities[eid]),
                         -(entities[eid].get("confidence") or 0.),eid))
-    required={eid for eid in unresolved if ensure_core and trusted_core_spatial(entities[eid])}
+    required={eid for eid in unresolved if (core_region_required(entities[eid]) if priority
+                    else ensure_core and trusted_core_spatial(entities[eid]))}
     queue=SpatialReviewQueue(candidates,required,max_calls,cfg["batch_size"])
     audit={"protocol":FALLBACK_PROTOCOL,"status":"not_needed",
            "eligible":len(candidates),"eligible_ids":candidates,"unbound_before":len(unresolved),
            "unsupported_ids":sorted(unresolved-supported), "deferred_low_value_ids":sorted(deferred),
            "selected":[],"resolved":[],"updates":{},"errors":[],"not_presented":[],
+           "skipped_secondary_ids":sorted(skipped_secondary),"already_attempted_ids":sorted(already_attempted),
+           "attempted_signatures":{eid:prior[eid] for eid in already_attempted},
            "requests":0,"api_attempts":0,"cache_hits":0,
            "presented_refs":[],"image_manifest":[],"native_image_refs":[],"max_calls":max_calls}
     def finish():
         audit["selected"]=list(dict.fromkeys(audit["selected"]))
         audit["not_presented"]=sorted(set(audit["not_presented"])-set(audit["selected"]))
         audit.update(queue.metrics(audit["updates"],audit["selected"],audit["requests"],audit["api_attempts"]))
+        if priority:
+            audit["required_core_ids"]=sorted(required)
+            audit["required_core_count"]=len(required)
         audit["mandatory_unsupported_ids"]=sorted(required-supported)
         audit["mandatory_pending_ids"]=sorted(eid for eid in required if entities[eid].get("region") is None)
         audit["selected_count"]=len(audit["selected"])
@@ -549,7 +565,8 @@ def run_residual_region_fallback(data,capture,config,dest,cfg,image_for,max_call
             eid=queue.pop(number)
             if eid is None:break
             batch=[eid]
-            rows,files=render_batch(batch,entities,image_for,dest,number,cfg["views_per_entity"],
+            rows,files=render_batch(batch,entities,image_for,dest,number,
+                cfg["views_per_entity"]+(2 if priority and eid in queue.retried else 0),
                 cfg["context_resolution"],cfg["crop_resolution"],cfg["min_candidate_confidence"],
                 start_index=scanned,region_context=data,backfill_missing_views=eid in queue.required)
             scanned+=len(batch)
@@ -586,6 +603,12 @@ def run_residual_region_fallback(data,capture,config,dest,cfg,image_for,max_call
                         queue.retry([eid])
                         continue
                     audit["resolved"].append(eid)
+                elif priority:
+                    # A valid unresolved judgement is included in the final
+                    # audit; reserve one retry, rather than resending it at
+                    # every later export with the identical spatial evidence.
+                    audit["attempted_signatures"][eid]=entities[eid]["region_binding"].get("fallback_signature")
+                    queue.retry([eid])
                 audit["updates"][eid]=update
         except (TeacherError,OSError,ValueError,TypeError,KeyError,IndexError) as error:
             audit["errors"].append(str(error));queue.retry(shown)
@@ -593,6 +616,31 @@ def run_residual_region_fallback(data,capture,config,dest,cfg,image_for,max_call
     audit["cache_hits"]=teacher.cache_hits if isinstance(teacher.cache_hits,int) else 0
     return finish()
 
+
+
+def ensure_final_core_regions(data, capture, config, dest, *, image_paths=None, earlier=None):
+    """Mandatory final ownership pass, never a second label verification.
+
+    Reuse validated ownership and do not resubmit the same already attempted
+    evidence from the early pass. A changed partition or new instance is new
+    mandatory work. Missing/insufficient evidence remains explicitly pending.
+    """
+    if not priority_region_policy(data):
+        return {}
+    floors=[Floor.load(f) for f in data["floor_maps"]]
+    bind_object_regions(data,floors,require_bound=True)
+    def image_for(ref):
+        if image_paths is not None and ref in image_paths and Path(image_paths[ref]).is_file():
+            return image_paths[ref], "native_detector_rgb"
+        fid,view=ref.split(":")
+        return relpath(capture,data["frames"][fid]["views"][view]["rgb"]), "archived_rgb"
+    earlier=earlier if isinstance(earlier,dict) else {}
+    audit=run_residual_region_fallback(data,capture,config,dest,settings(config),image_for,0,
+        ensure_core=True,attempted_signatures=earlier.get("attempted_signatures",{}))
+    bind_object_regions(data,floors,require_bound=True)
+    data["source"]["final_core_region_review"]={k:v for k,v in audit.items()
+        if k not in {"updates","image_manifest","presented_refs","native_image_refs"}}
+    return audit
 
 def compact_label_context(presented):
     """Label review needs pixels and label provenance, not 3D ownership data."""

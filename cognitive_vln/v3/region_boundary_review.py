@@ -15,7 +15,7 @@ from ..io import relpath, write_json
 from ..pipeline.teacher import TeacherError
 from ..v2.geometry import Floor
 from ..v2.teacher_mapping import MappingTeacher
-from .object_regions import bind_object_regions
+from .object_regions import bind_object_regions, priority_region_policy, core_region_required
 from .region_footprints import BOUNDARY_PROTOCOL, validated_ownership
 from .review_cache import review_settings
 from .mapping_review_priority import low_value_weak, review_priority, trusted_core_spatial, SpatialReviewQueue
@@ -239,11 +239,14 @@ def run_region_boundary_review(data, capture, config, dest, *, image_paths=None,
     focused=config.get("targeted_object_review",{}).get("navigation_focused",True)
     deferred=set()
     entities=data["semantic"]["entities"]
+    priority=priority_region_policy(data)
     for eid,obj in entities.items():
+        if priority and not core_region_required(obj):
+            continue
         binding=obj.get("region_binding",{})
         if binding.get("method")!="ambiguous":
             continue
-        if focused and low_value_weak(obj) and (obj.get("detector_evidence") or {}).get("tier")!="reliable":
+        if not priority and focused and low_value_weak(obj) and (obj.get("detector_evidence") or {}).get("tier")!="reliable":
             deferred.add(eid)
             continue
         for c in binding.get("review_candidates",[]):
@@ -260,14 +263,14 @@ def run_region_boundary_review(data, capture, config, dest, *, image_paths=None,
             groups[ident].setdefault("observed_surface_conflicts",[]).append(r)
     ordered=sorted((k for k,g in groups.items() if
                     ({tuple(c) for c in g["cells"]}-{tuple(c) for c in g.get("dual_face_cells",[])})
-                    and (not focused or affected[k] or k in side_conflicts)),
+                    and (bool(affected[k]) if priority else not focused or affected[k] or k in side_conflicts)),
                    key=lambda k:(k not in side_conflicts,
                                  -sum(not review_priority(entities[eid])[1] for eid in affected[k]),
                                  -len(affected[k]),-len(groups[k]["cells"]),k))
     audit["deferred_low_value_entities"]=sorted(deferred)
     audit["deferred_unused_boundaries"]=sorted(k for k,g in groups.items() if g["cells"] and k not in ordered)
-    required={ident for ident in ordered if ensure_core and
-              any(trusted_core_spatial(entities[eid]) for eid in affected[ident])}
+    required={ident for ident in ordered if (priority or ensure_core) and
+              any((core_region_required if priority else trusted_core_spatial)(entities[eid]) for eid in affected[ident])}
     queue=SpatialReviewQueue(ordered,required,base,cfg["batch_size"])
     limit=queue.limit
     audit["eligible_boundaries"]=len(ordered)

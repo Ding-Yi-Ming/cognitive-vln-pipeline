@@ -158,13 +158,16 @@ class BoundaryReviewTests(unittest.TestCase):
             audit=self.run_fallback()
         self.assertEqual(audit["object_region_fallback"]["resolved_count"],0)
         self.assertEqual(audit["object_region_fallback"]["unbound_after"],2)
-        self.assertEqual(audit["total_requests"],3) # one invalid mandatory verdict retried
-        self.assertEqual(audit["object_region_fallback"]["mandatory_retry_ids"],["one"])
+        self.assertEqual(audit["total_requests"],3) # invalid and null verdicts retried together
+        self.assertEqual(audit["object_region_fallback"]["mandatory_retry_ids"],["one","two"])
         self.assertEqual(audit["mandatory_spatial_review"]["pending_region_ids"],["one","two"])
         bind_object_regions(self.data,[self.f],require_bound=True)
-        self.assertEqual(set(self.data["semantic"]["entities"]),{"ordinary"})
-        excluded=self.data["semantic_observation_audit"]["object_region_binding"]["excluded_entities"]
-        self.assertEqual(excluded["one"]["status"],"confirmed")
+        self.assertEqual(set(self.data["semantic"]["entities"]),{"one","two","ordinary"})
+        binding=self.data["semantic_observation_audit"]["object_region_binding"]
+        self.assertEqual(binding["excluded_count"],0)
+        self.assertEqual(binding["pending_core_ids"],["one","two"])
+        self.assertFalse(binding["core_region_binding_complete"])
+        self.assertEqual(self.data["semantic"]["entities"]["one"]["status"],"confirmed")
 
     def run_fallback(self):
         return review.run_targeted_review(self.data,self.root,self.cfg,self.root/"fallback","sam31",
@@ -176,7 +179,7 @@ class BoundaryReviewTests(unittest.TestCase):
         for i in range(5):
             r=deepcopy(self.data["semantic"]["entities"]["one"])
             if i==4:
-                r.update(category="desk",status="unconfirmed_detection",
+                r.update(category="pillow",status="unconfirmed_detection",
                          detector_evidence={"tier":"candidate"})
             r.update(region=None,region_binding={"method":"ambiguous",
                 "review_candidates":[{"floor":self.f.id,"cell":[i,1]}]})
@@ -210,7 +213,7 @@ class BoundaryReviewTests(unittest.TestCase):
         for i in range(5):
             es[f"core{i}"]=deepcopy(sample)
         es["weak"]=deepcopy(sample)
-        es["weak"].update(category="desk",status="unconfirmed_detection",
+        es["weak"].update(category="pillow",status="unconfirmed_detection",
                           detector_evidence={"tier":"candidate"})
         bind_object_regions(self.data,[self.f])
         self.assertEqual(sum(e["region"] is None for e in es.values()),6)
@@ -271,16 +274,92 @@ class BoundaryReviewTests(unittest.TestCase):
         with patch.object(boundary,"MappingTeacher") as region_teacher, patch.object(review,"MappingTeacher") as teacher:
             region_teacher.return_value.json_request.side_effect=self.leave_boundary_pending
             def respond(prompt,context,images):
-                self.assertEqual(set(context["entities"]),{"one","two"})
-                return {"region_updates":{eid:{"region_id":"dining","evidence_refs":["f:front"]}
+                self.assertNotIn("missing",context["entities"])
+                if "far" in context["entities"]:
+                    self.assertTrue(all(c["review_only"] for c in context["entities"]["far"]["region_candidates"]))
+                return {"region_updates":{eid:{"region_id":None if eid=="far" else "dining","evidence_refs":["f:front"]}
                             for eid in context["entities"]}}
             teacher.return_value.json_request.side_effect=respond
             audit=self.run_fallback()
         self.assertEqual(audit["object_region_fallback"]["unbound_before"],4)
-        self.assertEqual(audit["object_region_fallback"]["eligible"],2)
+        self.assertEqual(audit["object_region_fallback"]["eligible"],3)
         self.assertEqual(audit["object_region_fallback"]["unbound_after"],2)
         self.assertIsNone(missing["region"])
         self.assertIsNone(far["region"])
+
+
+    def test_final_priority_binding_without_ordinary_budget(self):
+        entities=self.data["semantic"]["entities"]
+        entities.clear()
+        for eid,category,position in (
+                ("important","bed",[2.55,.7,.55]),
+                ("ordinary_failed","pillow",[2.55,.7,.55]),
+                ("ordinary_bound","pillow",[.5,.7,.55])):
+            row=review_obj(category)
+            row.update(status="confirmed",position=position,detector_evidence={"tier":"reliable"})
+            entities[eid]=row
+        bind_object_regions(self.data,[self.f],require_bound=True)
+        self.assertEqual(entities["important"]["region_binding"]["method"],"no_region_support")
+        self.assertIsNone(entities["ordinary_failed"]["region"])
+        self.assertEqual(entities["ordinary_bound"]["region"],"dining")
+        before=deepcopy(entities)
+        self.cfg["targeted_object_review"]["mandatory_spatial_review"]=False
+        with patch.object(review,"MappingTeacher") as teacher:
+            def respond(prompt,context,images):
+                self.assertEqual(set(context["entities"]),{"important"})
+                self.assertTrue(all(c["review_only"] for c in context["entities"]["important"]["region_candidates"]))
+                return {"region_updates":{"important":{"region_id":"bathroom","evidence_refs":["f:front"]}}}
+            teacher.return_value.json_request.side_effect=respond
+            audit=review.ensure_final_core_regions(self.data,self.root,self.cfg,self.root/"final")
+            self.assertEqual(teacher.return_value.json_request.call_count,1)
+        self.assertEqual(audit["mandatory_ids"],["important"])
+        self.assertEqual(audit["skipped_secondary_ids"],["ordinary_failed"])
+        self.assertEqual(entities["important"]["region"],"bathroom")
+        self.assertIsNone(entities["ordinary_failed"]["region"])
+        binding=self.data["semantic_observation_audit"]["object_region_binding"]
+        self.assertTrue(binding["core_region_binding_complete"])
+        self.assertEqual(binding["unbound_secondary_ids"],["ordinary_failed"])
+        self.assertEqual(binding["excluded_count"],0)
+        for eid in before:
+            for key in ("category","position","status","evidence_refs","detections","detector_evidence"):
+                self.assertEqual(before[eid][key],entities[eid][key])
+        with patch.object(review,"MappingTeacher") as teacher:
+            review.ensure_final_core_regions(self.data,self.root,self.cfg,self.root/"reuse")
+            teacher.assert_not_called()
+
+    def test_secondary_only_does_not_trigger_boundary_or_fallback(self):
+        entities=self.data["semantic"]["entities"]
+        for row in entities.values():
+            row["category"]="pillow"
+            row["detector_evidence"]={"tier":"reliable"}
+        bind_object_regions(self.data,[self.f],require_bound=True)
+        with patch.object(boundary,"MappingTeacher") as bt, patch.object(review,"MappingTeacher") as rt:
+            boundary.run_region_boundary_review(self.data,self.root,self.cfg,self.root/"boundary")
+            audit=review.ensure_final_core_regions(self.data,self.root,self.cfg,self.root/"final")
+            bt.assert_not_called()
+            rt.assert_not_called()
+        self.assertEqual(audit["skipped_secondary_ids"],["one","two"])
+        binding=self.data["semantic_observation_audit"]["object_region_binding"]
+        self.assertTrue(binding["core_region_binding_complete"])
+        self.assertEqual(binding["unbound_retained"],2)
+        self.assertEqual(binding["excluded_count"],0)
+
+    def test_final_does_not_repeat_valid_null_but_keeps_core_pending(self):
+        with patch.object(review,"MappingTeacher") as teacher:
+            teacher.return_value.json_request.side_effect=lambda prompt,context,images:{
+                "region_updates":{eid:{"region_id":None,"evidence_refs":["f:front"]}
+                                    for eid in context["entities"]}}
+            first=review.ensure_final_core_regions(self.data,self.root,self.cfg,self.root/"first")
+            self.assertEqual(teacher.return_value.json_request.call_count,2)
+        self.assertEqual(first["mandatory_retry_ids"],["one","two"])
+        with patch.object(review,"MappingTeacher") as teacher:
+            second=review.ensure_final_core_regions(self.data,self.root,self.cfg,self.root/"second",earlier=first)
+            teacher.assert_not_called()
+        self.assertEqual(second["already_attempted_ids"],["one","two"])
+        self.assertEqual(second["mandatory_pending_ids"],["one","two"])
+        binding=self.data["semantic_observation_audit"]["object_region_binding"]
+        self.assertFalse(binding["core_region_binding_complete"])
+        self.assertEqual(binding["excluded_count"],0)
 
     def test_fallback_requires_actual_evidence_and_disallows_extra_fields(self):
         presented={"one":{"region_candidates":[{"region":"dining"}],"views":["f:front"]}}
@@ -296,13 +375,15 @@ class BoundaryReviewTests(unittest.TestCase):
         self.assertEqual(order,["ordinary"])
         self.assertNotIn("region_boundary_conflict",reasons["ordinary"])
 
-    def test_unavailable_review_keeps_pending_out_of_final_map(self):
+    def test_unavailable_review_retains_pending_in_final_map(self):
         with patch.object(boundary,"MappingTeacher",side_effect=TeacherError("no credentials")):
             audit=boundary.run_region_boundary_review(self.data,self.root,self.cfg,self.root/"review")
         self.assertEqual(audit["status"],"unavailable")
         bind_object_regions(self.data,[self.f],require_bound=True)
-        self.assertEqual(set(self.data["semantic"]["entities"]),{"ordinary"})
-        self.assertEqual(self.data["semantic_observation_audit"]["object_region_binding"]["unbound_retained"],0)
+        self.assertEqual(set(self.data["semantic"]["entities"]),{"one","two","ordinary"})
+        binding=self.data["semantic_observation_audit"]["object_region_binding"]
+        self.assertEqual(binding["unbound_retained"],2)
+        self.assertFalse(binding["core_region_binding_complete"])
 
     def test_partial_boundary_and_invalid_geometry_are_not_guessed(self):
         def respond(prompt,context,images):

@@ -229,7 +229,7 @@ def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path, skip
             targeted.return_value = {**review_counts,"protocol":"test","status":"completed","eligible":1,
                 "selected_count":1,"reviewed_count":1,"unreviewed_count":0,"counts":{"confirmed":1},
                 "requests":1,"updates":{"test":{"status":"confirmed"}}}
-            def replace_mock(data, _world, _capture, *, reviewer=None, independent_labels=False):
+            def replace_mock(data, _world, _capture, *, reviewer=None, independent_labels=False, region_reviewer=None):
                 assert data["source"]["object_label_source"]=="sam31_fixed"
                 assert reviewer is not None
                 return reviewer(data)

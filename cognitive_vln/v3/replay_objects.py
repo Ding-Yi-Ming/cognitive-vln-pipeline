@@ -28,7 +28,7 @@ from .map import Observations, make_entity, rebuild_semantics, summarize
 from .approach_refine import refine_object_approaches
 from .object_regions import bind_object_regions
 from .live_semantics import same_instance
-from .targeted_object_review import run_targeted_review
+from .targeted_object_review import run_targeted_review, ensure_final_core_regions
 from .large_instance_review import mark_pending
 from .semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
 
@@ -87,7 +87,7 @@ def _extend_reviewed_furniture(entity, item, eid, observer):
 from ..performance import timed, record_details
 
 @timed("replace_objects")
-def replace_objects(data, world, capture, *, reviewer=None, independent_labels=False):
+def replace_objects(data, world, capture, *, reviewer=None, independent_labels=False, region_reviewer=None):
     """Keep original region geometry and prior GPT-confirmed objects unchanged."""
     nodes, edges = data["geometry"]["nodes"], data["geometry"]["edges"]
     floors = [Floor.load(f) for f in data["floor_maps"]]
@@ -173,6 +173,8 @@ def replace_objects(data, world, capture, *, reviewer=None, independent_labels=F
                                 for x in (r["subject"], r["object"]))}
     require_bound=data["source"].get("object_label_source")=="sam31_fixed"
     bind_object_regions(data, floors, require_bound=require_bound)
+    if region_reviewer is not None and require_bound:
+        region_reviewer(data, review_audit)
     visual_relations = {k: r for k, r in visual_relations.items()
                         if all(x in entities or x in data["semantic"]["regions"]
                                for x in (r["subject"], r["object"]))}
@@ -443,13 +445,12 @@ def main(argv=None):
             data["capture_root"] = str(capture)
             data["source"]["instance_labeling"]=label_summary
             data["source"]["object_label_source"] = "sam31_fixed"
-            if args.targeted_review:
-                review_audit = replace_objects(data, world, capture, reviewer=lambda current:
-                    run_targeted_review(current, capture, config, output/"gpt_object_review",
-                                        backend, image_paths=image_paths), independent_labels=independent)
-            else:
-                replace_objects(data, world, capture, independent_labels=independent)
-                review_audit = None
+            reviewer=(lambda current: run_targeted_review(current, capture, config,
+                output/"gpt_object_review", backend, image_paths=image_paths)) if args.targeted_review else None
+            review_audit = replace_objects(data, world, capture, reviewer=reviewer,
+                independent_labels=independent, region_reviewer=lambda current, earlier:
+                    ensure_final_core_regions(current,capture,config,output/"gpt_final_core_regions",
+                        image_paths=image_paths,earlier=(earlier or {}).get("object_region_fallback")))
             review_summary = ({"status": "disabled"} if review_audit is None else
                               {k: review_audit[k] for k in ("protocol","status","eligible","selected_count","reviewed_count","unreviewed_count","counts","requests","conflict_eligible","conflict_reviewed_count","presented_count","api_attempts","cache_hits","region_boundary_eligible","region_boundary_selected","region_boundary_resolved","region_boundary_review","object_region_fallback","structural_portal_review","shared_max_calls","object_max_calls","mandatory_core_review","mandatory_spatial_review","effective_shared_max_calls","total_requests","total_api_attempts","total_cache_hits")})
             performed_review = bool(review_audit and (review_audit["updates"] or data["source"].get("large_instance_review",{}).get("reviewed_groups")))
