@@ -106,6 +106,8 @@ def annotation_settings_sha256(config):
         from .landmark_mapping import (DISCOVERY_PROTOCOL, DISCOVERY_PROMPT,
                                        VALIDATION_PROTOCOL, VALIDATION_INPUT_PROTOCOL, VALIDATION_PROMPT, GPT_REPAIR_PROMPT, GPT_ROUTING_PROTOCOL)
         from .cross_category_review import PROTOCOL as CONFLICT_PROTOCOL, PROMPT as CONFLICT_PROMPT
+        from .instance_view_selection import PROTOCOL as VIEW_PROTOCOL
+        payload["instance_view_protocol"] = VIEW_PROTOCOL
         payload["cross_category_review"] = digest({"protocol":CONFLICT_PROTOCOL,"prompt":CONFLICT_PROMPT})
         payload["gpt_routing_protocol"] = GPT_ROUTING_PROTOCOL
         payload["landmark_prompt_sha256"] = digest({
@@ -186,13 +188,19 @@ def representative_observations(row, *, challenge=False, risks=None):
 
 
 @timed("freeze_semantic_instances")
-def freeze_instances(entities, image_for, output, config, *, identity, metadata):
+def freeze_instances(entities, image_for, output, config, *, identity, metadata, view_catalog=None):
     root = Path(output)
     root.mkdir(parents=True, exist_ok=True)
     sheets = root/"instance_label_evidence"
     sheets.mkdir(exist_ok=True)
     cfg = settings(config)
     records = {}
+    projected, projection_report = {}, None
+    if cfg["strategy"]=="landmark" and view_catalog is not None:
+        from .instance_view_selection import best_projected_contexts
+        cameras, depth_for = view_catalog
+        projected, projection_report = best_projected_contexts(entities,cameras,depth_for)
+        projection_report["failed_images"] = []
     for eid, row in sorted(entities.items()):
         if row["category"] != UNLABELED:
             raise ValueError("cannot freeze a semantically pre-labeled instance")
@@ -230,6 +238,14 @@ def freeze_instances(entities, image_for, output, config, *, identity, metadata)
             for page in pages:
                 page["path"]=str(Path(page["path"]).relative_to(root))
             record.update(survey_views=survey,survey_pages=pages)
+            if eid in projected:
+                from .instance_view_selection import save_projected_context
+                try:
+                    context=save_projected_context(eid,projected[eid],image_for,sheets,cfg["context_resolution"])
+                    context["path"]=str((sheets/context["path"]).relative_to(root))
+                    record["projected_contexts"]=[context]
+                except (OSError,ValueError,KeyError) as exc:
+                    projection_report["failed_images"].append({"id":eid,"reason":str(exc)})
         if panels:
             width = cfg["context_resolution"]+cfg["crop_resolution"]
             h = max(cfg["context_resolution"], cfg["crop_resolution"])+24
@@ -244,6 +260,10 @@ def freeze_instances(entities, image_for, output, config, *, identity, metadata)
         records[eid] = record
     artifact = {"protocol": PROTOCOL, "identity": identity, "metadata": metadata,
                 "instances": entities, "evidence": records, "evidence_style":EVIDENCE_STYLE}
+    if projection_report is not None:
+        projection_report["saved"]=sum(len(r.get("projected_contexts",[])) for r in records.values())
+        artifact["projection_report"]=projection_report
+        write_json(root/"instance_view_selection_audit.json",projection_report)
     path = root/"frozen_instances.json"
     write_json(path, artifact)
     return path
@@ -265,6 +285,19 @@ def load_frozen(path, *, identity=None):
             image = (path.parent/rec["image"]).resolve()
             if path.parent not in image.parents or file_digest(image) != rec["image_sha256"]:
                 raise ValueError("frozen instance evidence changed")
+        seen_projected=set()
+        for context in rec.get("projected_contexts",[]):
+            image=(path.parent/context["path"]).resolve()
+            ref=context["ref"]
+            if (context.get("kind")!="depth_supported_projection_context_only" or
+                ref in row["views"] or ref in seen_projected or
+                not 0<float(context["coverage"])<=1 or
+                not 0<int(context["visible_voxels"])<=int(context["total_voxels"]) or
+                int(context["visible_pixels"])<3 or
+                len(context.get("source_sha256",""))!=64 or
+                path.parent not in image.parents or file_digest(image)!=context["sha256"]):
+                raise ValueError("invalid frozen projected context")
+            seen_projected.add(ref)
         for page in rec.get("survey_pages",[]):
             image=(path.parent/page["path"]).resolve()
             if path.parent not in image.parents or file_digest(image)!=page["sha256"]:

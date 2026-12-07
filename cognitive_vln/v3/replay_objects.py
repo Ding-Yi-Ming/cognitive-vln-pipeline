@@ -421,7 +421,10 @@ def main(argv=None):
                 if independent:
                     detector.close()
                     images.__exit__(None,None,None)
-                    frozen_path=freeze_instances(world.entities,lambda ref:image_paths[ref],output,config,
+                    from .instance_view_selection import acquired_catalog
+                    catalog=acquired_catalog(frames,discovery_paths,capture,load_depth) if landmark_enabled(discovery_cfg) else None
+                    evidence_images={**discovery_paths,**image_paths}
+                    frozen_path=freeze_instances(world.entities,lambda ref:evidence_images[ref],output,config,view_catalog=catalog,
                         identity=identity,metadata={"detector":detector_meta,"refs":refs,
                           "range_report":range_report,"spatial_audit":spatial_audit,"object_policy":world.object_policy,"prompt_classes":classes,"proposal_audit":dict(sam_audit)})
             write_json(output/"sam31_proposal_audit.json",dict(sam_audit))

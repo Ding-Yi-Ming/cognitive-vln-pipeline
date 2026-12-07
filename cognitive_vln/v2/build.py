@@ -382,7 +382,10 @@ def build(args,cfg):
             detector.close()
             images.__exit__(None,None,None)
             identity={"scene":meta["scene"],"frames_sha256":file_digest(capture/"frames.json")}
-            frozen=freeze_instances(semantic.entities,lambda ref:label_images[ref],root,cfg,
+            from ..v3.instance_view_selection import acquired_catalog
+            catalog=acquired_catalog(frames,discovery_paths,capture,load_depth) if landmark_enabled(cfg) else None
+            evidence_images={**discovery_paths,**label_images} if landmark_enabled(cfg) else label_images
+            frozen=freeze_instances(semantic.entities,lambda ref:evidence_images[ref],root,cfg,view_catalog=catalog,
                 identity=identity,metadata={"detector":detector_meta,"refs":detector_refs,
                     "range_report":range_report,"spatial_audit":spatial,"object_policy":semantic.object_policy,"prompt_classes":classes,"proposal_audit":dict(proposal_report)})
             label_summary=label_world(semantic,frozen,root/"instance_labels",cfg,identity=identity)

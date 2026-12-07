@@ -61,7 +61,9 @@ bounds, plus marked context and crops from actual observations. Inspect the visi
 physical object and independently name it. A partial view is sufficient when the
 whole object's identity is clear. Ignore imperfect mask edges unless they move the
 landmark onto another object. Do not invent objects, coordinates or complete hidden
-geometry. Check for radically wrong categories, reflections, parts, mixed distinct
+geometry. Cyan dots indicate depth-consistent projected surface points, not
+SAM outlines. Use for whole-object identity only; never cite/remove those refs.
+Check for radically wrong categories, reflections, parts, mixed distinct
 objects, implausible extent and duplicate IDs. Look at neighboring candidates too.
 A wrong proposed category is NOT grounds for rejecting a real object: correct it.
 If identity/geometry is ambiguous report uncertain, not rejected; reject only
@@ -76,10 +78,12 @@ Confirmed requires a category; other statuses require null. Each cited ref must
 belong to that ID. Issues may be any of wrong_label, mixed_instances, duplicate,
 wrong_position, wrong_extent, weak_evidence, possible_missing. Use issues for
 suspected problems; never perform a merge/split or modify geometry yourself.
-A suspected missing landmark must not be returned as an invented ID."""
+A suspected missing landmark must not be returned as an invented ID.
+identity_conflicts contains read-only reference candidates with indexed images.
+Compare physical identities; do not cite or modify reference-only views."""
 
 VALIDATION_PROTOCOL = "fixed_category_visual_validation_v1"
-VALIDATION_INPUT_PROTOCOL = "compact_per_instance_visual_extent_v3"
+VALIDATION_INPUT_PROTOCOL = "compact_per_instance_visual_extent_v4_projected_context"
 GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v2_no_single_view_gate"
 VALIDATION_PROMPT = """Validate each candidate ID separately, not the whole photograph.
 Even when several IDs share a source image or category, inspect only that ID's red outline.
@@ -93,9 +97,11 @@ Thin objects and partial/occluded observations can have small or zero box volume
 do not reject them or infer hidden geometry from dimensions alone.
 Each view_pairs entry is [view_ref, context_image_number, crop_image_number].
 survey_pages/legacy_sheets entries are [image_number, view_refs]; inspect every labeled outline.
+projected_contexts entries are [view_ref,image_number,visible_surface_fraction]; cyan dots indicate depth-supported projected points, NOT a SAM outline. Use for whole-object identity, never mask correctness or suspect_refs.
 risk_refs are geometric warnings, not proof of error. Image numbers start at 1.
 For each ID answer:
-category_correct: Is the marked real item the proposed category, not a nearby item?
+category_correct: Is the marked item itself a real physical object of the proposed category?
+Look for the physical carrier, not a pattern, reflection, isolated upholstery or nearby object.
 mask_correct: Does EVERY shown outline cover the visible target without substantial unrelated surfaces or other objects?
 instance_consistent: Do the outlines depict one physical instance, without mixing objects or duplicating a nearby ID?
 Partial visibility and minor edge errors are fine; a single clear observation can pass.
@@ -414,7 +420,7 @@ def landmark_extent(row):
             "source":"observed_rgbd_robust_aabb","is_observed_extent":True}
 
 
-def _batch_evidence(frozen,path,ids,views, *, survey=False, suspects=None, repair_dir=None, cfg=None, preferred_refs=None):
+def _batch_evidence(frozen,path,ids,views, *, survey=False, suspects=None, repair_dir=None, cfg=None, preferred_refs=None, include_projected_context=True):
     refs,images,context = {},[],{}
     for eid in ids:
         rec=frozen["evidence"][eid]
@@ -466,6 +472,11 @@ def _batch_evidence(frozen,path,ids,views, *, survey=False, suspects=None, repai
                 else:
                     continue
                 refs[eid].append(ref)
+        if include_projected_context:
+            for projected in rec.get("projected_contexts",[]):
+                images.append(str(path.parent/projected["path"]))
+                layout.append({"image":len(images),"ref":projected["ref"],"role":"reprojected_context",
+                               "coverage":round(projected["coverage"],3)})
         entries={**rec.get("survey_views",{}),**rec.get("view_images",{})}
         context[eid]={"position":row["position"],"extent":landmark_extent(row),"image_layout":layout,
                       "allowed_refs":refs[eid],"primary_refs":primary,
@@ -481,7 +492,7 @@ def _hint_categories(row):
 
 
 def proposed_label_evidence(row, refs=None):
-    """One vote per acquired view; aliases normalize, SAM scores are not probabilities."""
+    """Choose from non-redundant measured surface evidence; retain raw votes for routing."""
     by_ref = {}
     cameras = {}
     for obs in row.get("attributes", []):
@@ -500,7 +511,9 @@ def proposed_label_evidence(row, refs=None):
             pass
     # Deterministic tie break, NOT an automatic positive verdict.
     votes = Counter(label for labels in by_ref.values() for label in labels)
-    category = min(votes, key=lambda c: (-votes[c], c)) if votes else None
+    from .instance_view_selection import measured_view_weights
+    weighted=measured_view_weights(row,by_ref)
+    category = min(votes, key=lambda c: (-weighted.get(c,0.),-votes[c], c)) if votes else None
     supporting = [ref for ref, labels in by_ref.items() if labels and category and all(
         object_category_relation(category, label) for label in labels)]
     # Count independent acquisition positions, not multiple crops or directions
@@ -511,6 +524,7 @@ def proposed_label_evidence(row, refs=None):
             positions.append(cameras[ref])
     span = max((float(np.linalg.norm(a-b)) for a in positions for b in positions), default=0.)
     return {"proposed_category":category, "votes":dict(sorted(votes.items())),
+            "measured_surface_weights":dict(sorted(weighted.items())),
             "hint_agreement":len(supporting)/max(1,len(by_ref)), "supporting_refs":supporting,
             "observed_refs":len(by_ref), "independent_positions":len(positions), "camera_span_m":span}
 
@@ -575,7 +589,7 @@ def compact_validation_context(context, proposals):
     compact = {}
     for eid, info in context.items():
         pairs = {}
-        surveys, legacy = [], []
+        surveys, legacy, projected = [], [], []
         for item in info["image_layout"]:
             role = item["role"]
             if role in {"context", "outlined_crop"}:
@@ -584,6 +598,8 @@ def compact_validation_context(context, proposals):
                 surveys.append([item["image"], item["refs"]])
             elif role == "legacy_sheet":
                 legacy.append([item["image"], item["refs"]])
+            elif role == "reprojected_context":
+                projected.append([item["ref"],item["image"],item["coverage"]])
             else:
                 raise ValueError(f"unknown local visual evidence role: {role}")
         visible_refs = set(pairs) | {ref for _, page_refs in surveys + legacy for ref in page_refs}
@@ -605,6 +621,8 @@ def compact_validation_context(context, proposals):
             row.update(bounds_xyz_m=[[round(float(x),2) for x in p] for p in bounds],
                        size_xyz_m=[round(float(x),2) for x in size],
                        aabb_volume_m3=float(f"{float(np.prod(size)):.2g}"))
+        if projected:
+            row["projected_contexts"] = projected
         if surveys:
             row["survey_pages"] = surveys
         if legacy:
@@ -729,7 +747,8 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     audit["primary_local_verdicts"]=dict(local)
     effective,suppressed=apply_pair_verdicts(local,conflict_review)
     local.update(effective)
-    audit["cross_category_review"]={**conflict_review,"geometric_candidates":conflicts,"suppressed_components":suppressed}
+    audit["cross_category_review"]={**conflict_review,"geometric_candidates":conflicts,"suppressed_components":{eid:ref for eid,ref in suppressed.items() if local[eid].get("component_of")},
+        "suppressed_duplicates":{eid:ref for eid,ref in suppressed.items() if local[eid].get("duplicate_of")}}
     reasons={eid:[] if eid in suppressed else gpt_review_reasons(rows[eid],local.get(eid),cfg) for eid in pending}
     affected={p["target"] for p in conflict_review["pairs"].values()}
     for eid in affected:
@@ -778,6 +797,27 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                         context[eid]["proposed_category"]=proposals[eid]["proposed_category"]
                         context[eid]["local_checks"]=local.get(eid,{}).get("checks",{})
                         context[eid]["geometry_risk_refs"]=risk_refs[eid]
+                        # Include the actual counterpart only for unresolved
+                        # physical identity pairs, not every adjacent object.
+                        identity_conflicts=[]
+                        for pid,pair in conflict_review["pairs"].items():
+                            if pair["target"]!=eid or "cross_category_identity_unresolved" not in reasons[eid]:
+                                continue
+                            reference=pair["reference"]
+                            _,ref_images,ref_ctx=_batch_evidence(frozen,path,[reference],1,
+                                preferred_refs={reference:[pair["shared_view_ref"]]} if pair["shared_view_ref"] else {},
+                                include_projected_context=False)
+                            info=ref_ctx[reference]
+                            for entry in info["image_layout"]:
+                                entry["image"]+=len(images)
+                            images.extend(ref_images)
+                            identity_conflicts.append({"reference_id":reference,
+                                "reference_category":proposals[reference]["proposed_category"],
+                                "surface_fractions":[pair["target_surface_fraction"],pair["reference_surface_fraction"]],
+                                "local_relation":conflict_review["verdicts"].get(pid,{}).get("relation"),
+                                "reference_position":info["position"],"reference_image_layout":info["image_layout"]})
+                        if identity_conflicts:
+                            context[eid]["identity_conflicts"]=identity_conflicts
                     try:
                         payload={"phase":"landmark_final_review","entities":context,"attempt":attempt}
                         value=teacher.json_request(GPT_REPAIR_PROMPT,payload,images)
@@ -830,10 +870,15 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
             v.update(status="uncertain",category=None,requires_external_review=True)
         result[eid]=v
     for eid,ref in list(suppressed.items()):
-        if result.get(ref,{}).get("status")!="confirmed":
+        if (result.get(ref,{}).get("status")!="confirmed" or
+            (result[eid].get("duplicate_of") and (ref in repairs or
+             result[ref].get("category")!=proposals[eid]["proposed_category"]))):
             result[eid].update(status="uncertain",category=None,object_type="unclear",
                                issues=["weak_evidence"],requires_external_review=True)
             result[eid].pop("component_of",None)
+            result[eid].pop("duplicate_of",None)
+            audit["cross_category_review"]["suppressed_components"].pop(eid,None)
+            audit["cross_category_review"]["suppressed_duplicates"].pop(eid,None)
             suppressed.pop(eid)
     audit["observation_repairs"]=repairs
     audit["repaired_instance_count"]=len(repairs)

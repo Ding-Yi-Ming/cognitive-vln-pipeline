@@ -429,7 +429,8 @@ def run(args):
         print("Production Quality geometry/review",flush=True)
         world,raw,stats=geometry(dest,cc,conf,shared,views)
         frozen=freeze_instances(world.entities,lambda ref:shared["images"][ref],dest,conf,
-            identity=identity,metadata={"experiment_variant":RESULT_DIR})
+            identity=identity,metadata={"experiment_variant":RESULT_DIR},
+            view_catalog=({ref:cam for ref,(_,cam) in views.items()},lambda ref:views[ref][0]))
         audit=annotate(frozen,dest/"review",conf)
         reviewed=apply_labels(read_json(frozen),audit)
         provisional=public_objects(reviewed,audit["objects"],only_verified=False)

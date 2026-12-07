@@ -19,5 +19,8 @@ cognitive-vln = "cognitive_vln.cli:main"
 [tool.setuptools.packages.find]
 include = ["cognitive_vln*"]
 
+[tool.setuptools.package-data]
+cognitive_vln = ["pipeline/upstream_licenses/*.txt"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

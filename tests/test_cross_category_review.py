@@ -100,6 +100,40 @@ class CrossCategoryTests(unittest.TestCase):
         self.assertEqual(effective["small"]["issues"],["duplicate"])
         self.assertEqual(l["small"]["status"],"confirmed")
 
+    def test_same_category_duplicate_requires_exact_support_and_paired_proof(self):
+        pts=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(24) for y in range(24)])
+        poly=[[.1,.1],[.8,.1],[.8,.8],[.1,.8]]
+        rows={"small":make("small","sofa",pts[:400],poly),
+              "large":make("large","sofa",pts,poly),
+              "adjacent":make("adjacent","sofa",pts+[1.,0.,0.],poly)}
+        frozen={"instances":rows,"evidence":{k:{"views":r["views"],"view_images":{r["views"][0]:{}}}
+                    for k,r in rows.items()}}
+        proposals={k:proposed_label_evidence(v) for k,v in rows.items()}
+        pairs=find_conflicts(frozen,proposals,list(rows))
+        self.assertEqual(len(pairs),1)
+        pid,pair=next(iter(pairs.items()))
+        self.assertTrue(pair["same_category"])
+        self.assertEqual((pair["target"],pair["reference"]),("small","large"))
+        local={k:{"status":"confirmed","category":"sofa"} for k in rows}
+        verdict={"relation":"same_object","target_category_correct":True,
+                 "reference_category_correct":True,"evidence":"same visible sofa"}
+        review={"pairs":pairs,"verdicts":{pid:verdict},
+                "coverage":{pid:{"complete_target_evidence":True,"paired_high_resolution":True}}}
+        effective,suppressed=apply_pair_verdicts(local,review)
+        self.assertEqual(suppressed,{"small":"large"})
+        self.assertEqual(effective["small"]["duplicate_of"],"large")
+        self.assertEqual(local["small"]["status"],"confirmed")
+        # Even a single non-contained surface forbids automatic suppression.
+        pair["shared_voxels"]-=1
+        effective,suppressed=apply_pair_verdicts(local,review)
+        self.assertFalse(suppressed)
+        self.assertEqual(effective["small"]["status"],"uncertain")
+        # Visual proof of distinct adjacent objects always wins over overlap.
+        verdict["relation"]="distinct"
+        effective,suppressed=apply_pair_verdicts(local,review)
+        self.assertFalse(suppressed)
+        self.assertEqual(effective["small"]["status"],"confirmed")
+
     def test_schema_rejects_invented_categories_and_missing_verdicts(self):
         record={"relation":"distinct","target_category_correct":True,"reference_category_correct":True,"evidence":"separate item"}
         valid,errors=validate_pair_verdicts({"pairs":{"a":record,"b":{**record,"category":"chair"},"invented":record}},{"a","b","c"})

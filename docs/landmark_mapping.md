@@ -195,3 +195,5 @@ mapping and episode audit `entity_proximity` records the
 records, restored deferred evidence, zero added bindings and old/new primary distances. Legacy
 proximity-only bindings are retired, and observations remain available for
 future map rebuilding. Blink remains the original additive route supplement.
+
+实例级完整视角选择和表面加权审核见 [RGB-D 实例视角与身份审核](instance_view_selection.md)。

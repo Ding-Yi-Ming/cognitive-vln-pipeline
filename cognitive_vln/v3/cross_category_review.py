@@ -1,4 +1,4 @@
-"""Review cross-category RGB-D surface conflicts without merging geometry.
+"""Review same- and cross-category RGB-D surface conflicts without merging geometry.
 
 An overlap is only a candidate for visual comparison; separate touching objects
 can share measured surfaces. Preserve the frozen rows and the first verdicts.
@@ -11,11 +11,12 @@ from ..io import file_digest
 from ..pipeline.surface_voxels import GRAPH_FIELD, decode_surface, strong_surface_match
 from ..v2.object_vocabulary import object_category_relation
 
-PROTOCOL = "cross_category_carrier_review_v1"
+PROTOCOL = "surface_identity_and_carrier_review_v2"
 PROMPT = """Compare two measured indoor candidates in each pair, separately from other pairs.
-Target and reference have different proposed categories, neither is ground truth.
+Target and reference may have identical or different proposed categories; neither is ground truth.
 Inspect their red-marked contexts/crops and all target survey outlines using the
-1-based image indices. XYZ, measured box size and shared 3D surface fractions
+1-based image indices. Cyan projected context is not a mask; use it only to
+recognize the whole physical item. XYZ, measured box size and shared 3D surface fractions
 are observations, NOT proof of identity. A shared_view_ref means the same
 camera image; inspect the two distinct red outlines, not the whole photograph.
 Is the target a non-independent integral part of the reference, the same whole
@@ -61,11 +62,17 @@ def find_conflicts(frozen, proposals, pending):
         counts=Counter(other for c in ps for other in index[c]
                        if (len(cells[other]),other)>(len(ps),target))
         for other,n in sorted(counts.items()):
-            if n<12 or object_category_relation(proposals[target]["proposed_category"],
-                                               proposals[other]["proposed_category"])=="exact":
+            if n<12:
                 continue
             common=set(rows[target]["views"]) & set(rows[other]["views"])
-            if not (strong_surface_match(ps,cells[other]) or (n==len(ps) and common)):
+            same_category=object_category_relation(proposals[target]["proposed_category"],
+                                                  proposals[other]["proposed_category"])=="exact"
+            if same_category:
+                # Same-category duplicates need bilateral support or exact
+                # containment with co-view; don't send every nearby chair.
+                if not (n/len(ps)>=.65 and n/len(cells[other])>=.65 or n==len(ps) and common):
+                    continue
+            elif not (strong_surface_match(ps,cells[other]) or (n==len(ps) and common)):
                 continue
             t=frozen["evidence"][target];r=frozen["evidence"][other]
             direct=set(t.get("view_images",{})) & set(r.get("view_images",{}))
@@ -73,7 +80,7 @@ def find_conflicts(frozen, proposals, pending):
             pairs.append({"target":target,"reference":other,
                           "shared_voxels":n,"target_surface_fraction":round(n/len(ps),4),
                           "reference_surface_fraction":round(n/len(cells[other]),4),
-                          "target_voxels":len(ps),"reference_voxels":len(cells[other]),
+                          "target_voxels":len(ps),"reference_voxels":len(cells[other]),"same_category":same_category,
                           "common_acquired_views":len(common),"shared_view_ref":shared})
     return {f"p{i:05d}":pair for i,pair in enumerate(pairs,1)}
 
@@ -121,7 +128,7 @@ def pair_request(frozen,path,pairs,cfg,proposals):
         refs,paths,ctx=_batch_evidence(frozen,path,[target],cfg["review_views"],survey=True)
         info=ctx[target];add(info,paths)
         if shared and shared not in info["primary_refs"]:
-            _,extra,extra_ctx=_batch_evidence(frozen,path,[target],1,preferred_refs={target:[shared]})
+            _,extra,extra_ctx=_batch_evidence(frozen,path,[target],1,preferred_refs={target:[shared]},include_projected_context=False)
             extra_info=extra_ctx[target];add(extra_info,extra)
             info["image_layout"].extend(extra_info["image_layout"])
             info["allowed_refs"]=list(dict.fromkeys([*info["allowed_refs"],shared]))
@@ -201,7 +208,7 @@ def apply_pair_verdicts(local,review):
     suppressed={}
     for target,pids in sorted(by_target.items(),key=lambda x:(review["pairs"][x[1][0]]["target_voxels"],x[0]),reverse=True):
         if effective[target]["status"]!="confirmed":continue
-        component_parents=set();possible=[]
+        component_parents=set();duplicate_parents=set();possible=[]
         for pid in pids:
             pair=review["pairs"][pid];ref=pair["reference"]
             v=review["verdicts"].get(pid);c=review["coverage"].get(pid,{})
@@ -211,17 +218,28 @@ def apply_pair_verdicts(local,review):
                 c.get("complete_target_evidence") and c.get("paired_high_resolution") and
                 effective.get(ref,{}).get("status")=="confirmed"):
                 component_parents.add(ref)
+            elif (v["relation"]=="same_object" and pair.get("same_category") and
+                  pair.get("shared_voxels")==pair["target_voxels"] and
+                  v["target_category_correct"] is True and v["reference_category_correct"] is True and
+                  c.get("complete_target_evidence") and c.get("paired_high_resolution") and
+                  effective.get(ref,{}).get("status")=="confirmed"):
+                duplicate_parents.add(ref)
             elif v["relation"]=="distinct" and v["target_category_correct"] is True:
                 continue
             else:
                 possible.append("duplicate" if v["relation"] in ("same_object","component")
                                 else "wrong_label" if v["target_category_correct"] is False else "weak_evidence")
-        if len(component_parents)==1 and not possible:
+        if len(component_parents)==1 and not duplicate_parents and not possible:
             ref=next(iter(component_parents))
             effective[target].update(status="rejected",category=None,object_type="component",
                                      component_of=ref,issues=[],suspect_refs=[])
             suppressed[target]=ref
-        elif component_parents or possible:
+        elif len(duplicate_parents)==1 and not component_parents and not possible:
+            ref=next(iter(duplicate_parents))
+            effective[target].update(status="rejected",category=None,object_type="independent_object",
+                                     duplicate_of=ref,issues=[],suspect_refs=[])
+            suppressed[target]=ref
+        elif component_parents or duplicate_parents or possible:
             effective[target].update(status="uncertain",category=None,object_type="unclear",
                                      issues=sorted(set(possible or ["duplicate"])))
     return effective,suppressed
