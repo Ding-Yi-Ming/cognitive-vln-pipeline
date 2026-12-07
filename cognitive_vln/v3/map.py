@@ -258,9 +258,12 @@ class Observations:
             points=[np.asarray(p,dtype=float)[[0,2]] for seq in surfaces.values() for p in seq
                     if len(p)==3 and np.all(np.isfinite(p))]
             lo,hi=(np.quantile(points,[.10,.90],axis=0) if points else (center,center))
-        # About one representative per 75 cm of observed long dimension,
-        # bounded for storage and local candidate budget, independent of class.
-        budget=max(1,min(6,ceil(float(np.max(hi-lo))/.75)))
+        # Keep the single landing for small objects. Larger fused instances
+        # need a generous map-side budget: their valid landings may span
+        # several sides, even though the runtime action list remains capped.
+        # This is a count budget, not a spacing or visibility threshold.
+        extent=float(np.max(hi-lo))
+        budget=1 if extent<=.75 else min(24,ceil(extent/.20))
         direct=defaultdict(list); nearby=defaultdict(list)
         for view in views:
             ref,anchor=view["frame"],view["node"]
@@ -896,4 +899,5 @@ def main(argv=None):
     write_json(dest/"approach_revisit_requests.json",result.get("approach_revisit_requests",[]))
     write_json(dest/"map.json",result)
     write_json(dest/"construction.json",summarize(result))
+
 

@@ -127,6 +127,31 @@ class VisibleApproachTests(unittest.TestCase):
                            "sam31_depth",detections=detections)
         self.assertEqual([t["node"] for t in result["targets"]],["middle"])
 
+    def test_fused_bed_retains_more_than_six_observed_approaches(self):
+        obs,_,_=fixture(self.tmp_path)
+        obs.nodes.clear(); obs.frames.clear()
+        pos=[2.5,.75,-2.5]
+        # Eight distinct registered positions surrounding one fused bed,
+        # rather than eight independently detected furniture fragments.
+        for i in range(8):
+            theta=np.pi*i/4
+            x,z=pos[0]+1.65*np.cos(theta),pos[2]+1.65*np.sin(theta)
+            node=f"side_{i}"
+            point=[float(x),0.,float(z)]
+            obs.nodes[node]={"position":point,"floor":0,"adjacent":["linked"],"regions":["room"]}
+            obs.frames[node]={"pose":{"position":point},"views":{"front":{"camera":{
+                "position":[float(x),1.25,float(z)],"rotation_xyzw":[0.,0.,0.,1.],
+                "fx":32.,"fy":32.,"cx":31.5,"cy":31.5},"depth":node+".npz"}}}
+        refs=[n+":front" for n in obs.nodes]
+        detections=[{"frame":r,"values":{"center_xyz":pos,
+                      "bounds_xyz":[[1.45,.3,-3.55],[3.55,1.,-1.45]]}} for r in refs]
+        result=make_entity("bed","bed","bed",[],pos,refs,obs,"confirmed",
+                           "sam31_depth",detections=detections)
+        self.assertEqual({t["node"] for t in result["targets"]},set(obs.nodes))
+        self.assertEqual(sum(t["approach_role"]=="primary" for t in result["targets"]),1)
+        self.assertEqual(result["anchor"],result["targets"][0]["node"])
+        self.assertTrue(all(t["visibility_method"]=="registered_observation" for t in result["targets"]))
+
     def test_large_extent_cannot_make_an_occluded_alternative_valid(self):
         obs,pos,_=fixture(self.tmp_path)
         # Distinct projected section of the object, within pose-registration
@@ -152,3 +177,4 @@ class VisibleApproachTests(unittest.TestCase):
                            "multi_view_detection","sam31_depth",detections=detections)
         self.assertGreaterEqual(len(result["targets"]),2)
         self.assertEqual(result["anchor"],"middle")
+
