@@ -23,7 +23,7 @@ from .verified_instance_labeling import _category, validate_verdict, sam_evidenc
 from .instance_labeler import settings, load_frozen, annotation_settings_sha256, PROTOCOL
 
 LANDMARK_PROTOCOL = "vlm_discovery_metric_landmarks_v1"
-DISCOVERY_PROTOCOL = "vlm_category_inventory_v3_visual_admission"
+DISCOVERY_PROTOCOL = "vlm_category_inventory_v4_clear_category"
 DISCOVERY_HARD_TOKEN_CAP = 256
 
 # Shared visual admission rules, not a closed vocabulary. Keep the examples
@@ -39,8 +39,7 @@ wall-mounted fixtures, light switches, signs, rugs, loose pillows and towels
 are valid objects, even when on or near a larger object.
 Use visible distinguishing features: upholstery alone is not a bed or sofa;
 a vent or chandelier is not a fan; door glazing is not a mirror. Do not guess
-from room type or hidden objects. Use a broader ordinary noun if fine type is
-uncertain but the physical object is clear."""
+from room type or hidden objects."""
 DISCOVERY_PROMPT = """List all recognizable physical object types visible in this image,
 including small and partially visible objects. Use an open vocabulary and
 list each distinct type only once.
@@ -51,9 +50,10 @@ surfaces and texture-only regions that do not identify an object (including
 padded walls and close-up upholstery). Keep partial objects with recognizable
 shape or distinctive structure, e.g. a sofa's seat/back/arm contour. Check edges,
 corners and small wall fixtures: a recognizable switch, outlet or TV on an
-otherwise empty wall still counts. If the physical item is identifiable but
-the exact subtype is uncertain, keep its broader category. Omit only items
-without enough visible evidence; do not impose minimum size or distance.
+otherwise empty wall still counts. Output a category only when the visible
+evidence clearly identifies it. If an item is too unclear to identify its
+category, omit it entirely; do not guess or substitute a broader or vague
+category to compensate for uncertainty. Do not impose minimum size or distance.
 Return only a compact JSON array of short English category names, e.g.
 ["bed","chair","television"]. Start with [ and end with ]. No Markdown fences.
 No boxes, coordinates, counts, instance IDs,
@@ -77,7 +77,8 @@ objects, implausible extent and duplicate IDs. Look at neighboring candidates to
 Name the real physical object from the evidence; do not infer a prior verdict.
 If identity/geometry is ambiguous report uncertain, not rejected; reject only
 clear component, structure or reflection. Use short ordinary English nouns.
-""" + PHYSICAL_OBJECT_RULES + "\n" + MARKED_TARGET_RULES + """
+""" + PHYSICAL_OBJECT_RULES + """ Use a broader ordinary noun if fine type is
+uncertain but the physical object is clear.""" + "\n" + MARKED_TARGET_RULES + """
 Return JSON only, one record per requested ID:
 {"objects":{"ID":{"status":"confirmed|uncertain|rejected","category":null,
 "object_type":"independent_object|partial_object|component|structure|reflection|mixed|unclear",

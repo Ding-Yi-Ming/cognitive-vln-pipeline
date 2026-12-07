@@ -46,7 +46,9 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    image content and prompt. The discovery prompt performs conservative visual
    admission **per recognizable object**, not whole-photo quality scoring.
    Bare walls and texture-only furniture close-ups do not justify a guessed
-   category; partial contours, occlusion, distant clear objects, and small
+   category. Only clearly identifiable categories are admitted; omit uncertain
+   items rather than supplying guessed or vague broader categories. Recognizable
+   partial contours, occluded or distant objects with clear categories, and small
    wall fixtures are retained. A poor region cannot veto unrelated recognizable
    items in the same image. No extra inference, confidence cutoff, fixed
    size/distance cutoff or new output fields. A valid empty list skips semantic

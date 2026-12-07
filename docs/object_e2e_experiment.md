@@ -158,8 +158,9 @@ GPT 初次实例复核不再接收 Qwen 类别提议、布尔判断、可疑视�
 旧 27B 输出（v2）在本难例集上保留 8/15 个指定正确类别观察，
 出现 5/5 个指定错误类别，正确跳过 3/3 个纯背景视角；
 这些是有意选择的类别检查项，并非整图召回率或精确率。
-新 prompt (v3) 逐物判断，只有确实不可辨认的表面不产生类别提示；
-墙上的小物品、有遮挡但可辨认的物体、清楚的局部轮廓均保留。
+新 prompt (v4) 逐物判断，只输出能够明确辨认的类别；看不清或类别无法
+确定的物体直接省略，不猜测，也不以宽泛类别替代。墙上的小物品、
+有遮挡但能明确辨认的物体、清楚且类别明确的局部轮廓均保留。
 输出仍为类别 JSON 数组，不增加模型调用。
 
 先在 A100 上运行真实发现阶段，不需要启动 SAM 或 GPT：
@@ -169,7 +170,7 @@ GPT 初次实例复核不再接收 Qwen 类别提议、布尔判断、可疑视�
 CAP=artifacts/scene1-continuation-20261205/capture
 MAP=artifacts/scene1-latest-3f1d59e/map/map.json
 REFS=configs/experiments/17DRP5sb8fy_discovery_quality_16views.json
-OUT=artifacts/discovery-quality-16-qwen27b-v3
+OUT=artifacts/discovery-quality-16-qwen27b-v4
 CUDA_VISIBLE_DEVICES=0 .sim/bin/python -u -m cognitive_vln.v3.object_experiment \
   --capture "$CAP" --map "$MAP" --refs "$REFS" --output "$OUT" --discovery-only
 .sim/bin/python -m cognitive_vln.v3.discovery_quality_eval \

@@ -107,11 +107,16 @@ class LandmarkMappingTests(unittest.TestCase):
         with patch("cognitive_vln.v3.landmark_mapping.DISCOVERY_PROMPT", "old prompt"):
             self.assertNotEqual(current, annotation_settings_sha256(cfg))
             self.assertEqual(baseline, annotation_settings_sha256({}))
-        self.assertEqual(DISCOVERY_PROTOCOL, "vlm_category_inventory_v3_visual_admission")
+        self.assertEqual(DISCOVERY_PROTOCOL, "vlm_category_inventory_v4_clear_category")
         self.assertIn("never reject an entire photo", DISCOVERY_PROMPT)
         self.assertIn("Keep partial objects with recognizable", DISCOVERY_PROMPT)
         self.assertIn("otherwise empty wall still counts", DISCOVERY_PROMPT)
-        self.assertIn("do not impose minimum size or distance", DISCOVERY_PROMPT)
+        self.assertIn("Do not impose minimum size or distance", DISCOVERY_PROMPT)
+        self.assertIn("Output a category only when the visible", DISCOVERY_PROMPT)
+        self.assertIn("category, omit it entirely", DISCOVERY_PROMPT)
+        self.assertIn("do not guess or substitute a broader or vague", DISCOVERY_PROMPT)
+        self.assertNotIn("Use a broader ordinary noun", DISCOVERY_PROMPT)
+        self.assertIn("Use a broader ordinary noun", AUDIT_PROMPT)
 
     def test_visual_admission_keeps_all_rgb_paths_and_nonempty_inventories(self):
         with TemporaryDirectory() as tmp:
