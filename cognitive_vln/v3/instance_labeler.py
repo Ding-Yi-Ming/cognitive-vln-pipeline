@@ -476,6 +476,17 @@ def apply_labels(frozen, audit):
         if verdict.get("review_stage") == "gpt":
             row["gpt_object_review"] = "confirmed"
         result[eid]=row
+    # A subordinate item is still an actual measured item, not a duplicate.
+    # Preserve its category, location, and citation as parent metadata without
+    # changing the carrier's mask union or adding an independent map node.
+    from .landmark_geometry import subordinate_metadata
+    for eid, plan in audit.get("identity_merges",{}).items():
+        if plan.get("relation")!="attachment" or plan["reference"] not in result:
+            continue
+        if audit["objects"].get(eid,{}).get("subordinate_of")!=plan["reference"]:
+            continue
+        result[plan["reference"]].setdefault("subordinate_details",[]).append(
+            subordinate_metadata(eid,rows[eid],plan))
     return result
 
 
@@ -486,7 +497,7 @@ def label_world(world, frozen_path, output, config, *, identity=None, worker_fac
         raise RuntimeError("No valid VLM verdicts; frozen instances retained, check annotation_audit.json")
     world.entities=apply_labels(frozen,audit)
     return {k:v for k,v in audit.items() if k not in {"objects","errors","missing_images","unresolved",
-                "passes","sam_evidence","stage_errors","local_verdicts","primary_local_verdicts","cross_category_review","post_gpt_identity_review","pre_gpt_identity_review","identity_merges","gpt_verdicts","gpt_required_ids","gpt_required_reasons","observation_repairs","mixed_instance_recovery"}} | {
+                "passes","sam_evidence","stage_errors","local_verdicts","primary_local_verdicts","cross_category_review","post_gpt_identity_review","pre_gpt_identity_review","identity_merges","gpt_verdicts","gpt_required_ids","gpt_required_reasons","observation_repairs","mixed_instance_recovery","core_geometry_review"}} | {
         "frozen_instances":str(frozen_path),"unresolved_count":len(audit["unresolved"]),
         "missing_images_count":len(audit["missing_images"])}
 

@@ -5,6 +5,9 @@ and GPT interface. AABB proximity may schedule production reviews; in this
 experiment it cannot authorize a pair, and transitive chains are disallowed.
 """
 from copy import deepcopy
+from pathlib import Path
+
+from ..io import write_json
 
 from ..pipeline.surface_voxels import GRAPH_FIELD, decode_surface, strong_surface_match, voxel_centers, GRAPH_VOXEL_M
 from ..v2.object_vocabulary import object_category_relation
@@ -99,7 +102,11 @@ def review_groups(frozen, raw, audit, capture, config, dest, images, scene):
     cfg=deepcopy(config)
     cfg.setdefault("review",{})["model"]=cfg["instance_labeling"].get("landmark_gpt_model","gpt-6.2-astra")
     cfg.setdefault("large_instance_review",{})["max_calls"]=max(6,len(es))
-    gate=pair_gate_factory(working,raw)
+    from .cross_category_review import distinct_endpoints
+    distinct=distinct_endpoints(audit.get("cross_category_review",{"pairs":{},"verdicts":{},"coverage":{}}))
+    geometric_gate=pair_gate_factory(working,raw)
+    def gate(a,b):
+        return None if frozenset((a,b)) in distinct else geometric_gate(a,b)
     group_audit=run_large_instance_review(data,capture,cfg,dest,lambda ref:(images[ref],"original_rgbd"),
                  max_calls=max(6,len(es)),ensure_core=True,pair_gate=gate)
     from .instance_labeler import apply_labels
@@ -133,4 +140,35 @@ def review_groups(frozen, raw, audit, capture, config, dest, images, scene):
         if verdicts.get(eid,{}).get("requires_external_review"):
             continue
         final[eid]=row
+    # Group review may change the actual exported surface union. Repeat the
+    # cheap deterministic containment gate, without another model request.
+    from .landmark_geometry import (nested_core_pairs,nested_core_merges,
+        landmark_shape_risk,subordinate_metadata,DETAIL_CARRIERS,PROTOCOL)
+    remap={member:g["retained_id"] for g in group_audit.get("merged",[])
+           for member in g["member_ids"]}
+    final_distinct={frozenset(remap.get(e,e) for e in pair) for pair in distinct}
+    existing_plans=audit.get("identity_merges",{})
+    protected={remap.get(m["reference"],m["reference"]) for m in existing_plans.values()}
+    labels={eid:r["category"] for eid,r in final.items()}
+    pairs=nested_core_pairs(final,labels)
+    shape={eid:risk for eid,c in labels.items() if (risk:=landmark_shape_risk(final[eid],c))}
+    trusted=set(final)-{eid for eid in shape if verdicts[eid].get("review_stage") not in {"gpt","gpt_group"}}
+    verdicts,merges=nested_core_merges(final,verdicts,pairs,trusted,final_distinct,
+        protected=protected,recovered={remap.get(e,e) for e in mixed_ids})
+    merged_sources={eid:final.pop(eid) for eid in merges}
+    # Preserve verified details on the surviving, still compatible carrier,
+    # including a carrier whose ID was consolidated by the group stage.
+    for r in final.values():
+        r.pop("subordinate_details",None)
+    for eid,plan in {**existing_plans,**merges}.items():
+        if plan.get("relation")!="attachment":
+            continue
+        ref=remap.get(plan["reference"],plan["reference"])
+        if ref in final and final[ref]["category"] in DETAIL_CARRIERS.get(plan["donor_category"],()):
+            source=merged_sources.get(eid) or originals.get(eid)
+            if source is not None:
+                final[ref].setdefault("subordinate_details",[]).append(subordinate_metadata(eid,source,plan))
+    group_audit["final_core_geometry"]={"protocol":PROTOCOL,"pairs":pairs,"merges":merges,
+                                      "shape_risks":shape,"gpt_calls":0}
+    write_json(Path(dest)/"audit.json",group_audit)
     return final,verdicts,group_audit

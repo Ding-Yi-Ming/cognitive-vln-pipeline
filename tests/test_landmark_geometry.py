@@ -1,0 +1,230 @@
+"""CPU regressions for important measured-surface identity and shape routing."""
+import json
+import unittest
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+from PIL import Image
+
+from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
+from cognitive_vln.v3.landmark_geometry import (measured_cells, nested_core_pairs,
+    nested_core_merges, shape_risk_from_cells, landmark_shape_risk)
+from cognitive_vln.v3.instance_labeler import freeze_instances, load_frozen, apply_labels
+from cognitive_vln.v3.landmark_mapping import annotate_landmarks, VALIDATION_PROMPT, GPT_REPAIR_PROMPT
+from test_landmark_mapping import row, checks, verdict
+
+
+def grid(nx, ny, nz, origin=(0., 0., 0.)):
+    return np.array([[x, y, z] for x in range(nx) for y in range(ny)
+                     for z in range(nz)], dtype=float) * GRAPH_VOXEL_M + .010 + origin
+
+
+def candidate(eid, category, points, poses=1):
+    r = row(eid, category)
+    r["category"] = category
+    original = r["attributes"][0]
+    for i in range(poses):
+        o = deepcopy(original)
+        o["frame"] = f"{eid}{i}:front"
+        o["values"].update({GRAPH_FIELD: encode_surface(points, GRAPH_VOXEL_M),
+            "category": category, "camera_xyz": [float(i), 0., 1.],
+            "center_xyz": points.mean(0).tolist(), "bounds_xyz": [points.min(0).tolist(), points.max(0).tolist()]})
+        r["attributes"].append(o)
+    r["attributes"].pop(0)
+    r["views"] = [o["frame"] for o in r["attributes"]]
+    r["position"] = points.mean(0).tolist()
+    return r
+
+
+def accepted(rows):
+    return {eid: {"status": "confirmed", "category": r["category"], "issues": [],
+                  "requires_external_review": False, "suspect_refs": []}
+            for eid, r in rows.items()}
+
+
+def labels(rows):
+    return {k:r["category"] for k,r in rows.items()}
+
+
+class LandmarkGeometryTests(unittest.TestCase):
+    def fixture(self):
+        # Same exact voxel counts and one-way containment as real rejected
+        # sofa fragments s01691/s02144, without scene-specific code or IDs.
+        sofa = grid(65, 19, 10)[:12176]
+        a = np.vstack((sofa[:1335], grid(8, 1, 1, (5., 0., 0.))))
+        b = sofa[-1731:]
+        return {"large": candidate("large", "sofa", sofa),
+                "seat_a": candidate("seat_a", "chair", a),
+                "seat_b": candidate("seat_b", "chair", b)}
+
+    def test_real_count_asymmetry_preserves_carrier_and_no_mask_inheritance(self):
+        rows = self.fixture()
+        original = deepcopy(rows)
+        pairs = nested_core_pairs(rows, labels(rows))
+        self.assertEqual({p["shared_voxels"] for p in pairs.values()}, {1335, 1731})
+        self.assertTrue(all(p["reference_surface_fraction"] < .25 for p in pairs.values()))
+        effective, merges = nested_core_merges(rows, accepted(rows), pairs, set(rows), set())
+        self.assertEqual(set(merges), {"seat_a", "seat_b"})
+        for plan in merges.values():
+            self.assertEqual(plan["reference"], "large")
+            self.assertTrue(plan["preserve_reference"])
+            self.assertEqual(plan["observation_keys"], [])
+        self.assertEqual(effective["large"]["category"], "sofa")
+        self.assertEqual(rows, original)
+        self.assertEqual(effective["seat_a"]["status"], "rejected")
+
+    def test_distinct_independent_surface_multiple_parents_and_unsafe_carrier(self):
+        large = grid(60, 20, 10)
+        small = np.vstack((large[:980], grid(20, 1, 1, (5., 0., 0.))))
+        rows = {"large":candidate("large","sofa",large),
+                "small":candidate("small","chair",small,poses=2)}
+        def merges(trusted=None, distinct=()):
+            return nested_core_merges(rows, accepted(rows), nested_core_pairs(rows, labels(rows)),
+                                      set(rows) if trusted is None else trusted, set(distinct))[1]
+        # Even only 2% residual, but physically independent multi-view support.
+        self.assertFalse(merges())
+        rows["small"]["attributes"][1]["values"]["camera_xyz"] = [0.,0.,1.]
+        self.assertIn("small", merges())
+        self.assertFalse(merges(distinct=[frozenset(rows)]))
+        self.assertFalse(merges(trusted={"small"}))
+        rows["large"]["attributes"][0]["values"]["possible_reflection_hint"] = True
+        self.assertFalse(merges())
+        rows["large"]["attributes"][0]["values"].pop("possible_reflection_hint")
+        rows["another"] = candidate("another","sofa",large)
+        self.assertNotIn("small",merges())
+
+    def test_tiny_same_label_fragment_and_incompatible_core_kept(self):
+        large = grid(80, 20, 10)
+        rows = {"chair":candidate("chair","chair",large),
+                "fragment":candidate("fragment","chair",large[:100]),
+                "pillow":candidate("pillow","pillow",large[:100]),
+                "sink":candidate("sink","sink",large[-100:])}
+        pairs = nested_core_pairs(rows,labels(rows))
+        self.assertTrue(any(p["target"]=="pillow" and p["attachment"] for p in pairs.values()))
+        effective, merges = nested_core_merges(rows,accepted(rows),pairs,set(rows),set())
+        self.assertEqual(set(merges), {"fragment","pillow"})
+        self.assertEqual(effective["sink"]["status"], "confirmed")
+        self.assertEqual(effective["pillow"]["subordinate_of"], "chair")
+        self.assertNotIn("duplicate_of",effective["pillow"])
+        self.assertTrue(merges["pillow"]["preserve_reference"])
+
+    def test_adjacent_chairs_and_independent_residual_not_merged(self):
+        from cognitive_vln.v3.cross_category_review import geometry_identity_merges
+        large=grid(40,20,15)
+        rows={"chair_a":candidate("chair_a","chair",large,poses=2),
+              "chair_b":candidate("chair_b","chair",large+[1.,0.,0.],poses=2),
+              "loose_pillow":candidate("loose_pillow","pillow",grid(10,5,8,(3.,0.,0.)))}
+        self.assertFalse(nested_core_pairs(rows,labels(rows)))
+        # An overlapped candidate can still show a true separate residual
+        # with >=2 independent camera positions, even for the older merge gate.
+        small=np.vstack((large[:1800],grid(30,1,1,(3.,0.,0.))))
+        rows["seat"]=candidate("seat","chair",small,poses=2)
+        pair={"target":"seat","reference":"chair_a","shared_voxels":1800,
+              "target_voxels":1830,"reference_voxels":len(large),
+              "target_surface_fraction":1800/1830,"reference_surface_fraction":1800/len(large),
+              "same_category":True}
+        _,merges=geometry_identity_merges(rows,accepted(rows),{"p":pair},set(rows),set())
+        self.assertFalse(merges)
+
+    def test_recovery_cannot_suppress_existing_carrier(self):
+        rows = self.fixture()
+        pairs = nested_core_pairs(rows, labels(rows))
+        _, merges = nested_core_merges(rows, accepted(rows), pairs, set(rows), set(),
+                                     recovered={"large"})
+        self.assertEqual(merges,{})
+        _, merges = nested_core_merges(rows, accepted(rows), pairs, set(rows), set(),
+                                     recovered={"seat_a"})
+        self.assertIn("seat_a",merges)
+
+    def test_measured_shape_cues_no_hard_rejection(self):
+        tabletop = candidate("decor","table",grid(38,8,18),poses=2)
+        risk = landmark_shape_risk(tabletop,"table")
+        self.assertIn("small_observed_vertical_span",{c["cue"] for c in risk["cues"]})
+        good = candidate("table","table",grid(40,24,25),poses=2)
+        self.assertIsNone(landmark_shape_risk(good,"table"))
+        # A narrow oblique vertical surface should not acquire a fake depth
+        # just because its world-axis box is wide in both X and Z.
+        pts = grid(45,30,1)
+        angle = np.pi/4
+        pts[:,[0,2]] = pts[:,[0,2]] @ np.array([[np.cos(angle),-np.sin(angle)],
+                                                [np.sin(angle),np.cos(angle)]])
+        bench = candidate("bench","bench",pts,poses=2)
+        self.assertIn("small_observed_horizontal_depth",{c["cue"] for c in landmark_shape_risk(bench,"bench")["cues"]})
+        self.assertIsNone(shape_risk_from_cells("mirror",measured_cells(bench)))
+        self.assertIsNone(shape_risk_from_cells("pillow",measured_cells(tabletop)))
+        # Unknown dimensions from scant single-view evidence use the
+        # existing weak-core policy, not these multi-view shape priors.
+        self.assertIsNone(landmark_shape_risk(candidate("one","table",grid(38,8,18)),"table"))
+
+    def test_final_group_export_rechecks_all_surfaces_and_keeps_attachment_metadata(self):
+        from unittest.mock import patch
+        from cognitive_vln.v3.experimental_group_review import review_groups
+        from cognitive_vln.v3.object_experiment import public_objects
+        rows=self.fixture()
+        middle=grid(65,19,10)[:12176][4000:4200]
+        rows["pillow"]=candidate("pillow","pillow",middle,poses=2)
+        results=accepted(rows)
+        audit={"objects":results,"local_verdicts":results}
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            with patch("cognitive_vln.v3.experimental_group_review.run_large_instance_review",
+                       return_value={"merged":[],"status":"not_needed"}):
+                final, verdicts, report=review_groups({"instances":rows},rows,audit,root,
+                    {"instance_labeling":{}},root/"review",{},"test")
+            self.assertEqual(set(final),{"large"})
+            self.assertEqual(set(report["final_core_geometry"]["merges"]),{"pillow","seat_a","seat_b"})
+            self.assertEqual(report["final_core_geometry"]["gpt_calls"],0)
+            exported=public_objects(final,verdicts,only_verified=True)
+            self.assertEqual(exported["large"]["subordinate_details"][0]["id"],"pillow")
+            self.assertEqual(measured_cells(final["large"]),measured_cells(rows["large"]))
+            self.assertTrue((root/"review"/"audit.json").is_file())
+
+    def test_pipeline_routes_shape_and_eliminates_fragment_without_gpt(self):
+        rows = self.fixture()
+        rows["decor"] = candidate("decor","table",grid(38,8,18,(10.,0.,0.)),poses=2)
+        from cognitive_vln.sam31_detector import UNLABELED
+        for r in rows.values():
+            r["category"]=UNLABELED
+            for o in r["attributes"]:
+                o["values"]["category"]=UNLABELED
+        seen = []
+        class Local:
+            def __init__(self,*a,**kw): self.meta={}
+            def __enter__(self): return self
+            def __exit__(self,*a): pass
+            def call(self, req):
+                self.assert_prompt(req)
+                ctx=json.loads(req["prompt"][len(VALIDATION_PROMPT)+1:])
+                return {"text":json.dumps({eid:checks() for eid in ctx})}
+            @staticmethod
+            def assert_prompt(req):
+                assert req["prompt"].startswith(VALIDATION_PROMPT)
+        class Teacher:
+            def __init__(self,*a,**kw):self.calls=0;self.cache_hits=0
+            def json_request(self,prompt,ctx,images):
+                self.calls+=1
+                assert prompt==GPT_REPAIR_PROMPT
+                seen.extend(ctx["entities"])
+                assert set(ctx["entities"])=={"decor"}
+                info=ctx["entities"]["decor"]
+                assert info["geometry_shape_risks"]["cues"]
+                return {"objects":{"decor":{**verdict(info["allowed_refs"],"plant"),"remove_refs":{}}}}
+            def accept_review(self,*a):pass
+            def reject_review(self,*a):pass
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp); photo=root/"photo.jpg"; Image.new("RGB",(128,128),"white").save(photo)
+            cfg={"instance_labeling":{"strategy":"landmark","require_gpt_core_review":False,
+                                      "landmark_gpt_review":True,"batch_size":4}}
+            path=freeze_instances(rows,lambda _:photo,root,cfg,identity={},metadata={})
+            audit=annotate_landmarks(path,root/"review",cfg,worker_factory=Local,teacher_factory=Teacher)
+            self.assertEqual(audit["gpt_required_ids"],["decor"])
+            self.assertEqual(seen,["decor"])
+            self.assertIn("core_landmark_shape_risk",audit["gpt_required_reasons"]["decor"])
+            self.assertEqual(set(audit["core_geometry_review"]["pre_gpt_nested_merges"]),{"seat_a","seat_b"})
+            final=apply_labels(load_frozen(path),audit)
+            self.assertEqual(set(final),{"large","decor"})
+            self.assertEqual(final["large"]["category"],"sofa")
+            self.assertEqual(final["decor"]["category"],"plant")
+            self.assertEqual(measured_cells(final["large"]),measured_cells(rows["large"]))

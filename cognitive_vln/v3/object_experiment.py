@@ -413,6 +413,8 @@ def public_objects(rows, verdicts, *, only_verified):
                                       for o in r["attributes"]],
                      "mask_ids":[o["values"].get("experiment_mask_id") for o in r["attributes"]],
                      "review_status":"pending" if pending else "confirmed","verdict":verdict}
+        if r.get("subordinate_details"):
+            result[eid]["subordinate_details"]=r["subordinate_details"]
     return result
 
 
@@ -479,6 +481,10 @@ def run(args):
                      gpt_required_reason_counts=audit.get("gpt_required_reason_counts",{}),
                      pending_confirmed_local=sum(v["status"]=="confirmed" and v.get("requires_external_review",False) for v in audit["objects"].values()),
                      gpt_reviewed=audit.get("gpt_reviewed_count"),unresolved=len(audit["unresolved"]),
+                     core_geometry_shape_risks=audit.get("core_geometry_shape_risk_count",0),
+                     core_geometry_nested_merges=audit.get("core_geometry_pre_merge_count",0)+audit.get("core_geometry_final_merge_count",0)
+                         +sum(p.get("relation")=="identity" for p in group_audit.get("final_core_geometry",{}).get("merges",{}).values()),
+                     subordinate_details=sum(len(v.get("subordinate_details",[])) for v in verified.values()),
                      repaired_instance_count=audit.get("repaired_instance_count",0),
                      removed_observation_count=audit.get("removed_observation_count",0),
                      review_seconds=audit.get("seconds"),review_tokens={

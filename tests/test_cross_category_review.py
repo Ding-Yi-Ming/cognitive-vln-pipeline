@@ -27,7 +27,7 @@ def make(eid, category, points, polygon, ref="shared:front"):
 
 
 class CrossCategoryTests(unittest.TestCase):
-    def test_visual_component_suppressed_but_touching_cushion_kept_and_no_merge(self):
+    def test_visual_component_and_contained_cushion_use_different_relations(self):
         pts=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(24) for y in range(24)])
         rows={
             "screen_fragment":make("screen_fragment","pillow",pts[:24],[[.1,.1],[.2,.1],[.2,.4],[.1,.4]]),
@@ -74,8 +74,13 @@ class CrossCategoryTests(unittest.TestCase):
             self.assertEqual(audit["objects"]["screen_fragment"]["component_of"],"tv")
             self.assertNotIn("screen_fragment",audit["gpt_required_ids"])
             self.assertNotIn("screen_fragment",audit["unresolved"])
-            self.assertEqual(audit["objects"]["cushion"]["status"],"confirmed")
-            self.assertEqual(set(apply_labels(frozen,audit)),{"tv","cushion","sofa","nearby"})
+            self.assertEqual(audit["objects"]["cushion"]["subordinate_of"],"sofa")
+            self.assertNotIn("duplicate_of",audit["objects"]["cushion"])
+            final=apply_labels(frozen,audit)
+            self.assertEqual(set(final),{"tv","sofa","nearby"})
+            self.assertEqual(final["sofa"]["subordinate_details"][0]["id"],"cushion")
+            self.assertEqual(final["sofa"]["attributes"][0]["values"][GRAPH_FIELD],
+                             rows["sofa"]["attributes"][0]["values"][GRAPH_FIELD])
             self.assertEqual(frozen["instances"],original)
             self.assertEqual(audit["observation_repairs"],{})
             self.assertEqual(audit["cross_category_review"]["performance"]["calls"],1)
@@ -465,7 +470,7 @@ class CrossCategoryTests(unittest.TestCase):
             self.assertEqual(set(exported),{"clock","mirror"})
             self.assertEqual({a["category"] for a in audit["objects"].values()},{"mirror"})
 
-    def test_gpt_confirmed_cushion_is_not_removed_as_chair_duplicate(self):
+    def test_gpt_confirmed_cushion_becomes_subordinate_not_duplicate(self):
         """Replay 1518/1529 vs 1518/2721: high overlap is not physical identity."""
         from test_landmark_mapping import verdict
         pts=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(80) for y in range(55)])
@@ -512,8 +517,11 @@ class CrossCategoryTests(unittest.TestCase):
             self.assertEqual(Teacher.seen,["landmark_final_review"])
             self.assertFalse(audit["post_gpt_identity_review"]["held_unresolved"])
             self.assertFalse(audit["post_gpt_identity_review"]["suppressed_duplicates"])
-            self.assertEqual(set(apply_labels(load_frozen(path),audit)),{"chair","cushion"})
-            self.assertEqual(audit["objects"]["cushion"]["category"],"pillow")
+            final=apply_labels(load_frozen(path),audit)
+            self.assertEqual(set(final),{"chair"})
+            self.assertEqual(audit["objects"]["cushion"]["subordinate_of"],"chair")
+            self.assertEqual(final["chair"]["subordinate_details"][0]["category"],"pillow")
+            self.assertEqual(audit["post_gpt_identity_review"]["suppressed_attachments"],{"cushion":"chair"})
             self.assertEqual(audit["gpt_calls"],1)
 
     def test_final_identity_rechecks_asymmetric_same_label_even_if_initial_pair_absent(self):

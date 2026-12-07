@@ -335,6 +335,7 @@ def geometry_identity_merges(rows, result, pairs, trusted, distinct, *,
     must still meet the old near-exact threshold. Failed masks are not inherited.
     """
     from .observation_repair import observation_key
+    from .landmark_geometry import is_core, has_independent_residual, measured_cells
     effective = {eid:dict(v) for eid,v in result.items()}
     merges = {}
     candidates = defaultdict(list)
@@ -375,6 +376,10 @@ def geometry_identity_merges(rows, result, pairs, trusted, distinct, *,
         if not surface_contained(p,
                 same_category=bool(same and original.get("status") == "confirmed"),
                 strict=bool(failed_category and checks.get("mask_correct") is not True)):
+            continue
+        # Two independently observed pieces of surface outside the carrier
+        # can identify an adjacent physical landmark, not a duplicate.
+        if is_core(effective[ref]["category"]) and has_independent_residual(rows[target],measured_cells(rows[ref])):
             continue
         candidates[target].append((pid,p))
     # Resolve larger fragments first; don't suppress into an inactive carrier.
@@ -459,6 +464,7 @@ def covered_recovery(eid, recovered, trusted, hypotheses, distinct):
     This is abstention, NOT automatic semantic relabeling or a claim of identity.
     Mere proximity, category agreement or partial overlap is insufficient.
     """
+    from .landmark_geometry import has_independent_residual
     cells = _measured_cells(recovered)
     if len(cells)<12:
         return []
@@ -471,7 +477,8 @@ def covered_recovery(eid, recovered, trusted, hypotheses, distinct):
         shared=len(cells&old)
         # Use the existing stringent asymmetric duplicate containment values.
         if (shared>=12 and shared>=AUTO_ASYMMETRIC_CONTAINMENT*len(cells)
-                and shared>=AUTO_ASYMMETRIC_REFERENCE_FRACTION*len(old)):
+                and shared>=AUTO_ASYMMETRIC_REFERENCE_FRACTION*len(old)
+                and not has_independent_residual(recovered,old)):
             covered.append(other)
     return sorted(covered)
 
@@ -484,6 +491,7 @@ def protect_existing_from_recovery(rows, result, pairs, recovered, distinct):
     previous distinct verdict is not discarded or interpreted as approval
     of a different, trimmed geometry: hold the new conflicting ID instead.
     """
+    from .landmark_geometry import has_independent_residual, measured_cells
     merges, held = {}, {}
     def active(eid):
         v=result.get(eid,{})
@@ -507,6 +515,7 @@ def protect_existing_from_recovery(rows, result, pairs, recovered, distinct):
         pid,p,old=links[0]
         if (len(links)==1 and p["same_category"] and surface_contained(p)
                 and frozenset((new,old)) not in distinct
+                and (new!=p["target"] or not has_independent_residual(rows[new],measured_cells(rows[old])))
                 and all(not o["values"].get("possible_reflection") and
                         not o["values"].get("possible_reflection_hint")
                         for eid in (new,old) for o in rows[eid]["attributes"])):

@@ -108,7 +108,7 @@ loose object with the furniture supporting it."""
 VALIDATION_PROTOCOL = "fixed_category_visual_validation_v2_reason_schema"
 VALIDATION_REASON_MAX_CHARS = 96
 VALIDATION_INPUT_PROTOCOL = "compact_per_instance_visual_extent_v4_projected_context"
-GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v5_no_single_view_gate_bidirectional_category_conflicts"
+GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v6_no_single_view_gate_core_geometry_and_details"
 VALIDATION_PROMPT = """Validate each candidate ID separately, not the whole photograph.
 Even when several IDs share a source image or category, inspect only that ID's red outline.
 Input: proposed_category is fixed; position_m is measured XYZ for comparing nearby IDs.
@@ -915,6 +915,8 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
         final_identity_candidates, geometry_identity_merges, distinct_endpoints, hold_unresolved_identity,
         protect_existing_from_recovery,
         unresolved_category_conflicts, GEOMETRY_IDENTITY_PROTOCOL, PROTOCOL as CONFLICT_PROTOCOL)
+    from .landmark_geometry import (PROTOCOL as CORE_GEOMETRY_PROTOCOL, landmark_shape_risk,
+                                    nested_core_pairs, nested_core_merges)
     path,output=Path(path).resolve(),Path(output)
     output.mkdir(parents=True,exist_ok=True)
     cache=output/"landmark-audit-cache";cache.mkdir(exist_ok=True)
@@ -975,6 +977,17 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     for eid in category_conflicts:
         reasons[eid].append("cross_category_label_conflict")
     audit["gpt_category_conflict_pairs"]=category_conflicts
+    # Physical shape cues are deliberately review-only. Use the actual union
+    # of measured surfaces and only important landmark classes.
+    shape_risks = {}
+    for eid in pending:
+        if eid in suppressed:
+            continue
+        risk = landmark_shape_risk(rows[eid],local.get(eid,{}).get("category") or
+                                   proposals[eid]["proposed_category"])
+        if risk:
+            shape_risks[eid] = risk
+            reasons[eid].append("core_landmark_shape_risk")
     # Near-identical measured fragments do not need a second semantic ID.
     # Reuse only a carrier that already passed local validation and routing.
     pre_pairs=find_conflicts(frozen,proposals,validation_pending,post_label=True)
@@ -983,14 +996,43 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
         rows,local,pre_pairs,{eid for eid in pending if not reasons[eid]},distinct,
         primary=audit["primary_local_verdicts"],protected=set(suppressed.values()))
     local.update(local_after)
+    # A small wrong furniture label can be almost completely contained by
+    # a larger trusted body even when the reverse overlap is tiny. Run the
+    # additional one-way gate before GPT so deterministic fragments cost no
+    # extra calls. Ambiguous cross-label pairs use the existing GPT batch.
+    nested_labels={eid:local.get(eid,{}).get("category") or proposals[eid]["proposed_category"]
+                   for eid in validation_pending if eid not in suppressed and eid not in identity_merges}
+    nested_pairs=nested_core_pairs(rows,nested_labels)
+    local_after,nested_merges=nested_core_merges(
+        rows,local,nested_pairs,{eid for eid in pending if not reasons[eid]},distinct,
+        protected=set(suppressed.values()) | {m["reference"] for m in identity_merges.values()})
+    local.update(local_after)
+    identity_merges.update(nested_merges)
+    for pair in nested_pairs.values():
+        a,b=pair["target"],pair["reference"]
+        if (a in identity_merges or b in identity_merges or a in suppressed or b in suppressed
+                or pair["same_category"] or pair.get("attachment") or frozenset((a,b)) in distinct):
+            continue
+        if local.get(a,{}).get("status") == "confirmed" and local.get(b,{}).get("status") == "confirmed":
+            reasons[a].append("core_nested_category_conflict")
+    # Nested pairs also supply the actual reference images to GPT if routed.
+    conflicts={**conflicts,**nested_pairs}
+    audit["core_geometry_review"]={"protocol":CORE_GEOMETRY_PROTOCOL,
+        "shape_risks":shape_risks,"pre_gpt_nested_pairs":nested_pairs,
+        "pre_gpt_nested_merges":nested_merges}
     pre_suppressed={eid:m["reference"] for eid,m in identity_merges.items()}
     suppressed.update(pre_suppressed)
-    audit["cross_category_review"]["suppressed_duplicates"].update(pre_suppressed)
+    pre_attachments={eid:ref for eid,ref in pre_suppressed.items()
+                     if identity_merges[eid].get("relation")=="attachment"}
+    audit["cross_category_review"]["suppressed_attachments"]=dict(pre_attachments)
+    audit["cross_category_review"]["suppressed_duplicates"].update(
+        {eid:ref for eid,ref in pre_suppressed.items() if eid not in pre_attachments})
     for eid in pre_suppressed:
         reasons[eid]=[]
     audit["pre_gpt_identity_review"]={"protocol":GEOMETRY_IDENTITY_PROTOCOL,
-        "pairs":pre_pairs,"suppressed_duplicates":pre_suppressed}
-    audit["pre_gpt_identity_merge_count"]=len(pre_suppressed)
+        "pairs":pre_pairs,"suppressed_duplicates":{eid:ref for eid,ref in pre_suppressed.items() if eid not in pre_attachments},
+        "suppressed_attachments":pre_attachments}
+    audit["pre_gpt_identity_merge_count"]=len(pre_suppressed)-len(pre_attachments)
     queue=[eid for eid in pending if reasons[eid]]
     audit["gpt_required_reasons"]={eid:reasons[eid] for eid in queue}
     audit["gpt_required_reason_counts"]=dict(Counter(reason for eid in queue for reason in reasons[eid]))
@@ -1029,6 +1071,10 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                             # evidence, not Qwen's labels or verdicts. Include either
                             # endpoint if it is being reconsidered by GPT.
                             context[eid]["geometry_risk_refs"]=risk_refs[eid]
+                            if eid in shape_risks:
+                                context[eid]["geometry_shape_risks"]={
+                                    **shape_risks[eid],
+                                    "interpretation":"Heuristic on observed surface only; partial visibility is valid. Independently identify the marked physical item and verify its 3D extent."}
                             identity_conflicts=[]
                             for pid,pair in conflicts.items():
                                 if eid not in (pair["target"],pair["reference"]):
@@ -1146,12 +1192,14 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
         result[eid]=v
     for eid,ref in list(suppressed.items()):
         if (result.get(ref,{}).get("status")!="confirmed" or result[ref].get("requires_external_review") or
-            (result[eid].get("duplicate_of") and (ref in repairs or
+            ((result[eid].get("duplicate_of") or result[eid].get("subordinate_of")) and (ref in repairs or
              result[ref].get("category")!=identity_merges.get(eid,{}).get("reference_category",proposals[eid]["proposed_category"])))):
             result[eid].update(status="uncertain",category=None,object_type="unclear",
                                issues=["weak_evidence"],requires_external_review=True)
             result[eid].pop("component_of",None)
             result[eid].pop("duplicate_of",None)
+            result[eid].pop("subordinate_of",None)
+            audit["cross_category_review"]["suppressed_attachments"].pop(eid,None)
             audit["cross_category_review"]["suppressed_components"].pop(eid,None)
             audit["cross_category_review"]["suppressed_duplicates"].pop(eid,None)
             suppressed.pop(eid)
@@ -1189,12 +1237,56 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
         final_rows,result,rec_pairs,recovered_ids,distinct)
     post_merges.update(new_merges)
     held.update(new_holds)
+    # Use the same measured surface union that will actually be exported.
+    # This checks ALL surviving objects, including Qwen-only pairs (the old
+    # final identity gate only rechecked pairs involving a GPT-reviewed ID).
+    from .observation_repair import repaired_rows
+    final_rows=repaired_rows(frozen,{"observation_repairs":repairs,
+                                    "identity_merges":{**identity_merges,**post_merges}})
+    active_labels={eid:v["category"] for eid,v in result.items()
+                   if v["status"]=="confirmed" and not v.get("requires_external_review") and v.get("category")}
+    final_nested=nested_core_pairs(final_rows,active_labels)
+    final_shape_risks={eid:risk for eid,c in active_labels.items()
+                       if (risk:=landmark_shape_risk(final_rows[eid],c))}
+    result,final_nested_merges=nested_core_merges(
+        final_rows,result,final_nested,
+        set(active_labels) - (set(final_shape_risks)-set(external)),distinct,
+        protected=set(suppressed.values()) | {m["reference"] for m in post_merges.values()},
+        recovered=recovered_ids)
+    post_merges.update(final_nested_merges)
+    audit["core_geometry_review"].update(final_nested_pairs=final_nested,
+        final_nested_merges=final_nested_merges,final_shape_risks=final_shape_risks)
+    # A newly introduced cross-label conflict may be ambiguous. If its
+    # smaller candidate has never been independently reviewed, keep it
+    # pending rather than silently publishing a conflicting label. Never
+    # invalidate an established object solely because recovery found a new one.
+    nested_held={}
+    protected=set(suppressed.values()) | {m["reference"] for m in post_merges.values()}
+    for pid,pair in final_nested.items():
+        a,b=pair["target"],pair["reference"]
+        if (pair["same_category"] or pair.get("attachment") or frozenset((a,b)) in distinct or
+                any(result[e]["status"]!="confirmed" for e in (a,b))):
+            continue
+        candidate=b if b in recovered_ids and a not in recovered_ids else a
+        if candidate in protected or (candidate in external and candidate not in recovered_ids):
+            continue
+        result[candidate].update(status="uncertain",category=None,object_type="unclear",
+                                 issues=["duplicate"],requires_external_review=True,
+                                 local_validation_passed=False)
+        nested_held.setdefault(candidate,[]).append(pid)
+    audit["core_geometry_review"]["final_nested_held"]=nested_held
+    held.update(nested_held)
     identity_merges.update(post_merges)
     final_suppressed={eid:m["reference"] for eid,m in post_merges.items()}
     suppressed.update(final_suppressed)
-    audit["cross_category_review"]["suppressed_duplicates"].update(final_suppressed)
+    final_attachments={eid:ref for eid,ref in final_suppressed.items()
+                       if post_merges[eid].get("relation")=="attachment"}
+    final_duplicates={eid:ref for eid,ref in final_suppressed.items() if eid not in final_attachments}
+    audit["cross_category_review"]["suppressed_attachments"].update(final_attachments)
+    audit["cross_category_review"]["suppressed_duplicates"].update(final_duplicates)
     final_review={"protocol":GEOMETRY_IDENTITY_PROTOCOL,"pairs":final_pairs,
-                  "suppressed_duplicates":final_suppressed,"held_unresolved":held,
+                  "suppressed_duplicates":final_duplicates,"suppressed_attachments":final_attachments,
+                  "held_unresolved":held,
                   "gpt_calls":0}
     audit["identity_merges"]=identity_merges
     audit["post_gpt_identity_review"]=final_review
@@ -1202,6 +1294,14 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     audit["post_gpt_identity_duplicate_count"]=len(final_review.get("suppressed_duplicates",{}))
     audit["post_gpt_identity_held_count"]=len(final_review.get("held_unresolved",{}))
     audit["post_gpt_identity_seconds"]=perf_counter()-identity_started
+    audit["core_geometry_shape_risk_count"]=len(shape_risks)
+    audit["core_geometry_pre_merge_count"]=sum(eid in identity_merges and m.get("relation")=="identity"
+        for eid,m in nested_merges.items())
+    audit["core_geometry_final_merge_count"]=len(final_nested_merges)-len(final_attachments)
+    audit["subordinate_detail_count"]=len(audit["cross_category_review"]["suppressed_attachments"])
+    print(f"Core geometry: {len(shape_risks)} shape risks, "
+          f"{audit['core_geometry_pre_merge_count']+audit['core_geometry_final_merge_count']} nested landmark merges, "
+          f"{audit['subordinate_detail_count']} subordinate details, {len(nested_held)} pending conflicts",flush=True)
     for eid, recovery in audit.get("mixed_instance_recovery", {}).items():
         v = result.get(eid, {})
         recovery.update(final_status=v.get("status"), final_category=v.get("category"),
