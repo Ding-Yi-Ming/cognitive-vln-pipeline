@@ -161,6 +161,21 @@ supports the object, mark it rejected or uncertain instead. Minor clipping
 or a legitimate unseen surface is not sufficient reason to remove a mask.
 """
 
+MIXED_RECOVERY_PROMPT = AUDIT_PROMPT + """
+This is a new candidate built by removing spatially inconsistent observations
+and retaining only measured RGB-D surface cells supported across independent
+camera positions. Red outlines are ORIGINAL SAM masks, not edited masks.
+The additional orthographic plot shows ONLY the retained measured 3D cells,
+not a photograph or a new detector observation. The supplied position and
+extent describe this retained geometry. Inspect the selected original views:
+confirm only if they and the reconstructed surface identify one physical
+landmark at that position. Do not assume the filtering is correct. If two
+objects remain plausible, issue mixed_instances or weak_evidence and mark
+uncertain. Cite at least two distinct supporting view_refs; do not cite the
+orthographic plot. Do not request further edits; return remove_refs={} and
+suspect_refs=[]. No prior semantic label is provided.
+"""
+
 ISSUES = {"wrong_label", "mixed_instances", "duplicate", "wrong_position",
           "wrong_extent", "weak_evidence", "possible_missing"}
 GEOMETRY_ISSUES = {"mixed_instances", "duplicate", "wrong_position", "wrong_extent"}
@@ -775,6 +790,53 @@ def needs_gpt(row, verdict, cfg):
     return bool(gpt_review_reasons(row,verdict,cfg))
 
 
+def recover_mixed_landmark(eid, frozen, path, cfg, teacher, dest, first, record):
+    """One geometry proposal, one independent semantic retry; commit only on success."""
+    from .mixed_instance_recovery import prepare, evidence_records, surface_image, camera_bin
+    row = frozen["instances"][eid]
+    plan, repaired = prepare(row)
+    record["proposal"] = plan
+    selected = evidence_records(row, frozen["evidence"][eid], plan, cfg["arbitration_views"])
+    chosen = [r["ref"] for r in selected]
+    original = frozen["evidence"][eid]
+    evidence = {**original, "views": [r for r in chosen if r in original.get("view_images", {})]}
+    refs, images, context = _batch_evidence(
+        {**frozen, "evidence": {eid: evidence}}, path, [eid], len(chosen),
+        suspects={eid: chosen}, repair_dir=dest, cfg=cfg, include_projected_context=False)
+    info = context[eid]
+    if set(refs[eid]) != set(chosen):
+        raise ValueError("recovery visual evidence incomplete")
+    info.update(position=repaired["position"], extent=landmark_extent(repaired),
+                retained_observation_count=plan["after_count"],
+                removed_observation_count=len(plan["removed"]),
+                retained_surface_fraction={r["ref"]: round(r["fraction"], 3) for r in selected})
+    # Do not present stale unique-surface scores from the contaminated geometry.
+    info.pop("observation_surface_evidence", None)
+    dest.mkdir(parents=True, exist_ok=True)
+    plot = dest / f"{eid}-retained-surface.png"
+    surface_image(repaired, plot)
+    images.append(str(plot))
+    info["retained_surface_image"] = len(images)
+    payload = {"phase":"landmark_mixed_recovery", "entities":context}
+    record.update(status="review_requested", review_refs=chosen, first_verdict=first)
+    value = teacher.json_request(MIXED_RECOVERY_PROMPT, payload, images)
+    valid, bad = validate_batch(value, refs, allow_repair=True)
+    if bad or eid not in valid:
+        teacher.reject_review(MIXED_RECOVERY_PROMPT, payload, images)
+        raise ValueError(f"invalid recovery verdict: {bad}")
+    verdict = valid[eid]
+    teacher.accept_review(MIXED_RECOVERY_PROMPT, payload, images, value)
+    record["recovery_verdict"] = verdict
+    by_ref = {r["ref"]: r for r in selected}
+    supporting_poses = {camera_bin(row["attributes"][by_ref[ref]["index"]]) for ref in verdict["evidence_refs"]}
+    if (verdict["status"] != "confirmed" or verdict["issues"] or verdict["suspect_refs"] or
+            verdict["remove_refs"] or len(supporting_poses) < 2):
+        record["status"] = "not_confirmed"
+        return None
+    record["status"] = "confirmed"
+    return plan, verdict
+
+
 def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_factory=None):
     from ..v2.teacher_mapping import MappingTeacher
     from .cross_category_review import (find_conflicts, review_pairs, apply_pair_verdicts,
@@ -866,9 +928,10 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
         dest=output/"gpt_landmark_review";dest.mkdir(exist_ok=True)
         factory=teacher_factory or MappingTeacher
         # No fixed global quota can silently drop required reviews. Allow one
-        # request per batch plus one retry for malformed/missing verdicts.
+        # request per batch plus one retry for malformed/missing verdicts,
+        # plus at most one recovery review per queued mixed core landmark.
         teacher_cfg={**config.get("review",{}),"model":cfg["landmark_gpt_model"],
-                     "max_calls_total":2*ceil(len(queue)/cfg["batch_size"]),
+                     "max_calls_total":2*ceil(len(queue)/cfg["batch_size"])+len(queue),
                      "max_output_tokens":cfg["landmark_audit_max_new_tokens"],"timeout_s":180,
                      "retries":0,"image_detail":"high"}
         try:
@@ -925,7 +988,11 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                                 # Never silently clear a flagged observation with an old label-only reply.
                                 if (local.get(eid,{}).get("suspect_refs") or local.get(eid,{}).get("checks",{}).get("mask_correct") is False or "dominant_unsupported_surface" in reasons[eid]) and not valid[eid].get("repair_decision_present"):
                                     raise ValueError("missing explicit GPT observation repair decision")
-                                plan=repair_plan(rows[eid],frozen["evidence"][eid],valid[eid],refs[eid])
+                                # A still-mixed verdict is a recovery trigger,
+                                # not a certified geometric correction.
+                                mixed = ("mixed_instances" in valid[eid]["issues"] or
+                                         valid[eid]["object_type"] == "mixed")
+                                plan=None if mixed else repair_plan(rows[eid],frozen["evidence"][eid],valid[eid],refs[eid])
                                 if plan: repairs[eid]=plan
                                 else: repairs.pop(eid,None)
                             except ValueError as error:
@@ -941,6 +1008,29 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                         if all(eid in external for eid in batch): break
                     except (TeacherError,OSError,ValueError,TypeError,KeyError) as error:
                         audit.setdefault("gpt_errors",[]).append(str(error))
+            # Do not spend another semantic review on ordinary duplicates or
+            # already confirmed instances. Only actual GPT mixed verdicts over
+            # a core navigation category can trigger measured recovery.
+            mixed_recovery = audit.setdefault("mixed_instance_recovery", {})
+            for eid, first in list(external.items()):
+                if (eid in suppressed or eid in repairs or
+                        ("mixed_instances" not in first["issues"] and first["object_type"] != "mixed") or
+                        "duplicate" in first["issues"] or rows[eid].get("experimental_geometry_pending")):
+                    continue
+                candidates = set(proposals[eid]["votes"]) | set(first["alternative_categories"])
+                if first["category"]:
+                    candidates.add(first["category"])
+                if not any(object_category_relation(c, core) for c in candidates for core in CORE_OBJECTS):
+                    continue
+                record = mixed_recovery[eid] = {"status":"pending", "first_verdict":first}
+                try:
+                    recovered = recover_mixed_landmark(eid, frozen, path, cfg, teacher,
+                        dest/"mixed-recovery-evidence", first, record)
+                    if recovered is not None:
+                        repairs[eid], external[eid] = recovered
+                except (TeacherError, OSError, ValueError, TypeError, KeyError) as error:
+                    record.update(status="unresolved", reason=str(error))
+            audit["mixed_recovery_confirmed_count"] = sum(r["status"] == "confirmed" for r in mixed_recovery.values())
             audit["gpt_calls"]=teacher.calls
             audit["gpt_cache_hits"]=teacher.cache_hits
             if set(queue)-set(external): audit["gpt_status"]="partial"
@@ -979,6 +1069,8 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     # deterministic geometry gate, never a second GPT request.
     identity_started=perf_counter()
     final_rows,_,final_pairs=final_identity_candidates(frozen,result,repairs,set(external))
+    recovered_ids = {eid for eid, plan in repairs.items() if "retained_surfaces" in plan}
+    distinct = {pair for pair in distinct if not (set(pair) & recovered_ids)}
     result,post_merges=geometry_identity_merges(
         final_rows,result,final_pairs,set(result),distinct,protected=set(suppressed.values()))
     identity_merges.update(post_merges)
@@ -996,6 +1088,13 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     audit["post_gpt_identity_duplicate_count"]=len(final_review.get("suppressed_duplicates",{}))
     audit["post_gpt_identity_held_count"]=len(final_review.get("held_unresolved",{}))
     audit["post_gpt_identity_seconds"]=perf_counter()-identity_started
+    for eid, recovery in audit.get("mixed_instance_recovery", {}).items():
+        v = result.get(eid, {})
+        recovery.update(final_status=v.get("status"), final_category=v.get("category"),
+                        final_duplicate_of=v.get("duplicate_of"))
+    audit["mixed_recovery_active_count"] = sum(
+        r["status"] == "confirmed" and r["final_status"] == "confirmed"
+        for r in audit.get("mixed_instance_recovery", {}).values())
     audit["observation_repairs"]=repairs
     audit["repaired_instance_count"]=len(repairs)
     audit["removed_observation_count"]=sum(len(v["removed"]) for v in repairs.values())

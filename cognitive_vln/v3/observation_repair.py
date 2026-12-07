@@ -145,7 +145,11 @@ def merge_identity_observations(reference, donor, donor_id, plan):
 def repaired_rows(frozen,audit):
     rows=dict(frozen["instances"])
     for eid,plan in audit.get("observation_repairs",{}).items():
-        rows[eid]=trim_observations(rows[eid],plan["removed"])
+        if "retained_surfaces" in plan:
+            from .mixed_instance_recovery import apply
+            rows[eid]=apply(rows[eid],plan)
+        else:
+            rows[eid]=trim_observations(rows[eid],plan["removed"])
     for eid,plan in audit.get("identity_merges",{}).items():
         ref=plan["reference"]
         rows[ref]=merge_identity_observations(rows[ref],rows[eid],eid,plan)
