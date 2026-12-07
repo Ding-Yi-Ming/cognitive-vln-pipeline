@@ -108,7 +108,7 @@ loose object with the furniture supporting it."""
 VALIDATION_PROTOCOL = "fixed_category_visual_validation_v2_reason_schema"
 VALIDATION_REASON_MAX_CHARS = 96
 VALIDATION_INPUT_PROTOCOL = "compact_per_instance_visual_extent_v4_projected_context"
-GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v7_no_single_view_gate_expanded_core_geometry_and_details"
+GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v8_no_single_view_gate_chandelier_fountain_geometry_and_details"
 VALIDATION_PROMPT = """Validate each candidate ID separately, not the whole photograph.
 Even when several IDs share a source image or category, inspect only that ID's red outline.
 Input: proposed_category is fixed; position_m is measured XYZ for comparing nearby IDs.

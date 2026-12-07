@@ -12,7 +12,7 @@ from ..v2.landmark_tiers import is_core_review_category
 from ..v2.object_vocabulary import known_object_category, object_category_relation
 from .navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
 
-PROTOCOL = "core_landmark_measured_geometry_v4_expanded_core_cross_label_95"
+PROTOCOL = "core_landmark_measured_geometry_v5_chandelier_fountain_cross_label_95"
 NESTED_REVIEW_FRACTION = .95
 NESTED_CROSS_LABEL_AUTO_FRACTION = .95
 MIN_SHARED_CELLS = 12
@@ -65,6 +65,8 @@ _BULKY_MIN = {
     "recliner": (.30, .12, .18), "rocking chair": (.20, .10, .18),
     "office chair": (.20, .10, .18), "vanity": (.25, .06, .12),
     "bunk bed": (.65, .30, .12),
+    # Broad safeguards against tiny fragments, not full-object dimensions.
+    "chandelier": (.20, .08, .10), "fountain": (.20, .08, .08),
 }
 _VERTICAL_MIN = {
     "picture": (.10, .10), "mirror": (.10, .10), "television": (.20, .12),
@@ -79,7 +81,7 @@ _FLOOR_COVERINGS = frozenset({"runner carpet", "mat", "rug"})
 # These still receive the normal core review and containment checks.
 _VARIABLE_SHAPES = frozenset({
     "plant", "potted plant", "vase", "flower", "sculpture", "lamp",
-    "table lamp", "wall lamp", "chandelier", "fountain",
+    "table lamp", "wall lamp",
 })
 
 

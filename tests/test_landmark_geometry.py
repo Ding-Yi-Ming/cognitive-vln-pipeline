@@ -199,6 +199,17 @@ class LandmarkGeometryTests(unittest.TestCase):
         self.assertEqual(shape_risk_from_cells("water dispenser", tiny),
                          shape_risk_from_cells("water cooler", tiny))
 
+    def test_chandelier_and_fountain_compact_fragment_size_risks(self):
+        for label in ("chandelier", "fountain"):
+            with self.subTest(label=label):
+                tiny = candidate("tiny", label, grid(4, 4, 4), poses=2)
+                risk = landmark_shape_risk(tiny, label)
+                self.assertIsNotNone(risk)
+                cue = next(c for c in risk["cues"] if c["cue"] == "small_observed_horizontal_span")
+                self.assertEqual(cue["review_below_m"], .20)
+                compact = candidate("compact", label, grid(12, 7, 8), poses=2)
+                self.assertIsNone(landmark_shape_risk(compact, label))
+
     def test_expanded_specific_bodies_preserve_subtype_and_distinct_objects(self):
         from cognitive_vln.v3.landmark_geometry import _SPECIFIC_BODY_CARRIERS
         large = grid(40, 20, 12)
@@ -259,6 +270,12 @@ class LandmarkGeometryTests(unittest.TestCase):
         rows["decor"] = candidate("decor","table",grid(38,8,18,(10.,0.,0.)),poses=2)
         rows["oven_bad"] = candidate("oven_bad", "oven", grid(38, 1, 18, (15.,0.,0.)), poses=2)
         rows["oven_good"] = candidate("oven_good", "oven", grid(30, 26, 8, (20.,0.,0.)), poses=2)
+        for i, label in enumerate(("chandelier", "fountain")):
+            rows[label + "_bad"] = candidate(label + "_bad", label,
+                grid(4, 4, 4, (25. + 10*i, 0.,0.)), poses=2)
+            rows[label + "_good"] = candidate(label + "_good", label,
+                grid(12, 7, 8, (30. + 10*i, 0.,0.)), poses=2)
+        risky = {"decor", "oven_bad", "chandelier_bad", "fountain_bad"}
         from cognitive_vln.sam31_detector import UNLABELED
         for r in rows.values():
             r["category"]=UNLABELED
@@ -282,7 +299,7 @@ class LandmarkGeometryTests(unittest.TestCase):
                 self.calls+=1
                 assert prompt==GPT_REPAIR_PROMPT
                 seen.extend(ctx["entities"])
-                assert set(ctx["entities"]) <= {"decor", "oven_bad"}
+                assert set(ctx["entities"]) <= risky
                 for info in ctx["entities"].values():
                     assert info["geometry_shape_risks"]["cues"]
                 return {"objects": {eid: {**verdict(info["allowed_refs"], "plant"), "remove_refs": {}}
@@ -295,14 +312,15 @@ class LandmarkGeometryTests(unittest.TestCase):
                                       "landmark_gpt_review":True,"batch_size":4}}
             path=freeze_instances(rows,lambda _:photo,root,cfg,identity={},metadata={})
             audit=annotate_landmarks(path,root/"review",cfg,worker_factory=Local,teacher_factory=Teacher)
-            self.assertEqual(set(audit["gpt_required_ids"]), {"decor", "oven_bad"})
-            self.assertCountEqual(seen, ["decor", "oven_bad"])
-            for eid in ("decor", "oven_bad"):
+            self.assertEqual(set(audit["gpt_required_ids"]), risky)
+            self.assertCountEqual(seen, risky)
+            for eid in risky:
                 self.assertIn("core_landmark_shape_risk", audit["gpt_required_reasons"][eid])
             self.assertEqual(set(audit["core_geometry_review"]["pre_gpt_nested_merges"]),{"seat_a","seat_b"})
             final=apply_labels(load_frozen(path),audit)
-            self.assertEqual(set(final), {"large", "decor", "oven_bad", "oven_good"})
-            self.assertEqual(final["oven_good"]["category"], "oven")
+            self.assertEqual(set(final), set(rows) - {"seat_a", "seat_b"})
+            for label in ("oven", "chandelier", "fountain"):
+                self.assertEqual(final[label + "_good"]["category"], label)
             self.assertEqual(final["large"]["category"],"sofa")
             self.assertEqual(final["decor"]["category"],"plant")
             self.assertEqual(measured_cells(final["large"]),measured_cells(rows["large"]))
