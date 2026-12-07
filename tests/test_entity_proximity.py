@@ -1,7 +1,8 @@
-"""Only trusted verified primaries may change; original clue eligibility is preserved."""
+"""Only trusted physical anchors may change; navigation representatives are preserved."""
 from copy import deepcopy
 import unittest
 
+from cognitive_vln.v2.semantic import decision_graph
 from cognitive_vln.v3.entity_proximity import prefer_closer_verified_bindings, restore_entity_approaches
 from cognitive_vln.v3.navigation import Planner
 from cognitive_vln.v3.map_only_policy import cached_mentions, query_anchors
@@ -55,11 +56,12 @@ class EntityProximityTests(unittest.TestCase):
         audit=prefer_closer_verified_bindings(mapped,edges,overlay,{"far","near"})
         changed=overlay["trusted"]
         self.assertEqual(changed["anchor"],"near")
-        self.assertEqual(changed["decision_anchor"],"near")
-        self.assertEqual(changed["coarse_anchor"],"near")
-        self.assertEqual([t["approach_role"] for t in changed["targets"]],["primary","alternative"])
-        self.assertEqual({t["node"] for t in changed["targets"]},{"far","near"})
-        self.assertEqual(changed["targets"][0]["evidence_ref"],"frame:right")
+        self.assertEqual(changed["decision_anchor"],"far")
+        self.assertEqual(changed["coarse_anchor"],"far")
+        self.assertEqual(changed["targets"],obj["targets"])
+        self.assertEqual(changed["targets"][1]["evidence_ref"],"frame:right")
+        self.assertEqual({k:v for k,v in changed.items() if k!="anchor"},
+                         {k:v for k,v in obj.items() if k!="anchor"})
         self.assertEqual(audit["rebound"],1)
         self.assertEqual(audit["added"],0)
         self.assertEqual(audit["primary_changes"][0]["before_m"],1.)
@@ -76,9 +78,33 @@ class EntityProximityTests(unittest.TestCase):
         high={"far"}
         prefer_closer_verified_bindings(nodes,edges,entities,high)
         self.assertEqual(obj["anchor"],"near")
-        self.assertIsNone(obj["decision_anchor"])
+        self.assertEqual(obj["decision_anchor"],"far")
         self.assertEqual(obj["coarse_anchor"],"far")
         self.assertEqual(high,{"far"})
+
+    def test_binding_refinement_preserves_rebuilt_high_graph(self):
+        nodes,edges,entities=fixture()
+        obj=entities["trusted"]
+        obj["targets"][0]["approach_role"]="primary"
+        supported(obj["targets"][1])
+        obj.update(navigation_role="global_landmark",decision_anchor="far")
+        # No model or map-specific node IDs: a three-node physical graph.
+        for e in edges.values():
+            e.update(path=[nodes[e["from"]]["position"],nodes[e["to"]]["position"]],
+                     clearance_m=.5)
+        def build(ns, es):
+            return decision_graph(ns,edges,es,lambda *_: [],
+                                  region_anchors={"room":["far"]},core_landmarks=True)
+        baseline_nodes,baseline_objects=deepcopy((nodes,entities))
+        expected=build(baseline_nodes,baseline_objects)
+        audit=prefer_closer_verified_bindings(nodes,edges,entities,{"far"})
+        self.assertEqual(audit["rebound"],1)
+        self.assertEqual(obj["anchor"],"near")
+        self.assertEqual(build(nodes,entities),expected)
+        self.assertEqual(nodes,baseline_nodes)
+        for eid, actual in entities.items():
+            self.assertEqual({k:v for k,v in actual.items() if k!="anchor"},
+                             {k:v for k,v in baseline_objects[eid].items() if k!="anchor"})
 
     def test_reject_unsupported_or_unsafe_closer_primary(self):
         for reason in ("no_evidence","candidate","observation_only","cross_room","cross_floor","cannot_stop","cannot_traverse","unreachable","outside_near_range"):
@@ -196,3 +222,4 @@ class EntityProximityTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+

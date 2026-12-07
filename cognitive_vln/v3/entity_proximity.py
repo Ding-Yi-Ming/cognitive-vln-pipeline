@@ -1,6 +1,6 @@
-"""Refine trusted primary bindings without changing semantic eligibility.
+"""Refine trusted physical bindings independently of navigation representatives.
 
-Only existing observation-supported approaches may replace the primary.
+Only existing observation-supported approaches may replace the physical anchor.
 Unconfirmed evidence remains unchanged for historical scoped retrieval.
 """
 from collections import Counter, defaultdict
@@ -10,7 +10,7 @@ from ..v2.geometry import graph_distances
 from .evidence_trust import object_trust
 from .approach_refine import NEAR_M, verified_near_target
 
-PROTOCOL = "nearest_verified_primary_only_v3"
+PROTOCOL = "nearest_verified_physical_anchor_v4"
 APPROACH_KINDS = {"near_landmark", "observe_landmark", "candidate_landmark"}
 BINDING_FIELDS = ("targets", "anchor", "coarse_anchor", "decision_anchor",
                   "navigation_anchor", "threshold", "connections")
@@ -43,7 +43,7 @@ def _center_distance(obj, node):
     return hypot(a[0]-b[0], a[2]-b[2])
 
 
-def _prefer_closer_primary(obj, nodes, edges, high):
+def _prefer_closer_primary(obj, nodes, edges):
     """Choose only a closer, same-room and already observation-supported landing."""
     old = obj.get("anchor")
     if old not in nodes or not obj.get("region"):
@@ -52,7 +52,7 @@ def _prefer_closer_primary(obj, nodes, edges, high):
     if not isfinite(old_gap):
         return None
     choices = []
-    for i, t in enumerate(obj.get("targets", [])):
+    for t in obj.get("targets", []):
         n = t.get("node")
         if n not in nodes or n == old:
             continue
@@ -70,40 +70,32 @@ def _prefer_closer_primary(obj, nodes, edges, high):
             continue
         distance = _center_distance(obj, row)
         if distance < old_gap - 1e-6:
-            choices.append((distance, n, i))
+            choices.append((distance, n))
     if not choices:
         return None
     reachable, _ = graph_distances(nodes, edges, old)
     choices = [c for c in choices if c[1] in reachable]
     if not choices:
         return None
-    distance, primary, index = min(choices)
-    # Select one primary binding without discarding genuine approach evidence.
-    # Copy target rows so an episode cannot modify the source frozen map.
-    targets = obj["targets"]
-    obj["targets"] = [{**targets[index], "approach_role": "primary"}] + [
-        ({**t, "approach_role": "alternative"} if t.get("kind") in APPROACH_KINDS else t)
-        for i, t in enumerate(targets) if i != index]
+    distance, primary = min(choices)
+    # The physical binding is independent of the navigation representative.
+    # decision_graph() uses the original approach roles to pick high nodes;
+    # runtime retrieval uses the original targets and coarse/decision anchors.
+    # Do not reorder or relabel these records, even if the closer landing is
+    # a low-level node or the original approach is observation-only.
     obj["anchor"] = primary
-    obj["approach_state"] = "near"
-    obj.pop("approach_refinement_reason", None)
-    # A physical station need not be a high-level node. Existing graph proxies
-    # remain travel waypoints, not physical object arrival locations.
-    obj["decision_anchor"] = primary if primary in high and obj.get("navigation_role") == "global_landmark" else None
-    costs, _ = graph_distances(nodes, edges, primary)
-    proxies = [(costs[n], n) for n in high if n in costs]
-    obj["coarse_anchor"] = min(proxies)[1] if proxies else None
     return {"old_node": old, "new_node": primary,
             "before_m": round(old_gap, 3), "after_m": round(distance, 3)}
 
 
 def prefer_closer_verified_bindings(nodes, edges, entities, high):
-    """Copy-on-write primary refinement; never filter or promote semantic labels.
+    """Refine physical anchors; leave ordinary navigation metadata unchanged.
 
     Every original approach, including unconfirmed observation clues, keeps
     its evidence and trust state. Historical retrieval decides which clues
     are relevant to the current instruction. Only trusted objects may receive
-    a closer primary. Physical geometry and the existing high graph are fixed.
+    a closer physical anchor. Existing navigation targets, roles and graph
+    representatives remain fixed.
     """
     legacy = {eid for eid, obj in entities.items() if "approach_evidence" in obj}
     pending = {eid for eid, obj in entities.items() if "deferred_navigation_binding" in obj}
@@ -152,10 +144,9 @@ def prefer_closer_verified_bindings(nodes, edges, entities, high):
                 choices.extend((distances[h], h, n) for h in high if h in distances)
             obj["coarse_anchor"] = obj["decision_anchor"] or (min(choices)[1] if choices else None)
         if eid in active:
-            if eid not in shared and (change := _prefer_closer_primary(obj, nodes, edges, high)):
+            if eid not in shared and (change := _prefer_closer_primary(obj, nodes, edges)):
                 audit["rebound"] += 1
                 audit["primary_changes"].append({"entity": eid, **change})
-                targets = obj["targets"]
             audit["trusted_with_bindings"] += bool(targets)
         audit["retained_approach_records"] += len(targets)
         audit["retained_near_records"] += sum(t.get("kind") == "near_landmark" for t in targets)
