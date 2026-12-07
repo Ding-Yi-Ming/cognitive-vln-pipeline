@@ -65,8 +65,17 @@ This does not change SAM, MaskClustering, review routing or online navigation.
 4. RGB-D back-projection and observation quality checks supply measured
    centers, surface evidence and bounds. The selected MaskClustering pipeline
    uses measured multi-view geometry; a matching category alone is not a
-   license to merge. Distinct co-visible image/3D support also constrains later
-   GPT group review. No uniform 3m or 6m observation cutoff is introduced here.
+   license to merge. Keep the ordinary 0.3% RGB mask area threshold. Only
+   sub-threshold landmark proposals whose category is core or an explicit core
+   subtype enter an isolated small-mask candidate pool, after the same valid
+   depth and surface-quality checks. They cannot change the normal fusion
+   results. Exact category agreement, bilateral measured support, distinct
+   acquired frames/positions (at least 0.20m apart), and at least six independently
+   supported 2.5cm measured voxels are required to form a recovery candidate.
+   Export only stable measured cells, keep every raw observation in the
+   small-core pool audit, and independently verify the new candidate with GPT.
+   These conservative initial thresholds require multi-scene validation.
+   Distinct co-visible image/3D support also constrains later GPT group review. No uniform 3m or 6m observation cutoff is introduced here.
 5. Freeze instances and real RGB evidence; release SAM and reuse the original
    resident Qwen process for review, without reloading weights. The full build,
    replay and end-to-end experiment own the worker until review completes,
@@ -135,7 +144,16 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    label disagreement. An instance observed from a single independent camera
    position does not by itself require GPT. A positive Qwen validation can
    accept it; keep all independent label, geometry and core-object risk gates.
-   Core objects no longer automatically require GPT when
+   Mandatory high-risk categories (curtain/shower curtain, mirrors, blinds,
+   glass fixtures, table and cabinet families, and TV stands) require GPT
+   irrespective of local agreement. Glass material is often normalized away
+   in the class name, so the table and cabinet families are conservatively
+   included. Sofa has no mandatory category rule. The mandatory rule is stamped
+   on new instance annotations; old exported maps are not retroactively demoted
+   without another annotation run. Already-established
+   deterministic duplicates/parts are not independently reviewed just to
+   count another instance. A recovered small core candidate is also mandatory.
+   Other core objects do not automatically require GPT when
    local checks pass and both reviewed/global hints have at least 80%
    agreement, with at least three independent supporting camera positions
    spanning 0.3m in the reviewed evidence. These are conservative review-routing
@@ -150,13 +168,29 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    distinct co-visible measured SAM instances cannot be consolidated by that reviewer.
 8. Locally validated candidates with no escalation are eligible for the trusted
    graph. Missing required external review leaves candidates pending; unresolved
-   mixed/unknown instances do not enter the trusted graph. Preserve raw geometry,
-   local verdicts, escalation reasons and hypotheses in audit and pending ledger.
+   mixed/unknown instances do not enter the trusted graph. A GPT mixed verdict
+   on an important type may produce several independent measured cluster
+   proposals; no largest-cluster preference. Each candidate must satisfy the
+   existing independent-pose, stable-surface and depth-consistent projection
+   gates, and receives an independent verdict in shared GPT batches. A mixture
+   never becomes an active instance if multiple children were produced.
+   Preserve the source row, removed observation keys, candidate IDs/lineage and
+   raw masks; only confirmed independently localized children are exported.
+   Existing accepted objects cannot be replaced by recovered candidates.
+   Preserve raw geometry, local verdicts, escalation reasons and hypotheses
+   in audit and pending ledger.
 9. Publish `landmark_extent`: robust observed RGB-D AABB, XYZ dimensions,
    horizontal XZ bounds, and provenance. It is approximate and may omit
    occluded surfaces. Approach and visibility candidates still come from
    geometric traversability, not model guesses. Occupancy/floor geometry,
-   collision checks, and navigation decision logic are unchanged.
+   collision checks, and navigation decision logic are unchanged, except that
+   the high-level anchor eligibility, regional priority and instance review use
+   the same explicit semantic importance policy. The 45 core/195 detail SAM
+   detector profiles remain unchanged. A real independent subtype (e.g.
+   painting -> picture, dining chair -> chair) inherits core importance without
+   relabeling its specific category. Retrieval-family links alone cannot promote
+   a part (e.g. picture frame or pillow) or prove physical identity. A TV stand
+   is not automatically a cabinet; actual attached TV feet are components.
 
 ## Outputs and failure handling
 
@@ -164,7 +198,7 @@ This does not change SAM, MaskClustering, review routing or online navigation.
 | --- | --- |
 | `vlm_discovery.json` | Category list per source view, invalid/fallback views and cache statistics |
 | `vlm_localization_audit.jsonl` | Discovered categories without a matching SAM text proposal |
-| `sam31_range_audit.json` / `spatial-merge-audit.json` | Existing range and association evidence |
+| `sam31_range_audit.json` / `spatial-merge-audit.json` | Range and association evidence, isolated small-core pool raw observations, recovered and unresolved IDs |
 | Frozen manifest | Unchanged measured instances, observations, image digests |
 | `instance_labels/annotation_audit.json` | Proposed categories, primary boolean checks, cross-category pair judgments, suppressed components, escalation reasons/counts, Qwen/GPT verdicts, observation repairs, actual reviews/errors, model and resource counters |
 | `instance_labels/pending_landmarks.json` | Original rows and verdicts for unresolved/rejected/missing or externally unverified items |

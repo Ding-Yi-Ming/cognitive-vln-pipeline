@@ -22,7 +22,7 @@ from ..v2.semantic import previous_base_anchors, LANDMARK_HIERARCHY_PROTOCOL, SP
 from ..v2.object_vocabulary import detector_request, sam31_mapping_detections, prompt_vocabulary, VOCABULARY_REVISION, object_category, object_prompt_audit
 from ..pipeline.object_fusion import PROTOCOL, detector_status, LARGE_OBJECTS
 from ..pipeline.spatial_dedup import continuous_furniture_replay_match
-from ..pipeline.mask_graph_fusion import consolidate_mask_graph, METHOD, PROTOCOL as MASK_GRAPH_PROTOCOL
+from ..pipeline.mask_graph_fusion import consolidate_mask_graph, compact_spatial_audit, METHOD, PROTOCOL as MASK_GRAPH_PROTOCOL
 from .annotation import audit_region_connectivity
 from .map import Observations, make_entity, rebuild_semantics, summarize
 from .approach_refine import refine_object_approaches
@@ -467,7 +467,7 @@ def main(argv=None):
                 object_candidate_classes=classes, object_prompt_reference_audit=object_prompt_audit(classes),
                 object_prompt_classes=classes, object_prompt_policy=prompt_policy(mapping),
                 sam31_range_filter=range_report,
-                sam31_spatial_merge={k: v for k, v in spatial_audit.items() if k != "clusters"})
+                sam31_spatial_merge=compact_spatial_audit(spatial_audit))
             data["source"]["object_resolution_replay"] = {
                 "baseline_sha256": file_digest(baseline), "input": meta["input"],
                 "detector_backend": backend, "model_ablation": (old_detector or {}).get("backend") != backend,

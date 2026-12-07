@@ -16,7 +16,7 @@ from ..io import digest, file_digest, read_json, write_json
 from ..performance import record_details
 from ..worker import ModelWorker
 from ..v2.object_vocabulary import object_category_relation
-from ..v2.landmark_tiers import CORE_OBJECTS, is_core_review_category
+from ..v2.landmark_tiers import CORE_OBJECTS, is_core_review_category, mandatory_gpt_category
 from ..pipeline.teacher import TeacherError
 from .semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
 from .verified_instance_labeling import _category, validate_verdict, sam_evidence
@@ -108,7 +108,7 @@ loose object with the furniture supporting it."""
 VALIDATION_PROTOCOL = "fixed_category_visual_validation_v2_reason_schema"
 VALIDATION_REASON_MAX_CHARS = 96
 VALIDATION_INPUT_PROTOCOL = "compact_per_instance_visual_extent_v4_projected_context"
-GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v8_no_single_view_gate_chandelier_fountain_geometry_and_details"
+GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v9_no_single_view_gate_mandatory_risk_and_small_core"
 VALIDATION_PROMPT = """Validate each candidate ID separately, not the whole photograph.
 Even when several IDs share a source image or category, inspect only that ID's red outline.
 Input: proposed_category is fixed; position_m is measured XYZ for comparing nearby IDs.
@@ -149,6 +149,10 @@ Additional authority: You may correct a measured instance by removing specific
 bad SAM observations while keeping the object. Inspect EACH outlined view
 independently, including the additional observations and surface outliers.
 A padded wall is not a sofa back; a real sofa can coexist with a wrong mask.
+A fixed striped wall panel is not a hanging curtain. Door glazing and reflected
+images are not mirrors. An attached TV pedestal/legs are a component of the TV;
+an independent TV stand is a distinct object, not necessarily a cabinet.
+Check the actual highlighted surface rather than a nearby visible landmark.
 If a particular displayed outline includes unrelated structures, reflections
 or another object, but other views establish the target, return a confirmed
 verdict with the accurate category and remove_refs mapping exact displayed
@@ -774,6 +778,10 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
 def gpt_review_reasons(row, verdict, cfg):
     proposal=proposed_label_evidence(row)
     reasons=[]
+    if mandatory_gpt_category(proposal["proposed_category"]) or mandatory_gpt_category((verdict or {}).get("category")):
+        reasons.append("mandatory_risk_category")
+    if row.get("small_core_recovery"):
+        reasons.append("small_core_recovery")
     if row.get("experimental_geometry_pending"): reasons.append("geometry_pending")
     if not proposal["proposed_category"]: reasons.append("missing_proposed_category")
     elif verdict is None: reasons.append("missing_or_invalid_qwen_verdict")
@@ -808,18 +816,19 @@ def needs_gpt(row, verdict, cfg):
 
 
 def important_recovery_category(category):
-    return bool(category and any(object_category_relation(category, core) for core in CORE_OBJECTS))
+    return is_core_review_category(category)
 
 
-def mixed_recovery_proposal(eid, frozen, cfg, dest, first, record, trusted, candidates, distinct):
+def mixed_recovery_proposal(eid, frozen, cfg, dest, first, record, trusted, candidates, distinct, *, prepared=None, parent=None):
     """Prepare certified projection evidence, or abstain before another GPT call."""
     from .mixed_instance_recovery import (prepare, evidence_records, surface_image, camera_position,
                                           pose_count, projected_evidence, MIN_POSES)
     from .cross_category_review import covered_recovery
-    row = frozen["instances"][eid]
-    plan, repaired = prepare(row)
+    source_id=parent or eid
+    row = frozen["instances"][source_id]
+    plan, repaired = prepared if prepared is not None else prepare(row)
     record["proposal"] = plan
-    covered = covered_recovery(eid,repaired,trusted,candidates,distinct)
+    covered = covered_recovery(source_id,repaired,trusted,candidates,distinct)
     if covered:
         record.update(status="covered_by_existing", existing_ids=covered)
         return None
@@ -827,7 +836,7 @@ def mixed_recovery_proposal(eid, frozen, cfg, dest, first, record, trusted, cand
     # source files make a projection unsuitable. Old frozen artifacts without
     # actual acquired RGB-D references cannot be visually certified.
     catalog = frozen.get("recovery_views", {})
-    selected = evidence_records(row, frozen["evidence"][eid], plan, len(plan["retained_surfaces"]))
+    selected = evidence_records(row, frozen["evidence"][source_id], plan, len(plan["retained_surfaces"]))
     from ..pipeline.surface_voxels import GRAPH_FIELD,decode_surface
     by_ref={r["ref"]:decode_surface(r[GRAPH_FIELD]) for r in selected}
     chosen, projections, poses, failures = [], [], set(), {}
@@ -944,7 +953,9 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
            "proposed_labels":proposals,
            "gpt_model_requested":cfg["landmark_gpt_model"],"local_verdicts":local,"gpt_verdicts":external,"errors":errors,
            "missing_images":sorted(set(ids)-set(pending))}
-    conflicts=find_conflicts(frozen,proposals,validation_pending)
+    small_core_ids={eid for eid in ids if rows[eid].get("small_core_recovery")}
+    ordinary_pending=[eid for eid in validation_pending if eid not in small_core_ids]
+    conflicts=find_conflicts(frozen,proposals,ordinary_pending)
     conflict_review={"protocol":CONFLICT_PROTOCOL,"pairs":{},"verdicts":{},"coverage":{},"errors":{}}
     suppressed={}
     if validation_pending:
@@ -958,6 +969,10 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
             conflict_review["performance"]={k:stats[k]-before[k] for k in ("calls","cache_hits","input_tokens","output_tokens","generation_seconds")}
     audit["primary_local_verdicts"]=dict(local)
     effective,suppressed=apply_pair_verdicts(local,conflict_review)
+    for eid in list(suppressed):
+        if mandatory_gpt_category(proposals[eid]["proposed_category"]) and effective[eid].get("component_of"):
+            effective[eid]=dict(local[eid])
+            suppressed.pop(eid)
     local.update(effective)
     audit["cross_category_review"]={**conflict_review,"geometric_candidates":conflicts,"suppressed_components":{eid:ref for eid,ref in suppressed.items() if local[eid].get("component_of")},
         "suppressed_duplicates":{eid:ref for eid,ref in suppressed.items() if local[eid].get("duplicate_of")}}
@@ -995,7 +1010,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
             reasons[eid].append("core_landmark_shape_risk")
     # Near-identical measured fragments do not need a second semantic ID.
     # Reuse only a carrier that already passed local validation and routing.
-    pre_pairs=find_conflicts(frozen,proposals,validation_pending,post_label=True)
+    pre_pairs=find_conflicts(frozen,proposals,ordinary_pending,post_label=True)
     distinct=distinct_endpoints(conflict_review)
     local_after,identity_merges=geometry_identity_merges(
         rows,local,pre_pairs,{eid for eid in pending if not reasons[eid]},distinct,
@@ -1006,7 +1021,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     # additional one-way gate before GPT so deterministic fragments cost no
     # extra calls. Ambiguous cross-label pairs use the existing GPT batch.
     nested_labels={eid:local.get(eid,{}).get("category") or proposals[eid]["proposed_category"]
-                   for eid in validation_pending if eid not in suppressed and eid not in identity_merges}
+                   for eid in ordinary_pending if eid not in suppressed and eid not in identity_merges}
     nested_pairs=nested_core_pairs(rows,nested_labels)
     local_after,nested_merges=nested_core_merges(
         rows,local,nested_pairs,{eid for eid in pending if not reasons[eid]},distinct,
@@ -1146,6 +1161,8 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                         and not v.get("suspect_refs") and not rows[eid].get("experimental_geometry_pending")):
                     trusted[eid]=(existing_rows[eid],v["category"])
             proposals_ready = {}
+            recovery_parents=audit.setdefault("mixed_recovery_parents", {})
+            from .mixed_instance_recovery import prepare_candidates
             for eid, first in list(external.items()):
                 if (eid in suppressed or eid in repairs or
                         ("mixed_instances" not in first["issues"] and first["object_type"] != "mixed") or
@@ -1156,15 +1173,44 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                     candidates.add(first["category"])
                 if not any(important_recovery_category(c) for c in candidates):
                     continue
-                record=mixed_recovery[eid]={"status":"pending","first_verdict":first}
+                errors_by_cluster={}
                 try:
-                    prepared=mixed_recovery_proposal(eid,frozen,cfg,dest/"mixed-recovery-evidence",
-                                                     first,record,trusted,candidates,distinct)
-                    if prepared is not None:
-                        proposals_ready[eid]=prepared
-                except (TeacherError,OSError,ValueError,TypeError,KeyError) as error:
-                    record.update(status="unresolved",reason=str(error))
+                    plans=prepare_candidates(rows[eid],errors_by_cluster)
+                except (OSError,ValueError,TypeError,KeyError) as error:
+                    mixed_recovery[eid]={"status":"unresolved","first_verdict":first,
+                                         "reason":str(error),"cluster_errors":errors_by_cluster}
+                    continue
+                multiple=len(plans)>1
+                if multiple:
+                    mixed_recovery[eid]={"status":"split_candidates","first_verdict":first,
+                        "candidate_ids":[],"cluster_errors":errors_by_cluster}
+                for i,plan in enumerate(plans,1):
+                    child=f"{eid}_r{i:02d}" if multiple else eid
+                    record=mixed_recovery[child]={"status":"pending","first_verdict":first,
+                                                  "parent_id":eid,"cluster_errors":errors_by_cluster}
+                    if multiple:
+                        if child in rows:
+                            raise ValueError("mixed recovery ID collision")
+                        mixed_recovery[eid]["candidate_ids"].append(child)
+                        # Virtual IDs are reconstructed from the untouched original
+                        # frozen row and a certified plan during audit replay.
+                        recovery_parents[child]=eid
+                        rows[child]=rows[eid]
+                        frozen["evidence"][child]=frozen["evidence"][eid]
+                        proposals[child]=proposals[eid]
+                        ids.append(child)
+                    try:
+                        prepared=mixed_recovery_proposal(child,frozen,cfg,dest/"mixed-recovery-evidence",
+                            first,record,trusted,candidates,distinct,prepared=plan,parent=eid)
+                        if prepared is not None:
+                            proposals_ready[child]=prepared
+                    except (TeacherError,OSError,ValueError,TypeError,KeyError) as error:
+                        record.update(status="unresolved",reason=str(error))
             ready_ids=list(proposals_ready)
+            # A mixed parent may produce more than one independently supported
+            # child. Allocate only the actual additional candidate batches.
+            teacher_cfg["max_calls_total"] = 2*ceil(len(queue)/cfg["batch_size"]) + ceil(len(ready_ids)/cfg["batch_size"])
+            audit["gpt_recovery_batch_budget"]=ceil(len(ready_ids)/cfg["batch_size"])
             for offset in range(0,len(ready_ids),cfg["batch_size"]):
                 b={eid:proposals_ready[eid] for eid in ready_ids[offset:offset+cfg["batch_size"]]}
                 try:
@@ -1188,11 +1234,18 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                      set(v["alternative_categories"]) | ({v["category"]} if v["category"] else set()))
         v["review_stage"]="geometry" if eid in identity_merges else "gpt" if eid in external else "qwen"
         v["requires_external_review"]=eid in queue and eid not in external
+        v["mandatory_gpt_required"]=mandatory_gpt_category(proposals[eid]["proposed_category"]) or mandatory_gpt_category(v.get("category"))
         v["local_validation_passed"]=eid not in queue and v.get("validation_protocol")==VALIDATION_PROTOCOL and v["status"]=="confirmed"
         # Geometry doubts are not resolvable by a text-only label correction.
         # Preserve the original measured instance for replay; do not activate it.
         if (eid not in suppressed and (rows[eid].get("experimental_geometry_pending") or set(v["issues"]) & (GEOMETRY_ISSUES | {"weak_evidence", "wrong_label"})
                 or v.get("suspect_refs"))):
+            v.update(status="uncertain",category=None,requires_external_review=True)
+        if (eid not in suppressed and eid not in external and
+                (eid in small_core_ids or mandatory_gpt_category(proposals[eid]["proposed_category"]))):
+            v.update(status="uncertain",category=None,requires_external_review=True,
+                     local_validation_passed=False)
+        if eid in small_core_ids and v["status"]=="confirmed" and not is_core_review_category(v["category"]):
             v.update(status="uncertain",category=None,requires_external_review=True)
         result[eid]=v
     for eid,ref in list(suppressed.items()):
@@ -1213,7 +1266,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     # deterministic geometry gate, never a second GPT request.
     identity_started=perf_counter()
     final_rows,_,final_pairs=final_identity_candidates(frozen,result,repairs,set(external))
-    recovered_ids = {eid for eid, plan in repairs.items() if "retained_surfaces" in plan}
+    recovered_ids = small_core_ids | {eid for eid, plan in repairs.items() if "retained_surfaces" in plan}
     # Reproduce the previous identity policy on the original (non-recovered)
     # population FIRST. A new recovery must never remove or hold a previously
     # accepted object, nor change its geometry or distinct-veto evidence.
@@ -1323,6 +1376,8 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     audit["gpt_reviewed_count"]=len(external)
     audit["local_reviewed_count"]=len(local)
     audit["total_instances"]=len(ids)
+    audit["source_instance_count"]=len(ids)-len(audit.get("mixed_recovery_parents",{}))
+    audit["mixed_recovery_child_count"]=len(audit.get("mixed_recovery_parents",{}))
     audit.update(objects=result,counts=dict(Counter(v["status"] for v in result.values())),
                  unresolved=sorted(eid for eid in ids if eid not in suppressed and
                                    (result.get(eid,{}).get("status")!="confirmed" or

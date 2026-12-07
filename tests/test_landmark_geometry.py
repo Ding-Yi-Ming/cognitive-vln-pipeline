@@ -174,11 +174,11 @@ class LandmarkGeometryTests(unittest.TestCase):
         self.assertIsNone(landmark_shape_risk(candidate("one","table",grid(38,8,18)),"table"))
 
     def test_expanded_core_geometry_policy_has_no_unclassified_labels(self):
-        from cognitive_vln.v2.landmark_tiers import CORE_OBJECTS, CORE_REVIEW_SUBTYPES
+        from cognitive_vln.v2.landmark_tiers import CORE_OBJECTS, CORE_REVIEW_SUBTYPES, CORE_SEMANTIC_EXTRA
         from cognitive_vln.v3.landmark_geometry import (
             _BULKY_MIN, _VERTICAL_MIN, _FLOOR_COVERINGS, _VARIABLE_SHAPES,
         )
-        reviewed = set(CORE_OBJECTS) | CORE_REVIEW_SUBTYPES
+        reviewed = set(CORE_OBJECTS) | CORE_REVIEW_SUBTYPES | CORE_SEMANTIC_EXTRA
         groups = [set(_BULKY_MIN), set(_VERTICAL_MIN), _FLOOR_COVERINGS, _VARIABLE_SHAPES]
         self.assertFalse(reviewed - set().union(*groups))
         self.assertEqual(sum(len(reviewed & g) for g in groups), len(reviewed))

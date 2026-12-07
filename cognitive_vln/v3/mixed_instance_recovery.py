@@ -1,9 +1,9 @@
 """One conservative, measured recovery attempt for GPT-flagged core landmarks.
 
 No ground truth, new masks, synthetic surface or guessed category is used.
-Comparable competing clusters stay pending. A strongly dominant cluster may
-be recovered; residual observations stay in the frozen audit, not silently
-certified or labeled as other objects.
+Every independently supported cluster can be proposed, without dominance.
+Ambiguous observations and unsupported residuals stay in the frozen audit.
+Each proposal requires its own real RGB-D projection and semantic verdict.
 """
 from collections import defaultdict
 from copy import deepcopy
@@ -17,7 +17,8 @@ from ..pipeline.surface_voxels import (FIELD, GRAPH_FIELD, GRAPH_VOXEL_M,
                                        encode_surface, decode_surface, voxel_centers)
 from .observation_repair import observation_key, trim_observations
 
-PROTOCOL = "mixed_landmark_independent_pose_surface_v2_projected"
+PROTOCOL = "mixed_landmark_independent_pose_surface_v3_multiple_projected"
+PREVIOUS_PROTOCOL = "mixed_landmark_independent_pose_surface_v2_projected"
 LEGACY_PROTOCOL = "mixed_landmark_independent_pose_surface_v1"
 POSE_SEPARATION_M = .25
 SURFACE_LINK_M = .15
@@ -25,7 +26,6 @@ MIN_COMPONENT_FRACTION = .15
 MIN_POSES = 3
 MIN_CELLS = 12
 MIN_MASK_FRACTION = .35
-MIN_DOMINANCE = 3
 # Packed 21-bit world voxel coordinates; +/- one axial cell (25 mm).
 NEIGHBORS = (0, -1, 1, -(1 << 21), 1 << 21, -(1 << 42), 1 << 42)
 
@@ -102,7 +102,7 @@ def separated_surface_check(cells):
     return sizes
 
 
-def _coherent_group(points, poses, radius):
+def _coherent_groups(points, poses, radius):
     """Density-connected observation centers; count camera stations, not masks."""
     neighbors = cKDTree(points).query_ball_point(points, radius)
     core = {i for i, ns in enumerate(neighbors)
@@ -118,22 +118,19 @@ def _coherent_group(points, poses, radius):
             group.update(linked)
             stack.extend(linked)
         groups.append(set(j for i in group for j in neighbors[i]))
-    supports = [pose_count(poses[j] for j in group) for group in groups]
-    ordered = sorted(range(len(groups)), key=lambda i: (-supports[i], -len(groups[i]), i))
-    if not ordered:
-        raise ValueError("no unique independently supported spatial cluster")
-    best = ordered[0]
-    # Strong dominance in independent positions, not repeated frames. Do
-    # not force a partition when multiple landmarks have comparable evidence.
-    if len(ordered) > 1 and supports[best] < MIN_DOMINANCE * sum(supports[i] for i in ordered[1:]):
-        raise ValueError("no unique independently supported spatial cluster")
-    return sorted(groups[best]), [{"independent_positions": supports[i],
-                                  "observation_indices": sorted(groups[i])}
-                                 for i in ordered]
+    # An ambiguous border observation is not assigned to the largest group.
+    counts=defaultdict(int)
+    for g in groups:
+        for j in g: counts[j]+=1
+    groups=[sorted(j for j in g if counts[j]==1) for g in groups]
+    groups=[g for g in groups if pose_count(poses[j] for j in g)>=MIN_POSES]
+    if not groups:
+        raise ValueError("no independently supported spatial cluster")
+    return sorted(groups,key=lambda g:(tuple(np.median(points[g],axis=0)),tuple(g)))
 
 
-def prepare(row):
-    """Propose a reproducible subset of the measured per-mask 25 mm voxels."""
+def prepare_candidates(row, failures=None):
+    """Return all independently supportable measured subsets; no ranking by size."""
     obs = row["attributes"]
     eligible, points, poses, centers, widths = [], [], [], [], []
     for i, o in enumerate(obs):
@@ -151,10 +148,32 @@ def prepare(row):
         widths.append(max(box[1] - box[0]))
     if pose_count(poses) < MIN_POSES:
         raise ValueError("insufficient independent camera positions")
-    # Scale by typical observed mask size, bounded to avoid joining distant
-    # furniture via one huge contaminated mask.
     radius = float(np.clip(.35 * np.median(widths), .15, .35))
-    group, clusters = _coherent_group(np.asarray(centers), poses, radius)
+    groups = _coherent_groups(np.asarray(centers), poses, radius)
+    clusters=[{"independent_positions":pose_count(poses[j] for j in g),
+               "observation_indices":[eligible[j] for j in g]} for g in groups]
+    result=[]
+    for index,group in enumerate(groups):
+        try:
+            plan,repaired=_prepare_group(row,obs,eligible,points,poses,radius,group,clusters)
+            plan["candidate_index"]=index
+            result.append((plan,repaired))
+        except ValueError as error:
+            if failures is not None: failures[str(index)]=str(error)
+    if not result:
+        raise ValueError("no independently supported clean surface candidate")
+    return result
+
+
+def prepare(row):
+    """Compatibility helper for callers requiring exactly one recovered row."""
+    candidates=prepare_candidates(row)
+    if len(candidates)!=1:
+        raise ValueError("multiple independent candidates; use prepare_candidates")
+    return candidates[0]
+
+
+def _prepare_group(row,obs,eligible,points,poses,radius,group,clusters):
     votes = defaultdict(set)
     for j in group:
         for cell in points[j]:
@@ -209,8 +228,7 @@ def prepare(row):
     plan = {"protocol": PROTOCOL, "removed": removed, "retained_surfaces": retained,
             "center_radius_m": radius, "pose_separation_m": POSE_SEPARATION_M,
             "surface_component_sizes": components,
-            "spatial_clusters": [{**c, "observation_indices": [eligible[i] for i in c["observation_indices"]]}
-                                 for c in clusters],
+            "spatial_clusters": clusters,
             "min_independent_positions": MIN_POSES, "before_position": row["position"],
             "before_count": len(obs), "after_count": len(retained)}
     repaired = apply(row, plan)
@@ -220,7 +238,7 @@ def prepare(row):
 
 def apply(row, plan):
     """Replay only verified subsets; preserve original raw masks and geometry."""
-    if plan.get("protocol") not in (PROTOCOL, LEGACY_PROTOCOL):
+    if plan.get("protocol") not in (PROTOCOL, PREVIOUS_PROTOCOL, LEGACY_PROTOCOL):
         raise ValueError("unknown mixed instance recovery protocol")
     out = deepcopy(row)
     obs = out["attributes"]

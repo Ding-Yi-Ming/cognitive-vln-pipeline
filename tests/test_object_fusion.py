@@ -111,8 +111,12 @@ class VocabularyTests(unittest.TestCase):
         self.assertEqual(len(PREVIOUS_BASE_OBJECTS), 247)
         self.assertEqual(len(BASE_OBJECTS), 240)
         self.assertTrue(LEGACY_KNOWN_OBJECTS.keys() <= KNOWN_OBJECTS.keys())
-        self.assertEqual(len(KNOWN_OBJECTS), 1662)
-        self.assertEqual(sum(bool(detector_prompt_candidates(f)) for f in LEGACY_KNOWN_OBJECTS), 1576)
+        self.assertEqual(len(KNOWN_OBJECTS), 1668)
+        self.assertEqual(sum(bool(detector_prompt_candidates(f)) for f in LEGACY_KNOWN_OBJECTS), 1574)
+        # TV stands are not cabinet synonyms; preserve the language form,
+        # without forcing a wrong official cabinet detector prompt.
+        self.assertEqual(object_category("tv stands"),"tv stand")
+        self.assertEqual(detector_prompt_candidates("tv stand"),[])
         for form in LEGACY_KNOWN_OBJECTS:
             sentence = "Walk past the " + form + " and turn left."
             old = list(mentioned_object_categories(sentence, legacy=True))

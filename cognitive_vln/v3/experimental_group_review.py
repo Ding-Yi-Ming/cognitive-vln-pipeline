@@ -69,7 +69,7 @@ def review_groups(frozen, raw, audit, capture, config, dest, images, scene):
     mixed_ids=set(audit.get("mixed_instance_recovery",{})) | {
         eid for eid,p in audit.get("observation_repairs",{}).items() if "retained_surfaces" in p}
     removed.update(observation_key(obs) for eid in mixed_ids
-                   for obs in frozen["instances"][eid]["attributes"])
+                   for obs in frozen["instances"][audit.get("mixed_recovery_parents",{}).get(eid,eid)]["attributes"])
     if removed:
         raw={eid:{**row,"attributes":[obs for obs in row["attributes"] if observation_key(obs) not in removed]}
              for eid,row in raw.items()}

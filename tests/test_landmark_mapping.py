@@ -432,6 +432,31 @@ class LandmarkMappingTests(unittest.TestCase):
         self.assertNotIn("single_view",gpt_review_reasons(r,v,cfg))
         self.assertIn("weak_core_evidence",gpt_review_reasons(r,v,cfg))
 
+    def test_mandatory_risk_review_overrides_strong_local_checks_but_not_sofa(self):
+        from copy import deepcopy
+        from cognitive_vln.v3.instance_labeler import settings
+        from cognitive_vln.v2.landmark_tiers import mandatory_gpt_category, core_risk_needs_visual_review
+        cfg=settings({"instance_labeling":{"strategy":"landmark","require_gpt_core_review":False}})
+        for label in ("curtain","mirror","blind","glass table","cabinet","table","sofa"):
+            r=row("a",label)
+            for i in range(1,4):
+                o=deepcopy(r["attributes"][0]);o["frame"]=f"f{i}:front";o["values"]["camera_xyz"]=[i*.3,0.,1.]
+                r["attributes"].append(o);r["views"].append(o["frame"])
+            proposed=proposed_label_evidence(r)["proposed_category"]
+            refs=r["views"]
+            vs,errs=validate_visual_batch({"a":checks()},{"a":refs},{"a":proposed})
+            self.assertFalse(errs)
+            v=vs["a"]
+            self.assertEqual("mandatory_risk_category" in gpt_review_reasons(r,v,cfg),label!="sofa")
+            obj={"category":proposed,"source":"sam31_rgbd","status":"confirmed","evidence_refs":refs,
+                 "review_evidence":refs,"vlm_annotation":{**v,"review_stage":"qwen","local_validation_passed":True,
+                                                          "requires_external_review":False}}
+            self.assertFalse(core_risk_needs_visual_review(obj)) # legacy export stays readable
+            obj["vlm_annotation"]["mandatory_gpt_required"]=mandatory_gpt_category(proposed)
+            self.assertEqual(core_risk_needs_visual_review(obj),label!="sofa")
+            r["small_core_recovery"]={"raw_ids":["f0","f1"]}
+            self.assertIn("small_core_recovery",gpt_review_reasons(r,v,cfg))
+
     def test_single_position_is_not_a_standalone_gpt_reason(self):
         from cognitive_vln.v3.instance_labeler import settings
         cfg = settings({"instance_labeling":{"strategy":"landmark"}})

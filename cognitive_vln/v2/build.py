@@ -13,7 +13,7 @@ from scipy.spatial import cKDTree
 from ..io import append_jsonl, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
 from ..pipeline.world import World
-from ..pipeline.mask_graph_fusion import consolidate_mask_graph, METHOD as INSTANCE_FUSION_METHOD
+from ..pipeline.mask_graph_fusion import consolidate_mask_graph, compact_spatial_audit, METHOD as INSTANCE_FUSION_METHOD
 from ..sam31_detector import cached_sam_detection, open_detector, segmentation_mode, independent_labeling, prompt_policy
 from ..v3.instance_labeler import freeze_instances, label_world
 from ..v3.landmark_mapping import enabled as landmark_enabled, prepare_discovery, prompts_for_view, attach_discovery
@@ -417,7 +417,7 @@ def build(args,cfg):
               "object_prompt_classes":classes if detector_meta and not detector_meta.get("prompt_free") else [],"elevation_connector_protocol":ELEVATION_CONNECTOR_PROTOCOL,"mapping_start_xyz":traces[0]["steps"][0]["position"],"frames_sha256":file_digest(capture/"frames.json"),
               "teacher_trace_sha256":file_digest(capture/"teacher_trajectories.jsonl")}
         if spatial is not None:
-            meta["sam31_spatial_merge"] = {k: v for k, v in spatial.items() if k != "clusters"}
+            meta["sam31_spatial_merge"] = compact_spatial_audit(spatial)
         out={"schema_version":2,"source":meta,"capture_root":str(capture),
              "floor_maps":[f.dictionary() for f in floors],"geometry":{"nodes":nodes,"edges":edges,"elevation_connectors":connectors},
              "decision_graph":high,"semantic":{"regions":rooms,"entities":entities,"relations":relations},

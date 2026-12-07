@@ -11,7 +11,7 @@ from ..pipeline.world import length, projection, vector
 from .geometry import edge_route, graph_distances
 from .stair_graph import route_elevation_summary, qualified_flight_edges
 from .object_vocabulary import object_category, mentioned_object_categories, object_family_terms
-from .landmark_tiers import CORE_OBJECTS, core_risk_needs_visual_review
+from .landmark_tiers import is_core_review_category, core_risk_needs_visual_review
 
 
 LANDMARK_HIERARCHY_PROTOCOL = "region_landmark_local_approaches_v1"
@@ -475,7 +475,7 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
                 reliable=(obj.get("status")=="multi_view_detection" and
                           obj.get("detector_evidence",{}).get("tier")=="reliable" and
                           not obj.get("requires_gpt_confirmation",False))
-                semantic_eligible=(obj.get("category") in CORE_OBJECTS and (confirmed or reliable)
+                semantic_eligible=(is_core_review_category(obj.get("category")) and (confirmed or reliable)
                                    and not core_risk_needs_visual_review(obj,sam31=sam31_landmarks))
             else:
                 semantic_eligible=obj.get("navigation_role")=="global_landmark" and confirmed

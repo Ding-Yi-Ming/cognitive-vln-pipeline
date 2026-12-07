@@ -11,7 +11,7 @@ from PIL import Image
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, FIELD, decode_surface, encode_surface
 from cognitive_vln.v3.instance_labeler import freeze_instances, load_frozen, apply_labels
 from cognitive_vln.v3.landmark_mapping import annotate_landmarks, VALIDATION_PROMPT, landmark_extent
-from cognitive_vln.v3.mixed_instance_recovery import prepare, apply, projected_evidence, file_record, pose_count
+from cognitive_vln.v3.mixed_instance_recovery import prepare, prepare_candidates, apply, projected_evidence, file_record, pose_count
 from cognitive_vln.v3.cross_category_review import find_conflicts, protect_existing_from_recovery, covered_recovery
 from cognitive_vln.v3.observation_repair import repaired_rows
 from cognitive_vln.v3.landmark_mapping import review_mixed_batch
@@ -70,7 +70,7 @@ class MixedRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not original measured"):
             apply(row, bad)
 
-    def test_repeated_camera_and_two_distinct_clusters_are_not_recovered(self):
+    def test_repeated_camera_fails_but_two_distinct_clusters_are_recovered(self):
         row = contaminated()
         for o in row["attributes"]:
             o["values"]["camera_xyz"] = [0, 0, 0]
@@ -83,10 +83,13 @@ class MixedRecoveryTests(unittest.TestCase):
             if i >= 4:
                 pts = np.array([[x*.025+4, y*.025, 4.] for x in range(12) for y in range(12)])
                 v[GRAPH_FIELD] = encode_surface(pts, GRAPH_VOXEL_M)
-        with self.assertRaisesRegex(ValueError, "no unique"):
+        candidates=prepare_candidates(row)
+        self.assertEqual(len(candidates),2)
+        self.assertEqual([plan["after_count"] for plan,_ in candidates],[3,4])
+        with self.assertRaisesRegex(ValueError, "multiple independent candidates"):
             prepare(row)
 
-    def test_dominant_cluster_keeps_residual_auditable(self):
+    def test_unequal_clusters_both_recovered_and_auditable(self):
         row = make_row()
         add_small_outlier(row)
         clean = deepcopy(row["attributes"][1])
@@ -99,12 +102,21 @@ class MixedRecoveryTests(unittest.TestCase):
                 pts = np.array([[x*.025+4, y*.025, 4.] for x in range(12) for y in range(12)])
                 v[GRAPH_FIELD] = encode_surface(pts, GRAPH_VOXEL_M)
         row["views"] = [o["frame"] for o in row["attributes"]]
-        plan, repaired = prepare(row)
-        self.assertEqual(plan["after_count"], 9)
+        candidates=prepare_candidates(row)
+        self.assertEqual([plan["after_count"] for plan,_ in candidates], [9,3])
+        plan,repaired=candidates[0]
         self.assertEqual([c["independent_positions"] for c in plan["spatial_clusters"]], [9, 3])
         self.assertEqual({r["index"] for r in plan["removed"]}, {9, 10, 11})
         self.assertEqual(len(row["attributes"]), 12)
         self.assertLess(landmark_extent(repaired)["size_xyz_m"][0], .4)
+        frozen={"instances":{"s":row}}
+        audit={"mixed_recovery_parents":{"s_r01":"s","s_r02":"s"},
+               "observation_repairs":{f"s_r{i+1:02d}":p for i,(p,_) in enumerate(candidates)}}
+        restored=repaired_rows(frozen,audit)
+        self.assertEqual(restored["s"],row)
+        for i,(_,expected) in enumerate(candidates):
+            self.assertEqual(restored[f"s_r{i+1:02d}"],expected)
+        self.assertGreater(abs(restored["s_r02"]["position"][0]-restored["s_r01"]["position"][0]),3.)
 
     def test_only_confirmed_recovery_is_applied(self):
         for retry_result, label, expected_calls, expected in [
@@ -165,6 +177,62 @@ class MixedRecoveryTests(unittest.TestCase):
                     self.assertEqual(audit["mixed_instance_recovery"]["s"]["status"],"confirmed")
                     self.assertEqual(len(apply_labels(frozen,audit)["s"]["attributes"]),7)
 
+    def test_two_children_are_projected_reviewed_together_and_exported(self):
+        with TemporaryDirectory() as td:
+            root=Path(td)
+            photo=root/"photo.jpg"
+            Image.new("RGB",(128,128),"white").save(photo)
+            row=make_row()
+            base=np.array([[x*.025+.0125,y*.025+.0125,.0125] for x in range(12) for y in range(12)])
+            for i,o in enumerate(row["attributes"]):
+                shift=0 if i<5 else 2.
+                j=i if i<5 else i-5
+                # Keep each measured surface at the actual depth of the matching cameras.
+                pts=base+[shift,0,0]
+                o["values"].update({GRAPH_FIELD:encode_surface(pts,GRAPH_VOXEL_M),
+                    "center_xyz":pts.mean(0).tolist(),"bounds_xyz":[pts.min(0).tolist(),pts.max(0).tolist()],
+                    "camera_xyz":[shift+.15+(j-1)*.3,.15,2.5]})
+            cfg={"instance_labeling":{"strategy":"landmark","batch_size":2,"review_views":2,
+                 "views_per_instance":4,"arbitration_views":3,"require_gpt_core_review":False}}
+            path=freeze_instances({"s":row},lambda r:photo,root,cfg,identity={},metadata={},
+                                  view_catalog=rgbd_catalog(row,root))
+            class Local:
+                def __init__(self,*a,**kw):self.meta={}
+                def __enter__(self):return self
+                def __exit__(self,*a):pass
+                def call(self,req):
+                    return {"text":json.dumps({"s":{"reason":"Two objects in one instance.",
+                        "category_correct":True,"mask_correct":False,"instance_consistent":False,"suspect_refs":[]}})}
+            class Teacher:
+                def __init__(self,*a,**kw):self.calls=0;self.cache_hits=0
+                def json_request(self,prompt,payload,images):
+                    self.calls+=1
+                    recovery=payload["phase"]=="landmark_mixed_recovery"
+                    if recovery:
+                        assert set(payload["entities"])=={"s_r01","s_r02"}
+                    out={}
+                    for eid,info in payload["entities"].items():
+                        refs=info["allowed_refs"]
+                        if recovery:
+                            assert len(refs)>=3
+                            assert all(item["role"].startswith("retained_surface_") for item in info["image_layout"])
+                        out[eid]={"status":"confirmed" if recovery else "uncertain","category":"sofa" if recovery else None,
+                            "object_type":"independent_object" if recovery else "mixed","alternative_categories":[],
+                            "evidence_refs":refs,"visual_cues":{r:"physical seat" for r in refs},
+                            "issues":[] if recovery else ["mixed_instances"],"remove_refs":{}}
+                    return {"objects":out}
+                def accept_review(self,*a):pass
+                def reject_review(self,*a):pass
+            audit=annotate_landmarks(path,root/"review",cfg,worker_factory=Local,teacher_factory=Teacher)
+            self.assertEqual(audit["gpt_calls"],2,audit["mixed_instance_recovery"])
+            self.assertEqual(audit["mixed_recovery_active_count"],2)
+            self.assertEqual(audit["mixed_recovery_parents"],{"s_r01":"s","s_r02":"s"})
+            frozen=load_frozen(path)
+            labelled=apply_labels(frozen,audit)
+            self.assertEqual(set(labelled),{"s_r01","s_r02"})
+            self.assertGreater(labelled["s_r02"]["position"][0]-labelled["s_r01"]["position"][0],1.9)
+            self.assertEqual(frozen["instances"]["s"],row)
+
     def test_pose_jitter_and_repeated_disconnected_surfaces_fail_closed(self):
         row=contaminated()
         for i,o in enumerate(row["attributes"]):
@@ -178,8 +246,10 @@ class MixedRecoveryTests(unittest.TestCase):
         for i,o in enumerate(row["attributes"]):
             pts=np.vstack((base,base+[0,.6,0],base+[2,0,0] if i==0 else np.empty((0,3))))
             o["values"][GRAPH_FIELD]=encode_surface(pts,GRAPH_VOXEL_M)
-        with self.assertRaisesRegex(ValueError,"multiple substantial separated"):
-            prepare(row)
+        failures={}
+        with self.assertRaisesRegex(ValueError,"no independently supported clean surface"):
+            prepare_candidates(row,failures)
+        self.assertTrue(any("multiple substantial separated" in r for r in failures.values()))
 
     def test_existing_carrier_is_never_replaced_by_larger_recovery(self):
         from cognitive_vln.v3.cross_category_review import geometry_identity_merges

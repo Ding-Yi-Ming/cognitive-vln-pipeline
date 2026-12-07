@@ -6,7 +6,7 @@ import numpy as np
 
 from cognitive_vln.io import read_json
 from cognitive_vln.pipeline.world import World, rgb_mask_area
-from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, decode_surface
+from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface, encode_surface
 from cognitive_vln.v3.semantic_keyframes import SemanticKeyframes
 
 CAM = {"position": [0., 1.25, 0.], "rotation_xyzw": [0., 0., 0., 1.],
@@ -103,6 +103,56 @@ class AreaRangePolicy(unittest.TestCase):
         w = world()
         self.assertEqual(detect(w,0.,mapping_admission=False,rgb_size=None)["accepted_categories"], ["sofa"])
         self.assertIsNone(next(iter(w.entities.values()))["position"])
+
+    def test_only_core_landmark_proposals_bypass_area_filter_with_valid_depth(self):
+        w=world(min_depth_pixels=3)
+        tiny=[[.48,.48],[.52,.48],[.52,.52],[.48,.52]]
+        def proposal(label):
+            return item("unlabeled_object",tiny,landmark_proposal=True,proposal_source="text",proposal_hint=label)
+        result=detect(w,2.,proposal("sink"),proposal("painting"),proposal("pillow"))
+        self.assertEqual(len(w.entities),2)
+        self.assertTrue(all(row["attributes"][0]["values"]["core_small_mask"] for row in w.entities.values()))
+        self.assertEqual(result["rejected"][0]["reason"],"mask_area_below_threshold")
+        self.assertEqual(detect(w,0.,proposal("sink"))["rejected"][0]["reason"],"no_valid_depth")
+
+    def test_small_pool_requires_independent_support_and_preserves_normal_rows(self):
+        from copy import deepcopy
+        from cognitive_vln.pipeline.mask_graph_fusion import consolidate_mask_graph, compact_spatial_audit
+        w=world(min_depth_pixels=3)
+        tiny=[[.48,.48],[.52,.48],[.52,.52],[.48,.52]]
+        detect(w,2.,item("sofa"))
+        normal=deepcopy(w.entities)
+        for i in range(4):
+            detect(w,2.,item("unlabeled_object",tiny,landmark_proposal=True,
+                             proposal_source="text",proposal_hint="sink"),frame=f"small{i}")
+        raw=[(eid,row) for eid,row in w.entities.items() if eid not in normal]
+        pts=np.array([[x*.025+.0125, .5125, z*.025+.0125] for x in range(4) for z in range(4)])
+        for i,(eid,row) in enumerate(raw):
+            v=row["attributes"][0]["values"]
+            # A third mask is distant; the fourth repeats one camera pose.
+            p=pts+[3.,0.,0.] if i==2 else pts
+            if i==0:p=np.vstack((p,pts[:3]+[.5,0.,0.]))
+            v.update({GRAPH_FIELD:encode_surface(p,GRAPH_VOXEL_M),
+                      "camera_xyz":[.3 if i==1 else 0.,1.,0.]})
+        baseline=deepcopy(normal)
+        consolidate_mask_graph(baseline,w.object_policy)
+        original=deepcopy(w.entities)
+        report=consolidate_mask_graph(w.entities,w.object_policy)
+        self.assertEqual({k:w.entities[k] for k in baseline},baseline)
+        pool=report["small_core_pool"]
+        self.assertEqual(pool["recovered_count"],1)
+        self.assertEqual(pool["unresolved_raw_ids"],[raw[2][0]])
+        key=next(iter(pool["recovered"]))
+        recovered=w.entities[key]
+        stable=decode_surface(encode_surface(pts,GRAPH_VOXEL_M))
+        self.assertEqual(set().union(*(decode_surface(o["values"][GRAPH_FIELD]) for o in recovered["attributes"])),stable)
+        self.assertEqual(pool["raw_observations"][raw[0][0]],original[raw[0][0]]["attributes"][0])
+        self.assertNotIn("raw_observations",compact_spatial_audit(report)["small_core_pool"])
+        self.assertIn("raw_observations",report["small_core_pool"])
+        single={raw[0][0]:original[raw[0][0]]}
+        rejected=consolidate_mask_graph(single,w.object_policy)
+        self.assertFalse(single)
+        self.assertEqual(rejected["small_core_pool"]["unresolved_raw_ids"],[raw[0][0]])
 
     def test_full_view_keyframes_and_invalid_settings(self):
         mapping = read_json(Path("configs/main.json"))["mapping"]

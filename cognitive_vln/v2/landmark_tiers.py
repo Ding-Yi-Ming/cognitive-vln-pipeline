@@ -61,25 +61,48 @@ CORE_LANDMARK_FAMILIES = (
 
 CORE_OBJECTS = tuple(prompt for _, labels in CORE_LANDMARK_FAMILIES for prompt in labels)
 
-# Review priority is distinct from prompt membership and semantic identity.
-# Only explicit, substantial subtypes inherit it; broad retrieval relations
-# (e.g. exercise machine -> treadmill, rug -> mat) are not identity.
-CORE_REVIEW_SUBTYPES = frozenset({
-    "painting", "side table", "dresser", "potted plant", "nightstand",
-    "recliner", "rocking chair", "vanity", "wardrobe", "office chair",
-    "table lamp", "wall lamp", "bunk bed", "wall clock",
+# Importance is a semantic policy, not a detector prompt or identity rule.
+# These independent types inherit navigation value without changing their labels.
+# Keep parts and incidental small siblings (e.g. picture frame, alarm clock) out.
+CORE_SUBTYPE_PARENT = {
+    "painting":"picture", "poster":"picture", "side table":"table",
+    "nightstand":"table", "dresser":"cabinet", "wardrobe":"cabinet",
+    "vanity":"cabinet", "potted plant":"plant", "recliner":"chair",
+    "rocking chair":"chair", "office chair":"chair", "table lamp":"lamp",
+    "wall lamp":"lamp", "light fixture":"lamp", "bunk bed":"bed",
+    "crib":"bed", "wall clock":"clock", "bath mat":"mat",
+    "doormat":"mat", "shower curtain":"curtain", "ottoman":"stool",
+    "step stool":"stool",
+}
+CORE_REVIEW_SUBTYPES = frozenset(CORE_SUBTYPE_PARENT)
+# Semantic labels outside the official prompt profile:
+# rug is the family's general label, floor/ceiling lamps and dining chair
+# are independent landmark subtypes. TV stands need their own visual evidence
+# and do not become core merely by being associated with a television.
+CORE_SEMANTIC_EXTRA = frozenset({"rug", "floor lamp", "ceiling light", "dining chair"})
+MANDATORY_GPT_CATEGORIES = frozenset({
+    "curtain", "shower curtain", "mirror", "blind", "window blind",
+    "cabinet", "dresser", "wardrobe", "tv stand",
+    "table", "coffee table", "dining table", "side table", "nightstand",
+    "glass table", "glass cabinet", "glass door", "glass panel", "glass partition",
 })
 
 
 def is_core_review_category(category):
-    """Prioritize explicit core labels and selected independent fine labels."""
+    """Single importance policy for semantic tiers, review and coarse nodes."""
     if not category:
         return False
-    # Local import avoids a vocabulary/tiers import cycle at module startup.
-    from .object_vocabulary import known_object_category
-    name = known_object_category(category, strip_modifiers=False)
-    return name in CORE_OBJECTS or name in CORE_REVIEW_SUBTYPES
+    from .object_vocabulary import known_object_category, normalize_label
+    name = known_object_category(category) or normalize_label(category)
+    return name in CORE_OBJECTS or name in CORE_REVIEW_SUBTYPES or name in CORE_SEMANTIC_EXTRA
 
+
+def mandatory_gpt_category(category):
+    """Risk list overrides even unanimous Qwen/multi-view agreement."""
+    from .object_vocabulary import known_object_category, normalize_label
+    name = normalize_label(category)
+    canonical = known_object_category(category) or name
+    return name in MANDATORY_GPT_CATEGORIES or canonical in MANDATORY_GPT_CATEGORIES
 
 # Definite false categories in the 7dd6c66/a5e1d01 manual SAM audits, plus
 # mirror (same physical fixture fragmented across observations). These are
@@ -143,6 +166,12 @@ def local_visual_confirmation(obj):
 
 def core_risk_needs_visual_review(obj, *, sam31=False):
     """Fail closed for risky SAM landmarks, including maps without a review run."""
+    # Enforce the new mandatory rule on newly annotated maps. Do not
+    # retroactively downgrade previously exported confirmed maps merely because
+    # a newer binary reads them; rerunning annotation performs the new review.
+    ann=obj.get("vlm_annotation") or {}
+    if (sam31 or str(obj.get("source","")).startswith("sam31")) and ann.get("mandatory_gpt_required"):
+        return not gpt_visual_confirmation(obj)
     return ((sam31 or str(obj.get("source","")).startswith("sam31"))
             and (obj.get("category") in SAM_CORE_RISK_OBJECTS or
                  (is_core_review_category(obj.get("category")) and

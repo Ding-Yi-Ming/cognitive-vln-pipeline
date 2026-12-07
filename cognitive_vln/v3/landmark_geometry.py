@@ -12,7 +12,7 @@ from ..v2.landmark_tiers import is_core_review_category
 from ..v2.object_vocabulary import known_object_category, object_category_relation
 from .navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
 
-PROTOCOL = "core_landmark_measured_geometry_v5_chandelier_fountain_cross_label_95"
+PROTOCOL = "core_landmark_measured_geometry_v6_semantic_subtypes_95"
 NESTED_REVIEW_FRACTION = .95
 NESTED_CROSS_LABEL_AUTO_FRACTION = .95
 MIN_SHARED_CELLS = 12
@@ -64,7 +64,8 @@ _BULKY_MIN = {
     "dresser": (.25, .04, .20), "wardrobe": (.30, .04, .40),
     "recliner": (.30, .12, .18), "rocking chair": (.20, .10, .18),
     "office chair": (.20, .10, .18), "vanity": (.25, .06, .12),
-    "bunk bed": (.65, .30, .12),
+    "bunk bed": (.65, .30, .12), "crib": (.35, .25, .15),
+    "dining chair": (.20, .10, .18), "ottoman": (.20, .12, .10), "step stool": (.15, .10, .10),
     # Broad safeguards against tiny fragments, not full-object dimensions.
     "chandelier": (.20, .08, .10), "fountain": (.20, .08, .08),
 }
@@ -74,14 +75,15 @@ _VERTICAL_MIN = {
     "shelf": (.15, .025), "bookshelf": (.20, .10), "sign": (.06, .06),
     # Wall-mounted/flat objects need no horizontal depth minimum.
     "clock": (.06, .06), "wall clock": (.06, .06), "painting": (.10, .10),
+    "poster": (.10, .10), "shower curtain": (.15, .30),
     "fire extinguisher": (.04, .12),
 }
-_FLOOR_COVERINGS = frozenset({"runner carpet", "mat", "rug"})
+_FLOOR_COVERINGS = frozenset({"runner carpet", "mat", "rug", "bath mat", "doormat"})
 # Legitimate dimensions and shape vary too widely for a useful lower bound.
 # These still receive the normal core review and containment checks.
 _VARIABLE_SHAPES = frozenset({
     "plant", "potted plant", "vase", "flower", "sculpture", "lamp",
-    "table lamp", "wall lamp",
+    "table lamp", "wall lamp", "floor lamp", "ceiling light", "light fixture",
 })
 
 

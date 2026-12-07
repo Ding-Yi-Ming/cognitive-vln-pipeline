@@ -144,6 +144,10 @@ def merge_identity_observations(reference, donor, donor_id, plan):
 
 def repaired_rows(frozen,audit):
     rows=dict(frozen["instances"])
+    for child,parent in audit.get("mixed_recovery_parents",{}).items():
+        if parent not in frozen["instances"] or child in frozen["instances"]:
+            raise ValueError("invalid mixed recovery child lineage")
+        rows[child]=frozen["instances"][parent]
     for eid,plan in audit.get("observation_repairs",{}).items():
         if "retained_surfaces" in plan:
             from .mixed_instance_recovery import apply

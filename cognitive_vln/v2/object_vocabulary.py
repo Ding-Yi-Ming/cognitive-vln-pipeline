@@ -95,7 +95,7 @@ if not CORE_REVIEW_SUBTYPES <= set(BASE_OBJECTS) or CORE_REVIEW_SUBTYPES & set(C
     raise ValueError("review subtypes must be distinct members of the full vocabulary")
 DETAIL_OBJECTS = tuple(c for c in BASE_OBJECTS if c not in CORE_OBJECTS)
 VOCABULARY_TIERS = {"full": BASE_OBJECTS, "core": CORE_OBJECTS, "detail": DETAIL_OBJECTS}
-VOCABULARY_REVISION = "strict_official_reference_objects_v5"
+VOCABULARY_REVISION = "strict_official_reference_objects_v6_semantic_importance"
 
 # Structure, surfaces and region names are not independent navigation items.
 # Match the head noun, not a substring: wall clock, floor lamp and kitchen
@@ -205,7 +205,7 @@ ALIAS_GROUPS = {
         "chest of drawers", "china cabinet", "closet cabinet", "credenza", "cupboard",
         "curio cabinet", "display cabinet", "drawer", "drawer cabinet", "drawers", "dresser",
         "file cabinet", "filing cabinet", "kitchen cabinet", "media cabinet", "sideboard",
-        "storage chest", "tv stand", "wall cabinet", "wardrobe", "wardrobe closet",
+        "storage chest", "wall cabinet", "wardrobe", "wardrobe closet",
     ),
     "camera": (
         "security camera",
@@ -603,6 +603,12 @@ for _category in BASE_OBJECTS:
         KNOWN_OBJECTS[_form] = _category
 # Preserve the legacy lookup and spelling while recognizing the irregular plural.
 KNOWN_OBJECTS["bookshelves"] = "bookshelf"
+# Ambiguous TV furniture/attached support is not a synonym of cabinet.
+# Preserve the specific semantic label; no extra official detector prompt.
+for _alias, _category in {"tv stand": "tv stand", "television stand": "tv stand",
+                          "lighting fixture": "light fixture", "window blind": "blind"}.items():
+    for _form in _label_forms(_alias):
+        KNOWN_OBJECTS[_form] = _category
 ALIASES = {form: category for form, category in KNOWN_OBJECTS.items() if form not in BASE_OBJECTS}
 
 # Only genuinely useful broad retrieval relationships, never class equivalences.

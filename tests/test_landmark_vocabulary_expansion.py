@@ -56,10 +56,27 @@ class LandmarkVocabularyExpansion(unittest.TestCase):
             row["vlm_annotation"] = {"requires_external_review": True}
             self.assertTrue(core_risk_needs_visual_review(row, sam31=True))
         for label in ("pillow", "cushion", "alarm clock", "flowerpot", "exercise machine",
-                      "light fixture", "box", "rug", "locker", "clothes dryer"):
+                      "box", "locker", "clothes dryer"):
             self.assertFalse(is_core_review_category(label), label)
+        for label in ("rug","floor lamp","ceiling light","dining chair"):
+            self.assertTrue(is_core_review_category(label),label)
+        self.assertEqual(object_category("tv stand"),"tv stand")
+        self.assertFalse(is_core_review_category("tv stand"))
         self.assertEqual(object_category_relation("painting", "picture"), "family_hint")
         self.assertEqual(object_category_relation("side table", "table"), "family_hint")
+
+
+    def test_decision_graph_preserves_painting_role_but_not_attachment(self):
+        from cognitive_vln.v2.semantic import decision_graph
+        for label,expected in (("picture","global_landmark"),("painting","global_landmark"),
+                               ("dining chair","global_landmark"),("pillow","local_object"),
+                               ("picture frame","local_object")):
+            nodes={"g":{"roles":[],"adjacent":[],"position":[0,0,0],"regions":["room"],"floor":0}}
+            objects={"s":{"category":label,"status":"confirmed","position":[0,0,0],
+                          "targets":[{"node":"g","approach_quality":"near"}]}}
+            graph=decision_graph(nodes,{},objects,region_anchors={},core_landmarks=True)
+            self.assertEqual(objects["s"]["navigation_role"],expected,label)
+            self.assertEqual(graph["object_nodes"],["g"] if expected=="global_landmark" else [])
 
 
 if __name__ == "__main__":

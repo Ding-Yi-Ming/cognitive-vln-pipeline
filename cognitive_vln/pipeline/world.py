@@ -362,7 +362,7 @@ class World:
 
     def sam31_range_report(self):
         """Counts describe detections, not unique physical instances."""
-        return {"protocol": "sam31_mask_area_quality_v4",
+        return {"protocol": "sam31_mask_area_quality_v5_core_candidate_pool",
                 "max_range_m": None, "distance_limit_applied": False,
                 "min_mask_area_fraction": self.object_policy["min_mask_area_fraction"],
                 "depth_quality": "local_surface_quality_v1",
@@ -389,6 +389,7 @@ class World:
                 **({"experiment_mask_id": item["experiment_mask_id"]} if "experiment_mask_id" in item else {}), **details})
 
         candidates = []
+        from ..v2.landmark_tiers import is_core_review_category
         for item in response["detections"]:
             polygon = item["polygon"]
             if len(polygon) < 3:
@@ -401,14 +402,24 @@ class World:
                 area_info = {"mask_rgb_pixels": area_pixels, "mask_rgb_area_fraction": fraction,
                              "rgb_width": rgb_size[0], "rgb_height": rgb_size[1]}
                 if fraction < self.object_policy["min_mask_area_fraction"]:
-                    reject(item, "mask_area_below_threshold", **area_info)
-                    continue
+                    # The landmark pipeline verifies new candidates later. Keep
+                    # only its core proposals for an independent metric pool.
+                    hint = item.get("proposal_hint") or item.get("discovery_category") or item["category"]
+                    if (not area_pixels or not item.get("landmark_proposal")
+                            or not is_core_review_category(hint)):
+                        reject(item, "mask_area_below_threshold", **area_info)
+                        continue
+                    area_info["core_small_mask"] = True
             candidates.append((item, area_info))
 
         # Mask-level containment is only a review trigger, not automatic rejection.
         mirrors, mirror_hints = [], []
         if admission:
-            for row, _ in candidates:
+            for row, candidate_area in candidates:
+                # A quarantined small proposal must not alter the reflection
+                # flags of baseline-sized observations.
+                if candidate_area.get("core_small_mask"):
+                    continue
                 if (row["category"].lower() != "mirror" and not (
                         row.get("proposal_source") == "text" and row.get("proposal_hint") == "mirror")) or len(row.get("polygon", [])) < 3:
                     continue
@@ -486,6 +497,8 @@ class World:
             report["accepted_categories"].append(cat)
             if admission:
                 self.sam31_range_counts["accepted"] += 1
+                if area_info.get("core_small_mask"):
+                    self.sam31_range_counts["deferred_small_core"] += 1
                 if item.get("from_detection_cap"):
                     self.sam31_range_counts["accepted_from_detection_cap"] += 1
         return report
