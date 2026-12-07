@@ -109,6 +109,37 @@ class QwenAccelerationTests(unittest.TestCase):
             self.assertEqual(result["text"], '["chair"]')
             self.assertIn("preprocess_seconds", result)
             self.assertIn("generation_seconds", result)
+            self.assertNotIn("logits_processor",model.generate.call_args.kwargs)
+            # Only the explicit structured review path changes generation.
+            schema={"type":"object"}
+            grammar_processor=object()
+            with patch.object(worker,"_json_logits_processor",return_value=grammar_processor) as compile_schema:
+                result=worker.infer({"images":["view.jpg"],"prompt":"check","max_new_tokens":128,"json_schema":schema})
+            compile_schema.assert_called_once_with(schema)
+            self.assertEqual(model.generate.call_args.kwargs["logits_processor"],[grammar_processor])
+            self.assertTrue(model.generate.call_args.kwargs["use_cache"])
+            self.assertEqual(result["structured_decoding"],"xgrammar_json_schema")
+            self.assertIn("grammar_prepare_seconds",result)
+
+    def test_json_processor_uses_actual_vocab_and_fresh_upstream_matcher(self):
+        from cognitive_vln.instance_label_worker import InstanceLabelWorker
+        worker=InstanceLabelWorker.__new__(InstanceLabelWorker)
+        worker._grammar_compiler=None
+        worker.processor=SimpleNamespace(tokenizer=object())
+        worker.model=SimpleNamespace(get_output_embeddings=lambda: SimpleNamespace(weight=SimpleNamespace(shape=(248320,512))),
+                                     generation_config=SimpleNamespace(eos_token_id=[3,4]))
+        xgr=MagicMock()
+        hf=MagicMock()
+        hf.LogitsProcessor.side_effect=lambda _: object()
+        schema={"type":"object"}
+        with patch.dict("sys.modules",{"xgrammar":xgr,"xgrammar.contrib.hf":hf}):
+            first=worker._json_logits_processor(schema)
+            second=worker._json_logits_processor(schema)
+        xgr.TokenizerInfo.from_huggingface.assert_called_once_with(worker.processor.tokenizer,vocab_size=248320,stop_token_ids=[3,4])
+        xgr.GrammarCompiler.assert_called_once()
+        self.assertEqual(xgr.GrammarCompiler.return_value.compile_json_schema.call_count,2)
+        xgr.GrammarCompiler.return_value.compile_json_schema.assert_called_with(schema,any_whitespace=False,separators=(",",":"),strict_mode=True)
+        self.assertIsNot(first,second)
 
     def test_unsupported_gpu_rejected_before_importing(self):
         self.torch.cuda.get_device_capability = lambda: (7, 5)

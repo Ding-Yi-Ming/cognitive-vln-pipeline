@@ -53,6 +53,27 @@ class InstanceLabelWorker:
                      "device": torch.cuda.get_device_name(), "mode": "instance-label"}
         if not self.meta["weights"]:
             raise ValueError("expected local safetensors weights")
+        self._grammar_compiler = None
+
+    def _json_logits_processor(self, schema):
+        # Use the upstream XGrammar Transformers integration, not a
+        # character-by-character Python decoder or a different model backend.
+        try:
+            import xgrammar as xgr
+            from xgrammar.contrib.hf import LogitsProcessor
+        except ImportError as error:
+            raise RuntimeError("Structured Qwen review requires xgrammar==0.2.9; "
+                               "run .model/bin/python -m pip install xgrammar==0.2.9") from error
+        if self._grammar_compiler is None:
+            info = xgr.TokenizerInfo.from_huggingface(
+                self.processor.tokenizer,
+                vocab_size=self.model.get_output_embeddings().weight.shape[0],
+                stop_token_ids=self.model.generation_config.eos_token_id)
+            self._grammar_compiler = xgr.GrammarCompiler(info, cache_limit_bytes=64*1024*1024)
+        compiled = self._grammar_compiler.compile_json_schema(
+            schema, any_whitespace=False, separators=(",",":"), strict_mode=True)
+        # A fresh matcher is mandatory for each independent generation.
+        return LogitsProcessor(compiled)
 
     def infer(self, request):
         torch = self.torch
@@ -66,6 +87,15 @@ class InstanceLabelWorker:
         thinking = request.get("enable_thinking", False)
         if type(thinking) is not bool:
             raise ValueError("enable_thinking must be boolean")
+        schema = request.get("json_schema")
+        generation_kwargs = {}
+        grammar_seconds = 0.
+        if schema is not None:
+            if thinking or not isinstance(schema,dict):
+                raise ValueError("JSON constrained generation needs a schema and non-thinking mode")
+            grammar_start = perf_counter()
+            generation_kwargs["logits_processor"] = [self._json_logits_processor(schema)]
+            grammar_seconds = perf_counter()-grammar_start
         inputs = self.processor.apply_chat_template(messages, tokenize=True, add_generation_prompt=True,
                     enable_thinking=thinking, return_dict=True, return_tensors="pt").to(self.model.device)
         if "pixel_values" not in inputs:
@@ -75,11 +105,13 @@ class InstanceLabelWorker:
         generation_start = perf_counter()
         with torch.inference_mode():
             result = self.model.generate(**inputs, do_sample=False, use_cache=True,
-                                         max_new_tokens=request["max_new_tokens"])
+                                         max_new_tokens=request["max_new_tokens"], **generation_kwargs)
         generated = result[0, n:].tolist()
         generation_seconds = perf_counter()-generation_start
         text = decode_final_answer(self.processor, generated, thinking)
         response = {"text": text, "input_tokens": int(n), "output_tokens": len(generated),
                     "preprocess_seconds": generation_start-start, "generation_seconds": generation_seconds,
                     "thinking_enabled": thinking, "reached_token_cap": len(generated) >= request["max_new_tokens"]}
+        if schema is not None:
+            response.update(structured_decoding="xgrammar_json_schema",grammar_prepare_seconds=grammar_seconds)
         return {**response, "seconds": perf_counter()-start}

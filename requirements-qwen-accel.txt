@@ -5,3 +5,4 @@ flash-attn==2.8.3
 flash-linear-attention==0.4.2
 fla-core==0.4.2
 causal-conv1d==1.5.3.post1
+xgrammar==0.2.9

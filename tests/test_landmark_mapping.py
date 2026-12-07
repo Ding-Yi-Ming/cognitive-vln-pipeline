@@ -12,7 +12,7 @@ from cognitive_vln.v3.evidence_trust import object_trust
 from cognitive_vln.v3.instance_labeler import apply_labels, freeze_instances, load_frozen, annotation_settings_sha256
 from cognitive_vln.v3.landmark_mapping import (
     AUDIT_PROMPT, VALIDATION_PROMPT, DISCOVERY_PROMPT, DISCOVERY_PROTOCOL, PHYSICAL_OBJECT_RULES, LANDMARK_PROTOCOL, attach_discovery, annotate_landmarks,
-    landmark_extent, prepare_discovery, prompts_for_view, validate_discovery, parse_discovery, decode_json, validation_image_refs, validate_visual_batch, proposed_label_evidence, gpt_review_reasons, compact_validation_context,
+    landmark_extent, prepare_discovery, prompts_for_view, validate_discovery, parse_discovery, decode_json, validation_image_refs, validate_visual_batch, validation_response_schema, VALIDATION_REASON_MAX_CHARS, proposed_label_evidence, gpt_review_reasons, compact_validation_context,
 )
 from cognitive_vln.v3.large_instance_review import validate_partition, _discovery_distinct
 from test_instance_labeler import row as raw_row
@@ -23,7 +23,7 @@ def row(eid, label="chair"):
     return r
 
 def checks(category=True, mask=True, instance=True, suspects=()):
-    return {"category_correct":category,"mask_correct":mask,"instance_consistent":instance,"suspect_refs":list(suspects)}
+    return {"reason":"Visible target and outlines inspected.","category_correct":category,"mask_correct":mask,"instance_consistent":instance,"suspect_refs":list(suspects)}
 
 
 def verdict(refs, category, issues=()):
@@ -50,7 +50,7 @@ class External:
         self.model=config["model"]; self.calls=0; self.cache_hits=0
     def json_request(self, prompt, context, images):
         self.calls+=1
-        assert all(not {"qwen_suspect_refs","review_reasons","local_checks","proposed_category"}&set(info)
+        assert all(not {"qwen_suspect_refs","review_reasons","local_checks","proposed_category","reason"}&set(info)
                    for info in context["entities"].values())
         return {"objects":{eid:verdict(info["allowed_refs"],"sofa" if eid=="a" else "chair",
                    ["mixed_instances"] if eid=="b" else []) for eid,info in context["entities"].items()}}
@@ -224,6 +224,11 @@ class LandmarkMappingTests(unittest.TestCase):
                     context=json.loads(request["prompt"][len(VALIDATION_PROMPT)+1:].split("\nReturn every")[0])
                     assert all(x["proposed_category"]=="television" for x in context.values())
                     self.calls.append(list(context))
+                    schema=request["json_schema"]
+                    self_ids=list(context)
+                    assert schema["required"]==self_ids
+                    assert schema["additionalProperties"] is False
+                    assert all(schema["properties"][eid]["required"][0]=="reason" for eid in self_ids)
                     payload={"a":checks(),"b":checks(category=False),
                              "c":{**checks(),"category":"curtain"} if len(self.calls)==1 else checks(mask=None)}
                     return {"text":json.dumps({"objects":{eid:payload[eid] for eid in context}})}
@@ -233,6 +238,7 @@ class LandmarkMappingTests(unittest.TestCase):
             self.assertFalse(audit["errors"])
             self.assertEqual(Worker.calls,[["a","b","c"],["c"]])
             self.assertEqual(audit["objects"]["a"]["category"],"television")
+            self.assertEqual(audit["primary_local_verdicts"]["a"]["reason"],checks()["reason"])
             self.assertIsNone(audit["objects"]["b"]["category"])
             self.assertIsNone(audit["objects"]["c"]["category"])
             self.assertIn("qwen_validation:category_correct:false",audit["gpt_required_reasons"]["b"])
@@ -315,6 +321,30 @@ class LandmarkMappingTests(unittest.TestCase):
         ok,errors=validate_visual_batch({"a":checks()},{"a":["a:front"]},{"a":"television"})
         self.assertEqual(ok["a"]["category"],"television")
         self.assertFalse(errors)
+
+    def test_reason_schema_exact_ids_checks_and_refs(self):
+        refs={"a":["f:front","g:right"],"b":["h:left"]}
+        schema=validation_response_schema(refs)
+        self.assertEqual(schema["required"],["a","b"])
+        self.assertFalse(schema["additionalProperties"])
+        for eid in refs:
+            row=schema["properties"][eid]
+            self.assertFalse(row["additionalProperties"])
+            self.assertEqual(row["required"],["reason","category_correct","mask_correct","instance_consistent","suspect_refs"])
+            self.assertEqual(row["properties"]["reason"]["maxLength"],VALIDATION_REASON_MAX_CHARS)
+            self.assertEqual(row["properties"]["mask_correct"]["type"],["boolean","null"])
+            self.assertEqual(row["properties"]["suspect_refs"]["items"]["enum"],refs[eid])
+        valid=checks(mask=False,suspects=["f:front"])
+        parsed,bad=validate_visual_batch({"a":valid},{"a":refs["a"]},{"a":"sofa"},require_reason=True)
+        self.assertFalse(bad)
+        self.assertEqual(parsed["a"]["reason"],valid["reason"])
+        self.assertIsNone(parsed["a"]["category"])
+        for reason in (None,""," ","x"*(VALIDATION_REASON_MAX_CHARS+1),"line one\nline two",True):
+            parsed,bad=validate_visual_batch({"a":{**valid,"reason":reason}},{"a":refs["a"]},{"a":"sofa"},require_reason=True)
+            self.assertFalse(parsed);self.assertIn("a",bad)
+        del valid["reason"]
+        self.assertFalse(validate_visual_batch({"a":valid},{"a":refs["a"]},{"a":"sofa"},require_reason=True)[0])
+        self.assertTrue(validate_visual_batch({"a":valid},{"a":refs["a"]},{"a":"sofa"})[0])
 
     def test_json_format_recovery_is_not_semantic_repair(self):
         self.assertEqual(decode_json('\ufeff ```JSON\n{"x":true}}\n```'), {"x":True})

@@ -94,7 +94,8 @@ A suspected missing landmark must not be returned as an invented ID.
 identity_conflicts contains read-only reference candidates with indexed images.
 Compare physical identities; do not cite or modify reference-only views."""
 
-VALIDATION_PROTOCOL = "fixed_category_visual_validation_v1"
+VALIDATION_PROTOCOL = "fixed_category_visual_validation_v2_reason_schema"
+VALIDATION_REASON_MAX_CHARS = 96
 VALIDATION_INPUT_PROTOCOL = "compact_per_instance_visual_extent_v4_projected_context"
 GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v2_no_single_view_gate"
 VALIDATION_PROMPT = """Validate each candidate ID separately, not the whole photograph.
@@ -124,8 +125,11 @@ A vent or chandelier is not a fan. Do not infer a hidden category from room type
 Use true only if supported, false for any definite failure, null if unclear.
 For wrong or unclear specific outlines, list their exact view_ref in suspect_refs for that ID.
 Never mark an ID correct merely because its category appears elsewhere in the image.
-Do not rename, merge, invent geometry/refs, or give reasoning. Return one compact JSON object keyed directly by the actual input IDs:
-{"ID":{"category_correct":true,"mask_correct":true,"instance_consistent":true,"suspect_refs":[]}}
+For each ID first give reason: one short concrete English visual observation (at most 96 characters).
+Prioritize the evidence for any false or uncertain check; otherwise cite recognizable identity and consistent outlines.
+Do not repeat the questions or explain outside the JSON. Do not rename, merge or invent geometry/refs.
+Return one compact JSON object keyed directly by the actual input IDs:
+{"ID":{"reason":"Seat and back match; outlines cover the same sofa.","category_correct":true,"mask_correct":true,"instance_consistent":true,"suspect_refs":[]}}
 Replace ID with the real input key. No outer wrapper, Markdown or prose. Copy exact view_ref strings (not image numbers); use [] if none. Include every requested ID once.
 """
 
@@ -263,8 +267,10 @@ def cached_call(worker, request, cache, stats):
     except (OSError, ValueError, TypeError, KeyError):
         pass
     response = worker.call(request)
-    for field in ("input_tokens","output_tokens","seconds","preprocess_seconds","generation_seconds"):
+    for field in ("input_tokens","output_tokens","seconds","preprocess_seconds","generation_seconds","grammar_prepare_seconds"):
         stats[field] += response.get(field,0)
+    if response.get("structured_decoding") == "xgrammar_json_schema":
+        stats["structured_decoding_calls"] += 1
     stats["calls"] += 1
     write_json(path,{"key":key,"sha256":digest(response),"response":response})
     return response
@@ -541,16 +547,44 @@ def proposed_label_evidence(row, refs=None):
             "observed_refs":len(by_ref), "independent_positions":len(positions), "camera_span_m":span}
 
 
-def validate_visual_batch(value, presented, proposed, *, image_refs=None):
-    """Only boolean/null checks are accepted; Qwen cannot output a category."""
+def validation_response_schema(presented):
+    """Exact per-batch IDs/refs, one bounded visual reason, three independent checks."""
+    properties = {}
+    for eid, refs in presented.items():
+        allowed = list(dict.fromkeys(refs))
+        fields = {
+            "reason": {"type":"string","minLength":1,"maxLength":VALIDATION_REASON_MAX_CHARS},
+            **{key: {"type":["boolean","null"]} for key in
+               ("category_correct","mask_correct","instance_consistent")},
+            "suspect_refs": {"type":"array","items":{"type":"string",**({"enum":allowed} if allowed else {})},
+                             "maxItems":len(allowed)},
+        }
+        properties[eid] = {"type":"object","properties":fields,"required":list(fields),
+                           "additionalProperties":False}
+    return {"type":"object","properties":properties,"required":list(properties),
+            "additionalProperties":False}
+
+
+def validate_visual_batch(value, presented, proposed, *, image_refs=None, require_reason=False):
+    """Only boolean/null checks and a bounded observation; Qwen cannot rename.
+    Historical responses without reasons remain readable for explicit replay;
+    the live review path requires one for each instance.
+    """
     value = {"objects": normalize_id_map(value, "objects", presented)}
     records, errors = {}, {}
     keys = {"category_correct", "mask_correct", "instance_consistent"}
     for eid, refs in presented.items():
         try:
             row=value["objects"][eid]
-            if not isinstance(row,dict) or not keys<=set(row)<=keys|{"suspect_refs"}:
+            allowed_fields=keys|{"suspect_refs","reason"}
+            required_fields=allowed_fields if require_reason else keys
+            if not isinstance(row,dict) or not required_fields<=set(row)<=allowed_fields:
                 raise ValueError("invalid validation fields; category replacement forbidden")
+            reason = row.get("reason")
+            if (require_reason or "reason" in row) and (
+                    not isinstance(reason,str) or not reason.strip() or
+                    len(reason) > VALIDATION_REASON_MAX_CHARS or "\n" in reason or "\r" in reason):
+                raise ValueError("expected one short nonempty visual reason")
             if any(row[k] is not None and type(row[k]) is not bool for k in keys):
                 raise ValueError("checks must be boolean or null")
             raw_suspects=row.get("suspect_refs",[])
@@ -585,6 +619,8 @@ def validate_visual_batch(value, presented, proposed, *, image_refs=None):
                 "alternative_categories":[],"evidence_refs":[r for r in refs if r not in suspects],
                 "evidence_ref_source":"provided_views","visual_cues":{},"issues":sorted(set(issues)),
                 "suspect_refs":sorted(set(suspects))}
+            if reason is not None:
+                records[eid]["reason"] = reason.strip()
         except (ValueError,TypeError,KeyError) as error:
             errors[eid]=str(error)
     if set(value["objects"])-set(presented):
@@ -654,19 +690,27 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
     for i in range(0,len(pending),batch_size):
         batch=pending[i:i+batch_size]
         remaining=list(batch)
+        truncated=False
         for attempt in range(2):
             refs,images,context=_batch_evidence(frozen,path,remaining,cfg["review_views"],survey=True)
             local_context=compact_validation_context(context,proposals)
-            # No re-naming, no verbose cues. Leave room for suspect refs.
-            cap=min(cfg["landmark_audit_max_new_tokens"],48+48*len(remaining)+12*sum(len(r) for r in refs.values()))
+            # A bounded reason per ID adds a small actual output, but reserve
+            # sufficient worst-case space so the JSON cannot be cut merely
+            # for including a reason. The grammar limits the actual generation.
+            budget=48+(48+VALIDATION_REASON_MAX_CHARS)*len(remaining)+12*sum(len(r) for r in refs.values())
+            cap=min(cfg["landmark_audit_max_new_tokens"],budget*(2 if truncated else 1))
             request={"images":images,"prompt":VALIDATION_PROMPT+"\n"+json.dumps(local_context,separators=(",",":"))+
                      ("\nReturn every requested ID with valid evidence." if attempt else ""),
-                     "enable_thinking":False,"max_new_tokens":cap}
+                     "enable_thinking":False,"max_new_tokens":cap,
+                     "json_schema":validation_response_schema(refs)}
             try:
                 response=cached_call(worker,request,cache,stats)
+                truncated=bool(response.get("reached_token_cap"))
+                if truncated:
+                    stats["validation_token_cap"] += 1
                 valid,bad=validate_visual_batch(decode_json(response["text"]),refs,
                     {eid:proposals[eid]["proposed_category"] for eid in remaining},
-                    image_refs=validation_image_refs(local_context))
+                    image_refs=validation_image_refs(local_context),require_reason=True)
                 for eid,v in valid.items():
                     v["judged_refs"]=list(refs[eid])
                     v["evidence_refs"]=[ref for ref in context[eid]["primary_refs"] if ref not in v["suspect_refs"]]
@@ -901,10 +945,12 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                  unresolved=sorted(eid for eid in ids if eid not in suppressed and
                                    (result.get(eid,{}).get("status")!="confirmed" or
                                     result.get(eid,{}).get("requires_external_review"))),
-                 seconds=perf_counter()-started,**{k:stats[k] for k in ("calls","cache_hits","input_tokens","output_tokens","preprocess_seconds","generation_seconds")})
+                 seconds=perf_counter()-started,**{k:stats[k] for k in ("calls","cache_hits","input_tokens","output_tokens","preprocess_seconds","generation_seconds",
+                     "grammar_prepare_seconds","structured_decoding_calls","validation_token_cap")})
     write_json(output/"annotation_audit.json",audit)
     write_json(output/"pending_landmarks.json",{"protocol":LANDMARK_PROTOCOL,
         "instances":{eid:rows[eid] for eid in audit["unresolved"]},
         "verdicts":{eid:result.get(eid) for eid in audit["unresolved"]}})
-    record_details("landmark_audit",{k:audit[k] for k in ("counts","gpt_status","calls","cache_hits","input_tokens","output_tokens","preprocess_seconds","generation_seconds","seconds")})
+    record_details("landmark_audit",{k:audit[k] for k in ("counts","gpt_status","calls","cache_hits","input_tokens","output_tokens","preprocess_seconds","generation_seconds",
+                     "grammar_prepare_seconds","structured_decoding_calls","validation_token_cap","seconds")})
     return audit

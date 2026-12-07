@@ -72,9 +72,23 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    discovery/SAM hints (one vote per view). **Qwen validates that fixed
    category, not a new name**: `category_correct`, `mask_correct`, and
    `instance_consistent` each return true, false, or null (uncertain).
+   Each record starts with one short concrete English visual reason (1–96
+   characters), followed by the same three checks and suspect refs. Reason is
+   retained in the internal audit and is not sent to the independent GPT review.
+   XGrammar 0.2.9 constrains the Transformers decode to the exact JSON schema,
+   including required IDs, booleans/null and the per-ID enum of visible mask
+   refs. This prevents prose before JSON, not semantic errors; a generation
+   cap can still truncate output, so retry unresolved IDs only. On existing
+   model environments install once with
+   `.model/bin/python -m pip install xgrammar==0.2.9` (fresh setup installs it
+   via requirements-qwen-accel). Check the real grammar with
+   `PYTHONPATH=.:tests .model/bin/python -m unittest test_qwen_structured_output`.
+   There is no unconstrained fallback on failure.
+   The original accelerated model, evidence images and KV cache are unchanged.
+   Log schema preparation time, structured calls and cap hits separately.
    Every candidate ID is validated independently, even when several masks
-   originate from the same RGB photo. Optional `suspect_refs` identify problematic
-   real observations for that specific candidate. See every marked outline;
+   originate from the same RGB photo. The `suspect_refs` array identifies
+   problematic real observations for that specific candidate and is empty if none. See every marked outline;
    one definite wrong observation makes the corresponding check false. Partial
    contours and occlusion are permitted when the coverage is correct for the
    visible portion. All three checks must be true for a positive local verdict.
@@ -122,8 +136,8 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    criteria, not distance cutoffs or calibrated confidence estimates.
    The configured model ID is `gpt-6.2-astra` (override
    `instance_labeling.landmark_gpt_model` for a deployed API checkpoint).
-   GPT receives the proposed label, Qwen checks, reasons, actual images and
-   high-resolution suspect/risky observations; it can correct semantic labels
+   GPT receives actual images and additional high-resolution risky
+   observations, not Qwen labels, checks, reasons or routing flags; it can correct semantic labels
    and request removal of verified bad observations with measured re-fusion.
    It cannot invent 3D coordinates. Retry only unresolved results. The separate
    targeted/group review still checks measured spatial conflict or duplicates;
