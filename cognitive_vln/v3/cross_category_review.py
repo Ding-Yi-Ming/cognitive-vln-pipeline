@@ -1,4 +1,4 @@
-"""Review same- and cross-category RGB-D surface conflicts without merging geometry.
+"""Review RGB-D surface conflicts and consolidate near-identical measured evidence.
 
 An overlap is only a candidate for visual comparison; separate touching objects
 can share measured surfaces. Preserve the frozen rows and the first verdicts.
@@ -46,7 +46,7 @@ def find_conflicts(frozen, proposals, pending, *, post_label=False):
     identity decision. Orient smaller -> larger (stable tie-break).
     After GPT labeling, include asymmetric containment even without a shared
     camera view: a newly named fragment must not become a second landmark.
-    This only proposes a pair; the final visual review decides identity.
+    This only proposes a pair; stricter measured identity rules run separately.
     """
     rows, cells, index = frozen["instances"], {}, defaultdict(list)
     for eid in sorted(pending):
@@ -109,7 +109,7 @@ def validate_pair_verdicts(value, expected):
     return valid,errors
 
 
-def pair_request(frozen,path,pairs,cfg,proposals, *, final_rows=None):
+def pair_request(frozen,path,pairs,cfg,proposals):
     """Target gets its usual complete view evidence, plus an exact paired view.
 
     Reference evidence is read-only. Preserve explicit per-mask image indices,
@@ -137,11 +137,6 @@ def pair_request(frozen,path,pairs,cfg,proposals, *, final_rows=None):
             info["image_layout"].extend(extra_info["image_layout"])
             info["allowed_refs"]=list(dict.fromkeys([*info["allowed_refs"],shared]))
         preferred=[shared] if shared else []
-        if final_rows is not None:
-            # Prefer a surviving, real outlined reference view after repair.
-            retained=set(final_rows[reference]["views"])
-            preferred=[r for r in [*preferred,*frozen["evidence"][reference]["views"]]
-                       if r in retained and r in frozen["evidence"][reference].get("view_images",{})]
         _,paths,ctx=_batch_evidence(frozen,path,[reference],1,preferred_refs={reference:preferred})
         reference_info=ctx[reference];add(reference_info,paths)
         # Suppression requires every frozen target observation to have a
@@ -160,27 +155,12 @@ def pair_request(frozen,path,pairs,cfg,proposals, *, final_rows=None):
         paired=bool(shared and shared in reference_info["primary_refs"] and
                     any(x.get("ref")==shared and x["role"]=="outlined_crop" for x in info["image_layout"]))
         coverage[pid]={"complete_target_evidence":complete,"paired_high_resolution":paired}
-        if final_rows is not None:
-            from .landmark_mapping import landmark_extent
-            # The evidence indices still refer to immutable frozen observations.
-            # Removed outlines are shown only as excluded evidence, never as
-            # geometric support for the post-repair identity decision.
-            for eid,side in ((target,info),(reference,reference_info)):
-                side["position"]=final_rows[eid]["position"]
-                side["extent"]=landmark_extent(final_rows[eid])
-            coverage[pid]["reference_outline"]=any(
-                x.get("role")=="outlined_crop" and x.get("ref") in final_rows[reference]["views"]
-                for x in reference_info["image_layout"])
         compact=compact_validation_context({target:info,reference:reference_info},proposals)
         payload[pid]={"target_id":target,"reference_id":reference,
                       "target":compact[target],"reference":compact[reference],
                       "target_surface_fraction":pair["target_surface_fraction"],
                       "reference_surface_fraction":pair["reference_surface_fraction"],
                       "shared_view_ref":shared if paired else None}
-        if final_rows is not None:
-            for key,eid in (("target",target),("reference",reference)):
-                payload[pid][key+"_removed_refs"]=sorted(
-                    set(frozen["instances"][eid]["views"])-set(final_rows[eid]["views"]))
     return images,payload,coverage
 
 
@@ -270,19 +250,120 @@ def apply_pair_verdicts(local,review):
     return effective,suppressed
 
 
-FINAL_IDENTITY_PROTOCOL = "post_gpt_measured_identity_review_v1"
-FINAL_IDENTITY_PROMPT = PROMPT + """
-This is the final identity gate after independent category review and any
-mask repairs. Compare the two physical identities, not just their names.
-A smaller outline of an already mapped screen or furniture item is the SAME
-object, even when observed from different cameras and when its original label
-differed. Same-object fragments must not be published as additional landmarks.
-Conversely nearby or back-to-back screens and adjacent chairs may be distinct;
-overlap or center proximity alone never proves identity. Disregard any
-target_removed_refs or reference_removed_refs when deciding identity.
-If the evidence cannot establish whether they are distinct, use uncertain.
-The program alone will suppress duplicate IDs; do not change measured geometry.
-"""
+GEOMETRY_IDENTITY_PROTOCOL = "measured_identity_merge_v2"
+AUTO_DUPLICATE_CONTAINMENT = .995
+AUTO_DUPLICATE_REFERENCE_FRACTION = .25
+
+
+def surface_contained(pair):
+    """Require both near-total fragment containment and substantial carrier support.
+
+    Use integer counts rather than the rounded display fractions. Center
+    distance, bounding-box intersection and semantic similarity are not proof.
+    """
+    n = pair["shared_voxels"]
+    return (n >= 12 and n >= AUTO_DUPLICATE_CONTAINMENT * pair["target_voxels"]
+            and n >= AUTO_DUPLICATE_REFERENCE_FRACTION * pair["reference_voxels"])
+
+
+def distinct_endpoints(review, *, verified=False):
+    endpoints = set()
+    for pid,p in review["pairs"].items():
+        v = review["verdicts"].get(pid,{})
+        c = review["coverage"].get(pid,{})
+        if v.get("relation") != "distinct":
+            continue
+        # Any explicit distinct verdict vetoes an auto-merge. Only a fully
+        # supported verdict can also waive the unresolved identity gate.
+        if verified and not (c.get("complete_target_evidence") and c.get("paired_high_resolution")
+                             and v.get("target_category_correct") is True
+                             and v.get("reference_category_correct") is True):
+            continue
+        endpoints.add(frozenset((p["target"],p["reference"])))
+    return endpoints
+
+
+def geometry_identity_merges(rows, result, pairs, trusted, distinct, *,
+                             primary=None, protected=()):
+    """Resolve unambiguous, near-contained duplicates without another VLM call.
+
+    Pre-GPT: the carrier must have passed local review and all routing gates.
+    A fragment with a failed or uncertain category is eligible only when
+    Qwen confirmed instance consistency; an affirmed different category is a veto. Post-GPT: both final
+    categories must agree. Never merge distinct, reflected, pending, or
+    multiply-parented identities. Failed masks are not inherited.
+    """
+    from .observation_repair import observation_key
+    effective = {eid:dict(v) for eid,v in result.items()}
+    merges = {}
+    candidates = defaultdict(list)
+    strong_parents = defaultdict(set)
+    def safe(eid):
+        return (not rows[eid].get("experimental_geometry_pending") and
+                not any(o["values"].get("possible_reflection") or
+                        o["values"].get("possible_reflection_hint")
+                        for o in rows[eid]["attributes"]))
+    def active(eid):
+        v = effective.get(eid,{})
+        return v.get("status") == "confirmed" and not v.get("requires_external_review")
+    for pid,p in pairs.items():
+        target,ref = p["target"],p["reference"]
+        if (not safe(target) or not safe(ref) or not surface_contained(p) or
+                frozenset((target,ref)) in distinct):
+            continue
+        if effective.get(ref,{}).get("status") != "rejected":
+            strong_parents[target].add(ref)
+        if target in protected or ref not in trusted or not active(ref):
+            continue
+        v = effective.get(target,{})
+        if v.get("status") == "rejected":
+            continue
+        original = primary.get(target,{}) if primary is not None else v
+        checks = original.get("checks",{})
+        same = (original.get("category") and
+                object_category_relation(original["category"],effective[ref]["category"]) == "exact")
+        failed_category = (primary is not None and "category_correct" in checks
+                           and checks["category_correct"] is not True
+                           and checks.get("instance_consistent") is True)
+        if not ((same and original.get("status") == "confirmed" and
+                 (primary is not None or active(target))) or failed_category):
+            continue
+        candidates[target].append((pid,p))
+    # Resolve larger fragments first; don't suppress into an inactive carrier.
+    # Keep a carrier of a previous merge stable, even if it overlaps another.
+    for target,options in sorted(candidates.items(),key=lambda item:
+                                   (item[1][0][1]["target_voxels"],item[0]),reverse=True):
+        if (len(options) != 1 or len(strong_parents[target]) != 1 or
+                target in {m["reference"] for m in merges.values()}):
+            continue
+        pid,p = options[0]
+        ref = p["reference"]
+        if not active(ref):
+            continue
+        original = primary.get(target,{}) if primary is not None else effective[target]
+        checks = original.get("checks",{})
+        # Only independently supported retained masks can contribute evidence.
+        # A failed extent is redundant identity evidence, not usable geometry.
+        keys = []
+        if ((primary is None or (checks.get("mask_correct") is True and
+                                 checks.get("instance_consistent") is True))
+                and not original.get("suspect_refs")):
+            reference_cells = set().union(*(decode_surface(o["values"].get(GRAPH_FIELD) or "")
+                                          for o in rows[ref]["attributes"]))
+            for o in rows[target]["attributes"]:
+                cells = decode_surface(o["values"].get(GRAPH_FIELD) or "")
+                if cells and len(cells & reference_cells) >= AUTO_DUPLICATE_CONTAINMENT*len(cells):
+                    keys.append(observation_key(o))
+        merges[target] = {"reference":ref,"reference_category":effective[ref]["category"],
+                          "pair_id":pid,"shared_voxels":p["shared_voxels"],
+                          "target_surface_fraction":p["target_surface_fraction"],
+                          "reference_surface_fraction":p["reference_surface_fraction"],
+                          "observation_keys":keys}
+        effective[target].update(status="rejected",category=None,object_type="partial_object",
+                                 duplicate_of=ref,issues=[],suspect_refs=[],
+                                 requires_external_review=False,local_validation_passed=False,
+                                 review_stage="geometry")
+    return effective,merges
 
 
 def final_identity_candidates(frozen, result, repairs, external_ids):
@@ -295,92 +376,24 @@ def final_identity_candidates(frozen, result, repairs, external_ids):
             and not v.get("requires_external_review") and v.get("category")]
     proposals={eid:{"proposed_category":result[eid]["category"]} for eid in active}
     pairs=find_conflicts({**frozen,"instances":rows},proposals,active,post_label=True)
-    # Only pairs touched by newly GPT-confirmed objects need this second pass.
-    # Unrelated locally resolved pairs retain their existing decisions.
     pairs={pid:p for pid,p in pairs.items() if
            p["target"] in external_ids or p["reference"] in external_ids}
     return rows,proposals,pairs
 
 
-def review_final_identity(teacher, frozen, path, pairs, cfg, proposals, rows):
-    """Require explicit, per-pair GPT decisions, with bounded retry and audit."""
-    from ..pipeline.teacher import TeacherError
-    review={"protocol":FINAL_IDENTITY_PROTOCOL,"pairs":pairs,"verdicts":{},"coverage":{},"errors":{}}
-    verdicts,errors,coverage=(review[k] for k in ("verdicts","errors","coverage"))
-    for start in range(0,len(pairs),cfg["batch_size"]):
-        batch=list(pairs)[start:start+cfg["batch_size"]]
-        for attempt in range(2):
-            remaining={pid:pairs[pid] for pid in batch if pid not in verdicts}
-            if not remaining:
-                break
-            try:
-                images,context,seen=pair_request(frozen,path,remaining,cfg,proposals,final_rows=rows)
-                coverage.update(seen)
-                payload={"phase":"landmark_final_identity_review","pairs":context,"attempt":attempt}
-                value=teacher.json_request(FINAL_IDENTITY_PROMPT,payload,images)
-                valid,bad=validate_pair_verdicts(value,remaining)
-                verdicts.update(valid);errors.update(bad)
-                for pid in valid:
-                    errors.pop(pid,None)
-                if bad:
-                    teacher.reject_review(FINAL_IDENTITY_PROMPT,payload,images)
-                else:
-                    teacher.accept_review(FINAL_IDENTITY_PROMPT,payload,images,value)
-            except (TeacherError,OSError,ValueError,TypeError,KeyError) as error:
-                for pid in remaining:
-                    errors[pid]=str(error)
-    return review
-
-
-def apply_final_identity(result, review, external_ids):
-    """Prevent unresolved conflicts from activating new IDs.
-
-    Suppress a smaller duplicate only with explicit same-object visual proof,
-    matching final categories and high target surface containment. Missing or
-    ambiguous evidence holds the newly certified candidate, preserving the
-    already trusted reference. Never merge or fabricate measured observations.
-    """
-    effective={eid:dict(v) for eid,v in result.items()}
-    suppressed,held={},{}
-    def active(eid):
-        v=effective[eid]
-        return v["status"]=="confirmed" and not v.get("requires_external_review")
-    def hold(eid,pid):
-        effective[eid].update(status="uncertain",category=None,object_type="unclear",
-                              issues=sorted(set(effective[eid].get("issues",[]))|{"duplicate"}),
-                              requires_external_review=True,local_validation_passed=False)
+def hold_unresolved_identity(result, pairs, external_ids, distinct, protected=()):
+    """Do not activate an ambiguous new same-category identity or re-call GPT."""
+    held = {}
+    for pid,p in pairs.items():
+        target,ref = p["target"],p["reference"]
+        if (not p["same_category"] or frozenset((target,ref)) in distinct or
+                any(result[eid]["status"] != "confirmed" for eid in (target,ref))):
+            continue
+        eid = next((e for e in (target,ref) if e in external_ids and e not in protected),None)
+        if eid is None:
+            continue
+        result[eid].update(status="uncertain",category=None,object_type="unclear",
+                           issues=sorted(set(result[eid].get("issues",[]))|{"duplicate"}),
+                           requires_external_review=True,local_validation_passed=False)
         held.setdefault(eid,[]).append(pid)
-    duplicates=[]
-    # Block ambiguous new IDs first, so suppression never selects a held carrier.
-    for pid,p in review["pairs"].items():
-        target,reference=p["target"],p["reference"]
-        if not active(target) or not active(reference):
-            continue
-        v=review["verdicts"].get(pid,{})
-        c=review["coverage"].get(pid,{})
-        both_correct=v.get("target_category_correct") is True and v.get("reference_category_correct") is True
-        complete=bool(c.get("complete_target_evidence") and c.get("reference_outline"))
-        if v.get("relation")=="distinct" and both_correct and complete:
-            continue
-        if (v.get("relation")=="same_object" and both_correct and p["same_category"]
-                and p["target_surface_fraction"]>=.95 and complete):
-            duplicates.append((pid,p))
-            continue
-        # At least one endpoint was newly approved by GPT (candidate generation
-        # enforces this); never invalidate an existing Qwen-only carrier solely
-        # because a new candidate is uncertain.
-        eid=target if target in external_ids else reference
-        if eid in external_ids:
-            hold(eid,pid)
-    # Larger carriers first; a carrier already held or suppressed cannot be
-    # used to discard a second candidate. Keep the original raw evidence.
-    for pid,p in sorted(duplicates,key=lambda x:x[1]["target_voxels"],reverse=True):
-        target,reference=p["target"],p["reference"]
-        if not active(target) or not active(reference):
-            continue
-        effective[target].update(status="rejected",category=None,object_type="partial_object",
-                                 duplicate_of=reference,issues=[],suspect_refs=[],
-                                 requires_external_review=False,local_validation_passed=False,
-                                 review_stage="gpt")
-        suppressed[target]=reference
-    return effective,suppressed,held
+    return held

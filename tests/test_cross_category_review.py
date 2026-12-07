@@ -1,4 +1,4 @@
-"""Cross-category conflicts require visual evidence; never merge or edit masks."""
+"""Cross-category review and conservative measured duplicate consolidation."""
 import json
 import unittest
 from copy import deepcopy
@@ -218,10 +218,8 @@ class CrossCategoryTests(unittest.TestCase):
         self.assertEqual(set(result["verdicts"]),{"p1","p2"})
         self.assertFalse(result["errors"])
 
-    def test_failed_qwen_categories_keep_conflicts_and_gpt_relabels_cannot_publish_duplicate_tv(self):
+    def test_failed_qwen_categories_merge_real_tv_counts_before_gpt(self):
         """Replay the two real TV pair surface counts, with no shared camera."""
-        from cognitive_vln.v3.cross_category_review import FINAL_IDENTITY_PROMPT
-        from test_landmark_mapping import verdict
         poly=[[.1,.1],[.8,.1],[.8,.8],[.1,.8]]
         pts=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(50) for y in range(40)])
         # Log p00026: 518/518 vs 518/1900, p00039: 1162/1165 vs 1162/1893.
@@ -249,88 +247,124 @@ class CrossCategoryTests(unittest.TestCase):
                 def call(self,req):
                     assert req["prompt"].startswith(VALIDATION_PROMPT), "failed targets are not Qwen pair approvals"
                     ctx=json.loads(req["prompt"][len(VALIDATION_PROMPT)+1:])
-                    return {"text":json.dumps({eid:checks(category=eid not in fragments) for eid in ctx})}
+                    return {"text":json.dumps({eid:checks(category=eid not in fragments,
+                                                            mask=eid!="sofa_fragment") for eid in ctx})}
+            class Teacher:
+                def __init__(self,*a,**kw):
+                    raise AssertionError("contained duplicates must never enter the GPT queue")
+            audit=annotate_landmarks(path,root/"review",cfg,worker_factory=Local,teacher_factory=Teacher)
+            self.assertEqual(audit["cross_category_review"]["pairs"],{})
+            geometrical=audit["cross_category_review"]["geometric_candidates"]
+            self.assertEqual({(p["shared_voxels"],p["target_voxels"],p["reference_voxels"])
+                              for p in geometrical.values()},{(518,518,1900),(1162,1165,1893)})
+            self.assertEqual(audit["gpt_reviewed_count"],0)
+            self.assertEqual(audit["gpt_calls"],0)
+            self.assertEqual(audit["post_gpt_identity_review"]["gpt_calls"],0)
+            self.assertEqual(audit["pre_gpt_identity_review"]["suppressed_duplicates"],
+                             {"sofa_fragment":"tv_one","painting_fragment":"tv_two"})
+            frozen=load_frozen(path)
+            merged=apply_labels(frozen,audit)
+            self.assertEqual(set(merged),old)
+            self.assertEqual(len(merged["tv_one"]["attributes"]),1) # failed mask excluded
+            self.assertEqual(len(merged["tv_two"]["attributes"]),2) # trusted evidence inherited
+            self.assertEqual(merged["tv_two"]["geometry_identity_merges"],
+                             [{"source":"painting_fragment","added_observations":1}])
+            self.assertEqual(len(frozen["instances"]["tv_two"]["attributes"]),1)
+            self.assertEqual(audit["gpt_verdicts"],{})
+            for eid in fragments:
+                self.assertEqual(audit["objects"][eid]["status"],"rejected")
+                self.assertEqual(audit["objects"][eid]["review_stage"],"geometry")
+                self.assertNotIn(eid,audit["unresolved"])
+                self.assertNotIn(eid,audit["gpt_required_ids"])
+
+    def test_initial_gpt_label_correction_does_not_trigger_second_request(self):
+        from test_landmark_mapping import verdict
+        pts=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(24) for y in range(24)])
+        poly=[[.1,.1],[.8,.1],[.8,.8],[.1,.8]]
+        rows={"fragment":make("fragment","picture",pts[:400],poly,"new:front"),
+              "tv":make("tv","television",pts,poly,"old:front")}
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp);photo=root/"photo.jpg";Image.new("RGB",(128,128),"white").save(photo)
+            cfg={"instance_labeling":{"strategy":"landmark","require_gpt_core_review":False,
+                                     "landmark_gpt_review":True,"batch_size":4}}
+            path=freeze_instances(rows,lambda _:photo,root,cfg,identity={},metadata={})
+            class Local:
+                def __init__(self,*a,**kw):self.meta={}
+                def __enter__(self):return self
+                def __exit__(self,*a):pass
+                def call(self,req):
+                    assert req["prompt"].startswith(VALIDATION_PROMPT)
+                    ctx=json.loads(req["prompt"][len(VALIDATION_PROMPT)+1:])
+                    # Unknown identity consistency needs independent semantic review.
+                    return {"text":json.dumps({eid:checks(category=None if eid=="fragment" else True,
+                                                          instance=None if eid=="fragment" else True)
+                                               for eid in ctx})}
             class Teacher:
                 seen=[]
                 def __init__(self,*a,**kw):self.calls=0;self.cache_hits=0
                 def json_request(self,prompt,ctx,images):
                     self.calls+=1
                     self.seen.append(ctx["phase"])
-                    if ctx["phase"]=="landmark_final_review":
-                        assert set(ctx["entities"])==fragments
-                        out={}
-                        for eid,info in ctx["entities"].items():
-                            conflict=info["identity_conflicts"][0]
-                            assert conflict["reference_id"] == ("tv_one" if eid=="sofa_fragment" else "tv_two")
-                            assert conflict["surface_fractions"][0]>=.997
-                            assert conflict["reference_extent"]
-                            assert "reference_category" not in conflict
-                            assert all(1<=i["image"]<=len(images) for i in conflict["reference_image_layout"])
-                            out[eid]={**verdict([info["primary_refs"][0]],"television"),"remove_refs":{},
-                                      "object_type":"partial_object"}
-                        return {"objects":out}
-                    assert prompt==FINAL_IDENTITY_PROMPT
-                    assert ctx["phase"]=="landmark_final_identity_review"
-                    assert len(ctx["pairs"])==2
-                    for p in ctx["pairs"].values():
-                        assert p["target"]["proposed_category"]==p["reference"]["proposed_category"]=="television"
-                        assert p["shared_view_ref"] is None
-                    return {pid:{"relation":"same_object","target_category_correct":True,
-                                 "reference_category_correct":True,"evidence":"same marked screen"}
-                            for pid in ctx["pairs"]}
+                    assert self.seen==["landmark_final_review"]
+                    assert set(ctx["entities"])=={"fragment"}
+                    info=ctx["entities"]["fragment"]
+                    return {"objects":{"fragment":{**verdict(info["primary_refs"],"television"),
+                        "remove_refs":{},"object_type":"partial_object"}}}
                 def accept_review(self,*a):pass
                 def reject_review(self,*a):pass
             audit=annotate_landmarks(path,root/"review",cfg,worker_factory=Local,teacher_factory=Teacher)
-            self.assertEqual(audit["cross_category_review"]["pairs"],{})
-            geometrical=audit["cross_category_review"]["geometric_candidates"]
-            self.assertEqual({(p["shared_voxels"],p["target_voxels"],p["reference_voxels"])
-                              for p in geometrical.values()},{(518,518,1900),(1162,1165,1893)})
-            self.assertEqual(audit["gpt_reviewed_count"],2)
-            self.assertEqual(audit["gpt_calls"],2)
-            self.assertEqual(audit["post_gpt_identity_review"]["suppressed_duplicates"],
-                             {"sofa_fragment":"tv_one","painting_fragment":"tv_two"})
-            self.assertEqual(set(apply_labels(load_frozen(path),audit)),old)
-            self.assertEqual(audit["gpt_verdicts"]["sofa_fragment"]["status"],"confirmed")
-            for eid in fragments:
-                self.assertEqual(audit["objects"][eid]["status"],"rejected")
-                self.assertNotIn(eid,audit["unresolved"])
-            self.assertEqual(Teacher.seen,["landmark_final_review","landmark_final_identity_review"])
+            self.assertEqual(audit["gpt_required_ids"],["fragment"])
+            self.assertEqual(audit["gpt_calls"],1)
+            self.assertEqual(audit["gpt_reviewed_count"],1)
+            self.assertEqual(audit["pre_gpt_identity_merge_count"],0)
+            self.assertEqual(audit["post_gpt_identity_review"]["suppressed_duplicates"],{"fragment":"tv"})
+            self.assertEqual(audit["post_gpt_identity_review"]["gpt_calls"],0)
+            self.assertEqual(Teacher.seen,["landmark_final_review"])
+            self.assertEqual(set(apply_labels(load_frozen(path),audit)),{"tv"})
 
-    def test_final_identity_holds_missing_or_uncertain_and_keeps_distinct(self):
-        from cognitive_vln.v3.cross_category_review import apply_final_identity
+    def test_post_gpt_merges_only_strong_geometry_and_holds_ambiguity(self):
+        from cognitive_vln.v3.cross_category_review import geometry_identity_merges, hold_unresolved_identity
+        pts=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(24) for y in range(24)])
+        poly=[[.1,.1],[.8,.1],[.8,.8],[.1,.8]]
+        rows={"new":make("new","television",pts[:400],poly,"new:front"),
+              "old":make("old","television",pts,poly,"old:front")}
         result={k:{"status":"confirmed","category":"television","issues":[],"requires_external_review":False}
-                for k in ("new","old")}
-        pair={"target":"new","reference":"old","same_category":True,"target_voxels":518,
-              "target_surface_fraction":1.0}
-        coverage={"complete_target_evidence":True,"reference_outline":True,"paired_high_resolution":False}
-        base={"pairs":{"p":pair},"verdicts":{},"coverage":{"p":coverage}}
-        for relation in (None,"uncertain","distinct","same_object"):
-            v={"relation":relation,"target_category_correct":True,"reference_category_correct":True,"evidence":"visible"}
-            review={**base,"verdicts":{"p":v} if relation is not None else {}}
-            effective,suppressed,held=apply_final_identity(result,review,{"new"})
+                for k in rows}
+        pair={"target":"new","reference":"old","same_category":True,"target_voxels":400,
+              "reference_voxels":576,"shared_voxels":400,"target_surface_fraction":1.,
+              "reference_surface_fraction":400/576}
+        for n,distinct in ((400,set()),(380,set()),(400,{frozenset(rows)})):
+            pairs={"p":{**pair,"shared_voxels":n,"target_surface_fraction":n/400}}
+            effective,merges=geometry_identity_merges(rows,result,pairs,set(result),distinct)
+            held=hold_unresolved_identity(effective,pairs,{"new"},distinct)
             self.assertEqual(effective["old"]["status"],"confirmed")
-            if relation=="distinct":
-                self.assertEqual(effective["new"]["status"],"confirmed")
+            if distinct:
+                self.assertFalse(merges)
                 self.assertFalse(held)
-            elif relation=="same_object":
-                self.assertEqual(suppressed,{"new":"old"})
+                self.assertEqual(effective["new"]["status"],"confirmed")
+            elif n==400:
+                self.assertEqual(merges["new"]["reference"],"old")
                 self.assertEqual(effective["new"]["status"],"rejected")
+                self.assertFalse(held)
             else:
-                self.assertEqual(effective["new"]["status"],"uncertain")
-                self.assertTrue(effective["new"]["requires_external_review"])
+                self.assertFalse(merges)
                 self.assertEqual(held,{"new":["p"]})
+                self.assertEqual(effective["new"]["status"],"uncertain")
             self.assertEqual(result["new"]["status"],"confirmed")
-        # Insufficient pair evidence is not a positive distinct/same-object verdict.
-        review={**base,"coverage":{"p":{**coverage,"reference_outline":False}},"verdicts":{"p":v}}
-        effective,suppressed,held=apply_final_identity(result,review,{"new"})
-        self.assertFalse(suppressed)
-        self.assertTrue(held)
-        # When the previously accepted candidate is smaller, ambiguity must
-        # hold the new larger candidate, not discard the existing landmark.
-        reverse={**base,"pairs":{"p":{**pair,"target":"old","reference":"new"}}}
-        effective,_,held=apply_final_identity(result,reverse,{"new"})
-        self.assertEqual(effective["old"]["status"],"confirmed")
-        self.assertEqual(held,{"new":["p"]})
+        # A different confirmed category, a reflected mask, or multiple
+        # plausible carriers never qualifies for deterministic merging.
+        pairs={"p":pair}
+        effective,merges=geometry_identity_merges(rows,{**result,"new":{**result["new"],"category":"chair"}},pairs,set(result),set())
+        self.assertFalse(merges)
+        rows["new"]["attributes"][0]["values"]["possible_reflection_hint"]=True
+        _,merges=geometry_identity_merges(rows,result,pairs,set(result),set())
+        self.assertFalse(merges)
+        rows["new"]["attributes"][0]["values"].pop("possible_reflection_hint")
+        rows["another"]=deepcopy(rows["old"])
+        result["another"]=deepcopy(result["old"])
+        pairs["q"]={**pair,"reference":"another"}
+        _,merges=geometry_identity_merges(rows,result,pairs,set(result),set())
+        self.assertFalse(merges)
 
     def test_final_identity_rechecks_asymmetric_same_label_even_if_initial_pair_absent(self):
         from cognitive_vln.v3.cross_category_review import final_identity_candidates

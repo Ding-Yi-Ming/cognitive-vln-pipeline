@@ -103,10 +103,52 @@ def trim_observations(row, removed):
     return out
 
 
+def merge_identity_observations(reference, donor, donor_id, plan):
+    """Union only explicitly eligible measured observations, preserving raw rows."""
+    out=deepcopy(reference)
+    seen={observation_key(o) for o in out["attributes"]}
+    allowed=set(plan["observation_keys"])
+    donor_obs=donor["attributes"]
+    if not allowed <= {observation_key(o) for o in donor_obs}:
+        raise ValueError("identity merge evidence changed")
+    old_cells=set().union(*(decode_surface(o["values"].get(GRAPH_FIELD) or "")
+                            for o in out["attributes"] if not o["values"].get("possible_reflection")))
+    old_ids=out.get("merged_entity_ids",[])
+    donor_ids=donor.get("merged_entity_ids",[])
+    aligned=len(old_ids)==len(out["attributes"]) and len(donor_ids)==len(donor_obs)
+    added=0
+    for i,o in enumerate(donor_obs):
+        key=observation_key(o)
+        if key not in allowed or key in seen:
+            continue
+        out["attributes"].append(deepcopy(o))
+        if aligned:
+            old_ids.append(donor_ids[i])
+        seen.add(key)
+        added+=1
+    if added and not aligned:
+        out.pop("merged_entity_ids",None)
+    out.setdefault("geometry_identity_merges",[]).append({"source":donor_id,"added_observations":added})
+    if added:
+        refs=sorted(set(out["views"])|{o["frame"] for o in out["attributes"]})
+        out.update(views=refs,evidence_refs=sorted(set(out.get("evidence_refs",[]))|set(refs)),
+                   instance_observations=len(refs))
+        cells=set().union(*(decode_surface(o["values"].get(GRAPH_FIELD) or "")
+                            for o in out["attributes"] if not o["values"].get("possible_reflection")))
+        if cells != old_cells:
+            bounds=np.quantile(voxel_centers(cells,GRAPH_VOXEL_M),[.05,.95],axis=0)
+            out.update(position=bounds.mean(axis=0).tolist(),anchors=[])
+            out.pop("region_binding",None)
+    return out
+
+
 def repaired_rows(frozen,audit):
     rows=dict(frozen["instances"])
     for eid,plan in audit.get("observation_repairs",{}).items():
         rows[eid]=trim_observations(rows[eid],plan["removed"])
+    for eid,plan in audit.get("identity_merges",{}).items():
+        ref=plan["reference"]
+        rows[ref]=merge_identity_observations(rows[ref],rows[eid],eid,plan)
     return rows
 
 

@@ -106,12 +106,13 @@ def annotation_settings_sha256(config):
         from .landmark_mapping import (DISCOVERY_PROTOCOL, DISCOVERY_PROMPT,
                                        VALIDATION_PROTOCOL, VALIDATION_INPUT_PROTOCOL, VALIDATION_PROMPT, GPT_REPAIR_PROMPT, GPT_ROUTING_PROTOCOL)
         from .cross_category_review import (PROTOCOL as CONFLICT_PROTOCOL, PROMPT as CONFLICT_PROMPT,
-                                            FINAL_IDENTITY_PROTOCOL, FINAL_IDENTITY_PROMPT)
+                                            GEOMETRY_IDENTITY_PROTOCOL, AUTO_DUPLICATE_CONTAINMENT, AUTO_DUPLICATE_REFERENCE_FRACTION)
         from .instance_view_selection import PROTOCOL as VIEW_PROTOCOL
         payload["instance_view_protocol"] = VIEW_PROTOCOL
         payload["cross_category_review"] = digest({"protocol":CONFLICT_PROTOCOL,"prompt":CONFLICT_PROMPT,
-                                                  "final_protocol":FINAL_IDENTITY_PROTOCOL,
-                                                  "final_prompt":FINAL_IDENTITY_PROMPT})
+                                                  "final_protocol":GEOMETRY_IDENTITY_PROTOCOL,
+                                                  "containment":AUTO_DUPLICATE_CONTAINMENT,
+                                                  "reference_fraction":AUTO_DUPLICATE_REFERENCE_FRACTION})
         payload["gpt_routing_protocol"] = GPT_ROUTING_PROTOCOL
         payload["landmark_prompt_sha256"] = digest({
             "protocol": DISCOVERY_PROTOCOL, "discovery": DISCOVERY_PROMPT,
@@ -473,7 +474,7 @@ def label_world(world, frozen_path, output, config, *, identity=None, worker_fac
         raise RuntimeError("No valid VLM verdicts; frozen instances retained, check annotation_audit.json")
     world.entities=apply_labels(frozen,audit)
     return {k:v for k,v in audit.items() if k not in {"objects","errors","missing_images","unresolved",
-                "passes","sam_evidence","stage_errors","local_verdicts","primary_local_verdicts","cross_category_review","post_gpt_identity_review","gpt_verdicts","gpt_required_ids","gpt_required_reasons","observation_repairs"}} | {
+                "passes","sam_evidence","stage_errors","local_verdicts","primary_local_verdicts","cross_category_review","post_gpt_identity_review","pre_gpt_identity_review","identity_merges","gpt_verdicts","gpt_required_ids","gpt_required_reasons","observation_repairs"}} | {
         "frozen_instances":str(frozen_path),"unresolved_count":len(audit["unresolved"]),
         "missing_images_count":len(audit["missing_images"])}
 
