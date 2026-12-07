@@ -75,6 +75,21 @@ class LandmarkGeometryTests(unittest.TestCase):
         self.assertEqual(rows, original)
         self.assertEqual(effective["seat_a"]["status"], "rejected")
 
+    def test_cross_label_containment_95_boundary_keeps_independent_evidence(self):
+        large = grid(60, 20, 10)
+        for shared in (949, 950, 970):
+            small = np.vstack((large[:shared], grid(1000-shared, 1, 1, (5., 0., 0.))))
+            for poses in (1, 2):
+                with self.subTest(shared=shared, poses=poses):
+                    rows = {"large":candidate("large","sofa",large),
+                            "small":candidate("small","chair",small,poses=poses)}
+                    pairs = nested_core_pairs(rows, labels(rows))
+                    _, merges = nested_core_merges(rows, accepted(rows), pairs, set(rows), set())
+                    self.assertEqual("small" in merges, shared >= 950 and poses == 1)
+                    _, distinct_merges = nested_core_merges(rows, accepted(rows), pairs, set(rows),
+                                                          {frozenset(("large","small"))})
+                    self.assertFalse(distinct_merges)
+
     def test_distinct_independent_surface_multiple_parents_and_unsafe_carrier(self):
         large = grid(60, 20, 10)
         small = np.vstack((large[:980], grid(20, 1, 1, (5., 0., 0.))))

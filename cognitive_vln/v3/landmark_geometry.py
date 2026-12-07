@@ -12,9 +12,9 @@ from ..v2.landmark_tiers import CORE_OBJECTS
 from ..v2.object_vocabulary import object_category_relation
 from .navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
 
-PROTOCOL = "core_landmark_measured_geometry_v2_subordinate_details"
+PROTOCOL = "core_landmark_measured_geometry_v3_cross_label_95"
 NESTED_REVIEW_FRACTION = .95
-NESTED_CROSS_LABEL_AUTO_FRACTION = .98
+NESTED_CROSS_LABEL_AUTO_FRACTION = .95
 MIN_SHARED_CELLS = 12
 # Cross-category consolidation is restricted to alternative descriptions of
 # the same physical body, not arbitrary containment (e.g. sink/counter).
