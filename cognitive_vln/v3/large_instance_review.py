@@ -251,8 +251,8 @@ def _render(gid, group, es, image_for, dest, cfg):
         chosen.append(ref);count.update(available[ref][2].keys())
     palette=["#ff4545","#00ffbf","#ffd600","#70b3ff","#ff66dd","#b7ff52","#ffffff","#ff9b39"]
     members={eid:{"category":es[eid]["category"],"position":es[eid]["position"],
-                  "region":es[eid].get("region"),"floor":group.get("floors",{}).get(eid),"status":es[eid].get("status"),
-                  "views":[], "observation_evidence":{}, "observed_labels":sorted(_descriptor(es[eid])[1])}
+                  "region":es[eid].get("region"),"floor":group.get("floors",{}).get(eid),
+                  "views":[], "observation_evidence":{}}
              for eid in group["members"]}
     profiles={k:profile(es[k].get("detections",[]),es[k]["category"]) for k in members}
     edges=[]

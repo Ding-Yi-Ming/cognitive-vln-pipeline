@@ -75,6 +75,9 @@ class LargeInstanceTests(unittest.TestCase):
                 self.calls+=1
                 gid,g=next(iter(context["groups"].items()))
                 members=g["members"]
+                # Current categories are hypotheses for partition validation;
+                # prior model status and raw category votes are internal only.
+                assert all(not {"status","observed_labels"}&set(v) for v in members.values())
                 assert len(images)>=2 and all(Path(f).is_file() for f in images)
                 def decision(ids,action):
                     return {"action":action,"category":"sofa","members":ids,

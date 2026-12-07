@@ -39,6 +39,23 @@ def world():
 
 
 class ExperimentTests(unittest.TestCase):
+    def test_targeted_review_manifest_is_balanced_and_capture_locked(self):
+        root=Path(__file__).resolve().parents[1]/"configs"/"experiments"
+        path=root/"17DRP5sb8fy_objects_48views_review.json"
+        manifest=json.loads(path.read_text())
+        truth=json.loads((root/"17DRP5sb8fy_objects_48views_review_reference.json").read_text())
+        refs=exp.read_refs(path,capture_frames_sha256=truth["capture_frames_sha256"])
+        self.assertEqual(len(refs),48)
+        self.assertEqual(set(refs),set(truth["view_provenance"]))
+        self.assertFalse({"cases","physical_objects","far_or_occluded_views"}&set(manifest))
+        self.assertEqual(len(truth["physical_objects"]),11)
+        self.assertEqual(sum(c["old_visual_judgment"]=="correct" for c in truth["cases"]),10)
+        self.assertEqual(sum(c["old_visual_judgment"]=="wrong" for c in truth["cases"]),10)
+        self.assertEqual(len(truth["far_or_occluded_views"]),12)
+        self.assertTrue({r for c in truth["cases"] for r in c["refs"]}<=set(refs))
+        with self.assertRaisesRegex(ValueError,"different source capture"):
+            exp.read_refs(path,capture_frames_sha256="other")
+
     def test_current_manifest_includes_all_prior_and_added_views(self):
         root=Path(__file__).resolve().parents[1]/"configs"/"experiments"
         base="17DRP5sb8fy_objects_"

@@ -82,3 +82,66 @@ evaluation.json 分别报告类型发现precision/recall、SAM的可见物体召
 
 ## 远距离观测
 120 视角清单保留原100张中的20张远景/遮挡挑战，并补4张沙发远景和16张其他多视角对象照片；清单只定义输入数据，均执行同一完整流程。远景通过相同 RGB 面积和局部深度质量规则，不设统一距离上限。远景审计工具只读取结果，不执行另一套建图。
+
+## 48 张针对性复核回归（2026-12-07）
+
+`configs/experiments/17DRP5sb8fy_objects_48views_review.json` 是从同一完整 27B
+真实实验中选择的 48 张原采集照片，**不替换** 120 张开发集；这次优先运行小集。
+该清单锁定原始 `frames.json` 的 SHA256，避免相同帧号被误用于另一份捕获。
+
+- 36 张为以往 20 个实际实例的代表图（含正常、局部及错误掩膜曾出现的原始视角）。
+- 另外 12 张是西侧 L 形沙发、床和东侧弧形沙发的远景/遮挡挑战，全部经过原图核对；
+  包括西侧沙发约 7.2–7.7m 的部分可见视图及门框遮挡的东侧沙发。
+- 10 个以往正确实例：两侧沙发、真床、真实抱枕、电视、镜子、开关。
+- 10 个以往错误实例：5 个错误的实例身份（局部或重复），4 个需拒绝的虚假候选，
+  1 个需改名的床头桌。旧版 8 个错项未被 GPT 路由，2 个已路由；
+  正确案例含 1 个曾被路由的电视。共涉及 11 个实际目标（10 个官方对象 ID，
+  另有一个官方网格没有单独标注、实拍核实的开关）。
+- 旧日志中 48 个视角对应 329 个 SAM 掩膜；这仅是历史输入统计，不是新版推理结果。
+
+`configs/experiments/17DRP5sb8fy_objects_48views_review_reference.json` 是**评价参考**
+（不是模型输入，不传 `--truth`）：固定先前实例 ID、原类别、正确/错误、预期物理身份、
+实际位置、官方语义网格边界、旧标红图和原 RGB/深度来源 SHA256。新融合实例 ID
+会变化，不按旧 ID 直接判分。保留所有图中其他可见物体；这 20 个特意选取的案例
+不能代表整幅场景的准确率，未标注的其他物体也不可直接算作错检。
+
+在 A100 使用相同 capture、原始 map 和正式配置执行一次完整流程：
+
+```bash
+git pull --ff-only origin main
+.model/bin/python -m cognitive_vln.qwen_acceleration
+CAP=artifacts/scene1-continuation-20261205/capture
+MAP=artifacts/scene1-latest-3f1d59e/map/map.json
+REFS=configs/experiments/17DRP5sb8fy_objects_48views_review.json
+OUT=artifacts/object-review-48-qwen27b-blind
+CUDA_VISIBLE_DEVICES=0 .sim/bin/python -u -m cognitive_vln.v3.object_experiment \
+  --capture "$CAP" --map "$MAP" --refs "$REFS" --output "$OUT"
+```
+
+如果有上一轮同一 capture 的原始 648 RGB 目录，可加
+`--frozen-rgb "$RGB"` 使用该目录，而非审核裁剪图。如果路径与上例不同，使用真实服务器路径。
+不需要重新导航或采集照片。测试保留真实 Qwen 显卡加速、SAM3.1、MaskClustering 和选择性 GPT。
+
+GPT 初次实例复核不再接收 Qwen 类别提议、布尔判断、可疑视角标记、送审理由、实例对关系结论；
+这些仅记录在内部路由及审计中，用于选取证据和检查修复合法性。必要的额外图像仍呈现。
+后续组级身份判定保留当前成员类别作为候选类别约束，但不传先前审核状态、原始类别投票。
+
+### 评价口径（先完成推理，再进行评价）
+
+按参考物体位置、官方语义 ID 和实际红框照片做一对一核对，而不是按名称或旧 ID 匹配。
+分别统计 Qwen 单实例审核、Qwen 冲突审核后和最终 GPT/组审核后的：
+
+1. 10 个原来正确案例保留数（不能把正确小物件或相邻物体删除/误合并）。
+2. 10 个原来错误案例解决数；拆开 5 个身份、4 个虚假和 1 个改名案例。
+   正确的重新融合导致不再产生错误候选，也算解决；单纯丢失真实目标不算解决。
+3. 11 个指定目标的正确类别+位置+独立物体召回，重复的身份只计一次；
+   确认每个目标在本测试集至少一帧可见，完全不可见者单独列出。
+4. 有多少准确的候选被送审、错误候选是否仍漏送、GPT 复核前后纠正多少、GPT 调用数。
+5. 每阶段实际时间、token、补充重投影视角和遮挡处理。
+
+检查 `quality/review/annotation_audit.json`（内部 Qwen 结论与实际 GPT 路由）、
+`quality/instance_view_selection_audit.json`、`quality/fusion.json`、
+`quality/objects-3d.json`、`quality/group-review/`、`summary.json` 与
+`shared/mask-overlays/`。若需 mask pair precision/recall，使用新运行生成的 mask IDs
+人工标注 `truth-template.json` 并执行 `object_experiment_eval`；不能把历史 mask ID
+直接当新运行真值。

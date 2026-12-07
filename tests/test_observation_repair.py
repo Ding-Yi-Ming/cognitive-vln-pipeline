@@ -55,7 +55,9 @@ class ObservationRepairTests(unittest.TestCase):
                 def __init__(self,*a,**kw):self.calls=0;self.cache_hits=0
                 def json_request(self,prompt,ctx,images):
                     self.calls+=1; info=ctx["entities"]["s"]
-                    assert set(info["qwen_suspect_refs"])=={"f0:front",extra}
+                    assert not {"qwen_suspect_refs","review_reasons","local_checks","proposed_category"} & set(info)
+                    assert "Qwen suspect" not in prompt
+                    assert {"f0:front",extra}<=set(info["allowed_refs"])
                     assert any(p.get("ref")==extra and p["role"]=="outlined_crop" for p in info["image_layout"])
                     evidence=next(r for r in info["allowed_refs"] if r not in {"f0:front",extra})
                     return {"objects":{"s":{"status":"confirmed","category":"sofa","object_type":"independent_object",

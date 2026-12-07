@@ -65,7 +65,7 @@ geometry. Cyan dots indicate depth-consistent projected surface points, not
 SAM outlines. Use for whole-object identity only; never cite/remove those refs.
 Check for radically wrong categories, reflections, parts, mixed distinct
 objects, implausible extent and duplicate IDs. Look at neighboring candidates too.
-A wrong proposed category is NOT grounds for rejecting a real object: correct it.
+Name the real physical object from the evidence; do not infer a prior verdict.
 If identity/geometry is ambiguous report uncertain, not rejected; reject only
 clear component, structure or reflection. Use short ordinary English nouns.
 """ + PHYSICAL_OBJECT_RULES + "\n" + MARKED_TARGET_RULES + """
@@ -120,7 +120,7 @@ Replace ID with the real input key. No outer wrapper, Markdown or prose. Copy ex
 GPT_REPAIR_PROMPT = AUDIT_PROMPT + """
 Additional authority: You may correct a measured instance by removing specific
 bad SAM observations while keeping the object. Inspect EACH outlined view
-independently, especially the Qwen suspect views and surface outliers.
+independently, including the additional observations and surface outliers.
 A padded wall is not a sofa back; a real sofa can coexist with a wrong mask.
 If a particular displayed outline includes unrelated structures, reflections
 or another object, but other views establish the target, return a confirmed
@@ -792,10 +792,10 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                         audit.setdefault("gpt_errors",[]).append(str(error))
                         continue
                     for eid in remaining:
-                        context[eid]["qwen_suspect_refs"]=local.get(eid,{}).get("suspect_refs",[])
-                        context[eid]["review_reasons"]=reasons[eid]
-                        context[eid]["proposed_category"]=proposals[eid]["proposed_category"]
-                        context[eid]["local_checks"]=local.get(eid,{}).get("checks",{})
+                        # Blind independent GPT review: Qwen verdicts, labels,
+                        # suspect flags and routing reasons stay in the audit.
+                        # Its selected extra images are ordinary visual evidence,
+                        # not marked as failures in the model-facing context.
                         context[eid]["geometry_risk_refs"]=risk_refs[eid]
                         # Include the actual counterpart only for unresolved
                         # physical identity pairs, not every adjacent object.
@@ -812,9 +812,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                                 entry["image"]+=len(images)
                             images.extend(ref_images)
                             identity_conflicts.append({"reference_id":reference,
-                                "reference_category":proposals[reference]["proposed_category"],
                                 "surface_fractions":[pair["target_surface_fraction"],pair["reference_surface_fraction"]],
-                                "local_relation":conflict_review["verdicts"].get(pid,{}).get("relation"),
                                 "reference_position":info["position"],"reference_image_layout":info["image_layout"]})
                         if identity_conflicts:
                             context[eid]["identity_conflicts"]=identity_conflicts

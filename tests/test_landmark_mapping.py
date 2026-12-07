@@ -50,6 +50,8 @@ class External:
         self.model=config["model"]; self.calls=0; self.cache_hits=0
     def json_request(self, prompt, context, images):
         self.calls+=1
+        assert all(not {"qwen_suspect_refs","review_reasons","local_checks","proposed_category"}&set(info)
+                   for info in context["entities"].values())
         return {"objects":{eid:verdict(info["allowed_refs"],"sofa" if eid=="a" else "chair",
                    ["mixed_instances"] if eid=="b" else []) for eid,info in context["entities"].items()}}
     def accept_review(self,*args): pass

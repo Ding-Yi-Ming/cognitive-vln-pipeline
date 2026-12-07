@@ -124,7 +124,7 @@ def selected_frames(frames, refs):
     return result
 
 
-def read_refs(path):
+def read_refs(path, *, capture_frames_sha256=None):
     import json
     text=Path(path).read_text()
     try:
@@ -132,6 +132,9 @@ def read_refs(path):
     except ValueError:
         val=[json.loads(line) for line in text.splitlines() if line.strip()]
     if isinstance(val,dict):
+        if (capture_frames_sha256 is not None and val.get("capture_frames_sha256") is not None
+                and val["capture_frames_sha256"]!=capture_frames_sha256):
+            raise ValueError("explicit view set belongs to a different source capture")
         val=val.get("refs",val.get("views"))
     if not isinstance(val,list):
         raise ValueError("refs file must be a list of frame:view IDs or JSONL records with view/ref")
@@ -198,7 +201,8 @@ def prepare(args, output, capture, conf, quality):
         raise ValueError("native/frozen detector RGB requires --map for capture identity; otherwise use --archived-rgb")
     all_views=eligible_views(frames,mapping_ids)
     existing=output/"manifest.json"
-    refs=(read_refs(args.refs) if args.refs else
+    capture_sha=file_digest(capture/"frames.json")
+    refs=(read_refs(args.refs,capture_frames_sha256=capture_sha) if args.refs else
           read_json(existing)["refs"] if existing.exists() else
           read_json(Path(args.reuse_inference)/"manifest.json")["refs"] if args.reuse_inference else
           select_views(all_views,args.count,centers=args.center,zones=args.zones,radius=args.neighborhood_m))
@@ -228,7 +232,7 @@ def prepare(args, output, capture, conf, quality):
     for ref,image in photo_paths.items():
         inputs[ref]["selected_rgb_path"]=str(image)
         inputs[ref]["selected_rgb_sha256"]=file_digest(image)
-    identity={"protocol":PROTOCOL,"scene":cc["scene"],"capture_frames_sha256":file_digest(capture/"frames.json"),
+    identity={"protocol":PROTOCOL,"scene":cc["scene"],"capture_frames_sha256":capture_sha,
               "refs":refs,"inputs":inputs,"config_sha256":digest(conf),"quality":asdict(quality),
               "rgb_source":"frozen_detector_rgb" if args.frozen_rgb else "archived" if conf["mapping"].get("detector_rgb_resolution") is None else "native_same_pose",
               "scene_identity":map_data["source"]["scene_identity"] if map_data else None}

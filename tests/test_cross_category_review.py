@@ -80,6 +80,52 @@ class CrossCategoryTests(unittest.TestCase):
             self.assertEqual(audit["observation_repairs"],{})
             self.assertEqual(audit["cross_category_review"]["performance"]["calls"],1)
 
+    def test_unresolved_pair_gpt_sees_evidence_not_qwen_verdict(self):
+        pts=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(24) for y in range(24)])
+        rows={"fragment":make("fragment","pillow",pts[:24],[[.1,.1],[.2,.1],[.2,.4],[.1,.4]]),
+              "tv":make("tv","television",pts,[[.08,.08],[.9,.08],[.9,.9],[.08,.9]])}
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp);photo=root/"photo.jpg";Image.new("RGB",(128,128),"white").save(photo)
+            cfg={"instance_labeling":{"strategy":"landmark","require_gpt_core_review":False,
+                                     "landmark_gpt_review":True,"batch_size":4}}
+            path=freeze_instances(rows,lambda _:photo,root,cfg,identity={},metadata={})
+            class Local:
+                def __init__(self,*a,**kw):self.meta={}
+                def __enter__(self):return self
+                def __exit__(self,*a):pass
+                def call(self,req):
+                    if req["prompt"].startswith(VALIDATION_PROMPT):
+                        ctx=json.loads(req["prompt"][len(VALIDATION_PROMPT)+1:])
+                        result={eid:checks() for eid in ctx}
+                    else:
+                        ctx=json.loads(req["prompt"][len(PROMPT)+1:])
+                        result={pid:{"relation":"uncertain","target_category_correct":None,
+                                     "reference_category_correct":True,"evidence":"unclear"} for pid in ctx}
+                    return {"text":json.dumps(result)}
+            class Teacher:
+                def __init__(self,*a,**kw): self.calls=0;self.cache_hits=0
+                def json_request(self,prompt,ctx,images):
+                    self.calls+=1
+                    assert set(ctx["entities"])=={"fragment"}
+                    info=ctx["entities"]["fragment"]
+                    assert not {"qwen_suspect_refs","local_checks","review_reasons","proposed_category"}&set(info)
+                    pair=info["identity_conflicts"][0]
+                    assert pair["reference_id"]=="tv"
+                    assert not {"local_relation","reference_category"}&set(pair)
+                    assert pair["surface_fractions"][0]==1
+                    assert all(1<=i["image"]<=len(images) for i in pair["reference_image_layout"])
+                    ref=info["allowed_refs"][0]
+                    return {"objects":{"fragment":{"status":"rejected","category":None,
+                        "object_type":"component","alternative_categories":[],"evidence_refs":[ref],
+                        "visual_cues":{ref:"screen fragment"},"issues":[],"remove_refs":{}}}}
+                def accept_review(self,*a):pass
+                def reject_review(self,*a):pass
+            audit=annotate_landmarks(path,root/"review",cfg,worker_factory=Local,teacher_factory=Teacher)
+            self.assertEqual(audit["gpt_reviewed_count"],1,audit)
+            self.assertIn("cross_category_identity_unresolved",audit["gpt_required_reasons"]["fragment"])
+            self.assertEqual(audit["objects"]["fragment"]["status"],"rejected")
+            self.assertEqual(audit["cross_category_review"]["verdicts"]["p00001"]["relation"],"uncertain")
+
     def test_incomplete_evidence_or_invalid_parent_never_suppresses(self):
         l={"small":{"status":"confirmed","category":"pillow"},"large":{"status":"confirmed","category":"television"}}
         p={"target":"small","reference":"large","target_voxels":12}
