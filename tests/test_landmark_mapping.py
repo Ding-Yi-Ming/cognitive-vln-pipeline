@@ -107,13 +107,18 @@ class LandmarkMappingTests(unittest.TestCase):
         with patch("cognitive_vln.v3.landmark_mapping.DISCOVERY_PROMPT", "old prompt"):
             self.assertNotEqual(current, annotation_settings_sha256(cfg))
             self.assertEqual(baseline, annotation_settings_sha256({}))
-        self.assertEqual(DISCOVERY_PROTOCOL, "vlm_category_inventory_v5_clear_base_category")
-        self.assertIn("never reject an entire photo", DISCOVERY_PROMPT)
+        self.assertEqual(DISCOVERY_PROTOCOL, "vlm_category_inventory_v6_precision_first_render_quality")
+        self.assertIn("Precision is more important than recall", DISCOVERY_PROMPT)
+        self.assertIn("Reject visual evidence corrupted by reconstruction/rendering artifacts", DISCOVERY_PROMPT)
+        self.assertIn("distorted\npart of one object as a different object", DISCOVERY_PROMPT)
+        self.assertIn("image has reliable visual evidence, return []", DISCOVERY_PROMPT)
+        self.assertIn("Do not reject a photo solely", DISCOVERY_PROMPT)
+        self.assertIn("a corrupted region must not veto clear objects elsewhere", DISCOVERY_PROMPT)
         self.assertIn("Keep partial objects with recognizable", DISCOVERY_PROMPT)
-        self.assertIn("otherwise empty wall still counts", DISCOVERY_PROMPT)
+        self.assertIn("otherwise empty wall still counts", " ".join(DISCOVERY_PROMPT.split()))
         self.assertIn("Do not impose minimum size or distance", DISCOVERY_PROMPT)
         self.assertIn("Output a category only when the visible", DISCOVERY_PROMPT)
-        self.assertIn("If the object category itself is unclear, omit", DISCOVERY_PROMPT)
+        self.assertIn("If the object category\nitself is unclear, omit", DISCOVERY_PROMPT)
         self.assertIn('use "table" if a table is clear', DISCOVERY_PROMPT)
         self.assertIn('do not guess or use generic placeholders', DISCOVERY_PROMPT)
         self.assertNotIn("Use a broader ordinary noun", DISCOVERY_PROMPT)
@@ -122,12 +127,13 @@ class LandmarkMappingTests(unittest.TestCase):
     def test_visual_admission_keeps_all_rgb_paths_and_nonempty_inventories(self):
         with TemporaryDirectory() as tmp:
             root=Path(tmp); out=root/"run"; out.mkdir()
-            inventories={"blank":[], "switch":["light switch"], "partial":["sofa"],
-                         "mixed":["television","pillow"]}
+            inventories={"blank":[], "unusable_render":[], "switch":["light switch"],
+                         "partial":["sofa"], "mixed":["television","pillow"],
+                         "distorted_bedside_table_clear_bed":["bed"]}
             images={}
             for i,ref in enumerate(inventories):
                 images[ref]=root/f"{ref}.jpg"
-                Image.new("RGB",(8,8),(i*60,0,0)).save(images[ref])
+                Image.new("RGB",(8,8),(i*40,0,0)).save(images[ref])
             class Images:
                 def path(self,frame,*args): return images[frame["id"]]
                 def __exit__(self,*args): pass
@@ -145,9 +151,13 @@ class LandmarkMappingTests(unittest.TestCase):
             for ref,cats in found.items():
                 self.assertEqual(set(prompts_for_view(["bed","sofa"],cats)),set(cats))
             audit=json.loads((out/"vlm_discovery.json").read_text())
-            self.assertEqual(audit["empty_inventory_views"],1)
+            self.assertEqual(audit["empty_inventory_views"],2)
             self.assertEqual(audit["failed_views"],0)
-            self.assertEqual(audit["valid_views"],4)
+            self.assertEqual(audit["valid_views"],6)
+            self.assertEqual(prompts_for_view(["bed", "trash can", "table"],
+                found["distorted_bedside_table_clear_bed:front"]), ["bed"])
+            self.assertEqual(prompts_for_view(["bed", "trash can", "table"],
+                found["unusable_render:front"]), [])
 
     def test_discovery_category_only_and_unmatched(self):
         categories = parse_discovery('["chair","chair","table","tv","television","wall"]')

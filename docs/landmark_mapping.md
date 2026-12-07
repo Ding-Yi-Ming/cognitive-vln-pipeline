@@ -44,7 +44,11 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    existing object vocabulary. The default discovery budget is 128 tokens,
    with one bounded retry for malformed output (up to 256 tokens on truncation). Cache by model identity,
    image content and prompt. The discovery prompt performs conservative visual
-   admission **per recognizable object**, not whole-photo quality scoring.
+   admission **per recognizable object**, prioritizing precision over recall.
+   It omits items whose identity is unreliable due to warped geometry, smeared
+   textures, holes, severe blur or other rendering/reconstruction artifacts;
+   a distorted object part is not evidence for a different object category.
+   An unusable image with no reliable object evidence returns `[]`.
    Bare walls and texture-only furniture close-ups do not justify a guessed
    category. Only clearly identifiable categories are admitted. A supported
    ordinary category such as table is valid when the precise subtype is unclear;

@@ -23,7 +23,7 @@ from .verified_instance_labeling import _category, validate_verdict, sam_evidenc
 from .instance_labeler import settings, load_frozen, annotation_settings_sha256, PROTOCOL
 
 LANDMARK_PROTOCOL = "vlm_discovery_metric_landmarks_v1"
-DISCOVERY_PROTOCOL = "vlm_category_inventory_v5_clear_base_category"
+DISCOVERY_PROTOCOL = "vlm_category_inventory_v6_precision_first_render_quality"
 DISCOVERY_HARD_TOKEN_CAP = 256
 
 # Shared visual admission rules, not a closed vocabulary. Keep the examples
@@ -40,22 +40,27 @@ are valid objects, even when on or near a larger object.
 Use visible distinguishing features: upholstery alone is not a bed or sofa;
 a vent or chandelier is not a fan; door glazing is not a mirror. Do not guess
 from room type or hidden objects."""
-DISCOVERY_PROMPT = """List all recognizable physical object types visible in this image,
-including small and partially visible objects. Use an open vocabulary and
-list each distinct type only once.
+DISCOVERY_PROMPT = """List only reliably identifiable physical object types in this image.
+Precision is more important than recall: prefer missing an item to naming a wrong one.
+Use an open vocabulary and list each distinct type only once.
 """ + PHYSICAL_OBJECT_RULES + """
-Judge each visible item by its own evidence, never reject an entire photo
-because it is close, distant, occluded or mostly background. Ignore bare
-surfaces and texture-only regions that do not identify an object (including
-padded walls and close-up upholstery). Keep partial objects with recognizable
-shape or distinctive structure, e.g. a sofa's seat/back/arm contour. Check edges,
-corners and small wall fixtures: a recognizable switch, outlet or TV on an
-otherwise empty wall still counts. Output a category only when the visible
-evidence clearly identifies it. A clear ordinary object category is sufficient
-even if its subtype is uncertain: use "table" if a table is clear but the
-dressing-table subtype is not. If the object category itself is unclear, omit
-the item entirely; do not guess or use generic placeholders such as "furniture"
-or "object". Do not impose minimum size or distance.
+Reject visual evidence corrupted by reconstruction/rendering artifacts: warped or
+stretched shapes, smeared textures, torn geometry, holes or severe blur. If these
+prevent reliable identification of an item, omit it; do not interpret a distorted
+part of one object as a different object. For example, an ambiguous distorted
+bedside-table base is not sufficient evidence for a trash can. If no item in the
+image has reliable visual evidence, return []. Judge each item independently:
+a corrupted region must not veto clear objects elsewhere in the same image.
+Do not reject a photo solely because it is close, distant, occluded or mostly
+background. Ignore bare surfaces and texture-only regions (including padded walls
+and close-up upholstery). Keep partial objects with recognizable shape or
+distinctive structure, e.g. a sofa's seat/back/arm contour. Check small wall
+fixtures: a recognizable switch, outlet or TV on an otherwise empty wall still
+counts. Output a category only when the visible evidence clearly identifies it.
+A clear ordinary object category is sufficient even if its subtype is uncertain:
+use "table" if a table is clear but its subtype is not. If the object category
+itself is unclear, omit the item entirely; do not guess or use generic placeholders
+such as "furniture" or "object". Do not impose minimum size or distance.
 Return only a compact JSON array of short English category names, e.g.
 ["bed","chair","television"]. Start with [ and end with ]. No Markdown fences.
 No boxes, coordinates, counts, instance IDs,
