@@ -152,7 +152,11 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
         row={"id":option["id"],"action":option["kind"],"goal":option["goal"]}
         if option["kind"]=="stop":
             row["meaning"]="Finish at the current position if the instruction is complete"
-            row["current_position_observations"]=option["stop_evidence"]
+            # The distance is to the approach node, not to the object itself.
+            # Keep it for planner proximity checks and raw diagnostics only.
+            row["current_position_observations"]=[
+                {k:v for k,v in fact.items() if k!="distance_m"}
+                for fact in option["stop_evidence"]]
         elif option["kind"]=="replan":
             row["meaning"]="Reject these choices and regenerate alternatives"
         else:

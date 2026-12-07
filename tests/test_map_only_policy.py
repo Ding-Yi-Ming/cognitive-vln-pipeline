@@ -33,6 +33,32 @@ def minimal_map():
 
 
 class MapOnlyTests(unittest.TestCase):
+    def test_stop_payload_omits_approach_node_distance_only(self):
+        from cognitive_vln.v3.map_only_retrieval import decision_input
+        planner=navigation.Planner(minimal_map(),[],{"evidence":{
+            "history_full":12,"history_compact":4}},policy="map_only")
+        observations=[{"current_region":"bath","name":"bathroom"},
+                      {"entity":"sink","name":"sink","near":"near_landmark",
+                       "node":"a","distance_m":.17,"semantic_confidence":"verified"}]
+        options=[{"id":"A","kind":"known","goal":"b","direction":"straight",
+                  "distance_m":2.5,"regions":[],"destination":{"targets":[]},
+                  "evidence":[],"onward":[],"path":[[0.,0.,0.],[0.,0.,-2.5]]},
+                 {"id":"B","kind":"stop","goal":"STOP","evidence":[],
+                  "stop_evidence":observations},
+                 {"id":"C","kind":"replan","goal":"REPLAN","evidence":[]}]
+        before=copy.deepcopy(options)
+        expected=[observations[0],{k:v for k,v in observations[1].items()
+                                   if k!="distance_m"}]
+        for mode in ("full","compact"):
+            for level in ("fine","topology","region_topology"):
+                with self.subTest(mode=mode,level=level):
+                    payload=decision_input(planner,None,[0.,0.,0.],np.array([0.,0.,-1.]),
+                        options,{"movements":[]},"Wait by the sink.",mode,level)
+                    self.assertEqual([c["id"] for c in payload["candidates"]],["A","B","C"])
+                    self.assertEqual(payload["candidates"][0]["distance_m"],2.5)
+                    self.assertEqual(payload["candidates"][1]["current_position_observations"],expected)
+                    self.assertEqual(options,before)
+
     def test_frozen_entity_rows_isolated_and_extended_copies_nested_data(self):
         data=minimal_map()
         entity={"name":"sink","threshold":None,"targets":[],
