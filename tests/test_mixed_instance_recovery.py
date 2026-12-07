@@ -145,7 +145,7 @@ class MixedRecoveryTests(unittest.TestCase):
                     def __exit__(self,*a): pass
                     def call(self,req):
                         return {"text":json.dumps({"s":{"reason":"Several distinct objects appear in outlines.",
-                            "category_correct":True,"mask_correct":False,"instance_consistent":False,"suspect_refs":[]}})}
+                            "category":label,"mask_correct":False,"instance_consistent":False,"suspect_refs":[]}})}
                 class Teacher:
                     def __init__(self,*a,**kw): self.calls=0;self.cache_hits=0
                     def json_request(self,prompt,payload,images):
@@ -202,7 +202,7 @@ class MixedRecoveryTests(unittest.TestCase):
                 def __exit__(self,*a):pass
                 def call(self,req):
                     return {"text":json.dumps({"s":{"reason":"Two objects in one instance.",
-                        "category_correct":True,"mask_correct":False,"instance_consistent":False,"suspect_refs":[]}})}
+                        "category":"chair","mask_correct":False,"instance_consistent":False,"suspect_refs":[]}})}
             class Teacher:
                 def __init__(self,*a,**kw):self.calls=0;self.cache_hits=0
                 def json_request(self,prompt,payload,images):

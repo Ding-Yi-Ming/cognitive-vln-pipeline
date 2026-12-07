@@ -265,7 +265,7 @@ class ExperimentTests(unittest.TestCase):
                     return {"text":text,"input_tokens":10,"output_tokens":3}
                 events.append("review")
                 context=json.loads(request["prompt"].splitlines()[-1])
-                return {"text":json.dumps({"objects":{k:{"reason":"Vase visible but coverage unclear.","category_correct":True,"mask_correct":None,"instance_consistent":True,"suspect_refs":[]} for k in context}})}
+                return {"text":json.dumps({"objects":{k:{"reason":"Vase visible but coverage unclear.","category":"vase","mask_correct":None,"instance_consistent":True,"suspect_refs":[]} for k in context}})}
         class Detector:
             meta={"weights":"/test/sam3.1_multiplex.pt","imgsz":exp.IMAGE_SIZE,"directed_only":True}
         @contextmanager

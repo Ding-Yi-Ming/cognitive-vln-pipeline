@@ -114,11 +114,12 @@ SAM_CORE_RISK_OBJECTS = frozenset({
 }) & frozenset(CORE_OBJECTS)
 
 
-# Both schemas judge the same three checks; v2 adds a short reason and
-# structured output, not independent GPT evidence. Old maps remain readable.
+# v3 names the class independently; the program derives the category check.
+# None of these is independent GPT evidence. Old maps remain readable.
 LOCAL_QWEN_VALIDATION_PROTOCOLS = frozenset({
     "fixed_category_visual_validation_v1",
     "fixed_category_visual_validation_v2_reason_schema",
+    "independent_category_visual_validation_v3",
 })
 
 
@@ -154,11 +155,17 @@ def local_visual_confirmation(obj):
     checks=ann.get("checks") or {}
     refs=set(ann.get("evidence_refs") or [])
     actual=set(obj.get("evidence_refs") or obj.get("views") or [])
+    if ann.get("validation_protocol") == "independent_category_visual_validation_v3":
+        from ..v3.local_category_agreement import category_check
+        label_supported = (ann.get("qwen_category")==obj.get("category")==ann.get("category")
+                           and category_check(ann.get("proposed_category"), ann.get("qwen_category")) is True)
+    else:
+        label_supported = ann.get("proposed_category")==obj.get("category")==ann.get("category")
     return (ann.get("validation_protocol") in LOCAL_QWEN_VALIDATION_PROTOCOLS
             and ann.get("local_validation_passed") is True
             and ann.get("review_stage")=="qwen" and ann.get("status")=="confirmed"
             and ann.get("requires_external_review") is False
-            and ann.get("proposed_category")==obj.get("category")==ann.get("category")
+            and label_supported
             and all(checks.get(k) is True for k in ("category_correct","mask_correct","instance_consistent"))
             and not ann.get("issues") and not ann.get("suspect_refs")
             and bool(refs) and refs<=actual)

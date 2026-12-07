@@ -18,6 +18,8 @@ from ..worker import ModelWorker
 from ..v2.object_vocabulary import object_category_relation, DETAIL_OBJECTS
 from ..v2.landmark_tiers import CORE_OBJECTS, is_core_review_category, mandatory_gpt_category
 from ..pipeline.teacher import TeacherError
+from .local_category_agreement import (REVIEW_CLASSES, REVIEW_VOCABULARY_PROMPT,
+    category_agreement, category_check, review_category)
 from .semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
 from .verified_instance_labeling import _category, validate_verdict, sam_evidence
 from .instance_labeler import settings, load_frozen, annotation_settings_sha256, PROTOCOL
@@ -106,13 +108,14 @@ not flag duplicate solely because the other outline overlaps. The measured
 geometry stage handles confirmed duplicate IDs. Never confuse a separate
 loose object with the furniture supporting it."""
 
-VALIDATION_PROTOCOL = "fixed_category_visual_validation_v2_reason_schema"
+VALIDATION_PROTOCOL = "independent_category_visual_validation_v3"
 VALIDATION_REASON_MAX_CHARS = 96
-VALIDATION_INPUT_PROTOCOL = "compact_per_instance_visual_extent_v4_projected_context"
-GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v9_no_single_view_gate_mandatory_risk_and_small_core"
+VALIDATION_INPUT_PROTOCOL = "blind_per_instance_visual_extent_v5_projected_context"
+GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v10_no_single_view_gate_conflicts_require_gpt"
 VALIDATION_PROMPT = """Validate each candidate ID separately, not the whole photograph.
-Even when several IDs share a source image or category, inspect only that ID's red outline.
-Input: proposed_category is fixed; position_m is measured XYZ for comparing nearby IDs.
+Even when several IDs share a source image, inspect only that ID's red outline.
+Independently recognize the actual physical object; no detector category is provided.
+position_m is measured XYZ for comparing nearby IDs.
 bounds_xyz_m is the approximate measured 3D box [min XYZ, max XYZ];
 size_xyz_m is its XYZ side lengths (Y vertical); aabb_volume_m3 is the
 approximate bounding-box volume, not solid object volume. Null means unavailable.
@@ -125,8 +128,11 @@ survey_pages/legacy_sheets entries are [image_number, view_refs]; inspect every 
 projected_contexts entries are [view_ref,image_number,visible_surface_fraction]; cyan dots indicate depth-supported projected points, NOT a SAM outline. Use for whole-object identity, never mask correctness or suspect_refs.
 risk_refs are geometric warnings, not proof of error. Image numbers start at 1.
 For each ID answer:
-category_correct: Is the marked item itself a real physical object of the proposed category?
+category: Name the actual physical object covered by the outline using exactly one allowed category.
+Return null for an unrecognizable, out-of-list, non-independent, or ambiguous physical item.
 Look for the physical carrier, not a pattern, reflection, isolated upholstery or nearby object.
+Identify the category independently of mask and identity quality; if a real target is clearly
+recognizable but its mask is contaminated, still name the visible target and flag the bad mask.
 mask_correct: Does EVERY shown outline cover the visible target without substantial unrelated surfaces or other objects?
 instance_consistent: Do the outlines depict one physical instance, without mixing objects or duplicating a nearby ID?
 Partial visibility and minor edge errors are fine; a single clear observation can pass.
@@ -136,14 +142,14 @@ loose pillows and towels. Upholstery alone is not a bed/sofa; door glazing is no
 A vent or chandelier is not a fan. Do not infer a hidden category from room type.
 Use true only if supported, false for any definite failure, null if unclear.
 For wrong or unclear specific outlines, list their exact view_ref in suspect_refs for that ID.
-Never mark an ID correct merely because its category appears elsewhere in the image.
+Never name a nearby object merely because it appears elsewhere in the image.
 For each ID first give reason: one short concrete English visual observation (at most 96 characters).
 Prioritize the evidence for any false or uncertain check; otherwise cite recognizable identity and consistent outlines.
-Do not repeat the questions or explain outside the JSON. Do not rename, merge or invent geometry/refs.
+Do not repeat the questions or explain outside the JSON. Do not merge or invent geometry/refs.
 Return one compact JSON object keyed directly by the actual input IDs:
-{"ID":{"reason":"Seat and back match; outlines cover the same sofa.","category_correct":true,"mask_correct":true,"instance_consistent":true,"suspect_refs":[]}}
+{"ID":{"reason":"Seat and back match; outlines cover the same sofa.","category":"sofa","mask_correct":true,"instance_consistent":true,"suspect_refs":[]}}
 Replace ID with the real input key. No outer wrapper, Markdown or prose. Copy exact view_ref strings (not image numbers); use [] if none. Include every requested ID once.
-"""
+""" + "\n" + REVIEW_VOCABULARY_PROMPT
 
 GPT_REPAIR_PROMPT = AUDIT_PROMPT + """
 Additional authority: You may correct a measured instance by removing specific
@@ -629,14 +635,15 @@ def proposed_label_evidence(row, refs=None):
 
 
 def validation_response_schema(presented):
-    """Exact per-batch IDs/refs, one bounded visual reason, three independent checks."""
+    """Exact IDs/refs, one independently named class or null, and two visual checks."""
     properties = {}
     for eid, refs in presented.items():
         allowed = list(dict.fromkeys(refs))
         fields = {
             "reason": {"type":"string","minLength":1,"maxLength":VALIDATION_REASON_MAX_CHARS},
+            "category": {"enum":[*REVIEW_CLASSES, None]},
             **{key: {"type":["boolean","null"]} for key in
-               ("category_correct","mask_correct","instance_consistent")},
+               ("mask_correct","instance_consistent")},
             "suspect_refs": {"type":"array","items":{"type":"string",**({"enum":allowed} if allowed else {})},
                              "maxItems":len(allowed)},
         }
@@ -647,20 +654,19 @@ def validation_response_schema(presented):
 
 
 def validate_visual_batch(value, presented, proposed, *, image_refs=None, require_reason=False):
-    """Only boolean/null checks and a bounded observation; Qwen cannot rename.
-    Historical responses without reasons remain readable for explicit replay;
-    the live review path requires one for each instance.
+    """Compare independent visual categories to SAM only after model inference.
+    Old boolean category approvals cannot satisfy this new response contract.
     """
     value = {"objects": normalize_id_map(value, "objects", presented)}
     records, errors = {}, {}
-    keys = {"category_correct", "mask_correct", "instance_consistent"}
+    keys = {"mask_correct", "instance_consistent"}
     for eid, refs in presented.items():
         try:
             row=value["objects"][eid]
-            allowed_fields=keys|{"suspect_refs","reason"}
-            required_fields=allowed_fields if require_reason else keys
+            allowed_fields=keys|{"category","suspect_refs","reason"}
+            required_fields=allowed_fields if require_reason else keys|{"category"}
             if not isinstance(row,dict) or not required_fields<=set(row)<=allowed_fields:
-                raise ValueError("invalid validation fields; category replacement forbidden")
+                raise ValueError("invalid independent classification fields")
             reason = row.get("reason")
             if (require_reason or "reason" in row) and (
                     not isinstance(reason,str) or not reason.strip() or
@@ -684,20 +690,24 @@ def validate_visual_batch(value, presented, proposed, *, image_refs=None, requir
                 if not mapped or not set(mapped)<=set(refs):
                     raise ValueError("invalid suspect observation refs")
                 suspects.extend(mapped)
-            checks={k:row[k] for k in sorted(keys)}
+            observed=review_category(row["category"])
+            proposed_category=proposed[eid]
+            agreement=category_agreement(proposed_category, observed)
+            checks={**{k:row[k] for k in sorted(keys)},
+                    "category_correct":category_check(proposed_category, observed)}
             issues=[]
             for key, issue in (("category_correct","wrong_label"),("mask_correct","wrong_extent"),
                                ("instance_consistent","mixed_instances")):
-                if row[key] is False: issues.append(issue)
-            if any(row[k] is None for k in keys): issues.append("weak_evidence")
+                if checks[key] is False: issues.append(issue)
+            if any(v is None for v in checks.values()): issues.append("weak_evidence")
             if suspects and "wrong_extent" not in issues: issues.append("wrong_extent")
-            category=proposed[eid]
-            passed=bool(category) and all(v is True for v in checks.values()) and not suspects
+            passed=bool(observed) and all(v is True for v in checks.values()) and not suspects
             records[eid]={"status":"confirmed" if passed else "uncertain",
-                "category":category if passed else None, "proposed_category":category,
+                "category":observed if passed else None, "proposed_category":proposed_category,
+                "qwen_category":observed, "category_agreement":agreement,
                 "validation_protocol":VALIDATION_PROTOCOL,"checks":checks,
                 "object_type":"independent_object" if passed else "unclear",
-                "alternative_categories":[],"evidence_refs":[r for r in refs if r not in suspects],
+                "alternative_categories":[observed] if observed and not passed else [],"evidence_refs":[r for r in refs if r not in suspects],
                 "evidence_ref_source":"provided_views","visual_cues":{},"issues":sorted(set(issues)),
                 "suspect_refs":sorted(set(suspects))}
             if reason is not None:
@@ -709,7 +719,7 @@ def validate_visual_batch(value, presented, proposed, *, image_refs=None, requir
     return records,errors
 
 
-def compact_validation_context(context, proposals):
+def compact_validation_context(context):
     """Model-facing layout only; leave metric evidence and GPT repair context intact.
 
     A frame ref may appear under several ID-specific masks. Preserve the explicit
@@ -735,7 +745,6 @@ def compact_validation_context(context, proposals):
         if visible_refs != set(info["allowed_refs"]):
             raise ValueError(f"local visual evidence refs changed for {eid}")
         row = {
-            "proposed_category": proposals[eid]["proposed_category"],
             "position_m": [round(float(x), 2) for x in info["position"]],
             "view_pairs": [[ref, roles["context"], roles["outlined_crop"]] for ref, roles in pairs.items()],
         }
@@ -774,11 +783,11 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
         truncated=False
         for attempt in range(2):
             refs,images,context=_batch_evidence(frozen,path,remaining,cfg["review_views"],survey=True)
-            local_context=compact_validation_context(context,proposals)
+            local_context=compact_validation_context(context)
             # A bounded reason per ID adds a small actual output, but reserve
             # sufficient worst-case space so the JSON cannot be cut merely
             # for including a reason. The grammar limits the actual generation.
-            budget=48+(48+VALIDATION_REASON_MAX_CHARS)*len(remaining)+12*sum(len(r) for r in refs.values())
+            budget=48+(80+VALIDATION_REASON_MAX_CHARS)*len(remaining)+12*sum(len(r) for r in refs.values())
             cap=min(cfg["landmark_audit_max_new_tokens"],budget*(2 if truncated else 1))
             request={"images":images,"prompt":VALIDATION_PROMPT+"\n"+json.dumps(local_context,separators=(",",":"))+
                      ("\nReturn every requested ID with valid evidence." if attempt else ""),
@@ -816,7 +825,7 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
 def gpt_review_reasons(row, verdict, cfg):
     proposal=proposed_label_evidence(row)
     reasons=[]
-    if mandatory_gpt_category(proposal["proposed_category"]) or mandatory_gpt_category((verdict or {}).get("category")):
+    if mandatory_gpt_category(proposal["proposed_category"]) or mandatory_gpt_category((verdict or {}).get("category")) or mandatory_gpt_category((verdict or {}).get("qwen_category")):
         reasons.append("mandatory_risk_category")
     if row.get("small_core_recovery"):
         reasons.append("small_core_recovery")
@@ -841,7 +850,8 @@ def gpt_review_reasons(row, verdict, cfg):
         if (shown["proposed_category"]!=proposal["proposed_category"] or
                 proposal["hint_agreement"]<1 or shown["hint_agreement"]<1):
             if not strong: reasons.append("discovery_label_conflict")
-        if cfg["require_gpt_core_review"] and is_core_review_category(proposal["proposed_category"]) and not strong:
+        if cfg["require_gpt_core_review"] and (is_core_review_category(proposal["proposed_category"]) or
+                    is_core_review_category(verdict.get("qwen_category"))) and not strong:
             reasons.append("weak_core_evidence")
     if any(o["values"].get("possible_reflection") or o["values"].get("possible_reflection_hint")
            for o in row.get("attributes",[])):
@@ -977,7 +987,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     ids=sorted(rows,key=lambda eid:(tuple(int(x//3) for x in rows[eid]["position"]),eid))
     pending=[eid for eid in ids if frozen["evidence"][eid]["views"]]
     proposals={eid:proposed_label_evidence(rows[eid]) for eid in ids}
-    validation_pending=[eid for eid in pending if proposals[eid]["proposed_category"]]
+    validation_pending=list(pending)
     local,external,errors={}, {}, {}
     repairs={}
     stats=Counter()
@@ -1006,15 +1016,35 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
             conflict_review=review_pairs(worker,path,frozen,conflicts,cfg,proposals,local,cache,stats)
             conflict_review["performance"]={k:stats[k]-before[k] for k in ("calls","cache_hits","input_tokens","output_tokens","generation_seconds")}
     audit["primary_local_verdicts"]=dict(local)
+    audit["local_category_agreement_counts"]=dict(Counter(
+        local.get(eid,{}).get("category_agreement") or "unavailable" for eid in validation_pending))
+    # A later contradictory pair must not be hidden by a successful duplicate
+    # verdict on another pair, nor can a bad carrier authorize suppression.
+    pair_attention=unresolved_category_conflicts(conflict_review,pending,{})
     effective,suppressed=apply_pair_verdicts(local,conflict_review)
-    for eid in list(suppressed):
-        if mandatory_gpt_category(proposals[eid]["proposed_category"]) and effective[eid].get("component_of"):
+    primary_reasons={eid:gpt_review_reasons(rows[eid],local.get(eid),cfg) for eid in pending}
+    # Include programmatic risks before deciding even an otherwise valid
+    # duplicate: a later risk must not be lost because its ID was suppressed.
+    risk_refs,shape_risks={},{}
+    for eid in pending:
+        risk={**frozen["evidence"][eid].get("survey_views",{}),**frozen["evidence"][eid].get("view_images",{})}
+        risk_refs[eid]=[ref for ref,r in risk.items() if r.get("surface_risk",{}).get("unique_fraction",0)>.5] if len(rows[eid]["attributes"])>1 else []
+        if risk_refs[eid]:
+            primary_reasons[eid].append("dominant_unsupported_surface")
+        shape=landmark_shape_risk(rows[eid],local.get(eid,{}).get("category") or
+                                  local.get(eid,{}).get("qwen_category") or proposals[eid]["proposed_category"])
+        if shape:
+            shape_risks[eid]=shape
+            primary_reasons[eid].append("core_landmark_shape_risk")
+    for eid,ref in list(suppressed.items()):
+        if eid in pair_attention or ref in pair_attention or primary_reasons[eid] or primary_reasons[ref]:
             effective[eid]=dict(local[eid])
             suppressed.pop(eid)
     local.update(effective)
     audit["cross_category_review"]={**conflict_review,"geometric_candidates":conflicts,"suppressed_components":{eid:ref for eid,ref in suppressed.items() if local[eid].get("component_of")},
         "suppressed_duplicates":{eid:ref for eid,ref in suppressed.items() if local[eid].get("duplicate_of")}}
-    reasons={eid:[] if eid in suppressed else gpt_review_reasons(rows[eid],local.get(eid),cfg) for eid in pending}
+    reasons={eid:[] if eid in suppressed else list(dict.fromkeys(
+        [*primary_reasons[eid],*gpt_review_reasons(rows[eid],local.get(eid),cfg)])) for eid in pending}
     # Keep geometric conflicts even when the initial Qwen category failed.
     # review_pairs deliberately only sees locally confirmed targets; its
     # filtered result must NOT determine what identity evidence GPT receives.
@@ -1022,37 +1052,20 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     for eid in affected:
         if eid not in suppressed and local.get(eid,{}).get("status")!="confirmed":
             reasons[eid].append("cross_category_identity_unresolved")
-    # Independently route dominant unsupported surfaces for review even if Qwen missed them.
-    risk_refs={}
-    for eid in pending:
-        risk={**frozen["evidence"][eid].get("survey_views",{}),**frozen["evidence"][eid].get("view_images",{})}
-        risk_refs[eid]=[ref for ref,r in risk.items() if r.get("surface_risk",{}).get("unique_fraction",0)>.5] if len(rows[eid]["attributes"])>1 else []
-        if risk_refs[eid] and eid not in suppressed: reasons[eid].append("dominant_unsupported_surface")
     # A directional pair review can flag the reference label as wrong. Review
     # both unresolved conflicting labels in the EXISTING GPT batch rather than
     # allowing an earlier positive Qwen verdict to bypass correction.
-    category_conflicts=unresolved_category_conflicts(conflict_review,pending,suppressed)
+    category_conflicts=pair_attention
     for eid in category_conflicts:
         reasons[eid].append("cross_category_label_conflict")
     audit["gpt_category_conflict_pairs"]=category_conflicts
-    # Physical shape cues are deliberately review-only. Use the actual union
-    # of measured surfaces and only important landmark classes.
-    shape_risks = {}
-    for eid in pending:
-        if eid in suppressed:
-            continue
-        risk = landmark_shape_risk(rows[eid],local.get(eid,{}).get("category") or
-                                   proposals[eid]["proposed_category"])
-        if risk:
-            shape_risks[eid] = risk
-            reasons[eid].append("core_landmark_shape_risk")
     # Near-identical measured fragments do not need a second semantic ID.
     # Reuse only a carrier that already passed local validation and routing.
     pre_pairs=find_conflicts(frozen,proposals,ordinary_pending,post_label=True)
     distinct=distinct_endpoints(conflict_review)
     local_after,identity_merges=geometry_identity_merges(
         rows,local,pre_pairs,{eid for eid in pending if not reasons[eid]},distinct,
-        primary=audit["primary_local_verdicts"],protected=set(suppressed.values()))
+        primary=audit["primary_local_verdicts"],protected=set(suppressed.values()) | {eid for eid in pending if reasons[eid]})
     local.update(local_after)
     # A small wrong furniture label can be almost completely contained by
     # a larger trusted body even when the reverse overlap is tiny. Run the
@@ -1063,7 +1076,8 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     nested_pairs=nested_core_pairs(rows,nested_labels)
     local_after,nested_merges=nested_core_merges(
         rows,local,nested_pairs,{eid for eid in pending if not reasons[eid]},distinct,
-        protected=set(suppressed.values()) | {m["reference"] for m in identity_merges.values()})
+        protected=set(suppressed.values()) | {m["reference"] for m in identity_merges.values()} |
+                  {eid for eid in pending if reasons[eid]})
     local.update(local_after)
     identity_merges.update(nested_merges)
     for pair in nested_pairs.values():
@@ -1085,8 +1099,6 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     audit["cross_category_review"]["suppressed_attachments"]=dict(pre_attachments)
     audit["cross_category_review"]["suppressed_duplicates"].update(
         {eid:ref for eid,ref in pre_suppressed.items() if eid not in pre_attachments})
-    for eid in pre_suppressed:
-        reasons[eid]=[]
     audit["pre_gpt_identity_review"]={"protocol":GEOMETRY_IDENTITY_PROTOCOL,
         "pairs":pre_pairs,"suppressed_duplicates":{eid:ref for eid,ref in pre_suppressed.items() if eid not in pre_attachments},
         "suppressed_attachments":pre_attachments}
@@ -1272,7 +1284,9 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                      set(v["alternative_categories"]) | ({v["category"]} if v["category"] else set()))
         v["review_stage"]="geometry" if eid in identity_merges else "gpt" if eid in external else "qwen"
         v["requires_external_review"]=eid in queue and eid not in external
-        v["mandatory_gpt_required"]=mandatory_gpt_category(proposals[eid]["proposed_category"]) or mandatory_gpt_category(v.get("category"))
+        v["mandatory_gpt_required"]=(mandatory_gpt_category(proposals[eid]["proposed_category"]) or
+                                     mandatory_gpt_category(v.get("category")) or
+                                     mandatory_gpt_category(local.get(eid,{}).get("qwen_category")))
         v["local_validation_passed"]=eid not in queue and v.get("validation_protocol")==VALIDATION_PROTOCOL and v["status"]=="confirmed"
         # Geometry doubts are not resolvable by a text-only label correction.
         # Preserve the original measured instance for replay; do not activate it.
@@ -1280,7 +1294,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                 or v.get("suspect_refs"))):
             v.update(status="uncertain",category=None,requires_external_review=True)
         if (eid not in suppressed and eid not in external and
-                (eid in small_core_ids or mandatory_gpt_category(proposals[eid]["proposed_category"]))):
+                (eid in category_conflicts or eid in small_core_ids or v["mandatory_gpt_required"])):
             v.update(status="uncertain",category=None,requires_external_review=True,
                      local_validation_passed=False)
         if eid in small_core_ids and v["status"]=="confirmed" and not is_core_review_category(v["category"]):

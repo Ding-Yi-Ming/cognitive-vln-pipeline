@@ -10,10 +10,12 @@ import json
 from ..io import file_digest
 from ..pipeline.surface_voxels import GRAPH_FIELD, decode_surface, strong_surface_match
 from ..v2.object_vocabulary import object_category_relation
+from .local_category_agreement import (REVIEW_CLASSES, REVIEW_VOCABULARY_PROMPT,
+    review_category, category_check)
 
-PROTOCOL = "surface_identity_and_carrier_review_v2"
+PROTOCOL = "surface_identity_and_blind_carrier_review_v3"
 PROMPT = """Compare two measured indoor candidates in each pair, separately from other pairs.
-Target and reference may have identical or different proposed categories; neither is ground truth.
+No detector categories are provided. Independently identify each actual physical item.
 Inspect their red-marked contexts/crops and all target survey outlines using the
 1-based image indices. Cyan projected context is not a mask; use it only to
 recognize the whole physical item. XYZ, measured box size and shared 3D surface fractions
@@ -26,18 +28,19 @@ part of the mirror. A loose pillow on a sofa, a cup on a table, a separate lamp
 beside a mirror, and two adjacent chairs are distinct even if surfaces overlap.
 Do not dismiss partly visible whole objects, or infer components from overlap,
 size, room type or category alone. If any target views disagree or identity is
-unclear, use uncertain. Check whether each proposed category fits the actual
-marked physical item. Do not rename, merge or alter geometry.
+unclear, use uncertain. Name each marked physical item independently using one allowed category, or null.
+For an integral target part with no independent physical identity, target_category must be null.
+Do not merge or alter geometry.
 Output one compact JSON object keyed directly by the actual input pair IDs.
-Example: {"ID":{"relation":"distinct","target_category_correct":true,
-"reference_category_correct":true,"evidence":"separate visible objects"}}
+Example: {"ID":{"relation":"distinct","target_category":"chair",
+"reference_category":"chair","evidence":"separate visible objects"}}
 Replace ID with the real input key. Use one relation: component, same_object,
-distinct, uncertain. Use true/false/null for category checks. Include each ID
+distinct, uncertain. Use only allowed categories or null. Include each ID
 once. Keep evidence to one short visible feature. No wrapper, Markdown or prose.
 Start with { and end with }. Do NOT explain before or after the JSON.
 For component, reference must be the identifiable physical carrier, and all
 shown target outlines must be its integral part, not a separate object.
-"""
+""" + "\n" + REVIEW_VOCABULARY_PROMPT
 
 def find_conflicts(frozen, proposals, pending, *, post_label=False):
     """Re-use conservative bilateral containment or exact nested co-view surface.
@@ -89,21 +92,46 @@ def find_conflicts(frozen, proposals, pending, *, post_label=False):
     return {f"p{i:05d}":pair for i,pair in enumerate(pairs,1)}
 
 
-def validate_pair_verdicts(value, expected):
-    keys={"relation","target_category_correct","reference_category_correct","evidence"}
+def pair_response_schema(pairs):
+    fields = {"relation":{"enum":["component","same_object","distinct","uncertain"]},
+              "target_category":{"enum":[*REVIEW_CLASSES,None]},
+              "reference_category":{"enum":[*REVIEW_CLASSES,None]},
+              "evidence":{"type":"string","minLength":1,"maxLength":240}}
+    return {"type":"object","properties":{pid:{"type":"object","properties":fields,
+                     "required":list(fields),"additionalProperties":False} for pid in pairs},
+            "required":list(pairs),"additionalProperties":False}
+
+
+def validate_pair_verdicts(value, expected, proposals, local=None):
+    keys={"relation","target_category","reference_category","evidence"}
     from .landmark_mapping import normalize_id_map
     value = {"pairs": normalize_id_map(value, "pairs", expected)}
     valid,errors={},{}
-    for key in expected:
+    for key, pair in expected.items():
         v=value["pairs"].get(key)
-        if (not isinstance(v,dict) or set(v)!=keys or
-                v["relation"] not in ("component","same_object","distinct","uncertain") or
-                any(v[k] is not None and type(v[k]) is not bool for k in
-                    ("target_category_correct","reference_category_correct")) or
-                not isinstance(v["evidence"],str) or not v["evidence"].strip() or len(v["evidence"])>240):
-            errors[key]="invalid or missing pair verdict"
-        else:
-            valid[key]=v
+        try:
+            if (not isinstance(v,dict) or set(v)!=keys or
+                    v["relation"] not in ("component","same_object","distinct","uncertain") or
+                    not isinstance(v["evidence"],str) or not v["evidence"].strip() or len(v["evidence"])>240):
+                raise ValueError("invalid pair")
+            categories={side:review_category(v[side+"_category"]) for side in ("target","reference")}
+            def agrees(side):
+                eid=pair[side]
+                observed=categories[side]
+                result=category_check(proposals[eid]["proposed_category"],observed)
+                prior=(local or {}).get(eid,{}).get("qwen_category")
+                if prior and category_check(prior,observed) is False:
+                    return False
+                return result
+            target_ok=agrees("target")
+            if v["relation"]=="component" and categories["target"] is None:
+                target_ok=False
+            valid[key]={**v,"target_category":categories["target"],
+                        "reference_category":categories["reference"],
+                        "target_category_correct":target_ok,
+                        "reference_category_correct":agrees("reference")}
+        except (ValueError,TypeError,KeyError):
+            errors[key]="invalid or missing independent pair verdict"
     if set(value["pairs"])-set(expected):
         errors["_unexpected_pairs"]="unexpected pair IDs ignored"
     return valid,errors
@@ -155,7 +183,7 @@ def pair_request(frozen,path,pairs,cfg,proposals):
         paired=bool(shared and shared in reference_info["primary_refs"] and
                     any(x.get("ref")==shared and x["role"]=="outlined_crop" for x in info["image_layout"]))
         coverage[pid]={"complete_target_evidence":complete,"paired_high_resolution":paired}
-        compact=compact_validation_context({target:info,reference:reference_info},proposals)
+        compact=compact_validation_context({target:info,reference:reference_info})
         payload[pid]={"target_id":target,"reference_id":reference,
                       "target":compact[target],"reference":compact[reference],
                       "target_surface_fraction":pair["target_surface_fraction"],
@@ -179,8 +207,9 @@ def review_pairs(worker,path,frozen,pairs,cfg,proposals,local,cache,stats):
             req={"images":images,"prompt":PROMPT+"\n"+json.dumps(context,separators=(",",":"))+
                  ("\nReturn the requested pair ID as compact JSON only." if retry else ""),
                  "enable_thinking":False,
-                 "max_new_tokens":min(cfg["landmark_audit_max_new_tokens"],64+128*len(remaining))}
-            valid,bad=validate_pair_verdicts(decode_json(cached_call(worker,req,cache,stats)["text"]),remaining)
+                 "max_new_tokens":min(cfg["landmark_audit_max_new_tokens"],64+160*len(remaining)),
+                 "json_schema":pair_response_schema(remaining)}
+            valid,bad=validate_pair_verdicts(decode_json(cached_call(worker,req,cache,stats)["text"]),remaining,proposals,local)
             verdicts.update(valid);errors.update(bad)
             for pid in valid:errors.pop(pid,None)
         except (OSError,ValueError,TypeError,KeyError) as e:
@@ -201,12 +230,18 @@ def review_pairs(worker,path,frozen,pairs,cfg,proposals,local,cache,stats):
             "seconds":perf_counter()-started}
 
 
-def apply_pair_verdicts(local,review):
-    """Only positive carrier/component evidence suppresses a duplicate part.
+def pair_identity_category_conflict(verdict):
+    """One physical object cannot have incompatible independent identities."""
+    return (verdict.get("relation") == "same_object"
+            and "target_category" in verdict and "reference_category" in verdict
+            and category_check(verdict["target_category"], verdict["reference_category"]) is not True)
 
-    The carrier must itself remain locally confirmed. Resolve bigger targets
-    first, so no part is suppressed in favor of a rejected carrier.
-    All failures/ambiguity remain pending, never merge observations.
+
+def apply_pair_verdicts(local,review):
+    """Only unequivocally correct same-category duplicates can be suppressed.
+
+    A component verdict contradicts a previously proposed independent object:
+    keep it pending for GPT, even with complete paired evidence.
     """
     effective={k:dict(v) for k,v in local.items()}
     by_target=defaultdict(list)
@@ -214,67 +249,66 @@ def apply_pair_verdicts(local,review):
     suppressed={}
     for target,pids in sorted(by_target.items(),key=lambda x:(review["pairs"][x[1][0]]["target_voxels"],x[0]),reverse=True):
         if effective[target]["status"]!="confirmed":continue
-        component_parents=set();duplicate_parents=set();possible=[]
+        duplicate_parents=set();possible=[]
         for pid in pids:
             pair=review["pairs"][pid];ref=pair["reference"]
             v=review["verdicts"].get(pid);c=review["coverage"].get(pid,{})
             if not v:
                 possible.append("weak_evidence");continue
-            if v["relation"]=="component" and v["target_category_correct"] is False and v["reference_category_correct"] is True and (
-                c.get("complete_target_evidence") and c.get("paired_high_resolution") and
-                effective.get(ref,{}).get("status")=="confirmed"):
-                component_parents.add(ref)
-            elif (v["relation"]=="same_object" and pair.get("same_category") and
+            if (v["relation"]=="same_object" and pair.get("same_category") and
+                  not pair_identity_category_conflict(v) and
                   pair.get("shared_voxels")==pair["target_voxels"] and
                   v["target_category_correct"] is True and v["reference_category_correct"] is True and
                   c.get("complete_target_evidence") and c.get("paired_high_resolution") and
                   effective.get(ref,{}).get("status")=="confirmed"):
                 duplicate_parents.add(ref)
-            elif v["relation"]=="distinct" and v["target_category_correct"] is True:
+            elif v["relation"]=="distinct" and v["target_category_correct"] is True and v["reference_category_correct"] is True:
                 continue
             else:
                 possible.append("duplicate" if v["relation"] in ("same_object","component")
                                 else "wrong_label" if v["target_category_correct"] is False else "weak_evidence")
-        if len(component_parents)==1 and not duplicate_parents and not possible:
-            ref=next(iter(component_parents))
-            effective[target].update(status="rejected",category=None,object_type="component",
-                                     component_of=ref,issues=[],suspect_refs=[])
-            suppressed[target]=ref
-        elif len(duplicate_parents)==1 and not component_parents and not possible:
+        if len(duplicate_parents)==1 and not possible:
             ref=next(iter(duplicate_parents))
             effective[target].update(status="rejected",category=None,object_type="independent_object",
                                      duplicate_of=ref,issues=[],suspect_refs=[])
             suppressed[target]=ref
-        elif component_parents or duplicate_parents or possible:
+        elif duplicate_parents or possible:
             effective[target].update(status="uncertain",category=None,object_type="unclear",
                                      issues=sorted(set(possible or ["duplicate"])))
     return effective,suppressed
 
 
 def unresolved_category_conflicts(review, pending, suppressed):
-    """Route both sides of a contradictory label pair in the first GPT review.
+    """Identify every unresolved visual pair check before geometric suppression.
 
-    A positive standalone Qwen verdict is not immunity: the pair review may
-    explicitly contradict one label while the other label is also unreliable
-    (e.g. different names for one physical item). Do not reopen already resolved
-    components or duplicates, or route a distinct pair whose labels both fit.
+    A clear component diagnosis needs review of its target, not a redundant
+    review of a positively verified carrier. Conflicting independent labels
+    or a cross-label same-object verdict require both endpoints. A missing
+    verdict or uncertain relation needs at least the target reviewed.
     """
     pending = set(pending)
     by_id = defaultdict(list)
     for pid, pair in review["pairs"].items():
         target, ref = pair["target"], pair["reference"]
-        if (pair.get("same_category") or target not in pending or ref not in pending
-                or target in suppressed or ref in suppressed):
-            continue
         v = review["verdicts"].get(pid, {})
-        if (v.get("target_category_correct") is False
-                or v.get("reference_category_correct") is False):
-            by_id[target].append(pid)
-            by_id[ref].append(pid)
+        relation = v.get("relation")
+        target_ok = v.get("target_category_correct")
+        ref_ok = v.get("reference_category_correct")
+        affected = set()
+        if relation not in ("same_object", "distinct") or target_ok is not True or ref_ok is not True:
+            affected.add(target)
+        if v and ref_ok is not True:
+            affected.add(ref)
+        if (relation != "component" and (target_ok is False or ref_ok is False)) or (
+                relation == "same_object" and not pair.get("same_category")) or pair_identity_category_conflict(v):
+            affected.update((target, ref))
+        for eid in affected & pending:
+            if eid not in suppressed:
+                by_id[eid].append(pid)
     return dict(by_id)
 
 
-GEOMETRY_IDENTITY_PROTOCOL = "measured_identity_merge_v4_adaptive_containment"
+GEOMETRY_IDENTITY_PROTOCOL = "measured_identity_merge_v5_only_reviewed_candidates"
 AUTO_DUPLICATE_CONTAINMENT = .90
 AUTO_DUPLICATE_REFERENCE_FRACTION = .25
 # A clean, independently named fragment can be much smaller than its carrier.
@@ -329,11 +363,10 @@ def geometry_identity_merges(rows, result, pairs, trusted, distinct, *,
     """Resolve unambiguous, strongly contained duplicates without another VLM call.
 
     Pre-GPT: the carrier must have passed local review and all routing gates.
-    A fragment with a failed or uncertain category is eligible only when
-    Qwen confirmed instance consistency; an affirmed different category is a veto. Post-GPT: both final
-    categories must agree. Never merge distinct, reflected, pending, or
-    multiply-parented identities. A failed/uncertain mask with a failed category
-    must still meet the old near-exact threshold. Failed masks are not inherited.
+    Both endpoints must have passed review. A failed or uncertain local
+    category/mask/identity must first be arbitrated by GPT. Post-GPT: both
+    final categories must agree. Never merge distinct, reflected, pending, or
+    multiply-parented identities.
     """
     from .observation_repair import observation_key
     from .landmark_geometry import is_core, has_independent_residual, measured_cells
@@ -365,18 +398,14 @@ def geometry_identity_merges(rows, result, pairs, trusted, distinct, *,
         checks = original.get("checks",{})
         same = (original.get("category") and
                 object_category_relation(original["category"],effective[ref]["category"]) == "exact")
-        failed_category = (primary is not None and "category_correct" in checks
-                           and checks["category_correct"] is not True
-                           and checks.get("instance_consistent") is True)
-        if not ((same and original.get("status") == "confirmed" and
-                 (primary is not None or active(target))) or failed_category):
+        if not (same and original.get("status") == "confirmed" and active(target)):
             continue
-        # Candidate generation deliberately includes all plausible parents.
-        # Only independently confirmed exact labels qualify for the lower
-        # reference fraction. An incorrect/unclear mask cannot use relaxation.
-        if not surface_contained(p,
-                same_category=bool(same and original.get("status") == "confirmed"),
-                strict=bool(failed_category and checks.get("mask_correct") is not True)):
+        if primary is not None and any(checks.get(key) is not True for key in
+                ("category_correct", "mask_correct", "instance_consistent")):
+            continue
+        if original.get("issues") or original.get("suspect_refs"):
+            continue
+        if not surface_contained(p, same_category=True):
             continue
         # Two independently observed pieces of surface outside the carrier
         # can identify an adjacent physical landmark, not a duplicate.

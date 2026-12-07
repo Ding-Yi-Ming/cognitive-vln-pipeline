@@ -23,8 +23,8 @@ def row(eid, label="chair"):
     r["attributes"][0]["values"].update(proposal_source="text",proposal_hint=label,discovery_category=label)
     return r
 
-def checks(category=True, mask=True, instance=True, suspects=()):
-    return {"reason":"Visible target and outlines inspected.","category_correct":category,"mask_correct":mask,"instance_consistent":instance,"suspect_refs":list(suspects)}
+def checks(category="chair", mask=True, instance=True, suspects=()):
+    return {"reason":"Visible target and outlines inspected.","category":category,"mask_correct":mask,"instance_consistent":instance,"suspect_refs":list(suspects)}
 
 
 def verdict(refs, category, issues=()):
@@ -293,15 +293,15 @@ class LandmarkMappingTests(unittest.TestCase):
                 calls=[]
                 def call(self,request):
                     context=json.loads(request["prompt"][len(VALIDATION_PROMPT)+1:].split("\nReturn every")[0])
-                    assert all(x["proposed_category"]=="television" for x in context.values())
+                    assert all("proposed_category" not in x for x in context.values())
                     self.calls.append(list(context))
                     schema=request["json_schema"]
                     self_ids=list(context)
                     assert schema["required"]==self_ids
                     assert schema["additionalProperties"] is False
                     assert all(schema["properties"][eid]["required"][0]=="reason" for eid in self_ids)
-                    payload={"a":checks(),"b":checks(category=False),
-                             "c":{**checks(),"category":"curtain"} if len(self.calls)==1 else checks(mask=None)}
+                    payload={"a":checks("television"),"b":checks("curtain"),
+                             "c":{**checks("television"),"category_correct":True} if len(self.calls)==1 else checks("television",mask=None)}
                     return {"text":json.dumps({"objects":{eid:payload[eid] for eid in context}})}
             config={"instance_labeling":{"strategy":"landmark","landmark_local_response":"choice","landmark_gpt_review":False}}
             audit=annotate_landmarks(manifest,root/"review",config,worker_factory=Worker)
@@ -310,6 +310,7 @@ class LandmarkMappingTests(unittest.TestCase):
             self.assertEqual(Worker.calls,[["a","b","c"],["c"]])
             self.assertEqual(audit["objects"]["a"]["category"],"television")
             self.assertEqual(audit["primary_local_verdicts"]["a"]["reason"],checks()["reason"])
+            self.assertEqual(audit["local_category_agreement_counts"],{"exact":2,"mismatch":1})
             self.assertIsNone(audit["objects"]["b"]["category"])
             self.assertIsNone(audit["objects"]["c"]["category"])
             self.assertIn("qwen_validation:category_correct:false",audit["gpt_required_reasons"]["b"])
@@ -337,19 +338,19 @@ class LandmarkMappingTests(unittest.TestCase):
                 def call(self,request):
                     ctx = json.loads(request["prompt"][len(VALIDATION_PROMPT)+1:])
                     assert set(ctx) == {"a","b"}
-                    assert ctx["a"]["proposed_category"] == ctx["b"]["proposed_category"] == "pillow"
+                    assert all("proposed_category" not in x for x in ctx.values())
                     a_pair,b_pair = ctx["a"]["view_pairs"][0],ctx["b"]["view_pairs"][0]
                     assert a_pair[0] == b_pair[0] == "shared:front"
                     assert len(set(a_pair[1:]+b_pair[1:])) == 4
                     assert len(request["images"]) == 4
                     assert ctx["a"]["position_m"] == [.1,0,.2]
-                    assert all(set(record) == {"proposed_category","position_m","bounds_xyz_m",
+                    assert all(set(record) == {"position_m","bounds_xyz_m",
                                                "size_xyz_m","aabb_volume_m3","view_pairs"} for record in ctx.values())
                     assert ctx["a"]["bounds_xyz_m"] == [[0.,0.,0.],[.1,.1,.1]]
                     assert ctx["a"]["size_xyz_m"] == [.1,.1,.1]
                     assert ctx["a"]["aabb_volume_m3"] == .001
-                    return {"text":json.dumps({"objects":{"a":checks(),
-                                "b":checks(mask=False,suspects=["shared:front"])}})}
+                    return {"text":json.dumps({"objects":{"a":checks("pillow"),
+                                "b":checks("pillow",mask=False,suspects=["shared:front"])}})}
             audit = annotate_landmarks(manifest,root/"review",
                          {"instance_labeling":{"strategy":"landmark","landmark_gpt_review":False}},worker_factory=Worker)
             self.assertEqual(audit["objects"]["a"]["category"],"pillow")
@@ -366,8 +367,7 @@ class LandmarkMappingTests(unittest.TestCase):
               "observation_surface_evidence":{}}
         extent={"bounds_xyz":[[1.1234,2.,3.],[1.2478,2.5,3.]],"size_xyz_m":[.1244,.5,0.]}
         def context(e):
-            return compact_validation_context({"x":{**info,"extent":e}},
-                                               {"x":{"proposed_category":"picture"}})["x"]
+            return compact_validation_context({"x":{**info,"extent":e}})["x"]
         self.assertEqual(context(extent)["bounds_xyz_m"],[[1.12,2.,3.],[1.25,2.5,3.]])
         self.assertEqual(context(extent)["size_xyz_m"],[.12,.5,0.])
         self.assertEqual(context(extent)["aabb_volume_m3"],0.)
@@ -376,22 +376,86 @@ class LandmarkMappingTests(unittest.TestCase):
         self.assertIsNone(context(None)["aabb_volume_m3"])
         self.assertEqual(context(None)["view_pairs"],[["f:front",1,2]])
 
-    def test_validation_schema_never_accepts_new_category(self):
-        refs={"a":["a:front"],"b":["b:front"]}
-        proposed={"a":"television","b":"mirror"}
-        records,errors=validate_visual_batch({"objects":{"a":{**checks(),"category":"curtain"},
-            "b":checks(),"fake":checks()}},refs,proposed)
-        self.assertEqual(set(records),{"b"})
-        self.assertEqual(records["b"]["category"],"mirror")
-        self.assertIn("a",errors)
-        self.assertIn("_unexpected_ids",errors)
-        for bad in ({**checks(),"category_correct":"true"},checks(suspects=["fake:front"]),
-                    {"category_correct":True,"mask_correct":True}):
-            records,errors=validate_visual_batch({"a":bad},{"a":["a:front"]},{"a":"television"})
-            self.assertFalse(records);self.assertIn("a",errors)
-        ok,errors=validate_visual_batch({"a":checks()},{"a":["a:front"]},{"a":"television"})
-        self.assertEqual(ok["a"]["category"],"television")
-        self.assertFalse(errors)
+    def test_blind_request_is_identical_for_different_sam_hypotheses(self):
+        from cognitive_vln.v3.local_category_agreement import REVIEW_CLASSES
+        from cognitive_vln.v3.landmark_mapping import review_landmark_batches
+        from cognitive_vln.v3.instance_labeler import settings
+        from collections import Counter
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp); image=root/"rgb.jpg"
+            Image.new("RGB",(120,120),"gray").save(image)
+            path=freeze_instances({"a":row("a","chair")},lambda _:image,root,{},
+                                  identity={},metadata={})
+            frozen=load_frozen(path)
+            cfg=settings({"instance_labeling":{"strategy":"landmark"}})
+            seen=[]
+            def call(_worker, request, cache, stats):
+                seen.append(request)
+                return {"text":json.dumps({"a":checks("chair")})}
+            outcomes=[]
+            with patch("cognitive_vln.v3.landmark_mapping.cached_call",side_effect=call):
+                for label in ("chair","sofa"):
+                    local, errors={},{}
+                    review_landmark_batches(None,path,frozen,["a"],cfg,root,Counter(),root,
+                                            local,errors,{"a":{"proposed_category":label}})
+                    self.assertFalse(errors)
+                    outcomes.append(local["a"])
+            self.assertEqual(seen[0],seen[1])
+            schema=seen[0]["json_schema"]["properties"]["a"]["properties"]
+            self.assertEqual(schema["category"]["enum"],[*REVIEW_CLASSES,None])
+            self.assertNotIn("category_correct",schema)
+            self.assertEqual(outcomes[0]["status"],"confirmed")
+            self.assertEqual(outcomes[1]["status"],"uncertain")
+            self.assertEqual(outcomes[1]["qwen_category"],"chair")
+            self.assertFalse(outcomes[1]["checks"]["category_correct"])
+
+    def test_independent_category_agreement_is_not_exact_string_or_blind_approval(self):
+        from cognitive_vln.v3.local_category_agreement import REVIEW_CLASSES
+        self.assertEqual(len(REVIEW_CLASSES),240)
+        cases=[("television","tv","television",True),
+               ("sofa","couch","sofa",True),
+               ("picture","painting","painting",True),
+               ("table","coffee table","coffee table",True),
+               ("pillow","cushion","cushion",True),
+               ("chair","armchair","armchair",True),
+               ("chair","stool",None,False),
+               ("chair","sofa",None,False),
+               ("picture","picture frame",None,False),
+               ("coffee table","dining table",None,False),
+               ("chair",None,None,None)]
+        for sam,qwen,category,agrees in cases:
+            with self.subTest(sam=sam,qwen=qwen):
+                result,errors=validate_visual_batch({"a":checks(qwen)},{"a":["a:front"]},{"a":sam})
+                self.assertFalse(errors)
+                self.assertEqual(result["a"]["category"],category)
+                self.assertIs(result["a"]["checks"]["category_correct"],agrees)
+                if not agrees:
+                    self.assertEqual(result["a"]["status"],"uncertain")
+        for bad in (checks("unlisted magic object"),checks(True),
+                    {**checks("television"),"category_correct":True},
+                    checks(suspects=["fake:front"]),{"mask_correct":True,"instance_consistent":True}):
+            records,errors=validate_visual_batch({"a":bad,"b":checks("mirror"),"fake":checks()},
+                {"a":["a:front"],"b":["b:front"]},{"a":"television","b":"mirror"})
+            self.assertEqual(set(records),{"b"})
+            self.assertIn("a",errors);self.assertIn("_unexpected_ids",errors)
+
+    def test_blind_category_agreement_downstream_trust_and_risk(self):
+        from cognitive_vln.v2.landmark_tiers import local_visual_confirmation, gpt_visual_confirmation
+        from cognitive_vln.v3.instance_labeler import settings
+        r=row("a","picture")
+        refs=r["views"]
+        v,_=validate_visual_batch({"a":checks("painting")},{"a":refs},{"a":"picture"})
+        ann={**v["a"],"review_stage":"qwen","local_validation_passed":True,
+             "requires_external_review":False}
+        obj={"category":"painting","status":"confirmed","evidence_refs":refs,"review_evidence":refs,
+             "vlm_annotation":ann}
+        self.assertTrue(local_visual_confirmation(obj))
+        self.assertFalse(gpt_visual_confirmation(obj))
+        ann["qwen_category"]="sofa"
+        self.assertFalse(local_visual_confirmation(obj))
+        cfg=settings({"instance_labeling":{"strategy":"landmark","require_gpt_core_review":False}})
+        v,_=validate_visual_batch({"a":checks("mirror")},{"a":refs},{"a":"picture"})
+        self.assertIn("mandatory_risk_category",gpt_review_reasons(r,v["a"],cfg))
 
     def test_reason_schema_exact_ids_checks_and_refs(self):
         refs={"a":["f:front","g:right"],"b":["h:left"]}
@@ -401,11 +465,11 @@ class LandmarkMappingTests(unittest.TestCase):
         for eid in refs:
             row=schema["properties"][eid]
             self.assertFalse(row["additionalProperties"])
-            self.assertEqual(row["required"],["reason","category_correct","mask_correct","instance_consistent","suspect_refs"])
+            self.assertEqual(row["required"],["reason","category","mask_correct","instance_consistent","suspect_refs"])
             self.assertEqual(row["properties"]["reason"]["maxLength"],VALIDATION_REASON_MAX_CHARS)
             self.assertEqual(row["properties"]["mask_correct"]["type"],["boolean","null"])
             self.assertEqual(row["properties"]["suspect_refs"]["items"]["enum"],refs[eid])
-        valid=checks(mask=False,suspects=["f:front"])
+        valid=checks("sofa",mask=False,suspects=["f:front"])
         parsed,bad=validate_visual_batch({"a":valid},{"a":refs["a"]},{"a":"sofa"},require_reason=True)
         self.assertFalse(bad)
         self.assertEqual(parsed["a"]["reason"],valid["reason"])
@@ -430,14 +494,14 @@ class LandmarkMappingTests(unittest.TestCase):
         refs={"a":["f:front","g:left","h:right"],"b":["j:front"]}
         proposed={"a":"chair","b":"table"}
         image_refs=validation_image_refs(context)
-        records,errors=validate_visual_batch({"a":checks(mask=False,suspects=[1,"2",3]),"b":checks()},
+        records,errors=validate_visual_batch({"a":checks("chair",mask=False,suspects=[1,"2",3]),"b":checks("table")},
                                              refs,proposed,image_refs=image_refs)
         self.assertFalse(errors)
         self.assertEqual(records["a"]["suspect_refs"],["f:front","g:left","h:right"])
         self.assertEqual(records["a"]["status"],"uncertain")
         self.assertEqual(records["b"]["status"],"confirmed")
         for bad in (4,True,99,"fake:front"):
-            records,errors=validate_visual_batch({"a":checks(suspects=[bad]),"b":checks()},
+            records,errors=validate_visual_batch({"a":checks(suspects=[bad]),"b":checks("table")},
                                                  refs,proposed,image_refs=image_refs)
             self.assertIn("a",errors)
             self.assertEqual(set(records),{"b"})
@@ -451,7 +515,7 @@ class LandmarkMappingTests(unittest.TestCase):
             q=deepcopy(r["attributes"][0]);q["frame"]=f"f{i}:front";q["values"]["camera_xyz"]=[.2*i,0,1]
             r["attributes"].append(q);r["views"].append(q["frame"])
         refs=r["views"]; cfg=settings({"instance_labeling":{"strategy":"landmark"}})
-        def check(value=checks()):
+        def check(value=checks("television")):
             v,_=validate_visual_batch({"a":value},{"a":refs},{"a":"television"})
             return v["a"]
         v=check()
@@ -463,7 +527,7 @@ class LandmarkMappingTests(unittest.TestCase):
             "requires_external_review":False}}
         self.assertFalse(core_risk_needs_visual_review(annotated))
         self.assertFalse(gpt_visual_confirmation(annotated))
-        self.assertIn("qwen_validation:mask_correct:false",gpt_review_reasons(r,check(checks(mask=False)),cfg))
+        self.assertIn("qwen_validation:mask_correct:false",gpt_review_reasons(r,check(checks("television",mask=False)),cfg))
         r["attributes"][-1]["values"].update(proposal_hint="curtain",discovery_category="curtain")
         self.assertIn("discovery_label_conflict",gpt_review_reasons(r,v,cfg))
         r["attributes"][-1]["values"].update(proposal_hint="television",discovery_category="television",possible_reflection_hint=True)
@@ -484,7 +548,7 @@ class LandmarkMappingTests(unittest.TestCase):
                 r["attributes"].append(o);r["views"].append(o["frame"])
             proposed=proposed_label_evidence(r)["proposed_category"]
             refs=r["views"]
-            vs,errs=validate_visual_batch({"a":checks()},{"a":refs},{"a":proposed})
+            vs,errs=validate_visual_batch({"a":checks(proposed)},{"a":refs},{"a":proposed})
             self.assertFalse(errs)
             v=vs["a"]
             self.assertEqual("mandatory_risk_category" in gpt_review_reasons(r,v,cfg),label!="sofa")
@@ -509,21 +573,21 @@ class LandmarkMappingTests(unittest.TestCase):
             self.assertFalse(errors)
             return verdicts["a"]
 
-        self.assertEqual(gpt_review_reasons(r, verdict_for(checks()), cfg), [])
+        self.assertEqual(gpt_review_reasons(r, verdict_for(checks("pillow")), cfg), [])
         self.assertIn("qwen_validation:category_correct:false",
-                      gpt_review_reasons(r, verdict_for(checks(category=False)), cfg))
+                      gpt_review_reasons(r, verdict_for(checks("sofa")), cfg))
         self.assertIn("qwen_validation:mask_correct:uncertain",
-                      gpt_review_reasons(r, verdict_for(checks(mask=None)), cfg))
+                      gpt_review_reasons(r, verdict_for(checks("pillow",mask=None)), cfg))
         self.assertIn("qwen_validation:instance_consistent:false",
-                      gpt_review_reasons(r, verdict_for(checks(instance=False)), cfg))
+                      gpt_review_reasons(r, verdict_for(checks("pillow",instance=False)), cfg))
         self.assertIn("qwen_suspect_observation",
-                      gpt_review_reasons(r, verdict_for(checks(suspects=refs)), cfg))
+                      gpt_review_reasons(r, verdict_for(checks("pillow",suspects=refs)), cfg))
         self.assertIn("missing_or_invalid_qwen_verdict", gpt_review_reasons(r, None, cfg))
         r["experimental_geometry_pending"] = True
-        self.assertIn("geometry_pending", gpt_review_reasons(r, verdict_for(checks()), cfg))
+        self.assertIn("geometry_pending", gpt_review_reasons(r, verdict_for(checks("pillow")), cfg))
         r["experimental_geometry_pending"] = False
         r["attributes"][0]["values"]["possible_reflection_hint"] = True
-        self.assertIn("reflection_hint", gpt_review_reasons(r, verdict_for(checks()), cfg))
+        self.assertIn("reflection_hint", gpt_review_reasons(r, verdict_for(checks("pillow")), cfg))
 
     def test_single_position_validated_noncore_accepted_without_gpt(self):
         with TemporaryDirectory() as tmp:
@@ -536,7 +600,10 @@ class LandmarkMappingTests(unittest.TestCase):
             class ForbiddenTeacher:
                 def __init__(self,*args,**kwargs):
                     raise AssertionError("single position must not trigger GPT")
-            result = annotate_landmarks(manifest,root/"review",config,worker_factory=Local,
+            class PillowWorker(Local):
+                def call(self, request):
+                    return {"text":json.dumps({"a":checks("pillow")})}
+            result = annotate_landmarks(manifest,root/"review",config,worker_factory=PillowWorker,
                                         teacher_factory=ForbiddenTeacher)
             self.assertEqual(result["gpt_required_count"],0)
             self.assertEqual(result["gpt_status"],"not_needed")

@@ -53,7 +53,7 @@ class CrossCategoryTests(unittest.TestCase):
                 def call(self,request):
                     if request["prompt"].startswith(VALIDATION_PROMPT):
                         context=json.loads(request["prompt"][len(VALIDATION_PROMPT)+1:])
-                        answer={"objects":{eid:checks() for eid in context}}
+                        answer={"objects":{eid:checks(rows[eid]["attributes"][0]["values"]["proposal_hint"]) for eid in context}}
                     else:
                         assert request["prompt"].startswith(PROMPT)
                         context=json.loads(request["prompt"][len(PROMPT)+1:])
@@ -61,19 +61,21 @@ class CrossCategoryTests(unittest.TestCase):
                         for pid,p in context.items():
                             assert p["target"]["view_pairs"][0][0]==p["reference"]["view_pairs"][0][0]
                             for side in ("target","reference"):
+                                assert "proposed_category" not in p[side]
                                 assert all(1<=n<=len(request["images"]) for _,*ns in p[side]["view_pairs"] for n in ns)
                             is_fragment=p["target_id"]=="screen_fragment"
                             answer[pid]={"relation":"component" if is_fragment else "distinct",
-                                "target_category_correct":not is_fragment,"reference_category_correct":True,
+                                "target_category":None if is_fragment else "pillow","reference_category":"television" if is_fragment else "sofa",
                                 "evidence":"flat screen within TV" if is_fragment else "loose cushion on sofa"}
                     return {"text":json.dumps(answer),"input_tokens":10,"output_tokens":10}
             audit=annotate_landmarks(path,root/"review",cfg,worker_factory=Local)
-            self.assertEqual(audit["cross_category_review"]["suppressed_components"],{"screen_fragment":"tv"})
+            self.assertEqual(audit["cross_category_review"]["suppressed_components"],{})
             self.assertEqual(audit["primary_local_verdicts"]["screen_fragment"]["status"],"confirmed")
-            self.assertEqual(audit["objects"]["screen_fragment"]["status"],"rejected")
-            self.assertEqual(audit["objects"]["screen_fragment"]["component_of"],"tv")
-            self.assertNotIn("screen_fragment",audit["gpt_required_ids"])
-            self.assertNotIn("screen_fragment",audit["unresolved"])
+            self.assertEqual(audit["objects"]["screen_fragment"]["status"],"uncertain")
+            self.assertTrue(audit["objects"]["screen_fragment"]["requires_external_review"])
+            self.assertIn("screen_fragment",audit["gpt_required_ids"])
+            self.assertIn("screen_fragment",audit["unresolved"])
+            self.assertNotIn("tv",audit["gpt_required_ids"])
             self.assertEqual(audit["objects"]["cushion"]["subordinate_of"],"sofa")
             self.assertNotIn("duplicate_of",audit["objects"]["cushion"])
             final=apply_labels(frozen,audit)
@@ -101,11 +103,11 @@ class CrossCategoryTests(unittest.TestCase):
                 def call(self,req):
                     if req["prompt"].startswith(VALIDATION_PROMPT):
                         ctx=json.loads(req["prompt"][len(VALIDATION_PROMPT)+1:])
-                        result={eid:checks() for eid in ctx}
+                        result={eid:checks(rows[eid]["attributes"][0]["values"]["proposal_hint"]) for eid in ctx}
                     else:
                         ctx=json.loads(req["prompt"][len(PROMPT)+1:])
-                        result={pid:{"relation":"uncertain","target_category_correct":None,
-                                     "reference_category_correct":True,"evidence":"unclear"} for pid in ctx}
+                        result={pid:{"relation":"uncertain","target_category":None,
+                                     "reference_category":"television","evidence":"unclear"} for pid in ctx}
                     return {"text":json.dumps(result)}
             class Teacher:
                 def __init__(self,*a,**kw): self.calls=0;self.cache_hits=0
@@ -186,27 +188,61 @@ class CrossCategoryTests(unittest.TestCase):
         self.assertEqual(effective["small"]["status"],"confirmed")
 
     def test_schema_rejects_invented_categories_and_missing_verdicts(self):
-        record={"relation":"distinct","target_category_correct":True,"reference_category_correct":True,"evidence":"separate item"}
-        valid,errors=validate_pair_verdicts({"pairs":{"a":record,"b":{**record,"category":"chair"},"invented":record}},{"a","b","c"})
+        record={"relation":"distinct","target_category":"chair","reference_category":"chair","evidence":"separate item"}
+        valid,errors=validate_pair_verdicts({"pairs":{"a":record,"b":{**record,"category":"chair"},"invented":record}},{pid:{"target":"a","reference":"b"} for pid in ("a","b","c")},
+            {k:{"proposed_category":"chair"} for k in ("a","b")})
         self.assertEqual(set(valid),{"a"})
         self.assertEqual(set(errors),{"b","c","_unexpected_pairs"})
 
     def test_direct_pair_map_retains_good_rows_and_flags_unknown_ids(self):
-        record={"relation":"distinct","target_category_correct":True,
-                "reference_category_correct":True,"evidence":"separate item"}
+        record={"relation":"distinct","target_category":"chair",
+                "reference_category":"chair","evidence":"separate item"}
         valid,errors=validate_pair_verdicts({"p1":record,"p2":{**record,"relation":"maybe"},"invented":record},
-                                           {"p1","p2","p3"})
+                                           {pid:{"target":"a","reference":"b"} for pid in ("p1","p2","p3")},
+            {k:{"proposed_category":"chair"} for k in ("a","b")})
         self.assertEqual(set(valid),{"p1"})
         self.assertEqual(set(errors),{"p2","p3","_unexpected_pairs"})
         with self.assertRaises(ValueError):
-            validate_pair_verdicts({"pairs":{"p1":record},"p1":record},{"p1"})
+            validate_pair_verdicts({"pairs":{"p1":record},"p1":record},{"p1":{"target":"a","reference":"b"}}, {k:{"proposed_category":"chair"} for k in ("a","b")})
+
+    def test_blind_pair_disagreement_routes_even_when_sam_labels_match(self):
+        from cognitive_vln.v3.cross_category_review import unresolved_category_conflicts
+        pair={"target":"a","reference":"b","same_category":True}
+        proposals={k:{"proposed_category":"chair"} for k in ("a","b")}
+        records,errors=validate_pair_verdicts({"p1":{"relation":"distinct",
+            "target_category":"armchair","reference_category":"stool","evidence":"separate seating"}},
+            {"p1":pair},proposals)
+        self.assertFalse(errors)
+        self.assertTrue(records["p1"]["target_category_correct"])
+        self.assertFalse(records["p1"]["reference_category_correct"])
+        self.assertEqual(set(unresolved_category_conflicts({"pairs":{"p1":pair},"verdicts":records},
+                         {"a","b"},{})),{"a","b"})
+
+    def test_same_sam_label_cannot_hide_conflicting_independent_subtypes(self):
+        from cognitive_vln.v3.cross_category_review import unresolved_category_conflicts
+        pair={"target":"a","reference":"b","same_category":True,
+              "target_voxels":30,"shared_voxels":30}
+        proposals={k:{"proposed_category":"chair"} for k in ("a","b")}
+        local={"a":{"status":"confirmed","category":"armchair","qwen_category":"armchair"},
+               "b":{"status":"confirmed","category":"rocking chair","qwen_category":"rocking chair"}}
+        verdicts,errors=validate_pair_verdicts({"p":{"relation":"same_object",
+            "target_category":"armchair","reference_category":"rocking chair","evidence":"same outline"}},
+            {"p":pair},proposals,local)
+        self.assertFalse(errors)
+        self.assertTrue(verdicts["p"]["target_category_correct"])
+        self.assertTrue(verdicts["p"]["reference_category_correct"])
+        review={"pairs":{"p":pair},"verdicts":verdicts,
+                "coverage":{"p":{"complete_target_evidence":True,"paired_high_resolution":True}}}
+        _,suppressed=apply_pair_verdicts(local,review)
+        self.assertFalse(suppressed)
+        self.assertEqual(set(unresolved_category_conflicts(review,local,{})),set(local))
 
     def test_invalid_batch_retries_only_missing_pair(self):
         from collections import Counter
-        pairs={"p1":{"target":"a"},"p2":{"target":"b"}}
+        pairs={"p1":{"target":"a","reference":"b"},"p2":{"target":"b","reference":"a"}}
         local={k:{"status":"confirmed"} for k in ("a","b")}
-        record={"relation":"distinct","target_category_correct":True,
-                "reference_category_correct":True,"evidence":"separate objects"}
+        record={"relation":"distinct","target_category":"chair",
+                "reference_category":"chair","evidence":"separate objects"}
         seen=[]
         def pair_request_fake(frozen,path,remaining,cfg,proposals):
             seen.append(set(remaining))
@@ -218,12 +254,12 @@ class CrossCategoryTests(unittest.TestCase):
         with patch("cognitive_vln.v3.cross_category_review.pair_request",side_effect=pair_request_fake), \
              patch("cognitive_vln.v3.landmark_mapping.cached_call",side_effect=call_fake):
             result=review_pairs(None,None,None,pairs,{"batch_size":4,"landmark_audit_max_new_tokens":576},
-                                {},local,None,Counter())
+                                {k:{"proposed_category":"chair"} for k in ("a","b")},local,None,Counter())
         self.assertEqual(seen,[{"p1","p2"},{"p2"}])
         self.assertEqual(set(result["verdicts"]),{"p1","p2"})
         self.assertFalse(result["errors"])
 
-    def test_failed_qwen_categories_merge_real_tv_counts_before_gpt(self):
+    def test_failed_qwen_categories_review_real_tv_counts_before_merging(self):
         """Replay the two real TV pair surface counts, with no shared camera."""
         poly=[[.1,.1],[.8,.1],[.8,.8],[.1,.8]]
         pts=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(50) for y in range(40)])
@@ -252,35 +288,48 @@ class CrossCategoryTests(unittest.TestCase):
                 def call(self,req):
                     assert req["prompt"].startswith(VALIDATION_PROMPT), "failed targets are not Qwen pair approvals"
                     ctx=json.loads(req["prompt"][len(VALIDATION_PROMPT)+1:])
-                    return {"text":json.dumps({eid:checks(category=eid not in fragments,
-                                                            mask=eid!="sofa_fragment") for eid in ctx})}
+                    return {"text":json.dumps({eid:checks("television",mask=eid!="sofa_fragment") for eid in ctx})}
+            from test_landmark_mapping import verdict
             class Teacher:
-                def __init__(self,*a,**kw):
-                    raise AssertionError("contained duplicates must never enter the GPT queue")
+                def __init__(self,*a,**kw):self.calls=0;self.cache_hits=0
+                def json_request(self,prompt,ctx,images):
+                    self.calls+=1
+                    assert set(ctx["entities"])==fragments
+                    assert ctx["phase"]=="landmark_final_review"
+                    # Reject the contaminated sofa mask; explicitly confirm the
+                    # clean second candidate as another observation of a TV.
+                    result={}
+                    for eid,info in ctx["entities"].items():
+                        if eid=="sofa_fragment":
+                            ref=info["allowed_refs"][0]
+                            result[eid]={"status":"rejected","category":None,"object_type":"component",
+                                "alternative_categories":[],"evidence_refs":[ref],
+                                "visual_cues":{ref:"screen fragment"},"issues":[],"remove_refs":{}}
+                        else:
+                            result[eid]={**verdict(info["primary_refs"],"television"),
+                                         "remove_refs":{},"object_type":"partial_object"}
+                    return {"objects":result}
+                def accept_review(self,*a):pass
+                def reject_review(self,*a):pass
             audit=annotate_landmarks(path,root/"review",cfg,worker_factory=Local,teacher_factory=Teacher)
             self.assertEqual(audit["cross_category_review"]["pairs"],{})
             geometrical=audit["cross_category_review"]["geometric_candidates"]
             self.assertEqual({(p["shared_voxels"],p["target_voxels"],p["reference_voxels"])
                               for p in geometrical.values()},{(518,518,1900),(1162,1165,1893)})
-            self.assertEqual(audit["gpt_reviewed_count"],0)
-            self.assertEqual(audit["gpt_calls"],0)
+            self.assertEqual(set(audit["gpt_required_ids"]),fragments)
+            self.assertEqual(audit["gpt_reviewed_count"],2)
+            self.assertEqual(audit["gpt_calls"],1)
             self.assertEqual(audit["post_gpt_identity_review"]["gpt_calls"],0)
-            self.assertEqual(audit["pre_gpt_identity_review"]["suppressed_duplicates"],
-                             {"sofa_fragment":"tv_one","painting_fragment":"tv_two"})
+            self.assertEqual(audit["pre_gpt_identity_review"]["suppressed_duplicates"],{})
+            self.assertEqual(audit["post_gpt_identity_review"]["suppressed_duplicates"],
+                             {"painting_fragment":"tv_two"})
             frozen=load_frozen(path)
             merged=apply_labels(frozen,audit)
             self.assertEqual(set(merged),old)
-            self.assertEqual(len(merged["tv_one"]["attributes"]),1) # failed mask excluded
-            self.assertEqual(len(merged["tv_two"]["attributes"]),2) # trusted evidence inherited
-            self.assertEqual(merged["tv_two"]["geometry_identity_merges"],
-                             [{"source":"painting_fragment","added_observations":1}])
+            self.assertEqual(len(merged["tv_one"]["attributes"]),1)
+            self.assertEqual(len(merged["tv_two"]["attributes"]),2)
             self.assertEqual(len(frozen["instances"]["tv_two"]["attributes"]),1)
-            self.assertEqual(audit["gpt_verdicts"],{})
-            for eid in fragments:
-                self.assertEqual(audit["objects"][eid]["status"],"rejected")
-                self.assertEqual(audit["objects"][eid]["review_stage"],"geometry")
-                self.assertNotIn(eid,audit["unresolved"])
-                self.assertNotIn(eid,audit["gpt_required_ids"])
+            self.assertEqual(set(audit["gpt_verdicts"]),fragments)
 
     def test_initial_gpt_label_correction_does_not_trigger_second_request(self):
         from test_landmark_mapping import verdict
@@ -301,7 +350,7 @@ class CrossCategoryTests(unittest.TestCase):
                     assert req["prompt"].startswith(VALIDATION_PROMPT)
                     ctx=json.loads(req["prompt"][len(VALIDATION_PROMPT)+1:])
                     # Unknown identity consistency needs independent semantic review.
-                    return {"text":json.dumps({eid:checks(category=None if eid=="fragment" else True,
+                    return {"text":json.dumps({eid:checks(None if eid=="fragment" else rows[eid]["attributes"][0]["values"]["proposal_hint"],
                                                           instance=None if eid=="fragment" else True)
                                                for eid in ctx})}
             class Teacher:
@@ -396,19 +445,40 @@ class CrossCategoryTests(unittest.TestCase):
         self.assertFalse(merge(pair,distinct=[frozenset(rows)]))
         wrong={**result,"small":{**result["small"],"category":"pillow"}}
         self.assertFalse(merge({**pair,"same_category":False},wrong))
-        # Before GPT, a category failure cannot use the asymmetric route,
-        # and an uncertain/incorrect mask must meet the OLD threshold.
+        # Before GPT, failed checks cannot be waived even by exact containment.
         failed={**result,"small":{"status":"uncertain","category":None,"issues":["wrong_label"],
                 "checks":{"category_correct":False,"instance_consistent":True,"mask_correct":True}}}
         self.assertFalse(merge(pair,failed,primary=failed))
         ordinary={**pair,"same_category":False,"target_voxels":100,
                   "reference_voxels":300,"shared_voxels":90}
-        self.assertTrue(merge(ordinary,failed,primary=failed))
+        self.assertFalse(merge(ordinary,failed,primary=failed))
         for mask_correct in (False,None):
             bad=deepcopy(failed)
             bad["small"]["checks"]["mask_correct"]=mask_correct
             self.assertFalse(merge(ordinary,bad,primary=bad))
-            self.assertTrue(merge({**ordinary,"shared_voxels":100},bad,primary=bad))
+            self.assertFalse(merge({**ordinary,"shared_voxels":100},bad,primary=bad))
+
+    def test_pre_gpt_containment_never_waives_local_check(self):
+        from cognitive_vln.v3.cross_category_review import geometry_identity_merges
+        pts=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(24) for y in range(24)])
+        poly=[[.1,.1],[.8,.1],[.8,.8],[.1,.8]]
+        rows={"small":make("small","television",pts[:400],poly,"a:front"),
+              "large":make("large","television",pts,poly,"b:front")}
+        good={"status":"confirmed","category":"television","issues":[],"suspect_refs":[],
+              "checks":{"category_correct":True,"mask_correct":True,"instance_consistent":True}}
+        pair={"target":"small","reference":"large","same_category":True,
+              "target_voxels":400,"reference_voxels":576,"shared_voxels":400,
+              "target_surface_fraction":1.,"reference_surface_fraction":400/576}
+        def merges(target):
+            verdicts={"small":target,"large":good}
+            return geometry_identity_merges(rows,verdicts,{"p":pair},set(rows),set(),primary=verdicts)[1]
+        self.assertIn("small",merges(good))
+        for check in good["checks"]:
+            for value in (False,None):
+                with self.subTest(check=check,value=value):
+                    self.assertEqual(merges({**good,"checks":{**good["checks"],check:value}}),{})
+        self.assertEqual(merges({**good,"suspect_refs":["a:front"]}),{})
+        self.assertEqual(merges({**good,"status":"uncertain"}),{})
 
     def test_conflicting_clock_mirror_both_get_initial_gpt_review(self):
         """Replay real overlap 319/407 vs 319/781 and the directional Qwen verdict.
@@ -419,7 +489,7 @@ class CrossCategoryTests(unittest.TestCase):
         from test_landmark_mapping import verdict
         pts=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(50) for y in range(40)])
         poly=[[.1,.1],[.8,.1],[.8,.8],[.1,.8]]
-        rows={"clock":make("clock","sunburst clock",pts[:407],poly,"clock:front"),
+        rows={"clock":make("clock","clock",pts[:407],poly,"clock:front"),
               "mirror":make("mirror","painting",np.vstack([pts[:319],pts[407:869]]),
                             poly,"mirror:front")}
         with TemporaryDirectory() as tmp:
@@ -434,12 +504,12 @@ class CrossCategoryTests(unittest.TestCase):
                 def call(self,req):
                     if req["prompt"].startswith(VALIDATION_PROMPT):
                         ctx=json.loads(req["prompt"][len(VALIDATION_PROMPT)+1:])
-                        result={eid:checks(category=eid=="clock",mask=eid=="clock",
+                        result={eid:checks("clock" if eid=="clock" else "mirror",mask=eid=="clock",
                                            instance=eid=="clock") for eid in ctx}
                     else:
                         ctx=json.loads(req["prompt"][len(PROMPT)+1:])
-                        result={pid:{"relation":"distinct","target_category_correct":True,
-                            "reference_category_correct":False,
+                        result={pid:{"relation":"distinct","target_category":"clock",
+                            "reference_category":"mirror",
                             "evidence":"sunburst wall decor vs large canvas painting"} for pid in ctx}
                     return {"text":json.dumps(result)}
             class Teacher:
@@ -490,11 +560,11 @@ class CrossCategoryTests(unittest.TestCase):
                 def call(self,req):
                     if req["prompt"].startswith(VALIDATION_PROMPT):
                         ctx=json.loads(req["prompt"][len(VALIDATION_PROMPT)+1:])
-                        result={eid:checks() for eid in ctx}
+                        result={eid:checks(rows[eid]["attributes"][0]["values"]["proposal_hint"]) for eid in ctx}
                     else:
                         ctx=json.loads(req["prompt"][len(PROMPT)+1:])
-                        result={pid:{"relation":"component","target_category_correct":True,
-                            "reference_category_correct":True,
+                        result={pid:{"relation":"component","target_category":"cushion",
+                            "reference_category":"chair",
                             "evidence":"blue cushion resting on the grey chaise lounge"} for pid in ctx}
                     return {"text":json.dumps(result)}
             class Teacher:

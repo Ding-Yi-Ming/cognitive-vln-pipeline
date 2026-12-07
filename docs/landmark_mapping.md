@@ -68,14 +68,20 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    model needs to occupy the GPU at a time. The full build, replay and end-to-end
    experiment close the Qwen worker even on failure. Derive the proposed category
    from normalized SAM hints (one vote per view); historical frozen inputs retain
-   their actual old discovery evidence. **Qwen validates that fixed
-   category, not a new name**: `category_correct`, `mask_correct`, and
-   `instance_consistent` each return true, false, or null (uncertain).
+   their actual old discovery evidence. Keep this hypothesis internal. **Qwen
+   independently names the marked physical object from the same full 240-class
+   vocabulary (alphabetical, identical for every candidate)** or returns null.
+   It also returns `mask_correct` and `instance_consistent` as true, false or null.
+   The program derives `category_correct` after inference: canonical aliases and
+   explicitly vetted same-carrier broad/fine names can agree; unrelated labels,
+   siblings and part/whole labels cannot. It retains the independent Qwen name
+   for an agreed candidate, and sends disagreements/null to GPT rather than
+   automatically replacing SAM with a conflicting label.
    Each record starts with one short concrete English visual reason (1–96
-   characters), followed by the same three checks and suspect refs. Reason is
+   characters), followed by the category, two checks and suspect refs. Reason is
    retained in the internal audit and is not sent to the independent GPT review.
    XGrammar 0.2.9 constrains the Transformers decode to the exact JSON schema,
-   including required IDs, booleans/null and the per-ID enum of visible mask
+   including required IDs, the closed category enum, booleans/null and the per-ID enum of visible mask
    refs. This prevents prose before JSON, not semantic errors; a generation
    cap can still truncate output, so retry unresolved IDs only. On existing
    model environments install once with
@@ -93,7 +99,7 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    visible portion. All three checks must be true for a positive local verdict.
    Use representative images and a survey of the other observations; retry
    only missing/malformed instance responses once. The local prompt includes
-   the proposed category, rounded measured XYZ, the observed coarse 3D box
+   no candidate-specific category/score/vote; only rounded measured XYZ, the observed coarse 3D box
    (min/max XYZ and side lengths rounded to 0.01 m, Y vertical, and box
    volume rounded to two significant digits), compact per-ref image indices,
    survey-page refs and dominant-surface warning refs. Box volume is not the
@@ -106,8 +112,9 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    default. An ID also has survey pages (12 observations/page) and possibly one
    reprojected context, so image count is not capped at 16. The audit now records
    planned validation requests, total/max images, max IDs and max observation
-   refs per request (including cache lookups and retries). Keep this review
-   policy unchanged for the first fixed-vocabulary comparison. To compare
+   refs per request (including cache lookups and retries). The change from
+   boolean approval to blind classification invalidates old Qwen verdict caches,
+   but existing SAM detection and frozen geometry are reusable. To compare
    smaller local batches of 1 or 2 IDs on identical frozen evidence, set
    `instance_labeling.landmark_local_batch_size` (default 4). It controls local
    primary/pair validation only; GPT retains `batch_size` and its existing routing.
@@ -120,18 +127,20 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    Neither overlap nor bounding-box proximity proves identity. For an otherwise
    confirmed smaller candidate, Qwen compares all of its normal marked views
    and the reference's marked context/crop, preferring the identical acquired
-   frame. It judges component / same object / distinct / uncertain and the two
-   category checks. A definite non-independent component is excluded from the
-   semantic map only when the target category fails, the reference is a
-   confirmed physical carrier, every target observation is accounted for and
-   a common high-resolution view is shown. Distinct items are retained;
-   missing, ambiguous or same-object decisions remain pending, never merge
-   geometry. A rejected carrier cannot authorize suppression. Primary verdicts,
+   frame. It judges component / same object / distinct / uncertain and independently
+   names each item from the same vocabulary without SAM labels; the program derives
+   the two category checks. Clear same-category duplicate pairs may be
+   consolidated without GPT only when both local checks pass, the measured
+   containment and complete paired visual evidence support the same identity,
+   and there is no other unresolved review reason. A component verdict that
+   contradicts a proposed independent item, a wrong/unknown category, missing
+   or ambiguous pair verdict, or conflicting observation/identity evidence
+   instead goes to GPT with the measured pair evidence. Distinct items are
+   retained. An invalid carrier cannot authorize suppression. Primary verdicts,
    geometry pairs, visual decisions, evidence completeness and extra Qwen
    inference costs are logged. No additional Qwen model load is needed.
-   The existing external review path may handle unresolved candidates if
-   enabled; verified components do not require external review.
-7. External GPT reviews a candidate when Qwen returns false/null, flags a
+7. External GPT reviews a candidate when independent categories disagree or
+   Qwen returns null/false on the visual checks, flags a
    suspect observation, is missing/invalid, or there is no proposed category;
    also when geometry remains pending, there is a reflection hint, a dominant
    unsupported surface (over 50% unique surface in one observation), or unresolved
@@ -145,8 +154,11 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    included. Sofa has no mandatory category rule. The mandatory rule is stamped
    on new instance annotations; old exported maps are not retroactively demoted
    without another annotation run. Already-established
-   deterministic duplicates/parts are not independently reviewed just to
-   count another instance. A recovered small core candidate is also mandatory.
+   deterministic duplicates and subordinate attributes with no unresolved
+   review reason are not independently reviewed just to count another instance.
+   Pre-GPT containment cannot waive a failed local category, mask or instance
+   check, even at 100% overlap. After GPT correction, measured duplicate
+   consolidation can run without a second semantic request. A recovered small core candidate is also mandatory.
    Other core objects do not automatically require GPT when
    local checks pass and both reviewed/global hints have at least 80%
    agreement, with at least three independent supporting camera positions

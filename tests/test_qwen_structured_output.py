@@ -16,9 +16,9 @@ class StructuredOutputTests(unittest.TestCase):
         schema=validation_response_schema({"s001":["f0001:front"],"s002":["f0002:left"]})
         compiler=xgr.GrammarCompiler(info)
         compiled=compiler.compile_json_schema(schema,any_whitespace=False,separators=(",",":"),strict_mode=True)
-        a={"reason":"Sofa seat visible; mask crosses wall.","category_correct":True,
+        a={"reason":"Sofa seat visible; mask crosses wall.","category":"sofa",
            "mask_correct":False,"instance_consistent":None,"suspect_refs":["f0001:front"]}
-        b={"reason":"Independent chair.","category_correct":True,"mask_correct":True,
+        b={"reason":"Independent chair.","category":"chair","mask_correct":True,
            "instance_consistent":True,"suspect_refs":[]}
         payload={"s001":a,"s002":b}
         def accepts(value):
@@ -32,7 +32,7 @@ class StructuredOutputTests(unittest.TestCase):
         self.assertFalse(accepts({**payload,"s001":{**a,"reason":"x"*(VALIDATION_REASON_MAX_CHARS+1)}}))
         self.assertFalse(accepts({**payload,"s001":{**a,"suspect_refs":["f0002:left"]}}))
         self.assertFalse(accepts({**payload,"s001":{**a,"mask_correct":"false"}}))
-        self.assertFalse(accepts({**payload,"s001":{**a,"category":"chair"}}))
+        self.assertFalse(accepts({**payload,"s001":{**a,"category":"not a selected object"}}))
 
 
 if __name__ == "__main__":

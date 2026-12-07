@@ -49,7 +49,7 @@ class ObservationRepairTests(unittest.TestCase):
                     assert any(extra in page[1] for page in ctx["s"]["survey_pages"])
                     assert all(len(pair)==3 for pair in ctx["s"]["view_pairs"])
                     assert "observation_surface_evidence" not in ctx["s"]
-                    return {"text":json.dumps({"objects":{"s":{"reason":"Outline extends onto nearby wall.","category_correct":True,"mask_correct":False,"instance_consistent":True,
+                    return {"text":json.dumps({"objects":{"s":{"reason":"Outline extends onto nearby wall.","category":"sofa","mask_correct":False,"instance_consistent":True,
                                 "suspect_refs":["f0:front",extra]}}})}
             class Teacher:
                 def __init__(self,*a,**kw):self.calls=0;self.cache_hits=0

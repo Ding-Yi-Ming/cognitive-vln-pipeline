@@ -93,7 +93,7 @@ class InstanceViewSelectionTests(unittest.TestCase):
             self.assertEqual(rec["ref"],"far:front")
             refs,images,ctx=_batch_evidence(frozen,path,["a"],2,survey=True)
             self.assertEqual(refs["a"],["near:front"])
-            compact=compact_validation_context(ctx,{"a":proposed_label_evidence(r)})
+            compact=compact_validation_context(ctx)
             ref,num,_=compact["a"]["projected_contexts"][0]
             self.assertEqual(ref,"far:front")
             mapping=validation_image_refs(compact)
@@ -101,7 +101,7 @@ class InstanceViewSelectionTests(unittest.TestCase):
             # Projected-context refs, even as model image indices, are not
             # allowed to remove an actual SAM observation or become its ref.
             for suspect in (ref,num):
-                valid,bad=validate_visual_batch({"a":checks(suspects=[suspect])},
+                valid,bad=validate_visual_batch({"a":checks("sofa",suspects=[suspect])},
                     refs,{"a":"sofa"},image_refs=mapping)
                 self.assertFalse(valid);self.assertIn("a",bad)
             (path.parent/rec["path"]).write_bytes(b"invalid")

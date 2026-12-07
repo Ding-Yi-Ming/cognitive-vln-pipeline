@@ -289,7 +289,7 @@ class LandmarkGeometryTests(unittest.TestCase):
             def call(self, req):
                 self.assert_prompt(req)
                 ctx=json.loads(req["prompt"][len(VALIDATION_PROMPT)+1:])
-                return {"text":json.dumps({eid:checks() for eid in ctx})}
+                return {"text":json.dumps({eid:checks(rows[eid]["attributes"][0]["values"]["proposal_hint"]) for eid in ctx})}
             @staticmethod
             def assert_prompt(req):
                 assert req["prompt"].startswith(VALIDATION_PROMPT)
