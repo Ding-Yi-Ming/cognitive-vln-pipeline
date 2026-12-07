@@ -23,7 +23,7 @@ from .verified_instance_labeling import _category, validate_verdict, sam_evidenc
 from .instance_labeler import settings, load_frozen, annotation_settings_sha256, PROTOCOL
 
 LANDMARK_PROTOCOL = "vlm_discovery_metric_landmarks_v1"
-DISCOVERY_PROTOCOL = "vlm_category_inventory_v4_clear_category"
+DISCOVERY_PROTOCOL = "vlm_category_inventory_v5_clear_base_category"
 DISCOVERY_HARD_TOKEN_CAP = 256
 
 # Shared visual admission rules, not a closed vocabulary. Keep the examples
@@ -51,9 +51,11 @@ padded walls and close-up upholstery). Keep partial objects with recognizable
 shape or distinctive structure, e.g. a sofa's seat/back/arm contour. Check edges,
 corners and small wall fixtures: a recognizable switch, outlet or TV on an
 otherwise empty wall still counts. Output a category only when the visible
-evidence clearly identifies it. If an item is too unclear to identify its
-category, omit it entirely; do not guess or substitute a broader or vague
-category to compensate for uncertainty. Do not impose minimum size or distance.
+evidence clearly identifies it. A clear ordinary object category is sufficient
+even if its subtype is uncertain: use "table" if a table is clear but the
+dressing-table subtype is not. If the object category itself is unclear, omit
+the item entirely; do not guess or use generic placeholders such as "furniture"
+or "object". Do not impose minimum size or distance.
 Return only a compact JSON array of short English category names, e.g.
 ["bed","chair","television"]. Start with [ and end with ]. No Markdown fences.
 No boxes, coordinates, counts, instance IDs,
