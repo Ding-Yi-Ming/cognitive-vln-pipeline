@@ -33,7 +33,7 @@
     "detector_weights": "models/sam3.1_multiplex.pt",
     "detector_python": ".sam31/bin/python",
     "detector_expand_observed_cues": false,
-    "detector_vocabulary_tier": "core",
+    "detector_vocabulary_tier": "full",
     "detector_rgb_resolution": 648,
     "detector_imgsz": 1008,
     "semantic_keyframes": {
@@ -176,6 +176,7 @@
     "discovery_max_new_tokens": 128,
     "landmark_audit_max_new_tokens": 4096,
     "landmark_local_response": "validate",
+    "landmark_local_batch_size": 4,
     "landmark_gpt_review": true,
     "landmark_gpt_model": "gpt-6.2-astra",
     "review_model": null,

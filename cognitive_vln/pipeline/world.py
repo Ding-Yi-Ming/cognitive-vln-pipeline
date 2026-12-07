@@ -284,7 +284,7 @@ class World:
                             other = row["position"]
                         same_label = previous.get("category", row["category"]) == category
                         if category == UNLABELED:
-                            # Agreeing Qwen inventory and SAM text observations may
+                            # Legacy independent Qwen inventory and SAM text observations may
                             # corroborate a small object, but only with strong
                             # *bilateral* measured overlap; never a proximity-only
                             # merge. Large furniture and automatic masks retain

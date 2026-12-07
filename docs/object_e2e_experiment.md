@@ -1,7 +1,7 @@
 # 小样本完整物体建图实验（独立实验入口）
 
 ## 目的
-冻结传感器输入，从真实观察重新运行 **Qwen 开放词汇类别发现 → SAM3.1 主动检测全部一级词表并分割 Qwen 发现的补充类别 → 逐掩膜深度定位 → 全局 MaskClustering → Qwen 实例审核 → GPT 疑难复核 → 有度量证据的 GPT 实例身份复查**。不使用旧模型预测、旧实体、官方语义标签、GT mesh 或评测轨迹。仿真使用 Habitat 原采集的相机位姿和光学轴 Z 深度；不是实际硬件采集结果。输出独立对象地图，不改变正式导航/建图配置。
+冻结传感器输入，从真实观察重新运行 **SAM3.1 直接检测全部240类词表（45一级+195二级），无 Qwen 发现 → 逐掩膜深度定位 → 全局 MaskClustering → Qwen 实例审核 → GPT 疑难复核 → 有度量证据的 GPT 实例身份复查**。不使用旧模型预测、旧实体、官方语义标签、GT mesh 或评测轨迹。仿真使用 Habitat 原采集的相机位姿和光学轴 Z 深度；不是实际硬件采集结果。输出独立对象地图，不改变正式导航/建图配置。
 
 ## 固定测试集
 正式开发测试集使用 `configs/experiments/17DRP5sb8fy_objects_120views.json`，总计 120 个不同的原采集相机位姿，全部参与同一次完整流程。
@@ -28,7 +28,7 @@ MAP=artifacts/scene1-latest-3f1d59e/map/map.json
 REFS=configs/experiments/17DRP5sb8fy_objects_120views.json
 OUT=artifacts/object-e2e-120-qwen27b
 export CUDA_VISIBLE_DEVICES=0
-# 唯一入口，一次执行全部阶段；默认 Qwen3.8-27B 负责两次本地推理。
+# 唯一入口，一次执行全部阶段；默认 Qwen3.8-27B 仅负责融合后的本地实例审核。
 .sim/bin/python -u -m cognitive_vln.v3.object_experiment \
   --capture "$CAP" --map "$MAP" --refs "$REFS" --output "$OUT"
 ```
@@ -37,11 +37,11 @@ export CUDA_VISIBLE_DEVICES=0
 
 Qwen 与 SAM 串行加载，避免显存冲突；同一 OUT 重新执行可复用该实验的新 Qwen/SAM 请求缓存。完成后只运行正式 Quality 审核。默认启用现有 GPT 配置与认证（MAP_LLM_API_KEY/OPENAI_API_KEY 或项目交互接口）；未配置或审核异常会明确记录 pending/unavailable。不再提供跳过 GPT、跳过组审核或提前终止的运行分支；失败仍保留待审证据，不冒充确认。实际模型 Python/权重可通过 `--model-python`、`--model-root`、`--detector-python`、`--detector-weights` 或配置文件指定。
 
-若已有旧三臂实验的 `manifest.json`、`shared/inference.json` 和原始 RGB 文件，可指定 `--reuse-inference "$OLD_OUT"` 与**新的** `--output`，保持相同 capture、map、refs、模型以及 RGB 来源参数，跳过 Qwen 类别发现和 SAM 分割，直接按正式策略从原始深度重新投影。旧终审标签不复用（新簇可能不同）。该入口校验原始 manifest、capture/相机/深度/RGB 哈希和实际推理模型；不匹配则拒绝，不会静默切换模型。
+若已有使用新版完整固定词表的实验的 `manifest.json`、`shared/inference.json` 和原始 RGB 文件，可指定 `--reuse-inference "$OLD_OUT"` 与**新的** `--output`，保持相同 capture、map、refs、SAM 模型以及 RGB 来源参数，跳过 SAM 分割，直接按正式策略从原始深度重新投影。旧终审标签不复用（新簇可能不同）。该入口校验原始 manifest、capture/相机/深度/RGB 哈希和实际 SAM 推理模型；不匹配则拒绝。旧发现驱动词表的推理结果不能替代新版240类。
 
 ## 唯一正式方案：Quality
-SAM 掩膜按原始 RGB 前景像素面积过滤（小于0.3%直接丢弃，等于保留），使用与正式建图完全相同的 World.detect：传感器有效深度、Quality 局部三维连通分量去噪、MaskClustering 2.5cm 表面融合。无统一观测距离上限。原 Baseline、Scene 及其运行参数已删除；历史报告仍可读取。结果固定写在 quality/ 下，manifest 记录新协议，旧三臂输出目录不覆盖。Qwen 独立审核，GPT 复核有疑问以及现有策略规定的重要物品；无 GPT 时明确标记待审，不把它们伪装成已确认。
-默认 Qwen3.8-27B；若运行机器的本地权重不同，`--model` 只能同时设置类别发现和实例审核的同一模型，不提供独立审核模型实验。
+SAM 掩膜按原始 RGB 前景像素面积过滤（普通物体小于0.3%丢弃；一级及其重要子类进入独立的小掩膜恢复分支），使用与正式建图完全相同的 World.detect：传感器有效深度、Quality 局部三维连通分量去噪、MaskClustering 2.5cm 表面融合。无统一观测距离上限。原 Baseline、Scene 及其运行参数已删除；历史报告仍可读取。结果固定写在 quality/ 下，manifest 记录新协议，旧三臂输出目录不覆盖。Qwen 独立审核，GPT 复核有疑问以及现有策略规定的重要物品；无 GPT 时明确标记待审，不把它们伪装成已确认。
+默认 Qwen3.8-27B；若运行机器的本地权重不同，`--model` 设置实例审核模型，不提供独立审核模型实验。
 
 ## 参考实现与参数来源
 - [MaskClustering (CVPR 2024)](https://github.com/PKU-EPIC/MaskClustering) eb2d41c: `utils/mask_backprojection.py` 从独立场景点云做球查询、DBSCAN 去除小分量；参考3cm关联半径和20%分量准则、`graph/construction.py` 30%可见/80%包含/90%一致性。原始方法以实体级分割为假设，Qwen引导SAM的部分掩膜不能直接套用删除规则。
@@ -51,7 +51,7 @@ SAM 掩膜按原始 RGB 前景像素面积过滤（小于0.3%直接丢弃，等�
 
 ## 输出和审核
 - manifest.json 固定视角、RGB/深度哈希和参数；views-*.jpg 样本总览。
-- shared/vlm_discovery.json、shared/inference.json、shared/mask-index.json、shared/mask-overlays/*.jpg：原始库存、SAM、掩膜稳定ID，含无匹配类别或发现失败记录。原始视觉识别阶段不会读人工答案。
+- shared/vlm_discovery.json、shared/inference.json、shared/mask-index.json、shared/mask-overlays/*.jpg：固定全词表与发现关闭状态、SAM、掩膜稳定ID。原始视觉识别阶段不会读人工答案。
 - quality/ 下 raw-instances.json、admissions.json、fusion.json、fused-instances.json：保留被过滤/合并的来源。admission-policy.json 记录实际执行的面积/深度规则和剔除原因。
 - review/annotation_audit.json 和 pending_landmarks.json：逐个实例的 Qwen/GPT 独立结论；group-review/audit.json：仅当实际表面双向重叠或至少两个不同原观测提供共同整物掩膜证据时允许进入组审核，GPT 不能仅凭邻近同类或传递链强行合并。 80 视角归档 CPU 回放中，西侧沙发主簇 s00022 与近景碎片 s00027 在五个独立已采集视角具备共同掩膜支持，按此规则进入同一待审核组；尚未取得新版 GPT 的真实合并结论。
 - provisional-objects.json、before-group-objects.json、objects-3d.json：逐阶段的验证对象位置、实测近似占地、可见视角的相机位置、原mask ID。最后一份不包含仍需外审对象。位置/占地仅代表已测表面，未知区域不凭语义补齐。此次未修改可达点生成；导航可达性需在完整地图的实际几何上另外验证。

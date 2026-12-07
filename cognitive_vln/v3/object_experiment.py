@@ -1,7 +1,7 @@
 """Small end-to-end offline object experiment on original mapping observations.
 
 No navigation or held-out poses, no old predictions, no GT at inference.
-Run the single complete discovery/SAM/geometry/Qwen/GPT pipeline.
+Run the single complete fixed-vocabulary SAM/geometry/Qwen/GPT pipeline.
 """
 import argparse
 from collections import Counter
@@ -24,9 +24,10 @@ from ..worker import ResidentLabelWorker
 from ..sam31_detector import IMAGE_SIZE, open_detector, cached_sam_detection, matches_detector_weights
 from ..v2.build import load_depth
 from ..v2.detector_images import DetectorImages
-from ..v2.object_vocabulary import detector_request, sam31_mapping_detections, prompt_vocabulary
+from ..v2.object_vocabulary import detector_request, sam31_mapping_detections
 from .semantic_keyframes import pose_signature
-from .landmark_mapping import DISCOVERY_PROTOCOL, prepare_discovery, prompts_for_view, attach_discovery, landmark_extent
+from .landmark_mapping import (FIXED_DETECTION_PROTOCOL, prepare_discovery, prepare_fixed_detection,
+    fixed_landmark_prompts, configure_fixed_landmark_mapping, mark_fixed_proposals, landmark_extent)
 from .instance_labeler import freeze_instances, annotate, apply_labels, MODELS, settings
 from .object_experiment_export import export_instances
 
@@ -170,6 +171,7 @@ def experiment_config(config, capture_cfg, args):
         mapping["detector_python"]=args.detector_python
     if args.detector_weights:
         mapping["detector_weights"]=args.detector_weights
+    configure_fixed_landmark_mapping(mapping)
     mapping["object_evidence"]=evidence_policy(mapping)
     c["mapping"]=mapping
     c.setdefault("instance_labeling",{}).update(strategy="landmark", review_model=None,
@@ -254,14 +256,16 @@ def prepare(args, output, capture, conf, quality):
 
 
 def verify_inference_discovery_policy(data, conf):
-    """Prevent a pre-change discovery/SAM archive silently bypassing the core pass."""
-    if data["discovery_audit"].get("discovery_protocol") != DISCOVERY_PROTOCOL:
-        raise ValueError("recorded discovery prompt policy differs; rerun discovery and SAM from the same RGB-D capture")
-    base = prompt_vocabulary(conf["mapping"], [], {})
-    inventory = data["inventory"]
+    """An old discovery-limited archive cannot stand in for full SAM inference."""
+    audit = data["discovery_audit"]
+    if (audit.get("detection_protocol") != FIXED_DETECTION_PROTOCOL or
+            audit.get("status") != "disabled" or data["inventory"]):
+        raise ValueError("recorded detection policy differs; rerun fixed-vocabulary SAM from the same RGB-D capture")
     for ref, row in data["rows"].items():
-        if row["classes"] != prompts_for_view(base, inventory.get(ref)):
+        if row["classes"] != fixed_landmark_prompts():
             raise ValueError(f"recorded SAM prompt classes differ for {ref}; rerun SAM")
+        if any("discovery_category" in item for item in row["response"]["detections"]):
+            raise ValueError(f"recorded SAM row includes old Qwen discovery evidence: {ref}")
 
 
 def reuse_recorded_inference(origin, identity, conf):
@@ -277,11 +281,7 @@ def reuse_recorded_inference(origin, identity, conf):
     if set(data["rows"])!=set(identity["refs"]) or set(data["images"])!=set(identity["refs"]):
         raise ValueError("recorded inference has different observation IDs")
     verify_inference_discovery_policy(data, conf)
-    cfg=settings(conf)
-    audit=data["discovery_audit"]
     meta=data["sam_meta"]
-    if audit.get("model")!=cfg["model"] or audit.get("max_new_tokens")!=cfg["discovery_max_new_tokens"]:
-        raise ValueError("recorded Qwen model or discovery token budget differs")
     if meta.get("imgsz")!=IMAGE_SIZE or not meta.get("directed_only") or data["sam_stats"].get("hybrid_auto_masks",0):
         raise ValueError("recorded SAM results are not the directed-only policy")
     weight=Path(conf["mapping"]["detector_weights"])
@@ -331,30 +331,29 @@ def run_inference(output,capture,identity,frames,cc,conf, reuse=None, *, discove
             frozen=identity["inputs"][ref].get("selected_rgb_path")
             return Path(frozen) if frozen else super().path(frame,view,record)
     with ExperimentImages(cfg,frames,capture,shared,identity.get("scene_identity") or {}) as imgs:
-        paths,inventory=prepare_discovery(conf,frames,imgs,capture,shared,dense=True,depth_loader=load_depth,
-            **({"worker_factory":resident.acquire} if resident else {}))
-        if set(paths)!=set(identity["refs"]):
-            raise ValueError("discovery unexpectedly changed the frozen view subset")
         if discovery_only:
+            paths,_=prepare_discovery(conf,frames,imgs,capture,shared,dense=True,depth_loader=load_depth,
+                **({"worker_factory":resident.acquire} if resident else {}))
+            if set(paths)!=set(identity["refs"]):
+                raise ValueError("discovery unexpectedly changed the frozen view subset")
             return read_json(shared/"vlm_discovery.json")
-        if resident:
-            resident.prepare_for_sam()
+        paths=prepare_fixed_detection(conf,frames,imgs,capture,shared,dense=True,depth_loader=load_depth)
+        if set(paths)!=set(identity["refs"]):
+            raise ValueError("fixed detection unexpectedly changed the frozen view subset")
+        inventory={}
         rows,stats={},Counter()
-        base=prompt_vocabulary(conf["mapping"],[],{})
-        # A failed inventory is not an empty valid view. Report it separately;
-        # both still run the fixed core shortlist; only extras require Qwen evidence.
+        classes=fixed_landmark_prompts()
         with open_detector(conf["mapping"],shared/"sam.log",directed_only=True) as detector:
             meta=detector.meta
             for idx,ref in enumerate(identity["refs"],1):
-                classes=prompts_for_view(base,inventory.get(ref))
                 request=detector_request(paths[ref],meta["weights"],classes,imgsz=imgs.imgsz,hybrid_auto_policy="never")
                 raw=cached_sam_detection(detector,request,output/"sam-cache",stats)
                 active,removed=sam31_mapping_detections(raw,classes)
-                active,missing=attach_discovery(active,inventory.get(ref,[]))
+                active=mark_fixed_proposals(active)
                 for index,item in enumerate(active["detections"]):
                     item["experiment_mask_id"]="m"+digest([ref,index,item["polygon"],item.get("proposal_hint")])[:16]
                 rows[ref]={"response":active,"raw":raw,"excluded":removed,
-                           "unmatched_categories":missing,"classes":classes,"inventory_valid":ref in inventory}
+                           "classes":classes,"discovery_status":"disabled"}
                 if idx%10==0 or idx==len(identity["refs"]):
                     print(f"SAM directed masks: {idx}/{len(identity['refs'])} views",flush=True)
         result={"identity_sha256":digest(identity),"images":paths,"inventory":inventory,"rows":rows,
@@ -454,7 +453,8 @@ def run(args):
         views={ref:(np.asarray(load_depth(relpath(capture,all_views[ref]["depth"]))).squeeze(),
                     all_views[ref]["camera"]) for ref in identity["refs"]}
         summary={"protocol":PROTOCOL,"views":len(views),"shared":{k:shared[k] for k in
-                ("sam_stats","wall_seconds")},"inventory_failed":len(views)-len(shared["inventory"]),
+                ("sam_stats","wall_seconds")},"inventory_failed":None,
+                "discovery_status":"disabled","detection_protocol":FIXED_DETECTION_PROTOCOL,
                 "reused_inference":shared.get("reused_from"),
                 "raw_sam_masks":sum(len(r["response"]["detections"]) for r in shared["rows"].values()),
                 "sam_proposals_before_2d_filter":sum(r["raw"].get("raw_proposal_count",0) for r in shared["rows"].values()),
@@ -528,7 +528,7 @@ def main(argv=None):
     p.add_argument("--detector-weights");p.add_argument("--detector-python")
     p.add_argument("--model-python");p.add_argument("--model-root")
     p.add_argument("--truth",help="Manual truth JSON, evaluation only; never passed to models")
-    p.add_argument("--discovery-only",action="store_true",help="Run the normal Qwen inventory stage only; no SAM, fusion or review")
+    p.add_argument("--discovery-only",action="store_true",help="Historical Qwen discovery-only ablation; no SAM, fusion or review")
     run(p.parse_args(argv))
 
 

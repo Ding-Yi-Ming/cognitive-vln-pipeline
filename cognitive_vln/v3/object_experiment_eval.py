@@ -102,10 +102,13 @@ def evaluate(output, truth):
         correct+=len(gt&pred);expected+=len(gt);predicted+=len(pred)
         found={assignments[m] for m in assignments if index[m]["ref"]==ref}
         detected+=len(obj_ids&found);visible+=len(obj_ids)
+    discovery_disabled=shared.get("discovery_audit",{}).get("status")=="disabled"
     report={"scope":"Human-annotated views/masks/objects only; not whole-scene accuracy.",
             "annotated_masks":len(assignments),"unannotated_masks":len(index)-len(assignments),
             "physical_objects":len(objects),"annotated_views":len(view_objects),
-            "inventory_precision":ratio(correct,predicted),"inventory_recall":ratio(correct,expected),
+            "inventory_precision":None if discovery_disabled else ratio(correct,predicted),
+            "inventory_recall":None if discovery_disabled else ratio(correct,expected),
+            "discovery_status":"disabled" if discovery_disabled else "enabled",
             "sam_visible_object_recall":ratio(detected,visible),
             "variants":{}}
     for dest in sorted(output.iterdir()):

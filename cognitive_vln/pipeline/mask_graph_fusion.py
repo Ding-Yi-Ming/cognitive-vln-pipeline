@@ -302,7 +302,8 @@ def _consolidate_mask_graph(entities, policy):
         split, n = splits[i]
         rejected.append({"id": ids[i], "frame": observations[i]["frame"],
                          "split_views": split, "observed_views": n,
-                         "category_hint": observations[i]["values"].get("discovery_category"),
+                         "category_hint": (observations[i]["values"].get("discovery_category") or
+                                           observations[i]["values"].get("proposal_hint")),
                          "reason": "repeated_undersegmentation"})
         del entities[ids[i]]
     return {"protocol": PROTOCOL, "method": METHOD, "before": initial,

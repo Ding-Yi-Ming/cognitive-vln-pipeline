@@ -78,8 +78,9 @@ def test_fixed_default_vocabulary_is_unique_and_independent_of_gpt():
                                   "room_features": ["bedroom"]}}]}]
     classes = prompt_vocabulary(cfg, traces, frames)
     from cognitive_vln.v2.object_vocabulary import CORE_OBJECTS
-    assert classes == list(CORE_OBJECTS)
-    assert len(classes) == len(set(classes)) and len(classes) == 45
+    assert classes == list(BASE_OBJECTS)
+    assert len(classes) == len(set(classes)) and len(classes) == 240
+    assert prompt_vocabulary({**cfg, "detector_vocabulary_tier": "core"}, traces, frames) == list(CORE_OBJECTS)
     classes = prompt_vocabulary({**cfg, "detector_vocabulary_tier": "full"}, traces, frames)
     assert classes == list(BASE_OBJECTS) and len(classes) == 240
     assert all(object_category(c) == c for c in classes)
@@ -94,7 +95,7 @@ def test_fixed_default_vocabulary_is_unique_and_independent_of_gpt():
     assert not set(ALIASES) & set(classes)
     assert prompt_vocabulary({"detector_classes": ["kitchen cabinet", "bathroom cabinet",
           "mailbox", "guitar case", "tissue box"]}, [], {}) == ["cabinet", "mailbox", "box", "facial tissue holder"]
-    assert prompt_vocabulary(cfg, [], {}) == list(CORE_OBJECTS)  # no task/cue dependency
+    assert prompt_vocabulary(cfg, [], {}) == list(BASE_OBJECTS)  # no task/cue dependency
 
 
 def test_filter_detached_from_raw_record():

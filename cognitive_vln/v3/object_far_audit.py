@@ -187,6 +187,7 @@ def visible_recall(shared, rows, truth):
     for mid,row in rows.items():
         by_view[row["ref"]].append(mid)
     bins=defaultdict(Counter)
+    discovery_disabled=shared.get("discovery_audit",{}).get("status")=="disabled"
     skipped=0
     for ref,visible in truth.get("view_objects",{}).items():
         if ref not in shared["rows"] or any(k not in objects for k in visible):
@@ -206,14 +207,16 @@ def visible_recall(shared, rows, truth):
             b=bins[range_bin(distance)]
             b["true_visible"]+=1
             discovered=object_category(objects[k]["category"]) in inv
-            b["inventory_failed"]+=ref not in shared["inventory"]
-            b["category_discovered"]+=discovered
             b["object_mask_found"]+=k in found
-            b["sam_miss_after_discovery"]+=discovered and k not in found
-            b["no_category_discovered"]+=not discovered
+            if not discovery_disabled:
+                b["inventory_failed"]+=ref not in shared["inventory"]
+                b["category_discovered"]+=discovered
+                b["sam_miss_after_discovery"]+=discovered and k not in found
+                b["no_category_discovered"]+=not discovered
     return {"incomplete_truth_views_skipped":skipped,
+            "discovery_status":"disabled" if discovery_disabled else "enabled",
             "scope":"Complete independently annotated views only. Ground truth ranges are optional; unknown is separate. Not scene-wide recall.",
-            "bins":{key:{**dict(v),"inventory_recall":v["category_discovered"]/v["true_visible"],
+            "bins":{key:{**dict(v),"inventory_recall":None if discovery_disabled else v["category_discovered"]/v["true_visible"],
                          "sam_object_recall":v["object_mask_found"]/v["true_visible"]}
                     for key,v in sorted(bins.items())}}
 

@@ -186,8 +186,9 @@ def review_pairs(worker,path,frozen,pairs,cfg,proposals,local,cache,stats):
         except (OSError,ValueError,TypeError,KeyError) as e:
             for pid in remaining:errors[pid]=str(e)
 
-    for i in range(0,len(ids),cfg["batch_size"]):
-        batch=ids[i:i+cfg["batch_size"]]
+    batch_size=cfg.get("landmark_local_batch_size") or cfg["batch_size"]
+    for i in range(0,len(ids),batch_size):
+        batch=ids[i:i+batch_size]
         attempt({pid:pairs[pid] for pid in batch})
         # Preserve valid rows. A malformed multi-pair response no longer forces
         # all pairs to repeat together; retry only missing/invalid rows once.

@@ -68,7 +68,7 @@ def settings(config):
            "arbitration_thinking": True, "arbitration_max_new_tokens": 4096,
            "require_gpt_core_review": True, "checkpoint_every": 16,
            "discovery_max_new_tokens": 128, "landmark_audit_max_new_tokens": 4096,
-           "landmark_local_response": "validate",
+           "landmark_local_response": "validate", "landmark_local_batch_size": None,
            "landmark_gpt_review": True, "landmark_gpt_model": "gpt-6.2-astra",
            **config.get("instance_labeling", {})}
     if cfg["model"] not in MODELS:
@@ -80,6 +80,9 @@ def settings(config):
         cfg["landmark_local_response"] = "validate"
     if cfg["landmark_local_response"] != "validate":
         raise ValueError("invalid instance_labeling.landmark_local_response")
+    if cfg["landmark_local_batch_size"] is not None and (
+            type(cfg["landmark_local_batch_size"]) is not int or cfg["landmark_local_batch_size"] <= 0):
+        raise ValueError("invalid instance_labeling.landmark_local_batch_size")
     if cfg["review_model"] is not None and cfg["review_model"] not in MODELS:
         raise ValueError("invalid instance_labeling.review_model")
     if not isinstance(cfg["landmark_gpt_model"], str) or not cfg["landmark_gpt_model"].strip():
@@ -103,7 +106,7 @@ def annotation_settings_sha256(config):
     if cfg["strategy"] == "landmark":
         # The same model/config with changed visual instructions is a different
         # semantic map. Prompt text already participates in per-request caching.
-        from .landmark_mapping import (DISCOVERY_PROTOCOL, DISCOVERY_PROMPT,
+        from .landmark_mapping import (FIXED_DETECTION_PROTOCOL,
                                        VALIDATION_PROTOCOL, VALIDATION_INPUT_PROTOCOL, VALIDATION_PROMPT, GPT_REPAIR_PROMPT, GPT_ROUTING_PROTOCOL, MIXED_RECOVERY_PROMPT)
         from .cross_category_review import (PROTOCOL as CONFLICT_PROTOCOL, PROMPT as CONFLICT_PROMPT,
                                             GEOMETRY_IDENTITY_PROTOCOL, AUTO_DUPLICATE_CONTAINMENT,
@@ -122,7 +125,7 @@ def annotation_settings_sha256(config):
         payload["mixed_recovery"] = {"protocol":MIXED_RECOVERY_PROTOCOL, "prompt":MIXED_RECOVERY_PROMPT}
         payload["gpt_routing_protocol"] = GPT_ROUTING_PROTOCOL
         payload["landmark_prompt_sha256"] = digest({
-            "protocol": DISCOVERY_PROTOCOL, "discovery": DISCOVERY_PROMPT,
+            "detection_protocol": FIXED_DETECTION_PROTOCOL,
             "validation_protocol": VALIDATION_PROTOCOL, "validation_input_protocol": VALIDATION_INPUT_PROTOCOL, "validation": VALIDATION_PROMPT, "repair":GPT_REPAIR_PROMPT})
     return digest(payload)
 

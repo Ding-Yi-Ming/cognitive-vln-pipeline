@@ -1,4 +1,4 @@
-"""Discovery-first RGB-D landmark mapping; SAM masks are temporary localization evidence.
+"""Fixed-vocabulary RGB-D landmark mapping; SAM masks are temporary localization evidence.
 
 The only metric authority is the acquired RGB-D geometry. Local and external
 VLMs can propose labels and flag identity/extent problems, never fabricate XYZ.
@@ -15,7 +15,7 @@ import numpy as np
 from ..io import digest, file_digest, read_json, write_json
 from ..performance import record_details
 from ..worker import ModelWorker
-from ..v2.object_vocabulary import object_category_relation
+from ..v2.object_vocabulary import object_category_relation, DETAIL_OBJECTS
 from ..v2.landmark_tiers import CORE_OBJECTS, is_core_review_category, mandatory_gpt_category
 from ..pipeline.teacher import TeacherError
 from .semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
@@ -25,6 +25,7 @@ from .instance_labeler import settings, load_frozen, annotation_settings_sha256,
 LANDMARK_PROTOCOL = "vlm_discovery_metric_landmarks_v1"
 DISCOVERY_PROTOCOL = "vlm_category_inventory_v9_precision_first_core_sam"
 DISCOVERY_HARD_TOKEN_CAP = 256
+FIXED_DETECTION_PROTOCOL = "sam31_fixed_full_landmark_v1"
 
 # Shared visual admission rules, not a closed vocabulary. Keep the examples
 # about observable evidence rather than disallowing any genuine object class.
@@ -318,14 +319,27 @@ def cached_call(worker, request, cache, stats):
     return response
 
 
-def prepare_discovery(config, frames, images, capture, output, *, dense, depth_loader,
-                      worker_factory=ModelWorker):
-    """Render only the same mapping keyframes as SAM, then close renderer before Qwen.
-    Cache valid per-image requests for resume. Full mapping supplies a resident
-    worker lease so the same Qwen process survives the following SAM stage.
-    """
+def fixed_landmark_prompts():
+    """Test the complete curated vocabulary on each acquired view, core first."""
+    return [*CORE_OBJECTS, *DETAIL_OBJECTS]
+
+
+def configure_fixed_landmark_mapping(mapping):
+    """Effective landmark detection never depends on a stale tier/override."""
+    mapping.pop("detector_classes", None)
+    mapping["detector_vocabulary_tier"] = "full"
+    mapping["detector_expand_observed_cues"] = False
+
+
+def mark_fixed_proposals(response):
+    """SAM supplies hypotheses and geometry, not independent Qwen evidence."""
+    return {**response, "detections": [
+        {**item, "landmark_proposal": True} for item in response["detections"]]}
+
+
+def _prepare_detection_images(config, frames, images, capture, *, dense, depth_loader):
+    """Preserve acquired-keyframe selection and release the renderer before SAM."""
     from ..io import relpath
-    cfg = settings(config)
     keyframes = None if dense else SemanticKeyframes.from_mapping(config["mapping"])
     seen, paths = set(), {}
     for frame in frames.values():
@@ -343,6 +357,25 @@ def prepare_discovery(config, frames, images, capture, output, *, dense, depth_l
             if dense:
                 seen.add(sig)
     images.__exit__(None,None,None)
+    return paths
+
+
+def prepare_fixed_detection(config, frames, images, capture, output, *, dense, depth_loader):
+    paths = _prepare_detection_images(config, frames, images, capture, dense=dense, depth_loader=depth_loader)
+    audit = {"protocol": LANDMARK_PROTOCOL, "detection_protocol": FIXED_DETECTION_PROTOCOL,
+             "status": "disabled", "reason": "fixed_full_vocabulary",
+             "selected_views": len(paths), "prompt_classes": fixed_landmark_prompts(),
+             "qwen_discovery_calls": 0}
+    write_json(output/"vlm_discovery.json", audit)
+    record_details("vlm_discovery", audit)
+    return paths
+
+
+def prepare_discovery(config, frames, images, capture, output, *, dense, depth_loader,
+                      worker_factory=ModelWorker):
+    """Historical discovery-only experiment; not used by the production mapper."""
+    cfg = settings(config)
+    paths = _prepare_detection_images(config, frames, images, capture, dense=dense, depth_loader=depth_loader)
     cache = output.parent/"vlm-discovery-cache"
     cache.mkdir(parents=True,exist_ok=True)
     stats, records, errors = Counter(), {}, {}
@@ -734,7 +767,7 @@ def compact_validation_context(context, proposals):
 
 
 def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, output, local, errors, proposals):
-    batch_size=cfg["batch_size"]
+    batch_size=cfg.get("landmark_local_batch_size") or cfg["batch_size"]
     for i in range(0,len(pending),batch_size):
         batch=pending[i:i+batch_size]
         remaining=list(batch)
@@ -751,6 +784,11 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
                      ("\nReturn every requested ID with valid evidence." if attempt else ""),
                      "enable_thinking":False,"max_new_tokens":cap,
                      "json_schema":validation_response_schema(refs)}
+            stats["validation_requests_planned"] += 1
+            stats["validation_images_total"] += len(images)
+            stats["validation_images_max"] = max(stats["validation_images_max"], len(images))
+            stats["validation_instances_max"] = max(stats["validation_instances_max"], len(remaining))
+            stats["validation_observation_refs_max"] = max(stats["validation_observation_refs_max"], sum(map(len, refs.values())))
             try:
                 response=cached_call(worker,request,cache,stats)
                 truncated=bool(response.get("reached_token_cap"))
@@ -1383,12 +1421,16 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                                    (result.get(eid,{}).get("status")!="confirmed" or
                                     result.get(eid,{}).get("requires_external_review"))),
                  seconds=perf_counter()-started,**{k:stats[k] for k in ("calls","cache_hits","input_tokens","output_tokens","preprocess_seconds","generation_seconds",
-                     "grammar_prepare_seconds","structured_decoding_calls","validation_token_cap")})
+                     "grammar_prepare_seconds","structured_decoding_calls","validation_token_cap",
+                     "validation_requests_planned","validation_images_total","validation_images_max",
+                     "validation_instances_max","validation_observation_refs_max")})
     write_json(output/"annotation_audit.json",audit)
     write_json(output/"pending_landmarks.json",{"protocol":LANDMARK_PROTOCOL,
         "instances":{eid:rows[eid] for eid in audit["unresolved"]},
         "verdicts":{eid:result.get(eid) for eid in audit["unresolved"]}})
     record_details("landmark_audit",{k:audit[k] for k in ("counts","gpt_status","calls","cache_hits","input_tokens","output_tokens","preprocess_seconds","generation_seconds",
-                     "grammar_prepare_seconds","structured_decoding_calls","validation_token_cap","seconds")})
+                     "grammar_prepare_seconds","structured_decoding_calls","validation_token_cap","seconds",
+                     "validation_requests_planned","validation_images_total","validation_images_max",
+                     "validation_instances_max","validation_observation_refs_max")})
     return audit
 

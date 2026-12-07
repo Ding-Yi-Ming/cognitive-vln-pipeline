@@ -60,6 +60,44 @@ class External:
 
 
 class LandmarkMappingTests(unittest.TestCase):
+    def test_fixed_detection_full_vocabulary_without_qwen_evidence(self):
+        from cognitive_vln.v3 import landmark_mapping as lm
+        from cognitive_vln.v2.object_vocabulary import BASE_OBJECTS
+        from unittest.mock import patch
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            class Images:
+                closed=False
+                def path(self, frame, view, record): return root/"rgb.jpg"
+                def __exit__(self,*args): self.closed=True
+            images=Images()
+            camera={"position":[0,0,0],"rotation_xyzw":[0,0,0,1]}
+            frames={eid:{"id":eid,"views":{"front":{"camera":camera}}} for eid in ("a","b")}
+            cfg={"mapping":{"sam31_mode":"hybrid","detector_vocabulary_tier":"core",
+                            "detector_expand_observed_cues":True,"detector_classes":["chair"]},
+                 "instance_labeling":{"strategy":"landmark"}}
+            lm.configure_fixed_landmark_mapping(cfg["mapping"])
+            self.assertEqual(cfg["mapping"]["detector_vocabulary_tier"],"full")
+            self.assertNotIn("detector_classes", cfg["mapping"])
+            self.assertFalse(cfg["mapping"]["detector_expand_observed_cues"])
+            with patch.object(lm,"prepare_discovery",side_effect=AssertionError("unexpected discovery")):
+                paths=lm.prepare_fixed_detection(cfg,frames,images,root,root,dense=True,depth_loader=None)
+            self.assertTrue(images.closed)
+            self.assertEqual(set(paths),{"a:front"})
+            self.assertEqual(len(lm.fixed_landmark_prompts()),240)
+            self.assertEqual(set(lm.fixed_landmark_prompts()),set(BASE_OBJECTS))
+            audit=json.loads((root/"vlm_discovery.json").read_text())
+            self.assertEqual(audit["qwen_discovery_calls"],0)
+            self.assertEqual(audit["status"],"disabled")
+            self.assertEqual(audit["prompt_classes"],lm.fixed_landmark_prompts())
+            raw={"detections":[{"proposal_hint":"sink"},{"proposal_hint":"pillow"}]}
+            active=lm.mark_fixed_proposals(raw)
+            self.assertTrue(all(v["landmark_proposal"] and "discovery_category" not in v for v in active["detections"]))
+            candidate=row("a", "chair")
+            for obs in candidate["attributes"]:
+                obs["values"].pop("discovery_category",None)
+            self.assertEqual(lm.proposed_label_evidence(candidate)["proposed_category"],"chair")
+
     def test_discovery_prepass_deduplicates_poses_and_releases_renderer(self):
         with TemporaryDirectory() as tmp:
             root=Path(tmp)
@@ -106,8 +144,10 @@ class LandmarkMappingTests(unittest.TestCase):
         current = annotation_settings_sha256(cfg)
         baseline = annotation_settings_sha256({})
         with patch("cognitive_vln.v3.landmark_mapping.DISCOVERY_PROMPT", "old prompt"):
-            self.assertNotEqual(current, annotation_settings_sha256(cfg))
+            self.assertEqual(current, annotation_settings_sha256(cfg))
             self.assertEqual(baseline, annotation_settings_sha256({}))
+        with patch("cognitive_vln.v3.landmark_mapping.FIXED_DETECTION_PROTOCOL", "old policy"):
+            self.assertNotEqual(current, annotation_settings_sha256(cfg))
         self.assertEqual(DISCOVERY_PROTOCOL, "vlm_category_inventory_v9_precision_first_core_sam")
         self.assertIn("Precision is more important than recall", DISCOVERY_PROMPT)
         self.assertNotIn(", ".join(CORE_OBJECTS), DISCOVERY_PROMPT)
@@ -541,10 +581,13 @@ class LandmarkMappingTests(unittest.TestCase):
                 return image
             manifest=freeze_instances(raw,image_for,
                                       root,{},identity={"scene":"test"},metadata={})
-            config={"instance_labeling":{"strategy":"landmark","batch_size":1,"landmark_local_response":"json"}}
+            config={"instance_labeling":{"strategy":"landmark","batch_size":4,"landmark_local_batch_size":1,"landmark_local_response":"json"}}
             Local.seen=[]
             audit=annotate_landmarks(manifest,root/"review",config,worker_factory=Local,teacher_factory=External)
             self.assertEqual(set(Local.seen),{"a","b"})
+            self.assertEqual(audit["validation_instances_max"],1)
+            self.assertGreaterEqual(audit["validation_requests_planned"],2)
+            self.assertGreater(audit["validation_images_max"],0)
             self.assertEqual(audit["gpt_reviewed_count"],2)
             self.assertEqual(audit["objects"]["a"]["category"],"sofa")
             self.assertEqual(audit["objects"]["b"]["status"],"uncertain")

@@ -13,7 +13,8 @@ from ..pipeline.world import World
 from ..worker import ResidentLabelWorker
 from ..sam31_detector import IMAGE_SIZE, cached_sam_detection, open_detector, segmentation_mode, independent_labeling, detector_mode, prompt_policy
 from .instance_labeler import freeze_instances, load_frozen, label_world, MODELS
-from .landmark_mapping import enabled as landmark_enabled, prepare_discovery, prompts_for_view, attach_discovery
+from .landmark_mapping import (enabled as landmark_enabled, prepare_fixed_detection,
+    fixed_landmark_prompts, configure_fixed_landmark_mapping, mark_fixed_proposals, FIXED_DETECTION_PROTOCOL)
 from ..v2.build import load_depth
 from ..v2.coverage import assert_connected_graph
 from ..v2.detector_images import DetectorImages
@@ -217,7 +218,7 @@ def main(argv=None):
                         help="Run SAM 3.1 text-prompt segmentation")
     parser.add_argument("--sam31-mode", choices=("hybrid","automatic","text"))
     parser.add_argument("--label-model", choices=MODELS)
-    parser.add_argument("--freeze-only", action="store_true", help="Export measured instances and visual sheets without final labeling (landmark discovery still runs Qwen)")
+    parser.add_argument("--freeze-only", action="store_true", help="Export measured instances and visual sheets without final labeling (no Qwen discovery)")
     parser.add_argument("--frozen-instances", help="Reuse exact class-agnostic 3D instances and visual sheets; no SAM rerun")
     parser.add_argument("--detector-weights", help="SAM 3.1 checkpoint path (sam3.1_multiplex.pt)")
     parser.add_argument("--detector-python", help="Separate SAM 3.1 Python interpreter")
@@ -278,8 +279,12 @@ def main(argv=None):
         if not args.targeted_review:
             config.setdefault("instance_labeling",{})["landmark_gpt_review"]=False
         discovery_cfg={**config,"mapping":mapping}
-        classes = (saved["metadata"].get("prompt_classes", []) if args.frozen_instances else
-                   [] if segmentation_mode(mapping) == "automatic" else prompt_vocabulary(mapping, [], {}))
+        if landmark_enabled(discovery_cfg) and not args.frozen_instances:
+            configure_fixed_landmark_mapping(mapping)
+            classes = fixed_landmark_prompts()
+        else:
+            classes = (saved["metadata"].get("prompt_classes", []) if args.frozen_instances else
+                       [] if segmentation_mode(mapping) == "automatic" else prompt_vocabulary(mapping, [], {}))
         backend = "sam31"
         # The map references only acquired mapping views; no evaluation poses.
         frames = data["frames"]
@@ -327,10 +332,8 @@ def main(argv=None):
                 write_json(output/"spatial-merge-audit.json",spatial_audit)
             else:
                 images = stack.enter_context(DetectorImages(cfg, frames, capture, output, data["source"]["scene_identity"]))
-                discovery_paths, discovery = prepare_discovery(discovery_cfg,frames,images,capture,output,
-                    dense=args.sam31_all_views,depth_loader=load_depth,worker_factory=resident.acquire) if resident else ({}, {})
-                if resident:
-                    resident.prepare_for_sam()
+                detection_paths = prepare_fixed_detection(discovery_cfg,frames,images,capture,output,
+                    dense=args.sam31_all_views,depth_loader=load_depth) if resident else {}
                 detector = stack.enter_context(open_detector(mapping, output/"detector.log", **({"directed_only": True} if landmark_enabled(discovery_cfg) else {})))
                 sampling_path=output/"semantic_sampling.jsonl"
                 sampling_path.write_text("",encoding="utf-8")
@@ -359,16 +362,13 @@ def main(argv=None):
                                 continue
                         t = perf_counter()
                         ref = f"{fid}:{view}"
-                        image = discovery_paths[ref] if landmark_enabled(discovery_cfg) else images.path(frame, view, record)
+                        image = detection_paths[ref] if landmark_enabled(discovery_cfg) else images.path(frame, view, record)
                         timings["image_render_seconds"] += perf_counter()-t
                         view_classes, extra = classes, {}
                         if landmark_enabled(discovery_cfg):
-                            view_classes = prompts_for_view(classes, discovery.get(ref))
                             sampling["landmark_selected_views"] += 1
                             sampling["landmark_text_prompts"] += len(view_classes)
-                            sampling["landmark_empty_inventory_views"] += int(ref in discovery and not discovery[ref])
-                            sampling["landmark_core_only_views"] += int(not discovery.get(ref))
-                            sampling["landmark_failed_inventory_views"] += int(ref not in discovery)
+                            sampling["landmark_fixed_full_views"] += 1
                             extra = {"hybrid_auto_policy": "never"}
                         request = detector_request(image, detector.meta["weights"], view_classes, imgsz=images.imgsz, **extra)
                         t = perf_counter()
@@ -385,10 +385,10 @@ def main(argv=None):
                         sam_audit.update(raw.get("hybrid_counts",{}))
                         active, removed = sam31_mapping_detections(raw, view_classes)
                         if landmark_enabled(discovery_cfg):
-                            active, unmatched=attach_discovery(active,discovery.get(ref,[]))
-                            append_jsonl(output/"vlm_localization_audit.jsonl",{"view":ref,"unmatched_categories":unmatched,
-                                "inventory_valid":ref in discovery,"sam_prompt_count":len(view_classes),
-                                "qwen_discovered_categories":discovery.get(ref,[])})
+                            active=mark_fixed_proposals(active)
+                            append_jsonl(output/"vlm_localization_audit.jsonl",{"view":ref,
+                                "detection_protocol":FIXED_DETECTION_PROTOCOL,"sam_prompt_count":len(view_classes),
+                                "discovery_status":"disabled"})
                         ref = f"{fid}:{view}"
                         image_paths[ref] = image
                         t = perf_counter()
@@ -426,13 +426,14 @@ def main(argv=None):
                 write_json(output/"sam31_range_audit.json", range_report)
                 spatial_audit = consolidate_mask_graph(world.entities, world.object_policy)
                 write_json(output/"spatial-merge-audit.json", spatial_audit)
-                detector_meta={**detector.meta, "backend":backend, "input":images.metadata()}
+                detector_meta={**detector.meta, "backend":backend, "input":images.metadata(),
+                               **({"landmark_detection_protocol":FIXED_DETECTION_PROTOCOL} if resident else {})}
                 if independent:
                     detector.close()
                     images.__exit__(None,None,None)
                     from .instance_view_selection import acquired_catalog
-                    catalog=acquired_catalog(frames,discovery_paths,capture,load_depth) if landmark_enabled(discovery_cfg) else None
-                    evidence_images={**discovery_paths,**image_paths}
+                    catalog=acquired_catalog(frames,detection_paths,capture,load_depth) if landmark_enabled(discovery_cfg) else None
+                    evidence_images={**detection_paths,**image_paths}
                     frozen_path=freeze_instances(world.entities,lambda ref:evidence_images[ref],output,config,view_catalog=catalog,
                         identity=identity,metadata={"detector":detector_meta,"refs":refs,
                           "range_report":range_report,"spatial_audit":spatial_audit,"object_policy":world.object_policy,"prompt_classes":classes,"proposal_audit":dict(sam_audit)})

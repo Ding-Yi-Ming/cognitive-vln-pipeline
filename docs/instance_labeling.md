@@ -1,6 +1,6 @@
 # Hybrid SAM 3.1 + verified offline VLM annotation
 
-The current default is [discovery-first metric landmark mapping](landmark_mapping.md). This document describes the retained SAM-first verified/single-pass ablations.
+The current default is [fixed-vocabulary metric landmark mapping](landmark_mapping.md). This document describes the retained SAM-first verified/single-pass ablations.
 
 ## Contract
 

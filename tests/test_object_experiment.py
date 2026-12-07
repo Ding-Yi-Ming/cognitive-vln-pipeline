@@ -80,19 +80,18 @@ class ExperimentTests(unittest.TestCase):
         self.assertEqual(counts["empty_correct"],2)
         self.assertEqual(counts["cases_passed"],15)
 
-    def test_inference_reuse_requires_new_discovery_and_core_sam_policy(self):
+    def test_inference_reuse_requires_fixed_full_sam_policy(self):
         conf={"mapping":{"detector_vocabulary_tier":"core"}}
-        data={"discovery_audit":{"discovery_protocol":lm.DISCOVERY_PROTOCOL},
-              "inventory":{"a:front":["pillow"],"b:front":[]},
-              "rows":{"a:front":{"classes":[*CORE_OBJECTS,"pillow"]},
-                      "b:front":{"classes":list(CORE_OBJECTS)},
-                      "c:front":{"classes":list(CORE_OBJECTS)}}}
+        data={"discovery_audit":{"detection_protocol":lm.FIXED_DETECTION_PROTOCOL,"status":"disabled"},
+              "inventory":{},
+              "rows":{"a:front":{"classes":lm.fixed_landmark_prompts(),"response":{"detections":[]}},
+                      "b:front":{"classes":lm.fixed_landmark_prompts(),"response":{"detections":[]}}}}
         exp.verify_inference_discovery_policy(data,conf)
-        data["discovery_audit"]["discovery_protocol"]="vlm_category_inventory_v6_precision_first_render_quality"
-        with self.assertRaisesRegex(ValueError,"discovery prompt policy differs"):
+        data["discovery_audit"]["detection_protocol"]=lm.DISCOVERY_PROTOCOL
+        with self.assertRaisesRegex(ValueError,"recorded detection policy differs"):
             exp.verify_inference_discovery_policy(data,conf)
-        data["discovery_audit"]["discovery_protocol"]=lm.DISCOVERY_PROTOCOL
-        data["rows"]["b:front"]["classes"]=[]
+        data["discovery_audit"]["detection_protocol"]=lm.FIXED_DETECTION_PROTOCOL
+        data["rows"]["b:front"]["classes"]=list(CORE_OBJECTS)
         with self.assertRaisesRegex(ValueError,"SAM prompt classes differ for b:front"):
             exp.verify_inference_discovery_policy(data,conf)
 
@@ -277,7 +276,8 @@ class ExperimentTests(unittest.TestCase):
             finally:
                 events.append("sam_close")
         def segment(detector,request,cache,stats):
-            assert request["classes"]==list(CORE_OBJECTS)
+            assert request["classes"]==lm.fixed_landmark_prompts()
+            assert len(request["classes"])==240
             assert request["hybrid_auto_policy"]=="never"
             stats["model_calls"]+=1
             m=mask(20,80,30,85,hint="vase")
@@ -318,13 +318,14 @@ class ExperimentTests(unittest.TestCase):
                 exp.main(args)
             self.assertEqual(events.count("load"),1)
             self.assertEqual(events.count("unload"),1)
-            self.assertLess(events.index("discover"),events.index("park"))
-            self.assertLess(events.index("park"),events.index("sam_open"))
+            self.assertNotIn("discover",events)
+            self.assertNotIn("park",events)
+            self.assertLess(events.index("sam_close"),events.index("load"))
             self.assertLess(events.index("sam_open"),events.index("sam_close"))
             self.assertLess(events.index("sam_close"),events.index("review"))
             self.assertLess(events.index("review"),events.index("unload"))
             lifecycle=[json.loads(line) for line in (out/"qwen-residency.jsonl").read_text().splitlines()]
-            self.assertEqual([r["event"] for r in lifecycle], ["load","ready_for_sam","reuse","unload"])
+            self.assertEqual([r["event"] for r in lifecycle], ["load","unload"])
             self.assertEqual(len({r["session"] for r in lifecycle}),1)
             summary=read_json(out/"summary.json")
             self.assertEqual(summary["raw_sam_masks"],3)
@@ -339,10 +340,12 @@ class ExperimentTests(unittest.TestCase):
             idx=read_json(out/"shared/mask-index.json")
             report=evaluate(out,{"objects":{"v":{"category":"vase"}},"masks":{k:"v" for k in idx},
                                 "view_objects":{v["ref"]:["v"] for v in idx.values()}})
-            self.assertAlmostEqual(report["inventory_recall"],2/3)
+            self.assertIsNone(report["inventory_recall"])
+            self.assertEqual(report["discovery_status"],"disabled")
             inferred=read_json(out/"shared/inference.json")
-            self.assertEqual(inferred["inventory"]["f1:front"],[])
-            self.assertEqual(inferred["rows"]["f1:front"]["classes"],list(CORE_OBJECTS))
+            self.assertEqual(inferred["inventory"],{})
+            self.assertEqual(inferred["discovery_audit"]["status"],"disabled")
+            self.assertEqual(inferred["rows"]["f1:front"]["classes"],lm.fixed_landmark_prompts())
             self.assertNotIn("discovery_category", inferred["rows"]["f1:front"]["response"]["detections"][0])
             self.assertEqual(report["sam_visible_object_recall"],1.)
             # Resume/reuse original vision inference but always complete all reviews.

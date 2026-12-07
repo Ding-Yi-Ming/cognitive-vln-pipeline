@@ -1,4 +1,4 @@
-# Discovery-first metric landmark mapping
+# Fixed-vocabulary metric landmark mapping
 
 The default offline mapper (`configs/main.json`) now uses
 `instance_labeling.strategy=landmark` with hybrid SAM 3.1. The target is a
@@ -8,7 +8,7 @@ observed footprint, and physically feasible viewpoints/approach anchors.
 
 ## Required accelerated Qwen inference (offline mapping)
 
-Qwen discovery and instance validation use the same local BF16 checkpoint and
+Qwen instance validation uses the local BF16 checkpoint and
 the existing Transformers worker, with explicit FlashAttention-2 for text and
 vision attention, Flash Linear Attention (Gated DeltaNet), causal-conv1d and
 generation KV cache. Once the worker loads, it checks the actual per-layer
@@ -26,7 +26,7 @@ on the allocated GPU before a long experiment:
 .model/bin/python -m cognitive_vln.qwen_acceleration
 ```
 
-Discovery and validation audits record actual model acceleration metadata;
+Validation audits record actual model acceleration metadata;
 per-request cache records contain preprocessing and generation times. Existing
 unaccelerated model caches are distinguished by the changed worker metadata.
 A replay of frozen inference is not a throughput measurement. Compare fresh
@@ -37,31 +37,18 @@ This does not change SAM, MaskClustering, review routing or online navigation.
 
 1. Select acquired RGB-D keyframes using the existing sampling and range
    policy. Render only acquired camera poses, not new evaluation frames.
-2. Qwen (default local checkpoint `Qwen3.8-27B`; comparison
-   `Qwen3.5-9B`) returns only a compact list of distinct visible object categories,
-   e.g. `["bed","chair","television"]`. No instance counts, boxes, coordinates,
-   or descriptions. Open categories are normalized and deduplicated with the
-   existing object vocabulary. The default discovery budget is 128 tokens,
-   with one bounded retry for malformed output (up to 256 tokens on truncation). Cache by model identity,
-   image content and prompt. Qwen uses the original precision-first open-vocabulary
-   discovery prompt without a core checklist or special tier-specific retention
-   instructions: keep clearly identifiable physical objects, including partial
-   objects with recognizable features, and omit unreliable guesses, reflections
-   and unreadable reconstruction artifacts. The fixed core shortlist is added
-   independently at the SAM stage, not imposed on Qwen. Return `[]` if nothing
-   is recognizable. No additional Qwen call, output field or per-view
-   size/distance rule is introduced in discovery.
-3. Keep Qwen resident on CUDA; release only its unused CUDA allocator cache.
-   SAM 3.1 text segmentation uses **all fixed core prompts and the deduplicated
-   Qwen-discovered additional categories** for every selected mapping view.
-   Empty or individually failed inventories still run core prompts; discovery
-   failure for every selected view halts explicitly. No automatic-mask proposal
-   pass is added. Fixed SAM prompts are hypotheses, not Qwen evidence:
-   corroboration is attached only for categories actually returned by Qwen.
-   Previous discovery-only SAM archives cannot bypass the new policy on resume
-   or explicit reuse; the original RGB-D capture can be reused.
-   SAM supplies distinct instances, including multiple chairs; category is a
-   hint, not spatial evidence. Record unmatched discovered categories.
+2. Render the same selected acquired views, then release the renderer. Do not
+   start Qwen for category discovery. The historical explicit discovery-only
+   experiment remains available, separate from production.
+3. SAM 3.1 text segmentation tests **all 240 curated classes (45 core + 195
+   detail)**, core first, on each selected view. The landmark strategy always
+   uses the full fixed vocabulary, overriding old core-only tier settings.
+   The existing batches of eight prompts need 30 batches per selected view.
+   No automatic-mask proposal pass is added. SAM text names are hypotheses;
+   no independent Qwen inventory corroboration is synthesized. An old inventory
+   or SAM archive restricted to fewer prompts cannot substitute for this run.
+   Original RGB-D, rendered views, geometric topology and exact-request SAM
+   cache entries can be reused. Preserve per-view mask overflow and alternatives.
 4. RGB-D back-projection and observation quality checks supply measured
    centers, surface evidence and bounds. The selected MaskClustering pipeline
    uses measured multi-view geometry; a matching category alone is not a
@@ -76,15 +63,12 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    small-core pool audit, and independently verify the new candidate with GPT.
    These conservative initial thresholds require multi-scene validation.
    Distinct co-visible image/3D support also constrains later GPT group review. No uniform 3m or 6m observation cutoff is introduced here.
-5. Freeze instances and real RGB evidence; release SAM and reuse the original
-   resident Qwen process for review, without reloading weights. The full build,
-   replay and end-to-end experiment own the worker until review completes,
-   then close it even on early return or failure. An explicitly different
-   review checkpoint requires a model switch. `qwen-residency.jsonl` records
-   loads, reuse, CUDA memory before SAM, and unloads (with process IDs).
-   This requires sufficient CUDA memory for Qwen and SAM to coexist; no
-   silent CPU offloading or quantization is performed. Derive the proposed category deterministically from normalized
-   discovery/SAM hints (one vote per view). **Qwen validates that fixed
+5. Freeze instances and real RGB evidence; release SAM, then load Qwen for
+   instance validation (default Qwen3.8-27B; comparison Qwen3.5-9B). Only one
+   model needs to occupy the GPU at a time. The full build, replay and end-to-end
+   experiment close the Qwen worker even on failure. Derive the proposed category
+   from normalized SAM hints (one vote per view); historical frozen inputs retain
+   their actual old discovery evidence. **Qwen validates that fixed
    category, not a new name**: `category_correct`, `mask_correct`, and
    `instance_consistent` each return true, false, or null (uncertain).
    Each record starts with one short concrete English visual reason (1–96
@@ -118,6 +102,16 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    evidence, not hard size thresholds. The detailed per-mask geometry, repeated
    lists and surface statistics remain internal or available to GPT repair.
    No images or observations are removed by this textual compression.
+   Qwen validation stays at four IDs per call and two primary views per ID by
+   default. An ID also has survey pages (12 observations/page) and possibly one
+   reprojected context, so image count is not capped at 16. The audit now records
+   planned validation requests, total/max images, max IDs and max observation
+   refs per request (including cache lookups and retries). Keep this review
+   policy unchanged for the first fixed-vocabulary comparison. To compare
+   smaller local batches of 1 or 2 IDs on identical frozen evidence, set
+   `instance_labeling.landmark_local_batch_size` (default 4). It controls local
+   primary/pair validation only; GPT retains `batch_size` and its existing routing.
+   Do not reduce evidence, resolution or checks when comparing batch size.
 6. Cross-category identity check uses measured 2.5 cm surface cells across
    fused candidates, irrespective of their proposed labels. The existing
    strong-surface gate requires at least 12 common cells, 65% smaller-surface
@@ -196,15 +190,14 @@ This does not change SAM, MaskClustering, review routing or online navigation.
 
 | File | Content |
 | --- | --- |
-| `vlm_discovery.json` | Category list per source view, invalid/fallback views and cache statistics |
-| `vlm_localization_audit.jsonl` | Discovered categories without a matching SAM text proposal |
+| `vlm_discovery.json` | Explicitly disabled discovery, full prompt list and zero discovery calls |
+| `vlm_localization_audit.jsonl` | Fixed detection protocol and prompt count per view |
 | `sam31_range_audit.json` / `spatial-merge-audit.json` | Range and association evidence, isolated small-core pool raw observations, recovered and unresolved IDs |
 | Frozen manifest | Unchanged measured instances, observations, image digests |
 | `instance_labels/annotation_audit.json` | Proposed categories, primary boolean checks, cross-category pair judgments, suppressed components, escalation reasons/counts, Qwen/GPT verdicts, observation repairs, actual reviews/errors, model and resource counters |
 | `instance_labels/pending_landmarks.json` | Original rows and verdicts for unresolved/rejected/missing or externally unverified items |
 
-Unmatched discovery categories and possible misses are auditable, not yet a
-second automated detection pass. Genuine mixed-instance cases must be repaired
+Possible misses remain auditable; there is no separate discovery or second automatic detection pass. Genuine mixed-instance cases must be repaired
 from the original RGB-D observations; simply assigning a label does not repair
 a wrong merge. No external API/model availability is assumed, and missing
 responses cannot act as positive evidence.
@@ -223,10 +216,10 @@ python -m cognitive_vln.cli replay-objects --config configs/main.json \
   --sam31-mode hybrid --label-model Qwen3.5-9B
 ```
 
-For final-label-only comparisons, use `--freeze-only` once (discovery still
-runs in landmark mode), then pass the printed manifest using
+For final-label-only comparisons, use `--freeze-only` once (no Qwen is loaded), then pass the printed manifest using
 `--frozen-instances` to both runs. This controls geometry and view evidence,
-but does not compare discovery recall. Use `--skip-targeted-object-review` to
+but does not compare SAM detection recall. Old explicitly reused frozen instances
+remain label-only comparisons, not evidence of full-vocabulary detection. Use `--skip-targeted-object-review` to
 disable external GPT for the local-only ablation. A legacy frozen manifest without discovery-first association evidence may
 require extra external review.
 

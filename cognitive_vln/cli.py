@@ -72,8 +72,15 @@ def map_scene(argv):
             source=read_json(path).get("source",{})
             mapping = {**cfg["mapping"], "sam31_mode":args.sam31_mode or segmentation_mode(cfg["mapping"])}
             independent=independent_labeling(mapping) and not args.no_detector
-            expected_classes=[] if segmentation_mode(mapping) == "automatic" else prompt_vocabulary(cfg["mapping"],build.read_traces(capture/"teacher_trajectories.jsonl"),
-                                               {r["id"]:r for r in read_json(capture/"frames.json")})
+            from .v3.landmark_mapping import (enabled as landmark_enabled, fixed_landmark_prompts,
+                                              configure_fixed_landmark_mapping, FIXED_DETECTION_PROTOCOL)
+            fixed_landmarks = landmark_enabled({**cfg, "mapping": mapping})
+            if fixed_landmarks:
+                configure_fixed_landmark_mapping(mapping)
+                expected_classes = fixed_landmark_prompts()
+            else:
+                expected_classes=[] if segmentation_mode(mapping) == "automatic" else prompt_vocabulary(mapping,build.read_traces(capture/"teacher_trajectories.jsonl"),
+                                                   {r["id"]:r for r in read_json(capture/"frames.json")})
             detector=source.get("object_detector")
             weights=checkpoint(cfg["mapping"]) if not args.no_detector else None
             detector_match=(detector is None if args.no_detector else
@@ -83,8 +90,9 @@ def map_scene(argv):
                             and detector_mode(detector)==segmentation_mode(mapping)
                             and detector.get("input",{}).get("rgb_resolution")==cfg["mapping"].get("detector_rgb_resolution")
                             and detector.get("input",{}).get("imgsz")==cfg["mapping"].get("detector_imgsz",IMAGE_SIZE)
-                            and source.get("sam31_spatial_merge") is not None)
-            expanded=cfg["mapping"].get("detector_expand_observed_cues", False)
+                            and source.get("sam31_spatial_merge") is not None
+                            and (not fixed_landmarks or detector.get("landmark_detection_protocol") == FIXED_DETECTION_PROTOCOL))
+            expanded=mapping.get("detector_expand_observed_cues", False)
             label_source=("sam31_fixed" if not args.no_detector and (independent or not expanded) else "mixed_visual")
             keyframes = SemanticKeyframes.from_mapping(mapping) if not (args.no_detector or args.sam31_all_views) else None
             sampling_policy=("disabled" if args.no_detector else
@@ -164,6 +172,9 @@ def rebuild_map(argv):
         if args.vocabulary_tier is not None:
             cfg["mapping"]["detector_vocabulary_tier"] = args.vocabulary_tier
             cfg["mapping"].pop("detector_classes", None)
+        from .v3.landmark_mapping import enabled as landmark_enabled, configure_fixed_landmark_mapping
+        if landmark_enabled(cfg):
+            configure_fixed_landmark_mapping(cfg["mapping"])
         if segmentation_mode(cfg["mapping"]) != "automatic":
             prompt_vocabulary(cfg["mapping"], [], {})
         root.mkdir(parents=True,exist_ok=True)
