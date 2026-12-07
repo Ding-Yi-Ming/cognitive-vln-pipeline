@@ -2,7 +2,7 @@
 import re
 from collections import Counter
 
-from .landmark_tiers import CORE_OBJECTS
+from .landmark_tiers import CORE_OBJECTS, CORE_REVIEW_SUBTYPES
 
 from .official_object_terms import (PREFERRED_LABELS, FINE_OBJECT_PARENTS, FINE_SYNONYMS,
                                     OFFICIAL_LABEL_SOURCES, SOURCE_URLS, SOURCE_BLOBS,
@@ -87,13 +87,15 @@ OFFICIAL_OBJECTS = frozenset(c for c, sources in OFFICIAL_LABEL_SOURCES.items()
 BASE_OBJECTS = tuple(c for c in PREVIOUS_BASE_OBJECTS if c in OFFICIAL_OBJECTS) + ADDITIONAL_OFFICIAL_OBJECTS
 if not set(BASE_OBJECTS) <= OFFICIAL_OBJECTS:
     raise ValueError("default object prompts must have an official reference source")
-# The full list and its label semantics are unchanged. Profiles partition it;
-# no automatic extra detector pass or class relabeling is introduced.
+# Profiles partition the full list; separate fine-label review priority does not
+# introduce an extra detector pass or class relabeling.
 if len(CORE_OBJECTS) != len(set(CORE_OBJECTS)) or not set(CORE_OBJECTS) <= set(BASE_OBJECTS):
     raise ValueError("core landmarks must be unique members of the official full vocabulary")
+if not CORE_REVIEW_SUBTYPES <= set(BASE_OBJECTS) or CORE_REVIEW_SUBTYPES & set(CORE_OBJECTS):
+    raise ValueError("review subtypes must be distinct members of the full vocabulary")
 DETAIL_OBJECTS = tuple(c for c in BASE_OBJECTS if c not in CORE_OBJECTS)
 VOCABULARY_TIERS = {"full": BASE_OBJECTS, "core": CORE_OBJECTS, "detail": DETAIL_OBJECTS}
-VOCABULARY_REVISION = "strict_official_reference_objects_v4"
+VOCABULARY_REVISION = "strict_official_reference_objects_v5"
 
 # Structure, surfaces and region names are not independent navigation items.
 # Match the head noun, not a substring: wall clock, floor lamp and kitchen
@@ -599,6 +601,8 @@ KNOWN_OBJECTS = {form: OFFICIAL_SYNONYMS.get(category, category)
 for _category in BASE_OBJECTS:
     for _form in _label_forms(_category):
         KNOWN_OBJECTS[_form] = _category
+# Preserve the legacy lookup and spelling while recognizing the irregular plural.
+KNOWN_OBJECTS["bookshelves"] = "bookshelf"
 ALIASES = {form: category for form, category in KNOWN_OBJECTS.items() if form not in BASE_OBJECTS}
 
 # Only genuinely useful broad retrieval relationships, never class equivalences.
@@ -647,6 +651,7 @@ def object_prompt_audit(classes):
             "vocabulary_tier": tier,
             "landmark_layers": {"core_total": len(CORE_OBJECTS), "detail_total": len(DETAIL_OBJECTS),
                                 "full_total": len(BASE_OBJECTS),
+                                "review_priority_subtypes": sorted(CORE_REVIEW_SUBTYPES),
                                 "active_core": [c for c in CORE_OBJECTS if c in actual],
                                 "active_detail_count": len(actual & set(DETAIL_OBJECTS))},
             "non_official_count":len(rows)-yolo, "unindexed_labels": [c for c, src in rows.items() if not src],
@@ -685,6 +690,9 @@ def plausible_object_mention(words, start, end):
     name = " ".join(words[start:end])
     if name == "stand":
         return start > 0 and words[start-1] in {"a", "an", "the", "this", "that", "wooden", "metal"}
+    if name in {"locker", "lockers", "storage locker", "storage lockers"}:
+        if end < len(words) and words[end] in {"room", "rooms", "area", "areas"}:
+            return False
     if name == "bath":
         # A bare "bath" in a route often means a bathroom, not a tub.
         return False

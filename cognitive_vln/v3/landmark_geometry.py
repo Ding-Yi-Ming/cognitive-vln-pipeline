@@ -8,7 +8,7 @@ from collections import defaultdict, Counter
 import numpy as np
 
 from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface, voxel_centers
-from ..v2.landmark_tiers import CORE_OBJECTS
+from ..v2.landmark_tiers import is_core_review_category
 from ..v2.object_vocabulary import object_category_relation
 from .navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
 
@@ -45,7 +45,7 @@ _VERTICAL_MIN = {
 
 
 def is_core(category):
-    return bool(category and any(object_category_relation(category, c) == "exact" for c in CORE_OBJECTS))
+    return is_core_review_category(category)
 
 
 def measured_cells(row):
@@ -222,3 +222,4 @@ def subordinate_metadata(eid, source, plan):
     return {"id":eid,"category":plan["donor_category"],"position":source["position"],
             "evidence_refs":list(source.get("evidence_refs") or source.get("views",[])),
             "surface_fraction":plan["target_surface_fraction"]}
+

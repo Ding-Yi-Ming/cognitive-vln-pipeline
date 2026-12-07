@@ -4,11 +4,10 @@
 
 词表以独立、可定位的物体为单位，不包含房间用途、墙、楼层、门洞、楼梯、
 建筑材质或左/右等相对关系。这些由 GPT 区域语义和几何通行模块表示。
-先由 105 类扩展到 289 类，再归并为 212 类，曾归并为 187 类；曾使用含非官方补充词的 247 类词表；当前严格使用 233 个官方名称。
+先由 105 类扩展到 289 类，再归并为 212 类，曾归并为 187 类；曾使用含非官方补充词的 247 类词表；随后严格使用 233 个官方名称；本次扩展为 240 个核对过的名称。
 所有 289 个旧提示词均有归并结果；同时补充独立数据中的遗漏物品及语言变体。
 原始图像尺寸和检测阈值不变。
-训练指令只用于描述性词汇覆盖统计；没有使用 VLN val/test 指令、测试地图
-的官方房间标签或实例真值来生成词表。公开类别映射是独立数据集的全局类别
+历史训练指令统计用于导出词表，当前扩展同时查看了全库描述性覆盖诊断；不使用测试地图的官方房间标签或实例真值，也不按当前导航任务调整提示词。公开类别映射是独立数据集的全局类别
 表，不是当前场景的物品清单。
 
 | 数据源 | 本次实测规模 | 统计口径 |
@@ -26,13 +25,13 @@
 CSV 记录历史 212 类的来源统计，不能当作新词库的图像检测结果。
 实际词表唯一来源为 `cognitive_vln/v2/object_vocabulary.py` 的 `BASE_OBJECTS`，
 可以通过 `mapping.detector_classes` 选择已经核对的官方室内物体子集，不允许增加未经核对的提示词。
-## 当前 233 类：全部提示词来自 YOLO 官方参考表
+## 当前 240 类：全部提示词来自 YOLO 官方参考表
 
 严格使用 [YOLOE RAM 词表](https://github.com/THU-MIG/yoloe/blob/main/tools/ram_tag_list.txt)、
 [Ultralytics LVIS](https://github.com/ultralytics/ultralytics/blob/main/ultralytics/cfg/datasets/lvis.yaml)、
 [Ultralytics COCO](https://github.com/ultralytics/ultralytics/blob/main/ultralytics/cfg/datasets/coco.yaml)。
 从历史 247 类保留其中 218 个官方词，删除 29 个未在上述表中找到的词，
-增加 15 个与室内任务相关的官方原名，共 233 类，官方表成员检查 100% 通过。
+增加 15 个与室内任务相关的官方原名，形成历史 233 类；本次再新增 7 个核对的补充物体，当前 240 类，官方表成员检查 100% 通过。
 LVIS 中斜杠分隔的官方同义名称也计入。Matterport3D 原始类和自定义补充词不再作为检测提示词。
 这些名称是开放词汇模型的参考词，并非 YOLOE-26s Text Prompt 的封闭类别集合，
 也不保证识别准确率。
@@ -44,7 +43,7 @@ tissue box 使用 facial tissue holder，blinds 使用 blind；咖啡研磨机�
 请求仅保留语言词形，不进入检测提示词，也不宣称该物品已被视觉识别。
 粗细类别关系仅用于检索候选，不写回检测实体，不强制把凳子合并为椅子。
 
-旧 1,608 个语言词形完整保留，当前 1,639 个；其中 1,576 个旧词形有官方精确或家族候选。
+旧 1,608 个语言词形完整保留，当前 1,662 个；其中 1,576 个旧词形有官方精确或家族候选。
 逐类来源、等义名称替换、检索父类与官方表 blob 标识在
 `cognitive_vln/v2/official_object_terms.py` 中，可用 `python scripts/audit_object_vocabulary.py` 审计。
 随地图保存 `object_prompt_reference_audit`，non_official_count 必须为 0。
@@ -54,8 +53,8 @@ tissue box 使用 facial tissue holder，blinds 使用 blind；咖啡研磨机�
 
 ### 核心与完整词表分层
 
-在不删除任何原 233 个官方类别的前提下，划分高频大型/显著地标 core 37 类、
-余下 detail 196 类、总表 full 233 类（默认）。`mapping.detector_vocabulary_tier` 可选择独立检测口径；
+在不删除任何原 233 个官方类别的前提下，新增 7 个补充类并将 8 个既有补充类提升为核心，划分 core 45 类、
+余下 detail 195 类、总表 full 240 类（默认）。显式核心细分类别继承核心审核优先级但保留具体标签，见 core_landmarks.md。`mapping.detector_vocabulary_tier` 可选择独立检测口径；
 core 不是区域词表，厨房、卫生间等区域仍由 GPT 标注。详见 [核心地标排名和运行方法](core_landmarks.md)。
 当前各模式独立运行，不自动叠加两次检测，便于隔离词表规模影响。
 
@@ -104,7 +103,7 @@ HM3D 列为匹配到的不同 normalized label 数。CSV 中 previous_289_prompt
 
 例如 crib → bed、stool → chair、chandelier → ceiling light、backpack → bag。
 完整映射在 `COARSE_GROUPS` 中；旧词形在 `LEGACY_KNOWN_OBJECTS` 中。
-当前语言词表保留所有旧键并新增 31 个词形；脚本验证旧键是新键的子集。
+当前语言词表保留所有旧键并新增 54 个词形；脚本验证旧键是新键的子集。
 旧覆盖率是语言词形命中的下限，不代表官方检测词支持率。脚本另统计指令级官方精确命中
 及精确/家族候选命中；原始训练文件未重跑时不报告这两项新的精确百分比。
 可指定原始训练文件重跑逐指令覆盖，例如：
@@ -157,12 +156,12 @@ python scripts/audit_object_vocabulary.py --r2r /data/train.json.gz \
 ```bash
 .sim/bin/python -m cognitive_vln.cli rebuild-map \
   --capture /path/to/original/capture \
-  --output artifacts/yoloe_official_233
+  --output artifacts/yoloe_official_240
 ```
 
 `rebuild-map` 复用原始采集与姿态，仅在已有位姿以原 detector RGB 设置重新检测
 和构建新图，并重新执行既有 GPT 区域与对象审核流程；不会覆盖原有冻结地图。
-`replay-objects` 默认采用 SAM 3.1、Core 37 类提示词和当前融合及可靠度策略；可指定 `--vocabulary-tier full` 比较完整 233 类。历史纯分辨率隔离实验需明确指定 `--detector-backend yoloe` 且不传 `--current-vocabulary`，以保留归档提示词与原图融合版本。
+`replay-objects` 默认采用 SAM 3.1、Core 45 类提示词和当前融合及可靠度策略；可指定 `--vocabulary-tier full` 比较完整 240 类。历史纯分辨率隔离实验需明确指定 `--detector-backend yoloe` 且不传 `--current-vocabulary`，以保留归档提示词与原图融合版本。
 建议在同一原始场景和 capture 上，对照物品精确率、可定位实例召回、重复实例、
 误标类别、检测时间、SR/SPL。词表较大不保证提升检测性能。
 

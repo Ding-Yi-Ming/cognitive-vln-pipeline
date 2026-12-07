@@ -79,9 +79,9 @@ def test_fixed_default_vocabulary_is_unique_and_independent_of_gpt():
     classes = prompt_vocabulary(cfg, traces, frames)
     from cognitive_vln.v2.object_vocabulary import CORE_OBJECTS
     assert classes == list(CORE_OBJECTS)
-    assert len(classes) == len(set(classes)) and len(classes) == 37
+    assert len(classes) == len(set(classes)) and len(classes) == 45
     classes = prompt_vocabulary({**cfg, "detector_vocabulary_tier": "full"}, traces, frames)
-    assert classes == list(BASE_OBJECTS) and len(classes) == 233
+    assert classes == list(BASE_OBJECTS) and len(classes) == 240
     assert all(object_category(c) == c for c in classes)
     assert {"facial tissue holder", "light switch", "thermostat", "book", "sofa",
             "runner carpet", "toilet paper", "dispenser", "remote control"} <= set(classes)

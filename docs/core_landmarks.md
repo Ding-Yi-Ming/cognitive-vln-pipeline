@@ -2,7 +2,7 @@
 
 ## 选择依据
 
-仅使用历史训练集物品类别命中计数（`docs/object_vocabulary_stats.csv`），不利用 val/test 的指令、场景 GT 或当前任务文本选择类别。
+原 37 类依据历史训练集物品类别命中计数（`docs/object_vocabulary_stats.csv`）选择。最新扩展以 R2R-CE 训练指令频率及独立导航价值为依据，并对已查看的全库词汇覆盖做描述性诊断，不把诊断视为未见过的独立评测。运行时不使用当前任务文本或场景 GT 选词。
 R2R-CE train 10,819、RxR English train 26,464、REVERIE train 10,466；CVDN 1,299 段训练对话只作为辅助。
 R2R-CE 和 RxR-CE 在 [GroundingVLN (2026)](https://arxiv.org/abs/2609.18581) 中仍为主要评测基准，REVERIE-CE 与 NavRAG-CE 在 [D3D-VLP (CVPR 2026)](https://openaccess.thecvf.com/content/CVPR2026/papers/Wang_D3D-VLP_Dynamic_3D_Vision-Language-Planning_Model_for_Embodied_Grounding_and_Navigation_CVPR_2026_paper.pdf) 中仍使用。
 [SOON](https://scenario-oriented-object-navigation.github.io/) 与 [NavRAG (ACL 2025)](https://aclanthology.org/2025.findings-acl.442/) 本次没有取得完整训练文本，不纳入数值排名。
@@ -11,7 +11,7 @@ R2R-CE 和 RxR-CE 在 [GroundingVLN (2026)](https://arxiv.org/abs/2609.18581) �
 排名 = 各物品家族在 R2R-CE、RxR 英文、REVERIE 三个训练集中的指令提及率的算术平均。
 每条指令对某家族最多计一次，但可能同时提及多个家族。统计家族历史上已把一些同义/子类词归并，
 例如 table 包含 coffee table/dining table；不能据此推断各细标签个体的出现次数或识别精度。
-按大型独立家居物体、固定设备和洁具、独立视觉参照物选择 31 个家族，实际选择 37 个官方提示词。
+历史按大型独立家居物体、固定设备和洁具、独立视觉参照物选择 31 个家族，实际选择 37 个官方提示词。
 画、镜子、灯、植物虽不一定大型，但指令高频、具有空间参照价值。补充 R2R-CE 训练集前 30 名中未入选的 sign、vase、flowers（官方提示词 flower），使前 30 家族全部覆盖；pillow/towel 等小物仍不进入核心层；
 pool table 虽排名较低但易成为独立大型地标，故保留。
 区域名 kitchen / bathroom / bedroom / living room 等仍由 GPT 标注，不是检测提示词。
@@ -54,7 +54,7 @@ sink/toilet/bathtub/shower/stove 等仅指真实可见物体或物理设备，�
 | 38 | sign | 1.33% | 0.66% | 0.32% | 2.00% | 0.77% | sign |
 | 40 | pool table | 0.97% | 1.25% | 0.08% | 3.00% | 0.76% | pool table |
 
-## 小表命中量（不是逐指令覆盖率）
+## 历史 37 类小表命中量（不是逐指令覆盖率）
 
 | 数据集 | 入选家族指令命中计数之和 | 历史 212 家族命中计数之和 | 占比 |
 |---|---:|---:|---:|
@@ -71,15 +71,30 @@ sink/toilet/bathtub/shower/stove 等仅指真实可见物体或物理设备，�
 python scripts/rank_core_landmarks.py --output /tmp/core_landmark_rank.json
 ```
 
+## 最新扩展：45 个核心提示词、195 个补充提示词
+
+- 原 37 个核心提示词保留，从旧补充层提升 8 个独立地标：oven、clock、chandelier、table tennis table、fountain、treadmill、fire extinguisher、water cooler。
+- 新增 7 个在相同 RAM/LVIS 参考表核对的补充物体：locker、christmas tree、urn、tapestry、hammock、easel、unicycle。clothes dryer 暂无核对过的官方提示词，仍只做语言候选；不当作 washing machine。
+- 补充 bookshelves → bookshelf、hutch/china hutch → cabinet、plaque → sign、storage locker → locker 的语言映射，排除 locker room/area 的区域表述。
+- `CORE_REVIEW_SUBTYPES` 显式列出 14 种独立细分类别继承核心的证据审核与几何保护优先级。它们仍是原始具体标签；不把家族检索关系当作实例同一性，不增加 core-only 检测提示词或额外高层图节点规则。核心正确率/召回率目标各 95% 以上；补充层优先保证类别可靠，允许漏标。
+- 当前训练、验证和测试的 16,844 条 R2R-CE 指令中，使用同一扩展语言解析器提取到物体类别的有 11,175 条。按现有语义候选检索关系统计如下。它不是图像识别或导航成功率，也不能排除解析器仍遗漏未知词。
+
+| 词表 | 完全覆盖 | 部分覆盖 | 未覆盖 |
+| --- | ---: | ---: | ---: |
+| 历史 core 37 | 9306 (83.28%) | 1299 (11.62%) | 570 (5.10%) |
+| 新 core 45 | 9722 (87.00%) | 1038 (9.29%) | 415 (3.71%) |
+| 历史 full 233 | 10950 (97.99%) | 165 (1.48%) | 60 (0.54%) |
+| 新 full 240 | 11108 (99.40%) | 65 (0.58%) | 2 (0.02%) |
+
 ## 分层配置与实验
 
 | 模式 | 实际 YOLO 提示词 | 用途 |
 |---|---:|---|
-| full（默认） | 233 | 原完整标注，保留所有识别范围 |
-| core | 37 | 优先验证高频、显著导航地标 |
-| detail | 196 | 核心外的补充类别，独立消融；不建议单独作完整地图 |
+| full（默认） | 240 | 原完整标注，保留所有识别范围 |
+| core | 45 | 优先验证高频、显著导航地标 |
+| detail | 195 | 核心外的补充类别，独立消融；不建议单独作完整地图 |
 
-core 和 detail 无交集，两者并集恰好等于原先 233 类，均通过官方词表白名单检查。
+core 和 detail 无交集，两者并集恰好等于当前 240 类，均通过官方词表白名单检查。
 在 `configs/main.json` 的 mapping 中设置 `detector_vocabulary_tier`；
 历史完整建图默认 full；当前 SAM-only 物品层重放默认 core，可显式指定 full 对照完整词表。在同一采集日志的 object-only replay 上使用：
 
@@ -87,7 +102,7 @@ core 和 detail 无交集，两者并集恰好等于原先 233 类，均通过�
 .sim/bin/python -m cognitive_vln.cli replay-objects \
   --map /path/to/baseline/map.json --capture /path/to/capture \
   --current-vocabulary --vocabulary-tier core \
-  --output artifacts/core37
+  --output artifacts/core45
 ```
 
 同样的命令换 `--vocabulary-tier full`，使用不同输出目录即可比较。
@@ -95,5 +110,5 @@ core 和 detail 无交集，两者并集恰好等于原先 233 类，均通过�
 replay 会保留基线中已 GPT 确认的实体；对照原始新检测日志才能公平比较检测效果。
 模式、核心/细节活跃类别及完整词库数量写入地图 source.object_prompt_reference_audit。
 暂不自动对每张图运行两次 YOLO，以免未经验证改变同帧去重、置信度及融合；
-先对照同场景 37/233 类的 precision、recall、定位实体数及推理耗时。
+先对照同场景 45/240 类的 precision、recall、定位实体数及推理耗时。
 当前物品层由 SAM 识别，区域仍由 GPT 负责，物品复核仅调用有限次数 GPT；区域不作为类别的硬性约束。

@@ -39,8 +39,8 @@ class DirectedFusionTests(unittest.TestCase):
 
 class VocabularyTests(unittest.TestCase):
     def test_fixed_landmark_tiers_partition_full_vocabulary(self):
-        self.assertEqual(len(CORE_OBJECTS), 37)
-        self.assertEqual(len(DETAIL_OBJECTS), 196)
+        self.assertEqual(len(CORE_OBJECTS), 45)
+        self.assertEqual(len(DETAIL_OBJECTS), 195)
         self.assertEqual(set(CORE_OBJECTS) | set(DETAIL_OBJECTS), set(BASE_OBJECTS))
         self.assertFalse(set(CORE_OBJECTS) & set(DETAIL_OBJECTS))
         self.assertTrue({"table","chair","sofa","bed","sink","cabinet","stool",
@@ -109,9 +109,9 @@ class VocabularyTests(unittest.TestCase):
         self.assertEqual(len(LEGACY_BASE_OBJECTS), 212)
         self.assertEqual(len(COARSE_BASE_OBJECTS), 187)
         self.assertEqual(len(PREVIOUS_BASE_OBJECTS), 247)
-        self.assertEqual(len(BASE_OBJECTS), 233)
+        self.assertEqual(len(BASE_OBJECTS), 240)
         self.assertTrue(LEGACY_KNOWN_OBJECTS.keys() <= KNOWN_OBJECTS.keys())
-        self.assertEqual(len(KNOWN_OBJECTS), 1639)
+        self.assertEqual(len(KNOWN_OBJECTS), 1662)
         self.assertEqual(sum(bool(detector_prompt_candidates(f)) for f in LEGACY_KNOWN_OBJECTS), 1576)
         for form in LEGACY_KNOWN_OBJECTS:
             sentence = "Walk past the " + form + " and turn left."

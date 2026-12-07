@@ -47,9 +47,39 @@ CORE_LANDMARK_FAMILIES = (
     ("sign", ("sign",)),
     ("vase", ("vase",)),
     ("flowers", ("flower",)),
+    # Independent, fixed or distinctive landmarks selected from training
+    # incidence and navigation value, not simply the most frequent small items.
+    ("oven", ("oven",)),
+    ("clock", ("clock",)),
+    ("chandelier", ("chandelier",)),
+    ("table tennis table", ("table tennis table",)),
+    ("fountain", ("fountain",)),
+    ("exercise machine", ("treadmill",)),
+    ("fire extinguisher", ("fire extinguisher",)),
+    ("water dispenser", ("water cooler",)),
 )
 
 CORE_OBJECTS = tuple(prompt for _, labels in CORE_LANDMARK_FAMILIES for prompt in labels)
+
+# Review priority is distinct from prompt membership and semantic identity.
+# Only explicit, substantial subtypes inherit it; broad retrieval relations
+# (e.g. exercise machine -> treadmill, rug -> mat) are not identity.
+CORE_REVIEW_SUBTYPES = frozenset({
+    "painting", "side table", "dresser", "potted plant", "nightstand",
+    "recliner", "rocking chair", "vanity", "wardrobe", "office chair",
+    "table lamp", "wall lamp", "bunk bed", "wall clock",
+})
+
+
+def is_core_review_category(category):
+    """Prioritize explicit core labels and selected independent fine labels."""
+    if not category:
+        return False
+    # Local import avoids a vocabulary/tiers import cycle at module startup.
+    from .object_vocabulary import known_object_category
+    name = known_object_category(category, strip_modifiers=False)
+    return name in CORE_OBJECTS or name in CORE_REVIEW_SUBTYPES
+
 
 # Definite false categories in the 7dd6c66/a5e1d01 manual SAM audits, plus
 # mirror (same physical fixture fragmented across observations). These are
@@ -115,6 +145,6 @@ def core_risk_needs_visual_review(obj, *, sam31=False):
     """Fail closed for risky SAM landmarks, including maps without a review run."""
     return ((sam31 or str(obj.get("source","")).startswith("sam31"))
             and (obj.get("category") in SAM_CORE_RISK_OBJECTS or
-                 (obj.get("category") in CORE_OBJECTS and
+                 (is_core_review_category(obj.get("category")) and
                   (obj.get("vlm_annotation") or {}).get("requires_external_review", False)))
             and not gpt_visual_confirmation(obj) and not local_visual_confirmation(obj))

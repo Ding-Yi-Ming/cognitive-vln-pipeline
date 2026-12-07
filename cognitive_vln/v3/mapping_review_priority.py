@@ -42,8 +42,8 @@ def trusted_core_spatial(row):
     A pending instance/label decision is not evidence that the measured object
     is low-value. Weak single-view proposals still use the ordinary budget.
     """
-    from ..v2.landmark_tiers import CORE_OBJECTS
-    return (row.get("category") in CORE_OBJECTS and row.get("position") is not None
+    from ..v2.landmark_tiers import is_core_review_category
+    return (is_core_review_category(row.get("category")) and row.get("position") is not None
             and row.get("status") != "rejected"
             and (row.get("status") in {"confirmed", "corrected", "gpt_observed"}
                  or (row.get("detector_evidence") or {}).get("tier") == "reliable"))

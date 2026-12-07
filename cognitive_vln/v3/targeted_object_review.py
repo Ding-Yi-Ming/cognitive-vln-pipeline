@@ -9,7 +9,7 @@ from ..pipeline.object_fusion import severe_conflicts
 
 from ..io import relpath, write_json
 from ..pipeline.teacher import TeacherError
-from ..v2.landmark_tiers import (CORE_OBJECTS, SAM_CORE_RISK_OBJECTS,
+from ..v2.landmark_tiers import (is_core_review_category, SAM_CORE_RISK_OBJECTS,
                                  core_risk_needs_visual_review, gpt_visual_confirmation)
 from .region_boundary_review import run_region_boundary_review
 from .object_regions import region_fallback_choices, record_region_fallback, FALLBACK_PROTOCOL
@@ -153,7 +153,7 @@ def review_candidates(entities, backend, cfg, *, deferred=None):
             continue
         category = row["category"]
         evidence = row.get("detector_evidence") or {}
-        core = category in CORE_OBJECTS
+        core = is_core_review_category(category)
         risky = category in risk
         confidence = row.get("confidence")
         plausible = isinstance(confidence, (int, float)) and confidence >= cfg["min_candidate_confidence"]

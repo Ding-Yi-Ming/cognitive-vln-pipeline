@@ -5,11 +5,11 @@
 普通物品层不接纳 floor、wall、ceiling、door、stairs 等结构或区域标签。
 独立地垫 mat、runner carpet 是物品，单独的水域/玻璃危险检测仍服务于安全层。
 
-## 1. 词表调整（历史 212 → 187 → 247，当前 233）
+## 1. 词表调整（历史 212 → 187 → 247，当前 240）
 
-233 个默认检测类别全部在 RAM、LVIS 或 COCO 中核对通过；
+240 个默认检测类别全部在 RAM、LVIS 或 COCO 中核对通过；
 不接受 Matterport3D-only 或自定义检测词。保留 218 个原官方词，补充 15 个官方原名。
-旧 1,608 个语言词形完整保留，当前 1,639 个，其中 1,576 个旧词形有精确或家族检测候选。
+旧 1,608 个语言词形完整保留，当前 1,662 个，其中 1,576 个旧词形有精确或家族检测候选。
 无合适官方词的目标只保留语言词形；家族候选不是已识别的具体类型。
 不把 stool 改名为 chair，也不把 chair 当成已验证的 stool。
 详见 [跨数据集词表](object_vocabulary.md)。该改动需通过同图同模型的人工标注对照验证；
@@ -69,7 +69,7 @@ python scripts/audit_object_vocabulary.py
 ```bash
 .sim/bin/python -m cognitive_vln.cli replay-objects \\
   --map /path/to/baseline/map.json --capture /path/to/capture \\
-  --config configs/main.json --vocabulary-tier full --skip-targeted-object-review --output artifacts/official233_fusion
+  --config configs/main.json --vocabulary-tier full --skip-targeted-object-review --output artifacts/official240_fusion
 ```
 
 历史 YOLO 分辨率消融显式传 `--detector-backend yoloe` 且不传 `--current-vocabulary`，保留归档词表及对应融合版本。

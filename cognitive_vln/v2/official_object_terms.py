@@ -89,6 +89,15 @@ ADDITIONAL_OFFICIAL_OBJECTS = (
     "foosball",
     "wine rack",
     "spice rack",
+    # Independent, previously uncovered navigation objects. Same checked
+    # RAM/LVIS source snapshots as the original 233 labels.
+    "locker",
+    "christmas tree",
+    "urn",
+    "tapestry",
+    "hammock",
+    "easel",
+    "unicycle",
 )
 
 # Language equivalents only; these are not extra detector prompts.
@@ -117,6 +126,13 @@ OFFICIAL_FAMILY_HINTS = {
 
 # Exact memberships of selected official object prompts in the checked snapshots.
 OFFICIAL_LABEL_SOURCES = {
+    'locker': ('RAM', 'LVIS'),
+    'christmas tree': ('RAM', 'LVIS'),
+    'urn': ('RAM', 'LVIS'),
+    'tapestry': ('RAM', 'LVIS'),
+    'hammock': ('RAM', 'LVIS'),
+    'easel': ('RAM', 'LVIS'),
+    'unicycle': ('LVIS',),
     'bed': ('RAM', 'LVIS', 'COCO'),
     'table': ('RAM', 'LVIS'),
     'cabinet': ('RAM', 'LVIS'),
@@ -358,6 +374,8 @@ FINE_SYNONYMS = {
     "night stand": "nightstand", "bedside table": "nightstand",
     "end table": "side table", "armoire": "wardrobe", "chest of drawers": "dresser",
     "bookcase": "bookshelf", "bathroom vanity": "vanity", "vanity counter": "vanity",
+    "hutch": "cabinet", "china hutch": "cabinet", "plaque": "sign",
+    "storage locker": "locker",
     "photo frame": "picture frame", "door mat": "doormat", "bathroom mat": "bath mat",
     "coat rack": "coatrack", "mail box": "mailbox", "reclining chair": "recliner",
 }

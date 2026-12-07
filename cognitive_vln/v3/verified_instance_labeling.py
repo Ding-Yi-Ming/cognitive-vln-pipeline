@@ -12,7 +12,7 @@ from time import perf_counter
 
 from ..io import digest, file_digest, read_json, write_json
 from ..performance import record_details
-from ..v2.landmark_tiers import CORE_OBJECTS
+from ..v2.landmark_tiers import is_core_review_category
 from ..v2.object_vocabulary import object_category, normalize_label
 from .instance_labeler import (ANNOTATION_PROTOCOL, PROTOCOL, STRUCTURAL_CATEGORIES,
                                annotation_settings_sha256, load_frozen, settings)
@@ -228,7 +228,7 @@ def resolve(primary, review, arbitration, sam, *, arbitration_required, require_
                 "supporting_passes":agreeing, "arbitrated":arbitration_required,
                 "verification_strength":"multiple_referenced_views" if len(refs) >= 2 else "single_referenced_view",
                 # A local VLM consensus is NOT independent expert/GT verification.
-                "requires_external_review":bool(require_gpt_core_review and category in CORE_OBJECTS)}
+                "requires_external_review":bool(require_gpt_core_review and is_core_review_category(category))}
     return {"status":"uncertain","category":None,"object_type":"unclear",
             "evidence_refs":list(dict.fromkeys(ref for v in valid.values() for ref in v["evidence_refs"])),
             "candidate_categories":sorted(categories),"supporting_passes":[],

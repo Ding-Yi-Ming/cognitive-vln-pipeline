@@ -16,7 +16,7 @@ from ..io import digest, file_digest, read_json, write_json
 from ..performance import record_details
 from ..worker import ModelWorker
 from ..v2.object_vocabulary import object_category_relation
-from ..v2.landmark_tiers import CORE_OBJECTS
+from ..v2.landmark_tiers import CORE_OBJECTS, is_core_review_category
 from ..pipeline.teacher import TeacherError
 from .semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
 from .verified_instance_labeling import _category, validate_verdict, sam_evidence
@@ -790,7 +790,7 @@ def gpt_review_reasons(row, verdict, cfg):
         if (shown["proposed_category"]!=proposal["proposed_category"] or
                 proposal["hint_agreement"]<1 or shown["hint_agreement"]<1):
             if not strong: reasons.append("discovery_label_conflict")
-        if cfg["require_gpt_core_review"] and proposal["proposed_category"] in CORE_OBJECTS and not strong:
+        if cfg["require_gpt_core_review"] and is_core_review_category(proposal["proposed_category"]) and not strong:
             reasons.append("weak_core_evidence")
     if any(o["values"].get("possible_reflection") or o["values"].get("possible_reflection_hint")
            for o in row.get("attributes",[])):
@@ -1331,3 +1331,4 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     record_details("landmark_audit",{k:audit[k] for k in ("counts","gpt_status","calls","cache_hits","input_tokens","output_tokens","preprocess_seconds","generation_seconds",
                      "grammar_prepare_seconds","structured_decoding_calls","validation_token_cap","seconds")})
     return audit
+

@@ -91,7 +91,7 @@ class SharedLandmarkApproaches(unittest.TestCase):
         self.assertLessEqual(set(DETAIL_CARRIERS) | CARRIER_CATEGORIES, set(BASE_OBJECTS))
         self.assertEqual(set(DETAIL_CARRIERS) & set(CORE_OBJECTS),
                          {"picture", "plant", "television", "lamp", "sculpture",
-                          "vase", "flower", "sink", "stove"})
+                          "vase", "flower", "sink", "stove", "clock"})
         self.assertTrue(all(child not in carriers for child, carriers in DETAIL_CARRIERS.items()))
         self.assertTrue(all(known_object_category(c, strip_modifiers=False) == c
                             for c in set(DETAIL_CARRIERS) | CARRIER_CATEGORIES))

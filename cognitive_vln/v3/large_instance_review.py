@@ -15,7 +15,7 @@ from ..pipeline.object_fusion import LARGE_OBJECTS, evidence_policy, summarize_o
 from ..pipeline.surface_voxels import profile, overlap
 from ..pipeline.spatial_dedup import _distinct, _observations
 from ..pipeline.teacher import TeacherError
-from ..v2.landmark_tiers import CORE_OBJECTS
+from ..v2.landmark_tiers import is_core_review_category
 from ..v2.teacher_mapping import MappingTeacher
 from .review_cache import review_settings
 from .mapping_review_priority import trusted_core_spatial, SpatialReviewQueue
@@ -182,7 +182,7 @@ def candidate_groups(data, *, pair_gate=None):
         groups.append({"members":members,"edges":links,"floors":{k:regions.get(es[k].get("region"),{}).get("floor") for k in members}})
     def priority(g):
         cats={es[k]["category"] for k in g["members"]}
-        return (0 if cats & {"sofa","bed","lamp","mirror"} else 1 if cats & set(CORE_OBJECTS) else 2,
+        return (0 if cats & {"sofa","bed","lamp","mirror"} else 1 if any(is_core_review_category(c) for c in cats) else 2,
                 -sum(es[k].get("detector_evidence",{}).get("tier")=="reliable" for k in g["members"]),
                 -len(g["members"]),g["members"][0])
     groups.sort(key=priority)
