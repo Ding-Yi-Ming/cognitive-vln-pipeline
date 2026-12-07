@@ -43,7 +43,16 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    or descriptions. Open categories are normalized and deduplicated with the
    existing object vocabulary. The default discovery budget is 128 tokens,
    with one bounded retry for malformed output (up to 256 tokens on truncation). Cache by model identity,
-   image content and prompt.
+   image content and prompt. The discovery prompt performs conservative visual
+   admission **per recognizable object**, not whole-photo quality scoring.
+   Bare walls and texture-only furniture close-ups do not justify a guessed
+   category; partial contours, occlusion, distant clear objects, and small
+   wall fixtures are retained. A poor region cannot veto unrelated recognizable
+   items in the same image. No extra inference, confidence cutoff, fixed
+   size/distance cutoff or new output fields. A valid empty list skips semantic
+   segmentation only, never deletes acquired RGB-D or navigation geometry;
+   failed inventories remain separate in the audit. See the 16-view visual
+   admission regression in [object_e2e_experiment.md](object_e2e_experiment.md).
 3. Release Qwen. SAM 3.1 runs text segmentation **only for the categories
    Qwen discovered in that view**. An empty inventory skips SAM. A failed
    discovery is logged, not replaced with fixed-category or automatic proposals.

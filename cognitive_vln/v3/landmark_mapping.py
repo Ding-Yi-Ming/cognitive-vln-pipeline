@@ -23,7 +23,7 @@ from .verified_instance_labeling import _category, validate_verdict, sam_evidenc
 from .instance_labeler import settings, load_frozen, annotation_settings_sha256, PROTOCOL
 
 LANDMARK_PROTOCOL = "vlm_discovery_metric_landmarks_v1"
-DISCOVERY_PROTOCOL = "vlm_category_inventory_v2"
+DISCOVERY_PROTOCOL = "vlm_category_inventory_v3_visual_admission"
 DISCOVERY_HARD_TOKEN_CAP = 256
 
 # Shared visual admission rules, not a closed vocabulary. Keep the examples
@@ -45,6 +45,15 @@ DISCOVERY_PROMPT = """List all recognizable physical object types visible in thi
 including small and partially visible objects. Use an open vocabulary and
 list each distinct type only once.
 """ + PHYSICAL_OBJECT_RULES + """
+Judge each visible item by its own evidence, never reject an entire photo
+because it is close, distant, occluded or mostly background. Ignore bare
+surfaces and texture-only regions that do not identify an object (including
+padded walls and close-up upholstery). Keep partial objects with recognizable
+shape or distinctive structure, e.g. a sofa's seat/back/arm contour. Check edges,
+corners and small wall fixtures: a recognizable switch, outlet or TV on an
+otherwise empty wall still counts. If the physical item is identifiable but
+the exact subtype is uncertain, keep its broader category. Omit only items
+without enough visible evidence; do not impose minimum size or distance.
 Return only a compact JSON array of short English category names, e.g.
 ["bed","chair","television"]. Start with [ and end with ]. No Markdown fences.
 No boxes, coordinates, counts, instance IDs,

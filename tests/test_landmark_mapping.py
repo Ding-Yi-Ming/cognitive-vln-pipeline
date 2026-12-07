@@ -107,7 +107,41 @@ class LandmarkMappingTests(unittest.TestCase):
         with patch("cognitive_vln.v3.landmark_mapping.DISCOVERY_PROMPT", "old prompt"):
             self.assertNotEqual(current, annotation_settings_sha256(cfg))
             self.assertEqual(baseline, annotation_settings_sha256({}))
-        self.assertEqual(DISCOVERY_PROTOCOL, "vlm_category_inventory_v2")
+        self.assertEqual(DISCOVERY_PROTOCOL, "vlm_category_inventory_v3_visual_admission")
+        self.assertIn("never reject an entire photo", DISCOVERY_PROMPT)
+        self.assertIn("Keep partial objects with recognizable", DISCOVERY_PROMPT)
+        self.assertIn("otherwise empty wall still counts", DISCOVERY_PROMPT)
+        self.assertIn("do not impose minimum size or distance", DISCOVERY_PROMPT)
+
+    def test_visual_admission_keeps_all_rgb_paths_and_nonempty_inventories(self):
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp); out=root/"run"; out.mkdir()
+            inventories={"blank":[], "switch":["light switch"], "partial":["sofa"],
+                         "mixed":["television","pillow"]}
+            images={}
+            for i,ref in enumerate(inventories):
+                images[ref]=root/f"{ref}.jpg"
+                Image.new("RGB",(8,8),(i*60,0,0)).save(images[ref])
+            class Images:
+                def path(self,frame,*args): return images[frame["id"]]
+                def __exit__(self,*args): pass
+            class Worker(Local):
+                def call(self,request):
+                    return {"text":json.dumps(inventories[Path(request["images"][0]).stem])}
+            frames={ref:{"id":ref,"views":{"front":{"camera":{
+                "position":[i,0,0],"rotation_xyzw":[0,0,0,1]}}}}
+                for i,ref in enumerate(inventories)}
+            cfg={"mapping":{"sam31_mode":"hybrid"},"instance_labeling":{"strategy":"landmark"}}
+            paths,found=prepare_discovery(cfg,frames,Images(),root,out,dense=True,
+                depth_loader=None,worker_factory=Worker)
+            self.assertEqual(set(paths),{f"{ref}:front" for ref in inventories})
+            self.assertEqual(found,{f"{ref}:front":cats for ref,cats in inventories.items()})
+            for ref,cats in found.items():
+                self.assertEqual(set(prompts_for_view(["bed","sofa"],cats)),set(cats))
+            audit=json.loads((out/"vlm_discovery.json").read_text())
+            self.assertEqual(audit["empty_inventory_views"],1)
+            self.assertEqual(audit["failed_views"],0)
+            self.assertEqual(audit["valid_views"],4)
 
     def test_discovery_category_only_and_unmatched(self):
         categories = parse_discovery('["chair","chair","table","tv","television","wall"]')

@@ -145,3 +145,45 @@ GPT 初次实例复核不再接收 Qwen 类别提议、布尔判断、可疑视�
 `shared/mask-overlays/`。若需 mask pair precision/recall，使用新运行生成的 mask IDs
 人工标注 `truth-template.json` 并执行 `object_experiment_eval`；不能把历史 mask ID
 直接当新运行真值。
+
+
+## 16 张照片：保守的 Qwen 视觉准入回归（先测发现阶段）
+
+使用原始 capture 的 16 张真实照片：3 张确实只有结构背景、4 张有
+电视/开关的墙面、3 张近距离易误报、5 张轮廓清楚的局部沙发、1 张远处沙发。
+`17DRP5sb8fy_discovery_quality_16views_reference.json` 单独存放人工视觉核查、
+历史 27B 输出和归档照片指纹；它不是模型输入，也不是物品全量真值。
+不要修改原来的 48 张完整流程测试集。
+
+旧 27B 输出（v2）在本难例集上保留 8/15 个指定正确类别观察，
+出现 5/5 个指定错误类别，正确跳过 3/3 个纯背景视角；
+这些是有意选择的类别检查项，并非整图召回率或精确率。
+新 prompt (v3) 逐物判断，只有确实不可辨认的表面不产生类别提示；
+墙上的小物品、有遮挡但可辨认的物体、清楚的局部轮廓均保留。
+输出仍为类别 JSON 数组，不增加模型调用。
+
+先在 A100 上运行真实发现阶段，不需要启动 SAM 或 GPT：
+
+```bash
+.model/bin/python -m cognitive_vln.qwen_acceleration
+CAP=artifacts/scene1-continuation-20261205/capture
+MAP=artifacts/scene1-latest-3f1d59e/map/map.json
+REFS=configs/experiments/17DRP5sb8fy_discovery_quality_16views.json
+OUT=artifacts/discovery-quality-16-qwen27b-v3
+CUDA_VISIBLE_DEVICES=0 .sim/bin/python -u -m cognitive_vln.v3.object_experiment \
+  --capture "$CAP" --map "$MAP" --refs "$REFS" --output "$OUT" --discovery-only
+.sim/bin/python -m cognitive_vln.v3.discovery_quality_eval \
+  --reference configs/experiments/17DRP5sb8fy_discovery_quality_16views_reference.json \
+  --audit "$OUT/shared/vlm_discovery.json"
+```
+
+同一 capture 已落盘的原始 detector RGB 可通过 `--frozen-rgb "$RGB"` 复用，
+不要使用审核裁剪图或缩小输入。必须使用新输出目录，不要加 `--reuse-inference`，
+否则无法检验新的发现提示词。9B 对照另用新输出目录并指定 `--model Qwen3.5-9B`。
+
+验收首先要求 `invalid_views=0`、`historical_required_lost=0`、
+`empty_correct=3`，再检查 `required_retained`（越接近 15 越好）和
+`forbidden_absent_valid`（越接近 5 越好）。解析失败不算空图过滤成功。
+16 张只用于快速发现回归；之后用原有 48 张完整流程测试验证独立实物
+召回率、正确位置、重复/误融合和实际 SAM 耗时，不能仅依据空列表数量宣称提速。
+生产地图仍保留完整 RGB-D、几何、可见性和接近位置。

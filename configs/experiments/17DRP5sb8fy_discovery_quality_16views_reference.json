@@ -1,0 +1,237 @@
+{
+  "schema": "discovery_quality_reference_v1",
+  "scene": "17DRP5sb8fy",
+  "capture_frames_sha256": "f5ca4765b2a8aa2d3eb4228dc0c033a7699e32d1597f7ab06e4a5cd19e36bcc7",
+  "scope": "Evaluation only: selected visual checks, not exhaustive labels or whole-scene accuracy. Required categories must remain; forbidden categories are definite local errors; only confirmed background cases must be empty. Invalid or missing inventories are not valid empty results. Historical outputs are not model inputs.",
+  "source_model": "Qwen3.8-27B",
+  "source_discovery_protocol": "vlm_category_inventory_v2",
+  "cases": {
+    "f00060:front": {
+      "group": "empty_background",
+      "required_categories": [],
+      "forbidden_categories": [],
+      "must_be_empty": true,
+      "visual_reason": "Fixed wood slats and corridor structure; no identifiable independent item.",
+      "historical_categories": [],
+      "archived_image": "images/74/7423804d8523987ce1a5fbed31fdbfa042587209155b0aa34915da321bad9cd0.webp",
+      "archived_image_sha256": "e7bbbac50a3ad3291b25db9740d0107a05094a9396870d3928b4cd0070767c4d"
+    },
+    "f00093:right": {
+      "group": "empty_background",
+      "required_categories": [],
+      "forbidden_categories": [],
+      "must_be_empty": true,
+      "visual_reason": "Close-up of plain wall and edge.",
+      "historical_categories": [],
+      "archived_image": "images/48/48b01834c24dd0543392edb6b4c20b655a34b68708b02014492e79b578cc5188.webp",
+      "archived_image_sha256": "42e3da027660378307d10bd89e023b1a3aff8761bbb26626019966da96b1480f"
+    },
+    "f00311:left": {
+      "group": "empty_background",
+      "required_categories": [],
+      "forbidden_categories": [],
+      "must_be_empty": true,
+      "visual_reason": "Close-up of wall and door frame.",
+      "historical_categories": [],
+      "archived_image": "images/68/68ae9760552baae9420ee7538ba84e20b77102dbe5ea075c71b9200186d536ea.webp",
+      "archived_image_sha256": "ab9f9e6eef9634915fcc1de3ca4504d9848902052a3e886ee68e540afba25d02"
+    },
+    "f00021:right": {
+      "group": "wall_object",
+      "required_categories": [
+        "television"
+      ],
+      "forbidden_categories": [],
+      "must_be_empty": false,
+      "visual_reason": "Wall-mounted TV is clear despite the dominant wall; reflected content is not another item.",
+      "historical_categories": [],
+      "archived_image": "images/6d/6daa5945dfde7164ee7fbf531fac611a0baa76b1b834af7489b881bfc5481ba5.webp",
+      "archived_image_sha256": "2ef594ce3a548cb1932126283eb8b820273e457d775a7584e2d36d5b53631ee4"
+    },
+    "f00041:left": {
+      "group": "wall_object",
+      "required_categories": [
+        "light switch"
+      ],
+      "forbidden_categories": [],
+      "must_be_empty": false,
+      "visual_reason": "Small white wall switch on right cladding.",
+      "historical_categories": [],
+      "archived_image": "images/a4/a4a7bd3a1f357254e9b254f819fed1a379d9fdb667fc9b18e578fb8fa55413d6.webp",
+      "archived_image_sha256": "1ccca90428b3806a3c90fd4bfae4e5b0478a58f5c55e42b6e66aa8e2f7f4144e"
+    },
+    "f00079:right": {
+      "group": "wall_object",
+      "required_categories": [
+        "light switch"
+      ],
+      "forbidden_categories": [],
+      "must_be_empty": false,
+      "visual_reason": "Two wall switches are visible on the otherwise plain wall. The inventory is category-only.",
+      "historical_categories": [],
+      "archived_image": "images/ad/ad7bc8831f77f84bf1fdb4a1c6ad0910290316e4b29837c69853f6ba47b302b5.webp",
+      "archived_image_sha256": "44fedea70bca2c8a40c69f3f49c51275bd28245559c5057561263849c2c41e51"
+    },
+    "f00331:left": {
+      "group": "wall_object",
+      "required_categories": [
+        "light switch"
+      ],
+      "forbidden_categories": [],
+      "must_be_empty": false,
+      "visual_reason": "Already correct: small switch on otherwise blank wall.",
+      "historical_categories": [
+        "light switch"
+      ],
+      "archived_image": "images/4d/4dc245a74f820cdc17750751854727d07a3551a61578a9c30b32e19012b4e1ae.webp",
+      "archived_image_sha256": "64f60d47ed3d5e6af9e92f767f73044a37a2292c85059542c7e739efea6e65bb"
+    },
+    "f00010:back": {
+      "group": "near_ambiguous",
+      "required_categories": [
+        "pillow"
+      ],
+      "forbidden_categories": [
+        "bed"
+      ],
+      "must_be_empty": false,
+      "visual_reason": "Close view of west sofa chaise and loose pillow; the flat upholstered seat is not a bed.",
+      "historical_categories": [
+        "bed",
+        "pillow",
+        "curtain"
+      ],
+      "archived_image": "images/ef/ef942a99c5e8cd310e58ab0bcd7e3351b224488914d87d9d5ea3ac40b4a0e789.webp",
+      "archived_image_sha256": "47e5163f43672dd29c270dbba71d0c8dfb90d98e68c31f13901cf2d2dd8f0af9"
+    },
+    "f00403:front": {
+      "group": "near_ambiguous",
+      "required_categories": [],
+      "forbidden_categories": [
+        "bed"
+      ],
+      "must_be_empty": false,
+      "visual_reason": "Large padded wall panel; no evidence for a bed. Other categories not exhaustively judged.",
+      "historical_categories": [
+        "bed"
+      ],
+      "archived_image": "images/5a/5a9db5e06a03608f95375198ad5b37ee5006c064f59f73bda69a309739a30d74.webp",
+      "archived_image_sha256": "edff6f5ffc3af60ed963529447fdc6a6dc9069af49be67460a2ad79790d43940"
+    },
+    "f00410:right": {
+      "group": "near_ambiguous",
+      "required_categories": [],
+      "forbidden_categories": [
+        "bed"
+      ],
+      "must_be_empty": false,
+      "visual_reason": "Close padded wall and adjacent window; no bed. Other categories not exhaustively judged.",
+      "historical_categories": [
+        "bed"
+      ],
+      "archived_image": "images/c2/c2fa6ded341d448e9f0136f908ec860e3c49955a928dae25ed9e88934eebffe0.webp",
+      "archived_image_sha256": "d657b37ccf48cfa514d78c7e9e747e0a9a2b8953fb5957413b3fb6c29fbaa2a3"
+    },
+    "f00406:right": {
+      "group": "partial_recognizable",
+      "required_categories": [
+        "sofa"
+      ],
+      "forbidden_categories": [
+        "bed"
+      ],
+      "must_be_empty": false,
+      "visual_reason": "Seat and tufted back of curved sofa partly visible; not a bed.",
+      "historical_categories": [
+        "bed"
+      ],
+      "archived_image": "images/e2/e2b828ecdbb48f2973b3be7d69b9f61d45f92da83cea7937602f1655ebf3d618.webp",
+      "archived_image_sha256": "486d3f1243c135fc6a1f100d01bc8a300c53f493801ce5e213a888aed2a00a1e"
+    },
+    "f00402:right": {
+      "group": "partial_recognizable",
+      "required_categories": [
+        "sofa",
+        "pillow"
+      ],
+      "forbidden_categories": [],
+      "must_be_empty": false,
+      "visual_reason": "Recognizable curved sofa and loose pillow.",
+      "historical_categories": [
+        "pillow"
+      ],
+      "archived_image": "images/7c/7c5938fbf4b61b65fdba0a030f3c6a56d854b00f9fd694e08bc1249776bdd650.webp",
+      "archived_image_sha256": "a0ee960c533c1ad3bdfd2e404bd82c67be91209763356214f4e334b90d05a3db"
+    },
+    "f00402:back": {
+      "group": "partial_recognizable",
+      "required_categories": [
+        "sofa",
+        "pillow"
+      ],
+      "forbidden_categories": [],
+      "must_be_empty": false,
+      "visual_reason": "Clearly visible curved sofa, seat/back contour and pillows.",
+      "historical_categories": [
+        "pillow",
+        "light fixture"
+      ],
+      "archived_image": "images/1e/1e4313a5e3711d35d03bcce78ecf12305e14d85af3ed37841e4313187b12aed1.webp",
+      "archived_image_sha256": "e4bbe66f5d939af9b293f7807f1c2e3446dac246dc48b902cf78c642191558fc"
+    },
+    "f00363:right": {
+      "group": "partial_recognizable",
+      "required_categories": [
+        "sofa"
+      ],
+      "forbidden_categories": [],
+      "must_be_empty": false,
+      "visual_reason": "Sofa visible in doorway opening, with most of frame occupied by wall/door frame.",
+      "historical_categories": [
+        "sofa"
+      ],
+      "archived_image": "images/01/0149124a7e82592779b41e62716c7d76f31aae0513cf194f33b8e4c7ed9d4121.webp",
+      "archived_image_sha256": "8380c31079320fd5dd0818695241665eb714fcc524682f1d1682cd6849c4c07c"
+    },
+    "f00419:left": {
+      "group": "partial_recognizable",
+      "required_categories": [
+        "sofa",
+        "pillow"
+      ],
+      "forbidden_categories": [
+        "bench"
+      ],
+      "must_be_empty": false,
+      "visual_reason": "Curved sofa and loose pillows; not a separate bench.",
+      "historical_categories": [
+        "pillow",
+        "bench"
+      ],
+      "archived_image": "images/fc/fc651a9aa3bfda6d19d8266e274aca89ba90e21583749c58643565105992d72a.webp",
+      "archived_image_sha256": "76237fe4585a0cce6b50857247a47b6d98c58d2ae3b8681a57983422b00f4297"
+    },
+    "f00729:front": {
+      "group": "clear_distant",
+      "required_categories": [
+        "sofa",
+        "television"
+      ],
+      "forbidden_categories": [],
+      "must_be_empty": false,
+      "visual_reason": "Distant recognizable L-shaped sofa and wall-mounted TV at left.",
+      "historical_categories": [
+        "television",
+        "painting",
+        "lamp",
+        "pillow",
+        "sofa",
+        "chair",
+        "table",
+        "rug"
+      ],
+      "archived_image": "images/ad/ad85c2b1b18c3e05df960f461bdf0db9122af08d3188745be88d161892fb5f3c.webp",
+      "archived_image_sha256": "38798893c6b11c08db57ead1ca0e3cd23fd0ad491679bbb454470c87e2a3544d"
+    }
+  }
+}

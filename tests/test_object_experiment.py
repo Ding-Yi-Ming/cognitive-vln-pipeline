@@ -56,6 +56,48 @@ class ExperimentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"different source capture"):
             exp.read_refs(path,capture_frames_sha256="other")
 
+    def test_visual_admission_manifest_and_evaluation(self):
+        from cognitive_vln.v3.discovery_quality_eval import evaluate
+        root=Path(__file__).resolve().parents[1]/"configs"/"experiments"
+        name="17DRP5sb8fy_discovery_quality_16views"
+        manifest=read_json(root/(name+".json"))
+        truth=read_json(root/(name+"_reference.json"))
+        self.assertEqual(len(manifest["refs"]),16)
+        self.assertEqual(set(manifest["refs"]),set(truth["cases"]))
+        self.assertEqual(manifest["capture_frames_sha256"],truth["capture_frames_sha256"])
+        self.assertNotIn("cases",manifest)
+        self.assertEqual(sum(c["must_be_empty"] for c in truth["cases"].values()),3)
+        recorded={r:c["historical_categories"] for r,c in truth["cases"].items()}
+        baseline=evaluate({"categories":recorded},truth)["counts"]
+        self.assertGreater(baseline["forbidden_found"],0)
+        self.assertLess(baseline["required_retained"],baseline["required"])
+        ideal={r:c["required_categories"] for r,c in truth["cases"].items()}
+        self.assertEqual(evaluate({"categories":ideal},truth)["counts"]["cases_passed"],16)
+        del ideal["f00060:front"]
+        counts=evaluate({"categories":ideal},truth)["counts"]
+        self.assertEqual(counts["invalid_views"],1)
+        self.assertEqual(counts["empty_correct"],2)
+        self.assertEqual(counts["cases_passed"],15)
+
+    def test_discovery_only_returns_before_sam(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output=Path(tmp)
+            audit={"categories":{"a:front":[]}}
+            def prepare_discovery(*args,**kwargs):
+                write_json(output/"shared/vlm_discovery.json",audit)
+                return {"a:front":"/same-image.jpg"},audit["categories"]
+            class Images:
+                def __init__(self,*args): pass
+                def __enter__(self): return self
+                def __exit__(self,*args): pass
+            with patch.object(exp,"DetectorImages",Images), \
+                 patch.object(exp,"prepare_discovery",side_effect=prepare_discovery), \
+                 patch.object(exp,"open_detector",side_effect=AssertionError("unexpected SAM")):
+                got=exp.run_inference(output,output,{"refs":["a:front"]},{},{},{"mapping":{}},
+                                      discovery_only=True)
+            self.assertEqual(got,audit)
+            self.assertFalse((output/"shared/inference.json").exists())
+
     def test_current_manifest_includes_all_prior_and_added_views(self):
         root=Path(__file__).resolve().parents[1]/"configs"/"experiments"
         base="17DRP5sb8fy_objects_"

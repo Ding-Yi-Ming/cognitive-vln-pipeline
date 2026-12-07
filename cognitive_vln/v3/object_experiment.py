@@ -286,10 +286,12 @@ def reuse_recorded_inference(origin, identity, conf):
     return data
 
 
-def run_inference(output,capture,identity,frames,cc,conf, reuse=None):
+def run_inference(output,capture,identity,frames,cc,conf, reuse=None, *, discovery_only=False):
     shared=output/"shared"
     shared.mkdir(exist_ok=True)
     final=shared/"inference.json"
+    if discovery_only and (reuse or final.exists()):
+        raise ValueError("discovery-only needs its own output without completed SAM inference or reuse")
     if final.exists():
         data=read_json(final)
         if data["identity_sha256"]!=digest(identity):
@@ -318,6 +320,8 @@ def run_inference(output,capture,identity,frames,cc,conf, reuse=None):
         paths,inventory=prepare_discovery(conf,frames,imgs,capture,shared,dense=True,depth_loader=load_depth)
         if set(paths)!=set(identity["refs"]):
             raise ValueError("discovery unexpectedly changed the frozen view subset")
+        if discovery_only:
+            return read_json(shared/"vlm_discovery.json")
         rows,stats={},Counter()
         base=prompt_vocabulary(conf["mapping"],[],{})
         # A failed inventory is not an empty valid view. Report it separately;
@@ -409,6 +413,9 @@ def public_objects(rows, verdicts, *, only_verified):
 
 
 def run(args):
+    discovery_only = getattr(args, "discovery_only", False)
+    if discovery_only and (args.reuse_inference or args.truth):
+        raise ValueError("discovery-only requires fresh discovery, without --reuse-inference or instance --truth")
     capture,output=Path(args.capture).resolve(),Path(args.output).resolve()
     if output==capture or capture in output.parents or (args.map and (output==Path(args.map).resolve().parent or Path(args.map).resolve().parent in output.parents)):
         raise ValueError("output must be separate from immutable capture/map")
@@ -420,7 +427,11 @@ def run(args):
         quality=DepthQuality(min_depth_m=max(.15,cc["sensors"].get("depth_min_m",0.)))
         identity,frames,all_views,cc=prepare(args,output,capture,conf,quality)
         print(f"Frozen subset: {len(identity['refs'])} acquired views",flush=True)
-        shared=run_inference(output,capture,identity,frames,cc,conf,reuse=args.reuse_inference)
+        shared=run_inference(output,capture,identity,frames,cc,conf,reuse=args.reuse_inference,
+                             discovery_only=discovery_only)
+        if discovery_only:
+            print(f"Discovery-only audit: {output/'shared/vlm_discovery.json'}",flush=True)
+            return
         views={ref:(np.asarray(load_depth(relpath(capture,all_views[ref]["depth"]))).squeeze(),
                     all_views[ref]["camera"]) for ref in identity["refs"]}
         summary={"protocol":PROTOCOL,"views":len(views),"shared":{k:shared[k] for k in
@@ -490,6 +501,7 @@ def main(argv=None):
     p.add_argument("--detector-weights");p.add_argument("--detector-python")
     p.add_argument("--model-python");p.add_argument("--model-root")
     p.add_argument("--truth",help="Manual truth JSON, evaluation only; never passed to models")
+    p.add_argument("--discovery-only",action="store_true",help="Run the normal Qwen inventory stage only; no SAM, fusion or review")
     run(p.parse_args(argv))
 
 

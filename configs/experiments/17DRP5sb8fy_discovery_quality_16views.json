@@ -1,0 +1,25 @@
+{
+  "scene": "17DRP5sb8fy",
+  "capture_hint": "artifacts/scene1-continuation-20261205/capture",
+  "map_hint": "artifacts/scene1-latest-3f1d59e/map/map.json",
+  "capture_frames_sha256": "f5ca4765b2a8aa2d3eb4228dc0c033a7699e32d1597f7ab06e4a5cd19e36bcc7",
+  "note": "16 original acquired views for conservative category discovery quality regression. Assessment-only labels live in the separate reference file.",
+  "refs": [
+    "f00060:front",
+    "f00093:right",
+    "f00311:left",
+    "f00021:right",
+    "f00041:left",
+    "f00079:right",
+    "f00331:left",
+    "f00010:back",
+    "f00403:front",
+    "f00410:right",
+    "f00406:right",
+    "f00402:right",
+    "f00402:back",
+    "f00363:right",
+    "f00419:left",
+    "f00729:front"
+  ]
+}
