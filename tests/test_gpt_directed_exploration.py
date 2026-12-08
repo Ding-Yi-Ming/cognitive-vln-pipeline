@@ -15,6 +15,7 @@ from test_waypoint_navigation import Sim, points
 class GPTDirectedExploration(unittest.TestCase):
     def config(self):
         cfg=read_json("configs/main.json")
+        cfg["mapping"]["boundary_detector"]=False
         cfg["mapping"]["gpt_exploration"]["enabled"]=True
         cfg["mapping"]["route_survey"]["enabled"]=False
         cfg["mapping"]["robot_clearance_m"]=.1

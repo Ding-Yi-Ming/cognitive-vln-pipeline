@@ -8,6 +8,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from cognitive_vln.pipeline.object_fusion import landmark_hint_conflict
+from cognitive_vln.pipeline.teacher import TeacherError
 from cognitive_vln.v2.landmark_tiers import CORE_OBJECTS
 from cognitive_vln.v3.evidence_trust import object_trust
 from cognitive_vln.v3.instance_labeler import apply_labels, freeze_instances, load_frozen, annotation_settings_sha256
@@ -677,6 +678,39 @@ class LandmarkMappingTests(unittest.TestCase):
             pending_obj=apply_labels(load_frozen(manifest),skipped)["a"]
             self.assertEqual(object_trust({**pending_obj,"status":"confirmed"},apply_core_policy=False),"possible")
             self.assertEqual(pending_obj["vlm_annotation"]["protocol"],LANDMARK_PROTOCOL)
+
+    def test_gpt_only_routes_every_evidenced_instance_without_opening_qwen(self):
+        def forbidden_worker(*args, **kwargs):
+            self.fail("GPT-only mode opened a local model")
+
+        class CompleteReview(External):
+            def json_request(self, prompt, context, images):
+                result=super().json_request(prompt, context, images)
+                for item in result["objects"].values():
+                    item["remove_refs"]={}
+                return result
+
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            image=root/"rgb.jpg"
+            Image.new("RGB",(100,100),"white").save(image)
+            manifest=freeze_instances({eid:row(eid) for eid in ("a","b")},lambda ref:image,
+                                      root,{},identity={"scene":"test"},metadata={})
+            config={"instance_labeling":{"strategy":"landmark","landmark_reviewer":"gpt"}}
+            audit=annotate_landmarks(manifest,root/"gpt",config,
+                                     worker_factory=forbidden_worker,teacher_factory=CompleteReview)
+            self.assertEqual(audit["gpt_required_ids"],["a","b"])
+            self.assertEqual(audit["gpt_unreviewed_ids"],[])
+            self.assertEqual(audit["local_reviewed_count"],0)
+            self.assertEqual(audit["model"],audit["gpt_model_actual"])
+            self.assertEqual(audit["objects"]["a"]["review_stage"],"gpt")
+            self.assertIn("a",apply_labels(load_frozen(manifest),audit))
+
+            with self.assertRaisesRegex(TeacherError,"GPT review incomplete for 2 evidenced landmarks"):
+                annotate_landmarks(manifest,root/"incomplete",config,
+                                   worker_factory=forbidden_worker,teacher_factory=External)
+            incomplete=json.loads((root/"incomplete"/"annotation_audit.json").read_text())
+            self.assertEqual(incomplete["gpt_unreviewed_ids"],["a","b"])
 
     def test_group_review_cannot_merge_distinct_discovery_ids(self):
         context={"g":{"members":{"a":{"category":"chair","views":["v1"]},

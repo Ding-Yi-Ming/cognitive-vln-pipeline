@@ -97,8 +97,9 @@ def map_scene(argv):
             keyframes = SemanticKeyframes.from_mapping(mapping) if not (args.no_detector or args.sam31_all_views) else None
             sampling_policy=("disabled" if args.no_detector else
                              "dense_pose" if args.sam31_all_views else keyframes.policy)
-            label_cfg = {**cfg, "instance_labeling": {**cfg.get("instance_labeling", {}),
-                         **({"model": args.label_model} if args.label_model else {})}}
+            label_cfg = {**cfg, "instance_labeling": dict(cfg.get("instance_labeling", {}))}
+            if args.label_model:
+                instance_labeler.use_qwen_label_model(label_cfg, args.label_model)
             return (source.get("object_vocabulary_protocol")==OBJECT_PROTOCOL
                     and source.get("object_prompt_policy")==prompt_policy(mapping)
                     and (not independent or (source.get("instance_labeling") or {}).get("settings_sha256")
@@ -160,7 +161,7 @@ def rebuild_map(argv):
         cfg["review"]=current_cfg.get("review",cfg.get("review",{}))
         cfg["instance_labeling"]=current_cfg.get("instance_labeling",{})
         if args.label_model:
-            cfg["instance_labeling"]["model"]=args.label_model
+            instance_labeler.use_qwen_label_model(cfg, args.label_model)
         cfg["mapping"]["detector_weights"]=detector_cfg.get("detector_weights",f"models/{CHECKPOINT}")
         for key in ("detector_python","detector_classes","detector_vocabulary_tier","detector_expand_observed_cues","detector_rgb_resolution","detector_imgsz","object_evidence","semantic_keyframes","sam31_mode"):
             if key in detector_cfg:

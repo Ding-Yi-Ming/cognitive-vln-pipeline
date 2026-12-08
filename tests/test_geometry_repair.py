@@ -126,8 +126,9 @@ class RepairTests(unittest.TestCase):
         self.assertFalse(guard.recovering)
 
     def test_collector_gpt_action_reopens_map_and_persists_audit(self):
+        from contextlib import nullcontext
         from types import SimpleNamespace
-        from unittest.mock import patch
+        from unittest.mock import ANY, patch
         from cognitive_vln.v2 import manual
         from test_waypoint_navigation import Sim,points
         cfg=read_json("configs/main.json")
@@ -161,8 +162,10 @@ class RepairTests(unittest.TestCase):
         tasks=[{"id":"repair","start":[.55,0,2.55],"rotation":[0,0,0,1],"instruction":"Go forward."}]
         with tempfile.TemporaryDirectory() as tmp:
             args=SimpleNamespace(output=tmp,resume=False,revisit=None,teacher="gpt",teacher_max_calls=None,max_decisions=3)
-            with patch.object(manual,"Habitat",return_value=sim), patch.object(manual,"scene",return_value=SimpleNamespace(path="test",identity=lambda:{"scene":"test"})), patch.object(manual,"select",return_value={"mapping":tasks,"evaluation":[]}), patch.object(manual,"MappingTeacher",GPT), patch.object(manual.Recorder,"save",save):
+            detector=SimpleNamespace(meta={"segmentation_mode":"text"},call=lambda request:{"detections":[]})
+            with patch.object(manual,"Habitat",return_value=sim), patch.object(manual,"scene",return_value=SimpleNamespace(path="test",identity=lambda:{"scene":"test"})), patch.object(manual,"select",return_value={"mapping":tasks,"evaluation":[]}), patch.object(manual,"MappingTeacher",GPT), patch.object(manual.Recorder,"save",save), patch.object(manual,"open_detector",return_value=nullcontext(detector)) as open_detector:
                 manual.collect(args,cfg)
+            open_detector.assert_called_once_with(ANY,Path(tmp)/"boundary_detector.log",automatic=False)
             root=Path(tmp)
             trace=manual.read_traces(root/"teacher_trajectories.jsonl")[0]
             audit=trace["decisions"][0]["geometry_repair_audit"]

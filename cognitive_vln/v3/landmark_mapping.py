@@ -986,6 +986,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     output.mkdir(parents=True,exist_ok=True)
     cache=output/"landmark-audit-cache";cache.mkdir(exist_ok=True)
     frozen,cfg=load_frozen(path),settings(config)
+    gpt_only=cfg.get("landmark_reviewer")=="gpt"
     rows=frozen["instances"]
     ids=sorted(rows,key=lambda eid:(tuple(int(x//3) for x in rows[eid]["position"]),eid))
     pending=[eid for eid in ids if frozen["evidence"][eid]["views"]]
@@ -997,17 +998,18 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     started=perf_counter()
     audit={"protocol":PROTOCOL,"annotation_protocol":LANDMARK_PROTOCOL,
            "settings_sha256":annotation_settings_sha256(config),"input_sha256":file_digest(path),
-           "model":cfg["model"],"review_model":cfg["review_model"] or cfg["model"],
-           "local_response":cfg["landmark_local_response"], "validation_protocol":VALIDATION_PROTOCOL,
-           "validation_input_protocol":VALIDATION_INPUT_PROTOCOL,
-           "gpt_routing_protocol":GPT_ROUTING_PROTOCOL,
+           **({"model":cfg["landmark_gpt_model"],"landmark_reviewer":"gpt",
+               "gpt_routing_protocol":"all_evidenced_landmarks_gpt_v1"} if gpt_only else
+              {"model":cfg["model"],"review_model":cfg["review_model"] or cfg["model"],
+               "local_response":cfg["landmark_local_response"],"validation_protocol":VALIDATION_PROTOCOL,
+               "validation_input_protocol":VALIDATION_INPUT_PROTOCOL,"gpt_routing_protocol":GPT_ROUTING_PROTOCOL}),
            "proposed_labels":proposals,
            "gpt_model_requested":cfg["landmark_gpt_model"],"local_verdicts":local,"gpt_verdicts":external,"errors":errors,
            "missing_images":sorted(set(ids)-set(pending))}
     conflicts=find_conflicts(frozen,proposals,validation_pending)
     conflict_review={"protocol":CONFLICT_PROTOCOL,"pairs":{},"verdicts":{},"coverage":{},"errors":{}}
     suppressed={}
-    if validation_pending:
+    if validation_pending and not gpt_only:
         with worker_factory(cfg["model_python"],"instance-label",Path(cfg["model_root"])/audit["review_model"],
                             output/"landmark-review-model.log",timeout=cfg["timeout_s"]) as worker:
             audit["model_meta"]=worker.meta
@@ -1023,7 +1025,8 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     # verdict on another pair, nor can a bad carrier authorize suppression.
     pair_attention=unresolved_category_conflicts(conflict_review,pending,{})
     effective,suppressed=apply_pair_verdicts(local,conflict_review)
-    primary_reasons={eid:gpt_review_reasons(rows[eid],local.get(eid),cfg) for eid in pending}
+    primary_reasons={eid:["gpt_only"] if gpt_only else gpt_review_reasons(rows[eid],local.get(eid),cfg)
+                     for eid in pending}
     # Include programmatic risks before deciding even an otherwise valid
     # duplicate: a later risk must not be lost because its ID was suppressed.
     risk_refs,shape_risks={},{}
@@ -1045,7 +1048,8 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     audit["cross_category_review"]={**conflict_review,"geometric_candidates":conflicts,"suppressed_components":{eid:ref for eid,ref in suppressed.items() if local[eid].get("component_of")},
         "suppressed_duplicates":{eid:ref for eid,ref in suppressed.items() if local[eid].get("duplicate_of")}}
     reasons={eid:[] if eid in suppressed else list(dict.fromkeys(
-        [*primary_reasons[eid],*gpt_review_reasons(rows[eid],local.get(eid),cfg)])) for eid in pending}
+        [*primary_reasons[eid],*([] if gpt_only else gpt_review_reasons(rows[eid],local.get(eid),cfg))]))
+        for eid in pending}
     # Keep geometric conflicts even when the initial Qwen category failed.
     # review_pairs deliberately only sees locally confirmed targets; its
     # filtered result must NOT determine what identity evidence GPT receives.
@@ -1124,6 +1128,9 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
         try:
             teacher=factory("gpt",teacher_cfg,dest)
             audit["gpt_model_actual"]=getattr(teacher,"model",cfg["landmark_gpt_model"])
+            if gpt_only:
+                audit["model"]=audit["gpt_model_actual"]
+                audit["model_meta"]={"model":audit["model"]}
             audit["gpt_status"]="completed"
             for i in range(0,len(queue),cfg["batch_size"]):
                 batch=queue[i:i+cfg["batch_size"]]
@@ -1177,7 +1184,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                                 continue
                             try:
                                 # Never silently clear a flagged observation with an old label-only reply.
-                                if (local.get(eid,{}).get("suspect_refs") or local.get(eid,{}).get("checks",{}).get("mask_correct") is False or "dominant_unsupported_surface" in reasons[eid]) and not valid[eid].get("repair_decision_present"):
+                                if (gpt_only or local.get(eid,{}).get("suspect_refs") or local.get(eid,{}).get("checks",{}).get("mask_correct") is False or "dominant_unsupported_surface" in reasons[eid]) and not valid[eid].get("repair_decision_present"):
                                     raise ValueError("missing explicit GPT observation repair decision")
                                 # A still-mixed verdict is a recovery trigger,
                                 # not a certified geometric correction.
@@ -1417,6 +1424,8 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     audit.setdefault("gpt_calls",0)
     audit.setdefault("gpt_cache_hits",0)
     audit["gpt_reviewed_count"]=len(external)
+    if gpt_only:
+        audit["gpt_unreviewed_ids"]=sorted(set(queue)-set(external))
     audit["local_reviewed_count"]=len(local)
     audit["total_instances"]=len(ids)
     audit["source_instance_count"]=len(ids)-len(audit.get("mixed_recovery_parents",{}))
@@ -1437,5 +1446,8 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                      "grammar_prepare_seconds","structured_decoding_calls","validation_token_cap","seconds",
                      "validation_requests_planned","validation_images_total","validation_images_max",
                      "validation_instances_max","validation_observation_refs_max")})
+    if gpt_only and audit["gpt_unreviewed_ids"]:
+        raise TeacherError(f"GPT review incomplete for {len(audit['gpt_unreviewed_ids'])} evidenced landmarks; "
+                           f"see {output/'annotation_audit.json'}")
     return audit
 

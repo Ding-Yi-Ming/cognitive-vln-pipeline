@@ -59,6 +59,12 @@ STRUCTURAL_CATEGORIES = frozenset({
 })
 
 
+def use_qwen_label_model(config, model):
+    labeling = config.setdefault("instance_labeling", {})
+    labeling.pop("landmark_reviewer", None)
+    labeling["model"] = model
+
+
 def settings(config):
     cfg = {"model": MODELS[0], "model_python": ".model/bin/python",
            "model_root": "models", "batch_size": 4, "views_per_instance": 5,
@@ -76,6 +82,11 @@ def settings(config):
         raise ValueError("instance_labeling.model must be Qwen3.8-27B or Qwen3.5-9B")
     if cfg["strategy"] not in {"verified", "single_pass", "landmark"}:
         raise ValueError("invalid instance_labeling.strategy")
+    reviewer = cfg.get("landmark_reviewer", "qwen_then_gpt")
+    if reviewer not in {"gpt", "qwen_then_gpt"}:
+        raise ValueError("invalid instance_labeling.landmark_reviewer")
+    if cfg["strategy"] == "landmark" and reviewer == "gpt" and not cfg["landmark_gpt_review"]:
+        raise ValueError("GPT landmark review requires landmark_gpt_review")
     # Historical run configs can be replayed, but letter-constrained decoding is retired.
     if cfg["landmark_local_response"] in {"choice", "compact", "json"}:
         cfg["landmark_local_response"] = "validate"
@@ -556,11 +567,13 @@ def main(argv=None):
     args=parser.parse_args(argv)
     config=read_json(args.config)
     if args.model:
-        config.setdefault("instance_labeling",{})["model"]=args.model
+        use_qwen_label_model(config, args.model)
     if args.strategy:
         config.setdefault("instance_labeling",{})["strategy"]=args.strategy
     if args.review_model:
-        config.setdefault("instance_labeling",{})["review_model"]=args.review_model
+        labeling=config.setdefault("instance_labeling",{})
+        labeling.pop("landmark_reviewer", None)
+        labeling["review_model"]=args.review_model
     annotate(args.input,args.output,config)
 
 

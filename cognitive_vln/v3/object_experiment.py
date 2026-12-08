@@ -177,6 +177,7 @@ def experiment_config(config, capture_cfg, args):
     configure_fixed_landmark_mapping(mapping)
     mapping["object_evidence"]=evidence_policy(mapping)
     c["mapping"]=mapping
+    c.setdefault("instance_labeling",{}).pop("landmark_reviewer", None)
     c.setdefault("instance_labeling",{}).update(strategy="landmark", review_model=None,
         landmark_local_response="validate", landmark_gpt_review=True, require_gpt_core_review=True)
     if args.model:

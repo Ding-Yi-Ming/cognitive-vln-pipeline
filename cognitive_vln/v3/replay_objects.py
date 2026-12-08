@@ -14,7 +14,7 @@ from ..pipeline.view_pipeline import OrderedViewPipeline, admit_view
 from ..pipeline.optical_branch import OpticalBranch, enabled as optical_enabled, validate_config as validate_optical, frozen_optical_path, review_and_publish
 from ..worker import ResidentLabelWorker
 from ..sam31_detector import IMAGE_SIZE, cached_sam_detection, open_detector, segmentation_mode, independent_labeling, detector_mode, prompt_policy
-from .instance_labeler import freeze_instances, load_frozen, label_world, MODELS
+from .instance_labeler import freeze_instances, load_frozen, label_world, use_qwen_label_model, MODELS
 from .landmark_mapping import (enabled as landmark_enabled, prepare_fixed_detection,
     fixed_landmark_prompts, configure_fixed_landmark_mapping, mark_fixed_proposals, FIXED_DETECTION_PROTOCOL)
 from ..v2.build import load_depth
@@ -282,11 +282,14 @@ def main(argv=None):
         if args.frozen_instances and not independent:
             raise ValueError("--frozen-instances requires hybrid or automatic SAM mode")
         if args.label_model:
-            config.setdefault("instance_labeling",{})["model"]=args.label_model
+            use_qwen_label_model(config, args.label_model)
         if not args.targeted_review:
-            config.setdefault("instance_labeling",{})["landmark_gpt_review"]=False
+            labeling=config.setdefault("instance_labeling",{})
+            labeling.pop("landmark_reviewer", None)
+            labeling["landmark_gpt_review"]=False
         discovery_cfg={**config,"mapping":mapping}
-        if landmark_enabled(discovery_cfg) and not args.frozen_instances:
+        fixed_landmarks=landmark_enabled(discovery_cfg)
+        if fixed_landmarks and not args.frozen_instances:
             configure_fixed_landmark_mapping(mapping)
             classes = fixed_landmark_prompts()
         else:
@@ -323,7 +326,8 @@ def main(argv=None):
             optical=None
             optical_path=None
             optical_report={"enabled":False,"status":"disabled"}
-            resident=stack.enter_context(ResidentLabelWorker(output/"qwen-residency.jsonl")) if landmark_enabled(discovery_cfg) else None
+            gpt_labels=config.get("instance_labeling",{}).get("landmark_reviewer")=="gpt"
+            resident=stack.enter_context(ResidentLabelWorker(output/"qwen-residency.jsonl")) if fixed_landmarks and not gpt_labels else None
             if args.frozen_instances:
                 frozen_path=Path(args.frozen_instances).resolve()
                 meta_frozen=saved["metadata"]
@@ -344,8 +348,8 @@ def main(argv=None):
             else:
                 images = stack.enter_context(DetectorImages(cfg, frames, capture, output, data["source"]["scene_identity"]))
                 detection_paths = prepare_fixed_detection(discovery_cfg,frames,images,capture,output,
-                    dense=args.sam31_all_views,depth_loader=load_depth) if resident else {}
-                detector = stack.enter_context(open_detector(mapping, output/"detector.log", **({"directed_only": True} if landmark_enabled(discovery_cfg) else {})))
+                    dense=args.sam31_all_views,depth_loader=load_depth) if fixed_landmarks else {}
+                detector = stack.enter_context(open_detector(mapping, output/"detector.log", **({"directed_only": True} if fixed_landmarks else {})))
                 sampling_path=output/"semantic_sampling.jsonl"
                 sampling_path.write_text("",encoding="utf-8")
                 def commit_admission(ctx,result):
@@ -407,10 +411,10 @@ def main(argv=None):
                                 continue
                         t = perf_counter()
                         ref = f"{fid}:{view}"
-                        image = detection_paths[ref] if landmark_enabled(discovery_cfg) else images.path(frame, view, record)
+                        image = detection_paths[ref] if fixed_landmarks else images.path(frame, view, record)
                         timings["image_render_seconds"] += perf_counter()-t
                         view_classes, extra = classes, {}
-                        if landmark_enabled(discovery_cfg):
+                        if fixed_landmarks:
                             sampling["landmark_selected_views"] += 1
                             sampling["landmark_text_prompts"] += len(view_classes)
                             sampling["landmark_fixed_full_views"] += 1
@@ -429,7 +433,7 @@ def main(argv=None):
                                          max_detections_excluded=len(raw["max_detections_excluded"]))
                         sam_audit.update(raw.get("hybrid_counts",{}))
                         active, removed = sam31_mapping_detections(raw, view_classes)
-                        if landmark_enabled(discovery_cfg):
+                        if fixed_landmarks:
                             active=mark_fixed_proposals(active)
                             append_jsonl(output/"vlm_localization_audit.jsonl",{"view":ref,
                                 "detection_protocol":FIXED_DETECTION_PROTOCOL,"sam_prompt_count":len(view_classes),
@@ -469,7 +473,7 @@ def main(argv=None):
                     detector.close()
                     images.__exit__(None,None,None)
                     from .instance_view_selection import acquired_catalog
-                    catalog=acquired_catalog(frames,detection_paths,capture,load_depth) if landmark_enabled(discovery_cfg) else None
+                    catalog=acquired_catalog(frames,detection_paths,capture,load_depth) if fixed_landmarks else None
                     evidence_images={**detection_paths,**image_paths}
                     optical_manifest=optical.freeze(config,identity) if optical is not None else None
                     if optical_manifest:

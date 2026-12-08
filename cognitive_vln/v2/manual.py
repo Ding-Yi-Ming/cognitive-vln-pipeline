@@ -989,7 +989,8 @@ def collect(args, cfg):
         with Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=sensors) as sim, ExitStack() as stack:
             rec=Recorder(root,sim,cfg)
             if mapping.get("boundary_detector",True) and not getattr(args,"no_detector",False):
-                rec.detector=stack.enter_context(open_detector(mapping,root/"boundary_detector.log"))
+                # Online hazard marks require the text-prompted glass and water labels.
+                rec.detector=stack.enter_context(open_detector(mapping,root/"boundary_detector.log",automatic=False))
                 write_json(root/"boundary_detector.json",rec.detector.meta)
             coverage=[]; serial=0; seen=[]
             if args.resume:

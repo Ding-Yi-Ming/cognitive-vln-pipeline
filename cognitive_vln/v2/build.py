@@ -17,7 +17,7 @@ from ..pipeline.view_pipeline import OrderedViewPipeline, admit_view
 from ..pipeline.optical_branch import OpticalBranch, enabled as optical_enabled, validate_config as validate_optical, review_and_publish
 from ..pipeline.mask_graph_fusion import consolidate_mask_graph, compact_spatial_audit, METHOD as INSTANCE_FUSION_METHOD
 from ..sam31_detector import cached_sam_detection, open_detector, segmentation_mode, independent_labeling, prompt_policy
-from ..v3.instance_labeler import freeze_instances, label_world
+from ..v3.instance_labeler import freeze_instances, label_world, use_qwen_label_model
 from ..v3.landmark_mapping import (enabled as landmark_enabled, prepare_fixed_detection,
     fixed_landmark_prompts, configure_fixed_landmark_mapping, mark_fixed_proposals, FIXED_DETECTION_PROTOCOL)
 from ..v3.semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
@@ -254,14 +254,16 @@ def build(args,cfg):
         validate_optical(mapping,cfg,independent,no_detector=args.no_detector)
         optical=None
         optical_report={"enabled":False,"status":"disabled"}
-        if landmark_enabled(cfg):
+        fixed_landmarks=landmark_enabled(cfg)
+        if fixed_landmarks:
             configure_fixed_landmark_mapping(mapping)
             classes=fixed_landmark_prompts()
         else:
             classes=[] if segmentation_mode(mapping) == "automatic" else prompt_vocabulary(mapping,traces,frames)
         label_images={}
         label_summary=None
-        resident=stack.enter_context(ResidentLabelWorker(root/"qwen-residency.jsonl")) if not args.no_detector and landmark_enabled(cfg) else None
+        gpt_labels=cfg.get("instance_labeling",{}).get("landmark_reviewer")=="gpt"
+        resident=stack.enter_context(ResidentLabelWorker(root/"qwen-residency.jsonl")) if not args.no_detector and fixed_landmarks and not gpt_labels else None
         if not args.no_detector:
             # Resume replays the whole semantic pass from cached inference.
             # Keep the range audit aligned with this pass, not earlier attempts.
@@ -272,10 +274,10 @@ def build(args,cfg):
             seen_views=set()
             images=stack.enter_context(DetectorImages(cfg,frames,capture,root,meta["scene_identity"]))
             detection_paths = prepare_fixed_detection(cfg,frames,images,capture,root,dense=dense,
-                depth_loader=load_depth) if resident else {}
-            detector=stack.enter_context(open_detector(mapping,root/"detector.log", **({"directed_only": True} if landmark_enabled(cfg) else {})))
+                depth_loader=load_depth) if fixed_landmarks else {}
+            detector=stack.enter_context(open_detector(mapping,root/"detector.log", **({"directed_only": True} if fixed_landmarks else {})))
             detector_meta={**detector.meta,"input":images.metadata(),
-                           **({"landmark_detection_protocol":FIXED_DETECTION_PROTOCOL} if resident else {})}
+                           **({"landmark_detection_protocol":FIXED_DETECTION_PROTOCOL} if fixed_landmarks else {})}
             if optical_enabled(mapping):
                 optical=stack.enter_context(OpticalBranch(meta["scene"],mapping,cfg["sensors"],root))
             cache=root.parent/"sam31-view-cache"
@@ -356,18 +358,18 @@ def build(args,cfg):
                     try:
                         detector_start=perf_counter()
                         view_classes, extra = classes, {}
-                        if landmark_enabled(cfg):
+                        if fixed_landmarks:
                             sampling["landmark_selected_views"] += 1
                             sampling["landmark_text_prompts"] += len(view_classes)
                             sampling["landmark_fixed_full_views"] += 1
                             extra = {"hybrid_auto_policy": "never"}
-                        image=detection_paths[ref] if landmark_enabled(cfg) else images.path(frame,view,record)
+                        image=detection_paths[ref] if fixed_landmarks else images.path(frame,view,record)
                         request=detector_request(image,detector.meta["weights"],view_classes,imgsz=images.imgsz,**extra)
                         if independent:
                             label_images[ref]=request["image"]
                         response=cached_sam_detection(detector,request,cache,sampling)
                         active, excluded=sam31_mapping_detections(response,view_classes)
-                        if landmark_enabled(cfg):
+                        if fixed_landmarks:
                             active=mark_fixed_proposals(active)
                             append_jsonl(root/"vlm_localization_audit.jsonl",{"view":ref,
                                 "detection_protocol":FIXED_DETECTION_PROTOCOL,"sam_prompt_count":len(view_classes),
@@ -429,13 +431,13 @@ def build(args,cfg):
             spatial = consolidate_mask_graph(semantic.entities, semantic.object_policy)
             write_json(root/"spatial-merge-audit.json", spatial)
         if independent:
-            # Release SAM CUDA memory before the resident Qwen reviews instances.
+            # Release SAM before reviewing the frozen instance evidence.
             detector.close()
             images.__exit__(None,None,None)
             identity={"scene":meta["scene"],"frames_sha256":file_digest(capture/"frames.json")}
             from ..v3.instance_view_selection import acquired_catalog
-            catalog=acquired_catalog(frames,detection_paths,capture,load_depth) if landmark_enabled(cfg) else None
-            evidence_images={**detection_paths,**label_images} if landmark_enabled(cfg) else label_images
+            catalog=acquired_catalog(frames,detection_paths,capture,load_depth) if fixed_landmarks else None
+            evidence_images={**detection_paths,**label_images} if fixed_landmarks else label_images
             optical_manifest=optical.freeze(cfg,identity) if optical is not None else None
             frozen=freeze_instances(semantic.entities,lambda ref:evidence_images[ref],root,cfg,view_catalog=catalog,
                 identity=identity,metadata={"detector":detector_meta,"refs":detector_refs,
@@ -507,6 +509,6 @@ def main(argv=None):
     if args.sam31_mode:
         cfg["mapping"]["sam31_mode"]=args.sam31_mode
     if args.label_model:
-        cfg.setdefault("instance_labeling",{})["model"]=args.label_model
+        use_qwen_label_model(cfg, args.label_model)
     build(args,cfg)
 

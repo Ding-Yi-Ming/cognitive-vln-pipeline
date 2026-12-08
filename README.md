@@ -43,7 +43,7 @@ API 模式在 shell 中配置 `MAP_LLM_MODEL`、`MAP_LLM_API_KEY`（可选 `MAP_
 ```bash
 SIM=.sim/bin/python
 ROOT=artifacts/current
-# 5 条随机任务 → 最终全图补漏 → 连通几何图 → 自动四维标注 → GPT 增量语义复核
+# 5 条随机任务 → 最终全图补漏 → 连通几何图 → GPT 逐实例与全图复核
 $SIM -m cognitive_vln.cli map --output "$ROOT"
 # 冻结后独立评测 20 条留出任务
 $SIM -m cognitive_vln.cli evaluate --map "$ROOT/map/map.json" --output "$ROOT/eval/9B-map-only" \
@@ -194,14 +194,16 @@ extended 策略按真实执行记录维护近期历史和有界采样的早期�
 API token 使用服务返回的 usage，不按文字长度估算。应用缓存命中不产生新模型 token；服务端 prompt cache 则仍计入输入 token 并单独报告 cached_input_tokens。未知值标记 null，known_* 为有数据部分之和。推理 token 是输出 token 的子集，不再累加。交互 Codex 模式可以在 request.json 指定的 usage_path 写入 `{"call": 1, "usage": {"input_tokens": 100, "output_tokens": 20, "cached_input_tokens": 80}}`（call 必须匹配实际请求，在 response.json 前写入）；若外部驱动未提供实测 usage，该次 token 为未知而非零。交互等待时间包括外部处理、工具、调度和人工等待，不等同于 GPT 纯推理耗时。本统计不改变 GPT prompt 或建图策略，也不统计在线小模型。
 
 
-## SAM 3.1 混合分割 + 本地 Qwen 独立语义标注（当前默认）
+## SAM 3.1 混合分割与实例语义复核
 
 默认 `mapping.sam31_mode=hybrid`，SAM 3.1 文本提示分割优先保留完整物品掩膜，
 视觉点网格自动分割补充其他候选；跨模式 IoU ≥ 0.75 时优先文本掩膜，
 不能仅因小掩膜包含在大掩膜中就删除（例如独立抱枕）。两路掩膜全部经过
-RGB-D 近距真实表面预融合，最终类别由 `Qwen3.8-27B` 独立判断，不继承 SAM 类别。
-保留原始上下文和背景弱化的目标裁剪图；结构表面和非独立零件不进入物品层。
-`Qwen3.5-9B` 为同输入对照，可通过 `--label-model` 切换；导航学生模型不变。
+RGB-D 近距真实表面预融合。主流程使用 `instance_labeling.landmark_reviewer=gpt`，
+由 GPT 逐批复核所有有图像证据的融合候选，独立确定类别、实例身份并标记需要剔除的观测。
+审计记录 GPT 覆盖情况。若有候选缺失有效复核结果，建图在冻结前停止，可用 `map --resume` 继续。
+复核保留原始上下文和背景弱化的目标裁剪图，结构表面和非独立零件不进入物品层。
+用 `--label-model Qwen3.8-27B` 或 `--label-model Qwen3.5-9B` 可运行本地模型预审加 GPT 按风险复核的对照。
 保留旧文本提示基线 `--sam31-mode text`、纯自动分割 + VLM 对照 `--sam31-mode automatic`，不需要 SAM2。GPU 运行尚需实际验证。
 
 ```bash
