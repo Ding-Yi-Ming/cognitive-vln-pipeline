@@ -217,6 +217,14 @@ def summarize(out, rows):
               "pool_prepare_seconds_total":sum(r.get("pool_prepare_seconds",0.) for r in supplements),
               "retrieval_seconds_total":sum(r.get("score_seconds",0.) for r in supplements),
               "selected_prepare_seconds_total":sum(r.get("selected_prepare_seconds",0.) for r in supplements)}
+    wide=[d["wide_candidates"] for r in rows for d in r["decisions"] if d.get("wide_candidates")]
+    if wide:
+        summary["wide_candidates"]={"protocol":wide[0]["protocol"],"decisions":len(wide),
+            "baseline_actions_mean":mean(r["baseline_count"] for r in wide),
+            "actions_mean":mean(r["total_count"] for r in wide),
+            "actions_max":max(r["total_count"] for r in wide),
+            "added_high_mean":mean(r["added_high"] for r in wide),
+            "added_local_only_mean":mean(r["added_local_only"] for r in wide)}
     write_json(out/"summary.json",summary)
     csv_rows=[]
     for r in rows:
@@ -293,7 +301,18 @@ def main(argv=None):
     p.add_argument("--candidate-supplement-model",choices=SUPPLEMENT_MODELS,default=None)
     p.add_argument("--candidate-supplement-strategy", choices=["full","clauses"], default=None)
     p.add_argument("--candidate-supplement-gap",type=float,default=None,help="Relative score gap; zero selects at most one point per query")
+    p.add_argument("--all-high-local",action="store_true",
+                   help="Opt-in coverage experiment: append every executable high node and nearby geometry node")
+    p.add_argument("--all-high-local-radius",type=float,default=3.0,
+                   help="Graph travel radius in meters for ordinary nodes (default 3)")
+    p.add_argument("--episode-ids",nargs="+",help="Restrict --all-scene-tasks to these exact episode IDs")
     args=p.parse_args(argv)
+    if args.all_high_local and (args.navigation_policy!="map_only" or args.candidate_ranker):
+        p.error("--all-high-local requires map_only and is incompatible with replacement ranker")
+    if args.all_high_local and not (0 < args.all_high_local_radius < float("inf")):
+        p.error("--all-high-local-radius must be finite and positive")
+    if args.episode_ids and not args.all_scene_tasks:
+        p.error("--episode-ids requires --all-scene-tasks")
     if not args.candidate_supplement and (args.candidate_supplement_model is not None or args.candidate_supplement_strategy is not None or args.candidate_supplement_gap is not None):
         p.error("supplement strategy/gap requires --candidate-supplement")
     if args.candidate_supplement_gap is not None and not 0 <= args.candidate_supplement_gap <= 1:
@@ -301,6 +320,8 @@ def main(argv=None):
     if (args.candidate_ranker or args.candidate_supplement) and args.navigation_policy != "map_only":
         p.error("learned candidate selection requires --navigation-policy map_only")
     cfg=read_json(args.config)
+    if args.all_high_local:
+        cfg["evidence"]["all_high_local_radius_m"]=args.all_high_local_radius
     root=Path(args.output)
     root.mkdir(parents=True,exist_ok=True)
     data=read_json(args.map)
@@ -316,6 +337,13 @@ def main(argv=None):
     if args.all_scene_tasks:
         mapping = split["mapping"] if cfg["dataset_split"] == split["split"] else []
         split = all_scene_episodes(cfg, mapping)
+    if args.episode_ids:
+        wanted=set(args.episode_ids)
+        chosen=[row for row in split["evaluation"] if row["id"] in wanted]
+        if {row["id"] for row in chosen}!=wanted:
+            p.error("episode IDs missing from configured scene/split")
+        split={**split,"selection":"explicit_episode_ids","evaluation":chosen,
+               "mapping_episode_ids_in_evaluation":sorted(wanted & set(split["mapping_episode_ids_in_evaluation"]))}
     map_compatibility=validate_frozen_map(data,args.navigation_policy,args.allow_legacy_flat_map)
     if args.weights:
         cfg["student"]["weights"]=args.weights
@@ -342,6 +370,14 @@ def main(argv=None):
         raise ValueError(f"official reference trajectories missing for {sorted(missing)}")
     with ExitStack() as stack:
         worker=stack.enter_context(ModelWorker(cfg["student"]["model_python"],"qwen-rank",cfg["student"]["weights"],root/"worker.log",timeout=180))
+        wide_action_labels=None
+        if args.all_high_local:
+            from .wide_candidates import PROTOCOL
+            # Baseline local/STOP/REPLAN options and temporary start headroom.
+            wide_action_labels=worker.call({"action_label_count":len(data["geometry"]["nodes"])+24})["action_labels"]
+            immutable(root/"wide-candidates.json",{"protocol":PROTOCOL,
+                "local_radius_m":args.all_high_local_radius,"action_labels":wide_action_labels,
+                "max_route_m":cfg["evidence"]["max_route_m"],"baseline_preserved":True})
         sim=stack.enter_context(Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=cfg["sensors"]))
         detector=None
         if args.navigation_policy=="extended" and cfg.get("live_semantics",{}).get("enabled",True):
@@ -376,7 +412,8 @@ def main(argv=None):
                         if target.is_file():
                             row=read_json(target)
                         else:
-                            run=navigate(sim,task_from(episode),data,floors,cfg,worker,mode,detector,out/"live_semantics"/eid,search=search,policy=args.navigation_policy,candidate_ranker=candidate_ranker,candidate_supplement=candidate_supplement)
+                            run=navigate(sim,task_from(episode),data,floors,cfg,worker,mode,detector,out/"live_semantics"/eid,search=search,policy=args.navigation_policy,candidate_ranker=candidate_ranker,candidate_supplement=candidate_supplement,
+                                         **({"wide_action_labels":wide_action_labels} if wide_action_labels is not None else {}))
                             row=per_episode(sim,run,episode,goals,references,cfg)
                             write_json(target,row)
                         rows.append(row)
