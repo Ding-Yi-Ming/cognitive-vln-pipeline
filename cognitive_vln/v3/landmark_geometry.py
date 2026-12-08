@@ -12,8 +12,12 @@ from ..v2.landmark_tiers import is_core_review_category
 from ..v2.object_vocabulary import known_object_category, object_category_relation
 from .navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
 
-PROTOCOL = "core_landmark_measured_geometry_v6_semantic_subtypes_95"
+PROTOCOL = "core_landmark_measured_geometry_v7_detail_containment_80"
 NESTED_REVIEW_FRACTION = .95
+# MaskClustering-style asymmetric suppression is safe for a verified
+# subordinate detail: it does not claim that the two physical objects are
+# identical. Keep the stricter core-identity thresholds unchanged.
+NESTED_ATTACHMENT_FRACTION = .80
 NESTED_CROSS_LABEL_AUTO_FRACTION = .95
 MIN_SHARED_CELLS = 12
 # Cross-category consolidation is restricted to alternative descriptions of
@@ -161,11 +165,12 @@ def nested_core_pairs(rows, labels):
         counts = Counter(other for c in ps for other in index[c]
                          if (len(cells[other]), other) > (len(ps), target))
         for ref, shared in sorted(counts.items()):
-            if shared < MIN_SHARED_CELLS or shared < NESTED_REVIEW_FRACTION * len(ps):
-                continue
             attachment = (target not in core and
                           labels[ref] in DETAIL_CARRIERS.get(labels[target], ()) and
                           len(cells[ref]) > len(ps))
+            fraction = NESTED_ATTACHMENT_FRACTION if attachment else NESTED_REVIEW_FRACTION
+            if shared < MIN_SHARED_CELLS or shared < fraction * len(ps):
+                continue
             if not attachment and not (target in core and ref in core):
                 continue
             same = object_category_relation(labels[target], labels[ref]) == "exact"
@@ -235,6 +240,9 @@ def nested_core_merges(rows, result, pairs, trusted, distinct, *, protected=(), 
         small, large = effective[a]["category"], effective[b]["category"]
         same = object_category_relation(small, large) == "exact"
         attachment = pair.get("attachment",False)
+        if attachment and (is_core(small) or large not in DETAIL_CARRIERS.get(small, ()) or
+                           pair["shared_voxels"] < NESTED_ATTACHMENT_FRACTION*pair["target_voxels"]):
+            continue
         if not same and not attachment:
             fraction = (NESTED_REVIEW_FRACTION
                         if object_category_relation(small, large) == "family_hint"
@@ -264,4 +272,5 @@ def subordinate_metadata(eid, source, plan):
     return {"id":eid,"category":plan["donor_category"],"position":source["position"],
             "evidence_refs":list(source.get("evidence_refs") or source.get("views",[])),
             "surface_fraction":plan["target_surface_fraction"]}
+
 
