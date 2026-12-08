@@ -95,8 +95,6 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True, atomic_object
                "source":f"{backend}_depth" if metric is not None else f"{backend}_view_only",
                "confidence":obj["confidence"], "detections":obj.get("attributes",[]), "kind":"portal" if
                category in {"door","doorway"} else "landmark"}
-        if "geometry_source" in obj:
-            row["geometry_source"] = obj["geometry_source"]
         if "detector_evidence" in obj:
             row["detector_evidence"] = obj["detector_evidence"]
         if "merged_entity_ids" in obj:
@@ -575,6 +573,5 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
     return {"nodes":sorted(important),"edges":high_edges,
             "base_nodes":sorted(base_nodes),"object_nodes":sorted(object_nodes),
             "anchor_policy":SPARSE_DECISION_ANCHOR_POLICY}
-
 
 

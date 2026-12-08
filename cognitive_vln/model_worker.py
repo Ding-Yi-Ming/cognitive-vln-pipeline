@@ -140,12 +140,6 @@ def main():
             elif mode == "sam31-detector":
                 from .sam31_detector import SAM31Detector
                 worker = SAM31Detector(model)
-            elif mode == "optical-segmentation":
-                from .optical_models import OpticalSegmentation
-                worker = OpticalSegmentation(model)
-            elif mode == "optical-depth":
-                from .optical_models import OpticalDepth
-                worker = OpticalDepth(model)
             else:
                 raise ValueError(f"unsupported model worker mode: {mode}")
             print(json.dumps({"ready": True, "meta": worker.meta}), file=protocol, flush=True)
@@ -163,5 +157,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-
 

@@ -137,9 +137,6 @@ def candidate_groups(data, *, pair_gate=None):
     edges=[]
     for a,b in combinations(ids,2):
         ra,rb=es[a],es[b];ca,cb=ra["category"],rb["category"]
-        # Predicted optical geometry must never be merged into measured SAM geometry.
-        if ra.get("geometry_source") != rb.get("geometry_source"):
-            continue
         if _discovery_distinct(ra,rb):
             continue
         aa,la=ds[a];bb,lb=ds[b]
@@ -348,8 +345,6 @@ def validate_partition(response, presented):
 
 def _merge(es, decision, policy):
     ids=decision["members"];category=decision["category"]
-    if len({es[k].get("geometry_source") for k in ids}) != 1:
-        raise ValueError("cannot merge predicted optical and measured SAM geometry")
     keep=min(ids,key=lambda k:(es[k].get("status") not in VERIFIED,es[k]["category"]!=category,
                                -len(es[k].get("detections",[])),k))
     rows=[es[k] for k in ids];row=es[keep]
@@ -513,4 +508,3 @@ def run_large_instance_review(data,capture,config,dest,image_for,*,max_calls,app
     audit["api_attempts"]=teacher.calls if isinstance(teacher.calls,int) else 0
     audit["cache_hits"]=teacher.cache_hits if isinstance(teacher.cache_hits,int) else 0
     return finish()
-

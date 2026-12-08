@@ -30,25 +30,6 @@
     "max_background_fraction": 0.6,
     "min_depth_fraction": 0.15,
     "sam31_mode": "hybrid",
-    "optical_branch": {
-      "enabled": false,
-      "timeout_s": 900,
-      "segmentation": {
-        "python": ".optical-eblnet/bin/python",
-        "repo": "third_party/EBLNet",
-        "weights": "models/3DRef/EBLNet-All.pth",
-        "image_size": 416,
-        "arch": "EBLNet_resnext101_os8",
-        "num_cascade": 3,
-        "num_points": 96,
-        "threshold": 0.9
-      },
-      "depth": {
-        "python": ".optical-d3roma/bin/python",
-        "repo": "third_party/d3roma",
-        "weights": "models/D3RoMa/rgb+raw"
-      }
-    },
     "detector_weights": "models/sam3.1_multiplex.pt",
     "detector_python": ".sam31/bin/python",
     "detector_expand_observed_cues": false,
