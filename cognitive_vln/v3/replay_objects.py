@@ -439,7 +439,7 @@ def main(argv=None):
                         # SAM provides the view-level trigger, before geometry filtering.
                         if optical is not None:
                             sensor_depth=depth if depth is not None else (lambda path=relpath(capture,record["depth"]): load_depth(path))
-                            optical.submit(ref,relpath(capture,record["rgb"]),sensor_depth,record["camera"],
+                            optical.submit(ref,image,sensor_depth,record["camera"],
                                            sam_response=active)
                         # CPU admission of the previous view runs during this SAM call.
                         pipeline.drain()

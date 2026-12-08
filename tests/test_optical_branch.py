@@ -64,7 +64,7 @@ class OpticalBranchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as dest:
             root=Path(dest)
             image=root/"risk.png";empty=root/"empty.png"
-            Image.new("RGB",(32,32)).save(image);Image.new("RGB",(32,32)).save(empty)
+            Image.new("RGB",(64,64)).save(image);Image.new("RGB",(64,64)).save(empty)
             original=np.full((32,32),4,dtype=np.float32)
             ordinary=World("scene",mapping,sensors)
             core_response={"detections":[{"category":UNLABELED,"proposal_hint":"table"}]}

@@ -170,6 +170,8 @@ def experiment_config(config, capture_cfg, args):
              "detector_imgsz":IMAGE_SIZE,"detector_expand_observed_cues":False}
     if args.archived_rgb or args.frozen_rgb:
         mapping["detector_rgb_resolution"]=None
+    elif getattr(args,"detector_rgb_resolution",None) is not None:
+        mapping["detector_rgb_resolution"]=args.detector_rgb_resolution
     if args.detector_python:
         mapping["detector_python"]=args.detector_python
     if args.detector_weights:
@@ -296,6 +298,11 @@ def reuse_recorded_inference(origin, identity, conf):
             path=origin/"shared/detector_rgb"/(ref.replace(":","/")+".jpg")
         if not path.is_file() or file_digest(path)!=data["image_sha256"][ref]:
             raise ValueError(f"recorded inference RGB missing or changed: {ref}")
+        resolution=conf["mapping"].get("detector_rgb_resolution")
+        if resolution is not None:
+            with Image.open(path) as im:
+                if im.width!=resolution:
+                    raise ValueError(f"recorded inference RGB resolution differs: {ref}; rerender and rerun SAM")
         data["images"][ref]=str(path)
     data["reused_from"]=str(origin)
     data["identity_sha256"]=digest(identity)
@@ -440,10 +447,32 @@ def public_objects(rows, verdicts, *, only_verified):
     return result
 
 
+def render_subset(output,capture,identity,frames,cc,conf):
+    """Native same-pose image audit only; never load a detector or label model."""
+    cfg={**cc,"mapping":conf["mapping"]}
+    shared=output/"shared"
+    shared.mkdir(exist_ok=True)
+    rows={}
+    with DetectorImages(cfg,frames,capture,shared,identity.get("scene_identity") or {}) as imgs:
+        for ref in identity["refs"]:
+            fid,view=ref.rsplit(":",1)
+            frame=frames[fid]
+            record=frame["views"][view]
+            frozen=identity["inputs"][ref].get("selected_rgb_path")
+            path=Path(frozen) if frozen else imgs.path(frame,view,record)
+            with Image.open(path) as im:
+                rows[ref]={"path":str(path),"width":im.width,"height":im.height}
+    write_json(output/"rendered-rgb.json",{"source":identity["rgb_source"],"views":rows})
+    sheet({ref:row["path"] for ref,row in rows.items()},output)
+    print(f"Rendered {len(rows)} RGB views: {output/'rendered-rgb.json'}",flush=True)
+
+
 def run(args):
     discovery_only = getattr(args, "discovery_only", False)
     if discovery_only and (args.reuse_inference or args.truth):
         raise ValueError("discovery-only requires fresh discovery, without --reuse-inference or instance --truth")
+    if getattr(args,"render_only",False) and (discovery_only or args.reuse_inference or args.truth):
+        raise ValueError("render-only cannot reuse inference, run discovery or evaluate truth")
     capture,output=Path(args.capture).resolve(),Path(args.output).resolve()
     if output==capture or capture in output.parents or (args.map and (output==Path(args.map).resolve().parent or Path(args.map).resolve().parent in output.parents)):
         raise ValueError("output must be separate from immutable capture/map")
@@ -455,11 +484,14 @@ def run(args):
         quality=DepthQuality(min_depth_m=max(.15,cc["sensors"].get("depth_min_m",0.)))
         identity,frames,all_views,cc=prepare(args,output,capture,conf,quality)
         print(f"Frozen subset: {len(identity['refs'])} acquired views",flush=True)
+        if getattr(args,"render_only",False):
+            render_subset(output,capture,identity,frames,cc,conf)
+            return
         optical = (stack.enter_context(OpticalBranch(cc["scene"],conf["mapping"],cc["sensors"],output/RESULT_DIR))
                    if optical_enabled(conf["mapping"]) and not discovery_only else None)
-        def submit_optical(ref,active):
+        def submit_optical(ref,active,image):
             rec=all_views[ref]
-            optical.submit(ref,relpath(capture,rec["rgb"]),
+            optical.submit(ref,image,
                 lambda path=relpath(capture,rec["depth"]): load_depth(path),rec["camera"],
                 sam_response=active)
         # A cached complete inference still follows the original geometry path.
@@ -479,7 +511,7 @@ def run(args):
         with OrderedViewPipeline(commit_admission,enabled=conf["mapping"].get("sam31_pipeline",True)) as pipeline:
             def on_view(ref,active,image):
                 if optical:
-                    submit_optical(ref,active)
+                    submit_optical(ref,active,image)
                 pipeline.drain()
                 pipeline.submit(ref,lambda:admit_experiment_view(ref,active,image))
             shared=run_inference(output,capture,identity,frames,cc,conf,reuse=args.reuse_inference,
@@ -490,7 +522,7 @@ def run(args):
                 # must apply the same trigger to its exact stored 2D proposals.
                 for ref in identity["refs"]:
                     if ref not in optical.considered_refs:
-                        submit_optical(ref,shared["rows"][ref]["response"])
+                        submit_optical(ref,shared["rows"][ref]["response"],shared["images"][ref])
             pipeline.drain()
             pipeline_report=pipeline.report()
         if discovery_only:
@@ -587,6 +619,8 @@ def main(argv=None):
     rgb=p.add_mutually_exclusive_group()
     rgb.add_argument("--archived-rgb",action="store_true",help="Use captured RGB; default rerenders same pose at configured native resolution")
     rgb.add_argument("--frozen-rgb",help="Previously rendered detector_rgb directory from the SAME capture (frame/view.jpg)")
+    rgb.add_argument("--detector-rgb-resolution",type=int,help="Native RGB render width (same pose/FOV; depth unchanged)")
+    p.add_argument("--render-only",action="store_true",help="Export selected RGB images without SAM, Qwen, GPT or fusion")
     p.add_argument("--allow-archived-rgb-fallback",action="store_true",help="Explicitly permit original RGB when a frozen native image is absent")
     p.add_argument("--reuse-inference",help="Reuse verified original Qwen/SAM outputs from a completed experiment; use a new output directory")
     p.add_argument("--model",choices=MODELS,help="One Qwen model for both discovery and review; defaults to configs/main.json")

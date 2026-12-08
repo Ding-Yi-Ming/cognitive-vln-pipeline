@@ -113,3 +113,41 @@ the whole physical object's extent** (e.g. table legs). Do not infer a solid
 table from the glass surface or treat this audit as collision geometry.
 Actual precision/recall/extent and navigation improvement are not established
 by the CPU tests. Leave the default disabled until the real GPU/model benchmark.
+
+## RGB quality audit before running models
+
+The optical worker receives the exact same selected RGB path as SAM (native
+same-pose render, frozen detector RGB, or explicitly selected archived RGB).
+It no longer silently switches to the low-resolution capture image. Each
+submitted row in `views.jsonl` reports the RGB path and actual pixel dimensions.
+The captured depth and calibrated camera must have the same aspect ratio;
+the model adapters still resample to their own inference dimensions.
+
+For a fast same-view image-quality comparison, use the existing subset index
+and original capture/map with the image-only mode:
+
+```bash
+python -m cognitive_vln.v3.object_experiment \
+  --capture artifacts/scene1-continuation-20261205/capture \
+  --map artifacts/scene1-latest-3f1d59e/map/map.json \
+  --refs configs/experiments/17DRP5sb8fy_objects_120views.json \
+  --detector-rgb-resolution 1440 --render-only \
+  --output artifacts/quality-rgb-1440
+```
+
+Change 1440 to 648 or 1008 and choose a separate output directory to compare
+identical poses. Native RGB files are under `shared/detector_rgb/`, with sizes
+in `rendered-rgb.json`; contact sheets are thumbnails only. This mode loads
+Habitat but no SAM, Qwen, GPT, material segmentation, or depth restoration.
+The regular build's offline 648px default, navigation cameras and archived
+depth remain unchanged. To actually evaluate high-resolution SAM mapping,
+omit `--render-only` and use fresh inference, not lower-resolution SAM rows.
+EBLNet still runs at its configured 416px input and D3RoMa at its own dimensions.
+
+Higher rendering resolution cannot restore missing geometry in the textured
+Matterport3D GLB. The official dataset also supplies real calibrated RGB images,
+depth, and panoramic skyboxes. Those can be inspected separately to distinguish
+mesh reconstruction artifacts from recognition errors. Do not feed RGB from
+an official different camera pose into the captured depth/grid via
+`--frozen-rgb`: official observations require their own camera calibration,
+depth and coordinate system alignment. The audit uses no official annotations.

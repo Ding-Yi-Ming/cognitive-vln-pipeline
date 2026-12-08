@@ -406,12 +406,12 @@ class ExperimentTests(unittest.TestCase):
                 def call(self,request):
                     if self.role!="optical-segmentation":
                         raise AssertionError("no-risk segment must not restore depth")
-                    optical_calls.append(Path(request["image"]).name)
+                    optical_calls.append(Path(request["image"]).resolve())
                     return {"regions":[],"foreground_pixels":0,"seconds":0.0}
             def optical_factory(*a,**kw):
                 return OpticalBranch(*a,**kw,worker_factory=NoRiskWorker)
             def segment_mixed_hints(detector,request,cache,stats):
-                if Path(request["image"]).name=="f1.jpg":
+                if Path(request["image"]).parent.name=="f1":
                     stats["model_calls"]+=1
                     return {"class_agnostic":True,"detections":[],"raw_proposal_count":0}
                 return segment(detector,request,cache,stats)
@@ -420,24 +420,57 @@ class ExperimentTests(unittest.TestCase):
             opt_path=root/"optical.json";write_json(opt_path,opt_conf)
             opt_fresh=root/"optical-fresh"
             opt_replay=root/"optical-replay"
-            opt_args=[*args,"--config",str(opt_path),"--output",str(opt_fresh)]
+            # Archived captures are 128px; the selected native/frozen RGB
+            # is 648px and must reach BOTH the fresh and reused optical paths.
+            frozen=root/"detector_rgb"
+            for i in range(3):
+                path=frozen/f"f{i}"/"front.jpg";path.parent.mkdir(parents=True)
+                Image.new("RGB",(648,648),(30+i*40,100,120)).save(path)
+            map_path=root/"map-dir"/"map.json";map_path.parent.mkdir()
+            write_json(map_path,{"source":{"scene":conf["scene"],"scene_identity":{}},
+                                 "frames":{f["id"]:f for f in frames}})
+            expected=sorted((frozen/f"f{i}"/"front.jpg").resolve() for i in (0,2))
+            opt_args=["--capture",str(capture),"--frozen-rgb",str(frozen),"--map",str(map_path),
+                      "--config",str(opt_path),"--output",str(opt_fresh)]
             with patch("cognitive_vln.worker.ModelWorker",Qwen),patch.object(exp,"open_detector",open_mock),\
                  patch.object(exp,"cached_sam_detection",segment_mixed_hints),patch.object(exp,"annotate",annotate),\
                  patch.object(exp,"OpticalBranch",optical_factory):
                 exp.main(opt_args)
-                self.assertEqual(sorted(optical_calls),["f0.jpg","f2.jpg"])
+                self.assertEqual(sorted(optical_calls),expected)
                 optical_calls.clear()
                 exp.main([*opt_args,"--output",str(opt_replay),"--reuse-inference",str(opt_fresh)])
-                self.assertEqual(sorted(optical_calls),["f0.jpg","f2.jpg"])
+                self.assertEqual(sorted(optical_calls),expected)
             for dest in (opt_fresh,opt_replay):
                 opt=read_json(dest/"summary.json")["optical_branch"]
                 self.assertEqual(opt["sam_views_considered"],3)
                 self.assertEqual(opt["selected_views"],2)
                 self.assertEqual(opt["skipped_no_core_views"],1)
                 self.assertEqual(opt["risk_views"],0)
+                rows=[json.loads(line) for line in (dest/"quality/optical_branch/views.jsonl").read_text().splitlines()]
+                self.assertEqual([r["rgb_size"] for r in rows],[[648,648],[648,648]])
+                self.assertEqual(sorted(Path(r["rgb_path"]) for r in rows),expected)
             fresh=(opt_fresh/"quality/optical_branch/triggers.jsonl").read_text()
             replay=(opt_replay/"quality/optical_branch/triggers.jsonl").read_text()
             self.assertEqual(fresh,replay)
+            # Render-only must never run SAM, Qwen or optical restoration.
+            def render_mock(imgs,frame,view,record):
+                self.assertEqual(imgs.resolution,1008)
+                path=imgs.output/"detector_rgb"/frame["id"]/f"{view}.jpg"
+                path.parent.mkdir(parents=True,exist_ok=True)
+                Image.new("RGB",(1008,1008)).save(path)
+                return path
+            render_out=root/"renders"
+            with patch.object(exp.DetectorImages,"path",render_mock),\
+                 patch.object(exp,"open_detector",side_effect=AssertionError("SAM started")),\
+                 patch.object(exp,"OpticalBranch",side_effect=AssertionError("optical started")),\
+                 patch("cognitive_vln.worker.ModelWorker",side_effect=AssertionError("Qwen started")):
+                exp.main(["--capture",str(capture),"--map",str(map_path),"--output",str(render_out),
+                          "--config",str(opt_path),"--render-only","--detector-rgb-resolution","1008"])
+            rendered=read_json(render_out/"rendered-rgb.json")
+            self.assertEqual(rendered["source"],"native_same_pose")
+            self.assertEqual(len(rendered["views"]),3)
+            self.assertTrue(all(r["width"]==r["height"]==1008 for r in rendered["views"].values()))
+            self.assertFalse((render_out/"shared/inference.json").exists())
 
 
 

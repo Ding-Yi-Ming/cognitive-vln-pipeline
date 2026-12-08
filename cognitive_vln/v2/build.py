@@ -390,7 +390,7 @@ def build(args,cfg):
                     # Gate on 2D proposals, before raw-depth/3D admission; a
                     # failed optical job is not a SAM detector error.
                     if optical is not None:
-                        optical.submit(ref,relpath(capture,record["rgb"]),depth,camera,sam_response=active)
+                        optical.submit(ref,image,depth,camera,sam_response=active)
                     pipeline.drain()
                     ctx.update(reason=reason,raw_proposals=response.get("raw_proposal_count"),
                                excluded=len(excluded))

@@ -155,13 +155,17 @@ class OpticalBranch:
         depth = np.asarray(depth() if callable(depth) else depth).squeeze()
         if depth.ndim != 2 or depth.shape != (camera["height"],camera["width"]):
             raise ValueError("unaligned optical depth and camera intrinsics")
+        with Image.open(image) as rgb:
+            size=rgb.size
+        if size[0]*camera["height"] != size[1]*camera["width"]:
+            raise ValueError("optical RGB/depth aspect mismatch")
         raw_file = self.workdir/"raw.npy"
         label_file = self.workdir/"labels.npy"
         restored_file = self.workdir/"restored.npy"
         seg = self.segmentation.call({"image":image,"depth_shape":list(depth.shape),
                                       "mask_output":str(label_file)})
         regions = seg["regions"]
-        row = {"view":ref,"regions":len(regions),"foreground_pixels":seg["foreground_pixels"],
+        row = {"view":ref,"rgb_path":image,"rgb_size":list(size),"regions":len(regions),"foreground_pixels":seg["foreground_pixels"],
                "segmentation_seconds":seg["seconds"],"depth_calls":0,"accepted":0,"rejected":[]}
         if not regions:
             row.update(status="no_risk_regions",wall_seconds=perf_counter()-t)
@@ -184,8 +188,6 @@ class OpticalBranch:
             depth=np.where((labels>0)&np.isfinite(restored),restored,0).astype(np.float32))
         row["artifact"]=str(artifact.relative_to(self.root))
         row["proposals"]=regions
-        with Image.open(image) as rgb:
-            size=rgb.size
         for region in regions:
             mask = labels == region["component"]
             if not mask.any() or int(mask.sum()) != region["pixels"]:
