@@ -190,12 +190,15 @@ def rebuild_map(argv):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(prog="cognitive-vln", description=__doc__)
-    parser.add_argument("command", choices=["map", "rebuild-map", "evaluate", "reference-audit", "refine-regions", "replay-objects", "label-instances"],
-                        help="map: complete GPT mapping; rebuild-map: offline capture replay; evaluate: frozen-map navigation; reference-audit: independent post-freeze GT audit; refine-regions: region-only map ablation; replay-objects: object replay (legacy resolution or current vocabulary/fusion)")
+    parser.add_argument("command", choices=["map", "rebuild-map", "evaluate", "reference-audit", "refine-regions", "replay-objects", "label-instances", "boxer-boxes"],
+                        help="map: complete GPT mapping; rebuild-map: offline capture replay; evaluate: frozen-map navigation; reference-audit: independent post-freeze GT audit; refine-regions: region-only map ablation; replay-objects: object replay; boxer-boxes: official Boxer 3D-box experiment")
     if not argv or argv[0] in ("-h","--help"):
         parser.print_help()
         return
     command = parser.parse_args(argv[:1]).command
+    if command == "boxer-boxes":
+        from .v3 import boxer_boxes
+        return boxer_boxes.main(argv[1:])
     return {"map":map_scene,"rebuild-map":rebuild_map,"evaluate":evaluate.main,"reference-audit":reference_audit.main,"refine-regions":region_refine.main,"replay-objects":replay_objects.main,"label-instances":instance_labeler.main}[command](argv[1:])
 
 

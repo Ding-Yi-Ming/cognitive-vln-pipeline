@@ -1,0 +1,102 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from cognitive_vln.habitat import camera_points
+from cognitive_vln.v3.boxer_boxes import (WORLD, box2d, camera_pose, intrinsics,
+    depth_image, map_proposals, inference_proposals, make_jobs)
+
+
+def camera():
+    return {"position":[1.2, 1.3, -2.5],
+            "rotation_xyzw":Rotation.from_euler("xyz", [12, 37, -5], degrees=True).as_quat().tolist(),
+            "width":256,"height":256,"fx":128.,"fy":128.,"cx":127.5,"cy":127.5}
+
+
+def polygon():
+    return [[.25,.2],[.75,.2],[.75,.8],[.25,.8]]
+
+
+def example():
+    cam=camera()
+    frame={"id":"f0","episode_id":1,"views":{"front":{"camera":cam,"rgb":"rgb.jpg","depth":"depth.npz"}}}
+    obs={"frame":"f0:front","values":{"polygon":polygon(),"confidence":.9,"proposal_hint":"chair","category":"sofa"}}
+    data={"source":{"scene":"test"},"frames":{"f0":frame},"semantic":{"entities":{
+        "old":{"source":"sam31_object_replay_rgbd","category":"sofa","detections":[obs]}}}}
+    return data,frame
+
+
+class BoxerAdapterTests(unittest.TestCase):
+    def test_optical_pose_matches_original_habitat_projection(self):
+        cam=camera()
+        r,t=camera_pose(cam)
+        u,v,d=np.array([5.,130.,230.]),np.array([21.,127.5,220.]),np.array([2.,.7,4.])
+        xyz=np.column_stack(((u-cam["cx"])*d/cam["fx"],(v-cam["cy"])*d/cam["fy"],d))
+        expected=camera_points(u,v,d,cam) @ WORLD.T
+        np.testing.assert_allclose(xyz @ r.T+t,expected,atol=1e-6)
+        np.testing.assert_allclose(r.T @ r,np.eye(3),atol=1e-6)
+        self.assertAlmostEqual(np.linalg.det(r),1.,places=6)
+
+    def test_resize_and_box_format(self):
+        self.assertEqual(intrinsics(camera(),960,960),(480.,480.,479.5,479.5))
+        self.assertEqual(box2d(polygon(),960,960),[239.5,719.5,191.5,767.5])
+        with self.assertRaises(ValueError):
+            box2d([[0,.1],[0,.2],[0,.3]],960,960)
+
+    def test_no_prior_semantic_label_leak(self):
+        data,_=example()
+        p=map_proposals(data)["f0:front"][0]
+        self.assertEqual(p["label"],"chair")
+        self.assertEqual(p["prior_entity_id"],"old")
+
+    def test_native_input_uses_original_rgbd_and_checks_split(self):
+        data,frame=example()
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            (root/"frames.json").write_text(json.dumps([frame]))
+            (root/"split.json").write_text(json.dumps({"mapping":[{"id":1}]}))
+            jobs,source=make_jobs(data,capture=root)
+            self.assertEqual(source,"selected_map_observations_rgbd")
+            self.assertEqual(jobs[0][1:3],(root/"rgb.jpg",root/"depth.npz"))
+            (root/"split.json").write_text(json.dumps({"mapping":[{"id":2}]}))
+            with self.assertRaises(ValueError):
+                make_jobs(data,capture=root)
+
+    def test_frozen_inference_uses_raw_proposals_and_exact_rgb_path(self):
+        data,frame=example()
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            (root/"frames.json").write_text(json.dumps([frame]))
+            (root/"split.json").write_text(json.dumps({"mapping":[{"id":1}]}))
+            source=root/"inference.json"
+            source.write_text(json.dumps({"rows":{"f0:front":{"response":{"detections":[
+                {"polygon":polygon(),"confidence":.8,"category":"table"}]}}},
+                "images":{"f0:front":str(root/"actual-detector-rgb.jpg")}}))
+            jobs,mode=make_jobs(data,capture=root,inference=source)
+            self.assertEqual(mode,"raw_sam_rgbd")
+            self.assertEqual(jobs[0][1],root/"actual-detector-rgb.jpg")
+            self.assertEqual(jobs[0][-1][0]["label"],"table")
+
+    def test_rgb_only_diagnostic_has_no_imputed_depth(self):
+        data,_=example()
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"manifest.json"
+            p.write_text(json.dumps([{"ref":"f0:front","image":"evidence.jpg",
+                "proposals":[{"polygon":polygon(),"label":"chair","score2d":.8}]}]))
+            jobs,source=make_jobs(data,evidence=p)
+            self.assertEqual(source,"archived_review_rgb_only")
+            self.assertIsNone(jobs[0][2])
+
+    def test_native_depth_units_and_invalid_values(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"depth.npz"
+            np.savez(p,depth=np.array([[1.25,np.nan],[np.inf,-1]]))
+            np.testing.assert_array_equal(depth_image(p),[[1.25,0],[0,0]])
+
+
+if __name__ == "__main__":
+    unittest.main()
