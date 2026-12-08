@@ -54,7 +54,10 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    uses measured multi-view geometry; a matching category alone is not a
    license to merge. Keep the ordinary 0.3% RGB mask area threshold. Only
    sub-threshold landmark proposals whose category is core or an explicit core
-   subtype bypass the area cutoff when the mask is nonempty. All admitted
+   subtype bypass the area cutoff when the mask is nonempty, including a
+   retained SAM alternative-category hypothesis for that same mask. This
+   does not change the primary SAM hint or confirm an object's category.
+   All admitted
    masks run through the same depth/surface-quality and reflection checks,
    normal MaskClustering graph, conflict checks, Qwen validation and GPT
    routing. The small-mask flag and count are audit metadata only. The raw

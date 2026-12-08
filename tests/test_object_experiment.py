@@ -172,7 +172,30 @@ class ExperimentTests(unittest.TestCase):
         for i in range(2):
             extra.detect({"detections":[mask(25,80,35,80,"bridge"+str(i))]},f"full{i}:front",
                          d,camera(),None,rgb_size=(128,128))
-        self.assertEqual(pair_gate_factory(w.entities,extra.entities)(a,b)["kind"],"repeated_whole_mask_witness")
+        gate=pair_gate_factory(w.entities,extra.entities)
+        expected={"kind":"repeated_whole_mask_witness","witness_refs":["full0:front","full1:front"]}
+        self.assertEqual(gate(a,b),expected)
+        self.assertEqual(gate(b,a),expected)
+        self.assertEqual(gate(a,b),expected)  # cached support is identical
+
+        # Both objects seen in the same frames, but in separate masks: this
+        # is NOT a shared whole-object witness, even after memoization.
+        separate=world()
+        for i in range(2):
+            separate.detect({"detections":[mask(25,49,35,80,"left"+str(i)),
+                                            mask(56,80,35,80,"right"+str(i))]},
+                            f"both{i}:front",d,camera(),None,rgb_size=(128,128))
+        self.assertIsNone(pair_gate_factory(w.entities,separate.entities)(a,b))
+        # A duplicate or reflective bridge may not satisfy the two-view gate.
+        from copy import deepcopy
+        same_view=deepcopy(extra.entities)
+        for row in same_view.values():
+            for obs in row["attributes"]:
+                obs["frame"]="same:front"
+        self.assertIsNone(pair_gate_factory(w.entities,same_view)(a,b))
+        reflected=deepcopy(extra.entities)
+        next(iter(reflected.values()))["attributes"][0]["values"]["possible_reflection_hint"]=True
+        self.assertIsNone(pair_gate_factory(w.entities,reflected)(a,b))
 
     def test_evaluation_penalizes_dropped_and_wrongly_joined_masks(self):
         truth={"a":{"category":"sofa"},"b":{"category":"sofa"}}

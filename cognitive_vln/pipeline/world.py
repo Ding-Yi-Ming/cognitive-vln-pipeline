@@ -362,7 +362,7 @@ class World:
 
     def sam31_range_report(self):
         """Counts describe detections, not unique physical instances."""
-        return {"protocol": "sam31_mask_area_quality_v6_unified_core_admission",
+        return {"protocol": "sam31_mask_area_quality_v7_core_hypothesis_admission",
                 "max_range_m": None, "distance_limit_applied": False,
                 "min_mask_area_fraction": self.object_policy["min_mask_area_fraction"],
                 "depth_quality": "local_surface_quality_v1",
@@ -406,11 +406,17 @@ class World:
                     # The marker is audit-only; all admitted masks use the same
                     # depth, fusion and review pipeline.
                     hint = item.get("proposal_hint") or item.get("discovery_category") or item["category"]
-                    if (not area_pixels or not item.get("landmark_proposal")
-                            or not is_core_review_category(hint)):
+                    # SAM may suppress a cross-prompt duplicate of this same
+                    # mask while retaining its label as an alternative. Don't
+                    # lose a core hypothesis just because a detail label won.
+                    hints = [hint, *(a.get("category") for field in
+                              ("proposal_alternatives", "alternative_categories")
+                              for a in item.get(field, []) if isinstance(a, dict))]
+                    core_hints = sorted({c for c in hints if c and is_core_review_category(c)})
+                    if not area_pixels or not item.get("landmark_proposal") or not core_hints:
                         reject(item, "mask_area_below_threshold", **area_info)
                         continue
-                    area_info["core_small_mask"] = True
+                    area_info.update(core_small_mask=True, core_small_categories=core_hints)
             candidates.append((item, area_info))
 
         # Mask-level containment is only a review trigger, not automatic rejection.

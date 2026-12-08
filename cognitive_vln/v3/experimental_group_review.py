@@ -4,7 +4,9 @@ Reuses large_instance_review's actual marked original views, partition validator
 and GPT interface. AABB proximity may schedule production reviews; in this
 experiment it cannot authorize a pair, and transitive chains are disallowed.
 """
+from collections import defaultdict
 from copy import deepcopy
+from functools import lru_cache
 from pathlib import Path
 
 from ..io import write_json
@@ -24,6 +26,7 @@ def surface(row):
 def pair_gate_factory(rows, raw):
     pts={k:surface(r) for k,r in rows.items()}
     observations=[]
+    by_hint=defaultdict(list)
     for r in raw.values():
         for o in r["attributes"]:
             v=o["values"]
@@ -32,7 +35,30 @@ def pair_gate_factory(rows, raw):
             mask=decode_surface(v.get(GRAPH_FIELD,""))
             hint=v.get("discovery_category") or v.get("proposal_hint")
             if mask and hint:
-                observations.append((o["frame"],mask,hint))
+                by_hint[hint].append(len(observations))
+                observations.append((o["frame"],mask))
+    @lru_cache(maxsize=None)
+    def compatible_observations(category):
+        return tuple(i for hint,ids in by_hint.items()
+                     if object_category_relation(category,hint) for i in ids)
+    @lru_cache(maxsize=None)
+    def supporting_masks(eid):
+        cells=pts[eid]
+        if not cells:
+            return frozenset()
+        # The original two tests are equivalent to a minimum integer count;
+        # a mask smaller than that cannot qualify. Retain exact observation
+        # IDs (not just view IDs) so two different masks in one view cannot
+        # become a false shared whole-mask witness.
+        result=set()
+        for i in compatible_observations(rows[eid]["category"]):
+            _,mask=observations[i]
+            if len(mask)<min(12,len(cells)) or len(mask)/len(cells)<.30:
+                continue
+            n=len(cells&mask)
+            if n>=min(12,len(cells)) and n/len(cells)>=.30:
+                result.add(i)
+        return frozenset(result)
     def gate(a,b):
         pa,pb=pts[a],pts[b]
         if not pa or not pb:
@@ -44,14 +70,7 @@ def pair_gate_factory(rows, raw):
         # Different local visible pieces may have no literal overlap. A whole
         # observed SAM mask can connect them, but require TWO distinct acquired
         # views and substantial support on both, not a single composite mask.
-        witnesses=set()
-        for ref,mask,hint in observations:
-            if (not object_category_relation(rows[a]["category"],hint)
-                    or not object_category_relation(rows[b]["category"],hint)):
-                continue
-            na,nb=len(pa&mask),len(pb&mask)
-            if na>=min(12,len(pa)) and nb>=min(12,len(pb)) and na/len(pa)>=.30 and nb/len(pb)>=.30:
-                witnesses.add(ref)
+        witnesses={observations[i][0] for i in supporting_masks(a)&supporting_masks(b)}
         if len(witnesses)>=2:
             return {"kind":"repeated_whole_mask_witness","witness_refs":sorted(witnesses)}
         return None

@@ -115,6 +115,24 @@ class AreaRangePolicy(unittest.TestCase):
         self.assertEqual(result["rejected"][0]["reason"],"mask_area_below_threshold")
         self.assertEqual(detect(w,0.,proposal("sink"))["rejected"][0]["reason"],"no_valid_depth")
 
+    def test_core_alternative_preserves_small_mask_without_relabeling(self):
+        tiny=[[.48,.48],[.52,.48],[.52,.52],[.48,.52]]
+        for field in ("proposal_alternatives", "alternative_categories"):
+            with self.subTest(field=field):
+                w=world(min_depth_pixels=3)
+                candidate=item("unlabeled_object",tiny,landmark_proposal=True,
+                              proposal_source="text",proposal_hint="pillow",
+                              **{field:[{"category":"chair","confidence":.6}]})
+                result=detect(w,2.,candidate)
+                self.assertEqual(result["accepted_categories"],["unlabeled_object"])
+                value=next(iter(w.entities.values()))["attributes"][0]["values"]
+                self.assertEqual(value["proposal_hint"],"pillow")
+                self.assertEqual(value["core_small_categories"],["chair"])
+                self.assertTrue(value["core_small_mask"])
+                rejected=detect(w,2.,{**candidate,field:[{"category":"towel","confidence":.6}]})
+                self.assertEqual(rejected["rejected"][0]["reason"],"mask_area_below_threshold")
+                self.assertEqual(detect(w,0.,candidate)["rejected"][0]["reason"],"no_valid_depth")
+
     def test_small_and_normal_observations_share_graph_fusion(self):
         from copy import deepcopy
         from cognitive_vln.pipeline.mask_graph_fusion import consolidate_mask_graph
