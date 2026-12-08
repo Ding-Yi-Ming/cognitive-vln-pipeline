@@ -20,7 +20,7 @@ CHECK_STACK
   .model/bin/python -m pip check
   .model/bin/python -m pip freeze > artifacts/logs/model-pip-freeze.txt
 }
-case "${1:?usage: setup_env.sh sim|sim-bullet|model|qwen-accel|sam31|boxer}" in
+case "${1:?usage: setup_env.sh sim|sim-bullet|model|qwen-accel|sam31}" in
   sim|sim-bullet)
     if [[ ! -x .bootstrap/bin/micromamba ]]; then
       curl -fsSL --retry 3 https://micro.mamba.pm/api/micromamba/linux-64/2.5.0 |
@@ -54,24 +54,6 @@ case "${1:?usage: setup_env.sh sim|sim-bullet|model|qwen-accel|sam31|boxer}" in
     .sam31/bin/python -m pip install --index-url https://download.pytorch.org/whl/cu128 torch==2.8.0 torchvision==0.23.0
     .sam31/bin/python -m pip install -r requirements-sam31.txt
     .sam31/bin/python -m pip freeze > artifacts/logs/sam31-pip-freeze.txt
-    ;;
-  boxer)
-    boxer_root="${VLN_BOXER_ROOT:-../boxer}"
-    revision=3fd6a70594a923dbf72d6b7585a0c05ac34b7019
-    if [[ ! -d "$boxer_root/.git" ]]; then
-      git clone https://github.com/facebookresearch/boxer.git "$boxer_root"
-      git -C "$boxer_root" checkout --detach "$revision"
-    fi
-    if [[ "$(git -C "$boxer_root" rev-parse HEAD)" != "$revision" ||
-          -n "$(git -C "$boxer_root" status --porcelain --untracked-files=no)" ]]; then
-      echo "Boxer must be an unmodified official checkout at $revision" >&2
-      exit 1
-    fi
-    python3.12 -m venv .boxer
-    .boxer/bin/python -m pip install --index-url https://download.pytorch.org/whl/cu128 torch==2.8.0
-    .boxer/bin/python -m pip install 'numpy<2' scipy pillow 'opencv-python-headless<4.12' tqdm dill
-    .boxer/bin/python -m pip check
-    .boxer/bin/python -m pip freeze > artifacts/logs/boxer-pip-freeze.txt
     ;;
   *) exit 2 ;;
 esac

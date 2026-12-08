@@ -119,7 +119,7 @@ def review_groups(frozen, raw, audit, capture, config, dest, images, scene):
                  "views":[{"frame":ref} for ref in row["views"]],"targets":[]}
     data={"source":{"scene":scene},"semantic":{"entities":es,"regions":{}}}
     cfg=deepcopy(config)
-    cfg.setdefault("review",{})["model"]=cfg.get("instance_labeling",{}).get("landmark_gpt_model","gpt-6.2-astra")
+    cfg.setdefault("review",{})["model"]=cfg["instance_labeling"].get("landmark_gpt_model","gpt-6.2-astra")
     cfg.setdefault("large_instance_review",{})["max_calls"]=max(6,len(es))
     from .cross_category_review import distinct_endpoints
     distinct=distinct_endpoints(audit.get("cross_category_review",{"pairs":{},"verdicts":{},"coverage":{}}))

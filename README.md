@@ -6,13 +6,12 @@
 
 ## 环境和资源
 
-仿真使用 Python 3.9、Habitat-Sim 0.3.3 headless EGL 和 NumPy 1.26.4。Qwen 与独立文本编码器使用 Python 3.12 模型环境、PyTorch 2.8.0 和 Transformers 5.3.0。SAM 3.1 和 Boxer 分别使用独立的 Python 3.12 环境。Qwen 和 SAM 在 CUDA 上运行，文本编码器在 CPU 上运行。
+仿真使用 Python 3.9、Habitat-Sim 0.3.3 headless EGL 和 NumPy 1.26.4。Qwen 与独立文本编码器使用 Python 3.12 模型环境、PyTorch 2.8.0 和 Transformers 5.3.0。SAM 3.1 使用独立的 Python 3.12 环境。Qwen 和 SAM 在 CUDA 上运行，文本编码器在 CPU 上运行。
 
 ```bash
 scripts/setup_env.sh sim
 scripts/setup_env.sh model
 scripts/setup_env.sh sam31
-scripts/setup_env.sh boxer
 .sam31/bin/hf auth login
 scripts/download_models.sh
 ```
@@ -44,7 +43,7 @@ API 模式在 shell 中配置 `MAP_LLM_MODEL`、`MAP_LLM_API_KEY`（可选 `MAP_
 ```bash
 SIM=.sim/bin/python
 ROOT=artifacts/current
-# 5 条随机任务 → 最终全图补漏 → 连通几何图 → GPT 区域复核 → SAM 3.1 + Boxer 物体层
+# 5 条随机任务 → 最终全图补漏 → 连通几何图 → 自动四维标注 → GPT 增量语义复核
 $SIM -m cognitive_vln.cli map --output "$ROOT"
 # 冻结后独立评测 20 条留出任务
 $SIM -m cognitive_vln.cli evaluate --map "$ROOT/map/map.json" --output "$ROOT/eval/9B-map-only" \
@@ -87,11 +86,11 @@ done
 `--all-scene-tasks` 纳入当前划分该场景的每条官方指令。评测协议单独记录训练划分中与制图任务重合的 episode ID。
 
 
-### SAM 3.1 + Boxer 三维物体建图（当前默认）
+### SAM 3.1 语义建图
 
-保持已采集位姿的原生 RGB、SAM 3.1 权重及固定全词表文本提示，默认沿用语义关键帧采样。SAM 3.1 原生检测直接输出二维框和类别置信度，实际关闭分割头，不生成二维掩膜；使用标定 RGB-D、二维框与位姿调用 **官方 BoxerNet**，输出有方向的三维包围盒（OBB），并通过原版 `run_boxer.py --cache2d --fuse` 做全局融合。建图候选默认采用偏召回的阈值（二维 .40、三维 .25、融合 .40、最少一次检测），避免单视角物体被提前删除。融合后 Qwen3.5-9B 审核所有候选；GPT 独立复核核心/高风险、单视角、类别冲突、低可信及 Qwen 否决候选，可配置全量复核。已测深度与视觉同时支持的物体才能成为确认地标；待复核和否决对象完整保留在审计层。原有掩膜路线可配置对照，危险检测、区域、结构门口复核和导航逻辑不变。
+从零建图使用 SAM 3.1 识别水域和玻璃。离线物体层以同一模型对已采集位姿的原生 RGB 画面做文本概念分割，使用固定 Core 45 类、0.50 置信度阈值和 40 cm 同类 RGB-D 实例合并。GPT 根据实际画面标注空间区域，复核有风险的物品与安全边界。固定类别、视角和掩码审计保存在建图输出中。
 
-`rebuild-map` 从原始 capture 离线重建；`replay-objects` 只替换已有冻结图的物体层，保留区域及连通几何，输出新地图。原始地图文件不覆盖。详见 [Boxer 配置与测试](docs/boxer_boxes.md)。
+`rebuild-map` 允许基于同场景已有深度采集重建几何及物体层，并运行 GPT 最终复核。`replay-objects` 仅重建区域中的物体层，支持选择 `--vocabulary-tier full`。两者均使用 SAM 3.1。详见 [SAM 3.1 配置](docs/mapping.md#sam-31-语义建图与物品层重放)。
 
 ### 稀疏高层地标与局部接近点
 
@@ -195,16 +194,42 @@ extended 策略按真实执行记录维护近期历史和有界采样的早期�
 API token 使用服务返回的 usage，不按文字长度估算。应用缓存命中不产生新模型 token；服务端 prompt cache 则仍计入输入 token 并单独报告 cached_input_tokens。未知值标记 null，known_* 为有数据部分之和。推理 token 是输出 token 的子集，不再累加。交互 Codex 模式可以在 request.json 指定的 usage_path 写入 `{"call": 1, "usage": {"input_tokens": 100, "output_tokens": 20, "cached_input_tokens": 80}}`（call 必须匹配实际请求，在 response.json 前写入）；若外部驱动未提供实测 usage，该次 token 为未知而非零。交互等待时间包括外部处理、工具、调度和人工等待，不等同于 GPT 纯推理耗时。本统计不改变 GPT prompt 或建图策略，也不统计在线小模型。
 
 
-## 在现有地图上单独替换物体层
+## SAM 3.1 混合分割 + 本地 Qwen 独立语义标注（当前默认）
 
-先安装官方 Boxer 环境与权重（不下载 OWLv2）：
+默认 `mapping.sam31_mode=hybrid`，SAM 3.1 文本提示分割优先保留完整物品掩膜，
+视觉点网格自动分割补充其他候选；跨模式 IoU ≥ 0.75 时优先文本掩膜，
+不能仅因小掩膜包含在大掩膜中就删除（例如独立抱枕）。两路掩膜全部经过
+RGB-D 近距真实表面预融合，最终类别由 `Qwen3.8-27B` 独立判断，不继承 SAM 类别。
+保留原始上下文和背景弱化的目标裁剪图；结构表面和非独立零件不进入物品层。
+`Qwen3.5-9B` 为同输入对照，可通过 `--label-model` 切换；导航学生模型不变。
+保留旧文本提示基线 `--sam31-mode text`、纯自动分割 + VLM 对照 `--sam31-mode automatic`，不需要 SAM2。GPU 运行尚需实际验证。
 
 ```bash
-bash scripts/setup_env.sh boxer
-bash scripts/download_models.sh --boxer-only
-.sim/bin/python -m cognitive_vln.cli replay-objects \
-  --map RUN/map/map.json --capture RUN/capture \
-  --output artifacts/sam31-boxer
+bash scripts/setup_env.sh model
+bash scripts/download_models.sh --label-27b
+bash scripts/download_models.sh --label-9b
 ```
 
-若需要提高观察覆盖，可加 `--sam31-all-views`（仍去除重复位姿）；如果有原始 SAM 缓存，使用 `--sam31-cache-dir PATH`。输出 `map.json` 与正式评测兼容，并单独记录原始检测、三维框、融合来源、参数和耗时。旧物体建图命令及配置不再是当前路线，需要对照时从 Git 取回。默认采用高召回参数及 Qwen/GPT 复核；使用 `--sam-proposals masks` 对照原有掩膜输入，使用 `--test-refs` 跑小集合（可选 `--skip-boxer-review` 仅测几何）。
+若已有完整 capture 和冻结 map，可以只生成一次实例和输入：
+
+```bash
+.sim/bin/python -m cognitive_vln.cli replay-objects \
+  --map RUN/map/map.json --capture RUN/capture \
+  --sam31-mode hybrid --output artifacts/frozen-sam31 --freeze-only
+```
+
+两路 SAM 缓存独立按原始模型与请求命中，已有文本/自动缓存不需要重复计算。
+再分别生成两个地图，不重新推理 SAM：
+
+```bash
+for model in Qwen3.8-27B Qwen3.5-9B; do
+  .sim/bin/python -m cognitive_vln.cli replay-objects \
+    --map RUN/map/map.json --capture RUN/capture \
+    --frozen-instances artifacts/frozen-sam31/frozen_instances.json \
+    --label-model "$model" --output "artifacts/label-$model"
+done
+```
+
+只比较语义时可直接调用 `label-instances --input .../frozen_instances.json
+--model Qwen3.5-9B --output artifacts/labels-9b`，无需 Habitat/SAM GPU 推理。
+详见 [独立标注接口](docs/instance_labeling.md)。

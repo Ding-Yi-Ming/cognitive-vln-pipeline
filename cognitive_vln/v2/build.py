@@ -1,16 +1,25 @@
 """Reconstruct and freeze one V2 map from captured RGB-D."""
 import argparse
 from collections import Counter
+from contextlib import ExitStack
 import json
 from pathlib import Path
 from time import perf_counter
 
 import numpy as np
+from PIL import Image
 from scipy.spatial import cKDTree
 
-from ..io import file_digest, read_json, relpath, write_json
+from ..io import append_jsonl, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
-from ..pipeline.mask_graph_fusion import METHOD as INSTANCE_FUSION_METHOD
+from ..pipeline.world import World
+from ..pipeline.mask_graph_fusion import consolidate_mask_graph, compact_spatial_audit, METHOD as INSTANCE_FUSION_METHOD
+from ..sam31_detector import cached_sam_detection, open_detector, segmentation_mode, independent_labeling, prompt_policy
+from ..v3.instance_labeler import freeze_instances, label_world
+from ..v3.landmark_mapping import (enabled as landmark_enabled, prepare_fixed_detection,
+    fixed_landmark_prompts, configure_fixed_landmark_mapping, mark_fixed_proposals, FIXED_DETECTION_PROTOCOL)
+from ..v3.semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
+from ..worker import WorkerUnavailable, ResidentLabelWorker
 from .geometry import Floor, component_sets, geometry
 from .stair_graph import ELEVATION_CONNECTOR_PROTOCOL, connector_catalog
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion, replay_clouds
@@ -21,10 +30,11 @@ from .coverage import assert_connected_graph, assess, completion_status, validat
 from .task_selection import next_random_task
 from .frontier import FrontierHistory
 from .semantic import bind, decision_graph
+from .detector_images import DetectorImages
 from ..pipeline.object_fusion import PROTOCOL as INSTANCE_FUSION_PROTOCOL
-from .object_vocabulary import OBJECT_PROTOCOL, VOCABULARY_REVISION
+from .object_vocabulary import (OBJECT_PROTOCOL, VOCABULARY_REVISION, prompt_vocabulary, detector_request,
+                                sam31_mapping_detections, object_prompt_audit)
 
-GEOMETRY_ONLY_PROTOCOL = "geometry_only_before_boxer_v1"
 
 
 def read_traces(path):
@@ -126,7 +136,7 @@ def build(args,cfg):
                             or len({t["episode_id"] for t in traces})!=len(traces)):
         raise ValueError("capture count and mapping task budget disagree")
     start=perf_counter()
-    with locked(root):
+    with locked(root), ExitStack() as stack:
         if (root/"map.json").exists():
             raise FileExistsError("this export already contains a frozen map")
         mapping=cfg["mapping"]
@@ -227,32 +237,193 @@ def build(args,cfg):
         assert_connected_graph(nodes,edges)
         audit=topology_audit(floors,nodes,edges)
         preflight_seconds=perf_counter()-preflight_start
-        # Object mapping is a separate stage after the region geometry is frozen.
-        # Do not construct/fuse SAM surfaces or invoke object label reviewers here.
-        rooms,entities,relations=bind(nodes,edges,frames,traces,{},advanced=True,atomic_objects=True,
-                                     include_gpt_object_cues=False)
+        # Establish exportability before spending time rendering or segmenting RGB.
+        detector_refs=[]
+        errors=[]
+        excluded_labels=Counter()
+        sampling=Counter()
+        detector_seconds=0.
+        keyframe_seconds=0.
+        proposal_report=Counter()
+        detector_meta=None
+        dense=getattr(args,"sam31_all_views",False)
+        semantic=World(meta["scene"],mapping,cfg["sensors"])
+        independent=independent_labeling(mapping) and not args.no_detector
+        if landmark_enabled(cfg):
+            configure_fixed_landmark_mapping(mapping)
+            classes=fixed_landmark_prompts()
+        else:
+            classes=[] if segmentation_mode(mapping) == "automatic" else prompt_vocabulary(mapping,traces,frames)
+        label_images={}
+        label_summary=None
+        resident=stack.enter_context(ResidentLabelWorker(root/"qwen-residency.jsonl")) if not args.no_detector and landmark_enabled(cfg) else None
+        if not args.no_detector:
+            # Resume replays the whole semantic pass from cached inference.
+            # Keep the range audit aligned with this pass, not earlier attempts.
+            (root/"sam31_range_rejections.jsonl").write_text("",encoding="utf-8")
+            keyframes=None if dense else SemanticKeyframes.from_mapping(mapping)
+            sampling_path=root/"semantic_sampling.jsonl"
+            sampling_path.write_text("",encoding="utf-8")
+            seen_views=set()
+            images=stack.enter_context(DetectorImages(cfg,frames,capture,root,meta["scene_identity"]))
+            detection_paths = prepare_fixed_detection(cfg,frames,images,capture,root,dense=dense,
+                depth_loader=load_depth) if resident else {}
+            detector=stack.enter_context(open_detector(mapping,root/"detector.log", **({"directed_only": True} if landmark_enabled(cfg) else {})))
+            detector_meta={**detector.meta,"input":images.metadata(),
+                           **({"landmark_detection_protocol":FIXED_DETECTION_PROTOCOL} if resident else {})}
+            cache=root.parent/"sam31-view-cache"
+            consecutive_errors=0
+            print(f"SAM 3.1 object detection on {len(raw)} recorded poses",flush=True)
+            for index,frame in enumerate(raw,1):
+                ident=frame["id"]
+                priority=frame.get("event") in {"decision","decision_after_survey","task_end","post_task_end"}
+                for view,record in frame["views"].items():
+                    sampling["captured_views"]+=1
+                    ref=f"{ident}:{view}"
+                    camera=record["camera"]
+                    signature=pose_signature(camera) if dense else None
+                    if frame.get("geometry_reused_from") or (dense and signature in seen_views):
+                        sampling["duplicate_views"]+=1
+                        append_jsonl(sampling_path,{"view":ref,"reason":"reused_geometry" if frame.get("geometry_reused_from") else "duplicate_pose"})
+                        continue
+                    try:
+                        depth=load_depth(relpath(capture,record["depth"]))
+                        reason="dense_pose"
+                        if keyframes is not None:
+                            selection_start=perf_counter()
+                            rgb=rgb_profile(relpath(capture,record["rgb"]))
+                            selected=keyframes.keep(camera,depth,rgb,priority)
+                            keyframe_seconds+=perf_counter()-selection_start
+                            reason=keyframes.last_reason
+                            if not selected:
+                                sampling["redundant_views"]+=1
+                                append_jsonl(sampling_path,{"view":ref,"reason":reason})
+                                continue
+                        detector_start=perf_counter()
+                        view_classes, extra = classes, {}
+                        if landmark_enabled(cfg):
+                            sampling["landmark_selected_views"] += 1
+                            sampling["landmark_text_prompts"] += len(view_classes)
+                            sampling["landmark_fixed_full_views"] += 1
+                            extra = {"hybrid_auto_policy": "never"}
+                        image=detection_paths[ref] if landmark_enabled(cfg) else images.path(frame,view,record)
+                        request=detector_request(image,detector.meta["weights"],view_classes,imgsz=images.imgsz,**extra)
+                        if independent:
+                            label_images[ref]=request["image"]
+                        response=cached_sam_detection(detector,request,cache,sampling)
+                        active, excluded=sam31_mapping_detections(response,view_classes)
+                        if landmark_enabled(cfg):
+                            active=mark_fixed_proposals(active)
+                            append_jsonl(root/"vlm_localization_audit.jsonl",{"view":ref,
+                                "detection_protocol":FIXED_DETECTION_PROTOCOL,"sam_prompt_count":len(view_classes),
+                                "discovery_status":"disabled"})
+                        proposal_report.update(raw_proposals=response.get("raw_proposal_count",0),
+                            invalid_masks=response.get("invalid_masks",0),
+                            low_confidence_excluded=response.get("low_confidence_excluded",0),
+                            same_mask_suppressed=len(response.get("same_mask_suppressed",[])),
+                            max_detections_excluded=len(response.get("max_detections_excluded",[])))
+                        proposal_report.update(response.get("hybrid_counts",{}))
+                        excluded_labels.update(str(r.get("category")) for r in excluded)
+                        if excluded:
+                            append_jsonl(root/"excluded_detections.jsonl",
+                                         {"view":f"{ident}:{view}","detections":excluded})
+                        before_entities=len(semantic.entities)
+                        with Image.open(image) as rgb_image:
+                            rgb_size=rgb_image.size
+                        range_result=semantic.detect(active,f"{ident}:{view}",depth,camera,None,source="sam31_rgbd",rgb_size=rgb_size)
+                        if range_result["rejected"]:
+                            append_jsonl(root/"sam31_range_rejections.jsonl",
+                                         {"view":f"{ident}:{view}","detections":range_result["rejected"]})
+                        detector_refs.append(ref)
+                        accepted=range_result["accepted_categories"]
+                        new_entities=len(semantic.entities)-before_entities
+                        if reason=="coverage_probe":
+                            sampling["probe_views"]+=1
+                            sampling["probe_accepted_proposals"]+=len(accepted)
+                            sampling["probe_new_entities_before_spatial_merge"]+=new_entities
+                        append_jsonl(sampling_path,{"view":ref,"reason":reason,
+                            "raw_proposals":response.get("raw_proposal_count"),
+                            "vocabulary_excluded":len(excluded),"range_rejections":len(range_result["rejected"]),
+                            "accepted_categories":accepted,"new_entities_before_spatial_merge":new_entities})
+                        if dense:
+                            seen_views.add(signature)
+                        detector_seconds+=perf_counter()-detector_start
+                        consecutive_errors=0
+                    except (TimeoutError,WorkerUnavailable) as error:
+                        raise RuntimeError("SAM 3.1 worker failed after retry; completed inference is cached for --resume") from error
+                    except (RuntimeError,ValueError,OSError) as error:
+                        errors.append({"frame":ident,"view":view,"reason":type(error).__name__})
+                        append_jsonl(sampling_path,{"view":ref,"reason":"error","error":type(error).__name__})
+                        consecutive_errors+=1
+                        if consecutive_errors>=3:
+                            raise RuntimeError(f"SAM 3.1 failed on three consecutive views at {ident}:{view}; "
+                                               "completed inference is cached for --resume") from error
+                if index%50==0 or index==len(raw):
+                    print(f"SAM 3.1: {index}/{len(raw)} poses, {sampling['model_calls']} model calls, "
+                          f"{sampling['cache_hits']} cached, {len(errors)} errors",flush=True)
+            if not detector_refs:
+                raise RuntimeError("No SAM 3.1 evidence was produced; inspect detector.log")
+        sampling_report={**dict(sampling),"selected_views":len(detector_refs),
+                         "policy":"disabled" if args.no_detector else
+                         "dense_pose" if dense else keyframes.policy}
+        if not args.no_detector and keyframes is not None:
+            sampling_report.update(redundant_candidates=keyframes.redundant_candidates,
+                                   range_m=keyframes.range_m,range_margin_m=keyframes.range_margin_m,near_only=keyframes.near_only,
+                                   probe_every=keyframes.probe_every,max_probes=keyframes.max_probes,
+                                   probe_views=sampling["probe_views"],
+                                   probe_accepted_proposals=sampling["probe_accepted_proposals"],
+                                   probe_new_entities_before_spatial_merge=sampling["probe_new_entities_before_spatial_merge"])
+
+        range_report=semantic.sam31_range_report()
+        write_json(root/"sam31_range_audit.json",range_report)
+        write_json(root/"sam31_proposal_audit.json",dict(proposal_report))
+
+        detector_owned = (detector_meta is not None and (independent or not detector_meta.get("prompt_free"))
+                          and (independent or not mapping.get("detector_expand_observed_cues", False)))
+        spatial = None
+        if detector_meta is not None:
+            spatial = consolidate_mask_graph(semantic.entities, semantic.object_policy)
+            write_json(root/"spatial-merge-audit.json", spatial)
+        if independent:
+            # Release SAM CUDA memory before the resident Qwen reviews instances.
+            detector.close()
+            images.__exit__(None,None,None)
+            identity={"scene":meta["scene"],"frames_sha256":file_digest(capture/"frames.json")}
+            from ..v3.instance_view_selection import acquired_catalog
+            catalog=acquired_catalog(frames,detection_paths,capture,load_depth) if landmark_enabled(cfg) else None
+            evidence_images={**detection_paths,**label_images} if landmark_enabled(cfg) else label_images
+            frozen=freeze_instances(semantic.entities,lambda ref:evidence_images[ref],root,cfg,view_catalog=catalog,
+                identity=identity,metadata={"detector":detector_meta,"refs":detector_refs,
+                    "range_report":range_report,"spatial_audit":spatial,"object_policy":semantic.object_policy,"prompt_classes":classes,"proposal_audit":dict(proposal_report)})
+            label_summary=label_world(semantic,frozen,root/"instance_labels",cfg,identity=identity,
+                **({"worker_factory":resident.acquire} if resident else {}))
+        if resident:
+            resident.close()
+        rooms,entities,relations=bind(nodes,edges,frames,traces,semantic.entities,advanced=True,atomic_objects=True,
+                                     include_gpt_object_cues=not detector_owned)
         high=decision_graph(nodes,edges,entities)
         assert_connected_graph(nodes,edges,high)
         connectors=connector_catalog(nodes)
         validation["verified_elevation_connectors"]=len(connectors)
         write_json(root/"exploration_audit.json",validation)
-        meta={**meta,"instance_fusion_protocol":GEOMETRY_ONLY_PROTOCOL,
-              "instance_fusion_method":"none","object_vocabulary_protocol":OBJECT_PROTOCOL,
-              "object_vocabulary_revision":VOCABULARY_REVISION,
-              "object_detector":None,"object_candidate_classes":[],"object_prompt_classes":[],
-              "object_label_source":"geometry_only",
-              "boxer_enabled":not args.no_detector,
-              "boxer_dense_views":getattr(args,"sam31_all_views",False),
-              "boxer_sam_mode":mapping.get("sam31_mode","hybrid"),
-              "elevation_connector_protocol":ELEVATION_CONNECTOR_PROTOCOL,
-              "mapping_start_xyz":traces[0]["steps"][0]["position"],
-              "frames_sha256":file_digest(capture/"frames.json"),
+        meta={**meta,"instance_fusion_protocol":INSTANCE_FUSION_PROTOCOL,
+              "instance_fusion_method":INSTANCE_FUSION_METHOD,"object_vocabulary_protocol":OBJECT_PROTOCOL,
+              "object_vocabulary_revision":VOCABULARY_REVISION,"object_evidence_policy":semantic.object_policy,
+              "object_detector":detector_meta,"object_candidate_classes":classes,"semantic_sampling":sampling_report,
+              "sam31_range_filter":range_report, "sam31_proposal_audit":dict(proposal_report),
+              "object_prompt_reference_audit":object_prompt_audit(classes),
+              "instance_labeling":label_summary,
+              "object_prompt_policy":prompt_policy(mapping),
+              "object_label_source":"sam31_fixed" if detector_owned else "mixed_visual",
+              "object_prompt_classes":classes if detector_meta and not detector_meta.get("prompt_free") else [],"elevation_connector_protocol":ELEVATION_CONNECTOR_PROTOCOL,"mapping_start_xyz":traces[0]["steps"][0]["position"],"frames_sha256":file_digest(capture/"frames.json"),
               "teacher_trace_sha256":file_digest(capture/"teacher_trajectories.jsonl")}
+        if spatial is not None:
+            meta["sam31_spatial_merge"] = compact_spatial_audit(spatial)
         out={"schema_version":2,"source":meta,"capture_root":str(capture),
              "floor_maps":[f.dictionary() for f in floors],"geometry":{"nodes":nodes,"edges":edges,"elevation_connectors":connectors},
              "decision_graph":high,"semantic":{"regions":rooms,"entities":entities,"relations":relations},
-             "frames":frames,"semantic_observation_audit":{"detector_refs":[],"acquired_views":sum(len(f["views"]) for f in frames.values()),
-             "semantic_complete":False},"settings":{"cell_m":fusion.cell,"robot_clearance_m":fusion.safety,
+             "frames":frames,"semantic_observation_audit":{"detector_refs":detector_refs,"acquired_views":sum(len(f["views"]) for f in frames.values()),"detector_errors":errors,"excluded_detector_categories":dict(excluded_labels),
+             "object_prompt_count":len(meta["object_prompt_classes"]),"sam31_range_filter":range_report,"semantic_complete":False},"settings":{"cell_m":fusion.cell,"robot_clearance_m":fusion.safety,
                                          "regular_spacing_m":.85,"narrow_spacing_m":.55,"geometry_mode":mode},
              "exploration_audit":validation,"hazard_observations":hazard_observations,
              "geometry_repair_audit":fusion.repair_history}
@@ -260,12 +431,13 @@ def build(args,cfg):
         stats={"source":meta,"floors":audit,"nodes":len(nodes),"directed_edges":len(edges),
                "elevation_connectors":sum(len(n.get("elevation_connections",[])) for n in nodes.values())//2, "high_nodes":len(high["nodes"]),"high_directed_edges":len(high["edges"]),
                "landmarks":len(entities),"rooms":len(rooms),"region_relations":len(relations),
-               "depth_detector_errors":[],"sha256":file_digest(root/"map.json"),
+               "depth_detector_errors":errors,"sha256":file_digest(root/"map.json"),
                "geometry_checkpoint_used":checkpoint_used,
                "timings":{"checkpoint_validation_seconds":checkpoint_seconds,
                           "geometry_replay_seconds":geometry_seconds,
                           "geometry_preflight_seconds":preflight_seconds,
-                          "detector_and_semantic_seconds":0.},
+                          "detector_and_semantic_seconds":detector_seconds,
+                          "semantic_keyframe_seconds":keyframe_seconds},
                "seconds":perf_counter()-start}
         write_json(root/"construction.json",stats)
         record_details("geometry_and_detector",stats["timings"])
@@ -279,10 +451,13 @@ def main(argv=None):
     parser.add_argument("--output",required=True)
     parser.add_argument("--no-detector",action="store_true")
     parser.add_argument("--sam31-all-views",action="store_true",help="Use historical dense pose sampling")
-    parser.add_argument("--sam31-mode",choices=("hybrid","text"))
+    parser.add_argument("--sam31-mode",choices=("hybrid","automatic","text"))
+    parser.add_argument("--label-model",choices=("Qwen3.8-27B","Qwen3.5-9B"))
     args=parser.parse_args(argv)
     cfg=read_json(args.config)
     if args.sam31_mode:
         cfg["mapping"]["sam31_mode"]=args.sam31_mode
+    if args.label_model:
+        cfg.setdefault("instance_labeling",{})["model"]=args.label_model
     build(args,cfg)
 

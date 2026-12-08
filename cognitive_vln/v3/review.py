@@ -36,7 +36,7 @@ SCHEMA = {
 
 def validate_detector_owned_objects(row, data):
     """A fixed-prompt object layer cannot be manufactured or renamed by GPT."""
-    if data["source"].get("object_label_source") not in {"yoloe_fixed", "sam31_fixed", "boxer_fixed"}:
+    if data["source"].get("object_label_source") not in {"yoloe_fixed", "sam31_fixed"}:
         return
     if row.get("new_entities"):
         raise ValueError("fixed detector object layer: new_entities must be empty")
@@ -347,11 +347,8 @@ def prepare(data,capture,traces,dest,cfg=None, *, entity_ids=None):
 from ..performance import timed
 
 @timed("object_review")
-def run_review(data, capture, traces, dest, cfg, *, image_paths=None, region_only=False):
-    entity_ids=[] if region_only else None
-    if region_only and data["semantic"]["entities"]:
-        raise ValueError("region-only review cannot receive object instances")
-    prompt=REVIEW_PROMPT + ("\nReview regions only. Return empty entity_updates, new_entities and relations." if region_only else "")
+def run_review(data, capture, traces, dest, cfg, *, image_paths=None):
+    entity_ids=None
     fixed=data["source"].get("object_label_source") in {"yoloe_fixed","sam31_fixed"}
     if (data["source"].get("object_label_source") == "sam31_fixed" and
             data["source"].get("region_partition_protocol") == GLOBAL_REGION_PROTOCOL):
@@ -391,21 +388,19 @@ def run_review(data, capture, traces, dest, cfg, *, image_paths=None, region_onl
     teacher=MappingTeacher("gpt", review_settings(cfg["review"],capture),dest)
     # Retry invalid evidence references with a distinct, cached correction request.
     for attempt in range(cfg["review"]["max_calls_total"]):
-        result=teacher.json_request(prompt,context,images)
+        result=teacher.json_request(REVIEW_PROMPT,context,images)
         write_json(Path(dest)/f"raw-review-{attempt+1}.json",result)
         try:
             validated=validate_review(result,data,traces,context["selected_view_refs"],
                                       allowed_entity_ids=entity_ids)
-            if region_only and any(validated[k] for k in ("entity_updates","new_entities","relations")):
-                raise ValueError("region-only review cannot create or edit objects or relations")
             if fixed:
                 from collections import Counter
                 data["source"]["targeted_object_review"].update(
                     status="completed", reviewed_count=len(validated["entity_updates"]),
                     counts=dict(Counter(x["status"] for x in validated["entity_updates"].values())))
-            teacher.accept_review(prompt,context,images,result)
+            teacher.accept_review(REVIEW_PROMPT,context,images,result)
             return validated
         except (ValueError,TypeError,KeyError,IndexError) as error:
-            teacher.reject_review(prompt,context,images)
+            teacher.reject_review(REVIEW_PROMPT,context,images)
             context={**context,"correction_attempt":attempt+1,"validation_error":str(error)[:500]}
     raise ValueError("GPT review failed evidence validation; no final map written")

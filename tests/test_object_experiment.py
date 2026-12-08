@@ -250,7 +250,7 @@ class ExperimentTests(unittest.TestCase):
     def test_selected_pipeline_cannot_be_switched_to_local_only(self):
         from argparse import Namespace
         conf=read_json(Path(__file__).resolve().parents[1]/"configs/main.json")
-        conf.setdefault("instance_labeling",{}).update(strategy="single_pass", review_model="Qwen3.5-9B",
+        conf["instance_labeling"].update(strategy="single_pass", review_model="Qwen3.5-9B",
                                          landmark_local_response="json", landmark_gpt_review=False,
                                          require_gpt_core_review=False)
         args=Namespace(archived_rgb=True, frozen_rgb=None, detector_python=None,
