@@ -19,6 +19,8 @@ from .landmark_mapping import (enabled as landmark_enabled, prepare_fixed_detect
 from ..v2.build import load_depth
 from ..v2.coverage import assert_connected_graph
 from ..v2.detector_images import DetectorImages
+from ..v2.original_photos import is_original, semantic_frames
+from ..v2.landmark_tiers import is_core_review_category
 from ..v2.geometry import Floor
 from ..v2.semantic import previous_base_anchors, LANDMARK_HIERARCHY_PROTOCOL, SPARSE_DECISION_ANCHOR_POLICY
 from ..v2.object_vocabulary import detector_request, sam31_mapping_detections, prompt_vocabulary, VOCABULARY_REVISION, object_category, object_prompt_audit
@@ -289,9 +291,14 @@ def main(argv=None):
         backend = "sam31"
         # The map references only acquired mapping views; no evaluation poses.
         frames = data["frames"]
-        acquired = {f["id"]: f for f in read_json(capture/"frames.json")}
-        if any(acquired.get(k) != f for k, f in frames.items()):
+        raw = read_json(capture/"frames.json")
+        acquired = {f["id"]: f for f in raw}
+        calibrated = semantic_frames(raw)
+        if any(acquired.get(k) != f and calibrated.get(k) != f for k, f in frames.items()):
             raise ValueError("map frames do not match the original acquired frame manifest")
+        if not args.frozen_instances:
+            frames = {k:calibrated[k] for k in frames}
+            data["frames"] = frames
         split = read_json(capture/"split.json")
         mapping_ids = {str(t["id"]) for t in split["mapping"]}
         if not frames or any(str(f["episode_id"]) not in mapping_ids for f in frames.values()):
@@ -299,6 +306,7 @@ def main(argv=None):
         before = object_stats(data["semantic"]["entities"])
         world = World(cfg["scene"], mapping, cfg["sensors"])
         seen, refs = set(), []
+        successful_original=set()
         kept, excluded = Counter(), Counter()
         sam_audit = Counter()
         sampling = Counter()
@@ -342,6 +350,8 @@ def main(argv=None):
                     range_result,new_entities=result
                     ref=ctx["ref"]
                     accepted=range_result["accepted_categories"]
+                    if ctx["reason"]=="original_rgbd" and any(is_core_review_category(c) for c in accepted):
+                        successful_original.add(ref)
                     if ctx["reason"]=="coverage_probe":
                         sampling["probe_views"]+=1
                         sampling["probe_accepted_proposals"]+=len(accepted)
@@ -357,6 +367,7 @@ def main(argv=None):
                     kept.update(accepted)
                     excluded.update(str(r["category"]) for r in ctx["removed"])
                     refs.append(ref)
+                    sampling["original_selected_views" if ctx["reason"]=="original_rgbd" else "simulator_selected_views"]+=1
                     if keyframes is None:
                         seen.add(ctx["sig"])
                     if len(refs)%100==0:
@@ -368,9 +379,20 @@ def main(argv=None):
                     enabled=mapping.get("sam31_pipeline",True)))
                 for fid, frame in frames.items():
                     for view, record in frame["views"].items():
-                        sampling["captured_views"] += 1
                         ref=f"{fid}:{view}"
-                        sig = pose_signature(record["camera"]) if keyframes is None else None
+                        original=is_original(record)
+                        sampling["original_candidates" if original else "captured_views"]+=1
+                        fallback=False
+                        if record.get("semantic_replaced_by"):
+                            pipeline.drain()
+                            replacement=f"{fid}:{record['semantic_replaced_by']}"
+                            if replacement in successful_original:
+                                sampling["simulator_views_replaced"]+=1
+                                append_jsonl(sampling_path,{"view":ref,"reason":"matched_original_rgbd","replacement":replacement})
+                                continue
+                            fallback=True
+                            sampling["original_fallback_views"]+=1
+                        sig = ("original",record["photo_id"]) if original else pose_signature(record["camera"]) if keyframes is None else None
                         if keyframes is None and pipeline.context is not None and pipeline.context["sig"]==sig:
                             pipeline.drain()
                         if frame.get("geometry_reused_from") or (keyframes is None and sig in seen):
@@ -379,8 +401,8 @@ def main(argv=None):
                             append_jsonl(sampling_path,{"view":ref,"reason":"reused_geometry" if frame.get("geometry_reused_from") else "duplicate_pose"})
                             continue
                         depth = None
-                        reason="dense_pose"
-                        if keyframes is not None:
+                        reason="original_rgbd" if original else "original_rgbd_fallback" if fallback else "dense_pose"
+                        if keyframes is not None and not original and not fallback:
                             t = perf_counter()
                             depth = load_depth(relpath(capture, record["depth"]))
                             rgb = rgb_profile(relpath(capture, record["rgb"]))
@@ -395,7 +417,11 @@ def main(argv=None):
                                 continue
                         t = perf_counter()
                         ref = f"{fid}:{view}"
-                        image = detection_paths[ref] if landmark_enabled(discovery_cfg) else images.path(frame, view, record)
+                        if fallback and landmark_enabled(discovery_cfg):
+                            image=images.archived_fallback(frame,view,record)
+                            detection_paths[ref]=str(image)
+                        else:
+                            image = detection_paths[ref] if landmark_enabled(discovery_cfg) else images.path(frame, view, record)
                         timings["image_render_seconds"] += perf_counter()-t
                         view_classes, extra = classes, {}
                         if landmark_enabled(discovery_cfg):

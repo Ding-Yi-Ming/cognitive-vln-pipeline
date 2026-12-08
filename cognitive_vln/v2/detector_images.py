@@ -1,6 +1,7 @@
 """Independent native RGB rendering for offline object detection only."""
 from contextlib import ExitStack
 from pathlib import Path
+import shutil
 
 import numpy as np
 from PIL import Image
@@ -9,6 +10,7 @@ from ..habitat import Habitat
 from ..io import relpath
 from ..pipeline.cli import scene
 from ..sam31_detector import IMAGE_SIZE
+from .original_photos import is_original
 
 
 class DetectorImages:
@@ -51,7 +53,7 @@ class DetectorImages:
             raise ValueError("detector replay requires the same scene asset and navmesh as capture")
         sensors = dict(self.cfg["sensors"])
         sensors.pop("mapping_range", None)
-        sensors["panoramic"] = any(view != "front" for f in self.frames.values() for view in f["views"])
+        sensors["panoramic"] = any(view != "front" for f in self.frames.values() for view, record in f["views"].items() if not is_original(record))
         depth_size = sensors.get("depth_resolution", 256)
         width, height = (depth_size, depth_size) if isinstance(depth_size, int) else depth_size
         rgb_height = round(self.resolution * height / width)
@@ -63,6 +65,16 @@ class DetectorImages:
                                                      sensors=sensors))
 
     def path(self, frame, view, record):
+        if is_original(record):
+            original=relpath(self.capture,record["rgb"])
+            # Preserve the native photo and its own camera/depth; the
+            # detector image export is also used by frozen-instance replay.
+            if self.resolution is None:
+                return original
+            path=relpath(self.output,f"detector_rgb/{frame['id']}/{view}.jpg")
+            path.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(original,path)
+            return path
         if self.resolution is None:
             return relpath(self.capture, record["rgb"])
         if self.sim is None:
@@ -84,6 +96,17 @@ class DetectorImages:
         Image.fromarray(rgb).save(path, quality=95)
         return path
 
+    def archived_fallback(self, frame, view, record):
+        """Emergency semantic fallback: use the paired archived simulator RGB."""
+        original=relpath(self.capture,record["rgb"])
+        if self.resolution is None:
+            return original
+        path=relpath(self.output,f"detector_rgb/{frame['id']}/{view}.jpg")
+        path.parent.mkdir(parents=True,exist_ok=True)
+        shutil.copyfile(original,path)
+        return path
+
     def metadata(self):
         return {"rgb_resolution": self.resolution, "imgsz": self.imgsz,
-                "source": "native_same_pose_render" if self.resolution is not None else "archived_rgb"}
+                "source": "native_same_pose_render" if self.resolution is not None else "archived_rgb",
+                "original_rgbd_views": sum(is_original(r) for f in self.frames.values() for r in f["views"].values())}

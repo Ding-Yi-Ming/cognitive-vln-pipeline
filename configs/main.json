@@ -35,6 +35,17 @@
     "detector_expand_observed_cues": false,
     "detector_vocabulary_tier": "full",
     "detector_rgb_resolution": 648,
+    "original_photos": {
+      "enabled": true,
+      "root": "data/mp3d_photographs",
+      "require_dataset": false,
+      "max_position_m": 0.85,
+      "max_angle_deg": 35,
+      "min_overlap": 0.15,
+      "min_agreement": 0.70,
+      "replace_agreement": 0.70,
+      "max_gpt_photos": 4
+    },
     "detector_imgsz": 1008,
     "semantic_keyframes": {
       "probe_every": 12,

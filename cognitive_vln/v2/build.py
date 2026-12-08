@@ -32,6 +32,8 @@ from .task_selection import next_random_task
 from .frontier import FrontierHistory
 from .semantic import bind, decision_graph
 from .detector_images import DetectorImages
+from .original_photos import semantic_frames, is_original
+from .landmark_tiers import is_core_review_category
 from ..pipeline.object_fusion import PROTOCOL as INSTANCE_FUSION_PROTOCOL
 from .object_vocabulary import (OBJECT_PROTOCOL, VOCABULARY_REVISION, prompt_vocabulary, detector_request,
                                 sam31_mapping_detections, object_prompt_audit)
@@ -238,6 +240,10 @@ def build(args,cfg):
         assert_connected_graph(nodes,edges)
         audit=topology_audit(floors,nodes,edges)
         preflight_seconds=perf_counter()-preflight_start
+        # Real photographs are semantic evidence only. Never feed them into
+        # geometry/hazard fusion, motion, topology or route station validation.
+        frames=semantic_frames(raw)
+        raw_semantic=list(frames.values())
         # Establish exportability before spending time rendering or segmenting RGB.
         detector_refs=[]
         errors=[]
@@ -266,6 +272,7 @@ def build(args,cfg):
             sampling_path=root/"semantic_sampling.jsonl"
             sampling_path.write_text("",encoding="utf-8")
             seen_views=set()
+            successful_original=set()
             images=stack.enter_context(DetectorImages(cfg,frames,capture,root,meta["scene_identity"]))
             detection_paths = prepare_fixed_detection(cfg,frames,images,capture,root,dense=dense,
                 depth_loader=load_depth) if resident else {}
@@ -295,7 +302,10 @@ def build(args,cfg):
                     append_jsonl(root/"sam31_range_rejections.jsonl",
                                  {"view":ref,"detections":range_result["rejected"]})
                 detector_refs.append(ref)
+                sampling["original_selected_views" if ctx.get("reason")=="original_rgbd" else "simulator_selected_views"]+=1
                 accepted=range_result["accepted_categories"]
+                if ctx["reason"]=="original_rgbd" and any(is_core_review_category(c) for c in accepted):
+                    successful_original.add(ref)
                 if ctx["reason"]=="coverage_probe":
                     sampling["probe_views"]+=1
                     sampling["probe_accepted_proposals"]+=len(accepted)
@@ -311,14 +321,25 @@ def build(args,cfg):
             pipeline=stack.enter_context(OrderedViewPipeline(commit_admission,on_error=admission_error,
                 enabled=mapping.get("sam31_pipeline",True)))
             print(f"SAM 3.1 object detection on {len(raw)} recorded poses (CPU admission pipeline: {pipeline.enabled})",flush=True)
-            for index,frame in enumerate(raw,1):
+            for index,frame in enumerate(raw_semantic,1):
                 ident=frame["id"]
                 priority=frame.get("event") in {"decision","decision_after_survey","task_end","post_task_end"}
                 for view,record in frame["views"].items():
-                    sampling["captured_views"]+=1
                     ref=f"{ident}:{view}"
+                    original=is_original(record)
+                    sampling["original_candidates" if original else "captured_views"]+=1
+                    fallback=False
+                    if record.get("semantic_replaced_by"):
+                        pipeline.drain()
+                        replacement=f"{ident}:{record['semantic_replaced_by']}"
+                        if replacement in successful_original:
+                            sampling["simulator_views_replaced"]+=1
+                            append_jsonl(sampling_path,{"view":ref,"reason":"matched_original_rgbd","replacement":replacement})
+                            continue
+                        fallback=True
+                        sampling["original_fallback_views"]+=1
                     camera=record["camera"]
-                    signature=pose_signature(camera) if dense else None
+                    signature=("original",record["photo_id"]) if original else pose_signature(camera) if dense else None
                     ctx={"ident":ident,"view":view,"ref":ref,"signature":signature}
                     # A failed pending view must not suppress a later duplicate.
                     if dense and pipeline.context is not None and pipeline.context["signature"]==signature:
@@ -330,9 +351,9 @@ def build(args,cfg):
                         continue
                     try:
                         depth=load_depth(relpath(capture,record["depth"]))
-                        reason="dense_pose"
+                        reason="original_rgbd" if original else "original_rgbd_fallback" if fallback else "dense_pose"
                         selected=True
-                        if keyframes is not None:
+                        if keyframes is not None and not original and not fallback:
                             selection_start=perf_counter()
                             rgb=rgb_profile(relpath(capture,record["rgb"]))
                             selected=keyframes.keep(camera,depth,rgb,priority)
@@ -355,7 +376,11 @@ def build(args,cfg):
                             sampling["landmark_text_prompts"] += len(view_classes)
                             sampling["landmark_fixed_full_views"] += 1
                             extra = {"hybrid_auto_policy": "never"}
-                        image=detection_paths[ref] if landmark_enabled(cfg) else images.path(frame,view,record)
+                        if fallback and landmark_enabled(cfg):
+                            image=images.archived_fallback(frame,view,record)
+                            detection_paths[ref]=str(image)
+                        else:
+                            image=detection_paths[ref] if landmark_enabled(cfg) else images.path(frame,view,record)
                         request=detector_request(image,detector.meta["weights"],view_classes,imgsz=images.imgsz,**extra)
                         if independent:
                             label_images[ref]=request["image"]

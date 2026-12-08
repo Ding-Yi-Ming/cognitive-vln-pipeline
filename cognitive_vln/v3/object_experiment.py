@@ -192,7 +192,10 @@ def experiment_config(config, capture_cfg, args):
 
 def prepare(args, output, capture, conf, quality):
     cc=read_json(capture/"config.json")
-    frames={f["id"]:f for f in read_json(capture/"frames.json")}
+    from ..v2.original_photos import semantic_frames
+    raw=read_json(capture/"frames.json")
+    frames={f["id"]:f for f in raw}
+    calibrated=semantic_frames(raw)
     split=read_json(capture/"split.json")
     mapping_ids={str(t["id"]) for t in split["mapping"]}
     map_file=Path(args.map).resolve() if args.map else None
@@ -200,7 +203,7 @@ def prepare(args, output, capture, conf, quality):
     if map_data:
         if map_data["source"]["scene"]!=cc["scene"]:
             raise ValueError("map and capture refer to different scenes")
-        if any(frames.get(k)!=v for k,v in map_data["frames"].items()):
+        if any(frames.get(k)!=v and calibrated.get(k)!=v for k,v in map_data["frames"].items()):
             raise ValueError("map frames do not match acquired capture")
         frames=map_data["frames"]
     if (args.frozen_rgb or conf["mapping"].get("detector_rgb_resolution") is not None) and not map_data:

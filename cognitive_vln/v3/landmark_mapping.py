@@ -346,16 +346,18 @@ def mark_fixed_proposals(response):
 def _prepare_detection_images(config, frames, images, capture, *, dense, depth_loader):
     """Preserve acquired-keyframe selection and release the renderer before SAM."""
     from ..io import relpath
+    from ..v2.original_photos import semantic_views, is_original
     keyframes = None if dense else SemanticKeyframes.from_mapping(config["mapping"])
     seen, paths = set(), {}
     for frame in frames.values():
         priority = frame.get("event") in {"decision","decision_after_survey","task_end","post_task_end"}
-        for view, record in frame["views"].items():
+        for view, record in semantic_views(frame):
             camera = record["camera"]
-            sig = pose_signature(camera) if dense else None
+            original=is_original(record)
+            sig = ("original",record["photo_id"]) if original else pose_signature(camera) if dense else None
             if frame.get("geometry_reused_from") or (dense and sig in seen):
                 continue
-            if keyframes is not None and not keyframes.keep(camera,
+            if not original and keyframes is not None and not keyframes.keep(camera,
                     depth_loader(relpath(capture,record["depth"])),
                     rgb_profile(relpath(capture,record["rgb"])),priority):
                 continue

@@ -1,0 +1,283 @@
+"""Mapping-only original Matterport3D RGB-D evidence.
+
+Read the official undistorted .conf format (MaskClustering dataset/matterport.py);
+do not use semantic annotations, goal poses, or unvisited photo inventory for
+discovery. A photo is admitted only through an acquired simulated observation.
+Its own camera/depth are preserved and never used for motion/occupancy fusion.
+"""
+from collections import Counter
+from functools import lru_cache
+from math import cos, radians
+from pathlib import Path
+import shutil
+
+import numpy as np
+from PIL import Image
+from scipy.spatial import cKDTree
+from scipy.spatial.transform import Rotation
+
+from ..habitat import camera_points
+from ..io import relpath
+from ..pipeline.instance_view_geometry import world_to_camera
+
+PROTOCOL = "mp3d_original_rgbd_local_v1"
+# Standard MP3D Z-up world -> Habitat Y-up world. Undistorted .conf poses
+# already use optical -Z forward, +Y up (GAPS / MaskClustering).
+MP3D_TO_HABITAT = np.array([[1.,0.,0.], [0.,0.,1.], [0.,-1.,0.]])
+SIZE = (1280, 1024)
+DEFAULTS = {"enabled": False, "root": "data/mp3d_photographs",
+            "require_dataset": False, "max_position_m": .85,
+            "max_angle_deg": 35., "min_overlap": .15, "min_agreement": .70,
+            "replace_agreement": .70, "max_gpt_photos": 4}
+
+
+def settings(mapping):
+    s = {**DEFAULTS, **mapping.get("original_photos", {})}
+    if (type(s["enabled"]) is not bool or type(s["require_dataset"]) is not bool
+            or not 0 < s["max_position_m"] <= 2
+            or not 0 < s["max_angle_deg"] <= 90
+            or not 0 < s["min_overlap"] <= s["replace_agreement"] <= 1
+            or not 0 < s["min_agreement"] <= 1
+            or type(s["max_gpt_photos"]) is not int or not 0 <= s["max_gpt_photos"] <= 4):
+        raise ValueError("invalid mapping.original_photos settings")
+    return s
+
+
+def parse_conf(path, root, size=SIZE):
+    """Official 3x3 intrinsics, 4x4 camera-to-world, 1/4000 metre depth."""
+    rows, intr, declared = [], None, None
+    for line in Path(path).read_text().splitlines():
+        parts = line.split()
+        if not parts or parts[0].startswith("#"):
+            continue
+        if parts[0] == "n_images":
+            declared = int(parts[1])
+        elif parts[0] == "intrinsics_matrix":
+            intr = np.asarray(parts[1:], float).reshape(3,3)
+        elif parts[0] == "scan":
+            if intr is None or len(parts) != 19:
+                raise ValueError("invalid Matterport undistorted scan/calibration")
+            t = np.asarray(parts[3:], float).reshape(4,4)
+            if (not np.isfinite(t).all() or not np.isfinite(intr).all()
+                    or not np.allclose(t[3], [0,0,0,1], atol=1e-5)
+                    or not np.allclose(t[:3,:3].T @ t[:3,:3], np.eye(3), atol=.002)
+                    or np.linalg.det(t[:3,:3]) < .99
+                    or min(intr[0,0],intr[1,1]) <= 0):
+                raise ValueError("invalid calibrated Matterport camera")
+            # Match the official MaskClustering loader's raw pixel matrix;
+            # both RGB and depth are decoded in identical array orientation.
+            rgb = relpath(root, "undistorted_color_images/"+parts[2])
+            depth = relpath(root, "undistorted_depth_images/"+parts[1])
+            if not rgb.is_file() or not depth.is_file():
+                raise FileNotFoundError(f"missing paired original RGB-D: {rgb.name}")
+            camera = {"position": (MP3D_TO_HABITAT @ t[:3,3]).tolist(),
+                      "rotation_xyzw": Rotation.from_matrix(MP3D_TO_HABITAT @ t[:3,:3]).as_quat().tolist(),
+                      "fx":float(intr[0,0]),"fy":float(intr[1,1]),
+                      "cx":float(intr[0,2]),"cy":float(intr[1,2]),
+                      "width":size[0],"height":size[1],
+                      "coordinate_system":"habitat_x_right_y_up_z_back","depth_units":"m"}
+            rows.append({"photo_id":rgb.stem,"rgb":rgb,"depth":depth,"camera":camera})
+    if not rows or (declared is not None and declared != len(rows)):
+        raise ValueError("incomplete Matterport camera configuration")
+    if len({r["photo_id"] for r in rows}) != len(rows):
+        raise ValueError("duplicate original image IDs")
+    return rows
+
+
+def overlap_stats(a, da, b, db, *, grid=24):
+    """Full-view coverage and consistency within the measured common FOV.
+
+    Invalid, out-of-view and occluded pixels count against coverage. A
+    bidirectional check rejects misleading close cameras across walls or at
+    wrong heights/orientations and protects the unobserved part of each FOV.
+    """
+    da, db = np.asarray(da).squeeze(), np.asarray(db).squeeze()
+    if da.shape != (a["height"],a["width"]) or db.shape != (b["height"],b["width"]):
+        raise ValueError("depth shape differs from calibrated camera")
+    u,v = np.meshgrid(np.linspace(0,a["width"]-1,grid).astype(int),
+                      np.linspace(0,a["height"]-1,grid).astype(int))
+    u,v = u.ravel(),v.ravel()
+    d = da[v,u]
+    valid = np.isfinite(d)&(d>.15)&(d<10.)
+    if not valid.any():
+        return 0.,0.,0.
+    world = camera_points(u[valid],v[valid],d[valid],a)
+    local = world_to_camera(world,b)
+    z = -local[:,2]
+    i = np.flatnonzero(np.isfinite(local).all(1)&(z>.15)&(z<10.))
+    if not len(i):
+        return 0.,0.,0.
+    x = np.rint(b["fx"]*local[i,0]/z[i]+b["cx"]).astype(int)
+    y = np.rint(b["cy"]-b["fy"]*local[i,1]/z[i]).astype(int)
+    inside = (x>=0)&(x<b["width"])&(y>=0)&(y<b["height"])
+    i,x,y=i[inside],x[inside],y[inside]
+    expected = z[i]
+    measured = db[y,x]
+    comparable = np.isfinite(measured)&(measured>.15)&(measured<10.)
+    agree = comparable & (np.abs(measured-expected)<=np.maximum(.12,.035*expected))
+    count=int(np.count_nonzero(comparable))
+    return float(agree.sum()/len(u)), float(agree.sum()/max(1,count)), float(count/len(u))
+
+
+def measured_overlap(a, da, b, db, *, grid=24):
+    return overlap_stats(a,da,b,db,grid=grid)[0]
+
+
+class OriginalPhotos:
+    def __init__(self, mapping, scene_path, output):
+        self.cfg = settings(mapping)
+        self.output = Path(output)
+        self.stats = Counter()
+        self.rows = []
+        self.status = "disabled"
+        self.saved = {}
+        self.claimed = set()
+        if not self.cfg["enabled"]:
+            return
+        scene_path = Path(scene_path)
+        if scene_path.suffix != ".glb":
+            self.status = "unsupported_scene"
+            return
+        sid = scene_path.stem
+        base = Path(self.cfg["root"])
+        candidates = (base/sid, base/"v1"/"scans"/sid, base/"scans"/sid, base/"v1"/"scans"/sid/sid, base/"scans"/sid/sid, base/sid/sid, base)
+        root = next((p for p in candidates if (p/"undistorted_camera_parameters"/f"{sid}.conf").is_file()),None)
+        if root is None:
+            self.status = "dataset_missing"
+            if self.cfg["require_dataset"]:
+                raise FileNotFoundError(f"original Matterport3D RGB-D missing for {sid} under {base}")
+            print(f"Original RGB-D: {sid} missing under {base}; retaining all simulator semantic views.",flush=True)
+            return
+        # Fail closed for an incomplete or invalid dataset, rather than silently
+        # associating one image with somebody else's depth.
+        self.rows = parse_conf(root/"undistorted_camera_parameters"/f"{sid}.conf",root)
+        self.tree = cKDTree([r["camera"]["position"] for r in self.rows])
+        self.quats = np.asarray([r["camera"]["rotation_xyzw"] for r in self.rows])
+        self.status = "available"
+        print(f"Original RGB-D: indexed {len(self.rows)} calibrated photos for {sid}; local acquisition only.",flush=True)
+
+    @lru_cache(maxsize=8)
+    def depth(self, index):
+        r = self.rows[index]
+        with Image.open(r["depth"]) as im:
+            raw = np.asarray(im)
+        with Image.open(r["rgb"]) as im:
+            if im.size != SIZE:
+                raise ValueError("original RGB does not match official undistorted calibration")
+        if raw.shape != SIZE[::-1] or raw.dtype.kind not in "ui" or raw.max() > 65535:
+            raise ValueError("original depth does not match official undistorted calibration")
+        return raw.astype(np.float32)/4000.
+
+    def restore(self, frames):
+        for frame in frames:
+            if frame.get("geometry_reused_from"):
+                continue
+            for rec in frame.get("original_views", {}).values():
+                self.saved[rec["photo_id"]] = {k:rec[k] for k in ("rgb","depth","camera","photo_id","source")}
+                if rec.get("replaces_simulator"):
+                    self.claimed.add(rec["photo_id"])
+
+    def match(self, camera, depth):
+        if not self.rows:
+            return None
+        self.stats["simulator_candidates"] += 1
+        q = np.asarray(camera["rotation_xyzw"])
+        p = np.asarray(camera["position"])
+        indices = self.tree.query_ball_point(p,self.cfg["max_position_m"])
+        threshold = cos(radians(self.cfg["max_angle_deg"])/2)
+        best = None
+        for index in indices:
+            r = self.rows[index]
+            dot = abs(float(np.dot(q,self.quats[index])))
+            if dot < threshold:
+                continue
+            try:
+                raw = self.depth(index)
+                a,ca,oa = overlap_stats(r["camera"],raw,camera,depth)
+                b,cb,ob = overlap_stats(camera,depth,r["camera"],raw)
+            except (OSError, ValueError) as e:
+                self.stats["invalid_original_candidates"] += 1
+                continue
+            # Different fields of view are expected. Calibrate using the
+            # common measured region, but replace only broad full-view overlap.
+            if min(oa,ob)<self.cfg["min_overlap"] or min(ca,cb)<self.cfg["min_agreement"]:
+                continue
+            rank = (min(a,b), (a+b)/2, dot, -float(np.linalg.norm(p-r["camera"]["position"])), -index)
+            if best is None or rank > best[0]:
+                best = rank,index,a,b,ca,cb
+        if best is None:
+            self.stats["no_compatible_photo"] += 1
+            return None
+        _,i,a,b,ca,cb = best
+        r=self.rows[i]
+        ident=r["photo_id"]
+        first = ident not in self.saved
+        if first:
+            folder=self.output/"original_rgbd"
+            folder.mkdir(parents=True,exist_ok=True)
+            rgb=folder/(ident+".jpg")
+            dep=folder/(ident+".npz")
+            shutil.copyfile(r["rgb"],rgb)
+            np.savez_compressed(dep,depth=self.depth(i))
+            self.saved[ident] = {"rgb":str(rgb.relative_to(self.output)),
+                "depth":str(dep.relative_to(self.output)),"camera":r["camera"],
+                "photo_id":ident,"source":"matterport3d_original_rgbd"}
+        # Never let one photograph replace an arbitrary number of independent
+        # simulator viewpoints. Repeated matches remain eligible via ordinary keyframes.
+        replace = first and min(a,b)>=self.cfg["replace_agreement"] and ident not in self.claimed
+        if replace:
+            self.claimed.add(ident)
+            self.stats["simulator_replacements"] += 1
+        self.stats["compatible_matches"] += 1
+        return {**self.saved[ident],"replaces_simulator":replace,
+                "original_to_simulator_agreement":round(a,4),
+                "simulator_to_original_agreement":round(b,4),
+                "original_common_fov_consistency":round(ca,4),
+                "simulator_common_fov_consistency":round(cb,4),
+                "position_difference_m":round(float(np.linalg.norm(p-r["camera"]["position"])),4)}
+
+    def report(self):
+        return {"protocol":PROTOCOL,"status":self.status,"settings":self.cfg,
+                "indexed_photos":len(self.rows),"unique_acquired_photos":len(self.saved),
+                "claimed_replacements":len(self.claimed),"counts":dict(self.stats)}
+
+
+def semantic_frames(raw):
+    """Overlay unique locally acquired photo evidence AFTER geometry fusion.
+
+    Keep original robot pose and simulator views (for safety/region review).
+    Real image entries have their own calibrated camera and depth, plus a
+    traceable originating simulator view. Aliases never add independent views.
+    """
+    frames={}
+    seen=set()
+    for frame in raw:
+        views={k:dict(v) for k,v in frame["views"].items()}
+        row={**frame,"views":views}
+        if not frame.get("geometry_reused_from"):
+            for name,record in frame.get("original_views",{}).items():
+                if name not in views:
+                    raise ValueError("original RGB-D has no acquired simulator counterpart")
+                ident=record["photo_id"]
+                if ident not in seen:
+                    ref="original_"+name
+                    if ref in views:
+                        raise ValueError("duplicate original view name")
+                    views[ref]={**record,"matched_simulator_view":name}
+                    if record.get("replaces_simulator"):
+                        views[name]["semantic_replaced_by"]=ref
+                    seen.add(ident)
+        row["views"]={**{k:v for k,v in views.items() if is_original(v)},
+                      **{k:v for k,v in views.items() if not is_original(v)}}
+        frames[frame["id"]]=row
+    return frames
+
+
+def semantic_views(frame):
+    """Do not render or segment replaced simulator RGB; preserve all real RGB-D."""
+    return ((name,record) for name,record in frame["views"].items()
+            if not record.get("semantic_replaced_by"))
+
+
+def is_original(record):
+    return record.get("source")=="matterport3d_original_rgbd"

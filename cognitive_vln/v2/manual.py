@@ -21,6 +21,7 @@ from ..pipeline.teacher import TeacherError
 from .coverage import TaskMapMonitor, validate_task_traces, assess, pose_floor, geometry_completion_reasons, candidate_floor
 from .task_selection import next_random_task
 from .build import load_depth, read_traces
+from .original_photos import OriginalPhotos
 from .fusion_checkpoint import VERSION as FUSION_VERSION, load_checkpoint, save_checkpoint, validate_aliases
 from ..habitat import MOVES
 
@@ -93,6 +94,7 @@ class Recorder:
         self._hazard_keys={}
         self._last_survey_position=None
         self._checkpoint_hashes={}
+        self.original_photos=None
 
     @contextmanager
     def timed(self,name):
@@ -212,6 +214,15 @@ class Recorder:
             ranges=capture_clouds(self.fusion,obs.get("mapping_clouds",[]),folder,self.root,pose)
         frame={"id": ident, "episode_id": episode, "event": event, "pose": self.sim.pose(),
                "views": views,"range_observations":ranges}
+        if self.original_photos is not None:
+            with self.timed("original_photo_matching"):
+                real={}
+                for view,item in panorama(obs).items():
+                    record=self.original_photos.match(views[view]["camera"],item["depth"])
+                    if record is not None:
+                        real[view]=record
+                if real:
+                    frame["original_views"]=real
         self.frames.append(frame)
         if self.detector is not None:
             marks=[]
@@ -988,12 +999,14 @@ def collect(args, cfg):
             raise ValueError("cannot resume with different scene assets")
         with Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=sensors) as sim, ExitStack() as stack:
             rec=Recorder(root,sim,cfg)
+            rec.original_photos=OriginalPhotos(mapping,assets.path,root)
             if mapping.get("boundary_detector",True) and not getattr(args,"no_detector",False):
                 rec.detector=stack.enter_context(open_detector(mapping,root/"boundary_detector.log"))
                 write_json(root/"boundary_detector.json",rec.detector.meta)
             coverage=[]; serial=0; seen=[]
             if args.resume:
                 restore(rec, asset_identity)
+                rec.original_photos.restore(rec.frames)
                 coverage=read_json(root/"coverage_progress.json") if (root/"coverage_progress.json").exists() else []
                 serial=max((int(p.stem.split("-")[-1]) for p in root.glob("action-*.json")),default=0)
                 seen=read_json(root/"exploration_seen.json") if (root/"exploration_seen.json").exists() else []
@@ -1031,11 +1044,13 @@ def collect(args, cfg):
                     except (OSError,ValueError,TypeError) as error:
                         print(f"Fusion checkpoint unavailable; export will replay evidence: {error}",flush=True)
                 write_json(root/"mapping_timings.json",rec.timing_report())
+                write_json(root/"original_photo_audit.json",rec.original_photos.report())
                 write_json(root/"mapping_task_selection.json",selection)
                 if continuing:
                     write_json(root/"config.json",cfg)
                 write_json(root/"capture.json",{"scene":cfg["scene"],"scene_identity":asset_identity,
                     "teacher":"GPT mapping Teacher",
+                    "original_photos":rec.original_photos.report(),
                     "tasks":len(rec.traces),"frames":len(rec.frames),"views":sum(len(f["views"]) for f in rec.frames),
                     "mapping_geometry_validation":"sensor_connected",
                     "fusion_checkpoint_version":FUSION_VERSION,
@@ -1251,6 +1266,32 @@ def collect(args, cfg):
                         if loop_context is not None:
                             request["mapping_loop_recovery"]=loop_context
                         images=[image,grid_image]
+                        # These are local, separately calibrated photographs,
+                        # not the current simulator pixels or safety evidence.
+                        local_photos=indexed_frames[frame].get("original_views",{})
+                        if local_photos and rec.original_photos is not None:
+                            photo_evidence=[]
+                            seen_photo_ids=set()
+                            limit=rec.original_photos.cfg["max_gpt_photos"]
+                            for view,record in local_photos.items():
+                                if len(photo_evidence)>=limit:
+                                    break
+                                if record["photo_id"] in seen_photo_ids:
+                                    continue
+                                seen_photo_ids.add(record["photo_id"])
+                                images.append(relpath(root,record["rgb"]))
+                                photo_evidence.append({"image_index_1based":len(images),
+                                    "matched_current_simulator_view":view,
+                                    "photo_id":record["photo_id"],
+                                    "camera_position":record["camera"]["position"],
+                                    "camera_offset_m":record["position_difference_m"]})
+                            if photo_evidence:
+                                request["local_original_photo_evidence"]=photo_evidence
+                                request["original_photo_policy"]=(
+                                    "Supplementary historical real photos near the current acquired pose; "
+                                    "use for recognizing visible objects and room identity only. "
+                                    "Not the exact current camera, not motion, clearance, frontier or repair evidence. "
+                                    "All physical actions and geometry edits must use the current simulator observations.")
                         final_repair_review=bool(loop_event and loop_event["stage"]=="stop" and
                             loop_guard.reserve_final_repair_review(bool(repairs)))
                         if final_repair_review:
