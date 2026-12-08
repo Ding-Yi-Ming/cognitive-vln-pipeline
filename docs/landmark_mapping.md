@@ -93,17 +93,22 @@ This does not change SAM, MaskClustering, review routing or online navigation.
      25 points or instances below two observations, or suppress all
      one-sided 80%-contained objects before semantics. Existing native
      depth quality handles discontinuities and the existing post-label
-     identity/attachment checks handle duplicate surfaces with semantic
-     and independent residual evidence. These differences protect small
+     identity/attachment checks handle duplicate surfaces with verified
+     semantic evidence. These differences protect small
      landmarks and avoid mixing adjacent or attached real objects.
      Known non-core subordinate details (e.g. pillows on a bed) may be
      absorbed as searchable attributes at 80% one-way measured containment
      after both labels pass review and a unique trusted carrier is identified.
      Compatible cross-label body fragments now use 80% one-way containment,
-     while retaining the 50% reverse-containment limit, independent residual,
-     unique trusted carrier and review checks. The other core-pair threshold
+     without an upper reverse-containment limit or independent-residual veto.
+     Require a unique eligible trusted carrier and reuse existing review
+     and distinct-object checks; do not make additional model calls merely
+     because duplicate identity is ambiguous. The other core-pair threshold
      stays at 95%; independent landmark classes such as sink/counter or wall
      lamp/sofa are never suppressed by this rule.
+     Vetted broad/fine names (including chair/dining chair and rug/bath mat)
+     do not trigger a new category conflict. Keep both confirmed core IDs
+     if they cannot be consolidated without losing the fine category.
      The original measured geometry and subordinate evidence stay auditable.
    - Fusion protocol `maskclustering_sparse_rgbd_v4_surface_refinement`;
      rebuild from the original SAM masks/depth/camera poses, not old frozen

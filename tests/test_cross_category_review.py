@@ -376,7 +376,7 @@ class CrossCategoryTests(unittest.TestCase):
             self.assertEqual(Teacher.seen,["landmark_final_review"])
             self.assertEqual(set(apply_labels(load_frozen(path),audit)),{"tv"})
 
-    def test_post_gpt_merges_only_strong_geometry_and_holds_ambiguity(self):
+    def test_post_gpt_merges_only_strong_geometry_and_retains_core_ambiguity(self):
         from cognitive_vln.v3.cross_category_review import geometry_identity_merges, hold_unresolved_identity
         pts=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(24) for y in range(24)])
         poly=[[.1,.1],[.8,.1],[.8,.8],[.1,.8]]
@@ -402,8 +402,8 @@ class CrossCategoryTests(unittest.TestCase):
                 self.assertFalse(held)
             else:
                 self.assertFalse(merges)
-                self.assertEqual(held,{"new":["p"]})
-                self.assertEqual(effective["new"]["status"],"uncertain")
+                self.assertFalse(held)
+                self.assertEqual(effective["new"]["status"],"confirmed")
             self.assertEqual(result["new"]["status"],"confirmed")
         # A different confirmed category, a reflected mask, or multiple
         # plausible carriers never qualifies for deterministic merging.
@@ -618,3 +618,4 @@ class CrossCategoryTests(unittest.TestCase):
         _,_,pairs=final_identity_candidates(frozen,result,{},{"new"})
         self.assertEqual(len(pairs),1)
         self.assertEqual(next(iter(pairs.values()))["target_surface_fraction"],1.)
+

@@ -75,7 +75,7 @@ class LandmarkGeometryTests(unittest.TestCase):
         self.assertEqual(rows, original)
         self.assertEqual(effective["seat_a"]["status"], "rejected")
 
-    def test_cross_label_containment_80_boundary_keeps_independent_evidence(self):
+    def test_cross_label_containment_80_boundary_reuses_distinct_verdict(self):
         large = grid(60, 20, 10)
         for shared in (799, 800, 810, 949, 950, 970):
             small = np.vstack((large[:shared], grid(1000-shared, 1, 1, (5., 0., 0.))))
@@ -85,7 +85,7 @@ class LandmarkGeometryTests(unittest.TestCase):
                             "small":candidate("small","chair",small,poses=poses)}
                     pairs = nested_core_pairs(rows, labels(rows))
                     _, merges = nested_core_merges(rows, accepted(rows), pairs, set(rows), set())
-                    self.assertEqual("small" in merges, shared >= 800 and poses == 1)
+                    self.assertEqual("small" in merges, shared >= 800)
                     _, distinct_merges = nested_core_merges(rows, accepted(rows), pairs, set(rows),
                                                           {frozenset(("large","small"))})
                     self.assertFalse(distinct_merges)
@@ -100,9 +100,11 @@ class LandmarkGeometryTests(unittest.TestCase):
                         "small":candidate("small",small_category,small)}
                 pairs = nested_core_pairs(rows, labels(rows))
                 self.assertIn("small", nested_core_merges(rows, accepted(rows), pairs, set(rows), set())[1])
-                # Equal-size overlapping objects are not newly admitted at 80%.
+                # No upper reverse-containment cap, even at 80% one-way.
                 rows["large"] = candidate("large",large_category,large[:1400])
-                self.assertFalse(nested_core_pairs(rows, labels(rows)))
+                pairs = nested_core_pairs(rows, labels(rows))
+                self.assertTrue(pairs)
+                self.assertIn("small", nested_core_merges(rows, accepted(rows), pairs, set(rows), set())[1])
 
     def test_same_label_nested_fragment_stays_at_95(self):
         large = grid(60, 20, 10)
@@ -120,8 +122,8 @@ class LandmarkGeometryTests(unittest.TestCase):
         def merges(trusted=None, distinct=()):
             return nested_core_merges(rows, accepted(rows), nested_core_pairs(rows, labels(rows)),
                                       set(rows) if trusted is None else trusted, set(distinct))[1]
-        # Even only 2% residual, but physically independent multi-view support.
-        self.assertFalse(merges())
+        # Residual voxels no longer veto an otherwise eligible merge.
+        self.assertIn("small", merges())
         rows["small"]["attributes"][1]["values"]["camera_xyz"] = [0.,0.,1.]
         self.assertIn("small", merges())
         self.assertFalse(merges(distinct=[frozenset(rows)]))
@@ -147,15 +149,15 @@ class LandmarkGeometryTests(unittest.TestCase):
         self.assertNotIn("duplicate_of",effective["pillow"])
         self.assertTrue(merges["pillow"]["preserve_reference"])
 
-    def test_adjacent_chairs_and_independent_residual_not_merged(self):
+    def test_adjacent_chairs_do_not_merge_without_overlap_and_distinct_veto(self):
         from cognitive_vln.v3.cross_category_review import geometry_identity_merges
         large=grid(40,20,15)
         rows={"chair_a":candidate("chair_a","chair",large,poses=2),
               "chair_b":candidate("chair_b","chair",large+[1.,0.,0.],poses=2),
               "loose_pillow":candidate("loose_pillow","pillow",grid(10,5,8,(3.,0.,0.)))}
         self.assertFalse(nested_core_pairs(rows,labels(rows)))
-        # An overlapped candidate can still show a true separate residual
-        # with >=2 independent camera positions, even for the older merge gate.
+        # The residual check is removed from the ordinary merge gate too;
+        # the explicit distinct-object decision is still authoritative.
         small=np.vstack((large[:1800],grid(30,1,1,(3.,0.,0.))))
         rows["seat"]=candidate("seat","chair",small,poses=2)
         pair={"target":"seat","reference":"chair_a","shared_voxels":1800,
@@ -163,7 +165,9 @@ class LandmarkGeometryTests(unittest.TestCase):
               "target_surface_fraction":1800/1830,"reference_surface_fraction":1800/len(large),
               "same_category":True}
         _,merges=geometry_identity_merges(rows,accepted(rows),{"p":pair},set(rows),set())
-        self.assertFalse(merges)
+        self.assertIn("seat",merges)
+        self.assertFalse(geometry_identity_merges(rows,accepted(rows),{"p":pair},set(rows),
+                          {frozenset(("seat","chair_a"))})[1])
 
     def test_recovery_cannot_suppress_existing_carrier(self):
         rows = self.fixture()
@@ -260,9 +264,63 @@ class LandmarkGeometryTests(unittest.TestCase):
                 self.assertFalse(run(a, b))
         self.assertFalse(run("chair", "office chair", small + [2., 0., 0.], poses=2))
         residual = np.vstack((large[:980], grid(20, 1, 1, (5., 0., 0.))))
-        self.assertFalse(run("chair", "office chair", residual, poses=2))
+        self.assertIn("a", run("chair", "office chair", residual, poses=2))
         self.assertIn("a", run("chair", "office chair", residual, poses=1))
         self.assertIn("a", run("pillow", "bunk bed"))
+
+    def test_compatible_core_names_keep_fine_label_without_conflict(self):
+        from cognitive_vln.v3.landmark_geometry import hold_nested_category_conflicts
+        from cognitive_vln.v3.local_category_agreement import same_carrier_names, REVIEW_CLASSES
+        self.assertEqual(len(REVIEW_CLASSES),240)
+        self.assertTrue(same_carrier_names("chair","dining chair"))
+        self.assertTrue(same_carrier_names("rug","bath mat"))
+        self.assertFalse(same_carrier_names("sink","counter"))
+        self.assertFalse(same_carrier_names("chair","sofa"))
+        large=grid(60,20,10)
+        for broad,fine in (("chair","dining chair"),("rug","bath mat")):
+            with self.subTest(broad=broad,fine=fine):
+                rows={"large":candidate("large",broad,large),
+                      "small":candidate("small",fine,large[:500])}
+                pairs=nested_core_pairs(rows, labels(rows))
+                self.assertEqual(len(pairs),1)
+                result,merges=nested_core_merges(rows,accepted(rows),pairs,set(rows),set())
+                self.assertFalse(merges)  # Preserve the more informative label.
+                held,retained=hold_nested_category_conflicts(result,pairs,set(),set(),recovered={"small"})
+                self.assertFalse(held)
+                self.assertIn("small",retained)
+                self.assertEqual(result["small"]["category"],fine)
+                self.assertEqual(result["small"]["status"],"confirmed")
+                # In the other direction, the fine carrier can absorb the broad fragment.
+                rows["large"]["category"],rows["small"]["category"]=fine,broad
+                pairs=nested_core_pairs(rows, labels(rows))
+                _,merges=nested_core_merges(rows,accepted(rows),pairs,set(rows),set())
+                self.assertIn("small",merges)
+
+    def test_unique_carrier_counts_only_eligible_options(self):
+        large=grid(60,20,10)
+        rows={"small":candidate("small","chair",large[:300]),
+              "large":candidate("large","sofa",large),
+              "unrelated":candidate("unrelated","counter",large)}
+        pairs=nested_core_pairs(rows,labels(rows))
+        _,merges=nested_core_merges(rows,accepted(rows),pairs,set(rows),set())
+        self.assertEqual(merges["small"]["reference"],"large")
+
+    def test_unrelated_nested_names_still_require_resolution(self):
+        from cognitive_vln.v3.landmark_geometry import hold_nested_category_conflicts
+        large=grid(60,20,10)
+        rows={"small":candidate("small","sink",large[:300]),
+              "large":candidate("large","counter",large)}
+        pairs=nested_core_pairs(rows,labels(rows))
+        result,merges=nested_core_merges(rows,accepted(rows),pairs,set(rows),set())
+        self.assertFalse(merges)
+        held,retained=hold_nested_category_conflicts(result,pairs,set(),set())
+        self.assertIn("small",held)
+        self.assertFalse(retained)
+        # Existing independent visual confirmation is still respected.
+        result=accepted(rows)
+        held,_=hold_nested_category_conflicts(result,pairs,{frozenset(rows)},set())
+        self.assertFalse(held)
+        self.assertEqual(result["small"]["status"],"confirmed")
 
     def test_final_group_export_rechecks_all_surfaces_and_keeps_attachment_metadata(self):
         from unittest.mock import patch

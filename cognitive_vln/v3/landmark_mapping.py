@@ -19,7 +19,7 @@ from ..v2.object_vocabulary import object_category_relation, DETAIL_OBJECTS
 from ..v2.landmark_tiers import CORE_OBJECTS, is_core_review_category, mandatory_gpt_category
 from ..pipeline.teacher import TeacherError
 from .local_category_agreement import (REVIEW_CLASSES, REVIEW_VOCABULARY_PROMPT,
-    category_agreement, category_check, review_category)
+    category_agreement, category_check, review_category, same_carrier_names)
 from .semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
 from .verified_instance_labeling import _category, validate_verdict, sam_evidence
 from .instance_labeler import settings, load_frozen, annotation_settings_sha256, PROTOCOL
@@ -977,7 +977,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
         protect_existing_from_recovery,
         unresolved_category_conflicts, GEOMETRY_IDENTITY_PROTOCOL, PROTOCOL as CONFLICT_PROTOCOL)
     from .landmark_geometry import (PROTOCOL as CORE_GEOMETRY_PROTOCOL, landmark_shape_risk,
-                                    nested_core_pairs, nested_core_merges)
+                                    nested_core_pairs, nested_core_merges, hold_nested_category_conflicts)
     path,output=Path(path).resolve(),Path(output)
     output.mkdir(parents=True,exist_ok=True)
     cache=output/"landmark-audit-cache";cache.mkdir(exist_ok=True)
@@ -1080,7 +1080,8 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     for pair in nested_pairs.values():
         a,b=pair["target"],pair["reference"]
         if (a in identity_merges or b in identity_merges or a in suppressed or b in suppressed
-                or pair["same_category"] or pair.get("attachment") or frozenset((a,b)) in distinct):
+                or pair["same_category"] or pair.get("attachment") or frozenset((a,b)) in distinct
+                or same_carrier_names(nested_labels[a],nested_labels[b])):
             continue
         if local.get(a,{}).get("status") == "confirmed" and local.get(b,{}).get("status") == "confirmed":
             reasons[a].append("core_nested_category_conflict")
@@ -1365,21 +1366,12 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     # smaller candidate has never been independently reviewed, keep it
     # pending rather than silently publishing a conflicting label. Never
     # invalidate an established object solely because recovery found a new one.
-    nested_held={}
-    protected=set(suppressed.values()) | {m["reference"] for m in post_merges.values()}
-    for pid,pair in final_nested.items():
-        a,b=pair["target"],pair["reference"]
-        if (pair["same_category"] or pair.get("attachment") or frozenset((a,b)) in distinct or
-                any(result[e]["status"]!="confirmed" for e in (a,b))):
-            continue
-        candidate=b if b in recovered_ids and a not in recovered_ids else a
-        if candidate in protected or (candidate in external and candidate not in recovered_ids):
-            continue
-        result[candidate].update(status="uncertain",category=None,object_type="unclear",
-                                 issues=["duplicate"],requires_external_review=True,
-                                 local_validation_passed=False)
-        nested_held.setdefault(candidate,[]).append(pid)
+    nested_held,nested_retained=hold_nested_category_conflicts(
+        result,final_nested,distinct,set(external),
+        protected=set(suppressed.values()) | {m["reference"] for m in post_merges.values()},
+        recovered=recovered_ids)
     audit["core_geometry_review"]["final_nested_held"]=nested_held
+    audit["core_geometry_review"]["final_nested_retained_compatible"]=nested_retained
     held.update(nested_held)
     identity_merges.update(post_merges)
     final_suppressed={eid:m["reference"] for eid,m in post_merges.items()}

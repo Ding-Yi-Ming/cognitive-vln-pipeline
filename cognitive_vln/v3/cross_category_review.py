@@ -10,8 +10,9 @@ import json
 from ..io import file_digest
 from ..pipeline.surface_voxels import GRAPH_FIELD, decode_surface, strong_surface_match
 from ..v2.object_vocabulary import object_category_relation
+from ..v2.landmark_tiers import is_core_review_category
 from .local_category_agreement import (REVIEW_CLASSES, REVIEW_VOCABULARY_PROMPT,
-    review_category, category_check)
+    review_category, category_check, same_carrier_names)
 
 PROTOCOL = "surface_identity_and_blind_carrier_review_v3"
 PROMPT = """Compare two measured indoor candidates in each pair, separately from other pairs.
@@ -308,7 +309,7 @@ def unresolved_category_conflicts(review, pending, suppressed):
     return dict(by_id)
 
 
-GEOMETRY_IDENTITY_PROTOCOL = "measured_identity_merge_v5_only_reviewed_candidates"
+GEOMETRY_IDENTITY_PROTOCOL = "measured_identity_merge_v6_core_recall_first"
 AUTO_DUPLICATE_CONTAINMENT = .90
 AUTO_DUPLICATE_REFERENCE_FRACTION = .25
 # A clean, independently named fragment can be much smaller than its carrier.
@@ -369,7 +370,6 @@ def geometry_identity_merges(rows, result, pairs, trusted, distinct, *,
     multiply-parented identities.
     """
     from .observation_repair import observation_key
-    from .landmark_geometry import is_core, has_independent_residual, measured_cells
     effective = {eid:dict(v) for eid,v in result.items()}
     merges = {}
     candidates = defaultdict(list)
@@ -406,10 +406,6 @@ def geometry_identity_merges(rows, result, pairs, trusted, distinct, *,
         if original.get("issues") or original.get("suspect_refs"):
             continue
         if not surface_contained(p, same_category=True):
-            continue
-        # Two independently observed pieces of surface outside the carrier
-        # can identify an adjacent physical landmark, not a duplicate.
-        if is_core(effective[ref]["category"]) and has_independent_residual(rows[target],measured_cells(rows[ref])):
             continue
         candidates[target].append((pid,p))
     # Resolve larger fragments first; don't suppress into an inactive carrier.
@@ -465,12 +461,17 @@ def final_identity_candidates(frozen, result, repairs, external_ids):
 
 
 def hold_unresolved_identity(result, pairs, external_ids, distinct, protected=()):
-    """Do not activate an ambiguous new same-category identity or re-call GPT."""
+    """Keep confirmed core objects when only duplicate identity is undecided."""
     held = {}
     for pid,p in pairs.items():
         target,ref = p["target"],p["reference"]
         if (not p["same_category"] or frozenset((target,ref)) in distinct or
                 any(result[eid]["status"] != "confirmed" for eid in (target,ref))):
+            continue
+        if all(is_core_review_category(result[eid].get("category")) and
+               not result[eid].get("requires_external_review") and
+               not result[eid].get("issues") and not result[eid].get("suspect_refs")
+               for eid in (target,ref)):
             continue
         eid = next((e for e in (target,ref) if e in external_ids and e not in protected),None)
         if eid is None:
@@ -494,7 +495,6 @@ def covered_recovery(eid, recovered, trusted, hypotheses, distinct):
     This is abstention, NOT automatic semantic relabeling or a claim of identity.
     Mere proximity, category agreement or partial overlap is insufficient.
     """
-    from .landmark_geometry import has_independent_residual
     cells = _measured_cells(recovered)
     if len(cells)<12:
         return []
@@ -507,8 +507,7 @@ def covered_recovery(eid, recovered, trusted, hypotheses, distinct):
         shared=len(cells&old)
         # Use the existing stringent asymmetric duplicate containment values.
         if (shared>=12 and shared>=AUTO_ASYMMETRIC_CONTAINMENT*len(cells)
-                and shared>=AUTO_ASYMMETRIC_REFERENCE_FRACTION*len(old)
-                and not has_independent_residual(recovered,old)):
+                and shared>=AUTO_ASYMMETRIC_REFERENCE_FRACTION*len(old)):
             covered.append(other)
     return sorted(covered)
 
@@ -521,7 +520,6 @@ def protect_existing_from_recovery(rows, result, pairs, recovered, distinct):
     previous distinct verdict is not discarded or interpreted as approval
     of a different, trimmed geometry: hold the new conflicting ID instead.
     """
-    from .landmark_geometry import has_independent_residual, measured_cells
     merges, held = {}, {}
     def active(eid):
         v=result.get(eid,{})
@@ -531,6 +529,11 @@ def protect_existing_from_recovery(rows, result, pairs, recovered, distinct):
                            issues=sorted(set(result[eid]["issues"])|{"duplicate"}),
                            requires_external_review=True,local_validation_passed=False)
         held[eid]=pids
+    def preserve_confirmed(a,b):
+        return (frozenset((a,b)) in distinct or
+                (all(is_core_review_category(result[e].get("category")) and
+                     not result[e].get("issues") and not result[e].get("suspect_refs") for e in (a,b)) and
+                 same_carrier_names(result[a].get("category"),result[b].get("category"))))
     options=defaultdict(list)
     for pid,p in pairs.items():
         a,b=p["target"],p["reference"]
@@ -545,7 +548,6 @@ def protect_existing_from_recovery(rows, result, pairs, recovered, distinct):
         pid,p,old=links[0]
         if (len(links)==1 and p["same_category"] and surface_contained(p)
                 and frozenset((new,old)) not in distinct
-                and (new!=p["target"] or not has_independent_residual(rows[new],measured_cells(rows[old])))
                 and all(not o["values"].get("possible_reflection") and
                         not o["values"].get("possible_reflection_hint")
                         for eid in (new,old) for o in rows[eid]["attributes"])):
@@ -562,7 +564,9 @@ def protect_existing_from_recovery(rows, result, pairs, recovered, distinct):
                                duplicate_of=old,issues=[],suspect_refs=[],requires_external_review=False,
                                local_validation_passed=False,review_stage="geometry")
         else:
-            hold(new,[pid for pid,_,_ in links])
+            unresolved=[pid for pid,_,old in links if not preserve_confirmed(new,old)]
+            if unresolved:
+                hold(new,unresolved)
     # Conflicts between two newly recovered IDs still cannot change old IDs.
     new_pairs={pid:p for pid,p in pairs.items()
                if p["target"] in recovered and p["reference"] in recovered}
@@ -574,6 +578,7 @@ def protect_existing_from_recovery(rows, result, pairs, recovered, distinct):
     # Any still-overlapping new pair with an undecided identity is held.
     for pid,p in new_pairs.items():
         a,b=p["target"],p["reference"]
-        if active(a) and active(b):
+        if active(a) and active(b) and not preserve_confirmed(a,b):
             hold(a,[pid])
     return merges,held
+

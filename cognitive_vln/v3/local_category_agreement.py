@@ -1,6 +1,7 @@
-"""Independent Qwen classification: closed vocabulary and review-only agreement.
+"""Independent Qwen classification and vetted same-carrier name relations.
 
-Do not change detector classes, the global taxonomy, or geometry identity gates.
+Do not change detector classes or the global taxonomy. Post-review name
+compatibility is not evidence of geometric identity.
 A soft navigation retrieval relationship alone is not evidence of semantic agreement.
 """
 from ..v2.object_vocabulary import BASE_OBJECTS, known_object_category, normalize_label
@@ -29,11 +30,22 @@ _COMPATIBLE = {
     "clock": ("wall clock",),
     "bed": ("bunk bed",),
     "mat": ("bath mat", "doormat"),
+    "rug": ("bath mat", "mat", "runner carpet"),
 }
-COMPATIBLE_PAIRS = frozenset(frozenset((parent, child))
-    for parent, children in _COMPATIBLE.items() for child in children
-    if parent in REVIEW_CLASS_SET and child in REVIEW_CLASS_SET)
+# GPT can return historical semantic names outside SAM/Qwen's closed prompt
+# list (e.g. dining chair and rug). Share the vetted name relationships with
+# post-review logic without widening the 240-class Qwen vocabulary.
+SEMANTIC_COMPATIBLE_PAIRS = frozenset(frozenset((parent, child))
+    for parent, children in _COMPATIBLE.items() for child in children)
+COMPATIBLE_PAIRS = frozenset(p for p in SEMANTIC_COMPATIBLE_PAIRS if p <= REVIEW_CLASS_SET)
 PROTOCOL = "closed_vocabulary_review_agreement_v1"
+
+
+def same_carrier_names(a, b):
+    """Names may describe the same body, not proof that two IDs are identical."""
+    a = known_object_category(a, strip_modifiers=False)
+    b = known_object_category(b, strip_modifiers=False)
+    return bool(a and b and (a == b or frozenset((a, b)) in SEMANTIC_COMPATIBLE_PAIRS))
 
 
 def review_category(value):
@@ -67,3 +79,4 @@ def category_agreement(proposed, observed):
 def category_check(proposed, observed):
     agreement = category_agreement(proposed, observed)
     return None if agreement is None else agreement != "mismatch"
+

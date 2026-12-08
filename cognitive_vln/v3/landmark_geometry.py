@@ -11,8 +11,9 @@ from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface
 from ..v2.landmark_tiers import is_core_review_category
 from ..v2.object_vocabulary import known_object_category, object_category_relation
 from .navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
+from .local_category_agreement import same_carrier_names
 
-PROTOCOL = "core_landmark_measured_geometry_v8_body_containment_80"
+PROTOCOL = "core_landmark_measured_geometry_v9_recall_first_containment_80"
 NESTED_REVIEW_FRACTION = .95
 # MaskClustering-style asymmetric suppression is safe for a verified
 # subordinate detail: it does not claim that the two physical objects are
@@ -31,12 +32,14 @@ _BODY_GROUPS = (
 # specific carrier is independently trusted. Do not make all siblings equal
 # or let a generic carrier erase the more informative specific label.
 _SPECIFIC_BODY_CARRIERS = {
-    "chair": frozenset({"recliner", "rocking chair", "office chair"}),
+    "chair": frozenset({"recliner", "rocking chair", "office chair", "dining chair"}),
     "table": frozenset({"side table", "nightstand", "table tennis table"}),
     "cabinet": frozenset({"dresser", "wardrobe"}),
     "bed": frozenset({"bunk bed"}),
     "picture": frozenset({"painting"}),
     "clock": frozenset({"wall clock"}),
+    "rug": frozenset({"bath mat", "mat", "runner carpet"}),
+    "mat": frozenset({"bath mat", "doormat"}),
 }
 
 
@@ -173,8 +176,8 @@ def nested_core_pairs(rows, labels):
                 continue
             same = object_category_relation(labels[target], labels[ref]) == "exact"
             body_fragment = (not attachment and not same and
-                             _compatible_body_fragment(labels[target], labels[ref]) and
-                             shared <= .5 * len(cells[ref]))
+                             (_compatible_body_fragment(labels[target], labels[ref]) or
+                              same_carrier_names(labels[target], labels[ref])))
             fraction = (NESTED_ATTACHMENT_FRACTION if attachment else
                         NESTED_CROSS_LABEL_AUTO_FRACTION if body_fragment else
                         NESTED_REVIEW_FRACTION)
@@ -202,19 +205,6 @@ def _safe_row(row):
                     for o in row.get("attributes", [])))
 
 
-def has_independent_residual(row, reference_cells):
-    """Do not erase even a small coherent separate surface seen from two poses."""
-    from .mixed_instance_recovery import camera_position, pose_count
-    poses = defaultdict(set)
-    for o in row.get("attributes", []):
-        p = camera_position(o)
-        if p is None:
-            continue
-        for c in decode_surface(o["values"].get(GRAPH_FIELD) or "") - reference_cells:
-            poses[c].add(p)
-    return sum(pose_count(ps) >= 2 for ps in poses.values()) >= MIN_SHARED_CELLS
-
-
 def nested_core_merges(rows, result, pairs, trusted, distinct, *, protected=(), recovered=()):
     """Suppress only an unambiguous redundant measured fragment.
 
@@ -228,34 +218,36 @@ def nested_core_merges(rows, result, pairs, trusted, distinct, *, protected=(), 
         v = effective.get(eid, {})
         return (v.get("status") == "confirmed" and not v.get("requires_external_review")
                 and not v.get("issues") and not v.get("suspect_refs"))
+    def eligible(pair):
+        a,b=pair["target"],pair["reference"]
+        if (not active(a) or not active(b) or b not in trusted or
+                b in recovered and a not in recovered or
+                not _safe_row(rows[a]) or not _safe_row(rows[b])):
+            return False
+        small,large=effective[a]["category"],effective[b]["category"]
+        if pair.get("attachment"):
+            return (not is_core(small) and large in DETAIL_CARRIERS.get(small, ()) and
+                    pair["shared_voxels"] >= NESTED_ATTACHMENT_FRACTION*pair["target_voxels"])
+        if frozenset((a,b)) in distinct:
+            return False
+        if object_category_relation(small,large)=="exact":
+            return True
+        return (_compatible_body_fragment(small,large) and
+                pair["shared_voxels"] >= NESTED_CROSS_LABEL_AUTO_FRACTION*pair["target_voxels"])
     for pid, pair in pairs.items():
-        a, b = pair["target"], pair["reference"]
-        # A separate pillow can still be a subordinate attribute. A distinct
-        # verdict always vetoes physical-identity merges of independent items.
-        if active(a) and active(b) and (pair.get("attachment") or frozenset((a,b)) not in distinct):
-            options[a].append((pid, pair))
+        # Count only viable carriers. Unrelated/uncertain candidates are not
+        # competing identities; multiple viable carriers still mean abstain.
+        if eligible(pair):
+            options[pair["target"]].append((pid, pair))
     for a, links in sorted(options.items(), key=lambda item: (-item[1][0][1]["target_voxels"], item[0])):
         if len(links) != 1 or a in protected or a in {m["reference"] for m in merges.values()}:
             continue
         pid, pair = links[0]
         b = pair["reference"]
-        if (not active(a) or not active(b) or b not in trusted or
-                b in recovered and a not in recovered or
-                not _safe_row(rows[a]) or not _safe_row(rows[b])):
+        if not eligible(pair):
             continue
         small, large = effective[a]["category"], effective[b]["category"]
-        same = object_category_relation(small, large) == "exact"
         attachment = pair.get("attachment",False)
-        if attachment and (is_core(small) or large not in DETAIL_CARRIERS.get(small, ()) or
-                           pair["shared_voxels"] < NESTED_ATTACHMENT_FRACTION*pair["target_voxels"]):
-            continue
-        if not same and not attachment:
-            if (not _compatible_body_fragment(small, large) or
-                    pair["target_surface_fraction"] < NESTED_CROSS_LABEL_AUTO_FRACTION or
-                    pair["reference_surface_fraction"] > .5):
-                continue
-        if not attachment and has_independent_residual(rows[a], measured_cells(rows[b])):
-            continue
         merges[a] = {"reference": b, "reference_category": large, "donor_category": small,
                      "pair_id": pid, "shared_voxels": pair["shared_voxels"],
                      "target_surface_fraction": pair["target_surface_fraction"],
@@ -269,6 +261,29 @@ def nested_core_merges(rows, result, pairs, trusted, distinct, *, protected=(), 
                             local_validation_passed=False, review_stage="geometry")
         effective[a]["subordinate_of" if attachment else "duplicate_of"] = b
     return effective, merges
+
+
+def hold_nested_category_conflicts(result, pairs, distinct, external, *, protected=(), recovered=()):
+    """Distinguish compatible naming from a genuinely unresolved label conflict."""
+    held, retained = {}, {}
+    for pid,pair in pairs.items():
+        a,b=pair["target"],pair["reference"]
+        if (pair["same_category"] or pair.get("attachment") or frozenset((a,b)) in distinct or
+                any(result[e]["status"]!="confirmed" for e in (a,b))):
+            continue
+        # A broad/fine name difference is not a category error. Never erase
+        # a verified fine label simply because the duplicate could not merge.
+        if same_carrier_names(result[a].get("category"),result[b].get("category")):
+            retained.setdefault(a,[]).append(pid)
+            continue
+        candidate=b if b in recovered and a not in recovered else a
+        if candidate in protected or (candidate in external and candidate not in recovered):
+            continue
+        result[candidate].update(status="uncertain",category=None,object_type="unclear",
+                                 issues=["duplicate"],requires_external_review=True,
+                                 local_validation_passed=False)
+        held.setdefault(candidate,[]).append(pid)
+    return held, retained
 
 
 def subordinate_metadata(eid, source, plan):
