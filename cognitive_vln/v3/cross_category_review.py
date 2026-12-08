@@ -309,7 +309,7 @@ def unresolved_category_conflicts(review, pending, suppressed):
     return dict(by_id)
 
 
-GEOMETRY_IDENTITY_PROTOCOL = "measured_identity_merge_v6_core_recall_first"
+GEOMETRY_IDENTITY_PROTOCOL = "measured_identity_merge_v7_any_trusted_carrier"
 AUTO_DUPLICATE_CONTAINMENT = .90
 AUTO_DUPLICATE_REFERENCE_FRACTION = .25
 # A clean, independently named fragment can be much smaller than its carrier.
@@ -366,14 +366,13 @@ def geometry_identity_merges(rows, result, pairs, trusted, distinct, *,
     Pre-GPT: the carrier must have passed local review and all routing gates.
     Both endpoints must have passed review. A failed or uncertain local
     category/mask/identity must first be arbitrated by GPT. Post-GPT: both
-    final categories must agree. Never merge distinct, reflected, pending, or
-    multiply-parented identities.
+    final categories must agree. Never merge distinct, reflected or pending
+    identities. Any surviving eligible carrier is sufficient.
     """
     from .observation_repair import observation_key
     effective = {eid:dict(v) for eid,v in result.items()}
     merges = {}
     candidates = defaultdict(list)
-    strong_parents = defaultdict(set)
     def safe(eid):
         return (not rows[eid].get("experimental_geometry_pending") and
                 not any(o["values"].get("possible_reflection") or
@@ -387,8 +386,6 @@ def geometry_identity_merges(rows, result, pairs, trusted, distinct, *,
         if (not safe(target) or not safe(ref) or not surface_contained(p) or
                 frozenset((target,ref)) in distinct):
             continue
-        if effective.get(ref,{}).get("status") != "rejected":
-            strong_parents[target].add(ref)
         if target in protected or ref not in trusted or not active(ref):
             continue
         v = effective.get(target,{})
@@ -412,13 +409,15 @@ def geometry_identity_merges(rows, result, pairs, trusted, distinct, *,
     # Keep a carrier of a previous merge stable, even if it overlaps another.
     for target,options in sorted(candidates.items(),key=lambda item:
                                    (item[1][0][1]["target_voxels"],item[0]),reverse=True):
-        if (len(options) != 1 or len(strong_parents[target]) != 1 or
-                target in {m["reference"] for m in merges.values()}):
+        if not active(target) or target in {m["reference"] for m in merges.values()}:
             continue
-        pid,p = options[0]
+        selected = min((link for link in options if active(link[1]["reference"])),
+                       key=lambda link: (-link[1]["shared_voxels"], -link[1]["reference_voxels"],
+                                         link[1]["reference"], link[0]), default=None)
+        if selected is None:
+            continue
+        pid,p = selected
         ref = p["reference"]
-        if not active(ref):
-            continue
         original = primary.get(target,{}) if primary is not None else effective[target]
         checks = original.get("checks",{})
         # Only independently supported retained masks can contribute evidence.
@@ -545,12 +544,15 @@ def protect_existing_from_recovery(rows, result, pairs, recovered, distinct):
     for new,links in sorted(options.items()):
         if not active(new):
             continue
-        pid,p,old=links[0]
-        if (len(links)==1 and p["same_category"] and surface_contained(p)
-                and frozenset((new,old)) not in distinct
-                and all(not o["values"].get("possible_reflection") and
-                        not o["values"].get("possible_reflection_hint")
-                        for eid in (new,old) for o in rows[eid]["attributes"])):
+        selected=min(((pid,p,old) for pid,p,old in links
+                      if active(old) and p["same_category"] and surface_contained(p)
+                      and frozenset((new,old)) not in distinct
+                      and all(not o["values"].get("possible_reflection") and
+                              not o["values"].get("possible_reflection_hint")
+                              for eid in (new,old) for o in rows[eid]["attributes"])),
+                     key=lambda link:(-link[1]["shared_voxels"],link[2],link[0]),default=None)
+        if selected is not None:
+            pid,p,old=selected
             # The original pair points from smaller to larger; preserve the old
             # regardless of size. Replay must not alter the existing carrier.
             target_fraction,ref_fraction=(p["target_surface_fraction"],p["reference_surface_fraction"])

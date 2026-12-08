@@ -132,7 +132,7 @@ class LandmarkGeometryTests(unittest.TestCase):
         self.assertFalse(merges())
         rows["large"]["attributes"][0]["values"].pop("possible_reflection_hint")
         rows["another"] = candidate("another","sofa",large)
-        self.assertNotIn("small",merges())
+        self.assertIn("small",merges())
 
     def test_tiny_same_label_fragment_and_incompatible_core_kept(self):
         large = grid(80, 20, 10)
@@ -304,6 +304,22 @@ class LandmarkGeometryTests(unittest.TestCase):
         pairs=nested_core_pairs(rows,labels(rows))
         _,merges=nested_core_merges(rows,accepted(rows),pairs,set(rows),set())
         self.assertEqual(merges["small"]["reference"],"large")
+
+    def test_two_eligible_80_percent_carriers_suppress_once_without_copying(self):
+        small=grid(1000,1,1)
+        # Two individually eligible carriers; neither may suppress the other.
+        rows={"a":candidate("a","chair",small),
+              "b":candidate("b","sofa",np.vstack((small[:850],grid(1500,1,1,(0.,3.,0.))))),
+              "c":candidate("c","sofa",np.vstack((small[:820],grid(1500,1,1,(0.,6.,0.)))))}
+        original=deepcopy(rows)
+        pairs=nested_core_pairs(rows,labels(rows))
+        result,merges=nested_core_merges(rows,accepted(rows),pairs,set(rows),{frozenset(("b","c"))})
+        self.assertEqual(set(merges),{"a"})
+        self.assertEqual(merges["a"]["reference"],"b")
+        self.assertEqual(merges["a"]["observation_keys"],[])
+        self.assertEqual(result["b"]["status"],"confirmed")
+        self.assertEqual(result["c"]["status"],"confirmed")
+        self.assertEqual(rows,original)
 
     def test_unrelated_nested_names_still_require_resolution(self):
         from cognitive_vln.v3.landmark_geometry import hold_nested_category_conflicts

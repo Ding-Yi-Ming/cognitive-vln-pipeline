@@ -13,7 +13,7 @@ from ..v2.object_vocabulary import known_object_category, object_category_relati
 from .navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
 from .local_category_agreement import same_carrier_names
 
-PROTOCOL = "core_landmark_measured_geometry_v9_recall_first_containment_80"
+PROTOCOL = "core_landmark_measured_geometry_v10_any_trusted_containment"
 NESTED_REVIEW_FRACTION = .95
 # MaskClustering-style asymmetric suppression is safe for a verified
 # subordinate detail: it does not claim that the two physical objects are
@@ -206,7 +206,7 @@ def _safe_row(row):
 
 
 def nested_core_merges(rows, result, pairs, trusted, distinct, *, protected=(), recovered=()):
-    """Suppress only an unambiguous redundant measured fragment.
+    """Suppress a redundant measured fragment covered by a trusted carrier.
 
     Never copy a differently-labelled/partly contaminated observation into a
     carrier. Keep the raw observations and backlink for audit and replay.
@@ -235,17 +235,21 @@ def nested_core_merges(rows, result, pairs, trusted, distinct, *, protected=(), 
         return (_compatible_body_fragment(small,large) and
                 pair["shared_voxels"] >= NESTED_CROSS_LABEL_AUTO_FRACTION*pair["target_voxels"])
     for pid, pair in pairs.items():
-        # Count only viable carriers. Unrelated/uncertain candidates are not
-        # competing identities; multiple viable carriers still mean abstain.
+        # Any eligible carrier suffices to suppress a redundant fragment.
         if eligible(pair):
             options[pair["target"]].append((pid, pair))
     for a, links in sorted(options.items(), key=lambda item: (-item[1][0][1]["target_voxels"], item[0])):
-        if len(links) != 1 or a in protected or a in {m["reference"] for m in merges.values()}:
+        if a in protected or a in {m["reference"] for m in merges.values()}:
             continue
-        pid, pair = links[0]
+        # Keep a single deterministic backlink for audit; this is not a
+        # uniqueness requirement and does not combine point-cloud geometry.
+        selected = min((link for link in links if eligible(link[1])),
+                       key=lambda link: (-link[1]["shared_voxels"], -link[1]["reference_voxels"],
+                                         link[1]["reference"], link[0]), default=None)
+        if selected is None:
+            continue
+        pid, pair = selected
         b = pair["reference"]
-        if not eligible(pair):
-            continue
         small, large = effective[a]["category"], effective[b]["category"]
         attachment = pair.get("attachment",False)
         merges[a] = {"reference": b, "reference_category": large, "donor_category": small,

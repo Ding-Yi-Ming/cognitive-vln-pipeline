@@ -56,13 +56,13 @@ class NestedAttachmentContainmentTests(unittest.TestCase):
         self.assertEqual(updated["a"]["duplicate_of"],"b")
         self.assertNotIn("subordinate_of",updated["a"])
 
-    def test_unverified_or_ambiguous_carrier_never_suppresses(self):
+    def test_unverified_carrier_never_suppresses_but_multiple_valid_do(self):
         rows,result,pairs=self.candidates(16)
         self.assertFalse(nested_core_merges(rows,result,pairs,set(),set())[1])
         rows["c"]=row(list(range(17))+list(range(250,350)))
         result["c"]=verdict("bed")
         pairs=nested_core_pairs(rows,{k:v["category"] for k,v in result.items()})
-        self.assertFalse(nested_core_merges(rows,result,pairs,{"b","c"},set())[1])
+        self.assertEqual(nested_core_merges(rows,result,pairs,{"b","c"},set())[1]["a"]["reference"],"c")
 
     def test_attachment_not_a_physical_identity_and_no_extra_review(self):
         rows,result,pairs=self.candidates(16)

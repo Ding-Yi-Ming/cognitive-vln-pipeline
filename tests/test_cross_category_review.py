@@ -405,8 +405,8 @@ class CrossCategoryTests(unittest.TestCase):
                 self.assertFalse(held)
                 self.assertEqual(effective["new"]["status"],"confirmed")
             self.assertEqual(result["new"]["status"],"confirmed")
-        # A different confirmed category, a reflected mask, or multiple
-        # plausible carriers never qualifies for deterministic merging.
+        # A different confirmed category or a reflected mask cannot merge.
+        # Multiple eligible carriers no longer veto redundancy suppression.
         pairs={"p":pair}
         effective,merges=geometry_identity_merges(rows,{**result,"new":{**result["new"],"category":"chair"}},pairs,set(result),set())
         self.assertFalse(merges)
@@ -418,7 +418,12 @@ class CrossCategoryTests(unittest.TestCase):
         result["another"]=deepcopy(result["old"])
         pairs["q"]={**pair,"reference":"another"}
         _,merges=geometry_identity_merges(rows,result,pairs,set(result),set())
-        self.assertFalse(merges)
+        self.assertEqual(merges["new"]["reference"],"another")
+        from cognitive_vln.v3.cross_category_review import protect_existing_from_recovery
+        recovered=deepcopy(result)
+        merges,held=protect_existing_from_recovery(rows,recovered,pairs,{"new"},set())
+        self.assertEqual(merges["new"]["reference"],"another")
+        self.assertFalse(held)
 
     def test_relaxed_containment_requires_label_and_keeps_bad_surface_out(self):
         from cognitive_vln.v3.cross_category_review import geometry_identity_merges, surface_contained

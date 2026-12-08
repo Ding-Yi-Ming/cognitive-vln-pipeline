@@ -98,11 +98,12 @@ This does not change SAM, MaskClustering, review routing or online navigation.
      landmarks and avoid mixing adjacent or attached real objects.
      Known non-core subordinate details (e.g. pillows on a bed) may be
      absorbed as searchable attributes at 80% one-way measured containment
-     after both labels pass review and a unique trusted carrier is identified.
+     after both labels pass review and a trusted eligible carrier is found.
      Compatible cross-label body fragments now use 80% one-way containment,
      without an upper reverse-containment limit or independent-residual veto.
-     Require a unique eligible trusted carrier and reuse existing review
-     and distinct-object checks; do not make additional model calls merely
+     Any eligible trusted carrier suffices, even when several exist. Record
+     one deterministic backlink; nested duplicate suppression never combines
+     their geometry. Reuse existing review and distinct-object checks; do not make additional model calls merely
      because duplicate identity is ambiguous. The other core-pair threshold
      stays at 95%; independent landmark classes such as sink/counter or wall
      lamp/sofa are never suppressed by this rule.
