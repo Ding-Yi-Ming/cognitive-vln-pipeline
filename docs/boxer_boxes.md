@@ -134,6 +134,57 @@ precision, duplicate count, and center error.
 
 The production commands now call the same adapter. Full native RGB-D validation remains outstanding.
 
+## Per-image SAM / Boxer pipeline
+
+`mapping.boxer.streaming=true` is the default for `map`, `rebuild-map`,
+and `replay-objects`. After selecting/rendering the original mapping views,
+start one persistent Boxer subprocess while the SAM worker starts. SAM
+publishes each image's complete pre-geometry proposal list (including zero
+detections) immediately, then moves to the next image. The official loader
+prefetch consumes one ordered message at a time. It fills the exact timestamp
+entry through the upstream CSV codec, and the unmodified official runner
+predicts that image while SAM processes subsequent images. No nearest-frame
+lookup, per-frame model loading, per-frame fusion or additional filtering is
+introduced. The pipe provides backpressure, and either worker's failure
+fails the experiment rather than installing an incomplete map. After all
+views have been consumed the original official global `--fuse` runs once.
+
+Both workers inherit the user-selected GPU(s). Optionally set
+`mapping.boxer.cuda_visible_devices` to a CUDA device index/UUID visible on
+the host to put Boxer on a separate GPU. On a shared CUDA device, memory use
+is higher and concurrent kernels may compete; no speedup is guaranteed.
+`mapping.boxer.streaming=false` or `replay-objects --serial-boxer` restores
+the serial schedule with the same detection and fusion settings.
+
+To test the prior 11 mapping views without modifying the frozen map (uses a
+fresh SAM cache by default):
+
+```bash
+cat > /tmp/boxer-11-refs.json <<'JSON'
+["f00402:left","f00387:left","f00417:right","f00396:left","f00419:front","f00432:left","f00421:front","f00433:left","f00397:left","f00404:left","f00370:front"]
+JSON
+.sim/bin/python -m cognitive_vln.cli replay-objects \
+  --map "$MAP" --capture "$CAPTURE" --test-refs /tmp/boxer-11-refs.json \
+  --output artifacts/boxer-live-11
+# Optional same-view serial timing baseline, separate fresh output/cache:
+.sim/bin/python -m cognitive_vln.cli replay-objects \
+  --map "$MAP" --capture "$CAPTURE" --test-refs /tmp/boxer-11-refs.json \
+  --serial-boxer --output artifacts/boxer-serial-11
+```
+
+The test-refs path only writes diagnostic outputs, not a navigable partial
+map. It reruns SAM with the current configured vocabulary; the 145 historical
+queries from an older vocabulary are not necessarily identical. For a
+pure Boxer quality comparison with historical identical proposals, continue
+using the separate `--sam-inference` cached diagnostic.
+
+Inspect `pipeline_timing.json` for total two-stage wall time, including
+the SAM stage's possible pipe backpressure; inspect `boxes/stream_timing.jsonl`
+and `boxes/summary.json` for per-view ready/start/finish timestamps and the
+number of completed Boxer predictions before the final SAM result was ready.
+Real CUDA concurrency and speed depend on available hardware; compare fresh
+uncached runs on the same GPU and same views.
+
 ### Raw SAM archive diagnostic (unmarked RGB)
 
 The SAM fusion light ZIP additionally contains all 2,056 full-frame compressed

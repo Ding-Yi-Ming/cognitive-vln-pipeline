@@ -3,6 +3,8 @@ from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock, patch
+import json
 
 from cognitive_vln.io import read_json, write_json
 from cognitive_vln.v3 import boxer_mapping as bm
@@ -164,3 +166,92 @@ class BoxerMappingTests(unittest.TestCase):
         write_json(self.root/"split.json",{"mapping":[{"id":"2"}]})
         with self.assertRaisesRegex(ValueError,"mapping-only"):
             bm.validate_capture(self.data,self.root)
+
+    def test_stream_publish_happens_before_next_sam_inference(self):
+        paths={ref:str(self.root/f"{i}.jpg") for i,ref in enumerate(self.refs)}
+        cfg={"mapping":{"sam31_mode":"hybrid","detector_vocabulary_tier":"full"}}
+        det={"category":"__sam_instance__","proposal_hint":"chair",
+             "confidence":.9,"polygon":[[0,0],[1,0],[1,1]]}
+        events=[]
+        def detect(worker,request,cache,stats):
+            events.append(("sam",request["image"]))
+            return {"class_agnostic":True,"detections":[det]}
+        with patch.object(bm,"DetectorImages") as images, \
+             patch.object(bm,"_prepare_detection_images",return_value=paths), \
+             patch.object(bm,"open_detector") as workers, \
+             patch.object(bm,"cached_sam_detection",side_effect=detect):
+            images.return_value.__enter__.return_value.metadata.return_value={}
+            images.return_value.__enter__.return_value.imgsz=1008
+            workers.return_value.__enter__.return_value.meta={"weights":"sam3.1_multiplex.pt"}
+            bm.collect_sam(self.data,self.root,cfg,self.root,dense=False,cache=self.root/"cache",
+                on_start=lambda paths,classes:events.append(("start",len(paths))),
+                on_view=lambda ref,active:events.append(("publish",ref)))
+        expected=[("start",2)]
+        for ref,path in sorted(paths.items()):
+            expected.extend([("sam",path),("publish",ref)])
+        self.assertEqual(events,expected)
+
+    def test_stream_worker_receives_each_row_and_waits_once(self):
+        process=Mock()
+        process.poll.return_value=None
+        process.wait.side_effect=lambda *a,**kw: (setattr(process.poll,"return_value",0) or 0)
+        process.stdin.closed=False
+        process.stdin.close.side_effect=lambda: setattr(process.stdin,"closed",True)
+        paths={ref:str(self.root/f"{i}.jpg") for i,ref in enumerate(self.refs)}
+        def collect(*args, on_start, on_view, **kwargs):
+            on_start(paths,["chair"])
+            for ref in sorted(paths):
+                on_view(ref,{"detections":[]})
+            manifest=self.root/"inference.json"
+            write_json(manifest,{"rows":{ref:{"response":{"detections":[]}} for ref in paths},"images":paths})
+            return manifest,{"prompt_classes":["chair"]},{"selected_views":2,"sam_stage_seconds":.1}
+        with patch.object(bm.subprocess,"Popen",return_value=process) as launch, \
+             patch.object(bm,"collect_sam",side_effect=collect):
+            bm.detection_and_boxes(self.data,self.root,{"mapping":{}},self.root,dense=False,cache=self.root/"cache")
+        self.assertIn("--stream-plan",launch.call_args.args[0])
+        self.assertEqual([json.loads(c.args[0])["ref"] for c in process.stdin.write.call_args_list],sorted(paths))
+        process.wait.assert_called_once_with()
+        process.terminate.assert_not_called()
+        self.assertTrue(read_json(self.root/"pipeline_timing.json")["streaming"])
+
+    def test_failed_sam_stops_boxer_without_serial_fallback(self):
+        process=Mock()
+        process.poll.return_value=None
+        process.stdin.closed=False
+        def collect(*args, on_start, **kwargs):
+            on_start({self.refs[0]:"rgb.jpg"},["chair"])
+            raise RuntimeError("SAM failed")
+        with patch.object(bm.subprocess,"Popen",return_value=process), \
+             patch.object(bm.subprocess,"run") as serial, \
+             patch.object(bm,"collect_sam",side_effect=collect):
+            with self.assertRaisesRegex(RuntimeError,"SAM failed"):
+                bm.detection_and_boxes(self.data,self.root,{"mapping":{}},self.root,dense=False,cache=self.root/"cache")
+        process.terminate.assert_called_once()
+        process.wait.assert_called_once_with(timeout=5)
+        serial.assert_not_called()
+        self.assertFalse((self.root/"pipeline_timing.json").exists())
+
+    def test_small_live_test_does_not_install_partial_map(self):
+        capture=self.root/"capture"
+        baseline=self.root/"baseline"/"map.json"
+        output=self.root/"diagnostic"
+        config=self.root/"config.json"
+        ref_path=self.root/"refs.json"
+        self.data["schema_version"]=7
+        self.data["source"]["whole_map_review_mode"]="gpt"
+        write_json(baseline,self.data)
+        write_json(capture/"frames.json",list(self.data["frames"].values()))
+        write_json(capture/"capture.json",{"scene":"fixture","scene_identity":{"fixture":True}})
+        write_json(capture/"split.json",{"mapping":[{"id":"1"}]})
+        write_json(capture/"config.json",{"mapping":{}})
+        write_json(config,{"mapping":{"boxer":{"streaming":True}}})
+        write_json(ref_path,self.refs)
+        with patch.object(bm,"detection_and_boxes") as detect, \
+             patch.object(bm,"run_and_install") as install:
+            bm.replay_main(["--map",str(baseline),"--capture",str(capture),"--output",str(output),
+                "--config",str(config),"--test-refs",str(ref_path),"--serial-boxer"])
+        self.assertEqual(detect.call_args.kwargs["refs"],self.refs)
+        self.assertEqual(detect.call_args.kwargs["cache"],output/"sam31-cache")
+        self.assertFalse(detect.call_args.args[2]["mapping"]["boxer"]["streaming"])
+        install.assert_not_called()
+        self.assertFalse((output/"map.json").exists())

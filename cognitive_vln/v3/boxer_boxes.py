@@ -7,6 +7,7 @@ processing, official CSV serialization and offline box fusion itself.
 """
 import argparse
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 import json
@@ -111,6 +112,46 @@ def inference_proposals(path, data):
     return by_ref, images
 
 
+def validate_mapping_frames(data, capture):
+    captured = {f["id"]: f for f in read_json(Path(capture)/"frames.json")}
+    mapping_ids = {str(row["id"]) for row in read_json(Path(capture)/"split.json")["mapping"]}
+    if any(captured.get(fid) != frame or str(frame["episode_id"]) not in mapping_ids
+           for fid, frame in data["frames"].items()):
+        raise ValueError("map frames must be original capture mapping observations")
+
+
+def stream_jobs(data, capture, plan_path):
+    """Resolve immutable RGB-D paths before waiting for the SAM producer."""
+    validate_mapping_frames(data, capture)
+    plan = read_json(plan_path)
+    labels = sorted(set(plan["prompt_classes"]))
+    if not labels or any(not isinstance(lab, str) or not lab or "," in lab for lab in labels):
+        raise ValueError("stream needs a fixed valid SAM prompt vocabulary")
+    jobs = []
+    for ref, image in sorted(plan["images"].items()):
+        view = get_view(data, ref)
+        jobs.append((ref, Path(image).resolve(), relpath(capture, view["depth"]),
+                     view["camera"], None))
+    return jobs, labels
+
+
+def read_stream_row(stream, ref, labels):
+    """Exactly one message per planned view, including zero detections."""
+    line = stream.readline()
+    if not line:
+        raise EOFError(f"SAM stream ended before {ref}")
+    row = json.loads(line)
+    if row["ref"] != ref:
+        raise ValueError(f"SAM stream order mismatch: expected {ref}; got {row['ref']}")
+    props = row["proposals"]
+    if not isinstance(props, list) or any(p["label"] not in labels for p in props):
+        raise ValueError(f"invalid SAM stream proposals: {ref}")
+    ready = float(row["sam_ready_monotonic_s"])
+    if not np.isfinite(ready):
+        raise ValueError(f"invalid SAM stream timing: {ref}")
+    return props, ready
+
+
 def make_jobs(data, capture=None, raw=None, evidence=None, inference=None):
     if evidence:
         # Explicit diagnostic for archived full-frame RGB preview/review images.
@@ -129,11 +170,7 @@ def make_jobs(data, capture=None, raw=None, evidence=None, inference=None):
                 else "archived_review_rgb_only")
         return jobs, kind
     # Match the immutable acquisition and enforce the mapping split.
-    captured = {f["id"]: f for f in read_json(Path(capture)/"frames.json")}
-    mapping_ids = {str(row["id"]) for row in read_json(Path(capture)/"split.json")["mapping"]}
-    if any(captured.get(fid) != frame or str(frame["episode_id"]) not in mapping_ids
-           for fid, frame in data["frames"].items()):
-        raise ValueError("map frames must be original capture mapping observations")
+    validate_mapping_frames(data, capture)
     images = {}
     if inference:
         by_ref, images = inference_proposals(inference, data)
@@ -242,7 +279,12 @@ def load_upstream(root):
 def run(args):
     started = perf_counter()
     data = read_json(args.map)
-    jobs, source = make_jobs(data,args.capture,args.raw_detections,args.evidence_manifest,args.sam_inference)
+    streaming = bool(getattr(args, "stream_plan", None))
+    if streaming:
+        jobs, label_names = stream_jobs(data, args.capture, args.stream_plan)
+        source = "raw_sam_rgbd"
+    else:
+        jobs, source = make_jobs(data,args.capture,args.raw_detections,args.evidence_manifest,args.sam_inference)
     if args.max_views is not None:
         jobs = jobs[:args.max_views]
     if not jobs:
@@ -279,27 +321,34 @@ def run(args):
     # Use unique synthetic timestamps as stable frame IDs, not physical time.
     # Empty query views are audited but never sent to the cache's nearest-time
     # fallback. No 2D result can accidentally be copied to a neighboring frame.
-    selected=[(i,job) for i,job in enumerate(jobs) if job[-1]]
-    by_time={i*100_000_000:(i,job) for i,job in selected}
+    selected=[(i,job) for i,job in enumerate(jobs) if streaming or job[-1]]
+    by_time={} if streaming else {i*100_000_000:(i,job) for i,job in selected}
     seq="habitat_capture"
     official_dir=output/seq
     official_dir.mkdir()
     csv2d=official_dir/"owl_2dbbs.csv"  # official --cache2d filename; content is SAM only
     CSV_SIZE=960
-    label_names=sorted({p["label"] for _,job in selected for p in job[-1]})
+    if not streaming:
+        label_names=sorted({p["label"] for _,job in selected for p in job[-1]})
     sem_ids={lab:i for i,lab in enumerate(label_names)}
-    for k,(i,job) in enumerate(selected):
+    def write_input_csv(path, k, i, job, *, append):
         props=job[-1]
         boxes=np.asarray([box2d(p["polygon"],CSV_SIZE,CSV_SIZE) for p in props],dtype=np.float32)
-        save_bb2d_csv(str(csv2d),k,boxes[:,[0,2,1,3]],
+        save_bb2d_csv(str(path),k,boxes[:,[0,2,1,3]],
             [p["score2d"] for p in props],[p["label"] for p in props],sem_ids,
-            append=k>0,time_ns=i*100_000_000,img_width=CSV_SIZE,img_height=CSV_SIZE,
+            append=append,time_ns=i*100_000_000,img_width=CSV_SIZE,img_height=CSV_SIZE,
             sensor="rgb",device="Habitat")
-    cache=load_bb2d_csv(str(csv2d)) if selected else {}
-    write_json(output/"frame_index.json",{"coordinate_origin_boxer_m":origin.tolist(),
-        "timestamp_note":"synthetic sequence ID, not real sensor time",
-        "frames":[{"view":job[0],"job_index":i,"time_ns":i*100_000_000,
-                   "query_count":len(job[-1])} for i,job in enumerate(jobs)]})
+    if not streaming:
+        for k,(i,job) in enumerate(selected):
+            write_input_csv(csv2d, k, i, job, append=k>0)
+    else:
+        # A header-only output is still a valid official CSV if all views
+        # have zero detections. Nonempty rows are written by official main.
+        save_bb2d_csv(str(csv2d),0,np.empty((0,4),dtype=np.float32),[],[],sem_ids,
+                      append=False,img_width=CSV_SIZE,img_height=CSV_SIZE)
+    cache=load_bb2d_csv(str(csv2d)) if selected and not streaming else {}
+    stream_ready={}
+    stream_timing=[]
 
     class HabitatLoader(BaseLoader):
         # The official runner uses the ScanNet dispatch hook. This replaces
@@ -322,7 +371,26 @@ def run(args):
                 raise ValueError("SAM cache dimensions differ from official checkpoint input")
             super()._init_prefetch()
         def load(self, idx):
-            i,(ref,rgb_path,depth_path,camera,_)=selected[idx]
+            i,job=selected[idx]
+            ref,rgb_path,depth_path,camera,_=job
+            if streaming:
+                props,ready=read_stream_row(sys.stdin, ref, sem_ids)
+                job=(ref,rgb_path,depth_path,camera,props)
+                jobs[i]=job
+                stream_ready[i]=ready
+                if not props:
+                    # Returning False makes the official loop skip this
+                    # exact view, never borrowing boxes from a nearby view.
+                    return False
+                ts=i*100_000_000
+                # Use the actual upstream CSV codec (including its numerical
+                # rounding), but stage just this row, not a scene-wide cache.
+                # Official runner owns its final output CSV independently.
+                incoming=output/"incoming_2dbbs.csv"
+                write_input_csv(incoming, idx, i, job, append=False)
+                cache[ts]=load_bb2d_csv(str(incoming))[ts]
+                incoming.unlink()
+                by_time[ts]=(i,job)
             datum,_=build_datum(SimpleNamespace(hw=self.resize),rgb_path,depth_path,
                 camera,None,torch,BaseLoader,PoseTW,origin=origin)
             datum["time_ns0"]=i*100_000_000
@@ -368,6 +436,13 @@ def run(args):
             records.append(rec)
             view_boxes.append(rec)
         raw_by_time[ts]=view_boxes
+        if streaming:
+            timing={"view":ref,"job_index":i,"sam_ready_monotonic_s":stream_ready[i],
+                    "boxer_start_monotonic_s":t,"boxer_finish_monotonic_s":perf_counter()}
+            stream_timing.append(timing)
+            append_jsonl(output/"stream_timing.jsonl",timing)
+            if len(stream_timing)==1 or len(stream_timing)%50==0:
+                print(f"Boxer streaming: predicted {len(stream_timing)} nonempty views; latest {ref}",flush=True)
         append_jsonl(output/"raw_predictions.jsonl",{"view":ref,"job_index":i,"boxes":view_boxes})
         if i<args.overlay_views:
             rgb=(datum["img0"][0].permute(1,2,0).cpu().numpy()*255).round().astype(np.uint8)
@@ -419,12 +494,19 @@ def run(args):
         with patch.object(official,"ScanNetLoader",HabitatLoader), \
              patch.object(official.BoxerNet,"forward",record_forward), \
              patch.object(fuse_3d_boxes,"fuse_obbs_from_csv",record_official_fusion), \
+             (patch.object(official,"load_bb2d_csv",return_value=cache) if streaming else nullcontext()), \
              patch.object(sys,"argv",official_argv):
             official.main()
     else:
         write_json(output/"official_runner.json",{"argv":None,"reason":"zero SAM queries; no model execution"})
-    if len(raw_by_time)!=len(selected) or len(accepted_records)!=sum(r["accepted"] for r in records):
+    if any(job[-1] is None for job in jobs) or (streaming and len(stream_ready)!=len(jobs)):
+        raise RuntimeError("SAM stream did not deliver every planned view")
+    if len(raw_by_time)!=sum(bool(job[-1]) for job in jobs) or len(accepted_records)!=sum(r["accepted"] for r in records):
         raise RuntimeError("official runner did not account for every query")
+    write_json(output/"frame_index.json",{"coordinate_origin_boxer_m":origin.tolist(),
+        "timestamp_note":"synthetic sequence ID, not real sensor time",
+        "frames":[{"view":job[0],"job_index":i,"time_ns":i*100_000_000,
+                   "query_count":len(job[-1])} for i,job in enumerate(jobs)]})
     for i,job in enumerate(jobs):
         append_jsonl(output/"per_view_boxes.jsonl",{"view":job[0],"job_index":i,
                      "boxes":raw_by_time.get(i*100_000_000,[])})
@@ -448,7 +530,16 @@ def run(args):
             for a,c in [(0,1),(1,2),(2,3),(3,0),(4,5),(5,6),(6,7),(7,4),
                         (0,4),(1,5),(2,6),(3,7)]:
                 f.write(f"l {8*i+a+1} {8*i+c+1}\n")
+    last_ready=max(stream_ready.values()) if streaming else None
     write_json(output/"summary.json", {"method":"official_boxer", "runner":"run_boxer.py --cache2d --fuse", "runner_executed":bool(selected), "upstream_revision":REVISION,
+              "streaming":streaming,
+              **({"streaming_timing":{
+                   "first_sam_ready_monotonic_s":min(stream_ready.values()),
+                   "last_sam_ready_monotonic_s":last_ready,
+                   "first_boxer_start_monotonic_s":stream_timing[0]["boxer_start_monotonic_s"] if stream_timing else None,
+                   "last_boxer_finish_monotonic_s":stream_timing[-1]["boxer_finish_monotonic_s"] if stream_timing else None,
+                   "predicted_views_before_last_sam_ready":sum(r["boxer_finish_monotonic_s"]<last_ready for r in stream_timing),
+                   "nonempty_views":len(stream_timing)}} if streaming else {}),
               "input":source,"weights":weights,"device":args.device,
               "fusion_device":"mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu",
               "views":len(jobs),"view_refs":[ref for ref,*_ in jobs],"queries":len(records),"passed_3d_threshold":sum(r["score3d"]>=args.thresh3d for r in records),"accepted_boxes":len(accepted_records),
@@ -470,6 +561,7 @@ def main(argv=None):
     proposals=parser.add_mutually_exclusive_group()
     proposals.add_argument("--raw-detections",help="Original SAM replay detections.jsonl; default uses stored map detections")
     proposals.add_argument("--sam-inference",help="Object experiment shared/inference.json, with exact pre-geometry proposals and RGB paths")
+    proposals.add_argument("--stream-plan",help="Internal live SAM pipeline: fixed image paths/vocabulary and ordered JSONL proposals from stdin")
     parser.add_argument("--boxer-root",required=True,help="Unmodified official Boxer checkout at pinned revision")
     parser.add_argument("--output",required=True)
     parser.add_argument("--device",choices=("cuda","cpu"),default="cuda")
@@ -480,8 +572,10 @@ def main(argv=None):
     parser.add_argument("--fusion-iou",type=float,default=.3)
     parser.add_argument("--min-detections",type=int,default=4)
     args=parser.parse_args(argv)
-    if (args.raw_detections or args.sam_inference) and args.evidence_manifest:
+    if (args.raw_detections or args.sam_inference or args.stream_plan) and args.evidence_manifest:
         parser.error("raw SAM input requires --capture")
+    if args.stream_plan and args.max_views is not None:
+        parser.error("limit the stream plan itself, not --max-views")
     if (args.max_views is not None and args.max_views<1) or args.min_detections<1 or args.overlay_views<0:
         parser.error("invalid view/detection counts")
     if any(not 0<=v<=1 for v in (args.thresh3d,args.fusion_conf,args.fusion_iou)):

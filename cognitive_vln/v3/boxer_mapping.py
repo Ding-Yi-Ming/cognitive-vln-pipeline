@@ -6,8 +6,11 @@ object predictions. Only the external official fuser assigns 3D instances.
 import argparse
 from collections import Counter
 from copy import deepcopy
+import json
+import os
 from pathlib import Path
 import subprocess
+from time import perf_counter
 
 from ..io import read_json, write_json
 from ..sam31_detector import cached_sam_detection, open_detector, segmentation_mode
@@ -45,7 +48,7 @@ def validate_capture(data, capture):
         raise ValueError("capture scene identity differs from map")
 
 
-def collect_sam(data, capture, cfg, output, *, dense, cache):
+def collect_sam(data, capture, cfg, output, *, dense, cache, on_start=None, on_view=None, refs=None):
     """Keep SAM's original pre-geometry text proposals, including overflow."""
     mapping = cfg["mapping"]
     mode = segmentation_mode(mapping)
@@ -56,12 +59,25 @@ def collect_sam(data, capture, cfg, output, *, dense, cache):
     if mapping.get("detector_expand_observed_cues", False):
         raise ValueError("Boxer mapping uses fixed SAM vocabulary, not task-derived prompts")
     with DetectorImages(cfg, data["frames"], capture, output, data["source"]["scene_identity"]) as images:
-        paths = _prepare_detection_images(cfg, data["frames"], images, capture, dense=dense,
-                                          depth_loader=load_depth)
+        if refs is None:
+            paths = _prepare_detection_images(cfg, data["frames"], images, capture, dense=dense,
+                                              depth_loader=load_depth)
+        else:
+            if (not isinstance(refs, list) or not refs or
+                    any(not isinstance(ref, str) for ref in refs) or len(set(refs)) != len(refs)):
+                raise ValueError("test refs must be a nonempty JSON list of distinct mapping views")
+            paths = {}
+            for ref in sorted(refs):
+                fid, view = ref.rsplit(":",1)
+                paths[ref]=str(images.path(data["frames"][fid],view,get_view(data,ref)))
         image_meta = images.metadata()
     if not paths:
         raise ValueError("no acquired semantic views selected")
+    paths = dict(sorted(paths.items()))
+    if on_start is not None:
+        on_start(paths, classes)
     rows, stats = {}, Counter()
+    started = perf_counter()
     with open_detector(mapping, output/"detector.log", directed_only=True) as detector:
         meta = {**detector.meta, "input": image_meta, "prompt_classes": classes}
         for i, (ref, path) in enumerate(paths.items(), 1):
@@ -74,16 +90,99 @@ def collect_sam(data, capture, cfg, output, *, dense, cache):
             if any(proposal(p)["label"] not in classes for p in active["detections"]):
                 raise ValueError(f"SAM response contains an unprompted label: {ref}")
             rows[ref] = {"response": active}
+            if on_view is not None:
+                # Send immediately after SAM completes this image. The OS
+                # pipe bounds how far SAM can run ahead of the consumer.
+                on_view(ref, active)
             stats["vocabulary_excluded"] += len(excluded)
             stats["proposals"] += len(active["detections"])
-            if i % 50 == 0 or i == len(paths):
+            if i == 1 or i % 50 == 0 or i == len(paths):
                 print(f"SAM 3.1 {i}/{len(paths)} views; {stats['proposals']} raw queries", flush=True)
     # Store the exact image that generated each proposal (not a low-res
     # thumbnail and not a previously reviewed entity's surviving mask).
     manifest = output/"inference.json"
     write_json(manifest, {"rows": rows, "images": paths})
-    return manifest, meta, {"selected_views":len(paths), "policy":"dense_pose" if dense else "semantic_keyframes",
+    return manifest, meta, {"selected_views":len(paths), "policy":"fixed_test_refs" if refs is not None else "dense_pose" if dense else "semantic_keyframes",
+                            "sam_stage_seconds":perf_counter()-started,
                             **dict(stats)}
+
+
+def detection_and_boxes(data, capture, cfg, attempt, *, dense, cache, refs=None):
+    """One SAM producer, one persistent official Boxer runner, one final fuse."""
+    opt = cfg["mapping"].get("boxer", {})
+    streaming = opt.get("streaming", True)
+    source_map = attempt/"input_map.json"
+    write_json(source_map, {"source":{"scene":data["source"]["scene"]},"frames":data["frames"]})
+    manifest = attempt/"inference.json"
+    result = attempt/"boxes"
+    plan = attempt/"stream_plan.json"
+    command = [str(opt.get("python",".boxer/bin/python")), "-u", "-m", "cognitive_vln.v3.boxer_boxes",
+        "--map",str(source_map),"--capture",str(Path(capture).resolve()),
+        "--stream-plan" if streaming else "--sam-inference",str(plan if streaming else manifest),
+        "--boxer-root",str(opt.get("root","../boxer")),"--output",str(result),
+        "--device",str(opt.get("device","cuda"))]
+    for key, default in (("thresh3d",.5),("fusion_conf",.55),("fusion_iou",.3),
+                         ("min_detections",4),("overlay_views",20)):
+        command.extend(["--"+key.replace("_","-"),str(opt.get(key,default))])
+    env = os.environ.copy()
+    env.setdefault("PYTHONHASHSEED", "0")
+    if opt.get("cuda_visible_devices") is not None:
+        env["CUDA_VISIBLE_DEVICES"] = str(opt["cuda_visible_devices"])
+    process = None
+    started = perf_counter()
+    def start(paths, classes):
+        nonlocal process
+        write_json(plan, {"images":paths,"prompt_classes":classes})
+        write_json(attempt/"run.json", {"command":command,"streaming":True,
+            "boxer_cuda_visible_devices":env.get("CUDA_VISIBLE_DEVICES"),"status":"started"})
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, text=True, encoding="utf-8", env=env)
+
+    def publish(ref, active):
+        if process.poll() is not None:
+            raise RuntimeError(f"Boxer streaming worker exited ({process.returncode}); inspect its log")
+        message = {"ref":ref,"proposals":[proposal(p) for p in active["detections"]],
+                   "sam_ready_monotonic_s":perf_counter()}
+        process.stdin.write(json.dumps(message, ensure_ascii=False, allow_nan=False)+"\n")
+        process.stdin.flush()
+
+    try:
+        manifest, detector, sampling = collect_sam(data, capture, cfg, attempt, dense=dense, cache=cache,
+            on_start=start if streaming else None, on_view=publish if streaming else None, refs=refs)
+        sampling["detector_refs"] = list(read_json(manifest)["rows"])
+        detector["backend"] = "sam31"
+        detector["geometry_backend"] = METHOD
+        write_json(attempt/"run.json",{"command":command,"detector":detector,"sampling":sampling,
+            "streaming":streaming,"boxer_cuda_visible_devices":env.get("CUDA_VISIBLE_DEVICES"),
+            "status":"sam_complete"})
+        if streaming:
+            process.stdin.close()
+            if process.wait():
+                raise subprocess.CalledProcessError(process.returncode, command)
+        else:
+            subprocess.run(command,check=True,env=env)
+        write_json(attempt/"run.json",{"command":command,"detector":detector,"sampling":sampling,
+            "streaming":streaming,"boxer_cuda_visible_devices":env.get("CUDA_VISIBLE_DEVICES"),
+            "status":"completed"})
+        write_json(attempt/"pipeline_timing.json", {"streaming":streaming,
+            "sam_stage_seconds":sampling["sam_stage_seconds"],
+            "sam_and_boxer_wall_seconds":perf_counter()-started})
+        return manifest, detector, sampling, result
+    finally:
+        # No orphan GPU process if SAM aborts, or if a broken pipe exposes a
+        # failed Boxer worker. Never silently rerun serially/change settings.
+        if process is not None:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            if not process.stdin.closed:
+                try:
+                    process.stdin.close()
+                except BrokenPipeError:
+                    pass
 
 
 def install_boxes(data, capture, boxes_dir, detector, sampling):
@@ -91,7 +190,7 @@ def install_boxes(data, capture, boxes_dir, detector, sampling):
     summary = read_json(boxes_dir/"summary.json")
     if (summary["method"] != METHOD or summary["upstream_revision"] != REVISION
             or summary.get("runner") != "run_boxer.py --cache2d --fuse"
-            or summary.get("runner_executed") != bool(summary["queries"])
+            or summary.get("runner_executed") != bool(summary["queries"] or summary.get("streaming"))
             or summary["input"] != "raw_sam_rgbd" or summary["views"] != sampling["selected_views"]
             or sorted(summary["view_refs"]) != sorted(sampling["detector_refs"])):
         raise ValueError("not a complete native SAM/Boxer replay")
@@ -185,24 +284,8 @@ def run_and_install(data, capture, cfg, output, *, dense=False, cache=None, revi
     while (attempt := output/f"attempt_{i:03d}").exists():
         i += 1
     attempt.mkdir()
-    opt = cfg["mapping"].get("boxer", {})
-    manifest, detector, sampling = collect_sam(data, capture, cfg, attempt, dense=dense,
+    manifest, detector, sampling, result = detection_and_boxes(data, capture, cfg, attempt, dense=dense,
         cache=Path(cache) if cache else output.parent/"sam31-view-cache")
-    sampling["detector_refs"] = list(read_json(manifest)["rows"])
-    detector["backend"] = "sam31"
-    detector["geometry_backend"] = METHOD
-    source_map = attempt/"input_map.json"
-    write_json(source_map, {"source":{"scene":data["source"]["scene"]},"frames":data["frames"]})
-    result = attempt/"boxes"
-    command = [str(opt.get("python",".boxer/bin/python")), "-m", "cognitive_vln.v3.boxer_boxes",
-        "--map",str(source_map),"--capture",str(Path(capture).resolve()),"--sam-inference",str(manifest),
-        "--boxer-root",str(opt.get("root","../boxer")),"--output",str(result),
-        "--device",str(opt.get("device","cuda"))]
-    for key, default in (("thresh3d",.5),("fusion_conf",.55),("fusion_iou",.3),
-                         ("min_detections",4),("overlay_views",20)):
-        command.extend(["--"+key.replace("_","-"),str(opt.get(key,default))])
-    write_json(attempt/"run.json",{"command":command,"detector":detector,"sampling":sampling})
-    subprocess.run(command,check=True)
     if review_regions:
         # Preserve the independent structural/region boundary review, not the
         # old object-label/instance reviewer. Replays never rerun region review.
@@ -228,6 +311,8 @@ def replay_main(argv=None):
     p.add_argument("--sam31-all-views", action="store_true")
     p.add_argument("--sam31-mode", choices=("hybrid","text"))
     p.add_argument("--sam31-cache-dir")
+    p.add_argument("--test-refs", help="JSON list of acquired view refs; run SAM + Boxer only, never install a partial map")
+    p.add_argument("--serial-boxer", action="store_true", help="Compare with processing all SAM views before Boxer starts")
     args = p.parse_args(argv)
     capture, output, baseline = (Path(v).resolve() for v in (args.capture,args.output,args.map))
     if output == capture or capture in output.parents or output == baseline.parent or (output.exists() and any(output.iterdir())):
@@ -235,8 +320,9 @@ def replay_main(argv=None):
     data = read_json(baseline)
     if data.get("schema_version") != 7 or data["source"].get("whole_map_review_mode") != "gpt":
         raise ValueError("object replay requires a frozen region-reviewed map")
-    from .evaluate import validate_frozen_map
-    validate_frozen_map(data, "map_only")
+    if not args.test_refs:
+        from .evaluate import validate_frozen_map
+        validate_frozen_map(data, "map_only")
     cfg = read_json(capture/"config.json")
     new = read_json(args.config)["mapping"]
     for key in ("detector_weights","detector_python","detector_classes","detector_vocabulary_tier",
@@ -251,8 +337,18 @@ def replay_main(argv=None):
         cfg["mapping"].pop("detector_classes",None)
     if args.sam31_mode:
         cfg["mapping"]["sam31_mode"] = args.sam31_mode
+    if args.serial_boxer:
+        cfg["mapping"].setdefault("boxer",{})["streaming"] = False
     from ..performance import run_metrics
     with run_metrics(output, "replay-objects"):
+        if args.test_refs:
+            validate_capture(data, capture)
+            # A fresh SAM cache by default, so a live timing comparison is
+            # not accidentally a comparison against cached SAM responses.
+            detection_and_boxes(data, capture, cfg, output, dense=False,
+                cache=Path(args.sam31_cache_dir) if args.sam31_cache_dir else output/"sam31-cache",
+                refs=read_json(args.test_refs))
+            return
         result = run_and_install(data, capture, cfg, output/"boxer", dense=args.sam31_all_views,
                                  cache=args.sam31_cache_dir)
         write_json(output/"construction.json", summarize(result))

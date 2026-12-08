@@ -1,4 +1,5 @@
 import json
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,7 +9,7 @@ from scipy.spatial.transform import Rotation
 
 from cognitive_vln.habitat import camera_points
 from cognitive_vln.v3.boxer_boxes import (WORLD, box2d, camera_pose, intrinsics,
-    depth_image, map_proposals, inference_proposals, make_jobs)
+    depth_image, map_proposals, inference_proposals, make_jobs, stream_jobs, read_stream_row)
 
 
 def camera():
@@ -110,6 +111,35 @@ class BoxerAdapterTests(unittest.TestCase):
             p=Path(d)/"depth.npz"
             np.savez(p,depth=np.array([[1.25,np.nan],[np.inf,-1]]))
             np.testing.assert_array_equal(depth_image(p),[[1.25,0],[0,0]])
+
+    def test_stream_plan_validates_original_capture_and_waits_for_proposals(self):
+        data,frame=example()
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            (root/"frames.json").write_text(json.dumps([frame]))
+            (root/"split.json").write_text(json.dumps({"mapping":[{"id":1}]}))
+            plan=root/"plan.json"
+            plan.write_text(json.dumps({"images":{"f0:front":str(root/"actual.jpg")},
+                                       "prompt_classes":["table","chair"]}))
+            jobs, labels=stream_jobs(data,root,plan)
+            self.assertEqual(labels,["chair","table"])
+            self.assertEqual(jobs[0][1:3],(root/"actual.jpg",root/"depth.npz"))
+            self.assertIsNone(jobs[0][-1])
+            (root/"split.json").write_text(json.dumps({"mapping":[]}))
+            with self.assertRaises(ValueError):
+                stream_jobs(data,root,plan)
+
+    def test_stream_rows_preserve_empty_and_reject_bad_order_or_eof(self):
+        row={"ref":"f0:front","proposals":[],"sam_ready_monotonic_s":1.25}
+        stream=io.StringIO(json.dumps(row)+"\n")
+        self.assertEqual(read_stream_row(stream,"f0:front",["chair"]),([],1.25))
+        with self.assertRaises(EOFError):
+            read_stream_row(stream,"f1:front",["chair"])
+        with self.assertRaisesRegex(ValueError,"order mismatch"):
+            read_stream_row(io.StringIO(json.dumps(row)),"f1:front",["chair"])
+        row["proposals"]=[{"label":"unprompted"}]
+        with self.assertRaisesRegex(ValueError,"invalid SAM stream"):
+            read_stream_row(io.StringIO(json.dumps(row)),"f0:front",["chair"])
 
 
 if __name__ == "__main__":

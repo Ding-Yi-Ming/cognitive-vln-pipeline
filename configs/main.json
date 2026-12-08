@@ -40,6 +40,7 @@
       "root": "../boxer",
       "python": ".boxer/bin/python",
       "device": "cuda",
+      "streaming": true,
       "thresh3d": 0.5,
       "fusion_conf": 0.55,
       "fusion_iou": 0.3,
