@@ -1,12 +1,14 @@
-"""Independent no-reconstruction 3D-box experiment using official Meta Boxer.
+"""Run the complete official Boxer offline runner on calibrated Habitat RGB-D.
 
-Only adapters are implemented here. BoxerNet and BoundingBox3DFuser are
-imported from an unmodified external checkout. No mesh, global scene point
-cloud, surface-voxel graph, Qwen/GPT labels, or navigation changes.
+SAM proposals enter via the official --cache2d interface. The only adapters
+are the Habitat BaseLoader, read-only provenance hooks and map export.
+The pinned upstream run_boxer.py performs all learned inference, confidence
+processing, official CSV serialization and offline box fusion itself.
 """
 import argparse
 from collections import Counter, defaultdict
-from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import patch
 import json
 from pathlib import Path
 import subprocess
@@ -139,7 +141,7 @@ def make_jobs(data, capture=None, raw=None, evidence=None, inference=None):
         by_ref = raw_proposals(raw, data) if raw else map_proposals(data)
     jobs = []
     for ref, props in sorted(by_ref.items()):
-        if not props:
+        if not props and not inference:
             continue
         record = get_view(data, ref)
         rgb = images[ref] if inference else relpath(capture, record["rgb"])
@@ -155,15 +157,18 @@ def depth_image(path):
     return np.where(np.isfinite(value) & (value > 0), value, 0).astype(np.float32)
 
 
-def build_datum(model, image_path, depth_path, camera, props, torch, loader, PoseTW):
+def build_datum(model, image_path, depth_path, camera, props, torch, loader, PoseTW, origin=None):
     hw = model.hw
     h, w = (int(hw), int(hw)) if isinstance(hw, (int, float)) else map(int, hw)
     with Image.open(image_path) as im:
         if abs(im.width/im.height - camera["width"]/camera["height"]) > .01:
             raise ValueError(f"RGB must be an uncropped calibrated full frame: {image_path}")
-        rgb = np.asarray(im.convert("RGB").resize((w, h), Image.Resampling.BILINEAR)).copy()
+        import cv2
+        rgb = cv2.resize(np.asarray(im.convert("RGB")), (w,h), interpolation=cv2.INTER_LINEAR)
     fx, fy, cx, cy = intrinsics(camera, w, h)
     rot, pos = camera_pose(camera)
+    if origin is not None:
+        pos = (pos-origin).astype(np.float32)
     cam = loader.pinhole_from_K(w, h, fx, fy, cx, cy, valid_radius=(w, h))
     pose = PoseTW.from_Rt(torch.from_numpy(rot), torch.from_numpy(pos))
     if depth_path is not None:
@@ -172,23 +177,29 @@ def build_datum(model, image_path, depth_path, camera, props, torch, loader, Pos
             raise ValueError(f"depth/calibration mismatch: {depth_path}: {depth.shape}")
         # Follow official loader's per-frame depth encoding, never accumulate
         # points across frames. This array is ephemeral model input ONLY.
-        depth = np.asarray(Image.fromarray(depth).resize((w, h), Image.Resampling.NEAREST))
+        depth = cv2.resize(depth, (w,h), interpolation=cv2.INTER_NEAREST)
         sdp = loader.sdp_from_depth(depth, fx, fy, cx, cy, rot, pos)
     else:
         sdp = torch.zeros(0, 3, dtype=torch.float32)
-    bb2d = torch.tensor([box2d(p["polygon"], w, h) for p in props], dtype=torch.float32)
-    return {"img0": loader.img_to_tensor(rgb), "cam0": cam, "T_world_rig0": pose,
-            "sdp_w": sdp, "bb2d": bb2d}, rgb
+    datum = {"img0":loader.img_to_tensor(rgb),"cam0":cam,"T_world_rig0":pose,"sdp_w":sdp}
+    if props is not None:
+        datum["bb2d"]=torch.tensor([box2d(p["polygon"],w,h) for p in props],dtype=torch.float32)
+    return datum,rgb
 
 
-def export_box(obb):
+def export_box(obb, origin=None):
     """Preserve oriented corners, center, and enclosing AABB in Habitat meters."""
     corners = obb.bb3corners_world.detach().cpu().numpy().reshape(8, 3) @ WORLD
     pos = obb.bb3_center_world.detach().cpu().numpy().reshape(3) @ WORLD
+    if origin is not None:
+        corners = corners + origin @ WORLD
+        pos = pos + origin @ WORLD
     dims = (obb.bb3_max_object - obb.bb3_min_object).detach().cpu().numpy().reshape(3)
     if not np.isfinite(corners).all() or np.any(dims <= 0):
         raise ValueError("invalid predicted box")
+    rotation = WORLD.T @ obb.T_world_object.R.detach().cpu().numpy().reshape(3, 3)
     return {"position": pos.tolist(), "corners_xyz": corners.tolist(),
+            "rotation_xyzw": Rotation.from_matrix(rotation).as_quat().tolist(),
             "bounds_xyz": [corners.min(0).tolist(), corners.max(0).tolist()],
             "size_xyz_obb_m": dims.tolist(),
             "confidence": float(obb.prob.item()), "category": obb.text_string()}
@@ -246,87 +257,186 @@ def run(args):
         raise ValueError("do not write experiment files inside the frozen capture")
     root = load_upstream(args.boxer_root)
     import torch
-    from boxernet.boxernet import BoxerNet
+    import run_boxer as official
     from loaders.base_loader import BaseLoader
     from utils.tw.pose import PoseTW
-    from utils.tw.obb import ObbTW
     from utils.tw.tensor_utils import pad_string, string2tensor
-    from utils.fuse_3d_boxes import BoundingBox3DFuser
+    from utils.file_io import save_bb2d_csv, load_bb2d_csv, read_obb_csv
+    from utils import fuse_3d_boxes
 
-    ckpt = root/"ckpts"/CHECKPOINT
-    backbone = root/"ckpts"/BACKBONE
-    weights = {p.name: {"bytes": p.stat().st_size, "mtime_ns": p.stat().st_mtime_ns}
-               for p in (ckpt, backbone)}
-    if args.device == "cuda" and not torch.cuda.is_available():
+    ckpt=root/"ckpts"/CHECKPOINT
+    backbone=root/"ckpts"/BACKBONE
+    weights={p.name:{"bytes":p.stat().st_size,"mtime_ns":p.stat().st_mtime_ns}
+             for p in (ckpt,backbone)}
+    if args.device=="cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA requested but unavailable; explicitly choose --device cpu for diagnostics")
     np.random.seed(0)
     torch.manual_seed(0)
-    model = BoxerNet.load_from_checkpoint(str(ckpt), device=args.device)
     output.mkdir(parents=True)
     (output/"overlays").mkdir()
-    labels = {}
-    accepted, accepted_records, records = [], [], []
-    elapsed_model = 0.
-    for i,(ref, rgb_path, depth_path, camera, props) in enumerate(jobs):
-        if not props:
-            continue
-        datum, rgb = build_datum(model, rgb_path, depth_path, camera, props, torch, BaseLoader, PoseTW)
-        amp = torch.autocast("cuda", dtype=torch.bfloat16) if (args.device == "cuda"
-            and torch.cuda.is_bf16_supported()) else nullcontext()
-        if args.device == "cuda":
-            torch.cuda.synchronize()
-        t = perf_counter()
-        with torch.inference_mode(), amp:
-            pred = model(datum)["obbs_pr_w"].cpu()[0]
-        if args.device == "cuda":
-            torch.cuda.synchronize()
-        elapsed_model += perf_counter()-t
-        if len(pred) != len(props):
-            raise RuntimeError("Boxer output count differs from 2D queries")
+    # Official ScanNet-like recentering, undone on every navigation export.
+    origin=camera_pose(jobs[0][3])[1]
+    # Use unique synthetic timestamps as stable frame IDs, not physical time.
+    # Empty query views are audited but never sent to the cache's nearest-time
+    # fallback. No 2D result can accidentally be copied to a neighboring frame.
+    selected=[(i,job) for i,job in enumerate(jobs) if job[-1]]
+    by_time={i*100_000_000:(i,job) for i,job in selected}
+    seq="habitat_capture"
+    official_dir=output/seq
+    official_dir.mkdir()
+    csv2d=official_dir/"owl_2dbbs.csv"  # official --cache2d filename; content is SAM only
+    CSV_SIZE=960
+    label_names=sorted({p["label"] for _,job in selected for p in job[-1]})
+    sem_ids={lab:i for i,lab in enumerate(label_names)}
+    for k,(i,job) in enumerate(selected):
+        props=job[-1]
+        boxes=np.asarray([box2d(p["polygon"],CSV_SIZE,CSV_SIZE) for p in props],dtype=np.float32)
+        save_bb2d_csv(str(csv2d),k,boxes[:,[0,2,1,3]],
+            [p["score2d"] for p in props],[p["label"] for p in props],sem_ids,
+            append=k>0,time_ns=i*100_000_000,img_width=CSV_SIZE,img_height=CSV_SIZE,
+            sensor="rgb",device="Habitat")
+    cache=load_bb2d_csv(str(csv2d)) if selected else {}
+    write_json(output/"frame_index.json",{"coordinate_origin_boxer_m":origin.tolist(),
+        "timestamp_note":"synthetic sequence ID, not real sensor time",
+        "frames":[{"view":job[0],"job_index":i,"time_ns":i*100_000_000,
+                   "query_count":len(job[-1])} for i,job in enumerate(jobs)]})
+
+    class HabitatLoader(BaseLoader):
+        # The official runner uses the ScanNet dispatch hook. This replaces
+        # just its dataset loader, not its model or fusion. Unlike ScanNet,
+        # Habitat captures have no imported annotations, only calibrated inputs.
+        scene_id=seq
+        camera="rgb"
+        device_name="Habitat"
+        def __init__(self, **_):
+            self.index=0
+            self.length=len(selected)
+            self.resize=None
+        def _init_prefetch(self):
+            resize=self.resize
+            if isinstance(resize,(list,tuple)):
+                hw=tuple(resize)
+            else:
+                hw=(resize,resize)
+            if hw!=(CSV_SIZE,CSV_SIZE):
+                raise ValueError("SAM cache dimensions differ from official checkpoint input")
+            super()._init_prefetch()
+        def load(self, idx):
+            i,(ref,rgb_path,depth_path,camera,_)=selected[idx]
+            datum,_=build_datum(SimpleNamespace(hw=self.resize),rgb_path,depth_path,
+                camera,None,torch,BaseLoader,PoseTW,origin=origin)
+            datum["time_ns0"]=i*100_000_000
+            return datum
+
+    records=[]
+    accepted_records=[]
+    raw_by_time={}
+    fused_instances=[]
+    elapsed_model=fusion_seconds=0.
+    actual_forward=official.BoxerNet.forward
+    actual_fuse=fuse_3d_boxes.fuse_obbs_from_csv
+    def record_forward(model,datum):
+        # Observe raw predictions before the official runner filters/scores
+        # them. Never alter datum, model output, or official thresholds.
+        nonlocal elapsed_model
+        t=perf_counter()
+        outputs=actual_forward(model,datum)
+        pred=outputs["obbs_pr_w"].cpu()[0]
+        elapsed_model+=perf_counter()-t
+        ts=int(datum["time_ns0"]);i,job=by_time[ts]
+        ref,_,_,camera,props=job
+        row=cache[ts]
+        if len(pred)!=len(props) or row["labels"]!=[p["label"] for p in props]:
+            raise RuntimeError("official Boxer result count/labels do not match SAM queries")
         view_boxes=[]
-        for j,(obj,p) in enumerate(zip(pred,props)):
-            label = p["label"]
-            sem = labels.setdefault(label, len(labels))
-            obj = obj.clone()
-            score3d = float(obj.prob.item())
-            obj.set_sem_id(torch.tensor(sem, dtype=torch.int32))
-            obj.set_text(string2tensor(pad_string(label, max_len=128)))
-            # Official run_boxer convention: average 2D and 3D confidences.
-            obj.set_prob(torch.tensor((p["score2d"]+score3d)/2))
-            rec = {**export_box(obj), "view":ref, "job_index":i, "query_index":j, "score3d":score3d,
-                   "score2d":p["score2d"], "box2d":datum["bb2d"][j].tolist(),
-                   "accepted": score3d >= args.thresh3d and float(obj.prob.item()) >= args.fusion_conf,
-                   **({"prior_entity_id":p["prior_entity_id"]} if "prior_entity_id" in p else {}),
-                   **({"mask_id":p["mask_id"]} if "mask_id" in p else {})}
+        for j,(ob,p) in enumerate(zip(pred,props)):
+            obj=ob.clone()
+            score3d=float(obj.prob.item())
+            score2d=float(row["scores"][j])
+            combined=float((torch.tensor(score2d,dtype=torch.float32)+obj.prob.reshape(()))/2)
+            obj.set_text(string2tensor(pad_string(p["label"],max_len=128)))
+            obj.set_prob(torch.tensor(combined,dtype=torch.float32))
+            coords=row["bb2d"][j].tolist()
+            rec={**export_box(obj,origin), "view":ref,"job_index":i,"query_index":j,
+                  "score3d":score3d,"score2d":score2d,
+                  "box2d":[coords[k] for k in (0,2,1,3)],
+                  "box2d_xyxy_normalized":[(v+.5)/CSV_SIZE for v in coords],
+                  "accepted":score3d>=args.thresh3d and combined>=args.fusion_conf,
+                  } # provenance copied below
+            for key in ("prior_entity_id","mask_id"):
+                if key in p: rec[key]=p[key]
             records.append(rec)
             view_boxes.append(rec)
-            if rec["accepted"]:
-                accepted.append(obj)
-                accepted_records.append(rec)
-        if i < args.overlay_views:
-            overlay(rgb, camera, view_boxes, output/"overlays"/f"{i:04d}.png")
-        print(f"Boxer {i+1}/{len(jobs)} {ref}: {len(props)} queries, "
-              f"{sum(b['accepted'] for b in view_boxes)} accepted", flush=True)
-        # Persist actual predictions even if long multi-view fusion is interrupted.
-        append_jsonl(output/"per_view_boxes.jsonl", {"view":ref, "job_index":i, "boxes":view_boxes})
-    write_json(output/"per_view_boxes.json", records)
+        raw_by_time[ts]=view_boxes
+        append_jsonl(output/"raw_predictions.jsonl",{"view":ref,"job_index":i,"boxes":view_boxes})
+        if i<args.overlay_views:
+            rgb=(datum["img0"][0].permute(1,2,0).cpu().numpy()*255).round().astype(np.uint8)
+            overlay(rgb,camera,view_boxes,output/"overlays"/f"{i:04d}.png")
+        return outputs
+
+    def record_official_fusion(csv_path, *unused, **unused_kw):
+        nonlocal fused_instances,fusion_seconds
+        # The official runner has written its own 3D CSV. Re-read it with the
+        # official reader and align the kept query indices before fusion.
+        # The fuser returns indices into its confidence-filtered input.
+        timed=read_obb_csv(csv_path)
+        for ts,obbs in timed.items():
+            kept=[r for r in raw_by_time[ts] if r["score3d"]>=args.thresh3d]
+            if len(obbs)!=len(kept):
+                raise RuntimeError("official 3D CSV omitted or changed query order")
+            for obj,rec in zip(obbs,kept):
+                if obj.text_string()!=rec["category"] or abs(float(obj.prob.item())-rec["confidence"])>1e-6:
+                    raise RuntimeError("official CSV prediction/provenance mismatch")
+                if float(obj.prob.item())>=args.fusion_conf:
+                    accepted_records.append(rec)
+        n=sum(len(v) for v in timed.values())
+        t=perf_counter()
+        # Upstream uses .squeeze() on the confidence mask. A scalar one-row
+        # CSV cannot make a multi-support instance, and for a valid singleton
+        # the equivalent upstream path is to skip the already applied mask.
+        if n==1 and not accepted_records:
+            fused_instances=[]
+        else:
+            fused_instances=actual_fuse(csv_path,iou_threshold=args.fusion_iou,
+                min_detections=args.min_detections,
+                conf_threshold=0. if n==1 else args.fusion_conf)
+        fusion_seconds=perf_counter()-t
+        return fused_instances
+
+    if selected:
+        official_argv=["run_boxer.py","--input",str(output/"scannet"/seq),
+            "--cache2d","--fuse","--skip_viz","--ckpt",str(ckpt),
+            "--output_dir",str(output),"--thresh3d",str(args.thresh3d),
+            "--labels",",".join(label_names),"--detector_hw",str(CSV_SIZE)]
+        if args.device=="cpu":
+            official_argv.append("--force_cpu")
+        write_json(output/"official_runner.json",{"argv":official_argv,"loader":"HabitatLoader",
+            "detector_source":"SAM 3.1 cached 2D; filename owl_2dbbs.csv is upstream convention",
+            "fusion_parameters":{"iou_threshold":args.fusion_iou,"min_detections":args.min_detections,
+                                 "conf_threshold":args.fusion_conf}})
+        # These narrow hooks provide dataset input and non-mutating audit only.
+        # All inference/filtering, serialization and fusion run in upstream main().
+        with patch.object(official,"ScanNetLoader",HabitatLoader), \
+             patch.object(official.BoxerNet,"forward",record_forward), \
+             patch.object(fuse_3d_boxes,"fuse_obbs_from_csv",record_official_fusion), \
+             patch.object(sys,"argv",official_argv):
+            official.main()
+    else:
+        write_json(output/"official_runner.json",{"argv":None,"reason":"zero SAM queries; no model execution"})
+    if len(raw_by_time)!=len(selected) or len(accepted_records)!=sum(r["accepted"] for r in records):
+        raise RuntimeError("official runner did not account for every query")
+    for i,job in enumerate(jobs):
+        append_jsonl(output/"per_view_boxes.jsonl",{"view":job[0],"job_index":i,
+                     "boxes":raw_by_time.get(i*100_000_000,[])})
+    write_json(output/"per_view_boxes.json",records)
     fused=[]
-    t=perf_counter()
-    if accepted:
-        # Pre-filtering above keeps official fusion indices aligned to provenance.
-        fuser = BoundingBox3DFuser(iou_threshold=args.fusion_iou,
-                                   min_detections=args.min_detections, conf_threshold=0.)
-        # Intentionally class-agnostic geometry fusion, as in official default CSV
-        # path; label votes remain diagnostic, not a claim of semantic accuracy.
-        instances = fuser.fuse(ObbTW(torch.stack([b._data for b in accepted])))
-        for i,inst in enumerate(instances):
-            evidence=[accepted_records[j] for j in inst.detection_indices]
-            votes=Counter(b["category"] for b in evidence)
-            fused.append({"id":f"box{i:05d}", **export_box(inst.obb),
-                          "evidence_refs":sorted({b["view"] for b in evidence}),
-                          "support_count":inst.support_count,"detector_label_votes":dict(votes),
-                          "source_queries":[[b["view"],b["job_index"],b["query_index"]] for b in evidence]})
-    fusion_seconds=perf_counter()-t
+    for i,inst in enumerate(fused_instances):
+        evidence=[accepted_records[j] for j in inst.detection_indices]
+        votes=Counter(b["category"] for b in evidence)
+        fused.append({"id":f"box{i:05d}",**export_box(inst.obb,origin),
+                      "evidence_refs":sorted({b["view"] for b in evidence}),
+                      "support_count":inst.support_count,"detector_label_votes":dict(votes),
+                      "source_queries":[[b["view"],b["job_index"],b["query_index"]] for b in evidence]})
     write_json(output/"fused_boxes.json", {"scene":data["source"]["scene"], "objects":fused})
     # A wireframe-only 3D export: actual model corners, no reconstructed mesh.
     with (output/"fused_boxes.obj").open("w", encoding="utf-8") as f:
@@ -338,16 +448,17 @@ def run(args):
             for a,c in [(0,1),(1,2),(2,3),(3,0),(4,5),(5,6),(6,7),(7,4),
                         (0,4),(1,5),(2,6),(3,7)]:
                 f.write(f"l {8*i+a+1} {8*i+c+1}\n")
-    write_json(output/"summary.json", {"method":"official_boxer", "upstream_revision":REVISION,
+    write_json(output/"summary.json", {"method":"official_boxer", "runner":"run_boxer.py --cache2d --fuse", "runner_executed":bool(selected), "upstream_revision":REVISION,
               "input":source,"weights":weights,"device":args.device,
-              "views":len(jobs),"queries":len(records),"accepted_boxes":len(accepted),
+              "fusion_device":"mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu",
+              "views":len(jobs),"view_refs":[ref for ref,*_ in jobs],"queries":len(records),"passed_3d_threshold":sum(r["score3d"]>=args.thresh3d for r in records),"accepted_boxes":len(accepted_records),
               "fused_boxes":len(fused),"model_seconds":elapsed_model,"fusion_seconds":fusion_seconds,
               "total_seconds":perf_counter()-started,"thresh3d":args.thresh3d,
               "fusion_conf":args.fusion_conf,"fusion_iou":args.fusion_iou,
               "min_detections":args.min_detections,
               "limitations":"No ground truth; box count is not precision/recall. Archived images are compressed (review images may be outlined); RGB-only." if args.evidence_manifest
-                  else "No ground truth; box count is not precision/recall. Selected archive proposals are not detector recall."})
-    print(f"Boxer complete: {len(records)} predictions, {len(accepted)} accepted, {len(fused)} fused",flush=True)
+                  else "No ground truth; box count is not precision/recall. Results are conditional on SAM proposals and selected view coverage."})
+    print(f"Boxer complete: {len(records)} predictions, {len(accepted_records)} accepted, {len(fused)} fused",flush=True)
 
 
 def main(argv=None):

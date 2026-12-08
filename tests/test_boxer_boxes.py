@@ -81,6 +81,20 @@ class BoxerAdapterTests(unittest.TestCase):
             self.assertEqual(jobs[0][1],root/"actual-detector-rgb.jpg")
             self.assertEqual(jobs[0][-1][0]["label"],"table")
 
+    def test_empty_inference_view_preserved_for_coverage(self):
+        data,frame=example()
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            (root/"frames.json").write_text(json.dumps([frame]))
+            (root/"split.json").write_text(json.dumps({"mapping":[{"id":1}]}))
+            source=root/"inference.json"
+            source.write_text(json.dumps({"rows":{"f0:front":{"response":{"detections":[]}}},
+                                          "images":{"f0:front":str(root/"rgb.jpg")}}))
+            jobs,mode=make_jobs(data,capture=root,inference=source)
+            self.assertEqual(mode,"raw_sam_rgbd")
+            self.assertEqual(len(jobs),1)
+            self.assertEqual(jobs[0][-1],[])
+
     def test_rgb_only_diagnostic_has_no_imputed_depth(self):
         data,_=example()
         with tempfile.TemporaryDirectory() as d:

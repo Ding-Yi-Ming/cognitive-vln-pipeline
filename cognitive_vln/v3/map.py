@@ -10,7 +10,7 @@ import numpy as np
 from ..habitat import camera_points, direction, signed_turn
 from ..io import file_digest, read_json, relpath, write_json
 from ..pipeline.world import length, vector
-from ..v2.build import load_depth, read_traces, INSTANCE_FUSION_PROTOCOL, INSTANCE_FUSION_METHOD
+from ..v2.build import load_depth, read_traces, GEOMETRY_ONLY_PROTOCOL
 from ..v2.object_vocabulary import OBJECT_PROTOCOL, object_category
 from ..v2.geometry import Floor, edge_route, graph_distances
 from ..v2.semantic import route_points, decision_graph, refresh_dimensions, LANDMARK_HIERARCHY_PROTOCOL, CORE_LANDMARK_POLICY
@@ -482,7 +482,7 @@ def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None,prep
     for eid in route_entity_ids(data,path,node_ids,geometry_edges):
         obj=entities[eid]
         if (obj.get("requires_instance_review") or obj.get("status") in {"rejected","uncertain"}
-                or core_risk_needs_visual_review(obj,sam31=data.get("source",{}).get("object_label_source")=="sam31_fixed")):
+                or core_risk_needs_visual_review(obj,sam31=data.get("source",{}).get("object_label_source") in {"sam31_fixed","boxer_fixed"})):
             continue
         # Candidates remain searchable; do not advertise them as ordinary verified
         # route landmarks before semantic support. GPT-reviewed objects retain their role.
@@ -581,7 +581,7 @@ def rebuild_semantics(result, floors, *, retained_base_anchors=(), require_objec
         via=[edge["from"],edge["to"]]
         edge["nearby_entity_ids"]=route_entity_ids(result,edge["path"],via)
         edge["events"]=route_evidence(result,edge["path"],via,[eid])
-    fixed=result["source"].get("object_label_source") in {"yoloe_fixed","sam31_fixed"}
+    fixed=result["source"].get("object_label_source") in {"yoloe_fixed","sam31_fixed","boxer_fixed"}
     if fixed:
         result["source"]["landmark_hierarchy_protocol"]=LANDMARK_HIERARCHY_PROTOCOL
         result["source"]["core_landmark_policy"]=CORE_LANDMARK_POLICY
@@ -597,7 +597,7 @@ def rebuild_semantics(result, floors, *, retained_base_anchors=(), require_objec
         mandatory_region_anchors=portal_anchors+([n for r in regions.values() for n in r["anchors"]]
         if result["source"].get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL else []),
         core_landmarks=fixed, retained_base_anchors=retained_base_anchors,
-        sam31_landmarks=result["source"].get("object_label_source")=="sam31_fixed")
+        sam31_landmarks=result["source"].get("object_label_source") in {"sam31_fixed","boxer_fixed"})
     return result
 
 
@@ -840,11 +840,11 @@ def main(argv=None):
             or old["source"].get("task_mapping_protocol")!="random_task_semantic_local_then_global"
             or audit.get("completion_claim")!="local_then_global_sensor_evidence_only"):
         raise ValueError("current reference-free geometry must pass the final global sensor evidence gate")
-    if (old["source"].get("instance_fusion_protocol")!=INSTANCE_FUSION_PROTOCOL
-            or (old["source"].get("object_detector") is not None
-                and old["source"].get("instance_fusion_method")!=INSTANCE_FUSION_METHOD)
+    if (old["source"].get("instance_fusion_protocol")!=GEOMETRY_ONLY_PROTOCOL
             or old["source"].get("elevation_connector_protocol")!=ELEVATION_CONNECTOR_PROTOCOL):
-        raise ValueError("rebuild the intermediate map with current instance fusion and paired elevation anchors")
+        raise ValueError("rebuild the intermediate geometry with the current Boxer mapping protocol")
+    if old["semantic"]["entities"]:
+        raise ValueError("geometry stage must not contain legacy object instances")
     for key, filename in (("frames_sha256","frames.json"),("teacher_trace_sha256","teacher_trajectories.jsonl")):
         if old["source"].get(key)!=file_digest(capture/filename):
             raise ValueError("capture changed after geometry freeze; rebuild geometry before review")
@@ -856,29 +856,19 @@ def main(argv=None):
     cfg=read_json(args.config)
     if not args.skip_region_refinement:
         from .global_regions import run_global_review
-        auto=run_global_review(auto,capture,traces,dest/"gpt_region_review",cfg["review"])
+        result=run_global_review(auto,capture,traces,dest/"gpt_region_review",cfg["review"])
+        review_path=dest/"gpt_region_review"/"region_review.json"
+        requests=[]
     else:
+        # The existing controlled watershed ablation still reviews rooms,
+        # but cannot create, modify or associate any object.
         auto["source"]["region_partition_protocol"]="clearance_watershed_ablation"
-    # Prefer the native same-pose RGB used by SAM, not 224px archive images.
-    detector_root = Path(args.map).resolve().parent
-    image_paths = {ref: detector_root/"detector_rgb"/(ref.split(":")[0])/(ref.split(":")[1]+".jpg")
-                   for ref in old.get("semantic_observation_audit", {}).get("detector_refs", [])}
-    review=run_review(auto,capture,traces,dest/"gpt_review",cfg,image_paths=image_paths)
-    review_path=dest/"gpt_review"/"review.json"
-    write_json(review_path,review)
-    if review["scene"]!=old["source"]["scene"]:
-        raise ValueError("review scene differs from capture")
-    from .targeted_object_review import ensure_final_core_regions
-    result=build_geometry_evidence(auto,review,capture,traces,region_reviewer=lambda current:
-        ensure_final_core_regions(current,capture,cfg,dest/"gpt_final_core_regions",
-            image_paths=image_paths,earlier=auto["source"].get("targeted_object_review",{}).get("object_region_fallback")))
-    request=read_json(dest/"gpt_review"/"review_request.json")["input"]
-    selected=set(request["selected_view_refs"])
-    result["semantic_observation_audit"].update(review_selected_views=len(selected),
-        review_acquired_views=request["acquired_view_count"],review_image_count=len(request["image_manifest"]),
-        entities_with_selected_evidence=sum(bool(selected.intersection(o["evidence_refs"])) for o in auto["semantic"]["entities"].values()))
+        review=run_review(auto,capture,traces,dest/"gpt_review",cfg,region_only=True)
+        review_path=dest/"gpt_review"/"review.json"
+        write_json(review_path,review)
+        result=build_geometry_evidence(auto,review,capture,traces)
+        requests=list(review["revisit_requests"])
     assert_connected_graph(result["geometry"]["nodes"],result["geometry"]["edges"],result["decision_graph"])
-    requests=list(review["revisit_requests"])
     for n,r in result["geometry"]["nodes"].items():
         if not r["regions"]:
             requests.append({"node":n,"reason":"no observed room or passage anchors assigned this node","evidence_refs":[]})
@@ -892,7 +882,13 @@ def main(argv=None):
         raise ValueError("whole-map review unresolved: revisit requested nodes; no final map written")
     result["source"].update(v2_map_sha256=file_digest(args.map),review_sha256=file_digest(review_path),
                             teacher_trace_sha256=file_digest(capture/"teacher_trajectories.jsonl"),
-                            whole_map_review_mode="gpt")
+                            whole_map_review_mode="gpt",object_review_mode="none")
+    if old["source"].get("boxer_enabled"):
+        from .boxer_mapping import run_and_install
+        cfg["mapping"]["sam31_mode"]=old["source"]["boxer_sam_mode"]
+        result=run_and_install(result,capture,cfg,dest/"boxer",
+                               dense=old["source"]["boxer_dense_views"],
+                               cache=dest.parent/"sam31-view-cache",review_regions=not args.skip_region_refinement)
     if result["source"].get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL or result["source"].get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL:
         result["region_connectivity_audit"]=audit_region_connectivity(result)
         write_json(dest/"region_connectivity_audit.json",result["region_connectivity_audit"])

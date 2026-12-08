@@ -1,8 +1,7 @@
-# Boxer: experimental 3D bounding-box-only geometry
+# SAM 3.1 + official Boxer: 3D bounding-box-only object layer
 
 Meta's **Boxer: Robust Lifting of Open-World 2D Bounding Boxes to 3D**
-(ECCV 2026, https://arxiv.org/abs/2604.05212) is used as an independent
-geometry ablation. The official authors' pretrained BoxerNet and
+(ECCV 2026, https://arxiv.org/abs/2604.05212) is now the object geometry backend for map, rebuild-map and replay-objects. The official authors' pretrained BoxerNet and
 `BoundingBox3DFuser` are called directly. We do not vendor or rewrite the model
 or fuse SAM surfaces. Upstream code is pinned at
 `3fd6a70594a923dbf72d6b7585a0c05ac34b7019`.
@@ -27,6 +26,45 @@ for file in boxernet_hw960in2x6d768-c88128f8.ckpt dinov3_vits16plus_pretrain_lvd
     mv "../boxer/ckpts/$file.part" "../boxer/ckpts/$file"
 done
 ```
+
+## Current default and object-only replay
+
+SAM 3.1 remains the existing 2D detector. Its original text prompts and
+native same-pose RGB are used, including overflow masks before any old
+surface geometry filters. Boxer consumes the enclosing 2D rectangle,
+metric RGB-D and calibrated camera pose; the unmodified official
+`run_boxer.py --cache2d --fuse` owns inference, confidence processing,
+3D CSV serialization and instance association. **No OWLv2 weights are
+required.** The cache filename `owl_2dbbs.csv` is the upstream convention,
+but it contains SAM predictions exclusively. A Habitat BaseLoader adapter
+provides the official camera and per-frame SDP interface, with ScanNet-like
+world recentering undone on map export. A non-mutating observation hook
+records every query and validates official CSV order before indexing the
+returned fusion membership. No model or fuser source is modified.
+Offline fusion and online tracking are alternate, mutually exclusive
+upstream modes; the frozen-map protocol uses offline fusion.
+
+```bash
+bash scripts/setup_env.sh boxer
+bash scripts/download_models.sh --boxer-only
+.sim/bin/python -m cognitive_vln.cli replay-objects \
+  --map RUN/map/map.json --capture RUN/capture \
+  --output artifacts/sam31-boxer
+```
+
+`map` and `rebuild-map` use this object layer after region review.
+The original physical geometry, room review, portal review and navigation
+code stay in place. Old object instances are not carried into the new
+map. The map stores the oriented corners, quaternion, center, extents,
+SAM label and exact source-query IDs; no surface/mesh is fabricated.
+Candidate objects are not GPT verified. The default mapping and diagnostic use the upstream minimum support of
+four, 3D confidence 0.5, combined confidence 0.55 and IoU 0.3. Use
+`mapping.boxer.min_detections=1` for a separate high-recall ablation. Single-view, mixed-label
+and previously high-risk unreviewed SAM categories are candidates only.
+The standard navigation map contains the candidates as uncertain objects,
+without allowing unverified geometry to create traversable space.
+
+### Independent raw-proposal diagnostic
 
 On the original GPU machine, use the existing capture and **pre-geometry**
 SAM experiment cache (`recognition/shared/inference.json`), whose `rows`
@@ -65,8 +103,9 @@ Outputs:
 - `overlays/*.png`: actual projection of each predicted 3D box (cyan) and SAM
   query rectangle (yellow) onto its input RGB.
 - `summary.json`: parameters, file metadata, counts and stage timings.
+- `official_runner.json`, `frame_index.json`, and `habitat_capture/*_3dbbs*.csv`: exact upstream runner arguments, view IDs, world origin, official raw/fused CSV (fused CSV exists only when instances are produced).
 
-We do not overwrite the existing map or change navigation. The SAM prompt
+The standalone diagnostic does not overwrite the existing map or change navigation. The SAM prompt
 name is a hypothesis, not final semantic review. No GT is used at inference.
 Box counts and confidence are not recall/precision. The official offline
 fuser is class-agnostic and its minimum count is a count of detections rather
@@ -93,8 +132,7 @@ existing pipeline. Compare the same selected views and then the full raw
 SAM cache to annotated 3D boxes using IoU@0.25 / 0.50, recall,
 precision, duplicate count, and center error.
 
-The new command is deliberately independent of the existing map/rebuild
-commands until this native RGB-D accuracy experiment has been completed.
+The production commands now call the same adapter. Full native RGB-D validation remains outstanding.
 
 ### Raw SAM archive diagnostic (unmarked RGB)
 
@@ -126,3 +164,20 @@ Neither diagnostic estimates scene-level recall or accuracy.
 Local regression: 7 adapter unit tests passed. Full unittest discovery was
 also compared with the unmodified repository under the same environment:
 both had the same 3 failures, 17 errors, and 1 skip (512 vs 505 collected).
+
+Before switching to the literal upstream runner, the same 11 raw RGB previews and
+145 archived SAM queries were rerun with minimum support 1: 69 predictions
+passed confidence filtering, producing 55 fused instances (11 with at least
+two distinct frame references, 44 with one). The lower support threshold
+retains single-view recall candidates, not verified instances. This is
+still RGB-only, not measured 3D accuracy or full RGB-D navigation validation.
+
+The literal official runner was then tested on the same 11 unmarked archive
+images (145 original SAM queries). It loaded 320/320 tensors, wrote the
+official 2D cache and 3D CSV, and passed the exact query-to-CSV alignment
+check. Of 145 predictions, 75 passed the official 3D threshold and 67
+passed the fusion confidence threshold. Official fusion on that same CSV
+produced 2, 11, and 52 output boxes for min support 4, 2, and 1 respectively.
+The latter two are diagnostic parameter ablations, not accuracy estimates.
+The default is the literal upstream parameter set; full metric RGB-D
+and labeled scene evaluation are still required to tune it.

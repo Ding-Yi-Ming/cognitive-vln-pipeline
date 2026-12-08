@@ -81,7 +81,7 @@ class VocabularyTests(unittest.TestCase):
         self.assertTrue(top_30 <= dict(CORE_LANDMARK_FAMILIES).keys())
         self.assertEqual(dict(CORE_LANDMARK_FAMILIES)["flowers"], ("flower",))
 
-    def test_landmark_rebuild_cli_uses_full_vocabulary_and_preserves_capture_settings(self):
+    def test_boxer_rebuild_cli_honors_explicit_vocabulary_and_preserves_capture_settings(self):
         import tempfile
         from pathlib import Path
         from unittest.mock import patch
@@ -100,8 +100,9 @@ class VocabularyTests(unittest.TestCase):
             self.assertEqual(read_json(capture/"config.json"),config)
             effective = read_json(out/"rebuild_config.json")
             self.assertEqual(effective["mapping"]["cell_m"],.17)
-            self.assertEqual(effective["mapping"]["detector_vocabulary_tier"],"full")
-            self.assertEqual(prompt_vocabulary(effective["mapping"],[],{}),list(BASE_OBJECTS))
+            self.assertEqual(effective["mapping"]["detector_vocabulary_tier"],"core")
+            self.assertEqual(prompt_vocabulary(effective["mapping"],[],{}),list(CORE_OBJECTS))
+            self.assertEqual(effective["mapping"]["boxer"],config["mapping"]["boxer"])
             build.assert_called_once()
             review.assert_called_once()
 

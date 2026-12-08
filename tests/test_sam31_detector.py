@@ -164,97 +164,40 @@ def test_sam_checkpoint_rejects_legacy_detector_weights(tmp_path):
     assert checkpoint({"detector_weights": str(sam)}) == sam
 
 
-@pytest.mark.parametrize("skip_review", [True, False])
-@pytest.mark.parametrize("tier", [None, "core", "full"])
-def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path, skip_review, tier):
+@pytest.mark.parametrize("tier", ["core","detail","full"])
+def test_sam31_boxer_collects_pre_geometry_proposals(tmp_path,tier):
     from unittest.mock import patch
-    from cognitive_vln.io import read_json, write_json
-    from cognitive_vln.v2.object_vocabulary import CORE_OBJECTS, BASE_OBJECTS
-    from cognitive_vln.v3 import replay_objects as replay
-    expected = list(BASE_OBJECTS if tier == "full" else CORE_OBJECTS)
-
-    capture, output = tmp_path / "capture", tmp_path / "replay"
-    baseline, config = tmp_path / "baseline" / "map.json", tmp_path / "config.json"
-    weights = tmp_path / CHECKPOINT
-    weights.write_bytes(b"test")
-    cfg = {"scene": "same_scene", "mapping": {"detector_weights": "unused.pt",
-           "detector_rgb_resolution": 648, "detector_imgsz": 648},
-           "student": {"model_python": ".model/bin/python"}, "sensors": {}}
-    camera = {"position": [0, 1, 0], "rotation_xyzw": [0, 0, 0, 1]}
-    frame = {"id": "f0", "episode_id": "0",
-             "views": {"front": {"camera": camera, "depth": "depth.npy", "rgb": "front.jpg"},
-                       "duplicate": {"camera": camera, "depth": "depth.npy", "rgb": "front.jpg"}}}
-    original_detector = {"weights_sha256": "original", "prompt_free": False}
-    old = {"source": {"scene": cfg["scene"], "scene_identity": {},
-                       "object_detector": original_detector,
-                       "object_candidate_classes": ["chair"]},
-           "frames": {"f0": frame}, "semantic": {"entities": {}}}
-    write_json(config, cfg)
-    write_json(capture / "config.json", cfg)
-    Image.new("RGB",(4,4)).save(capture/"front.jpg")
-    write_json(capture / "frames.json", [frame])
-    write_json(capture / "split.json", {"mapping": [{"id": "0"}]})
-    write_json(baseline, old)
-    with patch.object(replay, "DetectorImages") as images_cls, \
-            patch.object(replay, "open_detector") as worker_cls, \
-            patch.object(replay, "World") as world_cls, \
-            patch.object(replay, "load_depth", return_value=np.ones((2, 2))), \
-            patch.object(replay, "replace_objects") as replace, \
-            patch.object(replay, "run_targeted_review") as targeted, \
-            patch.object(replay, "summarize", return_value={}):
-        images = images_cls.return_value.__enter__.return_value
-        images.path.return_value = capture / "front.jpg"
-        images.imgsz = IMAGE_SIZE
-        images.metadata.return_value = {"imgsz": IMAGE_SIZE, "rgb_resolution": 648}
-        worker = worker_cls.return_value.__enter__.return_value
-        worker.meta = {"backend": "sam31", "prompt_free": False, "weights": str(weights)}
-        worker.call.return_value = {
-            "detections": [{"category": "chair", "confidence": .9, "polygon": [[0, 0], [1, 0], [1, 1]]}],
-            "raw_proposal_count": 1, "invalid_masks": 0, "seconds": .1,
-            "same_mask_suppressed": [], "max_detections_excluded": []}
-        world = world_cls.return_value
-        world.object_policy = {}
-        world.entities = {}
-        world.detect.return_value = {"accepted_categories": ["chair"], "rejected": []}
-        world.sam31_range_report.return_value = {}
-        if not skip_review:
-            review_counts = dict.fromkeys((
-                "conflict_eligible", "conflict_reviewed_count", "presented_count",
-                "api_attempts", "cache_hits", "region_boundary_eligible",
-                "region_boundary_selected", "region_boundary_resolved", "region_boundary_review",
-                "object_region_fallback", "structural_portal_review", "shared_max_calls",
-                "object_max_calls", "mandatory_core_review", "mandatory_spatial_review",
-                "effective_shared_max_calls", "total_requests", "total_api_attempts", "total_cache_hits",
-            ), 0)
-            targeted.return_value = {**review_counts,"protocol":"test","status":"completed","eligible":1,
-                "selected_count":1,"reviewed_count":1,"unreviewed_count":0,"counts":{"confirmed":1},
-                "requests":1,"updates":{"test":{"status":"confirmed"}}}
-            def replace_mock(data, _world, _capture, *, reviewer=None, independent_labels=False, region_reviewer=None):
-                assert data["source"]["object_label_source"]=="sam31_fixed"
-                assert reviewer is not None
-                return reviewer(data)
-            replace.side_effect=replace_mock
-        replay.main(["--map", str(baseline), "--capture", str(capture),
-                     "--output", str(output), "--config", str(config),
-                     "--detector-weights", str(weights)] +
-                     ([] if tier is None else ["--current-vocabulary", "--vocabulary-tier", tier, "--detector-backend", "sam31"]) +
-                     (["--skip-targeted-object-review"] if skip_review else []))
-        assert worker_cls.call_args.args[0]["detector_weights"] == str(weights)
-        worker.call.assert_called_once()
-        assert worker.call.call_args.args[0]["classes"] == expected
-        assert world.detect.call_count == 1  # duplicate pose was skipped
-        assert targeted.call_count == (0 if skip_review else 1)
-    assert read_json(baseline) == old
-    assert read_json(capture / "config.json") == cfg
-    result = read_json(output / "map.json")
-    assert result["source"]["object_label_source"] == "sam31_fixed"
-    assert result["source"]["object_resolution_replay"]["baseline_detector"] == original_detector
-    assert result["source"]["object_resolution_replay"]["gpt_object_review"] == (not skip_review)
-    assert read_json(output / "comparison.json")["processed_views"] == 1
-    assert read_json(output / "vocabulary.json") == expected
-    assert read_json(output / "spatial-merge-audit.json")["method"] == "maskclustering"
-    assert result["source"]["instance_fusion_method"] == "maskclustering"
-    assert read_json(output / "comparison.json")["sam31_spatial_merge"]["removed_entities"] == 0
+    from cognitive_vln.io import read_json
+    from cognitive_vln.v2.object_vocabulary import prompt_vocabulary
+    from cognitive_vln.v3 import boxer_mapping as mapping
+    cfg={"mapping":{"sam31_mode":"hybrid","detector_vocabulary_tier":tier}}
+    expected = prompt_vocabulary(cfg["mapping"], [], {})
+    data={"source":{"scene_identity":{}},"frames":{}}
+    ref="f0:front"
+    path=tmp_path/"native.jpg"
+    Image.new("RGB",(4,4)).save(path)
+    det={"category":"__sam_instance__","proposal_hint":expected[0],
+         "confidence":.9,"polygon":[[0,0],[1,0],[1,1]]}
+    overflow={**det,"confidence":.8}
+    with patch.object(mapping,"DetectorImages") as imgs, \
+         patch.object(mapping,"_prepare_detection_images",return_value={ref:str(path)}), \
+         patch.object(mapping,"open_detector") as workers, \
+         patch.object(mapping,"cached_sam_detection",return_value={"class_agnostic":True,
+             "detections":[det],"max_detections_excluded":[overflow]}) as detect:
+        workers.return_value.__enter__.return_value.meta={"weights":"sam3.1_multiplex.pt"}
+        imgs.return_value.__enter__.return_value.metadata.return_value={}
+        imgs.return_value.__enter__.return_value.imgsz=1008
+        manifest, meta, stats=mapping.collect_sam(data,tmp_path,cfg,tmp_path,dense=False,cache=tmp_path/"cache")
+    request=detect.call_args.args[1]
+    assert request["classes"]==meta["prompt_classes"]
+    assert set(request["classes"])==set(expected)
+    assert request["hybrid_auto_policy"]=="never"
+    assert workers.call_args.kwargs["directed_only"] is True
+    assert stats["proposals"]==2
+    result=read_json(manifest)
+    assert result["images"][ref]==str(path)
+    assert result["rows"][ref]["response"]["detections"][1]["from_detection_cap"]
+    assert mapping.proposal(result["rows"][ref]["response"]["detections"][0])["label"]==expected[0]
 
 
 def test_sam31_fixed_layer_rejects_gpt_new_entities():

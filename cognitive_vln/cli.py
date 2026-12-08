@@ -6,22 +6,15 @@ import sys
 from .io import file_digest, read_json, write_json
 from .performance import run_metrics
 from .v2 import build, manual, reference_audit
-from .v2.object_vocabulary import OBJECT_PROTOCOL, VOCABULARY_REVISION, prompt_vocabulary
-from .pipeline.object_fusion import evidence_policy
-from .sam31_detector import (
-    CHECKPOINT, IMAGE_SIZE, checkpoint, detector_mode, independent_labeling, matches_detector_weights,
-    prompt_policy, segmentation_mode,
-)
 from .v2.range_observations import EVIDENCE_PROTOCOL
 from .v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL
-from .v3 import evaluate, map as review, region_refine, replay_objects, instance_labeler
-from .v3.semantic_keyframes import SemanticKeyframes
+from .v3 import evaluate, map as review, region_refine
 
 CONFIG = "configs/main.json"
 
 
 def map_scene(argv):
-    parser = argparse.ArgumentParser(description="Run random-task GPT mapping, freeze geometry, and require full GPT review.")
+    parser = argparse.ArgumentParser(description="Run random-task mapping, GPT region review and SAM 3.1 + Boxer object mapping.")
     parser.add_argument("--config", default=CONFIG)
     parser.add_argument("--output", required=True)
     parser.add_argument("--resume", action="store_true", help="Continue an existing run within its original random task budget")
@@ -31,8 +24,7 @@ def map_scene(argv):
     parser.add_argument("--no-detector", action="store_true", help="Use GPT and RGB-D without SAM 3.1")
     parser.add_argument("--sam31-all-views", action="store_true", help="Use historical dense SAM 3.1 pose sampling")
     parser.add_argument("--skip-region-refinement",action="store_true",help="Use legacy clearance watershed instead of global GPT semantics for ablation")
-    parser.add_argument("--sam31-mode",choices=("hybrid","automatic","text"))
-    parser.add_argument("--label-model",choices=instance_labeler.MODELS)
+    parser.add_argument("--sam31-mode",choices=("hybrid","text"))
     args = parser.parse_args(argv)
     if args.continue_global and not args.resume:
         parser.error("--continue-global requires --resume")
@@ -70,52 +62,12 @@ def map_scene(argv):
                             (["--no-detector"] if args.no_detector else []))
         def compatible(path):
             source=read_json(path).get("source",{})
-            mapping = {**cfg["mapping"], "sam31_mode":args.sam31_mode or segmentation_mode(cfg["mapping"])}
-            independent=independent_labeling(mapping) and not args.no_detector
-            from .v3.landmark_mapping import (enabled as landmark_enabled, fixed_landmark_prompts,
-                                              configure_fixed_landmark_mapping, FIXED_DETECTION_PROTOCOL)
-            fixed_landmarks = landmark_enabled({**cfg, "mapping": mapping})
-            if fixed_landmarks:
-                configure_fixed_landmark_mapping(mapping)
-                expected_classes = fixed_landmark_prompts()
-            else:
-                expected_classes=[] if segmentation_mode(mapping) == "automatic" else prompt_vocabulary(mapping,build.read_traces(capture/"teacher_trajectories.jsonl"),
-                                                   {r["id"]:r for r in read_json(capture/"frames.json")})
-            detector=source.get("object_detector")
-            weights=checkpoint(cfg["mapping"]) if not args.no_detector else None
-            detector_match=(detector is None if args.no_detector else
-                            detector is not None and detector.get("backend")=="sam31"
-                            and Path(detector.get("weights","")).resolve()==weights
-                            and (not weights.is_file() or matches_detector_weights(weights, detector, path))
-                            and detector_mode(detector)==segmentation_mode(mapping)
-                            and detector.get("input",{}).get("rgb_resolution")==cfg["mapping"].get("detector_rgb_resolution")
-                            and detector.get("input",{}).get("imgsz")==cfg["mapping"].get("detector_imgsz",IMAGE_SIZE)
-                            and source.get("sam31_spatial_merge") is not None
-                            and (not fixed_landmarks or detector.get("landmark_detection_protocol") == FIXED_DETECTION_PROTOCOL))
-            expanded=mapping.get("detector_expand_observed_cues", False)
-            label_source=("sam31_fixed" if not args.no_detector and (independent or not expanded) else "mixed_visual")
-            keyframes = SemanticKeyframes.from_mapping(mapping) if not (args.no_detector or args.sam31_all_views) else None
-            sampling_policy=("disabled" if args.no_detector else
-                             "dense_pose" if args.sam31_all_views else keyframes.policy)
-            label_cfg = {**cfg, "instance_labeling": {**cfg.get("instance_labeling", {}),
-                         **({"model": args.label_model} if args.label_model else {})}}
-            return (source.get("object_vocabulary_protocol")==OBJECT_PROTOCOL
-                    and source.get("object_prompt_policy")==prompt_policy(mapping)
-                    and (not independent or (source.get("instance_labeling") or {}).get("settings_sha256")
-                         == instance_labeler.annotation_settings_sha256(label_cfg))
-                    and source.get("object_label_source")==label_source
-                    and source.get("object_candidate_classes")==expected_classes and detector_match
-                    and source.get("instance_fusion_protocol")==build.INSTANCE_FUSION_PROTOCOL
-                    and (args.no_detector or source.get("instance_fusion_method")
-                         ==build.INSTANCE_FUSION_METHOD)
-                    and source.get("object_vocabulary_revision")==VOCABULARY_REVISION
-                    and source.get("object_evidence_policy")==evidence_policy(cfg["mapping"])
+            return (source.get("instance_fusion_protocol")==build.GEOMETRY_ONLY_PROTOCOL
+                    and source.get("boxer_enabled")== (not args.no_detector)
+                    and source.get("boxer_dense_views")==args.sam31_all_views
+                    and source.get("boxer_sam_mode")== (args.sam31_mode or cfg["mapping"].get("sam31_mode","hybrid"))
                     and source.get("mapping_evidence_protocol")==EVIDENCE_PROTOCOL
                     and source.get("elevation_connector_protocol")==ELEVATION_CONNECTOR_PROTOCOL
-                    and source.get("semantic_sampling",{}).get("policy",sampling_policy)==sampling_policy
-                    and (keyframes is None or all(
-                        source.get("semantic_sampling",{}).get(k)==getattr(keyframes,k)
-                        for k in ("probe_every","max_probes","range_m","range_margin_m","near_only")))
                     and source.get("frames_sha256")==file_digest(capture/"frames.json")
                     and source.get("teacher_trace_sha256")==file_digest(capture/"teacher_trajectories.jsonl"))
         if (geometry/"map.json").exists() and not compatible(geometry/"map.json"):
@@ -127,8 +79,7 @@ def map_scene(argv):
             build.main(["--config",args.config,"--capture",str(capture),"--output",str(geometry)]+
                        (["--no-detector"] if args.no_detector else [])+
                        (["--sam31-all-views"] if args.sam31_all_views else [])+
-                       (["--sam31-mode",args.sam31_mode] if args.sam31_mode else [])+
-                       (["--label-model",args.label_model] if args.label_model else []))
+                       (["--sam31-mode",args.sam31_mode] if args.sam31_mode else []))
         review.main(["--map",str(geometry/"map.json"),"--config",args.config,"--output",str(final)]+
                     (["--skip-region-refinement"] if args.skip_region_refinement else []))
 
@@ -139,13 +90,12 @@ def rebuild_map(argv):
     parser=argparse.ArgumentParser(description=rebuild_map.__doc__)
     parser.add_argument("--capture",required=True,help="Existing complete capture directory")
     parser.add_argument("--output",required=True,help="New experiment directory")
-    parser.add_argument("--config",default=CONFIG,help="Source of offline detector and object-review settings")
+    parser.add_argument("--config",default=CONFIG,help="Source of offline SAM/Boxer and region-review settings")
     parser.add_argument("--vocabulary-tier", choices=("full","core","detail"), help="Override the configured official detector vocabulary tier")
     parser.add_argument("--no-detector",action="store_true")
     parser.add_argument("--sam31-all-views",action="store_true",help="Use historical dense SAM 3.1 pose sampling")
     parser.add_argument("--skip-region-refinement",action="store_true",help="Use legacy clearance watershed instead of global GPT semantics for ablation")
-    parser.add_argument("--sam31-mode",choices=("hybrid","automatic","text"))
-    parser.add_argument("--label-model",choices=instance_labeler.MODELS)
+    parser.add_argument("--sam31-mode",choices=("hybrid","text"))
     args=parser.parse_args(argv)
     root=Path(args.output).resolve()
     capture=Path(args.capture).resolve()
@@ -156,27 +106,21 @@ def rebuild_map(argv):
         current_cfg=read_json(args.config)
         detector_cfg=current_cfg["mapping"]
         # A frozen capture owns sensor geometry, not the current offline review budget.
-        cfg["targeted_object_review"]=current_cfg.get("targeted_object_review",{})
         cfg["review"]=current_cfg.get("review",cfg.get("review",{}))
-        cfg["instance_labeling"]=current_cfg.get("instance_labeling",{})
-        if args.label_model:
-            cfg["instance_labeling"]["model"]=args.label_model
-        cfg["mapping"]["detector_weights"]=detector_cfg.get("detector_weights",f"models/{CHECKPOINT}")
-        for key in ("detector_python","detector_classes","detector_vocabulary_tier","detector_expand_observed_cues","detector_rgb_resolution","detector_imgsz","object_evidence","semantic_keyframes","sam31_mode"):
+        for key in ("targeted_object_review","large_instance_review","instance_labeling"):
+            cfg.pop(key,None)
+        for key in ("detector_weights","detector_python","detector_classes","detector_vocabulary_tier",
+                    "detector_expand_observed_cues","detector_rgb_resolution","detector_imgsz",
+                    "semantic_keyframes","sam31_mode","boxer","object_evidence"):
             if key in detector_cfg:
                 cfg["mapping"][key]=detector_cfg[key]
             else:
                 cfg["mapping"].pop(key,None)
         if args.sam31_mode:
             cfg["mapping"]["sam31_mode"]=args.sam31_mode
-        if args.vocabulary_tier is not None:
-            cfg["mapping"]["detector_vocabulary_tier"] = args.vocabulary_tier
-            cfg["mapping"].pop("detector_classes", None)
-        from .v3.landmark_mapping import enabled as landmark_enabled, configure_fixed_landmark_mapping
-        if landmark_enabled(cfg):
-            configure_fixed_landmark_mapping(cfg["mapping"])
-        if segmentation_mode(cfg["mapping"]) != "automatic":
-            prompt_vocabulary(cfg["mapping"], [], {})
+        if args.vocabulary_tier:
+            cfg["mapping"]["detector_vocabulary_tier"]=args.vocabulary_tier
+            cfg["mapping"].pop("detector_classes",None)
         root.mkdir(parents=True,exist_ok=True)
         effective=root/"rebuild_config.json"
         write_json(effective,cfg)
@@ -190,8 +134,8 @@ def rebuild_map(argv):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(prog="cognitive-vln", description=__doc__)
-    parser.add_argument("command", choices=["map", "rebuild-map", "evaluate", "reference-audit", "refine-regions", "replay-objects", "label-instances", "boxer-boxes"],
-                        help="map: complete GPT mapping; rebuild-map: offline capture replay; evaluate: frozen-map navigation; reference-audit: independent post-freeze GT audit; refine-regions: region-only map ablation; replay-objects: object replay; boxer-boxes: official Boxer 3D-box experiment")
+    parser.add_argument("command", choices=["map", "rebuild-map", "evaluate", "reference-audit", "refine-regions", "replay-objects", "boxer-boxes"],
+                        help="map: complete GPT mapping; rebuild-map: offline capture replay; evaluate: frozen-map navigation; reference-audit: independent post-freeze GT audit; refine-regions: region-only map ablation; replay-objects: replace object layer with SAM 3.1 + Boxer; boxer-boxes: official Boxer 3D-box experiment")
     if not argv or argv[0] in ("-h","--help"):
         parser.print_help()
         return
@@ -199,7 +143,10 @@ def main(argv=None):
     if command == "boxer-boxes":
         from .v3 import boxer_boxes
         return boxer_boxes.main(argv[1:])
-    return {"map":map_scene,"rebuild-map":rebuild_map,"evaluate":evaluate.main,"reference-audit":reference_audit.main,"refine-regions":region_refine.main,"replay-objects":replay_objects.main,"label-instances":instance_labeler.main}[command](argv[1:])
+    if command == "replay-objects":
+        from .v3 import boxer_mapping
+        return boxer_mapping.replay_main(argv[1:])
+    return {"map":map_scene,"rebuild-map":rebuild_map,"evaluate":evaluate.main,"reference-audit":reference_audit.main,"refine-regions":region_refine.main}[command](argv[1:])
 
 
 if __name__ == "__main__":
