@@ -40,7 +40,7 @@ Qwen 与 SAM 串行加载，避免显存冲突；同一 OUT 重新执行可复�
 若已有使用新版完整固定词表的实验的 `manifest.json`、`shared/inference.json` 和原始 RGB 文件，可指定 `--reuse-inference "$OLD_OUT"` 与**新的** `--output`，保持相同 capture、map、refs、SAM 模型以及 RGB 来源参数，跳过 SAM 分割，直接按正式策略从原始深度重新投影。旧终审标签不复用（新簇可能不同）。该入口校验原始 manifest、capture/相机/深度/RGB 哈希和实际 SAM 推理模型；不匹配则拒绝。旧发现驱动词表的推理结果不能替代新版240类。
 
 ## 唯一正式方案：Quality
-SAM 掩膜按原始 RGB 前景像素面积过滤（普通物体小于0.3%丢弃；一级及其重要子类进入独立的小掩膜恢复分支），使用与正式建图完全相同的 World.detect：传感器有效深度、Quality 局部三维连通分量去噪、MaskClustering 2.5cm 表面融合。无统一观测距离上限。原 Baseline、Scene 及其运行参数已删除；历史报告仍可读取。结果固定写在 quality/ 下，manifest 记录新协议，旧三臂输出目录不覆盖。Qwen 独立审核，GPT 复核有疑问以及现有策略规定的重要物品；无 GPT 时明确标记待审，不把它们伪装成已确认。
+SAM 掩膜按原始 RGB 前景像素面积过滤（普通物体小于0.3%丢弃；一级及其重要子类的非空掩膜放宽面积准入，之后统一融合、冲突检查和审核），使用与正式建图完全相同的 World.detect：传感器有效深度、Quality 局部三维连通分量去噪、MaskClustering 2.5cm 表面融合。无统一观测距离上限。原 Baseline、Scene 及其运行参数已删除；历史报告仍可读取。结果固定写在 quality/ 下，manifest 记录新协议，旧三臂输出目录不覆盖。Qwen 独立审核，GPT 复核有疑问以及现有策略规定的重要物品；无 GPT 时明确标记待审，不把它们伪装成已确认。
 默认 Qwen3.8-27B；若运行机器的本地权重不同，`--model` 设置实例审核模型，不提供独立审核模型实验。
 
 ## 参考实现与参数来源

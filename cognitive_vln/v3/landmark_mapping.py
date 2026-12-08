@@ -111,7 +111,7 @@ loose object with the furniture supporting it."""
 VALIDATION_PROTOCOL = "independent_category_visual_validation_v3"
 VALIDATION_REASON_MAX_CHARS = 96
 VALIDATION_INPUT_PROTOCOL = "blind_per_instance_visual_extent_v5_projected_context"
-GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v10_no_single_view_gate_conflicts_require_gpt"
+GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v11_no_single_view_gate_unified_admission_conflicts_require_gpt"
 VALIDATION_PROMPT = """Validate each candidate ID separately, not the whole photograph.
 Even when several IDs share a source image, inspect only that ID's red outline.
 Independently recognize the actual physical object; no detector category is provided.
@@ -827,8 +827,6 @@ def gpt_review_reasons(row, verdict, cfg):
     reasons=[]
     if mandatory_gpt_category(proposal["proposed_category"]) or mandatory_gpt_category((verdict or {}).get("category")) or mandatory_gpt_category((verdict or {}).get("qwen_category")):
         reasons.append("mandatory_risk_category")
-    if row.get("small_core_recovery"):
-        reasons.append("small_core_recovery")
     if row.get("experimental_geometry_pending"): reasons.append("geometry_pending")
     if not proposal["proposed_category"]: reasons.append("missing_proposed_category")
     elif verdict is None: reasons.append("missing_or_invalid_qwen_verdict")
@@ -1001,9 +999,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
            "proposed_labels":proposals,
            "gpt_model_requested":cfg["landmark_gpt_model"],"local_verdicts":local,"gpt_verdicts":external,"errors":errors,
            "missing_images":sorted(set(ids)-set(pending))}
-    small_core_ids={eid for eid in ids if rows[eid].get("small_core_recovery")}
-    ordinary_pending=[eid for eid in validation_pending if eid not in small_core_ids]
-    conflicts=find_conflicts(frozen,proposals,ordinary_pending)
+    conflicts=find_conflicts(frozen,proposals,validation_pending)
     conflict_review={"protocol":CONFLICT_PROTOCOL,"pairs":{},"verdicts":{},"coverage":{},"errors":{}}
     suppressed={}
     if validation_pending:
@@ -1061,7 +1057,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     audit["gpt_category_conflict_pairs"]=category_conflicts
     # Near-identical measured fragments do not need a second semantic ID.
     # Reuse only a carrier that already passed local validation and routing.
-    pre_pairs=find_conflicts(frozen,proposals,ordinary_pending,post_label=True)
+    pre_pairs=find_conflicts(frozen,proposals,validation_pending,post_label=True)
     distinct=distinct_endpoints(conflict_review)
     local_after,identity_merges=geometry_identity_merges(
         rows,local,pre_pairs,{eid for eid in pending if not reasons[eid]},distinct,
@@ -1072,7 +1068,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     # additional one-way gate before GPT so deterministic fragments cost no
     # extra calls. Ambiguous cross-label pairs use the existing GPT batch.
     nested_labels={eid:local.get(eid,{}).get("category") or proposals[eid]["proposed_category"]
-                   for eid in ordinary_pending if eid not in suppressed and eid not in identity_merges}
+                   for eid in validation_pending if eid not in suppressed and eid not in identity_merges}
     nested_pairs=nested_core_pairs(rows,nested_labels)
     local_after,nested_merges=nested_core_merges(
         rows,local,nested_pairs,{eid for eid in pending if not reasons[eid]},distinct,
@@ -1294,11 +1290,9 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                 or v.get("suspect_refs"))):
             v.update(status="uncertain",category=None,requires_external_review=True)
         if (eid not in suppressed and eid not in external and
-                (eid in category_conflicts or eid in small_core_ids or v["mandatory_gpt_required"])):
+                (eid in category_conflicts or v["mandatory_gpt_required"])):
             v.update(status="uncertain",category=None,requires_external_review=True,
                      local_validation_passed=False)
-        if eid in small_core_ids and v["status"]=="confirmed" and not is_core_review_category(v["category"]):
-            v.update(status="uncertain",category=None,requires_external_review=True)
         result[eid]=v
     for eid,ref in list(suppressed.items()):
         if (result.get(ref,{}).get("status")!="confirmed" or result[ref].get("requires_external_review") or
@@ -1318,7 +1312,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     # deterministic geometry gate, never a second GPT request.
     identity_started=perf_counter()
     final_rows,_,final_pairs=final_identity_candidates(frozen,result,repairs,set(external))
-    recovered_ids = small_core_ids | {eid for eid, plan in repairs.items() if "retained_surfaces" in plan}
+    recovered_ids = {eid for eid, plan in repairs.items() if "retained_surfaces" in plan}
     # Reproduce the previous identity policy on the original (non-recovered)
     # population FIRST. A new recovery must never remove or hold a previously
     # accepted object, nor change its geometry or distinct-veto evidence.

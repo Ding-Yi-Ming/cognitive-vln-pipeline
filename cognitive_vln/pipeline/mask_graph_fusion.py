@@ -16,9 +16,9 @@ from scipy.spatial import cKDTree
 from scipy.sparse import csr_matrix
 
 from .object_fusion import summarize_observations, landmark_hint_conflict
-from .surface_voxels import FIELD, GRAPH_FIELD, GRAPH_VOXEL_M, VOXEL_M, decode_surface, encode_surface, voxel_centers
+from .surface_voxels import FIELD, GRAPH_FIELD, GRAPH_VOXEL_M, VOXEL_M, decode_surface, voxel_centers
 
-PROTOCOL = "maskclustering_sparse_rgbd_v2_small_core"
+PROTOCOL = "maskclustering_sparse_rgbd_v3_unified_admission"
 METHOD = "maskclustering"
 
 
@@ -319,111 +319,11 @@ def _consolidate_mask_graph(entities, policy):
             "elapsed_seconds":round(perf_counter()-started, 3)}
 
 
-def _small_core_pool(small):
-    """Conservative complete-link groups of measured small core observations.
-
-    No normal cluster participates; no small mask can change its geometry.
-    Require exact label agreement, overlapping measured surface, distinct
-    frames and at least two acquired camera positions separated by 20 cm.
-    A single observation is auditable but not an active semantic candidate.
-    """
-    from ..v2.object_vocabulary import object_category_relation
-    records, groups, cell_groups = {}, [], defaultdict(set)
-    for eid,row in sorted(small.items()):
-        o=row["attributes"][0]; v=o["values"]
-        cells=decode_surface(v.get(GRAPH_FIELD) or "")
-        pose=np.asarray(v.get("camera_xyz",[]),dtype=float)
-        label=v.get("proposal_hint") or v.get("discovery_category") or row["category"]
-        if (len(cells)<6 or pose.shape!=(3,) or not np.isfinite(pose).all()
-                or v.get("possible_reflection") or v.get("possible_reflection_hint")):
-            continue
-        records[eid]=(cells,pose,o["frame"],label)
-        def compatible(other):
-            oc,op,ref,ol=records[other]
-            n=len(cells & oc)
-            # Same-frame text aliases may be exact mask repeats, never
-            # independent votes. Distinct co-visible masks stay separate.
-            same_frame=ref==o["frame"]
-            return (object_category_relation(label,ol)=="exact" and n>=3
-                    and (n>=.95*max(len(cells),len(oc)) if same_frame else
-                         n>=.5*min(len(cells),len(oc)) and n>=.25*max(len(cells),len(oc))))
-        possible=set().union(*(cell_groups.get(c,()) for c in cells))
-        matching=[i for i in sorted(possible) if all(compatible(j) for j in groups[i])]
-        # Do not resolve observation bridges by selecting the dominant cluster.
-        if len(matching)>1:
-            continue
-        if matching:
-            i=matching[0]; groups[i].append(eid)
-        else:
-            i=len(groups); groups.append([eid])
-        for c in cells: cell_groups[c].add(i)
-    recovered={}
-    for members in groups:
-        if not any(np.linalg.norm(records[a][1]-records[b][1])>=.20
-                   for i,a in enumerate(members) for b in members[i+1:]):
-            continue
-        keeper=members[0]
-        # Retain only cells measured by at least two independent poses.
-        support=defaultdict(list)
-        for member in members:
-            for c in records[member][0]: support[c].append(member)
-        stable={c for c,ms in support.items() if any(
-            np.linalg.norm(records[a][1]-records[b][1])>=.20
-            for i,a in enumerate(ms) for b in ms[i+1:])}
-        if len(stable)<6:
-            continue
-        # Keep just the measured cells independently supported by the group.
-        # Preserve originals in the pool report; the normal graph is untouched.
-        row=dict(small[keeper]); row["attributes"]=[]
-        for m in members:
-            o=small[m]["attributes"][0]
-            v=dict(o["values"])
-            xyz=voxel_centers(records[m][0] & stable,GRAPH_VOXEL_M)
-            if not len(xyz):
-                continue
-            bounds=np.quantile(xyz,[.05,.95],axis=0)
-            v.update({GRAPH_FIELD:encode_surface(xyz,GRAPH_VOXEL_M), FIELD:encode_surface(xyz),
-                      "center_xyz":bounds.mean(0).tolist(),"bounds_xyz":bounds.tolist(),
-                      "small_core_raw_id":m})
-            row["attributes"].append({**o,"values":v})
-        members=[o["values"]["small_core_raw_id"] for o in row["attributes"]]
-        row["views"]=sorted({o["frame"] for o in row["attributes"]})
-        row["evidence_refs"]=row["views"].copy()
-        row["anchors"]=[]
-        xyz=voxel_centers(stable,GRAPH_VOXEL_M)
-        row["position"]=np.quantile(xyz,[.05,.95],axis=0).mean(0).tolist()
-        row["confidence"]=max(small[m]["confidence"] for m in members)
-        row["instance_observations"]=len(row["views"])
-        row["merged_entity_ids"]=list(members)
-        row["small_core_recovery"]={"raw_ids":list(members),"stable_surface_voxels":len(stable)}
-        recovered[keeper]=row
-    return recovered
-
-
 def consolidate_mask_graph(entities, policy):
-    """Ordinary fusion is unchanged; sub-threshold core masks are isolated."""
-    small={eid:row for eid,row in entities.items()
-           if row.get("source")=="sam31_rgbd" and row.get("kind")=="landmark"
-           and len(row.get("attributes",[]))==1
-           and row["attributes"][0]["values"].get("core_small_mask")}
-    for eid in small: del entities[eid]
-    report=_consolidate_mask_graph(entities,policy)
-    recovered=_small_core_pool(small)
-    entities.update(recovered)
-    accepted={m for row in recovered.values() for m in row["small_core_recovery"]["raw_ids"]}
-    report.update(before=report["before"]+len(small),after=len(entities),
-                  small_core_pool={"input_count":len(small),"recovered_count":len(recovered),
-                    "recovered":{eid:row["small_core_recovery"] for eid,row in recovered.items()},
-                    "unresolved_raw_ids":sorted(set(small)-accepted),
-                    "raw_observations":{eid:row["attributes"][0] for eid,row in small.items()}})
-    report["removed_entities"]=report["before"]-report["after"]
-    return report
+    """Fuse every admitted SAM observation in the same measured mask graph."""
+    return _consolidate_mask_graph(entities, policy)
 
 
 def compact_spatial_audit(report):
     """Keep counts and lineage in the map, raw evidence in the offline audit."""
-    out={k:v for k,v in report.items() if k!="clusters"}
-    if "small_core_pool" in out:
-        out["small_core_pool"]={k:v for k,v in out["small_core_pool"].items()
-                                if k!="raw_observations"}
-    return out
+    return {k:v for k,v in report.items() if k!="clusters"}

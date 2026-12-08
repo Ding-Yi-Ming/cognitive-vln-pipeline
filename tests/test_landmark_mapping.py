@@ -558,8 +558,12 @@ class LandmarkMappingTests(unittest.TestCase):
             self.assertFalse(core_risk_needs_visual_review(obj)) # legacy export stays readable
             obj["vlm_annotation"]["mandatory_gpt_required"]=mandatory_gpt_category(proposed)
             self.assertEqual(core_risk_needs_visual_review(obj),label!="sofa")
-            r["small_core_recovery"]={"raw_ids":["f0","f1"]}
-            self.assertIn("small_core_recovery",gpt_review_reasons(r,v,cfg))
+            ordinary_reasons=gpt_review_reasons(r,v,cfg)
+            # Area admission is audit metadata only, not a GPT routing rule.
+            for o in r["attributes"]:
+                o["values"]["core_small_mask"]=True
+            r["small_core_recovery"]={"raw_ids":["f0","f1"]}  # historical metadata
+            self.assertEqual(gpt_review_reasons(r,v,cfg),ordinary_reasons)
 
     def test_single_position_is_not_a_standalone_gpt_reason(self):
         from cognitive_vln.v3.instance_labeler import settings

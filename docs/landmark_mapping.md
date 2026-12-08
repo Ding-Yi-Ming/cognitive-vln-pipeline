@@ -54,14 +54,12 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    uses measured multi-view geometry; a matching category alone is not a
    license to merge. Keep the ordinary 0.3% RGB mask area threshold. Only
    sub-threshold landmark proposals whose category is core or an explicit core
-   subtype enter an isolated small-mask candidate pool, after the same valid
-   depth and surface-quality checks. They cannot change the normal fusion
-   results. Exact category agreement, bilateral measured support, distinct
-   acquired frames/positions (at least 0.20m apart), and at least six independently
-   supported 2.5cm measured voxels are required to form a recovery candidate.
-   Export only stable measured cells, keep every raw observation in the
-   small-core pool audit, and independently verify the new candidate with GPT.
-   These conservative initial thresholds require multi-scene validation.
+   subtype bypass the area cutoff when the mask is nonempty. All admitted
+   masks run through the same depth/surface-quality and reflection checks,
+   normal MaskClustering graph, conflict checks, Qwen validation and GPT
+   routing. The small-mask flag and count are audit metadata only. The raw
+   observations remain available for replay. No separate small-mask pool or
+   mandatory GPT rule based only on mask area is applied.
    Distinct co-visible image/3D support also constrains later GPT group review. No uniform 3m or 6m observation cutoff is introduced here.
 5. Freeze instances and real RGB evidence; release SAM, then load Qwen for
    instance validation (default Qwen3.8-27B; comparison Qwen3.5-9B). Only one
@@ -158,7 +156,7 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    review reason are not independently reviewed just to count another instance.
    Pre-GPT containment cannot waive a failed local category, mask or instance
    check, even at 100% overlap. After GPT correction, measured duplicate
-   consolidation can run without a second semantic request. A recovered small core candidate is also mandatory.
+   consolidation can run without a second semantic request. Mask area does not add a separate mandatory review rule.
    Other core objects do not automatically require GPT when
    local checks pass and both reviewed/global hints have at least 80%
    agreement, with at least three independent supporting camera positions
@@ -204,7 +202,7 @@ This does not change SAM, MaskClustering, review routing or online navigation.
 | --- | --- |
 | `vlm_discovery.json` | Explicitly disabled discovery, full prompt list and zero discovery calls |
 | `vlm_localization_audit.jsonl` | Fixed detection protocol and prompt count per view |
-| `sam31_range_audit.json` / `spatial-merge-audit.json` | Range and association evidence, isolated small-core pool raw observations, recovered and unresolved IDs |
+| `sam31_range_audit.json` / `spatial-merge-audit.json` | Area admission counts (including accepted core small masks), unified spatial fusion and association evidence |
 | Frozen manifest | Unchanged measured instances, observations, image digests |
 | `instance_labels/annotation_audit.json` | Proposed categories, primary boolean checks, cross-category pair judgments, suppressed components, escalation reasons/counts, Qwen/GPT verdicts, observation repairs, actual reviews/errors, model and resource counters |
 | `instance_labels/pending_landmarks.json` | Original rows and verdicts for unresolved/rejected/missing or externally unverified items |

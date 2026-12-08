@@ -481,6 +481,12 @@ class CrossCategoryTests(unittest.TestCase):
         self.assertEqual(merges({**good,"status":"uncertain"}),{})
 
     def test_conflicting_clock_mirror_both_get_initial_gpt_review(self):
+        self._check_conflicting_clock_mirror(small=False)
+
+    def test_small_admission_uses_same_conflict_and_gpt_routing(self):
+        self._check_conflicting_clock_mirror(small=True)
+
+    def _check_conflicting_clock_mirror(self, small):
         """Replay real overlap 319/407 vs 319/781 and the directional Qwen verdict.
 
         The Qwen-only clock used to bypass GPT, while the corrected mirror could
@@ -492,6 +498,10 @@ class CrossCategoryTests(unittest.TestCase):
         rows={"clock":make("clock","clock",pts[:407],poly,"clock:front"),
               "mirror":make("mirror","painting",np.vstack([pts[:319],pts[407:869]]),
                             poly,"mirror:front")}
+        if small:
+            rows["clock"]["attributes"][0]["values"]["core_small_mask"]=True
+            # Even historical metadata must not bypass shared conflict routing.
+            rows["clock"]["small_core_recovery"]={"raw_ids":["clock"],"stable_surface_voxels":407}
         with TemporaryDirectory() as tmp:
             root=Path(tmp);photo=root/"photo.jpg";Image.new("RGB",(128,128),"white").save(photo)
             cfg={"instance_labeling":{"strategy":"landmark","require_gpt_core_review":False,

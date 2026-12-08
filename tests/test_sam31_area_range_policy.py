@@ -115,44 +115,55 @@ class AreaRangePolicy(unittest.TestCase):
         self.assertEqual(result["rejected"][0]["reason"],"mask_area_below_threshold")
         self.assertEqual(detect(w,0.,proposal("sink"))["rejected"][0]["reason"],"no_valid_depth")
 
-    def test_small_pool_requires_independent_support_and_preserves_normal_rows(self):
+    def test_small_and_normal_observations_share_graph_fusion(self):
         from copy import deepcopy
-        from cognitive_vln.pipeline.mask_graph_fusion import consolidate_mask_graph, compact_spatial_audit
+        from cognitive_vln.pipeline.mask_graph_fusion import consolidate_mask_graph
         w=world(min_depth_pixels=3)
         tiny=[[.48,.48],[.52,.48],[.52,.52],[.48,.52]]
-        detect(w,2.,item("sofa"))
-        normal=deepcopy(w.entities)
-        for i in range(4):
-            detect(w,2.,item("unlabeled_object",tiny,landmark_proposal=True,
-                             proposal_source="text",proposal_hint="sink"),frame=f"small{i}")
-        raw=[(eid,row) for eid,row in w.entities.items() if eid not in normal]
-        pts=np.array([[x*.025+.0125, .5125, z*.025+.0125] for x in range(4) for z in range(4)])
-        for i,(eid,row) in enumerate(raw):
+        def proposal(poly):
+            return item("unlabeled_object",poly,landmark_proposal=True,
+                        proposal_source="text",proposal_hint="chair")
+        # Same measured object from two views, one below the area threshold.
+        detect(w,2.,proposal(CENTER),frame="whole")
+        detect(w,2.,proposal(tiny),frame="part")
+        # A distinct object with only one valid view must remain an ordinary
+        # candidate; the normal review policy decides whether to confirm it.
+        detect(w,2.,proposal(tiny),frame="distant")
+        raw=list(w.entities.items())
+        pts=np.array([[x*.025+.0125, .5125, z*.025+.0125] for x in range(8) for z in range(8)])
+        for i,(_,row) in enumerate(raw):
             v=row["attributes"][0]["values"]
-            # A third mask is distant; the fourth repeats one camera pose.
-            p=pts+[3.,0.,0.] if i==2 else pts
-            if i==0:p=np.vstack((p,pts[:3]+[.5,0.,0.]))
+            p=pts if i==0 else pts[:32] if i==1 else pts[:32]+[3.,0.,0.]
             v.update({GRAPH_FIELD:encode_surface(p,GRAPH_VOXEL_M),
-                      "camera_xyz":[.3 if i==1 else 0.,1.,0.]})
-        baseline=deepcopy(normal)
-        consolidate_mask_graph(baseline,w.object_policy)
-        original=deepcopy(w.entities)
+                      "camera_xyz":[i*.3,1.,0.]})
+        control=deepcopy(w.entities)
+        for row in control.values():
+            row["attributes"][0]["values"].pop("core_small_mask",None)
         report=consolidate_mask_graph(w.entities,w.object_policy)
-        self.assertEqual({k:w.entities[k] for k in baseline},baseline)
-        pool=report["small_core_pool"]
-        self.assertEqual(pool["recovered_count"],1)
-        self.assertEqual(pool["unresolved_raw_ids"],[raw[2][0]])
-        key=next(iter(pool["recovered"]))
-        recovered=w.entities[key]
-        stable=decode_surface(encode_surface(pts,GRAPH_VOXEL_M))
-        self.assertEqual(set().union(*(decode_surface(o["values"][GRAPH_FIELD]) for o in recovered["attributes"])),stable)
-        self.assertEqual(pool["raw_observations"][raw[0][0]],original[raw[0][0]]["attributes"][0])
-        self.assertNotIn("raw_observations",compact_spatial_audit(report)["small_core_pool"])
-        self.assertIn("raw_observations",report["small_core_pool"])
-        single={raw[0][0]:original[raw[0][0]]}
-        rejected=consolidate_mask_graph(single,w.object_policy)
-        self.assertFalse(single)
-        self.assertEqual(rejected["small_core_pool"]["unresolved_raw_ids"],[raw[0][0]])
+        normal_report=consolidate_mask_graph(control,w.object_policy)
+        self.assertEqual(report["observations"],3)
+        self.assertEqual(report["clusters"],normal_report["clusters"])
+        self.assertNotIn("small_core_pool",report)
+        self.assertEqual(len(w.entities),2)
+        views={frozenset(r["views"]) for r in w.entities.values()}
+        self.assertEqual(views,{frozenset({"whole","part"}),frozenset({"distant"})})
+        markers=[o["values"].get("core_small_mask") for row in w.entities.values()
+                 for o in row["attributes"]]
+        self.assertEqual(markers.count(True),2)
+        self.assertEqual(w.sam31_range_report()["counts"]["accepted_small_core"],2)
+
+    def test_small_mirror_proposal_uses_normal_reflection_hint(self):
+        w=world(min_depth_pixels=3)
+        tiny=[[.48,.48],[.52,.48],[.52,.52],[.48,.52]]
+        def proposal(label):
+            return item("unlabeled_object",tiny,landmark_proposal=True,
+                        proposal_source="text",proposal_hint=label)
+        detect(w,2.,proposal("mirror"),proposal("chair"))
+        obs={r["attributes"][0]["values"]["proposal_hint"]:r["attributes"][0]["values"]
+             for r in w.entities.values()}
+        self.assertTrue(obs["chair"]["possible_reflection_hint"])
+        self.assertFalse(obs["chair"]["possible_reflection"])
+        self.assertFalse(obs["mirror"]["possible_reflection_hint"])
 
     def test_full_view_keyframes_and_invalid_settings(self):
         mapping = read_json(Path("configs/main.json"))["mapping"]
