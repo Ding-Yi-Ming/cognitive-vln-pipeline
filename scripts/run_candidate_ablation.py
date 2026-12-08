@@ -15,7 +15,7 @@ from zipfile import ZipFile
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from cognitive_vln.io import file_digest
-from cognitive_vln.v3.candidate_supplement import SUPPLEMENT_MODELS, QWEN_SUPPLEMENT
+from cognitive_vln.v3.candidate_supplement import SUPPLEMENT_MODELS, RERANKER_SUPPLEMENT
 from check_candidate_regression import compare, read_run
 
 VARIANTS={"E0":None,"E1":("full",.10),"E2":("clauses",0.),
@@ -54,6 +54,22 @@ def load_baseline(archive):
     return protocols
 
 
+
+def goal_coverage_summary(rows):
+    """Evaluation-only diagnostics; no official goal is passed into retrieval."""
+    episodes=list(rows.values())
+    if not episodes or not all("goal_candidate_coverage_3m" in e for e in episodes):
+        return None
+    failed=[e for e in episodes if not e["threshold_metrics"]["3"]["sr"]]
+    offered=lambda e: e["goal_candidate_coverage_3m"]["goal_endpoint_offered"]>0
+    selected=lambda e: e["goal_candidate_coverage_3m"]["goal_endpoint_selected"]>0
+    return {"episodes":len(episodes),"successes":len(episodes)-len(failed),
+            "oracle_successes":sum(e["threshold_metrics"]["3"]["osr"] for e in episodes),
+            "ever_goal_endpoint_offered":sum(offered(e) for e in episodes),
+            "ever_goal_endpoint_selected":sum(selected(e) for e in episodes),
+            "failures":len(failed),"failed_with_goal_endpoint_offered":sum(offered(e) for e in failed),
+            "failed_with_goal_endpoint_selected":sum(selected(e) for e in failed)}
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--archive",required=True,help="Original evaluation directory or archive ZIP")
@@ -66,7 +82,7 @@ def main():
     p.add_argument("--variants",choices=list(VARIANTS),nargs="+",default=["E4"],help="Default: one fixed Blink pilot, E4 (clauses, gap .15)")
     p.add_argument("--dry-run",action="store_true")
     a=p.parse_args()
-    model_dir=a.model_dir or ("models/Qwen3.5-0.8B" if a.model==QWEN_SUPPLEMENT else
+    model_dir=a.model_dir or ("models/comparison/qwen3-reranker-4b" if a.model==RERANKER_SUPPLEMENT else
         "models/ettin-reranker-17m-v1" if a.model=="ettin-17m" else f"models/comparison/{a.model}")
     baseline,bhash=read_run(a.archive,"compact")
     digest=file_digest(a.map)
@@ -108,6 +124,9 @@ def main():
             rows,newhash=read_run(root/variant,"compact")
             if newhash!=bhash:raise ValueError("map identity changed")
             result=compare(baseline,rows)
+            if a.model==RERANKER_SUPPLEMENT:
+                result["goal_coverage_3m"]={"baseline":goal_coverage_summary(baseline),
+                                           "experiment":goal_coverage_summary(rows)}
             result["metrics"]={r:{k:sum(e["threshold_metrics"][r][k] for e in rows.values())/len(rows)
                                   for k in ("sr","spl","ne_m","ndtw","osr","path_m")} for r in ("3","0.75")}
             result["wrong_stop_count"]={r:sum(e["threshold_metrics"][r]["wrong_stop"] for e in rows.values()) for r in ("3","0.75")}
@@ -128,11 +147,11 @@ def main():
                 result["supplement_missing"]=len(decisions)-len(logs)
                 result["supplement_seconds_mean"]=sum(log["seconds"] for log in logs)/max(1,len(logs))
                 result["score_seconds_mean"]=sum(log.get("score_seconds",0.) for log in logs)/max(1,len(logs))
-                if a.model==QWEN_SUPPLEMENT:
-                    qlogs=[log["qwen_candidate_scoring"] for log in logs if "qwen_candidate_scoring" in log]
-                    result["candidate_qwen_input_tokens"]=sum(log["input_tokens"] for log in qlogs)
-                    result["candidate_qwen_calls"]=sum(log["calls"] for log in qlogs)
-                    result["candidate_qwen_model_seconds"]=sum(log["model_seconds"] for log in qlogs)
+                if a.model==RERANKER_SUPPLEMENT:
+                    rlogs=[log["reranker_candidate_scoring"] for log in logs if "reranker_candidate_scoring" in log]
+                    result["candidate_reranker_input_tokens"]=sum(log["input_tokens"] for log in rlogs)
+                    result["candidate_reranker_calls"]=sum(log["calls"] for log in rlogs)
+                    result["candidate_reranker_model_seconds"]=sum(log["model_seconds"] for log in rlogs)
                 if not result["supplement_calls"] or result["supplement_errors"] or result["supplement_missing"]:
                     result["pass"]=False
             results[variant]=result

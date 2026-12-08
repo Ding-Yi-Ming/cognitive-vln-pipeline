@@ -23,7 +23,7 @@ from ..v2.semantic import LANDMARK_HIERARCHY_PROTOCOL, LOCAL_OBJECT_ACTIVATION_M
 from .embedding_search import EmbeddingSearch
 from .ordered_retrieval import ORDERED_RETRIEVAL_PROTOCOL
 from .candidate_ranker import EttinRanker
-from .candidate_supplement import load_supplement, DEFAULT_GAP, SUPPLEMENT_MODELS, QWEN_SUPPLEMENT
+from .candidate_supplement import load_supplement, DEFAULT_GAP, SUPPLEMENT_MODELS, RERANKER_SUPPLEMENT
 from .entity_proximity import PROTOCOL as ENTITY_BINDING_PROTOCOL
 
 
@@ -322,10 +322,10 @@ def main(argv=None):
     candidate_ranker=EttinRanker(args.candidate_ranker) if args.candidate_ranker else None
     with ExitStack() as stack:
         supplement_worker=None
-        if args.candidate_supplement_model == QWEN_SUPPLEMENT:
+        if args.candidate_supplement_model == RERANKER_SUPPLEMENT:
             supplement_worker=stack.enter_context(ModelWorker(
-                cfg["student"]["model_python"],"qwen-candidate-score",
-                args.candidate_supplement,root/"candidate-qwen-worker.log",timeout=900))
+                cfg["student"]["model_python"],"qwen3-reranker-score",
+                args.candidate_supplement,root/"candidate-reranker-worker.log",timeout=900))
         candidate_supplement=load_supplement(args.candidate_supplement_model or "blink-8m-int8",args.candidate_supplement,
             gap=DEFAULT_GAP if args.candidate_supplement_gap is None else args.candidate_supplement_gap,
             strategy=args.candidate_supplement_strategy or "clauses",

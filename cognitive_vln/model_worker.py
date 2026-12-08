@@ -84,64 +84,88 @@ class Qwen:
                 "peak_rss_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, **vision}
 
 
-class QwenCandidateScorer(Qwen):
-    """Frozen 0.8B text-only pair relevance, batched on CUDA.
 
-    Score a candidate's ability to advance the instruction, not whether to
-    STOP. Use the last-token yes/no margin, not generation or action letters.
-    """
+class Qwen3Reranker:
+    """Official Qwen3-Reranker-4B pair scoring, independent of Qwen VLM."""
     BATCH_SIZE = 16
-    SYSTEM = ("You are a navigation candidate retrieval model. Given a step of an indoor "
-              "navigation instruction, the current location, executed history, and a reachable "
-              "candidate route, decide whether the route is relevant and could help advance "
-              "the instruction. A useful intermediate waypoint is acceptable. Do not require "
-              "that the route completes the whole instruction. Answer only yes or no.")
+    # The native reranker prompt format is documented by QwenLM/Qwen3-Embedding.
+    PREFIX = ('<|im_start|>system\nJudge whether the Document meets the requirements '
+              'based on the Query and the Instruct provided. Note that the answer can only be '
+              '"yes" or "no".<|im_end|>\n<|im_start|>user\n')
+    SUFFIX = '<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
+    INSTRUCTION = ("Retrieve reachable indoor navigation routes that can help advance "
+                   "the instruction given the current region and executed history. Include "
+                   "useful intermediate waypoints, not only final destinations.")
 
     def __init__(self, model_path):
-        super().__init__(model_path)
-        if not 700_000_000 <= self.meta["text_parameters"] <= 1_000_000_000:
-            raise ValueError("candidate scorer requires the Qwen3.5-0.8B text model")
-        tokenizer = self.processor.tokenizer
-        tokenizer.padding_side = "left"
-        ids = [tokenizer.encode(label, add_special_tokens=False) for label in ("no", "yes")]
-        if (any(len(row) != 1 for row in ids) or ids[0] == ids[1]
-                or any(row[0] in tokenizer.all_special_ids for row in ids)):
-            raise ValueError("yes/no answers must be distinct non-special tokens")
-        self.answer_ids = [row[0] for row in ids]
-        self.meta.update(generation="text relevance logit margin; zero generated tokens",
-                         batch_size=self.BATCH_SIZE, scoring="yes_minus_no_logit",
-                         prompt_protocol="qwen3_5_0_8b_candidate_pair_v1",
-                         system_prompt=self.SYSTEM)
+        import torch
+        import transformers
+        from transformers import AutoTokenizer, AutoModelForCausalLM
+        if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+            raise RuntimeError("Qwen3-Reranker-4B comparison requires CUDA BF16")
+        self.torch = torch
+        root = Path(model_path)
+        weights = {p.name: file_metadata(p) for p in sorted(root.glob("*.safetensors"))}
+        if not weights:
+            raise FileNotFoundError(f"Missing safetensors in {root}; download Qwen/Qwen3-Reranker-4B")
+        self.tokenizer = AutoTokenizer.from_pretrained(root, padding_side="left", local_files_only=True)
+        self.model = AutoModelForCausalLM.from_pretrained(
+            root, dtype=torch.bfloat16, local_files_only=True,
+            attn_implementation="sdpa").to("cuda").eval()
+        parameters = sum(p.numel() for p in self.model.parameters())
+        if self.model.config.model_type != "qwen3" or not 3_000_000_000 <= parameters <= 5_000_000_000:
+            raise ValueError("expected Qwen3-Reranker-4B text checkpoint")
+        tokenizer = self.tokenizer
+        self.prefix_ids = tokenizer.encode(self.PREFIX, add_special_tokens=False)
+        self.suffix_ids = tokenizer.encode(self.SUFFIX, add_special_tokens=False)
+        answers = [tokenizer.encode(label, add_special_tokens=False) for label in ("no", "yes")]
+        if (any(len(row) != 1 for row in answers) or answers[0] == answers[1]
+                or any(row[0] in tokenizer.all_special_ids for row in answers)):
+            raise ValueError("reranker answers must be distinct non-special tokens")
+        self.answer_ids = [row[0] for row in answers]
+        self.max_length = int(self.model.config.max_position_embeddings)
+        self.meta = {"model": "Qwen/Qwen3-Reranker-4B", "model_path": str(root.resolve()),
+                     "parameters": parameters, "device": torch.cuda.get_device_name(),
+                     "dtype": "torch.bfloat16", "torch": torch.__version__,
+                     "transformers": transformers.__version__, "cuda": torch.version.cuda,
+                     "attention": self.model.config._attn_implementation,
+                     "weight_files": weights, "batch_size": self.BATCH_SIZE,
+                     "prompt_protocol": "qwen3_native_reranker_navigation_v1",
+                     "instruction": self.INSTRUCTION, "scoring": "yes_minus_no_logit",
+                     "max_length": self.max_length, "generated_tokens": 0}
 
     def infer(self, request):
         query, passages = request["query"], request["passages"]
         if (not isinstance(query, str) or not query.strip() or not isinstance(passages, list)
                 or not all(isinstance(p, str) and p.strip() for p in passages)):
-            raise ValueError("expected a query and nonempty passage strings")
+            raise ValueError("expected query and nonempty passage strings")
         torch = self.torch
-        tokenizer = self.processor.tokenizer
+        tokenizer = self.tokenizer
         started = perf_counter()
-        scores, input_tokens, batches = [], 0, 0
+        scores, probabilities, input_tokens, batches = [], [], 0, 0
         torch.cuda.reset_peak_memory_stats()
         for i in range(0, len(passages), self.BATCH_SIZE):
-            prompts = [tokenizer.apply_chat_template([
-                {"role": "system", "content": self.SYSTEM},
-                {"role": "user", "content": query + "\nCandidate route: " + passage +
-                 "\nIs this route relevant to making progress? Answer yes or no."}],
-                tokenize=False, add_generation_prompt=True, enable_thinking=False)
-                for passage in passages[i:i+self.BATCH_SIZE]]
-            inputs = tokenizer(prompts, add_special_tokens=False, padding=True,
-                               return_tensors="pt")
-            # Count actual nonpadding tokens; never silently truncate route evidence.
+            bodies = [f"<Instruct>: {self.INSTRUCTION}\n<Query>: {query}\n<Document>: {p}"
+                      for p in passages[i:i+self.BATCH_SIZE]]
+            token_rows = tokenizer(bodies, add_special_tokens=False, padding=False,
+                                   return_attention_mask=False)["input_ids"]
+            token_rows = [self.prefix_ids + row + self.suffix_ids for row in token_rows]
+            if max(map(len, token_rows)) > self.max_length:
+                raise ValueError("candidate exceeds reranker context; refusing to truncate evidence")
+            inputs = tokenizer.pad({"input_ids": token_rows}, padding=True, return_tensors="pt")
             input_tokens += int(inputs["attention_mask"].sum().item())
             inputs = inputs.to("cuda")
             with torch.inference_mode():
                 result = self.model(**inputs, use_cache=False, logits_to_keep=1)
                 pair = result.logits[:, -1, self.answer_ids].float()
-                scores.extend((pair[:, 1] - pair[:, 0]).cpu().tolist())
+                margin = pair[:, 1] - pair[:, 0]
+                # The official yes probability has this log-odds; the margin
+                # preserves its ordering without saturation in the gap heuristic.
+                scores.extend(margin.cpu().tolist())
+                probabilities.extend(torch.sigmoid(margin).cpu().tolist())
             batches += 1
-        return {"scores": scores, "input_tokens": input_tokens, "output_tokens": 0,
-                "batches": batches, "seconds": perf_counter() - started,
+        return {"scores": scores, "probabilities": probabilities, "input_tokens": input_tokens,
+                "output_tokens": 0, "batches": batches, "seconds": perf_counter() - started,
                 "peak_gpu_mib": torch.cuda.max_memory_allocated() / 2**20}
 
 
@@ -191,8 +215,8 @@ def main():
             mode, model = sys.argv[1:]
             if mode == "qwen-rank":
                 worker = Qwen(model)
-            elif mode == "qwen-candidate-score":
-                worker = QwenCandidateScorer(model)
+            elif mode == "qwen3-reranker-score":
+                worker = Qwen3Reranker(model)
             elif mode == "text-embed":
                 worker = TextEncoder(model)
             elif mode == "sam31-auto":
@@ -227,6 +251,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
 
