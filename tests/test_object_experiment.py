@@ -352,6 +352,8 @@ class ExperimentTests(unittest.TestCase):
             self.assertEqual(len({r["session"] for r in lifecycle}),1)
             summary=read_json(out/"summary.json")
             self.assertEqual(summary["raw_sam_masks"],3)
+            self.assertEqual(summary["sam31_pipeline"]["completed"],3)
+            self.assertEqual(summary["sam31_pipeline"]["failed"],0)
             self.assertEqual(set(summary["variants"]),{exp.RESULT_DIR})
             self.assertGreater(summary["variants"][exp.RESULT_DIR]["gpt_reviewed"],0)
             self.assertTrue((out/exp.RESULT_DIR/"group-review/audit.json").is_file())
@@ -380,6 +382,8 @@ class ExperimentTests(unittest.TestCase):
                 replay_args=[*args,"--output",str(dest),"--reuse-inference",str(out)]
                 exp.main(replay_args)
                 replay=read_json(dest/"summary.json")
+                self.assertEqual(replay["sam31_pipeline"]["submitted"],0)
+                self.assertEqual(read_json(out/"quality/admissions.json"),read_json(dest/"quality/admissions.json"))
                 self.assertEqual(replay["variants"]["quality"]["raw_instances"],3)
                 self.assertEqual(replay["variants"]["quality"]["fused_instances"],1)
                 self.assertEqual(replay["reused_inference"],str(out))

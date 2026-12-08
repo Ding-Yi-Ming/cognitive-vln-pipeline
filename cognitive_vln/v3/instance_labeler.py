@@ -6,6 +6,7 @@ the active semantic graph. Semantic inference cannot modify metric geometry.
 """
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import json
 from math import isfinite
@@ -223,9 +224,16 @@ def freeze_instances(entities, image_for, output, config, *, identity, metadata,
         cameras, depth_for = view_catalog
         projected, projection_report = best_projected_contexts(entities,cameras,depth_for)
         projection_report["failed_images"] = []
-    for eid, row in sorted(entities.items()):
-        if row["category"] != UNLABELED:
-            raise ValueError("cannot freeze a semantically pre-labeled instance")
+    items=sorted(entities.items())
+    if any(row["category"] != UNLABELED for _,row in items):
+        raise ValueError("cannot freeze a semantically pre-labeled instance")
+    workers=config.get("mapping",{}).get("semantic_evidence_workers",4)
+    if type(workers) is not int or not 1<=workers<=8:
+        raise ValueError("mapping.semantic_evidence_workers must be an integer in [1, 8]")
+
+    def render(item):
+        eid,row=item
+        failed_image=None
         actual, panels, view_images = [], [], {}
         from .observation_repair import selected_index, observation_key, surface_risks
         risks=surface_risks(row) if cfg["strategy"]=="landmark" else {}
@@ -267,7 +275,7 @@ def freeze_instances(entities, image_for, output, config, *, identity, metadata,
                     context["path"]=str((sheets/context["path"]).relative_to(root))
                     record["projected_contexts"]=[context]
                 except (OSError,ValueError,KeyError) as exc:
-                    projection_report["failed_images"].append({"id":eid,"reason":str(exc)})
+                    failed_image={"id":eid,"reason":str(exc)}
         if panels:
             width = cfg["context_resolution"]+cfg["crop_resolution"]
             h = max(cfg["context_resolution"], cfg["crop_resolution"])+24
@@ -279,9 +287,27 @@ def freeze_instances(entities, image_for, output, config, *, identity, metadata,
             path = sheets/f"{eid}.jpg"
             image.save(path, quality=95)
             record.update(image=str(path.relative_to(root)), image_sha256=file_digest(path))
-        records[eid] = record
+        return eid,record,failed_image
+
+    # Only disjoint entity-specific files are written by workers. Publish
+    # records and projection failures in the same stable order as serial mode.
+    def collect(results):
+        for eid,record,failed_image in results:
+            records[eid]=record
+            if failed_image is not None:
+                projection_report["failed_images"].append(failed_image)
+    evidence_started=perf_counter()
+    if workers==1 or len(items)<2:
+        collect(map(render,items))
+    else:
+        with ThreadPoolExecutor(max_workers=workers,thread_name_prefix="instance-evidence") as executor:
+            # Limit queued work and simultaneous full-resolution image memory.
+            for offset in range(0,len(items),2*workers):
+                collect(executor.map(render,items[offset:offset+2*workers]))
+    evidence_seconds=perf_counter()-evidence_started
     artifact = {"protocol": PROTOCOL, "identity": identity, "metadata": metadata,
                 "instances": entities, "evidence": records, "evidence_style":EVIDENCE_STYLE}
+    recovery_started=perf_counter()
     if cfg["strategy"]=="landmark" and view_catalog is not None:
         from .mixed_instance_recovery import capture_recovery_views
         refs = {ref for rec in records.values() for ref in
@@ -291,8 +317,14 @@ def freeze_instances(entities, image_for, output, config, *, identity, metadata,
         projection_report["saved"]=sum(len(r.get("projected_contexts",[])) for r in records.values())
         artifact["projection_report"]=projection_report
         write_json(root/"instance_view_selection_audit.json",projection_report)
+    recovery_seconds=perf_counter()-recovery_started
     path = root/"frozen_instances.json"
     write_json(path, artifact)
+    pipeline_report={"workers":min(workers,max(1,len(items))),"instances":len(items),
+                     "visual_evidence_seconds":evidence_seconds,"recovery_views_seconds":recovery_seconds,
+                     "projection_seconds":projection_report["seconds"] if projection_report else 0.}
+    write_json(root/"instance-evidence-pipeline.json",pipeline_report)
+    record_details("instance_evidence_pipeline",pipeline_report)
     return path
 
 

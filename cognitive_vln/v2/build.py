@@ -13,6 +13,7 @@ from scipy.spatial import cKDTree
 from ..io import append_jsonl, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
 from ..pipeline.world import World
+from ..pipeline.view_pipeline import OrderedViewPipeline, admit_view
 from ..pipeline.mask_graph_fusion import consolidate_mask_graph, compact_spatial_audit, METHOD as INSTANCE_FUSION_METHOD
 from ..sam31_detector import cached_sam_detection, open_detector, segmentation_mode, independent_labeling, prompt_policy
 from ..v3.instance_labeler import freeze_instances, label_world
@@ -273,7 +274,43 @@ def build(args,cfg):
                            **({"landmark_detection_protocol":FIXED_DETECTION_PROTOCOL} if resident else {})}
             cache=root.parent/"sam31-view-cache"
             consecutive_errors=0
-            print(f"SAM 3.1 object detection on {len(raw)} recorded poses",flush=True)
+            def admission_error(ctx, error):
+                nonlocal consecutive_errors
+                if isinstance(error, (TimeoutError, WorkerUnavailable)):
+                    raise RuntimeError("SAM 3.1 worker failed after retry; completed inference is cached for --resume") from error
+                if not isinstance(error, (RuntimeError, ValueError, OSError)):
+                    raise error
+                errors.append({"frame":ctx["ident"],"view":ctx["view"],"reason":type(error).__name__})
+                append_jsonl(sampling_path,{"view":ctx["ref"],"reason":"error","error":type(error).__name__})
+                consecutive_errors+=1
+                if consecutive_errors>=3:
+                    raise RuntimeError(f"SAM 3.1 failed on three consecutive views at {ctx['ref']}; "
+                                       "completed inference is cached for --resume") from error
+
+            def commit_admission(ctx, result):
+                nonlocal consecutive_errors
+                range_result,new_entities=result
+                ref=ctx["ref"]
+                if range_result["rejected"]:
+                    append_jsonl(root/"sam31_range_rejections.jsonl",
+                                 {"view":ref,"detections":range_result["rejected"]})
+                detector_refs.append(ref)
+                accepted=range_result["accepted_categories"]
+                if ctx["reason"]=="coverage_probe":
+                    sampling["probe_views"]+=1
+                    sampling["probe_accepted_proposals"]+=len(accepted)
+                    sampling["probe_new_entities_before_spatial_merge"]+=new_entities
+                append_jsonl(sampling_path,{"view":ref,"reason":ctx["reason"],
+                    "raw_proposals":ctx["raw_proposals"],
+                    "vocabulary_excluded":ctx["excluded"],"range_rejections":len(range_result["rejected"]),
+                    "accepted_categories":accepted,"new_entities_before_spatial_merge":new_entities})
+                if dense:
+                    seen_views.add(ctx["signature"])
+                consecutive_errors=0
+
+            pipeline=stack.enter_context(OrderedViewPipeline(commit_admission,on_error=admission_error,
+                enabled=mapping.get("sam31_pipeline",True)))
+            print(f"SAM 3.1 object detection on {len(raw)} recorded poses (CPU admission pipeline: {pipeline.enabled})",flush=True)
             for index,frame in enumerate(raw,1):
                 ident=frame["id"]
                 priority=frame.get("event") in {"decision","decision_after_survey","task_end","post_task_end"}
@@ -282,23 +319,35 @@ def build(args,cfg):
                     ref=f"{ident}:{view}"
                     camera=record["camera"]
                     signature=pose_signature(camera) if dense else None
+                    ctx={"ident":ident,"view":view,"ref":ref,"signature":signature}
+                    # A failed pending view must not suppress a later duplicate.
+                    if dense and pipeline.context is not None and pipeline.context["signature"]==signature:
+                        pipeline.drain()
                     if frame.get("geometry_reused_from") or (dense and signature in seen_views):
+                        pipeline.drain()
                         sampling["duplicate_views"]+=1
                         append_jsonl(sampling_path,{"view":ref,"reason":"reused_geometry" if frame.get("geometry_reused_from") else "duplicate_pose"})
                         continue
                     try:
                         depth=load_depth(relpath(capture,record["depth"]))
                         reason="dense_pose"
+                        selected=True
                         if keyframes is not None:
                             selection_start=perf_counter()
                             rgb=rgb_profile(relpath(capture,record["rgb"]))
                             selected=keyframes.keep(camera,depth,rgb,priority)
                             keyframe_seconds+=perf_counter()-selection_start
                             reason=keyframes.last_reason
-                            if not selected:
-                                sampling["redundant_views"]+=1
-                                append_jsonl(sampling_path,{"view":ref,"reason":reason})
-                                continue
+                    except (TimeoutError,WorkerUnavailable,RuntimeError,ValueError,OSError) as error:
+                        pipeline.drain()
+                        admission_error(ctx,error)
+                        continue
+                    if not selected:
+                        pipeline.drain()
+                        sampling["redundant_views"]+=1
+                        append_jsonl(sampling_path,{"view":ref,"reason":reason})
+                        continue
+                    try:
                         detector_start=perf_counter()
                         view_classes, extra = classes, {}
                         if landmark_enabled(cfg):
@@ -326,41 +375,26 @@ def build(args,cfg):
                         excluded_labels.update(str(r.get("category")) for r in excluded)
                         if excluded:
                             append_jsonl(root/"excluded_detections.jsonl",
-                                         {"view":f"{ident}:{view}","detections":excluded})
-                        before_entities=len(semantic.entities)
-                        with Image.open(image) as rgb_image:
-                            rgb_size=rgb_image.size
-                        range_result=semantic.detect(active,f"{ident}:{view}",depth,camera,None,source="sam31_rgbd",rgb_size=rgb_size)
-                        if range_result["rejected"]:
-                            append_jsonl(root/"sam31_range_rejections.jsonl",
-                                         {"view":f"{ident}:{view}","detections":range_result["rejected"]})
-                        detector_refs.append(ref)
-                        accepted=range_result["accepted_categories"]
-                        new_entities=len(semantic.entities)-before_entities
-                        if reason=="coverage_probe":
-                            sampling["probe_views"]+=1
-                            sampling["probe_accepted_proposals"]+=len(accepted)
-                            sampling["probe_new_entities_before_spatial_merge"]+=new_entities
-                        append_jsonl(sampling_path,{"view":ref,"reason":reason,
-                            "raw_proposals":response.get("raw_proposal_count"),
-                            "vocabulary_excluded":len(excluded),"range_rejections":len(range_result["rejected"]),
-                            "accepted_categories":accepted,"new_entities_before_spatial_merge":new_entities})
-                        if dense:
-                            seen_views.add(signature)
+                                         {"view":ref,"detections":excluded})
                         detector_seconds+=perf_counter()-detector_start
-                        consecutive_errors=0
-                    except (TimeoutError,WorkerUnavailable) as error:
-                        raise RuntimeError("SAM 3.1 worker failed after retry; completed inference is cached for --resume") from error
-                    except (RuntimeError,ValueError,OSError) as error:
-                        errors.append({"frame":ident,"view":view,"reason":type(error).__name__})
-                        append_jsonl(sampling_path,{"view":ref,"reason":"error","error":type(error).__name__})
-                        consecutive_errors+=1
-                        if consecutive_errors>=3:
-                            raise RuntimeError(f"SAM 3.1 failed on three consecutive views at {ident}:{view}; "
-                                               "completed inference is cached for --resume") from error
+                    except (TimeoutError,WorkerUnavailable,RuntimeError,ValueError,OSError) as error:
+                        pipeline.drain()
+                        admission_error(ctx,error)
+                        continue
+                    pipeline.drain()
+                    ctx.update(reason=reason,raw_proposals=response.get("raw_proposal_count"),
+                               excluded=len(excluded))
+                    pipeline.submit(ctx, lambda active=active,ref=ref,depth=depth,camera=camera,image=image:
+                                    admit_view(semantic,active,ref,depth,camera,image,source="sam31_rgbd"))
                 if index%50==0 or index==len(raw):
+                    pipeline.drain()
                     print(f"SAM 3.1: {index}/{len(raw)} poses, {sampling['model_calls']} model calls, "
                           f"{sampling['cache_hits']} cached, {len(errors)} errors",flush=True)
+            pipeline.drain()
+            pipeline_report=pipeline.report()
+            detector_seconds+=pipeline_report["cpu_admission_seconds"]+pipeline_report["ordered_commit_seconds"]
+            write_json(root/"sam31-pipeline.json",pipeline_report)
+            record_details("sam31_pipeline",pipeline_report)
             if not detector_refs:
                 raise RuntimeError("No SAM 3.1 evidence was produced; inspect detector.log")
         sampling_report={**dict(sampling),"selected_views":len(detector_refs),

@@ -17,6 +17,7 @@ from ..io import digest, file_digest, read_json, relpath, write_json
 from ..habitat import camera_points
 from ..pipeline.cli import locked
 from ..pipeline.world import World
+from ..pipeline.view_pipeline import OrderedViewPipeline, admit_view
 from ..pipeline.depth_quality import DepthQuality
 from ..pipeline.object_fusion import evidence_policy
 from ..pipeline.mask_graph_fusion import consolidate_mask_graph
@@ -299,7 +300,7 @@ def reuse_recorded_inference(origin, identity, conf):
     return data
 
 
-def run_inference(output,capture,identity,frames,cc,conf, reuse=None, *, discovery_only=False, resident=None):
+def run_inference(output,capture,identity,frames,cc,conf, reuse=None, *, discovery_only=False, resident=None, on_view=None):
     shared=output/"shared"
     shared.mkdir(exist_ok=True)
     final=shared/"inference.json"
@@ -354,6 +355,8 @@ def run_inference(output,capture,identity,frames,cc,conf, reuse=None, *, discove
                     item["experiment_mask_id"]="m"+digest([ref,index,item["polygon"],item.get("proposal_hint")])[:16]
                 rows[ref]={"response":active,"raw":raw,"excluded":removed,
                            "classes":classes,"discovery_status":"disabled"}
+                if on_view is not None:
+                    on_view(ref,active,paths[ref])
                 if idx%10==0 or idx==len(identity["refs"]):
                     print(f"SAM directed masks: {idx}/{len(identity['refs'])} views",flush=True)
         result={"identity_sha256":digest(identity),"images":paths,"inventory":inventory,"rows":rows,
@@ -383,15 +386,18 @@ def run_inference(output,capture,identity,frames,cc,conf, reuse=None, *, discove
     return result
 
 
-def geometry(output, cc, conf, shared, views):
-    world=World(cc["scene"],conf["mapping"],cc["sensors"])
-    admissions={};started=perf_counter()
-    for ref,row in shared["rows"].items():
-        depth,cam=views[ref]
-        with Image.open(shared["images"][ref]) as rgb_image:
-            rgb_size=rgb_image.size
-        admissions[ref]=world.detect(row["response"],ref,depth,cam,None,rgb_size=rgb_size)
-    raw_seconds=perf_counter()-started
+def geometry(output, cc, conf, shared, views, *, admitted=None):
+    if admitted is None:
+        world=World(cc["scene"],conf["mapping"],cc["sensors"])
+        admissions={};started=perf_counter()
+        for ref,row in shared["rows"].items():
+            depth,cam=views[ref]
+            admissions[ref],_=admit_view(world,row["response"],ref,depth,cam,shared["images"][ref])
+        raw_seconds=perf_counter()-started
+    else:
+        world,admissions,raw_seconds=admitted
+        if list(admissions)!=list(shared["rows"]):
+            raise ValueError("pipelined admissions do not match ordered SAM results")
     raw=deepcopy(world.entities)
     write_json(output/"raw-instances.json",raw)
     write_json(output/"admissions.json",admissions)
@@ -445,13 +451,39 @@ def run(args):
         quality=DepthQuality(min_depth_m=max(.15,cc["sensors"].get("depth_min_m",0.)))
         identity,frames,all_views,cc=prepare(args,output,capture,conf,quality)
         print(f"Frozen subset: {len(identity['refs'])} acquired views",flush=True)
-        shared=run_inference(output,capture,identity,frames,cc,conf,reuse=args.reuse_inference,
-                             discovery_only=discovery_only,resident=resident)
+        # A cached complete inference still follows the original geometry path.
+        # Fresh (including per-view cache hits) inference streams exact admission
+        # while the resident SAM worker handles the next image.
+        views={}
+        admissions={}
+        admission_world=None if discovery_only else World(cc["scene"],conf["mapping"],cc["sensors"])
+        def commit_admission(ref,result):
+            admissions[ref]=result[0]
+        def admit_experiment_view(ref,active,image):
+            rec=all_views[ref]
+            depth=np.asarray(load_depth(relpath(capture,rec["depth"]))).squeeze()
+            cam=rec["camera"]
+            views[ref]=(depth,cam)
+            return admit_view(admission_world,active,ref,depth,cam,image)
+        with OrderedViewPipeline(commit_admission,enabled=conf["mapping"].get("sam31_pipeline",True)) as pipeline:
+            def on_view(ref,active,image):
+                pipeline.drain()
+                pipeline.submit(ref,lambda:admit_experiment_view(ref,active,image))
+            shared=run_inference(output,capture,identity,frames,cc,conf,reuse=args.reuse_inference,
+                                 discovery_only=discovery_only,resident=resident,
+                                 on_view=None if discovery_only else on_view)
+            pipeline.drain()
+            pipeline_report=pipeline.report()
         if discovery_only:
             print(f"Discovery-only audit: {output/'shared/vlm_discovery.json'}",flush=True)
             return
-        views={ref:(np.asarray(load_depth(relpath(capture,all_views[ref]["depth"]))).squeeze(),
-                    all_views[ref]["camera"]) for ref in identity["refs"]}
+        write_json(output/"sam31-pipeline.json",pipeline_report)
+        admitted=None
+        if admissions:
+            admitted=(admission_world,admissions,pipeline_report["cpu_admission_seconds"])
+        else:
+            views={ref:(np.asarray(load_depth(relpath(capture,all_views[ref]["depth"]))).squeeze(),
+                        all_views[ref]["camera"]) for ref in identity["refs"]}
         summary={"protocol":PROTOCOL,"views":len(views),"shared":{k:shared[k] for k in
                 ("sam_stats","wall_seconds")},"inventory_failed":None,
                 "discovery_status":"disabled","detection_protocol":FIXED_DETECTION_PROTOCOL,
@@ -461,7 +493,8 @@ def run(args):
                 "variants":{}}
         dest=output/RESULT_DIR;dest.mkdir(exist_ok=True)
         print("Production Quality geometry/review",flush=True)
-        world,raw,stats=geometry(dest,cc,conf,shared,views)
+        world,raw,stats=geometry(dest,cc,conf,shared,views,admitted=admitted)
+        summary["sam31_pipeline"]=pipeline_report
         def depth_for(ref):
             return views[ref][0]
         depth_for.depth_paths = {ref:relpath(capture,all_views[ref]["depth"]) for ref in views}

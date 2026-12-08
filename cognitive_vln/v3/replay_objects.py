@@ -10,6 +10,7 @@ from PIL import Image
 from ..io import append_jsonl, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
 from ..pipeline.world import World
+from ..pipeline.view_pipeline import OrderedViewPipeline, admit_view
 from ..worker import ResidentLabelWorker
 from ..sam31_detector import IMAGE_SIZE, cached_sam_detection, open_detector, segmentation_mode, independent_labeling, detector_mode, prompt_policy
 from .instance_labeler import freeze_instances, load_frozen, label_world, MODELS
@@ -337,12 +338,43 @@ def main(argv=None):
                 detector = stack.enter_context(open_detector(mapping, output/"detector.log", **({"directed_only": True} if landmark_enabled(discovery_cfg) else {})))
                 sampling_path=output/"semantic_sampling.jsonl"
                 sampling_path.write_text("",encoding="utf-8")
+                def commit_admission(ctx,result):
+                    range_result,new_entities=result
+                    ref=ctx["ref"]
+                    accepted=range_result["accepted_categories"]
+                    if ctx["reason"]=="coverage_probe":
+                        sampling["probe_views"]+=1
+                        sampling["probe_accepted_proposals"]+=len(accepted)
+                        sampling["probe_new_entities_before_spatial_merge"]+=new_entities
+                    append_jsonl(sampling_path,{"view":ref,"reason":ctx["reason"],
+                        "raw_proposals":ctx["raw"].get("raw_proposal_count"),
+                        "vocabulary_excluded":len(ctx["removed"]),"range_rejections":len(range_result["rejected"]),
+                        "accepted_categories":accepted,"new_entities_before_spatial_merge":new_entities})
+                    t=perf_counter()
+                    append_jsonl(output/"detections.jsonl", {"view":ref,"image":str(ctx["image"]),
+                                 **ctx["raw"],"range_filter":range_result})
+                    timings["audit_write_seconds"]+=perf_counter()-t
+                    kept.update(accepted)
+                    excluded.update(str(r["category"]) for r in ctx["removed"])
+                    refs.append(ref)
+                    if keyframes is None:
+                        seen.add(ctx["sig"])
+                    if len(refs)%100==0:
+                        print(f"Replayed {len(refs)} original mapping views; "
+                              f"{sampling['redundant_views']} redundant, {sampling['cache_hits']} cached; "
+                              f"{perf_counter()-replay_start:.1f}s elapsed",flush=True)
+
+                pipeline=stack.enter_context(OrderedViewPipeline(commit_admission,
+                    enabled=mapping.get("sam31_pipeline",True)))
                 for fid, frame in frames.items():
                     for view, record in frame["views"].items():
                         sampling["captured_views"] += 1
                         ref=f"{fid}:{view}"
                         sig = pose_signature(record["camera"]) if keyframes is None else None
+                        if keyframes is None and pipeline.context is not None and pipeline.context["sig"]==sig:
+                            pipeline.drain()
                         if frame.get("geometry_reused_from") or (keyframes is None and sig in seen):
+                            pipeline.drain()
                             sampling["duplicate_poses"] += 1
                             append_jsonl(sampling_path,{"view":ref,"reason":"reused_geometry" if frame.get("geometry_reused_from") else "duplicate_pose"})
                             continue
@@ -357,6 +389,7 @@ def main(argv=None):
                             timings["keyframe_selection_seconds"] += perf_counter()-t
                             reason=keyframes.last_reason
                             if not selected:
+                                pipeline.drain()
                                 sampling["redundant_views"] += 1
                                 append_jsonl(sampling_path,{"view":ref,"reason":reason})
                                 continue
@@ -391,37 +424,24 @@ def main(argv=None):
                                 "discovery_status":"disabled"})
                         ref = f"{fid}:{view}"
                         image_paths[ref] = image
-                        t = perf_counter()
+                        # CPU admission of the previous view runs during this SAM call.
+                        pipeline.drain()
                         if depth is None:
-                            depth = load_depth(relpath(capture, record["depth"]))
-                        before_entities=len(world.entities)
-                        with Image.open(image) as rgb_image:
-                            rgb_size=rgb_image.size
-                        range_result = world.detect(active, ref, depth, record["camera"], None, rgb_size=rgb_size)
-                        new_entities=len(world.entities)-before_entities
-                        accepted=range_result["accepted_categories"]
-                        if reason=="coverage_probe":
-                            sampling["probe_views"]+=1
-                            sampling["probe_accepted_proposals"]+=len(accepted)
-                            sampling["probe_new_entities_before_spatial_merge"]+=new_entities
-                        append_jsonl(sampling_path,{"view":ref,"reason":reason,
-                            "raw_proposals":raw.get("raw_proposal_count"),
-                                    "vocabulary_excluded":len(removed),"range_rejections":len(range_result["rejected"]),
-                                    "accepted_categories":accepted,"new_entities_before_spatial_merge":new_entities})
-                        timings["fusion_seconds"] += perf_counter()-t
-                        t = perf_counter()
-                        append_jsonl(output/"detections.jsonl", {"view": ref, "image": str(image), **raw,
-                                     "range_filter": range_result})
-                        timings["audit_write_seconds"] += perf_counter()-t
-                        kept.update(range_result["accepted_categories"])
-                        excluded.update(str(r["category"]) for r in removed)
-                        refs.append(ref)
-                        if keyframes is None:
-                            seen.add(sig)
-                        if len(refs) % 100 == 0:
-                            print(f"Replayed {len(refs)} original mapping views; "
-                                  f"{sampling['redundant_views']} redundant, {sampling['cache_hits']} cached; "
-                                  f"{perf_counter()-replay_start:.1f}s elapsed", flush=True)
+                            depth_path=relpath(capture,record["depth"])
+                            depth=lambda depth_path=depth_path: load_depth(depth_path)
+                        camera=record["camera"]
+                        pipeline.submit({"ref":ref,"sig":sig,"reason":reason,"raw":raw,
+                                         "removed":removed,"image":image},
+                            lambda active=active,ref=ref,depth=depth,camera=camera,image=image:
+                                admit_view(world,active,ref,depth,camera,image))
+                pipeline.drain()
+                pipeline_report=pipeline.report()
+                timings["fusion_seconds"] += pipeline_report["cpu_admission_seconds"]
+                timings["cpu_admission_wait_seconds"] = pipeline_report["cpu_wait_seconds"]
+                timings["overlapped_cpu_seconds_estimate"] = pipeline_report["overlapped_cpu_seconds_estimate"]
+                timings["sam31_pipeline_wall_seconds"] = pipeline_report["wall_seconds"]
+                write_json(output/"sam31-pipeline.json",pipeline_report)
+                record_details("sam31_pipeline",pipeline_report)
                 range_report = world.sam31_range_report()
                 write_json(output/"sam31_range_audit.json", range_report)
                 spatial_audit = consolidate_mask_graph(world.entities, world.object_policy)
