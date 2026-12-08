@@ -16,9 +16,10 @@ from scipy.spatial import cKDTree
 from scipy.sparse import csr_matrix
 
 from .object_fusion import summarize_observations, landmark_hint_conflict
+from .mask_surface_refinement import refine_cluster, clipped_observation
 from .surface_voxels import FIELD, GRAPH_FIELD, GRAPH_VOXEL_M, VOXEL_M, decode_surface, voxel_centers
 
-PROTOCOL = "maskclustering_sparse_rgbd_v3_unified_admission"
+PROTOCOL = "maskclustering_sparse_rgbd_v4_surface_refinement"
 METHOD = "maskclustering"
 
 
@@ -212,10 +213,15 @@ def _consolidate_mask_graph(entities, policy):
     refs = sorted({o["frame"] for o in observations})
     frame_lookup = {ref: i for i, ref in enumerate(refs)}
     frame_ids = [frame_lookup[o["frame"]] for o in observations]
+    frame_positions = {}
+    for f, obs in zip(frame_ids, observations):
+        p = np.asarray(obs["values"].get("camera_xyz"),dtype=float)
+        if p.shape == (3,) and np.isfinite(p).all():
+            frame_positions[f] = p
     canonical, owners = _index(points, frame_ids, resolution)
     counts = _overlap_counts(canonical, owners)
     visible, contained, bad, splits = _mask_memberships(canonical, counts, frame_ids)
-    del owners
+    del counts
     nodes = {i: _Node({i}, set(visible[i]), set(contained[i]))
              for i in range(len(ids)) if i not in bad}
     initial = len(entities)
@@ -269,34 +275,81 @@ def _consolidate_mask_graph(entities, policy):
                            "witness_views": [refs[f] for f in sorted(witnesses)]})
         iterations.append({"min_observers": min_obs, "before": before, "after": len(nodes)})
     clusters = []
+    refinement = Counter()
+    refinement_edits = []
+    refinement_started = perf_counter()
     for i, node in sorted(nodes.items()):
         members = sorted(node.members)
-        if len(members) < 2:
+        groups, report = refine_cluster(members, points, canonical, frame_ids,
+                                        owners, node.visible, resolution, frame_positions)
+        refinement.update(report)
+        refinement["split_clusters"] += len(groups) > 1
+        refinement["additional_candidates"] += len(groups)-1
+        if len(members) == 1:
             continue
-        keeper = ids[i]
-        rows = [entities[ids[k]] for k in members]
-        row = entities[keeper]
-        row["attributes"] = [observations[k] for k in members]
-        for key in ("views", "anchors", "evidence_refs"):
-            row[key] = sorted({v for r in rows for v in r.get(key, [])})
-        row["instance_observations"] = len(row["views"])
-        row["merged_entity_ids"] = [ids[k] for k in members]
-        # The center of the robust observed extent, not the median of
-        # potentially highly biased local visible-surface centers.
-        xyz = voxel_centers(set().union(*(points[k] for k in members)), resolution)
-        if len(xyz):
-            bounds = np.quantile(xyz, [.05,.95], axis=0)
-            row["position"] = bounds.mean(axis=0).tolist()
-        if all(o["values"].get("category") for o in row["attributes"]):
-            row["category"], row["confidence"], row["detector_evidence"] = summarize_observations(
-                row["attributes"], policy)
-        else:
-            row["confidence"] = max(r.get("confidence", 0.) for r in rows)
-        clusters.append({"retained_id": keeper, "merged_ids": [ids[k] for k in members],
-                         "observations": len(members), "position": row["position"]})
+        originals = {k: entities[ids[k]] for k in members}
         for k in members:
-            if k != i:
-                del entities[ids[k]]
+            del entities[ids[k]]
+        retained_members = set()
+        for group, cells, pending in groups:
+            group = sorted(group)
+            if not group:
+                continue
+            # Preserve an original ID belonging to this component, rather
+            # than copy a parent ID into several independently movable objects.
+            keeper_idx = i if i in group else group[0]
+            keeper = ids[keeper_idx]
+            active = []
+            used = []
+            for k in group:
+                kept = points[k] & cells
+                if not kept and points[k]:
+                    continue
+                obs = clipped_observation(observations[k], kept, points[k], resolution)
+                if obs is not observations[k]:
+                    refinement_edits.append({"mask_id":ids[k], "retained_id":keeper,
+                                             "reason":"point_or_component_filter",
+                                             "original_observation":observations[k]})
+                active.append(obs)
+                used.append(k)
+            if not active:
+                continue
+            retained_members.update(used)
+            refinement["pending_candidates"] += bool(pending)
+            row = originals[keeper_idx].copy()
+            row["attributes"] = active
+            rows = [originals[k] for k in used]
+            for key in ("views", "anchors", "evidence_refs"):
+                row[key] = sorted({v for r in rows for v in r.get(key, [])})
+            row["instance_observations"] = len(row["views"])
+            row["merged_entity_ids"] = [ids[k] for k in used]
+            if pending:
+                row["fusion_geometry_review_required"] = True
+            if len(groups)>1 or report["ratio_removed"] or report["fragment_removed"] or report.get("statistical_removed") or pending:
+                row["fusion_surface_refinement"] = {"source_cluster":ids[i],
+                    "original_mask_count":len(members), "retained_mask_count":len(used),
+                    "pending":bool(pending)}
+            # Only actual retained points, not the union before cleaning.
+            xyz = voxel_centers(set().union(*(points[k] & cells for k in used)), resolution)
+            if len(xyz):
+                bounds = np.quantile(xyz, [.05,.95], axis=0)
+                row["position"] = bounds.mean(axis=0).tolist()
+            if all(o["values"].get("category") for o in active):
+                row["category"], row["confidence"], row["detector_evidence"] = summarize_observations(
+                    active, policy)
+            else:
+                row["confidence"] = max(r.get("confidence", 0.) for r in rows)
+            entities[keeper] = row
+            clusters.append({"retained_id":keeper, "merged_ids":[ids[k] for k in used],
+                             "observations":len(used), "position":row["position"]})
+        if not retained_members:
+            raise RuntimeError("surface refinement lost all source masks")
+        for k in sorted(set(members)-retained_members):
+            refinement_edits.append({"mask_id":ids[k], "source_cluster":ids[i],
+                                     "reason":"unsupported_disconnected_fragment",
+                                     "original_observation":observations[k]})
+    refinement["edited_or_removed_masks"] = len(refinement_edits)
+    refinement_seconds = round(perf_counter()-refinement_started, 3)
     rejected = []
     for i in sorted(bad):
         split, n = splits[i]
@@ -316,6 +369,8 @@ def _consolidate_mask_graph(entities, policy):
             "missing_surface": sum(not p for p in points), "surface_field":field,
             "surface_resolution_m": resolution, "observations":len(ids),
             "observer_views":len(refs), "iterations":iterations,
+            "surface_refinement":dict(refinement), "surface_refinement_seconds":refinement_seconds,
+            "surface_refinement_edits":refinement_edits,
             "elapsed_seconds":round(perf_counter()-started, 3)}
 
 
@@ -326,4 +381,4 @@ def consolidate_mask_graph(entities, policy):
 
 def compact_spatial_audit(report):
     """Keep counts and lineage in the map, raw evidence in the offline audit."""
-    return {k:v for k,v in report.items() if k!="clusters"}
+    return {k:v for k,v in report.items() if k not in {"clusters", "surface_refinement_edits"}}

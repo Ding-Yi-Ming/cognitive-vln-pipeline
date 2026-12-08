@@ -168,6 +168,11 @@ def representative_observations(row, *, challenge=False, risks=None):
             # Complete far views should outrank very large but clipped close-ups.
             coverage = len(observed) / len(surface)
             quality = .65*coverage + .35*quality
+        # The original outline is still shown to the reviewer; prefer a
+        # mask that actually covers the retained surface with less pollution.
+        refined = v.get("fusion_surface_refinement")
+        if refined:
+            quality *= refined["retained_cells"] / max(1, refined["original_cells"])
         rank = (quality, v.get("proposal_source") == "text", n, v.get("confidence", 0))
         direction = None
         if v.get("camera_xyz") is not None and v.get("center_xyz") is not None:

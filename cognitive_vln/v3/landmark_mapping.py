@@ -828,6 +828,7 @@ def gpt_review_reasons(row, verdict, cfg):
     if mandatory_gpt_category(proposal["proposed_category"]) or mandatory_gpt_category((verdict or {}).get("category")) or mandatory_gpt_category((verdict or {}).get("qwen_category")):
         reasons.append("mandatory_risk_category")
     if row.get("experimental_geometry_pending"): reasons.append("geometry_pending")
+    if row.get("fusion_geometry_review_required"): reasons.append("fusion_surface_ambiguity")
     if not proposal["proposed_category"]: reasons.append("missing_proposed_category")
     elif verdict is None: reasons.append("missing_or_invalid_qwen_verdict")
     else:

@@ -64,6 +64,41 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    observations remain available for replay. No separate small-mask pool or
    mandatory GPT rule based only on mask area is applied.
    Distinct co-visible image/3D support also constrains later GPT group review. No uniform 3m or 6m observation cutoff is introduced here.
+   Before freezing, refine each fused mask cluster with the geometry-only
+   post-processing adapted from MaskClustering (CVPR 2024), upstream
+   `utils/post_process.py` and `utils/geometry.py` at `eb2d41c`:
+   - Sparse point detection ratio: remove a measured cell below 50% cluster
+     agreement only when at least three unambiguous competing views from
+     spatially separated acquisition positions support a different mask.
+     Missing/occluded/ambiguous views are not negative votes; retain a
+     candidate and flag review if more than 40% would be erased.
+   - 10 cm DBSCAN (four points) splits disconnected measured surfaces.
+     Assign masks to the strongest observed component; preserve multiple
+     independently supported components and even a pure single-view child
+     for review. Repeated substantial whole-object masks can preserve an
+     occluded multi-piece object unless separate dominant views contradict
+     them. Disconnected unsupported fragments must each be below 20% and
+     collectively below 40% before removal.
+   - 20-neighbor / two-standard-deviation statistical outlier filtering
+     removes only isolated (>10 cm mean neighbor distance), single-view
+     cells, at most 5% of a retained component and never an entire mask.
+   - Update both 25 mm and 5 cm occupied-cell fields, centers, bounds,
+     mask membership and evidence refs; retain original polygons and the
+     complete modified/removed observation records in the offline fusion
+     audit. Prefer less contaminated original masks for visual review.
+     Unresolved fusion geometry is a GPT routing reason, not a permanent
+     rejection of a candidate GPT subsequently verifies.
+   - Unlike the benchmark, never require an official scene mesh, globally
+     erase points that overlap another SAM prompt, discard masks below
+     25 points or instances below two observations, or suppress all
+     one-sided 80%-contained objects before semantics. Existing native
+     depth quality handles discontinuities and the existing post-label
+     identity/attachment checks handle duplicate surfaces with semantic
+     and independent residual evidence. These differences protect small
+     landmarks and avoid mixing adjacent or attached real objects.
+   - Fusion protocol `maskclustering_sparse_rgbd_v4_surface_refinement`;
+     rebuild from the original SAM masks/depth/camera poses, not old frozen
+     fused instances. No extra SAM or Qwen pass is introduced.
 5. Freeze instances and real RGB evidence; release SAM, then load Qwen for
    instance validation (default Qwen3.8-27B; comparison Qwen3.5-9B). Only one
    model needs to occupy the GPU at a time. The full build, replay and end-to-end
@@ -206,7 +241,8 @@ This does not change SAM, MaskClustering, review routing or online navigation.
 | `vlm_discovery.json` | Explicitly disabled discovery, full prompt list and zero discovery calls |
 | `vlm_localization_audit.jsonl` | Fixed detection protocol and prompt count per view |
 | `sam31_range_audit.json` / `spatial-merge-audit.json` | Area admission counts (including accepted core small masks), unified spatial fusion and association evidence |
-| Frozen manifest | Unchanged measured instances, observations, image digests |
+| Frozen manifest | Refined measured instances, observations, image digests and fusion lineage |
+| `surface_refinement_edits` in spatial fusion audit | Full original observations for clipped or excluded masks; separate split, ratio, fragment, outlier and timing statistics |
 | `instance_labels/annotation_audit.json` | Proposed categories, primary boolean checks, cross-category pair judgments, suppressed components, escalation reasons/counts, Qwen/GPT verdicts, observation repairs, actual reviews/errors, model and resource counters |
 | `instance_labels/pending_landmarks.json` | Original rows and verdicts for unresolved/rejected/missing or externally unverified items |
 
