@@ -49,6 +49,38 @@ revisions during implementation:
    certify semantic labels. The original depth cutoff may still fragment
    partial large-object observations and must be studied separately.
 
+## Exact performance acceleration (OnlineAnySeg-inspired)
+
+The offline MaskClustering decision rules and protocol remain unchanged.
+This is an independent optimization of the existing implementation, inspired
+by OnlineAnySeg (CVPR 2025, https://arxiv.org/abs/2503.01309).
+
+- On the fixed 2.5 cm lattice a 3 cm radius contains exactly the center and
+  six face neighbors. A packed-voxel hash lookup replaces the full-scene
+  KD-tree for this stage. Existing 5 cm archives still use exact cells.
+- Identical visibility/containment signatures share consensus computation.
+  Edges are enumerated from shared containing masks, **not** only directly
+  overlapping surfaces, so third-view bridges remain eligible.
+- Unchanged edges are retained across observer-threshold rounds. Only
+  relationships touching merged roots are recalculated; original voxel
+  ownership and raw witness IDs are immutable. Union-find paths are compressed.
+- Observer thresholds use an exact multiplicity-weighted histogram of the
+  same positive co-visibility counts, in bounded sparse blocks. This avoids
+  allocating a full dense-overlap matrix while preserving the original
+  percentile schedule (including diagonal and both directions).
+- The fusion audit adds `phase_seconds` (index, overlap counts, membership,
+  observer schedule, graph clustering, surface refinement).
+  No SAM prompt, view sampling, resolution, confidence, consensus, veto,
+  admission, or Qwen/GPT review thresholds are changed.
+
+CPU regressions compare hash neighborhoods against the metric KD-tree,
+observer schedules against the original NumPy percentile calculation, and
+incremental graph edges against exhaustive pairwise consensus. The original
+mask-graph, surface refinement, and RGB-D instance tests also remain relevant.
+End-to-end speed and core-landmark recall must still be assessed on the same
+real capture and SAM cache. OnlineAnySeg's published frame rate is not an
+end-to-end estimate for this pipeline.
+
 ## Replay
 
 Use the original capture and same raw SAM cache in new directories:

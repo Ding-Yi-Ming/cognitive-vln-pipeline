@@ -9,6 +9,7 @@ No inferred bounding-box interiors, category-only merge, or centroid cutoff.
 """
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from itertools import combinations, product
 from time import perf_counter
 
 import numpy as np
@@ -36,6 +37,28 @@ def _measured(obs, field):
             decode_surface(v.get(field) or ""))
 
 
+def _hash_neighbors(cells):
+    """Exact 3cm-radius lookup on the fixed 2.5cm integer voxel lattice.
+
+    Only the center and six face neighbors can lie within 3cm. Build
+    links by packed integer key, with field-boundary checks to prevent
+    carry/wrap into another axis. This replaces a full-scene KD tree,
+    not the spatial matching radius.
+    """
+    mask = (1 << 21) - 1
+    neighbors = {cell: [cell] for cell in cells}
+    for cell, adjacent in neighbors.items():
+        for shift in (0, 21, 42):
+            if ((cell >> shift) & mask) == mask:
+                continue
+            other = cell + (1 << shift)
+            found = neighbors.get(other)
+            if found is not None:
+                adjacent.append(other)
+                found.append(cell)
+    return neighbors
+
+
 def _index(points, frame_ids, resolution):
     """Sparse point-in-mask matrix on a common scene point index.
 
@@ -44,17 +67,24 @@ def _index(points, frame_ids, resolution):
     are used (there is no finer information in the archive).
     In one frame ambiguous multi-mask cells have no vote in that frame.
     """
-    universe = sorted(set().union(*points))
+    universe = set().union(*points)
     neighbors = None
-    if resolution < .03 and universe:
-        xyz = voxel_centers(universe, resolution)
-        neighbors = cKDTree(xyz).query_ball_point(xyz, .03000001)
-        lookup = dict(zip(universe, range(len(universe))))
+    if resolution == GRAPH_VOXEL_M:
+        neighbors = _hash_neighbors(universe)
+    elif resolution < .03 and universe:
+        # Retain the general metric implementation for nonstandard grids.
+        ordered = sorted(universe)
+        xyz = voxel_centers(ordered, resolution)
+        near = cKDTree(xyz).query_ball_point(xyz, .03000001)
+        neighbors = {cell: [ordered[j] for j in ids]
+                     for cell, ids in zip(ordered, near)}
     canonical = []
     owners = defaultdict(dict)
     for idx, cells in enumerate(points):
         if neighbors is not None:
-            ids = {universe[j] for cell in cells for j in neighbors[lookup[cell]]}
+            ids = set()
+            for cell in cells:
+                ids.update(neighbors[cell])
         else:
             ids = cells
         canonical.append(ids)
@@ -154,24 +184,103 @@ def _edges(nodes, frame_ids, threshold, min_obs):
     """
     if len(nodes) < 2:
         return []
-    ids = sorted(nodes)
-    vis = _incidence([nodes[i].visible for i in ids], max(frame_ids)+1)
-    cont = _incidence([nodes[i].contained for i in ids], len(frame_ids))
-    observers = (vis @ vis.T).tocsr()
+    # Different raw masks can have exactly the same visibility and
+    # containment evidence. Compute the consensus for that signature once.
+    grouped = defaultdict(list)
+    for i in sorted(nodes):
+        node = nodes[i]
+        grouped[frozenset(node.visible), frozenset(node.contained)].append(i)
+    signatures = list(grouped)
+    groups = list(grouped.values())
+    cont = _incidence([c for _, c in signatures], len(frame_ids))
     support = (cont @ cont.T).tocoo()
-    keep = support.row < support.col
-    r, c, values = support.row[keep], support.col[keep], support.data[keep]
-    if not len(r):
-        return []
-    n = np.asarray(observers[r,c]).ravel()
-    keep = (n >= min_obs) & (values >= threshold*n)
-    edges=[]
-    for ri, ci in zip(r[keep], c[keep]):
-        i,j=ids[ri],ids[ci]
-        n, count, _ = _pair_consensus(nodes[i],nodes[j],frame_ids)
-        if n >= min_obs and count/n >= threshold:
-            edges.append((n,count,i,j))
+    keep = (support.row <= support.col) & (support.data >= threshold * min_obs)
+    edges = []
+    # Only pairs sharing a containing mask can ever have a positive
+    # consensus. Query their observer intersections directly instead
+    # of materializing the entire co-visibility adjacency matrix.
+    for ri, ci, upper in zip(support.row[keep], support.col[keep], support.data[keep]):
+        if ri == ci and len(groups[ri]) < 2:
+            continue
+        av, ac = signatures[ri]
+        bv, bc = signatures[ci]
+        both = av & bv
+        n = len(both)
+        if n < min_obs or upper < threshold*n:
+            continue
+        witnesses = {frame_ids[m] for m in ac & bc} & both
+        count = len(witnesses)
+        if count/n >= threshold:
+            pairs = (combinations(groups[ri], 2) if ri == ci
+                     else product(groups[ri], groups[ci]))
+            edges.extend((n, count, min(i,j), max(i,j)) for i,j in pairs)
     return sorted(edges, key=lambda e:(-e[0],-e[1],e[2],e[3]))
+
+
+def _observer_schedule(visible, frame_count):
+    """Exact positive co-visibility percentile schedule without an N×N matrix.
+
+    Identical visibility sets have identical overlap counts. Count their
+    multiplicities, including the diagonal and both pair directions, then
+    accumulate a histogram in bounded sparse blocks. This preserves the
+    original linear percentile and integer truncation.
+    """
+    counts = Counter(frozenset(v) for v in visible if v)
+    if not counts:
+        return []
+    unique = list(counts)
+    weights = np.asarray([counts[v] for v in unique], dtype=np.int64)
+    incidence = _incidence(unique, frame_count)
+    histogram = np.zeros(frame_count+1, dtype=np.int64)
+    # Bound the number of pair entries in a block, even in densely co-visible
+    # scenes. Products of group multiplicities remain exact integers.
+    step = max(1, min(512, 1000000 // len(unique)))
+    for start in range(0, len(unique), step):
+        block = (incidence[start:start+step] @ incidence.T).tocoo()
+        np.add.at(histogram, block.data,
+                  weights[start+block.row] * weights[block.col])
+    cumulative = np.cumsum(histogram)
+    total = int(cumulative[-1])
+    if not total:
+        return []
+    ranks = (total-1) * (np.arange(95, -1, -5, dtype=float)/100)
+    low = np.floor(ranks).astype(np.int64)
+    high = np.ceil(ranks).astype(np.int64)
+    a = np.searchsorted(cumulative, low, side="right")
+    b = np.searchsorted(cumulative, high, side="right")
+    frac = ranks-low
+    # Match NumPy's two-sided linear interpolation near integer boundaries.
+    quantiles = np.where(frac < .5, a+(b-a)*frac, b-(b-a)*(1-frac))
+    return sorted({max(1, int(x)) for x in quantiles}, reverse=True)
+
+
+def _refresh_edges(edges, nodes, changed, frame_ids, threshold=.90):
+    """Recompute only relations touching merged roots; retain all others.
+
+    The inverted containing-mask index is built from current cluster
+    membership, so indirect third-view support is retained even if raw
+    surfaces are disjoint. Every possible new edge must share a containing
+    mask with a changed root. The returned order is identical to _edges.
+    """
+    changed = changed & nodes.keys()
+    retained = [e for e in edges if e[2] in nodes and e[3] in nodes
+                and e[2] not in changed and e[3] not in changed]
+    if not changed:
+        return retained
+    owners = defaultdict(set)
+    for i, node in nodes.items():
+        for witness in node.contained:
+            owners[witness].add(i)
+    for i in sorted(changed):
+        candidates = set().union(*(owners[m] for m in nodes[i].contained))
+        for j in candidates:
+            if i == j or (j in changed and j < i):
+                continue
+            a,b = sorted((i,j))
+            n, count, _ = _pair_consensus(nodes[a], nodes[b], frame_ids)
+            if n and count/n >= threshold:
+                retained.append((n,count,a,b))
+    return sorted(retained, key=lambda e:(-e[0],-e[1],e[2],e[3]))
 
 
 def _contradicts(a, b, observations, visible, contained, frame_ids):
@@ -218,10 +327,17 @@ def _consolidate_mask_graph(entities, policy):
         p = np.asarray(obs["values"].get("camera_xyz"),dtype=float)
         if p.shape == (3,) and np.isfinite(p).all():
             frame_positions[f] = p
+    phase = {}
+    t = perf_counter()
     canonical, owners = _index(points, frame_ids, resolution)
+    phase["spatial_index"] = round(perf_counter()-t, 3)
+    t = perf_counter()
     counts = _overlap_counts(canonical, owners)
+    phase["overlap_counts"] = round(perf_counter()-t, 3)
+    t = perf_counter()
     visible, contained, bad, splits = _mask_memberships(canonical, counts, frame_ids)
     del counts
+    phase["mask_memberships"] = round(perf_counter()-t, 3)
     nodes = {i: _Node({i}, set(visible[i]), set(contained[i]))
              for i in range(len(ids)) if i not in bad}
     initial = len(entities)
@@ -229,22 +345,30 @@ def _consolidate_mask_graph(entities, policy):
     blocked_count = 0
     merges = []
     iterations = []
-    # The original schedule is derived from all nonzero observer counts,
-    # including pairs with no supporting masks. Recompute after clustering.
-    vv = _incidence(visible, len(refs))
-    positive = (vv @ vv.T).data
-    schedule = (sorted({max(1, int(x)) for x in np.percentile(
-        positive, list(range(95, -1, -5)))}, reverse=True) if len(positive) else [])
-    del vv, positive
+    # Preserve the original schedule, including co-visible pairs without
+    # supporting masks, but count duplicate visibility sets only once.
+    t = perf_counter()
+    schedule = _observer_schedule(visible, len(refs))
+    phase["observer_schedule"] = round(perf_counter()-t, 3)
+    t = perf_counter()
+    edges = None
+    changed = set()
     for min_obs in schedule:
         before = len(nodes)
-        edges = _edges(nodes, frame_ids, .90, min_obs)
+        if edges is None:
+            edges = _edges(nodes, frame_ids, .90, 1)
+        elif changed:
+            edges = _refresh_edges(edges, nodes, changed, frame_ids)
+        changed = set()
         parents = {i:i for i in nodes}
         def root(i):
             while parents[i] != i:
+                parents[i] = parents[parents[i]]
                 i=parents[i]
             return i
-        for _, _, i, j in edges:
+        for observers, _, i, j in edges:
+            if observers < min_obs:
+                break
             i,j=root(i),root(j)
             if i==j:
                 continue
@@ -270,10 +394,13 @@ def _consolidate_mask_graph(entities, policy):
             nodes[i] = _Node(a.members | b.members, a.visible | b.visible, a.contained | b.contained)
             parents[j]=i
             del nodes[j]
+            changed.add(i)
+            changed.discard(j)
             merges.append({"left": ids[i], "right": ids[j], "observers": n,
                            "supporters": support, "consensus": support/n,
                            "witness_views": [refs[f] for f in sorted(witnesses)]})
         iterations.append({"min_observers": min_obs, "before": before, "after": len(nodes)})
+    phase["graph_clustering"] = round(perf_counter()-t, 3)
     clusters = []
     refinement = Counter()
     refinement_edits = []
@@ -371,6 +498,7 @@ def _consolidate_mask_graph(entities, policy):
             "observer_views":len(refs), "iterations":iterations,
             "surface_refinement":dict(refinement), "surface_refinement_seconds":refinement_seconds,
             "surface_refinement_edits":refinement_edits,
+            "phase_seconds": {**phase, "surface_refinement": refinement_seconds},
             "elapsed_seconds":round(perf_counter()-started, 3)}
 
 
