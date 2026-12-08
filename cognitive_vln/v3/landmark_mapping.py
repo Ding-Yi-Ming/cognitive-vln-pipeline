@@ -496,6 +496,7 @@ def validate_batch(value, presented, *, allow_repair=False):
 def landmark_extent(row):
     """Observed robust AABB, not a collision polygon; y is vertical."""
     boxes=[]
+    optical = row.get("geometry_source") == "optical_model_restored_depth"
     # World rows use a list of observations; exported entities use a metadata
     # dict named attributes and the actual observations live in detections.
     observations = row.get("attributes")
@@ -508,7 +509,7 @@ def landmark_extent(row):
         lo, hi = np.quantile(voxel_centers(fine_cells, GRAPH_VOXEL_M), [.05,.95], axis=0)
         return {"bounds_xyz":[lo.tolist(),hi.tolist()],"size_xyz_m":(hi-lo).tolist(),
                 "footprint_xz":[lo[[0,2]].tolist(),hi[[0,2]].tolist()],
-                "source":"observed_rgbd_mask_graph_surface_union","is_observed_extent":True}
+                "source":"optical_restored_mask_graph_surface_union" if optical else "observed_rgbd_mask_graph_surface_union","is_observed_extent":not optical}
     for obs in observations:
         try:
             b=np.asarray(obs["values"].get("bounds_xyz"),dtype=float)
@@ -522,7 +523,7 @@ def landmark_extent(row):
     hi=np.quantile([b[1] for b in boxes],.90,axis=0)
     return {"bounds_xyz":[lo.tolist(),hi.tolist()],"size_xyz_m":(hi-lo).tolist(),
             "footprint_xz":[lo[[0,2]].tolist(),hi[[0,2]].tolist()],
-            "source":"observed_rgbd_robust_aabb","is_observed_extent":True}
+            "source":"optical_restored_robust_aabb" if optical else "observed_rgbd_robust_aabb","is_observed_extent":not optical}
 
 
 def _batch_evidence(frozen,path,ids,views, *, survey=False, suspects=None, repair_dir=None, cfg=None, preferred_refs=None, include_projected_context=True):
@@ -759,6 +760,8 @@ def compact_validation_context(context):
             row.update(bounds_xyz_m=[[round(float(x),2) for x in p] for p in bounds],
                        size_xyz_m=[round(float(x),2) for x in size],
                        aabb_volume_m3=float(f"{float(np.prod(size)):.2g}"))
+        if extent is not None and extent.get("is_observed_extent") is False:
+            row["geometry_source"] = "model_predicted_depth_not_measured"
         if projected:
             row["projected_contexts"] = projected
         if surveys:
@@ -827,6 +830,7 @@ def gpt_review_reasons(row, verdict, cfg):
     reasons=[]
     if mandatory_gpt_category(proposal["proposed_category"]) or mandatory_gpt_category((verdict or {}).get("category")) or mandatory_gpt_category((verdict or {}).get("qwen_category")):
         reasons.append("mandatory_risk_category")
+    if row.get("geometry_source") == "optical_model_restored_depth": reasons.append("optical_predicted_depth")
     if row.get("experimental_geometry_pending"): reasons.append("geometry_pending")
     if row.get("fusion_geometry_review_required"): reasons.append("fusion_surface_ambiguity")
     if not proposal["proposed_category"]: reasons.append("missing_proposed_category")

@@ -14,6 +14,7 @@ from ..io import append_jsonl, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
 from ..pipeline.world import World
 from ..pipeline.view_pipeline import OrderedViewPipeline, admit_view
+from ..pipeline.optical_branch import OpticalBranch, enabled as optical_enabled, validate_config as validate_optical, review_and_publish
 from ..pipeline.mask_graph_fusion import consolidate_mask_graph, compact_spatial_audit, METHOD as INSTANCE_FUSION_METHOD
 from ..sam31_detector import cached_sam_detection, open_detector, segmentation_mode, independent_labeling, prompt_policy
 from ..v3.instance_labeler import freeze_instances, label_world
@@ -250,6 +251,9 @@ def build(args,cfg):
         dense=getattr(args,"sam31_all_views",False)
         semantic=World(meta["scene"],mapping,cfg["sensors"])
         independent=independent_labeling(mapping) and not args.no_detector
+        validate_optical(mapping,cfg,independent,no_detector=args.no_detector)
+        optical=None
+        optical_report={"enabled":False,"status":"disabled"}
         if landmark_enabled(cfg):
             configure_fixed_landmark_mapping(mapping)
             classes=fixed_landmark_prompts()
@@ -272,6 +276,8 @@ def build(args,cfg):
             detector=stack.enter_context(open_detector(mapping,root/"detector.log", **({"directed_only": True} if landmark_enabled(cfg) else {})))
             detector_meta={**detector.meta,"input":images.metadata(),
                            **({"landmark_detection_protocol":FIXED_DETECTION_PROTOCOL} if resident else {})}
+            if optical_enabled(mapping):
+                optical=stack.enter_context(OpticalBranch(meta["scene"],mapping,cfg["sensors"],root))
             cache=root.parent/"sam31-view-cache"
             consecutive_errors=0
             def admission_error(ctx, error):
@@ -359,6 +365,8 @@ def build(args,cfg):
                         request=detector_request(image,detector.meta["weights"],view_classes,imgsz=images.imgsz,**extra)
                         if independent:
                             label_images[ref]=request["image"]
+                        if optical is not None:
+                            optical.submit(ref,relpath(capture,record["rgb"]),depth,camera)
                         response=cached_sam_detection(detector,request,cache,sampling)
                         active, excluded=sam31_mapping_detections(response,view_classes)
                         if landmark_enabled(cfg):
@@ -426,11 +434,16 @@ def build(args,cfg):
             from ..v3.instance_view_selection import acquired_catalog
             catalog=acquired_catalog(frames,detection_paths,capture,load_depth) if landmark_enabled(cfg) else None
             evidence_images={**detection_paths,**label_images} if landmark_enabled(cfg) else label_images
+            optical_manifest=optical.freeze(cfg,identity) if optical is not None else None
             frozen=freeze_instances(semantic.entities,lambda ref:evidence_images[ref],root,cfg,view_catalog=catalog,
                 identity=identity,metadata={"detector":detector_meta,"refs":detector_refs,
-                    "range_report":range_report,"spatial_audit":spatial,"object_policy":semantic.object_policy,"prompt_classes":classes,"proposal_audit":dict(proposal_report)})
+                    "range_report":range_report,"spatial_audit":spatial,"object_policy":semantic.object_policy,"prompt_classes":classes,"proposal_audit":dict(proposal_report),
+                    **({"optical_branch":optical_manifest} if optical_manifest else {})})
             label_summary=label_world(semantic,frozen,root/"instance_labels",cfg,identity=identity,
                 **({"worker_factory":resident.acquire} if resident else {}))
+            if optical_manifest:
+                optical_report=review_and_publish(semantic,root/optical_manifest["path"],root,cfg,identity,
+                    **({"worker_factory":resident.acquire} if resident else {}))
         if resident:
             resident.close()
         rooms,entities,relations=bind(nodes,edges,frames,traces,semantic.entities,advanced=True,atomic_objects=True,
@@ -446,7 +459,7 @@ def build(args,cfg):
               "object_detector":detector_meta,"object_candidate_classes":classes,"semantic_sampling":sampling_report,
               "sam31_range_filter":range_report, "sam31_proposal_audit":dict(proposal_report),
               "object_prompt_reference_audit":object_prompt_audit(classes),
-              "instance_labeling":label_summary,
+              "instance_labeling":label_summary, "optical_branch":optical_report,
               "object_prompt_policy":prompt_policy(mapping),
               "object_label_source":"sam31_fixed" if detector_owned else "mixed_visual",
               "object_prompt_classes":classes if detector_meta and not detector_meta.get("prompt_free") else [],"elevation_connector_protocol":ELEVATION_CONNECTOR_PROTOCOL,"mapping_start_xyz":traces[0]["steps"][0]["position"],"frames_sha256":file_digest(capture/"frames.json"),

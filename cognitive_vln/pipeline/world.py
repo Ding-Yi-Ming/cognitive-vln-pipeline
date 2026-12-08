@@ -330,7 +330,7 @@ class World:
                 candidates.append((0., ident))
             elif not detector_source and position is None and anchor and anchor in row["anchors"]:
                 candidates.append((0., ident))
-        ident = min(candidates)[1] if candidates else f"s{len(self.entities):05}"
+        ident = min(candidates)[1] if candidates else f"{getattr(self, 'entity_id_prefix', 's')}{len(self.entities):05}"
         if ident not in self.entities:
             self.entities[ident] = {"category": category, "kind": kind, "position": position, "anchors": [],
                                     "attributes": [], "views": [],
@@ -399,8 +399,16 @@ class World:
             area_info = {}
             if admission:
                 area_pixels, fraction = rgb_mask_area(polygon, rgb_size)
+                if item.get("geometry_source") == "optical_model_restored_depth" and "pixel_mask" in item:
+                    explicit = np.asarray(item["pixel_mask"],dtype=bool)
+                    if explicit.shape != depth.shape:
+                        raise ValueError("optical pixel mask must align with depth")
+                    fraction = float(explicit.mean())
+                    area_pixels = int(round(fraction * rgb_size[0] * rgb_size[1]))
                 area_info = {"mask_rgb_pixels": area_pixels, "mask_rgb_area_fraction": fraction,
                              "rgb_width": rgb_size[0], "rgb_height": rgb_size[1]}
+                if item.get("geometry_source") == "optical_model_restored_depth":
+                    area_info["mask_area_source"] = "optical_depth_grid_fraction"
                 if fraction < self.object_policy["min_mask_area_fraction"]:
                     # Only core landmark proposals bypass the ordinary area gate.
                     # The marker is audit-only; all admitted masks use the same
@@ -433,6 +441,12 @@ class World:
             polygon = item["polygon"]
             mask = Image.new("1", (w, h))
             ImageDraw.Draw(mask).polygon([(u * (w - 1), v * (h - 1)) for u, v in polygon], fill=1)
+            if "pixel_mask" in item:
+                if item.get("geometry_source") != "optical_model_restored_depth":
+                    raise ValueError("explicit pixel mask is restricted to the independent optical branch")
+                mask = np.asarray(item["pixel_mask"],dtype=bool)
+                if mask.shape != depth.shape:
+                    raise ValueError("optical pixel mask must align with depth")
             v, u = np.where(mask)
             values = depth[v, u]
             valid = np.isfinite(values) & (values > .15) & (
@@ -477,7 +491,7 @@ class World:
                                     **area_info,
                                     "confidence":item["confidence"],"center_xyz":center,"bounds_xyz":bounds,
                                     "from_detection_cap":bool(item.get("from_detection_cap")),
-                                    **{k:item[k] for k in ("landmark_proposal","discovery_category","discovery_instance","experiment_mask_id") if k in item},
+                                    **{k:item[k] for k in ("landmark_proposal","discovery_category","discovery_instance","experiment_mask_id","geometry_source","optical_component") if k in item},
                                     **({"proposal_source":item["proposal_source"]} if item.get("proposal_source") else {}),
                                     # Separate from category/alternative_categories: these are
                                     # hints for later semantic review, not fusion votes.

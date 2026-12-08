@@ -11,6 +11,7 @@ from ..io import append_jsonl, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
 from ..pipeline.world import World
 from ..pipeline.view_pipeline import OrderedViewPipeline, admit_view
+from ..pipeline.optical_branch import OpticalBranch, enabled as optical_enabled, validate_config as validate_optical, frozen_optical_path, review_and_publish
 from ..worker import ResidentLabelWorker
 from ..sam31_detector import IMAGE_SIZE, cached_sam_detection, open_detector, segmentation_mode, independent_labeling, detector_mode, prompt_policy
 from .instance_labeler import freeze_instances, load_frozen, label_world, MODELS
@@ -145,6 +146,8 @@ def replace_objects(data, world, capture, *, reviewer=None, independent_labels=F
         if "detector_evidence" in item:
             entity["detector_evidence"] = item["detector_evidence"]
         entity["detections"] = item.get("attributes", [])
+        if "geometry_source" in item:
+            entity["geometry_source"] = item["geometry_source"]
         if "vlm_annotation" in item:
             entity["vlm_annotation"] = item["vlm_annotation"]
             entity["mask_geometry_evidence"] = item.get("mask_geometry_evidence", {})
@@ -247,6 +250,7 @@ def main(argv=None):
         mapping = cfg["mapping"]
         detector_cfg = config["mapping"]
         mapping.update(
+            optical_branch=detector_cfg.get("optical_branch",{}),
             detector_weights=args.detector_weights or detector_cfg.get("detector_weights"),
             detector_python=args.detector_python or detector_cfg.get("detector_python", ".sam31/bin/python"),
             detector_rgb_resolution=detector_cfg.get("detector_rgb_resolution"),
@@ -271,6 +275,8 @@ def main(argv=None):
             if saved_audit.get("method") != METHOD or saved_audit.get("protocol") != MASK_GRAPH_PROTOCOL:
                 raise ValueError("frozen instances were not fused by MaskClustering; replay the raw SAM cache")
         independent = independent_labeling(mapping)
+        validate_optical(mapping,config,independent)
+        optical_requested=optical_enabled(mapping)
         if args.freeze_only and (not independent or args.frozen_instances):
             raise ValueError("--freeze-only requires fresh hybrid or automatic SAM mode")
         if args.frozen_instances and not independent:
@@ -314,10 +320,14 @@ def main(argv=None):
         detector_seconds = 0.0
         with locked(output), ExitStack() as stack:
             label_summary=None
+            optical=None
+            optical_path=None
+            optical_report={"enabled":False,"status":"disabled"}
             resident=stack.enter_context(ResidentLabelWorker(output/"qwen-residency.jsonl")) if landmark_enabled(discovery_cfg) else None
             if args.frozen_instances:
                 frozen_path=Path(args.frozen_instances).resolve()
                 meta_frozen=saved["metadata"]
+                optical_path=frozen_optical_path(frozen_path,saved,optical_requested)
                 if meta_frozen["object_policy"] != world.object_policy:
                     raise ValueError("frozen instances use different object geometry policy")
                 refs=meta_frozen["refs"]
@@ -364,6 +374,8 @@ def main(argv=None):
                               f"{sampling['redundant_views']} redundant, {sampling['cache_hits']} cached; "
                               f"{perf_counter()-replay_start:.1f}s elapsed",flush=True)
 
+                if optical_requested:
+                    optical=stack.enter_context(OpticalBranch(cfg["scene"],mapping,cfg["sensors"],output))
                 pipeline=stack.enter_context(OrderedViewPipeline(commit_admission,
                     enabled=mapping.get("sam31_pipeline",True)))
                 for fid, frame in frames.items():
@@ -406,6 +418,9 @@ def main(argv=None):
                         request = detector_request(image, detector.meta["weights"], view_classes, imgsz=images.imgsz, **extra)
                         t = perf_counter()
                         old_calls = sampling["model_calls"]
+                        if optical is not None:
+                            sensor_depth=depth if depth is not None else (lambda path=relpath(capture,record["depth"]): load_depth(path))
+                            optical.submit(ref,relpath(capture,record["rgb"]),sensor_depth,record["camera"])
                         raw = cached_sam_detection(detector,request,cache,sampling)
                         timings["detector_wall_seconds"] += perf_counter()-t
                         if sampling["model_calls"] > old_calls:
@@ -454,9 +469,13 @@ def main(argv=None):
                     from .instance_view_selection import acquired_catalog
                     catalog=acquired_catalog(frames,detection_paths,capture,load_depth) if landmark_enabled(discovery_cfg) else None
                     evidence_images={**detection_paths,**image_paths}
+                    optical_manifest=optical.freeze(config,identity) if optical is not None else None
+                    if optical_manifest:
+                        optical_path=output/optical_manifest["path"]
                     frozen_path=freeze_instances(world.entities,lambda ref:evidence_images[ref],output,config,view_catalog=catalog,
                         identity=identity,metadata={"detector":detector_meta,"refs":refs,
-                          "range_report":range_report,"spatial_audit":spatial_audit,"object_policy":world.object_policy,"prompt_classes":classes,"proposal_audit":dict(sam_audit)})
+                          "range_report":range_report,"spatial_audit":spatial_audit,"object_policy":world.object_policy,"prompt_classes":classes,"proposal_audit":dict(sam_audit),
+                          **({"optical_branch":optical_manifest} if optical_manifest else {})})
             write_json(output/"sam31_proposal_audit.json",dict(sam_audit))
             if args.freeze_only:
                 print(f"Frozen instance evidence: {frozen_path}",flush=True)
@@ -464,10 +483,14 @@ def main(argv=None):
             if independent:
                 label_summary=label_world(world,frozen_path,output/"instance_labels",config,identity=identity,
                     **({"worker_factory":resident.acquire} if resident else {}))
+            if optical_path:
+                optical_report=review_and_publish(world,optical_path,output,config,identity,
+                    **({"worker_factory":resident.acquire} if resident else {}))
             if resident:
                 resident.close()
             data["capture_root"] = str(capture)
             data["source"]["instance_labeling"]=label_summary
+            data["source"]["optical_branch"]=optical_report
             data["source"]["object_label_source"] = "sam31_fixed"
             reviewer=(lambda current: run_targeted_review(current, capture, config,
                 output/"gpt_object_review", backend, image_paths=image_paths)) if args.targeted_review else None

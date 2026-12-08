@@ -5,6 +5,7 @@ Run the single complete fixed-vocabulary SAM/geometry/Qwen/GPT pipeline.
 """
 import argparse
 from collections import Counter
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
@@ -18,6 +19,7 @@ from ..habitat import camera_points
 from ..pipeline.cli import locked
 from ..pipeline.world import World
 from ..pipeline.view_pipeline import OrderedViewPipeline, admit_view
+from ..pipeline.optical_branch import OpticalBranch, enabled as optical_enabled, review_and_publish
 from ..pipeline.depth_quality import DepthQuality
 from ..pipeline.object_fusion import evidence_policy
 from ..pipeline.mask_graph_fusion import consolidate_mask_graph
@@ -300,7 +302,7 @@ def reuse_recorded_inference(origin, identity, conf):
     return data
 
 
-def run_inference(output,capture,identity,frames,cc,conf, reuse=None, *, discovery_only=False, resident=None, on_view=None):
+def run_inference(output,capture,identity,frames,cc,conf, reuse=None, *, discovery_only=False, resident=None, on_view=None, before_view=None):
     shared=output/"shared"
     shared.mkdir(exist_ok=True)
     final=shared/"inference.json"
@@ -348,6 +350,8 @@ def run_inference(output,capture,identity,frames,cc,conf, reuse=None, *, discove
             meta=detector.meta
             for idx,ref in enumerate(identity["refs"],1):
                 request=detector_request(paths[ref],meta["weights"],classes,imgsz=imgs.imgsz,hybrid_auto_policy="never")
+                if before_view is not None:
+                    before_view(ref)
                 raw=cached_sam_detection(detector,request,output/"sam-cache",stats)
                 active,removed=sam31_mapping_detections(raw,classes)
                 active=mark_fixed_proposals(active)
@@ -431,6 +435,8 @@ def public_objects(rows, verdicts, *, only_verified):
                                       for o in r["attributes"]],
                      "mask_ids":[o["values"].get("experiment_mask_id") for o in r["attributes"]],
                      "review_status":"pending" if pending else "confirmed","verdict":verdict}
+        if r.get("geometry_source"):
+            result[eid]["geometry_source"]=r["geometry_source"]
         if r.get("subordinate_details"):
             result[eid]["subordinate_details"]=r["subordinate_details"]
     return result
@@ -444,13 +450,19 @@ def run(args):
     if output==capture or capture in output.parents or (args.map and (output==Path(args.map).resolve().parent or Path(args.map).resolve().parent in output.parents)):
         raise ValueError("output must be separate from immutable capture/map")
     output.mkdir(parents=True,exist_ok=True)
-    with locked(output), ResidentLabelWorker(output/"qwen-residency.jsonl") as resident:
+    with locked(output), ResidentLabelWorker(output/"qwen-residency.jsonl") as resident, ExitStack() as stack:
         started=perf_counter()
         cc=read_json(capture/"config.json")
         conf=experiment_config(read_json(args.config),cc,args)
         quality=DepthQuality(min_depth_m=max(.15,cc["sensors"].get("depth_min_m",0.)))
         identity,frames,all_views,cc=prepare(args,output,capture,conf,quality)
         print(f"Frozen subset: {len(identity['refs'])} acquired views",flush=True)
+        optical = (stack.enter_context(OpticalBranch(cc["scene"],conf["mapping"],cc["sensors"],output/RESULT_DIR))
+                   if optical_enabled(conf["mapping"]) and not discovery_only else None)
+        def submit_optical(ref):
+            rec=all_views[ref]
+            optical.submit(ref,relpath(capture,rec["rgb"]),
+                lambda path=relpath(capture,rec["depth"]): load_depth(path),rec["camera"])
         # A cached complete inference still follows the original geometry path.
         # Fresh (including per-view cache hits) inference streams exact admission
         # while the resident SAM worker handles the next image.
@@ -471,7 +483,14 @@ def run(args):
                 pipeline.submit(ref,lambda:admit_experiment_view(ref,active,image))
             shared=run_inference(output,capture,identity,frames,cc,conf,reuse=args.reuse_inference,
                                  discovery_only=discovery_only,resident=resident,
-                                 on_view=None if discovery_only else on_view)
+                                 on_view=None if discovery_only else on_view,
+                                 before_view=submit_optical if optical else None)
+            if optical:
+                # A reused/completed SAM cache has no fresh per-view callback.
+                # Still run the independent branch on every exact subset view.
+                for ref in identity["refs"]:
+                    if ref not in optical.refs:
+                        submit_optical(ref)
             pipeline.drain()
             pipeline_report=pipeline.report()
         if discovery_only:
@@ -498,11 +517,14 @@ def run(args):
         def depth_for(ref):
             return views[ref][0]
         depth_for.depth_paths = {ref:relpath(capture,all_views[ref]["depth"]) for ref in views}
+        optical_manifest=optical.freeze(conf,identity) if optical else None
         frozen=freeze_instances(world.entities,lambda ref:shared["images"][ref],dest,conf,
-            identity=identity,metadata={"experiment_variant":RESULT_DIR},
+            identity=identity,metadata={"experiment_variant":RESULT_DIR,
+                **({"optical_branch":optical_manifest} if optical_manifest else {})},
             view_catalog=({ref:cam for ref,(_,cam) in views.items()},depth_for))
         audit=annotate(frozen,dest/"review",conf,worker_factory=resident.acquire)
-        resident.close()
+        if not optical_manifest:
+            resident.close()
         reviewed=apply_labels(read_json(frozen),audit)
         provisional=public_objects(reviewed,audit["objects"],only_verified=False)
         verified=public_objects(reviewed,audit["objects"],only_verified=True)
@@ -512,6 +534,16 @@ def run(args):
         group_started=perf_counter()
         grouped,verdicts,group_audit=review_groups(read_json(frozen),raw,audit,capture,conf,
             dest/"group-review",shared["images"],cc["scene"])
+        if optical_manifest:
+            world.entities=grouped
+            summary["optical_branch"]=review_and_publish(world,dest/optical_manifest["path"],dest,conf,
+                identity,worker_factory=resident.acquire)
+            resident.close()
+            for eid,row in grouped.items():
+                if eid.startswith("optical_s"):
+                    verdicts[eid]=row["vlm_annotation"]
+        else:
+            summary["optical_branch"]={"enabled":False,"status":"disabled"}
         verified=public_objects(grouped,verdicts,only_verified=True)
         final_rows=grouped
         stats.update(group_review_status=group_audit["status"],group_review_calls=group_audit["api_attempts"],
