@@ -35,6 +35,7 @@ from .live_semantics import same_instance
 from .targeted_object_review import run_targeted_review, ensure_final_core_regions
 from .large_instance_review import mark_pending
 from .semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
+from .coverage_acquisition import PROTOCOL as ACQUISITION_PROTOCOL, acquisition_decision
 
 
 REVIEWED = {"confirmed", "corrected", "gpt_observed"}
@@ -383,7 +384,14 @@ def main(argv=None):
                         original=is_original(record)
                         sampling["original_candidates" if original else "captured_views"]+=1
                         fallback=False
-                        if record.get("semantic_replaced_by"):
+                        plan=acquisition_decision(frame,view,args.sam31_all_views)
+                        if plan is not None:
+                            sampling["coverage_plan_selected" if plan["selected"] else "coverage_plan_skipped"]+=1
+                            if not plan["selected"]:
+                                sampling["redundant_views"]+=1
+                                append_jsonl(sampling_path,{"view":ref,**plan})
+                                continue
+                        if not args.sam31_all_views and record.get("semantic_replaced_by"):
                             pipeline.drain()
                             replacement=f"{fid}:{record['semantic_replaced_by']}"
                             if replacement in successful_original:
@@ -402,7 +410,9 @@ def main(argv=None):
                             continue
                         depth = None
                         reason="original_rgbd" if original else "original_rgbd_fallback" if fallback else "dense_pose"
-                        if keyframes is not None and not original and not fallback:
+                        if plan is not None and not fallback:
+                            reason=plan["reason"]
+                        if plan is None and keyframes is not None and not original and not fallback:
                             t = perf_counter()
                             depth = load_depth(relpath(capture, record["depth"]))
                             rgb = rgb_profile(relpath(capture, record["rgb"]))
@@ -530,7 +540,7 @@ def main(argv=None):
             if backend == "sam31":
                 data["source"]["object_resolution_replay"]["semantic_sampling"] = {
                     **dict(sampling), "selected_views": len(refs),
-                    "policy": "dense_pose" if keyframes is None else keyframes.policy}
+                    "policy": "dense_pose" if keyframes is None else ACQUISITION_PROTOCOL if sampling["coverage_plan_selected"] else keyframes.policy}
                 if keyframes is not None:
                     data["source"]["object_resolution_replay"]["semantic_sampling"].update(
                         redundant_candidates=keyframes.redundant_candidates,range_m=keyframes.range_m,range_margin_m=keyframes.range_margin_m,

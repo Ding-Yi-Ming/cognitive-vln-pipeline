@@ -45,3 +45,54 @@ budgets with the original full run. Keep the geometry, tasks, detector, review a
 evaluation fixed. Evaluate core-instance precision and recall against a manually verified inventory,
 position and size errors, and held-out navigation success; audit every lost core instance.
 Do not hard-cap production frames before the ablation passes.
+
+## Acquisition before photograph substitution (online)
+
+The default configuration now uses the source-independent
+`online_surface_coverage_acquisition_v1` keyframe collector. It runs on the
+actually acquired simulator (or on a real platform, robot) RGB-D before any
+official photo lookup. Selecting a frame neither depends on the presence of an
+original photo nor uses official camera stations to choose a route.
+
+* GLEAM (ICCV 2025): use the existing reachable frontiers and panoramic
+  observations while GPT executes mapping tasks, rather than importing
+  GLEAM's trained exploration policy or official camera positions.
+* H2-Mapping (IEEE RA-L 2023, Best Paper Award):
+  https://github.com/Robotics-STAR-Lab/H2-Mapping . Adapt coverage-maximizing
+  keyframe selection to observed surface voxels; retain newly observed
+  locations/directions and localized novelty.
+* OVI-MAP (CVPR 2026): https://ovi-map.github.io/ . Preserve different
+  directional surface coverage. The repository's existing instance-centric
+  coverage selection remains in the downstream VLM review stage.
+* Protect RGB changes and missing-depth appearance; periodically select a
+  simulator-only probe even among redundant candidate views. These are
+  engineering adaptations, not thresholds claimed to have been validated
+  by the papers on this particular task.
+
+For each selected keyframe, try the locally verified original photo.
+Substitution additionally requires position difference <= 0.45 m,
+orientation difference <= 20 degrees and bidirectional full-view coverage
+>= 0.70 at the existing depth-consistency test. If only a partial FoV
+matches, retain the simulator keyframe and optional real evidence.
+These are conservative pilot configuration values, not guaranteed optima.
+An original photo is counted once, never used to replace multiple independent
+keyframes. There is no budget cap. The full low-resolution sensor archive
+remains required for occupancy, navigation, fallback, and controlled ablations.
+Only the high-resolution semantic rendering/segmentation path is reduced.
+
+GPT receives only image pixels and image indices for original photos; no
+official photo ID, camera XYZ, rotation or offset, including no EXIF metadata.
+Official camera poses remain internal to matching and independent 3D
+projection. Physical boundary review uses simulator cameras only, and
+object review omits original camera coordinates. Derived object positions
+and sizes remain available as world-model evidence.
+
+See `semantic_acquisition.json` for source-independent coverage decisions /
+counts, `original_photo_audit.json` for photo matching, and
+`semantic_sampling.jsonl` for effective detector observations. Older capture
+manifests without the acquisition plan use the old keyframe policy;
+`--sam31-all-views` bypasses both keyframe rejection and photo substitution
+for an acquired-view comparison. Release gates are still core object recall,
+precision, name, position and size, and held-out navigation SR. There is
+no automatic instance-driven physical revisit in this change: measure
+probe discoveries and validate the pilot before adding that feedback loop.

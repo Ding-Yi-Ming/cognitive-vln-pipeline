@@ -20,6 +20,7 @@ from ..v3.instance_labeler import freeze_instances, label_world
 from ..v3.landmark_mapping import (enabled as landmark_enabled, prepare_fixed_detection,
     fixed_landmark_prompts, configure_fixed_landmark_mapping, mark_fixed_proposals, FIXED_DETECTION_PROTOCOL)
 from ..v3.semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
+from ..v3.coverage_acquisition import PROTOCOL as ACQUISITION_PROTOCOL, acquisition_decision
 from ..worker import WorkerUnavailable, ResidentLabelWorker
 from .geometry import Floor, component_sets, geometry
 from .stair_graph import ELEVATION_CONNECTOR_PROTOCOL, connector_catalog
@@ -329,7 +330,14 @@ def build(args,cfg):
                     original=is_original(record)
                     sampling["original_candidates" if original else "captured_views"]+=1
                     fallback=False
-                    if record.get("semantic_replaced_by"):
+                    plan=acquisition_decision(frame,view,dense)
+                    if plan is not None:
+                        sampling["coverage_plan_selected" if plan["selected"] else "coverage_plan_skipped"]+=1
+                        if not plan["selected"]:
+                            sampling["redundant_views"]+=1
+                            append_jsonl(sampling_path,{"view":ref,**plan})
+                            continue
+                    if not dense and record.get("semantic_replaced_by"):
                         pipeline.drain()
                         replacement=f"{ident}:{record['semantic_replaced_by']}"
                         if replacement in successful_original:
@@ -353,7 +361,9 @@ def build(args,cfg):
                         depth=load_depth(relpath(capture,record["depth"]))
                         reason="original_rgbd" if original else "original_rgbd_fallback" if fallback else "dense_pose"
                         selected=True
-                        if keyframes is not None and not original and not fallback:
+                        if plan is not None and not fallback:
+                            reason=plan["reason"]
+                        if plan is None and keyframes is not None and not original and not fallback:
                             selection_start=perf_counter()
                             rgb=rgb_profile(relpath(capture,record["rgb"]))
                             selected=keyframes.keep(camera,depth,rgb,priority)
@@ -424,7 +434,7 @@ def build(args,cfg):
                 raise RuntimeError("No SAM 3.1 evidence was produced; inspect detector.log")
         sampling_report={**dict(sampling),"selected_views":len(detector_refs),
                          "policy":"disabled" if args.no_detector else
-                         "dense_pose" if dense else keyframes.policy}
+                         "dense_pose" if dense else ACQUISITION_PROTOCOL if sampling["coverage_plan_selected"] else keyframes.policy}
         if not args.no_detector and keyframes is not None:
             sampling_report.update(redundant_candidates=keyframes.redundant_candidates,
                                    range_m=keyframes.range_m,range_margin_m=keyframes.range_margin_m,near_only=keyframes.near_only,

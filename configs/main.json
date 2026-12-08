@@ -44,9 +44,22 @@
       "min_overlap": 0.15,
       "min_agreement": 0.70,
       "replace_agreement": 0.70,
+      "replace_position_m": 0.45,
+      "replace_angle_deg": 20,
       "max_gpt_photos": 4
     },
     "detector_imgsz": 1008,
+    "coverage_acquisition": {
+      "enabled": true,
+      "voxel_m": 0.15,
+      "station_m": 1.0,
+      "grid": 32,
+      "novel_surface_fraction": 0.15,
+      "novel_direction_fraction": 0.15,
+      "local_novel_fraction": 0.40,
+      "visual_change": 0.20,
+      "probe_every": 12
+    },
     "semantic_keyframes": {
       "probe_every": 12,
       "max_probes": 64,

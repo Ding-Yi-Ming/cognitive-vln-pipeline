@@ -14,6 +14,7 @@ from PIL import Image, ImageDraw
 from ..io import relpath, write_json
 from ..pipeline.teacher import TeacherError
 from ..v2.geometry import Floor
+from ..v2.original_photos import is_original
 from ..v2.teacher_mapping import MappingTeacher
 from .object_regions import bind_object_regions, priority_region_policy, core_region_required
 from .region_footprints import BOUNDARY_PROTOCOL, validated_ownership
@@ -56,6 +57,10 @@ def _view_info(data, group, floor, capture, image_paths, limit, object_refs):
     candidates=[]
     for fid,frame in data.get("frames",{}).items():
         for view,record in frame.get("views",{}).items():
+            # Official camera locations must never be sent to GPT, including
+            # map markers. Physical boundary review uses actual sim cameras.
+            if is_original(record):
+                continue
             ref=f"{fid}:{view}"
             camera=record.get("camera",{})
             p=camera.get("position")

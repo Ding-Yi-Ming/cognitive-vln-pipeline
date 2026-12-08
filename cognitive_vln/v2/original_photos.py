@@ -28,16 +28,24 @@ SIZE = (1280, 1024)
 DEFAULTS = {"enabled": False, "root": "data/mp3d_photographs",
             "require_dataset": False, "max_position_m": .85,
             "max_angle_deg": 35., "min_overlap": .15, "min_agreement": .70,
-            "replace_agreement": .70, "max_gpt_photos": 4}
+            "replace_agreement": .70, "replace_position_m": .45, "replace_angle_deg": 20.,
+            "max_gpt_photos": 4}
 
 
 def settings(mapping):
-    s = {**DEFAULTS, **mapping.get("original_photos", {})}
+    overrides=mapping.get("original_photos",{})
+    s = {**DEFAULTS, **overrides}
+    if "replace_position_m" not in overrides:
+        s["replace_position_m"]=min(s["replace_position_m"],s["max_position_m"])
+    if "replace_angle_deg" not in overrides:
+        s["replace_angle_deg"]=min(s["replace_angle_deg"],s["max_angle_deg"])
     if (type(s["enabled"]) is not bool or type(s["require_dataset"]) is not bool
             or not 0 < s["max_position_m"] <= 2
             or not 0 < s["max_angle_deg"] <= 90
             or not 0 < s["min_overlap"] <= s["replace_agreement"] <= 1
             or not 0 < s["min_agreement"] <= 1
+            or not 0 < s["replace_position_m"] <= s["max_position_m"]
+            or not 0 < s["replace_angle_deg"] <= s["max_angle_deg"]
             or type(s["max_gpt_photos"]) is not int or not 0 <= s["max_gpt_photos"] <= 4):
         raise ValueError("invalid mapping.original_photos settings")
     return s
@@ -146,7 +154,7 @@ class OriginalPhotos:
             self.status = "dataset_missing"
             if self.cfg["require_dataset"]:
                 raise FileNotFoundError(f"original Matterport3D RGB-D missing for {sid} under {base}")
-            print(f"Original RGB-D: {sid} missing under {base}; retaining all simulator semantic views.",flush=True)
+            print(f"Original RGB-D: {sid} missing under {base}; using simulator RGB-D for planned semantic views.",flush=True)
             return
         # Fail closed for an incomplete or invalid dataset, rather than silently
         # associating one image with somebody else's depth.
@@ -202,7 +210,12 @@ class OriginalPhotos:
             # common measured region, but replace only broad full-view overlap.
             if min(oa,ob)<self.cfg["min_overlap"] or min(ca,cb)<self.cfg["min_agreement"]:
                 continue
-            rank = (min(a,b), (a+b)/2, dot, -float(np.linalg.norm(p-r["camera"]["position"])), -index)
+            offset=float(np.linalg.norm(p-r["camera"]["position"]))
+            replace_ready=(r["photo_id"] not in self.saved
+                           and min(a,b)>=self.cfg["replace_agreement"]
+                           and offset<=self.cfg["replace_position_m"]
+                           and dot>=cos(radians(self.cfg["replace_angle_deg"])/2))
+            rank = (replace_ready, min(a,b), (a+b)/2, dot, -offset, -index)
             if best is None or rank > best[0]:
                 best = rank,index,a,b,ca,cb
         if best is None:
@@ -224,7 +237,9 @@ class OriginalPhotos:
                 "photo_id":ident,"source":"matterport3d_original_rgbd"}
         # Never let one photograph replace an arbitrary number of independent
         # simulator viewpoints. Repeated matches remain eligible via ordinary keyframes.
-        replace = first and min(a,b)>=self.cfg["replace_agreement"] and ident not in self.claimed
+        replace = (first and min(a,b)>=self.cfg["replace_agreement"] and ident not in self.claimed
+                   and np.linalg.norm(p-r["camera"]["position"])<=self.cfg["replace_position_m"]
+                   and abs(float(np.dot(q,self.quats[i])))>=cos(radians(self.cfg["replace_angle_deg"])/2))
         if replace:
             self.claimed.add(ident)
             self.stats["simulator_replacements"] += 1
@@ -281,3 +296,28 @@ def semantic_views(frame):
 
 def is_original(record):
     return record.get("source")=="matterport3d_original_rgbd"
+
+
+def is_original_ref(ref):
+    return isinstance(ref,str) and ref.partition(":")[2].startswith("original_")
+
+
+def teacher_photo_evidence(records, root, max_photos, image_count):
+    """Only image pixels and indices; no original ID or camera metadata."""
+    images=[]; seen=set()
+    for record in records:
+        if len(images)>=max_photos:
+            break
+        photo=record["photo_id"]
+        if photo in seen:
+            continue
+        seen.add(photo)
+        source=relpath(root,record["rgb"])
+        target=relpath(root,"gpt_original_rgbd/"+source.name)
+        if not target.is_file():
+            target.parent.mkdir(parents=True,exist_ok=True)
+            # Strip EXIF/other camera metadata from GPT-specific copy only.
+            with Image.open(source) as im:
+                Image.fromarray(np.array(im.convert("RGB"))).save(target,quality=95)
+        images.append(target)
+    return images,[{"image_index_1based":image_count+i+1} for i in range(len(images))]

@@ -21,7 +21,8 @@ from ..pipeline.teacher import TeacherError
 from .coverage import TaskMapMonitor, validate_task_traces, assess, pose_floor, geometry_completion_reasons, candidate_floor
 from .task_selection import next_random_task
 from .build import load_depth, read_traces
-from .original_photos import OriginalPhotos
+from .original_photos import OriginalPhotos, teacher_photo_evidence
+from ..v3.coverage_acquisition import CoverageAcquisition
 from .fusion_checkpoint import VERSION as FUSION_VERSION, load_checkpoint, save_checkpoint, validate_aliases
 from ..habitat import MOVES
 
@@ -95,6 +96,7 @@ class Recorder:
         self._last_survey_position=None
         self._checkpoint_hashes={}
         self.original_photos=None
+        self.photo_sampler=CoverageAcquisition(cfg["mapping"])
 
     @contextmanager
     def timed(self,name):
@@ -214,10 +216,24 @@ class Recorder:
             ranges=capture_clouds(self.fusion,obs.get("mapping_clouds",[]),folder,self.root,pose)
         frame={"id": ident, "episode_id": episode, "event": event, "pose": self.sim.pose(),
                "views": views,"range_observations":ranges}
+        if self.photo_sampler.enabled:
+            # Decide semantic acquisition from the live simulator/robot
+            # sensors BEFORE looking up any official image or camera.
+            with self.timed("coverage_semantic_acquisition"):
+                frame["semantic_acquisition"]={}
+                for view,item in panorama(obs).items():
+                    with Image.open(relpath(self.root,views[view]["rgb"])) as rgb:
+                        decision=self.photo_sampler.select(views[view]["camera"],item["depth"],np.asarray(rgb.convert("RGB")))
+                    frame["semantic_acquisition"][view]=decision
         if self.original_photos is not None:
             with self.timed("original_photo_matching"):
                 real={}
                 for view,item in panorama(obs).items():
+                    acquisition=frame.get("semantic_acquisition",{}).get(view)
+                    # Probes intentionally preserve simulator RGB so the audit
+                    # measures the information that source-independent pruning lost.
+                    if acquisition is not None and (not acquisition["selected"] or acquisition["reason"]=="coverage_probe"):
+                        continue
                     record=self.original_photos.match(views[view]["camera"],item["depth"])
                     if record is not None:
                         real[view]=record
@@ -1007,6 +1023,7 @@ def collect(args, cfg):
             if args.resume:
                 restore(rec, asset_identity)
                 rec.original_photos.restore(rec.frames)
+                rec.photo_sampler.restore(rec.frames,root,load_depth)
                 coverage=read_json(root/"coverage_progress.json") if (root/"coverage_progress.json").exists() else []
                 serial=max((int(p.stem.split("-")[-1]) for p in root.glob("action-*.json")),default=0)
                 seen=read_json(root/"exploration_seen.json") if (root/"exploration_seen.json").exists() else []
@@ -1045,12 +1062,14 @@ def collect(args, cfg):
                         print(f"Fusion checkpoint unavailable; export will replay evidence: {error}",flush=True)
                 write_json(root/"mapping_timings.json",rec.timing_report())
                 write_json(root/"original_photo_audit.json",rec.original_photos.report())
+                write_json(root/"semantic_acquisition.json",rec.photo_sampler.report())
                 write_json(root/"mapping_task_selection.json",selection)
                 if continuing:
                     write_json(root/"config.json",cfg)
                 write_json(root/"capture.json",{"scene":cfg["scene"],"scene_identity":asset_identity,
                     "teacher":"GPT mapping Teacher",
                     "original_photos":rec.original_photos.report(),
+                    "semantic_acquisition":rec.photo_sampler.report(),
                     "tasks":len(rec.traces),"frames":len(rec.frames),"views":sum(len(f["views"]) for f in rec.frames),
                     "mapping_geometry_validation":"sensor_connected",
                     "fusion_checkpoint_version":FUSION_VERSION,
@@ -1270,21 +1289,9 @@ def collect(args, cfg):
                         # not the current simulator pixels or safety evidence.
                         local_photos=indexed_frames[frame].get("original_views",{})
                         if local_photos and rec.original_photos is not None:
-                            photo_evidence=[]
-                            seen_photo_ids=set()
-                            limit=rec.original_photos.cfg["max_gpt_photos"]
-                            for view,record in local_photos.items():
-                                if len(photo_evidence)>=limit:
-                                    break
-                                if record["photo_id"] in seen_photo_ids:
-                                    continue
-                                seen_photo_ids.add(record["photo_id"])
-                                images.append(relpath(root,record["rgb"]))
-                                photo_evidence.append({"image_index_1based":len(images),
-                                    "matched_current_simulator_view":view,
-                                    "photo_id":record["photo_id"],
-                                    "camera_position":record["camera"]["position"],
-                                    "camera_offset_m":record["position_difference_m"]})
+                            real_images,photo_evidence=teacher_photo_evidence(
+                                local_photos.values(),root,rec.original_photos.cfg["max_gpt_photos"],len(images))
+                            images.extend(real_images)
                             if photo_evidence:
                                 request["local_original_photo_evidence"]=photo_evidence
                                 request["original_photo_policy"]=(

@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
+from ..v2.original_photos import is_original_ref
 from ..io import write_json
 from ..pipeline.object_fusion import LARGE_OBJECTS, evidence_policy, summarize_observations
 from ..pipeline.surface_voxels import profile, overlap
@@ -282,7 +283,8 @@ def _render(gid, group, es, image_for, dest, cfg):
                 members[eid]["observation_evidence"][ref]={
                     key:v[key] for key in ("category","confidence","center_xyz","bounds_xyz",
                                            "camera_xyz","depth_supported_pixels","possible_reflection","possible_reflection_hint",
-                                           "proposal_hint","proposal_alternatives") if key in v}
+                                           "proposal_hint","proposal_alternatives") if key in v
+                    and (key!="camera_xyz" or not is_original_ref(ref))}
             # Visible reference header keeps cited IDs grounded in image order.
             canvas=Image.new("RGB",(w,h+22),"black");canvas.paste(im,(0,22))
             ImageDraw.Draw(canvas).text((5,5),f"{gid} | {ref} | {source}",fill="white")

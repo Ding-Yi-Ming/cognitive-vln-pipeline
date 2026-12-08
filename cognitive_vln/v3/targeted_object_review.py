@@ -21,6 +21,7 @@ from .large_instance_review import run_large_instance_review
 from .portal_review import run_portal_review
 from .object_regions import bind_object_regions, priority_region_policy, core_region_required
 from ..v2.geometry import Floor
+from ..v2.original_photos import is_original_ref
 
 PROTOCOL = "targeted_detector_object_verification_v11"
 REVIEWED = {"confirmed", "corrected", "gpt_observed"}
@@ -390,6 +391,8 @@ def render_batch(batch, entities, image_for, dest, number, views_per_entity,
                          "image_source":origin,
                          **{k:values[k] for k in ("camera_xyz", "center_xyz", "bounds_xyz",
                          "proposal_hint","proposal_alternatives","possible_reflection_hint","category_source") if k in values}}
+            if is_original_ref(ref):
+                observation.pop("camera_xyz",None)
             if replace_index is None:
                 actual.append(observation);panels.append((full,crop))
             else:
@@ -428,7 +431,7 @@ def render_batch(batch, entities, image_for, dest, number, views_per_entity,
             for obs in actual:
                 fid,view=obs["view"].split(":",1)
                 camera=region_context.get("frames",{}).get(fid,{}).get("views",{}).get(view,{}).get("camera",{})
-                if camera:
+                if camera and not is_original_ref(obs["view"]):
                     obs["camera_pose"]={k:camera[k] for k in ("position","rotation_xyzw") if k in camera}
     return presented, images
 

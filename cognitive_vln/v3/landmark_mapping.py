@@ -347,17 +347,21 @@ def _prepare_detection_images(config, frames, images, capture, *, dense, depth_l
     """Preserve acquired-keyframe selection and release the renderer before SAM."""
     from ..io import relpath
     from ..v2.original_photos import semantic_views, is_original
+    from .coverage_acquisition import acquisition_decision
     keyframes = None if dense else SemanticKeyframes.from_mapping(config["mapping"])
     seen, paths = set(), {}
     for frame in frames.values():
         priority = frame.get("event") in {"decision","decision_after_survey","task_end","post_task_end"}
-        for view, record in semantic_views(frame):
+        for view, record in (frame["views"].items() if dense else semantic_views(frame)):
             camera = record["camera"]
             original=is_original(record)
             sig = ("original",record["photo_id"]) if original else pose_signature(camera) if dense else None
             if frame.get("geometry_reused_from") or (dense and sig in seen):
                 continue
-            if not original and keyframes is not None and not keyframes.keep(camera,
+            plan=acquisition_decision(frame,view,dense)
+            if plan is not None and not plan["selected"]:
+                continue
+            if plan is None and not original and keyframes is not None and not keyframes.keep(camera,
                     depth_loader(relpath(capture,record["depth"])),
                     rgb_profile(relpath(capture,record["rgb"])),priority):
                 continue
