@@ -12,13 +12,14 @@ from ..v2.landmark_tiers import is_core_review_category
 from ..v2.object_vocabulary import known_object_category, object_category_relation
 from .navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
 
-PROTOCOL = "core_landmark_measured_geometry_v7_detail_containment_80"
+PROTOCOL = "core_landmark_measured_geometry_v8_body_containment_80"
 NESTED_REVIEW_FRACTION = .95
 # MaskClustering-style asymmetric suppression is safe for a verified
 # subordinate detail: it does not claim that the two physical objects are
-# identical. Keep the stricter core-identity thresholds unchanged.
+# identical. Compatible cross-label furniture fragments use the same 80%
+# threshold, with the existing identity safeguards; other core pairs do not.
 NESTED_ATTACHMENT_FRACTION = .80
-NESTED_CROSS_LABEL_AUTO_FRACTION = .95
+NESTED_CROSS_LABEL_AUTO_FRACTION = .80
 MIN_SHARED_CELLS = 12
 # Cross-category consolidation is restricted to alternative descriptions of
 # the same physical body, not arbitrary containment (e.g. sink/counter).
@@ -168,12 +169,17 @@ def nested_core_pairs(rows, labels):
             attachment = (target not in core and
                           labels[ref] in DETAIL_CARRIERS.get(labels[target], ()) and
                           len(cells[ref]) > len(ps))
-            fraction = NESTED_ATTACHMENT_FRACTION if attachment else NESTED_REVIEW_FRACTION
-            if shared < MIN_SHARED_CELLS or shared < fraction * len(ps):
-                continue
             if not attachment and not (target in core and ref in core):
                 continue
             same = object_category_relation(labels[target], labels[ref]) == "exact"
+            body_fragment = (not attachment and not same and
+                             _compatible_body_fragment(labels[target], labels[ref]) and
+                             shared <= .5 * len(cells[ref]))
+            fraction = (NESTED_ATTACHMENT_FRACTION if attachment else
+                        NESTED_CROSS_LABEL_AUTO_FRACTION if body_fragment else
+                        NESTED_REVIEW_FRACTION)
+            if shared < MIN_SHARED_CELLS or shared < fraction * len(ps):
+                continue
             # Existing policy already handles the ordinary same-label case.
             # Extend it for very small nested fragments without a carrier ratio.
             if same and shared >= .10 * len(cells[ref]):
@@ -244,11 +250,8 @@ def nested_core_merges(rows, result, pairs, trusted, distinct, *, protected=(), 
                            pair["shared_voxels"] < NESTED_ATTACHMENT_FRACTION*pair["target_voxels"]):
             continue
         if not same and not attachment:
-            fraction = (NESTED_REVIEW_FRACTION
-                        if object_category_relation(small, large) == "family_hint"
-                        else NESTED_CROSS_LABEL_AUTO_FRACTION)
             if (not _compatible_body_fragment(small, large) or
-                    pair["target_surface_fraction"] < fraction or
+                    pair["target_surface_fraction"] < NESTED_CROSS_LABEL_AUTO_FRACTION or
                     pair["reference_surface_fraction"] > .5):
                 continue
         if not attachment and has_independent_residual(rows[a], measured_cells(rows[b])):

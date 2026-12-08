@@ -1,4 +1,4 @@
-"""80% measured containment is an attachment policy, not blanket deletion."""
+"""80% measured containment is restricted to attachments and compatible bodies."""
 import unittest
 
 import numpy as np
@@ -42,12 +42,19 @@ class NestedAttachmentContainmentTests(unittest.TestCase):
         self.assertFalse(pairs)
 
     def test_sink_and_wall_lamp_keep_core_identity(self):
-        for small,large in (("sink","counter"),("wall lamp","sofa"),("chair","sofa")):
+        for small,large in (("sink","counter"),("wall lamp","sofa")):
             with self.subTest(small=small):
                 rows,result,pairs=self.candidates(18,small,large)
                 self.assertFalse(pairs)
                 _,merges=nested_core_merges(rows,result,pairs,{"b"},set())
                 self.assertFalse(merges)
+
+    def test_compatible_furniture_is_identity_not_attachment(self):
+        rows,result,pairs=self.candidates(16,"chair","sofa")
+        updated,merges=nested_core_merges(rows,result,pairs,{"b"},set())
+        self.assertEqual(merges["a"]["relation"],"identity")
+        self.assertEqual(updated["a"]["duplicate_of"],"b")
+        self.assertNotIn("subordinate_of",updated["a"])
 
     def test_unverified_or_ambiguous_carrier_never_suppresses(self):
         rows,result,pairs=self.candidates(16)

@@ -99,8 +99,11 @@ This does not change SAM, MaskClustering, review routing or online navigation.
      Known non-core subordinate details (e.g. pillows on a bed) may be
      absorbed as searchable attributes at 80% one-way measured containment
      after both labels pass review and a unique trusted carrier is identified.
-     The one-way core-identity threshold stays at 95%; independent landmark classes
-     such as sink/counter or wall lamp/sofa are never suppressed by this rule.
+     Compatible cross-label body fragments now use 80% one-way containment,
+     while retaining the 50% reverse-containment limit, independent residual,
+     unique trusted carrier and review checks. The other core-pair threshold
+     stays at 95%; independent landmark classes such as sink/counter or wall
+     lamp/sofa are never suppressed by this rule.
      The original measured geometry and subordinate evidence stay auditable.
    - Fusion protocol `maskclustering_sparse_rgbd_v4_surface_refinement`;
      rebuild from the original SAM masks/depth/camera poses, not old frozen

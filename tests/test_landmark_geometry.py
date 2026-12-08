@@ -75,9 +75,9 @@ class LandmarkGeometryTests(unittest.TestCase):
         self.assertEqual(rows, original)
         self.assertEqual(effective["seat_a"]["status"], "rejected")
 
-    def test_cross_label_containment_95_boundary_keeps_independent_evidence(self):
+    def test_cross_label_containment_80_boundary_keeps_independent_evidence(self):
         large = grid(60, 20, 10)
-        for shared in (949, 950, 970):
+        for shared in (799, 800, 810, 949, 950, 970):
             small = np.vstack((large[:shared], grid(1000-shared, 1, 1, (5., 0., 0.))))
             for poses in (1, 2):
                 with self.subTest(shared=shared, poses=poses):
@@ -85,10 +85,32 @@ class LandmarkGeometryTests(unittest.TestCase):
                             "small":candidate("small","chair",small,poses=poses)}
                     pairs = nested_core_pairs(rows, labels(rows))
                     _, merges = nested_core_merges(rows, accepted(rows), pairs, set(rows), set())
-                    self.assertEqual("small" in merges, shared >= 950 and poses == 1)
+                    self.assertEqual("small" in merges, shared >= 800 and poses == 1)
                     _, distinct_merges = nested_core_merges(rows, accepted(rows), pairs, set(rows),
                                                           {frozenset(("large","small"))})
                     self.assertFalse(distinct_merges)
+
+    def test_cross_label_family_hint_and_reverse_containment_at_80(self):
+        large = grid(60, 20, 10)
+        small = np.vstack((large[:800], grid(200, 1, 1, (5., 0., 0.))))
+        for small_category, large_category in (("chair", "office chair"),
+                                               ("bar stool", "stool")):
+            with self.subTest(small=small_category, large=large_category):
+                rows = {"large":candidate("large",large_category,large),
+                        "small":candidate("small",small_category,small)}
+                pairs = nested_core_pairs(rows, labels(rows))
+                self.assertIn("small", nested_core_merges(rows, accepted(rows), pairs, set(rows), set())[1])
+                # Equal-size overlapping objects are not newly admitted at 80%.
+                rows["large"] = candidate("large",large_category,large[:1400])
+                self.assertFalse(nested_core_pairs(rows, labels(rows)))
+
+    def test_same_label_nested_fragment_stays_at_95(self):
+        large = grid(60, 20, 10)
+        for shared in (900, 950):
+            rows = {"large":candidate("large","chair",large),
+                    "small":candidate("small","chair",np.vstack((large[:shared],grid(1000-shared,1,1,(5.,0.,0.)))))}
+            pairs = nested_core_pairs(rows, labels(rows))
+            self.assertEqual(bool(pairs), shared == 950)
 
     def test_distinct_independent_surface_multiple_parents_and_unsafe_carrier(self):
         large = grid(60, 20, 10)
@@ -324,3 +346,4 @@ class LandmarkGeometryTests(unittest.TestCase):
             self.assertEqual(final["large"]["category"],"sofa")
             self.assertEqual(final["decor"]["category"],"plant")
             self.assertEqual(measured_cells(final["large"]),measured_cells(rows["large"]))
+
