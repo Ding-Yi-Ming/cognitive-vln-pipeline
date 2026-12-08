@@ -25,7 +25,6 @@ from .retrieval import decision_input
 from . import map_only_policy, map_only_retrieval
 from .candidate_ranker import select_candidates
 from .candidate_supplement import propose, ACTION_LABELS, PROTOCOL as SUPPLEMENT_PROTOCOL
-from .wide_candidates import append_wide_options
 from .live_semantics import LiveSemantic
 from .annotation import approach_clear
 from .task_query import region_matches, matches_target, target_approaches
@@ -178,7 +177,7 @@ def route_step_candidates(path,p,forward,best,projection):
 
 
 class Planner:
-    def __init__(self,data,floors,cfg,*,policy="extended",candidate_ranker=None,candidate_supplement=None,wide_action_labels=None):
+    def __init__(self,data,floors,cfg,*,policy="extended",candidate_ranker=None,candidate_supplement=None):
         if policy not in {"map_only","extended"}:
             raise ValueError("unknown navigation policy")
         if (candidate_ranker is not None or candidate_supplement is not None) and policy != "map_only":
@@ -188,10 +187,6 @@ class Planner:
         self.candidate_ranker=candidate_ranker
         self.candidate_supplement=candidate_supplement
         self.candidate_ranking=None
-        self.wide_action_labels=wide_action_labels
-        self.wide_candidate_audit=None
-        if wide_action_labels is not None and (policy!="map_only" or candidate_ranker is not None):
-            raise ValueError("wide candidates require native map_only selection")
         self.policy=policy
         self.floors,self.cfg=list(floors),cfg["evidence"]
         geometry = data["geometry"]
@@ -770,8 +765,6 @@ class Planner:
             return option
 
         self.candidate_ranking=None
-        self.wide_candidate_audit=None
-        expanded=None
         if self.candidate_ranker is not None:
             # Rank before any semantic grouping, heading cap or top-K truncation.
             pool={row["node"]:row for row in [*proposals.values(), *short]}
@@ -855,13 +848,6 @@ class Planner:
                 added["id"]=ACTION_LABELS[len(options)]
                 options.append(added)
                 break
-        if getattr(self,"wide_action_labels",None) is not None:
-            if expanded is None:
-                expanded,_=self.mapped_routes(p,forward,local,current,goals,objective_nodes,level,
-                                               expand=True,**route_kwargs)
-            options,self.wide_candidate_audit=append_wide_options(
-                options,expanded,goals,self.high,self.cfg["all_high_local_radius_m"],
-                self.wide_action_labels,lambda row: materialize(row,mapped=expanded))
         return current, options, level
 
     def block(self,selected,point):
@@ -963,9 +949,9 @@ def rank(worker, payload, options, image=None):
     return selected, {"mode": "qwen_logits", "input": request, "rule": "raw_logit_argmax", **out}
 
 
-def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,search=None,policy="extended",candidate_ranker=None,candidate_supplement=None,wide_action_labels=None):
+def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,search=None,policy="extended",candidate_ranker=None,candidate_supplement=None):
     started=perf_counter()
-    planner=Planner(data,floors,cfg,policy=policy,candidate_ranker=candidate_ranker,candidate_supplement=candidate_supplement,wide_action_labels=wide_action_labels)
+    planner=Planner(data,floors,cfg,policy=policy,candidate_ranker=candidate_ranker,candidate_supplement=candidate_supplement)
     extended=policy=="extended"
     if extended and search is None:
         raise ValueError("extended navigation requires an embedding search")
@@ -1024,15 +1010,13 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
         try:
             if not image and not extended:
                 raise ValueError("missing current RGB; refusing a silent text-only decision") from image_error
-            selected,scoring=(rank(worker,payload,options,image) if extended else map_only_policy.rank(worker,payload,options,image,
-                                    **({"wide":True} if wide_action_labels is not None else {})))
+            selected,scoring=(rank(worker,payload,options,image) if extended else map_only_policy.rank(worker,payload,options,image))
         except (RuntimeError,TimeoutError,OSError,ValueError) as error:
             terminal="model_error"
             logs.append({"index":index,"position":pose["position"],"decision_input":payload,"candidates":options,
                          "masked_ids":[],"selected_id":None,"result":terminal,
                          "rgb_frame_at_decision":current_image,"visual_input":image,"scoring":{"mode":"error","error":type(error).__name__},
                          **({"target_retrieval":planner.target_retrieval} if not extended else {}),
-                         **({"wide_candidates":planner.wide_candidate_audit} if wide_action_labels is not None else {}),
                          **({"candidate_ranking":planner.candidate_ranking} if candidate_ranker is not None or candidate_supplement is not None else {})})
             break
         chosen=next(r for r in options if r["id"]==selected)
@@ -1044,8 +1028,6 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
             log["target_retrieval"]=planner.target_retrieval
         if candidate_ranker is not None or candidate_supplement is not None:
             log["candidate_ranking"]=planner.candidate_ranking
-        if wide_action_labels is not None:
-            log["wide_candidates"]=planner.wide_candidate_audit
         logs.append(log)
         if chosen["kind"]=="stop":
             terminal,stopped="stop",True

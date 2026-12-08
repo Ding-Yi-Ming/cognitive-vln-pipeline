@@ -224,7 +224,7 @@ def query_anchors(self, instruction, *, goals=None, distances=None, current=None
     return regions,nodes
 
 
-def rank(worker, payload, options, image, *, wide=False):
+def rank(worker, payload, options, image):
     if not image:
         raise ValueError("current RGB is required")
     ids = [row["id"] for row in options]
@@ -239,11 +239,6 @@ def rank(worker, payload, options, image, *, wide=False):
     }
     request["image"]=image
     # A single Qwen call decides every action, including STOP and REPLAN.
-    if wide and any(label not in tuple("ABCDEFGHIJKLMNOP") for label in ids):
-        # Experimental full-list mode only. Every code is one tokenizer token.
-        request["wide_action_ids"] = True
-        request["system"] = request["system"].replace("one action letter", "one exact action identifier")
-        request["prompt"] = request["prompt"].removesuffix("Best letter:") + "Best identifier:"
     out=worker.call(request)
     logits=out["scores"]
     if set(logits)!=set(ids) or not all(map(isfinite,logits.values())):

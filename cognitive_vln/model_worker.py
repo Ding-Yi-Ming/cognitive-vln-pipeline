@@ -44,27 +44,13 @@ class Qwen:
     def rank(self, request):
         torch = self.torch
         tokenizer = self.processor.tokenizer
-        if "action_label_count" in request:
-            from .v3.wide_candidates import action_labels
-            return {"action_labels": action_labels(tokenizer, request["action_label_count"])}
         identifiers = request["ids"]
-        wide = request.get("wide_action_ids") is True
-        if not wide:
-            # Keep the original A-P validation and scoring exactly.
-            if not identifiers or len(set(identifiers)) != len(identifiers) or any(
-                    len(label) != 1 or label not in "ABCDEFGHIJKLMNOP" for label in identifiers):
-                raise ValueError("expected unique candidate letters from A to P")
-        elif not identifiers or len(set(identifiers)) != len(identifiers) or any(
-                not isinstance(label,str) or not label or len(label)>3 or
-                any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" for c in label) for label in identifiers):
-            raise ValueError("expected distinct uppercase wide action identifiers")
+        if not identifiers or len(set(identifiers)) != len(identifiers) or any(
+                len(label) != 1 or label not in "ABCDEFGHIJKLMNOP" for label in identifiers):
+            raise ValueError("expected unique candidate letters from A to P")
         tokens = [tokenizer.encode(label, add_special_tokens=False) for label in identifiers]
         if any(len(token) != 1 for token in tokens):
             raise ValueError("candidate letter is not a single token")
-        if wide and (len({token[0] for token in tokens}) != len(tokens) or any(
-                tokenizer.decode(token,skip_special_tokens=False)!=label or
-                token[0] in tokenizer.all_special_ids for label,token in zip(identifiers,tokens))):
-            raise ValueError("wide action IDs must be distinct non-special tokens")
         torch.cuda.reset_peak_memory_stats()
         start = perf_counter()
         image = request.get("image")
