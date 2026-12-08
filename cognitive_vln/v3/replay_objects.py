@@ -418,9 +418,6 @@ def main(argv=None):
                         request = detector_request(image, detector.meta["weights"], view_classes, imgsz=images.imgsz, **extra)
                         t = perf_counter()
                         old_calls = sampling["model_calls"]
-                        if optical is not None:
-                            sensor_depth=depth if depth is not None else (lambda path=relpath(capture,record["depth"]): load_depth(path))
-                            optical.submit(ref,relpath(capture,record["rgb"]),sensor_depth,record["camera"])
                         raw = cached_sam_detection(detector,request,cache,sampling)
                         timings["detector_wall_seconds"] += perf_counter()-t
                         if sampling["model_calls"] > old_calls:
@@ -439,6 +436,11 @@ def main(argv=None):
                                 "discovery_status":"disabled"})
                         ref = f"{fid}:{view}"
                         image_paths[ref] = image
+                        # SAM provides the view-level trigger, before geometry filtering.
+                        if optical is not None:
+                            sensor_depth=depth if depth is not None else (lambda path=relpath(capture,record["depth"]): load_depth(path))
+                            optical.submit(ref,relpath(capture,record["rgb"]),sensor_depth,record["camera"],
+                                           sam_response=active)
                         # CPU admission of the previous view runs during this SAM call.
                         pipeline.drain()
                         if depth is None:

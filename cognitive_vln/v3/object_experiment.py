@@ -302,7 +302,7 @@ def reuse_recorded_inference(origin, identity, conf):
     return data
 
 
-def run_inference(output,capture,identity,frames,cc,conf, reuse=None, *, discovery_only=False, resident=None, on_view=None, before_view=None):
+def run_inference(output,capture,identity,frames,cc,conf, reuse=None, *, discovery_only=False, resident=None, on_view=None):
     shared=output/"shared"
     shared.mkdir(exist_ok=True)
     final=shared/"inference.json"
@@ -350,8 +350,6 @@ def run_inference(output,capture,identity,frames,cc,conf, reuse=None, *, discove
             meta=detector.meta
             for idx,ref in enumerate(identity["refs"],1):
                 request=detector_request(paths[ref],meta["weights"],classes,imgsz=imgs.imgsz,hybrid_auto_policy="never")
-                if before_view is not None:
-                    before_view(ref)
                 raw=cached_sam_detection(detector,request,output/"sam-cache",stats)
                 active,removed=sam31_mapping_detections(raw,classes)
                 active=mark_fixed_proposals(active)
@@ -459,10 +457,11 @@ def run(args):
         print(f"Frozen subset: {len(identity['refs'])} acquired views",flush=True)
         optical = (stack.enter_context(OpticalBranch(cc["scene"],conf["mapping"],cc["sensors"],output/RESULT_DIR))
                    if optical_enabled(conf["mapping"]) and not discovery_only else None)
-        def submit_optical(ref):
+        def submit_optical(ref,active):
             rec=all_views[ref]
             optical.submit(ref,relpath(capture,rec["rgb"]),
-                lambda path=relpath(capture,rec["depth"]): load_depth(path),rec["camera"])
+                lambda path=relpath(capture,rec["depth"]): load_depth(path),rec["camera"],
+                sam_response=active)
         # A cached complete inference still follows the original geometry path.
         # Fresh (including per-view cache hits) inference streams exact admission
         # while the resident SAM worker handles the next image.
@@ -479,18 +478,19 @@ def run(args):
             return admit_view(admission_world,active,ref,depth,cam,image)
         with OrderedViewPipeline(commit_admission,enabled=conf["mapping"].get("sam31_pipeline",True)) as pipeline:
             def on_view(ref,active,image):
+                if optical:
+                    submit_optical(ref,active)
                 pipeline.drain()
                 pipeline.submit(ref,lambda:admit_experiment_view(ref,active,image))
             shared=run_inference(output,capture,identity,frames,cc,conf,reuse=args.reuse_inference,
                                  discovery_only=discovery_only,resident=resident,
-                                 on_view=None if discovery_only else on_view,
-                                 before_view=submit_optical if optical else None)
+                                 on_view=None if discovery_only else on_view)
             if optical:
-                # A reused/completed SAM cache has no fresh per-view callback.
-                # Still run the independent branch on every exact subset view.
+                # Cached/reused inference has no fresh per-view callback, but
+                # must apply the same trigger to its exact stored 2D proposals.
                 for ref in identity["refs"]:
-                    if ref not in optical.refs:
-                        submit_optical(ref)
+                    if ref not in optical.considered_refs:
+                        submit_optical(ref,shared["rows"][ref]["response"])
             pipeline.drain()
             pipeline_report=pipeline.report()
         if discovery_only:

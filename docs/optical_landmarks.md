@@ -46,8 +46,20 @@ All three existing entry points accept the opt-in config:
   (use existing `--refs` and optional `--reuse-inference` for compatible SAM rows).
 
 The regular SAM producer and an optical single-pending-view worker overlap
-when running fresh detection. The material segmentation runs on the full
-acquired RGB frame, because it is **not an object category detector**.
+when running fresh detection. Immediately after SAM finishes each view,
+its valid 2D proposals (including same-mask category alternatives and
+display-cap overflow) are checked with the existing core landmark policy.
+This precedes measured-depth admission and any Qwen/GPT review. A view with
+at least one core hypothesis is submitted to the optical worker; otherwise
+it is skipped. The material segmentation runs on the **whole** qualifying
+RGB frame rather than just the SAM masks, so a missed glass table can still
+be recovered when another core item (e.g. a chair) triggers the frame.
+SAM continues to the next view while the optical worker runs, with bounded
+backpressure if the optical worker is slower. Cached SAM replay uses the
+same gate on its retained proposals. Optical processing requires hybrid SAM
+with category hints; class-agnostic automatic-only mode is not supported.
+A view where SAM misses every core item will not trigger optical recovery;
+this is the efficiency/recall tradeoff of the new policy.
 Connected components in the learned binary material mask provide observations.
 Depth restoration runs only on views containing nonempty mask proposals;
 D3RoMa sees the whole RGB-D frame for context, but only predicted pixels within
@@ -77,17 +89,18 @@ rows when depth restoration or ordinary depth is wrong.
 
 `optical_branch/` contains:
 - `models.json`, model stderr logs and per-model config;
-- `views.jsonl` with per-view risk/restore/admission counts and timings;
+- `triggers.jsonl` with every evaluated SAM view, core hints and submit/skip decision;
+- `views.jsonl` with submitted-view risk/restore/admission counts and timings;
 - `risk_views/*.npz` with exact component labels and predicted depth only within
   risk pixels, on the recorded depth grid;
 - `spatial-merge-audit.json`, `frozen_instances.json`, independent visual sheets,
   `instance_labels/` with Qwen/GPT verdicts;
-- `summary.json` with geometry, review status, core-only additions, covered
+- `summary.json` with evaluated/triggered/skipped counts, geometry, review status, core-only additions, covered
   optical candidates, filtering and unresolved counts.
 
 The normal frozen manifest references the separate optical frozen artifact.
-Enabling optical frozen replay from an old SAM-only freeze fails explicitly;
-use original views/SAM cache to produce the new geometry. For comparison, an
+Enabling optical frozen replay from an old SAM-only or pre-trigger optical
+freeze fails explicitly; use original views/SAM cache to produce the new geometry. For comparison, an
 optical-off config intentionally ignores the optional side artifact. In the
 subset experiment the artifacts are under `quality/optical_branch/`.
 

@@ -365,8 +365,6 @@ def build(args,cfg):
                         request=detector_request(image,detector.meta["weights"],view_classes,imgsz=images.imgsz,**extra)
                         if independent:
                             label_images[ref]=request["image"]
-                        if optical is not None:
-                            optical.submit(ref,relpath(capture,record["rgb"]),depth,camera)
                         response=cached_sam_detection(detector,request,cache,sampling)
                         active, excluded=sam31_mapping_detections(response,view_classes)
                         if landmark_enabled(cfg):
@@ -389,6 +387,10 @@ def build(args,cfg):
                         pipeline.drain()
                         admission_error(ctx,error)
                         continue
+                    # Gate on 2D proposals, before raw-depth/3D admission; a
+                    # failed optical job is not a SAM detector error.
+                    if optical is not None:
+                        optical.submit(ref,relpath(capture,record["rgb"]),depth,camera,sam_response=active)
                     pipeline.drain()
                     ctx.update(reason=reason,raw_proposals=response.get("raw_proposal_count"),
                                excluded=len(excluded))

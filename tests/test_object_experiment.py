@@ -1,3 +1,4 @@
+import copy
 import json
 import tempfile
 import unittest
@@ -391,7 +392,55 @@ class ExperimentTests(unittest.TestCase):
                 self.assertTrue((dest/exp.RESULT_DIR/"group-review/audit.json").is_file())
                 self.assertEqual(read_json(dest/"quality/admission-policy.json")["depth_quality"],"local_surface_quality_v1")
 
+            # Both fresh SAM and a complete inference cache must trigger on
+            # exactly the same class hypotheses. Do not rerun optical on views
+            # that were deliberately skipped in the fresh callback.
+            from cognitive_vln.pipeline.optical_branch import OpticalBranch
+            optical_calls=[]
+            class NoRiskWorker:
+                def __init__(self,python,role,*a,**kw):
+                    self.role=role
+                    self.meta={"test":role}
+                def __enter__(self):return self
+                def __exit__(self,*a):pass
+                def call(self,request):
+                    if self.role!="optical-segmentation":
+                        raise AssertionError("no-risk segment must not restore depth")
+                    optical_calls.append(Path(request["image"]).name)
+                    return {"regions":[],"foreground_pixels":0,"seconds":0.0}
+            def optical_factory(*a,**kw):
+                return OpticalBranch(*a,**kw,worker_factory=NoRiskWorker)
+            def segment_mixed_hints(detector,request,cache,stats):
+                if Path(request["image"]).name=="f1.jpg":
+                    stats["model_calls"]+=1
+                    return {"class_agnostic":True,"detections":[],"raw_proposal_count":0}
+                return segment(detector,request,cache,stats)
+            opt_conf=copy.deepcopy(conf)
+            opt_conf["mapping"]["optical_branch"]["enabled"]=True
+            opt_path=root/"optical.json";write_json(opt_path,opt_conf)
+            opt_fresh=root/"optical-fresh"
+            opt_replay=root/"optical-replay"
+            opt_args=[*args,"--config",str(opt_path),"--output",str(opt_fresh)]
+            with patch("cognitive_vln.worker.ModelWorker",Qwen),patch.object(exp,"open_detector",open_mock),\
+                 patch.object(exp,"cached_sam_detection",segment_mixed_hints),patch.object(exp,"annotate",annotate),\
+                 patch.object(exp,"OpticalBranch",optical_factory):
+                exp.main(opt_args)
+                self.assertEqual(sorted(optical_calls),["f0.jpg","f2.jpg"])
+                optical_calls.clear()
+                exp.main([*opt_args,"--output",str(opt_replay),"--reuse-inference",str(opt_fresh)])
+                self.assertEqual(sorted(optical_calls),["f0.jpg","f2.jpg"])
+            for dest in (opt_fresh,opt_replay):
+                opt=read_json(dest/"summary.json")["optical_branch"]
+                self.assertEqual(opt["sam_views_considered"],3)
+                self.assertEqual(opt["selected_views"],2)
+                self.assertEqual(opt["skipped_no_core_views"],1)
+                self.assertEqual(opt["risk_views"],0)
+            fresh=(opt_fresh/"quality/optical_branch/triggers.jsonl").read_text()
+            replay=(opt_replay/"quality/optical_branch/triggers.jsonl").read_text()
+            self.assertEqual(fresh,replay)
+
 
 
 if __name__=="__main__":
     unittest.main()
+

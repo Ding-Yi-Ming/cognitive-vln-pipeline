@@ -11,7 +11,8 @@ import numpy as np
 from ..io import append_jsonl, read_json, write_json
 from ..worker import ModelWorker
 
-PROTOCOL = "independent_optical_landmarks_v1"
+PROTOCOL = "independent_optical_landmarks_v2"
+TRIGGER_POLICY = "sam_core_2d_proposal_before_depth_admission_v1"
 GEOMETRY_SOURCE = "optical_model_restored_depth"
 
 
@@ -33,6 +34,28 @@ def validate_config(mapping, config, independent, *, no_detector=False):
         raise ValueError("optical_branch requires independent instance labeling and the SAM mapping pass")
     if config.get("instance_labeling", {}).get("strategy") != "landmark":
         raise ValueError("optical_branch requires the landmark Qwen/GPT review strategy")
+    from ..sam31_detector import segmentation_mode
+    if segmentation_mode(mapping) != "hybrid":
+        raise ValueError("SAM-triggered optical_branch requires hybrid SAM with semantic text proposals")
+
+
+def sam_core_hints(response):
+    """Core hypotheses from valid 2D SAM proposals, not confirmed semantics.
+
+    The mapping response already includes display-cap overflow. Hybrid SAM
+    carries category hints on class-agnostic masks, and preserves alternatives
+    from same-mask suppression. Do not wait for measured-depth admission:
+    a glass/mirror mask may have invalid depth, exactly why this branch exists.
+    """
+    from ..v2.landmark_tiers import is_core_review_category
+
+    hints = set()
+    for row in response.get("detections", []):
+        labels = [row.get("category"), row.get("raw_category"), row.get("proposal_hint")]
+        for key in ("proposal_alternatives", "alternative_categories"):
+            labels.extend(a.get("category") for a in row.get(key, []) if isinstance(a, dict))
+        hints.update(label for label in labels if isinstance(label, str) and is_core_review_category(label))
+    return sorted(hints)
 
 
 class OpticalBranch:
@@ -51,6 +74,8 @@ class OpticalBranch:
         self.root.mkdir(parents=True,exist_ok=True)
         self.log = self.root/"views.jsonl"
         self.log.write_text("",encoding="utf-8")
+        self.trigger_log = self.root/"triggers.jsonl"
+        self.trigger_log.write_text("",encoding="utf-8")
         self.cfg = mapping["optical_branch"]
         self.factory = worker_factory
         self.stack = ExitStack()
@@ -58,6 +83,7 @@ class OpticalBranch:
         self.images = {}
         self.records = []
         self.refs = set()
+        self.considered_refs = set()
         self.started = perf_counter()
         self.models = {}
         self.finished = False
@@ -86,16 +112,28 @@ class OpticalBranch:
     def __exit__(self,*exc):
         self.stack.__exit__(*exc)
 
-    def submit(self, ref, image, depth, camera):
+    def submit(self, ref, image, depth, camera, *, sam_response):
+        """One decision per SAM view; enqueue the whole RGB-D view if eligible."""
         if self.finished:
             raise RuntimeError("optical geometry already frozen")
+        if ref in self.considered_refs:
+            raise OpticalBranchFailure(f"repeated optical trigger decision {ref}")
+        self.considered_refs.add(ref)
+        hints = sam_core_hints(sam_response)
+        if not hints:
+            append_jsonl(self.trigger_log,{"view":ref,"status":"skipped_no_core",
+                                          "core_hints":[],"policy":TRIGGER_POLICY})
+            return False
+        # Bounded backpressure: a slow optical worker may lag SAM by one view.
+        # Skipped views never wait for the optical worker.
         self.drain()
-        if ref in self.refs:
-            raise OpticalBranchFailure(f"repeated optical observation {ref}")
         self.refs.add(ref)
         image = str(Path(image).resolve())
         self.images[ref] = image
         self.pending = (ref,self.executor.submit(self._view,ref,image,depth,camera))
+        append_jsonl(self.trigger_log,{"view":ref,"status":"submitted",
+                                      "core_hints":hints,"policy":TRIGGER_POLICY})
+        return True
 
     def drain(self):
         if self.pending is None:
@@ -175,7 +213,10 @@ class OpticalBranch:
             row["geometry_source"] = GEOMETRY_SOURCE
         write_json(self.root/"spatial-merge-audit.json",audit)
         report = {"protocol":PROTOCOL,"enabled":True,"status":"geometry_frozen",
-            "models":self.models,"selected_views":len(self.refs),
+            "models":self.models,"trigger_policy":TRIGGER_POLICY,
+            "sam_views_considered":len(self.considered_refs),
+            "selected_views":len(self.refs),
+            "skipped_no_core_views":len(self.considered_refs-self.refs),
             "risk_views":sum(r["depth_calls"] for r in self.records),
             "components":sum(r["regions"] for r in self.records),
             "admitted":sum(r["accepted"] for r in self.records),
@@ -186,7 +227,8 @@ class OpticalBranch:
         path = freeze_instances(self.world.entities,self.images.__getitem__,
             self.root,config,identity=identity,metadata={"optical_branch":PROTOCOL,
             "geometry_source":GEOMETRY_SOURCE,"object_policy":self.world.object_policy,
-            "spatial_audit":audit,"refs":sorted(self.refs),"report":report})
+            "spatial_audit":audit,"refs":sorted(self.refs),"trigger_policy":TRIGGER_POLICY,
+            "sam_refs_considered":sorted(self.considered_refs),"report":report})
         return {"protocol":PROTOCOL,"path":"optical_branch/"+path.name}
 
 
@@ -197,7 +239,7 @@ def frozen_optical_path(normal_path, manifest, requested):
     if not requested:
         return None
     if entry != {"protocol":PROTOCOL,"path":"optical_branch/frozen_instances.json"}:
-        raise ValueError("invalid optical frozen artifact provenance")
+        raise ValueError("optical frozen artifact predates or differs from the SAM-core trigger policy; rerun geometry")
     return Path(normal_path).resolve().parent/entry["path"]
 
 
@@ -246,7 +288,7 @@ def review_and_publish(normal, path, output, config, identity, **worker):
     frozen = load_frozen(path,identity=identity)
     meta = frozen["metadata"]
     if (meta.get("optical_branch")!=PROTOCOL or meta.get("geometry_source")!=GEOMETRY_SOURCE
-            or meta.get("object_policy")!=normal.object_policy):
+            or meta.get("trigger_policy")!=TRIGGER_POLICY or meta.get("object_policy")!=normal.object_policy):
         raise ValueError("invalid or incompatible frozen optical geometry")
     output = Path(output)/"optical_branch"
     output.mkdir(parents=True,exist_ok=True)

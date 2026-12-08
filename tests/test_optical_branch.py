@@ -1,5 +1,6 @@
 """CPU tests exercise real RGB-D projection/fusion with deterministic model stubs."""
 import copy
+import json
 import tempfile
 import threading
 import unittest
@@ -10,7 +11,7 @@ import numpy as np
 from PIL import Image
 
 from cognitive_vln.pipeline.optical_branch import (OpticalBranch, OpticalBranchFailure,
-    GEOMETRY_SOURCE, PROTOCOL, frozen_optical_path, publish_candidates, validate_config)
+    GEOMETRY_SOURCE, PROTOCOL, TRIGGER_POLICY, frozen_optical_path, publish_candidates, sam_core_hints, validate_config)
 from cognitive_vln.pipeline.mask_graph_fusion import consolidate_mask_graph
 from cognitive_vln.pipeline.world import World
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface, voxel_centers
@@ -66,14 +67,19 @@ class OpticalBranchTests(unittest.TestCase):
             Image.new("RGB",(32,32)).save(image);Image.new("RGB",(32,32)).save(empty)
             original=np.full((32,32),4,dtype=np.float32)
             ordinary=World("scene",mapping,sensors)
+            core_response={"detections":[{"category":UNLABELED,"proposal_hint":"table"}]}
             with OpticalBranch("scene",mapping,sensors,root,worker_factory=factory) as branch:
-                branch.submit("f1:front",image,original,camera())
+                self.assertFalse(branch.submit("f0:front",image,
+                    lambda: self.fail("skipped view must not load depth"),camera(),
+                    sam_response={"detections":[{"category":UNLABELED,"proposal_hint":"bottle"}]}))
+                self.assertEqual(calls,[])
+                self.assertTrue(branch.submit("f1:front",image,original,camera(),sam_response=core_response))
                 self.assertTrue(signal.wait(2),"optical inference did not start independently")
                 ordinary.detect({"detections":[{"category":UNLABELED,"confidence":.9,
                     "polygon":[[.1,.1],[.9,.1],[.9,.9],[.1,.9]]}]},
                     "f1:front",original,camera(),None,rgb_size=(32,32))
-                branch.submit("f2:front",image,original,camera())
-                branch.submit("f3:front",empty,original,camera())
+                branch.submit("f2:front",image,original,camera(),sam_response=core_response)
+                branch.submit("f3:front",empty,original,camera(),sam_response=core_response)
                 branch.drain()
                 self.assertEqual(calls,["optical-segmentation","optical-depth",
                     "optical-segmentation","optical-depth","optical-segmentation"])
@@ -95,11 +101,58 @@ class OpticalBranchTests(unittest.TestCase):
                 frozen=load_frozen(root/manifest["path"],identity={"scene":"scene","identity":"test"})
                 self.assertEqual(len(frozen["instances"]),1)
                 self.assertEqual(frozen["metadata"]["geometry_source"],GEOMETRY_SOURCE)
+                report=frozen["metadata"]["report"]
+                self.assertEqual(report["trigger_policy"],TRIGGER_POLICY)
+                self.assertEqual(report["sam_views_considered"],4)
+                self.assertEqual(report["selected_views"],3)
+                self.assertEqual(report["skipped_no_core_views"],1)
+                decisions=[json.loads(line) for line in (root/"optical_branch/triggers.jsonl").read_text().splitlines()]
+                self.assertEqual([r["status"] for r in decisions],["skipped_no_core","submitted","submitted","submitted"])
+                self.assertEqual(decisions[1]["core_hints"],["table"])
                 self.assertEqual(len(branch.world.entities),1)
                 self.assertEqual(ordinary.entities,normal_copy)
                 self.assertTrue(next(iter(branch.world.entities)).startswith("optical_s"))
                 a=np.load(root/"optical_branch/risk_views/000000.npz")
                 self.assertTrue(np.all(a["depth"][a["labels"]==0]==0))
+
+    def test_sam_core_hints_cover_hybrid_alternatives_and_display_cap(self):
+        from cognitive_vln.v2.object_vocabulary import sam31_mapping_detections
+        # The glass/mirror mask could be depth-invalid; the optical gate only
+        # sees 2D SAM hypotheses, including suppressed prompt alternatives.
+        response={"class_agnostic":True,"detections":[
+            {"category":UNLABELED,"proposal_hint":"bottle"},
+            {"category":UNLABELED,"proposal_hint":"vase",
+             "proposal_alternatives":[{"category":"mirror","confidence":.6}]},
+            {"category":UNLABELED,"proposal_source":"automatic"}],
+            "max_detections_excluded":[{"category":UNLABELED,"proposal_hint":"chair"}]}
+        active,_=sam31_mapping_detections(response,[])
+        self.assertEqual(sam_core_hints(active),["chair","mirror","vase"])
+        self.assertEqual(sam_core_hints({"detections":[{"category":"bottle"},{"category":UNLABELED}]}),[])
+        self.assertEqual(sam_core_hints({"detections":[{"category":"wall lamp"}]}),["wall lamp"])
+
+    def test_no_core_views_freeze_without_optical_inference(self):
+        mapping={"cell_m":.20,"floor_bin_m":.7,"optical_branch":{"enabled":True,
+            "segmentation":{"python":"fake","repo":"fake","weights":"fake"},
+            "depth":{"python":"fake","repo":"fake","weights":"fake"}}}
+        sensors={"radius_m":.1,"depth_max_m":10.}
+        calls=[];signal=threading.Event()
+        factory=lambda python,role,*args,**kwargs: Worker(role,calls,signal)
+        with tempfile.TemporaryDirectory() as dest:
+            with OpticalBranch("scene",mapping,sensors,dest,worker_factory=factory) as branch:
+                self.assertFalse(branch.submit("v",Path(dest)/"missing.png",
+                    lambda: self.fail("must not load skipped depth"),camera(),sam_response={"detections":[]}))
+                with self.assertRaises(OpticalBranchFailure):
+                    branch.submit("v",Path(dest)/"missing.png",None,camera(),sam_response={"detections":[]})
+                path=branch.freeze({"mapping":{"semantic_evidence_workers":1}},{"scene":"test"})
+                frozen=json.loads((Path(dest)/path["path"]).read_text())
+                self.assertEqual(frozen["instances"],{})
+                self.assertEqual(frozen["metadata"]["report"]["skipped_no_core_views"],1)
+                self.assertEqual(calls,[])
+
+    def test_automatic_only_mode_rejected(self):
+        mapping={"sam31_mode":"automatic","optical_branch":{"enabled":True}}
+        with self.assertRaisesRegex(ValueError,"hybrid SAM"):
+            validate_config(mapping,{"instance_labeling":{"strategy":"landmark"}},True)
 
     def test_publish_only_gpt_verified_core_and_never_change_normal(self):
         normal={"s00001":{"category":"mirror","position":[0,0,0]}}
@@ -123,6 +176,9 @@ class OpticalBranchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             frozen_optical_path("frozen_instances.json",{"metadata":{}},True)
         manifest={"metadata":{"optical_branch":{"protocol":PROTOCOL,"path":"optical_branch/frozen_instances.json"}}}
+        old={"metadata":{"optical_branch":{"protocol":"independent_optical_landmarks_v1","path":"optical_branch/frozen_instances.json"}}}
+        with self.assertRaisesRegex(ValueError,"predates"):
+            frozen_optical_path("frozen_instances.json",old,True)
         self.assertIsNone(frozen_optical_path("frozen_instances.json",manifest,False))
         self.assertEqual(frozen_optical_path("frozen_instances.json",manifest,True).name,"frozen_instances.json")
 
