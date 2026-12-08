@@ -251,7 +251,11 @@ class BoxerMappingTests(unittest.TestCase):
         with patch.object(bm.subprocess,"Popen",return_value=process) as launch, \
              patch.object(bm,"collect_sam",side_effect=collect):
             bm.detection_and_boxes(self.data,self.root,{"mapping":{}},self.root,dense=False,cache=self.root/"cache")
-        self.assertIn("--stream-plan",launch.call_args.args[0])
+        command = launch.call_args.args[0]
+        self.assertIn("--stream-plan",command)
+        for flag, expected in (("--thresh3d","0.25"),("--fusion-conf","0.4"),
+                               ("--fusion-iou","0.3"),("--min-detections","1")):
+            self.assertEqual(command[command.index(flag)+1],expected)
         self.assertEqual([json.loads(c.args[0])["ref"] for c in process.stdin.write.call_args_list],sorted(paths))
         process.wait.assert_called_once_with()
         process.terminate.assert_not_called()

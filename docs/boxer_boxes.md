@@ -63,7 +63,8 @@ map. The map stores the oriented corners, quaternion, center, extents,
 SAM label and exact source-query IDs; no surface/mesh is fabricated.
 Production defaults now favor recall: 3D confidence .25, combined
 confidence .40, fusion IoU .30, minimum 1 detection. The standalone official
-diagnostic retains the upstream .50 / .55 / .30 / 4 defaults.
+diagnostic reads the same mapping configuration; explicit CLI flags can
+reproduce the upstream .50 / .55 / .30 / 4 baseline.
 A single detection is a candidate, not a confirmed object.
 
 After official fusion, the offline Qwen3.5-9B worker independently reviews
@@ -113,10 +114,14 @@ subset and cannot measure detection recall.
 
 Remove the explicitly limited `--max-views 100` for the whole acquired
 sequence. The native capture manifest and mapping split must match the map.
-Use a separate output directory. Default thresholds match the upstream
-headless pipeline/fusion: 3D confidence .5, combined confidence .55, IoU .3,
-minimum 4 detections. Both confidence values and all input provenance are
-written out. Model size is taken from its checkpoint (960). We use the
+Use a separate output directory. The standalone reader now uses the same
+defaults as production (`configs/main.json`): 3D confidence .25, combined
+confidence .40, IoU .30, minimum 1 detection. It prints the effective
+settings before inference and records them in `summary.json`.
+Use `--config /path/config.json` to select a custom configuration, or
+`--thresh3d .5 --fusion-conf .55 --fusion-iou .3 --min-detections 4`
+for an explicit historical upstream baseline. Both confidence values and all
+input provenance are written out. Model size is taken from its checkpoint (960). We use the
 official loader's transient per-image depth samples as network input; they
 are not a persistent point cloud or map. World coordinates are converted
 from Habitat y-up to Boxer's z-up and back.

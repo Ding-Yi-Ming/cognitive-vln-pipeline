@@ -26,6 +26,29 @@ UPSTREAM = "https://github.com/facebookresearch/boxer.git"
 REVISION = "3fd6a70594a923dbf72d6b7585a0c05ac34b7019"
 CHECKPOINT = "boxernet_hw960in2x6d768-c88128f8.ckpt"
 BACKBONE = "dinov3_vits16plus_pretrain_lvd1689m-4057cbaa.pth"
+
+# All entry points resolve the same defaults from the production configuration.
+# Historical upstream thresholds remain available via explicit CLI overrides.
+DEFAULT_BOXER_CONFIG = Path(__file__).resolve().parents[2] / "configs" / "main.json"
+BOXER_FILTER_KEYS = ("thresh3d", "fusion_conf", "fusion_iou", "min_detections", "overlay_views")
+
+
+def boxer_filter_settings(overrides=None, *, config_path=None):
+    """Shared effective geometry filtering settings, with explicit overrides."""
+    defaults = read_json(DEFAULT_BOXER_CONFIG)["mapping"]["boxer"]
+    if config_path is not None and Path(config_path).resolve() != DEFAULT_BOXER_CONFIG:
+        defaults = {**defaults, **read_json(config_path)["mapping"]["boxer"]}
+    overrides = overrides or {}
+    settings = {key: overrides[key] if overrides.get(key) is not None else defaults[key]
+                for key in BOXER_FILTER_KEYS}
+    for key in ("thresh3d", "fusion_conf", "fusion_iou"):
+        if (type(settings[key]) not in (int, float) or not 0 <= settings[key] <= 1):
+            raise ValueError(f"invalid Boxer {key}: expected confidence/IoU in [0,1]")
+    for key, minimum in (("min_detections", 1), ("overlay_views", 0)):
+        if type(settings[key]) is not int or settings[key] < minimum:
+            raise ValueError(f"invalid Boxer {key}: expected integer >= {minimum}")
+    return settings
+
 # Habitat x-right, y-up, z-back -> Boxer right-handed z-up world.
 WORLD = np.array([[1., 0., 0.], [0., 0., -1.], [0., 1., 0.]])
 # OpenCV camera x-right, y-down, z-forward -> Habitat local camera.
@@ -555,7 +578,7 @@ def run(args):
                    "last_boxer_finish_monotonic_s":stream_timing[-1]["boxer_finish_monotonic_s"] if stream_timing else None,
                    "predicted_views_before_last_sam_ready":sum(r["boxer_finish_monotonic_s"]<last_ready for r in stream_timing),
                    "nonempty_views":len(stream_timing)}} if streaming else {}),
-              "input":source,"weights":weights,"device":args.device,
+              "input":source,"object_review_status":"not_run_geometry_only","weights":weights,"device":args.device,
               "fusion_device":"mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu",
               "views":len(jobs),"view_refs":[ref for ref,*_ in jobs],"queries":len(records),"passed_3d_threshold":sum(r["score3d"]>=args.thresh3d for r in records),"accepted_boxes":len(accepted_records),
               "fused_boxes":len(fused),"model_seconds":elapsed_model,"fusion_seconds":fusion_seconds,
@@ -581,20 +604,28 @@ def main(argv=None):
     parser.add_argument("--output",required=True)
     parser.add_argument("--device",choices=("cuda","cpu"),default="cuda")
     parser.add_argument("--max-views",type=int,help="Explicit smoke-test limit; omit for complete replay")
-    parser.add_argument("--overlay-views",type=int,default=20)
-    parser.add_argument("--thresh3d",type=float,default=.5)
-    parser.add_argument("--fusion-conf",type=float,default=.55)
-    parser.add_argument("--fusion-iou",type=float,default=.3)
-    parser.add_argument("--min-detections",type=int,default=4)
+    parser.add_argument("--config", default=str(DEFAULT_BOXER_CONFIG),
+                        help="Mapping configuration for Boxer thresholds; explicit flags override it")
+    parser.add_argument("--overlay-views",type=int)
+    parser.add_argument("--thresh3d",type=float)
+    parser.add_argument("--fusion-conf",type=float)
+    parser.add_argument("--fusion-iou",type=float)
+    parser.add_argument("--min-detections",type=int)
     args=parser.parse_args(argv)
     if (args.raw_detections or args.sam_inference or args.stream_plan) and args.evidence_manifest:
         parser.error("raw SAM input requires --capture")
     if args.stream_plan and args.max_views is not None:
         parser.error("limit the stream plan itself, not --max-views")
-    if (args.max_views is not None and args.max_views<1) or args.min_detections<1 or args.overlay_views<0:
-        parser.error("invalid view/detection counts")
-    if any(not 0<=v<=1 for v in (args.thresh3d,args.fusion_conf,args.fusion_iou)):
-        parser.error("thresholds must be in [0,1]")
+    if args.max_views is not None and args.max_views < 1:
+        parser.error("invalid view count")
+    try:
+        effective = boxer_filter_settings(vars(args), config_path=args.config)
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        parser.error(f"invalid Boxer settings: {error}")
+    for key,value in effective.items():
+        setattr(args,key,value)
+    print(f"Boxer effective filtering: {json.dumps(effective,sort_keys=True)}",flush=True)
+    print("Boxer geometry-only runner: visual review is a separate mapping stage.",flush=True)
     run(args)
 
 

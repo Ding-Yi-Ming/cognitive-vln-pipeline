@@ -22,7 +22,7 @@ from ..v2.landmark_tiers import core_risk_needs_visual_review
 from ..v2.object_vocabulary import (OBJECT_PROTOCOL, VOCABULARY_REVISION, detector_request,
     prompt_vocabulary, sam31_mapping_detections, known_object_category)
 from ..v2.semantic import previous_base_anchors, LANDMARK_HIERARCHY_PROTOCOL
-from .boxer_boxes import REVISION, get_view, proposal
+from .boxer_boxes import REVISION, get_view, proposal, boxer_filter_settings
 from .landmark_mapping import _prepare_detection_images, fixed_landmark_prompts
 from .semantic_keyframes import pose_signature
 from .map import Observations, make_entity, rebuild_semantics, summarize
@@ -130,9 +130,8 @@ def detection_and_boxes(data, capture, cfg, attempt, *, dense, cache, refs=None)
         "--stream-plan" if streaming else "--sam-inference",str(plan if streaming else manifest),
         "--boxer-root",str(opt.get("root","../boxer")),"--output",str(result),
         "--device",str(opt.get("device","cuda"))]
-    for key, default in (("thresh3d",.5),("fusion_conf",.55),("fusion_iou",.3),
-                         ("min_detections",4),("overlay_views",20)):
-        command.extend(["--"+key.replace("_","-"),str(opt.get(key,default))])
+    for key, value in boxer_filter_settings(opt).items():
+        command.extend(["--"+key.replace("_","-"),str(value)])
     env = os.environ.copy()
     env.setdefault("PYTHONHASHSEED", "0")
     if opt.get("cuda_visible_devices") is not None:

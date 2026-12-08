@@ -3,13 +3,15 @@ import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
 from cognitive_vln.habitat import camera_points
 from cognitive_vln.v3.boxer_boxes import (WORLD, box2d, camera_pose, intrinsics,
-    depth_image, map_proposals, inference_proposals, make_jobs, stream_jobs, read_stream_row)
+    depth_image, map_proposals, inference_proposals, make_jobs, stream_jobs, read_stream_row,
+    main, boxer_filter_settings)
 
 
 def camera():
@@ -32,6 +34,34 @@ def example():
 
 
 class BoxerAdapterTests(unittest.TestCase):
+    def test_standalone_uses_production_filter_defaults(self):
+        with patch("cognitive_vln.v3.boxer_boxes.run") as run:
+            main(["--map","map.json","--capture","capture","--sam-inference","historical.json",
+                  "--boxer-root","../boxer","--output","out"])
+        args = run.call_args.args[0]
+        self.assertEqual((args.thresh3d,args.fusion_conf,args.fusion_iou,args.min_detections),
+                         (.25,.40,.30,1))
+        self.assertEqual(boxer_filter_settings(), {k:getattr(args,k) for k in boxer_filter_settings()})
+
+    def test_standalone_accepts_explicit_historical_thresholds(self):
+        with patch("cognitive_vln.v3.boxer_boxes.run") as run:
+            main(["--map","map.json","--capture","capture","--boxer-root","../boxer","--output","out",
+                  "--thresh3d",".50","--fusion-conf",".55","--fusion-iou",".30","--min-detections","4"])
+        args = run.call_args.args[0]
+        self.assertEqual((args.thresh3d,args.fusion_conf,args.fusion_iou,args.min_detections),
+                         (.50,.55,.30,4))
+
+    def test_custom_config_and_overrides(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)/"config.json"
+            path.write_text(json.dumps({"mapping":{"boxer":{"thresh3d":.31,"min_detections":2}}}))
+            result = boxer_filter_settings({"min_detections":1},config_path=path)
+            self.assertEqual(result["thresh3d"],.31)
+            self.assertEqual(result["min_detections"],1)
+            self.assertEqual(result["fusion_conf"],.40)
+            with self.assertRaises(ValueError):
+                boxer_filter_settings({"min_detections":0},config_path=path)
+
     def test_optical_pose_matches_original_habitat_projection(self):
         cam=camera()
         r,t=camera_pose(cam)
