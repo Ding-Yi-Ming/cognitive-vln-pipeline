@@ -89,7 +89,7 @@ done
 
 ### SAM 3.1 + Boxer 三维物体建图（当前默认）
 
-保持已采集位姿的原生 RGB、SAM 3.1 权重及固定全词表文本分割，默认沿用语义关键帧采样。使用 SAM 掩膜外接二维框和原始标定 RGB-D、位姿调用 **官方 BoxerNet**，直接输出有方向的三维包围盒（OBB）。通过原版 `run_boxer.py --cache2d --fuse` 执行 BoxerNet、置信度筛选、三维 CSV 写入和官方 BoundingBox3DFuser 多视角融合。不使用 OWLv2、MaskClustering、物体表面体素重建、Qwen/GPT 物体审核；仿真物理通行图、危险检测、GPT 区域和结构门口复核、在线导航模型不变。单视角、标签冲突和未审核的高风险类别保留在候选层，不当作已确认地标。
+保持已采集位姿的原生 RGB、SAM 3.1 权重及固定全词表文本提示，默认沿用语义关键帧采样。SAM 3.1 原生检测直接输出二维框和类别置信度，实际关闭分割头，不生成二维掩膜；使用标定 RGB-D、二维框与位姿调用 **官方 BoxerNet**，输出有方向的三维包围盒（OBB），并通过原版 `run_boxer.py --cache2d --fuse` 做全局融合。建图候选默认采用偏召回的阈值（二维 .40、三维 .25、融合 .40、最少一次检测），避免单视角物体被提前删除。融合后 Qwen3.5-9B 审核所有候选；GPT 独立复核核心/高风险、单视角、类别冲突、低可信及 Qwen 否决候选，可配置全量复核。已测深度与视觉同时支持的物体才能成为确认地标；待复核和否决对象完整保留在审计层。原有掩膜路线可配置对照，危险检测、区域、结构门口复核和导航逻辑不变。
 
 `rebuild-map` 从原始 capture 离线重建；`replay-objects` 只替换已有冻结图的物体层，保留区域及连通几何，输出新地图。原始地图文件不覆盖。详见 [Boxer 配置与测试](docs/boxer_boxes.md)。
 
@@ -207,4 +207,4 @@ bash scripts/download_models.sh --boxer-only
   --output artifacts/sam31-boxer
 ```
 
-若需要提高观察覆盖，可加 `--sam31-all-views`（仍去除重复位姿）；如果有原始 SAM 缓存，使用 `--sam31-cache-dir PATH`。输出 `map.json` 与正式评测兼容，并单独记录原始检测、三维框、融合来源、参数和耗时。旧物体建图命令及配置不再是当前路线，需要对照时从 Git 取回。默认使用官方融合参数（至少 4 次检测支持）；需要检查漏检时可在 `mapping.boxer.min_detections` 设为 1 做对照，查看单视角候选。
+若需要提高观察覆盖，可加 `--sam31-all-views`（仍去除重复位姿）；如果有原始 SAM 缓存，使用 `--sam31-cache-dir PATH`。输出 `map.json` 与正式评测兼容，并单独记录原始检测、三维框、融合来源、参数和耗时。旧物体建图命令及配置不再是当前路线，需要对照时从 Git 取回。默认采用高召回参数及 Qwen/GPT 复核；使用 `--sam-proposals masks` 对照原有掩膜输入，使用 `--test-refs` 跑小集合（可选 `--skip-boxer-review` 仅测几何）。

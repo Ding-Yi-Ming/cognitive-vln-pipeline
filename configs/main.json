@@ -41,11 +41,21 @@
       "python": ".boxer/bin/python",
       "device": "cuda",
       "streaming": true,
-      "thresh3d": 0.5,
-      "fusion_conf": 0.55,
+      "sam_proposals": "boxes",
+      "thresh3d": 0.25,
+      "fusion_conf": 0.40,
       "fusion_iou": 0.3,
-      "min_detections": 4,
-      "overlay_views": 20
+      "min_detections": 1,
+      "overlay_views": 20,
+      "review": {
+        "enabled": true,
+        "qwen_model": "Qwen3.5-9B",
+        "model_python": ".model/bin/python",
+        "gpt_model": null,
+        "gpt_scope": "core_and_uncertain",
+        "batch_size": 4,
+        "views_per_instance": 5
+      }
     },
     "semantic_keyframes": {
       "probe_every": 12,

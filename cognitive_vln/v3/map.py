@@ -793,6 +793,9 @@ def summarize(data):
             **({"global_landmarks":sum(o.get("navigation_role")=="global_landmark" for o in objects.values()),
                 "local_objects":sum(o.get("navigation_role")=="local_object" for o in objects.values())}
                if data["source"].get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL else {}),
+            **({"boxer_review":data["source"]["boxer_review"],
+                "boxer_nonadmitted_instances":len(data["semantic"].get("boxer_nonadmitted_candidates",{}))}
+               if "boxer_review" in data["source"] else {}),
             "entities":len(objects),"localized_entities":sum(obj["position"] is not None for obj in objects.values()),
             "observed_viewpoints":sum(len(obj["views"]) for obj in objects.values()),
             "approach_positions":sum(len(near(obj)) for obj in objects.values()),

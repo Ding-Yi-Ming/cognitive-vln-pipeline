@@ -20,7 +20,7 @@ from ..v2.detector_images import DetectorImages
 from ..v2.geometry import Floor
 from ..v2.landmark_tiers import core_risk_needs_visual_review
 from ..v2.object_vocabulary import (OBJECT_PROTOCOL, VOCABULARY_REVISION, detector_request,
-    prompt_vocabulary, sam31_mapping_detections)
+    prompt_vocabulary, sam31_mapping_detections, known_object_category)
 from ..v2.semantic import previous_base_anchors, LANDMARK_HIERARCHY_PROTOCOL
 from .boxer_boxes import REVISION, get_view, proposal
 from .landmark_mapping import _prepare_detection_images, fixed_landmark_prompts
@@ -51,6 +51,10 @@ def validate_capture(data, capture):
 def collect_sam(data, capture, cfg, output, *, dense, cache, on_start=None, on_view=None, refs=None):
     """Keep SAM's original pre-geometry text proposals, including overflow."""
     mapping = cfg["mapping"]
+    proposal_mode = mapping.get("boxer", {}).get("sam_proposals", "masks")
+    if proposal_mode not in {"boxes", "masks"}:
+        raise ValueError("mapping.boxer.sam_proposals must be boxes or masks")
+    native_boxes = proposal_mode == "boxes"
     mode = segmentation_mode(mapping)
     if mode == "automatic":
         raise ValueError("Boxer mapping requires SAM text category proposals (text/hybrid)")
@@ -78,13 +82,18 @@ def collect_sam(data, capture, cfg, output, *, dense, cache, on_start=None, on_v
         on_start(paths, classes)
     rows, stats = {}, Counter()
     started = perf_counter()
-    with open_detector(mapping, output/"detector.log", directed_only=True) as detector:
+    with open_detector(mapping, output/"detector.log", directed_only=True,
+                       **({"boxes_only": True} if native_boxes else {})) as detector:
         meta = {**detector.meta, "input": image_meta, "prompt_classes": classes}
         for i, (ref, path) in enumerate(paths.items(), 1):
             request = detector_request(path, detector.meta["weights"], classes, imgsz=images.imgsz,
-                                       **({"hybrid_auto_policy":"never"} if mode == "hybrid" else {}))
+                                       **({"hybrid_auto_policy":"never"} if mode == "hybrid" and not native_boxes else {}))
             response = cached_sam_detection(detector, request, cache, stats)
             active, excluded = sam31_mapping_detections(response, classes)
+            if native_boxes and (response.get("proposal_geometry") != "box" or
+                    response.get("segmentation_head_enabled") is not False or
+                    any("polygon" in p or "box2d_xyxy_normalized" not in p for p in active["detections"])):
+                raise ValueError("native SAM box path returned incompatible evidence")
             # In the existing hybrid mode, category is a class-agnostic
             # placeholder and proposal_hint contains the actual text label.
             if any(proposal(p)["label"] not in classes for p in active["detections"]):
@@ -185,7 +194,7 @@ def detection_and_boxes(data, capture, cfg, attempt, *, dense, cache, refs=None)
                     pass
 
 
-def install_boxes(data, capture, boxes_dir, detector, sampling):
+def install_boxes(data, capture, boxes_dir, detector, sampling, *, review=None):
     """Replace ALL previous object identities with the official fusion output."""
     summary = read_json(boxes_dir/"summary.json")
     if (summary["method"] != METHOD or summary["upstream_revision"] != REVISION
@@ -210,6 +219,12 @@ def install_boxes(data, capture, boxes_dir, detector, sampling):
     floors = [Floor.load(f) for f in data["floor_maps"]]
     observer = Observations(data["frames"], capture, nodes, floors)
     entities, used = {}, set()
+    pending = {}
+    if review is not None:
+        from .boxer_review import PROTOCOL as REVIEW_PROTOCOL
+        if (review.get("protocol") != REVIEW_PROTOCOL or review.get("status") != "completed"
+                or set(review.get("final", {})) != {b["id"] for b in fused["objects"]}):
+            raise ValueError("Boxer semantic review incomplete or mismatched")
     for box in fused["objects"]:
         keys = [tuple(q) for q in box["source_queries"]]
         if not keys or len(keys) != box["support_count"] or len(set(keys)) != len(keys) or used.intersection(keys):
@@ -220,29 +235,55 @@ def install_boxes(data, capture, boxes_dir, detector, sampling):
         if refs != box["evidence_refs"]:
             raise ValueError("Boxer evidence references are inconsistent")
         distinct = len({pose_signature(get_view(data, ref)["camera"]) for ref in refs})
-        label = box["category"]
+        eid = box["id"]
+        verdict = review["final"][eid] if review is not None else None
+        if verdict is not None:
+            if verdict["status"] not in {"confirmed","pending","rejected"}:
+                raise ValueError("unknown Boxer review decision")
+            if verdict["status"] != "confirmed":
+                pending[eid] = {"box":box,"review":verdict}
+                continue
+            if (not known_object_category(verdict.get("category"))
+                    or verdict.get("geometry") != "supported"
+                    or verdict.get("review_stage") not in {"qwen","gpt"}
+                    or not verdict.get("evidence_refs")
+                    or not set(verdict["evidence_refs"]) <= set(refs)):
+                raise ValueError("invalid confirmed Boxer review evidence")
+        label = verdict["category"] if verdict is not None else box["category"]
         # A geometric fusion is not semantic verification. Only multi-view,
         # label-consistent detections qualify as reliable; others stay possible.
         risky=core_risk_needs_visual_review({"category":label},sam31=True)
-        reliable = distinct >= 2 and all(r["category"] == label for r in evidence) and not risky
+        reliable = verdict is not None or (distinct >= 2 and all(r["category"] == label for r in evidence) and not risky)
         detections = [{"frame":r["view"], "values":{"category":r["category"],
             "confidence":r["confidence"], "bounds_xyz":r["bounds_xyz"],
             "boxer_center_xyz":r["position"], "geometry_source":"boxer_prediction",
             "box2d_xyxy_normalized":r["box2d_xyxy_normalized"]}} for r in evidence]
-        eid = box["id"]
         if eid in entities:
             raise ValueError("duplicate official instance ID")
         entity = make_entity(eid, label, label, [], box["position"], refs, observer,
-            "multi_view_detection" if reliable else "unconfirmed_detection",
+            "confirmed" if verdict is not None else "multi_view_detection" if reliable else "unconfirmed_detection",
             "boxer_sam31_rgbd", box["confidence"], detections=detections)
         entity.update(bounds_xyz=box["bounds_xyz"], boxer_obb=box, detections=detections,
             instance_observations=distinct,
             detector_evidence={"tier":"reliable" if reliable else "candidate",
                 "independent_views":distinct,"observed_labels":box["detector_label_votes"],
                 "reasons":[] if reliable else (["unreviewed_risky_sam_category"] if risky else ["single_view_or_label_disagreement"])})
+        if verdict is not None:
+            entity.update(semantic_source="boxer_"+verdict["review_stage"]+"_visual_review",
+                          boxer_visual_review=verdict,
+                          vlm_annotation={"protocol":REVIEW_PROTOCOL, "status":"confirmed",
+                              "category":label,"review_stage":verdict["review_stage"],
+                              "evidence_refs":verdict["evidence_refs"],
+                              "requires_external_review":False})
+            if verdict["review_stage"] == "gpt":
+                entity["gpt_object_review"] = "confirmed"
+                entity["review_evidence"] = verdict["evidence_refs"]
         entity["representative_views"] = representative_refs(entity)
         entities[eid] = entity
     data["semantic"]["entities"] = entities
+    # Preserve uncertain and rejected geometry separately, never as searchable
+    # navigation targets. All raw candidate observations remain on disk.
+    data["semantic"]["boxer_nonadmitted_candidates"] = pending
     data["capture_root"] = str(Path(capture).resolve())
     source = data["source"]
     # Do not inherit old object review identities, scores, or surface audits.
@@ -255,13 +296,17 @@ def install_boxes(data, capture, boxes_dir, detector, sampling):
                   object_vocabulary_protocol=OBJECT_PROTOCOL, object_vocabulary_revision=VOCABULARY_REVISION,
                   object_candidate_classes=detector["prompt_classes"], object_prompt_classes=detector["prompt_classes"],
                   object_prompt_policy="fixed_sam31_text", instance_fusion_protocol=PROTOCOL,
-                  instance_fusion_method=METHOD, boxer=summary, object_review_mode="none",
+                  instance_fusion_method=METHOD, boxer=summary, object_review_mode="qwen_gpt" if review is not None else "none",
                   semantic_sampling=sampling, object_approach_protocol="observed_visibility_multi_landing_v2")
+    source.pop("boxer_review",None)
+    if review is not None:
+        source["boxer_review"] = {k:review[k] for k in ("protocol","status","candidate_count","counts")}
     region_audit={k:v for k,v in data.get("semantic_observation_audit",{}).items()
                   if k.startswith("region_") or k in {"reviewed_regions","feature_based_regions","regions_without_visual_evidence"}}
     data["semantic_observation_audit"] = {**region_audit,"detector_refs":sampling["detector_refs"],
         "acquired_views":sum(len(f["views"]) for f in data["frames"].values()),
-        "semantic_complete":False,"boxer_fused_instances":len(entities),
+        "semantic_complete":False,"boxer_fused_instances":len(fused["objects"]),
+        "boxer_admitted_instances":len(entities),"boxer_nonadmitted_instances":len(pending),
         "object_prompt_count":len(detector["prompt_classes"])}
     # Existing region/approach code never promotes a predicted center to a
     # measured surface: the only depth-supported positions are checked against
@@ -298,7 +343,9 @@ def run_and_install(data, capture, cfg, output, *, dense=False, cache=None, revi
             image_paths=paths,max_calls=1)
         data["source"]["structural_portal_review"]={k:v for k,v in audit.items()
             if k not in {"selected","updates","errors"}}
-    return install_boxes(data, capture, result, detector, sampling)
+    from .boxer_review import run_box_review
+    audit = run_box_review(data,capture,cfg,manifest,result,attempt/"object_review")
+    return install_boxes(data, capture, result, detector, sampling, review=audit)
 
 
 def replay_main(argv=None):
@@ -311,9 +358,13 @@ def replay_main(argv=None):
     p.add_argument("--sam31-all-views", action="store_true")
     p.add_argument("--sam31-mode", choices=("hybrid","text"))
     p.add_argument("--sam31-cache-dir")
-    p.add_argument("--test-refs", help="JSON list of acquired view refs; run SAM + Boxer only, never install a partial map")
+    p.add_argument("--test-refs", help="JSON list of acquired view refs; run detection, fusion and configured review without installing a partial map")
     p.add_argument("--serial-boxer", action="store_true", help="Compare with processing all SAM views before Boxer starts")
+    p.add_argument("--sam-proposals", choices=("boxes","masks"), help="Native boxes or legacy mask-based ablation")
+    p.add_argument("--skip-boxer-review", action="store_true", help="Unreviewed geometry-only diagnostic; only allowed with --test-refs")
     args = p.parse_args(argv)
+    if args.skip_boxer_review and not args.test_refs:
+        p.error("--skip-boxer-review requires --test-refs")
     capture, output, baseline = (Path(v).resolve() for v in (args.capture,args.output,args.map))
     if output == capture or capture in output.parents or output == baseline.parent or (output.exists() and any(output.iterdir())):
         raise FileExistsError("object replay requires a fresh output directory outside capture and map")
@@ -324,7 +375,9 @@ def replay_main(argv=None):
         from .evaluate import validate_frozen_map
         validate_frozen_map(data, "map_only")
     cfg = read_json(capture/"config.json")
-    new = read_json(args.config)["mapping"]
+    new_config = read_json(args.config)
+    new = new_config["mapping"]
+    cfg["review"] = deepcopy(new_config.get("review", cfg.get("review",{})))
     for key in ("detector_weights","detector_python","detector_classes","detector_vocabulary_tier",
                 "detector_expand_observed_cues","detector_rgb_resolution","detector_imgsz","semantic_keyframes",
                 "sam31_mode","boxer"):
@@ -339,15 +392,23 @@ def replay_main(argv=None):
         cfg["mapping"]["sam31_mode"] = args.sam31_mode
     if args.serial_boxer:
         cfg["mapping"].setdefault("boxer",{})["streaming"] = False
+    if args.sam_proposals:
+        cfg["mapping"].setdefault("boxer",{})["sam_proposals"] = args.sam_proposals
+    if args.skip_boxer_review:
+        cfg["mapping"].setdefault("boxer",{}).setdefault("review",{})["enabled"] = False
     from ..performance import run_metrics
     with run_metrics(output, "replay-objects"):
         if args.test_refs:
             validate_capture(data, capture)
             # A fresh SAM cache by default, so a live timing comparison is
             # not accidentally a comparison against cached SAM responses.
-            detection_and_boxes(data, capture, cfg, output, dense=False,
+            result = detection_and_boxes(data, capture, cfg, output, dense=False,
                 cache=Path(args.sam31_cache_dir) if args.sam31_cache_dir else output/"sam31-cache",
                 refs=read_json(args.test_refs))
+            from .boxer_review import run_box_review, settings as review_config
+            if review_config(cfg)["enabled"]:
+                manifest, _, _, boxes_dir = result
+                run_box_review(data,capture,cfg,manifest,boxes_dir,output/"object_review")
             return
         result = run_and_install(data, capture, cfg, output/"boxer", dense=args.sam31_all_views,
                                  cache=args.sam31_cache_dir)

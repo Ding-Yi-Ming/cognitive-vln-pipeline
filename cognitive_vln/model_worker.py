@@ -137,6 +137,9 @@ def main():
             elif mode == "instance-label":
                 from .instance_label_worker import InstanceLabelWorker
                 worker = InstanceLabelWorker(model)
+            elif mode == "sam31-boxes":
+                from .sam31_box_detector import SAM31BoxDetector
+                worker = SAM31BoxDetector(model)
             elif mode == "sam31-detector":
                 from .sam31_detector import SAM31Detector
                 worker = SAM31Detector(model)

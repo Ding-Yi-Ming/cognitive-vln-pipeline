@@ -66,10 +66,14 @@ def matches_detector_weights(path, meta, recording):
 
 
 class SAM31Worker(ModelWorker):
-    def __init__(self, python, weights, log, *, automatic=False):
-        self.worker_args = (python, "sam31-auto" if automatic else "sam31-detector", weights, log)
+    def __init__(self, python, weights, log, *, automatic=False, boxes_only=False):
+        if automatic and boxes_only:
+            raise ValueError("box-only SAM requires text prompts")
+        kind = "sam31-boxes" if boxes_only else "sam31-auto" if automatic else "sam31-detector"
+        self.worker_args = (python, kind, weights, log)
         super().__init__(*self.worker_args, timeout=120)
-        if self.meta.get("backend") != "sam31" or self.meta.get("prompt_free") is not automatic:
+        if (self.meta.get("backend") != "sam31" or self.meta.get("prompt_free") is not automatic
+                or (self.meta.get("proposal_geometry") == "box") != boxes_only):
             self.close()
             raise RuntimeError("SAM 3.1 worker mode does not match request")
 
@@ -149,12 +153,16 @@ class HybridSAM31Worker:
                 self.auto.close()
 
 
-def open_detector(settings, log, *, automatic=None, directed_only=False):
+def open_detector(settings, log, *, automatic=None, directed_only=False, boxes_only=False):
     weights = checkpoint(settings)
     if not weights.is_file():
         raise FileNotFoundError(f"{weights}; run scripts/download_models.sh --sam31-only")
     mode = segmentation_mode(settings) if automatic is None else ("automatic" if automatic else "text")
     python = settings.get("detector_python", ".sam31/bin/python")
+    if boxes_only:
+        if mode == "automatic":
+            raise ValueError("box-only SAM requires fixed text prompts")
+        return SAM31Worker(python, weights, log, boxes_only=True)
     if mode == "hybrid":
         return HybridSAM31Worker(python, weights, log, directed_only=directed_only)
     return SAM31Worker(python, weights, log, automatic=mode == "automatic")

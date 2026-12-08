@@ -120,6 +120,49 @@ class BoxerMappingTests(unittest.TestCase):
         self.assertEqual(obj["status"],"unconfirmed_detection")
         self.assertEqual(obj["detector_evidence"]["tier"],"candidate")
 
+    def test_reviewed_single_view_label_correction_and_pending_retention(self):
+        from cognitive_vln.v3.boxer_review import PROTOCOL
+        from cognitive_vln.v2.landmark_tiers import gpt_visual_confirmation
+        self.box.update(evidence_refs=[self.refs[0]], support_count=1,
+                        source_queries=[self.box["source_queries"][0]],detector_label_votes={"piano":1})
+        self.predictions=self.predictions[:1]
+        self.summary.update(queries=1,accepted_boxes=1)
+        self.write_results()
+        verdict={"category":"tv stand","status":"confirmed","geometry":"supported",
+                 "review_stage":"gpt","evidence_refs":[self.refs[0]]}
+        audit={"protocol":PROTOCOL,"status":"completed","candidate_count":1,
+               "counts":{"confirmed":1},"final":{"box00000":verdict}}
+        result=bm.install_boxes(deepcopy(self.data),self.root,self.root,self.detector,self.sampling,review=audit)
+        obj=result["semantic"]["entities"]["box00000"]
+        self.assertEqual(obj["category"],"tv stand")
+        self.assertEqual(obj["boxer_obb"]["category"],"piano")
+        self.assertTrue(gpt_visual_confirmation(obj))
+        self.assertEqual(result["source"]["object_review_mode"],"qwen_gpt")
+        audit["final"]["box00000"]={**verdict,"status":"pending"}
+        audit["counts"]={"pending":1}
+        result=bm.install_boxes(deepcopy(self.data),self.root,self.root,self.detector,self.sampling,review=audit)
+        self.assertFalse(result["semantic"]["entities"])
+        self.assertEqual(result["semantic"]["boxer_nonadmitted_candidates"]["box00000"]["box"],self.box)
+
+    def test_native_box_collection_without_masks(self):
+        ref=self.refs[0]
+        path=self.root/"native.jpg"
+        cfg={"mapping":{"sam31_mode":"hybrid","boxer":{"sam_proposals":"boxes"}}}
+        det={"category":"chair","confidence":.45,"box2d_xyxy_normalized":[.1,.2,.8,.9]}
+        with patch.object(bm,"DetectorImages") as images, \
+             patch.object(bm,"_prepare_detection_images",return_value={ref:str(path)}), \
+             patch.object(bm,"open_detector") as workers, \
+             patch.object(bm,"cached_sam_detection",return_value={"proposal_geometry":"box",
+                    "segmentation_head_enabled":False,"detections":[det]}) as detect:
+            images.return_value.__enter__.return_value.metadata.return_value={}
+            images.return_value.__enter__.return_value.imgsz=1008
+            workers.return_value.__enter__.return_value.meta={"weights":"sam3.1_multiplex.pt"}
+            manifest, _, stats=bm.collect_sam(self.data,self.root,cfg,self.root,dense=False,cache=self.root/"cache")
+        self.assertTrue(workers.call_args.kwargs["boxes_only"])
+        self.assertNotIn("hybrid_auto_policy",detect.call_args.args[1])
+        self.assertEqual(read_json(manifest)["rows"][ref]["response"]["detections"],[det])
+        self.assertEqual(stats["proposals"],1)
+
     def test_invalid_provenance_rejected(self):
         self.box["source_queries"]=[self.box["source_queries"][0]]*2
         self.write_results()

@@ -58,13 +58,28 @@ def box2d(polygon, width, height):
     return [float(lo[0]), float(hi[0]), float(lo[1]), float(hi[1])]
 
 
+def proposal_box2d(p, width, height):
+    """Native normalized box edges, or the legacy mask polygon."""
+    if "box2d_xyxy_normalized" not in p:
+        return box2d(p["polygon"], width, height)
+    b = np.asarray(p["box2d_xyxy_normalized"], dtype=float)
+    if b.shape != (4,) or not np.isfinite(b).all() or np.any(b < 0) or np.any(b > 1):
+        raise ValueError("invalid normalized native SAM box")
+    b = np.clip(b * [width,height,width,height] - .5, 0,
+                [width-1,height-1,width-1,height-1])
+    if b[2] <= b[0] or b[3] <= b[1]:
+        raise ValueError("degenerate native SAM box")
+    return b[[0,2,1,3]].tolist()
+
+
 def get_view(data, ref):
     fid, view = ref.rsplit(":", 1)
     return data["frames"][fid]["views"][view]
 
 
 def proposal(v, *, prior=None):
-    return {"polygon": v["polygon"],
+    return {**({"box2d_xyxy_normalized": v["box2d_xyxy_normalized"]}
+               if "box2d_xyxy_normalized" in v else {"polygon": v["polygon"]}),
             # Use detector hint, NOT the reviewed old entity's category.
             "label": str(v.get("proposal_hint") or v.get("raw_category") or
                          v.get("category") or "object"),
@@ -220,7 +235,7 @@ def build_datum(model, image_path, depth_path, camera, props, torch, loader, Pos
         sdp = torch.zeros(0, 3, dtype=torch.float32)
     datum = {"img0":loader.img_to_tensor(rgb),"cam0":cam,"T_world_rig0":pose,"sdp_w":sdp}
     if props is not None:
-        datum["bb2d"]=torch.tensor([box2d(p["polygon"],w,h) for p in props],dtype=torch.float32)
+        datum["bb2d"]=torch.tensor([proposal_box2d(p,w,h) for p in props],dtype=torch.float32)
     return datum,rgb
 
 
@@ -333,7 +348,7 @@ def run(args):
     sem_ids={lab:i for i,lab in enumerate(label_names)}
     def write_input_csv(path, k, i, job, *, append):
         props=job[-1]
-        boxes=np.asarray([box2d(p["polygon"],CSV_SIZE,CSV_SIZE) for p in props],dtype=np.float32)
+        boxes=np.asarray([proposal_box2d(p,CSV_SIZE,CSV_SIZE) for p in props],dtype=np.float32)
         save_bb2d_csv(str(path),k,boxes[:,[0,2,1,3]],
             [p["score2d"] for p in props],[p["label"] for p in props],sem_ids,
             append=append,time_ns=i*100_000_000,img_width=CSV_SIZE,img_height=CSV_SIZE,

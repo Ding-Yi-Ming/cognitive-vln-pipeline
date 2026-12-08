@@ -29,9 +29,13 @@ done
 
 ## Current default and object-only replay
 
-SAM 3.1 remains the existing 2D detector. Its original text prompts and
-native same-pose RGB are used, including overflow masks before any old
-surface geometry filters. Boxer consumes the enclosing 2D rectangle,
+SAM 3.1 directly predicts normalized 2D boxes using fixed text prompts and
+native RGB. The default `mapping.boxer.sam_proposals="boxes"` constructs
+the pinned SAM image model with `enable_segmentation=False` and never
+produces masks. It uses confidence .40, same-class box NMS at IoU .90,
+no cross-category suppression and no extra per-image top-45 cap.
+The legacy mask path remains available with `--sam-proposals masks`.
+Boxer consumes the 2D rectangle,
 metric RGB-D and calibrated camera pose; the unmodified official
 `run_boxer.py --cache2d --fuse` owns inference, confidence processing,
 3D CSV serialization and instance association. **No OWLv2 weights are
@@ -57,12 +61,35 @@ The original physical geometry, room review, portal review and navigation
 code stay in place. Old object instances are not carried into the new
 map. The map stores the oriented corners, quaternion, center, extents,
 SAM label and exact source-query IDs; no surface/mesh is fabricated.
-Candidate objects are not GPT verified. The default mapping and diagnostic use the upstream minimum support of
-four, 3D confidence 0.5, combined confidence 0.55 and IoU 0.3. Use
-`mapping.boxer.min_detections=1` for a separate high-recall ablation. Single-view, mixed-label
-and previously high-risk unreviewed SAM categories are candidates only.
-The standard navigation map contains the candidates as uncertain objects,
-without allowing unverified geometry to create traversable space.
+Production defaults now favor recall: 3D confidence .25, combined
+confidence .40, fusion IoU .30, minimum 1 detection. The standalone official
+diagnostic retains the upstream .50 / .55 / .30 / 4 defaults.
+A single detection is a candidate, not a confirmed object.
+
+After official fusion, the offline Qwen3.5-9B worker independently reviews
+every candidate using original RGB with the original yellow 2D rectangle
+and cyan projected fused 3D box, detector votes and measured depth support.
+It runs through the existing strict CUDA BF16/FA2/FLA/causal-conv1d/KV-cache
+checks. GPT independently examines the same evidence without seeing Qwen's
+verdict for every core/mandatory/risky category, single-view candidate,
+category disagreement, uncertain geometry, Qwen rejection or missing
+valid Qwen verdict. Set `mapping.boxer.review.gpt_scope="all"` for a full
+second review. GPT uses the existing MAP_LLM_MODEL/API credentials or
+interactive bridge; missing required GPT results fail explicitly. Models
+may correct categories but cannot invent XYZ or edit the physical graph.
+Only confirmed and measured-depth-supported objects become navigation
+entities; conflicts, unsupported geometry and rejected candidates retain
+their source boxes in `semantic.boxer_nonadmitted_candidates`.
+
+`object_review/review.json` records the complete candidate list, image
+paths, observed depth support, both independent decisions, pending/rejected
+reasons, models, settings and timings. `reviewed_boxes.json` is the
+confirmed subset; original `boxes/fused_boxes.json` and
+`boxes/per_view_boxes.json` remain unchanged. `qwen_responses.jsonl`,
+`qwen.log`, `gpt/teacher_calls.jsonl` and `evidence/*.jpg` retain
+review provenance. Confirmation does not imply benchmark accuracy.
+The review cannot recover objects never proposed by SAM or automatically
+split incorrectly fused boxes; uncertain geometry remains auditable.
 
 ### Independent raw-proposal diagnostic
 
@@ -172,8 +199,13 @@ JSON
   --serial-boxer --output artifacts/boxer-serial-11
 ```
 
-The test-refs path only writes diagnostic outputs, not a navigable partial
-map. It reruns SAM with the current configured vocabulary; the 145 historical
+The test-refs path writes diagnostic outputs and runs both configured
+review stages, not a navigable partial map. Add `--skip-boxer-review`
+to compare pure SAM/Boxer latency; use separate outputs and fresh caches.
+To compare segmentation and pure boxes on exactly the same views, run
+once with `--sam-proposals masks --skip-boxer-review` and once with
+`--sam-proposals boxes --skip-boxer-review`. Thresholds and fusion
+configuration are held constant in this comparison. It reruns SAM with the current configured vocabulary; the 145 historical
 queries from an older vocabulary are not necessarily identical. For a
 pure Boxer quality comparison with historical identical proposals, continue
 using the separate `--sam-inference` cached diagnostic.
@@ -230,5 +262,5 @@ check. Of 145 predictions, 75 passed the official 3D threshold and 67
 passed the fusion confidence threshold. Official fusion on that same CSV
 produced 2, 11, and 52 output boxes for min support 4, 2, and 1 respectively.
 The latter two are diagnostic parameter ablations, not accuracy estimates.
-The default is the literal upstream parameter set; full metric RGB-D
-and labeled scene evaluation are still required to tune it.
+These historical experiments used the literal upstream parameter set; full metric RGB-D
+and labeled scene evaluation are still required to tune the new production settings.
