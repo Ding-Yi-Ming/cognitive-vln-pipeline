@@ -83,6 +83,68 @@ class Qwen:
                 "peak_gpu_mib": torch.cuda.max_memory_allocated() / 2**20,
                 "peak_rss_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, **vision}
 
+
+class QwenCandidateScorer(Qwen):
+    """Frozen 0.8B text-only pair relevance, batched on CUDA.
+
+    Score a candidate's ability to advance the instruction, not whether to
+    STOP. Use the last-token yes/no margin, not generation or action letters.
+    """
+    BATCH_SIZE = 16
+    SYSTEM = ("You are a navigation candidate retrieval model. Given a step of an indoor "
+              "navigation instruction, the current location, executed history, and a reachable "
+              "candidate route, decide whether the route is relevant and could help advance "
+              "the instruction. A useful intermediate waypoint is acceptable. Do not require "
+              "that the route completes the whole instruction. Answer only yes or no.")
+
+    def __init__(self, model_path):
+        super().__init__(model_path)
+        if not 700_000_000 <= self.meta["text_parameters"] <= 1_000_000_000:
+            raise ValueError("candidate scorer requires the Qwen3.5-0.8B text model")
+        tokenizer = self.processor.tokenizer
+        tokenizer.padding_side = "left"
+        ids = [tokenizer.encode(label, add_special_tokens=False) for label in ("no", "yes")]
+        if (any(len(row) != 1 for row in ids) or ids[0] == ids[1]
+                or any(row[0] in tokenizer.all_special_ids for row in ids)):
+            raise ValueError("yes/no answers must be distinct non-special tokens")
+        self.answer_ids = [row[0] for row in ids]
+        self.meta.update(generation="text relevance logit margin; zero generated tokens",
+                         batch_size=self.BATCH_SIZE, scoring="yes_minus_no_logit",
+                         prompt_protocol="qwen3_5_0_8b_candidate_pair_v1",
+                         system_prompt=self.SYSTEM)
+
+    def infer(self, request):
+        query, passages = request["query"], request["passages"]
+        if (not isinstance(query, str) or not query.strip() or not isinstance(passages, list)
+                or not all(isinstance(p, str) and p.strip() for p in passages)):
+            raise ValueError("expected a query and nonempty passage strings")
+        torch = self.torch
+        tokenizer = self.processor.tokenizer
+        started = perf_counter()
+        scores, input_tokens, batches = [], 0, 0
+        torch.cuda.reset_peak_memory_stats()
+        for i in range(0, len(passages), self.BATCH_SIZE):
+            prompts = [tokenizer.apply_chat_template([
+                {"role": "system", "content": self.SYSTEM},
+                {"role": "user", "content": query + "\nCandidate route: " + passage +
+                 "\nIs this route relevant to making progress? Answer yes or no."}],
+                tokenize=False, add_generation_prompt=True, enable_thinking=False)
+                for passage in passages[i:i+self.BATCH_SIZE]]
+            inputs = tokenizer(prompts, add_special_tokens=False, padding=True,
+                               return_tensors="pt")
+            # Count actual nonpadding tokens; never silently truncate route evidence.
+            input_tokens += int(inputs["attention_mask"].sum().item())
+            inputs = inputs.to("cuda")
+            with torch.inference_mode():
+                result = self.model(**inputs, use_cache=False, logits_to_keep=1)
+                pair = result.logits[:, -1, self.answer_ids].float()
+                scores.extend((pair[:, 1] - pair[:, 0]).cpu().tolist())
+            batches += 1
+        return {"scores": scores, "input_tokens": input_tokens, "output_tokens": 0,
+                "batches": batches, "seconds": perf_counter() - started,
+                "peak_gpu_mib": torch.cuda.max_memory_allocated() / 2**20}
+
+
 class TextEncoder:
     """Frozen, local MiniLM sentence embeddings; no generation and no GPU."""
     def __init__(self, model_path):
@@ -129,6 +191,8 @@ def main():
             mode, model = sys.argv[1:]
             if mode == "qwen-rank":
                 worker = Qwen(model)
+            elif mode == "qwen-candidate-score":
+                worker = QwenCandidateScorer(model)
             elif mode == "text-embed":
                 worker = TextEncoder(model)
             elif mode == "sam31-auto":
@@ -157,4 +221,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 

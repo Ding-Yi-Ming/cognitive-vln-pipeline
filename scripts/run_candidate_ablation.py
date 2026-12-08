@@ -15,7 +15,7 @@ from zipfile import ZipFile
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from cognitive_vln.io import file_digest
-from cognitive_vln.v3.candidate_supplement import SUPPLEMENT_MODELS
+from cognitive_vln.v3.candidate_supplement import SUPPLEMENT_MODELS, QWEN_SUPPLEMENT
 from check_candidate_regression import compare, read_run
 
 VARIANTS={"E0":None,"E1":("full",.10),"E2":("clauses",0.),
@@ -66,7 +66,8 @@ def main():
     p.add_argument("--variants",choices=list(VARIANTS),nargs="+",default=["E4"],help="Default: one fixed Blink pilot, E4 (clauses, gap .15)")
     p.add_argument("--dry-run",action="store_true")
     a=p.parse_args()
-    model_dir=a.model_dir or ("models/ettin-reranker-17m-v1" if a.model=="ettin-17m" else f"models/comparison/{a.model}")
+    model_dir=a.model_dir or ("models/Qwen3.5-0.8B" if a.model==QWEN_SUPPLEMENT else
+        "models/ettin-reranker-17m-v1" if a.model=="ettin-17m" else f"models/comparison/{a.model}")
     baseline,bhash=read_run(a.archive,"compact")
     digest=file_digest(a.map)
     if digest!=bhash:p.error("map is not identical to the archive")
@@ -100,7 +101,8 @@ def main():
             actual_model=json.loads((out/"model.json").read_text())
             if actual["map_sha256"]!=digest or task_identity(actual)!=task_identity(proto):
                 raise ValueError(f"task or map identity changed in {variant}/{split}")
-            if actual_model["file_hashes"]!=model["file_hashes"]:
+            identity_key="weight_files" if "weight_files" in model else "file_hashes"
+            if identity_key not in actual_model or actual_model[identity_key]!=model[identity_key]:
                 raise ValueError(f"Qwen weights changed in {variant}/{split}")
         if not a.dry_run:
             rows,newhash=read_run(root/variant,"compact")
@@ -126,6 +128,11 @@ def main():
                 result["supplement_missing"]=len(decisions)-len(logs)
                 result["supplement_seconds_mean"]=sum(log["seconds"] for log in logs)/max(1,len(logs))
                 result["score_seconds_mean"]=sum(log.get("score_seconds",0.) for log in logs)/max(1,len(logs))
+                if a.model==QWEN_SUPPLEMENT:
+                    qlogs=[log["qwen_candidate_scoring"] for log in logs if "qwen_candidate_scoring" in log]
+                    result["candidate_qwen_input_tokens"]=sum(log["input_tokens"] for log in qlogs)
+                    result["candidate_qwen_calls"]=sum(log["calls"] for log in qlogs)
+                    result["candidate_qwen_model_seconds"]=sum(log["model_seconds"] for log in qlogs)
                 if not result["supplement_calls"] or result["supplement_errors"] or result["supplement_missing"]:
                     result["pass"]=False
             results[variant]=result
@@ -135,3 +142,4 @@ def main():
 
 
 if __name__=="__main__":raise SystemExit(main())
+

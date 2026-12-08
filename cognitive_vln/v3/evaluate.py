@@ -23,7 +23,7 @@ from ..v2.semantic import LANDMARK_HIERARCHY_PROTOCOL, LOCAL_OBJECT_ACTIVATION_M
 from .embedding_search import EmbeddingSearch
 from .ordered_retrieval import ORDERED_RETRIEVAL_PROTOCOL
 from .candidate_ranker import EttinRanker
-from .candidate_supplement import load_supplement, DEFAULT_GAP, SUPPLEMENT_MODELS
+from .candidate_supplement import load_supplement, DEFAULT_GAP, SUPPLEMENT_MODELS, QWEN_SUPPLEMENT
 from .entity_proximity import PROTOCOL as ENTITY_BINDING_PROTOCOL
 
 
@@ -289,7 +289,7 @@ def main(argv=None):
     p.add_argument("--allow-legacy-flat-map",action="store_true",help="Explicitly allow historical single-layer frozen maps for map-only comparisons")
     candidates=p.add_mutually_exclusive_group()
     candidates.add_argument("--candidate-ranker", metavar="MODEL_DIR", help="Experimental frozen Ettin-17M CPU candidate ranker (map_only only)")
-    candidates.add_argument("--candidate-supplement", metavar="MODEL_DIR", help="Experimental additive tiny CPU candidate retrieval (map_only only)")
+    candidates.add_argument("--candidate-supplement", metavar="MODEL_DIR", help="Experimental additive candidate retrieval (map_only only)")
     p.add_argument("--candidate-supplement-model",choices=SUPPLEMENT_MODELS,default=None)
     p.add_argument("--candidate-supplement-strategy", choices=["full","clauses"], default=None)
     p.add_argument("--candidate-supplement-gap",type=float,default=None,help="Relative score gap; zero selects at most one point per query")
@@ -320,27 +320,33 @@ def main(argv=None):
     if args.weights:
         cfg["student"]["weights"]=args.weights
     candidate_ranker=EttinRanker(args.candidate_ranker) if args.candidate_ranker else None
-    candidate_supplement=load_supplement(args.candidate_supplement_model or "blink-8m-int8",args.candidate_supplement,
-        gap=DEFAULT_GAP if args.candidate_supplement_gap is None else args.candidate_supplement_gap,
-        strategy=args.candidate_supplement_strategy or "clauses") if args.candidate_supplement else None
-    immutable(root/"protocol.json",{"settings":cfg,"source":runtime(),"map_sha256":file_digest(args.map),
-                                    "split":split,"radii_m":list(RADII),
-                                    **policy_protocol(args.navigation_policy),"map_compatibility":map_compatibility,
-                                    **({"candidate_ranker":candidate_ranker.meta} if candidate_ranker is not None else {}),
-                                    **({"candidate_supplement":candidate_supplement.meta} if candidate_supplement is not None else {}),
-                                    "geometry_mode":data["settings"]["geometry_mode"],
-                                    "region_refinement_protocol":data["source"].get("region_refinement_protocol"),
-                                    "region_naming_protocol":data["source"].get("region_naming_protocol"),
-                                    "region_partition_protocol":data["source"].get("region_partition_protocol"),
-                                    "landmark_hierarchy_protocol":data["source"].get("landmark_hierarchy_protocol"),
-                                    "local_object_activation_m":cfg["evidence"].get("local_object_activation_m",LOCAL_OBJECT_ACTIVATION_M)
-                                        if args.navigation_policy=="map_only" and data["source"].get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL else None})
-    goals={str(r["episode_id"]):r for r in annotation(cfg["annotation"])["episodes"]}
-    references=annotation(cfg["reference"])
-    missing = {row["id"] for row in split["evaluation"]} - references.keys()
-    if missing:
-        raise ValueError(f"official reference trajectories missing for {sorted(missing)}")
     with ExitStack() as stack:
+        supplement_worker=None
+        if args.candidate_supplement_model == QWEN_SUPPLEMENT:
+            supplement_worker=stack.enter_context(ModelWorker(
+                cfg["student"]["model_python"],"qwen-candidate-score",
+                args.candidate_supplement,root/"candidate-qwen-worker.log",timeout=900))
+        candidate_supplement=load_supplement(args.candidate_supplement_model or "blink-8m-int8",args.candidate_supplement,
+            gap=DEFAULT_GAP if args.candidate_supplement_gap is None else args.candidate_supplement_gap,
+            strategy=args.candidate_supplement_strategy or "clauses",
+            **({"worker":supplement_worker} if supplement_worker is not None else {})) if args.candidate_supplement else None
+        immutable(root/"protocol.json",{"settings":cfg,"source":runtime(),"map_sha256":file_digest(args.map),
+                                        "split":split,"radii_m":list(RADII),
+                                        **policy_protocol(args.navigation_policy),"map_compatibility":map_compatibility,
+                                        **({"candidate_ranker":candidate_ranker.meta} if candidate_ranker is not None else {}),
+                                        **({"candidate_supplement":candidate_supplement.meta} if candidate_supplement is not None else {}),
+                                        "geometry_mode":data["settings"]["geometry_mode"],
+                                        "region_refinement_protocol":data["source"].get("region_refinement_protocol"),
+                                        "region_naming_protocol":data["source"].get("region_naming_protocol"),
+                                        "region_partition_protocol":data["source"].get("region_partition_protocol"),
+                                        "landmark_hierarchy_protocol":data["source"].get("landmark_hierarchy_protocol"),
+                                        "local_object_activation_m":cfg["evidence"].get("local_object_activation_m",LOCAL_OBJECT_ACTIVATION_M)
+                                            if args.navigation_policy=="map_only" and data["source"].get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL else None})
+        goals={str(r["episode_id"]):r for r in annotation(cfg["annotation"])["episodes"]}
+        references=annotation(cfg["reference"])
+        missing = {row["id"] for row in split["evaluation"]} - references.keys()
+        if missing:
+            raise ValueError(f"official reference trajectories missing for {sorted(missing)}")
         worker=stack.enter_context(ModelWorker(cfg["student"]["model_python"],"qwen-rank",cfg["student"]["weights"],root/"worker.log",timeout=180))
         sim=stack.enter_context(Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=cfg["sensors"]))
         detector=None
@@ -385,5 +391,6 @@ def main(argv=None):
                 finally:
                     if rows:
                         write_jsonl(out/"student_trajectories.jsonl",rows)
+
 
 
