@@ -20,6 +20,63 @@ def surface_cells(camera, depth, voxel=.15, grid=64):
     return set(map(tuple,np.floor(p/voxel).astype(np.int64).tolist()))
 
 
+def appearance_profile(camera, depth, rgb, grid=48):
+    """Compact calibrated samples for checking *visible* RGB novelty."""
+    d=np.asarray(depth).squeeze()
+    rgb=np.asarray(rgb)
+    h,w=d.shape
+    v,u=np.meshgrid(np.linspace(0,h-1,grid).round().astype(int),
+                    np.linspace(0,w-1,grid).round().astype(int),indexing="ij")
+    z=d[v,u]
+    rv=np.rint(v*(rgb.shape[0]-1)/max(1,h-1)).astype(int)
+    ru=np.rint(u*(rgb.shape[1]-1)/max(1,w-1)).astype(int)
+    color=rgb[rv,ru].astype(np.float32)/255.
+    valid=np.isfinite(z)&(z>.15)&(z<10.)
+    return {"camera":camera,"depth":z,"color":color,
+            "world":camera_points(u[valid],v[valid],z[valid],camera),
+            "samples":color[valid],"count":grid*grid,
+            "position":np.asarray(camera["position"]),
+            "quaternion":np.asarray(camera["rotation_xyzw"])}
+
+
+def update_appearance_explanation(candidate, retained, seen, explained):
+    """Depth-aligned photometric comparison, robust to global RGB offsets.
+
+    Similarity is measured only on mutually visible calibrated surface
+    samples. Occluded/missing depths are not fabricated as RGB differences.
+    This is a lightweight project-specific novelty proxy, not a classifier.
+    """
+    from ..pipeline.instance_view_geometry import world_to_camera
+    if np.linalg.norm(candidate["position"]-retained["position"])>2.5:
+        return
+    if abs(np.dot(candidate["quaternion"],retained["quaternion"]))<.60:
+        return
+    camera=retained["camera"]
+    local=world_to_camera(candidate["world"],camera)
+    z=-local[:,2]
+    i=np.flatnonzero(np.isfinite(local).all(axis=1)&(z>.15)&(z<10.))
+    if not len(i):
+        return
+    u=camera["fx"]*local[i,0]/z[i]+camera["cx"]
+    v=camera["cy"]-camera["fy"]*local[i,1]/z[i]
+    inside=(u>=0)&(u<=camera["width"]-1)&(v>=0)&(v<=camera["height"]-1)
+    i,u,v=i[inside],u[inside],v[inside]
+    grid=retained["depth"].shape[0]
+    x=np.rint(u*(grid-1)/max(1,camera["width"]-1)).astype(int)
+    y=np.rint(v*(grid-1)/max(1,camera["height"]-1)).astype(int)
+    measured=retained["depth"][y,x]
+    good=np.isfinite(measured)&(measured>.15)&(measured<10.)&(
+        np.abs(measured-z[i])<=np.maximum(.15,.04*z[i]))
+    i,x,y=i[good],x[good],y[good]
+    if len(i)<max(16,.05*len(candidate["world"])):
+        return
+    delta=candidate["samples"][i]-retained["color"][y,x]
+    residual=delta-np.median(delta,axis=0)
+    same=np.max(np.abs(residual),axis=1)<=.20
+    seen[i]=True
+    explained[i[same]]=True
+
+
 def assign_unique(candidates, allowed, used=()):
     """Maximum-cardinality matching, then geometry quality (not greedy order)."""
     used=set(used)
@@ -51,9 +108,10 @@ def select_adaptive(photos, simulator, *, min_global_coverage=.995,
     """simulator: list of (camera, metric depth, RGB array).
 
     Geometry-guarded replacements first, then H3-style weighted coverage
-    selection over remaining originals. The real-only ledger also values
-    native photo texture/detail on surfaces previously supported only by
-    simulated RGB, but must pass the calibrated local matching gate.
+    selection over remaining originals. Additional photographs must add
+    measured surface/direction coverage, aligned RGB differences, or the
+    existing weak-depth visual safeguard. Native-only coverage is a ranking
+    preference rather than a blanket reason to add a photo.
     No count limit; stop when no photo has sufficient marginal evidence.
     """
     from ..v3.adaptive_keyframes import AdaptiveCoverageAcquisition, settings, features
@@ -129,20 +187,36 @@ def select_adaptive(photos, simulator, *, min_global_coverage=.995,
     real_ledger=AdaptiveCoverageAcquisition(acq_cfg)
     fcfg=settings(acq_cfg)
     feature_cache={}
+    profile_cache={}
+    retained_profiles=[]
+    appearance_state={}
     def real_feature(r):
         idx=r["index"]
         if idx not in feature_cache:
             with Image.open(photos.rows[idx]["rgb"]) as im:
                 rgb=np.asarray(im.convert("RGB"))
-            feature_cache[idx]=features(photos.rows[idx]["camera"],photos.depth(idx),
-                                        rgb,fcfg,10.)
+            camera,depth=photos.rows[idx]["camera"],photos.depth(idx)
+            feature_cache[idx]=features(camera,depth,rgb,fcfg,10.)
+            profile_cache[idx]=appearance_profile(camera,depth,rgb)
         return feature_cache[idx]
     for i,(camera,depth,rgb) in enumerate(simulator):
         if i not in slots:
             all_ledger._remember(features(camera,depth,rgb,fcfg,10.))
+            retained_profiles.append(appearance_profile(camera,depth,rgb))
     for r,_ in slots.values():
         f=real_feature(r)
         all_ledger._remember(f);real_ledger._remember(f)
+        retained_profiles.append(profile_cache[r["index"]])
+    def appearance_gain(idx):
+        p=profile_cache[idx]
+        state=appearance_state.get(idx)
+        if state is None:
+            state=(np.zeros(len(p["world"]),dtype=bool),np.zeros(len(p["world"]),dtype=bool),0)
+        seen,explained,done=state
+        for ref in retained_profiles[done:]:
+            update_appearance_explanation(p,ref,seen,explained)
+        appearance_state[idx]=(seen,explained,len(retained_profiles))
+        return float(np.count_nonzero(seen&~explained)/p["count"])
     extra_reasons={}
     while best:
         ranked=[]
@@ -153,16 +227,23 @@ def select_adaptive(photos, simulator, *, min_global_coverage=.995,
             # Treat low-depth appearance as a distinct local visual view only
             # via the existing RGB novelty safeguard. No fabricated depth.
             visual=all_ledger._rgb_only_novel(f) and real_ledger._rgb_only_novel(f)
-            if frac>=min_gain or rfrac>=min_gain or visual:
-                ranked.append((max(g,rg*.75),frac,rfrac,visual,-idx,idx,i,r))
+            appearance=appearance_gain(idx)
+            if frac>=min_gain or appearance>=min_gain or visual:
+                # Native-only coverage ranks useful real views, but is not
+                # itself a reason to add a visually/geometrically redundant photo.
+                score=max(g,rg*.75 if appearance>=min_gain else 0.,
+                          float(f["weights"].sum())*appearance)
+                ranked.append((score,frac,rfrac,appearance,visual,-idx,idx,i,r))
         if not ranked:
             break
-        _,frac,rfrac,visual,_,idx,i,r=max(ranked,key=lambda x:x[:5])
+        _,frac,rfrac,appearance,visual,_,idx,i,r=max(ranked,key=lambda x:x[:6])
         f=real_feature(r)
         all_ledger._remember(f);real_ledger._remember(f)
+        retained_profiles.append(profile_cache[idx])
         current.update(real(r));extras.append((i,r));used.add(idx);del best[idx]
         extra_reasons[str(idx)]={"all_view_weighted_gain_fraction":frac,
                                 "original_domain_weighted_gain_fraction":rfrac,
+                                "aligned_rgb_novelty_fraction":appearance,
                                 "low_depth_visual_novelty":visual}
     # A selected supplementary photo may now allow an additional simulator
     # view to be dropped. Reuse it rather than spending a second image slot.
