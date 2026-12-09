@@ -69,6 +69,16 @@ INTRINSIC = {
     "bicycle":("unknown","thin"),
     "ladder":("unknown","thin"),
 }
+# Generic official labels omit material (notably table, cabinet, vase).
+# Do not assume glass. Give these an evidence-only recovery opportunity if
+# standard admission fails; successful normal observations are unchanged.
+POTENTIAL = {
+    **{k:"horizontal" for k in ("table","coffee table","dining table","side table","desk","shelf","counter")},
+    **{k:"vertical" for k in ("cabinet","wardrobe","dresser","shower","picture frame","refrigerator","dishwasher","oven","microwave")},
+    **{k:"compact" for k in ("cup","bottle","vase","jar","pitcher","bowl","plate","box","sink","kettle",
+                               "candle holder","ornament","trophy","sculpture","flowerpot")},
+    **{k:"thin" for k in ("lamp","floor lamp","table lamp","wall lamp","ceiling light","light fixture")},
+}
 # Structural glazing remains in the exploration hazard layer, not the object
 # inventory; a raised window must pass native floor-reaching safety checks.
 STRUCTURAL_GLASS=("glass shower door","glass shower partition","glass railing","glass window")
@@ -98,6 +108,8 @@ def risk_proposal(raw, base):
     elif canonical in INTRINSIC:
         material,profile=INTRINSIC[canonical]
         item.update(material_hint=material,surface_risk_profile=profile)
+    elif canonical in POTENTIAL:
+        item.update(material_hint="unknown",surface_risk_profile=POTENTIAL[canonical])
     for key in ("proposal_hint","category"):
         if item.get(key) in prompts:
             item[key]=prompts[item[key]][0]
