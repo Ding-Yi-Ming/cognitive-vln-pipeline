@@ -451,8 +451,10 @@ class World:
                     if recovered is None:
                         # Archive the visual hypothesis; never insert a
                         # background-only or invented 3-D instance.
+                        detail={**range_details}
+                        detail["surface_recovery_reason"]=detail.pop("reason",None)
                         reject(item,"unresolved_glass_surface",**area_info,
-                               **range_details,material_prompt=item.get("material_prompt"),
+                               **detail,material_prompt=item.get("material_prompt"),
                                polygon=polygon,frame=frame)
                         continue
                     valid=recovered
