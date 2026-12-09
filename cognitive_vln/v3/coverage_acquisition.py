@@ -180,6 +180,12 @@ class CoverageAcquisition:
 
 
 def acquisition_decision(frame,view,dense=False):
+    # Dense ablations may use all archived RGB, but cannot silently turn a
+    # depth-only live observation into an acquired RGB photo.
+    record=frame.get("views",{}).get(view,{})
+    if record.get("rgb_role")=="geometry_only":
+        return {"selected":False,"reason":"rgb_not_acquired",
+                "protocol":frame.get("semantic_acquisition",{}).get(view,{}).get("protocol",PROTOCOL)}
     if dense:
         return None
     return frame.get("semantic_acquisition",{}).get(view)

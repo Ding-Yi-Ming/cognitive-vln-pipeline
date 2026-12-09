@@ -293,6 +293,7 @@ def main(argv=None):
         # The map references only acquired mapping views; no evaluation poses.
         frames = data["frames"]
         raw = read_json(capture/"frames.json")
+        acquisition_protocol=next((d["protocol"] for f in raw for d in f.get("semantic_acquisition",{}).values() if "protocol" in d),ACQUISITION_PROTOCOL)
         acquired = {f["id"]: f for f in raw}
         calibrated = semantic_frames(raw)
         if any(acquired.get(k) != f and calibrated.get(k) != f for k, f in frames.items()):
@@ -389,6 +390,7 @@ def main(argv=None):
                             sampling["coverage_plan_selected" if plan["selected"] else "coverage_plan_skipped"]+=1
                             if not plan["selected"]:
                                 sampling["redundant_views"]+=1
+                                sampling["rgb_not_acquired"]+=int(plan["reason"]=="rgb_not_acquired")
                                 append_jsonl(sampling_path,{"view":ref,**plan})
                                 continue
                         if not args.sam31_all_views and record.get("semantic_replaced_by"):
@@ -540,7 +542,7 @@ def main(argv=None):
             if backend == "sam31":
                 data["source"]["object_resolution_replay"]["semantic_sampling"] = {
                     **dict(sampling), "selected_views": len(refs),
-                    "policy": "dense_pose" if keyframes is None else ACQUISITION_PROTOCOL if sampling["coverage_plan_selected"] else keyframes.policy}
+                    "policy": "dense_pose" if keyframes is None else acquisition_protocol if sampling["coverage_plan_selected"] else keyframes.policy}
                 if keyframes is not None:
                     data["source"]["object_resolution_replay"]["semantic_sampling"].update(
                         redundant_candidates=keyframes.redundant_candidates,range_m=keyframes.range_m,range_margin_m=keyframes.range_margin_m,

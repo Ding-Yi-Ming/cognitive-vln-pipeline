@@ -1,0 +1,109 @@
+"""Acquisition is online, source-independent, sparse, replayable and unbounded."""
+import tempfile
+from pathlib import Path
+from unittest import TestCase
+
+import numpy as np
+
+from cognitive_vln.io import read_json
+from cognitive_vln.v2.build import load_depth
+from cognitive_vln.v2.manual import Recorder
+from cognitive_vln.v2.fusion_checkpoint import validate_aliases
+from cognitive_vln.v2.original_photos import semantic_views
+from cognitive_vln.v3.adaptive_keyframes import AdaptiveCoverageAcquisition, PROTOCOL
+from cognitive_vln.v3.coverage_acquisition import acquisition_decision
+from test_waypoint_navigation import Sim
+
+
+class AdaptiveKeyframes(TestCase):
+    def setUp(self):
+        self.cfg=read_json("configs/main.json")
+        self.cfg["mapping"]["coverage_acquisition"]["window_poses"]=3
+        self.depth=np.full((32,32),2.,np.float32)
+        self.rgb=np.zeros((32,32,3),np.uint8)
+
+    def test_window_removes_identical_views_no_forced_probe(self):
+        sim=Sim([0,0,0])
+        s=AdaptiveCoverageAcquisition(self.cfg["mapping"])
+        panel=(sim.camera("front"),self.depth,self.rgb)
+        decisions=s.select_panorama({str(i):panel for i in range(40)})
+        self.assertEqual(sum(d["selected"] for d in decisions.values()),1)
+        for _ in range(15):
+            self.assertFalse(s.select(*panel)["selected"])
+        self.assertEqual(s.report()["selected_views"],1)
+
+    def test_more_than_300_novel_views_can_be_acquired(self):
+        sim=Sim([0,0,0])
+        s=AdaptiveCoverageAcquisition(self.cfg["mapping"])
+        for i in range(305):
+            sim.p[0]=i*10.
+            self.assertTrue(s.select(sim.camera("front"),self.depth,self.rgb)["selected"])
+        self.assertEqual(s.report()["selected_views"],305)
+
+    def test_independent_direction_and_new_area(self):
+        sim=Sim([0,0,0])
+        s=AdaptiveCoverageAcquisition(self.cfg["mapping"])
+        self.assertTrue(s.select(sim.camera("front"),self.depth,self.rgb)["selected"])
+        # A new region cannot be suppressed by previous visits.
+        sim.p[0]=10.
+        self.assertTrue(s.select(sim.camera("front"),self.depth,self.rgb)["selected"])
+        self.assertFalse(s.select(sim.camera("front"),self.depth,self.rgb)["selected"])
+        self.assertEqual(s.report()["observed_surface_coverage"],1.)
+
+    def test_invalid_depth_uses_rgb_only_evidence_no_fake_voxels(self):
+        sim=Sim([0,0,0])
+        s=AdaptiveCoverageAcquisition(self.cfg["mapping"])
+        d=np.zeros_like(self.depth)
+        self.assertTrue(s.select(sim.camera("front"),d,self.rgb)["selected"])
+        self.assertFalse(s.select(sim.camera("front"),d,self.rgb)["selected"])
+        self.assertTrue(s.select(sim.camera("front"),d,np.full_like(self.rgb,255))["selected"])
+        self.assertEqual(s.report()["covered_surface_voxels"],0)
+
+    def test_recorder_writes_only_selected_rgb_retains_all_depth_and_aliases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            sim=Sim([0,0,0])
+            rec=Recorder(root,sim,self.cfg)
+            sim.obs={"rgb":self.rgb,"depth":self.depth}
+            first=rec.save(sim.obs,"one","forward")
+            self.assertFalse(list(root.rglob("*.jpg")))
+            # Simulate a second episode observing exactly the same pixels.
+            second=rec.save(sim.obs,"two","forward")
+            rec.flush_semantic_photos()
+            self.assertEqual(len(list(root.rglob("*.npz"))),2)
+            self.assertEqual(len(list(root.rglob("*.jpg"))),1)
+            self.assertEqual(rec.capture_rgb_report()["semantic_rgb_views"],1)
+            rejected=next(f for f in rec.frames if not f["semantic_acquisition"]["front"]["selected"])
+            self.assertEqual(rejected["views"]["front"]["rgb_role"],"geometry_only")
+            self.assertFalse(acquisition_decision(rejected,"front",dense=True)["selected"])
+            self.assertEqual(list(semantic_views(rejected)),[])
+            # If GPT later visits this exact pose, preserve its visual evidence
+            # without changing the semantic acquisition result.
+            rec.save(sim.obs,rejected["episode_id"],"decision")
+            self.assertTrue((root/rejected["views"]["front"]["rgb"]).is_file())
+            self.assertEqual(rejected["views"]["front"]["rgb_role"],"navigation_evidence")
+            self.assertFalse(acquisition_decision(rejected,"front")["selected"])
+            validate_aliases(rec.frames)
+            restored=AdaptiveCoverageAcquisition(self.cfg["mapping"])
+            restored.restore(rec.frames,root,load_depth)
+            self.assertEqual(restored.report(),rec.photo_sampler.report())
+            self.assertEqual(restored.select(sim.camera("front"),self.depth,self.rgb),
+                             rec.photo_sampler.select(sim.camera("front"),self.depth,self.rgb))
+
+    def test_original_lookup_only_after_semantic_selection(self):
+        class Photos:
+            def __init__(self): self.calls=[]
+            def match(self,camera,depth):
+                self.calls.append(camera)
+                return None
+        with tempfile.TemporaryDirectory() as tmp:
+            sim=Sim([0,0,0])
+            rec=Recorder(Path(tmp),sim,self.cfg)
+            rec.original_photos=Photos()
+            sim.obs={"rgb":self.rgb,"depth":self.depth}
+            rec.save(sim.obs,"one","forward")
+            rec.save(sim.obs,"two","forward")
+            self.assertFalse(rec.original_photos.calls)
+            rec.flush_semantic_photos()
+            self.assertEqual(len(rec.original_photos.calls),1)
+            self.assertEqual(rec.frames[0]["semantic_acquisition"]["front"]["protocol"],PROTOCOL)

@@ -335,6 +335,7 @@ def build(args,cfg):
                         sampling["coverage_plan_selected" if plan["selected"] else "coverage_plan_skipped"]+=1
                         if not plan["selected"]:
                             sampling["redundant_views"]+=1
+                            sampling["rgb_not_acquired"]+=int(plan["reason"]=="rgb_not_acquired")
                             append_jsonl(sampling_path,{"view":ref,**plan})
                             continue
                     if not dense and record.get("semantic_replaced_by"):
@@ -434,7 +435,7 @@ def build(args,cfg):
                 raise RuntimeError("No SAM 3.1 evidence was produced; inspect detector.log")
         sampling_report={**dict(sampling),"selected_views":len(detector_refs),
                          "policy":"disabled" if args.no_detector else
-                         "dense_pose" if dense else ACQUISITION_PROTOCOL if sampling["coverage_plan_selected"] else keyframes.policy}
+                         "dense_pose" if dense else meta.get("semantic_acquisition",{}).get("protocol",ACQUISITION_PROTOCOL) if sampling["coverage_plan_selected"] else keyframes.policy}
         if not args.no_detector and keyframes is not None:
             sampling_report.update(redundant_candidates=keyframes.redundant_candidates,
                                    range_m=keyframes.range_m,range_margin_m=keyframes.range_margin_m,near_only=keyframes.near_only,

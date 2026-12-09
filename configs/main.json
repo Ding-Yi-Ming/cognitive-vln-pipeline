@@ -51,14 +51,18 @@
     "detector_imgsz": 1008,
     "coverage_acquisition": {
       "enabled": true,
+      "strategy": "h3_weighted_cover",
       "voxel_m": 0.15,
-      "station_m": 1.0,
-      "grid": 32,
-      "novel_surface_fraction": 0.15,
-      "novel_direction_fraction": 0.15,
-      "local_novel_fraction": 0.40,
-      "visual_change": 0.20,
-      "probe_every": 12
+      "grid": 64,
+      "insert_ratio": 0.85,
+      "window_poses": 10,
+      "window_surface_coverage": 0.98,
+      "independent_views": 2,
+      "view_angle_deg": 15,
+      "min_valid_depth_fraction": 0.15,
+      "rgb_only_pose_m": 0.75,
+      "rgb_only_angle_deg": 25,
+      "rgb_only_change": 0.2
     },
     "semantic_keyframes": {
       "probe_every": 12,

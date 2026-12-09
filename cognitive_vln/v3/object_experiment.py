@@ -42,6 +42,8 @@ def eligible_views(frames, mapping_ids):
         if str(frame["episode_id"]) not in mapping_ids or frame.get("geometry_reused_from"):
             continue
         for view, rec in sorted(frame["views"].items()):
+            if rec.get("rgb_role")=="geometry_only":
+                continue
             signature=pose_signature(rec["camera"])
             if signature in seen:
                 continue

@@ -644,7 +644,7 @@ def build_automatic_evidence(old,capture,traces, *, region_mode="physical"):
         anchor=observer.floor_anchor(frame,.95)
         if anchor:
             rid=nodes[anchor]["regions"][0]
-            regions[rid]["evidence_refs"].extend(f"{frame}:{view}" for view in record["views"])
+            regions[rid]["evidence_refs"].extend(f"{frame}:{view}" for view,item in record["views"].items() if item.get("rgb_role")!="geometry_only")
     for t in traces:
         for d in t["decisions"]:
             frame=d["frame"];choice=d.get("choice",{});label=choice.get("room")
