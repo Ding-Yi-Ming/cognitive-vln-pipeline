@@ -84,6 +84,10 @@ geometry. Cyan dots indicate depth-consistent projected surface points, not
 SAM outlines. Use for whole-object identity only; never cite/remove those refs.
 Check for radically wrong categories, reflections, parts, mixed distinct
 objects, implausible extent and duplicate IDs. Look at neighboring candidates too.
+A glass table may have only a measured horizontal tabletop in its 3-D evidence.
+Check full RGB context for the independent whole table and its support; do not
+reject it solely because the observed vertical span is thin. Never accept a
+floor patch as a table or infer a complete unmeasured 3-D extent.
 Name the real physical object from the evidence; do not infer a prior verdict.
 If identity/geometry is ambiguous report uncertain, not rejected; reject only
 clear component, structure or reflection. Use short ordinary English nouns.
