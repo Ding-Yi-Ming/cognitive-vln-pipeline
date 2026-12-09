@@ -192,13 +192,18 @@ class OriginalPhotos:
         q = np.asarray(camera["rotation_xyzw"])
         p = np.asarray(camera["position"])
         indices = self.tree.query_ball_point(p,self.cfg["max_position_m"])
+        self.stats["position_candidates"] += len(indices)
+        if not indices:
+            self.stats["no_position_candidate"] += 1
         threshold = cos(radians(self.cfg["max_angle_deg"])/2)
         best = None
         for index in indices:
             r = self.rows[index]
             dot = abs(float(np.dot(q,self.quats[index])))
             if dot < threshold:
+                self.stats["angle_rejected_candidates"] += 1
                 continue
+            self.stats["angle_compatible_candidates"] += 1
             try:
                 raw = self.depth(index)
                 a,ca,oa = overlap_stats(r["camera"],raw,camera,depth)
@@ -208,14 +213,22 @@ class OriginalPhotos:
                 continue
             # Different fields of view are expected. Calibrate using the
             # common measured region, but replace only broad full-view overlap.
-            if min(oa,ob)<self.cfg["min_overlap"] or min(ca,cb)<self.cfg["min_agreement"]:
+            if min(oa,ob)<self.cfg["min_overlap"]:
+                self.stats["overlap_rejected_candidates"] += 1
                 continue
+            if min(ca,cb)<self.cfg["min_agreement"]:
+                self.stats["depth_consistency_rejected_candidates"] += 1
+                continue
+            self.stats["geometry_compatible_candidates"] += 1
             offset=float(np.linalg.norm(p-r["camera"]["position"]))
             replace_ready=(r["photo_id"] not in self.saved
                            and min(a,b)>=self.cfg["replace_agreement"]
                            and offset<=self.cfg["replace_position_m"]
                            and dot>=cos(radians(self.cfg["replace_angle_deg"])/2))
-            rank = (replace_ready, min(a,b), (a+b)/2, dot, -offset, -index)
+            # Prefer unused, independently calibrated real photos over a repeated
+            # match, even when only supplementary coverage is possible.
+            rank = (replace_ready, r["photo_id"] not in self.saved,
+                    min(a,b), (a+b)/2, dot, -offset, -index)
             if best is None or rank > best[0]:
                 best = rank,index,a,b,ca,cb
         if best is None:
@@ -244,6 +257,9 @@ class OriginalPhotos:
             self.claimed.add(ident)
             self.stats["simulator_replacements"] += 1
         self.stats["compatible_matches"] += 1
+        self.stats["new_original_photos" if first else "repeated_original_matches"] += 1
+        if first and not replace:
+            self.stats["supplementary_original_photos"] += 1
         return {**self.saved[ident],"replaces_simulator":replace,
                 "original_to_simulator_agreement":round(a,4),
                 "simulator_to_original_agreement":round(b,4),
