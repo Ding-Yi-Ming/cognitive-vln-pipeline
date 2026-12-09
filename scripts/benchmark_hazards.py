@@ -200,12 +200,31 @@ def review_html(out, rows):
     body = []
     for r in rows:
         info = html.escape(f"{r['id']} | {r['scene']} | {r['category']} | {r['distance_m']}m")
-        body.append(f'<article><img src="{html.escape(r["rgb"])}"><p>{info}</p></article>')
+        body.append(f'<article><a href="{html.escape(r["rgb"])}" target="_blank"><img loading="lazy" src="{html.escape(r["rgb"])}"></a><p>{info}</p></article>')
     (out/"review.html").write_text('<meta charset="utf-8"><style>body{font:14px sans-serif}main{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px}img{width:100%;image-rendering:auto}article{border:1px solid #aaa;padding:5px}</style><h1>Blind candidate review (not ground truth)</h1><p>In review.csv label water_present as yes/no/uncertain; mask_verified=yes only if target mask is a valid visible water/pool mask. Review all visible water, not only the target object.</p><main>'+"".join(body)+"</main>",encoding="utf-8")
+
+def benchmark_config(args):
+    from cognitive_vln.v2.capture_profile import capture_sensors
+    cfg = load(args.config)
+    if args.rgb_resolution is not None:
+        cfg["mapping"]["capture_rgb_resolution"] = args.rgb_resolution
+    cfg["sensors"] = capture_sensors(cfg)
+    return cfg
+
+def check_existing_resolution(out, cfg, rows):
+    """Do not silently mix 224 and 648 pixel images in one candidate set."""
+    if (out/"frozen.json").exists():
+        raise ValueError("Cannot modify a frozen benchmark; use a new output directory")
+    resolution=cfg["sensors"]["rgb_resolution"]
+    expected=(resolution,resolution) if isinstance(resolution,int) else tuple(resolution)
+    for row in rows:
+        with Image.open(out/row["rgb"]) as im:
+            if im.size!=expected:
+                raise ValueError(f"Existing sample {row['id']} is {im.size}, expected {expected}; use a fresh --out")
 
 def render(args):
     inv = load(args.out/"inventory.json")
-    cfg = load(args.config)
+    cfg = benchmark_config(args)
     rng = random.Random(args.seed)
     root = Path(inv["scene_root"])
     # Round-robin by scene within each group, preserving broad physical diversity.
@@ -237,6 +256,7 @@ def render(args):
     if manifest.exists():
         rows = load(manifest)
         counts.update(r["group"] for r in rows)
+    check_existing_resolution(args.out,cfg,rows)
     done = {(r["scene"],int(r["object_id"])) for r in rows if r["group"]!="history"}
     failures = []
     scene_order = sorted(schedule)
@@ -270,7 +290,9 @@ def render(args):
                         break
                     rgb,d,m,cam = render_view(sim,cfg,r,pos,yaw)
                     visible = int(m.sum())
-                    if visible < args.min_pixels and not (g in ("pool","water") and saved < 2):
+                    # Keep the same minimum visible image fraction as the 224 baseline.
+                    min_pixels=math.ceil(args.min_pixels*m.size/(224*224))
+                    if visible < min_pixels and not (g in ("pool","water") and saved < 2):
                         continue
                     if np.mean(rgb.max(axis=-1)<8)>.90:
                         continue
@@ -310,10 +332,12 @@ def historical(args):
     """Re-render two historical negative views and a known scene-2 station.
     Scene-2 heading is unknown; inspect twelve headings separately.
     """
-    cfg=load(args.config)
+    cfg=benchmark_config(args)
     root=Path(load(args.out/"inventory.json")["scene_root"])
     manifest=args.out/"candidates.json"
-    rows=[r for r in load(manifest) if r["group"]!="history"] if manifest.exists() else []
+    existing=load(manifest) if manifest.exists() else []
+    check_existing_resolution(args.out,cfg,existing)
+    rows=[r for r in existing if r["group"]!="history"]
     stations={
         "17DRP5sb8fy":[
             ("f00363-left",[-5.41710090637207,.07244700193405151,-1.4207545518875122],
@@ -355,6 +379,74 @@ def historical(args):
     write_csv(args.out/"review.csv",rows)
     review_html(args.out,rows)
     print("Historical rerenders",sum(r["group"]=="history" for r in rows))
+
+def rerender(args):
+    """Matched-pose RGB resolution comparison, with no re-sampling or GPT."""
+    if args.source_out is None:
+        raise ValueError("rerender requires --source-out")
+    source=args.source_out.resolve()
+    if source==args.out.resolve():
+        raise ValueError("rerender requires a different output directory")
+    cfg=benchmark_config(args)
+    inv=load(source/"inventory.json")
+    root=Path(inv["scene_root"])
+    original=load(source/"candidates.json")
+    if not original:
+        raise ValueError("Empty source candidates")
+    manifest=args.out/"candidates.json"
+    provenance=args.out/"paired_render_protocol.json"
+    protocol={"source":str(source),"source_manifest_sha256":sha(source/"candidates.json"),
+              "sensors":cfg["sensors"]}
+    rows=load(manifest) if manifest.exists() else []
+    if rows and (not provenance.exists() or load(provenance)!=protocol):
+        raise ValueError("Cannot mix paired render protocols; use a fresh --out")
+    check_existing_resolution(args.out,cfg,rows)
+    save(provenance,protocol)
+    save(args.out/"inventory.json",inv)
+    done={r["id"] for r in rows}
+    grouped=defaultdict(list)
+    for r in original:
+        if r["id"] not in done: grouped[r["scene"]].append(r)
+    for scene,items in sorted(grouped.items()):
+        sim=make_sim(root/scene/(scene+".glb"),cfg,args.gpu)
+        try:
+            for old in items:
+                old_camera=load(source/old["camera"])
+                x,y,z,w=old_camera["rotation_xyzw"]
+                if abs(x)>1e-5 or abs(z)>1e-5:
+                    raise ValueError("Expected original yaw-only camera rotation")
+                pos=np.asarray(old_camera["foot"],dtype=np.float32)
+                yaw=2*math.atan2(y,w)
+                obj_id=-1 if old["group"]=="history" else int(old["object_id"])
+                rgb,d,m,cam=render_view(sim,cfg,{"object_id":obj_id},pos,yaw)
+                if (not np.allclose(cam["position"],old_camera["position"],atol=1e-5,rtol=0)
+                    or abs(np.dot(cam["rotation_xyzw"],old_camera["rotation_xyzw"]))<.99999
+                    or any(not np.isclose(cam[k],old_camera[k]) for k in ("fx","fy","cx","cy","width","height"))):
+                    raise ValueError(f"Paired camera calibration changed for {old['id']}")
+                folder=args.out/"samples"/old["id"]
+                folder.mkdir(parents=True,exist_ok=True)
+                Image.fromarray(rgb).save(folder/"rgb.jpg",quality=91)
+                np.savez_compressed(folder/"depth.npz",depth=d)
+                Image.fromarray(m.astype(np.uint8)*255).save(folder/"target_mask.png")
+                save(folder/"camera.json",cam)
+                row={**old,"visible_pixels":int(m.sum()),
+                     **{k:str((folder/v).relative_to(args.out)) for k,v in
+                        {"rgb":"rgb.jpg","depth":"depth.npz","target_mask":"target_mask.png","camera":"camera.json"}.items()},
+                     "water_present":"","mask_verified":"","note":""}
+                rows.append(row)
+                save(manifest,rows)
+            print(f"Paired render {scene}: {len(rows)}/{len(original)}",flush=True)
+        finally:
+            sim.close()
+    existing={r["id"]:r for r in read_csv(args.out/"review.csv")} if (args.out/"review.csv").exists() else {}
+    for r in rows:
+        for k in ("water_present","mask_verified","note"):
+            r[k]=existing.get(r["id"],{}).get(k,"")
+    write_csv(args.out/"review.csv",rows)
+    review_html(args.out,rows)
+    save(args.out/"render_report.json",{"counts":dict(Counter(r["group"] for r in rows)),
+         "config":cfg["sensors"],"paired_source_count":len(original),"complete":len(rows)==len(original)})
+    print("Paired render complete",len(rows),flush=True)
 
 def freeze(args):
     rows = read_csv(args.out/"review.csv")
@@ -492,10 +584,12 @@ def report(args):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("stage",choices=["inventory","render","historical","freeze","infer","report"])
+    p.add_argument("stage",choices=["inventory","render","historical","rerender","freeze","infer","report"])
     p.add_argument("--scene-root",type=Path,default=Path("data/scene_datasets/mp3d"))
     p.add_argument("--config",type=Path,default=Path("configs/main.json"))
     p.add_argument("--out",type=Path,required=True)
+    p.add_argument("--source-out",type=Path,help="Existing candidate directory for matched-pose rerender")
+    p.add_argument("--rgb-resolution",type=int,help="Override mapping RGB resolution for this benchmark only")
     p.add_argument("--seed",type=int,default=173)
     p.add_argument("--gpu",type=int,default=0)
     p.add_argument("--count",type=int,default=600)
@@ -503,7 +597,7 @@ def main():
     p.add_argument("--max-views",type=int,default=6)
     p.add_argument("--min-pixels",type=int,default=100)
     a=p.parse_args()
-    if a.count<2 or a.max_views<1 or a.oversample<1 or a.min_pixels<1:
+    if a.count<2 or a.max_views<1 or a.oversample<1 or a.min_pixels<1 or (a.rgb_resolution is not None and a.rgb_resolution<1):
         p.error("Invalid sampling parameters")
     a.out.mkdir(parents=True,exist_ok=True)
     globals()[a.stage](a)
