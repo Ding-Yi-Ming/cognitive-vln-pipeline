@@ -4,7 +4,7 @@ from math import cos, radians
 import numpy as np
 
 
-PROTOCOL = "rgbd_geometry_first_label_evidence_v4_glass_surface"
+PROTOCOL = "rgbd_geometry_first_label_evidence_v5_material_surface"
 LARGE_OBJECTS = frozenset({"bed", "sofa", "television", "cabinet", "counter", "curtain",
                            "shelf", "bookshelf", "table", "dining table", "coffee table",
                            "desk", "bathtub", "bench", "fireplace", "piano"})
@@ -45,6 +45,9 @@ def supported(obs, policy):
             and quality.get("reason")=="measured_horizontal_surface"
             and quality.get("measured_plane_area_m2",0)>=.012
             and obs["depth_supported_pixels"]>=12):
+        return True
+    from .material_recovery import sparse_support_verified
+    if sparse_support_verified(obs):
         return True
     return (obs["depth_supported_pixels"]/max(1,obs.get("mask_pixels",0))
             >=policy["min_depth_fraction"])
