@@ -180,7 +180,11 @@ class OriginalPhotos:
         for frame in frames:
             if frame.get("geometry_reused_from"):
                 continue
-            for rec in frame.get("original_views", {}).values():
+            # Older captures can have a separate finalized overlay. Remember
+            # those IDs too, so continuing a capture cannot reacquire them.
+            records=[*frame.get("original_views",{}).values(),
+                     *frame.get("semantic_original_views",{}).values()]
+            for rec in records:
                 if rec.get("selection_protocol")=="online_original_first_h3_v1" and rec["photo_id"] in self.saved:
                     raise ValueError("duplicate online original photo ID in capture")
                 self.saved[rec["photo_id"]] = {k:rec[k] for k in ("rgb","depth","camera","photo_id","source")}
