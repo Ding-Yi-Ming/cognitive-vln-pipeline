@@ -41,7 +41,8 @@ def supported(obs, policy):
     # Independent viewing angles and semantic review still apply.
     from .transparent_surface import PROTOCOL as GLASS_SURFACE_PROTOCOL
     quality=obs.get("depth_quality",{})
-    if (obs.get("material_hint")=="glass" and quality.get("method")==GLASS_SURFACE_PROTOCOL
+    if ((obs.get("material_hint")=="glass" or obs.get("surface_risk_profile")=="horizontal")
+            and quality.get("method")==GLASS_SURFACE_PROTOCOL
             and quality.get("reason")=="measured_horizontal_surface"
             and quality.get("measured_plane_area_m2",0)>=.012
             and obs["depth_supported_pixels"]>=12):
