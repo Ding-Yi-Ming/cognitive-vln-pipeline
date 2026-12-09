@@ -117,8 +117,13 @@ BOUNDARIES: the program fuses RGB-D, 360-degree range returns, floor support,
 robot clearance and motion feedback into a single traversability map. Green =
 traversable, dark = blocked, gray = unknown. Do not classify ordinary walls,
 furniture or steps, or redraw the map. Never enter unknown or blocked cells.
-Only flag visually obvious water/pools/drops or a transparent glass barrier
-that remains unresolved by sensors. Optional hazards are normalized polygons
+Actively inspect each current view for obvious pools/water/drops or floor-reaching glass.
+A real swimming pool remains dangerous even if no height difference is measured,
+its water surface is flat, or its interior is a missing/black scan. A carpet,
+dry reflective floor, a mirror or a glass tabletop is not water. Flag a visually
+obvious hazard even if SAM did not propose one; only the observed polygon may be
+marked. Do not revisit a confirmed or unresolved static water footprint merely
+to accumulate votes. Keep missing unanchored geometry unknown. Optional hazards are normalized polygons
 tightly covering the visible unsafe surface: [{"category":"swimming_pool",
 "view":"front","polygon":[[0.23,0.45],[0.72,0.45],[0.78,0.90],[0.18,0.90]]}].
 Do not copy the example coordinates. Allowed categories: swimming_pool, water,
@@ -246,6 +251,13 @@ DIRECTLY edit the false obstacle. geometry_repair_candidates lists exact
 editable hypotheses R... on the map (orange). The additional review image
 shows the original evidence reference, outlined glass polygon or actual
 depth-supported floor pixels. Compare imagery, map and failure feedback.
+When a review_water_region is offered, inspect the outlined original views together.
+Use the same standalone geometry_repair action with an additional verdict:
+"confirmed" for a real pool/water surface, "false_positive" only when the shown
+outline clearly covers dry floor/carpet or another non-water object, "uncertain"
+when there is not enough visual evidence. This never creates free geometry.
+Review the region before trying to cross it; do not re-review an unchanged
+confirmed/uncertain footprint. Cite every offered evidence reference.
 When the evidence shows an erroneous glass projection or a contradicted
 RGB-D wall, use this standalone action:
 {"geometry_repair":{"target_id":"<offered R id>","evidence_refs":["<shown frame:view>"],"reason":"explain exactly why the wall is false"}}
