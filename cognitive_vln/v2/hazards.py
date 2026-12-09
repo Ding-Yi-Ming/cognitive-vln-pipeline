@@ -299,7 +299,8 @@ def apply_marks(fusion,frames,decision,load_depth,root):
 def detector_marks(response,view,min_confidence=.55):
     """Adapt SAM text-prompt segments for unusual barriers."""
     names={"swimming pool":"swimming_pool","water surface":"water","water":"water",
-           "glass door":"glass","glass wall":"glass","glass partition":"glass","glass panel":"glass"}
+           "glass door":"glass","glass wall":"glass","glass partition":"glass","glass panel":"glass",
+           "glass shower door":"glass","glass shower partition":"glass","glass railing":"glass","glass window":"glass"}
     marks=[]
     for row in response.get("detections",[]):
         category=names.get(str(row.get("category","")).lower().replace("_"," ").strip())
