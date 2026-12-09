@@ -119,6 +119,8 @@ def main():
         t=perf_counter()
         for worker in workers:
             worker.call(request(jobs[0][1]))
+            if len(workers)>1 and worker.meta.get("inference_protocol")=="lazy_query_masks_v1":
+                worker.call({"control":"release_cuda_cache"})
         warm_seconds=perf_counter()-t
         with ThreadPoolExecutor(max_workers=len(workers)) as ex:
             t=perf_counter()

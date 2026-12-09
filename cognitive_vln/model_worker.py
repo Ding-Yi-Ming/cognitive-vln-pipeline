@@ -151,6 +151,9 @@ def main():
                 request = json.loads(line)
                 result = worker.rank(request) if mode == "qwen-rank" else worker.infer(request)
             except Exception as error:
+                if mode in {"sam31-detector", "sam31-auto"}:
+                    from traceback import print_exc
+                    print_exc()
                 result = {"error": type(error).__name__ + ": " + str(error)}
             print(json.dumps(result, allow_nan=False), file=protocol, flush=True)
 

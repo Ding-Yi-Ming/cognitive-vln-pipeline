@@ -401,6 +401,10 @@ class SAM31Detector:
         }
 
     def infer(self, request):
+        if request == {"control": "release_cuda_cache"}:
+            from torch import cuda
+            cuda.empty_cache()
+            return {"control": "release_cuda_cache"}
         classes = request.get("classes")
         if (not isinstance(classes, list) or not classes or
                 any(not isinstance(c, str) or not c.strip() for c in classes) or
