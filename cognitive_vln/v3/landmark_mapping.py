@@ -846,7 +846,8 @@ def gpt_review_reasons(row, verdict, cfg):
     if mandatory_gpt_category(proposal["proposed_category"]) or mandatory_gpt_category((verdict or {}).get("category")) or mandatory_gpt_category((verdict or {}).get("qwen_category")):
         reasons.append("mandatory_risk_category")
     if any(o["values"].get("material_prompt") or
-           o["values"].get("depth_quality",{}).get("method")=="material_measured_surface_v1"
+           o["values"].get("depth_quality",{}).get("method") in {"material_measured_surface_v1",
+                                                               "measured_glass_table_horizontal_surface_v1"}
            for o in row.get("attributes",[])):
         reasons.append("material_surface_risk")
     if row.get("experimental_geometry_pending"): reasons.append("geometry_pending")
