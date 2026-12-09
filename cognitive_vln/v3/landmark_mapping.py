@@ -27,7 +27,7 @@ from .instance_labeler import settings, load_frozen, annotation_settings_sha256,
 LANDMARK_PROTOCOL = "vlm_discovery_metric_landmarks_v1"
 DISCOVERY_PROTOCOL = "vlm_category_inventory_v9_precision_first_core_sam"
 DISCOVERY_HARD_TOKEN_CAP = 256
-FIXED_DETECTION_PROTOCOL = "sam31_fixed_full_landmark_v2_glass_material"
+FIXED_DETECTION_PROTOCOL = "sam31_fixed_full_landmark_v3_material_risks"
 
 # Shared visual admission rules, not a closed vocabulary. Keep the examples
 # about observable evidence rather than disallowing any genuine object class.
@@ -88,6 +88,10 @@ A glass table may have only a measured horizontal tabletop in its 3-D evidence.
 Check full RGB context for the independent whole table and its support; do not
 reject it solely because the observed vertical span is thin. Never accept a
 floor patch as a table or infer a complete unmeasured 3-D extent.
+For transparent/reflective cabinets, mirrors, vessels and thin structures,
+check that the outlined measured foreground or frame belongs to the actual
+physical object, not transmitted background, reflections or another item.
+Do not confuse a transparent material hint with a confirmed material label.
 Name the real physical object from the evidence; do not infer a prior verdict.
 If identity/geometry is ambiguous report uncertain, not rejected; reject only
 clear component, structure or reflection. Use short ordinary English nouns.
@@ -330,9 +334,10 @@ def cached_call(worker, request, cache, stats):
 
 
 def fixed_landmark_prompts():
-    """Test the complete curated vocabulary on each acquired view, core first."""
-    from ..pipeline.transparent_surface import GLASS_TABLE_PROMPTS
-    return [*CORE_OBJECTS, *DETAIL_OBJECTS, *GLASS_TABLE_PROMPTS]
+    """Retain full canonical vocabulary, add open-vocabulary material prompts."""
+    from ..pipeline.material_risk import active_material_prompts
+    base=[*CORE_OBJECTS,*DETAIL_OBJECTS]
+    return list(dict.fromkeys([*base,*active_material_prompts(base)]))
 
 
 def configure_fixed_landmark_mapping(mapping):
@@ -344,26 +349,10 @@ def configure_fixed_landmark_mapping(mapping):
 
 def mark_fixed_proposals(response):
     """SAM supplies hypotheses and geometry, not independent Qwen evidence."""
-    from ..pipeline.transparent_surface import GLASS_TABLE_PROMPTS, material_hint
-    rows=[]
-    for raw in response["detections"]:
-        item={**raw,"landmark_proposal":True}
-        primary=item.get("proposal_hint") or item.get("category")
-        glass=material_hint(item)
-        # Attribute prompts are not new navigation categories. Keep exact
-        # original material evidence separately, including NMS alternatives.
-        if glass and (primary in GLASS_TABLE_PROMPTS or primary in GLASS_TABLE_PROMPTS.values()):
-            item["material_hint"]="glass"
-            item["material_prompt"]=glass
-            for key in ("proposal_hint","category"):
-                if item.get(key) in GLASS_TABLE_PROMPTS:
-                    item[key]=GLASS_TABLE_PROMPTS[item[key]]
-            for key in ("proposal_alternatives","alternative_categories"):
-                if key in item:
-                    item[key]=[{**a,"category":GLASS_TABLE_PROMPTS.get(a.get("category"),a.get("category"))}
-                               if isinstance(a,dict) else a for a in item[key]]
-        rows.append(item)
-    return {**response,"detections":rows}
+    from ..pipeline.material_risk import risk_proposal
+    base=[*CORE_OBJECTS,*DETAIL_OBJECTS]
+    return {**response,"detections":[risk_proposal({**item,"landmark_proposal":True},base)
+                                     for item in response["detections"]]}
 
 
 def _prepare_detection_images(config, frames, images, capture, *, dense, depth_loader):
@@ -856,6 +845,10 @@ def gpt_review_reasons(row, verdict, cfg):
     reasons=[]
     if mandatory_gpt_category(proposal["proposed_category"]) or mandatory_gpt_category((verdict or {}).get("category")) or mandatory_gpt_category((verdict or {}).get("qwen_category")):
         reasons.append("mandatory_risk_category")
+    if any(o["values"].get("material_prompt") or
+           o["values"].get("depth_quality",{}).get("method")=="material_measured_surface_v1"
+           for o in row.get("attributes",[])):
+        reasons.append("material_surface_risk")
     if row.get("experimental_geometry_pending"): reasons.append("geometry_pending")
     if row.get("fusion_geometry_review_required"): reasons.append("fusion_surface_ambiguity")
     if not proposal["proposed_category"]: reasons.append("missing_proposed_category")
