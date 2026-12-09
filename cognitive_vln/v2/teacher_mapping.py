@@ -123,7 +123,7 @@ its water surface is flat, or its interior is a missing/black scan. A carpet,
 dry reflective floor, a mirror or a glass tabletop is not water. Flag a visually
 obvious hazard even if SAM did not propose one; only the observed polygon may be
 marked. Do not revisit a confirmed or unresolved static water footprint merely
-to accumulate votes. Keep missing unanchored geometry unknown. Optional hazards are normalized polygons
+to accumulate votes. Treat large unrecognizable near-black scan holes as blocked wherever the controller has a visible local footprint. Do not assign a water label or request repeated inspection simply because a black patch has no class. Reliable measured floor or supported treads are not black scan holes; unseen extent stays unknown. Optional hazards are normalized polygons
 tightly covering the visible unsafe surface: [{"category":"swimming_pool",
 "view":"front","polygon":[[0.23,0.45],[0.72,0.45],[0.78,0.90],[0.18,0.90]]}].
 Do not copy the example coordinates. Allowed categories: swimming_pool, water,
