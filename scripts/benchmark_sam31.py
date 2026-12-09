@@ -114,18 +114,20 @@ def main():
                 result.append({"image":path,"sha256":key,"wall_seconds":perf_counter()-start,
                                "response":response})
             return result
+        # Initial CUDA workspaces can peak simultaneously when both workers
+        # warm up on the same image. Warmup is outside the timed experiment.
+        t=perf_counter()
+        for worker in workers:
+            worker.call(request(jobs[0][1]))
+        warm_seconds=perf_counter()-t
         with ThreadPoolExecutor(max_workers=len(workers)) as ex:
-            t=perf_counter()
-            warm=[ex.submit(w.call,request(jobs[0][1])) for w in workers]
-            for f in warm: f.result()
-            warm_seconds=perf_counter()-t
             t=perf_counter()
             tasks=[ex.submit(run,w,jobs[i::len(workers)]) for i,w in enumerate(workers)]
             rows=[r for f in tasks for r in f.result()]
             wall=perf_counter()-t
         report={"classes":classes,"workers":args.workers,"requested_batch":args.batch,
                 "model_metadata":workers[0].meta,"load_seconds":load_seconds,
-                "warmup_seconds":warm_seconds,"wall_seconds":wall,
+                "warmup_seconds":warm_seconds,"warmup_mode":"sequential","wall_seconds":wall,
                 "images_per_second":len(rows)/wall,"throughput_seconds_per_image":wall/len(rows),
                 "mean_latency_seconds":float(np.mean([r["wall_seconds"] for r in rows])),
                 "images":rows}
