@@ -15,7 +15,7 @@ from ..pipeline.cli import locked
 from ..pipeline.world import World
 from ..pipeline.view_pipeline import OrderedViewPipeline, admit_view
 from ..pipeline.mask_graph_fusion import consolidate_mask_graph, compact_spatial_audit, METHOD as INSTANCE_FUSION_METHOD
-from ..sam31_detector import cached_sam_detection, open_detector, segmentation_mode, independent_labeling, prompt_policy
+from ..sam31_detector import cached_sam_detection, prefetch_fixed_sam, open_detector, segmentation_mode, independent_labeling, prompt_policy
 from ..v3.instance_labeler import freeze_instances, label_world
 from ..v3.landmark_mapping import (enabled as landmark_enabled, prepare_fixed_detection,
     fixed_landmark_prompts, configure_fixed_landmark_mapping, mark_fixed_proposals, FIXED_DETECTION_PROTOCOL)
@@ -281,6 +281,15 @@ def build(args,cfg):
             detector_meta={**detector.meta,"input":images.metadata(),
                            **({"landmark_detection_protocol":FIXED_DETECTION_PROTOCOL} if resident else {})}
             cache=root.parent/"sam31-view-cache"
+            if landmark_enabled(cfg):
+                prefetch=prefetch_fixed_sam(detector,mapping,detection_paths,classes,cache,
+                    root/"detector.log",imgsz=images.imgsz)
+                write_json(root/"sam31-prefetch.json",prefetch)
+                record_details("sam31_prefetch",prefetch)
+                for key,value in prefetch.get("counts",{}).items():
+                    sampling["prefetch_"+key]=value
+                print(f"SAM fixed prefetch: {prefetch}",flush=True)
+                detector_seconds+=prefetch["wall_seconds"]
             consecutive_errors=0
             def admission_error(ctx, error):
                 nonlocal consecutive_errors

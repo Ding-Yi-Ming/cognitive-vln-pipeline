@@ -1,5 +1,9 @@
 """Text, automatic and hybrid SAM 3.1 mask proposals."""
+from collections import Counter
+from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
 from math import isfinite
+import os
 from pathlib import Path
 from time import perf_counter
 
@@ -12,7 +16,7 @@ from .worker import ModelWorker, WorkerUnavailable
 
 CHECKPOINT = "sam3.1_multiplex.pt"
 IMAGE_SIZE = 1008
-PROMPT_BATCH_SIZE = 8
+PROMPT_BATCH_SIZE = 16
 CONFIDENCE = .50
 MAX_DETECTIONS = 45
 UNLABELED = "__sam_instance__"
@@ -184,7 +188,7 @@ def hybrid_proposals(text, auto):
     trows, arows = _all_masks(text), _all_masks(auto)
     if any(r["category"] == UNLABELED for r in trows) or any(r["category"] != UNLABELED for r in arows):
         raise ValueError("SAM hybrid component response does not match its mode")
-    anchors = [(r, _mask_grid(r)) for r in trows]
+    anchors = [(r, _mask_grid(r)) for r in trows] if arows else []
     anchors = [(r,m,int(m.sum())) for r,m in anchors]
     # Keep semantic proposals as evidence, never as geometry-fusion class votes.
     kept = [{**{k:v for k,v in r.items() if k != "alternative_categories"},
@@ -239,11 +243,81 @@ def cached_sam_detection(detector, request, cache, stats):
         stats["cache_read_errors"] += 1
     stats["model_calls"] += 1
     raw = detector.call(request)
+    for k,v in raw.get("inference_metrics",{}).items():
+        if type(v) in (int,float):
+            stats["sam_"+k]+=v
     try:
         write_json(path, {"key":key, "response_sha256":digest(raw), "response":raw})
     except OSError:
         stats["cache_write_errors"] += 1
     return raw
+
+
+def prefetch_fixed_sam(detector, settings, paths, classes, cache, log, *, imgsz=IMAGE_SIZE):
+    """Independent resident processes precompute exact fixed-image cache entries.
+
+    Preserve the original ordered RGB-D admission and replacement decisions.
+    Only pre-rendered selected images are queued; conditional simulator
+    fallbacks still run in the original loop. No shared model/pipe per thread.
+    """
+    workers=settings.get("sam31_workers",1)
+    if type(workers) is not int or not 1 <= workers <= 4:
+        raise ValueError("mapping.sam31_workers must be 1..4")
+    if workers==1 or len(paths)<2:
+        return {"workers":1,"enabled":False,"wall_seconds":0.0}
+    started=perf_counter()
+    # Identical image bytes and requests share one cache entry.
+    unique={}
+    for ref,path in paths.items():
+        unique.setdefault(file_digest(path),(ref,str(path)))
+    jobs=list(unique.values())
+    workers=min(workers,len(jobs))
+    def consume(worker, part):
+        stats=Counter()
+        errors=[]
+        for ref,path in part:
+            request={"image":path,"classes":list(classes),"imgsz":imgsz,
+                     "hybrid_auto_policy":"never"}
+            try:
+                if isinstance(worker,HybridSAM31Worker):
+                    # Same component request as Hybrid.cached_call; do not
+                    # polygon-rasterize text-only results twice.
+                    request.pop("hybrid_auto_policy")
+                    cached_sam_detection(worker.text,request,cache,stats)
+                else:
+                    cached_sam_detection(worker,request,cache,stats)
+                stats["completed"]+=1
+            except (RuntimeError,ValueError,OSError,TimeoutError) as error:
+                errors.append({"ref":ref,"error":type(error).__name__,"message":str(error)})
+                # Leave failed and remaining jobs to ordinary ordered
+                # processing; avoid repeated OOM/transport failures.
+                break
+        return stats,errors
+    counts=Counter()
+    failures=[]
+    with ExitStack() as stack:
+        pool=[detector]
+        for i in range(1,workers):
+            try:
+                worker=stack.enter_context(open_detector(settings,
+                    Path(log).with_name(f"detector-parallel-{i}.log"),directed_only=True))
+            except (RuntimeError,OSError,TimeoutError) as error:
+                failures.append({"worker":i,"phase":"startup","error":type(error).__name__,
+                                 "message":str(error)})
+                print(f"SAM parallel worker {i} unavailable; continuing with {len(pool)} workers",flush=True)
+                break
+            if worker.meta != detector.meta:
+                raise RuntimeError("parallel SAM workers have different inference identities")
+            pool.append(worker)
+        load_seconds=perf_counter()-started
+        with ThreadPoolExecutor(max_workers=len(pool)) as executor:
+            futures=[executor.submit(consume,w,jobs[i::len(pool)]) for i,w in enumerate(pool)]
+            for future in futures:
+                stats,errors=future.result()
+                counts.update(stats); failures.extend(errors)
+    return {"workers":len(pool),"requested_workers":workers,"enabled":True,"unique_images":len(jobs),
+            "worker_start_seconds":load_seconds,"wall_seconds":perf_counter()-started,
+            "counts":dict(counts),"errors":failures}
 
 
 def deduplicate(proposals, limit=MAX_DETECTIONS):
@@ -296,9 +370,11 @@ class SAM31Detector:
             raise ValueError(f"SAM 3.1 requires {CHECKPOINT}, not a SAM 3 or YOLO checkpoint")
         weights_file = file_metadata(path)
         import ultralytics
-        from ultralytics.models.sam import SAM3SemanticPredictor
+        if ultralytics.__version__ != "8.4.226":
+            raise RuntimeError("lazy SAM masks require the pinned ultralytics==8.4.226")
+        from .sam31_lazy import LazySAM3SemanticPredictor
 
-        self.predictor = SAM3SemanticPredictor(overrides={
+        self.predictor = LazySAM3SemanticPredictor(overrides={
             "model": str(path), "task": "segment", "mode": "predict",
             "imgsz": IMAGE_SIZE, "conf": CONFIDENCE, "device": 0,
             "quantize": 16, "save": False, "verbose": False,
@@ -306,15 +382,22 @@ class SAM31Detector:
         })
         # Fail at worker startup if the checkpoint cannot actually be loaded.
         self.predictor.setup_model()
+        self.prompt_batch_size=int(os.environ.get("SAM31_PROMPT_BATCH",PROMPT_BATCH_SIZE))
+        if self.prompt_batch_size not in (8,16,32):
+            raise ValueError("SAM31_PROMPT_BATCH must be 8, 16 or 32")
+        # 32 is an explicitly requested memory/throughput experiment; 16 is
+        # the upstream limit. One grounding pass per batch is required.
+        self.predictor.model.max_text_batch=self.prompt_batch_size
         self.meta = {
             "backend": "sam31", "weights": str(path),
             "weights_file": weights_file, "ultralytics": ultralytics.__version__,
             "prompt_free": False, "imgsz": IMAGE_SIZE, "confidence_threshold": CONFIDENCE,
-            "prompt_batch_size": PROMPT_BATCH_SIZE, "max_detections": MAX_DETECTIONS,
+            "prompt_batch_size": self.prompt_batch_size, "max_detections": MAX_DETECTIONS,
             "cross_prompt_mask_iou": SAME_MASK_IOU,
             "same_class_mask_iou": SAME_CLASS_MASK_IOU,
             "same_class_mask_containment": SAME_CLASS_CONTAINMENT, "precision": "fp16",
             "tracking": False, "interface": "SAM3SemanticPredictor",
+            "inference_protocol": "lazy_query_masks_v1",
         }
 
     def infer(self, request):
@@ -329,12 +412,20 @@ class SAM31Detector:
         invalid_masks = 0
         low_confidence_excluded = 0
         started = perf_counter()
+        metrics = Counter()
         self.predictor.reset_image()
         try:
+            t=perf_counter()
             self.predictor.set_image(str(request["image"]))
-            for start in range(0, len(classes), PROMPT_BATCH_SIZE):
-                prompts = classes[start:start + PROMPT_BATCH_SIZE]
+            metrics["image_setup_seconds"]=perf_counter()-t
+            batch_size=getattr(self,"prompt_batch_size",PROMPT_BATCH_SIZE)
+            for start in range(0, len(classes), batch_size):
+                prompts = classes[start:start + batch_size]
+                t=perf_counter()
                 results = self.predictor(text=prompts)
+                metrics["prompt_wall_seconds"]+=perf_counter()-t
+                metrics["prompt_batches"]+=1
+                metrics.update(getattr(self.predictor,"batch_stats",{}))
                 if len(results) != 1:
                     raise ValueError("expected one SAM result per input image")
                 image = results[0]
@@ -364,8 +455,12 @@ class SAM31Detector:
                                        "polygon": np.clip(poly, 0, 1).tolist()}, mask))
         finally:
             self.predictor.reset_image()
+        t=perf_counter()
         detections, suppressed, overflow = deduplicate(proposals)
+        metrics["deduplicate_seconds"]=perf_counter()-t
         return {"detections": detections, "raw_proposal_count": len(proposals) + invalid_masks + low_confidence_excluded,
+                "inference_metrics":dict(metrics),
+                "memory_metrics":getattr(self.predictor,"memory_metrics",lambda:{})(),
                 "invalid_masks": invalid_masks, "low_confidence_excluded": low_confidence_excluded,
                 "seconds": perf_counter() - started,
                 "same_mask_suppressed": suppressed, "max_detections_excluded": overflow}
