@@ -297,18 +297,25 @@ def semantic_frames(raw):
         views={k:dict(v) for k,v in frame["views"].items()}
         row={**frame,"views":views}
         if not frame.get("geometry_reused_from"):
-            for name,record in frame.get("original_views",{}).items():
-                if name not in views:
+            finalized="semantic_original_views" in frame
+            selected=frame.get("semantic_original_views",frame.get("original_views",{}))
+            for name,record in selected.items():
+                simulator_name=record.get("matched_simulator_view",name)
+                if simulator_name not in views:
                     raise ValueError("original RGB-D has no acquired simulator counterpart")
                 ident=record["photo_id"]
                 if ident not in seen:
                     ref="original_"+name
                     if ref in views:
                         raise ValueError("duplicate original view name")
-                    views[ref]={**record,"matched_simulator_view":name}
+                    views[ref]={**record,"matched_simulator_view":simulator_name}
                     if record.get("replaces_simulator"):
-                        views[name]["semantic_replaced_by"]=ref
+                        if views[simulator_name].get("semantic_replaced_by"):
+                            raise ValueError("multiple replacements claimed for one simulator view")
+                        views[simulator_name]["semantic_replaced_by"]=ref
                     seen.add(ident)
+                elif finalized:
+                    raise ValueError("duplicate photo in finalized original selection")
         row["views"]={**{k:v for k,v in views.items() if is_original(v)},
                       **{k:v for k,v in views.items() if not is_original(v)}}
         frames[frame["id"]]=row
