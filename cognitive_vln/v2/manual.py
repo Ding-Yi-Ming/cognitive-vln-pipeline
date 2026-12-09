@@ -407,7 +407,7 @@ class Recorder:
                     frame["boundary_detector_error"]=str(error)
                     self.detector=None
                     break
-            frame["boundary_marks"]=marks[:8]
+            frame["boundary_marks"]=sorted(marks,key=lambda m:m["category"] not in {"water","swimming_pool"})[:8]
             replay_detector_marks(self.fusion,frame,load_depth,self.root)
         self.sync_grid()
         self._capture_by_pose[signature]=ident
@@ -439,7 +439,7 @@ class Recorder:
         tracked=self.frontier_history.update(rows)
         return [{**f,"map_label":f"F{i+1}"} for i,f in enumerate(tracked)]
 
-    def hazard_guard(self,a,b):
+    def hazard_guard(self,a,b,*,water_only=False):
         # Actual walked centers override stale visual hypotheses, but never
         # deliberately enter annotated non-walkable cells to test them.
         row=self.fusion.floor(a[1])
@@ -459,6 +459,10 @@ class Recorder:
         target=tuple(np.floor(np.asarray(b)[[0,2]]/self.fusion.cell).astype(int))
         centers=set(map(tuple,np.floor(np.linspace(a,b,max(2,int(dist(a,b)/self.fusion.cell*3)+1))[:,[0,2]]/self.fusion.cell).astype(int)))
         swept_cells=(cells-initial)|centers|{target}
+        if water_only:
+            active=set().union(*(set(self.fusion.hazards.active_votes(ident,cat))
+                                 for cat in ("water","swimming_pool")))
+            return bool((swept_cells-set(row["walk"]))&active)
         return bool(swept_cells&blocked) or any(
             cell not in row["walk"] and self.fusion.hazards.blocks_cell(ident,cell)
             for cell in swept_cells)
@@ -498,6 +502,8 @@ class Recorder:
     def forward_guard(self,a,b):
         # Do not run full swept 3-D tread search for every ordinary flat step.
         hazard=self.hazard_guard(a,b)
+        if hazard and self.hazard_guard(a,b,water_only=True):
+            return "hazard_guard"
         planar=not hazard and safe(self.grid,*self.fresh,a,b)
         if planar and self.flat_supported(a,b):
             return None
