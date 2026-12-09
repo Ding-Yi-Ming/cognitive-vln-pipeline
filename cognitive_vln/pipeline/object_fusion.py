@@ -4,7 +4,7 @@ from math import cos, radians
 import numpy as np
 
 
-PROTOCOL = "rgbd_geometry_first_label_evidence_v3"
+PROTOCOL = "rgbd_geometry_first_label_evidence_v4_glass_surface"
 LARGE_OBJECTS = frozenset({"bed", "sofa", "television", "cabinet", "counter", "curtain",
                            "shelf", "bookshelf", "table", "dining table", "coffee table",
                            "desk", "bathtub", "bench", "fireplace", "piano"})
@@ -33,10 +33,21 @@ def evidence_policy(settings):
 
 
 def supported(obs, policy):
-    return (obs.get("center_xyz") is not None and obs.get("bounds_xyz") is not None
-            and obs.get("depth_supported_pixels", 0) >= policy["min_depth_pixels"]
-            and obs.get("depth_supported_pixels", 0) / max(1, obs.get("mask_pixels", 0))
-            >= policy["min_depth_fraction"])
+    if (obs.get("center_xyz") is None or obs.get("bounds_xyz") is None or
+            obs.get("depth_supported_pixels",0)<policy["min_depth_pixels"]):
+        return False
+    # A sparse, actually measured glass plane is a different support
+    # hypothesis, not permission to relax all object's depth thresholds.
+    # Independent viewing angles and semantic review still apply.
+    from .transparent_surface import PROTOCOL as GLASS_SURFACE_PROTOCOL
+    quality=obs.get("depth_quality",{})
+    if (obs.get("material_hint")=="glass" and quality.get("method")==GLASS_SURFACE_PROTOCOL
+            and quality.get("reason")=="measured_horizontal_surface"
+            and quality.get("measured_plane_area_m2",0)>=.012
+            and obs["depth_supported_pixels"]>=12):
+        return True
+    return (obs["depth_supported_pixels"]/max(1,obs.get("mask_pixels",0))
+            >=policy["min_depth_fraction"])
 
 
 def geometry_match(position, bounds, prior_position, prior_bounds, *, same_label, merge_m=.10):
