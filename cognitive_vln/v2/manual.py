@@ -205,24 +205,63 @@ class Recorder:
                 self._archive_rgb(views[name],folder,name,panorama(obs)[name]["rgb"],"navigation_evidence")
 
     def flush_semantic_photos(self):
-        """H3-style windowed greedy selection, before semantic RGB writeout.
-
-        Keep a bounded number of *already observed* RGB-D arrays in RAM.
-        The window size is not a photo budget: each window can contribute
-        zero, one or many informative views and does not reset coverage.
-        """
+        """Joint H3 acquisition: original photos first, complementary renders second."""
         if not self._photo_window:
             return
         window=self._photo_window
         candidates={}
+        origins={}
         for frame,live in window:
             for name,item in live.items():
-                candidates[(frame["id"],name)]=(frame["views"][name]["camera"],
-                                                item["depth"],item["rgb"])
+                key=(frame["id"],name)
+                record=frame["views"][name]
+                candidates[key]=(record["camera"],item["depth"],item["rgb"])
+                origins[key]=frame
+        originals={}
+        features={}
+        photos=self.original_photos
+        if photos is not None and photos.status=="available":
+            with self.timed("original_photo_matching"):
+                for key,(camera,depth,_) in candidates.items():
+                    for match in photos.candidates(camera,depth,novel_only=True):
+                        ident=match["photo_id"]
+                        if ident in photos.saved:
+                            continue
+                        prior=originals.get(ident)
+                        if prior is not None:
+                            photos.stats["online_original_window_duplicate_matches"]+=1
+                        if prior is None or match["rank"]>prior[1]["rank"]:
+                            originals[ident]=(key,match)
+                for ident,(key,match) in sorted(originals.items()):
+                    row=photos.rows[match["index"]]
+                    with Image.open(row["rgb"]) as im:
+                        rgb=np.asarray(im.convert("RGB"))
+                    candidate_key=(key[0],"original_"+key[1]+"_"+ident)
+                    features[candidate_key]=self.photo_sampler._features(
+                        row["camera"],photos.depth(match["index"]),rgb)
         with self.timed("coverage_semantic_acquisition"):
-            decisions=self.photo_sampler.select_panorama(candidates)
+            decisions=self.photo_sampler.select_panorama(candidates,
+                preferred=features.keys(),prepared_features=features)
+        # Persist selected originals once. The joint H3 decision already
+        # suppresses redundant simulator RGB; no second replacement pass.
+        for ident,(key,match) in sorted(originals.items()):
+            frame=origins[key]
+            name=key[1]+"_"+ident
+            decision=decisions[(key[0],"original_"+name)]
+            frame.setdefault("original_acquisition",{})[name]={
+                **decision,"photo_id":ident,"matched_simulator_view":key[1]}
+            if decision["selected"]:
+                if ident in photos.saved:
+                    raise ValueError("original photo selected more than once")
+                record=photos.materialize(match,replace=False)
+                record.update(matched_simulator_view=key[1],
+                              selection_reason=decision["reason"],
+                              selection_protocol="online_original_first_h3_v1")
+                frame["original_views"][name]=record
+                photos.stats["online_original_selected"]+=1
+            else:
+                photos.stats["online_original_redundant"]+=1
         for frame,live in window:
-            real=frame["original_views"]
             for name,item in live.items():
                 decision=decisions[(frame["id"],name)]
                 frame["semantic_acquisition"][name]=decision
@@ -231,11 +270,6 @@ class Recorder:
                 record=frame["views"][name]
                 folder=self.root/"observations"/frame["id"]
                 self._archive_rgb(record,folder,name,item["rgb"],"semantic_keyframe")
-                if self.original_photos is not None:
-                    with self.timed("original_photo_matching"):
-                        matched=self.original_photos.match(record["camera"],item["depth"])
-                    if matched is not None:
-                        real[name]=matched
         self._photo_window=[]
 
     def _flush_due(self,event):
@@ -246,9 +280,13 @@ class Recorder:
         rows=[v for frame in self.frames if not frame.get("geometry_reused_from")
               for v in frame["views"].values()]
         roles=Counter(v.get("rgb_role","legacy_dense") for v in rows)
+        originals={v["photo_id"] for frame in self.frames if not frame.get("geometry_reused_from")
+                   for v in frame.get("original_views",{}).values()}
         return {"unique_sensor_views":len(rows),"archived_simulator_rgb_views":sum("rgb" in v for v in rows),
                 "semantic_rgb_views":self.photo_sampler.report()["selected_views"] if self.photo_sampler.enabled else sum("rgb" in v for v in rows),
-                "rgb_roles":dict(roles),"depth_only_views":roles["geometry_only"]}
+                "rgb_roles":dict(roles),"depth_only_views":roles["geometry_only"],
+                "original_semantic_rgb_views":len(originals),
+                "simulator_semantic_rgb_views":roles["semantic_keyframe"] if self.photo_sampler.enabled else sum("rgb" in v for v in rows)}
 
     def save(self, obs, episode, event):
         pose_record=self.sim.pose()
@@ -310,6 +348,7 @@ class Recorder:
             # when a later window admits the original observation.
             frame["semantic_acquisition"]={}
             frame["original_views"]={}
+            frame["original_acquisition"]={}
             self._photo_window.append((frame,{name:{"rgb": np.array(item["rgb"],copy=True),
                                                    "depth": np.array(item["depth"],copy=True)}
                                                for name,item in live.items()}))
@@ -1652,14 +1691,6 @@ def collect(args, cfg):
                 previous=None
                 interrupted=None
                 print(f"Completed {ident}: {terminal} ({task_end} task actions; {len(sim.steps)-1-task_end} {rec.post_scope} mapping actions)",flush=True)
-            if coverage and coverage[-1]["ready"] and mapping.get("original_photos",{}).get("enabled",False):
-                rec.flush_semantic_photos()
-                from .original_photo_selection import finalize_capture_originals
-                with rec.timed("final_original_photo_selection"):
-                    original_selection=finalize_capture_originals(
-                        rec.frames,root,mapping,cfg["scene"],load_depth)
-                print(f"Final original RGB-D selection: {original_selection}",flush=True)
-                checkpoint()
             if not coverage[-1]["ready"]:
                 print("Map is not exportable; inspect coverage_progress.json for safety/protocol blockers.",flush=True)
             elif coverage[-1]["coverage_status"]=="partial":
