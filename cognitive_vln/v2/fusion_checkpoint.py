@@ -87,7 +87,7 @@ def payload(fusion):
     for row in fusion.floors:
         floors.append({**row,"missing_ground":{k:v for k,v in vars(row["missing_ground"]).items()
                                                 if k not in {"cell","max_depth"}}})
-    return encode({"floors":floors,"columns":fusion.elevation.columns,
+    return encode({"floors":floors,"columns":{k:set(v) for k,v in fusion.elevation.columns.items()},
                    "votes":fusion.hazards.votes,"confirmed":fusion.hazards._confirmed,
                    "observations":fusion.hazards.observations,
                    "rejected":fusion.hazards.rejected,"hit_repairs":fusion.hit_repairs,
