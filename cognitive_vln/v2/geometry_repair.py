@@ -124,14 +124,15 @@ def catalog(fusion,floors,frames,current,survey,position,root,load_depth,limit=4
     return proposals[:limit]
 
 
-def review_image(rows,frames,root,path):
+def review_image(rows,frames,root,path,*,tile=None):
     if not rows: return None
-    canvas=Image.new("RGB",(540,290*len(rows)),"white")
+    width,height,stride=(540,250,290) if tile is None or tile<=224 else (tile,tile,tile+40)
+    canvas=Image.new("RGB",(width,stride*len(rows)),"white")
     draw=ImageDraw.Draw(canvas)
     for i,row in enumerate(rows):
         ref=row["evidence_refs"][0]; item=_ref(frames,ref)
         with Image.open(relpath(root,item["rgb"])) as source:
-            im=source.convert("RGB"); im.thumbnail((530,250))
+            im=source.convert("RGB"); im.thumbnail((width,height))
         painter=ImageDraw.Draw(im); w,h=im.size
         marks=row["markers"][ref]
         for polygon in marks.get("polygons",[]):
@@ -139,8 +140,8 @@ def review_image(rows,frames,root,path):
             painter.line(p+[p[0]],fill="#ff4234",width=3)
         for x,y in marks.get("points",[]):
             p=(x*w,y*h);painter.ellipse((p[0]-3,p[1]-3,p[0]+3,p[1]+3),fill="#ff4234")
-        y=i*290
-        canvas.paste(im,((540-w)//2,y+24))
+        y=i*stride
+        canvas.paste(im,((width-w)//2,y+24))
         draw.text((7,y+4),f'{row["id"]} {row["kind"]} {ref}',fill="black")
     canvas.save(path,quality=92)
     return path
