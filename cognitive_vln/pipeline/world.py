@@ -11,6 +11,7 @@ from ..habitat import camera_points, direction, signed_turn
 from ..io import file_digest, read_json, relpath, write_json
 from ..sam31_detector import UNLABELED
 from .depth_quality import DepthQuality
+from .transparent_surface import recover as recover_transparent_surface
 from .object_fusion import LARGE_OBJECTS, evidence_policy, geometry_match, summarize_observations, supported, landmark_hint_conflict
 from .surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, FIELD as SURFACE_FIELD, VOXEL_CATEGORIES, encode_surface, observed_voxels, strong_surface_match
 
@@ -444,7 +445,21 @@ class World:
             median_range = None
             range_details = {}
             if admission:
-                valid, range_details, problem = self.depth_quality(depth, v, u, valid, camera, self.object_policy)
+                if item.get("material_hint")=="glass" and item.get("landmark_proposal"):
+                    recovered,range_details=recover_transparent_surface(
+                        depth,v,u,valid,camera,self.object_depth_limit)
+                    if recovered is None:
+                        # Archive the visual hypothesis; never insert a
+                        # background-only or invented 3-D instance.
+                        reject(item,"unresolved_glass_surface",**area_info,
+                               **range_details,material_prompt=item.get("material_prompt"),
+                               polygon=polygon,frame=frame)
+                        continue
+                    valid=recovered
+                    problem=None
+                    self.sam31_range_counts["glass_measured_plane_recovered"]+=1
+                else:
+                    valid, range_details, problem = self.depth_quality(depth, v, u, valid, camera, self.object_policy)
                 median_range = range_details.get("median_range_m")
                 if problem:
                     reject(item, problem, **area_info, **range_details)
@@ -477,7 +492,7 @@ class World:
                                     **area_info,
                                     "confidence":item["confidence"],"center_xyz":center,"bounds_xyz":bounds,
                                     "from_detection_cap":bool(item.get("from_detection_cap")),
-                                    **{k:item[k] for k in ("landmark_proposal","discovery_category","discovery_instance","experiment_mask_id") if k in item},
+                                    **{k:item[k] for k in ("landmark_proposal","discovery_category","discovery_instance","experiment_mask_id","material_hint","material_prompt") if k in item},
                                     **({"proposal_source":item["proposal_source"]} if item.get("proposal_source") else {}),
                                     # Separate from category/alternative_categories: these are
                                     # hints for later semantic review, not fusion votes.
