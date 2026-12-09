@@ -14,6 +14,7 @@ from .range_observations import EVIDENCE_PROTOCOL, make_fusion, capture_clouds, 
 from .frontier import (FrontierHistory, frontier_routes, automatic_global_choice, known_routes,
                        navigation_targets, route_points, next_route_angle, elevation_frontier)
 from .hazards import apply_marks, detector_marks, replay_detector_marks
+from .black_void import footprint as black_void_footprint, replay_black_void
 from . import geometry_repair
 from .object_vocabulary import HAZARD_CLASSES
 from .capture_profile import capture_sensors, image_tile
@@ -307,6 +308,7 @@ class Recorder:
                        "geometry_reused_from":existing}
                 # The duplicate has no independent detector evidence.
                 frame.pop("boundary_marks",None)
+                frame.pop("black_void_regions",None)
                 frame.pop("boundary_detector_signatures",None)
                 self.frames.append(frame)
             else:
@@ -378,6 +380,20 @@ class Recorder:
                 if real:
                     frame["original_views"]=real
         self.frames.append(frame)
+        # Large visually unrecognizable scan holes are support boundaries
+        # even without SAM/GPT water labels. Archive only supporting views.
+        black={}
+        with self.timed("black_void_detection"):
+            for name,item in live.items():
+                cells=black_void_footprint(item["rgb"],item["depth"],cameras[name],
+                    pose_record["position"],self.fusion.cell,self.fusion.max_depth)
+                if cells:
+                    black[name]=cells
+                    if self.sparse_rgb:
+                        self._archive_rgb(views[name],folder,name,item["rgb"],"boundary_evidence")
+            if black:
+                frame["black_void_regions"]=black
+                replay_black_void(self.fusion,frame,load_depth,self.root)
         if self.detector is not None:
             marks=[]
             for name,item in views.items():
@@ -1092,6 +1108,7 @@ def restore(rec, scene_identity=None):
             rec.remember_view(pose,item["camera"],depth)
         if integrate:
             replay_clouds(rec.fusion,frame,rec.root)
+            replay_black_void(rec.fusion,frame,load_depth,rec.root)
             replay_detector_marks(rec.fusion,frame,load_depth,rec.root)
         rec.detector_views.update(tuple(sig) for sig in frame.get("boundary_detector_signatures",[]))
     indexed={frame["id"]:frame for frame in rec.frames}
