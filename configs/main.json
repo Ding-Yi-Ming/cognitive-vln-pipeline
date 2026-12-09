@@ -34,6 +34,7 @@
     "detector_python": ".sam31/bin/python",
     "detector_expand_observed_cues": false,
     "detector_vocabulary_tier": "full",
+    "capture_rgb_resolution": 648,
     "detector_rgb_resolution": 648,
     "original_photos": {
       "enabled": true,
