@@ -13,7 +13,6 @@ MATERIAL_PROMPTS = {
     "glass side table":("side table","glass","horizontal"),
     "glass desk":("desk","glass","horizontal"),
     "glass shelf":("shelf","glass","horizontal"),
-    "glass coffee table":("coffee table","glass","horizontal"),
     "glass cabinet":("cabinet","glass","vertical"),
     "glass display cabinet":("cabinet","glass","vertical"),
     "glass door cabinet":("cabinet","glass","vertical"),
