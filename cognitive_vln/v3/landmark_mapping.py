@@ -27,7 +27,7 @@ from .instance_labeler import settings, load_frozen, annotation_settings_sha256,
 LANDMARK_PROTOCOL = "vlm_discovery_metric_landmarks_v1"
 DISCOVERY_PROTOCOL = "vlm_category_inventory_v9_precision_first_core_sam"
 DISCOVERY_HARD_TOKEN_CAP = 256
-FIXED_DETECTION_PROTOCOL = "sam31_fixed_full_landmark_v1"
+FIXED_DETECTION_PROTOCOL = "sam31_fixed_full_landmark_v2_glass_material"
 
 # Shared visual admission rules, not a closed vocabulary. Keep the examples
 # about observable evidence rather than disallowing any genuine object class.
@@ -327,7 +327,8 @@ def cached_call(worker, request, cache, stats):
 
 def fixed_landmark_prompts():
     """Test the complete curated vocabulary on each acquired view, core first."""
-    return [*CORE_OBJECTS, *DETAIL_OBJECTS]
+    from ..pipeline.transparent_surface import GLASS_TABLE_PROMPTS
+    return [*CORE_OBJECTS, *DETAIL_OBJECTS, *GLASS_TABLE_PROMPTS]
 
 
 def configure_fixed_landmark_mapping(mapping):
@@ -339,8 +340,26 @@ def configure_fixed_landmark_mapping(mapping):
 
 def mark_fixed_proposals(response):
     """SAM supplies hypotheses and geometry, not independent Qwen evidence."""
-    return {**response, "detections": [
-        {**item, "landmark_proposal": True} for item in response["detections"]]}
+    from ..pipeline.transparent_surface import GLASS_TABLE_PROMPTS, material_hint
+    rows=[]
+    for raw in response["detections"]:
+        item={**raw,"landmark_proposal":True}
+        primary=item.get("proposal_hint") or item.get("category")
+        glass=material_hint(item)
+        # Attribute prompts are not new navigation categories. Keep exact
+        # original material evidence separately, including NMS alternatives.
+        if glass and (primary in GLASS_TABLE_PROMPTS or primary in GLASS_TABLE_PROMPTS.values()):
+            item["material_hint"]="glass"
+            item["material_prompt"]=glass
+            for key in ("proposal_hint","category"):
+                if item.get(key) in GLASS_TABLE_PROMPTS:
+                    item[key]=GLASS_TABLE_PROMPTS[item[key]]
+            for key in ("proposal_alternatives","alternative_categories"):
+                if key in item:
+                    item[key]=[{**a,"category":GLASS_TABLE_PROMPTS.get(a.get("category"),a.get("category"))}
+                               if isinstance(a,dict) else a for a in item[key]]
+        rows.append(item)
+    return {**response,"detections":rows}
 
 
 def _prepare_detection_images(config, frames, images, capture, *, dense, depth_loader):
