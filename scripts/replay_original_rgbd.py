@@ -26,7 +26,7 @@ from cognitive_vln.v3.landmark_mapping import fixed_landmark_prompts, mark_fixed
 from cognitive_vln.v3.instance_labeler import freeze_instances
 from PIL import Image
 import numpy as np
-from cognitive_vln.v2.original_photo_budget import select_adaptive
+from cognitive_vln.v2.original_photo_selection import select_adaptive
 
 
 def prepare(source, out, config):
