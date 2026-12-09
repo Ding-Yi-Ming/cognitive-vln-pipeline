@@ -139,8 +139,8 @@ def candidate_poses(sim, row, rng):
     seen = []
     angles = np.arange(0, 360, 30).tolist()
     rng.shuffle(angles)
-    for radius in (1., 2., 3., 4.):
-        for angle in angles:
+    for angle in angles:
+        for radius in (1., 2., 3., 4.):
             t = math.radians(angle)
             probe = center + [radius*math.cos(t), 0, radius*math.sin(t)]
             pos = np.asarray(sim.pathfinder.snap_point(probe.astype(np.float32)), dtype=float)
@@ -239,7 +239,13 @@ def render(args):
         counts.update(r["group"] for r in rows)
     done = {(r["scene"],int(r["object_id"])) for r in rows}
     failures = []
-    for scene in sorted(schedule, key=lambda s:(s!="VVfe2KiqLaN",s!="17DRP5sb8fy",s)):
+    scene_order = sorted(schedule)
+    rng.shuffle(scene_order)
+    scene_order.sort(key=lambda s:(s!="VVfe2KiqLaN",s!="17DRP5sb8fy"))
+    scene_counts = Counter((r["scene"],r["group"]) for r in rows)
+    scene_cap = {g: max(args.max_views, math.ceil(2*n/max(1,len(groups[g]))))
+                 for g,n in quotas.items()}
+    for scene in scene_order:
         if all(counts[g]>=n for g,n in quotas.items()):
             break
         targets = [r for r in schedule[scene] if counts[r["group"]]<quotas[r["group"]]
@@ -259,7 +265,8 @@ def render(args):
                 # Allow a small number of visually plausible missing-semantic
                 # pool candidates; black water often lacks a valid mesh label.
                 for pos,yaw,dist in candidate_poses(sim,r,rng):
-                    if saved>=args.max_views or counts[g]>=quotas[g]:
+                    if (saved>=args.max_views or counts[g]>=quotas[g] or
+                            scene_counts[scene,g]>=scene_cap[g]):
                         break
                     rgb,d,m,cam = render_view(sim,cfg,r,pos,yaw)
                     visible = int(m.sum())
@@ -281,6 +288,7 @@ def render(args):
                            "water_present":"","mask_verified":"","note":""}
                     rows.append(row)
                     counts[g]+=1
+                    scene_counts[scene,g]+=1
                     saved+=1
                 done.add((scene,r["object_id"]))
                 save(manifest,rows)
@@ -298,12 +306,64 @@ def render(args):
          "config":cfg["sensors"],"seed":args.seed,"max_views_per_object":args.max_views})
     print("Review",args.out/"review.html",args.out/"review.csv","counts",dict(counts),flush=True)
 
+def historical(args):
+    """Re-render two historical negative views and a known scene-2 station.
+    Scene-2 heading is unknown; inspect twelve headings separately.
+    """
+    cfg=load(args.config)
+    root=Path(load(args.out/"inventory.json")["scene_root"])
+    manifest=args.out/"candidates.json"
+    rows=[r for r in load(manifest) if r["group"]!="history"] if manifest.exists() else []
+    stations={
+        "17DRP5sb8fy":[
+            ("f00363-left",[-5.41710090637207,.07244700193405151,-1.4207545518875122],
+             2*math.atan2(.13052624464035034,-.9914448857307434)),
+            ("f00927-front",[2.3672099113464355,.07244700193405151,-4.303619861602783],
+             2*math.atan2(.9659258127212524,-.258819043636322))],
+        "VVfe2KiqLaN":[(f"view132-yaw{deg:03}",[-2.86,-.05,9.85],math.radians(deg))
+                         for deg in range(0,360,30)]}
+    for scene,poses in stations.items():
+        sim=make_sim(root/scene/(scene+".glb"),cfg,args.gpu)
+        try:
+            for name,requested,yaw in poses:
+                pos=np.asarray(requested,dtype=np.float32)
+                snap=np.asarray(sim.pathfinder.snap_point(pos))
+                if not np.isfinite(snap).all() or np.linalg.norm(snap-pos)>.15:
+                    print("Historical station outside NavMesh tolerance",scene,name,flush=True)
+                    continue
+                actual=pos if scene=="17DRP5sb8fy" else snap
+                rgb,d,m,cam=render_view(sim,cfg,{"object_id":-1},actual,yaw)
+                ident=f"history_{scene}_{name}"
+                folder=args.out/"samples"/ident
+                folder.mkdir(parents=True,exist_ok=True)
+                Image.fromarray(rgb).save(folder/"rgb.jpg",quality=91)
+                np.savez_compressed(folder/"depth.npz",depth=d)
+                Image.fromarray(m.astype(np.uint8)*255).save(folder/"target_mask.png")
+                save(folder/"camera.json",cam)
+                rows.append({"id":ident,"scene":scene,"object_id":name,"category":"historical rerender",
+                    "group":"history","distance_m":"","visible_pixels":0,
+                    **{k:str((folder/v).relative_to(args.out)) for k,v in
+                       {"rgb":"rgb.jpg","depth":"depth.npz","target_mask":"target_mask.png","camera":"camera.json"}.items()},
+                    "water_present":"","mask_verified":"","note":""})
+        finally:
+            sim.close()
+    old={r["id"]:r for r in read_csv(args.out/"review.csv")} if (args.out/"review.csv").exists() else {}
+    for r in rows:
+        for k in ("water_present","mask_verified","note"):
+            r[k]=old.get(r["id"],{}).get(k,"")
+    save(manifest,rows)
+    write_csv(args.out/"review.csv",rows)
+    review_html(args.out,rows)
+    print("Historical rerenders",sum(r["group"]=="history" for r in rows))
+
 def freeze(args):
     rows = read_csv(args.out/"review.csv")
     # Freeze before inference; exact quota is not required when scarce.
     valid = [r for r in rows if r["water_present"].strip().lower() in ("yes","no")]
     by = defaultdict(list)
+    history=[r for r in valid if r["group"]=="history"]
     for r in valid:
+        if r["group"]=="history": continue
         by[(r["scene"],r["object_id"],r["water_present"].strip().lower())].append(r)
     rng = random.Random(args.seed)
     selected = []
@@ -319,14 +379,14 @@ def freeze(args):
             if by[k]: q.append(k)
     if not selected:
         raise ValueError("No manually verified yes/no labels in review.csv")
-    for r in selected:
+    for r in selected+history:
         r["water_present"]=r["water_present"].strip().lower()
         r["rgb_sha256"]=sha(args.out/r["rgb"])
         r["mask_sha256"]=sha(args.out/r["target_mask"])
     path=args.out/"frozen.json"
     if path.exists():
         raise FileExistsError(f"{path} already exists; use a separate output directory for another split")
-    save(path,{"samples":selected,"requested":args.count,"seed":args.seed,
+    save(path,{"samples":selected,"regression_samples":history,"requested":args.count,"seed":args.seed,
                "review_sha256":sha(args.out/"review.csv"),
                "counts":dict(Counter(r["water_present"] for r in selected)),
                "excluded_unreviewed_or_uncertain":len(rows)-len(valid)})
@@ -358,7 +418,8 @@ def infer(args):
         if p.exists() and load(p)!=protocol:
             raise ValueError("Detector or protocol changed; use a fresh output directory")
         save(p,protocol)
-        for i,r in enumerate(frozen["samples"]):
+        samples=frozen["samples"]+frozen.get("regression_samples",[])
+        for i,r in enumerate(samples):
             rgb=args.out/r["rgb"]
             if sha(rgb)!=r["rgb_sha256"]:
                 raise ValueError(f"Frozen RGB changed: {rgb}")
@@ -370,7 +431,7 @@ def infer(args):
             marks=detector_marks(raw,"front")
             save(dest,{"id":r["id"],"raw":raw,"marks":marks,"seconds":elapsed,
                        "water_detected":any(m["category"] in WATER for m in marks)})
-            if i%20==0: print(f"Inference {i+1}/{len(frozen['samples'])}",flush=True)
+            if i%20==0: print(f"Inference {i+1}/{len(samples)}",flush=True)
 
 def metrics(rows):
     c=Counter()
@@ -389,19 +450,22 @@ def report(args):
     protocol=load(pred/"protocol.json")
     if protocol["manifest_sha256"]!=sha(args.out/"frozen.json"):
         raise ValueError("Prediction manifest mismatch")
-    pairs,missing,ious,errors=[],[],[],[]
-    for r in frozen["samples"]:
+    pairs,missing,ious,errors,history=[],[],[],[],[]
+    for r in frozen["samples"]+frozen.get("regression_samples",[]):
         path=pred/(r["id"]+".json")
         if not path.exists():
             missing.append(r["id"]); continue
         if sha(args.out/r["rgb"])!=r["rgb_sha256"] or sha(args.out/r["target_mask"])!=r["mask_sha256"]:
             raise ValueError("Frozen evidence changed")
         p=load(path)
+        if r["group"]=="history":
+            history.append({"id":r["id"],"gt":r["water_present"],"water_detected":p["water_detected"],"rgb":r["rgb"]})
+            continue
         pairs.append((r,p))
         if r["mask_verified"].strip().lower()=="yes" and r["water_present"]=="yes":
             gt=np.asarray(Image.open(args.out/r["target_mask"]).convert("L"))>0
             m=mask_from_marks(p["marks"],gt.shape)
-            if gt.any(): ious.append(float((m&gt).sum()/(m|gt).sum()))
+            if gt.any(): ious.append(float((m & gt).sum()/(m|gt).sum()))
         if p["water_detected"]!=(r["water_present"]=="yes"):
             errors.append({"id":r["id"],"scene":r["scene"],"category":r["category"],"group":r["group"],
                            "gt":r["water_present"],"prediction":p["water_detected"],"rgb":r["rgb"]})
@@ -419,14 +483,14 @@ def report(args):
              "seconds_mean":float(np.mean(seconds)) if seconds else None,
              "seconds_median":float(np.median(seconds)) if seconds else None,
              "seconds_p95":float(np.percentile(seconds,95)) if seconds else None,
-             "missing":missing,"complete":not missing,"errors":errors,
+             "missing":missing,"complete":not missing,"errors":errors,"historical_regression":history,
              "scene_count":len({r["scene"] for r,p in pairs})}
     save(args.out/"summary.json",summary)
     print(json.dumps({k:v for k,v in summary.items() if k!="errors"},indent=2))
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("stage",choices=["inventory","render","freeze","infer","report"])
+    p.add_argument("stage",choices=["inventory","render","historical","freeze","infer","report"])
     p.add_argument("--scene-root",type=Path,default=Path("data/scene_datasets/mp3d"))
     p.add_argument("--config",type=Path,default=Path("configs/main.json"))
     p.add_argument("--out",type=Path,required=True)
