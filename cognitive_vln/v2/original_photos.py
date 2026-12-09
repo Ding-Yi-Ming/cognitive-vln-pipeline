@@ -185,7 +185,7 @@ class OriginalPhotos:
                 if rec.get("replaces_simulator"):
                     self.claimed.add(rec["photo_id"])
 
-    def match(self, camera, depth):
+    def match(self, camera, depth, *, novel_only=False, allow_replacement=True):
         if not self.rows:
             return None
         self.stats["simulator_candidates"] += 1
@@ -199,6 +199,8 @@ class OriginalPhotos:
         best = None
         for index in indices:
             r = self.rows[index]
+            if novel_only and r["photo_id"] in self.saved:
+                continue
             dot = abs(float(np.dot(q,self.quats[index])))
             if dot < threshold:
                 self.stats["angle_rejected_candidates"] += 1
@@ -221,7 +223,7 @@ class OriginalPhotos:
                 continue
             self.stats["geometry_compatible_candidates"] += 1
             offset=float(np.linalg.norm(p-r["camera"]["position"]))
-            replace_ready=(r["photo_id"] not in self.saved
+            replace_ready=(allow_replacement and r["photo_id"] not in self.saved
                            and min(a,b)>=self.cfg["replace_agreement"]
                            and offset<=self.cfg["replace_position_m"]
                            and dot>=cos(radians(self.cfg["replace_angle_deg"])/2))
@@ -250,7 +252,7 @@ class OriginalPhotos:
                 "photo_id":ident,"source":"matterport3d_original_rgbd"}
         # Never let one photograph replace an arbitrary number of independent
         # simulator viewpoints. Repeated matches remain eligible via ordinary keyframes.
-        replace = (first and min(a,b)>=self.cfg["replace_agreement"] and ident not in self.claimed
+        replace = (allow_replacement and first and min(a,b)>=self.cfg["replace_agreement"] and ident not in self.claimed
                    and np.linalg.norm(p-r["camera"]["position"])<=self.cfg["replace_position_m"]
                    and abs(float(np.dot(q,self.quats[i])))>=cos(radians(self.cfg["replace_angle_deg"])/2))
         if replace:
