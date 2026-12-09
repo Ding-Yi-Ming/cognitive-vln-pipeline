@@ -185,9 +185,9 @@ class OriginalPhotos:
                 if rec.get("replaces_simulator"):
                     self.claimed.add(rec["photo_id"])
 
-    def match(self, camera, depth, *, novel_only=False, allow_replacement=True):
+    def candidates(self, camera, depth, *, novel_only=False, allow_replacement=True):
         if not self.rows:
-            return None
+            return []
         self.stats["simulator_candidates"] += 1
         q = np.asarray(camera["rotation_xyzw"])
         p = np.asarray(camera["position"])
@@ -196,7 +196,7 @@ class OriginalPhotos:
         if not indices:
             self.stats["no_position_candidate"] += 1
         threshold = cos(radians(self.cfg["max_angle_deg"])/2)
-        best = None
+        matches = []
         for index in indices:
             r = self.rows[index]
             if novel_only and r["photo_id"] in self.saved:
@@ -231,12 +231,23 @@ class OriginalPhotos:
             # match, even when only supplementary coverage is possible.
             rank = (replace_ready, r["photo_id"] not in self.saved,
                     min(a,b), (a+b)/2, dot, -offset, -index)
-            if best is None or rank > best[0]:
-                best = rank,index,a,b,ca,cb
-        if best is None:
+            matches.append({"index": index, "photo_id": r["photo_id"],
+                            "a": a, "b": b, "ca": ca, "cb": cb,
+                            "offset": offset, "dot": dot, "replace_ready": bool(replace_ready),
+                            "rank": rank})
+        if not matches:
             self.stats["no_compatible_photo"] += 1
+        return sorted(matches, key=lambda r: r["rank"], reverse=True)
+
+    def match(self, camera, depth, *, novel_only=False, allow_replacement=True):
+        matches = self.candidates(camera, depth, novel_only=novel_only,
+                                  allow_replacement=allow_replacement)
+        if not matches:
             return None
-        _,i,a,b,ca,cb = best
+        return self.materialize(matches[0], replace=matches[0]["replace_ready"])
+
+    def materialize(self, match, *, replace=False):
+        i, a, b, ca, cb = (match[k] for k in ("index", "a", "b", "ca", "cb"))
         r=self.rows[i]
         ident=r["photo_id"]
         first = ident not in self.saved
@@ -252,9 +263,7 @@ class OriginalPhotos:
                 "photo_id":ident,"source":"matterport3d_original_rgbd"}
         # Never let one photograph replace an arbitrary number of independent
         # simulator viewpoints. Repeated matches remain eligible via ordinary keyframes.
-        replace = (allow_replacement and first and min(a,b)>=self.cfg["replace_agreement"] and ident not in self.claimed
-                   and np.linalg.norm(p-r["camera"]["position"])<=self.cfg["replace_position_m"]
-                   and abs(float(np.dot(q,self.quats[i])))>=cos(radians(self.cfg["replace_angle_deg"])/2))
+        replace = bool(replace and first and ident not in self.claimed)
         if replace:
             self.claimed.add(ident)
             self.stats["simulator_replacements"] += 1
@@ -267,7 +276,7 @@ class OriginalPhotos:
                 "simulator_to_original_agreement":round(b,4),
                 "original_common_fov_consistency":round(ca,4),
                 "simulator_common_fov_consistency":round(cb,4),
-                "position_difference_m":round(float(np.linalg.norm(p-r["camera"]["position"])),4)}
+                "position_difference_m":round(match["offset"],4)}
 
     def report(self):
         return {"protocol":PROTOCOL,"status":self.status,"settings":self.cfg,
