@@ -49,6 +49,7 @@
       "max_gpt_photos": 4
     },
     "detector_imgsz": 1008,
+    "sam31_workers": 2,
     "coverage_acquisition": {
       "enabled": true,
       "strategy": "h3_weighted_cover",

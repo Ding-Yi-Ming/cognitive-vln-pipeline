@@ -12,6 +12,7 @@ from scipy.ndimage import binary_erosion, label
 from scipy.spatial import cKDTree
 
 from ..io import digest
+from .passage_changes import PassageChanges
 from .elevation import HEIGHT_QUANTUM_M, GROUND_TOLERANCE_M, GROUND_RETURN_TOLERANCE_M
 
 STEP_DISTANCE = .25
@@ -173,14 +174,31 @@ class ElevationPassageIndex:
         reach=2*STEP_DISTANCE+.85+fusion.elevation.radius+2*fusion.cell
         self.halo=ceil(reach/(self.tile_cells*fusion.cell))
         self.snapshot={}
+        self.changes=PassageChanges(self.tile_cells)
         self.candidates={}
         self.last_stats={}
+        self.last_changed_tiles=()
         self.resolved={}
 
     def tile(self, key):
         return tuple(int(v)//self.tile_cells for v in key)
 
     def update(self, fusion, floors):
+        # Raw height updates come directly from fusion. Connected raster
+        # changes must also be checked: a new bridge can activate distant cells.
+        raw, columns_examined=self.changes.update_columns(fusion.elevation)
+        veto=self.changes.update_vetoes(fusion)
+        raster, raster_tiles=self.changes.update_rasters(floors)
+        dirty=raw|veto|raster
+        todo=self._invalidate(fusion,self.changes.origins,dirty)
+        self.last_changed_tiles=tuple(sorted(dirty))
+        self.last_stats.update(changed_height_tiles=len(raw),
+            changed_veto_tiles=len(veto),changed_connected_tiles=len(raster),
+            height_columns_examined=columns_examined,connected_tiles_compared=raster_tiles)
+        return todo
+
+    def update_full(self, fusion, floors):
+        # Independent cold reference: reconstruct the original per-cell snapshot.
         # Only facts read by the detector; changes to raw ray/hit counts
         # which leave these facts identical need not rerun a swept test.
         tiles=defaultdict(dict)
@@ -206,6 +224,9 @@ class ElevationPassageIndex:
         dirty={t for t in self.snapshot.keys()|tiles.keys()
                if self.snapshot.get(t)!=tiles.get(t)}
         self.snapshot=dict(tiles)
+        return self._invalidate(fusion,origins,dirty)
+
+    def _invalidate(self,fusion,origins,dirty):
         # Range of all geometry read by a candidate, not the camera position.
         affected={(x+dx,z+dz) for x,z in dirty
                   for dx in range(-self.halo,self.halo+1)
@@ -215,7 +236,7 @@ class ElevationPassageIndex:
         self.candidates={key:rows for key,rows in self.candidates.items()
                          if key in origins and key[1] not in affected}
         todo={key:p for key,p in origins.items() if key not in self.candidates}
-        self.last_stats={"changed_tiles":len(dirty),"origin_tiles":len(origins),
+        self.last_stats={"changed_tiles":len(dirty),"affected_tiles":len(affected),"origin_tiles":len(origins),
                          "searched_tiles":len(todo),"reused_tiles":len(origins)-len(todo),
                          "searched_origins":sum(map(len,todo.values())),
                          "reused_origins":sum(len(p) for k,p in origins.items() if k not in todo)}
@@ -239,15 +260,19 @@ def elevation_passages(fusion, floors, previous=(), *, incremental=True):
         todo=tracker.update(fusion,floors)
     else:
         tracker=ElevationPassageIndex(fusion)
-        todo=tracker.update(fusion,floors)
+        todo=tracker.update_full(fusion,floors)
     rows = []
     forbidden = {f.id: elevation_forbidden(fusion, floors, f.id) for f in floors}
     by_id = {f.id:f for f in floors}
-    treads = ConnectedTreads(fusion,floors)
-    # Index positive returns by height once, then prefilter candidate endpoints
-    # by cell membership before invoking the expensive swept-footprint test.
-    index = defaultdict(set)
-    if todo:
+    treads = None
+    def get_treads():
+        nonlocal treads
+        if treads is None:
+            treads=ConnectedTreads(fusion,floors)
+        return treads
+    # Reuse the recorded height index; the cold reference builds its own.
+    index = tracker.changes.height_index if incremental else defaultdict(set)
+    if todo and not incremental:
         for key,heights in evidence.columns.items():
             for h in heights:
                 index[int(h)].add(key)
@@ -322,7 +347,7 @@ def elevation_passages(fusion, floors, previous=(), *, incremental=True):
                             if (second is not None and sign*(second[-1][1]-mid[1])>=.074 and
                                     sign*(second[-1][1]-a[1])>=MIN_FLIGHT_RISE-1e-8):
                                 path.append(second[-1].tolist())
-                        if connected_local_step(floors,path) or treads.covers(path,veto):
+                        if connected_local_step(floors,path) or get_treads().covers(path,veto):
                             continue
                         # An isolated tread is an unresolved route inspection,
                         # but is not evidence for a separate architectural floor.
@@ -359,7 +384,7 @@ def elevation_passages(fusion, floors, previous=(), *, incremental=True):
         bounded=all(np.linalg.norm(np.subtract(key[1][0],p)[[0,2]])<=2*STEP_DISTANCE+1e-8 for p in key[1])
         resolved=tracker.resolved.get(key) if bounded else None
         if resolved is None:
-            resolved=passage_resolved(fusion,treads,old,
+            resolved=passage_resolved(fusion,get_treads(),old,
                             forbidden.get(old["floor_id"]) or elevation_forbidden(fusion,floors,old["floor_id"]))
         if bounded:
             retained_cache[key]=resolved

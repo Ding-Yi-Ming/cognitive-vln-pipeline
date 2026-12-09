@@ -116,7 +116,8 @@ def main():
             new.update(fusion._passage_index.last_stats)
             full,reference=run(elevation_passages,fusion,floors,previous,incremental=False)
             if rows!=full: raise AssertionError(f"incremental passage mismatch at {ref}")
-            result={"ref":ref,"unchanged_repeat":bool(repetition),"incremental":new,"full":reference}
+            result={"ref":ref,"unchanged_repeat":bool(repetition),"incremental":new,"full":reference,
+                    "changed_tile_xz":list(fusion._passage_index.last_changed_tiles)}
             previous=rows
             if old:
                 previous_old,stats=run(old,fusion,floors,previous_old)

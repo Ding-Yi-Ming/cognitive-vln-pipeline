@@ -7,6 +7,7 @@ constraint. These values are not physical-robot locomotion limits.
 from collections import defaultdict
 from math import ceil, tan, radians
 import numpy as np
+from .passage_changes import HeightColumns
 
 MAX_STEP_M = .20
 MAX_SLOPE_DEG = 45.
@@ -21,8 +22,26 @@ class ElevationEvidence:
     """Sparse measured XYZ columns, retaining overlapping elevations separately."""
     def __init__(self, cell, radius, agent_height):
         self.cell, self.radius, self.agent_height = cell, radius, agent_height
-        self.columns = defaultdict(set)
         self._support_cache = {}
+        self._changed_columns = set()
+        self.columns = {}
+
+    @property
+    def columns(self):
+        return self._columns
+
+    @columns.setter
+    def columns(self, values):
+        # Checkpoint restoration replaces the source, forcing one cold index.
+        self._columns = HeightColumns(self._mark_columns, values)
+        self._changed_columns.clear()
+        self._support_cache.clear()
+
+    def _mark_columns(self, dirty):
+        self._changed_columns.update(dirty)
+        for x,z in dirty:
+            for q in ((x,z),(x-1,z),(x+1,z),(x,z-1),(x,z+1)):
+                self._support_cache.pop(q,None)
 
     def key(self, p):
         return tuple(np.floor(np.asarray(p)[[0, 2]] / self.cell).astype(int))
@@ -36,12 +55,9 @@ class ElevationEvidence:
         for x, z, h in np.unique(voxels, axis=0):
             values=self.columns[(x,z)]
             if h not in values:
-                values.add(h);dirty.add((x,z))
-        # Support depends only on the column and its four neighbors. A remote
-        # scan cannot invalidate cached queries elsewhere in the building.
-        for x,z in dirty:
-            for q in ((x,z),(x-1,z),(x+1,z),(x,z-1),(x,z+1)):
-                self._support_cache.pop(q,None)
+                # Batch the notifications once per changed column, not per point.
+                set.add(values,h);dirty.add((x,z))
+        self._mark_columns(dirty)
         return dirty
 
     def obstructed(self, p, ground, tolerance=GROUND_TOLERANCE_M):

@@ -12,7 +12,7 @@ from ..pipeline.cli import locked
 from ..pipeline.world import World
 from ..pipeline.view_pipeline import OrderedViewPipeline, admit_view
 from ..worker import ResidentLabelWorker
-from ..sam31_detector import IMAGE_SIZE, cached_sam_detection, open_detector, segmentation_mode, independent_labeling, detector_mode, prompt_policy
+from ..sam31_detector import IMAGE_SIZE, cached_sam_detection, prefetch_fixed_sam, open_detector, segmentation_mode, independent_labeling, detector_mode, prompt_policy
 from .instance_labeler import freeze_instances, load_frozen, label_world, use_qwen_label_model, MODELS
 from .landmark_mapping import (enabled as landmark_enabled, prepare_fixed_detection,
     fixed_landmark_prompts, configure_fixed_landmark_mapping, mark_fixed_proposals, FIXED_DETECTION_PROTOCOL)
@@ -350,6 +350,15 @@ def main(argv=None):
                 detection_paths = prepare_fixed_detection(discovery_cfg,frames,images,capture,output,
                     dense=args.sam31_all_views,depth_loader=load_depth) if fixed_landmarks else {}
                 detector = stack.enter_context(open_detector(mapping, output/"detector.log", **({"directed_only": True} if fixed_landmarks else {})))
+                if fixed_landmarks:
+                    prefetch=prefetch_fixed_sam(detector,mapping,detection_paths,classes,cache,
+                        output/"detector.log",imgsz=images.imgsz)
+                    write_json(output/"sam31-prefetch.json",prefetch)
+                    record_details("sam31_prefetch",prefetch)
+                    for key,value in prefetch.get("counts",{}).items():
+                        sampling["prefetch_"+key]=value
+                    print(f"SAM fixed prefetch: {prefetch}",flush=True)
+                    timings["sam31_prefetch_wall_seconds"]+=prefetch["wall_seconds"]
                 sampling_path=output/"semantic_sampling.jsonl"
                 sampling_path.write_text("",encoding="utf-8")
                 def commit_admission(ctx,result):

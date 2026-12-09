@@ -67,6 +67,25 @@ class IncrementalPassages(unittest.TestCase):
             f.nav[:]=nav
         self.compare(floors,current)
 
+    def test_height_journal_survives_independent_cold_reference(self):
+        floors=self.floors()
+        first,_=self.compare(floors)
+        self.assertFalse(self.fusion.elevation._changed_columns)
+        # A distant observation should update the height index without
+        # reconsidering any previously connected local origin.
+        self.fusion.elevation.observe([[80.,0.,80.]])
+        expected=elevation_passages(self.fusion,floors,first,incremental=False)
+        self.assertTrue(self.fusion.elevation._changed_columns)
+        actual=elevation_passages(self.fusion,floors,first)
+        self.assertEqual(actual,expected)
+        stats=self.fusion._passage_index.last_stats
+        self.assertEqual(stats["height_columns_examined"],1)
+        self.assertEqual(stats["searched_origins"],0)
+        self.assertFalse(self.fusion.elevation._changed_columns)
+        self.fusion.elevation.columns[(801,801)].add(4)
+        self.assertEqual(self.fusion.elevation._changed_columns,{(801,801)})
+        self.compare(floors,actual)
+
     def test_new_stairs_are_discovered_after_flat_scan(self):
         fusion=Fusion(.1,.1,0)
         points=cloud()
