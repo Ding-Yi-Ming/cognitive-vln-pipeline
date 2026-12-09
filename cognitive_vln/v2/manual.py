@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from .geometry import LAYER_HEIGHT_M
 from .elevation import walked_transition
-from .multilevel import PASSAGE, elevation_forbidden, same_passage
+from .multilevel import PASSAGE, elevation_forbidden, same_passage, connected_local_step
 from .loop_guard import MappingLoopGuard, blocked_choice, return_indices
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion, capture_clouds, replay_clouds
 from .frontier import (FrontierHistory, frontier_routes, automatic_global_choice, known_routes,
@@ -93,6 +93,7 @@ class Recorder:
         self._capture_by_pose={}
         self.timings=Counter()
         self.timing_counts=Counter()
+        self.passage_search_counts=Counter()
         self._guard_veto={}
         self._hazard_keys={}
         self._last_survey_position=None
@@ -112,10 +113,15 @@ class Recorder:
         finally:
             self.timings[name]+=perf_counter()-start
             self.timing_counts[name]+=1
+            if name=="elevation_passage_search" and hasattr(self.fusion,"_passage_index"):
+                self.passage_search_counts.update(self.fusion._passage_index.last_stats)
 
     def timing_report(self):
-        return {k:{"seconds":round(v,3),"calls":self.timing_counts[k]}
+        report={k:{"seconds":round(v,3),"calls":self.timing_counts[k]}
                 for k,v in sorted(self.timings.items())}
+        if "elevation_passage_search" in report:
+            report["elevation_passage_search"]["work_counts"]=dict(self.passage_search_counts)
+        return report
 
     def step(self,action):
         with self.timed("simulator_step_render"):
@@ -1307,7 +1313,8 @@ def collect(args, cfg):
                             endpoint=row["position"]
                             dest=pose_floor(current_layers,endpoint)
                             key=(dest.id,dest.index(endpoint)) if dest is not None else None
-                            row["exploration_candidate"]=bool(row["unvisited"] and (
+                            row["exploration_candidate"]=bool(row["unvisited"] and not
+                                connected_local_step(current_layers,[current,endpoint]) and (
                                 key not in graph[0] or abs(dest.xyz(key[1])[1]-endpoint[1])>.12))
                         plan=rec.survey_plan()
                         routes=frontier_routes(current_layers,current,sim.forward(),options,catalog,graph,
@@ -1335,7 +1342,7 @@ def collect(args, cfg):
                         can_continue=(phase=="TASK" and
                                       (final_task or force_local_review or (mapping.get("post_task_exploration",{}).get("enabled",False)
                                        and remaining>0 and bool(options or post_plan or waypoints)
-                                       and bool(local_catalog or post_plan or revisit or any(r["unvisited"] for r in rec.elevation_options.values())))))
+                                       and bool(local_catalog or post_plan or revisit or any(elevation_frontier(r) for r in rec.elevation_options.values())))))
                         global_geometry_ready=bool(live_audit is not None and not geometry_completion_reasons(live_audit)
                             and not any(elevation_frontier(r) for r in rec.elevation_options.values()))
                         image=root/f"view-{serial:03}.jpg"; grid_image=root/f"grid-{serial:03}.jpg"
@@ -1563,7 +1570,7 @@ def collect(args, cfg):
                                 audit=geometry_repair.apply(rec.fusion,target,edit,frame=frame,decision=serial)
                                 rec.sync_grid()
                                 repaired_layers,repaired_audit,_=assess(rec.fused_layers,initial,mapping,
-                                                                          fusion=rec.fusion,timed=rec.timed)
+                                                                          fusion=rec.fusion,timed=rec.timed,search_elevation=False)
                             audit.update(before_connected_cells=live_audit["active_cells"],
                                 after_connected_cells=repaired_audit["active_cells"],
                                 connected_gain_cells=repaired_audit["active_cells"]-live_audit["active_cells"],

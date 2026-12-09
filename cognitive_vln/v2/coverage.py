@@ -348,6 +348,7 @@ def geometry_completion_reasons(audit):
     reasons=geometry_safety_reasons(audit)
     if audit["actionable_frontier_groups"]: reasons.append("unresolved actionable frontiers")
     if audit.get("multilevel",{}).get("remaining_elevation_passages"): reasons.append("unresolved elevation entrances")
+    if audit.get("multilevel",{}).get("elevation_search_deferred"): reasons.append("elevation search deferred")
     return reasons
 
 
@@ -407,7 +408,7 @@ def completion_status(audit,history,traces,mapping_task_budget=None):
             "completion_claim":"local_then_global_sensor_evidence_only"}
 
 
-def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None):
+def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None,search_elevation=True):
     """Activate all layers connected to the original start through actual motion."""
     candidates={source.id:candidate_floor(source,mapping["robot_clearance_m"]) for source in floors}
     by_id={source.id:source for source in floors}
@@ -452,8 +453,8 @@ def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None):
               "unattached_candidate_cells","unattached_observed_components","unattached_visited_cells",
               "visited_cells_recovered_from_clearance","minor_frontier_cells","other_unconfirmed_boundary_cells",
               "enclosed_subwidth_unknown_cells")
-    with (timed("elevation_passage_search") if timed else nullcontext()):
-        passages=elevation_passages(fusion,results,previous_passages)
+    with (timed("elevation_passage_search") if timed and search_elevation else nullcontext()):
+        passages=elevation_passages(fusion,results,previous_passages) if search_elevation else []
     frontiers=[row for a in audits for row in a["actionable_frontiers"]]+passages
     audit={**{k:sum(a[k] for a in audits) for k in additive},
            "geometry_mode":"sensor_connected","true_coverage":None,"reference_used":False,
@@ -462,8 +463,14 @@ def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None):
            "verified_cross_layer_links":sum(len(f.cross_links) for f in results)//2,
            "layer_audits":[{"floor_id":f.id,"height_m":f.y,**{k:v for k,v in a.items() if k!="actionable_frontiers"}} for f,a in zip(results,audits)],
            "actionable_frontier_groups":len(frontiers),"actionable_frontiers":frontiers,
-           "multilevel":{**multilevel_audit(results,audits,passages),"elevation_evidence_available":fusion is not None},
+           "multilevel":{**multilevel_audit(results,audits,passages),"elevation_evidence_available":fusion is not None and search_elevation,
+                         "passage_search_executed":search_elevation and fusion is not None,
+                         "elevation_search_deferred":not search_elevation,
+                         "passage_search_stats":(fusion._passage_index.last_stats.copy()
+                             if search_elevation and fusion is not None and hasattr(fusion,"_passage_index") else {})},
            "observed_evidence_digest":digest(sorted(observed)),"cell_m":mapping.get("cell_m",floors[0].cell if floors else .1)}
+    if not search_elevation:
+        audit["multilevel"]["all_connected_levels_observed_frontiers_resolved"]=False
     return results,audit,observed
 
 

@@ -234,6 +234,7 @@ def frontier_routes(floors,position,forward,options,frontiers,graph=None,*,surve
         # boundaries, then informative approaches per metre of known route.
         gain=max(1,row.get("expected_gain_cells",row.get("boundary_cells",1)))
         return (not just_arrived,r["next_action"] is None and not r["at_approach"],
+                row.get("classification")==PASSAGE and len(row.get("elevation_path",[]))<3,
                 row.get("no_gain_attempts",0),not (row.get("classification")==PASSAGE and
                      row.get("observed_height_change_m",0)>=.30 and len(row.get("elevation_path",[]))>=3),
                 row.get("attempt_count",0),
