@@ -371,7 +371,7 @@ class Recorder:
                     # measures the information that source-independent pruning lost.
                     if acquisition is not None and (not acquisition["selected"] or acquisition["reason"]=="coverage_probe"):
                         continue
-                    record=self.original_photos.match(views[view]["camera"],item["depth"])
+                    record=self.original_photos.match(views[view]["camera"],item["depth"],novel_only=True)
                     if record is not None:
                         real[view]=record
                 if real:
