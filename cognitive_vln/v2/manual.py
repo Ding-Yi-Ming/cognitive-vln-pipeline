@@ -16,6 +16,7 @@ from .frontier import (FrontierHistory, frontier_routes, automatic_global_choice
 from .hazards import apply_marks, detector_marks, replay_detector_marks
 from . import geometry_repair
 from .object_vocabulary import HAZARD_CLASSES
+from .capture_profile import capture_sensors, image_tile
 from ..sam31_detector import open_detector
 from .teacher_mapping import MAPPING_PROMPT, MappingTeacher, validate_action
 from ..pipeline.teacher import TeacherError
@@ -805,30 +806,36 @@ class Recorder:
             if frame in frames and view in frames[frame]["views"]:
                 items.append((ref,ident,frames[frame]["views"][view]["rgb"]))
         images=[]
-        for offset in range(0,len(items),12):
-            chunk=items[offset:offset+12]
-            canvas=Image.new("RGB",(4*224,((len(chunk)+3)//4)*248),"#141820")
+        tile=image_tile(self.cfg)
+        columns=2 if tile>224 else 4
+        batch=4 if tile>224 else 12
+        stride=tile+24
+        for offset in range(0,len(items),batch):
+            chunk=items[offset:offset+batch]
+            canvas=Image.new("RGB",(columns*tile,((len(chunk)+columns-1)//columns)*stride),"#141820")
             draw=ImageDraw.Draw(canvas)
             for i,(ref,ident,name) in enumerate(chunk):
-                x=(i%4)*224;y=(i//4)*248
+                x=(i%columns)*tile;y=(i//columns)*stride
                 with Image.open(self.root/name) as original:
-                    pic=original.convert("RGB");pic.thumbnail((224,224))
-                    canvas.paste(pic,(x+(224-pic.width)//2,y))
-                draw.text((x+2,y+225),ref+" "+ident[:20],fill="white")
-            path=self.root/f"global-deferred-{serial:03}-{offset//12:02}.jpg"
+                    pic=original.convert("RGB");pic.thumbnail((tile,tile))
+                    canvas.paste(pic,(x+(tile-pic.width)//2,y))
+                draw.text((x+2,y+tile+1),ref+" "+ident[:20],fill="white")
+            path=self.root/f"global-deferred-{serial:03}-{offset//batch:02}.jpg"
             canvas.save(path,quality=88);images.append(path)
         return images
 
     def survey_image(self, row, path):
         # Images are real front-camera captures before and during the rotation.
-        canvas=Image.new("RGB",(880,510),"#141820");draw=ImageDraw.Draw(canvas)
+        tile=image_tile(self.cfg); stride=tile+30
+        rows=max(1,(len(row["frames"])+1)//2)
+        canvas=Image.new("RGB",(2*tile,rows*stride),"#141820");draw=ImageDraw.Draw(canvas)
         for i,(name,ident) in enumerate(row["frames"].items()):
             frame=next(f for f in reversed(self.frames) if f["id"]==ident)
-            x=i%2*440;y=i//2*255
+            x=i%2*tile;y=i//2*stride
             with Image.open(self.root/frame["views"]["front"]["rgb"]) as original:
-                pic=original.convert("RGB");pic.thumbnail((440,224))
-                canvas.paste(pic,(x+(440-pic.width)//2,y))
-            draw.text((x+5,y+226),name.upper()+" | actual "+ident+":front",fill="white")
+                pic=original.convert("RGB");pic.thumbnail((tile,tile))
+                canvas.paste(pic,(x+(tile-pic.width)//2,y))
+            draw.text((x+5,y+tile+2),name.upper()+" | actual "+ident+":front",fill="white")
         canvas.save(path,quality=90)
 
     def execute(self, angle, count, task_id, obs):
@@ -970,24 +977,27 @@ class Recorder:
 
 
 def preview(path, obs, options, position, instruction):
-    if "views" not in obs:
-        picture=Image.fromarray(obs["rgb"]).resize((440,440),Image.Resampling.NEAREST)
-        canvas=Image.new("RGB",(680,510),"#141820");canvas.paste(picture,(120,0))
-        draw=ImageDraw.Draw(canvas);draw.text((5,445),"FRONT ONLY | 0.25 m steps: "+str(options),fill="white")
-        draw.text((5,464),str([round(p,2) for p in position])+" "+instruction[:95],fill="white")
-        draw.text((5,484),instruction[95:200],fill="white");canvas.save(path);return
-    canvas = Image.new("RGB", (880, 735), "#141820")
-    draw = ImageDraw.Draw(canvas)
-    for i, (name, item) in enumerate(panorama(obs).items()):
-        x, y = i % 2 * 440, i // 2 * 330
-        picture=Image.fromarray(item["rgb"]); picture.thumbnail((440,330))
-        canvas.paste(picture,(x+(440-picture.width)//2,y+(330-picture.height)//2))
-        draw.rectangle((x, y, x+91, y+17), fill="#101820")
-        draw.text((x+3, y+2), name.upper(), fill="white")
-    draw.text((8, 666), "Steps (0.25m) by relative yaw (+ left): " + str(options), fill="white")
-    draw.text((8, 686), str([round(p, 2) for p in position]) + "   " + instruction[:105], fill="white")
-    draw.text((8, 706), instruction[105:220], fill="white")
-    canvas.save(path)
+    # Preserve native RGB pixels; never downsample a 648-pixel view into
+    # the historical 224/330-pixel tile. Direction order is unchanged.
+    views=list(panorama(obs).items())
+    tile_w=max(item["rgb"].shape[1] for _,item in views)
+    tile_h=max(item["rgb"].shape[0] for _,item in views)
+    columns=1 if len(views)==1 else 2
+    stride=tile_h+20
+    rows=(len(views)+columns-1)//columns
+    width=max(680,columns*tile_w)
+    footer=rows*stride
+    canvas=Image.new("RGB",(width,footer+75),"#141820")
+    draw=ImageDraw.Draw(canvas)
+    for i,(name,item) in enumerate(views):
+        x=i%columns*tile_w;y=i//columns*stride
+        picture=Image.fromarray(item["rgb"])
+        canvas.paste(picture,(x+(tile_w-picture.width)//2,y+20))
+        draw.text((x+3,y+2),name.upper(),fill="white")
+    draw.text((8,footer+6),"Steps (0.25m) by relative yaw (+ left): "+str(options),fill="white")
+    draw.text((8,footer+26),str([round(p,2) for p in position])+"   "+instruction[:105],fill="white")
+    draw.text((8,footer+46),instruction[105:220],fill="white")
+    canvas.save(path,quality=95)
 
 
 def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=(), repairs=()):
@@ -1151,8 +1161,7 @@ def collect(args, cfg):
             if not args.resume:
                 raise ValueError("--revisit requires --resume")
             revisit=read_json(args.revisit)["revisit_requests"]
-        sensors={**cfg["sensors"],"panoramic":mapping.get("capture_panoramic",cfg["sensors"].get("panoramic",False)),
-                 "mapping_range":mapping.get("range_sensor",{})}
+        sensors=capture_sensors(cfg)
         teacher_cfg={**cfg["teacher"]}
         if args.teacher_max_calls is not None:
             if args.teacher_max_calls<=0:
@@ -1168,7 +1177,7 @@ def collect(args, cfg):
             rec=Recorder(root,sim,cfg)
             rec.original_photos=OriginalPhotos(mapping,assets.path,root)
             if mapping.get("boundary_detector",True) and not getattr(args,"no_detector",False):
-                rec.detector=stack.enter_context(open_detector(mapping,root/"boundary_detector.log"))
+                rec.detector=stack.enter_context(open_detector(mapping,root/"boundary_detector.log",automatic=False))
                 write_json(root/"boundary_detector.json",rec.detector.meta)
             coverage=[]; serial=0; seen=[]
             if args.resume:
@@ -1219,7 +1228,7 @@ def collect(args, cfg):
                 if continuing:
                     write_json(root/"config.json",cfg)
                 write_json(root/"capture.json",{"scene":cfg["scene"],"scene_identity":asset_identity,
-                    "teacher":"GPT mapping Teacher",
+                    "teacher":"GPT mapping Teacher","capture_sensors":sensors,
                     "original_photos":rec.original_photos.report(),
                     "semantic_acquisition":rec.photo_sampler.report(),
                     "rgb_acquisition":rec.capture_rgb_report(),
@@ -1461,7 +1470,7 @@ def collect(args, cfg):
                                 "kind":"last_geometry_repair_opportunity","stage":"gpt_review"})
                         if repairs:
                             repair_image=geometry_repair.review_image(repairs,indexed_frames,root,
-                                root/f"geometry-repair-evidence-{serial:03}.jpg")
+                                root/f"geometry-repair-evidence-{serial:03}.jpg",tile=image_tile(cfg))
                             images.append(repair_image)
                             request["geometry_repair_candidates"]=geometry_repair.public(repairs)
                             request["geometry_repair_image"]=repair_image.name
