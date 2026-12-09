@@ -1,15 +1,17 @@
 """Acquisition is online, source-independent, sparse, replayable and unbounded."""
 import tempfile
+from collections import Counter
 from pathlib import Path
 from unittest import TestCase
 
 import numpy as np
+from PIL import Image
 
 from cognitive_vln.io import read_json
 from cognitive_vln.v2.build import load_depth
 from cognitive_vln.v2.manual import Recorder
 from cognitive_vln.v2.fusion_checkpoint import validate_aliases
-from cognitive_vln.v2.original_photos import semantic_views
+from cognitive_vln.v2.original_photos import semantic_views, semantic_frames, OriginalPhotos
 from cognitive_vln.v3.adaptive_keyframes import AdaptiveCoverageAcquisition, PROTOCOL
 from cognitive_vln.v3.coverage_acquisition import acquisition_decision
 from test_waypoint_navigation import Sim
@@ -90,20 +92,98 @@ class AdaptiveKeyframes(TestCase):
             self.assertEqual(restored.select(sim.camera("front"),self.depth,self.rgb),
                              rec.photo_sampler.select(sim.camera("front"),self.depth,self.rgb))
 
-    def test_original_lookup_only_after_semantic_selection(self):
-        class Photos:
-            def __init__(self): self.calls=[]
-            def match(self,camera,depth):
-                self.calls.append(camera)
-                return None
+    def test_original_priority_then_simulator_complement(self):
+        sim=Sim([0,0,0])
+        sampler=AdaptiveCoverageAcquisition(self.cfg["mapping"])
+        panel=(sim.camera("front"),self.depth,self.rgb)
+        sim.p[0]=10.
+        complementary=(sim.camera("front"),self.depth,self.rgb)
+        decisions=sampler.select_panorama(
+            {"a_simulator":panel,"b_complement":complementary},
+            preferred={"z_original"},
+            prepared_features={"z_original":sampler._features(*panel)})
+        self.assertTrue(decisions["z_original"]["selected"])
+        self.assertFalse(decisions["a_simulator"]["selected"])
+        self.assertTrue(decisions["b_complement"]["selected"])
+        self.assertLess(decisions["z_original"]["selection_order"],
+                        decisions["b_complement"]["selection_order"])
+
+    def test_original_lookup_before_pruning_unique_across_windows_and_resume(self):
         with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
             sim=Sim([0,0,0])
-            rec=Recorder(Path(tmp),sim,self.cfg)
-            rec.original_photos=Photos()
+            rec=Recorder(root,sim,self.cfg)
+            native=root/"native.jpg"
+            Image.fromarray(self.rgb).save(native)
+            camera=sim.camera("front")
+            depth=self.depth
+            class Photos:
+                def __init__(self):
+                    self.calls=[]
+                    self.saved={}
+                    self.stats=Counter()
+                    self.status="available"
+                    self.rows=[{"rgb":native,"camera":camera}]
+                def candidates(self,cam,dep,*,novel_only):
+                    self.calls.append(cam)
+                    return [] if "native" in self.saved else [
+                        {"photo_id":"native","index":0,"rank":(1,)}]
+                def depth(self,index):
+                    return depth
+                def materialize(self,match,*,replace):
+                    self.assert_unused = not replace
+                    dep=root/"native.npz"
+                    np.savez_compressed(dep,depth=depth)
+                    row={"photo_id":"native","source":"matterport3d_original_rgbd",
+                         "rgb":"native.jpg","depth":"native.npz","camera":camera,
+                         "replaces_simulator":False}
+                    self.saved["native"]=row
+                    return dict(row)
+            photos=Photos()
+            rec.original_photos=photos
             sim.obs={"rgb":self.rgb,"depth":self.depth}
             rec.save(sim.obs,"one","forward")
             rec.save(sim.obs,"two","forward")
-            self.assertFalse(rec.original_photos.calls)
+            self.assertFalse(photos.calls)
             rec.flush_semantic_photos()
-            self.assertEqual(len(rec.original_photos.calls),1)
-            self.assertEqual(rec.frames[0]["semantic_acquisition"]["front"]["protocol"],PROTOCOL)
+            self.assertEqual(len(photos.calls),2)
+            self.assertEqual(photos.stats["online_original_window_duplicate_matches"],1)
+            self.assertEqual(photos.stats["online_original_selected"],1)
+            self.assertTrue(photos.assert_unused)
+            self.assertFalse(any(f["semantic_acquisition"]["front"]["selected"]
+                                 for f in rec.frames))
+            self.assertEqual(rec.capture_rgb_report()["original_semantic_rgb_views"],1)
+            rec.save(sim.obs,"three","forward")
+            rec.flush_semantic_photos()
+            self.assertEqual(len(photos.calls),3)
+            self.assertEqual(photos.stats["online_original_selected"],1)
+            self.assertEqual(sum(len(f.get("original_views",{})) for f in rec.frames),1)
+            overlay=semantic_frames(rec.frames)
+            originals=[v for frame in overlay.values() for v in frame["views"].values()
+                       if v.get("source")=="matterport3d_original_rgbd"]
+            self.assertEqual(len(originals),1)
+            restored=AdaptiveCoverageAcquisition(self.cfg["mapping"])
+            restored.restore(rec.frames,root,load_depth)
+            self.assertEqual(restored.report(),rec.photo_sampler.report())
+            catalog=OriginalPhotos({"original_photos":{"enabled":False}},root/"test.glb",root)
+            catalog.restore(rec.frames)
+            self.assertEqual(set(catalog.saved),{"native"})
+
+    def test_rejected_original_observed_ledger_restores_without_rgb(self):
+        sim=Sim([0,0,0])
+        sampler=AdaptiveCoverageAcquisition(self.cfg["mapping"])
+        panel=(sim.camera("front"),self.depth,self.rgb)
+        decisions=sampler.select_panorama({"a":panel,"b":panel},
+                                          preferred={"a","b"})
+        self.assertTrue(decisions["a"]["selected"])
+        self.assertFalse(decisions["b"]["selected"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            Image.fromarray(self.rgb).save(root/"native.jpg")
+            np.savez_compressed(root/"native.npz",depth=self.depth)
+            frame={"views":{},"original_acquisition":decisions,
+                   "original_views":{"a":{"rgb":"native.jpg","depth":"native.npz",
+                                           "camera":panel[0]}}}
+            restored=AdaptiveCoverageAcquisition(self.cfg["mapping"])
+            restored.restore([frame],root,load_depth)
+            self.assertEqual(restored.report(),sampler.report())
