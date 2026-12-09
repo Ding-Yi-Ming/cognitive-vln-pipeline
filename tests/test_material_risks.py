@@ -22,7 +22,7 @@ def test_material_prompts_keep_canonical_vocabulary():
     assert row["proposal_hint"]=="cabinet"
     unrelated=risk_proposal({"proposal_hint":"table",
                              "proposal_alternatives":[{"category":"glass bottle"}]},BASE_OBJECTS)
-    assert not unrelated.get("material_hint")
+    assert unrelated.get("material_hint")=="unknown" and not unrelated.get("material_prompt")
     assert risk_proposal({"proposal_hint":"mirror"},BASE_OBJECTS)["surface_risk_profile"]=="vertical"
 
 def test_vertical_background_not_recovered():
