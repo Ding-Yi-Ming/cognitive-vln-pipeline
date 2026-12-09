@@ -1,4 +1,4 @@
-"""Experimental additive, variable-length candidate retrieval using optional retrieval models.
+"""Experimental additive, variable-length candidate retrieval using tiny CPU models.
 
 A score gap is a retrieval heuristic, not a calibrated probability of success.
 The primary planner always runs first and owns its candidates and action IDs.
@@ -21,8 +21,7 @@ STATIC_MODELS = {
     "potion-2m": ("minishlab/potion-base-2M", "389b9f64be5aa4ae7a6bc6fe95ef20ce485ae5da"),
     "potion-4m": ("minishlab/potion-base-4M", "9b3cff412d30be9ae8603fe10224c224f3401869"),
 }
-RERANKER_SUPPLEMENT = "qwen3-reranker-4b"
-SUPPLEMENT_MODELS = (*STATIC_MODELS, "ettin-17m", RERANKER_SUPPLEMENT)
+SUPPLEMENT_MODELS = (*STATIC_MODELS, "ettin-17m")
 # Relative peak-to-median gap; not a fixed number of nodes.
 # Frozen-map pilot selected .15; keep earlier values available for reproducible ablations.
 DEFAULT_GAP = .15
@@ -62,38 +61,8 @@ class BlinkSupplement:
         return vectors[1:] @ vectors[0]
 
 
-
-class RerankerSupplement:
-    """Use a separate resident model process; preserve native additive selection."""
-    def __init__(self, worker, *, gap=DEFAULT_GAP, strategy="clauses"):
-        if worker is None:
-            raise ValueError("Reranker candidate retrieval requires its dedicated model worker")
-        if not 0 <= gap <= 1 or strategy not in {"full", "clauses"}:
-            raise ValueError("invalid candidate supplement settings")
-        self.worker, self.gap, self.strategy = worker, gap, strategy
-        self.meta = {"model": "Qwen/Qwen3-Reranker-4B", "protocol": PROTOCOL,
-                     "gap": gap, "strategy": strategy, "encoder_worker": worker.meta}
-        self.calls = 0
-        self.input_tokens = 0
-        self.seconds = 0.
-
-    def score(self, query, passages):
-        row = self.worker.call({"query": query, "passages": list(passages)})
-        scores = np.asarray(row["scores"], dtype=float)
-        if scores.shape != (len(passages),) or not np.isfinite(scores).all():
-            raise ValueError("Reranker returned missing/nonfinite scores")
-        if row.get("output_tokens") != 0:
-            raise ValueError("Reranker must not generate tokens")
-        self.calls += 1
-        self.input_tokens += int(row["input_tokens"])
-        self.seconds += float(row["seconds"])
-        return scores
-
-
-def load_supplement(name, directory, *, gap=DEFAULT_GAP, strategy="clauses", worker=None):
-    """Same additive policy for all retrieval backends; never invoke replacement."""
-    if name == RERANKER_SUPPLEMENT:
-        return RerankerSupplement(worker, gap=gap, strategy=strategy)
+def load_supplement(name, directory, *, gap=DEFAULT_GAP, strategy="clauses"):
+    """Same additive policy for all tiny encoders; never invoke replacement."""
     if name in STATIC_MODELS:
         return BlinkSupplement(directory,gap=gap,strategy=strategy,model_name=name)
     if name=="ettin-17m":
@@ -183,15 +152,8 @@ def propose(ranker, planner, current, instruction, history, pool, baseline, prev
            "base_action_ids":[o["id"] for o in baseline],"base_goals":original,
            "capacity":capacity,"gap":getattr(ranker,"gap",DEFAULT_GAP),
            "strategy":getattr(ranker,"strategy","clauses")}
-    if isinstance(ranker,RerankerSupplement):
-        before=(ranker.calls,ranker.input_tokens,ranker.seconds)
     clauses = rank_clauses(ranker,instruction,query_text(planner,instruction,current,history),
                            nodes,[passage_text(planner,o) for o in pool],gap=log["gap"],strategy=log["strategy"]) if capacity else []
     additions = supplement_ids(clauses,original,capacity,previous)
     elapsed=perf_counter()-start
-    if isinstance(ranker,RerankerSupplement):
-        log["reranker_candidate_scoring"]={"calls":ranker.calls-before[0],
-            "input_tokens":ranker.input_tokens-before[1],"output_tokens":0,
-            "model_seconds":ranker.seconds-before[2]}
     return additions,{**log,"clauses":clauses,"supplement_goals":additions,"score_seconds":elapsed,"seconds":elapsed}
-

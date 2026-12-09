@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
+from ..v2.original_photos import is_original_ref
 from ..io import write_json
 from ..pipeline.object_fusion import LARGE_OBJECTS, evidence_policy, summarize_observations
 from ..pipeline.surface_voxels import profile, overlap
@@ -137,9 +138,6 @@ def candidate_groups(data, *, pair_gate=None):
     edges=[]
     for a,b in combinations(ids,2):
         ra,rb=es[a],es[b];ca,cb=ra["category"],rb["category"]
-        # Predicted optical geometry must never be merged into measured SAM geometry.
-        if ra.get("geometry_source") != rb.get("geometry_source"):
-            continue
         if _discovery_distinct(ra,rb):
             continue
         aa,la=ds[a];bb,lb=ds[b]
@@ -285,7 +283,8 @@ def _render(gid, group, es, image_for, dest, cfg):
                 members[eid]["observation_evidence"][ref]={
                     key:v[key] for key in ("category","confidence","center_xyz","bounds_xyz",
                                            "camera_xyz","depth_supported_pixels","possible_reflection","possible_reflection_hint",
-                                           "proposal_hint","proposal_alternatives") if key in v}
+                                           "proposal_hint","proposal_alternatives") if key in v
+                    and (key!="camera_xyz" or not is_original_ref(ref))}
             # Visible reference header keeps cited IDs grounded in image order.
             canvas=Image.new("RGB",(w,h+22),"black");canvas.paste(im,(0,22))
             ImageDraw.Draw(canvas).text((5,5),f"{gid} | {ref} | {source}",fill="white")
@@ -348,8 +347,6 @@ def validate_partition(response, presented):
 
 def _merge(es, decision, policy):
     ids=decision["members"];category=decision["category"]
-    if len({es[k].get("geometry_source") for k in ids}) != 1:
-        raise ValueError("cannot merge predicted optical and measured SAM geometry")
     keep=min(ids,key=lambda k:(es[k].get("status") not in VERIFIED,es[k]["category"]!=category,
                                -len(es[k].get("detections",[])),k))
     rows=[es[k] for k in ids];row=es[keep]
@@ -513,4 +510,3 @@ def run_large_instance_review(data,capture,config,dest,image_for,*,max_calls,app
     audit["api_attempts"]=teacher.calls if isinstance(teacher.calls,int) else 0
     audit["cache_hits"]=teacher.cache_hits if isinstance(teacher.cache_hits,int) else 0
     return finish()
-

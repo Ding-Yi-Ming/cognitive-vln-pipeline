@@ -11,7 +11,6 @@ from ..io import append_jsonl, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
 from ..pipeline.world import World
 from ..pipeline.view_pipeline import OrderedViewPipeline, admit_view
-from ..pipeline.optical_branch import OpticalBranch, enabled as optical_enabled, validate_config as validate_optical, frozen_optical_path, review_and_publish
 from ..worker import ResidentLabelWorker
 from ..sam31_detector import IMAGE_SIZE, cached_sam_detection, open_detector, segmentation_mode, independent_labeling, detector_mode, prompt_policy
 from .instance_labeler import freeze_instances, load_frozen, label_world, use_qwen_label_model, MODELS
@@ -20,6 +19,8 @@ from .landmark_mapping import (enabled as landmark_enabled, prepare_fixed_detect
 from ..v2.build import load_depth
 from ..v2.coverage import assert_connected_graph
 from ..v2.detector_images import DetectorImages
+from ..v2.original_photos import is_original, semantic_frames
+from ..v2.landmark_tiers import is_core_review_category
 from ..v2.geometry import Floor
 from ..v2.semantic import previous_base_anchors, LANDMARK_HIERARCHY_PROTOCOL, SPARSE_DECISION_ANCHOR_POLICY
 from ..v2.object_vocabulary import detector_request, sam31_mapping_detections, prompt_vocabulary, VOCABULARY_REVISION, object_category, object_prompt_audit
@@ -34,6 +35,7 @@ from .live_semantics import same_instance
 from .targeted_object_review import run_targeted_review, ensure_final_core_regions
 from .large_instance_review import mark_pending
 from .semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
+from .coverage_acquisition import PROTOCOL as ACQUISITION_PROTOCOL, acquisition_decision
 
 
 REVIEWED = {"confirmed", "corrected", "gpt_observed"}
@@ -146,8 +148,6 @@ def replace_objects(data, world, capture, *, reviewer=None, independent_labels=F
         if "detector_evidence" in item:
             entity["detector_evidence"] = item["detector_evidence"]
         entity["detections"] = item.get("attributes", [])
-        if "geometry_source" in item:
-            entity["geometry_source"] = item["geometry_source"]
         if "vlm_annotation" in item:
             entity["vlm_annotation"] = item["vlm_annotation"]
             entity["mask_geometry_evidence"] = item.get("mask_geometry_evidence", {})
@@ -250,7 +250,6 @@ def main(argv=None):
         mapping = cfg["mapping"]
         detector_cfg = config["mapping"]
         mapping.update(
-            optical_branch=detector_cfg.get("optical_branch",{}),
             detector_weights=args.detector_weights or detector_cfg.get("detector_weights"),
             detector_python=args.detector_python or detector_cfg.get("detector_python", ".sam31/bin/python"),
             detector_rgb_resolution=detector_cfg.get("detector_rgb_resolution"),
@@ -275,8 +274,6 @@ def main(argv=None):
             if saved_audit.get("method") != METHOD or saved_audit.get("protocol") != MASK_GRAPH_PROTOCOL:
                 raise ValueError("frozen instances were not fused by MaskClustering; replay the raw SAM cache")
         independent = independent_labeling(mapping)
-        validate_optical(mapping,config,independent)
-        optical_requested=optical_enabled(mapping)
         if args.freeze_only and (not independent or args.frozen_instances):
             raise ValueError("--freeze-only requires fresh hybrid or automatic SAM mode")
         if args.frozen_instances and not independent:
@@ -298,9 +295,15 @@ def main(argv=None):
         backend = "sam31"
         # The map references only acquired mapping views; no evaluation poses.
         frames = data["frames"]
-        acquired = {f["id"]: f for f in read_json(capture/"frames.json")}
-        if any(acquired.get(k) != f for k, f in frames.items()):
+        raw = read_json(capture/"frames.json")
+        acquisition_protocol=next((d["protocol"] for f in raw for d in f.get("semantic_acquisition",{}).values() if "protocol" in d),ACQUISITION_PROTOCOL)
+        acquired = {f["id"]: f for f in raw}
+        calibrated = semantic_frames(raw)
+        if any(acquired.get(k) != f and calibrated.get(k) != f for k, f in frames.items()):
             raise ValueError("map frames do not match the original acquired frame manifest")
+        if not args.frozen_instances:
+            frames = {k:calibrated[k] for k in frames}
+            data["frames"] = frames
         split = read_json(capture/"split.json")
         mapping_ids = {str(t["id"]) for t in split["mapping"]}
         if not frames or any(str(f["episode_id"]) not in mapping_ids for f in frames.values()):
@@ -308,6 +311,7 @@ def main(argv=None):
         before = object_stats(data["semantic"]["entities"])
         world = World(cfg["scene"], mapping, cfg["sensors"])
         seen, refs = set(), []
+        successful_original=set()
         kept, excluded = Counter(), Counter()
         sam_audit = Counter()
         sampling = Counter()
@@ -323,15 +327,11 @@ def main(argv=None):
         detector_seconds = 0.0
         with locked(output), ExitStack() as stack:
             label_summary=None
-            optical=None
-            optical_path=None
-            optical_report={"enabled":False,"status":"disabled"}
             gpt_labels=config.get("instance_labeling",{}).get("landmark_reviewer")=="gpt"
             resident=stack.enter_context(ResidentLabelWorker(output/"qwen-residency.jsonl")) if fixed_landmarks and not gpt_labels else None
             if args.frozen_instances:
                 frozen_path=Path(args.frozen_instances).resolve()
                 meta_frozen=saved["metadata"]
-                optical_path=frozen_optical_path(frozen_path,saved,optical_requested)
                 if meta_frozen["object_policy"] != world.object_policy:
                     raise ValueError("frozen instances use different object geometry policy")
                 refs=meta_frozen["refs"]
@@ -356,6 +356,8 @@ def main(argv=None):
                     range_result,new_entities=result
                     ref=ctx["ref"]
                     accepted=range_result["accepted_categories"]
+                    if ctx["reason"]=="original_rgbd" and any(is_core_review_category(c) for c in accepted):
+                        successful_original.add(ref)
                     if ctx["reason"]=="coverage_probe":
                         sampling["probe_views"]+=1
                         sampling["probe_accepted_proposals"]+=len(accepted)
@@ -371,6 +373,7 @@ def main(argv=None):
                     kept.update(accepted)
                     excluded.update(str(r["category"]) for r in ctx["removed"])
                     refs.append(ref)
+                    sampling["original_selected_views" if ctx["reason"]=="original_rgbd" else "simulator_selected_views"]+=1
                     if keyframes is None:
                         seen.add(ctx["sig"])
                     if len(refs)%100==0:
@@ -378,15 +381,32 @@ def main(argv=None):
                               f"{sampling['redundant_views']} redundant, {sampling['cache_hits']} cached; "
                               f"{perf_counter()-replay_start:.1f}s elapsed",flush=True)
 
-                if optical_requested:
-                    optical=stack.enter_context(OpticalBranch(cfg["scene"],mapping,cfg["sensors"],output))
                 pipeline=stack.enter_context(OrderedViewPipeline(commit_admission,
                     enabled=mapping.get("sam31_pipeline",True)))
                 for fid, frame in frames.items():
                     for view, record in frame["views"].items():
-                        sampling["captured_views"] += 1
                         ref=f"{fid}:{view}"
-                        sig = pose_signature(record["camera"]) if keyframes is None else None
+                        original=is_original(record)
+                        sampling["original_candidates" if original else "captured_views"]+=1
+                        fallback=False
+                        plan=acquisition_decision(frame,view,args.sam31_all_views)
+                        if plan is not None:
+                            sampling["coverage_plan_selected" if plan["selected"] else "coverage_plan_skipped"]+=1
+                            if not plan["selected"]:
+                                sampling["redundant_views"]+=1
+                                sampling["rgb_not_acquired"]+=int(plan["reason"]=="rgb_not_acquired")
+                                append_jsonl(sampling_path,{"view":ref,**plan})
+                                continue
+                        if not args.sam31_all_views and record.get("semantic_replaced_by"):
+                            pipeline.drain()
+                            replacement=f"{fid}:{record['semantic_replaced_by']}"
+                            if replacement in successful_original:
+                                sampling["simulator_views_replaced"]+=1
+                                append_jsonl(sampling_path,{"view":ref,"reason":"matched_original_rgbd","replacement":replacement})
+                                continue
+                            fallback=True
+                            sampling["original_fallback_views"]+=1
+                        sig = ("original",record["photo_id"]) if original else pose_signature(record["camera"]) if keyframes is None else None
                         if keyframes is None and pipeline.context is not None and pipeline.context["sig"]==sig:
                             pipeline.drain()
                         if frame.get("geometry_reused_from") or (keyframes is None and sig in seen):
@@ -395,8 +415,10 @@ def main(argv=None):
                             append_jsonl(sampling_path,{"view":ref,"reason":"reused_geometry" if frame.get("geometry_reused_from") else "duplicate_pose"})
                             continue
                         depth = None
-                        reason="dense_pose"
-                        if keyframes is not None:
+                        reason="original_rgbd" if original else "original_rgbd_fallback" if fallback else "dense_pose"
+                        if plan is not None and not fallback:
+                            reason=plan["reason"]
+                        if plan is None and keyframes is not None and not original and not fallback:
                             t = perf_counter()
                             depth = load_depth(relpath(capture, record["depth"]))
                             rgb = rgb_profile(relpath(capture, record["rgb"]))
@@ -411,7 +433,11 @@ def main(argv=None):
                                 continue
                         t = perf_counter()
                         ref = f"{fid}:{view}"
-                        image = detection_paths[ref] if fixed_landmarks else images.path(frame, view, record)
+                        if fallback and fixed_landmarks:
+                            image=images.archived_fallback(frame,view,record)
+                            detection_paths[ref]=str(image)
+                        else:
+                            image = detection_paths[ref] if fixed_landmarks else images.path(frame, view, record)
                         timings["image_render_seconds"] += perf_counter()-t
                         view_classes, extra = classes, {}
                         if fixed_landmarks:
@@ -440,11 +466,6 @@ def main(argv=None):
                                 "discovery_status":"disabled"})
                         ref = f"{fid}:{view}"
                         image_paths[ref] = image
-                        # SAM provides the view-level trigger, before geometry filtering.
-                        if optical is not None:
-                            sensor_depth=depth if depth is not None else (lambda path=relpath(capture,record["depth"]): load_depth(path))
-                            optical.submit(ref,relpath(capture,record["rgb"]),sensor_depth,record["camera"],
-                                           sam_response=active)
                         # CPU admission of the previous view runs during this SAM call.
                         pipeline.drain()
                         if depth is None:
@@ -468,20 +489,16 @@ def main(argv=None):
                 spatial_audit = consolidate_mask_graph(world.entities, world.object_policy)
                 write_json(output/"spatial-merge-audit.json", spatial_audit)
                 detector_meta={**detector.meta, "backend":backend, "input":images.metadata(),
-                               **({"landmark_detection_protocol":FIXED_DETECTION_PROTOCOL} if resident else {})}
+                               **({"landmark_detection_protocol":FIXED_DETECTION_PROTOCOL} if fixed_landmarks else {})}
                 if independent:
                     detector.close()
                     images.__exit__(None,None,None)
                     from .instance_view_selection import acquired_catalog
                     catalog=acquired_catalog(frames,detection_paths,capture,load_depth) if fixed_landmarks else None
                     evidence_images={**detection_paths,**image_paths}
-                    optical_manifest=optical.freeze(config,identity) if optical is not None else None
-                    if optical_manifest:
-                        optical_path=output/optical_manifest["path"]
                     frozen_path=freeze_instances(world.entities,lambda ref:evidence_images[ref],output,config,view_catalog=catalog,
                         identity=identity,metadata={"detector":detector_meta,"refs":refs,
-                          "range_report":range_report,"spatial_audit":spatial_audit,"object_policy":world.object_policy,"prompt_classes":classes,"proposal_audit":dict(sam_audit),
-                          **({"optical_branch":optical_manifest} if optical_manifest else {})})
+                          "range_report":range_report,"spatial_audit":spatial_audit,"object_policy":world.object_policy,"prompt_classes":classes,"proposal_audit":dict(sam_audit)})
             write_json(output/"sam31_proposal_audit.json",dict(sam_audit))
             if args.freeze_only:
                 print(f"Frozen instance evidence: {frozen_path}",flush=True)
@@ -489,14 +506,10 @@ def main(argv=None):
             if independent:
                 label_summary=label_world(world,frozen_path,output/"instance_labels",config,identity=identity,
                     **({"worker_factory":resident.acquire} if resident else {}))
-            if optical_path:
-                optical_report=review_and_publish(world,optical_path,output,config,identity,
-                    **({"worker_factory":resident.acquire} if resident else {}))
             if resident:
                 resident.close()
             data["capture_root"] = str(capture)
             data["source"]["instance_labeling"]=label_summary
-            data["source"]["optical_branch"]=optical_report
             data["source"]["object_label_source"] = "sam31_fixed"
             reviewer=(lambda current: run_targeted_review(current, capture, config,
                 output/"gpt_object_review", backend, image_paths=image_paths)) if args.targeted_review else None
@@ -533,7 +546,7 @@ def main(argv=None):
             if backend == "sam31":
                 data["source"]["object_resolution_replay"]["semantic_sampling"] = {
                     **dict(sampling), "selected_views": len(refs),
-                    "policy": "dense_pose" if keyframes is None else keyframes.policy}
+                    "policy": "dense_pose" if keyframes is None else acquisition_protocol if sampling["coverage_plan_selected"] else keyframes.policy}
                 if keyframes is not None:
                     data["source"]["object_resolution_replay"]["semantic_sampling"].update(
                         redundant_candidates=keyframes.redundant_candidates,range_m=keyframes.range_m,range_margin_m=keyframes.range_margin_m,

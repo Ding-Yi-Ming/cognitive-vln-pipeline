@@ -9,7 +9,7 @@ from scipy.ndimage import distance_transform_edt, label
 
 from ..habitat import camera_points
 from .hazards import HazardEvidence
-from .elevation import ElevationEvidence, MAX_STEP_M
+from .elevation import ElevationEvidence, MAX_STEP_M, GROUND_RETURN_TOLERANCE_M
 from .support_boundary import MissingGroundEvidence
 
 
@@ -115,7 +115,7 @@ class Fusion:
         self.invalidate(row["id"])
         row["missing_ground"].observe_lower(points,origin,foot,MAX_UNVERIFIED_STEP_M)
         body=points[:,1]-foot[1]
-        ground_points=points[np.abs(body)<=.105]
+        ground_points=points[np.abs(body)<=GROUND_RETURN_TOLERANCE_M]
         # Sort once in native NumPy, not a Python loop and median per point/cell.
         ground=set()
         if len(ground_points):
@@ -130,7 +130,7 @@ class Fusion:
             for key,y in zip(map(tuple,keys[starts[valid]]),medians[valid]):
                 ground.add(key)
                 row["ground_heights"][key].append(float(y))
-        hit=self.cells(points[(body>.105)&(body<=self.agent_height+.05)])
+        hit=self.cells(points[(body>GROUND_RETURN_TOLERANCE_M)&(body<=self.agent_height+.05)])
         lower=self.cells(points[body < -MAX_UNVERIFIED_STEP_M])
         # A nearer supported surface (e.g. a bridge above a lower return) wins.
         # Otherwise measured lower surfaces must not be filled by 2-D ray dilation.

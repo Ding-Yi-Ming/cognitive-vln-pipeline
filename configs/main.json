@@ -30,31 +30,40 @@
     "max_background_fraction": 0.6,
     "min_depth_fraction": 0.15,
     "sam31_mode": "hybrid",
-    "optical_branch": {
-      "enabled": false,
-      "timeout_s": 900,
-      "segmentation": {
-        "python": ".optical-eblnet/bin/python",
-        "repo": "third_party/EBLNet",
-        "weights": "models/3DRef/EBLNet-All.pth",
-        "image_size": 416,
-        "arch": "EBLNet_resnext101_os8",
-        "num_cascade": 3,
-        "num_points": 96,
-        "threshold": 0.9
-      },
-      "depth": {
-        "python": ".optical-d3roma/bin/python",
-        "repo": "third_party/d3roma",
-        "weights": "models/D3RoMa/rgb+raw"
-      }
-    },
     "detector_weights": "models/sam3.1_multiplex.pt",
     "detector_python": ".sam31/bin/python",
     "detector_expand_observed_cues": false,
     "detector_vocabulary_tier": "full",
     "detector_rgb_resolution": 648,
+    "original_photos": {
+      "enabled": true,
+      "root": "data/mp3d_photographs",
+      "require_dataset": false,
+      "max_position_m": 0.85,
+      "max_angle_deg": 35,
+      "min_overlap": 0.15,
+      "min_agreement": 0.70,
+      "replace_agreement": 0.70,
+      "replace_position_m": 0.45,
+      "replace_angle_deg": 20,
+      "max_gpt_photos": 4
+    },
     "detector_imgsz": 1008,
+    "coverage_acquisition": {
+      "enabled": true,
+      "strategy": "h3_weighted_cover",
+      "voxel_m": 0.15,
+      "grid": 64,
+      "insert_ratio": 0.85,
+      "window_poses": 10,
+      "window_surface_coverage": 0.98,
+      "independent_views": 2,
+      "view_angle_deg": 15,
+      "min_valid_depth_fraction": 0.15,
+      "rgb_only_pose_m": 0.75,
+      "rgb_only_angle_deg": 25,
+      "rgb_only_change": 0.2
+    },
     "semantic_keyframes": {
       "probe_every": 12,
       "max_probes": 64,

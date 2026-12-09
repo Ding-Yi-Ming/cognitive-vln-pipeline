@@ -284,8 +284,10 @@ GLOBAL FRONTIER WORKFLOW:
    and nearby informative boundaries over repeated inspection of the same wall.
    F1/F2 are present-image labels only; the ID, floor_id and history persist.
    An elevation_passage is a programme-detected suspected staircase/ramp, based on
-   one or more measured height-changing steps (an isolated step is not proof of a
-   second floor). Navigate to its offered approach and
+   one or more measured height-changing steps. elevation_evidence_kind distinguishes
+   multi_tread from isolated_local_step. An isolated step is not proof of a second
+   floor; prioritize real openings and multi-tread evidence, and do not pursue small
+   isolated hypotheses repeatedly unless they lead to new supported space. Navigate to its offered approach and
    use only live supported elevation actions in the correct up/down direction.
    A visible upper landing is not a verified connection; a 0.48m height layer is
    not a storey. The multilevel audit distinguishes connected floor-like levels,

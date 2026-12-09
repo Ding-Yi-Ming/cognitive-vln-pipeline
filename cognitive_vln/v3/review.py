@@ -55,7 +55,7 @@ def validate_review(row,data,traces,allowed_refs=None, allowed_entity_ids=None):
     """Only accept semantic deltas with actual supplied visual evidence."""
     if not isinstance(row,dict) or row.get("scene")!=data["source"]["scene"]:
         raise ValueError("review scene differs from capture")
-    views={f"{f}:{v}" for f,r in data["frames"].items() for v in r["views"]}
+    views={f"{f}:{v}" for f,r in data["frames"].items() for v,item in r["views"].items() if item.get("rgb_role")!="geometry_only"}
     if allowed_refs is not None: views &= set(allowed_refs)
     regions=data["semantic"]["regions"];entities=data["semantic"]["entities"]
     def refs(value):
@@ -235,7 +235,7 @@ def select_review_views(data, max_views=72, per_region=3, required_refs=()):
     Every view remains in the archive, but GPT sees only selected representatives.
     The cap is soft for region coverage: no observed region is omitted just to save tokens.
     """
-    by_ref={f"{f}:{v}":item for f,row in data["frames"].items() for v,item in row["views"].items()}
+    by_ref={f"{f}:{v}":item for f,row in data["frames"].items() for v,item in row["views"].items() if item.get("rgb_role")!="geometry_only"}
     entities=data["semantic"]["entities"];regions=data["semantic"]["regions"]
     objects={ref:set() for ref in by_ref}
     for eid,obj in entities.items():

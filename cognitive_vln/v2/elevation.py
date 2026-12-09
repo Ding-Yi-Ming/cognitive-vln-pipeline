@@ -12,6 +12,9 @@ MAX_STEP_M = .20
 MAX_SLOPE_DEG = 45.
 HEIGHT_QUANTUM_M = .025
 GROUND_TOLERANCE_M = .075
+# Existing ground-return band in Fusion.observe_points; shared with the
+# exploration-only local step classifier, not the swept motion guard.
+GROUND_RETURN_TOLERANCE_M = .105
 
 
 class ElevationEvidence:

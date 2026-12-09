@@ -14,13 +14,13 @@ from ..io import append_jsonl, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
 from ..pipeline.world import World
 from ..pipeline.view_pipeline import OrderedViewPipeline, admit_view
-from ..pipeline.optical_branch import OpticalBranch, enabled as optical_enabled, validate_config as validate_optical, review_and_publish
 from ..pipeline.mask_graph_fusion import consolidate_mask_graph, compact_spatial_audit, METHOD as INSTANCE_FUSION_METHOD
 from ..sam31_detector import cached_sam_detection, open_detector, segmentation_mode, independent_labeling, prompt_policy
 from ..v3.instance_labeler import freeze_instances, label_world, use_qwen_label_model
 from ..v3.landmark_mapping import (enabled as landmark_enabled, prepare_fixed_detection,
     fixed_landmark_prompts, configure_fixed_landmark_mapping, mark_fixed_proposals, FIXED_DETECTION_PROTOCOL)
 from ..v3.semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
+from ..v3.coverage_acquisition import PROTOCOL as ACQUISITION_PROTOCOL, acquisition_decision
 from ..worker import WorkerUnavailable, ResidentLabelWorker
 from .geometry import Floor, component_sets, geometry
 from .stair_graph import ELEVATION_CONNECTOR_PROTOCOL, connector_catalog
@@ -33,6 +33,8 @@ from .task_selection import next_random_task
 from .frontier import FrontierHistory
 from .semantic import bind, decision_graph
 from .detector_images import DetectorImages
+from .original_photos import semantic_frames, is_original
+from .landmark_tiers import is_core_review_category
 from ..pipeline.object_fusion import PROTOCOL as INSTANCE_FUSION_PROTOCOL
 from .object_vocabulary import (OBJECT_PROTOCOL, VOCABULARY_REVISION, prompt_vocabulary, detector_request,
                                 sam31_mapping_detections, object_prompt_audit)
@@ -239,6 +241,10 @@ def build(args,cfg):
         assert_connected_graph(nodes,edges)
         audit=topology_audit(floors,nodes,edges)
         preflight_seconds=perf_counter()-preflight_start
+        # Real photographs are semantic evidence only. Never feed them into
+        # geometry/hazard fusion, motion, topology or route station validation.
+        frames=semantic_frames(raw)
+        raw_semantic=list(frames.values())
         # Establish exportability before spending time rendering or segmenting RGB.
         detector_refs=[]
         errors=[]
@@ -251,9 +257,6 @@ def build(args,cfg):
         dense=getattr(args,"sam31_all_views",False)
         semantic=World(meta["scene"],mapping,cfg["sensors"])
         independent=independent_labeling(mapping) and not args.no_detector
-        validate_optical(mapping,cfg,independent,no_detector=args.no_detector)
-        optical=None
-        optical_report={"enabled":False,"status":"disabled"}
         fixed_landmarks=landmark_enabled(cfg)
         if fixed_landmarks:
             configure_fixed_landmark_mapping(mapping)
@@ -272,14 +275,13 @@ def build(args,cfg):
             sampling_path=root/"semantic_sampling.jsonl"
             sampling_path.write_text("",encoding="utf-8")
             seen_views=set()
+            successful_original=set()
             images=stack.enter_context(DetectorImages(cfg,frames,capture,root,meta["scene_identity"]))
             detection_paths = prepare_fixed_detection(cfg,frames,images,capture,root,dense=dense,
                 depth_loader=load_depth) if fixed_landmarks else {}
             detector=stack.enter_context(open_detector(mapping,root/"detector.log", **({"directed_only": True} if fixed_landmarks else {})))
             detector_meta={**detector.meta,"input":images.metadata(),
                            **({"landmark_detection_protocol":FIXED_DETECTION_PROTOCOL} if fixed_landmarks else {})}
-            if optical_enabled(mapping):
-                optical=stack.enter_context(OpticalBranch(meta["scene"],mapping,cfg["sensors"],root))
             cache=root.parent/"sam31-view-cache"
             consecutive_errors=0
             def admission_error(ctx, error):
@@ -303,7 +305,10 @@ def build(args,cfg):
                     append_jsonl(root/"sam31_range_rejections.jsonl",
                                  {"view":ref,"detections":range_result["rejected"]})
                 detector_refs.append(ref)
+                sampling["original_selected_views" if ctx.get("reason")=="original_rgbd" else "simulator_selected_views"]+=1
                 accepted=range_result["accepted_categories"]
+                if ctx["reason"]=="original_rgbd" and any(is_core_review_category(c) for c in accepted):
+                    successful_original.add(ref)
                 if ctx["reason"]=="coverage_probe":
                     sampling["probe_views"]+=1
                     sampling["probe_accepted_proposals"]+=len(accepted)
@@ -319,14 +324,33 @@ def build(args,cfg):
             pipeline=stack.enter_context(OrderedViewPipeline(commit_admission,on_error=admission_error,
                 enabled=mapping.get("sam31_pipeline",True)))
             print(f"SAM 3.1 object detection on {len(raw)} recorded poses (CPU admission pipeline: {pipeline.enabled})",flush=True)
-            for index,frame in enumerate(raw,1):
+            for index,frame in enumerate(raw_semantic,1):
                 ident=frame["id"]
                 priority=frame.get("event") in {"decision","decision_after_survey","task_end","post_task_end"}
                 for view,record in frame["views"].items():
-                    sampling["captured_views"]+=1
                     ref=f"{ident}:{view}"
+                    original=is_original(record)
+                    sampling["original_candidates" if original else "captured_views"]+=1
+                    fallback=False
+                    plan=acquisition_decision(frame,view,dense)
+                    if plan is not None:
+                        sampling["coverage_plan_selected" if plan["selected"] else "coverage_plan_skipped"]+=1
+                        if not plan["selected"]:
+                            sampling["redundant_views"]+=1
+                            sampling["rgb_not_acquired"]+=int(plan["reason"]=="rgb_not_acquired")
+                            append_jsonl(sampling_path,{"view":ref,**plan})
+                            continue
+                    if not dense and record.get("semantic_replaced_by"):
+                        pipeline.drain()
+                        replacement=f"{ident}:{record['semantic_replaced_by']}"
+                        if replacement in successful_original:
+                            sampling["simulator_views_replaced"]+=1
+                            append_jsonl(sampling_path,{"view":ref,"reason":"matched_original_rgbd","replacement":replacement})
+                            continue
+                        fallback=True
+                        sampling["original_fallback_views"]+=1
                     camera=record["camera"]
-                    signature=pose_signature(camera) if dense else None
+                    signature=("original",record["photo_id"]) if original else pose_signature(camera) if dense else None
                     ctx={"ident":ident,"view":view,"ref":ref,"signature":signature}
                     # A failed pending view must not suppress a later duplicate.
                     if dense and pipeline.context is not None and pipeline.context["signature"]==signature:
@@ -338,9 +362,11 @@ def build(args,cfg):
                         continue
                     try:
                         depth=load_depth(relpath(capture,record["depth"]))
-                        reason="dense_pose"
+                        reason="original_rgbd" if original else "original_rgbd_fallback" if fallback else "dense_pose"
                         selected=True
-                        if keyframes is not None:
+                        if plan is not None and not fallback:
+                            reason=plan["reason"]
+                        if plan is None and keyframes is not None and not original and not fallback:
                             selection_start=perf_counter()
                             rgb=rgb_profile(relpath(capture,record["rgb"]))
                             selected=keyframes.keep(camera,depth,rgb,priority)
@@ -363,7 +389,11 @@ def build(args,cfg):
                             sampling["landmark_text_prompts"] += len(view_classes)
                             sampling["landmark_fixed_full_views"] += 1
                             extra = {"hybrid_auto_policy": "never"}
-                        image=detection_paths[ref] if fixed_landmarks else images.path(frame,view,record)
+                        if fallback and fixed_landmarks:
+                            image=images.archived_fallback(frame,view,record)
+                            detection_paths[ref]=str(image)
+                        else:
+                            image=detection_paths[ref] if fixed_landmarks else images.path(frame,view,record)
                         request=detector_request(image,detector.meta["weights"],view_classes,imgsz=images.imgsz,**extra)
                         if independent:
                             label_images[ref]=request["image"]
@@ -389,10 +419,6 @@ def build(args,cfg):
                         pipeline.drain()
                         admission_error(ctx,error)
                         continue
-                    # Gate on 2D proposals, before raw-depth/3D admission; a
-                    # failed optical job is not a SAM detector error.
-                    if optical is not None:
-                        optical.submit(ref,relpath(capture,record["rgb"]),depth,camera,sam_response=active)
                     pipeline.drain()
                     ctx.update(reason=reason,raw_proposals=response.get("raw_proposal_count"),
                                excluded=len(excluded))
@@ -411,7 +437,7 @@ def build(args,cfg):
                 raise RuntimeError("No SAM 3.1 evidence was produced; inspect detector.log")
         sampling_report={**dict(sampling),"selected_views":len(detector_refs),
                          "policy":"disabled" if args.no_detector else
-                         "dense_pose" if dense else keyframes.policy}
+                         "dense_pose" if dense else meta.get("semantic_acquisition",{}).get("protocol",ACQUISITION_PROTOCOL) if sampling["coverage_plan_selected"] else keyframes.policy}
         if not args.no_detector and keyframes is not None:
             sampling_report.update(redundant_candidates=keyframes.redundant_candidates,
                                    range_m=keyframes.range_m,range_margin_m=keyframes.range_margin_m,near_only=keyframes.near_only,
@@ -438,16 +464,11 @@ def build(args,cfg):
             from ..v3.instance_view_selection import acquired_catalog
             catalog=acquired_catalog(frames,detection_paths,capture,load_depth) if fixed_landmarks else None
             evidence_images={**detection_paths,**label_images} if fixed_landmarks else label_images
-            optical_manifest=optical.freeze(cfg,identity) if optical is not None else None
             frozen=freeze_instances(semantic.entities,lambda ref:evidence_images[ref],root,cfg,view_catalog=catalog,
                 identity=identity,metadata={"detector":detector_meta,"refs":detector_refs,
-                    "range_report":range_report,"spatial_audit":spatial,"object_policy":semantic.object_policy,"prompt_classes":classes,"proposal_audit":dict(proposal_report),
-                    **({"optical_branch":optical_manifest} if optical_manifest else {})})
+                    "range_report":range_report,"spatial_audit":spatial,"object_policy":semantic.object_policy,"prompt_classes":classes,"proposal_audit":dict(proposal_report)})
             label_summary=label_world(semantic,frozen,root/"instance_labels",cfg,identity=identity,
                 **({"worker_factory":resident.acquire} if resident else {}))
-            if optical_manifest:
-                optical_report=review_and_publish(semantic,root/optical_manifest["path"],root,cfg,identity,
-                    **({"worker_factory":resident.acquire} if resident else {}))
         if resident:
             resident.close()
         rooms,entities,relations=bind(nodes,edges,frames,traces,semantic.entities,advanced=True,atomic_objects=True,
@@ -463,7 +484,7 @@ def build(args,cfg):
               "object_detector":detector_meta,"object_candidate_classes":classes,"semantic_sampling":sampling_report,
               "sam31_range_filter":range_report, "sam31_proposal_audit":dict(proposal_report),
               "object_prompt_reference_audit":object_prompt_audit(classes),
-              "instance_labeling":label_summary, "optical_branch":optical_report,
+              "instance_labeling":label_summary,
               "object_prompt_policy":prompt_policy(mapping),
               "object_label_source":"sam31_fixed" if detector_owned else "mixed_visual",
               "object_prompt_classes":classes if detector_meta and not detector_meta.get("prompt_free") else [],"elevation_connector_protocol":ELEVATION_CONNECTOR_PROTOCOL,"mapping_start_xyz":traces[0]["steps"][0]["position"],"frames_sha256":file_digest(capture/"frames.json"),

@@ -5,7 +5,6 @@ Run the single complete fixed-vocabulary SAM/geometry/Qwen/GPT pipeline.
 """
 import argparse
 from collections import Counter
-from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
@@ -19,7 +18,6 @@ from ..habitat import camera_points
 from ..pipeline.cli import locked
 from ..pipeline.world import World
 from ..pipeline.view_pipeline import OrderedViewPipeline, admit_view
-from ..pipeline.optical_branch import OpticalBranch, enabled as optical_enabled, review_and_publish
 from ..pipeline.depth_quality import DepthQuality
 from ..pipeline.object_fusion import evidence_policy
 from ..pipeline.mask_graph_fusion import consolidate_mask_graph
@@ -44,6 +42,8 @@ def eligible_views(frames, mapping_ids):
         if str(frame["episode_id"]) not in mapping_ids or frame.get("geometry_reused_from"):
             continue
         for view, rec in sorted(frame["views"].items()):
+            if rec.get("rgb_role")=="geometry_only":
+                continue
             signature=pose_signature(rec["camera"])
             if signature in seen:
                 continue
@@ -170,6 +170,8 @@ def experiment_config(config, capture_cfg, args):
              "detector_imgsz":IMAGE_SIZE,"detector_expand_observed_cues":False}
     if args.archived_rgb or args.frozen_rgb:
         mapping["detector_rgb_resolution"]=None
+    elif getattr(args,"detector_rgb_resolution",None) is not None:
+        mapping["detector_rgb_resolution"]=args.detector_rgb_resolution
     if args.detector_python:
         mapping["detector_python"]=args.detector_python
     if args.detector_weights:
@@ -193,7 +195,10 @@ def experiment_config(config, capture_cfg, args):
 
 def prepare(args, output, capture, conf, quality):
     cc=read_json(capture/"config.json")
-    frames={f["id"]:f for f in read_json(capture/"frames.json")}
+    from ..v2.original_photos import semantic_frames
+    raw=read_json(capture/"frames.json")
+    frames={f["id"]:f for f in raw}
+    calibrated=semantic_frames(raw)
     split=read_json(capture/"split.json")
     mapping_ids={str(t["id"]) for t in split["mapping"]}
     map_file=Path(args.map).resolve() if args.map else None
@@ -201,7 +206,7 @@ def prepare(args, output, capture, conf, quality):
     if map_data:
         if map_data["source"]["scene"]!=cc["scene"]:
             raise ValueError("map and capture refer to different scenes")
-        if any(frames.get(k)!=v for k,v in map_data["frames"].items()):
+        if any(frames.get(k)!=v and calibrated.get(k)!=v for k,v in map_data["frames"].items()):
             raise ValueError("map frames do not match acquired capture")
         frames=map_data["frames"]
     if (args.frozen_rgb or conf["mapping"].get("detector_rgb_resolution") is not None) and not map_data:
@@ -297,6 +302,11 @@ def reuse_recorded_inference(origin, identity, conf):
             path=origin/"shared/detector_rgb"/(ref.replace(":","/")+".jpg")
         if not path.is_file() or file_digest(path)!=data["image_sha256"][ref]:
             raise ValueError(f"recorded inference RGB missing or changed: {ref}")
+        resolution=conf["mapping"].get("detector_rgb_resolution")
+        if resolution is not None:
+            with Image.open(path) as im:
+                if im.width!=resolution:
+                    raise ValueError(f"recorded inference RGB resolution differs: {ref}; rerender and rerun SAM")
         data["images"][ref]=str(path)
     data["reused_from"]=str(origin)
     data["identity_sha256"]=digest(identity)
@@ -434,35 +444,51 @@ def public_objects(rows, verdicts, *, only_verified):
                                       for o in r["attributes"]],
                      "mask_ids":[o["values"].get("experiment_mask_id") for o in r["attributes"]],
                      "review_status":"pending" if pending else "confirmed","verdict":verdict}
-        if r.get("geometry_source"):
-            result[eid]["geometry_source"]=r["geometry_source"]
         if r.get("subordinate_details"):
             result[eid]["subordinate_details"]=r["subordinate_details"]
     return result
+
+
+def render_subset(output,capture,identity,frames,cc,conf):
+    """Native same-pose image audit only; never load a detector or label model."""
+    cfg={**cc,"mapping":conf["mapping"]}
+    shared=output/"shared"
+    shared.mkdir(exist_ok=True)
+    rows={}
+    with DetectorImages(cfg,frames,capture,shared,identity.get("scene_identity") or {}) as imgs:
+        for ref in identity["refs"]:
+            fid,view=ref.rsplit(":",1)
+            frame=frames[fid]
+            record=frame["views"][view]
+            frozen=identity["inputs"][ref].get("selected_rgb_path")
+            path=Path(frozen) if frozen else imgs.path(frame,view,record)
+            with Image.open(path) as im:
+                rows[ref]={"path":str(path),"width":im.width,"height":im.height}
+    write_json(output/"rendered-rgb.json",{"source":identity["rgb_source"],"views":rows})
+    sheet({ref:row["path"] for ref,row in rows.items()},output)
+    print(f"Rendered {len(rows)} RGB views: {output/'rendered-rgb.json'}",flush=True)
 
 
 def run(args):
     discovery_only = getattr(args, "discovery_only", False)
     if discovery_only and (args.reuse_inference or args.truth):
         raise ValueError("discovery-only requires fresh discovery, without --reuse-inference or instance --truth")
+    if getattr(args,"render_only",False) and (discovery_only or args.reuse_inference or args.truth):
+        raise ValueError("render-only cannot reuse inference, run discovery or evaluate truth")
     capture,output=Path(args.capture).resolve(),Path(args.output).resolve()
     if output==capture or capture in output.parents or (args.map and (output==Path(args.map).resolve().parent or Path(args.map).resolve().parent in output.parents)):
         raise ValueError("output must be separate from immutable capture/map")
     output.mkdir(parents=True,exist_ok=True)
-    with locked(output), ResidentLabelWorker(output/"qwen-residency.jsonl") as resident, ExitStack() as stack:
+    with locked(output), ResidentLabelWorker(output/"qwen-residency.jsonl") as resident:
         started=perf_counter()
         cc=read_json(capture/"config.json")
         conf=experiment_config(read_json(args.config),cc,args)
         quality=DepthQuality(min_depth_m=max(.15,cc["sensors"].get("depth_min_m",0.)))
         identity,frames,all_views,cc=prepare(args,output,capture,conf,quality)
         print(f"Frozen subset: {len(identity['refs'])} acquired views",flush=True)
-        optical = (stack.enter_context(OpticalBranch(cc["scene"],conf["mapping"],cc["sensors"],output/RESULT_DIR))
-                   if optical_enabled(conf["mapping"]) and not discovery_only else None)
-        def submit_optical(ref,active):
-            rec=all_views[ref]
-            optical.submit(ref,relpath(capture,rec["rgb"]),
-                lambda path=relpath(capture,rec["depth"]): load_depth(path),rec["camera"],
-                sam_response=active)
+        if getattr(args,"render_only",False):
+            render_subset(output,capture,identity,frames,cc,conf)
+            return
         # A cached complete inference still follows the original geometry path.
         # Fresh (including per-view cache hits) inference streams exact admission
         # while the resident SAM worker handles the next image.
@@ -479,19 +505,11 @@ def run(args):
             return admit_view(admission_world,active,ref,depth,cam,image)
         with OrderedViewPipeline(commit_admission,enabled=conf["mapping"].get("sam31_pipeline",True)) as pipeline:
             def on_view(ref,active,image):
-                if optical:
-                    submit_optical(ref,active)
                 pipeline.drain()
                 pipeline.submit(ref,lambda:admit_experiment_view(ref,active,image))
             shared=run_inference(output,capture,identity,frames,cc,conf,reuse=args.reuse_inference,
                                  discovery_only=discovery_only,resident=resident,
                                  on_view=None if discovery_only else on_view)
-            if optical:
-                # Cached/reused inference has no fresh per-view callback, but
-                # must apply the same trigger to its exact stored 2D proposals.
-                for ref in identity["refs"]:
-                    if ref not in optical.considered_refs:
-                        submit_optical(ref,shared["rows"][ref]["response"])
             pipeline.drain()
             pipeline_report=pipeline.report()
         if discovery_only:
@@ -518,14 +536,11 @@ def run(args):
         def depth_for(ref):
             return views[ref][0]
         depth_for.depth_paths = {ref:relpath(capture,all_views[ref]["depth"]) for ref in views}
-        optical_manifest=optical.freeze(conf,identity) if optical else None
         frozen=freeze_instances(world.entities,lambda ref:shared["images"][ref],dest,conf,
-            identity=identity,metadata={"experiment_variant":RESULT_DIR,
-                **({"optical_branch":optical_manifest} if optical_manifest else {})},
+            identity=identity,metadata={"experiment_variant":RESULT_DIR},
             view_catalog=({ref:cam for ref,(_,cam) in views.items()},depth_for))
         audit=annotate(frozen,dest/"review",conf,worker_factory=resident.acquire)
-        if not optical_manifest:
-            resident.close()
+        resident.close()
         reviewed=apply_labels(read_json(frozen),audit)
         provisional=public_objects(reviewed,audit["objects"],only_verified=False)
         verified=public_objects(reviewed,audit["objects"],only_verified=True)
@@ -535,16 +550,6 @@ def run(args):
         group_started=perf_counter()
         grouped,verdicts,group_audit=review_groups(read_json(frozen),raw,audit,capture,conf,
             dest/"group-review",shared["images"],cc["scene"])
-        if optical_manifest:
-            world.entities=grouped
-            summary["optical_branch"]=review_and_publish(world,dest/optical_manifest["path"],dest,conf,
-                identity,worker_factory=resident.acquire)
-            resident.close()
-            for eid,row in grouped.items():
-                if eid.startswith("optical_s"):
-                    verdicts[eid]=row["vlm_annotation"]
-        else:
-            summary["optical_branch"]={"enabled":False,"status":"disabled"}
         verified=public_objects(grouped,verdicts,only_verified=True)
         final_rows=grouped
         stats.update(group_review_status=group_audit["status"],group_review_calls=group_audit["api_attempts"],
@@ -588,6 +593,8 @@ def main(argv=None):
     rgb=p.add_mutually_exclusive_group()
     rgb.add_argument("--archived-rgb",action="store_true",help="Use captured RGB; default rerenders same pose at configured native resolution")
     rgb.add_argument("--frozen-rgb",help="Previously rendered detector_rgb directory from the SAME capture (frame/view.jpg)")
+    rgb.add_argument("--detector-rgb-resolution",type=int,help="Native RGB render width (same pose/FOV; depth unchanged)")
+    p.add_argument("--render-only",action="store_true",help="Export selected RGB images without SAM, Qwen, GPT or fusion")
     p.add_argument("--allow-archived-rgb-fallback",action="store_true",help="Explicitly permit original RGB when a frozen native image is absent")
     p.add_argument("--reuse-inference",help="Reuse verified original Qwen/SAM outputs from a completed experiment; use a new output directory")
     p.add_argument("--model",choices=MODELS,help="One Qwen model for both discovery and review; defaults to configs/main.json")

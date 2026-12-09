@@ -5,9 +5,10 @@ from contextlib import ExitStack, contextmanager
 from time import perf_counter
 from hashlib import blake2b
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from .geometry import LAYER_HEIGHT_M
 from .elevation import walked_transition
-from .multilevel import PASSAGE, elevation_forbidden, same_passage
+from .multilevel import PASSAGE, elevation_forbidden, same_passage, connected_local_step
 from .loop_guard import MappingLoopGuard, blocked_choice, return_indices
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion, capture_clouds, replay_clouds
 from .frontier import (FrontierHistory, frontier_routes, automatic_global_choice, known_routes,
@@ -21,6 +22,9 @@ from ..pipeline.teacher import TeacherError
 from .coverage import TaskMapMonitor, validate_task_traces, assess, pose_floor, geometry_completion_reasons, candidate_floor
 from .task_selection import next_random_task
 from .build import load_depth, read_traces
+from .original_photos import OriginalPhotos, teacher_photo_evidence
+from ..v3.coverage_acquisition import CoverageAcquisition
+from ..v3.adaptive_keyframes import AdaptiveCoverageAcquisition
 from .fusion_checkpoint import VERSION as FUSION_VERSION, load_checkpoint, save_checkpoint, validate_aliases
 from ..habitat import MOVES
 
@@ -89,10 +93,17 @@ class Recorder:
         self._capture_by_pose={}
         self.timings=Counter()
         self.timing_counts=Counter()
+        self.passage_search_counts=Counter()
         self._guard_veto={}
         self._hazard_keys={}
         self._last_survey_position=None
         self._checkpoint_hashes={}
+        self.original_photos=None
+        self.sparse_rgb = cfg["mapping"].get("coverage_acquisition",{}).get("strategy") == "h3_weighted_cover"
+        self.photo_sampler=(AdaptiveCoverageAcquisition(cfg["mapping"]) if self.sparse_rgb
+                            else CoverageAcquisition(cfg["mapping"]))
+        self.sparse_rgb = self.sparse_rgb and self.photo_sampler.enabled
+        self._photo_window=[]
 
     @contextmanager
     def timed(self,name):
@@ -102,10 +113,15 @@ class Recorder:
         finally:
             self.timings[name]+=perf_counter()-start
             self.timing_counts[name]+=1
+            if name=="elevation_passage_search" and hasattr(self.fusion,"_passage_index"):
+                self.passage_search_counts.update(self.fusion._passage_index.last_stats)
 
     def timing_report(self):
-        return {k:{"seconds":round(v,3),"calls":self.timing_counts[k]}
+        report={k:{"seconds":round(v,3),"calls":self.timing_counts[k]}
                 for k,v in sorted(self.timings.items())}
+        if "elevation_passage_search" in report:
+            report["elevation_passage_search"]["work_counts"]=dict(self.passage_search_counts)
+        return report
 
     def step(self,action):
         with self.timed("simulator_step_render"):
@@ -168,6 +184,72 @@ class Recorder:
         self.grid.cells={**{key:-5 for key in free},**{key:5 for key in hit}}
         self.fresh=free,hit
 
+    def _archive_rgb(self, record, folder, name, rgb, role):
+        if "rgb" in record:
+            if role=="semantic_keyframe":
+                record["rgb_role"]=role
+            return
+        path=folder/f"{name}.jpg"
+        with self.timed("rgb_write"):
+            Image.fromarray(rgb).save(path,quality=91)
+        record.update(rgb=str(path.relative_to(self.root)),rgb_role=role)
+
+    def _navigation_rgb(self, views, obs, folder, event):
+        # A later GPT decision may reuse an earlier transit pose. Promote
+        # only its required evidence, without changing semantic selection.
+        names=(list(views) if event in {"decision","decision_after_survey"}
+               else ["front"] if event.startswith("survey_") or event in {"task_end","post_task_end"}
+               else [])
+        for name in names:
+            if name in views:
+                self._archive_rgb(views[name],folder,name,panorama(obs)[name]["rgb"],"navigation_evidence")
+
+    def flush_semantic_photos(self):
+        """H3-style windowed greedy selection, before semantic RGB writeout.
+
+        Keep a bounded number of *already observed* RGB-D arrays in RAM.
+        The window size is not a photo budget: each window can contribute
+        zero, one or many informative views and does not reset coverage.
+        """
+        if not self._photo_window:
+            return
+        window=self._photo_window
+        candidates={}
+        for frame,live in window:
+            for name,item in live.items():
+                candidates[(frame["id"],name)]=(frame["views"][name]["camera"],
+                                                item["depth"],item["rgb"])
+        with self.timed("coverage_semantic_acquisition"):
+            decisions=self.photo_sampler.select_panorama(candidates)
+        for frame,live in window:
+            real=frame["original_views"]
+            for name,item in live.items():
+                decision=decisions[(frame["id"],name)]
+                frame["semantic_acquisition"][name]=decision
+                if not decision["selected"]:
+                    continue
+                record=frame["views"][name]
+                folder=self.root/"observations"/frame["id"]
+                self._archive_rgb(record,folder,name,item["rgb"],"semantic_keyframe")
+                if self.original_photos is not None:
+                    with self.timed("original_photo_matching"):
+                        matched=self.original_photos.match(record["camera"],item["depth"])
+                    if matched is not None:
+                        real[name]=matched
+        self._photo_window=[]
+
+    def _flush_due(self,event):
+        return (len(self._photo_window)>=self.photo_sampler.cfg.get("window_poses",10)
+                or event in {"decision","decision_after_survey","task_end","post_task_end"})
+
+    def capture_rgb_report(self):
+        rows=[v for frame in self.frames if not frame.get("geometry_reused_from")
+              for v in frame["views"].values()]
+        roles=Counter(v.get("rgb_role","legacy_dense") for v in rows)
+        return {"unique_sensor_views":len(rows),"archived_simulator_rgb_views":sum("rgb" in v for v in rows),
+                "semantic_rgb_views":self.photo_sampler.report()["selected_views"] if self.photo_sampler.enabled else sum("rgb" in v for v in rows),
+                "rgb_roles":dict(roles),"depth_only_views":roles["geometry_only"]}
+
     def save(self, obs, episode, event):
         pose_record=self.sim.pose()
         signature=(episode,tuple(pose_record["position"]),tuple(pose_record["rotation_xyzw"]),
@@ -176,6 +258,9 @@ class Recorder:
         # within this episode and retain all action timestamps in sim.steps.
         existing=self._capture_by_pose.get(signature)
         if existing is not None:
+            original=self.frames[int(existing[1:])]
+            if self.sparse_rgb:
+                self._navigation_rgb(original["views"],obs,self.root/"observations"/existing,event)
             if self.frames[-1]["id"]!=existing:
                 original=self.frames[int(existing[1:])]
                 ident=f"f{len(self.frames):05}"
@@ -190,28 +275,68 @@ class Recorder:
             # A forward/collision can change verified links even if sensor
             # data exactly match a previous visit.
             if event in {"forward","collision"}: self.sync_grid()
+            if self.sparse_rgb and self._flush_due(event):
+                self.flush_semantic_photos()
             return ident
         ident = f"f{len(self.frames):05}"
         folder = self.root / "observations" / ident
         folder.mkdir(parents=True)
         views = {}
-        for view, item in panorama(obs).items():
-            jpg, depth = folder / f"{view}.jpg", folder / f"{view}.npz"
-            with self.timed("image_depth_write"):
-                Image.fromarray(item["rgb"]).save(jpg, quality=91)
+        live=panorama(obs)
+        cameras={name:self.sim.camera(name) for name in live}
+        for view, item in live.items():
+            depth = folder / f"{view}.npz"
+            with self.timed("depth_write"):
                 np.savez_compressed(depth, depth=item["depth"])
-            camera=self.sim.camera(view)
+            camera=cameras[view]
             with self.timed("rgbd_fusion"):
                 self.fusion.observe(item["depth"],camera,pose_record["position"])
-            views[view] = {"rgb": str(jpg.relative_to(self.root)), "depth": str(depth.relative_to(self.root)),
-                           "camera": camera}
+            views[view] = {"depth": str(depth.relative_to(self.root)), "camera": camera}
+            if not self.sparse_rgb:
+                self._archive_rgb(views[view],folder,view,item["rgb"],"legacy_dense")
+            else:
+                views[view]["rgb_role"]="geometry_only"
             self.remember_view(self.sim.pose()["position"],camera,item["depth"])
+        if self.sparse_rgb:
+            self._navigation_rgb(views,obs,folder,event)
         pose=self.sim.pose()["position"]
         self.fusion.visit(pose)
         with self.timed("range_fusion_and_write"):
             ranges=capture_clouds(self.fusion,obs.get("mapping_clouds",[]),folder,self.root,pose)
         frame={"id": ident, "episode_id": episode, "event": event, "pose": self.sim.pose(),
                "views": views,"range_observations":ranges}
+        if self.sparse_rgb:
+            # Shared dictionaries also keep exact-pose aliases consistent
+            # when a later window admits the original observation.
+            frame["semantic_acquisition"]={}
+            frame["original_views"]={}
+            self._photo_window.append((frame,{name:{"rgb": np.array(item["rgb"],copy=True),
+                                                   "depth": np.array(item["depth"],copy=True)}
+                                               for name,item in live.items()}))
+        elif self.photo_sampler.enabled:
+            # Legacy archive compatibility: historical selectors used JPEG pixels.
+            # Decide semantic acquisition from the live simulator/robot
+            # sensors BEFORE looking up any official image or camera.
+            with self.timed("coverage_semantic_acquisition"):
+                frame["semantic_acquisition"]={}
+                for view,item in panorama(obs).items():
+                    with Image.open(relpath(self.root,views[view]["rgb"])) as rgb:
+                        decision=self.photo_sampler.select(views[view]["camera"],item["depth"],np.asarray(rgb.convert("RGB")))
+                    frame["semantic_acquisition"][view]=decision
+        if self.original_photos is not None and not self.sparse_rgb:
+            with self.timed("original_photo_matching"):
+                real={}
+                for view,item in panorama(obs).items():
+                    acquisition=frame.get("semantic_acquisition",{}).get(view)
+                    # Probes intentionally preserve simulator RGB so the audit
+                    # measures the information that source-independent pruning lost.
+                    if acquisition is not None and (not acquisition["selected"] or acquisition["reason"]=="coverage_probe"):
+                        continue
+                    record=self.original_photos.match(views[view]["camera"],item["depth"])
+                    if record is not None:
+                        real[view]=record
+                if real:
+                    frame["original_views"]=real
         self.frames.append(frame)
         if self.detector is not None:
             marks=[]
@@ -220,12 +345,24 @@ class Recorder:
                 sig=tuple(round(float(v)/.75) for v in pose)+(int(round(self.camera_yaw(camera)/30))%12,)
                 if sig in self.detector_views: continue
                 try:
-                    request={"image":str(self.root/item["rgb"]),"classes":list(HAZARD_CLASSES)}
-                    with self.timed("boundary_detector"):
-                        result=self.detector.call(request)
+                    # A safety detector may require an image file even when
+                    # semantics rejected this view. Do not persist a rejected
+                    # RGB unless it actually backs a boundary mark.
+                    with TemporaryDirectory(prefix="boundary-",dir=folder) as tmp:
+                        if "rgb" in item:
+                            path=self.root/item["rgb"]
+                        else:
+                            path=Path(tmp)/"live.jpg"
+                            Image.fromarray(live[name]["rgb"]).save(path,quality=91)
+                        request={"image":str(path),"classes":list(HAZARD_CLASSES)}
+                        with self.timed("boundary_detector"):
+                            result=self.detector.call(request)
                     self.detector_views.add(sig)
                     frame.setdefault("boundary_detector_signatures",[]).append(list(sig))
-                    marks.extend(detector_marks(result,name))
+                    new_marks=detector_marks(result,name)
+                    if new_marks and self.sparse_rgb:
+                        self._archive_rgb(item,folder,name,live[name]["rgb"],"boundary_evidence")
+                    marks.extend(new_marks)
                 except (OSError,RuntimeError,ValueError,TimeoutError) as error:
                     frame["boundary_detector_error"]=str(error)
                     self.detector=None
@@ -234,6 +371,8 @@ class Recorder:
             replay_detector_marks(self.fusion,frame,load_depth,self.root)
         self.sync_grid()
         self._capture_by_pose[signature]=ident
+        if self.sparse_rgb and self._flush_due(event):
+            self.flush_semantic_photos()
         return ident
 
     def action_limit(self, phase=None):
@@ -988,6 +1127,7 @@ def collect(args, cfg):
             raise ValueError("cannot resume with different scene assets")
         with Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=sensors) as sim, ExitStack() as stack:
             rec=Recorder(root,sim,cfg)
+            rec.original_photos=OriginalPhotos(mapping,assets.path,root)
             if mapping.get("boundary_detector",True) and not getattr(args,"no_detector",False):
                 # Online hazard marks require the text-prompted glass and water labels.
                 rec.detector=stack.enter_context(open_detector(mapping,root/"boundary_detector.log",automatic=False))
@@ -995,6 +1135,8 @@ def collect(args, cfg):
             coverage=[]; serial=0; seen=[]
             if args.resume:
                 restore(rec, asset_identity)
+                rec.original_photos.restore(rec.frames)
+                rec.photo_sampler.restore(rec.frames,root,load_depth)
                 coverage=read_json(root/"coverage_progress.json") if (root/"coverage_progress.json").exists() else []
                 serial=max((int(p.stem.split("-")[-1]) for p in root.glob("action-*.json")),default=0)
                 seen=read_json(root/"exploration_seen.json") if (root/"exploration_seen.json").exists() else []
@@ -1019,6 +1161,7 @@ def collect(args, cfg):
                 raise ValueError("global continuation requires a previously incomplete global pass")
 
             def checkpoint():
+                rec.flush_semantic_photos()
                 write_jsonl(root/"teacher_trajectories.jsonl",rec.traces)
                 write_json(root/"frames.json",rec.frames)
                 write_json(root/"coverage_progress.json",coverage)
@@ -1032,11 +1175,16 @@ def collect(args, cfg):
                     except (OSError,ValueError,TypeError) as error:
                         print(f"Fusion checkpoint unavailable; export will replay evidence: {error}",flush=True)
                 write_json(root/"mapping_timings.json",rec.timing_report())
+                write_json(root/"original_photo_audit.json",rec.original_photos.report())
+                write_json(root/"semantic_acquisition.json",{**rec.photo_sampler.report(),"rgb_archive":rec.capture_rgb_report()})
                 write_json(root/"mapping_task_selection.json",selection)
                 if continuing:
                     write_json(root/"config.json",cfg)
                 write_json(root/"capture.json",{"scene":cfg["scene"],"scene_identity":asset_identity,
                     "teacher":"GPT mapping Teacher",
+                    "original_photos":rec.original_photos.report(),
+                    "semantic_acquisition":rec.photo_sampler.report(),
+                    "rgb_acquisition":rec.capture_rgb_report(),
                     "tasks":len(rec.traces),"frames":len(rec.frames),"views":sum(len(f["views"]) for f in rec.frames),
                     "mapping_geometry_validation":"sensor_connected",
                     "fusion_checkpoint_version":FUSION_VERSION,
@@ -1166,7 +1314,8 @@ def collect(args, cfg):
                             endpoint=row["position"]
                             dest=pose_floor(current_layers,endpoint)
                             key=(dest.id,dest.index(endpoint)) if dest is not None else None
-                            row["exploration_candidate"]=bool(row["unvisited"] and (
+                            row["exploration_candidate"]=bool(row["unvisited"] and not
+                                connected_local_step(current_layers,[current,endpoint]) and (
                                 key not in graph[0] or abs(dest.xyz(key[1])[1]-endpoint[1])>.12))
                         plan=rec.survey_plan()
                         routes=frontier_routes(current_layers,current,sim.forward(),options,catalog,graph,
@@ -1194,7 +1343,7 @@ def collect(args, cfg):
                         can_continue=(phase=="TASK" and
                                       (final_task or force_local_review or (mapping.get("post_task_exploration",{}).get("enabled",False)
                                        and remaining>0 and bool(options or post_plan or waypoints)
-                                       and bool(local_catalog or post_plan or revisit or any(r["unvisited"] for r in rec.elevation_options.values())))))
+                                       and bool(local_catalog or post_plan or revisit or any(elevation_frontier(r) for r in rec.elevation_options.values())))))
                         global_geometry_ready=bool(live_audit is not None and not geometry_completion_reasons(live_audit)
                             and not any(elevation_frontier(r) for r in rec.elevation_options.values()))
                         image=root/f"view-{serial:03}.jpg"; grid_image=root/f"grid-{serial:03}.jpg"
@@ -1252,6 +1401,20 @@ def collect(args, cfg):
                         if loop_context is not None:
                             request["mapping_loop_recovery"]=loop_context
                         images=[image,grid_image]
+                        # These are local, separately calibrated photographs,
+                        # not the current simulator pixels or safety evidence.
+                        local_photos=indexed_frames[frame].get("original_views",{})
+                        if local_photos and rec.original_photos is not None:
+                            real_images,photo_evidence=teacher_photo_evidence(
+                                local_photos.values(),root,rec.original_photos.cfg["max_gpt_photos"],len(images))
+                            images.extend(real_images)
+                            if photo_evidence:
+                                request["local_original_photo_evidence"]=photo_evidence
+                                request["original_photo_policy"]=(
+                                    "Supplementary historical real photos near the current acquired pose; "
+                                    "use for recognizing visible objects and room identity only. "
+                                    "Not the exact current camera, not motion, clearance, frontier or repair evidence. "
+                                    "All physical actions and geometry edits must use the current simulator observations.")
                         final_repair_review=bool(loop_event and loop_event["stage"]=="stop" and
                             loop_guard.reserve_final_repair_review(bool(repairs)))
                         if final_repair_review:
@@ -1408,7 +1571,7 @@ def collect(args, cfg):
                                 audit=geometry_repair.apply(rec.fusion,target,edit,frame=frame,decision=serial)
                                 rec.sync_grid()
                                 repaired_layers,repaired_audit,_=assess(rec.fused_layers,initial,mapping,
-                                                                          fusion=rec.fusion,timed=rec.timed)
+                                                                          fusion=rec.fusion,timed=rec.timed,search_elevation=False)
                             audit.update(before_connected_cells=live_audit["active_cells"],
                                 after_connected_cells=repaired_audit["active_cells"],
                                 connected_gain_cells=repaired_audit["active_cells"]-live_audit["active_cells"],

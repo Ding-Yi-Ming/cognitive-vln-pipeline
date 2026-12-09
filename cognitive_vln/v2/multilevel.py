@@ -5,14 +5,14 @@ sequence of positively supported native steps, never a hole in a depth image.
 An actual connected path, or positive blocking evidence, resolves a candidate.
 """
 from collections import defaultdict
-from math import cos, sin, pi, dist
+from math import cos, sin, pi, dist, ceil
 
 import numpy as np
 from scipy.ndimage import binary_erosion, label
 from scipy.spatial import cKDTree
 
 from ..io import digest
-from .elevation import HEIGHT_QUANTUM_M
+from .elevation import HEIGHT_QUANTUM_M, GROUND_TOLERANCE_M, GROUND_RETURN_TOLERANCE_M
 
 STEP_DISTANCE = .25
 MIN_FLIGHT_RISE = .25
@@ -40,9 +40,9 @@ def elevation_forbidden(fusion, floors, source_id):
     return forbidden
 
 
-def connected_point(floors, point):
+def connected_point(floors, point, tolerance=GROUND_TOLERANCE_M):
     return any(f.contains(f.index(point)) and
-               abs(f.xyz(f.index(point))[1]-point[1]) <= .075+1e-8 for f in floors)
+               abs(f.xyz(f.index(point))[1]-point[1]) <= tolerance+1e-8 for f in floors)
 
 
 class ConnectedTreads:
@@ -59,23 +59,23 @@ class ConnectedTreads:
         self.tree = cKDTree(self.points*self.scale) if len(self.points) else None
         self.cache = {}
 
-    def contains(self, p, forbidden):
-        if connected_point(self.floors,p):
+    def contains(self, p, forbidden, tolerance=GROUND_TOLERANCE_M):
+        if connected_point(self.floors,p,tolerance):
             return True
         if self.tree is None:
             return False
         p = np.asarray(p)
-        key = (forbidden,tuple(np.round(p,3)))
+        key = (forbidden,tuple(p),tolerance)
         if key in self.cache:
             return self.cache[key]
         result = False
         for i in self.tree.query_ball_point(p*self.scale,.85):
             q = self.points[i]
-            if abs(q[1]-p[1]) > .085:
+            if abs(q[1]-p[1]) > max(.085,tolerance):
                 continue
             # A direct lateral link across measured tread support, at the
             # same elevation, and not through explicit blocked regions.
-            if all(not forbidden(r) and any(abs(y-r[1])<=.075+1e-8
+            if all(not forbidden(r) and any(abs(y-r[1])<=tolerance+1e-8
                     for y in self.fusion.elevation.supports(r,r[1]))
                     for r in np.linspace(p,q,max(2,int(np.ceil(dist(p,q)/(.5*self.fusion.cell)))+1))):
                 result = True
@@ -84,12 +84,37 @@ class ConnectedTreads:
         return result
 
     def covers(self, path, forbidden):
-        return all(self.contains(p,forbidden) for p in path)
+        tolerance=(GROUND_RETURN_TOLERANCE_M if len(path)==2 and
+                   abs(path[-1][1]-path[0][1])<=GROUND_RETURN_TOLERANCE_M+1e-8
+                   else GROUND_TOLERANCE_M)
+        return all(self.contains(p,forbidden,tolerance) for p in path)
+
+
+def connected_local_step(floors, path):
+    """An isolated small height hypothesis inside known connected ground.
+
+    The fusion already labels returns within 10.5 cm of the foot as ground.
+    Do not use a stricter 7.5 cm hypothesis test to invent another entrance on
+    that same connected surface. This is only an exploration veto, never a
+    movement permission, and never applies to a multi-tread flight or a
+    destination outside the observed connected navigation patch.
+    """
+    if len(path) != 2:
+        return False
+    a, b = path
+    if abs(b[1]-a[1]) > GROUND_RETURN_TOLERANCE_M+1e-8:
+        return False
+    for f in floors:
+        if f.contains(f.index(a)) and all(f.contains(f.index(p)) and
+               abs(f.xyz(f.index(p))[1]-p[1])<=GROUND_RETURN_TOLERANCE_M+1e-8
+               for p in np.linspace(a,b,5)):
+            return True
+    return False
 
 
 def passage_resolved(fusion, treads, row, forbidden):
     path = row["elevation_path"]
-    if treads.covers(path,forbidden):
+    if connected_local_step(treads.floors,path) or treads.covers(path,forbidden):
         return True
     # Newly measured hazards or positive obstacle returns may close an entrance.
     # A lack of more returns or a failed survey alone cannot close it.
@@ -101,14 +126,15 @@ def _row(fusion, f, path):
     a, b, end = path[0], path[1], path[-1]
     xz = fusion.elevation.key(a)
     sign = 1 if end[1] > a[1] else -1
-    # Local signature: remote map growth must not reset failed attempts.
-    # Incorporate actual nearby XYZ returns and connected tread progress.
+    # Use the actual supported transition, not every nearby raw return.
+    # Quantize to the existing evidence resolution, so small differences in
+    # measured robot centres/ground medians do not reset failed inspections.
+    # A new tread/landing, changed cell, or changed measured rise still reopens.
     keys = {fusion.elevation.key(p) for p in path}
-    nearby = {(x+dx, z+dz) for x,z in keys for dx in range(-2,3) for dz in range(-2,3)}
-    local = [(list(map(int,k)), sorted(map(int,fusion.elevation.columns.get(k, ())))) for k in sorted(nearby)]
-    walks = [(row["id"],sorted([list(map(int,k)) for k in nearby & row["walk"]]))
-             for row in sorted(fusion.floors,key=lambda r:r["id"])
-             if min(p[1] for p in path)-.5<=row["y"]<=max(p[1] for p in path)+.5]
+    signature = [(tuple(map(int,fusion.elevation.key(p))), int(round(p[1]/HEIGHT_QUANTUM_M))) for p in path]
+    state = [(f.contains(f.index(p)),f.contains(f.index(p),f.free),f.contains(f.index(p),f.walk),
+              f.contains(f.index(p),f.support_boundary)) for p in path]
+    signature = [signature,state]
     return {"classification": PASSAGE, "floor_id": f.id,
             "frontier_position": list(b), "approach_position": list(a),
             "approach_positions": [list(a)], "boundary_xz_cells": [list(map(int,xz))],
@@ -116,7 +142,8 @@ def _row(fusion, f, path):
             "expected_gain_cells": len(keys), "elevation_path": [list(p) for p in path],
             "elevation_direction": "up" if sign > 0 else "down",
             "observed_height_change_m": round(abs(end[1]-a[1]),3),
-            "local_evidence_signature": digest([local,walks,[[round(float(x),3) for x in p] for p in path]])}
+            "elevation_evidence_kind": "multi_tread" if len(path)>=3 else "isolated_local_step",
+            "local_evidence_signature": digest(signature)}
 
 
 def same_passage(a, b):
@@ -128,7 +155,74 @@ def same_passage(a, b):
             np.dot(da, db) > .5*np.linalg.norm(da)*np.linalg.norm(db))
 
 
-def elevation_passages(fusion, floors, previous=()):
+class ElevationPassageIndex:
+    """Incremental local passage candidates (FUEL active-area update).
+
+    Fixed world-coordinate tiles index candidate *origins*. Each cached
+    tile result depends on the observed height columns, connected/nav and
+    walked centres, and safety vetoes in an inflated neighborhood. The
+    dependency radius covers two native steps, swept footprint, lateral
+    ConnectedTreads search and the support query's adjacent columns.
+    A changed tile invalidates all intersecting candidate neighborhoods;
+    unchanged and empty results are retained. Global dedup and previous
+    unresolved observations are still evaluated after the local update.
+    No file hashes, no assumed pose/step budget and no stale graph decisions.
+    """
+    def __init__(self, fusion):
+        self.tile_cells=max(1,ceil(1./fusion.cell))
+        reach=2*STEP_DISTANCE+.85+fusion.elevation.radius+2*fusion.cell
+        self.halo=ceil(reach/(self.tile_cells*fusion.cell))
+        self.snapshot={}
+        self.candidates={}
+        self.last_stats={}
+        self.resolved={}
+
+    def tile(self, key):
+        return tuple(int(v)//self.tile_cells for v in key)
+
+    def update(self, fusion, floors):
+        # Only facts read by the detector; changes to raw ray/hit counts
+        # which leave these facts identical need not rerun a swept test.
+        tiles=defaultdict(dict)
+        origins=defaultdict(list)
+        def put(key, kind, value):
+            tiles[self.tile(key)][kind,tuple(key)]=value
+        for key,heights in fusion.elevation.columns.items():
+            if heights:
+                put(key,("returns",),frozenset(heights))
+        for row in fusion.floors:
+            ident=row["id"]
+            for key in (row["collision"] | fusion.hazards.keys(ident)) - row["walk"]:
+                put(key,("veto",ident),True)
+        for f in floors:
+            for cell in np.argwhere(f.free|f.nav|f.walk):
+                idx=tuple(cell); key=tuple(cell+f.origin)
+                point=tuple(f.xyz(idx))
+                put(key,("nav",f.id),(bool(f.free[idx]),bool(f.nav[idx]),bool(f.walk[idx]),point))
+                if f.nav[idx]:
+                    origins[f.id,self.tile(key)].append(point)
+            for cell in np.argwhere(f.support_boundary):
+                put(tuple(cell+f.origin),("support_boundary",f.id),True)
+        dirty={t for t in self.snapshot.keys()|tiles.keys()
+               if self.snapshot.get(t)!=tiles.get(t)}
+        self.snapshot=dict(tiles)
+        # Range of all geometry read by a candidate, not the camera position.
+        affected={(x+dx,z+dz) for x,z in dirty
+                  for dx in range(-self.halo,self.halo+1)
+                  for dz in range(-self.halo,self.halo+1)}
+        self.resolved={k:v for k,v in self.resolved.items()
+                       if self.tile(fusion.elevation.key(k[1][0])) not in affected}
+        self.candidates={key:rows for key,rows in self.candidates.items()
+                         if key in origins and key[1] not in affected}
+        todo={key:p for key,p in origins.items() if key not in self.candidates}
+        self.last_stats={"changed_tiles":len(dirty),"origin_tiles":len(origins),
+                         "searched_tiles":len(todo),"reused_tiles":len(origins)-len(todo),
+                         "searched_origins":sum(map(len,todo.values())),
+                         "reused_origins":sum(len(p) for k,p in origins.items() if k not in todo)}
+        return todo
+
+
+def elevation_passages(fusion, floors, previous=(), *, incremental=True):
     """Discover remote supported flights and retain unresolved prior observations.
 
     A single supported unconnected tread is an inspection target; a two-step
@@ -138,6 +232,14 @@ def elevation_passages(fusion, floors, previous=()):
     if fusion is None:
         return []
     evidence = fusion.elevation
+    if incremental:
+        tracker=getattr(fusion,"_passage_index",None)
+        if tracker is None:
+            tracker=fusion._passage_index=ElevationPassageIndex(fusion)
+        todo=tracker.update(fusion,floors)
+    else:
+        tracker=ElevationPassageIndex(fusion)
+        todo=tracker.update(fusion,floors)
     rows = []
     forbidden = {f.id: elevation_forbidden(fusion, floors, f.id) for f in floors}
     by_id = {f.id:f for f in floors}
@@ -145,9 +247,10 @@ def elevation_passages(fusion, floors, previous=()):
     # Index positive returns by height once, then prefilter candidate endpoints
     # by cell membership before invoking the expensive swept-footprint test.
     index = defaultdict(set)
-    for key,heights in evidence.columns.items():
-        for h in heights:
-            index[int(h)].add(key)
+    if todo:
+        for key,heights in evidence.columns.items():
+            for h in heights:
+                index[int(h)].add(key)
     cache = {}
     endpoint_support_cache={}
     def endpoint_can_change(key, y, sign):
@@ -157,15 +260,14 @@ def elevation_passages(fusion, floors, previous=()):
         # full original path to allow starting-footprint overlap.
         if fusion.cell>.15:
             return True
-        ck=(tuple(key),float(y),sign)
-        if ck not in endpoint_support_cache:
-            x,z=(np.asarray(key)+.5)*fusion.cell
-            endpoint_support_cache[ck]=any(
-                sign*(h*HEIGHT_QUANTUM_M-y)>=.074-1e-8 and
-                any(abs(v-h*HEIGHT_QUANTUM_M)<1e-8 for v in
-                    evidence.supports((x,h*HEIGHT_QUANTUM_M,z),h*HEIGHT_QUANTUM_M))
-                for h in evidence.columns.get(tuple(key),()))
-        return endpoint_support_cache[ck]
+        k=tuple(key)
+        if k not in endpoint_support_cache:
+            x,z=(np.asarray(k)+.5)*fusion.cell
+            endpoint_support_cache[k]=[h*HEIGHT_QUANTUM_M
+                for h in evidence.columns.get(k,())
+                if any(abs(v-h*HEIGHT_QUANTUM_M)<1e-8 for v in
+                       evidence.supports((x,h*HEIGHT_QUANTUM_M,z),h*HEIGHT_QUANTUM_M))]
+        return any(sign*(h-y)>=.074-1e-8 for h in endpoint_support_cache[k])
 
     def possible_cells(y, low, high):
         key=(y,low,high)
@@ -173,11 +275,11 @@ def elevation_passages(fusion, floors, previous=()):
             cache[key]=set().union(*(index.get(h,()) for h in range(y+low,y+high+1)))
         return cache[key]
 
-    for f in floors:
-        if not f.nav.any():
-            continue
+    for tile_key,points in todo.items():
+        f=by_id[tile_key[0]]
         veto = forbidden[f.id]
-        points=np.asarray([f.xyz(tuple(cell)) for cell in np.argwhere(f.nav)])
+        local_rows=[]
+        points=np.asarray(points)
         heights=np.rint(points[:,1]/HEIGHT_QUANTUM_M).astype(int)
         for h in np.unique(heights):
             origins=points[heights==h]
@@ -196,6 +298,20 @@ def elevation_passages(fusion, floors, previous=()):
                     for a,b,k,k2 in zip(origins,targets,first_keys,end_keys):
                         if tuple(k) not in first_cells or not endpoint_can_change(k,a[1],sign):
                             continue
+                        # The ETH traversability pipeline distinguishes a
+                        # traversable local ground-height variation from a
+                        # staircase. If all measured possible first endpoints
+                        # remain on the already mapped free floor and no second
+                        # monotone tread is supported, avoid sweeping the robot
+                        # 3-D body at all. Retain every case with a possible
+                        # second tread, higher rise, or unconnected destination.
+                        if tuple(k2) not in second_cells:
+                            candidates=[y for y in endpoint_support_cache.get(tuple(k),())
+                                        if sign*(y-a[1])>=.074-1e-8]
+                            if candidates and all(connected_local_step(floors,
+                                    [a.tolist(),[float(b[0]),float(y),float(b[2])]])
+                                    for y in candidates):
+                                continue
                         first=evidence.step(a,b,veto)
                         if first is None or sign*(first[-1][1]-a[1]) < .074:
                             continue
@@ -206,25 +322,48 @@ def elevation_passages(fusion, floors, previous=()):
                             if (second is not None and sign*(second[-1][1]-mid[1])>=.074 and
                                     sign*(second[-1][1]-a[1])>=MIN_FLIGHT_RISE-1e-8):
                                 path.append(second[-1].tolist())
-                        if treads.covers(path,veto):
+                        if connected_local_step(floors,path) or treads.covers(path,veto):
                             continue
                         # An isolated tread is an unresolved route inspection,
                         # but is not evidence for a separate architectural floor.
-                        rows.append(_row(fusion,f,path))
+                        local_rows.append(_row(fusion,f,path))
+        tracker.candidates[tile_key]=local_rows
+    rows=[row for group in tracker.candidates.values() for row in group]
     # Collapse nearby approaches in the same direction (not opposite sides or
     # different floors); prefer larger measured change and stable coordinates.
     selected = []
+    bins=defaultdict(list)
+    def bucket(row):
+        p=row["approach_position"]
+        return row["floor_id"],row["elevation_direction"],int(np.floor(p[0]/.42)),int(np.floor(p[2]/.42))
+    def overlaps(row):
+        fid,sign,x,z=bucket(row)
+        return any(same_passage(row,other) for dx in (-1,0,1) for dz in (-1,0,1)
+                   for other in bins.get((fid,sign,x+dx,z+dz),()))
+    def add(row):
+        selected.append(row)
+        bins[bucket(row)].append(row)
     for row in sorted(rows,key=lambda r:(-r["observed_height_change_m"],r["floor_id"],
                                           r["approach_position"],r["frontier_position"])):
-        if not any(same_passage(row,other) for other in selected):
-            selected.append(row)
+        if not overlaps(row):
+            add(row.copy())
+    retained_cache={}
     for old in previous:
         if old.get("classification") != PASSAGE or not old.get("elevation_path"):
             continue
-        if passage_resolved(fusion,treads,old,
-                            forbidden.get(old["floor_id"]) or elevation_forbidden(fusion,floors,old["floor_id"])):
+        if overlaps(old):
             continue
-        if any(same_passage(old,row) for row in selected):
+        # History can be large. Resolve old hypotheses against relevant
+        # changes only, including ones whose original origin is no longer nav.
+        key=(old["floor_id"],tuple(tuple(p) for p in old["elevation_path"]))
+        bounded=all(np.linalg.norm(np.subtract(key[1][0],p)[[0,2]])<=2*STEP_DISTANCE+1e-8 for p in key[1])
+        resolved=tracker.resolved.get(key) if bounded else None
+        if resolved is None:
+            resolved=passage_resolved(fusion,treads,old,
+                            forbidden.get(old["floor_id"]) or elevation_forbidden(fusion,floors,old["floor_id"]))
+        if bounded:
+            retained_cache[key]=resolved
+        if resolved:
             continue
         # Preserve failed/lost approaches as unresolved even if a changing
         # raster temporarily hides the original entrance.
@@ -236,7 +375,10 @@ def elevation_passages(fusion, floors, previous=()):
                     "approach_positions","boundary_xz_cells","boundary_cells","approach_distance_m",
                     "expected_gain_cells","elevation_path","elevation_direction","observed_height_change_m",
                     "local_evidence_signature")}
-        selected.append(row)
+        row.setdefault("elevation_evidence_kind","multi_tread" if len(row["elevation_path"])>=3 else "isolated_local_step")
+        add(row)
+    tracker.resolved=retained_cache
+    tracker.last_stats.update(raw_candidates=len(rows),selected_passages=len(selected))
     return selected
 
 

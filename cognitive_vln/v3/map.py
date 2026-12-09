@@ -11,6 +11,7 @@ from ..habitat import camera_points, direction, signed_turn
 from ..io import file_digest, read_json, relpath, write_json
 from ..pipeline.world import length, vector
 from ..v2.build import load_depth, read_traces, INSTANCE_FUSION_PROTOCOL, INSTANCE_FUSION_METHOD
+from ..v2.original_photos import is_original
 from ..v2.object_vocabulary import OBJECT_PROTOCOL, object_category
 from ..v2.geometry import Floor, edge_route, graph_distances
 from ..v2.semantic import route_points, decision_graph, refresh_dimensions, LANDMARK_HIERARCHY_PROTOCOL, CORE_LANDMARK_POLICY
@@ -122,7 +123,11 @@ class Observations:
         return self.depth_visible_at(ref, self.nodes[node]["position"], position)
 
     def _ray_samples(self, ref, point, position):
-        camera=self.panel(ref)["camera"]
+        record=self.panel(ref)
+        camera=record["camera"]
+        if is_original(record):
+            frame=ref.split(":")[0]
+            camera=self.frames[frame]["views"][record["matched_simulator_view"]]["camera"]
         eye=np.asarray(point,dtype=float).copy()
         eye[1]+=camera["position"][1]-self.pose(ref)[1]
         target=np.asarray(position,dtype=float)
@@ -168,6 +173,8 @@ class Observations:
         """Single RGB-D view must support the complete sightline and surface."""
         if ref in self._missing_depths:
             return False
+        if is_original(self.panel(ref)):
+            return self.multi_view_sightline(ref,point,position) is not None
         free,surface=self._depth_support(ref,self._ray_samples(ref,point,position))
         return bool(surface and np.all(free))
 
@@ -182,7 +189,7 @@ class Observations:
             for frame,row in self.frames.items():
                 for view,item in row["views"].items():
                     c=item.get("camera")
-                    if c and item.get("depth"):
+                    if c and item.get("depth") and not is_original(item):
                         key=tuple(round(float(x),3) for x in c["position"]+c["rotation_xyzw"])
                         unique.setdefault(key,(frame+":"+view,c["position"]))
             rows=list(unique.values())
@@ -218,6 +225,10 @@ class Observations:
         if not surface:
             return None
         evidence=[ref]
+        if is_original(self.panel(ref)):
+            # Original depth proves the object surface only. The robot's
+            # sightline must be supported by actual simulator observations.
+            free[:-1]=False
         if np.all(free):
             return evidence
         for other in self._visibility_views(points,~free):
@@ -633,7 +644,7 @@ def build_automatic_evidence(old,capture,traces, *, region_mode="physical"):
         anchor=observer.floor_anchor(frame,.95)
         if anchor:
             rid=nodes[anchor]["regions"][0]
-            regions[rid]["evidence_refs"].extend(f"{frame}:{view}" for view in record["views"])
+            regions[rid]["evidence_refs"].extend(f"{frame}:{view}" for view,item in record["views"].items() if item.get("rgb_role")!="geometry_only")
     for t in traces:
         for d in t["decisions"]:
             frame=d["frame"];choice=d.get("choice",{});label=choice.get("room")
@@ -666,7 +677,7 @@ def build_automatic_evidence(old,capture,traces, *, region_mode="physical"):
             row["detector_evidence"]=obj["detector_evidence"]
         if "merged_entity_ids" in obj:
             row["merged_entity_ids"]=obj["merged_entity_ids"]
-        for key in ("vlm_annotation", "review_evidence", "mask_geometry_evidence", "gpt_object_review", "geometry_source"):
+        for key in ("vlm_annotation", "review_evidence", "mask_geometry_evidence", "gpt_object_review"):
             if key in obj:
                 row[key] = deepcopy(obj[key])
         row["instance_observations"]=len(set(row["evidence_refs"]))

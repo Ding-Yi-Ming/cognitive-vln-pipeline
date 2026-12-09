@@ -1,0 +1,263 @@
+"""Streaming semantic acquisition adapted from H2/H3-Mapping's published
+intersection + gradient-weighted maximum-set-coverage keyframe strategy.
+
+We implement the mathematical algorithm on calibrated Habitat observations,
+not the upstream GPL CUDA/NeRF implementation. Unlike a mapping optimiser,
+a semantic collector needs a permanent coverage ledger (including independent
+views) rather than a fixed optimiser window, periodic reinsertion or a frame
+cap. Candidate panoramas are considered in RAM before RGB persistence.
+"""
+from collections import Counter
+import base64
+import zlib
+from math import cos, radians
+
+import numpy as np
+from scipy.ndimage import convolve
+
+from ..habitat import camera_points
+
+PROTOCOL = "h3_weighted_multiview_acquisition_v1"
+DEFAULTS = {
+    "enabled": True, "strategy": "h3_weighted_cover",
+    "voxel_m": .15, "grid": 64, "insert_ratio": .85, "window_poses": 10,
+    "window_surface_coverage": .98,
+    "independent_views": 2, "view_angle_deg": 15.,
+    "min_valid_depth_fraction": .15, "rgb_only_pose_m": .75,
+    "rgb_only_angle_deg": 25., "rgb_only_change": .20,
+}
+
+
+def settings(mapping):
+    cfg = {**DEFAULTS, **mapping.get("coverage_acquisition", {})}
+    if (type(cfg["enabled"]) is not bool or not 0 < cfg["voxel_m"]
+            or type(cfg["grid"]) is not int or cfg["grid"] < 8
+            or not 0 < cfg["insert_ratio"] < 1
+            or not 0 < cfg["window_surface_coverage"] <= 1
+            or type(cfg["window_poses"]) is not int or cfg["window_poses"] < 1
+            or cfg["independent_views"] not in (1, 2)
+            or not 0 < cfg["view_angle_deg"] < 180
+            or not 0 < cfg["min_valid_depth_fraction"] <= 1
+            or cfg["rgb_only_pose_m"] <= 0 or not 0 < cfg["rgb_only_angle_deg"] < 180
+            or not 0 < cfg["rgb_only_change"] <= 1):
+        raise ValueError("invalid H3 semantic acquisition settings")
+    return cfg
+
+
+def features(camera, depth, rgb, cfg, max_depth):
+    """Calibrated voxel set and H3's gradient-aided weights.
+
+    H3 uses an 8-neighbour Laplacian, masks depth discontinuities, divides
+    colour gradient by 24, sums it per voxel, multiplies by pixel support,
+    and floors the result at one. CPU sampling is our explicit adaptation.
+    """
+    depth = np.asarray(depth).squeeze()
+    rgb = np.asarray(rgb)
+    if depth.shape != (camera["height"], camera["width"]) or rgb.ndim != 3 or rgb.shape[-1] != 3:
+        raise ValueError("uncalibrated RGB-D acquisition")
+    n = min(cfg["grid"], *depth.shape)
+    y = np.linspace(0, depth.shape[0]-1, n).round().astype(int)
+    x = np.linspace(0, depth.shape[1]-1, n).round().astype(int)
+    v, u = np.meshgrid(y, x, indexing="ij")
+    d = depth[v, u].astype(np.float32)
+    ri = np.rint(v*(rgb.shape[0]-1)/max(1, depth.shape[0]-1)).astype(int)
+    ci = np.rint(u*(rgb.shape[1]-1)/max(1, depth.shape[1]-1)).astype(int)
+    color = rgb[ri, ci].astype(np.float32)/255.
+    valid = np.isfinite(d) & (d > .15) & (d < max_depth)
+    clean_d = np.where(valid, d, 0.)
+    kernel = np.full((3, 3), -1., dtype=np.float32)
+    kernel[1, 1] = 8.
+    edge = np.abs(convolve(color.sum(axis=2), kernel, mode="nearest"))
+    edge[np.abs(convolve(clean_d, kernel, mode="nearest")) > .01] = 0.
+    p = camera_points(u[valid], v[valid], d[valid], camera)
+    voxels, inverse, counts = np.unique(
+        np.floor(p/cfg["voxel_m"]).astype(np.int64), axis=0,
+        return_inverse=True, return_counts=True)
+    weights = np.maximum(1., np.bincount(inverse, weights=edge[valid]/24., minlength=len(voxels))*counts)
+    position = np.asarray(camera["position"], dtype=float)
+    rays = position - ((voxels+.5)*cfg["voxel_m"])
+    norms = np.linalg.norm(rays, axis=1)
+    rays = rays / np.maximum(norms[:, None], 1e-8)
+    # RGB-only evidence never creates synthetic geometry. Quantised low-res
+    # appearance is just a fallback when most depth is unavailable.
+    return {"keys": [tuple(v) for v in voxels.tolist()], "weights": weights,
+            "rays": rays.astype(np.float32), "position": position,
+            "rotation": np.asarray(camera["rotation_xyzw"], float),
+            "valid_fraction": float(valid.mean()), "appearance": color}
+
+
+class AdaptiveCoverageAcquisition:
+    def __init__(self, mapping):
+        self.cfg = settings(mapping)
+        self.max_depth = float(mapping.get("max_depth_m", 10.))
+        self.first = {}       # first independent direction for each voxel
+        self.complete = set() # voxels with requested independent support
+        self.stats = Counter()
+        self.rgb_only = []
+        self.observed = set()
+        self.dot = cos(radians(self.cfg["view_angle_deg"]))
+        self.pose_dot = cos(radians(self.cfg["rgb_only_angle_deg"])/2.)
+
+    @property
+    def enabled(self):
+        return self.cfg["enabled"]
+
+    def _features(self, camera, depth, rgb):
+        return features(camera, depth, rgb, self.cfg, self.max_depth)
+
+    def _gain(self, candidate):
+        keys, rays, weights = candidate["keys"], candidate["rays"], candidate["weights"]
+        unknown = np.array([k not in self.first for k in keys], dtype=bool)
+        # Most revisited surfaces are already fully covered. Evaluate viewing
+        # angles only on the remaining singly observed ones.
+        independent = np.zeros(len(keys), dtype=bool)
+        if self.cfg["independent_views"] == 2:
+            idx = [i for i,k in enumerate(keys) if not unknown[i] and k not in self.complete]
+            if idx:
+                prior = np.asarray([self.first[keys[i]] for i in idx])
+                independent[idx] = np.einsum("ij,ij->i", prior, rays[idx]) <= self.dot
+        novel = unknown | independent
+        total = max(1., float(weights.sum()))
+        gain = float(weights[novel].sum())
+        return gain, gain/total, float(weights[unknown].sum()/total), independent
+
+    def _rgb_only_novel(self, candidate):
+        # A general valid-depth safeguard, not a glass/mirror category rule.
+        if candidate["valid_fraction"] >= self.cfg["min_valid_depth_fraction"]:
+            return False
+        for pos, angle, appearance in self.rgb_only:
+            if (np.linalg.norm(pos-candidate["position"]) <= self.cfg["rgb_only_pose_m"]
+                    and abs(np.dot(angle,candidate["rotation"])) >= self.pose_dot
+                    and appearance.shape == candidate["appearance"].shape):
+                change = np.mean(np.max(np.abs(appearance-candidate["appearance"]), axis=-1)
+                                 > self.cfg["rgb_only_change"])
+                if change <= self.cfg["insert_ratio"]:
+                    return False
+        return True
+
+    def _remember(self, candidate):
+        _, _, _, independent = self._gain(candidate)
+        for i, k in enumerate(candidate["keys"]):
+            if k not in self.first:
+                self.first[k] = candidate["rays"][i].copy()
+                if self.cfg["independent_views"] == 1:
+                    self.complete.add(k)
+            elif independent[i]:
+                self.complete.add(k)
+        if candidate["valid_fraction"] < self.cfg["min_valid_depth_fraction"]:
+            self.rgb_only.append((candidate["position"].copy(), candidate["rotation"].copy(),
+                                  candidate["appearance"].copy()))
+
+    def select_panorama(self, candidates):
+        """Greedy weighted marginal set coverage over a bounded observation window.
+
+        The H3 ScanNet insertion ratio is retained as the initial overlap
+        operating point; here its complement is applied to global weighted
+        missing coverage instead of last-frame IoU. No fixed quota and no
+        forced temporal insertions. Recompute gain after every accepted view.
+        """
+        pending={name:self._features(*values) for name,values in candidates.items()}
+        window_voxels=set()
+        for candidate in pending.values():
+            window_voxels.update(candidate["keys"])
+        self.observed.update(window_voxels)
+        window_missing=window_voxels-self.first.keys()
+        decisions={}
+        # Lazy greedy maximum coverage: all marginal scores can only
+        # decrease as more evidence is selected. Re-evaluate the highest
+        # upper bound until its score is current, then accept it. Candidates
+        # below the overlap operating point cannot become eligible.
+        from heapq import heappush, heappop
+        heap=[]
+        generation=0
+        def score(name):
+            candidate=pending[name]
+            gain, fraction, novel, _ = self._gain(candidate)
+            weak_depth = self._rgb_only_novel(candidate)
+            need_first_coverage = len(window_missing) > (1.-self.cfg["window_surface_coverage"])*len(window_voxels)
+            # H3 exhausts unoptimised voxels in repeated coverage rounds.
+            # Do not stop on a low per-image gain if the current observed
+            # window still has a material uncovered surface.
+            eligible = bool(gain > 0 and (fraction >= 1-self.cfg["insert_ratio"]
+                            or (need_first_coverage and novel>0))) or weak_depth
+            return eligible, gain, fraction, novel, weak_depth
+        def record(name, values):
+            eligible,gain,fraction,novel,weak_depth=values
+            candidate=pending.pop(name)
+            reason=("rgb_only_novel" if weak_depth and fraction < 1-self.cfg["insert_ratio"]
+                    else "window_surface_completion" if eligible and fraction < 1-self.cfg["insert_ratio"]
+                    else "weighted_coverage_gain" if eligible else "coverage_redundant")
+            decision={"protocol":PROTOCOL, "selected":eligible, "reason":reason,
+                      "weighted_missing_fraction":round(fraction,6),
+                      "weighted_new_surface_fraction":round(novel,6),
+                      "weighted_independent_fraction":round(max(0.,fraction-novel),6),
+                      "valid_depth_fraction":round(candidate["valid_fraction"],6),
+                      "observed_voxels":len(candidate["keys"]),
+                      "selection_order":sum(self.stats.values())}
+            if eligible:
+                if candidate["valid_fraction"] < self.cfg["min_valid_depth_fraction"]:
+                    # Store only the small RGB-only comparison signature;
+                    # JPEG encoding must not perturb future resume choices.
+                    profile=np.rint(candidate["appearance"]*255).astype(np.uint8)
+                    decision["rgb_only_profile"]={"shape":list(profile.shape),
+                        "data":base64.b64encode(zlib.compress(profile.tobytes())).decode("ascii")}
+                self._remember(candidate)
+                window_missing.difference_update(candidate["keys"])
+            self.stats[reason]+=1
+            decisions[name]=decision
+        for name in list(pending):
+            values=score(name)
+            if values[0]:
+                heappush(heap,(-values[1],name,generation,values))
+            else:
+                record(name,values)
+        while heap:
+            _,name,when,values=heappop(heap)
+            if when!=generation:
+                values=score(name)
+                if values[0]:
+                    heappush(heap,(-values[1],name,generation,values))
+                else:
+                    record(name,values)
+                continue
+            record(name,values)
+            generation+=1
+        return decisions
+
+    def select(self,camera,depth,rgb):
+        return self.select_panorama({"view":(camera,depth,rgb)})["view"]
+
+    def restore(self, frames, capture, depth_loader):
+        from PIL import Image
+        from ..io import relpath
+        rows=[(decision,frame["views"][name]) for frame in frames if not frame.get("geometry_reused_from")
+              for name,decision in frame.get("semantic_acquisition",{}).items()]
+        for decision,view in sorted(rows,key=lambda row:row[0]["selection_order"]):
+            if decision.get("protocol") != PROTOCOL:
+                raise ValueError("different semantic acquisition protocol; start a fresh capture")
+            depth=depth_loader(relpath(capture,view["depth"]))
+            if decision["selected"]:
+                with Image.open(relpath(capture,view["rgb"])) as image:
+                    rgb=np.asarray(image.convert("RGB"))
+                candidate=self._features(view["camera"],depth,rgb)
+                profile=decision.get("rgb_only_profile")
+                if profile is not None:
+                    raw=zlib.decompress(base64.b64decode(profile["data"]))
+                    candidate["appearance"]=np.frombuffer(raw,dtype=np.uint8).reshape(profile["shape"]).astype(np.float32)/255.
+                self._remember(candidate)
+            else:
+                # Geometry sample coordinates stay identical because the
+                # sampler grid is determined by depth, not the RGB resolution.
+                shape=np.asarray(depth).squeeze().shape
+                candidate=self._features(view["camera"],depth,np.zeros((*shape,3),np.uint8))
+            self.observed.update(candidate["keys"])
+            self.stats[decision["reason"]]+=1
+
+    def report(self):
+        count=sum(self.stats.values())
+        return {"protocol":PROTOCOL,"enabled":self.enabled,"candidate_views":count,
+                "selected_views":count-self.stats["coverage_redundant"],"counts":dict(self.stats),
+                "observed_surface_voxels":len(self.observed),"covered_surface_voxels":len(self.first),
+                "independently_covered_voxels":len(self.complete),
+                "observed_surface_coverage":len(self.first)/max(1,len(self.observed)),
+                "settings":self.cfg}
