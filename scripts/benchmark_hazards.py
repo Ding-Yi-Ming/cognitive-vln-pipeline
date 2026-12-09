@@ -237,7 +237,7 @@ def render(args):
     if manifest.exists():
         rows = load(manifest)
         counts.update(r["group"] for r in rows)
-    done = {(r["scene"],int(r["object_id"])) for r in rows}
+    done = {(r["scene"],int(r["object_id"])) for r in rows if r["group"]!="history"}
     failures = []
     scene_order = sorted(schedule)
     rng.shuffle(scene_order)
@@ -377,8 +377,8 @@ def freeze(args):
             selected.append(by[k].pop())
             budget-=1
             if by[k]: q.append(k)
-    if not selected:
-        raise ValueError("No manually verified yes/no labels in review.csv")
+    if not selected or len({r["water_present"].strip().lower() for r in selected})!=2:
+        raise ValueError("Both manually verified positive and negative samples are required")
     for r in selected+history:
         r["water_present"]=r["water_present"].strip().lower()
         r["rgb_sha256"]=sha(args.out/r["rgb"])
@@ -391,6 +391,8 @@ def freeze(args):
                "counts":dict(Counter(r["water_present"] for r in selected)),
                "excluded_unreviewed_or_uncertain":len(rows)-len(valid)})
     print("Frozen",len(selected),"samples; labels",Counter(r["water_present"] for r in selected))
+    if len(selected)<args.count:
+        print("WARNING: verified sample shortage; do not claim a balanced 600-image result.",flush=True)
 
 def mask_from_marks(marks, shape):
     h,w=shape
