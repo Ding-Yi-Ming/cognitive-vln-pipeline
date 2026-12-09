@@ -181,6 +181,8 @@ class OriginalPhotos:
             if frame.get("geometry_reused_from"):
                 continue
             for rec in frame.get("original_views", {}).values():
+                if rec.get("selection_protocol")=="online_original_first_h3_v1" and rec["photo_id"] in self.saved:
+                    raise ValueError("duplicate online original photo ID in capture")
                 self.saved[rec["photo_id"]] = {k:rec[k] for k in ("rgb","depth","camera","photo_id","source")}
                 if rec.get("replaces_simulator"):
                     self.claimed.add(rec["photo_id"])
@@ -200,6 +202,7 @@ class OriginalPhotos:
         for index in indices:
             r = self.rows[index]
             if novel_only and r["photo_id"] in self.saved:
+                self.stats["already_acquired_original_skips"] += 1
                 continue
             dot = abs(float(np.dot(q,self.quats[index])))
             if dot < threshold:
@@ -314,8 +317,8 @@ def semantic_frames(raw):
                             raise ValueError("multiple replacements claimed for one simulator view")
                         views[simulator_name]["semantic_replaced_by"]=ref
                     seen.add(ident)
-                elif finalized:
-                    raise ValueError("duplicate photo in finalized original selection")
+                elif finalized or record.get("selection_protocol")=="online_original_first_h3_v1":
+                    raise ValueError("duplicate photo in original semantic selection")
         row["views"]={**{k:v for k,v in views.items() if is_original(v)},
                       **{k:v for k,v in views.items() if not is_original(v)}}
         frames[frame["id"]]=row
