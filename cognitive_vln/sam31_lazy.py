@@ -5,6 +5,7 @@ the original score and box NMS before the mask head, which has independent
 prompt and query axes. No presence threshold, class pruning or new weights.
 """
 from collections import OrderedDict
+from functools import partial
 from types import MethodType
 from time import perf_counter
 
@@ -83,6 +84,12 @@ class LazySAM3SemanticPredictor(SAM3SemanticPredictor):
         self.original = None
         self.batch_stats = {}
         self.model._run_segmentation_heads = MethodType(self._lazy_head, self.model)
+        # Ultralytics 8.4.226's pre-norm encoder asks for spatial attention
+        # weights by default, then discards them. SDPA can compute the same
+        # attention output without materializing a prompt-by-head score matrix.
+        for layer in self.model.transformer.encoder.layers:
+            attention = layer.self_attn
+            attention.forward = partial(attention.forward, need_weights=False)
 
     @torch.inference_mode()
     def set_image(self, image):

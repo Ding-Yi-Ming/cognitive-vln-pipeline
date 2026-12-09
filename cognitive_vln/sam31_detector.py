@@ -398,6 +398,7 @@ class SAM31Detector:
             "same_class_mask_containment": SAME_CLASS_CONTAINMENT, "precision": "fp16",
             "tracking": False, "interface": "SAM3SemanticPredictor",
             "inference_protocol": "lazy_query_masks_v1",
+            "spatial_encoder_attention": "sdpa_without_weights",
         }
 
     def infer(self, request):
