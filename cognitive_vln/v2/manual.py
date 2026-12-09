@@ -1652,6 +1652,14 @@ def collect(args, cfg):
                 previous=None
                 interrupted=None
                 print(f"Completed {ident}: {terminal} ({task_end} task actions; {len(sim.steps)-1-task_end} {rec.post_scope} mapping actions)",flush=True)
+            if coverage and coverage[-1]["ready"] and mapping.get("original_photos",{}).get("enabled",False):
+                rec.flush_semantic_photos()
+                from .original_photo_selection import finalize_capture_originals
+                with rec.timed("final_original_photo_selection"):
+                    original_selection=finalize_capture_originals(
+                        rec.frames,root,mapping,cfg["scene"],load_depth)
+                print(f"Final original RGB-D selection: {original_selection}",flush=True)
+                checkpoint()
             if not coverage[-1]["ready"]:
                 print("Map is not exportable; inspect coverage_progress.json for safety/protocol blockers.",flush=True)
             elif coverage[-1]["coverage_status"]=="partial":
