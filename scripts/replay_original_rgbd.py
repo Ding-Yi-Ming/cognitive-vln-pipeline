@@ -24,10 +24,12 @@ from cognitive_vln.v2.object_vocabulary import sam31_mapping_detections
 from cognitive_vln.v2.original_photos import OriginalPhotos
 from cognitive_vln.v3.landmark_mapping import fixed_landmark_prompts, mark_fixed_proposals
 from cognitive_vln.v3.instance_labeler import freeze_instances
-from cognitive_vln.v3.object_experiment_export import export_instances
+from PIL import Image
+import numpy as np
+from cognitive_vln.v2.original_photo_budget import select_adaptive
 
 
-def prepare(source, out, config, limit):
+def prepare(source, out, config):
     manifest = read_json(source / "views.json")
     capture = Path((source / "source-mapping.txt").read_text().strip()).resolve() / "capture"
     captured = read_json(capture / "config.json")
@@ -41,7 +43,7 @@ def prepare(source, out, config, limit):
     photos = OriginalPhotos(mapping, captured["scene"], out)
     if photos.status != "available":
         raise RuntimeError("original calibrated RGB-D unavailable: " + photos.status)
-    plan = []
+    plan, simulator = [], []
     refs = set()
     for row in manifest["views"]:
         ref = row["ref"]
@@ -57,24 +59,33 @@ def prepare(source, out, config, limit):
                "depth": str(relpath(capture, record["depth"])), "camera": record["camera"],
                "source": "simulator"}
         sim["image_sha256"] = file_digest(sim["image"])
-        depth = load_depth(sim["depth"])
-        real = []
-        for i in range(limit):
-            matched = photos.match(record["camera"], depth, novel_only=True,
-                                   allow_replacement=(i == 0))
-            if matched is None:
-                break
-            real.append({**matched, "ref": fid + ":original_" + name + "_" + str(i),
-                         "image": str(out / matched["rgb"]),
-                         "depth": str(out / matched["depth"]),
-                         "image_sha256": file_digest(out / matched["rgb"])})
-        plan.append({"simulator": sim, "originals": real, "source_view": row})
-    audit = {**photos.report(), "selected_simulator_keyframes": len(plan),
+        with Image.open(sim["image"]) as im:
+            rgb = np.asarray(im.convert("RGB").resize((256, 256)))
+        simulator.append((record["camera"], load_depth(sim["depth"]), rgb))
+        plan.append({"simulator": sim, "originals": [], "source_view": row})
+    slots, extras, selection = select_adaptive(photos, simulator,
+        min_gain=mapping["original_photos"].get("min_marginal_gain", .10))
+    def append(i, candidate, mode, replace):
+        real = photos.materialize(candidate, replace=replace)
+        ref = plan[i]["simulator"]["ref"]
+        fid, name = ref.split(":", 1)
+        plan[i]["originals"].append({**real,
+            "selection_reason": mode,
+            "ref": fid + ":original_" + name + "_" + str(candidate["index"]),
+            "image": str(out / real["rgb"]), "depth": str(out / real["depth"]),
+            "image_sha256": file_digest(out / real["rgb"])})
+    for i,(candidate, mode) in slots.items():
+        append(i,candidate,mode,True)
+    for i,candidate in extras:
+        append(i,candidate,"marginal_novel_evidence",False)
+    audit = {**photos.report(), "adaptive_selection": selection,
+             "selected_simulator_keyframes": len(plan),
              "matched_keyframes": sum(bool(row["originals"]) for row in plan),
              "planned_real_views": sum(len(row["originals"]) for row in plan),
              "planned_replacements": sum(r["replaces_simulator"] for row in plan for r in row["originals"])}
     write_json(out / "original_photo_audit.json", audit)
     write_json(out / "original-plan.json", {"scene": captured["scene"], "capture": str(capture),
+               "selection_protocol": "adaptive_original_novelty_v1",
                "source_manifest_sha256": file_digest(source / "views.json"),
                "source_capture_frames_sha256": file_digest(capture / "frames.json"),
                "classes": manifest["classes"], "rows": plan, "audit": audit})
@@ -132,7 +143,8 @@ def run(source, out, config, workers, freeze):
     started = perf_counter()
     plan = read_json(out / "original-plan.json")
     capture = Path(plan["capture"])
-    if (plan["source_manifest_sha256"] != file_digest(source / "views.json")
+    if (plan.get("selection_protocol") != "adaptive_original_novelty_v1"
+            or plan["source_manifest_sha256"] != file_digest(source / "views.json")
             or plan["source_capture_frames_sha256"] != file_digest(capture / "frames.json")
             or plan["classes"] != fixed_landmark_prompts()):
         raise ValueError("source plan changed")
@@ -236,7 +248,6 @@ def main():
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--config", default="configs/main.json")
     p.add_argument("--original-root", help="Licensed undistorted RGB-D dataset directory")
-    p.add_argument("--per-view", type=int, default=2, choices=(1, 2, 3))
     p.add_argument("--workers", type=int, default=2, choices=(1, 2, 3, 4))
     p.add_argument("--prepare-only", action="store_true")
     p.add_argument("--freeze", action="store_true", help="Also produce native instance-review evidence")
@@ -249,7 +260,9 @@ def main():
         config["mapping"]["original_photos"]["root"] = str(Path(args.original_root).resolve())
     out.mkdir(parents=True, exist_ok=True)
     if not (out / "original-plan.json").is_file():
-        prepare(source, out, config, args.per_view)
+        prepare(source, out, config)
+    elif read_json(out / "original-plan.json").get("selection_protocol") != "adaptive_original_novelty_v1":
+        p.error("legacy plan; choose a new output directory")
     if not args.prepare_only:
         run(source, out, config, args.workers, args.freeze)
 
