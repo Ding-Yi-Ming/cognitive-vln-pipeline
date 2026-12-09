@@ -665,7 +665,8 @@ def object_prompt_audit(classes):
 
 
 HAZARD_CLASSES = ("swimming pool", "water surface", "water", "glass door",
-                  "glass wall", "glass partition", "glass panel")
+                  "glass wall", "glass partition", "glass panel",
+                  "glass shower door", "glass shower partition", "glass railing", "glass window")
 
 
 def normalize_label(label):
