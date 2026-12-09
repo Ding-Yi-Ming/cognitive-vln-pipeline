@@ -18,7 +18,7 @@ from ..worker import ModelWorker
 from ..sam31_detector import open_detector
 from ..v2.object_vocabulary import prompt_vocabulary
 from .navigation import navigate
-from .annotation import audit_region_connectivity
+from .annotation import GLOBAL_REGION_PROTOCOL, audit_region_connectivity
 from ..v2.semantic import LANDMARK_HIERARCHY_PROTOCOL, LOCAL_OBJECT_ACTIVATION_M
 from .embedding_search import EmbeddingSearch
 from .ordered_retrieval import ORDERED_RETRIEVAL_PROTOCOL
@@ -227,7 +227,7 @@ def summarize(out, rows):
     write_table(out/"metrics.csv",csv_rows)
 
 
-def validate_frozen_map(data, policy, allow_legacy=False):
+def validate_frozen_map(data, policy, allow_legacy=False, *, allow_coarse=False):
     """Require the original reference-free gates for all runs.
 
     Explicit legacy compatibility is confined to historical single-layer maps;
@@ -235,10 +235,17 @@ def validate_frozen_map(data, policy, allow_legacy=False):
     """
     audit=data.get("exploration_audit") or {}
     source=data["source"]
+    handoff=source.get("coarse_review_handoff") or {}
+    labeling=source.get("instance_labeling") or {}
+    coarse=(allow_coarse and policy=="map_only" and data.get("schema_version")==7
+            and handoff.get("mode")=="experimental" and handoff.get("semantic_complete") is False
+            and handoff.get("native_validation_errors")==0 and labeling.get("coarse_experimental") is True
+            and source.get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL
+            and (data.get("region_refinement") or {}).get("protocol")==GLOBAL_REGION_PROTOCOL)
     if (not audit.get("ready") or audit.get("reference_used") is not False
             or source.get("uses_reference_geometry") is not False
             or source.get("task_mapping_protocol")!="random_task_semantic_local_then_global"
-            or source.get("whole_map_review_mode")!="gpt"
+            or (source.get("whole_map_review_mode")!="gpt" and not coarse)
             or audit.get("completion_claim")!="local_then_global_sensor_evidence_only"
             or data["settings"].get("geometry_mode")!="sensor_connected"):
         raise ValueError("evaluation requires a GPT-reviewed reference-free sensor-connected map")
@@ -252,12 +259,14 @@ def validate_frozen_map(data, policy, allow_legacy=False):
             and not geometry.get("elevation_connectors")
             and all(n.get("floor")==floors[0]["id"] and not n.get("elevation_connections")
                     for n in geometry["nodes"].values()))
-    if not (current or legacy):
+    if not (current or (legacy and not coarse)):
         raise ValueError("evaluation requires paired elevation anchors; historical single-layer maps "
                          "require --navigation-policy map_only --allow-legacy-flat-map")
     assert_connected_graph(geometry["nodes"],geometry["edges"],data["decision_graph"])
-    if source.get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL or source.get("region_refinement_protocol"):
+    if coarse or source.get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL or source.get("region_refinement_protocol"):
         audit_region_connectivity(data)
+    if coarse and source.get("whole_map_review_mode")!="gpt":
+        return "coarse_experimental"
     return "current" if current else "historical_single_layer"
 
 
@@ -287,6 +296,8 @@ def main(argv=None):
     p.add_argument("--navigation-policy",choices=["map_only","extended"],default="map_only",
                    help="Default: frozen map + current RGB only; extended restores all experimental modules")
     p.add_argument("--allow-legacy-flat-map",action="store_true",help="Explicitly allow historical single-layer frozen maps for map-only comparisons")
+    p.add_argument("--allow-coarse-experimental-map",action="store_true",
+                   help="Run map-only evaluation of a coarse experimental handoff with visually reviewed regions")
     candidates=p.add_mutually_exclusive_group()
     candidates.add_argument("--candidate-ranker", metavar="MODEL_DIR", help="Experimental frozen Ettin-17M CPU candidate ranker (map_only only)")
     candidates.add_argument("--candidate-supplement", metavar="MODEL_DIR", help="Experimental additive tiny CPU candidate retrieval (map_only only)")
@@ -316,7 +327,8 @@ def main(argv=None):
     if args.all_scene_tasks:
         mapping = split["mapping"] if cfg["dataset_split"] == split["split"] else []
         split = all_scene_episodes(cfg, mapping)
-    map_compatibility=validate_frozen_map(data,args.navigation_policy,args.allow_legacy_flat_map)
+    map_compatibility=validate_frozen_map(data,args.navigation_policy,args.allow_legacy_flat_map,
+                                         allow_coarse=args.allow_coarse_experimental_map)
     if args.weights:
         cfg["student"]["weights"]=args.weights
     candidate_ranker=EttinRanker(args.candidate_ranker) if args.candidate_ranker else None

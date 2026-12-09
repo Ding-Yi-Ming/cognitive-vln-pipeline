@@ -92,6 +92,42 @@ class MapOnlyTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 validate_frozen_map(unsafe, "map_only", True)
 
+    def test_coarse_handoff_map_has_an_explicit_map_only_gate(self):
+        data = minimal_map()
+        data["schema_version"] = 7
+        source = data["source"]
+        del source["whole_map_review_mode"]
+        source.update(
+            elevation_connector_protocol=evaluate.ELEVATION_CONNECTOR_PROTOCOL,
+            region_partition_protocol=evaluate.GLOBAL_REGION_PROTOCOL,
+            coarse_review_handoff={
+                "mode": "experimental", "semantic_complete": False, "native_validation_errors": 0,
+            },
+            instance_labeling={"coarse_experimental": True},
+        )
+        data["region_refinement"] = {"protocol": evaluate.GLOBAL_REGION_PROTOCOL}
+        with patch.object(evaluate, "audit_region_connectivity") as audit:
+            self.assertEqual(
+                validate_frozen_map(data, "map_only", allow_coarse=True), "coarse_experimental",
+            )
+            audit.assert_called_once_with(data)
+        with self.assertRaises(ValueError):
+            validate_frozen_map(data, "map_only")
+        with self.assertRaises(ValueError):
+            validate_frozen_map(data, "extended", allow_coarse=True)
+        for field in ("region_review", "sensor_gate", "native_validation", "elevation"):
+            invalid = copy.deepcopy(data)
+            if field == "region_review":
+                del invalid["region_refinement"]
+            elif field == "sensor_gate":
+                invalid["exploration_audit"]["reference_used"] = True
+            elif field == "native_validation":
+                invalid["source"]["coarse_review_handoff"]["native_validation_errors"] = 1
+            else:
+                del invalid["source"]["elevation_connector_protocol"]
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                validate_frozen_map(invalid, "map_only", True, allow_coarse=True)
+
     def test_ordered_lexical_anchors_and_unmasked_rank(self):
         planner = SimpleNamespace(regions={}, entities={
             "sink": {"name": "sink", "aliases": ["basin"], "region": None,
