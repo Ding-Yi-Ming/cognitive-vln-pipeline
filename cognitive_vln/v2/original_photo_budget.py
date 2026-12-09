@@ -1,9 +1,8 @@
-"""Fixed-budget original-photo selection, no ground-truth or evaluation poses.
+"""Adaptive original-photo selection on observed RGB-D evidence.
 
-Optimize a maximum-cardinality unique original-photo assignment among measured
-local candidates. Prefer strong pairwise replacements; admit more replacements
-only when the retained selected-view surface coverage is conserved. The
-coverage relaxation is an explicit project adaptation, not semantic recall.
+One-to-one replacement is preferred; supplementary views are admitted by
+marginal measured coverage and viewing-direction gain, not a photo budget.
+No evaluation poses, annotations or unvisited global photo discovery.
 """
 from collections import Counter
 import numpy as np
@@ -46,22 +45,23 @@ def assign_unique(candidates, allowed, used=()):
             if (int(i),int(j)) in records}
 
 
-def select_budgeted(photos, simulator, *, extra_budget=0,
-                    min_global_coverage=.995, min_double_coverage=.98,
-                    min_local_coverage=.95, min_direct_agreement=.40,
-                    voxel=.15):
-    """simulator = list of (camera, metric depth).
+def select_adaptive(photos, simulator, *, min_global_coverage=.995,
+                    min_double_coverage=.98, min_local_coverage=.95,
+                    min_direct_agreement=.40, min_gain=.10, voxel=.15):
+    """simulator: list of (camera, metric depth, RGB array).
 
-    Exactly one primary slot per input view. Supplementary originals use
-    only an explicit extra budget. A weak pair is allowed only with a global
-    and local measured surface retention certificate. Raw simulator depth is
-    not substituted for real-photo depth. Double coverage counts observations,
-    not angular independence; semantic equivalence must be tested separately.
+    Geometry-guarded replacements first, then H3-style weighted coverage
+    selection over remaining originals. The real-only ledger also values
+    native photo texture/detail on surfaces previously supported only by
+    simulated RGB, but must pass the calibrated local matching gate.
+    No count limit; stop when no photo has sufficient marginal evidence.
     """
-    if extra_budget<0:
-        raise ValueError("extra budget must be nonnegative")
-    candidates=[photos.candidates(c,d,novel_only=True) for c,d in simulator]
-    sim=[surface_cells(c,d,voxel) for c,d in simulator]
+    from ..v3.adaptive_keyframes import AdaptiveCoverageAcquisition, settings, features
+    from PIL import Image
+    if not 0 < min_gain <= 1:
+        raise ValueError("invalid marginal evidence threshold")
+    candidates=[photos.candidates(c,d,novel_only=True) for c,d,_ in simulator]
+    sim=[surface_cells(c,d,voxel) for c,d,_ in simulator]
     baseline=Counter(k for cells in sim for k in cells)
     single=set(baseline)
     double={k for k,v in baseline.items() if v>=2}
@@ -119,15 +119,53 @@ def select_budgeted(photos, simulator, *, extra_budget=0,
             prev=best.get(r["index"])
             if prev is None or r["rank"]>prev[1]["rank"]:
                 best[r["index"]]=(i,r)
-    # Spend the optional budget on independent photos with missing surface
-    # support first, then stronger measured local agreement.
-    while best and len(extras)<extra_budget:
-        idx,(i,r)=max(best.items(),key=lambda x:(
-            sum(current[k]<2 for k in real(x[1][1]) if k in single),
-            sum(current[k]==0 for k in real(x[1][1]) if k in single),
-            min(x[1][1]["a"],x[1][1]["b"]),-x[0]))
+    # The existing H3 port supplies gradient-weighted surface and independent
+    # viewing-direction features. Keep two ledgers: all retained observations,
+    # and original photographs (not rendered texture). A real-domain gain is
+    # useful only when it covers a substantial independently observed surface.
+    acq_cfg={"coverage_acquisition":{"enabled":True,"voxel_m":voxel,
+                                      "grid":64,"insert_ratio":1-min_gain}}
+    all_ledger=AdaptiveCoverageAcquisition(acq_cfg)
+    real_ledger=AdaptiveCoverageAcquisition(acq_cfg)
+    fcfg=settings(acq_cfg)
+    feature_cache={}
+    def real_feature(r):
+        idx=r["index"]
+        if idx not in feature_cache:
+            with Image.open(photos.rows[idx]["rgb"]) as im:
+                rgb=np.asarray(im.convert("RGB"))
+            feature_cache[idx]=features(photos.rows[idx]["camera"],photos.depth(idx),
+                                        rgb,fcfg,10.)
+        return feature_cache[idx]
+    for i,(camera,depth,rgb) in enumerate(simulator):
+        if i not in slots:
+            all_ledger._remember(features(camera,depth,rgb,fcfg,10.))
+    for r,_ in slots.values():
+        f=real_feature(r)
+        all_ledger._remember(f);real_ledger._remember(f)
+    extra_reasons={}
+    while best:
+        ranked=[]
+        for idx,(i,r) in best.items():
+            f=real_feature(r)
+            g,frac,_,_=all_ledger._gain(f)
+            rg,rfrac,_,_=real_ledger._gain(f)
+            # Treat low-depth appearance as a distinct local visual view only
+            # via the existing RGB novelty safeguard. No fabricated depth.
+            visual=all_ledger._rgb_only_novel(f) and real_ledger._rgb_only_novel(f)
+            if frac>=min_gain or rfrac>=min_gain or visual:
+                ranked.append((max(g,rg*.75),frac,rfrac,visual,-idx,idx,i,r))
+        if not ranked:
+            break
+        _,frac,rfrac,visual,_,idx,i,r=max(ranked,key=lambda x:x[:5])
+        f=real_feature(r)
+        all_ledger._remember(f);real_ledger._remember(f)
         current.update(real(r));extras.append((i,r));used.add(idx);del best[idx]
-    report={"input_slots":len(sim),"extra_budget":extra_budget,
+        extra_reasons[str(idx)]={"all_view_weighted_gain_fraction":frac,
+                                "original_domain_weighted_gain_fraction":rfrac,
+                                "low_depth_visual_novelty":visual}
+    report={"input_slots":len(sim),"marginal_gain_threshold":min_gain,
+            "supplementary_selection":extra_reasons,"redundant_original_candidates":len(best),
             "matched_candidate_slots":sum(bool(r) for r in candidates),
             "unique_candidate_photos":len({r["index"] for rows in candidates for r in rows}),
             "strong_pair_replacements":sum(mode=="strong_pair" for _,mode in slots.values()),
@@ -137,5 +175,5 @@ def select_budgeted(photos, simulator, *, extra_budget=0,
             "sampled_surface_coverage":coverage(current,single,1),
             "sampled_double_observation_coverage":coverage(current,double,2),
             "min_replaced_local_coverage":min((coverage(current,sim[i],1) for i in slots),default=1.),
-            "note":"Geometric planning proxy; not independent-angle or semantic recall."}
+            "note":"Measured surface/angle and original-domain coverage proxies; not semantic recall or proven image-content equivalence."}
     return slots,extras,report
