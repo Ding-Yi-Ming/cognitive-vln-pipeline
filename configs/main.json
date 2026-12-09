@@ -7,7 +7,7 @@
   "dataset_split": "train",
   "mapping_tasks": 5,
   "evaluation_tasks": 20,
-  "success_distance_m": 3.0,
+  "success_distance_m": 3,
   "gpu": 0,
   "sensors": {
     "rgb_resolution": 224,
@@ -25,7 +25,7 @@
   "mapping": {
     "cell_m": 0.1,
     "floor_bin_m": 0.48,
-    "max_depth_m": 10.0,
+    "max_depth_m": 10,
     "node_spacing_m": 0.85,
     "max_background_fraction": 0.6,
     "min_depth_fraction": 0.15,
@@ -34,16 +34,17 @@
     "detector_python": ".sam31/bin/python",
     "detector_expand_observed_cues": false,
     "detector_vocabulary_tier": "full",
+    "capture_rgb_resolution": 648,
     "detector_rgb_resolution": 648,
     "original_photos": {
       "enabled": true,
       "root": "data/mp3d_photographs",
-      "require_dataset": false,
-      "max_position_m": 0.85,
-      "max_angle_deg": 35,
-      "min_overlap": 0.15,
-      "min_agreement": 0.70,
-      "replace_agreement": 0.70,
+      "require_dataset": true,
+      "max_position_m": 1.5,
+      "max_angle_deg": 60,
+      "min_overlap": 0.10,
+      "min_agreement": 0.7,
+      "replace_agreement": 0.7,
       "replace_position_m": 0.45,
       "replace_angle_deg": 20,
       "max_gpt_photos": 4
@@ -82,11 +83,17 @@
       "depth_quality": "local_surface_quality_v1",
       "view_angle_deg": 15,
       "class_thresholds": {
-        "mirror": 0.65, "curtain": 0.65, "thermostat": 0.65,
-        "bench": 0.6, "bathtub": 0.6, "aquarium": 0.6, "cat tree": 0.6, "desk": 0.6
+        "mirror": 0.65,
+        "curtain": 0.65,
+        "thermostat": 0.65,
+        "bench": 0.6,
+        "bathtub": 0.6,
+        "aquarium": 0.6,
+        "cat tree": 0.6,
+        "desk": 0.6
       }
     },
-    "safety_margin_m": 0.0,
+    "safety_margin_m": 0,
     "geometry_mode": "sensor_connected",
     "capture_panoramic": true,
     "capture_each_action": false,
@@ -97,7 +104,7 @@
     "route_survey": {
       "enabled": true,
       "interval_m": 0.75,
-      "candidate_range_m": 3.0,
+      "candidate_range_m": 3,
       "min_unknown_rays": 2,
       "max_targets_per_station": 2,
       "viewpoint_reuse_m": 0.35,
@@ -138,14 +145,14 @@
     "candidates": 10,
     "beam_width": 32,
     "lookahead": 3,
-    "max_candidate_m": 4.0,
-    "local_step_m": 1.0,
+    "max_candidate_m": 4,
+    "local_step_m": 1,
     "max_event_evidence": 8
   },
   "execution": {
     "max_actions": 500,
     "max_decisions": 500,
-    "max_travel_m": 125.0,
+    "max_travel_m": 125,
     "macro_actions": 24,
     "waypoint_tolerance_m": 0.14,
     "steer_tolerance_deg": 11,
@@ -177,7 +184,7 @@
     "max_moves": 8,
     "history_full": 12,
     "history_compact": 4,
-    "max_route_m": 18.0,
+    "max_route_m": 18,
     "arrival_m": 0.26,
     "nearby_approach_m": 0.85,
     "low_step_m": 0.75,
@@ -261,4 +268,3 @@
     "instance_merge_m": 0.15
   }
 }
-

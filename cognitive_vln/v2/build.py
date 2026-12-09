@@ -27,6 +27,7 @@ from .stair_graph import ELEVATION_CONNECTOR_PROTOCOL, connector_catalog
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion, replay_clouds
 from .fusion_checkpoint import VERSION as FUSION_VERSION, load_checkpoint, validate_aliases
 from .hazards import apply_marks, replay_detector_marks
+from .black_void import replay_black_void
 from .geometry_repair import replay_decision
 from .coverage import assert_connected_graph, assess, completion_status, validate_task_traces
 from .task_selection import next_random_task
@@ -203,6 +204,7 @@ def build(args,cfg):
                         depth=load_depth(relpath(capture,record["depth"]))
                         fusion.observe(depth,record["camera"],pose)
                     replay_clouds(fusion,frame,capture)
+                    replay_black_void(fusion,frame,load_depth,capture)
                     replay_detector_marks(fusion,frame,load_depth,capture)
                     geometry_seconds+=perf_counter()-geometry_start
                 if index%100==0:

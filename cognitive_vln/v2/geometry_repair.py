@@ -9,6 +9,10 @@ from scipy.ndimage import label
 
 from ..io import digest, relpath
 
+WATER_CATEGORIES=("water","swimming_pool")
+WATER_REVIEW="review_water_region"
+MAX_WATER_REVIEW_CELLS=4096
+
 
 def _ref(frames, ref):
     fid,view=ref.split(":",1)
@@ -70,7 +74,7 @@ def catalog(fusion,floors,frames,current,survey,position,root,load_depth,limit=4
     proposals=[]
     def add(kind,cells,refs,markers):
         cells=sorted({tuple(map(int,c)) for c in cells})
-        if not cells or len(cells)>100: return
+        if not cells or len(cells)>(MAX_WATER_REVIEW_CELLS if kind==WATER_REVIEW else 100): return
         center=np.mean(cells,axis=0)
         pos=[float((center[0]+.5)*layer.cell),float(layer.y),float((center[1]+.5)*layer.cell)]
         # A distant prior annotation is reviewed at a nearby safe approach.
@@ -96,6 +100,48 @@ def catalog(fusion,floors,frames,current,survey,position,root,load_depth,limit=4
                       if r["category"]=="glass" and r["floor_id"]==layer.id and r["evidence_ref"]==ref]
             if polygons:
                 add("false_glass_projection",group,[ref],{ref:{"polygons":polygons}})
+    # Review connected physical water footprints, not every detection/image.
+    # A confirmed or unresolved static footprint is not repeatedly offered.
+    # False-positive decisions withdraw only shown source votes; genuinely
+    # new evidence can reopen the region, never silently clear a new hazard.
+    reviewed={tuple(c["cell"]) for record in fusion.repair_history
+              if record["floor_id"]==layer.id and record["kind"]==WATER_REVIEW
+              and record.get("verdict") in {"confirmed","uncertain"}
+              for c in record["applied_cells"]}
+    water=defaultdict(set)
+    for category in WATER_CATEGORIES:
+        for cell,votes in fusion.hazards.active_votes(layer.id,category).items():
+            if cell not in raw["walk"] and cell not in reviewed:
+                water[cell].update(votes)
+    if water:
+        points=np.asarray(sorted(water)); lo=points.min(axis=0); hi=points.max(axis=0)
+        raster=np.zeros(tuple(hi-lo+1),bool)
+        raster[tuple((points-lo).T)]=True
+        labels,n=label(raster,np.ones((3,3),int))
+        for j in range(1,n+1):
+            group={tuple(p+lo) for p in np.argwhere(labels==j)}
+            ref_cells=defaultdict(set)
+            for cell in group:
+                for ref in water[cell]:
+                    try:
+                        if "rgb" not in _ref(frames,ref): continue
+                    except (ValueError,KeyError):
+                        continue
+                    ref_cells[ref].add(cell)
+            # At most two actual representative views, covering as many
+            # measured/projected cells as possible. Only shown votes editable.
+            refs=[]; covered=set()
+            for _ in range(2):
+                remaining=[k for k in ref_cells if k not in refs]
+                if not remaining: break
+                ref=min(remaining,key=lambda k:(-len(ref_cells[k]-covered),k))
+                refs.append(ref); covered.update(ref_cells[ref])
+            if not refs or not covered: continue
+            markers={ref:{"polygons":[r["polygon"] for r in fusion.hazards.observations.values()
+                       if r["category"] in WATER_CATEGORIES and r["floor_id"]==layer.id
+                       and r["evidence_ref"]==ref]} for ref in refs}
+            if all(markers[ref]["polygons"] for ref in refs):
+                add(WATER_REVIEW,sorted(covered)[:MAX_WATER_REVIEW_CELLS],refs,markers)
     # Only conflict cells backed by measured floor and ray evidence, and
     # visible in the actual current or surveyed depth, can be modified.
     wanted=[]
@@ -118,20 +164,23 @@ def catalog(fusion,floors,frames,current,survey,position,root,load_depth,limit=4
             for i in range(1,n+1):
                 group=[tuple(map(int,p+layer.origin)) for p in np.argwhere(labs==i)]
                 add("contradicted_rgbd_wall",group,[ref],{ref:{"points":[visible[c] for c in group]}})
-    proposals.sort(key=lambda r:(r["kind"]!="false_glass_projection",
+    proposals.sort(key=lambda r:(r["kind"]!=WATER_REVIEW,r["kind"]!="false_glass_projection",
                                  dist(position,r["position"]),-r["cell_count"],r["id"]))
     # Avoid inundating GPT with many near-identical tiny fragments.
     return proposals[:limit]
 
 
-def review_image(rows,frames,root,path):
+def review_image(rows,frames,root,path,*,tile=None):
     if not rows: return None
-    canvas=Image.new("RGB",(540,290*len(rows)),"white")
+    width,height,stride=(540,250,290) if tile is None or tile<=224 else (tile,tile,tile+40)
+    panels=[(row,ref) for row in rows for ref in row["evidence_refs"]]
+    columns=2 if len(panels)>len(rows) else 1
+    canvas=Image.new("RGB",(width*columns,stride*((len(panels)+columns-1)//columns)),"white")
     draw=ImageDraw.Draw(canvas)
-    for i,row in enumerate(rows):
-        ref=row["evidence_refs"][0]; item=_ref(frames,ref)
+    for i,(row,ref) in enumerate(panels):
+        item=_ref(frames,ref)
         with Image.open(relpath(root,item["rgb"])) as source:
-            im=source.convert("RGB"); im.thumbnail((530,250))
+            im=source.convert("RGB"); im.thumbnail((width,height))
         painter=ImageDraw.Draw(im); w,h=im.size
         marks=row["markers"][ref]
         for polygon in marks.get("polygons",[]):
@@ -139,9 +188,9 @@ def review_image(rows,frames,root,path):
             painter.line(p+[p[0]],fill="#ff4234",width=3)
         for x,y in marks.get("points",[]):
             p=(x*w,y*h);painter.ellipse((p[0]-3,p[1]-3,p[0]+3,p[1]+3),fill="#ff4234")
-        y=i*290
-        canvas.paste(im,((540-w)//2,y+24))
-        draw.text((7,y+4),f'{row["id"]} {row["kind"]} {ref}',fill="black")
+        x=(i%columns)*width; y=(i//columns)*stride
+        canvas.paste(im,(x+(width-w)//2,y+24))
+        draw.text((x+7,y+4),f'{row["id"]} {row["kind"]} {ref}',fill="black")
     canvas.save(path,quality=92)
     return path
 
@@ -152,8 +201,9 @@ def public(rows):
 
 def validate_choice(choice,request):
     edit=choice.get("geometry_repair")
-    if not isinstance(edit,dict) or set(edit)!={"target_id","evidence_refs","reason"}:
-        raise ValueError("geometry_repair requires target_id, evidence_refs, reason")
+    if not isinstance(edit,dict) or set(edit) not in ({"target_id","evidence_refs","reason"},
+                                                       {"target_id","evidence_refs","reason","verdict"}):
+        raise ValueError("geometry_repair requires target_id, evidence_refs, reason and water verdict if offered")
     if any(k in choice for k in ("yaw","steps","navigate_to","frontier_id","deferred_frontiers",
                                   "hazards","target_position","position","floor_id")) or any(
             choice.get(k) for k in ("stop","end","survey","follow_frontier_route","blocked","local_blocked")):
@@ -164,6 +214,11 @@ def validate_choice(choice,request):
         refs!=row["evidence_refs"] or
         not isinstance(edit["reason"],str) or not edit["reason"].strip() or len(edit["reason"])>1000):
         raise ValueError("repair must name an offered hypothesis and cite its actual shown evidence")
+    if row["kind"]==WATER_REVIEW:
+        if edit.get("verdict") not in {"confirmed","false_positive","uncertain"}:
+            raise ValueError("water region requires confirmed, false_positive or uncertain verdict")
+    elif "verdict" in edit:
+        raise ValueError("only a water region takes a verdict")
     return choice
 
 
@@ -177,7 +232,16 @@ def apply(fusion,row,edit,*,frame,decision):
             "decision":decision,"reason":edit["reason"],"evidence_refs":edit["evidence_refs"],
             "target_cells":row["cells"],"cell_m":fusion.cell,"applied_cells":[],
             "before_nav_cells":int(f.nav.sum()) if f is not None else 0}
-    if raw is not None and kind=="false_glass_projection":
+    if raw is not None and kind==WATER_REVIEW:
+        record["verdict"]=edit["verdict"]
+        active={category:fusion.hazards.active_votes(layer,category) for category in WATER_CATEGORIES}
+        for cell in cells:
+            by_category={category:sorted(set(active[category].get(cell,{}))&set(edit["evidence_refs"]))
+                         for category in WATER_CATEGORIES}
+            by_category={category:refs for category,refs in by_category.items() if refs}
+            if by_category:
+                record["applied_cells"].append({"cell":list(cell),"hazard_refs":by_category})
+    elif raw is not None and kind=="false_glass_projection":
         active=fusion.hazards.active_votes(layer,"glass")
         for cell in cells:
             votes=active.get(cell,{})
@@ -204,11 +268,11 @@ def apply(fusion,row,edit,*,frame,decision):
 
 def replay(fusion,record):
     """Replay approved edits over original measurements; later hits still veto."""
-    if not isinstance(record,dict) or record["kind"] not in {"false_glass_projection","contradicted_rgbd_wall"}:
+    if not isinstance(record,dict) or record["kind"] not in {"false_glass_projection","contradicted_rgbd_wall",WATER_REVIEW}:
         raise ValueError("invalid recorded geometry repair")
     if any(r["id"]==record["id"] for r in fusion.repair_history): return
     layer=record["floor_id"]
-    if record.get("cell_m")!=fusion.cell or len(record["target_cells"])>100:
+    if record.get("cell_m")!=fusion.cell or len(record["target_cells"])>(MAX_WATER_REVIEW_CELLS if record["kind"]==WATER_REVIEW else 100):
         raise ValueError("invalid geometry repair footprint")
     targets={tuple(c) for c in record["target_cells"]}
     if (not targets or any(len(c)!=2 or any(type(v)!=int for v in c) for c in targets)
@@ -220,7 +284,20 @@ def replay(fusion,record):
     for row in record["applied_cells"]:
         cell=tuple(row["cell"])
         if cell not in targets: raise ValueError("repair cell outside selected hypothesis")
-        if record["kind"]=="false_glass_projection":
+        if record["kind"]==WATER_REVIEW:
+            verdict=record.get("verdict")
+            if verdict not in {"confirmed","false_positive","uncertain"}:
+                raise ValueError("invalid water review verdict")
+            for category,refs in row["hazard_refs"].items():
+                if category not in WATER_CATEGORIES or not refs or not set(refs)<=set(record["evidence_refs"]):
+                    raise ValueError("unbound water evidence")
+                if not set(refs)<=set(fusion.hazards.votes.get(layer,{}).get(category,{}).get(cell,{})):
+                    raise ValueError("water review lacks original source votes")
+                if verdict=="false_positive":
+                    fusion.hazards.rejected.update((layer,category,cell,ref) for ref in refs)
+                elif verdict=="confirmed":
+                    fusion.hazards._confirmed[layer][category].add(cell)
+        elif record["kind"]=="false_glass_projection":
             refs=row["rejected_refs"]
             if not set(refs)<=set(record["evidence_refs"]): raise ValueError("unbound rejected glass evidence")
             fusion.hazards.rejected.update((layer,"glass",cell,ref) for ref in refs)
@@ -241,7 +318,8 @@ def replay_decision(fusion,decision,frames):
         return
     choice=decision["choice"]["geometry_repair"]
     if (record["id"]!=choice["target_id"] or record["reason"]!=choice["reason"] or
-        record["evidence_refs"]!=choice["evidence_refs"] or record["frame"]!=decision["frame"]):
+        record["evidence_refs"]!=choice["evidence_refs"] or record["frame"]!=decision["frame"] or
+        record.get("verdict")!=choice.get("verdict")):
         raise ValueError("geometry repair audit differs from GPT action")
     for ref in record["evidence_refs"]: _ref(frames,ref)
     replay(fusion,record)

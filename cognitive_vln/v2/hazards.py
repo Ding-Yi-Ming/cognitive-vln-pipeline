@@ -123,6 +123,40 @@ def glass_boundary(mask,depth,camera,foot,cell,max_depth,audit=None):
     return {tuple(map(int,p)) for p in np.floor(np.linspace(a,b,max(2,int(span/cell*3)+1))/cell).astype(int)}
 
 
+def anchored_missing_water(mask,depth,camera,foot,cell,max_depth):
+    """Use the existing v8 measured-ground-anchored zero-depth projection.
+
+    Only the overlap with the actual water polygon and its own zero-depth
+    pixels becomes a semantic hazard. No ray is extended beyond the v8
+    support limits; unanchored blackness remains unknown.
+    """
+    from .support_boundary import MissingGroundEvidence
+    missing=np.asarray(mask)&np.isfinite(depth)&(depth==0)
+    if missing.sum()<16:
+        return set()
+    local=MissingGroundEvidence(cell,max_depth)
+    local.observe_depth(depth,camera,foot)
+    rows=[(x,z,y) for (x,z),heights in local.region.items() for y in heights]
+    if not rows:
+        return set()
+    cells=np.asarray(rows,dtype=float)
+    xyz=np.column_stack(((cells[:,0]+.5)*cell,cells[:,2],(cells[:,1]+.5)*cell))
+    q=np.asarray(camera["rotation_xyzw"],dtype=float)
+    rel=xyz-np.asarray(camera["position"],dtype=float)
+    axis=-q[:3]
+    optical=rel+2*np.cross(axis,np.cross(axis,rel)+q[3]*rel)
+    d=-optical[:,2]
+    i=np.flatnonzero((d>.1)&(d<max_depth))
+    if not len(i):
+        return set()
+    u=np.rint(camera["cx"]+camera["fx"]*optical[i,0]/d[i]).astype(int)
+    v=np.rint(camera["cy"]-camera["fy"]*optical[i,1]/d[i]).astype(int)
+    h,w=depth.shape
+    inside=(u>=0)&(u<w)&(v>=0)&(v<h)
+    i,u,v=i[inside],u[inside],v[inside]
+    return {tuple(map(int,p)) for p in cells[i[missing[v,u]],:2]}
+
+
 class HazardEvidence:
     def __init__(self,cell,max_depth):
         self.cell,self.max_depth=cell,max_depth
@@ -157,6 +191,13 @@ class HazardEvidence:
             cells={tuple(map(int,p)) for p,n in zip(unique,counts) if n>=2}
         else:
             cells=set()
+        if category in {"swimming_pool","water"}:
+            measured_count=len(cells)
+            anchored=anchored_missing_water(np.asarray(mask),depth,camera,foot,self.cell,self.max_depth)
+            cells |= anchored
+            projection.update(measured_return_cells=measured_count,
+                              anchored_missing_cells=len(anchored),
+                              inferred_from_ground_anchored_missing_depth=bool(anchored))
         station=tuple(float(x) for x in camera["position"])
         for cell in cells:
             evidence=self.votes[layer][category][cell]
@@ -167,7 +208,7 @@ class HazardEvidence:
                                       "polygon":mark["polygon"],"camera_position":list(station),
                                       "depth_supported_cells":len(cells),
                                       "status":"depth_supported_candidate" if cells else "visual_only_no_depth"}
-        if category=="glass":
+        if projection:
             self.observations[signature]["projection_audit"]=projection
 
     def active_votes(self,layer,category):
@@ -258,7 +299,8 @@ def apply_marks(fusion,frames,decision,load_depth,root):
 def detector_marks(response,view,min_confidence=.55):
     """Adapt SAM text-prompt segments for unusual barriers."""
     names={"swimming pool":"swimming_pool","water surface":"water","water":"water",
-           "glass door":"glass","glass wall":"glass","glass partition":"glass","glass panel":"glass"}
+           "glass door":"glass","glass wall":"glass","glass partition":"glass","glass panel":"glass",
+           "glass shower door":"glass","glass shower partition":"glass","glass railing":"glass","glass window":"glass"}
     marks=[]
     for row in response.get("detections",[]):
         category=names.get(str(row.get("category","")).lower().replace("_"," ").strip())
@@ -272,7 +314,9 @@ def detector_marks(response,view,min_confidence=.55):
         except ValueError:
             continue
         marks.append(mark)
-    return marks[:8]
+    # Preserve water evidence in the bounded online catalogue even if many
+    # glass-panel prompts fired in the same photograph.
+    return sorted(marks,key=lambda r:r["category"] not in {"water","swimming_pool"})[:8]
 
 
 def replay_detector_marks(fusion,frame,load_depth,root):

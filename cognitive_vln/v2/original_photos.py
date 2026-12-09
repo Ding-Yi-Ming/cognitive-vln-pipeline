@@ -180,25 +180,39 @@ class OriginalPhotos:
         for frame in frames:
             if frame.get("geometry_reused_from"):
                 continue
-            for rec in frame.get("original_views", {}).values():
+            # Older captures can have a separate finalized overlay. Remember
+            # those IDs too, so continuing a capture cannot reacquire them.
+            records=[*frame.get("original_views",{}).values(),
+                     *frame.get("semantic_original_views",{}).values()]
+            for rec in records:
+                if rec.get("selection_protocol")=="online_original_first_h3_v1" and rec["photo_id"] in self.saved:
+                    raise ValueError("duplicate online original photo ID in capture")
                 self.saved[rec["photo_id"]] = {k:rec[k] for k in ("rgb","depth","camera","photo_id","source")}
                 if rec.get("replaces_simulator"):
                     self.claimed.add(rec["photo_id"])
 
-    def match(self, camera, depth):
+    def candidates(self, camera, depth, *, novel_only=False, allow_replacement=True):
         if not self.rows:
-            return None
+            return []
         self.stats["simulator_candidates"] += 1
         q = np.asarray(camera["rotation_xyzw"])
         p = np.asarray(camera["position"])
         indices = self.tree.query_ball_point(p,self.cfg["max_position_m"])
+        self.stats["position_candidates"] += len(indices)
+        if not indices:
+            self.stats["no_position_candidate"] += 1
         threshold = cos(radians(self.cfg["max_angle_deg"])/2)
-        best = None
+        matches = []
         for index in indices:
             r = self.rows[index]
+            if novel_only and r["photo_id"] in self.saved:
+                self.stats["already_acquired_original_skips"] += 1
+                continue
             dot = abs(float(np.dot(q,self.quats[index])))
             if dot < threshold:
+                self.stats["angle_rejected_candidates"] += 1
                 continue
+            self.stats["angle_compatible_candidates"] += 1
             try:
                 raw = self.depth(index)
                 a,ca,oa = overlap_stats(r["camera"],raw,camera,depth)
@@ -208,20 +222,39 @@ class OriginalPhotos:
                 continue
             # Different fields of view are expected. Calibrate using the
             # common measured region, but replace only broad full-view overlap.
-            if min(oa,ob)<self.cfg["min_overlap"] or min(ca,cb)<self.cfg["min_agreement"]:
+            if min(oa,ob)<self.cfg["min_overlap"]:
+                self.stats["overlap_rejected_candidates"] += 1
                 continue
+            if min(ca,cb)<self.cfg["min_agreement"]:
+                self.stats["depth_consistency_rejected_candidates"] += 1
+                continue
+            self.stats["geometry_compatible_candidates"] += 1
             offset=float(np.linalg.norm(p-r["camera"]["position"]))
-            replace_ready=(r["photo_id"] not in self.saved
+            replace_ready=(allow_replacement and r["photo_id"] not in self.saved
                            and min(a,b)>=self.cfg["replace_agreement"]
                            and offset<=self.cfg["replace_position_m"]
                            and dot>=cos(radians(self.cfg["replace_angle_deg"])/2))
-            rank = (replace_ready, min(a,b), (a+b)/2, dot, -offset, -index)
-            if best is None or rank > best[0]:
-                best = rank,index,a,b,ca,cb
-        if best is None:
+            # Prefer unused, independently calibrated real photos over a repeated
+            # match, even when only supplementary coverage is possible.
+            rank = (replace_ready, r["photo_id"] not in self.saved,
+                    min(a,b), (a+b)/2, dot, -offset, -index)
+            matches.append({"index": index, "photo_id": r["photo_id"],
+                            "a": a, "b": b, "ca": ca, "cb": cb,
+                            "offset": offset, "dot": dot, "replace_ready": bool(replace_ready),
+                            "rank": rank})
+        if not matches:
             self.stats["no_compatible_photo"] += 1
+        return sorted(matches, key=lambda r: r["rank"], reverse=True)
+
+    def match(self, camera, depth, *, novel_only=False, allow_replacement=True):
+        matches = self.candidates(camera, depth, novel_only=novel_only,
+                                  allow_replacement=allow_replacement)
+        if not matches:
             return None
-        _,i,a,b,ca,cb = best
+        return self.materialize(matches[0], replace=matches[0]["replace_ready"])
+
+    def materialize(self, match, *, replace=False):
+        i, a, b, ca, cb = (match[k] for k in ("index", "a", "b", "ca", "cb"))
         r=self.rows[i]
         ident=r["photo_id"]
         first = ident not in self.saved
@@ -237,19 +270,20 @@ class OriginalPhotos:
                 "photo_id":ident,"source":"matterport3d_original_rgbd"}
         # Never let one photograph replace an arbitrary number of independent
         # simulator viewpoints. Repeated matches remain eligible via ordinary keyframes.
-        replace = (first and min(a,b)>=self.cfg["replace_agreement"] and ident not in self.claimed
-                   and np.linalg.norm(p-r["camera"]["position"])<=self.cfg["replace_position_m"]
-                   and abs(float(np.dot(q,self.quats[i])))>=cos(radians(self.cfg["replace_angle_deg"])/2))
+        replace = bool(replace and first and ident not in self.claimed)
         if replace:
             self.claimed.add(ident)
             self.stats["simulator_replacements"] += 1
         self.stats["compatible_matches"] += 1
+        self.stats["new_original_photos" if first else "repeated_original_matches"] += 1
+        if first and not replace:
+            self.stats["supplementary_original_photos"] += 1
         return {**self.saved[ident],"replaces_simulator":replace,
                 "original_to_simulator_agreement":round(a,4),
                 "simulator_to_original_agreement":round(b,4),
                 "original_common_fov_consistency":round(ca,4),
                 "simulator_common_fov_consistency":round(cb,4),
-                "position_difference_m":round(float(np.linalg.norm(p-r["camera"]["position"])),4)}
+                "position_difference_m":round(match["offset"],4)}
 
     def report(self):
         return {"protocol":PROTOCOL,"status":self.status,"settings":self.cfg,
@@ -270,18 +304,25 @@ def semantic_frames(raw):
         views={k:dict(v) for k,v in frame["views"].items()}
         row={**frame,"views":views}
         if not frame.get("geometry_reused_from"):
-            for name,record in frame.get("original_views",{}).items():
-                if name not in views:
+            finalized="semantic_original_views" in frame
+            selected=frame.get("semantic_original_views",frame.get("original_views",{}))
+            for name,record in selected.items():
+                simulator_name=record.get("matched_simulator_view",name)
+                if simulator_name not in views:
                     raise ValueError("original RGB-D has no acquired simulator counterpart")
                 ident=record["photo_id"]
                 if ident not in seen:
                     ref="original_"+name
                     if ref in views:
                         raise ValueError("duplicate original view name")
-                    views[ref]={**record,"matched_simulator_view":name}
+                    views[ref]={**record,"matched_simulator_view":simulator_name}
                     if record.get("replaces_simulator"):
-                        views[name]["semantic_replaced_by"]=ref
+                        if views[simulator_name].get("semantic_replaced_by"):
+                            raise ValueError("multiple replacements claimed for one simulator view")
+                        views[simulator_name]["semantic_replaced_by"]=ref
                     seen.add(ident)
+                elif finalized or record.get("selection_protocol")=="online_original_first_h3_v1":
+                    raise ValueError("duplicate photo in original semantic selection")
         row["views"]={**{k:v for k,v in views.items() if is_original(v)},
                       **{k:v for k,v in views.items() if not is_original(v)}}
         frames[frame["id"]]=row

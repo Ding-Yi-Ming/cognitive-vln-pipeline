@@ -148,15 +148,24 @@ class AdaptiveCoverageAcquisition:
             self.rgb_only.append((candidate["position"].copy(), candidate["rotation"].copy(),
                                   candidate["appearance"].copy()))
 
-    def select_panorama(self, candidates):
+    def select_panorama(self, candidates, *, preferred=(), prepared_features=None):
         """Greedy weighted marginal set coverage over a bounded observation window.
 
         The H3 ScanNet insertion ratio is retained as the initial overlap
         operating point; here its complement is applied to global weighted
         missing coverage instead of last-frame IoU. No fixed quota and no
         forced temporal insertions. Recompute gain after every accepted view.
+        Eligible preferred real photos are considered before simulated views;
+        the latter are evaluated again against the same permanent ledger.
         """
         pending={name:self._features(*values) for name,values in candidates.items()}
+        prepared_features=prepared_features or {}
+        if pending.keys() & prepared_features.keys():
+            raise ValueError("duplicate candidate keys")
+        pending.update(prepared_features)
+        preferred=set(preferred)
+        if not preferred <= pending.keys():
+            raise ValueError("unknown preferred candidate")
         window_voxels=set()
         for candidate in pending.values():
             window_voxels.update(candidate["keys"])
@@ -203,20 +212,28 @@ class AdaptiveCoverageAcquisition:
                         "data":base64.b64encode(zlib.compress(profile.tobytes())).decode("ascii")}
                 self._remember(candidate)
                 window_missing.difference_update(candidate["keys"])
+            if name in preferred:
+                decision["source"]="matterport3d_original_rgbd"
+                if not eligible:
+                    # No rejected photograph is archived. Save only the sampled
+                    # geometry needed to reconstruct the observed ledger on resume.
+                    keys=np.asarray(candidate["keys"],dtype="<i4").reshape(-1,3)
+                    decision["observed_keys_zlib"]=base64.b64encode(
+                        zlib.compress(keys.tobytes())).decode("ascii")
             self.stats[reason]+=1
             decisions[name]=decision
         for name in list(pending):
             values=score(name)
             if values[0]:
-                heappush(heap,(-values[1],name,generation,values))
+                heappush(heap,(0 if name in preferred else 1,-values[1],name,generation,values))
             else:
                 record(name,values)
         while heap:
-            _,name,when,values=heappop(heap)
+            _,_,name,when,values=heappop(heap)
             if when!=generation:
                 values=score(name)
                 if values[0]:
-                    heappush(heap,(-values[1],name,generation,values))
+                    heappush(heap,(0 if name in preferred else 1,-values[1],name,generation,values))
                 else:
                     record(name,values)
                 continue
@@ -232,9 +249,21 @@ class AdaptiveCoverageAcquisition:
         from ..io import relpath
         rows=[(decision,frame["views"][name]) for frame in frames if not frame.get("geometry_reused_from")
               for name,decision in frame.get("semantic_acquisition",{}).items()]
+        for frame in frames:
+            if frame.get("geometry_reused_from"):
+                continue
+            for name,decision in frame.get("original_acquisition",{}).items():
+                rows.append((decision,frame.get("original_views",{}).get(name)))
         for decision,view in sorted(rows,key=lambda row:row[0]["selection_order"]):
             if decision.get("protocol") != PROTOCOL:
                 raise ValueError("different semantic acquisition protocol; start a fresh capture")
+            if view is None:
+                if decision["selected"] or decision.get("source")!="matterport3d_original_rgbd":
+                    raise ValueError("missing selected original acquisition")
+                raw=zlib.decompress(base64.b64decode(decision["observed_keys_zlib"]))
+                self.observed.update(map(tuple,np.frombuffer(raw,dtype="<i4").reshape(-1,3).tolist()))
+                self.stats[decision["reason"]]+=1
+                continue
             depth=depth_loader(relpath(capture,view["depth"]))
             if decision["selected"]:
                 with Image.open(relpath(capture,view["rgb"])) as image:

@@ -15,7 +15,7 @@ import numpy as np
 from ..io import file_digest, relpath
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion
 
-VERSION="incremental_fusion_v3_geometry_repairs"
+VERSION="incremental_fusion_v5_water_black_void"
 NAME="fusion_checkpoint.json.gz"
 
 
@@ -54,7 +54,7 @@ def validate_aliases(frames):
             if (not original or original.get("geometry_reused_from")
                 or any(frame.get(k)!=original.get(k) for k in
                        ("pose","episode_id","views","range_observations"))
-                or frame.get("boundary_marks")):
+                or frame.get("boundary_marks") or frame.get("black_void_regions")):
                 raise ValueError("invalid reused sensor frame")
         if frame["id"] in seen:
             raise ValueError("duplicate sensor frame id")
