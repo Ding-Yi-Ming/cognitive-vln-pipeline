@@ -23,7 +23,14 @@ def vertical_recovery(depth,v,u,valid,camera,max_depth):
     mask=np.zeros(depth.shape,bool)
     mask[v,u]=True
     good=mask & np.isfinite(depth) & (depth>.15) & (depth<max_depth)
+    exterior=(~mask)&np.isfinite(depth)&(depth>.15)&(depth<max_depth)
+    if not exterior.any():
+        return None,{"method":PROTOCOL,"profile":"vertical","reason":"no_exterior_depth_reference"}
+    distance,nearest=distance_transform_edt(~exterior,return_indices=True)
+    # A fitted plane alone is insufficient: a wall behind glass is also
+    # planar. Require positive foreground contrast along some measured edges.
     pairs=[]
+    contrast=[]
     # Both returns must lie INSIDE the object outline, close to opposite
     # sides of the same contiguous silhouette, not on arbitrary neighbors.
     for row in np.flatnonzero(mask.any(axis=1)):
@@ -41,9 +48,17 @@ def vertical_recovery(depth,v,u,valid,camera,max_depth):
         if abs(dl-dr)>max(.12,1.5*apparent+.08):
             continue
         pairs.append((row,a,b))
+        flags=[]
+        for col,z in ((a,dl),(b,dr)):
+            yy,xx=nearest[:,row,col]
+            flags.append(distance[row,col]<=max(3,band*2) and
+                         depth[yy,xx]-z>max(.045,3*z/camera["fx"]))
+        contrast.append(any(flags))
     audit={"method":PROTOCOL,"profile":"vertical","paired_rows":len(pairs)}
     if len(pairs)<6:
         return None,{**audit,"reason":"insufficient_measured_edge_pairs"}
+    if sum(contrast)<max(3,int(np.ceil(.25*len(pairs)))):
+        return None,{**audit,"reason":"no_foreground_edge_contrast"}
     rr,ll,rt=np.asarray(pairs).T
     left=camera_points(ll,rr,depth[rr,ll],camera)
     right=camera_points(rt,rr,depth[rr,rt],camera)
