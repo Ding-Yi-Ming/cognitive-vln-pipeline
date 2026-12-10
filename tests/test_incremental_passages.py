@@ -99,6 +99,21 @@ class IncrementalPassages(unittest.TestCase):
         after,_=self.compare(self.floors(),before)
         self.assertTrue(any(len(r["elevation_path"])>=3 for r in after))
 
+    def test_new_landing_evidence_invalidates_remote_candidate_cache(self):
+        points=cloud(lambda z:.15 if z<0 else 0.)
+        flat=points[points[:,2]>=0]
+        short=points[(points[:,2]<0)&(points[:,2]>=-.3)]
+        f=Fusion(.1,.1,0)
+        f.observe_points(np.vstack([flat,short]),[0,.6,0],self.start,raycast=False)
+        f.visit(self.start)
+        self.fusion=f
+        before,_=self.compare(self.floors())
+        self.assertEqual(before,[])
+        f.observe_points(points[points[:,2]<-.3],[0,.6,0],self.start,raycast=False)
+        after,stats=self.compare(self.floors(),before)
+        self.assertTrue(after)
+        self.assertGreater(stats["searched_origins"],0)
+
     def test_small_step_in_existing_ground_not_new_entrance(self):
         mask=np.ones((30,30),bool)
         f=Floor(0,.072447,.1,[-15,-15],mask,~mask,

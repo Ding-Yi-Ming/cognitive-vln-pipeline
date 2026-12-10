@@ -17,6 +17,7 @@ from .elevation import HEIGHT_QUANTUM_M, GROUND_TOLERANCE_M, GROUND_RETURN_TOLER
 
 STEP_DISTANCE = .25
 MIN_FLIGHT_RISE = .25
+MIN_LANDING_RUN_M = 2 * STEP_DISTANCE
 MIN_STOREY_SEPARATION = 1.5
 DIRECTIONS = tuple(np.array([cos(a*pi/6), 0., sin(a*pi/6)]) for a in range(12))
 PASSAGE = "elevation_passage"
@@ -113,6 +114,49 @@ def connected_local_step(floors, path):
     return False
 
 
+def landing_run_m(evidence):
+    return max(MIN_LANDING_RUN_M, 2 * evidence.radius)
+
+
+def supported_landing(evidence, a, b, forbidden):
+    """Require measured continuation beyond an isolated step.
+
+    This is a remote exploration admission test, not motion permission.
+    Sample the same-height support strip for two native step lengths (or
+    one body diameter), including both sides and the final body footprint.
+    Missing returns do not prove a wall and cannot certify a landing.
+    """
+    a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+    direction = b-a
+    direction[1] = 0.
+    length = np.linalg.norm(direction)
+    if length < 1e-8:
+        return False
+    direction /= length
+    lateral = np.array([-direction[2], 0., direction[0]])
+    run = landing_run_m(evidence)
+    spacing = evidence.cell * .5
+
+    def supported(point):
+        q = np.array(point, dtype=float)
+        levels = evidence.supports(q, b[1])
+        for y in levels:
+            if abs(y-b[1]) <= GROUND_TOLERANCE_M+1e-8:
+                q[1] = y
+                if not forbidden(q):
+                    return True
+        return False
+
+    for s in np.linspace(0., run, max(2, ceil(run/spacing)+1)):
+        center = b+s*direction
+        for offset in (-evidence.radius, 0., evidence.radius):
+            if not supported(center+offset*lateral):
+                return False
+    end = b+run*direction
+    return all(supported(end+evidence.radius*(cos(angle)*direction+sin(angle)*lateral))
+               for angle in np.linspace(0.,2*pi,8,endpoint=False))
+
+
 def passage_resolved(fusion, treads, row, forbidden):
     path = row["elevation_path"]
     if connected_local_step(treads.floors,path) or treads.covers(path,forbidden):
@@ -162,8 +206,9 @@ class ElevationPassageIndex:
     Fixed world-coordinate tiles index candidate *origins*. Each cached
     tile result depends on the observed height columns, connected/nav and
     walked centres, and safety vetoes in an inflated neighborhood. The
-    dependency radius covers two native steps, swept footprint, lateral
-    ConnectedTreads search and the support query's adjacent columns.
+    dependency radius covers two native steps or the isolated-step landing
+    continuation, swept footprint, lateral ConnectedTreads search and the
+    support query's adjacent columns.
     A changed tile invalidates all intersecting candidate neighborhoods;
     unchanged and empty results are retained. Global dedup and previous
     unresolved observations are still evaluated after the local update.
@@ -171,7 +216,7 @@ class ElevationPassageIndex:
     """
     def __init__(self, fusion):
         self.tile_cells=max(1,ceil(1./fusion.cell))
-        reach=2*STEP_DISTANCE+.85+fusion.elevation.radius+2*fusion.cell
+        reach=max(2*STEP_DISTANCE,STEP_DISTANCE+landing_run_m(fusion.elevation))+.85+fusion.elevation.radius+2*fusion.cell
         self.halo=ceil(reach/(self.tile_cells*fusion.cell))
         self.snapshot={}
         self.changes=PassageChanges(self.tile_cells)
@@ -246,9 +291,11 @@ class ElevationPassageIndex:
 def elevation_passages(fusion, floors, previous=(), *, incremental=True):
     """Discover remote supported flights and retain unresolved prior observations.
 
-    A single supported unconnected tread is an inspection target; a two-step
-    monotone rise/fall is stronger evidence for a possible additional level. The programme routes only to the known approach; each native step
-    must independently pass the existing live guard.
+    Require two supported monotone transitions for a flight hypothesis.
+    A single transition is a local-step inspection only if the measured
+    destination has a continuous, unobstructed landing. The programme routes
+    only to the known approach; each native step still passes the live guard.
+    Unadmitted remote hypotheses do not modify occupancy or the native guard.
     """
     if fusion is None:
         return []
@@ -329,7 +376,8 @@ def elevation_passages(fusion, floors, previous=(), *, incremental=True):
                         # remain on the already mapped free floor and no second
                         # monotone tread is supported, avoid sweeping the robot
                         # 3-D body at all. Retain every case with a possible
-                        # second tread, higher rise, or unconnected destination.
+                        # second tread, higher rise, or unconnected destination
+                        # for the full support and landing checks below.
                         if tuple(k2) not in second_cells:
                             candidates=[y for y in endpoint_support_cache.get(tuple(k),())
                                         if sign*(y-a[1])>=.074-1e-8]
@@ -349,8 +397,13 @@ def elevation_passages(fusion, floors, previous=(), *, incremental=True):
                                 path.append(second[-1].tolist())
                         if connected_local_step(floors,path) or get_treads().covers(path,veto):
                             continue
-                        # An isolated tread is an unresolved route inspection,
-                        # but is not evidence for a separate architectural floor.
+                        # One raised surface is not a staircase. Only retain
+                        # an isolated local step if a measured landing extends
+                        # beyond it. Do not change the local motion guard or
+                        # planar frontier evidence when a remote candidate
+                        # lacks sufficient support.
+                        if len(path)==2 and not supported_landing(evidence,a,mid,veto):
+                            continue
                         local_rows.append(_row(fusion,f,path))
         tracker.candidates[tile_key]=local_rows
     rows=[row for group in tracker.candidates.values() for row in group]

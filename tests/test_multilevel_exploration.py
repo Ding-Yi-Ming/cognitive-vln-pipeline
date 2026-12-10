@@ -12,7 +12,7 @@ from cognitive_vln.v2.frontier import (FrontierHistory, automatic_global_choice,
                                        known_routes, navigation_targets)
 from cognitive_vln.v2.geometry import Floor, Fusion
 from cognitive_vln.v2.manual import Recorder
-from cognitive_vln.v2.multilevel import PASSAGE, elevation_passages
+from cognitive_vln.v2.multilevel import PASSAGE, elevation_passages, supported_landing
 from test_stair_navigation import StairSim
 
 
@@ -101,6 +101,35 @@ class MultiLevel(unittest.TestCase):
             self.assertEqual(a["multilevel"]["level_detection_status"],"no_additional_level_confirmed")
         _,a,_=self.audit(self.ground(cloud(lambda z:.15 if z<0 else 0)))
         self.assertEqual(a["multilevel"]["level_detection_status"],"no_additional_level_confirmed")
+
+    def test_isolated_furniture_patch_not_a_remote_elevation_candidate(self):
+        points=cloud(lambda z:0.)
+        raised=(np.abs(points[:,0])<=.25)&(points[:,2]<0)&(points[:,2]>=-.4)
+        points[raised,1]=.15
+        f=self.ground(points)
+        _,a,_=self.audit(f)
+        self.assertEqual(a["multilevel"]["remaining_elevation_passages"],0)
+
+    def test_single_step_into_measured_landing_is_retained(self):
+        for rise in (.15,-.15):
+            f=self.ground(cloud(lambda z:rise if z<0 else 0.))
+            _,a,_=self.audit(f)
+            rows=[r for r in a["actionable_frontiers"] if r["classification"]==PASSAGE]
+            self.assertTrue(rows,rise)
+            self.assertTrue(all(r["elevation_evidence_kind"]=="isolated_local_step" for r in rows))
+            self.assertEqual(a["multilevel"]["level_detection_status"],"no_additional_level_confirmed")
+
+    def test_landing_requires_forward_extent_full_width_and_clearance(self):
+        f=self.ground(cloud(lambda z:.15 if z<0 else 0.))
+        a=[.05,0,.15]; b=[.05,.15,-.10]
+        self.assertTrue(supported_landing(f.elevation,a,b,lambda _:False))
+        self.assertFalse(supported_landing(f.elevation,a,b,lambda p:p[2]<-.4))
+        short=self.ground(cloud(lambda z:.15 if -.4<z<0 else 0.))
+        self.assertFalse(supported_landing(short.elevation,a,b,lambda _:False))
+        narrow=cloud(lambda z:.15 if z<0 else 0.)
+        narrow=narrow[(narrow[:,2]>=0)|(np.abs(narrow[:,0]-.05)<.05)]
+        f=self.ground(narrow)
+        self.assertFalse(supported_landing(f.elevation,a,b,lambda _:False))
 
     def test_actual_ascent_connects_two_floor_like_levels_and_clears_flight(self):
         cfg=read_json("configs/main.json")
