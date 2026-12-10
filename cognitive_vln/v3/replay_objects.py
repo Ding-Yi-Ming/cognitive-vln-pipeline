@@ -228,6 +228,7 @@ def main(argv=None):
     parser.add_argument("--label-model", choices=MODELS)
     parser.add_argument("--freeze-only", action="store_true", help="Export measured instances and visual sheets without final labeling (no Qwen discovery)")
     parser.add_argument("--frozen-instances", help="Reuse exact class-agnostic 3D instances and visual sheets; no SAM rerun")
+    parser.add_argument("--external-instance-review", help="Complete external visual verdict JSON for the exact frozen input; no local instance labeler")
     parser.add_argument("--detector-weights", help="SAM 3.1 checkpoint path (sam3.1_multiplex.pt)")
     parser.add_argument("--detector-python", help="Separate SAM 3.1 Python interpreter")
     parser.add_argument("--sam31-all-views", action="store_true",
@@ -240,6 +241,8 @@ def main(argv=None):
                                 help="Detector-only ablation; SAM normally enables targeted review")
     parser.set_defaults(targeted_review=True)
     args = parser.parse_args(argv)
+    if args.external_instance_review and (not args.frozen_instances or args.freeze_only or args.label_model):
+        parser.error("--external-instance-review requires --frozen-instances, without --freeze-only or --label-model")
     baseline, capture, output = Path(args.map).resolve(), Path(args.capture).resolve(), Path(args.output).resolve()
     if output == capture or capture in output.parents or output == baseline.parent or (output.exists() and any(output.iterdir())):
         raise FileExistsError("object replay requires a fresh output directory outside the capture")
@@ -334,7 +337,7 @@ def main(argv=None):
         with locked(output), ExitStack() as stack:
             label_summary=None
             gpt_labels=config.get("instance_labeling",{}).get("landmark_reviewer")=="gpt"
-            resident=stack.enter_context(ResidentLabelWorker(output/"qwen-residency.jsonl")) if fixed_landmarks and not gpt_labels and not args.freeze_only else None
+            resident=stack.enter_context(ResidentLabelWorker(output/"qwen-residency.jsonl")) if fixed_landmarks and not gpt_labels and not args.freeze_only and not args.external_instance_review else None
             if args.frozen_instances:
                 frozen_path=Path(args.frozen_instances).resolve()
                 meta_frozen=saved["metadata"]
@@ -522,7 +525,11 @@ def main(argv=None):
             if args.freeze_only:
                 print(f"Frozen instance evidence: {frozen_path}",flush=True)
                 return
-            if independent:
+            if args.external_instance_review:
+                from .external_instance_review import apply_external_review
+                label_summary=apply_external_review(world,frozen_path,args.external_instance_review,
+                                                    output/"instance_labels",identity=identity)
+            elif independent:
                 label_summary=label_world(world,frozen_path,output/"instance_labels",config,identity=identity,
                     **({"worker_factory":resident.acquire} if resident else {}))
             if resident:
