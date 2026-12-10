@@ -1,11 +1,10 @@
 """Collect RGB-D with the GPT mapping Teacher during fixed random tasks."""
 import argparse
 from collections import Counter, deque
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from time import perf_counter
 from hashlib import blake2b
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from .geometry import LAYER_HEIGHT_M
 from .elevation import walked_transition
 from .multilevel import PASSAGE, elevation_forbidden, same_passage, connected_local_step
@@ -13,12 +12,10 @@ from .loop_guard import MappingLoopGuard, blocked_choice, return_indices
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion, capture_clouds, replay_clouds
 from .frontier import (FrontierHistory, frontier_routes, automatic_global_choice, known_routes,
                        navigation_targets, route_points, next_route_angle, elevation_frontier)
-from .hazards import apply_marks, detector_marks, replay_detector_marks
+from .hazards import apply_marks, replay_detector_marks
 from .black_void import footprint as black_void_footprint, replay_black_void
 from . import geometry_repair
-from .object_vocabulary import HAZARD_CLASSES
 from .capture_profile import capture_sensors, image_tile
-from ..sam31_detector import open_detector
 from .teacher_mapping import MAPPING_PROMPT, MappingTeacher, validate_action
 from ..pipeline.teacher import TeacherError
 from .coverage import TaskMapMonitor, validate_task_traces, assess, pose_floor, geometry_completion_reasons, candidate_floor
@@ -89,8 +86,6 @@ class Recorder:
         self.survey_distance=0.
         self.survey_turns=0
         self.fusion=make_fusion(cfg)
-        self.detector=None
-        self.detector_views=set()
         self.elevation_options={}
         self.fused_layers=[]
         self._capture_by_pose={}
@@ -354,37 +349,6 @@ class Recorder:
             if black:
                 frame["black_void_regions"]=black
                 replay_black_void(self.fusion,frame,load_depth,self.root)
-        if self.detector is not None:
-            marks=[]
-            for name,item in views.items():
-                camera=item["camera"]
-                sig=tuple(round(float(v)/.75) for v in pose)+(int(round(self.camera_yaw(camera)/30))%12,)
-                if sig in self.detector_views: continue
-                try:
-                    # A safety detector may require an image file even when
-                    # semantics rejected this view. Do not persist a rejected
-                    # RGB unless it actually backs a boundary mark.
-                    with TemporaryDirectory(prefix="boundary-",dir=folder) as tmp:
-                        if "rgb" in item:
-                            path=self.root/item["rgb"]
-                        else:
-                            path=Path(tmp)/"live.jpg"
-                            Image.fromarray(live[name]["rgb"]).save(path,quality=91)
-                        request={"image":str(path),"classes":list(HAZARD_CLASSES)}
-                        with self.timed("boundary_detector"):
-                            result=self.detector.call(request)
-                    self.detector_views.add(sig)
-                    frame.setdefault("boundary_detector_signatures",[]).append(list(sig))
-                    new_marks=detector_marks(result,name)
-                    if new_marks and self.sparse_rgb:
-                        self._archive_rgb(item,folder,name,live[name]["rgb"],"boundary_evidence")
-                    marks.extend(new_marks)
-                except (OSError,RuntimeError,ValueError,TimeoutError) as error:
-                    frame["boundary_detector_error"]=str(error)
-                    self.detector=None
-                    break
-            frame["boundary_marks"]=sorted(marks,key=lambda m:m["category"] not in {"water","swimming_pool"})[:8]
-            replay_detector_marks(self.fusion,frame,load_depth,self.root)
         self.sync_grid()
         self._capture_by_pose[signature]=ident
         if self.sparse_rgb and self._flush_due(event):
@@ -1070,7 +1034,6 @@ def restore(rec, scene_identity=None):
             replay_clouds(rec.fusion,frame,rec.root)
             replay_black_void(rec.fusion,frame,load_depth,rec.root)
             replay_detector_marks(rec.fusion,frame,load_depth,rec.root)
-        rec.detector_views.update(tuple(sig) for sig in frame.get("boundary_detector_signatures",[]))
     indexed={frame["id"]:frame for frame in rec.frames}
     for t in rec.traces:
         for decision in t["decisions"]:
@@ -1156,13 +1119,9 @@ def collect(args, cfg):
         assets=scene(cfg); asset_identity=assets.identity()
         if args.resume and read_json(root/"capture.json")["scene_identity"]!=asset_identity:
             raise ValueError("cannot resume with different scene assets")
-        with Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=sensors) as sim, ExitStack() as stack:
+        with Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=sensors) as sim:
             rec=Recorder(root,sim,cfg)
             rec.original_photos=OriginalPhotos(mapping,assets.path,root)
-            if mapping.get("boundary_detector",True) and not getattr(args,"no_detector",False):
-                # Online hazard marks require the text-prompted glass and water labels.
-                rec.detector=stack.enter_context(open_detector(mapping,root/"boundary_detector.log",automatic=False))
-                write_json(root/"boundary_detector.json",rec.detector.meta)
             coverage=[]; serial=0; seen=[]
             if args.resume:
                 restore(rec, asset_identity)
@@ -1735,7 +1694,7 @@ def main(argv=None):
     parser.add_argument("--resume",action="store_true",help="continue the next pre-sampled random task within the existing task budget")
     parser.add_argument("--continue-global",action="store_true",
                         help="resume incomplete global exploration from its last recorded pose")
-    parser.add_argument("--no-detector",action="store_true",help="disable local boundary detection")
+    parser.add_argument("--no-detector",action="store_true",help="legacy compatibility; capture no longer runs SAM")
     parser.add_argument("--revisit",help="whole-map review_status.json with known node revisits")
     args = parser.parse_args(argv)
     if args.max_decisions is not None and args.max_decisions<=0:

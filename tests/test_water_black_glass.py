@@ -61,3 +61,35 @@ def test_water_review_withdraws_only_shown_votes():
     replay(f,record)
     assert list(f.hazards.active_votes(row["id"],"water")[cell])==["f00001:front"]
     assert f.hazards.blocks_cell(row["id"],cell)
+
+
+def test_black_and_zero_depth_must_form_a_large_joint_component():
+    rgb=np.zeros((100,100,3),np.uint8)
+    depth=np.full((100,100),1.25,np.float32)
+    depth[::4,::4]=0
+    assert not scan_hole_mask(rgb,depth.shape,depth==0).any()
+    assert footprint(rgb,depth,CAM,FOOT,.1,10)==[]
+    for invalid in (np.nan,10.,.05):
+        depth[:]=1.25
+        depth[20:80,20:80]=invalid
+        assert footprint(rgb,depth,CAM,FOOT,.1,10)==[]
+    depth[20:80,20:80]=0
+    assert footprint(rgb,depth,CAM,FOOT,.1,10)
+
+
+def test_checkpoint_preserves_source_bound_water_votes():
+    from cognitive_vln.v2.fusion_checkpoint import payload, restore_payload
+    cfg={"mapping":{"cell_m":.1,"safety_margin_m":0.,"max_depth_m":10.},
+         "sensors":{"radius_m":.1,"agent_height_m":1.5}}
+    f=Fusion(.1,.1,0.,10.,1.5)
+    cell=(2,3)
+    layer=f.floor(0)["id"]
+    ref="f00000:front"
+    f.hazards.votes[layer]["water"][cell][ref]=(0.,1.25,0.)
+    f.hazards.strong_water_votes.add((layer,"water",cell,ref))
+    f.hazards.confirm_water_review(layer,"water",cell,[ref])
+    restored=restore_payload(cfg,payload(f))
+    assert restored.hazards.strong_water_votes==f.hazards.strong_water_votes
+    assert restored.hazards.reviewed_water_confirmations==f.hazards.reviewed_water_confirmations
+    assert restored.hazards.water_confirmed(layer,"water",cell,
+        restored.hazards.active_votes(layer,"water")[cell])

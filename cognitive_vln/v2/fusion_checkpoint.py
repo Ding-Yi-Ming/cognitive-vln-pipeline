@@ -15,7 +15,7 @@ import numpy as np
 from ..io import file_digest, relpath
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion
 
-VERSION="incremental_fusion_v5_water_black_void"
+VERSION="incremental_fusion_v6_joint_black_zero_water_votes"
 NAME="fusion_checkpoint.json.gz"
 
 
@@ -89,6 +89,8 @@ def payload(fusion):
                                                 if k not in {"cell","max_depth"}}})
     return encode({"floors":floors,"columns":{k:set(v) for k,v in fusion.elevation.columns.items()},
                    "votes":fusion.hazards.votes,"confirmed":fusion.hazards._confirmed,
+                   "strong_water_votes":fusion.hazards.strong_water_votes,
+                   "reviewed_water_confirmations":fusion.hazards.reviewed_water_confirmations,
                    "observations":fusion.hazards.observations,
                    "rejected":fusion.hazards.rejected,"hit_repairs":fusion.hit_repairs,
                    "repair_history":fusion.repair_history})
@@ -117,6 +119,8 @@ def restore_payload(cfg,data):
             fusion.hazards.votes[layer][category].update(cells)
     for layer,categories in state["confirmed"].items():
         fusion.hazards._confirmed[layer].update(categories)
+    fusion.hazards.strong_water_votes=state["strong_water_votes"]
+    fusion.hazards.reviewed_water_confirmations=state["reviewed_water_confirmations"]
     fusion.hazards.observations=state["observations"]
     fusion.hazards.rejected=state["rejected"]
     fusion.hit_repairs=defaultdict(dict,state["hit_repairs"])

@@ -10,14 +10,22 @@ from PIL import Image
 from scipy.ndimage import label, binary_erosion
 
 from ..habitat import camera_points
-from .support_boundary import MissingGroundEvidence, MAX_GROUND_PROBE_M
+from .support_boundary import MAX_GROUND_PROBE_M
 
 
-def scan_hole_mask(rgb, shape):
-    """Large almost-black components on the depth raster (not dark colors)."""
+def scan_hole_mask(rgb, shape, no_return=None):
+    """Large connected near-black components, optionally with exact no-hit depth.
+
+    Joint RGB/depth membership precedes connected component sizing, so a
+    dark measured floor with scattered depth dropouts is not a scan hole.
+    """
     h,w=shape
     im=np.asarray(Image.fromarray(np.asarray(rgb)[...,:3]).resize((w,h),Image.Resampling.BILINEAR))
     dark=np.max(im,axis=-1)<=8
+    if no_return is not None:
+        if np.shape(no_return)!=shape:
+            raise ValueError("scan hole depth must match the depth raster")
+        dark &= np.asarray(no_return,dtype=bool)
     if dark.sum()<max(16,int(.02*dark.size)):
         return np.zeros(shape,dtype=bool)
     labels,n=label(dark,np.ones((3,3),bool))
@@ -36,11 +44,15 @@ def footprint(rgb, depth, camera, foot, cell, max_depth):
     It is never represented as an actual measured point.
     """
     depth=np.asarray(depth).squeeze()
-    mask=scan_hole_mask(rgb,depth.shape)
+    # Habitat encodes no-hit depth as exactly zero. Max-range clipping,
+    # NaN and RGB darkness alone are not positive ground-loss evidence.
+    no_return=np.isfinite(depth)&(depth==0)
+    if not no_return.any():
+        return []
+    mask=scan_hole_mask(rgb,depth.shape,no_return)
     if not mask.any():
         return []
-    missing=mask & (~np.isfinite(depth) | (depth<=.10) | (depth>=max_depth))
-    core=binary_erosion(missing,structure=np.ones((3,3),bool))
+    core=binary_erosion(mask,structure=np.ones((3,3),bool))
     if not core.any():
         return []
     # No-return geometry already has the V8 region representation. Reuse it

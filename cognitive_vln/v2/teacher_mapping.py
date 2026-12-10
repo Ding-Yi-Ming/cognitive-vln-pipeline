@@ -117,13 +117,15 @@ BOUNDARIES: the program fuses RGB-D, 360-degree range returns, floor support,
 robot clearance and motion feedback into a single traversability map. Green =
 traversable, dark = blocked, gray = unknown. Do not classify ordinary walls,
 furniture or steps, or redraw the map. Never enter unknown or blocked cells.
-Actively inspect each current view for obvious pools/water/drops or floor-reaching glass.
-A real swimming pool remains dangerous even if no height difference is measured,
-its water surface is flat, or its interior is a missing/black scan. A carpet,
-dry reflective floor, a mirror or a glass tabletop is not water. Flag a visually
-obvious hazard even if SAM did not propose one; only the observed polygon may be
-marked. Do not revisit a confirmed or unresolved static water footprint merely
-to accumulate votes. Treat large unrecognizable near-black scan holes as blocked wherever the controller has a visible local footprint. Do not assign a water label or request repeated inspection simply because a black patch has no class. Reliable measured floor or supported treads are not black scan holes; unseen extent stays unknown. Optional hazards are normalized polygons
+Capture does not run a live SAM safety detector. Geometry already handles
+large black zero-depth patches and measured support losses; do not routinely
+classify those patches or search for water labels. As a visual safety fallback,
+mark unmistakable water surfaces or floor-reaching glass in the actual current
+or surveyed simulator RGB only, including level water that can have depth
+returns. Do not mark a carpet, dry reflective floor, mirror or glass tabletop
+as water. Never use supplementary historical photos as geometry evidence.
+Only the observed polygon may be marked. Do not revisit a confirmed or
+unresolved static water footprint merely to accumulate votes. Treat large unrecognizable near-black scan holes as blocked wherever the controller has a visible local footprint. Do not assign a water label or request repeated inspection simply because a black patch has no class. Reliable measured floor or supported treads are not black scan holes; unseen extent stays unknown. Optional hazards are normalized polygons
 tightly covering the visible unsafe surface: [{"category":"swimming_pool",
 "view":"front","polygon":[[0.23,0.45],[0.72,0.45],[0.78,0.90],[0.18,0.90]]}].
 Do not copy the example coordinates. Allowed categories: swimming_pool, water,
