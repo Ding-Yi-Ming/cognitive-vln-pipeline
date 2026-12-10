@@ -565,7 +565,38 @@ def validate_action(choice, request):
     return choice
 
 
+def is_mapping_supplement(context):
+    if context.get("phase") == "POST_TASK":
+        return True
+    return context.get("phase") == "TASK" and any(
+        context.get(key) for key in ("mapping_supplement", "route_survey",
+                                     "mapping_loop_recovery", "geometry_repair_only_on_final_recovery"))
+
+
+def mapping_decision(teacher, request, images, *, supplement_enabled):
+    response = teacher.json_request(MAPPING_PROMPT, request, images)
+    if (supplement_enabled and request.get("phase") == "TASK" and not is_mapping_supplement(request)
+            and isinstance(response, dict) and (response.get("geometry_repair") or response.get("survey"))):
+        # A task decision can identify the need to map a gap. Let the supplement
+        # model review the evidence before a mapping action is executed.
+        prompt = MAPPING_PROMPT + (
+            "\nThis is a supplementary review during an active instruction. Decide whether "
+            "the evidence supports a necessary survey or geometry repair. Otherwise choose "
+            "the best permitted action for the instruction."
+        )
+        return teacher.json_request(prompt, {**request, "mapping_supplement": True}, images)
+    return response
+
+
 class MappingTeacher(Teacher):
+    def request_settings(self, context):
+        settings = self.cfg.get("mapping_supplement") if is_mapping_supplement(context) else None
+        if settings and settings.get("model"):
+            return {"model": settings["model"], "reasoning_effort": settings.get("reasoning_effort", "medium")}
+        if self.inbox:
+            return {"model": self.configured_model, "reasoning_effort": self.cfg.get("codex_reasoning_effort", "medium")}
+        return {"model": self.model}
+
     def interactive_response(self, call, request_hash, system, context, images):
         directory = Path(self.inbox).resolve() / request_hash
         directory.mkdir(parents=True, exist_ok=True)
@@ -573,6 +604,7 @@ class MappingTeacher(Teacher):
             "call": call, "stage": str(self.root), "system": system, "context": context,
             "images": [str(Path(path).resolve()) for path in images],
             "usage_path": str(directory / "usage.json"),
+            "codex_reviewer": self.request_settings(context),
         })
         print(f"Waiting for Codex response in {directory}", flush=True)
         response = directory / "response.json"
@@ -618,10 +650,10 @@ class MappingTeacher(Teacher):
             sleep(min(.25,deadline-now))
 
     def request_hash(self, system, context, images):
-        # Keep exploration's historical key intact. Offline review keys include
-        # endpoint and output limit so different model/settings cannot share.
+        # Keep unchanged API settings compatible with existing cache entries.
+        # Codex answers and supplemental requests include their effective model and effort.
         return digest({"protocol":"mapping_teacher_v2","system":system,"context":context,
-                       "model":self.model,"images":[file_digest(p) for p in images],
+                       **self.request_settings(context),"images":[file_digest(p) for p in images],
                        **({"image_detail":self.cfg["image_detail"]} if self.cfg.get("image_detail") else {}),
                        **({"review_cache_protocol":"validated_v2","endpoint":self.base,
                            "output_limit":self.cfg["max_output_tokens"]}
@@ -649,6 +681,8 @@ class MappingTeacher(Teacher):
     def json_request(self, system, context, images):
         started=perf_counter()
         phase=context.get("phase") or self.root.name
+        settings=self.request_settings(context)
+        model=settings["model"]
         request_hash=self.request_hash(system,context,images)
         cache=self.cache/f"{request_hash}.json"
         candidates=[("local",cache)]
@@ -661,7 +695,7 @@ class MappingTeacher(Teacher):
                 except (OSError,ValueError):
                     continue
                 self.cache_hits+=1
-                hit={"event":"cache_hit","scope":scope,"request":request_hash,"model":self.model,
+                hit={"event":"cache_hit","scope":scope,"request":request_hash,"model":model,
                      "phase":phase,"seconds":perf_counter()-started,"images":len(images),
                      "timestamp_utc":utc_now(),"mode":"local_cache","usage":None}
                 append_jsonl(self.ledger,hit)
@@ -677,17 +711,17 @@ class MappingTeacher(Teacher):
                 content.append({"type":"image_url","image_url":{"url":"data:image/jpeg;base64,"+
                                 base64.b64encode(path.read_bytes()).decode(),
                                 **({"detail":self.cfg["image_detail"]} if self.cfg.get("image_detail") else {})}})
-            body={"model":self.model,"max_completion_tokens":self.cfg["max_output_tokens"],
+            body={**settings,"max_completion_tokens":self.cfg["max_output_tokens"],
                   "response_format":{"type":"json_object"},"messages":[{"role":"system","content":system},
                     {"role":"user","content":content}]}
             req=urllib.request.Request(self.base.rstrip("/")+"/chat/completions",data=json.dumps(body).encode(),
                   headers={"Content-Type":"application/json","Authorization":f"Bearer {self.key}"})
         retries=0 if self.inbox else self.cfg.get("retries",0)
         for attempt in range(retries+1):
-            call=self.reserve(request_hash)
+            call=self.reserve(request_hash,model)
             start=perf_counter()
             summary={"event":"response","id":call,"request":request_hash,"status":"failed",
-                     "phase":phase,"model":self.model,"mode":"interactive" if self.inbox else "api",
+                     "phase":phase,**settings,"mode":"interactive" if self.inbox else "api",
                      "images":len(images),"timestamp_utc":utc_now(),"usage":None}
             try:
                 if self.inbox:
@@ -705,7 +739,7 @@ class MappingTeacher(Teacher):
                 else:
                     with urllib.request.urlopen(req,timeout=self.cfg["timeout_s"]) as response:
                         raw=json.load(response)
-                    summary.update(usage=raw.get("usage"),model=raw.get("model",self.model),
+                    summary.update(usage=raw.get("usage"),model=raw.get("model",model),
                                    usage_source="provider")
                     result=json.loads(raw["choices"][0]["message"]["content"])
                 if not isinstance(result,dict):

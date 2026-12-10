@@ -16,7 +16,7 @@ from .hazards import apply_marks, replay_detector_marks
 from .black_void import footprint as black_void_footprint, replay_black_void
 from . import geometry_repair
 from .capture_profile import capture_sensors, image_tile
-from .teacher_mapping import MAPPING_PROMPT, MappingTeacher, validate_action
+from .teacher_mapping import MAPPING_PROMPT, MappingTeacher, mapping_decision, validate_action
 from ..pipeline.teacher import TeacherError
 from .coverage import TaskMapMonitor, validate_task_traces, assess, pose_floor, geometry_completion_reasons, candidate_floor
 from .task_selection import next_random_task
@@ -1109,6 +1109,8 @@ def collect(args, cfg):
             revisit=read_json(args.revisit)["revisit_requests"]
         sensors=capture_sensors(cfg)
         teacher_cfg={**cfg["teacher"]}
+        teacher_cfg["codex_reasoning_effort"]=cfg.get("codex_reviewer",{}).get("reasoning_effort","medium")
+        supplement_enabled=bool((teacher_cfg.get("mapping_supplement") or {}).get("model"))
         if args.teacher_max_calls is not None:
             if args.teacher_max_calls<=0:
                 raise ValueError("teacher budget must be positive")
@@ -1502,7 +1504,7 @@ def collect(args, cfg):
                                 loop_review_called=review
                                 try:
                                     with rec.timed("gpt"):
-                                        raw=teacher.json_request(MAPPING_PROMPT,request,images)
+                                        raw=mapping_decision(teacher,request,images,supplement_enabled=supplement_enabled)
                                 except TeacherError:
                                     if not review: raise
                                     raw=blocked_choice(request,"GPT loop recovery unavailable; stop without claiming completion.")
@@ -1528,7 +1530,7 @@ def collect(args, cfg):
                                     correction={**request,"validation_feedback":str(exc),"previous_invalid_response":raw}
                                     if count_global: global_gpt_requests+=1
                                     with rec.timed("gpt"):
-                                        corrected=teacher.json_request(MAPPING_PROMPT,correction,images)
+                                        corrected=mapping_decision(teacher,correction,images,supplement_enabled=supplement_enabled)
                                     try:
                                         choice=validate_action(corrected,request)
                                     except ValueError as exc:

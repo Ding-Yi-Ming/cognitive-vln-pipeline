@@ -693,6 +693,9 @@ class LandmarkMappingTests(unittest.TestCase):
             for stage in ("teacher", "review"):
                 self.assertEqual(profile[stage]["default_model"], cfg["landmark_gpt_model"])
             self.assertEqual(profile["codex_reviewer"], {"reasoning_effort": "medium"})
+            self.assertEqual(profile["teacher"]["mapping_supplement"], {
+                "model": "gpt-6.2-sol", "reasoning_effort": "medium",
+            })
             self.assertEqual(cfg["batch_size"], 12)
             self.assertEqual(cfg["landmark_local_batch_size"], 4)
             self.assertEqual(cfg["landmark_audit_max_new_tokens"], 4096)

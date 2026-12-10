@@ -176,6 +176,10 @@
   "teacher": {
     "model": null,
     "default_model": "gpt-6.1-terra",
+    "mapping_supplement": {
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "medium"
+    },
     "max_calls_total": 550,
     "max_output_tokens": 1400,
     "timeout_s": 45,

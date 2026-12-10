@@ -18,6 +18,7 @@ class Teacher:
         self.model = cfg.get("model") or os.getenv("MAP_LLM_MODEL") or os.getenv("OPENAI_MODEL")
         if mode == "gpt" and not self.model:
             self.model = cfg.get("default_model") or DEFAULT_GPT_MODEL
+        self.configured_model = self.model
         self.inbox = os.getenv("MAP_LLM_INTERACTIVE_DIR") if mode == "gpt" else None
         if self.inbox:
             self.model = "codex-interactive"
@@ -34,7 +35,7 @@ class Teacher:
             raise TeacherError("replay requires an existing cache directory (--replay-cache)")
 
 
-    def reserve(self, request_hash):
+    def reserve(self, request_hash, model=None):
         with self.ledger.with_suffix(".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             attempts = sum(json.loads(line)["event"] == "attempt" for line in self.ledger.open()) if self.ledger.exists() else 0
@@ -42,6 +43,6 @@ class Teacher:
                 raise TeacherError("GPT request budget exhausted")
             ident = attempts + 1
             append_jsonl(self.ledger, {"event": "attempt", "request": request_hash, "id": ident,
-                                       "model": self.model, "output_token_limit": self.cfg["max_output_tokens"]})
+                                       "model": model or self.model, "output_token_limit": self.cfg["max_output_tokens"]})
             self.calls += 1
             return ident

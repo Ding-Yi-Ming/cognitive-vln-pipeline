@@ -14,7 +14,7 @@ from cognitive_vln.pipeline.teacher import TeacherError
 from cognitive_vln.v2 import manual
 from cognitive_vln.v2.build import replay_completion
 from cognitive_vln.v2.fusion_checkpoint import VERSION as FUSION_VERSION
-from cognitive_vln.v2.teacher_mapping import MappingTeacher
+from cognitive_vln.v2.teacher_mapping import MappingTeacher, mapping_decision
 from cognitive_vln.worker import ModelWorker
 from test_waypoint_navigation import Sim, points
 
@@ -69,6 +69,63 @@ def test_interactive_wait_recovers_from_incomplete_response(tmp_path, monkeypatc
     with patch("cognitive_vln.v2.teacher_mapping.sleep",side_effect=replace):
         assert teacher.interactive_response(1,"evidence","test",{},[]) == {"end":True}
     assert json.loads((tmp_path/"teacher_status.json").read_text())["state"] == "response_received"
+
+
+def test_mapping_supplement_uses_sol_for_local_global_and_in_task_support(tmp_path, monkeypatch):
+    monkeypatch.delenv("MAP_LLM_INTERACTIVE_DIR", raising=False)
+    monkeypatch.setenv("MAP_LLM_API_KEY", "offline-test")
+    cfg = read_json("configs/main.json")["teacher"]
+    cfg["model"] = "gpt-6.1-terra"
+    teacher = MappingTeacher("gpt", cfg, tmp_path)
+    bodies = []
+
+    def respond(request, **kwargs):
+        body = json.loads(request.data)
+        bodies.append(body)
+        context = json.loads(body["messages"][1]["content"][0]["text"])
+        choice = {"survey": True} if context.get("seq") == 2 and body["model"] == "gpt-6.1-terra" else {"end": True}
+        return io.BytesIO(json.dumps({"choices": [{"message": {"content": json.dumps(choice)}}]}).encode())
+
+    contexts = [
+        {"phase": "TASK", "seq": 1, "survey_available": True},
+        {"phase": "TASK", "seq": 2, "survey_available": True},
+        {"phase": "TASK", "seq": 3, "route_survey": {"frames": {"left": "f00001"}}},
+        {"phase": "TASK", "seq": 4, "mapping_loop_recovery": {"recovery_active": True}},
+        {"phase": "POST_TASK", "exploration_scope": "local_region"},
+        {"phase": "POST_TASK", "exploration_scope": "global_completion"},
+    ]
+    with patch("cognitive_vln.v2.teacher_mapping.urllib.request.urlopen", side_effect=respond):
+        for context in contexts:
+            assert mapping_decision(teacher, context, [], supplement_enabled=True) == {"end": True}
+        assert teacher.json_request("map review", {"phase": "review"}, []) == {"end": True}
+    assert [(body["model"], body.get("reasoning_effort")) for body in bodies] == (
+        [("gpt-6.1-terra", None)] * 2 + [("gpt-6.2-sol", "medium")] * 5 + [("gpt-6.1-terra", None)]
+    )
+    rows = [json.loads(line) for line in teacher.ledger.read_text().splitlines()]
+    assert [row["model"] for row in rows if row["event"] == "attempt"] == [body["model"] for body in bodies]
+
+
+def test_codex_reviewer_uses_request_model_and_effort(tmp_path, monkeypatch):
+    from cognitive_vln.codex_reviewer import answer
+
+    inbox = tmp_path / "inbox"
+    monkeypatch.setenv("MAP_LLM_INTERACTIVE_DIR", str(inbox))
+    cfg = read_json("configs/main.json")["teacher"]
+    teacher = MappingTeacher("gpt", cfg, tmp_path)
+    context = {"phase": "POST_TASK", "exploration_scope": "local_region"}
+    request = inbox / "evidence" / "request.json"
+
+    def codex(command, **kwargs):
+        assert command[command.index("--model") + 1] == "gpt-6.2-sol"
+        assert command[command.index("-c") + 1] == 'model_reasoning_effort="medium"'
+        Path(command[command.index("-o") + 1]).write_text('{"end": true}')
+
+    with patch("cognitive_vln.codex_reviewer.subprocess.run", side_effect=codex), \
+            patch("cognitive_vln.v2.teacher_mapping.sleep", side_effect=lambda _: answer(request)):
+        assert teacher.interactive_response(1, "evidence", "test", context, []) == {"end": True}
+    request_hash = teacher.request_hash("test", context, [])
+    teacher.cfg = {**cfg, "mapping_supplement": {**cfg["mapping_supplement"], "reasoning_effort": "high"}}
+    assert teacher.request_hash("test", context, []) != request_hash
 
 
 @pytest.mark.parametrize("interrupted_phase", ["TASK","POST_TASK"])
