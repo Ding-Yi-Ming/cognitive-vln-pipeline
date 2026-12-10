@@ -258,6 +258,8 @@ def main(argv=None):
             detector_python=args.detector_python or detector_cfg.get("detector_python", ".sam31/bin/python"),
             detector_rgb_resolution=detector_cfg.get("detector_rgb_resolution"),
             detector_imgsz=IMAGE_SIZE,
+            sam31_workers=detector_cfg.get("sam31_workers",1),
+            sam31_pipeline=detector_cfg.get("sam31_pipeline",True),
             object_evidence=detector_cfg.get("object_evidence", {}),
             semantic_keyframes=detector_cfg.get("semantic_keyframes", {}),
             detector_expand_observed_cues=False,
@@ -332,7 +334,7 @@ def main(argv=None):
         with locked(output), ExitStack() as stack:
             label_summary=None
             gpt_labels=config.get("instance_labeling",{}).get("landmark_reviewer")=="gpt"
-            resident=stack.enter_context(ResidentLabelWorker(output/"qwen-residency.jsonl")) if fixed_landmarks and not gpt_labels else None
+            resident=stack.enter_context(ResidentLabelWorker(output/"qwen-residency.jsonl")) if fixed_landmarks and not gpt_labels and not args.freeze_only else None
             if args.frozen_instances:
                 frozen_path=Path(args.frozen_instances).resolve()
                 meta_frozen=saved["metadata"]

@@ -205,3 +205,16 @@ sam31-prefetch.json。该优化不改变词表、NMS 或掩膜准入。
 候选和最终接近节点均执行；阈值/门口等结构节点与原始观测不删除。
 恢复候选的主节点保留，去除其同方向外层备选。普通物体仍按原表面距离
 判定近接，特殊单点采用中心距离优选；不会因去重修改几何图。
+
+
+### 历史完整采集：离线 SAM-only 重放
+
+运行 python -m scripts.replay_historical_sam --capture OLD/capture
+--config configs/main.json --output NEW。复用密集历史 RGB-D，按现有 H3
+窗口重新筛选，使用正式 select_adaptive 匹配和筛选本地校准真实照片。
+独立实验目录保存语义采集清单，原始几何检查点仍在旧清单上验证。
+标准 replay-objects --freeze-only 执行 SAM 双 worker、准入、MaskClustering、
+玻璃单点距离去重及实例证据冻结。只复制已采集 RGB 字节，不重新渲染，
+不加载 Qwen/GPT，不新探索。objects/frozen_instances.json 和
+objects/instance_label_evidence 是未审核的候选，不能作为正式语义地图。
+summary.json 记录阶段耗时；原始捕获目录不修改。
