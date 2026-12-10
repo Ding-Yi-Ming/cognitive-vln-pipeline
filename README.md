@@ -201,10 +201,26 @@ API token 使用服务返回的 usage，不按文字长度估算。应用缓存�
 不能仅因小掩膜包含在大掩膜中就删除（例如独立抱枕）。两路掩膜全部经过
 RGB-D 真实测量表面预融合。默认使用 `instance_labeling.landmark_reviewer=qwen_then_gpt`，
 先由 Qwen3.8-27B 审核融合候选的类别、掩膜和实例独立性并检查跨类别冲突，再由 GPT 按既有风险规则复核，执行原有观测修复、混合恢复及几何归并。
-审计分别记录 Qwen 和 GPT 的审核结果。GPT-only 仍可通过显式配置 `landmark_reviewer=gpt` 进行对照。
+审计分别记录 Qwen 和 GPT 的审核结果。
 复核保留原始上下文和背景弱化的目标裁剪图，结构表面和非独立零件不进入物品层。
 不指定 `--label-model` 时默认 Qwen3.8-27B + GPT；指定 `--label-model Qwen3.5-9B` 可更换本地预审模型。
 保留旧文本提示基线 `--sam31-mode text`、纯自动分割 + VLM 对照 `--sam31-mode automatic`，不需要 SAM2。GPU 运行尚需实际验证。
+
+### GPT-only 配置
+
+从头运行时为 `map` 指定 `--config configs/gpt_only.json`。该配置使用 GPT-6.1 Terra 处理建图决策、全部实例审核及全图复核，并跳过 Qwen 实例预审。使用 `MAP_LLM_INTERACTIVE_DIR` 时，在独立终端从同一配置启动 Codex 审核会话，默认推理级别为 `medium`。
+
+```bash
+read -r review_model review_effort < <(python3 -c '
+import json
+with open("configs/gpt_only.json") as file:
+    config = json.load(file)
+print(config["review"]["model"], config["codex_reviewer"]["reasoning_effort"])
+')
+codex --model "$review_model" -c "model_reasoning_effort=\"$review_effort\""
+```
+
+### Qwen + GPT 配置
 
 ```bash
 bash scripts/setup_env.sh model

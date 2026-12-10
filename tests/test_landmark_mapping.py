@@ -688,6 +688,10 @@ class LandmarkMappingTests(unittest.TestCase):
         hybrid, pure = settings(hybrid_raw), settings(pure_raw)
         self.assertEqual(hybrid["landmark_reviewer"], "qwen_then_gpt")
         self.assertEqual(pure["landmark_reviewer"], "gpt")
+        self.assertEqual(pure["landmark_gpt_model"], "gpt-6.1-terra")
+        for stage in ("teacher", "review"):
+            self.assertEqual(pure_raw[stage]["model"], pure["landmark_gpt_model"])
+        self.assertEqual(pure_raw["codex_reviewer"], {"reasoning_effort": "medium"})
         for cfg in (hybrid, pure):
             self.assertEqual(cfg["batch_size"], 12)
             self.assertEqual(cfg["landmark_local_batch_size"], 4)
@@ -695,7 +699,14 @@ class LandmarkMappingTests(unittest.TestCase):
             self.assertEqual(cfg["landmark_gpt_max_new_tokens"], 12288)
             self.assertEqual(cfg["landmark_gpt_timeout_s"], 300)
             self.assertEqual(cfg["arbitration_views"], 5)
-        pure_raw["instance_labeling"]["landmark_reviewer"] = "qwen_then_gpt"
+        del pure_raw["codex_reviewer"]
+        for section, key in (
+            ("teacher", "model"),
+            ("review", "model"),
+            ("instance_labeling", "landmark_reviewer"),
+            ("instance_labeling", "landmark_gpt_model"),
+        ):
+            pure_raw[section][key] = hybrid_raw[section][key]
         self.assertEqual(pure_raw, hybrid_raw)
         self.assertIsNone(settings({})["landmark_gpt_max_new_tokens"])
         self.assertEqual(settings({})["landmark_gpt_timeout_s"], 180)
