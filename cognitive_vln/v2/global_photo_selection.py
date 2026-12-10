@@ -24,15 +24,13 @@ from .original_photo_selection import appearance_profile, update_appearance_expl
 PROTOCOL="global_reprojected_semantic_cover_v1"
 DEFAULTS={"enabled":True,"min_surface_retained":.995,
           "min_independent_retained":.98,"min_local_retained":.95,
-          "min_visual_explained":.85,"target_original_photos":None}
+          "min_visual_explained":.85,"min_local_visual_explained":.85}
 
 
 def settings(mapping):
     cfg={**DEFAULTS,**mapping.get("global_photo_selection",{})}
     if (type(cfg["enabled"]) is not bool or any(not 0<cfg[k]<=1 for k in DEFAULTS
-            if k not in {"enabled","target_original_photos"}) or
-            (cfg["target_original_photos"] is not None and
-             (type(cfg["target_original_photos"]) is not int or cfg["target_original_photos"]<1))):
+            if k!="enabled")):
         raise ValueError("invalid global photo selection settings")
     return cfg
 
@@ -151,9 +149,10 @@ def refine_global_selection(frames, capture, mapping, depth_loader, *, reference
     """Cull retained images globally with cumulative, non-transitive certificates.
 
     The optional pure-simulator H3 reference is audit-only and uses the same
-    measured target and projection test. No fixed image count. A native view
-    is visually replaceable only by other native views; sim->native can use
-    calibrated visible geometry without demanding rendered RGB equivalence.
+    measured target and projection test. No fixed image count. In independent
+    source mode both domains are eligible for culling, but each removed view
+    needs same-source photometric witnesses and local image coverage. Legacy
+    joint mode retains its original asymmetric replacement policy.
     Weak/missing depth is not fabricated: retain weak-depth evidence and
     require the explained fraction of ALL sampled pixels, including invalid
     depth in the denominator. This conservatively protects large glass holes.
@@ -230,14 +229,34 @@ def refine_global_selection(frames, capture, mapping, depth_loader, *, reference
     witnesses={}
     reasons=Counter()
     checks={}
-    # Cached pairwise aligned appearance. Same-domain agreement requires
-    # actual colour consistency; synthetic->real uses the measured visible
-    # samples only, not an artificial render-vs-photo colour match.
+    # Preserve the pure-render H3 pool as a starting point, not a quota.
+    # In source-preserving mode both domains can shrink. Geometry alone
+    # cannot certify that a different image domain preserved object appearance.
+    independent_sources=h3.get("independent_source_ledgers",False)
+    # Reuse the aligned RGB-D certificate on local image tiles as well as
+    # the whole image. Include invalid depth samples in each denominator:
+    # a small transparent object must not disappear behind a global average.
+    local_tiles=[]
+    if independent_sources:
+        for profile in profiles:
+            depth=profile["depth"]
+            yy,xx=np.indices(depth.shape)
+            tiles=(yy*6//depth.shape[0])*6+xx*6//depth.shape[1]
+            valid=np.isfinite(depth)&(depth>.15)&(depth<10.)
+            local_tiles.append((tiles[valid],np.bincount(tiles.ravel(),minlength=36)))
+    def local_visual_ok(i,union):
+        if not independent_sources:
+            return True
+        ids,total=local_tiles[i]
+        explained=np.bincount(ids[union],minlength=len(total))
+        return bool(np.all(explained>=np.ceil(cfg["min_local_visual_explained"]*total)))
+    # Cached pairwise aligned appearance. Legacy joint mode uses the original
+    # geometry-only simulator-to-native certificate for historical comparisons.
     @lru_cache(maxsize=4096)
     def explained_pair(i,j):
         a,b=profiles[i],profiles[j]
         seen=np.zeros(len(a["world"]),bool);explained=seen.copy()
-        if rows[i][3] and not rows[j][3]:
+        if (independent_sources and rows[i][3]!=rows[j][3]) or (rows[i][3] and not rows[j][3]):
             return explained
         update_appearance_explanation(a,b,seen,explained)
         return seen if not rows[i][3] and rows[j][3] else explained
@@ -251,38 +270,31 @@ def refine_global_selection(frames, capture, mapping, depth_loader, *, reference
         union=np.zeros(len(p["world"]),bool)
         used=set()
         for j in sorted(available,key=lambda j:(not rows[j][3],float(np.linalg.norm(positions[i]-positions[j])),j)):
-            if rows[i][3] and not rows[j][3]:
+            if (independent_sources and rows[i][3]!=rows[j][3]) or (rows[i][3] and not rows[j][3]):
                 continue
             mask=explained_pair(i,j)
             if np.any(mask&~union):
                 used.add(j)
                 union|=mask
             frac=float(np.count_nonzero(union)/max(1,n))
-            if frac>=cfg["min_visual_explained"]:
+            if frac>=cfg["min_visual_explained"] and local_visual_ok(i,union):
                 return True,frac,used,"visual_redundant"
-        return False,float(np.count_nonzero(union)/max(1,n)),used,"visual_novel_or_unproven"
+        frac=float(np.count_nonzero(union)/max(1,n))
+        reason=("local_visual_evidence_required" if frac>=cfg["min_visual_explained"]
+                and not local_visual_ok(i,union) else "visual_novel_or_unproven")
+        return False,frac,used,reason
 
     def local_ok(trial,indices):
         return all(not len(supports[i]) or
                    np.count_nonzero(trial[supports[i]]>0)>=ceil(cfg["min_local_retained"]*len(supports[i]))
                    for i in indices)
 
-    # Prefer removing rendered photos, then lowest unique contribution;
-    # this is reverse-delete, not an arbitrary per-station quota.
-    order=sorted(active,key=lambda i:(rows[i][3],
+    # Both sources compete for removal by measured redundancy, not a quota.
+    # Retain the legacy source preference only for old joint-mode comparisons.
+    order=sorted(active,key=lambda i:(False if independent_sources else rows[i][3],
                     int(np.count_nonzero(count[supports[i]]==1)),
                     len(supports[i]),i))
-    native_remaining=sum(rows[i][3] for i in active)
     for index,i in enumerate(order,1):
-        if h3.get("independent_source_ledgers") and not rows[i][3]:
-            reasons["independent_simulator_baseline"]+=1
-            checks[i]={"reason":"independent_simulator_baseline"}
-            continue
-        if (h3.get("independent_source_ledgers") and rows[i][3] and
-                cfg["target_original_photos"] is not None and native_remaining<=cfg["target_original_photos"]):
-            reasons["original_soft_target_reached"]+=1
-            checks[i]={"reason":"original_soft_target_reached"}
-            continue
         ids=supports[i]
         trial=count.copy();trial[ids]-=1
         if h3["independent_views"]==1:
@@ -323,7 +335,6 @@ def refine_global_selection(frames, capture, mapping, depth_loader, *, reference
             updated[prev]=(vfrac,vused)
         else:
             active.remove(i)
-            native_remaining-=int(rows[i][3])
             count,independent=trial,trial_ind
             removed[i]={"reason":"global_reprojected_visual_redundancy",
                         "explained_fraction":frac}
@@ -362,6 +373,7 @@ def refine_global_selection(frames, capture, mapping, depth_loader, *, reference
                             "original":sum(rows[i][3] for i in indices),
                             "total":len(indices)}
     audit={"protocol":PROTOCOL,"status":"complete","settings":cfg,
+           "visual_witness_policy":"same_source_local_and_global" if independent_sources else "legacy_joint",
            "target_voxels":len(points),"before_counts":sources(range(len(rows))),
            "after_counts":sources(active),"removed_counts":sources(removed),
            "before_coverage":before,"after_coverage":after,

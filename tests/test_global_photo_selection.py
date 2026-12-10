@@ -78,3 +78,33 @@ def test_weak_depth_original_never_culled_by_render(tmp_path):
     result=refine_global_selection(rows,tmp_path,{},np.load)
     assert result["decisions"]["f0:original_front"]["selected"]
     assert result["after_counts"]["simulator"]>=1
+
+
+
+def test_independent_sources_cull_both_domains_without_a_photo_quota(tmp_path):
+    frame=fixture(tmp_path)
+    rows=[frame("f0"),frame("f1")]
+    mapping={"coverage_acquisition":{"independent_source_ledgers":True}}
+    result=refine_global_selection(rows,tmp_path,mapping,np.load)
+    assert result["after_counts"]=={"original":1,"simulator":1,"total":2}
+    assert result["removed_counts"]=={"original":1,"simulator":1,"total":2}
+    assert result["visual_witness_policy"]=="same_source_local_and_global"
+    decisions=result["decisions"]
+    for d in decisions.values():
+        assert all(decisions[w]["source"]==d["source"] and decisions[w]["selected"]
+                   for w in d.get("visual_witnesses",[]))
+
+
+def test_local_visual_difference_blocks_global_redundancy(tmp_path):
+    frame=fixture(tmp_path)
+    rows=[frame("f0"),frame("f1",native=False)]
+    # A small changed patch is invisible to the global 85% criterion, but
+    # may correspond to an important object. The other domain is not proof.
+    rgb=np.full((64,64,3),100,np.uint8)
+    rgb[:12,:12]=255
+    Image.fromarray(rgb).save(tmp_path/"f1.png")
+    mapping={"coverage_acquisition":{"independent_source_ledgers":True}}
+    result=refine_global_selection(rows,tmp_path,mapping,np.load)
+    assert result["after_counts"]["simulator"]==2
+    assert result["after_counts"]["original"]==1
+    assert result["reasons"].get("local_visual_evidence_required",0)>=1
