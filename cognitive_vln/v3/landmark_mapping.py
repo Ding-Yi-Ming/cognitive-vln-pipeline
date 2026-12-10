@@ -18,6 +18,7 @@ from ..worker import ModelWorker
 from ..v2.object_vocabulary import object_category_relation, DETAIL_OBJECTS
 from ..v2.landmark_tiers import CORE_OBJECTS, is_core_review_category, mandatory_gpt_category
 from ..pipeline.teacher import TeacherError
+from ..pipeline.point_landmarks import point_only
 from .local_category_agreement import (REVIEW_CLASSES, REVIEW_VOCABULARY_PROMPT,
     category_agreement, category_check, review_category, same_carrier_names)
 from .semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
@@ -84,13 +85,11 @@ geometry. Cyan dots indicate depth-consistent projected surface points, not
 SAM outlines. Use for whole-object identity only; never cite/remove those refs.
 Check for radically wrong categories, reflections, parts, mixed distinct
 objects, implausible extent and duplicate IDs. Look at neighboring candidates too.
-A glass table may have only a measured horizontal tabletop in its 3-D evidence.
-Check full RGB context for the independent whole table and its support; do not
-reject it solely because the observed vertical span is thin. Never accept a
-floor patch as a table or infer a complete unmeasured 3-D extent.
-For transparent/reflective cabinets, mirrors, vessels and thin structures,
-check that the outlined measured foreground or frame belongs to the actual
-physical object, not transmitted background, reflections or another item.
+For localization_mode=semantic_point_only_v1, the position is only an approximate
+foreground point or null, and there is intentionally no 3D extent. Judge the
+marked physical object's existence and category using the RGB evidence.
+Do not flag wrong_extent just because its geometry is absent; do not infer
+a surface, precise position, or another object from transmitted background.
 Do not confuse a transparent material hint with a confirmed material label.
 Name the real physical object from the evidence; do not infer a prior verdict.
 If identity/geometry is ambiguous report uncertain, not rejected; reject only
@@ -123,7 +122,9 @@ GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v11_no_single_view_gate_unified
 VALIDATION_PROMPT = """Validate each candidate ID separately, not the whole photograph.
 Even when several IDs share a source image, inspect only that ID's red outline.
 Independently recognize the actual physical object; no detector category is provided.
-position_m is measured XYZ for comparing nearby IDs.
+position_m is measured XYZ for comparing nearby IDs, or an approximate point/null
+for localization_mode=semantic_point_only_v1. A point-only landmark has no 3D
+extent by design; judge its visual identity and independence, not missing geometry.
 bounds_xyz_m is the approximate measured 3D box [min XYZ, max XYZ];
 size_xyz_m is its XYZ side lengths (Y vertical); aabb_volume_m3 is the
 approximate bounding-box volume, not solid object volume. Null means unavailable.
@@ -513,6 +514,8 @@ def validate_batch(value, presented, *, allow_repair=False):
 
 def landmark_extent(row):
     """Observed robust AABB, not a collision polygon; y is vertical."""
+    if point_only(row):
+        return None
     boxes=[]
     # World rows use a list of observations; exported entities use a metadata
     # dict named attributes and the actual observations live in detections.
@@ -602,6 +605,7 @@ def _batch_evidence(frozen,path,ids,views, *, survey=False, suspects=None, repai
                                "coverage":round(projected["coverage"],3)})
         entries={**rec.get("survey_views",{}),**rec.get("view_images",{})}
         context[eid]={"position":row["position"],"extent":landmark_extent(row),"image_layout":layout,
+                      **({"localization_mode":row["localization_mode"]} if point_only(row) else {}),
                       "allowed_refs":refs[eid],"primary_refs":primary,
                       "observation_surface_evidence":{ref:entries.get(ref,{}).get("surface_risk",{})
                                                       for ref in refs[eid]}}
@@ -763,7 +767,8 @@ def compact_validation_context(context):
         if visible_refs != set(info["allowed_refs"]):
             raise ValueError(f"local visual evidence refs changed for {eid}")
         row = {
-            "position_m": [round(float(x), 2) for x in info["position"]],
+            "position_m": [round(float(x), 2) for x in info["position"]] if info["position"] is not None else None,
+            **({"localization_mode":info["localization_mode"]} if info.get("localization_mode") else {}),
             "view_pairs": [[ref, roles["context"], roles["outlined_crop"]] for ref, roles in pairs.items()],
         }
         # Restore only a compact observed 3D box. The full per-mask geometry
@@ -845,10 +850,9 @@ def gpt_review_reasons(row, verdict, cfg):
     reasons=[]
     if mandatory_gpt_category(proposal["proposed_category"]) or mandatory_gpt_category((verdict or {}).get("category")) or mandatory_gpt_category((verdict or {}).get("qwen_category")):
         reasons.append("mandatory_risk_category")
-    if any(o["values"].get("material_prompt") or
-           o["values"].get("depth_quality",{}).get("method") in {"material_measured_surface_v1",
-                                                               "measured_glass_table_horizontal_surface_v1"}
-           for o in row.get("attributes",[])):
+    if point_only(row):
+        reasons.append("semantic_point_visual_review")
+    elif any(o["values"].get("material_prompt") for o in row.get("attributes",[])):
         reasons.append("material_surface_risk")
     if row.get("experimental_geometry_pending"): reasons.append("geometry_pending")
     if row.get("fusion_geometry_review_required"): reasons.append("fusion_surface_ambiguity")
@@ -1006,7 +1010,8 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     cache=output/"landmark-audit-cache";cache.mkdir(exist_ok=True)
     frozen,cfg=load_frozen(path),settings(config)
     rows=frozen["instances"]
-    ids=sorted(rows,key=lambda eid:(tuple(int(x//3) for x in rows[eid]["position"]),eid))
+    ids=sorted(rows,key=lambda eid:(rows[eid]["position"] is None,
+        tuple(int(x//3) for x in (rows[eid]["position"] or [])),eid))
     pending=[eid for eid in ids if frozen["evidence"][eid]["views"]]
     proposals={eid:proposed_label_evidence(rows[eid]) for eid in ids}
     validation_pending=list(pending)
@@ -1235,7 +1240,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
             recovery_parents=audit.setdefault("mixed_recovery_parents", {})
             from .mixed_instance_recovery import prepare_candidates
             for eid, first in list(external.items()):
-                if (eid in suppressed or eid in repairs or
+                if (eid in suppressed or eid in repairs or point_only(rows[eid]) or
                         ("mixed_instances" not in first["issues"] and first["object_type"] != "mixed") or
                         "duplicate" in first["issues"] or rows[eid].get("experimental_geometry_pending")):
                     continue
@@ -1315,7 +1320,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                 or v.get("suspect_refs"))):
             v.update(status="uncertain",category=None,requires_external_review=True)
         if (eid not in suppressed and eid not in external and
-                (eid in category_conflicts or v["mandatory_gpt_required"])):
+                (eid in category_conflicts or v["mandatory_gpt_required"] or point_only(rows[eid]))):
             v.update(status="uncertain",category=None,requires_external_review=True,
                      local_validation_passed=False)
         result[eid]=v

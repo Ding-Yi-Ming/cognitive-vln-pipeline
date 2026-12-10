@@ -429,7 +429,7 @@ def refine_object_approaches(data, floors, observer):
     # Refine carriers before their details, including a tray/vase which itself
     # shares a larger furniture landing. Preserve independent entities' order.
     for eid, obj in _attachment_order(entities, attachments):
-        if obj.get("position") is None or object_trust(obj) == "rejected":
+        if obj.get("localization_mode") == "semantic_point_only_v1" or obj.get("position") is None or object_trust(obj) == "rejected":
             continue
         bounds = footprint(obj)
         others, near, far = [], [], []

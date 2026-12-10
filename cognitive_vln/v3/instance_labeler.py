@@ -157,13 +157,15 @@ def representative_observations(row, *, challenge=False, risks=None):
                    for x in p) for p in poly):
             continue
         n = v.get("depth_supported_pixels", 0)
-        if n < 5:
+        if n < 5 and v.get("localization_mode") != "semantic_point_only_v1":
             continue
         # Prefer actual visible support and non-clipped, range-backed masks.
         # Text proposals break ties, never outrank a substantially clearer view.
         fraction = min(1., n/max(1, v.get("mask_pixels", n)))
         clipped = any(x <= .01 or x >= .99 or y <= .01 or y >= .99 for x,y in poly)
         quality = (min(n, 20000)/20000.)**.5 * fraction * (.70 if clipped else 1.)
+        if v.get("localization_mode") == "semantic_point_only_v1":
+            quality = float(v.get("confidence", 0.)) * (.70 if clipped else 1.)
         observed = decode_surface(v.get(GRAPH_FIELD) or "") if not v.get("possible_reflection") else frozenset()
         if surface:
             # Complete far views should outrank very large but clipped close-ups.

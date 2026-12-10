@@ -36,20 +36,9 @@ def supported(obs, policy):
     if (obs.get("center_xyz") is None or obs.get("bounds_xyz") is None or
             obs.get("depth_supported_pixels",0)<policy["min_depth_pixels"]):
         return False
-    # A sparse, actually measured glass plane is a different support
-    # hypothesis, not permission to relax all object's depth thresholds.
-    # Independent viewing angles and semantic review still apply.
-    from .transparent_surface import PROTOCOL as GLASS_SURFACE_PROTOCOL
-    quality=obs.get("depth_quality",{})
-    if ((obs.get("material_hint")=="glass" or obs.get("surface_risk_profile")=="horizontal")
-            and quality.get("method")==GLASS_SURFACE_PROTOCOL
-            and quality.get("reason")=="measured_horizontal_surface"
-            and quality.get("measured_plane_area_m2",0)>=.012
-            and obs["depth_supported_pixels"]>=12):
-        return True
-    from .material_recovery import sparse_support_verified
-    if sparse_support_verified(obs):
-        return True
+    # Point-only landmarks are semantic observations, not measured surfaces.
+    if obs.get("localization_mode") == "semantic_point_only_v1":
+        return False
     return (obs["depth_supported_pixels"]/max(1,obs.get("mask_pixels",0))
             >=policy["min_depth_fraction"])
 

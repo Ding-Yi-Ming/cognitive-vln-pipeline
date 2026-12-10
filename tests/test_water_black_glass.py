@@ -7,8 +7,6 @@ from cognitive_vln.v2.black_void import scan_hole_mask, footprint
 from cognitive_vln.v2.geometry import Fusion
 from cognitive_vln.v2.black_void import replay_black_void
 from cognitive_vln.v2.geometry_repair import WATER_REVIEW, validate_choice, replay
-from cognitive_vln.pipeline.transparent_surface import recover, material_hint, PROTOCOL
-from cognitive_vln.pipeline.object_fusion import supported, DEFAULT_POLICY
 from cognitive_vln.v3.landmark_mapping import mark_fixed_proposals, fixed_landmark_prompts
 from cognitive_vln.io import digest
 
@@ -41,28 +39,10 @@ def test_small_black_patch_not_blocked():
 def test_material_survives_duplicate_prompt():
     item={"category":"unlabeled","proposal_hint":"coffee table","proposal_source":"text",
           "proposal_alternatives":[{"category":"glass coffee table","confidence":.85}]}
-    assert material_hint(item)=="glass coffee table"
     row=mark_fixed_proposals({"detections":[item]})["detections"][0]
     assert row["material_hint"]=="glass"
     assert row["proposal_hint"]=="coffee table"
     assert "glass table" in fixed_landmark_prompts()
-
-
-def test_sparse_real_plane_without_background():
-    depth=np.full((100,100),1.25,np.float32)
-    mask=np.zeros_like(depth,bool);mask[25:75,25:75]=True
-    depth[mask]=0
-    depth[26:74:3,26:74:3]=.75
-    v,u=np.nonzero(mask)
-    keep,audit=recover(depth,v,u,depth[v,u]>0,CAM,10)
-    assert keep is not None and keep.sum()<.25*len(u)
-    assert np.all(depth[v[keep],u[keep]]==.75)
-    assert abs(audit["plane_y"]-.5)<.01
-    obs={"center_xyz":[0,.5,0],"bounds_xyz":[[-.2,.5,-.2],[.2,.5,.2]],
-         "mask_pixels":len(u),"depth_supported_pixels":int(keep.sum()),
-         "material_hint":"glass","depth_quality":audit}
-    assert supported(obs,DEFAULT_POLICY)
-    assert not supported({**obs,"material_hint":None},DEFAULT_POLICY)
 
 
 def test_water_review_withdraws_only_shown_votes():

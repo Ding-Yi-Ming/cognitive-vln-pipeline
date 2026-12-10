@@ -52,6 +52,7 @@ def object_stats(entities):
             "gpt_review_confirmed": sum(e.get("gpt_object_review") == "confirmed" for e in entities.values()),
             "gpt_review_uncertain": sum(e.get("gpt_object_review") == "uncertain" for e in entities.values()),
             "global_landmarks": sum(e.get("navigation_role") == "global_landmark" for e in entities.values()),
+            "point_only_entities": sum(e.get("localization_mode") == "semantic_point_only_v1" for e in entities.values()),
             "categories": dict(Counter(e["category"] for e in rows)),
             "note": "Detection counts and confidence are not measured class accuracy."}
 

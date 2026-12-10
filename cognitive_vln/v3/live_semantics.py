@@ -18,6 +18,9 @@ from .object_regions import ObjectRegionIndex, PROTOCOL as REGION_BINDING_PROTOC
 
 def same_instance(obj, entity, merge_m, *, same_label=True, policy=None):
     """Conservative 3-D association. A shared class or waypoint is not identity."""
+    if (obj.get("localization_mode") == "semantic_point_only_v1" or
+            entity.get("localization_mode") == "semantic_point_only_v1"):
+        return False  # A coarse point is not evidence of 3-D instance identity.
     if obj["position"] is None or entity.get("position") is None:
         return False
     now=[a["values"] for a in obj["attributes"] if a["values"].get("bounds_xyz")]

@@ -11,7 +11,7 @@ from ..habitat import camera_points, direction, signed_turn
 from ..io import file_digest, read_json, relpath, write_json
 from ..sam31_detector import UNLABELED
 from .depth_quality import DepthQuality
-from .material_recovery import recover_material
+from .point_landmarks import POINT_MODE, point_from_mask
 from .object_fusion import LARGE_OBJECTS, evidence_policy, geometry_match, summarize_observations, supported, landmark_hint_conflict
 from .surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, FIELD as SURFACE_FIELD, VOXEL_CATEGORIES, encode_surface, observed_voxels, strong_surface_match
 
@@ -363,7 +363,7 @@ class World:
 
     def sam31_range_report(self):
         """Counts describe detections, not unique physical instances."""
-        return {"protocol": "sam31_mask_area_quality_v7_core_hypothesis_admission",
+        return {"protocol": "sam31_mask_area_quality_v8_semantic_points",
                 "max_range_m": None, "distance_limit_applied": False,
                 "min_mask_area_fraction": self.object_policy["min_mask_area_fraction"],
                 "depth_quality": "local_surface_quality_v1",
@@ -444,44 +444,32 @@ class World:
             graph_surface = None
             median_range = None
             range_details = {}
+            point_mode = False
             if admission:
-                profile=item.get("surface_risk_profile") if item.get("landmark_proposal") else None
-                explicit=item.get("material_prompt")
-                transparent=item.get("material_hint") in {"glass","transparent_plastic"}
-                # Explicit transparent surfaces cannot use an unchecked
-                # dense transmitted-background cloud as a fallback.
-                if profile and transparent:
-                    recovered,range_details=recover_material(item,depth,v,u,valid,camera,
-                        self.object_depth_limit,self.depth_quality,self.object_policy)
-                    if recovered is None:
-                        detail={**range_details}
-                        detail["surface_recovery_reason"]=detail.pop("reason",None)
-                        reject(item,"unresolved_glass_surface" if item.get("material_hint")=="glass" else
-                               "unresolved_transparent_surface",**area_info,**detail,
-                               material_prompt=explicit,surface_risk_profile=profile,polygon=polygon,frame=frame)
+                profile = item.get("surface_risk_profile") if item.get("landmark_proposal") else None
+                material = item.get("material_hint")
+                # Transparent glass/plastic and mirrors never enter the measured
+                # surface path; transmitted background is not object geometry.
+                point_mode = bool(profile and (material in {"glass", "transparent_plastic"} or
+                    (item.get("proposal_hint") or item["category"]) == "mirror"))
+                original_valid = valid
+                if not point_mode:
+                    valid, range_details, problem = self.depth_quality(
+                        depth, v, u, valid, camera, self.object_policy)
+                    # Keep the ordinary path unchanged. Material/shape-risk
+                    # candidates with failed depth are visual landmarks only.
+                    point_mode = bool(profile and problem)
+                    if problem and not point_mode:
+                        reject(item, problem, **area_info, **range_details)
                         continue
-                    valid=recovered
-                    problem=None
-                    self.sam31_range_counts["material_measured_surface_recovered"]+=1
-                else:
-                    original_valid=valid.copy() if profile else None
-                    valid,range_details,problem=self.depth_quality(depth,v,u,valid,camera,self.object_policy)
-                    # Preserve normal admission for opaque or ambiguous thin
-                    # shapes; only recover if standard support is inadequate.
-                    if profile and problem:
-                        recovered,audit=recover_material(item,depth,v,u,original_valid,camera,
-                            self.object_depth_limit,self.depth_quality,self.object_policy)
-                        if recovered is not None:
-                            valid,range_details,problem=recovered,audit,None
-                            self.sam31_range_counts["material_measured_surface_recovered"]+=1
-                        else:
-                            range_details["material_recovery_audit"]=audit
-                    if profile:
-                        range_details["surface_risk_profile"]=profile
+                if point_mode:
+                    center, range_details = point_from_mask(
+                        depth, v, u, original_valid, camera, self.object_depth_limit)
+                    valid = np.zeros_like(original_valid, dtype=bool)
+                    self.sam31_range_counts["semantic_point_only"] += 1
+                    self.sam31_range_counts["semantic_point_xyz" if center is not None else
+                                            "semantic_point_view_only"] += 1
                 median_range = range_details.get("median_range_m")
-                if problem:
-                    reject(item, problem, **area_info, **range_details)
-                    continue
             if valid.sum() >= 3:
                 # Transient live and non-SAM detections retain their original depth logic.
                 if not admission:
@@ -498,17 +486,19 @@ class World:
                         graph_surface = encode_surface(support, GRAPH_VOXEL_M)
                         if not surface:
                             surface = encode_surface(support)
-            # Fail closed for mapping: no unlocalized entities from SAM masks.
-            if admission and center is None:
+            # Ordinary instances still require measured surfaces; point-only
+            # material landmarks can instead retain a visual observation.
+            if admission and center is None and not point_mode:
                 reject(item, "insufficient_resolved_surface",
                        mask_pixels=len(u), depth_supported_pixels=int(valid.sum()), median_range_m=median_range)
                 continue
             cat = item["category"].lower()
             kind = "portal" if cat in {"door", "doorway"} else "landmark"
-            self.entity(cat, kind, frame, center, source, item["confidence"],
+            ident = self.entity(cat, kind, frame, center, source, item["confidence"],
                         attributes={"polygon":polygon,"depth_supported_pixels":int(valid.sum()),"mask_pixels":len(u),
                                     **area_info,
                                     "confidence":item["confidence"],"center_xyz":center,"bounds_xyz":bounds,
+                                    **({"localization_mode":POINT_MODE} if point_mode else {}),
                                     "from_detection_cap":bool(item.get("from_detection_cap")),
                                     **{k:item[k] for k in ("landmark_proposal","discovery_category","discovery_instance","experiment_mask_id","material_hint","material_prompt","surface_risk_profile") if k in item},
                                     **({"proposal_source":item["proposal_source"]} if item.get("proposal_source") else {}),
@@ -530,6 +520,8 @@ class World:
                                         # Unverified SAM hints schedule visual review, not geometry exclusion.
                                         "possible_reflection_hint":bool(item.get("proposal_hint") != "mirror" and len(u) and
                                             any(m[v,u].mean() >= .80 for m in mirror_hints))})},anchor=anchor)
+            if point_mode:
+                self.entities[ident]["localization_mode"] = POINT_MODE
             report["accepted_categories"].append(cat)
             if admission:
                 self.sam31_range_counts["accepted"] += 1

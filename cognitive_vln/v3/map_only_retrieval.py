@@ -80,6 +80,12 @@ def environment(planner,anchor,point,forward,compact):
         if not usable_object(obj,getattr(planner,"possible_target_ids",()),eid):
             continue
         p=obj["position"]
+        if obj.get("localization_mode") == "semantic_point_only_v1":
+            if eid in associated and any(v["node"]==anchor for v in obj["views"]):
+                visible.append({"id":eid,"label":obj["name"],"side":"unknown",
+                    "m":round(dist(point,current["position"]),2),"distance_is_viewpoint":True,
+                    "relation":"seen_from_map_viewpoint",**semantic_hint(obj)})
+            continue
         if p is None:
             continue
         ground=[p[0],point[1],p[2]]
