@@ -187,3 +187,37 @@ class AdaptiveKeyframes(TestCase):
             restored=AdaptiveCoverageAcquisition(self.cfg["mapping"])
             restored.restore([frame],root,load_depth)
             self.assertEqual(restored.report(),sampler.report())
+
+
+
+    def test_native_only_surface_cannot_expand_target(self):
+        sampler=AdaptiveCoverageAcquisition(self.cfg["mapping"])
+        def feat(keys):
+            n=len(keys)
+            return {"keys":keys,"weights":np.ones(n),"rays":np.tile([0.,0.,1.],(n,1)),
+                    "position":np.zeros(3),"rotation":np.array([0.,0.,0.,1.]),
+                    "valid_fraction":1.,"appearance":np.zeros((8,8,3))}
+        target=[(i,0,0) for i in range(10)]
+        outside=[(i,100,0) for i in range(100)]
+        decisions=sampler.select_panorama({},preferred={"real"},
+            prepared_features={"sim":feat(target),"real":feat(outside)})
+        self.assertTrue(decisions["sim"]["selected"])
+        self.assertFalse(decisions["real"]["selected"])
+        self.assertEqual(decisions["real"]["target_observed_voxels"],0)
+        self.assertEqual(decisions["real"]["outside_target_voxels"],100)
+        self.assertEqual(len(sampler.first),10)
+
+    def test_coverage_efficiency_beats_source_priority(self):
+        sampler=AdaptiveCoverageAcquisition(self.cfg["mapping"])
+        def feat(keys):
+            n=len(keys)
+            return {"keys":keys,"weights":np.ones(n),"rays":np.tile([0.,0.,1.],(n,1)),
+                    "position":np.zeros(3),"rotation":np.array([0.,0.,0.,1.]),
+                    "valid_fraction":1.,"appearance":np.zeros((8,8,3))}
+        target=[(i,0,0) for i in range(10)]
+        decisions=sampler.select_panorama({},preferred={"real_a","real_b"},
+            prepared_features={"sim":feat(target),"real_a":feat(target[:5]),
+                               "real_b":feat(target[5:])})
+        self.assertTrue(decisions["sim"]["selected"])
+        self.assertFalse(decisions["real_a"]["selected"])
+        self.assertFalse(decisions["real_b"]["selected"])

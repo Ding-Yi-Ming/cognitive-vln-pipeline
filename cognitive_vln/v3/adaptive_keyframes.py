@@ -25,6 +25,7 @@ DEFAULTS = {
     "independent_views": 2, "view_angle_deg": 15.,
     "min_valid_depth_fraction": .15, "rgb_only_pose_m": .75,
     "rgb_only_angle_deg": 25., "rgb_only_change": .20,
+    "original_gain_bonus": 1.10,
 }
 
 
@@ -39,7 +40,8 @@ def settings(mapping):
             or not 0 < cfg["view_angle_deg"] < 180
             or not 0 < cfg["min_valid_depth_fraction"] <= 1
             or cfg["rgb_only_pose_m"] <= 0 or not 0 < cfg["rgb_only_angle_deg"] < 180
-            or not 0 < cfg["rgb_only_change"] <= 1):
+            or not 0 < cfg["rgb_only_change"] <= 1
+            or not 1. <= cfg["original_gain_bonus"] <= 2.):
         raise ValueError("invalid H3 semantic acquisition settings")
     return cfg
 
@@ -155,8 +157,11 @@ class AdaptiveCoverageAcquisition:
         operating point; here its complement is applied to global weighted
         missing coverage instead of last-frame IoU. No fixed quota and no
         forced temporal insertions. Recompute gain after every accepted view.
-        Eligible preferred real photos are considered before simulated views;
-        the latter are evaluated again against the same permanent ledger.
+        With native alternatives, the coverage target is the simulator/robot
+        window only. Candidates compete on common target weights, with a small
+        native-source gain bonus, never absolute source priority. The original
+        simulator-only policy is unchanged. Full measured native geometry may
+        satisfy later observed targets, but never creates a mandatory target.
         """
         pending={name:self._features(*values) for name,values in candidates.items()}
         prepared_features=prepared_features or {}
@@ -166,10 +171,35 @@ class AdaptiveCoverageAcquisition:
         preferred=set(preferred)
         if not preferred <= pending.keys():
             raise ValueError("unknown preferred candidate")
+        # Keep the full observed ledger for backward-compatible resume and
+        # audit; the compulsory coverage domain is defined ONLY by the
+        # physically acquired robot/simulator candidates in this window.
         window_voxels=set()
-        for candidate in pending.values():
+        target_weights={}
+        for name,candidate in pending.items():
+            self.observed.update(candidate["keys"])
+            if name in preferred:
+                continue
             window_voxels.update(candidate["keys"])
-        self.observed.update(window_voxels)
+            if preferred:
+                for k,w in zip(candidate["keys"],candidate["weights"]):
+                    target_weights[k]=max(target_weights.get(k,0.),float(w))
+        # Compare marginal gain on a source-independent weighting of the
+        # same target surface. Native-only points cannot inflate the score.
+        # Normalize eligibility by each full image's own weights so a tiny
+        # overlap is not mistaken for a high-coverage replacement.
+        scored={}
+        full_weights={}
+        common_weights={}
+        if preferred:
+            for name,candidate in pending.items():
+                mask=np.asarray([k in window_voxels for k in candidate["keys"]],dtype=bool)
+                keys=[k for k,keep in zip(candidate["keys"],mask) if keep]
+                scored[name]={**candidate,"keys":keys,
+                              "rays":candidate["rays"][mask],
+                              "weights":candidate["weights"][mask]}
+                full_weights[name]=max(1.,float(candidate["weights"].sum()))
+                common_weights[name]=np.asarray([target_weights[k] for k in keys])
         window_missing=window_voxels-self.first.keys()
         decisions={}
         # Lazy greedy maximum coverage: all marginal scores can only
@@ -181,7 +211,17 @@ class AdaptiveCoverageAcquisition:
         generation=0
         def score(name):
             candidate=pending[name]
-            gain, fraction, novel, _ = self._gain(candidate)
+            restricted=scored.get(name,candidate)
+            gain, fraction, novel, independent = self._gain(restricted)
+            if preferred:
+                unknown=np.asarray([k not in self.first for k in restricted["keys"]],dtype=bool)
+                fraction=gain/full_weights[name]
+                novel=float(restricted["weights"][unknown].sum()/full_weights[name])
+                # Rank using robot target weights, not photo-specific texture
+                # or points outside the target.
+                rank_gain=float(common_weights[name][unknown|independent].sum())
+            else:
+                rank_gain=gain
             weak_depth = self._rgb_only_novel(candidate)
             need_first_coverage = len(window_missing) > (1.-self.cfg["window_surface_coverage"])*len(window_voxels)
             # H3 exhausts unoptimised voxels in repeated coverage rounds.
@@ -189,7 +229,7 @@ class AdaptiveCoverageAcquisition:
             # window still has a material uncovered surface.
             eligible = bool(gain > 0 and (fraction >= 1-self.cfg["insert_ratio"]
                             or (need_first_coverage and novel>0))) or weak_depth
-            return eligible, gain, fraction, novel, weak_depth
+            return eligible, rank_gain, fraction, novel, weak_depth
         def record(name, values):
             eligible,gain,fraction,novel,weak_depth=values
             candidate=pending.pop(name)
@@ -203,6 +243,11 @@ class AdaptiveCoverageAcquisition:
                       "valid_depth_fraction":round(candidate["valid_fraction"],6),
                       "observed_voxels":len(candidate["keys"]),
                       "selection_order":sum(self.stats.values())}
+            if preferred:
+                decision.update(target_policy="robot_observed_surface_v2",
+                    target_observed_voxels=len(scored[name]["keys"]),
+                    outside_target_voxels=len(candidate["keys"])-len(scored[name]["keys"]),
+                    target_weighted_gain=round(gain,6))
             if eligible:
                 if candidate["valid_fraction"] < self.cfg["min_valid_depth_fraction"]:
                     # Store only the small RGB-only comparison signature;
@@ -222,10 +267,13 @@ class AdaptiveCoverageAcquisition:
                         zlib.compress(keys.tobytes())).decode("ascii")
             self.stats[reason]+=1
             decisions[name]=decision
+        def heap_entry(name, values):
+            bonus=self.cfg["original_gain_bonus"] if name in preferred else 1.
+            return (-values[1]*bonus,0 if name in preferred else 1,name,generation,values)
         for name in list(pending):
             values=score(name)
             if values[0]:
-                heappush(heap,(0 if name in preferred else 1,-values[1],name,generation,values))
+                heappush(heap,heap_entry(name,values))
             else:
                 record(name,values)
         while heap:
@@ -233,7 +281,7 @@ class AdaptiveCoverageAcquisition:
             if when!=generation:
                 values=score(name)
                 if values[0]:
-                    heappush(heap,(0 if name in preferred else 1,-values[1],name,generation,values))
+                    heappush(heap,heap_entry(name,values))
                 else:
                     record(name,values)
                 continue

@@ -47,7 +47,8 @@
       "replace_agreement": 0.7,
       "replace_position_m": 0.45,
       "replace_angle_deg": 20,
-      "max_gpt_photos": 4
+      "max_gpt_photos": 4,
+      "max_upward_pitch_deg": 20
     },
     "detector_imgsz": 1008,
     "sam31_workers": 2,
@@ -64,7 +65,8 @@
       "min_valid_depth_fraction": 0.15,
       "rgb_only_pose_m": 0.75,
       "rgb_only_angle_deg": 25,
-      "rgb_only_change": 0.2
+      "rgb_only_change": 0.2,
+      "original_gain_bonus": 1.1
     },
     "semantic_keyframes": {
       "probe_every": 12,

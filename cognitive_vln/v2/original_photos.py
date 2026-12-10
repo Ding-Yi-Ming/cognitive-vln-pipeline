@@ -29,7 +29,7 @@ DEFAULTS = {"enabled": False, "root": "data/mp3d_photographs",
             "require_dataset": False, "max_position_m": .85,
             "max_angle_deg": 35., "min_overlap": .15, "min_agreement": .70,
             "replace_agreement": .70, "replace_position_m": .45, "replace_angle_deg": 20.,
-            "max_gpt_photos": 4}
+            "max_gpt_photos": 4, "max_upward_pitch_deg": 20.}
 
 
 def settings(mapping):
@@ -42,6 +42,7 @@ def settings(mapping):
     if (type(s["enabled"]) is not bool or type(s["require_dataset"]) is not bool
             or not 0 < s["max_position_m"] <= 2
             or not 0 < s["max_angle_deg"] <= 90
+            or not 0 <= s["max_upward_pitch_deg"] <= 90
             or not 0 < s["min_overlap"] <= s["replace_agreement"] <= 1
             or not 0 < s["min_agreement"] <= 1
             or not 0 < s["replace_position_m"] <= s["max_position_m"]
@@ -49,6 +50,12 @@ def settings(mapping):
             or type(s["max_gpt_photos"]) is not int or not 0 <= s["max_gpt_photos"] <= 4):
         raise ValueError("invalid mapping.original_photos settings")
     return s
+
+
+def camera_pitch_deg(camera):
+    """Calibrated Habitat optical -Z direction; positive elevation looks up."""
+    forward=Rotation.from_quat(camera["rotation_xyzw"]).apply([0.,0.,-1.])
+    return float(np.degrees(np.arcsin(np.clip(forward[1],-1.,1.))))
 
 
 def parse_conf(path, root, size=SIZE):
@@ -161,6 +168,9 @@ class OriginalPhotos:
         self.rows = parse_conf(root/"undistorted_camera_parameters"/f"{sid}.conf",root)
         self.tree = cKDTree([r["camera"]["position"] for r in self.rows])
         self.quats = np.asarray([r["camera"]["rotation_xyzw"] for r in self.rows])
+        self.pitches=np.asarray([camera_pitch_deg(r["camera"]) for r in self.rows])
+        self.stats["indexed_upward_excluded_photos"]=int(np.count_nonzero(
+            self.pitches>self.cfg["max_upward_pitch_deg"]))
         self.status = "available"
         print(f"Original RGB-D: indexed {len(self.rows)} calibrated photos for {sid}; local acquisition only.",flush=True)
 
@@ -205,6 +215,9 @@ class OriginalPhotos:
         matches = []
         for index in indices:
             r = self.rows[index]
+            if self.pitches[index]>self.cfg["max_upward_pitch_deg"]:
+                self.stats["upward_pitch_rejected_candidates"]+=1
+                continue
             if novel_only and r["photo_id"] in self.saved:
                 self.stats["already_acquired_original_skips"] += 1
                 continue

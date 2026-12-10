@@ -336,12 +336,13 @@ def finalize_capture_originals(frames, capture, mapping, scene, depth_loader):
 
 def select_original_first_window(candidates, sampler, photos, *, timed=None,
                                  simulator_surface=None):
-    """Shared online/offline H3 selection; prefer native RGB-D in each window.
+    """Shared online/offline H3 selection over the robot-observed surface target.
 
     The input contains every locally acquired independent simulator view,
     not a pre-pruned simulator list. Native candidates must pass the existing
     calibrated overlap/consistency gate and be linked to a local observation.
-    simulator_surface is an optional audit-only set, not a selection constraint.
+    simulator_surface is an optional global audit-only set; the selector itself
+    uses the local robot-observed surface as its compulsory coverage target.
     """
     from contextlib import nullcontext
     from PIL import Image

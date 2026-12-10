@@ -93,3 +93,21 @@ class OriginalPhotoTests(TestCase):
             mapping["original_photos"]["require_dataset"]=True
             with self.assertRaises(FileNotFoundError):
                 OriginalPhotos(mapping,root/"absent.glb",root/"capture")
+
+
+
+    def test_calibrated_pitch_rejects_upward_only(self):
+        from scipy.spatial.transform import Rotation
+        from cognitive_vln.v2.original_photos import camera_pitch_deg
+        for pitch in (-42.,0.,42.):
+            camera={"rotation_xyzw":Rotation.from_euler("x",pitch,degrees=True).as_quat()}
+            self.assertAlmostEqual(camera_pitch_deg(camera),pitch)
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            self.fixture(root)
+            photos=OriginalPhotos({"original_photos":{"enabled":True,"root":str(root)}},
+                                  root/"test_scene.glb",root/"capture")
+            camera=photos.rows[0]["camera"]
+            photos.pitches[0]=42.
+            self.assertEqual(photos.candidates(camera,None),[])
+            self.assertEqual(photos.stats["upward_pitch_rejected_candidates"],1)
