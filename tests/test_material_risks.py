@@ -187,3 +187,26 @@ def test_glass_region_dedup_keeps_other_rooms_and_measured_objects():
     assert len(deduplicate_glass_regions(data))==1
     assert set(entities)=={"a","c","normal"}
     assert entities["a"]["evidence_refs"]==["f0:front","f1:front"]
+
+
+def test_directional_approaches_remove_outer_layer_not_other_sides():
+    from cognitive_vln.v3.approach_refine import directional_approaches
+    nodes={k:{"position":p,"floor":"f0"} for k,p in {
+        "inner_e":[1.,0.,0.],"outer_e":[2.,0.,.15],"north":[0.,0.,1.],
+        "south":[0.,0.,-1.],"west":[-1.,0.,0.]}.items()}
+    targets=[{"node":n,"kind":"near_landmark"} for n in nodes]
+    assert {t["node"] for t in directional_approaches(nodes,[0.,1.,0.],targets)}=={
+        "inner_e","north","south","west"}
+
+
+def test_glass_space_real_unlabeled_category_uses_distinct_material_hints():
+    from cognitive_vln.pipeline.point_landmarks import glass_point_category
+    from cognitive_vln.sam31_detector import UNLABELED
+    a=_row("f0:front",None,"table")
+    a["category"]=UNLABELED
+    a["attributes"][0]["values"].update(category=UNLABELED,material_hint="glass")
+    b=_row("f0:front",None,"vase")
+    b["category"]=UNLABELED
+    b["attributes"][0]["values"].update(category=UNLABELED,material_hint="glass")
+    assert glass_point_category(a)=="table"
+    assert glass_point_category(b)=="vase"

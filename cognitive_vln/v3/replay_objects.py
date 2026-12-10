@@ -499,8 +499,9 @@ def main(argv=None):
                 write_json(output/"sam31_range_audit.json", range_report)
                 spatial_audit = consolidate_mask_graph(world.entities, world.object_policy)
                 spatial_audit["glass_space_dedup"]=merge_glass_point_spaces(
-                    world.entities,world.object_policy,frames,data["geometry"]["nodes"],use_regions=True)
+                    world.entities,world.object_policy,frames,data.get("geometry",{}).get("nodes",{}),use_regions=True)
                 spatial_audit["after"]=len(world.entities)
+                spatial_audit["removed_entities"]=spatial_audit["before"]-spatial_audit["after"]
                 write_json(output/"spatial-merge-audit.json", spatial_audit)
                 detector_meta={**detector.meta, "backend":backend, "input":images.metadata(),
                                **({"landmark_detection_protocol":FIXED_DETECTION_PROTOCOL} if fixed_landmarks else {})}

@@ -330,8 +330,13 @@ def prefetch_fixed_sam(detector, settings, paths, classes, cache, log, *, imgsz=
                 request={"image":path,"classes":list(classes),"imgsz":imgsz}
                 if not isinstance(worker,HybridSAM31Worker):
                     request["hybrid_auto_policy"]="never"
-                _,entry=sam_cache_entry(component,request,cache)
-                if not entry.is_file():
+                key,entry=sam_cache_entry(component,request,cache)
+                try:
+                    stored=read_json(entry)
+                    hit=(stored["key"]==key and stored["response_sha256"]==digest(stored["response"]))
+                except (OSError,ValueError,TypeError,KeyError):
+                    hit=False
+                if not hit:
                     candidate=j
                     break
             if candidate is not None:

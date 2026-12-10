@@ -1,7 +1,7 @@
 """Offline proximity refinement without enlarging the observed free-space map."""
 from collections import Counter, defaultdict
 from heapq import heappop, heappush
-from math import dist
+from math import dist, cos, radians
 
 import numpy as np
 
@@ -16,6 +16,7 @@ from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface
 
 NEAR_M = 1.10
 POINT_PREFERRED_M = 3.0
+APPROACH_DIRECTION_DEG = 35.0
 PROTOCOL = "geometry_first_multiview_landing_v6_shared_detail"
 ATTACHMENT_PROTOCOL = "measured_semantic_carrier_shared_landing_v2"
 ATTACHMENT_CONTAINMENT = .80
@@ -151,6 +152,39 @@ def footprint(obj):
 def approach_range(point, bounds):
     xz = np.asarray(point, dtype=float)[[0, 2]]
     return dist(xz, np.clip(xz, *bounds))
+
+
+def directional_approaches(nodes, position, targets, *, preferred=None):
+    """Keep the inner landing of each direction, not several radial layers.
+
+    The comparison is relative to the object centre, on the same floor.
+    An explicit recovery/attachment primary may be protected by the caller;
+    structural thresholds and the raw observation evidence are not pruned.
+    """
+    if position is None:
+        return list(targets)
+    center=np.asarray(position,dtype=float)[[0,2]]
+    def delta(t):
+        return np.asarray(nodes[t["node"]]["position"],dtype=float)[[0,2]]-center
+    ordered=sorted((t for t in targets if t["node"] in nodes),
+                   key=lambda t:(t is not preferred if preferred is not None else False,
+                                 float(np.linalg.norm(delta(t))),t["node"]))
+    selected=[]
+    for t in ordered:
+        a=delta(t)
+        na=float(np.linalg.norm(a))
+        def duplicate(q):
+            if t["node"]==q["node"]:
+                return True
+            if nodes[t["node"]].get("floor")!=nodes[q["node"]].get("floor"):
+                return False
+            b=delta(q)
+            nb=float(np.linalg.norm(b))
+            return (dist(a,b)<.55 or
+                    (na*nb>1e-8 and float(np.dot(a,b))/(na*nb)>=cos(radians(APPROACH_DIRECTION_DEG))))
+        if not any(duplicate(q) for q in selected):
+            selected.append(t)
+    return selected
 
 
 def point_approach(nodes, views, position, *, region=None, safe=None, poses=(), refs=()):
@@ -613,6 +647,14 @@ def refine_object_approaches(data, floors, observer):
             recovered = recover(obj,bounds)
             if recovered is not None and recovered["approach_quality"]=="near":
                 near.append(recovered)
+        before_direction=len(near)+len(far)
+        near=directional_approaches(nodes,obj["position"],near)
+        far=directional_approaches(nodes,obj["position"],far)
+        audit["directional_targets_removed"]+=before_direction-len(near)-len(far)
+        if shared is not None and not any(t is shared for t in near):
+            obj.pop("navigation_attachment",None)
+            shared_links.pop(eid,None)
+            shared=None
         if near:
             obj.pop("approach_refinement_reason", None)
             near.sort(key=lambda t: (t is not shared if shared is not None else False,
@@ -625,9 +667,11 @@ def refine_object_approaches(data, floors, observer):
             audit["trusted_near_after"] += trusted
             obj["approach_state"] = "near"
         elif recovered is not None:
-            for t in far:
+            alternatives=directional_approaches(nodes,obj["position"],[recovered]+far,preferred=recovered)
+            audit["directional_targets_removed"]+=1+len(far)-len(alternatives)
+            for t in alternatives[1:]:
                 t["approach_role"]="alternative"
-            obj["targets"]=[recovered]+[t for t in far if t["node"]!=recovered["node"]]+others
+            obj["targets"]=alternatives+others
             obj["anchor"]=recovered["node"]
             obj["approach_state"]=recovered["approach_quality"]
             obj["approach_refinement_reason"]="visibility_requires_observation" if recovered["kind"]=="candidate_landmark" else "nearest_safe_visible_fallback"
@@ -670,5 +714,7 @@ def refine_object_approaches(data, floors, observer):
         "point_without_approach":audit["point_without_approach"],
         "point_without_approach_ids":unbound_points,
         "point_preferred_center_radius_m":POINT_PREFERRED_M,
+        "directional_dedup_degrees":APPROACH_DIRECTION_DEG,
+        "directional_targets_removed":audit["directional_targets_removed"],
         "revisit_stations":len(revisits)}
     return data

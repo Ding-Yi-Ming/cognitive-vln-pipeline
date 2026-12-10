@@ -469,6 +469,7 @@ def build(args,cfg):
             spatial = consolidate_mask_graph(semantic.entities, semantic.object_policy)
             spatial["glass_space_dedup"]=merge_glass_point_spaces(semantic.entities,semantic.object_policy,frames,nodes)
             spatial["after"]=len(semantic.entities)
+            spatial["removed_entities"]=spatial["before"]-spatial["after"]
             write_json(root/"spatial-merge-audit.json", spatial)
         if independent:
             # Release SAM before reviewing the frozen instance evidence.

@@ -128,6 +128,7 @@ def glass_point_category(row):
         return None
     observations = row.get("detections", row.get("attributes", []))
     from .material_risk import MATERIAL_PROMPTS
+    from ..sam31_detector import UNLABELED
     labels = []
     for obs in observations:
         v = obs["values"]
@@ -135,11 +136,11 @@ def glass_point_category(row):
             continue
         prompt = MATERIAL_PROMPTS.get(v.get("material_prompt"))
         label = prompt[0] if prompt else v.get("proposal_hint") or v.get("category")
-        if label and label != "unlabeled":
+        if label and label not in {"unlabeled",UNLABELED}:
             labels.append(label)
     if not labels:
         return None
-    if row.get("category") not in (None, "unlabeled"):
+    if row.get("category") not in (None, "unlabeled", UNLABELED):
         return row["category"]
     from collections import Counter
     votes=Counter(labels)

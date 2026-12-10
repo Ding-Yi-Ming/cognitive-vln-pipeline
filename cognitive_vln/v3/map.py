@@ -26,7 +26,7 @@ from .review import run_review, representative_refs, validate_detector_owned_obj
 from ..v2.landmark_tiers import core_risk_needs_visual_review
 from .portal_review import bind_structural_portals
 from .object_regions import bind_object_regions
-from .approach_refine import refine_object_approaches, point_approach
+from .approach_refine import refine_object_approaches, point_approach, APPROACH_DIRECTION_DEG
 from .entity_proximity import prefer_closer_verified_bindings, restore_entity_approaches
 
 
@@ -318,12 +318,11 @@ class Observations:
             p,q=xz(node),xz(other)
             if dist(p,q)<.55:
                 return False
-            # Different sections of a long sofa along the same side are useful.
-            if dist(surface(node),surface(other))>=.65:
-                return True
+            # Do not let a different footprint projection bypass directional
+            # suppression: inner and outer landings on one ray are redundant.
             a,b=p-center,q-center
             scale=np.linalg.norm(a)*np.linalg.norm(b)
-            return scale>1e-6 and float(np.dot(a,b))/scale<=cos(radians(35))
+            return scale>1e-6 and float(np.dot(a,b))/scale<cos(radians(APPROACH_DIRECTION_DEG))
 
         primary=selected[0]["node"]
         for node in sorted((n for n in candidates if n!=primary),

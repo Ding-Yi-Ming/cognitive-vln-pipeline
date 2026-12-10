@@ -262,3 +262,35 @@ def test_sam31_fixed_layer_rejects_gpt_new_entities():
     with pytest.raises(ValueError, match="new_entities"):
         validate_detector_owned_objects({"new_entities": {"fake": {}}},
                                         {"source": {"object_label_source": "sam31_fixed"}})
+
+
+def test_production_prefetch_warms_sequentially_and_reuses_cache(tmp_path,monkeypatch):
+    from cognitive_vln import sam31_detector as sam
+    events=[]
+    class Worker:
+        meta={"inference_protocol":"lazy_query_masks_v1"}
+        def __init__(self,i): self.i=i
+        def __enter__(self): return self
+        def __exit__(self,*exc): pass
+        def call(self,request):
+            if request.get("control")=="release_cuda_cache":
+                events.append((self.i,"release"))
+                return {}
+            events.append((self.i,request["image"]))
+            return {"detections":[]}
+    workers=[Worker(0),Worker(1)]
+    monkeypatch.setattr(sam,"open_detector",lambda *a,**kw:workers[1])
+    paths={}
+    for i in range(4):
+        path=tmp_path/f"{i}.jpg"
+        path.write_bytes(str(i).encode())
+        paths[str(i)]=path
+    cache=tmp_path/"cache"
+    cache.mkdir()
+    args=(workers[0],{"sam31_workers":2},paths,["table"],cache,tmp_path/"detector.log")
+    report=sam.prefetch_fixed_sam(*args)
+    assert events[:4]==[(0,str(paths["0"])),(0,"release"),(1,str(paths["1"])),(1,"release")]
+    assert report["warmup_jobs"]==2 and report["counts"]["model_calls"]==4
+    events.clear()
+    report=sam.prefetch_fixed_sam(*args)
+    assert not events and report["warmup_jobs"]==0 and report["counts"]["cache_hits"]==4
