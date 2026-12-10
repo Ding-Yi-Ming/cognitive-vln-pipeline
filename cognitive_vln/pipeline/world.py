@@ -466,9 +466,13 @@ class World:
                     center, range_details = point_from_mask(
                         depth, v, u, original_valid, camera, self.object_depth_limit)
                     valid = np.zeros_like(original_valid, dtype=bool)
+                    if center is None:
+                        reject(item, "point_localization_no_depth", polygon=polygon,
+                               **area_info, **range_details)
+                        continue
                     self.sam31_range_counts["semantic_point_only"] += 1
-                    self.sam31_range_counts["semantic_point_xyz" if center is not None else
-                                            "semantic_point_view_only"] += 1
+                    self.sam31_range_counts["semantic_point_xyz"] += 1
+                    self.sam31_range_counts[range_details["point_reason"]] += 1
                 median_range = range_details.get("median_range_m")
             if valid.sum() >= 3:
                 # Transient live and non-SAM detections retain their original depth logic.
@@ -486,9 +490,9 @@ class World:
                         graph_surface = encode_surface(support, GRAPH_VOXEL_M)
                         if not surface:
                             surface = encode_surface(support)
-            # Ordinary instances still require measured surfaces; point-only
-            # material landmarks can instead retain a visual observation.
-            if admission and center is None and not point_mode:
+            # All new offline landmarks require XYZ. Point-only material
+            # landmarks may use an approximate nearby depth sample instead.
+            if admission and center is None:
                 reject(item, "insufficient_resolved_surface",
                        mask_pixels=len(u), depth_supported_pixels=int(valid.sum()), median_range_m=median_range)
                 continue

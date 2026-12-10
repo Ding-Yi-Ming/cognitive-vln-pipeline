@@ -24,12 +24,39 @@ def test_material_prompts_keep_canonical_vocabulary():
     assert unrelated.get("material_hint")=="unknown" and not unrelated.get("material_prompt")
     assert risk_proposal({"proposal_hint":"mirror"},BASE_OBJECTS)["surface_risk_profile"]=="vertical"
 
-def test_background_only_remains_visual_landmark():
+def test_background_only_keeps_approximate_mask_point():
     depth=np.full((100,100),3.,np.float32)
     v,u=np.nonzero(np.pad(np.ones((40,40),bool),30))
     point,audit=point_from_mask(depth,v,u,depth[v,u]>0,CAM,10.)
-    assert point is None
-    assert audit["point_reason"]=="no_distinct_foreground"
+    assert point is not None and abs(point[2]+3.)<1e-6
+    assert audit["point_reason"]=="approximate_mask_depth"
+
+
+def test_single_foreground_pixel_and_missing_local_reference():
+    depth=np.full((100,100),3.,np.float32)
+    depth[30:70,30:70]=0.
+    depth[37,37]=2.
+    v,u=np.nonzero(np.pad(np.ones((40,40),bool),30))
+    point,audit=point_from_mask(depth,v,u,depth[v,u]>0,CAM,10.)
+    assert point is not None and abs(point[2]+2.)<1e-6
+    assert audit["point_reason"]=="approximate_sparse_foreground"
+    depth[:]=np.nan
+    depth[37,37]=2.
+    point,audit=point_from_mask(depth,v,u,depth[v,u]>0,CAM,10.)
+    assert point is not None and abs(point[2]+2.)<1e-6
+    assert audit["point_reason"]=="approximate_mask_depth"
+
+
+def test_missing_mask_depth_uses_nearby_return_but_not_distant_pixels():
+    depth=np.full((100,100),3.,np.float32)
+    depth[30:70,30:70]=0.
+    v,u=np.nonzero(np.pad(np.ones((40,40),bool),30))
+    point,audit=point_from_mask(depth,v,u,depth[v,u]>0,CAM,10.)
+    assert point is not None and abs(point[2]+3.)<1e-6
+    assert audit["point_reason"]=="approximate_neighbor_depth"
+    depth[20:80,20:80]=0.
+    point,audit=point_from_mask(depth,v,u,depth[v,u]>0,CAM,10.)
+    assert point is None and audit["point_reason"]=="no_local_measured_depth"
 
 
 def test_sparse_foreground_returns_one_point_not_a_surface():
@@ -69,7 +96,7 @@ def test_visual_evidence_without_depth_is_reviewable():
     assert representative_observations(row)==[("f0:front",row["attributes"][0]["values"]["polygon"])]
 
 
-def test_world_admits_glass_point_even_with_no_depth_and_skips_surface():
+def test_world_requires_local_depth_for_glass_and_skips_surface():
     from cognitive_vln.pipeline.world import World
     from cognitive_vln.v3.landmark_mapping import mark_fixed_proposals
     world=World("test",{"cell_m":.1,"floor_bin_m":.48},{"radius_m":.1})
@@ -77,14 +104,19 @@ def test_world_admits_glass_point_even_with_no_depth_and_skips_surface():
          "polygon":[[.3,.3],[.7,.3],[.7,.7],[.3,.7]],"confidence":.9}
     response=mark_fixed_proposals({"detections":[row]})
     depth=np.zeros((100,100),np.float32)
-    world.detect(response,"f0:front",depth,CAM,None,rgb_size=(100,100))
+    rejected=world.detect(response,"f0:front",depth,CAM,None,rgb_size=(100,100))
+    assert not world.entities
+    assert rejected["rejected"][0]["reason"]=="point_localization_no_depth"
+    depth[:]=3.
+    depth[30:70,30:70]=0.
+    world.detect(response,"f1:front",depth,CAM,None,rgb_size=(100,100))
     assert len(world.entities)==1
     obj=next(iter(world.entities.values()))
-    assert obj["localization_mode"]==POINT_MODE and obj["position"] is None
+    assert obj["localization_mode"]==POINT_MODE and obj["position"] is not None
     assert obj["attributes"][0]["values"]["bounds_xyz"] is None
     from cognitive_vln.pipeline.mask_graph_fusion import consolidate_mask_graph
     report=consolidate_mask_graph(world.entities,world.object_policy)
-    assert report["observations"]==0 and report["point_landmarks"]["view_only"]==1
+    assert report["observations"]==0 and report["point_landmarks"]["view_only"]==0
 
 
 def test_ordinary_object_keeps_measured_surface_path():

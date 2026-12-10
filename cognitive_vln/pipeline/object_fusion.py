@@ -4,7 +4,7 @@ from math import cos, radians
 import numpy as np
 
 
-PROTOCOL = "rgbd_geometry_first_label_evidence_v5_material_surface"
+PROTOCOL = "rgbd_geometry_first_label_evidence_v6_local_point_required"
 LARGE_OBJECTS = frozenset({"bed", "sofa", "television", "cabinet", "counter", "curtain",
                            "shelf", "bookshelf", "table", "dining table", "coffee table",
                            "desk", "bathtub", "bench", "fireplace", "piano"})

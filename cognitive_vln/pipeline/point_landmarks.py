@@ -1,8 +1,9 @@
 """Point-only visual landmarks; no depth completion, plane or surface fusion.
 
-A point is an approximate acquired foreground sample, not a measured object
-extent. With no such sample, preserve the RGB observation and leave XYZ null.
-The downstream graph can link the observation to an existing viewing station.
+A point is an approximate acquired depth sample near the mask, not a measured
+object extent. Prefer foreground but allow weaker local depth proxies.
+New mapping rejects observations without any local measured point; historical
+point-only artifacts remain readable.
 """
 from math import dist
 
@@ -18,44 +19,64 @@ def point_only(row):
 
 
 def point_from_mask(depth, v, u, valid, camera, max_depth):
-    """Pick one actual near-foreground return; never use transmitted background.
-
-    This is deliberately a cheap depth check, not a recovery of geometry.
-    If there is no nearby background reference or no distinct nearer samples,
-    the position stays unknown. Do not fill it with the camera position.
-    """
+    """Use a measured nearby point; only the preferred path certifies foreground."""
+    from scipy.ndimage import distance_transform_edt
+    depth = np.asarray(depth)
+    z = depth[v, u]
+    valid = np.asarray(valid, dtype=bool) & np.isfinite(z) & (z > .15) & (z < max_depth)
     info = {"method": POINT_MODE, "mask_pixels": len(u),
-            "valid_depth_pixels": int(np.count_nonzero(valid)),
-            "point_depth_pixels": 0}
-    if len(u) < 3 or np.count_nonzero(valid) < 3:
-        return None, {**info, "point_reason": "no_measured_point"}
+            "valid_depth_pixels": int(np.count_nonzero(valid)), "point_depth_pixels": 0}
+
+    def choose(ys, xs, values, ids, reason):
+        k = int(ids[np.argmin((xs[ids]-np.median(xs[ids]))**2 +
+                               (ys[ids]-np.median(ys[ids]))**2)])
+        point = camera_points(xs[k:k+1], ys[k:k+1], values[k:k+1], camera)[0].tolist()
+        return point, {**info, "point_reason": reason, "point_depth_pixels": len(ids),
+                       "median_range_m": float(dist(point, camera["position"]))}
+
+    if not len(u):
+        return None, {**info, "point_reason": "empty_mask"}
     h, w = depth.shape
-    pad = max(2, min(16, int(.1 * max(np.ptp(u), np.ptp(v)))))
+    span = max(np.ptp(u), np.ptp(v))
+    pad = max(2, min(16, int(.1 * span)))
     y0, y1 = max(0, int(v.min()) - pad), min(h, int(v.max()) + pad + 1)
     x0, x1 = max(0, int(u.min()) - pad), min(w, int(u.max()) + pad + 1)
     exterior = np.ones((y1-y0, x1-x0), bool)
     exterior[v-y0, u-x0] = False
     rim = depth[y0:y1, x0:x1][exterior]
     rim = rim[np.isfinite(rim) & (rim > .15) & (rim < max_depth)]
-    if len(rim) < 3:
-        return None, {**info, "point_reason": "no_local_depth_reference"}
-    z = depth[v, u]
-    reference = float(np.median(rim))
-    ids = np.flatnonzero(valid & (z < reference - .08))
-    if len(ids) < 3:
-        return None, {**info, "point_reason": "no_distinct_foreground"}
-    # Choose a measured sample near the median foreground depth and pixel
-    # center. Do not project the center pixel with another pixel's depth.
-    median_z = float(np.median(z[ids]))
-    band = ids[np.abs(z[ids]-median_z) <= max(.08, .04*median_z)]
-    if len(band) < 3:
-        return None, {**info, "point_reason": "unstable_foreground_depth"}
-    k = int(band[np.argmin((u[band]-np.median(u[band]))**2 +
-                           (v[band]-np.median(v[band]))**2)])
-    point = camera_points(u[k:k+1], v[k:k+1], z[k:k+1], camera)[0].tolist()
-    return point, {**info, "point_reason": "approximate_measured_foreground",
-                   "point_depth_pixels": len(band),
-                   "median_range_m": float(dist(point, camera["position"]))}
+    if len(rim) >= 3:
+        ids = np.flatnonzero(valid & (z < float(np.median(rim)) - .08))
+        if len(ids):
+            median_z = float(np.median(z[ids]))
+            band = ids[np.abs(z[ids]-median_z) <= max(.08, .04*median_z)]
+            if len(band) >= 3:
+                return choose(v, u, z, band, "approximate_measured_foreground")
+            if len(band):
+                return choose(v, u, z, band, "approximate_sparse_foreground")
+    ids = np.flatnonzero(valid)
+    if len(ids):
+        # Prefer a near-depth cluster over transmitted distant background.
+        near = float(np.quantile(z[ids], .20))
+        nearest = int(ids[np.argmin(np.abs(z[ids]-near))])
+        band = ids[np.abs(z[ids]-z[nearest]) <= max(.08, .04*float(z[nearest]))]
+        return choose(v, u, z, band, "approximate_mask_depth")
+    # No mask depth: use a measured return immediately outside the silhouette.
+    # This is a low-confidence nearby proxy, never measured object geometry.
+    radius = max(2, min(32, int(np.ceil(.15 * span))))
+    y0, y1 = max(0, int(v.min())-radius), min(h, int(v.max())+radius+1)
+    x0, x1 = max(0, int(u.min())-radius), min(w, int(u.max())+radius+1)
+    exterior = np.ones((y1-y0, x1-x0), bool)
+    exterior[v-y0, u-x0] = False
+    gap = distance_transform_edt(exterior)
+    patch = depth[y0:y1, x0:x1]
+    eligible = exterior & (gap <= radius) & np.isfinite(patch) & (patch > .15) & (patch < max_depth)
+    if eligible.any():
+        closest = float(gap[eligible].min())
+        ys, xs = np.nonzero(eligible & (gap <= closest + 1.))
+        values = patch[ys, xs]
+        return choose(ys+y0, xs+x0, values, np.arange(len(xs)), "approximate_neighbor_depth")
+    return None, {**info, "point_reason": "no_local_measured_depth"}
 
 
 def representative_point(observations):
