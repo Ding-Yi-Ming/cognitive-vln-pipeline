@@ -336,6 +336,18 @@ def semantic_frames(raw):
                     seen.add(ident)
                 elif finalized or record.get("selection_protocol")=="online_original_first_h3_v1":
                     raise ValueError("duplicate photo in original semantic selection")
+        # Global refinement is a semantic-only overlay. Preserve the online
+        # acquisition decisions in raw capture for exact ledger restoration.
+        pruned=frame.get("semantic_global_selection",{})
+        if pruned and not frame.get("geometry_reused_from"):
+            acquisition=dict(row.get("semantic_acquisition",{}))
+            for name,decision in pruned.items():
+                if name not in views or decision.get("selected") is not False:
+                    raise ValueError("invalid global semantic selection overlay")
+                acquisition[name]={**acquisition.get(name,{}),
+                    "selected":False,"reason":"global_reprojected_visual_redundancy",
+                    "global_selection":decision}
+            row["semantic_acquisition"]=acquisition
         row["views"]={**{k:v for k,v in views.items() if is_original(v)},
                       **{k:v for k,v in views.items() if not is_original(v)}}
         frames[frame["id"]]=row

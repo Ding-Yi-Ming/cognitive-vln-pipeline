@@ -19,6 +19,7 @@ from cognitive_vln.v2.original_photos import OriginalPhotos, semantic_frames
 from cognitive_vln.v2.original_photo_selection import (finalize_capture_originals,
     select_original_first_window, persist_original_window)
 from cognitive_vln.v3 import replay_objects
+from cognitive_vln.v2.global_photo_selection import refine_global_selection
 from cognitive_vln.v3.adaptive_keyframes import AdaptiveCoverageAcquisition
 from cognitive_vln.v3.landmark_mapping import enabled as landmark_enabled
 from scripts.audit_adaptive_acquisition import archived_views
@@ -196,6 +197,33 @@ def run(args):
         original_report=finalize_capture_originals(raw,capture,config["mapping"],
                                                    historical["scene"],build.load_depth)
         timings["original_selection_seconds"]=perf_counter()-t
+    if args.selection_mode=="joint" and not args.no_global_refine:
+        t=perf_counter()
+        reference=None
+        if args.compare_simulator_baseline:
+            print("Replaying pure simulator H3 reference for same-target audit",flush=True)
+            reference=[{**frame,"original_views":{},"original_acquisition":{}}
+                       for frame in raw]
+            select_historical_views(source,reference,config["mapping"])
+        print("Global photo refinement before SAM",flush=True)
+        global_report=refine_global_selection(raw,capture,config["mapping"],
+                                              build.load_depth,reference_frames=reference)
+        write_json(out/"global-photo-audit.json",global_report)
+        if global_report.get("status")=="complete":
+            original_report["before_global_refine"]={
+                k:original_report[k] for k in ("planned_unique_originals",
+                        "planned_simulator_views","planned_total_views")}
+            final=global_report["after_counts"]
+            original_report.update(planned_unique_originals=final["original"],
+                planned_simulator_views=final["simulator"],planned_total_views=final["total"])
+            report["online_counts"]=dict(report["counts"])
+            report["counts"]={"selected":final["simulator"],
+                              "discarded":report["independent_input_views"]-final["simulator"]}
+            report["global_projected_coverage"]=global_report["after_coverage"]
+            original_report["global_refinement"]={k:v for k,v in global_report.items()
+                                                  if k!="decisions"}
+        timings["global_selection_and_reference_seconds"]=perf_counter()-t
+        print({k:v for k,v in global_report.items() if k!="decisions"},flush=True)
     if not original_report.get("planned_unique_originals"):
         raise RuntimeError("no usable original RGB-D photos selected")
     write_json(capture/"frames.json",raw)
@@ -273,6 +301,8 @@ def main(argv=None):
     p.add_argument("--sam31-cache-dir",help="Optional exact-image cache for a retry")
     p.add_argument("--selection-mode",choices=("joint","legacy"),default="joint",
                    help="Joint original-first production policy, or historical two-stage comparison")
+    p.add_argument("--no-global-refine",action="store_true",help="Joint H3 only, without global pruning")
+    p.add_argument("--compare-simulator-baseline",action="store_true",help="Audit pure simulator H3 on the same measured target")
     p.add_argument("--selection-only",action="store_true",
                    help="Stop after CPU photo selection; no geometry, SAM or VLM")
     run(p.parse_args(argv))

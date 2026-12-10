@@ -235,3 +235,24 @@ H3 局部98%覆盖目标仅由机器人实测窗口体素构成；真实照片�
 真实照片仅有1.10倍可配置排序偏好，而非绝对优先；纯模拟选择逻辑不变。
 全量已观察账本继续保留用于审计/恢复，不等于必须覆盖的目标。
 该偏好和角度过滤是项目适配，需跨场景验证，不保证固定照片数量。
+
+
+Global semantic refinement (before SAM): retain the original online H3
+ledger, prune only a separate semantic selection overlay after capture.
+One measured point per robot-observed H3 voxel is the fixed global target.
+Use the existing OpenMask3D visibility projection port to certify measured
+depth agreement, even where native and rendered voxel indices differ.
+Exact independent camera-to-surface ray pairs preserve multiview support;
+reverse-delete across windows with cumulative 99.5% surface, 98%
+independent, 95% per-removed-view local coverage retention. Reuse existing
+aligned RGB comparison: native images may be visually explained only by
+native images; simulated images can be explained by measured native overlap.
+Require 85% of all sampled pixels explained (invalid depth is not fabricated);
+protect existing weak-depth RGB-only selections. Re-certify prior removed
+views if a witness is removed. No station quota, no fixed image budget.
+These are project-adapted conservative defaults, not a semantic recall guarantee.
+Audit per-photo geometry, visual witnesses, before/after counts and coverage.
+Historical replay --compare-simulator-baseline measures pure H3 reference
+on exactly the same projected target; --no-global-refine is the online-only
+ablation. Production applies refinement only at an exportable final capture
+checkpoint. Raw geometry and acquired image bytes stay unchanged.

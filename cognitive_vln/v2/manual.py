@@ -1191,8 +1191,23 @@ def collect(args, cfg):
                     "global_blocked","action_budget","decision_budget","teacher_error"}):
                 raise ValueError("global continuation requires a previously incomplete global pass")
 
-            def checkpoint():
+            def checkpoint(finalize=False):
                 rec.flush_semantic_photos()
+                # Invalidate a previous final semantic plan on continuation;
+                # never change the underlying online acquisition ledger.
+                for frame in rec.frames:
+                    frame.pop("semantic_global_selection",None)
+                if finalize and rec.sparse_rgb and rec.original_photos.status=="available":
+                    from .global_photo_selection import refine_global_selection
+                    with rec.timed("global_semantic_photo_selection"):
+                        try:
+                            photo_audit=refine_global_selection(
+                                rec.frames,root,mapping,load_depth)
+                        except (OSError,ValueError,RuntimeError) as exc:
+                            print(f"Global photo refinement failed; retaining online H3 photos: {exc}",flush=True)
+                            photo_audit={"status":"failed","error":str(exc)}
+                        write_json(root/"global-photo-audit.json",photo_audit)
+                        print({k:v for k,v in photo_audit.items() if k!="decisions"},flush=True)
                 write_jsonl(root/"teacher_trajectories.jsonl",rec.traces)
                 write_json(root/"frames.json",rec.frames)
                 write_json(root/"coverage_progress.json",coverage)
@@ -1679,7 +1694,8 @@ def collect(args, cfg):
                 print(f"After {len(rec.traces)} tasks: {audit['actionable_frontier_groups']} actionable frontiers; "
                       f"{audit['new_observed_cells']} new evidence states; ready={audit['ready']}; "
                       f"coverage={audit['coverage_status']} (true coverage unknown)",flush=True)
-                checkpoint()
+                checkpoint(finalize=(error is None and audit["ready"] and
+                                     len(rec.traces)==cfg["mapping_tasks"]))
                 if error is not None: raise error
                 previous=None
                 interrupted=None
