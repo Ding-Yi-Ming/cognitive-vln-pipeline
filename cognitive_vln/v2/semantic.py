@@ -95,6 +95,8 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True, atomic_object
                "source":f"{backend}_depth" if metric is not None else f"{backend}_view_only",
                "confidence":obj["confidence"], "detections":obj.get("attributes",[]), "kind":"portal" if
                category in {"door","doorway"} else "landmark"}
+        if obj.get("localization_mode"):
+            row["localization_mode"] = obj["localization_mode"]
         if "detector_evidence" in obj:
             row["detector_evidence"] = obj["detector_evidence"]
         if "merged_entity_ids" in obj:
@@ -479,13 +481,14 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
                                    and not core_risk_needs_visual_review(obj,sam31=sam31_landmarks))
             else:
                 semantic_eligible=obj.get("navigation_role")=="global_landmark" and confirmed
-            eligible=semantic_eligible and not obj.get("requires_instance_review") and obj.get("position") is not None and bool(targets)
+            eligible=(semantic_eligible and not obj.get("requires_instance_review") and bool(targets)
+                      and (obj.get("position") is not None or obj.get("localization_mode") == "semantic_point_only_v1"))
             obj["navigation_role"]="global_landmark" if eligible else "local_object"
             obj["decision_anchor"]=None
             obj["coarse_anchor"]=None
             if eligible:
                 anchor=min(targets,key=lambda n:(n not in important,
-                    dist(obj["position"],nodes[n]["position"]),-nodes[n].get("clearance_m",0),n))
+                    dist(obj["position"],nodes[n]["position"]) if obj["position"] is not None else 0.,-nodes[n].get("clearance_m",0),n))
                 obj["decision_anchor"]=anchor
                 important.add(anchor); object_nodes.add(anchor)
     for n,row in nodes.items():

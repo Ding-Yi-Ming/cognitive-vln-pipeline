@@ -475,6 +475,8 @@ class Planner:
         """Existing map evidence schema, also used by semantic recall."""
         obj=self.entities[eid]
         item={"entity":eid,"name":obj["name"],"kind":kind,**semantic_hint(obj)}
+        if obj.get("localization_mode") == "semantic_point_only_v1":
+            item.update(requires_visual_confirmation=True, approach_quality="near")
         if kind=="candidate_landmark":
             approach=next((t for t in obj["targets"] if t["node"]==node and t["kind"]==kind),{})
             item.update(requires_visual_confirmation=True,

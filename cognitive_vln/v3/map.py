@@ -10,6 +10,7 @@ import numpy as np
 from ..habitat import camera_points, direction, signed_turn
 from ..io import file_digest, read_json, relpath, write_json
 from ..pipeline.world import length, vector
+from ..pipeline.point_landmarks import POINT_MODE, point_only
 from ..v2.build import load_depth, read_traces, INSTANCE_FUSION_PROTOCOL, INSTANCE_FUSION_METHOD
 from ..v2.original_photos import is_original
 from ..v2.object_vocabulary import OBJECT_PROTOCOL, object_category
@@ -25,7 +26,7 @@ from .review import run_review, representative_refs, validate_detector_owned_obj
 from ..v2.landmark_tiers import core_risk_needs_visual_review
 from .portal_review import bind_structural_portals
 from .object_regions import bind_object_regions
-from .approach_refine import refine_object_approaches
+from .approach_refine import refine_object_approaches, point_approach
 from .entity_proximity import prefer_closer_verified_bindings, restore_entity_approaches
 
 
@@ -452,7 +453,8 @@ def route_entity_ids(data,path,node_ids,geometry_edges=()):
         return (lo[0]-1.1<=p[0]<=hi[0]+1.1 and lo[2]-1.1<=p[2]<=hi[2]+1.1 and lo[1]-1.62<=p[1]<=hi[1]+1.62)
     return [eid for eid,obj in entities.items() if (obj.get("threshold") in nodes and near(nodes[obj["threshold"]]["position"])) or
             (obj["position"] is not None and near(obj["position"])) or
-            (obj["position"] is None and any(v["node"] in via for v in obj["views"]))]
+            ((obj["position"] is None or point_only(obj)) and any(v["node"] in via for v in obj["views"])) or
+            (point_only(obj) and any(t["node"] in via for t in obj.get("targets",[])))]
 
 
 def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None,prepare_projection=False):
@@ -509,7 +511,16 @@ def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None,prep
                                "confidence":"projected_threshold","side":direction(signed_turn(
                                vector(where[3],where[4]),vector(where[2],obj["position"] or threshold)))})
             continue
-        if obj["position"] is None:
+        if point_only(obj):
+            target=next((t for t in obj.get("targets",[]) if t["node"] in node_ids),None)
+            if target:
+                where=project(nodes[target["node"]]["position"],height_aware=True)
+                if where and where[0]<.4:
+                    result.append({"type":"approach_landmark" if where[1]>=total-.26 else "pass_landmark",
+                                   "label":obj["name"],"entity":eid,"s_m":where[1],
+                                   "confidence":"approximate_point_approach"})
+                    continue
+        if obj["position"] is None or point_only(obj):
             viewpoints=[x for x in obj["views"] if x["node"] in node_ids]
             if viewpoints:
                 where=project(nodes[viewpoints[0]["node"]]["position"],height_aware=True)
@@ -614,15 +625,20 @@ def rebuild_semantics(result, floors, *, retained_base_anchors=(), require_objec
 
 def make_entity(eid, name, category, aliases, pos, refs, observer, status, source, confidence=None,
                 *, detections=()):
+    is_point=any(point_only(d.get("values", {})) for d in detections)
     views=[v for ref in refs if ":" in ref and (v:=observer.viewpoint(ref,pos))]
-    targets=observer.visible_approaches(pos,views,detections)
+    if is_point:
+        targets=point_approach(observer.nodes,views,pos)
+    else:
+        targets=observer.visible_approaches(pos,views,detections)
     near=targets[0]["node"] if targets else None
     # Region ownership is recomputed from XYZ and the actual semantic cells
     # in rebuild_semantics, independently of these visible navigation nodes.
     return {"name":name,"category":category,"aliases":aliases,"region":None,"position":pos,
             "anchor":near,"views":views,"targets":targets,
             "evidence_refs":list(dict.fromkeys(refs)),"threshold":None,"connections":[],
-            "source":source,"status":status,"confidence":confidence,"attributes":{}}
+            "source":source,"status":status,"confidence":confidence,"attributes":{},
+            **({"localization_mode":POINT_MODE,"localization_quality":"approximate" if pos is not None else "view_only"} if is_point else {})}
 
 
 from ..performance import timed
@@ -689,6 +705,8 @@ def build_automatic_evidence(old,capture,traces, *, region_mode="physical"):
 
 def bind_approach_pins(row, patch, observer, edges):
     """Attach semantic positions only to observed, connected floor landing points."""
+    if point_only(row):
+        return
     for record in patch.get("approach_pins",[]):
         mark=record["pin"]
         anchor=observer.floor_anchor(mark,.52)
@@ -804,7 +822,10 @@ def summarize(data):
             **({"global_landmarks":sum(o.get("navigation_role")=="global_landmark" for o in objects.values()),
                 "local_objects":sum(o.get("navigation_role")=="local_object" for o in objects.values())}
                if data["source"].get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL else {}),
-            "entities":len(objects),"localized_entities":sum(obj["position"] is not None for obj in objects.values()),
+            "entities":len(objects),"localized_entities":sum(obj["position"] is not None and not point_only(obj) for obj in objects.values()),
+            "point_only_entities":sum(point_only(obj) for obj in objects.values()),
+            "approximate_point_entities":sum(point_only(obj) and obj["position"] is not None for obj in objects.values()),
+            "view_only_point_entities":sum(point_only(obj) and obj["position"] is None for obj in objects.values()),
             "observed_viewpoints":sum(len(obj["views"]) for obj in objects.values()),
             "approach_positions":sum(len(near(obj)) for obj in objects.values()),
             "candidate_approach_positions":sum(t.get("approach_quality") in {"candidate_near","candidate_fallback"}

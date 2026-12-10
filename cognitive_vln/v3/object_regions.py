@@ -30,7 +30,8 @@ def priority_region_policy(data):
 
 
 def core_region_required(row):
-    return row.get("status") != "rejected" and is_core_review_category(row.get("category"))
+    return (row.get("status") != "rejected" and row.get("localization_mode") != "semantic_point_only_v1"
+            and is_core_review_category(row.get("category")))
 
 
 class ObjectRegionIndex:
@@ -296,7 +297,7 @@ def bind_object_regions(data, floors, *, require_bound=False):
                 obj["region_binding"]["requires_gpt_region_review"] = False
         method = obj["region_binding"]["method"]
         counts[method] += 1
-        if require_bound and not priority and obj["region"] is None:
+        if require_bound and not priority and obj["region"] is None and obj.get("localization_mode") != "semantic_point_only_v1":
             # Preserve unresolved evidence in the audit, but never expose it as
             # a navigable map object with an invented room assignment.
             excluded[eid] = {"category":obj.get("category"), "position":obj.get("position"),

@@ -4,7 +4,11 @@ Attribute prompts are open-vocabulary SAM queries, not new canonical object
 classes, and are not generated from test-scene annotations. The raw category
 inventory is an offline audit only. Geometry must use measured sensor points.
 """
-from .transparent_surface import GLASS_TABLE_PROMPTS
+GLASS_TABLE_PROMPTS = {
+    "glass table": "table",
+    "glass coffee table": "coffee table",
+    "glass dining table": "dining table",
+}
 
 # Whole object prompts only. Never promote a glass pane to a second cabinet,
 # or a tabletop to a second table. Canonical names are unchanged.
@@ -70,8 +74,8 @@ INTRINSIC = {
     "ladder":("unknown","thin"),
 }
 # Generic official labels omit material (notably table, cabinet, vase).
-# Do not assume glass. Give these an evidence-only recovery opportunity if
-# standard admission fails; successful normal observations are unchanged.
+# Do not assume glass. Retain a visual point-only hypothesis if standard
+# admission fails; successful normal observations are unchanged.
 POTENTIAL = {
     **{k:"horizontal" for k in ("table","coffee table","dining table","side table","desk","shelf","counter")},
     **{k:"vertical" for k in ("cabinet","wardrobe","dresser","shower","picture frame","refrigerator","dishwasher","oven","microwave")},

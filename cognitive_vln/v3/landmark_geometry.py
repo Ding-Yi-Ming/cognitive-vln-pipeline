@@ -138,6 +138,9 @@ def shape_risk_from_cells(category, cells):
 
 
 def landmark_shape_risk(row, category):
+    from ..pipeline.point_landmarks import point_only
+    if point_only(row):
+        return None
     # Partial single-view observations already use the weak-evidence policy.
     # Require independent acquired positions before using a shape prior here.
     from .mixed_instance_recovery import camera_position, pose_count

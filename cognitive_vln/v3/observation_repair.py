@@ -6,6 +6,7 @@ import numpy as np
 
 from ..io import digest
 from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface, voxel_centers
+from ..pipeline.point_landmarks import point_only, representative_point
 
 
 def observation_key(obs):
@@ -59,7 +60,7 @@ def repair_plan(row, evidence, verdict, presented):
     repaired=trim_observations(row, list(indices.values()))
     # If the removed mask was the sole bridge between different instances,
     # the remaining masks must not be falsely certified as one object.
-    if len(retained)>1:
+    if len(retained)>1 and not point_only(row):
         from ..pipeline.mask_graph_fusion import consolidate_mask_graph
         from ..pipeline.object_fusion import evidence_policy
         raw={}
@@ -87,6 +88,18 @@ def trim_observations(row, removed):
             raise ValueError("repair evidence changed")
         indices.add(i)
     kept=[o for i,o in enumerate(old) if i not in indices]
+    if point_only(row):
+        if not kept:
+            raise ValueError("point landmark has no remaining visual evidence")
+        refs=sorted({o["frame"] for o in kept})
+        out.update(attributes=kept, views=refs, evidence_refs=refs,
+                   position=representative_point(kept), instance_observations=len(refs),
+                   confidence=max(o["values"].get("confidence", 0.) for o in kept), anchors=[])
+        if len(out.get("merged_entity_ids", [])) == len(old):
+            out["merged_entity_ids"] = [eid for i,eid in enumerate(out["merged_entity_ids"]) if i not in indices]
+        out.pop("region_binding", None)
+        out["observation_repair"] = {"removed":deepcopy(removed), "point_only":True}
+        return out
     cells=set().union(*(decode_surface(o["values"].get(GRAPH_FIELD) or "") for o in kept
                          if not o["values"].get("possible_reflection")))
     if not cells:

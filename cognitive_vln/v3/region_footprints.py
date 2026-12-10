@@ -135,7 +135,7 @@ def observed_surface_sides(regions, floors, entities):
         if not labels:
             continue
         for eid,obj in entities.items():
-            if obj.get("status")=="rejected" or obj.get("position") is None:
+            if obj.get("status")=="rejected" or obj.get("position") is None or obj.get("localization_mode") == "semantic_point_only_v1":
                 continue
             pos=np.asarray(obj["position"],dtype=float)
             if pos.shape!=(3,) or not np.isfinite(pos).all() or not -.2<=pos[1]-floor.y<=3.2:

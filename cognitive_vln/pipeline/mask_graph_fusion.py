@@ -17,6 +17,7 @@ from scipy.spatial import cKDTree
 from scipy.sparse import csr_matrix
 
 from .object_fusion import summarize_observations, landmark_hint_conflict
+from .point_landmarks import point_only, merge_point_observations
 from .mask_surface_refinement import refine_cluster, clipped_observation
 from .surface_voxels import FIELD, GRAPH_FIELD, GRAPH_VOXEL_M, VOXEL_M, decode_surface, voxel_centers
 
@@ -307,7 +308,7 @@ def _consolidate_mask_graph(entities, policy):
     """Fuse one raw observation per SAM landmark row and retain audit evidence."""
     started = perf_counter()
     ids = sorted(eid for eid, row in entities.items()
-                 if row.get("source") == "sam31_rgbd" and row.get("kind") == "landmark")
+                 if row.get("source") == "sam31_rgbd" and row.get("kind") == "landmark" and not point_only(row))
     observations = []
     for eid in ids:
         attrs = entities[eid].get("attributes", [])
@@ -503,8 +504,12 @@ def _consolidate_mask_graph(entities, policy):
 
 
 def consolidate_mask_graph(entities, policy):
-    """Fuse every admitted SAM observation in the same measured mask graph."""
-    return _consolidate_mask_graph(entities, policy)
+    """Fuse measured SAM surfaces; keep point-only semantics out of the graph."""
+    report = _consolidate_mask_graph(entities, policy)
+    report["point_landmarks"] = merge_point_observations(entities, policy)
+    report["after"] = len(entities)
+    report["removed_entities"] = report["before"] - report["after"]
+    return report
 
 
 def compact_spatial_audit(report):
