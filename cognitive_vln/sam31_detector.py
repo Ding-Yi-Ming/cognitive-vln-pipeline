@@ -223,14 +223,18 @@ def hybrid_proposals(text, auto):
                              "hybrid_auto_duplicates":len(suppressed),"hybrid_auto_added":len(arows)-len(suppressed)}}
 
 
+def sam_cache_entry(detector, request, cache):
+    key = digest({"cache_protocol":"sam31_exact_image_v1","detector":detector.meta,
+                  "parameters":{k:v for k,v in request.items() if k!="image"},
+                  "image_sha256":file_digest(request["image"])})
+    return key, cache / (key + ".json")
+
+
 def cached_sam_detection(detector, request, cache, stats):
     """Reuse a successful response only for the same image, model and request."""
     if isinstance(detector, HybridSAM31Worker):
         return detector.cached_call(request, cache, stats)
-    key = digest({"cache_protocol":"sam31_exact_image_v1","detector":detector.meta,
-                  "parameters":{k:v for k,v in request.items() if k!="image"},
-                  "image_sha256":file_digest(request["image"])})
-    path = cache / (key + ".json")
+    key, path = sam_cache_entry(detector, request, cache)
     try:
         stored = read_json(path)
         raw = stored["response"]
@@ -310,13 +314,53 @@ def prefetch_fixed_sam(detector, settings, paths, classes, cache, log, *, imgsz=
                 raise RuntimeError("parallel SAM workers have different inference identities")
             pool.append(worker)
         load_seconds=perf_counter()-started
-        with ThreadPoolExecutor(max_workers=len(pool)) as executor:
-            futures=[executor.submit(consume,w,jobs[i::len(pool)]) for i,w in enumerate(pool)]
-            for future in futures:
-                stats,errors=future.result()
-                counts.update(stats); failures.extend(errors)
+        # Sequentially warm each lazy text worker using its first real cache
+        # miss. A successful warmup is a completed job, not extra inference.
+        parts=[list(jobs[i::len(pool)]) for i in range(len(pool))]
+        warm_started=perf_counter()
+        warmed=0
+        ready=[]
+        for i,(worker,part) in enumerate(zip(pool,parts)):
+            component=worker.text if isinstance(worker,HybridSAM31Worker) else worker
+            if component.meta.get("inference_protocol")!="lazy_query_masks_v1":
+                ready.append((worker,part))
+                continue
+            candidate=None
+            for j,(ref,path) in enumerate(part):
+                request={"image":path,"classes":list(classes),"imgsz":imgsz}
+                if not isinstance(worker,HybridSAM31Worker):
+                    request["hybrid_auto_policy"]="never"
+                _,entry=sam_cache_entry(component,request,cache)
+                if not entry.is_file():
+                    candidate=j
+                    break
+            if candidate is not None:
+                stats,errors=consume(worker,[part[candidate]])
+                counts.update(stats)
+                failures.extend({**e,"worker":i,"phase":"warmup"} for e in errors)
+                if errors:
+                    # Ordinary ordered admission retries unfinished jobs.
+                    continue
+                part.pop(candidate)
+                warmed+=1
+                try:
+                    component.call({"control":"release_cuda_cache"})
+                except (RuntimeError,ValueError,OSError,TimeoutError) as error:
+                    failures.append({"worker":i,"phase":"warmup_release","error":type(error).__name__,
+                                     "message":str(error)})
+                    continue
+            ready.append((worker,part))
+        warm_seconds=perf_counter()-warm_started
+        if ready:
+            with ThreadPoolExecutor(max_workers=len(ready)) as executor:
+                futures=[executor.submit(consume,w,part) for w,part in ready]
+                for future in futures:
+                    stats,errors=future.result()
+                    counts.update(stats); failures.extend(errors)
     return {"workers":len(pool),"requested_workers":workers,"enabled":True,"unique_images":len(jobs),
             "worker_start_seconds":load_seconds,"wall_seconds":perf_counter()-started,
+            "warmup_mode":"sequential_cache_miss","warmup_seconds":warm_seconds,
+            "warmup_jobs":warmed,"parallel_workers":len(ready),
             "counts":dict(counts),"errors":failures}
 
 
