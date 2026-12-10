@@ -27,6 +27,7 @@ DEFAULTS = {
     "rgb_only_angle_deg": 25., "rgb_only_change": .20,
     "original_gain_bonus": 1.10,
     "independent_source_ledgers": False,
+    "protect_local_weak_depth": False,
 }
 
 
@@ -43,7 +44,8 @@ def settings(mapping):
             or cfg["rgb_only_pose_m"] <= 0 or not 0 < cfg["rgb_only_angle_deg"] < 180
             or not 0 < cfg["rgb_only_change"] <= 1
             or not 1. <= cfg["original_gain_bonus"] <= 2.
-            or type(cfg["independent_source_ledgers"]) is not bool):
+            or type(cfg["independent_source_ledgers"]) is not bool
+            or type(cfg["protect_local_weak_depth"]) is not bool):
         raise ValueError("invalid H3 semantic acquisition settings")
     return cfg
 
@@ -84,7 +86,17 @@ def features(camera, depth, rgb, cfg, max_depth):
     rays = rays / np.maximum(norms[:, None], 1e-8)
     # RGB-only evidence never creates synthetic geometry. Quantised low-res
     # appearance is just a fallback when most depth is unavailable.
+    # Use the same 6x6 local support and 85% minimum as global pruning.
+    # Record only weak tile IDs, without inferring missing object geometry.
+    weak_tiles=[]
+    if cfg["protect_local_weak_depth"]:
+        yy,xx=np.indices(valid.shape)
+        tile=(yy*6//valid.shape[0])*6+xx*6//valid.shape[1]
+        count=np.bincount(tile.ravel(),minlength=36)
+        measured=np.bincount(tile[valid],minlength=36)
+        weak_tiles=np.flatnonzero((count>0)&(measured<np.ceil(.85*count))).tolist()
     return {"keys": [tuple(v) for v in voxels.tolist()], "weights": weights,
+            "weak_tiles":weak_tiles,
             "rays": rays.astype(np.float32), "position": position,
             "rotation": np.asarray(camera["rotation_xyzw"], float),
             "valid_fraction": float(valid.mean()), "appearance": color}
@@ -98,6 +110,7 @@ class AdaptiveCoverageAcquisition:
         self.complete = set() # voxels with requested independent support
         self.stats = Counter()
         self.rgb_only = []
+        self.local_weak_rgb = []
         self.observed = set()
         self.dot = cos(radians(self.cfg["view_angle_deg"]))
         self.pose_dot = cos(radians(self.cfg["rgb_only_angle_deg"])/2.)
@@ -142,6 +155,36 @@ class AdaptiveCoverageAcquisition:
                     return False
         return True
 
+    def _local_weak_novel(self, candidate):
+        """Protect small weak-depth regions even when most of the image is valid.
+        
+        A nearby previously accepted same-source view is only a cheap visual
+        redundancy witness. No new metric geometry is inferred.
+        """
+        weak=candidate.get("weak_tiles",[])
+        if not self.cfg["protect_local_weak_depth"] or not weak:
+            return False
+        appearance=np.rint(candidate["appearance"]*255).astype(np.uint8)
+        yy,xx=np.indices(appearance.shape[:2])
+        tile=(yy*6//yy.shape[0])*6+xx*6//xx.shape[1]
+        covered=set()
+        for pos,angle,prior,prior_tiles in self.local_weak_rgb:
+            if (np.linalg.norm(pos-candidate["position"])>self.cfg["rgb_only_pose_m"]
+                    or abs(np.dot(angle,candidate["rotation"]))<self.pose_dot
+                    or prior.shape!=appearance.shape):
+                continue
+            comparable=set(weak)&set(prior_tiles)-covered
+            if not comparable:
+                continue
+            delta=np.max(np.abs(appearance.astype(np.int16)-prior.astype(np.int16)),axis=-1)
+            for t in comparable:
+                pixels=delta[tile==t]
+                if len(pixels) and np.mean(pixels<=255*self.cfg["rgb_only_change"])>=.85:
+                    covered.add(t)
+            if covered>=set(weak):
+                return False
+        return True
+
     def _remember(self, candidate):
         _, _, _, independent = self._gain(candidate)
         for i, k in enumerate(candidate["keys"]):
@@ -154,6 +197,9 @@ class AdaptiveCoverageAcquisition:
         if candidate["valid_fraction"] < self.cfg["min_valid_depth_fraction"]:
             self.rgb_only.append((candidate["position"].copy(), candidate["rotation"].copy(),
                                   candidate["appearance"].copy()))
+        if self.cfg["protect_local_weak_depth"] and candidate.get("weak_tiles"):
+            self.local_weak_rgb.append((candidate["position"].copy(),candidate["rotation"].copy(),
+                np.rint(candidate["appearance"]*255).astype(np.uint8),tuple(candidate["weak_tiles"])))
 
     def select_panorama(self, candidates, *, preferred=(), prepared_features=None):
         """Greedy weighted marginal set coverage over a bounded observation window.
@@ -228,17 +274,19 @@ class AdaptiveCoverageAcquisition:
             else:
                 rank_gain=gain
             weak_depth = self._rgb_only_novel(candidate)
+            local_weak = self._local_weak_novel(candidate)
             need_first_coverage = len(window_missing) > (1.-self.cfg["window_surface_coverage"])*len(window_voxels)
             # H3 exhausts unoptimised voxels in repeated coverage rounds.
             # Do not stop on a low per-image gain if the current observed
             # window still has a material uncovered surface.
             eligible = bool(gain > 0 and (fraction >= 1-self.cfg["insert_ratio"]
-                            or (need_first_coverage and novel>0))) or weak_depth
-            return eligible, rank_gain, fraction, novel, weak_depth
+                            or (need_first_coverage and novel>0))) or weak_depth or local_weak
+            return eligible, rank_gain, fraction, novel, weak_depth, local_weak
         def record(name, values):
-            eligible,gain,fraction,novel,weak_depth=values
+            eligible,gain,fraction,novel,weak_depth,local_weak=values
             candidate=pending.pop(name)
             reason=("rgb_only_novel" if weak_depth and fraction < 1-self.cfg["insert_ratio"]
+                    else "local_weak_depth_novel" if local_weak and fraction < 1-self.cfg["insert_ratio"]
                     else "window_surface_completion" if eligible and fraction < 1-self.cfg["insert_ratio"]
                     else "weighted_coverage_gain" if eligible else "coverage_redundant")
             decision={"protocol":PROTOCOL, "selected":eligible, "reason":reason,
@@ -254,7 +302,8 @@ class AdaptiveCoverageAcquisition:
                     outside_target_voxels=len(candidate["keys"])-len(scored[name]["keys"]),
                     target_weighted_gain=round(gain,6))
             if eligible:
-                if candidate["valid_fraction"] < self.cfg["min_valid_depth_fraction"]:
+                if (candidate["valid_fraction"] < self.cfg["min_valid_depth_fraction"]
+                        or (self.cfg["protect_local_weak_depth"] and candidate.get("weak_tiles"))):
                     # Store only the small RGB-only comparison signature;
                     # JPEG encoding must not perturb future resume choices.
                     profile=np.rint(candidate["appearance"]*255).astype(np.uint8)

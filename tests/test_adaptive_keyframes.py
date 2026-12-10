@@ -118,6 +118,23 @@ class AdaptiveKeyframes(TestCase):
             self.assertEqual(restored.select_source_preserving({"sim":panel},{"real":features}),
                              sampler.select_source_preserving({"sim":panel},{"real":features}))
 
+    def test_local_weak_depth_keeps_small_novel_patch_and_rejects_repeat(self):
+        self.cfg["mapping"]["coverage_acquisition"]["protect_local_weak_depth"]=True
+        s=AdaptiveCoverageAcquisition(self.cfg["mapping"])
+        sim=Sim([0,0,0])
+        d=self.depth.copy()
+        d[:6,:6]=0.
+        rgb=self.rgb.copy()
+        self.assertTrue(s.select(sim.camera("front"),d,rgb)["selected"])
+        self.assertFalse(s.select(sim.camera("front"),d,rgb)["selected"])
+        changed=rgb.copy()
+        changed[:6,:6]=255
+        decision=s.select(sim.camera("front"),d,changed)
+        self.assertTrue(decision["selected"])
+        self.assertEqual(decision["reason"],"local_weak_depth_novel")
+        self.assertGreater(decision["valid_depth_fraction"],.85)
+        self.assertFalse(s.select(sim.camera("front"),d,changed)["selected"])
+
     def test_original_priority_then_simulator_complement(self):
         sim=Sim([0,0,0])
         sampler=AdaptiveCoverageAcquisition(self.cfg["mapping"])
