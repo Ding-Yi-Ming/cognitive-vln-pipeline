@@ -146,7 +146,7 @@ def test_glass_space_dedup_only_explicit_glass_same_floor():
     rows={"a":glass("f0:front"),"b":glass("f1:front"),"c":glass("f2:front"),
           "d":glass("f3:front"),"ordinary":_row("f1:front",None)}
     frames={f"f{i}":{"pose":{"position":p}} for i,p in enumerate(
-        ([.2,0,.2],[.8,0,.8],[3.,0,.2],[.2,3.,.2]))}
+        ([.2,0,.2],[.8,0,.8],[4.2,0,.2],[.2,3.,.2]))}
     nodes={str(i):{"position":v["pose"]["position"],"floor":"upper" if i=="f3" else "ground",
                     "adjacent":["edge"]} for i,v in frames.items()}
     audit=merge_glass_point_spaces(rows,DEFAULT_POLICY,frames,nodes)
@@ -171,22 +171,63 @@ def test_point_approach_without_registered_view_uses_safe_pose_or_region():
     assert not point_approach(nodes,[],None,poses=poses,safe=lambda n:n=="up")
 
 
-def test_glass_region_dedup_keeps_other_rooms_and_measured_objects():
+def test_glass_final_distance_dedup_does_not_collapse_a_large_room():
     from cognitive_vln.v3.approach_refine import deduplicate_glass_regions
-    def row(ref,region,glass=True):
-        raw=_row(ref,None)
+    def row(ref,region,point,glass=True):
+        raw=_row(ref,point)
         if glass:
             raw["attributes"][0]["values"]["material_hint"]="glass"
         return {"localization_mode":POINT_MODE if glass else None,
-                "category":"table","region":region,"status":"confirmed","position":None,
-                "evidence_refs":[ref],"views":[{"node":"n","frame":ref}],
+                "category":"table","region":region,"status":"confirmed","position":point,
+                "evidence_refs":[ref],"views":[],
                 "detections":raw["attributes"]}
-    entities={"a":row("f0:front","r0"),"b":row("f1:front","r0"),
-              "c":row("f2:front","r1"),"normal":row("f3:front","r0",False)}
-    data={"semantic":{"entities":entities,"regions":{"r0":{},"r1":{}}}}
+    entities={"a":row("f0:front","r0",[0.,1.,0.]),
+              "b":row("f1:front","r0",[2.,1.,0.]),
+              "c":row("f2:front","r0",[4.,1.,0.]),
+              "d":row("f3:front","upper",[0.,4.,0.]),
+              "normal":row("f4:front","r0",[.1,1.,0.],False)}
+    data={"semantic":{"entities":entities,"regions":{"r0":{"floor":"ground"},"upper":{"floor":"up"}}}}
     assert len(deduplicate_glass_regions(data))==1
-    assert set(entities)=={"a","c","normal"}
+    assert set(entities)=={"a","c","d","normal"}
     assert entities["a"]["evidence_refs"]==["f0:front","f1:front"]
+    assert not deduplicate_glass_regions(data)  # no chaining through b
+
+
+def test_glass_pre_review_distance_crosses_grid_boundary_and_does_not_chain():
+    from cognitive_vln.pipeline.point_landmarks import merge_glass_point_spaces
+    rows={eid:_row(f"f{i}:front",point) for i,(eid,point) in enumerate(
+        (("a",[1.9,1.,0.]),("b",[4.9,1.,0.]),("c",[7.,1.,0.])))}
+    for row in rows.values():
+        row["attributes"][0]["values"]["material_hint"]="glass"
+    frames={f"f{i}":{"pose":{"position":[x,0.,0.]}} for i,x in enumerate((1.9,4.9,7.))}
+    nodes={key:{"position":f["pose"]["position"],"floor":"ground","adjacent":["edge"]}
+           for key,f in frames.items()}
+    report=merge_glass_point_spaces(rows,DEFAULT_POLICY,frames,nodes)
+    assert report["max_distance_m"]==3.0 and report["removed"]==1
+    assert set(rows)=={"a","c"}
+    assert not merge_glass_point_spaces(rows,DEFAULT_POLICY,frames,nodes)["removed"]
+
+
+def test_glass_view_only_distance_uses_observation_pose_not_room():
+    from cognitive_vln.v3.approach_refine import deduplicate_glass_regions
+    entities={}
+    frames={}
+    nodes={}
+    for i,x in enumerate((0.,2.,6.)):
+        eid=str(i)
+        ref=f"f{i}:front"
+        raw=_row(ref,None)
+        raw["attributes"][0]["values"]["material_hint"]="glass"
+        entities[eid]={"localization_mode":POINT_MODE,"category":"table","region":"large",
+                       "status":"confirmed","position":None,"evidence_refs":[ref],
+                       "views":[{"node":eid,"frame":ref}],"detections":raw["attributes"]}
+        frames[f"f{i}"]={"pose":{"position":[x,0.,0.]}}
+        nodes[eid]={"position":[x,0.,0.],"floor":"ground","adjacent":["edge"]}
+    data={"semantic":{"entities":entities,"regions":{"large":{"floor":"ground"}}},
+          "frames":frames,"geometry":{"nodes":nodes}}
+    assert len(deduplicate_glass_regions(data))==1
+    assert set(entities)=={"0","2"} and entities["0"]["position"] is None
+    assert not deduplicate_glass_regions(data)
 
 
 def test_directional_approaches_remove_outer_layer_not_other_sides():

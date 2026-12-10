@@ -693,6 +693,8 @@ def build_automatic_evidence(old,capture,traces, *, region_mode="physical"):
             row["detector_evidence"]=obj["detector_evidence"]
         if "merged_entity_ids" in obj:
             row["merged_entity_ids"]=obj["merged_entity_ids"]
+        if "glass_distance_supports" in obj:
+            row["glass_distance_supports"]=deepcopy(obj["glass_distance_supports"])
         for key in ("vlm_annotation", "review_evidence", "mask_geometry_evidence", "gpt_object_review"):
             if key in obj:
                 row[key] = deepcopy(obj[key])

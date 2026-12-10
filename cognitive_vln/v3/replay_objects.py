@@ -163,6 +163,8 @@ def replace_objects(data, world, capture, *, reviewer=None, independent_labels=F
         entity["instance_observations"] = len(refs)
         if "merged_entity_ids" in item:
             entity["merged_entity_ids"] = ["resolution_" + i for i in item["merged_entity_ids"]]
+        if "glass_distance_supports" in item:
+            entity["glass_distance_supports"] = item["glass_distance_supports"]
         entities[ident] = entity
     data["semantic"]["entities"] = entities
     data["source"]["reviewed_furniture_replay_links"] = reviewed_furniture_links
@@ -499,7 +501,7 @@ def main(argv=None):
                 write_json(output/"sam31_range_audit.json", range_report)
                 spatial_audit = consolidate_mask_graph(world.entities, world.object_policy)
                 spatial_audit["glass_space_dedup"]=merge_glass_point_spaces(
-                    world.entities,world.object_policy,frames,data.get("geometry",{}).get("nodes",{}),use_regions=True)
+                    world.entities,world.object_policy,frames,data.get("geometry",{}).get("nodes",{}))
                 spatial_audit["after"]=len(world.entities)
                 spatial_audit["removed_entities"]=spatial_audit["before"]-spatial_audit["after"]
                 write_json(output/"spatial-merge-audit.json", spatial_audit)

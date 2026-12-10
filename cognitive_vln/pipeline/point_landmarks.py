@@ -118,8 +118,8 @@ def merge_point_observations(entities, policy, max_gap=.35):
 
 
 
-GLASS_SPACE_PROTOCOL = "glass_point_one_per_space_v1"
-GLASS_SPACE_M = 2.0
+GLASS_SPACE_PROTOCOL = "glass_point_distance_complete_link_v2"
+GLASS_SPACE_M = 3.0
 
 
 def glass_point_category(row):
@@ -155,51 +155,93 @@ def captured_poses(refs, frames):
             frames[ref.split(":", 1)[0]].get("pose", {}).get("position") is not None]
 
 
-def merge_glass_point_spaces(entities, policy, frames, nodes, *, use_regions=False):
-    """Pre-review spatial grouping only for explicit glass point hypotheses.
+def glass_distance_groups(entities, frames, nodes, *, regions=None, confirmed_only=False):
+    """Group same-class point-only glass hypotheses within 3 m horizontally.
 
-    Existing room ownership can group view-only replay observations.
-    Before room partitioning, use a 2 m observation/point tile on the
-    observed floor. Keep one strongest mask per view and audit member IDs.
+    Use measured foreground points when both candidates have them; otherwise
+    compare recorded robot observation positions on the same floor. Never
+    compare a camera pose to an object point or use an entire room as a key.
+    Every pair of constituent supports must satisfy the threshold, preventing
+    transitive chains across stages. Unknown floor or position stays separate.
     """
     from collections import defaultdict
-    from math import floor
-    from .object_fusion import summarize_observations
-    groups=defaultdict(list)
+    from math import hypot
+    regions=regions or {}
     station_cache={}
-    def station(p):
+    def station_floor(p):
         key=tuple(p)
         if key not in station_cache:
-            candidates=[(dist(p,n["position"]), ident) for ident,n in nodes.items()
-                        if abs(p[1]-n["position"][1])<=.45 and n.get("adjacent")]
-            station_cache[key]=min(candidates, default=(float("inf"),None))[1]
+            choices=[(dist(p,n["position"]),str(n["floor"])) for n in nodes.values()
+                     if n.get("floor") is not None and n.get("adjacent")
+                     and abs(p[1]-n["position"][1])<=.45]
+            station_cache[key]=min(choices,default=(float("inf"),None))[1]
         return station_cache[key]
-    for eid,row in sorted(entities.items()):
-        label=glass_point_category(row)
-        if label is None:
-            continue
-        poses=captured_poses(row.get("views", []),frames)
+    def unique(positions):
+        return [list(p) for p in sorted({tuple(map(float,p)) for p in positions
+                    if p is not None and len(p)==3 and all(np.isfinite(p))})]
+    def support(row):
+        observations=row.get("detections",row.get("attributes",[]))
+        points=unique([row.get("position"),*[o["values"].get("center_xyz") for o in observations]])
+        refs=[o["frame"] for o in observations]
+        refs.extend(row.get("evidence_refs",[]))
+        poses=unique([p for _,p in captured_poses(refs,frames)])
+        views=[v for v in row.get("views",[]) if isinstance(v,dict) and v.get("node") in nodes]
         if not poses:
-            continue
-        pos=row.get("position")
-        ref,pose=min(poses,key=lambda v:(dist(v[1],pos),v[0])) if pos is not None else poses[0]
-        n=station(pose)
-        if n is None:
-            continue
-        nav=nodes[n]
-        regions=nav.get("regions",[])
-        if use_regions and pos is None and len(regions)==1:
-            space=("region",nav["floor"],regions[0])
+            poses=unique([nodes[v["node"]]["position"] for v in views])
+        floors={station_floor(p) for p in poses}
+        floors.discard(None)
+        floors.update(str(nodes[v["node"]]["floor"]) for v in views
+                      if nodes[v["node"]].get("floor") is not None)
+        owner=regions.get(row.get("region"),{}).get("floor")
+        if not floors and owner is not None:
+            floors.add(str(owner))
+        if len(floors)!=1 or not (points or poses):
+            return None
+        return {"floor":next(iter(floors)),"points":points,"poses":poses}
+    def compatible(a,b):
+        if a["floor"]!=b["floor"]:
+            return False
+        if a["points"] and b["points"]:
+            left,right=a["points"],b["points"]
         else:
-            x,_,z=pos if pos is not None else pose
-            space=("tile",nav["floor"],floor(x/GLASS_SPACE_M),floor(z/GLASS_SPACE_M))
-        groups[(label,space)].append(eid)
-    merged=[]
-    for (label,space),ids in sorted(groups.items()):
-        if len(ids)<2:
+            left,right=a["poses"],b["poses"]
+        return bool(left and right) and all(hypot(p[0]-q[0],p[2]-q[2])<=GLASS_SPACE_M+1e-8
+                                            for p in left for q in right)
+    groups=defaultdict(list)
+    ordered=sorted(entities,key=lambda eid:(entities[eid].get("position") is None,
+                   -float(entities[eid].get("confidence") or 0),eid))
+    for eid in ordered:
+        row=entities[eid]
+        label=glass_point_category(row)
+        if not label or (confirmed_only and row.get("status") not in {"confirmed","corrected","gpt_observed"}):
             continue
-        keep=min(ids,key=lambda eid:(entities[eid]["position"] is None,
-                     -float(entities[eid].get("confidence") or 0),eid))
+        current=support(row)
+        if current is None:
+            continue
+        # Carry the spatial supports of earlier merges so a later pass
+        # cannot merge a distant original member through a nearer medoid.
+        supports=[*row.get("glass_distance_supports",[]),current]
+        if any(s["floor"]!=current["floor"] for s in supports):
+            continue
+        key=(label,current["floor"])
+        target=next((g for g in groups[key] if all(compatible(a,b)
+                     for a in supports for b in g["supports"])),None)
+        if target is None:
+            groups[key].append({"category":label,"floor":current["floor"],
+                                "ids":[eid],"supports":supports})
+        else:
+            target["ids"].append(eid)
+            target["supports"].extend(supports)
+    return [g for key in sorted(groups) for g in groups[key] if len(g["ids"])>1]
+
+
+def merge_glass_point_spaces(entities, policy, frames, nodes):
+    """Pre-review distance deduplication; rooms/tiles never decide identity."""
+    from .object_fusion import summarize_observations
+    merged=[]
+    for group in glass_distance_groups(entities,frames,nodes):
+        ids=group["ids"]
+        keep=ids[0]
         target=entities[keep]
         selected={}
         originals=[]
@@ -224,7 +266,9 @@ def merge_glass_point_spaces(entities, policy, frames, nodes, *, use_regions=Fal
         target["instance_observations"]=len(selected)
         target["category"],target["confidence"],target["detector_evidence"]=summarize_observations(target["attributes"],policy)
         target["merged_entity_ids"]=sorted(set(originals))
+        target["glass_distance_supports"]=group["supports"]
         merged.append({"retained_id":keep,"member_ids":ids,"original_ids":target["merged_entity_ids"],
-                       "category_hint":label,"space":list(space),"retained_views":target["views"]})
-    return {"protocol":GLASS_SPACE_PROTOCOL,"tile_m":GLASS_SPACE_M,
+                       "category_hint":group["category"],"floor":group["floor"],
+                       "retained_views":target["views"],"distance_supports":group["supports"]})
+    return {"protocol":GLASS_SPACE_PROTOCOL,"max_distance_m":GLASS_SPACE_M,
             "groups":merged,"removed":sum(len(g["member_ids"])-1 for g in merged)}

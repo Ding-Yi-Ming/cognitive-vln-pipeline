@@ -101,6 +101,8 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True, atomic_object
             row["detector_evidence"] = obj["detector_evidence"]
         if "merged_entity_ids" in obj:
             row["merged_entity_ids"] = obj["merged_entity_ids"]
+        if "glass_distance_supports" in obj:
+            row["glass_distance_supports"] = obj["glass_distance_supports"]
         if "vlm_annotation" in obj:
             row["vlm_annotation"] = obj["vlm_annotation"]
             row["mask_geometry_evidence"] = obj.get("mask_geometry_evidence", {})

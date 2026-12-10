@@ -6,7 +6,8 @@ from math import dist, cos, radians
 import numpy as np
 
 from ..v2.navigation import line_checked
-from ..pipeline.point_landmarks import point_only, captured_poses, glass_point_category, GLASS_SPACE_PROTOCOL
+from ..pipeline.point_landmarks import (point_only, captured_poses, glass_distance_groups,
+                                        GLASS_SPACE_PROTOCOL, GLASS_SPACE_M)
 from ..v2.coverage import pose_floor
 from .annotation import approach_fact
 from .evidence_trust import object_trust
@@ -256,22 +257,18 @@ def point_approach(nodes, views, position, *, region=None, safe=None, poses=(), 
 
 
 def deduplicate_glass_regions(data):
-    """One confirmed explicit glass point landmark per category and region.
-    Preserve member IDs and views. Ordinary measured objects are untouched.
+    """Distance-limited final deduplication of confirmed glass point landmarks.
+
+    Keep the historical entry point but do not group by entire semantic room.
+    Same class, same floor and complete-link 3 m distance are mandatory.
     """
     entities=data["semantic"]["entities"]
-    groups=defaultdict(list)
-    for eid,obj in sorted(entities.items()):
-        category=glass_point_category(obj)
-        if (category and obj.get("region") in data["semantic"]["regions"]
-                and obj.get("status") in {"confirmed","corrected","gpt_observed"}):
-            groups[(obj["region"],category)].append(eid)
+    groups=glass_distance_groups(entities,data.get("frames",{}),
+        data.get("geometry",{}).get("nodes",{}),regions=data["semantic"]["regions"],confirmed_only=True)
     records=[]
-    for (region,category),ids in sorted(groups.items()):
-        if len(ids)<2:
-            continue
-        keep=min(ids,key=lambda eid:(entities[eid].get("position") is None,
-                 -len(entities[eid].get("views",[])),-float(entities[eid].get("confidence") or 0),eid))
+    for group in groups:
+        ids=group["ids"]
+        keep=ids[0]
         obj=entities[keep]
         members=[]
         for eid in ids:
@@ -286,10 +283,12 @@ def deduplicate_glass_regions(data):
             obj.setdefault("detections",[]).extend(other.get("detections",[]))
             del entities[eid]
         obj["point_space_member_ids"]=sorted(set(members))
+        obj["glass_distance_supports"]=group["supports"]
         obj["instance_observations"]=len(set(obj.get("evidence_refs",[])))
-        records.append({"retained_id":keep,"member_ids":ids,"region":region,"category":category})
+        records.append({"retained_id":keep,"member_ids":ids,"floor":group["floor"],
+                        "category":group["category"],"distance_supports":group["supports"]})
     data.setdefault("semantic_observation_audit",{})["glass_region_dedup"]={
-        "protocol":GLASS_SPACE_PROTOCOL,"groups":records,
+        "protocol":GLASS_SPACE_PROTOCOL,"max_distance_m":GLASS_SPACE_M,"groups":records,
         "removed":sum(len(r["member_ids"])-1 for r in records)}
     return records
 
