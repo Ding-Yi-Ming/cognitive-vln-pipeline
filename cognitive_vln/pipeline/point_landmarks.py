@@ -115,3 +115,115 @@ def merge_point_observations(entities, policy, max_gap=.35):
             "approximate_xyz": sum(entities[e]["position"] is not None for e in kept),
             "view_only": sum(entities[e]["position"] is None for e in kept),
             "merged_observations": merges}
+
+
+
+GLASS_SPACE_PROTOCOL = "glass_point_one_per_space_v1"
+GLASS_SPACE_M = 2.0
+
+
+def glass_point_category(row):
+    """Restrict the lossy spatial policy to explicitly glass point hypotheses."""
+    if not point_only(row):
+        return None
+    observations = row.get("detections", row.get("attributes", []))
+    from .material_risk import MATERIAL_PROMPTS
+    labels = []
+    for obs in observations:
+        v = obs["values"]
+        if v.get("material_hint") != "glass":
+            continue
+        prompt = MATERIAL_PROMPTS.get(v.get("material_prompt"))
+        label = prompt[0] if prompt else v.get("proposal_hint") or v.get("category")
+        if label and label != "unlabeled":
+            labels.append(label)
+    if not labels:
+        return None
+    if row.get("category") not in (None, "unlabeled"):
+        return row["category"]
+    from collections import Counter
+    votes=Counter(labels)
+    return min(votes, key=lambda k: (-votes[k], k))
+
+
+def captured_poses(refs, frames):
+    """Actual recorded robot positions; never substitute an object XYZ."""
+    return [(ref, frames[ref.split(":", 1)[0]]["pose"]["position"])
+            for ref in sorted(set(refs))
+            if ref.split(":", 1)[0] in frames and
+            frames[ref.split(":", 1)[0]].get("pose", {}).get("position") is not None]
+
+
+def merge_glass_point_spaces(entities, policy, frames, nodes, *, use_regions=False):
+    """Pre-review spatial grouping only for explicit glass point hypotheses.
+
+    Existing room ownership can group view-only replay observations.
+    Before room partitioning, use a 2 m observation/point tile on the
+    observed floor. Keep one strongest mask per view and audit member IDs.
+    """
+    from collections import defaultdict
+    from math import floor
+    from .object_fusion import summarize_observations
+    groups=defaultdict(list)
+    station_cache={}
+    def station(p):
+        key=tuple(p)
+        if key not in station_cache:
+            candidates=[(dist(p,n["position"]), ident) for ident,n in nodes.items()
+                        if abs(p[1]-n["position"][1])<=.45 and n.get("adjacent")]
+            station_cache[key]=min(candidates, default=(float("inf"),None))[1]
+        return station_cache[key]
+    for eid,row in sorted(entities.items()):
+        label=glass_point_category(row)
+        if label is None:
+            continue
+        poses=captured_poses(row.get("views", []),frames)
+        if not poses:
+            continue
+        pos=row.get("position")
+        ref,pose=min(poses,key=lambda v:(dist(v[1],pos),v[0])) if pos is not None else poses[0]
+        n=station(pose)
+        if n is None:
+            continue
+        nav=nodes[n]
+        regions=nav.get("regions",[])
+        if use_regions and pos is None and len(regions)==1:
+            space=("region",nav["floor"],regions[0])
+        else:
+            x,_,z=pos if pos is not None else pose
+            space=("tile",nav["floor"],floor(x/GLASS_SPACE_M),floor(z/GLASS_SPACE_M))
+        groups[(label,space)].append(eid)
+    merged=[]
+    for (label,space),ids in sorted(groups.items()):
+        if len(ids)<2:
+            continue
+        keep=min(ids,key=lambda eid:(entities[eid]["position"] is None,
+                     -float(entities[eid].get("confidence") or 0),eid))
+        target=entities[keep]
+        selected={}
+        originals=[]
+        anchors=set()
+        for eid in ids:
+            row=entities[eid]
+            anchors.update(row.get("anchors",[]))
+            for obs in row["attributes"]:
+                ref=obs["frame"]
+                v=obs["values"]
+                rank=(v.get("center_xyz") is not None,float(v.get("confidence",0)))
+                if ref not in selected or rank>selected[ref][0]:
+                    selected[ref]=(rank,obs)
+            originals.extend(row.get("merged_entity_ids",[eid]))
+            if eid!=keep:
+                del entities[eid]
+        target["attributes"]=[v[1] for _,v in sorted(selected.items())]
+        target["views"]=sorted(selected)
+        target["evidence_refs"]=sorted(selected)
+        target["anchors"]=sorted(anchors)
+        target["position"]=representative_point(target["attributes"])
+        target["instance_observations"]=len(selected)
+        target["category"],target["confidence"],target["detector_evidence"]=summarize_observations(target["attributes"],policy)
+        target["merged_entity_ids"]=sorted(set(originals))
+        merged.append({"retained_id":keep,"member_ids":ids,"original_ids":target["merged_entity_ids"],
+                       "category_hint":label,"space":list(space),"retained_views":target["views"]})
+    return {"protocol":GLASS_SPACE_PROTOCOL,"tile_m":GLASS_SPACE_M,
+            "groups":merged,"removed":sum(len(g["member_ids"])-1 for g in merged)}

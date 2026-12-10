@@ -10,6 +10,7 @@ from PIL import Image
 from ..io import append_jsonl, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
 from ..pipeline.world import World
+from ..pipeline.point_landmarks import merge_glass_point_spaces
 from ..pipeline.view_pipeline import OrderedViewPipeline, admit_view
 from ..worker import ResidentLabelWorker
 from ..sam31_detector import IMAGE_SIZE, cached_sam_detection, prefetch_fixed_sam, open_detector, segmentation_mode, independent_labeling, detector_mode, prompt_policy
@@ -497,6 +498,9 @@ def main(argv=None):
                 range_report = world.sam31_range_report()
                 write_json(output/"sam31_range_audit.json", range_report)
                 spatial_audit = consolidate_mask_graph(world.entities, world.object_policy)
+                spatial_audit["glass_space_dedup"]=merge_glass_point_spaces(
+                    world.entities,world.object_policy,frames,data["geometry"]["nodes"],use_regions=True)
+                spatial_audit["after"]=len(world.entities)
                 write_json(output/"spatial-merge-audit.json", spatial_audit)
                 detector_meta={**detector.meta, "backend":backend, "input":images.metadata(),
                                **({"landmark_detection_protocol":FIXED_DETECTION_PROTOCOL} if fixed_landmarks else {})}

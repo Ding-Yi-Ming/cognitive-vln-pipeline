@@ -135,3 +135,55 @@ def test_point_approach_reuses_closest_safe_same_region_node():
     assert len(t)==1 and t[0]["node"]=="close"
     assert t[0]["requires_visual_confirmation"]
     assert point_approach(nodes,views,None,region="r0")[0]["node"]=="view"
+
+
+def test_glass_space_dedup_only_explicit_glass_same_floor():
+    from cognitive_vln.pipeline.point_landmarks import merge_glass_point_spaces
+    def glass(ref, point=None):
+        row=_row(ref,point)
+        row["attributes"][0]["values"]["material_hint"]="glass"
+        return row
+    rows={"a":glass("f0:front"),"b":glass("f1:front"),"c":glass("f2:front"),
+          "d":glass("f3:front"),"ordinary":_row("f1:front",None)}
+    frames={f"f{i}":{"pose":{"position":p}} for i,p in enumerate(
+        ([.2,0,.2],[.8,0,.8],[3.,0,.2],[.2,3.,.2]))}
+    nodes={str(i):{"position":v["pose"]["position"],"floor":"upper" if i=="f3" else "ground",
+                    "adjacent":["edge"]} for i,v in frames.items()}
+    audit=merge_glass_point_spaces(rows,DEFAULT_POLICY,frames,nodes)
+    assert audit["removed"]==1 and set(rows)=={"a","c","d","ordinary"}
+    assert rows["a"]["views"]==["f0:front","f1:front"]
+    assert rows["a"]["position"] is None
+
+
+def test_point_approach_without_registered_view_uses_safe_pose_or_region():
+    from cognitive_vln.v3.approach_refine import point_approach
+    def node(x,y,region,**attrs):
+        return {"position":[x,y,0.],"floor":"f0" if y==0 else "f1","regions":[region],
+                "adjacent":["edge"],"navigation_attributes":attrs}
+    nodes={"blocked":node(0.,0.,"r0",can_stop=False),
+           "far":node(4.,0.,"r0"),"up":node(0.,3.,"r1")}
+    poses=[("f0:front",[0.,0.,0.])]
+    t=point_approach(nodes,[],[0.,1.,0.],region="r0",poses=poses)
+    assert t[0]["node"]=="far" and t[0]["outside_preferred_radius"]
+    assert t[0]["visibility_method"]=="approximate_point_proximity"
+    t=point_approach(nodes,[],None,poses=poses)
+    assert t[0]["node"]=="far" and t[0]["visibility_method"]=="recorded_pose_safe_fallback"
+    assert not point_approach(nodes,[],None,poses=poses,safe=lambda n:n=="up")
+
+
+def test_glass_region_dedup_keeps_other_rooms_and_measured_objects():
+    from cognitive_vln.v3.approach_refine import deduplicate_glass_regions
+    def row(ref,region,glass=True):
+        raw=_row(ref,None)
+        if glass:
+            raw["attributes"][0]["values"]["material_hint"]="glass"
+        return {"localization_mode":POINT_MODE if glass else None,
+                "category":"table","region":region,"status":"confirmed","position":None,
+                "evidence_refs":[ref],"views":[{"node":"n","frame":ref}],
+                "detections":raw["attributes"]}
+    entities={"a":row("f0:front","r0"),"b":row("f1:front","r0"),
+              "c":row("f2:front","r1"),"normal":row("f3:front","r0",False)}
+    data={"semantic":{"entities":entities,"regions":{"r0":{},"r1":{}}}}
+    assert len(deduplicate_glass_regions(data))==1
+    assert set(entities)=={"a","c","normal"}
+    assert entities["a"]["evidence_refs"]==["f0:front","f1:front"]

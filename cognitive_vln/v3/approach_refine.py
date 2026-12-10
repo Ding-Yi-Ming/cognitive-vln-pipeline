@@ -6,7 +6,7 @@ from math import dist
 import numpy as np
 
 from ..v2.navigation import line_checked
-from ..pipeline.point_landmarks import point_only
+from ..pipeline.point_landmarks import point_only, captured_poses, glass_point_category, GLASS_SPACE_PROTOCOL
 from ..v2.coverage import pose_floor
 from .annotation import approach_fact
 from .evidence_trust import object_trust
@@ -15,6 +15,7 @@ from ..v2.object_vocabulary import known_object_category
 from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface, voxel_centers
 
 NEAR_M = 1.10
+POINT_PREFERRED_M = 3.0
 PROTOCOL = "geometry_first_multiview_landing_v6_shared_detail"
 ATTACHMENT_PROTOCOL = "measured_semantic_carrier_shared_landing_v2"
 ATTACHMENT_CONTAINMENT = .80
@@ -152,46 +153,111 @@ def approach_range(point, bounds):
     return dist(xz, np.clip(xz, *bounds))
 
 
-def point_approach(nodes, views, position, *, region=None, safe=None):
-    """Bind a point-only landmark to an existing, reachable navigation station.
-
-    Prefer the closest safe node in the object's known region and on an
-    observed floor. If XYZ or room ownership is unavailable, use an actual
-    registered viewing station. Neither choice certifies object geometry.
+def point_approach(nodes, views, position, *, region=None, safe=None, poses=(), refs=()):
+    """Select one existing safe node, with a soft point-centre distance
+    preference instead of the measured object's 1.1 m surface gate.
+    Never invent object coordinates or claim a fallback is a verified sightline.
     """
     def eligible(n):
-        if n not in nodes:
-            return False
-        row = nodes[n]
-        attrs = row.get("navigation_attributes", {})
-        return (bool(row.get("adjacent")) and attrs.get("can_stop", True)
-                and attrs.get("can_traverse", True)
-                and (safe is None or safe(n)))
-    observed = {v["node"]: v["frame"] for v in views if eligible(v["node"])}
-    if not observed:
-        return []
-    observed_floors = {nodes[n].get("floor") for n in observed}
-    # Region-constrained proximity can use any existing graph station;
-    # never create a node or cross an unobserved/unconnected floor.
-    candidates = [n for n in nodes if eligible(n)
-                  and nodes[n].get("floor") in observed_floors
-                  and region is not None and region in nodes[n].get("regions", [])]
-    if position is None or not candidates:
-        candidates = list(observed)
+        row=nodes[n]
+        attrs=row.get("navigation_attributes",{})
+        return (bool(row.get("adjacent")) and attrs.get("can_stop",True)
+                and attrs.get("can_traverse",True) and (safe is None or safe(n)))
+    valid={n for n in nodes if eligible(n)}
+    observed={v["node"]:v["frame"] for v in views if v.get("node") in valid}
+    observed_floors={nodes[v["node"]].get("floor") for v in views if v.get("node") in nodes}
+    for ref,pose in poses:
+        same_height=[n for n in valid if abs(nodes[n]["position"][1]-pose[1])<=.45]
+        if same_height:
+            near=min(same_height,key=lambda n:(dist(nodes[n]["position"],pose),n))
+            observed_floors.add(nodes[near].get("floor"))
+    region_nodes=[n for n in valid if region is not None and region in nodes[n].get("regions",[])
+                  and (not observed_floors or nodes[n].get("floor") in observed_floors)]
     def gap(n):
         p=nodes[n]["position"]
         return float(np.hypot(p[0]-position[0],p[2]-position[2])) if position is not None else 0.
-    n=min(candidates,key=lambda n:(gap(n),n not in observed,-nodes[n].get("clearance_m",0.),n))
+    def pose_gap(n):
+        p=nodes[n]["position"]
+        return min((dist(p,q) for _,q in poses if abs(p[1]-q[1])<=.45),default=float("inf"))
+    if position is not None and region_nodes:
+        candidates=region_nodes
+        method="approximate_point_proximity"
+    elif observed:
+        candidates=list(observed)
+        method="registered_observation"
+    elif region_nodes:
+        candidates=region_nodes
+        method="region_safe_fallback"
+    elif observed_floors:
+        candidates=[n for n in valid if nodes[n].get("floor") in observed_floors]
+        method="recorded_pose_safe_fallback"
+    else:
+        return []
+    if not candidates:
+        return []
+    if position is not None and method=="approximate_point_proximity":
+        n=min(candidates,key=lambda n:(gap(n)>POINT_PREFERRED_M,gap(n),n not in observed,
+                                       pose_gap(n),-nodes[n].get("clearance_m",0.),n))
+    elif method=="registered_observation":
+        n=min(candidates,key=lambda n:(gap(n),pose_gap(n),-nodes[n].get("clearance_m",0.),n))
+    else:
+        n=min(candidates,key=lambda n:(pose_gap(n),gap(n),-nodes[n].get("clearance_m",0.),n))
     ref=observed.get(n)
-    if ref is None:
+    if ref is None and poses:
+        ref=min(poses,key=lambda v:(dist(nodes[n]["position"],v[1]),v[0]))[0]
+    if ref is None and observed:
         closest=min(observed,key=lambda o:(dist(nodes[o]["position"],nodes[n]["position"]),o))
         ref=observed[closest]
+    if ref is None:
+        ref=next(iter(sorted(set(refs))),None)
+    if ref is None:
+        return []
     return [{"node":n,"kind":"near_landmark","status":"existing_safe_point_approach",
-             "approach_quality":"near","approach_role":"primary",
-             "evidence_ref":ref,"visibility_method":"registered_observation" if n in observed else "approximate_point_proximity",
+             "approach_quality":"near","approach_role":"primary","evidence_ref":ref,
+             "visibility_method":"registered_observation" if n in observed else method,
              "localization_quality":"approximate" if position is not None else "view_only",
              "requires_visual_confirmation":True,
-             **({"approximate_range_m":round(gap(n),3)} if position is not None else {})}]
+             **({"approximate_range_m":round(gap(n),3),
+                 "outside_preferred_radius":gap(n)>POINT_PREFERRED_M} if position is not None else {})}]
+
+
+def deduplicate_glass_regions(data):
+    """One confirmed explicit glass point landmark per category and region.
+    Preserve member IDs and views. Ordinary measured objects are untouched.
+    """
+    entities=data["semantic"]["entities"]
+    groups=defaultdict(list)
+    for eid,obj in sorted(entities.items()):
+        category=glass_point_category(obj)
+        if (category and obj.get("region") in data["semantic"]["regions"]
+                and obj.get("status") in {"confirmed","corrected","gpt_observed"}):
+            groups[(obj["region"],category)].append(eid)
+    records=[]
+    for (region,category),ids in sorted(groups.items()):
+        if len(ids)<2:
+            continue
+        keep=min(ids,key=lambda eid:(entities[eid].get("position") is None,
+                 -len(entities[eid].get("views",[])),-float(entities[eid].get("confidence") or 0),eid))
+        obj=entities[keep]
+        members=[]
+        for eid in ids:
+            other=entities[eid]
+            members.extend(other.get("point_space_member_ids",[eid]))
+            if eid==keep:
+                continue
+            for field in ("evidence_refs","review_evidence","merged_entity_ids"):
+                obj[field]=sorted(set(obj.get(field,[]))|set(other.get(field,[])))
+            present={(v["node"],v["frame"]) for v in obj.get("views",[])}
+            obj.setdefault("views",[]).extend(v for v in other.get("views",[]) if (v["node"],v["frame"]) not in present)
+            obj.setdefault("detections",[]).extend(other.get("detections",[]))
+            del entities[eid]
+        obj["point_space_member_ids"]=sorted(set(members))
+        obj["instance_observations"]=len(set(obj.get("evidence_refs",[])))
+        records.append({"retained_id":keep,"member_ids":ids,"region":region,"category":category})
+    data.setdefault("semantic_observation_audit",{})["glass_region_dedup"]={
+        "protocol":GLASS_SPACE_PROTOCOL,"groups":records,
+        "removed":sum(len(r["member_ids"])-1 for r in records)}
+    return records
 
 
 def refine_object_approaches(data, floors, observer):
@@ -464,7 +530,9 @@ def refine_object_approaches(data, floors, observer):
                 return target
         return None
 
+    deduplicate_glass_regions(data)
     entities = data["semantic"]["entities"]
+    unbound_points=[]
     for obj in entities.values():
         obj.pop("navigation_attachment", None)
     attachments = navigation_attachment_candidates(entities, regions)
@@ -480,12 +548,16 @@ def refine_object_approaches(data, floors, observer):
                 f=floors[row["floor"]]
                 c=f.index(row["position"])
                 return f.contains(c) and not blocked[f.id][c]
+            refs=obj.get("evidence_refs",[])
             obj["targets"]=point_approach(nodes,obj.get("views",[]),obj.get("position"),
-                                          region=obj.get("region"),safe=safe)
+                                          region=obj.get("region"),safe=safe,
+                                          poses=captured_poses(refs,data.get("frames",{})),refs=refs)
             obj["anchor"]=obj["targets"][0]["node"] if obj["targets"] else None
             obj["approach_state"]="point_approach" if obj["targets"] else "no_visible_landing"
             audit["point_approach_entities"]+=bool(obj["targets"])
             audit["point_without_approach"]+=not obj["targets"]
+            if not obj["targets"]:
+                unbound_points.append(eid)
             continue
         if obj.get("position") is None:
             continue
@@ -596,5 +668,7 @@ def refine_object_approaches(data, floors, observer):
         "trusted_without_safe_candidate":audit["trusted_entities"]-audit["trusted_near_after"]-audit["candidate_near"]-audit["candidate_fallback"]-audit["fallback_visible"],
         "point_approach_entities":audit["point_approach_entities"],
         "point_without_approach":audit["point_without_approach"],
+        "point_without_approach_ids":unbound_points,
+        "point_preferred_center_radius_m":POINT_PREFERRED_M,
         "revisit_stations":len(revisits)}
     return data

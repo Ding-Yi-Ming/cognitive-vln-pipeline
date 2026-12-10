@@ -288,6 +288,21 @@ def bind_object_regions(data, floors, *, require_bound=False):
                 not all(isinstance(ref,str) and ref in refs for ref in fallback["evidence_refs"])):
             obj.pop("object_region_fallback",None)
         index.bind(obj, priority_policy=priority)
+        # For point landmarks, a viewing station is a navigation-region
+        # proxy, not a claim about measured object footprint ownership.
+        if obj.get("localization_mode")=="semantic_point_only_v1" and obj["region"] is None:
+            nodes=data.get("geometry",{}).get("nodes",{})
+            votes=Counter(rid for view in obj.get("views",[])
+                          for rid in nodes.get(view.get("node"),{}).get("regions",[])
+                          if rid in regions)
+            if not votes:
+                votes.update(rid for t in obj.get("targets",[])
+                             for rid in nodes.get(t.get("node"),{}).get("regions",[]) if rid in regions)
+            if votes:
+                region=min(votes,key=lambda rid:(-votes[rid],rid))
+                obj["region"]=region
+                obj["region_binding"].update(method="point_observation_region_proxy",
+                    selected_region=region,region_is_approximate=True)
         if priority and obj["region"] is None:
             if core_region_required(obj):
                 pending_core.append(eid)

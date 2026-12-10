@@ -10,7 +10,7 @@ import numpy as np
 from ..habitat import camera_points, direction, signed_turn
 from ..io import file_digest, read_json, relpath, write_json
 from ..pipeline.world import length, vector
-from ..pipeline.point_landmarks import POINT_MODE, point_only
+from ..pipeline.point_landmarks import POINT_MODE, point_only, captured_poses
 from ..v2.build import load_depth, read_traces, INSTANCE_FUSION_PROTOCOL, INSTANCE_FUSION_METHOD
 from ..v2.original_photos import is_original
 from ..v2.object_vocabulary import OBJECT_PROTOCOL, object_category
@@ -628,7 +628,8 @@ def make_entity(eid, name, category, aliases, pos, refs, observer, status, sourc
     is_point=any(point_only(d.get("values", {})) for d in detections)
     views=[v for ref in refs if ":" in ref and (v:=observer.viewpoint(ref,pos))]
     if is_point:
-        targets=point_approach(observer.nodes,views,pos)
+        targets=point_approach(observer.nodes,views,pos,
+                               poses=captured_poses(refs,getattr(observer,"frames",{})),refs=refs)
     else:
         targets=observer.visible_approaches(pos,views,detections)
     near=targets[0]["node"] if targets else None
