@@ -1197,17 +1197,6 @@ def collect(args, cfg):
                 # never change the underlying online acquisition ledger.
                 for frame in rec.frames:
                     frame.pop("semantic_global_selection",None)
-                if finalize and rec.sparse_rgb and rec.original_photos.status=="available":
-                    from .global_photo_selection import refine_global_selection
-                    with rec.timed("global_semantic_photo_selection"):
-                        try:
-                            photo_audit=refine_global_selection(
-                                rec.frames,root,mapping,load_depth)
-                        except (OSError,ValueError,RuntimeError) as exc:
-                            print(f"Global photo refinement failed; retaining online H3 photos: {exc}",flush=True)
-                            photo_audit={"status":"failed","error":str(exc)}
-                        write_json(root/"global-photo-audit.json",photo_audit)
-                        print({k:v for k,v in photo_audit.items() if k!="decisions"},flush=True)
                 write_jsonl(root/"teacher_trajectories.jsonl",rec.traces)
                 write_json(root/"frames.json",rec.frames)
                 write_json(root/"coverage_progress.json",coverage)
@@ -1246,6 +1235,34 @@ def collect(args, cfg):
                     "pose_source":"habitat_exact_pose_not_slam",
                     "range_source":"simulated_metric_depth_sectors" if sensors.get("mapping_range",{}).get("enabled") else "rgbd_only",
                     "mapping_task_budget":cfg["mapping_tasks"]})
+                # Write the original capture/checkpoint first. If the user
+                # interrupts the optional export optimisation, all acquired
+                # sensor evidence and the online selection are still usable.
+                if finalize and rec.sparse_rgb and rec.original_photos.status=="available":
+                    from .global_photo_selection import refine_global_selection
+                    with rec.timed("global_semantic_photo_selection"):
+                        try:
+                            photo_audit=refine_global_selection(
+                                rec.frames,root,mapping,load_depth)
+                        except Exception as exc:
+                            import traceback
+                            traceback.print_exc()
+                            for frame in rec.frames:
+                                frame.pop("semantic_global_selection",None)
+                            print(f"Global photo refinement failed; retaining online H3 photos: {exc}",flush=True)
+                            photo_audit={"status":"failed","error":str(exc)}
+                        if (photo_audit.get("status")=="complete"
+                                and photo_audit["removed_counts"]["total"]):
+                            write_json(root/"frames.json",rec.frames)
+                            # Rebind the geometry checkpoint to the changed
+                            # semantic-only manifest. Geometry payload is unchanged.
+                            try:
+                                save_checkpoint(root,cfg,asset_identity,rec.frames,rec.fusion,rec._checkpoint_hashes)
+                            except (OSError,ValueError,TypeError) as exc:
+                                print(f"Fusion checkpoint unavailable; export will replay evidence: {exc}",flush=True)
+                        write_json(root/"global-photo-audit.json",photo_audit)
+                        print({k:v for k,v in photo_audit.items() if k!="decisions"},flush=True)
+                    write_json(root/"mapping_timings.json",rec.timing_report())
 
             while len(rec.traces)<cfg["mapping_tasks"]:
                 task=next_random_task(split["mapping"],rec.traces)

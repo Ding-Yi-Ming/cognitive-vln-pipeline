@@ -256,3 +256,5 @@ Historical replay --compare-simulator-baseline measures pure H3 reference
 on exactly the same projected target; --no-global-refine is the online-only
 ablation. Production applies refinement only at an exportable final capture
 checkpoint. Raw geometry and acquired image bytes stay unchanged.
+
+The pure-simulator comparison checks retained identities of reference surface and independent-direction voxels, not merely matching coverage counts. A reference deficit is explicitly reported as reference_coverage_pass=false. The online capture checkpoint is written before optional global refinement so interruption cannot lose acquired task records.

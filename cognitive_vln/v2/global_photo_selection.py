@@ -59,6 +59,7 @@ def voxel_samples(points, voxel):
 def robot_target(frames, capture, depth_loader, cfg, max_depth):
     """One actual measured representative per robot-observed H3 voxel."""
     target={}
+    processed=0
     for frame in frames:
         if frame.get("geometry_reused_from"):
             continue
@@ -70,6 +71,9 @@ def robot_target(frames, capture, depth_loader, cfg, max_depth):
                 key=tuple(k)
                 if key not in target:
                     target[key]=p.copy()
+            processed+=1
+            if processed%1000==0:
+                print(f"Global target: {processed} robot views; {len(target)} measured voxels",flush=True)
     if not target:
         raise ValueError("empty measured robot target")
     return list(target),np.asarray(list(target.values()),dtype=np.float32)
@@ -185,6 +189,7 @@ def refine_global_selection(frames, capture, mapping, depth_loader, *, reference
     before_single=count>0
     before_double=independent>0
     ref_report=None
+    reference_single=reference_double=None
     if reference_frames is not None:
         refs=candidates(reference_frames)
         known={(frame["id"],name):i for i,(frame,name,*_) in enumerate(rows)}
@@ -200,6 +205,8 @@ def refine_global_selection(frames, capture, mapping, depth_loader, *, reference
                 rs.append(projected_support(points,record["camera"],d,h3["voxel_m"],max_depth))
                 rp.append(np.asarray(record["camera"]["position"],np.float32))
         rc,ri,_=coverage_counts(points,rs,rp,h3)
+        reference_single=rc>0
+        reference_double=ri>0
         ref_report={"photos":len(refs),**coverage_summary(rc,ri),
                     "joint_missing_reference_surface_voxels":int(np.count_nonzero((rc>0)&~before_single)),
                     "joint_missing_reference_independent_voxels":int(np.count_nonzero((ri>0)&~before_double))}
@@ -209,10 +216,13 @@ def refine_global_selection(frames, capture, mapping, depth_loader, *, reference
     min_single=ceil(cfg["min_surface_retained"]*before["surface_voxels"])
     min_double=ceil(cfg["min_independent_retained"]*before["independent_voxels"])
     if ref_report:
-        min_single=max(min_single,min(before["surface_voxels"],
-            ceil(cfg["min_surface_retained"]*ref_report["surface_voxels"])))
-        min_double=max(min_double,min(before["independent_voxels"],
-            ceil(cfg["min_independent_retained"]*ref_report["independent_voxels"])))
+        # Preserve identities, not just equal numbers of covered voxels.
+        # If online selection already missed reference support, keep all
+        # available reference support rather than worsening that deficit.
+        min_reference_single=min(int(np.count_nonzero(reference_single&before_single)),
+                                  ceil(cfg["min_surface_retained"]*ref_report["surface_voxels"]))
+        min_reference_double=min(int(np.count_nonzero(reference_double&before_double)),
+                                  ceil(cfg["min_independent_retained"]*ref_report["independent_voxels"]))
     active=set(range(len(rows)))
     removed={}
     witnesses={}
@@ -273,6 +283,11 @@ def refine_global_selection(frames, capture, mapping, depth_loader, *, reference
         if np.count_nonzero(trial)<min_single or np.count_nonzero(trial_ind)<min_double:
             reasons["global_surface_or_direction_required"]+=1
             checks[i]={"reason":"global_surface_or_direction_required"}
+            continue
+        if ref_report and (np.count_nonzero(reference_single&(trial>0))<min_reference_single
+                or np.count_nonzero(reference_double&(trial_ind>0))<min_reference_double):
+            reasons["pure_simulator_reference_required"]+=1
+            checks[i]={"reason":"pure_simulator_reference_required"}
             continue
         if not local_ok(trial,[*removed,i]):
             reasons["local_surface_required"]+=1
@@ -337,15 +352,19 @@ def refine_global_selection(frames, capture, mapping, depth_loader, *, reference
            "target_voxels":len(points),"before_counts":sources(range(len(rows))),
            "after_counts":sources(active),"removed_counts":sources(removed),
            "before_coverage":before,"after_coverage":after,
-           "surface_retained":after["surface_voxels"]/max(1,before["surface_voxels"]),
-           "independent_retained":after["independent_voxels"]/max(1,before["independent_voxels"]),
+           "surface_retained":after["surface_voxels"]/before["surface_voxels"] if before["surface_voxels"] else 1.,
+           "independent_retained":after["independent_voxels"]/before["independent_voxels"] if before["independent_voxels"] else 1.,
            "minimum_removed_local_coverage":min((decisions[ref(i)]["final_local_surface_fraction"]
                                                for i in removed),default=1.),
            "pure_simulator_h3_reference":ref_report,
            "reasons":dict(reasons),"decisions":decisions,
            "note":"Measured sampled coverage/photometric certificates, not semantic recall or exact minimum cover."}
     if ref_report:
-        audit["reference_surface_retained"]=after["surface_voxels"]/max(1,ref_report["surface_voxels"])
-        audit["reference_independent_retained"]=after["independent_voxels"]/max(1,ref_report["independent_voxels"])
-        audit["reference_surface_identity_retained"]=float(np.count_nonzero((count>0)&before_single)/max(1,np.count_nonzero(before_single)))
+        ref_surface=int(np.count_nonzero(reference_single&(count>0)))
+        ref_independent=int(np.count_nonzero(reference_double&(independent>0)))
+        audit["reference_surface_identity_retained"]=ref_surface/ref_report["surface_voxels"] if ref_report["surface_voxels"] else 1.
+        audit["reference_independent_identity_retained"]=ref_independent/ref_report["independent_voxels"] if ref_report["independent_voxels"] else 1.
+        audit["reference_coverage_pass"]=bool(
+            audit["reference_surface_identity_retained"]>=cfg["min_surface_retained"]
+            and audit["reference_independent_identity_retained"]>=cfg["min_independent_retained"])
     return audit
