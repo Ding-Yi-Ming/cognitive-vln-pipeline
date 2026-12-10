@@ -331,3 +331,75 @@ def finalize_capture_originals(frames, capture, mapping, scene, depth_loader):
     audit={**photos.report(),**report}
     write_json(root/"semantic_original_photo_audit.json",audit)
     return audit
+
+
+
+def select_original_first_window(candidates, sampler, photos, *, timed=None,
+                                 simulator_surface=None):
+    """Shared online/offline H3 selection; prefer native RGB-D in each window.
+
+    The input contains every locally acquired independent simulator view,
+    not a pre-pruned simulator list. Native candidates must pass the existing
+    calibrated overlap/consistency gate and be linked to a local observation.
+    simulator_surface is an optional audit-only set, not a selection constraint.
+    """
+    from contextlib import nullcontext
+    from PIL import Image
+    timed=timed or (lambda name:nullcontext())
+    originals={}
+    features={}
+    if photos is not None and photos.status=="available":
+        with timed("original_photo_matching"):
+            for key,(camera,depth,_) in candidates.items():
+                for match in photos.candidates(camera,depth,novel_only=True):
+                    ident=match["photo_id"]
+                    if ident in photos.saved:
+                        continue
+                    prior=originals.get(ident)
+                    if prior is not None:
+                        photos.stats["online_original_window_duplicate_matches"]+=1
+                    if prior is None or match["rank"]>prior[1]["rank"]:
+                        originals[ident]=(key,match)
+            for ident,(key,match) in sorted(originals.items()):
+                row=photos.rows[match["index"]]
+                with Image.open(row["rgb"]) as im:
+                    rgb=np.asarray(im.convert("RGB"))
+                candidate_key=(key[0],"original_"+key[1]+"_"+ident)
+                features[candidate_key]=sampler._features(
+                    row["camera"],photos.depth(match["index"]),rgb)
+    with timed("coverage_semantic_acquisition"):
+        preferred=set(features)
+        if simulator_surface is not None:
+            # Same features and same candidate order as select_panorama's
+            # internal preparation; expose simulator-only denominator for audit.
+            simulator_features={key:sampler._features(*values)
+                                for key,values in candidates.items()}
+            for f in simulator_features.values():
+                simulator_surface.update(f["keys"])
+            decisions=sampler.select_panorama({},preferred=preferred,
+                prepared_features={**simulator_features,**features})
+        else:
+            decisions=sampler.select_panorama(candidates,preferred=preferred,
+                prepared_features=features)
+    return decisions,originals
+
+
+def persist_original_window(origins, decisions, originals, photos):
+    """Persist each selected native photograph once, without pairwise replacement."""
+    for ident,(key,match) in sorted(originals.items()):
+        frame=origins[key]
+        name=key[1]+"_"+ident
+        decision=decisions[(key[0],"original_"+name)]
+        frame.setdefault("original_acquisition",{})[name]={
+            **decision,"photo_id":ident,"matched_simulator_view":key[1]}
+        if decision["selected"]:
+            if ident in photos.saved:
+                raise ValueError("original photo selected more than once")
+            record=photos.materialize(match,replace=False)
+            record.update(matched_simulator_view=key[1],
+                          selection_reason=decision["reason"],
+                          selection_protocol="online_original_first_h3_v1")
+            frame["original_views"][name]=record
+            photos.stats["online_original_selected"]+=1
+        else:
+            photos.stats["online_original_redundant"]+=1

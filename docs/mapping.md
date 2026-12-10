@@ -218,3 +218,10 @@ sam31-prefetch.json。该优化不改变词表、NMS 或掩膜准入。
 不加载 Qwen/GPT，不新探索。objects/frozen_instances.json 和
 objects/instance_label_evidence 是未审核的候选，不能作为正式语义地图。
 summary.json 记录阶段耗时；原始捕获目录不修改。
+
+
+历史重放默认 --selection-mode joint 与在线 Recorder 共用 original-first H3 窗口：
+先从所有实际观测匹配本地校准真实照片，按真实照片优先联合覆盖选取，
+模拟照片仅补充不足的表面、方向与弱深度视觉证据。--selection-only 可先测
+CPU 选图数量与相对于原始模拟观测体素的覆盖率；--selection-mode legacy
+保留旧的先筛模拟再补真实照片对照流程。几何覆盖率并非语义召回率。

@@ -15,8 +15,9 @@ from time import perf_counter
 
 from cognitive_vln.io import file_digest, read_json, write_json
 from cognitive_vln.v2 import build
-from cognitive_vln.v2.original_photos import semantic_frames
-from cognitive_vln.v2.original_photo_selection import finalize_capture_originals
+from cognitive_vln.v2.original_photos import OriginalPhotos, semantic_frames
+from cognitive_vln.v2.original_photo_selection import (finalize_capture_originals,
+    select_original_first_window, persist_original_window)
 from cognitive_vln.v3 import replay_objects
 from cognitive_vln.v3.adaptive_keyframes import AdaptiveCoverageAcquisition
 from cognitive_vln.v3.landmark_mapping import enabled as landmark_enabled
@@ -64,6 +65,79 @@ def select_historical_views(capture, frames, mapping, *, view_source=archived_vi
             "selector":selector.report()}
 
 
+def select_joint_historical_views(capture, frames, mapping, scene, *, view_source=archived_views):
+    """Replay the production collector on dense archived observations.
+
+    Do not preselect simulator keyframes or append real photos afterward.
+    All simulator RGB-D remains available for geometry/navigation; only
+    semantic selection records control which images enter SAM.
+    """
+    photos=OriginalPhotos(mapping,scene,capture)
+    if photos.status!="available":
+        raise RuntimeError("original calibrated RGB-D unavailable: "+photos.status)
+    sampler=AdaptiveCoverageAcquisition(mapping)
+    index={f["id"]:f for f in frames}
+    for f in frames:
+        if f.get("original_views") or f.get("semantic_original_views"):
+            raise ValueError("joint replay expects dense simulator-only historical capture")
+        f.pop("semantic_original_views",None)
+        f["semantic_acquisition"]={}
+        f["original_acquisition"]={}
+        f["original_views"]={}
+    window={}
+    poses=0
+    processed=0
+    counts=Counter()
+    sim_surface=set()
+    def flush():
+        nonlocal poses
+        if not window:
+            return
+        origins={key:index[key[0]] for key in window}
+        decisions,originals=select_original_first_window(
+            window,sampler,photos,simulator_surface=sim_surface)
+        persist_original_window(origins,decisions,originals,photos)
+        for key in window:
+            fid,view=key
+            decision=decisions[key]
+            index[fid]["semantic_acquisition"][view]=decision
+            counts["selected" if decision["selected"] else "discarded"]+=1
+        window.clear()
+        poses=0
+    for event,views in view_source(capture):
+        window.update({tuple(ref.split(":",1)):values for ref,values in views.items()})
+        poses+=1
+        processed+=len(views)
+        if poses>=sampler.cfg["window_poses"] or event in {
+            "decision","decision_after_survey","task_end","post_task_end"}:
+            flush()
+        if processed and processed%400==0:
+            print(f"Joint acquisition: {processed} simulator candidates; "
+                  f"{counts['selected']} simulator, {len(photos.saved)} original selected",flush=True)
+    flush()
+    expected=sum(len(f["views"]) for f in frames if not f.get("geometry_reused_from"))
+    if sum(counts.values())!=expected:
+        raise ValueError("joint selection did not cover all independent historical views")
+    originals=len(photos.saved)
+    if not originals:
+        raise RuntimeError("zero original RGB-D photos selected")
+    # Same denominator as the original simulator-only coverage test.
+    report={"counts":dict(counts),"independent_input_views":expected,
+            "archived_views":sum(len(f["views"]) for f in frames),
+            "selector":sampler.report(),
+            "simulator_observed_surface_voxels":len(sim_surface),
+            "simulator_surface_coverage":sum(k in sampler.first for k in sim_surface)/max(1,len(sim_surface)),
+            "simulator_independent_coverage":sum(k in sampler.complete for k in sim_surface)/max(1,len(sim_surface))}
+    original_report={**photos.report(),
+        "selection_protocol":"online_original_first_h3_v1",
+        "planned_unique_originals":originals,
+        "planned_simulator_views":counts["selected"],
+        "planned_total_views":counts["selected"]+originals,
+        "simulator_surface_coverage":report["simulator_surface_coverage"],
+        "simulator_independent_coverage":report["simulator_independent_coverage"]}
+    return report,original_report
+
+
 def link_or_copy(src,dst):
     try:
         os.link(src,dst)
@@ -101,30 +175,44 @@ def run(args):
     effective=out/"effective-config.json"
     write_json(effective,config)
     print(f"Historical capture: {source}; {len(raw)} frames",flush=True)
-    print("[1/4] H3 selection on archived simulator RGB-D",flush=True)
-    t=perf_counter()
-    report=select_historical_views(source,raw,config["mapping"])
-    timings["historical_selection_seconds"]=perf_counter()-t
-    write_json(out/"acquisition-audit.json",report)
-    print(report,flush=True)
-    print("[2/4] Original calibrated RGB-D matching and coverage selection",flush=True)
-    t=perf_counter()
-    # All source files are read-only in this pipeline. JSON manifests are
-    # replaced atomically, never edited in place; new photos are written
-    # to a new folder in the private capture copy.
+    # Immutable history, hard-linked files; manifests are atomically replaced.
     capture=out/"capture"
+    t=perf_counter()
     shutil.copytree(source,capture,copy_function=link_or_copy)
-    selection_dir=capture/"semantic_original_selection"
-    if selection_dir.exists():
-        raise ValueError("expected a dense historical capture before final original-photo selection")
-    original_report=finalize_capture_originals(raw,capture,config["mapping"],
-                                               historical["scene"],build.load_depth)
+    if args.selection_mode=="joint":
+        print("[1/4] Joint native-first H3 selection on archived RGB-D",flush=True)
+        report,original_report=select_joint_historical_views(
+            capture,raw,config["mapping"],historical["scene"])
+        timings["joint_selection_and_copy_seconds"]=perf_counter()-t
+        print("[2/4] Joint selection complete",flush=True)
+    else:
+        print("[1/4] H3 selection on archived simulator RGB-D",flush=True)
+        report=select_historical_views(source,raw,config["mapping"])
+        timings["historical_selection_and_copy_seconds"]=perf_counter()-t
+        print("[2/4] Original calibrated RGB-D matching and coverage selection",flush=True)
+        t=perf_counter()
+        if (capture/"semantic_original_selection").exists():
+            raise ValueError("expected a dense historical capture before final original-photo selection")
+        original_report=finalize_capture_originals(raw,capture,config["mapping"],
+                                                   historical["scene"],build.load_depth)
+        timings["original_selection_seconds"]=perf_counter()-t
     if not original_report.get("planned_unique_originals"):
         raise RuntimeError("no usable original RGB-D photos selected")
     write_json(capture/"frames.json",raw)
-    timings["original_selection_and_copy_seconds"]=perf_counter()-t
+    write_json(out/"acquisition-audit.json",report)
     write_json(out/"original-photo-audit.json",original_report)
-    print(original_report,flush=True)
+    print(report,flush=True)
+    print({k:v for k,v in original_report.items() if k!="supplementary_selection"},flush=True)
+    if args.selection_only:
+        summary={"historical_capture":str(source),"historical_frames_sha256":source_hash,
+                 "selection_mode":args.selection_mode,"selection":report["counts"],
+                 "original_photo_selection":original_report,"qwen_calls":0,"gpt_calls":0,
+                 "timings":{**timings,"total_seconds":perf_counter()-started},
+                 "status":"selection_only_complete"}
+        write_json(out/"summary.json",summary)
+        print({**summary,"original_photo_selection":{
+            k:v for k,v in original_report.items() if k!="supplementary_selection"}},flush=True)
+        return
     print("[3/4] Reuse original geometry checkpoint and validate graph (no detector)",flush=True)
     t=perf_counter()
     # The checkpoint is bound to the original manifest. Validate it against
@@ -167,6 +255,7 @@ def run(args):
     timings["sam_fusion_evidence_seconds"]=perf_counter()-t
     timings["total_seconds"]=perf_counter()-started
     summary={"historical_capture":str(source),"historical_frames_sha256":source_hash,
+             "selection_mode":args.selection_mode,
              "selection":report["counts"],"original_photo_selection":original_report,
              "frozen_instances":len(frozen["instances"]),
              "frozen_instance_file":str(objects/"frozen_instances.json"),
@@ -182,6 +271,10 @@ def main(argv=None):
     p.add_argument("--output",required=True)
     p.add_argument("--config",default="configs/main.json")
     p.add_argument("--sam31-cache-dir",help="Optional exact-image cache for a retry")
+    p.add_argument("--selection-mode",choices=("joint","legacy"),default="joint",
+                   help="Joint original-first production policy, or historical two-stage comparison")
+    p.add_argument("--selection-only",action="store_true",
+                   help="Stop after CPU photo selection; no geometry, SAM or VLM")
     run(p.parse_args(argv))
 
 

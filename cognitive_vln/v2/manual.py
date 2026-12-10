@@ -25,6 +25,7 @@ from .coverage import TaskMapMonitor, validate_task_traces, assess, pose_floor, 
 from .task_selection import next_random_task
 from .build import load_depth, read_traces
 from .original_photos import OriginalPhotos, teacher_photo_evidence
+from .original_photo_selection import select_original_first_window, persist_original_window
 from ..v3.coverage_acquisition import CoverageAcquisition
 from ..v3.adaptive_keyframes import AdaptiveCoverageAcquisition
 from .fusion_checkpoint import VERSION as FUSION_VERSION, load_checkpoint, save_checkpoint, validate_aliases
@@ -219,50 +220,9 @@ class Recorder:
                 record=frame["views"][name]
                 candidates[key]=(record["camera"],item["depth"],item["rgb"])
                 origins[key]=frame
-        originals={}
-        features={}
-        photos=self.original_photos
-        if photos is not None and photos.status=="available":
-            with self.timed("original_photo_matching"):
-                for key,(camera,depth,_) in candidates.items():
-                    for match in photos.candidates(camera,depth,novel_only=True):
-                        ident=match["photo_id"]
-                        if ident in photos.saved:
-                            continue
-                        prior=originals.get(ident)
-                        if prior is not None:
-                            photos.stats["online_original_window_duplicate_matches"]+=1
-                        if prior is None or match["rank"]>prior[1]["rank"]:
-                            originals[ident]=(key,match)
-                for ident,(key,match) in sorted(originals.items()):
-                    row=photos.rows[match["index"]]
-                    with Image.open(row["rgb"]) as im:
-                        rgb=np.asarray(im.convert("RGB"))
-                    candidate_key=(key[0],"original_"+key[1]+"_"+ident)
-                    features[candidate_key]=self.photo_sampler._features(
-                        row["camera"],photos.depth(match["index"]),rgb)
-        with self.timed("coverage_semantic_acquisition"):
-            decisions=self.photo_sampler.select_panorama(candidates,
-                preferred=features.keys(),prepared_features=features)
-        # Persist selected originals once. The joint H3 decision already
-        # suppresses redundant simulator RGB; no second replacement pass.
-        for ident,(key,match) in sorted(originals.items()):
-            frame=origins[key]
-            name=key[1]+"_"+ident
-            decision=decisions[(key[0],"original_"+name)]
-            frame.setdefault("original_acquisition",{})[name]={
-                **decision,"photo_id":ident,"matched_simulator_view":key[1]}
-            if decision["selected"]:
-                if ident in photos.saved:
-                    raise ValueError("original photo selected more than once")
-                record=photos.materialize(match,replace=False)
-                record.update(matched_simulator_view=key[1],
-                              selection_reason=decision["reason"],
-                              selection_protocol="online_original_first_h3_v1")
-                frame["original_views"][name]=record
-                photos.stats["online_original_selected"]+=1
-            else:
-                photos.stats["online_original_redundant"]+=1
+        decisions,originals=select_original_first_window(
+            candidates,self.photo_sampler,self.original_photos,timed=self.timed)
+        persist_original_window(origins,decisions,originals,self.original_photos)
         for frame,live in window:
             for name,item in live.items():
                 decision=decisions[(frame["id"],name)]
