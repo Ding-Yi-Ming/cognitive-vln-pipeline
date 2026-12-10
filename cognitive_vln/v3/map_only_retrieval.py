@@ -81,6 +81,15 @@ def environment(planner,anchor,point,forward,compact):
             continue
         p=obj["position"]
         if obj.get("localization_mode") == "semantic_point_only_v1":
+            targets=[t for t in obj.get("targets",[]) if t["node"] in planner.nodes]
+            if targets:
+                t=min(targets,key=lambda t:dist(point,planner.nodes[t["node"]]["position"]))
+                gap=dist(point,planner.nodes[t["node"]]["position"])
+                if gap<=.95 and (not getattr(planner,"layered_landmarks",False) or
+                    any(e==eid for e,_ in planner.decision_targets.get(t["node"],[]))):
+                    close.append({"id":eid,"label":obj["name"],"side":"unknown",
+                        "m":round(gap,2),"distance_is_approach_node":True,
+                        "relation":"near_point_approach",**semantic_hint(obj)})
             if eid in associated and any(v["node"]==anchor for v in obj["views"]):
                 visible.append({"id":eid,"label":obj["name"],"side":"unknown",
                     "m":round(dist(point,current["position"]),2),"distance_is_viewpoint":True,

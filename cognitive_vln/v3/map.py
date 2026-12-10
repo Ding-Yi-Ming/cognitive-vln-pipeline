@@ -26,7 +26,7 @@ from .review import run_review, representative_refs, validate_detector_owned_obj
 from ..v2.landmark_tiers import core_risk_needs_visual_review
 from .portal_review import bind_structural_portals
 from .object_regions import bind_object_regions
-from .approach_refine import refine_object_approaches
+from .approach_refine import refine_object_approaches, point_approach
 from .entity_proximity import prefer_closer_verified_bindings, restore_entity_approaches
 
 
@@ -453,7 +453,8 @@ def route_entity_ids(data,path,node_ids,geometry_edges=()):
         return (lo[0]-1.1<=p[0]<=hi[0]+1.1 and lo[2]-1.1<=p[2]<=hi[2]+1.1 and lo[1]-1.62<=p[1]<=hi[1]+1.62)
     return [eid for eid,obj in entities.items() if (obj.get("threshold") in nodes and near(nodes[obj["threshold"]]["position"])) or
             (obj["position"] is not None and near(obj["position"])) or
-            ((obj["position"] is None or point_only(obj)) and any(v["node"] in via for v in obj["views"]))]
+            ((obj["position"] is None or point_only(obj)) and any(v["node"] in via for v in obj["views"])) or
+            (point_only(obj) and any(t["node"] in via for t in obj.get("targets",[])))]
 
 
 def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None,prepare_projection=False):
@@ -510,6 +511,15 @@ def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None,prep
                                "confidence":"projected_threshold","side":direction(signed_turn(
                                vector(where[3],where[4]),vector(where[2],obj["position"] or threshold)))})
             continue
+        if point_only(obj):
+            target=next((t for t in obj.get("targets",[]) if t["node"] in node_ids),None)
+            if target:
+                where=project(nodes[target["node"]]["position"],height_aware=True)
+                if where and where[0]<.4:
+                    result.append({"type":"approach_landmark" if where[1]>=total-.26 else "pass_landmark",
+                                   "label":obj["name"],"entity":eid,"s_m":where[1],
+                                   "confidence":"approximate_point_approach"})
+                    continue
         if obj["position"] is None or point_only(obj):
             viewpoints=[x for x in obj["views"] if x["node"] in node_ids]
             if viewpoints:
@@ -618,15 +628,7 @@ def make_entity(eid, name, category, aliases, pos, refs, observer, status, sourc
     is_point=any(point_only(d.get("values", {})) for d in detections)
     views=[v for ref in refs if ":" in ref and (v:=observer.viewpoint(ref,pos))]
     if is_point:
-        # One existing observed station is a coarse semantic destination;
-        # never call the surface approach planner for a point-only landmark.
-        ranked=sorted(views,key=lambda v:(
-            horizontal(pos,observer.nodes[v["node"]]["position"]) if pos is not None else 0.,
-            v["frame"],v["node"]))
-        targets=[{"node":ranked[0]["node"],"kind":"observe_landmark",
-                  "status":"archived_observation_only","approach_quality":"observation_only",
-                  "approach_role":"primary","evidence_ref":ranked[0]["frame"],
-                  "visibility_method":"archived_observation"}] if ranked else []
+        targets=point_approach(observer.nodes,views,pos)
     else:
         targets=observer.visible_approaches(pos,views,detections)
     near=targets[0]["node"] if targets else None

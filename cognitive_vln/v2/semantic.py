@@ -481,13 +481,14 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
                                    and not core_risk_needs_visual_review(obj,sam31=sam31_landmarks))
             else:
                 semantic_eligible=obj.get("navigation_role")=="global_landmark" and confirmed
-            eligible=semantic_eligible and not obj.get("requires_instance_review") and obj.get("position") is not None and bool(targets) and not obj.get("localization_mode") == "semantic_point_only_v1"
+            eligible=(semantic_eligible and not obj.get("requires_instance_review") and bool(targets)
+                      and (obj.get("position") is not None or obj.get("localization_mode") == "semantic_point_only_v1"))
             obj["navigation_role"]="global_landmark" if eligible else "local_object"
             obj["decision_anchor"]=None
             obj["coarse_anchor"]=None
             if eligible:
                 anchor=min(targets,key=lambda n:(n not in important,
-                    dist(obj["position"],nodes[n]["position"]),-nodes[n].get("clearance_m",0),n))
+                    dist(obj["position"],nodes[n]["position"]) if obj["position"] is not None else 0.,-nodes[n].get("clearance_m",0),n))
                 obj["decision_anchor"]=anchor
                 important.add(anchor); object_nodes.add(anchor)
     for n,row in nodes.items():

@@ -6,6 +6,7 @@ from math import dist
 import numpy as np
 
 from ..v2.navigation import line_checked
+from ..pipeline.point_landmarks import point_only
 from ..v2.coverage import pose_floor
 from .annotation import approach_fact
 from .evidence_trust import object_trust
@@ -149,6 +150,48 @@ def footprint(obj):
 def approach_range(point, bounds):
     xz = np.asarray(point, dtype=float)[[0, 2]]
     return dist(xz, np.clip(xz, *bounds))
+
+
+def point_approach(nodes, views, position, *, region=None, safe=None):
+    """Bind a point-only landmark to an existing, reachable navigation station.
+
+    Prefer the closest safe node in the object's known region and on an
+    observed floor. If XYZ or room ownership is unavailable, use an actual
+    registered viewing station. Neither choice certifies object geometry.
+    """
+    def eligible(n):
+        if n not in nodes:
+            return False
+        row = nodes[n]
+        attrs = row.get("navigation_attributes", {})
+        return (bool(row.get("adjacent")) and attrs.get("can_stop", True)
+                and attrs.get("can_traverse", True)
+                and (safe is None or safe(n)))
+    observed = {v["node"]: v["frame"] for v in views if eligible(v["node"])}
+    if not observed:
+        return []
+    observed_floors = {nodes[n].get("floor") for n in observed}
+    # Region-constrained proximity can use any existing graph station;
+    # never create a node or cross an unobserved/unconnected floor.
+    candidates = [n for n in nodes if eligible(n)
+                  and nodes[n].get("floor") in observed_floors
+                  and region is not None and region in nodes[n].get("regions", [])]
+    if position is None or not candidates:
+        candidates = list(observed)
+    def gap(n):
+        p=nodes[n]["position"]
+        return float(np.hypot(p[0]-position[0],p[2]-position[2])) if position is not None else 0.
+    n=min(candidates,key=lambda n:(gap(n),n not in observed,-nodes[n].get("clearance_m",0.),n))
+    ref=observed.get(n)
+    if ref is None:
+        closest=min(observed,key=lambda o:(dist(nodes[o]["position"],nodes[n]["position"]),o))
+        ref=observed[closest]
+    return [{"node":n,"kind":"near_landmark","status":"existing_safe_point_approach",
+             "approach_quality":"near","approach_role":"primary",
+             "evidence_ref":ref,"visibility_method":"registered_observation" if n in observed else "approximate_point_proximity",
+             "localization_quality":"approximate" if position is not None else "view_only",
+             "requires_visual_confirmation":True,
+             **({"approximate_range_m":round(gap(n),3)} if position is not None else {})}]
 
 
 def refine_object_approaches(data, floors, observer):
@@ -429,7 +472,22 @@ def refine_object_approaches(data, floors, observer):
     # Refine carriers before their details, including a tray/vase which itself
     # shares a larger furniture landing. Preserve independent entities' order.
     for eid, obj in _attachment_order(entities, attachments):
-        if obj.get("localization_mode") == "semantic_point_only_v1" or obj.get("position") is None or object_trust(obj) == "rejected":
+        if object_trust(obj) == "rejected":
+            continue
+        if point_only(obj):
+            def safe(n):
+                row=nodes[n]
+                f=floors[row["floor"]]
+                c=f.index(row["position"])
+                return f.contains(c) and not blocked[f.id][c]
+            obj["targets"]=point_approach(nodes,obj.get("views",[]),obj.get("position"),
+                                          region=obj.get("region"),safe=safe)
+            obj["anchor"]=obj["targets"][0]["node"] if obj["targets"] else None
+            obj["approach_state"]="point_approach" if obj["targets"] else "no_visible_landing"
+            audit["point_approach_entities"]+=bool(obj["targets"])
+            audit["point_without_approach"]+=not obj["targets"]
+            continue
+        if obj.get("position") is None:
             continue
         bounds = footprint(obj)
         others, near, far = [], [], []
@@ -536,5 +594,7 @@ def refine_object_approaches(data, floors, observer):
         "trusted_verified_visibility":audit["trusted_near_after"]+audit["fallback_visible"],
         "trusted_pending_visibility":audit["candidate_near"]+audit["candidate_fallback"],
         "trusted_without_safe_candidate":audit["trusted_entities"]-audit["trusted_near_after"]-audit["candidate_near"]-audit["candidate_fallback"]-audit["fallback_visible"],
+        "point_approach_entities":audit["point_approach_entities"],
+        "point_without_approach":audit["point_without_approach"],
         "revisit_stations":len(revisits)}
     return data

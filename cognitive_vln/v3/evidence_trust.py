@@ -35,6 +35,6 @@ def semantic_hint(obj):
     trust = object_trust(obj)
     return {"semantic_confidence": trust,
             **({"localization_quality":obj.get("localization_quality","approximate"),
-                "observation_only":True} if obj.get("localization_mode") == "semantic_point_only_v1" else {}),
+                "requires_visual_confirmation":True} if obj.get("localization_mode") == "semantic_point_only_v1" else {}),
             **({"status":obj.get("status","unconfirmed_detection"),
                 "requires_visual_confirmation":True} if trust=="possible" else {})}

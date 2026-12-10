@@ -102,10 +102,10 @@ def test_ordinary_object_keeps_measured_surface_path():
     assert obj["attributes"][0]["values"][GRAPH_FIELD]
 
 
-def test_point_only_map_target_is_observation_not_precise_arrival():
+def test_point_only_map_target_has_existing_approach_node():
     from cognitive_vln.v3.map import make_entity
     class Observer:
-        nodes={"n0":{"position":[0.,0.,0.]}}
+        nodes={"n0":{"position":[0.,0.,0.],"floor":"f0","adjacent":["n0>n1"]}}
         def viewpoint(self, ref, location):
             return {"node":"n0","frame":ref,"bearing_deg":0.}
         def visible_approaches(self, *args):
@@ -114,6 +114,24 @@ def test_point_only_map_target_is_observation_not_precise_arrival():
     out=make_entity("p0","table","table",[],None,raw["views"],Observer(),
                     "confirmed","sam31_view_only",.9,detections=raw["attributes"])
     assert out["position"] is None and out["localization_quality"]=="view_only"
-    assert out["targets"][0]["kind"]=="observe_landmark"
-    assert out["targets"][0]["approach_quality"]=="observation_only"
+    assert out["targets"][0]["kind"]=="near_landmark"
+    assert out["targets"][0]["approach_quality"]=="near"
+    assert out["targets"][0]["requires_visual_confirmation"]
+    assert "approach_range_m" not in out["targets"][0]
     assert out["anchor"]=="n0"
+
+
+def test_point_approach_reuses_closest_safe_same_region_node():
+    from cognitive_vln.v3.approach_refine import point_approach
+    def station(x, region, floor="f0", **attrs):
+        return {"position":[x,0.,0.],"floor":floor,"regions":[region],
+                "adjacent":["edge"],"navigation_attributes":attrs}
+    nodes={"view":station(0.,"r0"),"close":station(1.,"r0"),
+           "blocked":station(1.1,"r0"),"other_room":station(1.2,"r1"),
+           "other_floor":station(1.2,"r0","f1"),
+           "no_stop":station(1.2,"r0",can_stop=False)}
+    views=[{"node":"view","frame":"f0:front"}]
+    t=point_approach(nodes,views,[1.2,1.,0.],region="r0",safe=lambda n:n!="blocked")
+    assert len(t)==1 and t[0]["node"]=="close"
+    assert t[0]["requires_visual_confirmation"]
+    assert point_approach(nodes,views,None,region="r0")[0]["node"]=="view"
