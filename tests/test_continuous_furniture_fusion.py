@@ -153,7 +153,7 @@ class ContinuousFurnitureTests(unittest.TestCase):
         self.assertFalse(continuous_furniture_replay_match(independent, prior, self.policy))
 
     def test_replay_extends_confirmed_mask_evidence_without_duplicating_identity(self):
-        from cognitive_vln.v3.replay_objects import _extend_reviewed_furniture
+        from cognitive_vln.reasoning.replay_objects import _extend_reviewed_furniture
         from types import SimpleNamespace
         old = entity("sofa", bbox(0., 1.1), "old", frames=["f0:left", "f1:left"])
         obj = {"name": "reviewed_sofa", "category": "sofa", "status": "confirmed",

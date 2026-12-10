@@ -11,10 +11,10 @@ import pytest
 
 from cognitive_vln.io import read_json
 from cognitive_vln.pipeline.teacher import TeacherError
-from cognitive_vln.v2 import manual
-from cognitive_vln.v2.build import replay_completion
-from cognitive_vln.v2.fusion_checkpoint import VERSION as FUSION_VERSION
-from cognitive_vln.v2.teacher_mapping import MappingTeacher
+from cognitive_vln.mapping import manual
+from cognitive_vln.mapping.build import replay_completion
+from cognitive_vln.mapping.fusion_checkpoint import VERSION as FUSION_VERSION
+from cognitive_vln.mapping.teacher_mapping import MappingTeacher
 from cognitive_vln.worker import ModelWorker
 from test_waypoint_navigation import Sim, points
 
@@ -44,9 +44,9 @@ def test_gpt_api_retries_transient_failure_within_call_budget(tmp_path, monkeypa
     cfg = {"model":"test-model","timeout_s":1,"retries":1,"max_calls_total":2,"max_output_tokens":100}
     teacher = MappingTeacher("gpt", cfg, tmp_path)
     reply = {"choices":[{"message":{"content":'{"end": true}'}}]}
-    with patch("cognitive_vln.v2.teacher_mapping.urllib.request.urlopen",
+    with patch("cognitive_vln.mapping.teacher_mapping.urllib.request.urlopen",
                side_effect=[URLError("disconnected"),io.BytesIO(json.dumps(reply).encode())]) as request, \
-         patch("cognitive_vln.v2.teacher_mapping.sleep"):
+         patch("cognitive_vln.mapping.teacher_mapping.sleep"):
         assert teacher.json_request("test", {}, []) == {"end":True}
         assert teacher.json_request("test", {}, []) == {"end":True}
     assert request.call_count == 2
@@ -66,7 +66,7 @@ def test_interactive_wait_recovers_from_incomplete_response(tmp_path, monkeypatc
         assert status["state"] == "invalid_response"
         assert Path(status["response"]) == response
         response.write_text('{"end": true}')
-    with patch("cognitive_vln.v2.teacher_mapping.sleep",side_effect=replace):
+    with patch("cognitive_vln.mapping.teacher_mapping.sleep",side_effect=replace):
         assert teacher.interactive_response(1,"evidence","test",{},[]) == {"end":True}
     assert json.loads((tmp_path/"teacher_status.json").read_text())["state"] == "response_received"
 

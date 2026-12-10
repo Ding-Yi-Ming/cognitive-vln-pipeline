@@ -6,9 +6,9 @@ import numpy as np
 from scipy.ndimage import distance_transform_edt
 
 from cognitive_vln.habitat import camera_points
-from cognitive_vln.v2.coverage import assess
-from cognitive_vln.v2.geometry import Floor, Fusion
-from cognitive_vln.v2.range_observations import capture_clouds, replay_clouds
+from cognitive_vln.mapping.coverage import assess
+from cognitive_vln.mapping.geometry import Floor, Fusion
+from cognitive_vln.mapping.range_observations import capture_clouds, replay_clouds
 
 
 def camera(foot, height=.6, pitch=-55., res=128):

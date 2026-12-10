@@ -8,11 +8,11 @@ from PIL import Image
 
 from test_object_regions import fixture
 from test_sam31_mapping_repairs import review_obj
-from cognitive_vln.v3.object_regions import bind_object_regions, ObjectRegionIndex
-from cognitive_vln.v3 import targeted_object_review as review
-from cognitive_vln.v3 import region_boundary_review as boundary
-from cognitive_vln.v3.review import run_review
-from cognitive_vln.v3.annotation import GLOBAL_REGION_PROTOCOL
+from cognitive_vln.reasoning.object_regions import bind_object_regions, ObjectRegionIndex
+from cognitive_vln.reasoning import targeted_object_review as review
+from cognitive_vln.reasoning import region_boundary_review as boundary
+from cognitive_vln.reasoning.review import run_review
+from cognitive_vln.reasoning.annotation import GLOBAL_REGION_PROTOCOL
 from cognitive_vln.pipeline.teacher import TeacherError
 
 
@@ -248,7 +248,7 @@ class BoundaryReviewTests(unittest.TestCase):
             self.assertEqual(e["region"],None if eid=="weak" else "bathroom")
 
     def test_fallback_invalidates_on_movement_and_grid_owner_wins(self):
-        from cognitive_vln.v3.object_regions import record_region_fallback
+        from cognitive_vln.reasoning.object_regions import record_region_fallback
         row=self.data["semantic"]["entities"]["one"]
         record_region_fallback(row,{"region_id":"dining","evidence_refs":["f:front"]})
         bind_object_regions(self.data,[self.f])
@@ -426,10 +426,10 @@ class BoundaryReviewTests(unittest.TestCase):
         from types import SimpleNamespace
         from test_live_semantics import fixture as live_fixture
         from cognitive_vln.pipeline.world import Grid
-        from cognitive_vln.v3.navigation import Planner
-        from cognitive_vln.v3.live_semantics import LiveSemantic
-        from cognitive_vln.v3.task_query import query
-        from cognitive_vln.v3.object_regions import PROTOCOL
+        from cognitive_vln.reasoning.navigation import Planner
+        from cognitive_vln.reasoning.live_semantics import LiveSemantic
+        from cognitive_vln.reasoning.task_query import query
+        from cognitive_vln.reasoning.object_regions import PROTOCOL
         cfg,floor,data=live_fixture()
         data["source"]={"object_region_binding_protocol":PROTOCOL}
         data["semantic_observation_audit"]={"object_region_binding":{"require_bound":True}}

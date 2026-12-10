@@ -15,9 +15,9 @@ import numpy as np
 from PIL import Image
 
 from cognitive_vln.io import read_json, relpath, write_json
-from cognitive_vln.v2.build import load_depth
-from cognitive_vln.v3.adaptive_keyframes import AdaptiveCoverageAcquisition
-from cognitive_vln.v3.coverage_acquisition import CoverageAcquisition
+from cognitive_vln.mapping.build import load_depth
+from cognitive_vln.reasoning.adaptive_keyframes import AdaptiveCoverageAcquisition
+from cognitive_vln.reasoning.coverage_acquisition import CoverageAcquisition
 
 
 def archived_views(capture):

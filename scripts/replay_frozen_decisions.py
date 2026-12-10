@@ -22,10 +22,10 @@ from zipfile import ZipFile
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from cognitive_vln.pipeline.world import Grid
-from cognitive_vln.v2.geometry import Floor
-from cognitive_vln.v3 import navigation
-from cognitive_vln.v3.candidate_ranker import passage_text, query_text
-from cognitive_vln.v3.candidate_supplement import BlinkSupplement, rank_clauses, supplement_ids, ACTION_LABELS
+from cognitive_vln.mapping.geometry import Floor
+from cognitive_vln.reasoning import navigation
+from cognitive_vln.reasoning.candidate_ranker import passage_text, query_text
+from cognitive_vln.reasoning.candidate_supplement import BlinkSupplement, rank_clauses, supplement_ids, ACTION_LABELS
 from replay_candidate_ranker import forward
 
 VARIANTS={"E1_full":("full",.10),"E2_clause_one":("clauses",0.),

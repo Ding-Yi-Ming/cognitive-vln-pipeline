@@ -4,7 +4,7 @@ import unittest
 import numpy as np
 
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
-from cognitive_vln.v3.landmark_geometry import nested_core_pairs, nested_core_merges
+from cognitive_vln.reasoning.landmark_geometry import nested_core_pairs, nested_core_merges
 
 
 def row(cells):

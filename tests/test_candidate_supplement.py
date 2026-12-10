@@ -2,7 +2,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from cognitive_vln.v3.candidate_supplement import rank_clauses, supplement_ids, split_instruction
+from cognitive_vln.reasoning.candidate_supplement import rank_clauses, supplement_ids, split_instruction
 
 
 def rank(scores, instruction="walk to the sofa"):
@@ -35,7 +35,7 @@ def test_clause_order_and_actual_capacity():
 
 
 def test_planner_adds_after_all_base_actions():
-    from cognitive_vln.v3.navigation import Planner
+    from cognitive_vln.reasoning.navigation import Planner
     from unittest.mock import patch
     # A real Planner.options call using a minimal checked graph and route
     # materializer. The original route selection must never see learned rows.
@@ -54,7 +54,7 @@ def test_planner_adds_after_all_base_actions():
         p=Planner(data,[],cfg,policy="map_only",candidate_supplement=model)
         def materialize(start,forward,node,path,route,via,kind,**kwargs):
             return {"goal":node,"kind":kind,"path":path,"edges":route,"direction":"straight","distance_m":float(path[-1][0]),"regions":[],"destination":{"targets":[]},"evidence":[]}
-        with patch.object(p,"anchor_list",return_value=[(0.,"n0")]),patch.object(p,"steerable",return_value=True),patch.object(p,"candidate",side_effect=materialize),patch.object(p,"nearby_approaches",return_value=[]),patch.object(p,"floor",return_value=None),patch("cognitive_vln.v3.navigation.smooth_path",side_effect=lambda f,path:path),patch.object(p,"update_target_scope"),patch("cognitive_vln.v3.navigation.map_only_policy.cached_mentions",return_value=[]),patch("cognitive_vln.v3.navigation.map_only_policy.query_anchors",side_effect=lambda p,*a,**kw:(setattr(p,"pending_objective_nodes",set()) or (set(),set()))):
+        with patch.object(p,"anchor_list",return_value=[(0.,"n0")]),patch.object(p,"steerable",return_value=True),patch.object(p,"candidate",side_effect=materialize),patch.object(p,"nearby_approaches",return_value=[]),patch.object(p,"floor",return_value=None),patch("cognitive_vln.reasoning.navigation.smooth_path",side_effect=lambda f,path:path),patch.object(p,"update_target_scope"),patch("cognitive_vln.reasoning.navigation.map_only_policy.cached_mentions",return_value=[]),patch("cognitive_vln.reasoning.navigation.map_only_policy.query_anchors",side_effect=lambda p,*a,**kw:(setattr(p,"pending_objective_nodes",set()) or (set(),set()))):
             _,out,_=p.options([0.,0.,0.],np.array([1.,0.,0.]),None,"walk to sofa",{"movements":[]},set())
         return out,p.candidate_ranking
     base,_=run()

@@ -9,10 +9,10 @@ import numpy as np
 from PIL import Image
 
 from cognitive_vln.sam31_detector import UNLABELED, deduplicate
-from cognitive_vln.v2.object_vocabulary import sam31_mapping_detections
+from cognitive_vln.mapping.object_vocabulary import sam31_mapping_detections
 from cognitive_vln.pipeline.mask_graph_fusion import consolidate_mask_graph
 from cognitive_vln.pipeline.object_fusion import DEFAULT_POLICY
-from cognitive_vln.v3.instance_labeler import (
+from cognitive_vln.reasoning.instance_labeler import (
     freeze_instances, load_frozen, annotate, apply_labels, validate_response, MODELS
 )
 

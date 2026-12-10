@@ -19,8 +19,8 @@ from zipfile import ZipFile
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cognitive_vln.v2.geometry import Floor
-from cognitive_vln.v3.candidate_ranker import EttinRanker, FILES as ETTIN_FILES, MODEL_ID, REVISION
+from cognitive_vln.mapping.geometry import Floor
+from cognitive_vln.reasoning.candidate_ranker import EttinRanker, FILES as ETTIN_FILES, MODEL_ID, REVISION
 from replay_candidate_ranker import run
 
 STATIC_FILES=('tokenizer.json','model.safetensors','config.json')

@@ -4,11 +4,11 @@ import unittest
 from pathlib import Path
 import numpy as np
 
-from cognitive_vln.v2.geometry import Fusion, Floor
-from cognitive_vln.v2.range_observations import capture_clouds, replay_clouds
-from cognitive_vln.v2.hazards import glass_boundary, detector_marks
-from cognitive_vln.v2.frontier import automatic_global_choice
-from cognitive_vln.v2.ros_slam import traversability_grid
+from cognitive_vln.mapping.geometry import Fusion, Floor
+from cognitive_vln.mapping.range_observations import capture_clouds, replay_clouds
+from cognitive_vln.mapping.hazards import glass_boundary, detector_marks
+from cognitive_vln.mapping.frontier import automatic_global_choice
+from cognitive_vln.mapping.ros_slam import traversability_grid
 
 
 def lattice(x0,x1,z0,z1,y=0):
@@ -104,7 +104,7 @@ class RangeMapping(unittest.TestCase):
         self.assertEqual(at(.55,.05),-1)
 
     def test_live_options_follow_same_fused_range_mask(self):
-        from cognitive_vln.v2.manual import Recorder
+        from cognitive_vln.mapping.manual import Recorder
         from cognitive_vln.io import read_json
         foot=[.05,0,.05]
         class Sim:

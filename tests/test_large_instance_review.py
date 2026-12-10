@@ -9,9 +9,9 @@ import numpy as np
 from PIL import Image
 
 from cognitive_vln.pipeline.surface_voxels import encode_surface, decode_surface, observed_voxels, FIELD
-from cognitive_vln.v3 import large_instance_review as ir
-from cognitive_vln.v3.evidence_trust import object_trust
-from cognitive_vln.v3.targeted_object_review import review_candidates, settings
+from cognitive_vln.reasoning import large_instance_review as ir
+from cognitive_vln.reasoning.evidence_trust import object_trust
+from cognitive_vln.reasoning.targeted_object_review import review_candidates, settings
 
 
 def row(label, x, prefix, *, status="multi_view_detection"):
@@ -118,7 +118,7 @@ class LargeInstanceTests(unittest.TestCase):
 
     def test_pending_confirmed_object_cannot_add_high_node(self):
         from test_high_graph_base_anchors import fixture, obj
-        from cognitive_vln.v2.semantic import decision_graph
+        from cognitive_vln.mapping.semantic import decision_graph
         nodes,edges,regions=fixture()
         opts=dict(region_anchors=regions,core_landmarks=True,events_builder=lambda *_:[])
         bare=decision_graph(deepcopy(nodes),edges,{},**opts)
@@ -134,7 +134,7 @@ class LargeInstanceTests(unittest.TestCase):
         self.assertEqual(graph["object_nodes"],[target])
 
     def test_shared_budget_accounts_for_attempts_and_preserves_region_stage(self):
-        from cognitive_vln.v3 import targeted_object_review as target
+        from cognitive_vln.reasoning import targeted_object_review as target
         m=data()
         cfg={"review":{"max_output_tokens":6000},"targeted_object_review":{"max_calls":12}}
         summary={"requests":2,"api_attempts":4,"cache_hits":0,"merged":[],
@@ -199,7 +199,7 @@ class LargeInstanceTests(unittest.TestCase):
         self.assertEqual(len(set(seen)),4)
 
     def test_spatial_overflow_does_not_consume_later_stage_reserves(self):
-        from cognitive_vln.v3 import targeted_object_review as target
+        from cognitive_vln.reasoning import targeted_object_review as target
         m=data()
         cfg={"review":{"max_output_tokens":6000},"targeted_object_review":{"max_calls":12}}
         def instance(*args,**kwargs):

@@ -9,12 +9,12 @@ import numpy as np
 
 from cognitive_vln.habitat import heading_vector
 from cognitive_vln.io import read_json
-from cognitive_vln.v2.coverage import candidate_floor
-from cognitive_vln.v2.frontier import (automatic_global_choice, frontier_routes,
+from cognitive_vln.mapping.coverage import candidate_floor
+from cognitive_vln.mapping.frontier import (automatic_global_choice, frontier_routes,
     known_routes, navigation_targets)
-from cognitive_vln.v2 import manual
-from cognitive_vln.v2.manual import Recorder, safe
-from cognitive_vln.v2.teacher_mapping import validate_action
+from cognitive_vln.mapping import manual
+from cognitive_vln.mapping.manual import Recorder, safe
+from cognitive_vln.mapping.teacher_mapping import validate_action
 
 
 class Sim:
@@ -166,8 +166,8 @@ class WaypointNavigation(unittest.TestCase):
         with self.assertRaises(ValueError): manual.validate_task_traces([missing],1)
         # Export from the online checkpoint and independently from the raw
         # archive; final safety geometry must agree. No detector/GPU needed.
-        from cognitive_vln.v2.build import build
-        from cognitive_vln.v2.fusion_checkpoint import NAME
+        from cognitive_vln.mapping.build import build
+        from cognitive_vln.mapping.fusion_checkpoint import NAME
         frozen=Path(root)/"checkpoint_export"
         build(SimpleNamespace(capture=root,output=str(frozen),no_detector=True),self.cfg)
         self.assertTrue(read_json(frozen/"construction.json")["geometry_checkpoint_used"])

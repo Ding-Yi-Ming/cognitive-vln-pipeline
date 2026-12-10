@@ -82,7 +82,7 @@ A fresh capture is required to change acquisition strategies.
   RGB or replace the upstream instance-view selector.
 
 H2/H3 are GPL-3.0 and require their CUDA/NeRF/SDF backend for exact execution.
-The CPU implementation in `cognitive_vln/v3/adaptive_keyframes.py` is a
+The CPU implementation in `cognitive_vln/reasoning/adaptive_keyframes.py` is a
 reimplementation of the published selection equations, not a vendored GPL
 file or an exact reproduction of H3's optimisation loop. Differences:
 

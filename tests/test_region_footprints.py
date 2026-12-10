@@ -2,9 +2,9 @@
 import unittest
 from copy import deepcopy
 import numpy as np
-from cognitive_vln.v2.geometry import Floor
-from cognitive_vln.v3.object_regions import ObjectRegionIndex, bind_object_regions
-from cognitive_vln.v3.region_footprints import build_region_footprints, PROTOCOL
+from cognitive_vln.mapping.geometry import Floor
+from cognitive_vln.reasoning.object_regions import ObjectRegionIndex, bind_object_regions
+from cognitive_vln.reasoning.region_footprints import build_region_footprints, PROTOCOL
 
 
 def floor_from_masks(nav, occupied, *, floor_id=0, ground=0., free=None, hazard=None):

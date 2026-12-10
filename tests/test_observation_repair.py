@@ -8,9 +8,9 @@ from PIL import Image
 
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
 from cognitive_vln.sam31_detector import UNLABELED
-from cognitive_vln.v3.instance_labeler import freeze_instances,load_frozen,apply_labels
-from cognitive_vln.v3.landmark_mapping import annotate_landmarks, VALIDATION_PROMPT, landmark_extent
-from cognitive_vln.v3.observation_repair import repair_plan, observation_key
+from cognitive_vln.reasoning.instance_labeler import freeze_instances,load_frozen,apply_labels
+from cognitive_vln.reasoning.landmark_mapping import annotate_landmarks, VALIDATION_PROMPT, landmark_extent
+from cognitive_vln.reasoning.observation_repair import repair_plan, observation_key
 
 
 def make_row():

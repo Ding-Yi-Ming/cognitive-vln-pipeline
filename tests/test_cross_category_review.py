@@ -10,10 +10,10 @@ import numpy as np
 from PIL import Image
 
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
-from cognitive_vln.v3.instance_labeler import freeze_instances, load_frozen, apply_labels
-from cognitive_vln.v3.landmark_mapping import annotate_landmarks, proposed_label_evidence, VALIDATION_PROMPT
-from cognitive_vln.v3.cross_category_review import find_conflicts, PROMPT, pair_request, apply_pair_verdicts, validate_pair_verdicts, review_pairs
-from cognitive_vln.v3.instance_labeler import settings
+from cognitive_vln.reasoning.instance_labeler import freeze_instances, load_frozen, apply_labels
+from cognitive_vln.reasoning.landmark_mapping import annotate_landmarks, proposed_label_evidence, VALIDATION_PROMPT
+from cognitive_vln.reasoning.cross_category_review import find_conflicts, PROMPT, pair_request, apply_pair_verdicts, validate_pair_verdicts, review_pairs
+from cognitive_vln.reasoning.instance_labeler import settings
 from test_landmark_mapping import row, checks
 
 
@@ -206,7 +206,7 @@ class CrossCategoryTests(unittest.TestCase):
             validate_pair_verdicts({"pairs":{"p1":record},"p1":record},{"p1":{"target":"a","reference":"b"}}, {k:{"proposed_category":"chair"} for k in ("a","b")})
 
     def test_blind_pair_disagreement_routes_even_when_sam_labels_match(self):
-        from cognitive_vln.v3.cross_category_review import unresolved_category_conflicts
+        from cognitive_vln.reasoning.cross_category_review import unresolved_category_conflicts
         pair={"target":"a","reference":"b","same_category":True}
         proposals={k:{"proposed_category":"chair"} for k in ("a","b")}
         records,errors=validate_pair_verdicts({"p1":{"relation":"distinct",
@@ -219,7 +219,7 @@ class CrossCategoryTests(unittest.TestCase):
                          {"a","b"},{})),{"a","b"})
 
     def test_same_sam_label_cannot_hide_conflicting_independent_subtypes(self):
-        from cognitive_vln.v3.cross_category_review import unresolved_category_conflicts
+        from cognitive_vln.reasoning.cross_category_review import unresolved_category_conflicts
         pair={"target":"a","reference":"b","same_category":True,
               "target_voxels":30,"shared_voxels":30}
         proposals={k:{"proposed_category":"chair"} for k in ("a","b")}
@@ -251,8 +251,8 @@ class CrossCategoryTests(unittest.TestCase):
             if len(seen)==1:
                 return {"text":json.dumps({"p1":record})}
             return {"text":json.dumps({"pairs":{"p2":record}})}
-        with patch("cognitive_vln.v3.cross_category_review.pair_request",side_effect=pair_request_fake), \
-             patch("cognitive_vln.v3.landmark_mapping.cached_call",side_effect=call_fake):
+        with patch("cognitive_vln.reasoning.cross_category_review.pair_request",side_effect=pair_request_fake), \
+             patch("cognitive_vln.reasoning.landmark_mapping.cached_call",side_effect=call_fake):
             result=review_pairs(None,None,None,pairs,{"batch_size":4,"landmark_audit_max_new_tokens":576},
                                 {k:{"proposed_category":"chair"} for k in ("a","b")},local,None,Counter())
         self.assertEqual(seen,[{"p1","p2"},{"p2"}])
@@ -377,7 +377,7 @@ class CrossCategoryTests(unittest.TestCase):
             self.assertEqual(set(apply_labels(load_frozen(path),audit)),{"tv"})
 
     def test_post_gpt_merges_only_strong_geometry_and_retains_core_ambiguity(self):
-        from cognitive_vln.v3.cross_category_review import geometry_identity_merges, hold_unresolved_identity
+        from cognitive_vln.reasoning.cross_category_review import geometry_identity_merges, hold_unresolved_identity
         pts=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(24) for y in range(24)])
         poly=[[.1,.1],[.8,.1],[.8,.8],[.1,.8]]
         rows={"new":make("new","television",pts[:400],poly,"new:front"),
@@ -419,14 +419,14 @@ class CrossCategoryTests(unittest.TestCase):
         pairs["q"]={**pair,"reference":"another"}
         _,merges=geometry_identity_merges(rows,result,pairs,set(result),set())
         self.assertEqual(merges["new"]["reference"],"another")
-        from cognitive_vln.v3.cross_category_review import protect_existing_from_recovery
+        from cognitive_vln.reasoning.cross_category_review import protect_existing_from_recovery
         recovered=deepcopy(result)
         merges,held=protect_existing_from_recovery(rows,recovered,pairs,{"new"},set())
         self.assertEqual(merges["new"]["reference"],"another")
         self.assertFalse(held)
 
     def test_relaxed_containment_requires_label_and_keeps_bad_surface_out(self):
-        from cognitive_vln.v3.cross_category_review import geometry_identity_merges, surface_contained
+        from cognitive_vln.reasoning.cross_category_review import geometry_identity_merges, surface_contained
         pts=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(40) for y in range(30)])
         poly=[[.1,.1],[.8,.1],[.8,.8],[.1,.8]]
         # 95/100 of the fragment but only 95/900 of the carrier: the real
@@ -464,7 +464,7 @@ class CrossCategoryTests(unittest.TestCase):
             self.assertFalse(merge({**ordinary,"shared_voxels":100},bad,primary=bad))
 
     def test_pre_gpt_containment_never_waives_local_check(self):
-        from cognitive_vln.v3.cross_category_review import geometry_identity_merges
+        from cognitive_vln.reasoning.cross_category_review import geometry_identity_merges
         pts=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(24) for y in range(24)])
         poly=[[.1,.1],[.8,.1],[.8,.8],[.1,.8]]
         rows={"small":make("small","television",pts[:400],poly,"a:front"),
@@ -610,7 +610,7 @@ class CrossCategoryTests(unittest.TestCase):
             self.assertEqual(audit["gpt_calls"],1)
 
     def test_final_identity_rechecks_asymmetric_same_label_even_if_initial_pair_absent(self):
-        from cognitive_vln.v3.cross_category_review import final_identity_candidates
+        from cognitive_vln.reasoning.cross_category_review import final_identity_candidates
         pts=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(24) for y in range(24)])
         poly=[[.1,.1],[.8,.1],[.8,.8],[.1,.8]]
         rows={"new":make("new","television",pts[:160],poly,"new:front"),

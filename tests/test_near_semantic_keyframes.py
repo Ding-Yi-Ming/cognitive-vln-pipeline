@@ -1,6 +1,6 @@
 import unittest
 import numpy as np
-from cognitive_vln.v3.semantic_keyframes import SemanticKeyframes
+from cognitive_vln.reasoning.semantic_keyframes import SemanticKeyframes
 
 CAM={"position":[0,1.25,0],"rotation_xyzw":[0,0,0,1]}
 class FullSemanticKeyframesTest(unittest.TestCase):

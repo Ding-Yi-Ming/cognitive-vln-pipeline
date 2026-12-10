@@ -7,8 +7,8 @@ from pathlib import Path
 import shutil
 
 from cognitive_vln.io import relpath
-from cognitive_vln.v2.detector_images import DetectorImages
-from cognitive_vln.v3 import replay_objects
+from cognitive_vln.mapping.detector_images import DetectorImages
+from cognitive_vln.reasoning import replay_objects
 
 
 class FrozenDetectorImages(DetectorImages):

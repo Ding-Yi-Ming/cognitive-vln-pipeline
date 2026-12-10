@@ -6,7 +6,7 @@ import unittest
 import numpy as np
 from PIL import Image
 
-from cognitive_vln.v2.original_photo_selection import (
+from cognitive_vln.mapping.original_photo_selection import (
     appearance_profile, update_appearance_explanation, assign_unique, select_adaptive)
 
 

@@ -14,14 +14,14 @@ import shutil
 from time import perf_counter
 
 from cognitive_vln.io import file_digest, read_json, write_json
-from cognitive_vln.v2 import build
-from cognitive_vln.v2.original_photos import OriginalPhotos, semantic_frames
-from cognitive_vln.v2.original_photo_selection import (finalize_capture_originals,
+from cognitive_vln.mapping import build
+from cognitive_vln.mapping.original_photos import OriginalPhotos, semantic_frames
+from cognitive_vln.mapping.original_photo_selection import (finalize_capture_originals,
     select_original_first_window, persist_original_window)
-from cognitive_vln.v3 import replay_objects
-from cognitive_vln.v2.global_photo_selection import refine_global_selection
-from cognitive_vln.v3.adaptive_keyframes import AdaptiveCoverageAcquisition
-from cognitive_vln.v3.landmark_mapping import enabled as landmark_enabled
+from cognitive_vln.reasoning import replay_objects
+from cognitive_vln.mapping.global_photo_selection import refine_global_selection
+from cognitive_vln.reasoning.adaptive_keyframes import AdaptiveCoverageAcquisition
+from cognitive_vln.reasoning.landmark_mapping import enabled as landmark_enabled
 from scripts.audit_adaptive_acquisition import archived_views
 from scripts.replay_frozen_rgb_landmarks import FrozenDetectorImages
 
@@ -173,8 +173,8 @@ def reuse_selection(directory, source, source_raw, source_hash):
             raise ValueError("frozen capture differs from source: "+name)
     report=read_json(root/"acquisition-audit.json")
     originals=read_json(root/"original-photo-audit.json")
-    from cognitive_vln.v2.original_photos import is_original
-    from cognitive_vln.v3.coverage_acquisition import acquisition_decision
+    from cognitive_vln.mapping.original_photos import is_original
+    from cognitive_vln.reasoning.coverage_acquisition import acquisition_decision
     from cognitive_vln.io import relpath
     counts=Counter()
     for frame in semantic_frames(raw).values():

@@ -29,7 +29,7 @@ REFS=configs/experiments/17DRP5sb8fy_objects_120views.json
 OUT=artifacts/object-e2e-120-qwen27b
 export CUDA_VISIBLE_DEVICES=0
 # 唯一入口，一次执行全部阶段；默认 Qwen3.8-27B 仅负责融合后的本地实例审核。
-.sim/bin/python -u -m cognitive_vln.v3.object_experiment \
+.sim/bin/python -u -m cognitive_vln.reasoning.object_experiment \
   --capture "$CAP" --map "$MAP" --refs "$REFS" --output "$OUT"
 ```
 
@@ -75,7 +75,7 @@ Qwen 看常规清晰图、最值得质疑的表面观测，以及其余独立视
 可为 object 添加 center_xyz [x,y,z]，footprint_xz [[min_x,min_z],[max_x,max_z]]。独立运行评价，不需重新加载模型：
 
 ```bash
-.sim/bin/python -m cognitive_vln.v3.object_experiment_eval --output "$OUT" --truth "$OUT/truth.json"
+.sim/bin/python -m cognitive_vln.reasoning.object_experiment_eval --output "$OUT" --truth "$OUT/truth.json"
 ```
 
 evaluation.json 分别报告类型发现precision/recall、SAM的可见物体召回率、各阶段同物体配对精确率/召回率（丢掉的配对也算召回损失）、误并/过分裂、最大簇覆盖率、人工标注范围一对一身份/类别正确性、中心误差/占地IoU。必须关注两沙发/床是否真正合并、开关及近邻小件是否误并；不能通过少输出实现高正确率。120视角难例仅用于开发决策；最终参数冻结后另做独立场景/随机物体验证，不能宣称99%全图准确率。
@@ -114,7 +114,7 @@ CAP=artifacts/scene1-continuation-20261205/capture
 MAP=artifacts/scene1-latest-3f1d59e/map/map.json
 REFS=configs/experiments/17DRP5sb8fy_objects_48views_review.json
 OUT=artifacts/object-review-48-qwen27b-blind
-CUDA_VISIBLE_DEVICES=0 .sim/bin/python -u -m cognitive_vln.v3.object_experiment \
+CUDA_VISIBLE_DEVICES=0 .sim/bin/python -u -m cognitive_vln.reasoning.object_experiment \
   --capture "$CAP" --map "$MAP" --refs "$REFS" --output "$OUT"
 ```
 
@@ -173,9 +173,9 @@ CAP=artifacts/scene1-continuation-20261205/capture
 MAP=artifacts/scene1-latest-3f1d59e/map/map.json
 REFS=configs/experiments/17DRP5sb8fy_discovery_quality_16views.json
 OUT=artifacts/discovery-quality-16-qwen27b-v5
-CUDA_VISIBLE_DEVICES=0 .sim/bin/python -u -m cognitive_vln.v3.object_experiment \
+CUDA_VISIBLE_DEVICES=0 .sim/bin/python -u -m cognitive_vln.reasoning.object_experiment \
   --capture "$CAP" --map "$MAP" --refs "$REFS" --output "$OUT" --discovery-only
-.sim/bin/python -m cognitive_vln.v3.discovery_quality_eval \
+.sim/bin/python -m cognitive_vln.reasoning.discovery_quality_eval \
   --reference configs/experiments/17DRP5sb8fy_discovery_quality_16views_reference.json \
   --audit "$OUT/shared/vlm_discovery.json"
 ```

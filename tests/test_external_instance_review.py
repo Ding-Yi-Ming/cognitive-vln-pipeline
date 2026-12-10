@@ -1,5 +1,5 @@
 import pytest
-from cognitive_vln.v3.external_instance_review import validate_external,REVIEW_PROTOCOL
+from cognitive_vln.reasoning.external_instance_review import validate_external,REVIEW_PROTOCOL
 
 
 def fixture():

@@ -5,7 +5,7 @@ from unittest.mock import patch
 import pytest
 from PIL import Image
 
-from cognitive_vln.v3 import targeted_object_review as review
+from cognitive_vln.reasoning import targeted_object_review as review
 from cognitive_vln.pipeline.teacher import TeacherError
 
 
@@ -84,7 +84,7 @@ def test_missing_api_is_audited_without_fabricated_confirmation(tmp_path):
     assert entities["desk"]["requires_gpt_confirmation"]
 
 def test_sam_review_risk_list_includes_new_audit_categories():
-    from cognitive_vln.v2.landmark_tiers import CORE_OBJECTS
+    from cognitive_vln.mapping.landmark_tiers import CORE_OBJECTS
     assert set(review.RISK_CATEGORIES["sam31"]) == {
         "desk", "bench", "sofa", "bathtub", "stool", "curtain", "mirror",
         "cabinet", "bed", "coffee table", "table", "plant", "toilet",

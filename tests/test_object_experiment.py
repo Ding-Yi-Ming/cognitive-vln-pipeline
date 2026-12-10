@@ -11,14 +11,14 @@ from cognitive_vln.habitat import camera_points
 from cognitive_vln.pipeline.depth_quality import DepthQuality
 from cognitive_vln.pipeline.mask_graph_fusion import consolidate_mask_graph
 from cognitive_vln.pipeline.world import World
-from cognitive_vln.v2.landmark_tiers import CORE_OBJECTS
+from cognitive_vln.mapping.landmark_tiers import CORE_OBJECTS
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, decode_surface
 from cognitive_vln.sam31_detector import UNLABELED
-from cognitive_vln.v3 import object_experiment as exp
-from cognitive_vln.v3 import landmark_mapping as lm
-from cognitive_vln.v3.experimental_group_review import pair_gate_factory
-from cognitive_vln.v3.large_instance_review import validate_partition
-from cognitive_vln.v3.object_experiment_eval import metrics, evaluate
+from cognitive_vln.reasoning import object_experiment as exp
+from cognitive_vln.reasoning import landmark_mapping as lm
+from cognitive_vln.reasoning.experimental_group_review import pair_gate_factory
+from cognitive_vln.reasoning.large_instance_review import validate_partition
+from cognitive_vln.reasoning.object_experiment_eval import metrics, evaluate
 from cognitive_vln.io import write_json, read_json
 
 
@@ -58,7 +58,7 @@ class ExperimentTests(unittest.TestCase):
             exp.read_refs(path,capture_frames_sha256="other")
 
     def test_visual_admission_manifest_and_evaluation(self):
-        from cognitive_vln.v3.discovery_quality_eval import evaluate
+        from cognitive_vln.reasoning.discovery_quality_eval import evaluate
         root=Path(__file__).resolve().parents[1]/"configs"/"experiments"
         name="17DRP5sb8fy_discovery_quality_16views"
         manifest=read_json(root/(name+".json"))
@@ -207,8 +207,8 @@ class ExperimentTests(unittest.TestCase):
         self.assertEqual(m["pair_precision"],1/3)
 
     def test_group_review_uses_real_geometry_and_validated_partition(self):
-        from cognitive_vln.v3.experimental_group_review import review_groups
-        from cognitive_vln.v3 import large_instance_review as ir
+        from cognitive_vln.reasoning.experimental_group_review import review_groups
+        from cognitive_vln.reasoning import large_instance_review as ir
         w=world();d=np.full((128,128),2.)
         for i,x in enumerate([0.,.25]):
             offset=int(x*32)

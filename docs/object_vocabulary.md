@@ -23,7 +23,7 @@
 
 对应的逐类别汇总见 [object_vocabulary_stats.csv](object_vocabulary_stats.csv)；
 CSV 记录历史 212 类的来源统计，不能当作新词库的图像检测结果。
-实际词表唯一来源为 `cognitive_vln/v2/object_vocabulary.py` 的 `BASE_OBJECTS`，
+实际词表唯一来源为 `cognitive_vln/mapping/object_vocabulary.py` 的 `BASE_OBJECTS`，
 可以通过 `mapping.detector_classes` 选择已经核对的官方室内物体子集，不允许增加未经核对的提示词。
 ## 当前 240 类：全部提示词来自 YOLO 官方参考表
 
@@ -45,7 +45,7 @@ tissue box 使用 facial tissue holder，blinds 使用 blind；咖啡研磨机�
 
 旧 1,608 个语言词形完整保留，当前 1,662 个；其中 1,576 个旧词形有官方精确或家族候选。
 逐类来源、等义名称替换、检索父类与官方表 blob 标识在
-`cognitive_vln/v2/official_object_terms.py` 中，可用 `python scripts/audit_object_vocabulary.py` 审计。
+`cognitive_vln/mapping/official_object_terms.py` 中，可用 `python scripts/audit_object_vocabulary.py` 审计。
 随地图保存 `object_prompt_reference_audit`，non_official_count 必须为 0。
 显式配置的类别和可选视觉 cues 扩展、在线 Text Prompt 均不得引入未核对的提示词。
 历史归档复现实验仍可保留当时的提示词；安全/危险区域检测维持独立通道。

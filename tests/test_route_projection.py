@@ -3,7 +3,7 @@ import unittest
 
 import numpy as np
 
-from cognitive_vln.v3.map import _prepared_projection, project_on_path
+from cognitive_vln.reasoning.map import _prepared_projection, project_on_path
 
 
 class RouteProjectionTests(unittest.TestCase):

@@ -3,9 +3,9 @@ import numpy as np
 from PIL import Image
 from scipy.spatial.transform import Rotation
 
-from cognitive_vln.v2.global_photo_selection import (
+from cognitive_vln.mapping.global_photo_selection import (
     pair_support, projected_support, refine_global_selection)
-from cognitive_vln.v2.original_photos import semantic_frames
+from cognitive_vln.mapping.original_photos import semantic_frames
 
 
 def camera(x=0.,pitch=0.):

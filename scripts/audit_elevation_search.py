@@ -18,11 +18,11 @@ import zipfile
 import numpy as np
 
 from cognitive_vln.io import read_json, relpath, write_json
-from cognitive_vln.v2.build import load_depth
-from cognitive_vln.v2.coverage import assess
-from cognitive_vln.v2.fusion_checkpoint import load_checkpoint
-from cognitive_vln.v2.multilevel import elevation_passages
-from cognitive_vln.v2.range_observations import make_fusion, replay_clouds
+from cognitive_vln.mapping.build import load_depth
+from cognitive_vln.mapping.coverage import assess
+from cognitive_vln.mapping.fusion_checkpoint import load_checkpoint
+from cognitive_vln.mapping.multilevel import elevation_passages
+from cognitive_vln.mapping.range_observations import make_fusion, replay_clouds
 
 
 def historical_zip(path, cfg):
@@ -45,8 +45,8 @@ def archived_capture(path):
 
 
 def baseline(revision):
-    source=subprocess.check_output(["git","show",revision+":cognitive_vln/v2/multilevel.py"])
-    mod=types.ModuleType("cognitive_vln.v2._baseline_multilevel")
+    source=subprocess.check_output(["git","show",revision+":cognitive_vln/mapping/multilevel.py"])
+    mod=types.ModuleType("cognitive_vln.mapping._baseline_multilevel")
     exec(compile(source,"baseline_multilevel.py","exec"),mod.__dict__)
     return mod.elevation_passages
 

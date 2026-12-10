@@ -3,10 +3,10 @@ import unittest
 import numpy as np
 from scipy.ndimage import distance_transform_edt
 
-from cognitive_vln.v2.coverage import assess
-from cognitive_vln.v2.frontier import (FrontierHistory, automatic_global_choice,
+from cognitive_vln.mapping.coverage import assess
+from cognitive_vln.mapping.frontier import (FrontierHistory, automatic_global_choice,
     frontier_routes, known_routes, navigation_targets, elevation_frontier)
-from cognitive_vln.v2.geometry import Floor, Fusion
+from cognitive_vln.mapping.geometry import Floor, Fusion
 from cognitive_vln.habitat import camera_points
 
 

@@ -6,12 +6,12 @@ import unittest
 import numpy as np
 
 from cognitive_vln.io import read_json
-from cognitive_vln.v2.elevation import ElevationEvidence, walked_transition
-from cognitive_vln.v2.geometry import Floor, Fusion
-from cognitive_vln.v2.coverage import assess
-from cognitive_vln.v2.frontier import automatic_global_choice
-from cognitive_vln.v2.manual import Recorder
-from cognitive_vln.v3.navigation import Motor, Planner
+from cognitive_vln.mapping.elevation import ElevationEvidence, walked_transition
+from cognitive_vln.mapping.geometry import Floor, Fusion
+from cognitive_vln.mapping.coverage import assess
+from cognitive_vln.mapping.frontier import automatic_global_choice
+from cognitive_vln.mapping.manual import Recorder
+from cognitive_vln.reasoning.navigation import Motor, Planner
 from types import SimpleNamespace
 from cognitive_vln.pipeline.world import Grid
 from test_waypoint_navigation import Sim
@@ -112,7 +112,7 @@ class StairNavigation(unittest.TestCase):
         self.assertTrue(motion["arrived"],motion)
         self.assertEqual(motion["moves"],6)
         self.assertAlmostEqual(rec.sim.p[1],0.)
-        # The formal V3 motor can follow the frozen 3-D path in both directions.
+        # The closed-loop motor can follow the frozen 3-D path in both directions.
         planner.live_elevation=ElevationEvidence(.1,.1,1.5)
         sim=StairSim([.05,0,.15],height)
         motor=Motor(sim,planner,SimpleNamespace(local=grid,capture=lambda *args:True),self.cfg)

@@ -8,7 +8,7 @@ from statistics import mean
 import sys
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from cognitive_vln.v3.candidate_supplement import BlinkSupplement, rank_clauses, supplement_ids, ACTION_LABELS
+from cognitive_vln.reasoning.candidate_supplement import BlinkSupplement, rank_clauses, supplement_ids, ACTION_LABELS
 
 
 def evaluate(tasks, model, gap):

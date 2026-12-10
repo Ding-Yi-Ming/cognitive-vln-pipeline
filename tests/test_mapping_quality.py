@@ -8,22 +8,22 @@ import json
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
-from cognitive_vln.v2 import manual
+from cognitive_vln.mapping import manual
 from cognitive_vln.habitat import heading_vector
 from pathlib import Path
 from cognitive_vln.pipeline.cli import select
-from cognitive_vln.v2.task_selection import next_random_task
+from cognitive_vln.mapping.task_selection import next_random_task
 
 from cognitive_vln.io import read_json
 from cognitive_vln.pipeline.world import Grid
-from cognitive_vln.v2.coverage import assert_connected_graph, connected_floor, TaskMapMonitor, completion_status, validate_task_traces
-from cognitive_vln.v2.reference_audit import audit_map
+from cognitive_vln.mapping.coverage import assert_connected_graph, connected_floor, TaskMapMonitor, completion_status, validate_task_traces
+from cognitive_vln.mapping.reference_audit import audit_map
 from scipy.ndimage import distance_transform_edt
-from cognitive_vln.v2.geometry import Floor, Fusion, component_sets, geometry, extend_floor
-from cognitive_vln.v2.semantic import bind, decision_graph
-from cognitive_vln.v2.teacher_mapping import validate_action
-from cognitive_vln.v3.navigation import Planner
-from cognitive_vln.v3.review import validate_review
+from cognitive_vln.mapping.geometry import Floor, Fusion, component_sets, geometry, extend_floor
+from cognitive_vln.mapping.semantic import bind, decision_graph
+from cognitive_vln.mapping.teacher_mapping import validate_action
+from cognitive_vln.reasoning.navigation import Planner
+from cognitive_vln.reasoning.review import validate_review
 
 
 class Mesh:

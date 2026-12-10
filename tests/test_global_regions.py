@@ -8,13 +8,13 @@ from PIL import Image
 import numpy as np
 import pytest
 
-from cognitive_vln.v2.geometry import Floor
-from cognitive_vln.v2.semantic import LANDMARK_HIERARCHY_PROTOCOL
-from cognitive_vln.v3.annotation import geometry_review_scopes, audit_region_connectivity
-from cognitive_vln.v3 import global_regions as gr
-from cognitive_vln.v3.navigation import Planner
-from cognitive_vln.v3.map_only_policy import query_anchors
-from cognitive_vln.v3.map_only_retrieval import decision_input
+from cognitive_vln.mapping.geometry import Floor
+from cognitive_vln.mapping.semantic import LANDMARK_HIERARCHY_PROTOCOL
+from cognitive_vln.reasoning.annotation import geometry_review_scopes, audit_region_connectivity
+from cognitive_vln.reasoning import global_regions as gr
+from cognitive_vln.reasoning.navigation import Planner
+from cognitive_vln.reasoning.map_only_policy import query_anchors
+from cognitive_vln.reasoning.map_only_retrieval import decision_input
 
 
 def fixture():

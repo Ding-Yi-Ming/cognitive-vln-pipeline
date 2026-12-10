@@ -2,7 +2,7 @@
 import unittest
 
 from cognitive_vln.pipeline.world import World
-from cognitive_vln.v2.object_vocabulary import (
+from cognitive_vln.mapping.object_vocabulary import (
     BASE_OBJECTS, LEGACY_BASE_OBJECTS, KNOWN_OBJECTS, LEGACY_KNOWN_OBJECTS,
     COARSE_BASE_OBJECTS, mentioned_object_categories, object_category, filter_detections,
     object_category_relation, object_prompt_audit, prompt_vocabulary,
@@ -71,7 +71,7 @@ class VocabularyTests(unittest.TestCase):
     def test_core_covers_r2r_training_top_30_families(self):
         import csv
         from pathlib import Path
-        from cognitive_vln.v2.landmark_tiers import CORE_LANDMARK_FAMILIES
+        from cognitive_vln.mapping.landmark_tiers import CORE_LANDMARK_FAMILIES
         with (Path(__file__).resolve().parents[1] / "docs/object_vocabulary_stats.csv").open(
             encoding="utf-8-sig", newline=""
         ) as f:
@@ -162,7 +162,7 @@ class VocabularyTests(unittest.TestCase):
         self.assertEqual(object_category_relation("bar stools", "chair"), "family_hint")
         self.assertIsNone(object_category_relation("coffee table", "dining table"))
         self.assertIsNone(object_category_relation("bench", "stool"))
-        from cognitive_vln.v3.task_query import query, matches_target, retrieve
+        from cognitive_vln.reasoning.task_query import query, matches_target, retrieve
         from types import SimpleNamespace
         target = query({"kind":"object", "category":"coffee table"})
         broad = {"category":"table", "targets":[]}
@@ -203,7 +203,7 @@ class VocabularyTests(unittest.TestCase):
         traces = [{"decisions":[{"frame":"f","choice":{"cues":{"front":["air fryer","floor lamp","tissue box","guitar"]}}}]}]
         prompts = prompt_vocabulary({"detector_classes":["chair"],"detector_expand_observed_cues":True},traces,frames)
         self.assertEqual(prompts, ["chair","facial tissue holder","guitar"])
-        from cognitive_vln.v3.embedding_search import index_rows
+        from cognitive_vln.reasoning.embedding_search import index_rows
         rows = index_rows({"semantic":{"regions":{},"entities":{}}}, ["lamp","grinder"])
         self.assertTrue(any(r["text"]=="floor lamp" and r["query"]["category"]=="floor lamp"
                             and r["source"]=="language_family_hint" for r in rows))

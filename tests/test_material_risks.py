@@ -4,8 +4,8 @@ import numpy as np
 from cognitive_vln.pipeline.material_risk import active_material_prompts,risk_proposal
 from cognitive_vln.pipeline.point_landmarks import POINT_MODE,point_from_mask,merge_point_observations
 from cognitive_vln.pipeline.object_fusion import DEFAULT_POLICY,supported
-from cognitive_vln.v3.landmark_mapping import fixed_landmark_prompts
-from cognitive_vln.v2.object_vocabulary import BASE_OBJECTS
+from cognitive_vln.reasoning.landmark_mapping import fixed_landmark_prompts
+from cognitive_vln.mapping.object_vocabulary import BASE_OBJECTS
 
 CAM={"position":[0.,1.,0.],"rotation_xyzw":[0.,0.,0.,1.],
      "fx":80.,"fy":80.,"cx":49.5,"cy":49.5,"width":100,"height":100}
@@ -62,7 +62,7 @@ def test_point_identity_does_not_merge_covisible_or_unlocalized():
 
 
 def test_visual_evidence_without_depth_is_reviewable():
-    from cognitive_vln.v3.instance_labeler import representative_observations
+    from cognitive_vln.reasoning.instance_labeler import representative_observations
     row=_row("f0:front",None)
     row["attributes"][0]["values"].update(polygon=[[.2,.2],[.4,.2],[.4,.4],[.2,.4]],
                                         depth_supported_pixels=0,mask_pixels=100)
@@ -71,7 +71,7 @@ def test_visual_evidence_without_depth_is_reviewable():
 
 def test_world_admits_glass_point_even_with_no_depth_and_skips_surface():
     from cognitive_vln.pipeline.world import World
-    from cognitive_vln.v3.landmark_mapping import mark_fixed_proposals
+    from cognitive_vln.reasoning.landmark_mapping import mark_fixed_proposals
     world=World("test",{"cell_m":.1,"floor_bin_m":.48},{"radius_m":.1})
     row={"category":"unlabeled","proposal_hint":"glass table","proposal_source":"text",
          "polygon":[[.3,.3],[.7,.3],[.7,.7],[.3,.7]],"confidence":.9}
@@ -89,7 +89,7 @@ def test_world_admits_glass_point_even_with_no_depth_and_skips_surface():
 
 def test_ordinary_object_keeps_measured_surface_path():
     from cognitive_vln.pipeline.world import World
-    from cognitive_vln.v3.landmark_mapping import mark_fixed_proposals
+    from cognitive_vln.reasoning.landmark_mapping import mark_fixed_proposals
     from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD
     world=World("test",{"cell_m":.1,"floor_bin_m":.48},{"radius_m":.1})
     row={"category":"unlabeled","proposal_hint":"bed","proposal_source":"text",
@@ -103,7 +103,7 @@ def test_ordinary_object_keeps_measured_surface_path():
 
 
 def test_point_only_map_target_has_existing_approach_node():
-    from cognitive_vln.v3.map import make_entity
+    from cognitive_vln.reasoning.map import make_entity
     class Observer:
         nodes={"n0":{"position":[0.,0.,0.],"floor":"f0","adjacent":["n0>n1"]}}
         def viewpoint(self, ref, location):
@@ -122,7 +122,7 @@ def test_point_only_map_target_has_existing_approach_node():
 
 
 def test_point_approach_reuses_closest_safe_same_region_node():
-    from cognitive_vln.v3.approach_refine import point_approach
+    from cognitive_vln.reasoning.approach_refine import point_approach
     def station(x, region, floor="f0", **attrs):
         return {"position":[x,0.,0.],"floor":floor,"regions":[region],
                 "adjacent":["edge"],"navigation_attributes":attrs}
@@ -156,7 +156,7 @@ def test_glass_space_dedup_only_explicit_glass_same_floor():
 
 
 def test_point_approach_without_registered_view_uses_safe_pose_or_region():
-    from cognitive_vln.v3.approach_refine import point_approach
+    from cognitive_vln.reasoning.approach_refine import point_approach
     def node(x,y,region,**attrs):
         return {"position":[x,y,0.],"floor":"f0" if y==0 else "f1","regions":[region],
                 "adjacent":["edge"],"navigation_attributes":attrs}
@@ -172,7 +172,7 @@ def test_point_approach_without_registered_view_uses_safe_pose_or_region():
 
 
 def test_glass_final_distance_dedup_does_not_collapse_a_large_room():
-    from cognitive_vln.v3.approach_refine import deduplicate_glass_regions
+    from cognitive_vln.reasoning.approach_refine import deduplicate_glass_regions
     def row(ref,region,point,glass=True):
         raw=_row(ref,point)
         if glass:
@@ -209,7 +209,7 @@ def test_glass_pre_review_distance_crosses_grid_boundary_and_does_not_chain():
 
 
 def test_glass_view_only_distance_uses_observation_pose_not_room():
-    from cognitive_vln.v3.approach_refine import deduplicate_glass_regions
+    from cognitive_vln.reasoning.approach_refine import deduplicate_glass_regions
     entities={}
     frames={}
     nodes={}
@@ -231,7 +231,7 @@ def test_glass_view_only_distance_uses_observation_pose_not_room():
 
 
 def test_directional_approaches_remove_outer_layer_not_other_sides():
-    from cognitive_vln.v3.approach_refine import directional_approaches
+    from cognitive_vln.reasoning.approach_refine import directional_approaches
     nodes={k:{"position":p,"floor":"f0"} for k,p in {
         "inner_e":[1.,0.,0.],"outer_e":[2.,0.,.15],"north":[0.,0.,1.],
         "south":[0.,0.,-1.],"west":[-1.,0.,0.]}.items()}

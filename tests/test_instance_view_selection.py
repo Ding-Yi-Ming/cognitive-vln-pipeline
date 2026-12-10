@@ -10,9 +10,9 @@ from PIL import Image
 from cognitive_vln.habitat import camera_points
 from cognitive_vln.pipeline.instance_view_geometry import visible_projection, spherical_bins, novel_surface
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
-from cognitive_vln.v3.instance_view_selection import best_projected_contexts
-from cognitive_vln.v3.instance_labeler import freeze_instances,load_frozen
-from cognitive_vln.v3.landmark_mapping import (_batch_evidence,compact_validation_context,validation_image_refs,
+from cognitive_vln.reasoning.instance_view_selection import best_projected_contexts
+from cognitive_vln.reasoning.instance_labeler import freeze_instances,load_frozen
+from cognitive_vln.reasoning.landmark_mapping import (_batch_evidence,compact_validation_context,validation_image_refs,
     proposed_label_evidence,validate_visual_batch)
 from test_landmark_mapping import row,checks
 

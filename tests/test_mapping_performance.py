@@ -8,10 +8,10 @@ from unittest.mock import patch
 import numpy as np
 
 from cognitive_vln.io import read_json, write_json
-from cognitive_vln.v2.geometry import Fusion
-from cognitive_vln.v2.fusion_checkpoint import (save_checkpoint, load_checkpoint,
+from cognitive_vln.mapping.geometry import Fusion
+from cognitive_vln.mapping.fusion_checkpoint import (save_checkpoint, load_checkpoint,
                                                validate_aliases)
-from cognitive_vln.v2.manual import Recorder
+from cognitive_vln.mapping.manual import Recorder
 from test_waypoint_navigation import Sim, points
 
 

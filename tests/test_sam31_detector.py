@@ -169,8 +169,8 @@ def test_sam_checkpoint_rejects_legacy_detector_weights(tmp_path):
 def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path, skip_review, tier):
     from unittest.mock import patch
     from cognitive_vln.io import read_json, write_json
-    from cognitive_vln.v2.object_vocabulary import CORE_OBJECTS, BASE_OBJECTS
-    from cognitive_vln.v3 import replay_objects as replay
+    from cognitive_vln.mapping.object_vocabulary import CORE_OBJECTS, BASE_OBJECTS
+    from cognitive_vln.reasoning import replay_objects as replay
     expected = list(BASE_OBJECTS if tier == "full" else CORE_OBJECTS)
 
     capture, output = tmp_path / "capture", tmp_path / "replay"
@@ -258,7 +258,7 @@ def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path, skip
 
 
 def test_sam31_fixed_layer_rejects_gpt_new_entities():
-    from cognitive_vln.v3.review import validate_detector_owned_objects
+    from cognitive_vln.reasoning.review import validate_detector_owned_objects
     with pytest.raises(ValueError, match="new_entities"):
         validate_detector_owned_objects({"new_entities": {"fake": {}}},
                                         {"source": {"object_label_source": "sam31_fixed"}})

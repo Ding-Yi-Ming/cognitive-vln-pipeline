@@ -9,10 +9,10 @@ import numpy as np
 from PIL import Image
 
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
-from cognitive_vln.v3.landmark_geometry import (measured_cells, nested_core_pairs,
+from cognitive_vln.reasoning.landmark_geometry import (measured_cells, nested_core_pairs,
     nested_core_merges, shape_risk_from_cells, landmark_shape_risk)
-from cognitive_vln.v3.instance_labeler import freeze_instances, load_frozen, apply_labels
-from cognitive_vln.v3.landmark_mapping import annotate_landmarks, VALIDATION_PROMPT, GPT_REPAIR_PROMPT
+from cognitive_vln.reasoning.instance_labeler import freeze_instances, load_frozen, apply_labels
+from cognitive_vln.reasoning.landmark_mapping import annotate_landmarks, VALIDATION_PROMPT, GPT_REPAIR_PROMPT
 from test_landmark_mapping import row, checks, verdict
 
 
@@ -150,7 +150,7 @@ class LandmarkGeometryTests(unittest.TestCase):
         self.assertTrue(merges["pillow"]["preserve_reference"])
 
     def test_adjacent_chairs_do_not_merge_without_overlap_and_distinct_veto(self):
-        from cognitive_vln.v3.cross_category_review import geometry_identity_merges
+        from cognitive_vln.reasoning.cross_category_review import geometry_identity_merges
         large=grid(40,20,15)
         rows={"chair_a":candidate("chair_a","chair",large,poses=2),
               "chair_b":candidate("chair_b","chair",large+[1.,0.,0.],poses=2),
@@ -200,8 +200,8 @@ class LandmarkGeometryTests(unittest.TestCase):
         self.assertIsNone(landmark_shape_risk(candidate("one","table",grid(38,8,18)),"table"))
 
     def test_expanded_core_geometry_policy_has_no_unclassified_labels(self):
-        from cognitive_vln.v2.landmark_tiers import CORE_OBJECTS, CORE_REVIEW_SUBTYPES, CORE_SEMANTIC_EXTRA
-        from cognitive_vln.v3.landmark_geometry import (
+        from cognitive_vln.mapping.landmark_tiers import CORE_OBJECTS, CORE_REVIEW_SUBTYPES, CORE_SEMANTIC_EXTRA
+        from cognitive_vln.reasoning.landmark_geometry import (
             _BULKY_MIN, _VERTICAL_MIN, _FLOOR_COVERINGS, _VARIABLE_SHAPES,
         )
         reviewed = set(CORE_OBJECTS) | CORE_REVIEW_SUBTYPES | CORE_SEMANTIC_EXTRA
@@ -237,7 +237,7 @@ class LandmarkGeometryTests(unittest.TestCase):
                 self.assertIsNone(landmark_shape_risk(compact, label))
 
     def test_expanded_specific_bodies_preserve_subtype_and_distinct_objects(self):
-        from cognitive_vln.v3.landmark_geometry import _SPECIFIC_BODY_CARRIERS
+        from cognitive_vln.reasoning.landmark_geometry import _SPECIFIC_BODY_CARRIERS
         large = grid(40, 20, 12)
         small = large[:300]
         def run(small_label, large_label, points=small, poses=1, distinct=()):
@@ -269,8 +269,8 @@ class LandmarkGeometryTests(unittest.TestCase):
         self.assertIn("a", run("pillow", "bunk bed"))
 
     def test_compatible_core_names_keep_fine_label_without_conflict(self):
-        from cognitive_vln.v3.landmark_geometry import hold_nested_category_conflicts
-        from cognitive_vln.v3.local_category_agreement import same_carrier_names, REVIEW_CLASSES
+        from cognitive_vln.reasoning.landmark_geometry import hold_nested_category_conflicts
+        from cognitive_vln.reasoning.local_category_agreement import same_carrier_names, REVIEW_CLASSES
         self.assertEqual(len(REVIEW_CLASSES),240)
         self.assertTrue(same_carrier_names("chair","dining chair"))
         self.assertTrue(same_carrier_names("rug","bath mat"))
@@ -322,7 +322,7 @@ class LandmarkGeometryTests(unittest.TestCase):
         self.assertEqual(rows,original)
 
     def test_unrelated_nested_names_still_require_resolution(self):
-        from cognitive_vln.v3.landmark_geometry import hold_nested_category_conflicts
+        from cognitive_vln.reasoning.landmark_geometry import hold_nested_category_conflicts
         large=grid(60,20,10)
         rows={"small":candidate("small","sink",large[:300]),
               "large":candidate("large","counter",large)}
@@ -340,8 +340,8 @@ class LandmarkGeometryTests(unittest.TestCase):
 
     def test_final_group_export_rechecks_all_surfaces_and_keeps_attachment_metadata(self):
         from unittest.mock import patch
-        from cognitive_vln.v3.experimental_group_review import review_groups
-        from cognitive_vln.v3.object_experiment import public_objects
+        from cognitive_vln.reasoning.experimental_group_review import review_groups
+        from cognitive_vln.reasoning.object_experiment import public_objects
         rows=self.fixture()
         middle=grid(65,19,10)[:12176][4000:4200]
         rows["pillow"]=candidate("pillow","pillow",middle,poses=2)
@@ -349,7 +349,7 @@ class LandmarkGeometryTests(unittest.TestCase):
         audit={"objects":results,"local_verdicts":results}
         with TemporaryDirectory() as tmp:
             root=Path(tmp)
-            with patch("cognitive_vln.v3.experimental_group_review.run_large_instance_review",
+            with patch("cognitive_vln.reasoning.experimental_group_review.run_large_instance_review",
                        return_value={"merged":[],"status":"not_needed"}):
                 final, verdicts, report=review_groups({"instances":rows},rows,audit,root,
                     {"instance_labeling":{}},root/"review",{},"test")

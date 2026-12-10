@@ -9,7 +9,7 @@ import sys
 from time import perf_counter
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from cognitive_vln.v3.candidate_supplement import load_supplement, SUPPLEMENT_MODELS, rank_clauses,supplement_ids
+from cognitive_vln.reasoning.candidate_supplement import load_supplement, SUPPLEMENT_MODELS, rank_clauses,supplement_ids
 
 
 def run(tasks,model,strategy,gap):

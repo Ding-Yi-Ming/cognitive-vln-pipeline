@@ -7,10 +7,10 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
-from cognitive_vln.v3 import targeted_object_review as masks
-from cognitive_vln.v3 import review
-from cognitive_vln.v3.annotation import GLOBAL_REGION_PROTOCOL
-from cognitive_vln.v3.semantic_keyframes import SemanticKeyframes
+from cognitive_vln.reasoning import targeted_object_review as masks
+from cognitive_vln.reasoning import review
+from cognitive_vln.reasoning.annotation import GLOBAL_REGION_PROTOCOL
+from cognitive_vln.reasoning.semantic_keyframes import SemanticKeyframes
 
 def observation(ref, category, confidence=.85):
     return {"frame":ref, "values":{"category":category,"confidence":confidence,

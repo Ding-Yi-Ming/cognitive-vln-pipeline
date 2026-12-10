@@ -20,7 +20,7 @@ from scipy.optimize import linear_sum_assignment
 
 from cognitive_vln.io import file_digest, read_json, write_json
 from cognitive_vln.sam31_detector import SAM31Worker, IMAGE_SIZE
-from cognitive_vln.v3.landmark_mapping import fixed_landmark_prompts
+from cognitive_vln.reasoning.landmark_mapping import fixed_landmark_prompts
 
 
 def masks(rows, shape=(648,648)):

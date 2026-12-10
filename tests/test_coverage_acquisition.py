@@ -4,9 +4,9 @@ from unittest import TestCase
 import numpy as np
 from PIL import Image
 
-from cognitive_vln.v2.original_photos import teacher_photo_evidence
-from cognitive_vln.v3.coverage_acquisition import CoverageAcquisition, acquisition_decision
-from cognitive_vln.v3.landmark_mapping import _prepare_detection_images
+from cognitive_vln.mapping.original_photos import teacher_photo_evidence
+from cognitive_vln.reasoning.coverage_acquisition import CoverageAcquisition, acquisition_decision
+from cognitive_vln.reasoning.landmark_mapping import _prepare_detection_images
 
 
 def camera():

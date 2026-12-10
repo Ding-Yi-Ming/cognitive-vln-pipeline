@@ -2,11 +2,11 @@
 from copy import deepcopy
 import unittest
 
-from cognitive_vln.v2.semantic import decision_graph
-from cognitive_vln.v3.entity_proximity import prefer_closer_verified_bindings, restore_entity_approaches
-from cognitive_vln.v3.navigation import Planner
-from cognitive_vln.v3.map_only_policy import cached_mentions, query_anchors
-from cognitive_vln.v3.candidate_ranker import passage_text
+from cognitive_vln.mapping.semantic import decision_graph
+from cognitive_vln.reasoning.entity_proximity import prefer_closer_verified_bindings, restore_entity_approaches
+from cognitive_vln.reasoning.navigation import Planner
+from cognitive_vln.reasoning.map_only_policy import cached_mentions, query_anchors
+from cognitive_vln.reasoning.candidate_ranker import passage_text
 
 
 def fixture():

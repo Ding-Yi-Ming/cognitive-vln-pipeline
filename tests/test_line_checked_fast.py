@@ -3,8 +3,8 @@ import unittest
 
 import numpy as np
 
-from cognitive_vln.v2.geometry import Floor
-from cognitive_vln.v2.navigation import _line_checked_reference, line_checked
+from cognitive_vln.mapping.geometry import Floor
+from cognitive_vln.mapping.navigation import _line_checked_reference, line_checked
 
 
 class FastLineTests(unittest.TestCase):

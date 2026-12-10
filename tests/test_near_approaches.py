@@ -6,17 +6,17 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from cognitive_vln.v2.coverage import assert_connected_graph
-from cognitive_vln.v2.geometry import Floor
-from cognitive_vln.v2.landmark_tiers import CORE_OBJECTS
-from cognitive_vln.v2.object_vocabulary import BASE_OBJECTS, known_object_category
-from cognitive_vln.v2.semantic import decision_graph, refresh_dimensions
+from cognitive_vln.mapping.coverage import assert_connected_graph
+from cognitive_vln.mapping.geometry import Floor
+from cognitive_vln.mapping.landmark_tiers import CORE_OBJECTS
+from cognitive_vln.mapping.object_vocabulary import BASE_OBJECTS, known_object_category
+from cognitive_vln.mapping.semantic import decision_graph, refresh_dimensions
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
-from cognitive_vln.v3.approach_refine import refine_object_approaches, navigation_attachment_candidates
-from cognitive_vln.v3.entity_proximity import prefer_closer_verified_bindings
-from cognitive_vln.v3.ordered_retrieval import instruction_mentions
-from cognitive_vln.v3.map_only_policy import query_anchors
-from cognitive_vln.v3.navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
+from cognitive_vln.reasoning.approach_refine import refine_object_approaches, navigation_attachment_candidates
+from cognitive_vln.reasoning.entity_proximity import prefer_closer_verified_bindings
+from cognitive_vln.reasoning.ordered_retrieval import instruction_mentions
+from cognitive_vln.reasoning.map_only_policy import query_anchors
+from cognitive_vln.reasoning.navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
 
 
 class Observer:
@@ -360,7 +360,7 @@ class NearApproaches(unittest.TestCase):
 
     def test_remote_view_not_stop_evidence(self):
         from types import SimpleNamespace
-        from cognitive_vln.v3.navigation import Planner
+        from cognitive_vln.reasoning.navigation import Planner
         data, f, obj = fixture()
         refine_object_approaches(data, [f], Observer(f.xyz((5, 1))))
         fake = SimpleNamespace(
@@ -385,7 +385,7 @@ class NearApproaches(unittest.TestCase):
 
     def test_pending_candidate_never_stop_evidence(self):
         from types import SimpleNamespace
-        from cognitive_vln.v3.navigation import Planner
+        from cognitive_vln.reasoning.navigation import Planner
         data,f,obj=fixture()
         refine_object_approaches(data,[f],Observer(f.xyz((5,1))))
         n=obj["anchor"]
@@ -407,7 +407,7 @@ class NearApproaches(unittest.TestCase):
         self.assertTrue(data["approach_revisit_requests"])
 
     def test_multiview_sightline_combines_measured_free_space(self):
-        from cognitive_vln.v3.map import Observations
+        from cognitive_vln.reasoning.map import Observations
         from unittest.mock import patch
         observer=Observations({},None,{},[])
         points=np.zeros((4,3))
@@ -423,7 +423,7 @@ class NearApproaches(unittest.TestCase):
             self.assertIsNone(observer.multi_view_sightline("a:front",[0,0,0],[1,1,1]))
 
     def test_real_depth_projection_across_two_cameras(self):
-        from cognitive_vln.v3.map import Observations
+        from cognitive_vln.reasoning.map import Observations
         def frame(z):
             c={"position":[0.,1.,z],"rotation_xyzw":[0.,0.,0.,1.],
                "fx":16.,"fy":16.,"cx":15.5,"cy":15.5,"width":32,"height":32}

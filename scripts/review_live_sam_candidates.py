@@ -9,10 +9,10 @@ from PIL import Image
 
 from cognitive_vln.io import append_jsonl, file_digest, read_json, relpath, write_json
 from cognitive_vln.pipeline.world import World
-from cognitive_vln.v2.build import load_depth
-from cognitive_vln.v2.object_vocabulary import prompt_vocabulary, sam31_mapping_detections
-from cognitive_vln.v3.instance_labeler import freeze_instances, settings
-from cognitive_vln.v3.landmark_mapping import attach_discovery, decode_json, prompts_for_view
+from cognitive_vln.mapping.build import load_depth
+from cognitive_vln.mapping.object_vocabulary import prompt_vocabulary, sam31_mapping_detections
+from cognitive_vln.reasoning.instance_labeler import freeze_instances, settings
+from cognitive_vln.reasoning.landmark_mapping import attach_discovery, decode_json, prompts_for_view
 from cognitive_vln.worker import ModelWorker
 
 

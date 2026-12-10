@@ -6,10 +6,10 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from PIL import Image
-from cognitive_vln.v3 import targeted_object_review as review
-from cognitive_vln.v3.evidence_trust import object_trust
-from cognitive_vln.v2.landmark_tiers import gpt_visual_confirmation
-from cognitive_vln.v2.semantic import decision_graph
+from cognitive_vln.reasoning import targeted_object_review as review
+from cognitive_vln.reasoning.evidence_trust import object_trust
+from cognitive_vln.mapping.landmark_tiers import gpt_visual_confirmation
+from cognitive_vln.mapping.semantic import decision_graph
 from test_high_graph_base_anchors import fixture, obj as graph_obj
 
 
@@ -119,7 +119,7 @@ class MandatoryCoreTests(unittest.TestCase):
             self.assertEqual(original,{})
 
     def test_offline_spatial_priority_unchanged_by_new_semantic_gate(self):
-        from cognitive_vln.v3.mapping_review_priority import review_priority
+        from cognitive_vln.reasoning.mapping_review_priority import review_priority
         risky=row("lamp")
         original={**risky,"source":"yoloe_depth"}
         self.assertEqual(object_trust(risky),"possible")

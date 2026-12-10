@@ -13,8 +13,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from cognitive_vln.v2.landmark_tiers import CORE_LANDMARK_FAMILIES
-from cognitive_vln.v2.object_vocabulary import BASE_OBJECTS, CORE_OBJECTS, DETAIL_OBJECTS
+from cognitive_vln.mapping.landmark_tiers import CORE_LANDMARK_FAMILIES
+from cognitive_vln.mapping.object_vocabulary import BASE_OBJECTS, CORE_OBJECTS, DETAIL_OBJECTS
 
 COUNTS = {
     "r2r_ce_train": 10819,

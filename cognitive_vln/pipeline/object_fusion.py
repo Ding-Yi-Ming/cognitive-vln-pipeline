@@ -170,7 +170,7 @@ def landmark_hint_conflict(a, b, *, same_view=False):
     if same_view and a.get("discovery_instance") is not None and b.get("discovery_instance") is not None:
         if a["discovery_instance"] != b["discovery_instance"]:
             return True
-    from ..v2.object_vocabulary import object_category_relation
+    from ..mapping.object_vocabulary import object_category_relation
     ha=a.get("discovery_category") or a.get("proposal_hint")
     hb=b.get("discovery_category") or b.get("proposal_hint")
     return bool(ha and hb and not object_category_relation(ha,hb))

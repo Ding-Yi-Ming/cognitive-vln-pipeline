@@ -5,13 +5,13 @@ import numpy as np
 
 from cognitive_vln.io import read_json
 from cognitive_vln.pipeline.world import Grid
-from cognitive_vln.v2.geometry import Floor
-from cognitive_vln.v2.semantic import describe_topology, bind
-from cognitive_vln.v3.annotation import approach_nodes, partition_regions
-from cognitive_vln.v3.navigation import Planner
-from cognitive_vln.v3.live_semantics import LiveSemantic
-from cognitive_vln.v3.task_query import query, matches_target
-from cognitive_vln.v3.review import select_review_views
+from cognitive_vln.mapping.geometry import Floor
+from cognitive_vln.mapping.semantic import describe_topology, bind
+from cognitive_vln.reasoning.annotation import approach_nodes, partition_regions
+from cognitive_vln.reasoning.navigation import Planner
+from cognitive_vln.reasoning.live_semantics import LiveSemantic
+from cognitive_vln.reasoning.task_query import query, matches_target
+from cognitive_vln.reasoning.review import select_review_views
 
 
 def fixture(wall=False):
@@ -94,7 +94,7 @@ def test_four_dimensions_and_selective_review():
 
 
 def test_embedding_synonym_detector_retrieval_and_depth(tmp_path):
-    from cognitive_vln.v3.embedding_search import EmbeddingSearch
+    from cognitive_vln.reasoning.embedding_search import EmbeddingSearch
     from test_task_query_visual import FakeEncoder
     cfg,floor,data=fixture()
     original=deepcopy(data)
@@ -200,7 +200,7 @@ def test_new_verified_approach_node_only_if_no_existing_landing(tmp_path):
     entity=next(iter(report["entities"].values()))
     assert entity["targets"][0]["node"]==node
     assert planner.targets[node]
-    from cognitive_vln.v2.geometry import graph_distances
+    from cognitive_vln.mapping.geometry import graph_distances
     assert node in graph_distances(planner.nodes,planner.edges,"a")[0]
     assert "a" in graph_distances(planner.nodes,planner.edges,node)[0]
     assert floor.contains(floor.index(planner.nodes[node]["position"]))

@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from cognitive_vln.io import read_json
 from cognitive_vln.performance import run_metrics, stage, record_gpt, normalize_usage
-from cognitive_vln.v2.teacher_mapping import MappingTeacher
+from cognitive_vln.mapping.teacher_mapping import MappingTeacher
 
 class TestPerformanceLogging(unittest.TestCase):
     def test_actual_usage_cache_and_unknown(self):

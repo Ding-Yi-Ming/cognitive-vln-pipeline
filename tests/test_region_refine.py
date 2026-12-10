@@ -4,8 +4,8 @@ import unittest
 
 import numpy as np
 
-from cognitive_vln.v2.geometry import Floor
-from cognitive_vln.v3.region_refine import (connected, partition, select_views, split_region,
+from cognitive_vln.mapping.geometry import Floor
+from cognitive_vln.reasoning.region_refine import (connected, partition, select_views, split_region,
                                              validate_review)
 
 
@@ -92,9 +92,9 @@ class RegionRefinementTests(unittest.TestCase):
 def frozen_fixture():
     """Fully connected geometry with a deliberately over-merged semantic basin."""
     from math import dist
-    from cognitive_vln.v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL
-    from cognitive_vln.v2.semantic import LANDMARK_HIERARCHY_PROTOCOL
-    from cognitive_vln.v3.map import rebuild_semantics
+    from cognitive_vln.mapping.stair_graph import ELEVATION_CONNECTOR_PROTOCOL
+    from cognitive_vln.mapping.semantic import LANDMARK_HIERARCHY_PROTOCOL
+    from cognitive_vln.reasoning.map import rebuild_semantics
     f,nodes,index,parent,patch,data=fixture()
     parent.update(entities=[],portals=[],features=[],area_m2=round(len(parent["cells"])*f.cell**2,3))
     for n in nodes.values():
@@ -129,10 +129,10 @@ def frozen_fixture():
 def test_actual_refinement_stage_and_connection_without_door(tmp_path):
     from unittest.mock import patch
     from types import SimpleNamespace
-    from cognitive_vln.v3 import region_refine
-    from cognitive_vln.v3.annotation import audit_region_connectivity, bind_automatic_relations
-    from cognitive_vln.v3.navigation import Planner
-    from cognitive_vln.v3.map_only_retrieval import decision_input
+    from cognitive_vln.reasoning import region_refine
+    from cognitive_vln.reasoning.annotation import audit_region_connectivity, bind_automatic_relations
+    from cognitive_vln.reasoning.navigation import Planner
+    from cognitive_vln.reasoning.map_only_retrieval import decision_input
     import pytest
     data,index,review=frozen_fixture()
     with patch.object(region_refine,"prepare",return_value=({"selected_view_refs":list(index)},[],index)), \
@@ -169,7 +169,7 @@ def test_actual_refinement_stage_and_connection_without_door(tmp_path):
 
 
 def test_reject_child_with_disconnected_navigation_subgraph():
-    from cognitive_vln.v3.region_refine import split_region
+    from cognitive_vln.reasoning.region_refine import split_region
     import pytest
     f,nodes,index,parent,patch,_=fixture()
     for n in nodes.values():

@@ -7,14 +7,14 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
-from cognitive_vln.v2.geometry import Floor
-from cognitive_vln.v3 import portal_review as portals
-from cognitive_vln.v3 import targeted_object_review as review
-from cognitive_vln.v3 import large_instance_review as instances
-from cognitive_vln.v3.evidence_trust import object_trust
-from cognitive_vln.v3.map import route_evidence
-from cognitive_vln.v3.object_regions import bind_object_regions, record_region_fallback
-from cognitive_vln.v3.region_footprints import validated_ownership
+from cognitive_vln.mapping.geometry import Floor
+from cognitive_vln.reasoning import portal_review as portals
+from cognitive_vln.reasoning import targeted_object_review as review
+from cognitive_vln.reasoning import large_instance_review as instances
+from cognitive_vln.reasoning.evidence_trust import object_trust
+from cognitive_vln.reasoning.map import route_evidence
+from cognitive_vln.reasoning.object_regions import bind_object_regions, record_region_fallback
+from cognitive_vln.reasoning.region_footprints import validated_ownership
 from test_large_instance_review import row
 
 

@@ -6,8 +6,8 @@ import sys
 from urllib.request import urlretrieve
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cognitive_vln.v3.candidate_ranker import MODEL_ID, REVISION, FILES
-from cognitive_vln.v3 import candidate_supplement
+from cognitive_vln.reasoning.candidate_ranker import MODEL_ID, REVISION, FILES
+from cognitive_vln.reasoning import candidate_supplement
 
 
 def main():

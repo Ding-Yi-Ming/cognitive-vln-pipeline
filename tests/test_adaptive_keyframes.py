@@ -8,12 +8,12 @@ import numpy as np
 from PIL import Image
 
 from cognitive_vln.io import read_json
-from cognitive_vln.v2.build import load_depth
-from cognitive_vln.v2.manual import Recorder
-from cognitive_vln.v2.fusion_checkpoint import validate_aliases
-from cognitive_vln.v2.original_photos import semantic_views, semantic_frames, OriginalPhotos
-from cognitive_vln.v3.adaptive_keyframes import AdaptiveCoverageAcquisition, PROTOCOL
-from cognitive_vln.v3.coverage_acquisition import acquisition_decision
+from cognitive_vln.mapping.build import load_depth
+from cognitive_vln.mapping.manual import Recorder
+from cognitive_vln.mapping.fusion_checkpoint import validate_aliases
+from cognitive_vln.mapping.original_photos import semantic_views, semantic_frames, OriginalPhotos
+from cognitive_vln.reasoning.adaptive_keyframes import AdaptiveCoverageAcquisition, PROTOCOL
+from cognitive_vln.reasoning.coverage_acquisition import acquisition_decision
 from test_waypoint_navigation import Sim
 
 

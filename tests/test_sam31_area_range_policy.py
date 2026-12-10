@@ -7,7 +7,7 @@ import numpy as np
 from cognitive_vln.io import read_json
 from cognitive_vln.pipeline.world import World, rgb_mask_area
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface, encode_surface
-from cognitive_vln.v3.semantic_keyframes import SemanticKeyframes
+from cognitive_vln.reasoning.semantic_keyframes import SemanticKeyframes
 
 CAM = {"position": [0., 1.25, 0.], "rotation_xyzw": [0., 0., 0., 1.],
        "cx": 49.5, "cy": 49.5, "fx": 50., "fy": 50.}

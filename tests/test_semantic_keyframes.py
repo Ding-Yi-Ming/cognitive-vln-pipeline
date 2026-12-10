@@ -6,8 +6,8 @@ from types import SimpleNamespace
 
 import numpy as np
 from collections import Counter
-from cognitive_vln.v3.semantic_keyframes import SemanticKeyframes
-from cognitive_vln.v3.replay_objects import cached_sam_detection
+from cognitive_vln.reasoning.semantic_keyframes import SemanticKeyframes
+from cognitive_vln.reasoning.replay_objects import cached_sam_detection
 
 
 def camera(x=0,y=1.25,angle=0):

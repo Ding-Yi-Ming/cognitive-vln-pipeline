@@ -4,6 +4,15 @@
 
 详细要求：[当前建图协议](docs/mapping.md)。唯一仓库默认配置：[configs/main.json](configs/main.json)。
 
+## 代码结构
+
+当前只维护一套建图与导航流程，以 Git 提交追踪历史，不再按项目代际划分 Python 包。
+
+- `cognitive_vln/mapping/`：传感器建图、探索、几何、连通性与安全检查。
+- `cognitive_vln/reasoning/`：语义证据地图、实例审核、候选检索与闭环导航决策。
+- `cognitive_vln/pipeline/`：共享基础能力。
+- `cognitive_vln/cli.py`：统一入口；默认配置仍为 `configs/main.json`。
+
 ## 环境和资源
 
 仿真使用 Python 3.9、Habitat-Sim 0.3.3 headless EGL 和 NumPy 1.26.4。Qwen 与独立文本编码器使用 Python 3.12 模型环境、PyTorch 2.8.0 和 Transformers 5.3.0。SAM 3.1 使用独立的 Python 3.12 环境。Qwen 和 SAM 在 CUDA 上运行，文本编码器在 CPU 上运行。
@@ -64,7 +73,7 @@ $SIM -m cognitive_vln.cli reference-audit --map "$ROOT/map/map.json" \
 实机采用成熟的 [RTAB-Map ROS2](https://github.com/introlab/rtabmap_ros/tree/ros2)，而非在 Python 中自研 SLAM。已有 Livox MID-360 驱动输出 PointCloud2、RealSense 对齐 RGB-D、时间同步及标定 TF 后，按实际话题设置环境变量，运行 `scripts/rtabmap_mid360.sh`（可选已有 FAST-LIO2 里程计）。另开终端执行：
 
 ```bash
-python -m cognitive_vln.v2.ros_slam --base-frame "$BASE_FRAME" \
+python -m cognitive_vln.mapping.ros_slam --base-frame "$BASE_FRAME" \
   --radius "$ROBOT_RADIUS_WITH_MARGIN_M" --height "$ROBOT_HEIGHT_M" \
   --output artifacts/robot/traversability.json
 ```
