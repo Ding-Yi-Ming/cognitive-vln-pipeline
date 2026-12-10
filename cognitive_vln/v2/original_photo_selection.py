@@ -374,7 +374,7 @@ def select_original_first_window(candidates, sampler, photos, *, timed=None,
                         row["camera"],photos.depth(match["index"]),rgb)
     with timed("coverage_semantic_acquisition"):
         preferred=set(features)
-        if sampler.native_sampler is not None:
+        if getattr(sampler,"native_sampler",None) is not None:
             if simulator_surface is not None:
                 for values in candidates.values():
                     simulator_surface.update(sampler._features(*values)["keys"])

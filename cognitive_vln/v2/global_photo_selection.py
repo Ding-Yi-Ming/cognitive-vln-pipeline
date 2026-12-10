@@ -24,13 +24,15 @@ from .original_photo_selection import appearance_profile, update_appearance_expl
 PROTOCOL="global_reprojected_semantic_cover_v1"
 DEFAULTS={"enabled":True,"min_surface_retained":.995,
           "min_independent_retained":.98,"min_local_retained":.95,
-          "min_visual_explained":.85}
+          "min_visual_explained":.85,"target_original_photos":None}
 
 
 def settings(mapping):
     cfg={**DEFAULTS,**mapping.get("global_photo_selection",{})}
     if (type(cfg["enabled"]) is not bool or any(not 0<cfg[k]<=1 for k in DEFAULTS
-            if k!="enabled")):
+            if k not in {"enabled","target_original_photos"}) or
+            (cfg["target_original_photos"] is not None and
+             (type(cfg["target_original_photos"]) is not int or cfg["target_original_photos"]<1))):
         raise ValueError("invalid global photo selection settings")
     return cfg
 
@@ -270,10 +272,16 @@ def refine_global_selection(frames, capture, mapping, depth_loader, *, reference
     order=sorted(active,key=lambda i:(rows[i][3],
                     int(np.count_nonzero(count[supports[i]]==1)),
                     len(supports[i]),i))
+    native_remaining=sum(rows[i][3] for i in active)
     for index,i in enumerate(order,1):
         if h3.get("independent_source_ledgers") and not rows[i][3]:
             reasons["independent_simulator_baseline"]+=1
             checks[i]={"reason":"independent_simulator_baseline"}
+            continue
+        if (h3.get("independent_source_ledgers") and rows[i][3] and
+                cfg["target_original_photos"] is not None and native_remaining<=cfg["target_original_photos"]):
+            reasons["original_soft_target_reached"]+=1
+            checks[i]={"reason":"original_soft_target_reached"}
             continue
         ids=supports[i]
         trial=count.copy();trial[ids]-=1
@@ -315,6 +323,7 @@ def refine_global_selection(frames, capture, mapping, depth_loader, *, reference
             updated[prev]=(vfrac,vused)
         else:
             active.remove(i)
+            native_remaining-=int(rows[i][3])
             count,independent=trial,trial_ind
             removed[i]={"reason":"global_reprojected_visual_redundancy",
                         "explained_fraction":frac}

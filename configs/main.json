@@ -59,7 +59,8 @@
       "min_surface_retained": 0.995,
       "min_independent_retained": 0.98,
       "min_local_retained": 0.95,
-      "min_visual_explained": 0.85
+      "min_visual_explained": 0.85,
+      "target_original_photos": 100
     },
     "coverage_acquisition": {
       "enabled": true,

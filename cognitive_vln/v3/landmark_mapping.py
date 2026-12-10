@@ -1432,6 +1432,18 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                   "suppressed_duplicates":final_duplicates,"suppressed_attachments":final_attachments,
                   "held_unresolved":held,
                   "gpt_calls":0}
+    if config.get("mapping",{}).get("coverage_acquisition",{}).get("independent_source_ledgers") and cfg["landmark_gpt_review"]:
+        from .cross_source_identity import review_cross_source
+        protected=(set(repairs)|set(identity_merges)|{m["reference"] for m in identity_merges.values()}
+                   |set(suppressed)|set(suppressed.values()))
+        cross_merges,cross_review=review_cross_source(frozen,path,result,cfg,config,output,
+            distinct,protected,teacher_factory or MappingTeacher)
+        identity_merges.update(cross_merges)
+        suppressed.update({eid:m["reference"] for eid,m in cross_merges.items()})
+        audit["cross_source_identity_review"]=cross_review
+        audit["cross_source_duplicate_count"]=len(cross_merges)
+        audit["gpt_calls"]=audit.get("gpt_calls",0)+cross_review["gpt_calls"]
+        audit["gpt_cache_hits"]=audit.get("gpt_cache_hits",0)+cross_review["gpt_cache_hits"]
     audit["identity_merges"]=identity_merges
     audit["post_gpt_identity_review"]=final_review
     audit["post_gpt_identity_pair_count"]=len(final_pairs)
