@@ -27,6 +27,7 @@ def propose_pairs(rows,result,distinct=(),protected=()):
     for eid,row in rows.items():
         verdict=result.get(eid,{})
         if (eid in protected or verdict.get("status")!="confirmed"
+                or verdict.get("requires_external_review")
                 or not verdict.get("category") or verdict.get("issues") or verdict.get("suspect_refs")
                 or row.get("experimental_geometry_pending")):
             continue
@@ -126,7 +127,8 @@ def review_cross_source(frozen,path,result,cfg,config,output,distinct,protected,
                                 entry["image"]+=len(images)+len(pair_images)
                             pair_images.extend(paths);ctx[eid]=info
                         compact=compact_validation_context(ctx)
-                        payload[pid]={**p,"target":compact[p["target"]],"reference":compact[p["reference"]]}
+                        payload[pid]={**p,"target_id":p["target"],"reference_id":p["reference"],
+                                      "target":compact[p["target"]],"reference":compact[p["reference"]]}
                         images.extend(pair_images);batch[pid]=p;coverage[pid]=True
                     except (OSError,ValueError,KeyError,TypeError) as e:
                         coverage[pid]=False;errors[pid]=str(e)
