@@ -84,9 +84,11 @@ def view_index(data, floors):
                 continue
             if data["frames"][frame]["views"][view].get("rgb_role")=="geometry_only":
                 continue
-            if frame not in by_frame:
-                by_frame[frame] = observer.floor_anchor(frame, .95)
-            anchor = by_frame[frame]
+            allow_cell_path = region.get("source") == "physical_review_scope"
+            key = (frame, allow_cell_path)
+            if key not in by_frame:
+                by_frame[key] = observer.floor_anchor(frame, .95, allow_cell_path=allow_cell_path)
+            anchor = by_frame[key]
             if anchor in region["nodes"]:
                 out[ref] = anchor
     return out

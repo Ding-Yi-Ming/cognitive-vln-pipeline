@@ -2,6 +2,7 @@
 import argparse
 from collections import defaultdict, Counter
 from copy import deepcopy
+from heapq import heappop, heappush
 from math import ceil, cos, dist, radians
 from pathlib import Path
 
@@ -73,7 +74,7 @@ class Observations:
             return None
         return camera_points(np.array([col]),np.array([row]),np.array([med]),item["camera"])[0].tolist()
 
-    def floor_anchor(self, mark, maximum=.50):
+    def floor_anchor(self, mark, maximum=.50, *, allow_cell_path=False):
         p=self.pose(mark) if isinstance(mark,str) else self.project(mark)
         if p is None:
             return None
@@ -82,7 +83,30 @@ class Observations:
             if f is None or abs(f.xyz(f.index(p))[1]-p[1])>.22:
                 return None
             candidates=sorted((dist(p,row["position"]),n) for n,row in self.nodes.items() if row["floor"]==f.id)
-            return next((n for d,n in candidates if d<=maximum and line_checked(f,p,self.nodes[n]["position"])),None)
+            direct = next((n for d,n in candidates if d<=maximum and line_checked(f,p,self.nodes[n]["position"])),None)
+            if direct is not None or not allow_cell_path:
+                return direct
+            # A camera inside a connected scope can be linked through measured
+            # cells even if a straight diagonal to its station is blocked.
+            stations = {}
+            for distance, node in candidates:
+                if distance <= maximum:
+                    stations.setdefault(tuple(self.nodes[node]["cell"]), node)
+            start = f.index(p)
+            queue = [(0., start)]
+            costs = {start: 0.}
+            while queue:
+                distance, cell = heappop(queue)
+                if distance != costs[cell]:
+                    continue
+                if cell in stations:
+                    return stations[cell]
+                for neighbor, length_m in f.neighbors(cell):
+                    total = distance + length_m
+                    if total <= maximum and total < costs.get(neighbor, float("inf")):
+                        costs[neighbor] = total
+                        heappush(queue, (total, neighbor))
+            return None
         if not self.floors or min(abs(p[1]-f.y) for f in self.floors)>.22:
             return None
         return nearest(self.nodes,p,maximum)

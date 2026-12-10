@@ -103,7 +103,7 @@ def scope_map(data,capture):
     scopes=geometry_review_scopes(floors,nodes)
     observer=Observations(result["frames"],capture,nodes,floors)
     for frame,record in result["frames"].items():
-        n=observer.floor_anchor(frame,.95)
+        n=observer.floor_anchor(frame,.95,allow_cell_path=True)
         if n:
             scopes[nodes[n]["regions"][0]]["evidence_refs"].extend(f"{frame}:{v}" for v,item in record["views"].items() if item.get("rgb_role")!="geometry_only")
     result["semantic"]["regions"]=scopes
