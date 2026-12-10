@@ -111,3 +111,19 @@ class OriginalPhotoTests(TestCase):
             photos.pitches[0]=42.
             self.assertEqual(photos.candidates(camera,None),[])
             self.assertEqual(photos.stats["upward_pitch_rejected_candidates"],1)
+
+
+    def test_cached_projection_matches_public_overlap(self):
+        from cognitive_vln.v2.original_photos import overlap_stats, overlap_samples, overlap_from_samples
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            self.fixture(root)
+            photos=OriginalPhotos({"original_photos":{"enabled":True,"root":str(root)}},
+                                  root/"test_scene.glb",root/"capture")
+            c=photos.rows[0]["camera"]
+            d=photos.depth(0)
+            other={**c,"position":(np.asarray(c["position"])+[.2,0.,0.]).tolist()}
+            assert overlap_stats(c,d,other,d)==overlap_from_samples(photos._samples(0),other,d)
+            assert photos.depth(0) is d
+            assert photos._samples(0) is photos._samples(0)
+            assert photos.report()["cache"]["depth"]["hits"]>=1

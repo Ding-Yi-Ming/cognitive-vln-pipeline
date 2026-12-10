@@ -9,6 +9,7 @@ from collections import Counter
 from functools import lru_cache
 from math import cos, radians
 from pathlib import Path
+from time import perf_counter
 import shutil
 
 import numpy as np
@@ -29,7 +30,8 @@ DEFAULTS = {"enabled": False, "root": "data/mp3d_photographs",
             "require_dataset": False, "max_position_m": .85,
             "max_angle_deg": 35., "min_overlap": .15, "min_agreement": .70,
             "replace_agreement": .70, "replace_position_m": .45, "replace_angle_deg": 20.,
-            "max_gpt_photos": 4, "max_upward_pitch_deg": 20.}
+            "max_gpt_photos": 4, "max_upward_pitch_deg": 20.,
+            "depth_cache_images": 256, "feature_cache_images": 1024}
 
 
 def settings(mapping):
@@ -47,6 +49,7 @@ def settings(mapping):
             or not 0 < s["min_agreement"] <= 1
             or not 0 < s["replace_position_m"] <= s["max_position_m"]
             or not 0 < s["replace_angle_deg"] <= s["max_angle_deg"]
+            or any(type(s[k]) is not int or s[k]<1 for k in ("depth_cache_images","feature_cache_images"))
             or type(s["max_gpt_photos"]) is not int or not 0 <= s["max_gpt_photos"] <= 4):
         raise ValueError("invalid mapping.original_photos settings")
     return s
@@ -99,24 +102,28 @@ def parse_conf(path, root, size=SIZE):
     return rows
 
 
-def overlap_stats(a, da, b, db, *, grid=24):
-    """Full-view coverage and consistency within the measured common FOV.
-
-    Invalid, out-of-view and occluded pixels count against coverage. A
-    bidirectional check rejects misleading close cameras across walls or at
-    wrong heights/orientations and protects the unobserved part of each FOV.
-    """
-    da, db = np.asarray(da).squeeze(), np.asarray(db).squeeze()
-    if da.shape != (a["height"],a["width"]) or db.shape != (b["height"],b["width"]):
+def overlap_samples(camera, depth, *, grid=24):
+    """Exact original overlap_stats sampling, reused across candidate pairs."""
+    d=np.asarray(depth).squeeze()
+    if d.shape!=(camera["height"],camera["width"]):
         raise ValueError("depth shape differs from calibrated camera")
-    u,v = np.meshgrid(np.linspace(0,a["width"]-1,grid).astype(int),
-                      np.linspace(0,a["height"]-1,grid).astype(int))
-    u,v = u.ravel(),v.ravel()
-    d = da[v,u]
-    valid = np.isfinite(d)&(d>.15)&(d<10.)
-    if not valid.any():
+    u,v=np.meshgrid(np.linspace(0,camera["width"]-1,grid).astype(int),
+                    np.linspace(0,camera["height"]-1,grid).astype(int))
+    u,v=u.ravel(),v.ravel()
+    z=d[v,u]
+    valid=np.isfinite(z)&(z>.15)&(z<10.)
+    world=camera_points(u[valid],v[valid],z[valid],camera) if valid.any() else None
+    return world,len(u)
+
+
+def overlap_from_samples(samples, b, db):
+    """Same arithmetic, depth gate and denominator as overlap_stats."""
+    world,sample_count=samples
+    db=np.asarray(db).squeeze()
+    if db.shape!=(b["height"],b["width"]):
+        raise ValueError("depth shape differs from calibrated camera")
+    if world is None:
         return 0.,0.,0.
-    world = camera_points(u[valid],v[valid],d[valid],a)
     local = world_to_camera(world,b)
     z = -local[:,2]
     i = np.flatnonzero(np.isfinite(local).all(1)&(z>.15)&(z<10.))
@@ -131,7 +138,13 @@ def overlap_stats(a, da, b, db, *, grid=24):
     comparable = np.isfinite(measured)&(measured>.15)&(measured<10.)
     agree = comparable & (np.abs(measured-expected)<=np.maximum(.12,.035*expected))
     count=int(np.count_nonzero(comparable))
-    return float(agree.sum()/len(u)), float(agree.sum()/max(1,count)), float(count/len(u))
+    return float(agree.sum()/sample_count), float(agree.sum()/max(1,count)), float(count/sample_count)
+
+
+
+def overlap_stats(a, da, b, db, *, grid=24):
+    """Bidirectional matching primitive; unchanged measured overlap semantics."""
+    return overlap_from_samples(overlap_samples(a,da,grid=grid),b,db)
 
 
 def measured_overlap(a, da, b, db, *, grid=24):
@@ -147,6 +160,11 @@ class OriginalPhotos:
         self.status = "disabled"
         self.saved = {}
         self.claimed = set()
+        self.timings=Counter()
+        # Instance-owned bounded caches (no global lru retaining old scenes).
+        self.depth=lru_cache(maxsize=self.cfg["depth_cache_images"])(self._load_depth)
+        self._samples=lru_cache(maxsize=self.cfg["feature_cache_images"])(self._load_samples)
+        self._semantic_features=lru_cache(maxsize=self.cfg["feature_cache_images"])(self._load_semantic_features)
         if not self.cfg["enabled"]:
             return
         scene_path = Path(scene_path)
@@ -174,8 +192,8 @@ class OriginalPhotos:
         self.status = "available"
         print(f"Original RGB-D: indexed {len(self.rows)} calibrated photos for {sid}; local acquisition only.",flush=True)
 
-    @lru_cache(maxsize=8)
-    def depth(self, index):
+    def _load_depth(self,index):
+        t=perf_counter()
         r = self.rows[index]
         with Image.open(r["depth"]) as im:
             raw = np.asarray(im)
@@ -184,7 +202,30 @@ class OriginalPhotos:
                 raise ValueError("original RGB does not match official undistorted calibration")
         if raw.shape != SIZE[::-1] or raw.dtype.kind not in "ui" or raw.max() > 65535:
             raise ValueError("original depth does not match official undistorted calibration")
-        return raw.astype(np.float32)/4000.
+        result=raw.astype(np.float32)/4000.
+        result.setflags(write=False)
+        self.timings["depth_decode_seconds"]+=perf_counter()-t
+        return result
+
+    def _load_samples(self,index):
+        t=perf_counter()
+        result=overlap_samples(self.rows[index]["camera"],self.depth(index))
+        self.timings["native_overlap_sampling_seconds"]+=perf_counter()-t
+        return result
+
+    def _load_semantic_features(self,index,sampler):
+        t=perf_counter()
+        row=self.rows[index]
+        with Image.open(row["rgb"]) as im:
+            rgb=np.asarray(im.convert("RGB"))
+        result=sampler._features(row["camera"],self.depth(index),rgb)
+        self.timings["native_h3_features_seconds"]+=perf_counter()-t
+        return result
+
+    def semantic_features(self,index,sampler):
+        # One sampler is used throughout each live capture/replay. Its
+        # feature settings are immutable; the feature function is stateless.
+        return self._semantic_features(index,sampler)
 
     def restore(self, frames):
         for frame in frames:
@@ -213,6 +254,7 @@ class OriginalPhotos:
             self.stats["no_position_candidate"] += 1
         threshold = cos(radians(self.cfg["max_angle_deg"])/2)
         matches = []
+        simulator_samples=None
         for index in indices:
             r = self.rows[index]
             if self.pitches[index]>self.cfg["max_upward_pitch_deg"]:
@@ -228,8 +270,15 @@ class OriginalPhotos:
             self.stats["angle_compatible_candidates"] += 1
             try:
                 raw = self.depth(index)
-                a,ca,oa = overlap_stats(r["camera"],raw,camera,depth)
-                b,cb,ob = overlap_stats(camera,depth,r["camera"],raw)
+                native_samples=self._samples(index)
+                if simulator_samples is None:
+                    t=perf_counter()
+                    simulator_samples=overlap_samples(camera,depth)
+                    self.timings["simulator_overlap_sampling_seconds"]+=perf_counter()-t
+                t=perf_counter()
+                a,ca,oa = overlap_from_samples(native_samples,camera,depth)
+                b,cb,ob = overlap_from_samples(simulator_samples,r["camera"],raw)
+                self.timings["bidirectional_projection_seconds"]+=perf_counter()-t
             except (OSError, ValueError) as e:
                 self.stats["invalid_original_candidates"] += 1
                 continue
@@ -301,7 +350,11 @@ class OriginalPhotos:
     def report(self):
         return {"protocol":PROTOCOL,"status":self.status,"settings":self.cfg,
                 "indexed_photos":len(self.rows),"unique_acquired_photos":len(self.saved),
-                "claimed_replacements":len(self.claimed),"counts":dict(self.stats)}
+                "claimed_replacements":len(self.claimed),"counts":dict(self.stats),
+                "timings":dict(self.timings),
+                "cache":{name:fn.cache_info()._asdict() for name,fn in
+                         (("depth",self.depth),("overlap_samples",self._samples),
+                          ("semantic_features",self._semantic_features))}}
 
 
 def semantic_frames(raw):

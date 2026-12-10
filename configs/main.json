@@ -48,7 +48,9 @@
       "replace_position_m": 0.45,
       "replace_angle_deg": 20,
       "max_gpt_photos": 4,
-      "max_upward_pitch_deg": 20
+      "max_upward_pitch_deg": 20,
+      "depth_cache_images": 256,
+      "feature_cache_images": 1024
     },
     "detector_imgsz": 1008,
     "sam31_workers": 2,

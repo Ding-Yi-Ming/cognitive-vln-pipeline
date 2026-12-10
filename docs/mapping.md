@@ -258,3 +258,16 @@ ablation. Production applies refinement only at an exportable final capture
 checkpoint. Raw geometry and acquired image bytes stay unchanged.
 
 The pure-simulator comparison checks retained identities of reference surface and independent-direction voxels, not merely matching coverage counts. A reference deficit is explicitly reported as reference_coverage_pass=false. The online capture checkpoint is written before optional global refinement so interruption cannot lose acquired task records.
+
+
+Historical SAM continuation: --reuse-selection points at a completed joint
+selection output and validates exact source sensor records, source trace,
+selected RGB-D availability and counts; no capture copy or selection rerun.
+--reuse-geometry accepts only the no-detector validated geometry export of
+the same historical capture/trace/scene. Both inputs are read-only.
+Original photo matching now uses per-scene bounded depth (256 images by
+default, about 1.25 GiB float32), exact calibrated sample and native H3
+feature caches. Simulator overlap samples are computed once per query.
+No matching/selection threshold, pose filter, or GPT evidence rule changes.
+Cache hit/miss and per-stage timings are exported in original-photo audits,
+including during actual GPT mapping checkpoints. No saturation skipping.

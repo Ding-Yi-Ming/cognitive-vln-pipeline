@@ -361,13 +361,17 @@ def select_original_first_window(candidates, sampler, photos, *, timed=None,
                         photos.stats["online_original_window_duplicate_matches"]+=1
                     if prior is None or match["rank"]>prior[1]["rank"]:
                         originals[ident]=(key,match)
+        with timed("original_photo_h3_features"):
             for ident,(key,match) in sorted(originals.items()):
-                row=photos.rows[match["index"]]
-                with Image.open(row["rgb"]) as im:
-                    rgb=np.asarray(im.convert("RGB"))
                 candidate_key=(key[0],"original_"+key[1]+"_"+ident)
-                features[candidate_key]=sampler._features(
-                    row["camera"],photos.depth(match["index"]),rgb)
+                if hasattr(photos,"semantic_features"):
+                    features[candidate_key]=photos.semantic_features(match["index"],sampler)
+                else:
+                    row=photos.rows[match["index"]]
+                    with Image.open(row["rgb"]) as im:
+                        rgb=np.asarray(im.convert("RGB"))
+                    features[candidate_key]=sampler._features(
+                        row["camera"],photos.depth(match["index"]),rgb)
     with timed("coverage_semantic_acquisition"):
         preferred=set(features)
         if simulator_surface is not None:
