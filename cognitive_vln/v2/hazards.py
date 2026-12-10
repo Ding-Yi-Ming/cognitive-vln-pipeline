@@ -15,6 +15,7 @@ from ..habitat import camera_points
 
 
 CATEGORIES={"swimming_pool","water","drop_off","void","glass"}
+WATER_CATEGORIES={"swimming_pool","water"}
 MIN_STATION_SEPARATION_M=.25
 
 
@@ -164,6 +165,11 @@ class HazardEvidence:
         self.observations={}
         self.rejected=set()
         self._confirmed=defaultdict(lambda:defaultdict(set))
+        # Repeated water labels alone cannot distinguish a level floor/rug
+        # from a level water surface. Keep the tentative safety veto, but
+        # require strong geometric evidence or source-bound GPT confirmation.
+        self.strong_water_votes=set()
+        self.reviewed_water_confirmations=set()
 
     def observe(self,layer,foot,depth,camera,ref,mark):
         category=mark["category"]
@@ -178,6 +184,7 @@ class HazardEvidence:
         valid=np.asarray(mask)&np.isfinite(depth)&(depth>.10)&(depth<self.max_depth)
         v,u=np.nonzero(valid)
         projection={}
+        lower_cells=set()
         if category=="glass":
             cells=glass_boundary(np.asarray(mask),depth,camera,foot,self.cell,self.max_depth,projection)
         elif len(u):
@@ -189,19 +196,32 @@ class HazardEvidence:
             coords=np.floor(points[good][:,[0,2]]/self.cell).astype(int)
             unique,counts=np.unique(coords,axis=0,return_counts=True)
             cells={tuple(map(int,p)) for p,n in zip(unique,counts) if n>=2}
+            if category in WATER_CATEGORIES:
+                lower=np.isfinite(points).all(axis=1)&(relative<=-.25)
+                coords=np.floor(points[lower][:,[0,2]]/self.cell).astype(int)
+                unique,counts=np.unique(coords,axis=0,return_counts=True)
+                lower_cells={tuple(map(int,p)) for p,n in zip(unique,counts) if n>=2}
         else:
             cells=set()
-        if category in {"swimming_pool","water"}:
+        strong=set()
+        if category in WATER_CATEGORIES:
             measured_count=len(cells)
             anchored=anchored_missing_water(np.asarray(mask),depth,camera,foot,self.cell,self.max_depth)
             cells |= anchored
+            strong=lower_cells|anchored
             projection.update(measured_return_cells=measured_count,
                               anchored_missing_cells=len(anchored),
+                              lower_return_cells=len(lower_cells),
+                              strong_water_cells=len(strong),
+                              weak_water_cells=len(cells-strong),
                               inferred_from_ground_anchored_missing_depth=bool(anchored))
         station=tuple(float(x) for x in camera["position"])
         for cell in cells:
             evidence=self.votes[layer][category][cell]
-            if any(dist(station,old)>=MIN_STATION_SEPARATION_M for old in evidence.values()):
+            if category in WATER_CATEGORIES:
+                if cell in strong:
+                    self.strong_water_votes.add((layer,category,cell,ref))
+            elif any(dist(station,old)>=MIN_STATION_SEPARATION_M for old in evidence.values()):
                 self._confirmed[layer][category].add(cell)
             evidence[ref]=station
         self.observations[signature]={"category":category,"floor_id":layer,"evidence_ref":ref,
@@ -210,6 +230,22 @@ class HazardEvidence:
                                       "status":"depth_supported_candidate" if cells else "visual_only_no_depth"}
         if projection:
             self.observations[signature]["projection_audit"]=projection
+
+    def confirm_water_review(self,layer,category,cell,refs):
+        """Record only the original source votes approved by GPT."""
+        if category not in WATER_CATEGORIES:
+            raise ValueError("water confirmation requires a water category")
+        if not refs or not set(refs)<=set(self.votes.get(layer,{}).get(category,{}).get(cell,{})):
+            raise ValueError("water confirmation requires original source votes")
+        self.reviewed_water_confirmations.update((layer,category,cell,ref) for ref in refs)
+
+    def water_confirmed(self,layer,category,cell,active):
+        if any((layer,category,cell,ref) in self.reviewed_water_confirmations for ref in active):
+            return True
+        stations=[station for ref,station in active.items()
+                  if (layer,category,cell,ref) in self.strong_water_votes]
+        return any(dist(a,b)>=MIN_STATION_SEPARATION_M
+                   for i,a in enumerate(stations) for b in stations[i+1:])
 
     def active_votes(self,layer,category):
         cells=self.votes.get(layer,{}).get(category,{})
@@ -239,7 +275,9 @@ class HazardEvidence:
                 idx=tuple(np.asarray(cell)-origin)
                 if walk[idx]: continue
                 mask[idx]=True
-                if cell in self._confirmed[layer][category]:
+                if category in WATER_CATEGORIES:
+                    verified[idx]=self.water_confirmed(layer,category,cell,cells[cell])
+                elif cell in self._confirmed[layer][category]:
                     stations=list(cells[cell].values())
                     if (len(cells[cell])==len(self.votes[layer][category][cell]) or
                         any(dist(a,b)>=MIN_STATION_SEPARATION_M

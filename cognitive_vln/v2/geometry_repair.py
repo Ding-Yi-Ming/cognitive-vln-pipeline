@@ -101,18 +101,21 @@ def catalog(fusion,floors,frames,current,survey,position,root,load_depth,limit=4
             if polygons:
                 add("false_glass_projection",group,[ref],{ref:{"polygons":polygons}})
     # Review connected physical water footprints, not every detection/image.
-    # A confirmed or unresolved static footprint is not repeatedly offered.
-    # False-positive decisions withdraw only shown source votes; genuinely
-    # new evidence can reopen the region, never silently clear a new hazard.
-    reviewed={tuple(c["cell"]) for record in fusion.repair_history
+    # Review original source votes, not just a cell ID: an uncertain old
+    # view must not hide new evidence. Rejected votes are already inactive.
+    reviewed={(category,tuple(c["cell"]),ref) for record in fusion.repair_history
               if record["floor_id"]==layer.id and record["kind"]==WATER_REVIEW
               and record.get("verdict") in {"confirmed","uncertain"}
-              for c in record["applied_cells"]}
+              for c in record["applied_cells"]
+              for category,refs in c["hazard_refs"].items() for ref in refs}
     water=defaultdict(set)
     for category in WATER_CATEGORIES:
         for cell,votes in fusion.hazards.active_votes(layer.id,category).items():
-            if cell not in raw["walk"] and cell not in reviewed:
-                water[cell].update(votes)
+            if cell in raw["walk"]:
+                continue
+            remaining={ref for ref in votes if (category,cell,ref) not in reviewed}
+            if remaining:
+                water[cell].update(remaining)
     if water:
         points=np.asarray(sorted(water)); lo=points.min(axis=0); hi=points.max(axis=0)
         raster=np.zeros(tuple(hi-lo+1),bool)
@@ -296,7 +299,7 @@ def replay(fusion,record):
                 if verdict=="false_positive":
                     fusion.hazards.rejected.update((layer,category,cell,ref) for ref in refs)
                 elif verdict=="confirmed":
-                    fusion.hazards._confirmed[layer][category].add(cell)
+                    fusion.hazards.confirm_water_review(layer,category,cell,refs)
         elif record["kind"]=="false_glass_projection":
             refs=row["rejected_refs"]
             if not set(refs)<=set(record["evidence_refs"]): raise ValueError("unbound rejected glass evidence")

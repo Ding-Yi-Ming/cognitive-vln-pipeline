@@ -199,11 +199,11 @@ API token 使用服务返回的 usage，不按文字长度估算。应用缓存�
 默认 `mapping.sam31_mode=hybrid`，SAM 3.1 文本提示分割优先保留完整物品掩膜，
 视觉点网格自动分割补充其他候选；跨模式 IoU ≥ 0.75 时优先文本掩膜，
 不能仅因小掩膜包含在大掩膜中就删除（例如独立抱枕）。两路掩膜全部经过
-RGB-D 近距真实表面预融合。主流程使用 `instance_labeling.landmark_reviewer=gpt`，
-由 GPT 逐批复核所有有图像证据的融合候选，独立确定类别、实例身份并标记需要剔除的观测。
-审计记录 GPT 覆盖情况。若有候选缺失有效复核结果，建图在冻结前停止，可用 `map --resume` 继续。
+RGB-D 真实测量表面预融合。默认使用 `instance_labeling.landmark_reviewer=qwen_then_gpt`，
+先由 Qwen3.8-27B 审核融合候选的类别、掩膜和实例独立性并检查跨类别冲突，再由 GPT 按既有风险规则复核，执行原有观测修复、混合恢复及几何归并。
+审计分别记录 Qwen 和 GPT 的审核结果。GPT-only 仍可通过显式配置 `landmark_reviewer=gpt` 进行对照。
 复核保留原始上下文和背景弱化的目标裁剪图，结构表面和非独立零件不进入物品层。
-用 `--label-model Qwen3.8-27B` 或 `--label-model Qwen3.5-9B` 可运行本地模型预审加 GPT 按风险复核的对照。
+不指定 `--label-model` 时默认 Qwen3.8-27B + GPT；指定 `--label-model Qwen3.5-9B` 可更换本地预审模型。
 保留旧文本提示基线 `--sam31-mode text`、纯自动分割 + VLM 对照 `--sam31-mode automatic`，不需要 SAM2。GPU 运行尚需实际验证。
 
 ```bash

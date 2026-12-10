@@ -9,7 +9,7 @@ from scipy.ndimage import distance_transform_edt
 from cognitive_vln.v2.geometry import Fusion, Floor, geometry
 from cognitive_vln.v2.coverage import assess
 from cognitive_vln.v2.teacher_mapping import validate_action
-from cognitive_vln.v2.hazards import apply_marks
+from cognitive_vln.v2.hazards import apply_marks, detector_marks
 
 
 MARK={"category":"swimming_pool","view":"front","polygon":[[.2,.2],[.8,.2],[.8,.8],[.2,.8]]}
@@ -106,3 +106,33 @@ def test_hazard_marks_are_bound_to_actual_view_and_replay(tmp_path):
         apply_marks(replay,frames,{"frame":ident,"choice":choice},np.load,tmp_path)
         observe(live,frame["pose"]["position"][0],f"{ident}:front")
     assert replay.finalize()[0].dictionary()==live.finalize()[0].dictionary()
+
+
+def test_water_confidence_threshold_unchanged():
+    polygon=MARK["polygon"]
+    assert not detector_marks({"detections":[{"category":"water","confidence":.54,"polygon":polygon}]},"front")
+    assert detector_marks({"detections":[{"category":"water","confidence":.55,"polygon":polygon}]},"front")
+
+
+def test_level_water_label_needs_geometric_or_gpt_confirmation():
+    f=Fusion(.1,.1,0.)
+    depth=np.full((80,80),1.25)
+    observe(f,0.,"f0:front",depth)
+    observe(f,.35,"f1:front",depth)
+    f.visit([0.,0.,.05])
+    a=f.finalize()[0]
+    assert a.suspected_hazard.any() and not a.hazard.any()
+    assert not np.any(a.nav&a.suspected_hazard)
+    layer=a.id
+    candidates=f.hazards.active_votes(layer,"swimming_pool")
+    cell=next(c for c,refs in candidates.items() if len(refs)==2 and c not in f.floor(0.)["walk"])
+    f.hazards.confirm_water_review(layer,"swimming_pool",cell,["f0:front"])
+    f.invalidate(layer)
+    b=f.finalize()[0]
+    idx=tuple(np.asarray(cell)-b.origin)
+    assert b.hazard[idx]
+    f.hazards.rejected.add((layer,"swimming_pool",cell,"f0:front"))
+    f.invalidate(layer)
+    c=f.finalize()[0]
+    idx=tuple(np.asarray(cell)-c.origin)
+    assert not c.hazard[idx] and c.suspected_hazard[idx]
