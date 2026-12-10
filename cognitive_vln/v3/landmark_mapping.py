@@ -1202,7 +1202,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                         payload={"phase":"landmark_final_review","entities":context,"attempt":attempt}
                         value=teacher.json_request(GPT_REPAIR_PROMPT,payload,images)
                         valid,bad=validate_batch(value,refs,allow_repair=True)
-                        from .observation_repair import repair_plan
+                        from .observation_repair import repair_plan, point_mixed_repair_plan
                         for eid in list(valid):
                             if eid in external:
                                 valid.pop(eid)
@@ -1215,7 +1215,10 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                                 # not a certified geometric correction.
                                 mixed = ("mixed_instances" in valid[eid]["issues"] or
                                          valid[eid]["object_type"] == "mixed")
-                                plan=None if mixed else repair_plan(rows[eid],frozen["evidence"][eid],valid[eid],refs[eid])
+                                if mixed:
+                                    plan=point_mixed_repair_plan(rows[eid],frozen["evidence"][eid],valid[eid],refs[eid])
+                                else:
+                                    plan=repair_plan(rows[eid],frozen["evidence"][eid],valid[eid],refs[eid])
                                 if plan: repairs[eid]=plan
                                 else: repairs.pop(eid,None)
                             except ValueError as error:
@@ -1314,6 +1317,14 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
         if verdict is None:
             continue
         v=dict(verdict)
+        # Preserve the original GPT verdict in gpt_verdicts; clear only the
+        # exact issue certified by a replayable point-observation repair.
+        plan=repairs.get(eid,{})
+        if eid in external and plan.get("point_only") and plan.get("resolved_issues"):
+            v["issues"]=[issue for issue in v["issues"] if issue not in plan["resolved_issues"]]
+            removed_refs={item["ref"] for item in plan["removed"]}
+            v["suspect_refs"]=[ref for ref in v.get("suspect_refs",[]) if ref not in removed_refs]
+            v["resolved_observation_issues"]=plan["resolved_issues"]
         v["candidate_categories"]=sorted(set(_hint_categories(rows[eid])) |
                      set(v["alternative_categories"]) | ({v["category"]} if v["category"] else set()))
         v["review_stage"]="geometry" if eid in identity_merges else "gpt" if eid in external else "qwen"

@@ -77,6 +77,31 @@ class ObservationRepairTests(unittest.TestCase):
             self.assertLess(labelled["position"][1],.5)
             self.assertEqual(labelled["gpt_object_review"],"confirmed")
 
+    def test_point_mixed_repair_keeps_confirmed_physical_landmark(self):
+        from cognitive_vln.pipeline.point_landmarks import POINT_MODE
+        from cognitive_vln.v3.observation_repair import point_mixed_repair_plan, trim_observations
+        row=make_row()
+        row["localization_mode"]=POINT_MODE
+        row["glass_distance_supports"]=[{"points":[[0,9,0]]}]
+        ref="f0:front"
+        row["attributes"][0]["values"]["possible_reflection"]=True
+        evidence={"view_images":{ref:{"observation_index":0,
+                    "observation_key":observation_key(row["attributes"][0])}}}
+        v={"status":"confirmed","category":"coffee table","object_type":"independent_object",
+           "issues":["mixed_instances"],"suspect_refs":[],"repair_decision_present":True,
+           "evidence_refs":row["views"][1:],"remove_refs":{ref:"reflection"}}
+        plan=point_mixed_repair_plan(row,evidence,v,row["views"])
+        self.assertEqual(plan["resolved_issues"],["mixed_instances"])
+        repaired=trim_observations(row,plan["removed"])
+        self.assertEqual(len(repaired["attributes"]),7)
+        self.assertNotIn("glass_distance_supports",repaired)
+        self.assertLess(repaired["position"][1],.5)
+        self.assertEqual(len(row["attributes"]),8)
+        for bad in ({**v,"object_type":"mixed"},{**v,"remove_refs":{}},
+                    {**v,"issues":["mixed_instances","wrong_position"]},
+                    {**v,"evidence_refs":v["evidence_refs"][:-1]}):
+            self.assertIsNone(point_mixed_repair_plan(row,evidence,bad,row["views"]))
+
     def test_repair_cannot_remove_unseen_or_cited_support(self):
         row=make_row(); ref="f0:front"
         evidence={"view_images":{ref:{"observation_index":0,"observation_key":observation_key(row["attributes"][0])}}}

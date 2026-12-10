@@ -77,6 +77,32 @@ def repair_plan(row, evidence, verdict, presented):
             "after_count":len(repaired["attributes"])}
 
 
+def point_mixed_repair_plan(row, evidence, verdict, presented):
+    """Resolve an explicitly removed mixed point observation, not a mixed object.
+    
+    A complete set of surviving, cited physical observations is required.
+    Never clear unrelated issues or infer a point from a reflected image.
+    """
+    if (not point_only(row) or row.get("experimental_geometry_pending")
+            or verdict.get("status")!="confirmed"
+            or verdict.get("object_type")!="independent_object"
+            or not verdict.get("category")
+            or set(verdict.get("issues",[]))!={"mixed_instances"}
+            or not verdict.get("repair_decision_present")
+            or not verdict.get("remove_refs")
+            or set(verdict.get("suspect_refs",[]))-set(verdict["remove_refs"])):
+        return None
+    plan=repair_plan(row,evidence,verdict,presented)
+    repaired=trim_observations(row,plan["removed"])
+    surviving=repaired["attributes"]
+    if ({o["frame"] for o in surviving} != set(verdict["evidence_refs"])
+            or any(o["values"].get("possible_reflection") for o in surviving)):
+        return None
+    if repaired["position"] is None or not np.isfinite(repaired["position"]).all():
+        return None
+    return {**plan,"resolved_issues":["mixed_instances"],"point_only":True}
+
+
 def trim_observations(row, removed):
     """Rebuild a fresh row without the rejected observations. Original stays immutable."""
     out=deepcopy(row)
@@ -92,12 +118,20 @@ def trim_observations(row, removed):
         if not kept:
             raise ValueError("point landmark has no remaining visual evidence")
         refs=sorted({o["frame"] for o in kept})
+        measured=[o for o in kept if not o["values"].get("possible_reflection")
+                  and o["values"].get("center_xyz") is not None
+                  and np.asarray(o["values"]["center_xyz"]).shape==(3,)
+                  and np.isfinite(o["values"]["center_xyz"]).all()]
+        if not measured:
+            raise ValueError("point landmark repair has no surviving measured XYZ")
         out.update(attributes=kept, views=refs, evidence_refs=refs,
-                   position=representative_point(kept), instance_observations=len(refs),
+                   position=representative_point(measured), instance_observations=len(refs),
                    confidence=max(o["values"].get("confidence", 0.) for o in kept), anchors=[])
         if len(out.get("merged_entity_ids", [])) == len(old):
             out["merged_entity_ids"] = [eid for i,eid in enumerate(out["merged_entity_ids"]) if i not in indices]
         out.pop("region_binding", None)
+        # Old glass grouping support may still contain a deleted reflection.
+        out.pop("glass_distance_supports", None)
         out["observation_repair"] = {"removed":deepcopy(removed), "point_only":True}
         return out
     cells=set().union(*(decode_surface(o["values"].get(GRAPH_FIELD) or "") for o in kept

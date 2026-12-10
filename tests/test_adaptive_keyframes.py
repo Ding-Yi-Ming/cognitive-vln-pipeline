@@ -21,6 +21,7 @@ class AdaptiveKeyframes(TestCase):
     def setUp(self):
         self.cfg=read_json("configs/main.json")
         self.cfg["mapping"]["coverage_acquisition"]["window_poses"]=3
+        self.cfg["mapping"]["coverage_acquisition"]["independent_source_ledgers"]=False
         self.depth=np.full((32,32),2.,np.float32)
         self.rgb=np.zeros((32,32,3),np.uint8)
 
@@ -91,6 +92,31 @@ class AdaptiveKeyframes(TestCase):
             self.assertEqual(restored.report(),rec.photo_sampler.report())
             self.assertEqual(restored.select(sim.camera("front"),self.depth,self.rgb),
                              rec.photo_sampler.select(sim.camera("front"),self.depth,self.rgb))
+
+    def test_independent_source_ledgers_preserve_simulator_baseline_and_resume(self):
+        self.cfg["mapping"]["coverage_acquisition"]["independent_source_ledgers"]=True
+        sampler=AdaptiveCoverageAcquisition(self.cfg["mapping"])
+        sim=Sim([0,0,0])
+        panel=(sim.camera("front"),self.depth,self.rgb)
+        features=sampler._features(*panel)
+        decisions=sampler.select_source_preserving({"sim":panel},{"real":features,"redundant":features})
+        self.assertTrue(decisions["sim"]["selected"])
+        originals=[key for key in ("real","redundant") if decisions[key]["selected"]]
+        self.assertEqual(len(originals),1)
+        self.assertEqual(sampler.report()["selected_views"],2)
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            Image.fromarray(self.rgb).save(root/"rgb.jpg")
+            np.savez_compressed(root/"depth.npz",depth=self.depth)
+            record={"rgb":"rgb.jpg","depth":"depth.npz","camera":panel[0]}
+            frame={"views":{"sim":record},"semantic_acquisition":{"sim":decisions["sim"]},
+                   "original_acquisition":{k:decisions[k] for k in ("real","redundant")},
+                   "original_views":{originals[0]:record}}
+            restored=AdaptiveCoverageAcquisition(self.cfg["mapping"])
+            restored.restore([frame],root,load_depth)
+            self.assertEqual(restored.report(),sampler.report())
+            self.assertEqual(restored.select_source_preserving({"sim":panel},{"real":features}),
+                             sampler.select_source_preserving({"sim":panel},{"real":features}))
 
     def test_original_priority_then_simulator_complement(self):
         sim=Sim([0,0,0])

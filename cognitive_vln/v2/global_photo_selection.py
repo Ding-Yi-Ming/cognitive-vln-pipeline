@@ -271,6 +271,10 @@ def refine_global_selection(frames, capture, mapping, depth_loader, *, reference
                     int(np.count_nonzero(count[supports[i]]==1)),
                     len(supports[i]),i))
     for index,i in enumerate(order,1):
+        if h3.get("independent_source_ledgers") and not rows[i][3]:
+            reasons["independent_simulator_baseline"]+=1
+            checks[i]={"reason":"independent_simulator_baseline"}
+            continue
         ids=supports[i]
         trial=count.copy();trial[ids]-=1
         if h3["independent_views"]==1:

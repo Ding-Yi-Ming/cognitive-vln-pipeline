@@ -26,6 +26,7 @@ DEFAULTS = {
     "min_valid_depth_fraction": .15, "rgb_only_pose_m": .75,
     "rgb_only_angle_deg": 25., "rgb_only_change": .20,
     "original_gain_bonus": 1.10,
+    "independent_source_ledgers": False,
 }
 
 
@@ -41,7 +42,8 @@ def settings(mapping):
             or not 0 < cfg["min_valid_depth_fraction"] <= 1
             or cfg["rgb_only_pose_m"] <= 0 or not 0 < cfg["rgb_only_angle_deg"] < 180
             or not 0 < cfg["rgb_only_change"] <= 1
-            or not 1. <= cfg["original_gain_bonus"] <= 2.):
+            or not 1. <= cfg["original_gain_bonus"] <= 2.
+            or type(cfg["independent_source_ledgers"]) is not bool):
         raise ValueError("invalid H3 semantic acquisition settings")
     return cfg
 
@@ -99,6 +101,9 @@ class AdaptiveCoverageAcquisition:
         self.observed = set()
         self.dot = cos(radians(self.cfg["view_angle_deg"]))
         self.pose_dot = cos(radians(self.cfg["rgb_only_angle_deg"])/2.)
+        self.native_sampler = (AdaptiveCoverageAcquisition({**mapping,
+            "coverage_acquisition":{**self.cfg,"independent_source_ledgers":False}})
+            if self.cfg["independent_source_ledgers"] else None)
 
     @property
     def enabled(self):
@@ -289,6 +294,22 @@ class AdaptiveCoverageAcquisition:
             generation+=1
         return decisions
 
+    def select_source_preserving(self, candidates, native_features):
+        """Keep the pure-render H3 baseline and select calibrated photos separately."""
+        if self.native_sampler is None:
+            raise ValueError("independent source ledgers are not enabled")
+        decisions=self.select_panorama(candidates)
+        for decision in decisions.values():
+            decision["source_ledger"]="simulator"
+        native=self.native_sampler.select_panorama({},prepared_features=native_features)
+        for key,decision in native.items():
+            decision.update(source="matterport3d_original_rgbd",source_ledger="original")
+            if not decision["selected"]:
+                keys=np.asarray(native_features[key]["keys"],dtype="<i4").reshape(-1,3)
+                decision["observed_keys_zlib"]=base64.b64encode(
+                    zlib.compress(keys.tobytes())).decode("ascii")
+        return {**decisions,**native}
+
     def select(self,camera,depth,rgb):
         return self.select_panorama({"view":(camera,depth,rgb)})["view"]
 
@@ -297,11 +318,19 @@ class AdaptiveCoverageAcquisition:
         from ..io import relpath
         rows=[(decision,frame["views"][name]) for frame in frames if not frame.get("geometry_reused_from")
               for name,decision in frame.get("semantic_acquisition",{}).items()]
-        for frame in frames:
-            if frame.get("geometry_reused_from"):
-                continue
-            for name,decision in frame.get("original_acquisition",{}).items():
-                rows.append((decision,frame.get("original_views",{}).get(name)))
+        if self.native_sampler is not None:
+            originals=[d for f in frames if not f.get("geometry_reused_from")
+                       for d in f.get("original_acquisition",{}).values()]
+            if any(d.get("source_ledger")!="original" for d in originals):
+                raise ValueError("joint acquisition cannot resume with independent source ledgers; use a fresh capture")
+            self.native_sampler.restore(
+                [{**f,"semantic_acquisition":{}} for f in frames],capture,depth_loader)
+        else:
+            for frame in frames:
+                if frame.get("geometry_reused_from"):
+                    continue
+                for name,decision in frame.get("original_acquisition",{}).items():
+                    rows.append((decision,frame.get("original_views",{}).get(name)))
         for decision,view in sorted(rows,key=lambda row:row[0]["selection_order"]):
             if decision.get("protocol") != PROTOCOL:
                 raise ValueError("different semantic acquisition protocol; start a fresh capture")
@@ -332,9 +361,17 @@ class AdaptiveCoverageAcquisition:
 
     def report(self):
         count=sum(self.stats.values())
-        return {"protocol":PROTOCOL,"enabled":self.enabled,"candidate_views":count,
+        report={"protocol":PROTOCOL,"enabled":self.enabled,"candidate_views":count,
                 "selected_views":count-self.stats["coverage_redundant"],"counts":dict(self.stats),
                 "observed_surface_voxels":len(self.observed),"covered_surface_voxels":len(self.first),
                 "independently_covered_voxels":len(self.complete),
                 "observed_surface_coverage":len(self.first)/max(1,len(self.observed)),
                 "settings":self.cfg}
+        if self.native_sampler is not None:
+            native=self.native_sampler.report()
+            report["source_ledgers"]={"simulator":dict(report),"original":native}
+            report["candidate_views"]+=native["candidate_views"]
+            report["selected_views"]+=native["selected_views"]
+            report["counts"]=dict(self.stats+self.native_sampler.stats)
+            report["coverage_domain"]="simulator; original coverage reported separately"
+        return report

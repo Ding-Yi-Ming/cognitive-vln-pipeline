@@ -75,7 +75,8 @@
       "rgb_only_pose_m": 0.75,
       "rgb_only_angle_deg": 25,
       "rgb_only_change": 0.2,
-      "original_gain_bonus": 1.1
+      "original_gain_bonus": 1.1,
+      "independent_source_ledgers": true
     },
     "semantic_keyframes": {
       "probe_every": 12,
