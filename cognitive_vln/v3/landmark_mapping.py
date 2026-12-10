@@ -1200,7 +1200,18 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                             if identity_conflicts:
                                 context[eid]["identity_conflicts"]=identity_conflicts
                         payload={"phase":"landmark_final_review","entities":context,"attempt":attempt}
-                        value=teacher.json_request(GPT_REPAIR_PROMPT,payload,images)
+                        prompt=GPT_REPAIR_PROMPT
+                        if attempt:
+                            errors_by_id=audit.get("gpt_validation_errors",{})
+                            payload["validation_feedback"]={eid:errors_by_id[eid] for eid in remaining if eid in errors_by_id}
+                            prompt += "\n\n" + REVIEW_VOCABULARY_PROMPT + (
+                                "\nUse the validation feedback to reconsider each remaining verdict against its images. "
+                                "Use an exact listed category only when the evidence supports it, otherwise return "
+                                "uncertain or rejected with category null as appropriate. Leave alternative_categories "
+                                "empty when no supported listed alternatives remain. If retained views still show mixed "
+                                "identities after a proposed removal, report the unresolved mixture instead of confirming it."
+                            )
+                        value=teacher.json_request(prompt,payload,images)
                         valid,bad=validate_batch(value,refs,allow_repair=True)
                         from .observation_repair import repair_plan, point_mixed_repair_plan
                         for eid in list(valid):
@@ -1228,9 +1239,9 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                             audit.get("gpt_validation_errors",{}).pop(eid,None)
                         if bad:
                             audit.setdefault("gpt_validation_errors",{}).update(bad)
-                            teacher.reject_review(GPT_REPAIR_PROMPT,payload,images)
+                            teacher.reject_review(prompt,payload,images)
                         else:
-                            teacher.accept_review(GPT_REPAIR_PROMPT,payload,images,value)
+                            teacher.accept_review(prompt,payload,images,value)
                         if all(eid in external for eid in batch): break
                     except (TeacherError,OSError,ValueError,TypeError,KeyError) as error:
                         audit.setdefault("gpt_errors",[]).append(str(error))

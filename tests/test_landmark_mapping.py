@@ -720,8 +720,16 @@ class LandmarkMappingTests(unittest.TestCase):
                 result=super().json_request(prompt, context, images)
                 for item in result["objects"].values():
                     item["remove_refs"]={}
+                if context["phase"] == "landmark_final_review":
+                    if context["attempt"] == 0:
+                        result["objects"]["a"]["alternative_categories"] = ["structural wall fragment"]
+                    else:
+                        test.assertEqual(set(context["entities"]), {"a"})
+                        test.assertEqual(context["validation_feedback"], {"a": "invalid alternative categories"})
+                        test.assertIn("Allowed physical object categories", prompt)
                 return result
 
+        test = self
         with TemporaryDirectory() as tmp:
             root=Path(tmp)
             image=root/"rgb.jpg"
