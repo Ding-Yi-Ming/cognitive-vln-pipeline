@@ -679,6 +679,29 @@ class LandmarkMappingTests(unittest.TestCase):
             self.assertEqual(object_trust({**pending_obj,"status":"confirmed"},apply_core_policy=False),"possible")
             self.assertEqual(pending_obj["vlm_annotation"]["protocol"],LANDMARK_PROTOCOL)
 
+    def test_large_gpt_batch_profiles_keep_local_review_unchanged(self):
+        from cognitive_vln.v3.instance_labeler import settings
+        configs = Path(__file__).resolve().parents[1] / "configs"
+        hybrid_raw = json.loads((configs / "main.json").read_text())
+        pure_raw = json.loads((configs / "gpt_only.json").read_text())
+        hybrid, pure = settings(hybrid_raw), settings(pure_raw)
+        self.assertEqual(hybrid["landmark_reviewer"], "qwen_then_gpt")
+        self.assertEqual(pure["landmark_reviewer"], "gpt")
+        for cfg in (hybrid, pure):
+            self.assertEqual(cfg["batch_size"], 12)
+            self.assertEqual(cfg["landmark_local_batch_size"], 4)
+            self.assertEqual(cfg["landmark_audit_max_new_tokens"], 4096)
+            self.assertEqual(cfg["landmark_gpt_max_new_tokens"], 12288)
+            self.assertEqual(cfg["landmark_gpt_timeout_s"], 300)
+            self.assertEqual(cfg["arbitration_views"], 5)
+        pure_raw["instance_labeling"]["landmark_reviewer"] = "qwen_then_gpt"
+        self.assertEqual(pure_raw, hybrid_raw)
+        self.assertIsNone(settings({})["landmark_gpt_max_new_tokens"])
+        self.assertEqual(settings({})["landmark_gpt_timeout_s"], 180)
+        for key in ("landmark_gpt_max_new_tokens", "landmark_gpt_timeout_s"):
+            with self.assertRaisesRegex(ValueError, key):
+                settings({"instance_labeling": {key: 0}})
+
     def test_gpt_only_routes_every_evidenced_instance_without_opening_qwen(self):
         def forbidden_worker(*args, **kwargs):
             self.fail("GPT-only mode opened a local model")

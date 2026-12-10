@@ -1147,7 +1147,8 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
         # plus at most one batch of recovery reviews per queued batch.
         teacher_cfg={**config.get("review",{}),"model":cfg["landmark_gpt_model"],
                      "max_calls_total":3*ceil(len(queue)/cfg["batch_size"]),
-                     "max_output_tokens":cfg["landmark_audit_max_new_tokens"],"timeout_s":180,
+                     "max_output_tokens":cfg["landmark_gpt_max_new_tokens"] or cfg["landmark_audit_max_new_tokens"],
+                      "timeout_s":cfg["landmark_gpt_timeout_s"],
                      "retries":0,"image_detail":"high"}
         try:
             teacher=factory("gpt",teacher_cfg,dest)

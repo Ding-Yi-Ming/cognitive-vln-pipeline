@@ -77,6 +77,7 @@ def settings(config):
            "discovery_max_new_tokens": 128, "landmark_audit_max_new_tokens": 4096,
            "landmark_local_response": "validate", "landmark_local_batch_size": None,
            "landmark_gpt_review": True, "landmark_gpt_model": "gpt-6.2-astra",
+           "landmark_gpt_max_new_tokens": None, "landmark_gpt_timeout_s": 180,
            **config.get("instance_labeling", {})}
     if cfg["model"] not in MODELS:
         raise ValueError("instance_labeling.model must be Qwen3.8-27B or Qwen3.5-9B")
@@ -99,6 +100,11 @@ def settings(config):
         raise ValueError("invalid instance_labeling.review_model")
     if not isinstance(cfg["landmark_gpt_model"], str) or not cfg["landmark_gpt_model"].strip():
         raise ValueError("invalid instance_labeling.landmark_gpt_model")
+    if cfg["landmark_gpt_max_new_tokens"] is not None and (
+            type(cfg["landmark_gpt_max_new_tokens"]) is not int or cfg["landmark_gpt_max_new_tokens"] <= 0):
+        raise ValueError("invalid instance_labeling.landmark_gpt_max_new_tokens")
+    if type(cfg["landmark_gpt_timeout_s"]) is not int or cfg["landmark_gpt_timeout_s"] <= 0:
+        raise ValueError("invalid instance_labeling.landmark_gpt_timeout_s")
     for key in ("arbitration_thinking", "require_gpt_core_review", "landmark_gpt_review"):
         if type(cfg[key]) is not bool:
             raise ValueError(f"invalid instance_labeling.{key}")

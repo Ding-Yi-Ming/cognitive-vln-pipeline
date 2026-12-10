@@ -1,0 +1,283 @@
+{
+  "seed": 173,
+  "scene_root": "data/mp3d_example/scenes",
+  "scene": "mp3d/17DRP5sb8fy/17DRP5sb8fy.glb",
+  "annotation": "data/r2r/R2R_VLNCE_v1-3/train/train.json.gz",
+  "reference": "data/r2r/R2R_VLNCE_v1-3_preprocessed/train/train_gt.json.gz",
+  "dataset_split": "train",
+  "mapping_tasks": 5,
+  "evaluation_tasks": 20,
+  "success_distance_m": 3,
+  "gpu": 0,
+  "sensors": {
+    "rgb_resolution": 224,
+    "depth_resolution": 256,
+    "hfov_deg": 90,
+    "height_m": 1.25,
+    "radius_m": 0.1,
+    "panoramic": false,
+    "allow_sliding": true,
+    "agent_height_m": 1.5,
+    "depth_min_m": 0,
+    "depth_max_m": 10,
+    "load_official_navmesh": true
+  },
+  "mapping": {
+    "cell_m": 0.1,
+    "floor_bin_m": 0.48,
+    "max_depth_m": 10,
+    "node_spacing_m": 0.85,
+    "max_background_fraction": 0.6,
+    "min_depth_fraction": 0.15,
+    "sam31_mode": "hybrid",
+    "detector_weights": "models/sam3.1_multiplex.pt",
+    "detector_python": ".sam31/bin/python",
+    "detector_expand_observed_cues": false,
+    "detector_vocabulary_tier": "full",
+    "capture_rgb_resolution": 648,
+    "detector_rgb_resolution": 648,
+    "original_photos": {
+      "enabled": true,
+      "root": "data/mp3d_photographs",
+      "require_dataset": true,
+      "max_position_m": 1.5,
+      "max_angle_deg": 60,
+      "min_overlap": 0.10,
+      "min_agreement": 0.7,
+      "replace_agreement": 0.7,
+      "replace_position_m": 0.45,
+      "replace_angle_deg": 20,
+      "max_gpt_photos": 4,
+      "max_upward_pitch_deg": 20,
+      "depth_cache_images": 256,
+      "feature_cache_images": 1024
+    },
+    "detector_imgsz": 1008,
+    "sam31_workers": 2,
+    "global_photo_selection": {
+      "enabled": true,
+      "min_surface_retained": 0.995,
+      "min_independent_retained": 0.98,
+      "min_local_retained": 0.95,
+      "min_visual_explained": 0.85
+    },
+    "coverage_acquisition": {
+      "enabled": true,
+      "strategy": "h3_weighted_cover",
+      "voxel_m": 0.15,
+      "grid": 64,
+      "insert_ratio": 0.85,
+      "window_poses": 10,
+      "window_surface_coverage": 0.98,
+      "independent_views": 2,
+      "view_angle_deg": 15,
+      "min_valid_depth_fraction": 0.15,
+      "rgb_only_pose_m": 0.75,
+      "rgb_only_angle_deg": 25,
+      "rgb_only_change": 0.2,
+      "original_gain_bonus": 1.1
+    },
+    "semantic_keyframes": {
+      "probe_every": 12,
+      "max_probes": 64,
+      "near_only": false
+    },
+    "object_evidence": {
+      "min_confidence": 0.45,
+      "min_independent_views": 2,
+      "min_label_share": 0.7,
+      "min_label_margin": 0.2,
+      "min_depth_fraction": 0.25,
+      "min_depth_pixels": 5,
+      "sam31_max_range_m": null,
+      "min_mask_area_fraction": 0.003,
+      "depth_quality": "local_surface_quality_v1",
+      "view_angle_deg": 15,
+      "class_thresholds": {
+        "mirror": 0.65,
+        "curtain": 0.65,
+        "thermostat": 0.65,
+        "bench": 0.6,
+        "bathtub": 0.6,
+        "aquarium": 0.6,
+        "cat tree": 0.6,
+        "desk": 0.6
+      }
+    },
+    "safety_margin_m": 0,
+    "geometry_mode": "sensor_connected",
+    "capture_panoramic": true,
+    "capture_each_action": false,
+    "frontier": {
+      "frontier_min_width_m": 0.2,
+      "frontier_approach_m": 0.5
+    },
+    "route_survey": {
+      "enabled": true,
+      "interval_m": 0.75,
+      "candidate_range_m": 3,
+      "min_unknown_rays": 2,
+      "max_targets_per_station": 2,
+      "viewpoint_reuse_m": 0.35,
+      "max_turn_fraction": 0.35,
+      "reserve_navigation_actions": 64
+    },
+    "post_task_exploration": {
+      "enabled": true,
+      "final_global_max_actions": 500
+    },
+    "range_sensor": {
+      "enabled": true,
+      "lidar_height_m": 0.5,
+      "ground_camera_height_m": 0.6,
+      "ground_surround": true
+    },
+    "waypoint_navigation": {
+      "max_waypoints": 18
+    },
+    "loop_guard": {
+      "repeat_count": 3,
+      "window_decisions": 12,
+      "stationary_decisions": 5,
+      "min_new_evidence_cells": 6,
+      "position_tolerance_m": 0.2,
+      "height_tolerance_m": 0.12
+    },
+    "gpt_exploration": {
+      "enabled": true,
+      "max_global_requests": 120
+    },
+    "automatic_frontier": {
+      "enabled": true,
+      "max_gpt_requests": 8
+    }
+  },
+  "planning": {
+    "candidates": 10,
+    "beam_width": 32,
+    "lookahead": 3,
+    "max_candidate_m": 4,
+    "local_step_m": 1,
+    "max_event_evidence": 8
+  },
+  "execution": {
+    "max_actions": 500,
+    "max_decisions": 500,
+    "max_travel_m": 125,
+    "macro_actions": 24,
+    "waypoint_tolerance_m": 0.14,
+    "steer_tolerance_deg": 11,
+    "scan_deg": 60,
+    "max_scans_without_motion": 5
+  },
+  "teacher": {
+    "model": null,
+    "max_calls_total": 550,
+    "max_output_tokens": 1400,
+    "timeout_s": 45,
+    "retries": 1,
+    "min_confidence": 0.6
+  },
+  "student": {
+    "model_python": ".model/bin/python",
+    "weights": "models/Qwen3.5-0.8B"
+  },
+  "decision": {
+    "target_count": 6,
+    "events_per_route": 3,
+    "details_char_budget": 2400,
+    "global_targets": 3,
+    "local_target_m": 1.65,
+    "max_decisions": 500
+  },
+  "evidence": {
+    "start_snap_m": 0.94,
+    "max_moves": 8,
+    "history_full": 12,
+    "history_compact": 4,
+    "max_route_m": 18,
+    "arrival_m": 0.26,
+    "nearby_approach_m": 0.85,
+    "low_step_m": 0.75,
+    "allow_local_candidates": false
+  },
+  "protocol": "r2r_ce_official_v1-3",
+  "region_boundary_review": {
+    "max_calls": 3,
+    "batch_size": 6,
+    "views_per_boundary": 4
+  },
+  "large_instance_review": {
+    "max_calls": 6,
+    "groups_per_call": 2,
+    "max_group_members": 24,
+    "max_views_per_group": 24,
+    "extra_views_per_group": 4,
+    "image_resolution": 768
+  },
+  "instance_labeling": {
+    "model": "Qwen3.8-27B",
+    "model_python": ".model/bin/python",
+    "model_root": "models",
+    "strategy": "landmark",
+    "landmark_reviewer": "gpt",
+    "discovery_max_new_tokens": 128,
+    "landmark_audit_max_new_tokens": 4096,
+    "landmark_local_response": "validate",
+    "landmark_local_batch_size": 4,
+    "landmark_gpt_review": true,
+    "landmark_gpt_model": "gpt-6.2-astra",
+    "landmark_gpt_max_new_tokens": 12288,
+    "landmark_gpt_timeout_s": 300,
+    "review_model": null,
+    "batch_size": 12,
+    "views_per_instance": 5,
+    "primary_views": 3,
+    "review_views": 2,
+    "arbitration_views": 5,
+    "context_resolution": 648,
+    "crop_resolution": 768,
+    "max_new_tokens": 1024,
+    "arbitration_thinking": true,
+    "arbitration_max_new_tokens": 4096,
+    "require_gpt_core_review": true,
+    "checkpoint_every": 16,
+    "timeout_s": 900
+  },
+  "targeted_object_review": {
+    "max_calls": 12,
+    "navigation_focused": true,
+    "mandatory_spatial_review": true,
+    "instance_calls": 4,
+    "label_calls": 3,
+    "boundary_calls": 2,
+    "ownership_calls": 2,
+    "portal_calls": 1,
+    "batch_size": 12,
+    "views_per_entity": 2,
+    "min_candidate_confidence": 0.5,
+    "crop_resolution": 512,
+    "context_resolution": 320
+  },
+  "review": {
+    "max_calls_total": 4,
+    "max_output_tokens": 12000,
+    "timeout_s": 180,
+    "retries": 0,
+    "model": null,
+    "max_visual_review_views": 72,
+    "representative_views_per_region": 3
+  },
+  "embedding": {
+    "weights": "models/all-MiniLM-L6-v2",
+    "max_phrase_words": 5,
+    "min_similarity": 0.72
+  },
+  "live_semantics": {
+    "enabled": true,
+    "min_translation_m": 0.75,
+    "max_object_range_m": 2.5,
+    "min_label_similarity": 0.82,
+    "instance_merge_m": 0.15
+  }
+}
