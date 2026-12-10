@@ -20,6 +20,7 @@ from ..io import digest, file_digest, read_json, write_json
 from ..sam31_detector import UNLABELED, segmentation_mode
 from ..worker import ModelWorker
 from ..performance import timed, record_details
+from ..pipeline.teacher import DEFAULT_GPT_MODEL
 from ..v2.object_vocabulary import object_category, normalize_label
 from .targeted_object_review import panel
 
@@ -76,7 +77,7 @@ def settings(config):
            "require_gpt_core_review": True, "checkpoint_every": 16,
            "discovery_max_new_tokens": 128, "landmark_audit_max_new_tokens": 4096,
            "landmark_local_response": "validate", "landmark_local_batch_size": None,
-           "landmark_gpt_review": True, "landmark_gpt_model": "gpt-6.2-astra",
+           "landmark_gpt_review": True, "landmark_gpt_model": DEFAULT_GPT_MODEL,
            "landmark_gpt_max_new_tokens": None, "landmark_gpt_timeout_s": 180,
            **config.get("instance_labeling", {})}
     if cfg["model"] not in MODELS:

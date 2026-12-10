@@ -73,6 +73,17 @@ class TestPerformanceLogging(unittest.TestCase):
             self.assertEqual(gpt["total_tokens"],34)
             self.assertIsNone(gpt["cached_input_tokens"])
 
+    def test_teacher_model_defaults_and_overrides(self):
+        cfg = {"max_calls_total": 1}
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"MAP_LLM_API_KEY": "fixture"}, clear=True):
+            self.assertEqual(MappingTeacher("gpt", cfg, root).model, "gpt-6.1-terra")
+            configured = {**cfg, "default_model": "config-default"}
+            self.assertEqual(MappingTeacher("gpt", configured, root).model, "config-default")
+            with patch.dict(os.environ, {"MAP_LLM_MODEL": "custom-endpoint-model"}):
+                self.assertEqual(MappingTeacher("gpt", configured, root).model, "custom-endpoint-model")
+                explicit = {**configured, "model": "per-stage-model"}
+                self.assertEqual(MappingTeacher("gpt", explicit, root).model, "per-stage-model")
+
     def test_actual_api_cache_hit_not_charged_again(self):
         import io
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {

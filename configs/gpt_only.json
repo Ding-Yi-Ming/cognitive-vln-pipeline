@@ -174,7 +174,8 @@
     "max_scans_without_motion": 5
   },
   "teacher": {
-    "model": "gpt-6.1-terra",
+    "model": null,
+    "default_model": "gpt-6.1-terra",
     "max_calls_total": 550,
     "max_output_tokens": 1400,
     "timeout_s": 45,
@@ -270,7 +271,8 @@
     "max_output_tokens": 12000,
     "timeout_s": 180,
     "retries": 0,
-    "model": "gpt-6.1-terra",
+    "model": null,
+    "default_model": "gpt-6.1-terra",
     "max_visual_review_views": 72,
     "representative_views_per_region": 3
   },

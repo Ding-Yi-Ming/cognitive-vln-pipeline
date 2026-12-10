@@ -5,6 +5,9 @@ import os
 from pathlib import Path
 from ..io import append_jsonl
 
+DEFAULT_GPT_MODEL = "gpt-6.1-terra"
+
+
 class TeacherError(RuntimeError):
     pass
 
@@ -13,6 +16,8 @@ class Teacher:
         self.mode, self.cfg, self.root = mode, cfg, Path(root)
         self.cache = Path(replay) if replay else self.root / "teacher_cache"
         self.model = cfg.get("model") or os.getenv("MAP_LLM_MODEL") or os.getenv("OPENAI_MODEL")
+        if mode == "gpt" and not self.model:
+            self.model = cfg.get("default_model") or DEFAULT_GPT_MODEL
         self.inbox = os.getenv("MAP_LLM_INTERACTIVE_DIR") if mode == "gpt" else None
         if self.inbox:
             self.model = "codex-interactive"

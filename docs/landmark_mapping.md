@@ -215,7 +215,7 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    agreement, with at least three independent supporting camera positions
    spanning 0.3m in the reviewed evidence. These are conservative review-routing
    criteria, not distance cutoffs or calibrated confidence estimates.
-   The configured model ID is `gpt-6.2-astra` (override
+   The default model ID is `gpt-6.1-terra` (override
    `instance_labeling.landmark_gpt_model` for a deployed API checkpoint).
    GPT receives actual images and additional high-resolution risky
    observations, not Qwen labels, checks, reasons or routing flags; it can correct semantic labels

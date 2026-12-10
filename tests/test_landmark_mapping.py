@@ -688,26 +688,20 @@ class LandmarkMappingTests(unittest.TestCase):
         hybrid, pure = settings(hybrid_raw), settings(pure_raw)
         self.assertEqual(hybrid["landmark_reviewer"], "qwen_then_gpt")
         self.assertEqual(pure["landmark_reviewer"], "gpt")
-        self.assertEqual(pure["landmark_gpt_model"], "gpt-6.1-terra")
-        for stage in ("teacher", "review"):
-            self.assertEqual(pure_raw[stage]["model"], pure["landmark_gpt_model"])
-        self.assertEqual(pure_raw["codex_reviewer"], {"reasoning_effort": "medium"})
-        for cfg in (hybrid, pure):
+        for profile, cfg in ((hybrid_raw, hybrid), (pure_raw, pure)):
+            self.assertEqual(cfg["landmark_gpt_model"], "gpt-6.1-terra")
+            for stage in ("teacher", "review"):
+                self.assertEqual(profile[stage]["default_model"], cfg["landmark_gpt_model"])
+            self.assertEqual(profile["codex_reviewer"], {"reasoning_effort": "medium"})
             self.assertEqual(cfg["batch_size"], 12)
             self.assertEqual(cfg["landmark_local_batch_size"], 4)
             self.assertEqual(cfg["landmark_audit_max_new_tokens"], 4096)
             self.assertEqual(cfg["landmark_gpt_max_new_tokens"], 12288)
             self.assertEqual(cfg["landmark_gpt_timeout_s"], 300)
             self.assertEqual(cfg["arbitration_views"], 5)
-        del pure_raw["codex_reviewer"]
-        for section, key in (
-            ("teacher", "model"),
-            ("review", "model"),
-            ("instance_labeling", "landmark_reviewer"),
-            ("instance_labeling", "landmark_gpt_model"),
-        ):
-            pure_raw[section][key] = hybrid_raw[section][key]
+        pure_raw["instance_labeling"]["landmark_reviewer"] = "qwen_then_gpt"
         self.assertEqual(pure_raw, hybrid_raw)
+        self.assertEqual(settings({})["landmark_gpt_model"], "gpt-6.1-terra")
         self.assertIsNone(settings({})["landmark_gpt_max_new_tokens"])
         self.assertEqual(settings({})["landmark_gpt_timeout_s"], 180)
         for key in ("landmark_gpt_max_new_tokens", "landmark_gpt_timeout_s"):

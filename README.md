@@ -38,7 +38,7 @@ python3 scripts/prepare_official_mp3d.py --official-archive /path/to/mp3d_habita
 
 ## 唯一运行入口
 
-API 模式在 shell 中配置 `MAP_LLM_MODEL`、`MAP_LLM_API_KEY`（可选 `MAP_LLM_BASE_URL`）。由当前 Codex 直接建图时，将 `MAP_LLM_INTERACTIVE_DIR` 设为当前运行的请求目录，Codex 读取其中的请求和图像，并写入对应子目录的 `response.json`。以下使用同一套官方配置，无需再指定版本或 teacher/review 模式。
+主配置 `configs/main.json` 默认使用 GPT-6.1 Terra 执行建图决策和各阶段的 GPT 复核。API 模式需要设置 `MAP_LLM_API_KEY`，可用 `MAP_LLM_BASE_URL` 指定服务端。`MAP_LLM_MODEL` 可覆盖建图和全图复核的默认模型，地标 GPT 复核的模型由 `instance_labeling.landmark_gpt_model` 指定。通过 Codex 建图时，将 `MAP_LLM_INTERACTIVE_DIR` 设为当前运行的请求目录，审核会话读取其中的请求和图像，并写入对应子目录的 `response.json`。
 
 ```bash
 SIM=.sim/bin/python
@@ -206,17 +206,19 @@ RGB-D 真实测量表面预融合。默认使用 `instance_labeling.landmark_rev
 不指定 `--label-model` 时默认 Qwen3.8-27B + GPT；指定 `--label-model Qwen3.5-9B` 可更换本地预审模型。
 保留旧文本提示基线 `--sam31-mode text`、纯自动分割 + VLM 对照 `--sam31-mode automatic`，不需要 SAM2。GPU 运行尚需实际验证。
 
-### GPT-only 配置
+### Codex 审核配置
 
-从头运行时为 `map` 指定 `--config configs/gpt_only.json`。该配置使用 GPT-6.1 Terra 处理建图决策、全部实例审核及全图复核，并跳过 Qwen 实例预审。使用 `MAP_LLM_INTERACTIVE_DIR` 时，在独立终端从同一配置启动 Codex 审核会话，默认推理级别为 `medium`。
+主配置和 GPT-only 配置均使用 GPT-6.1 Terra，独立 Codex 审核会话的推理级别为 `medium`。如需跳过 Qwen 实例预审，为 `map` 指定 `--config configs/gpt_only.json`，并在打开审核会话时选用同一个配置文件。
 
 ```bash
+review_config=configs/main.json
 read -r review_model review_effort < <(python3 -c '
 import json
-with open("configs/gpt_only.json") as file:
+import sys
+with open(sys.argv[1]) as file:
     config = json.load(file)
-print(config["review"]["model"], config["codex_reviewer"]["reasoning_effort"])
-')
+print(config["review"]["default_model"], config["codex_reviewer"]["reasoning_effort"])
+' "$review_config")
 codex --model "$review_model" -c "model_reasoning_effort=\"$review_effort\""
 ```
 

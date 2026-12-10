@@ -175,11 +175,15 @@
   },
   "teacher": {
     "model": null,
+    "default_model": "gpt-6.1-terra",
     "max_calls_total": 550,
     "max_output_tokens": 1400,
     "timeout_s": 45,
     "retries": 1,
     "min_confidence": 0.6
+  },
+  "codex_reviewer": {
+    "reasoning_effort": "medium"
   },
   "student": {
     "model_python": ".model/bin/python",
@@ -229,7 +233,7 @@
     "landmark_local_response": "validate",
     "landmark_local_batch_size": 4,
     "landmark_gpt_review": true,
-    "landmark_gpt_model": "gpt-6.2-astra",
+    "landmark_gpt_model": "gpt-6.1-terra",
     "landmark_gpt_max_new_tokens": 12288,
     "landmark_gpt_timeout_s": 300,
     "review_model": null,
@@ -268,6 +272,7 @@
     "timeout_s": 180,
     "retries": 0,
     "model": null,
+    "default_model": "gpt-6.1-terra",
     "max_visual_review_views": 72,
     "representative_views_per_region": 3
   },
