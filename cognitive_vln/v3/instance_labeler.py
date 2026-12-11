@@ -150,9 +150,10 @@ def annotation_settings_sha256(config):
             from .cross_source_identity import PAIR_PROMPT
             payload["render_primary_instances"] = True
             if cfg["native_incremental_supplement"]:
-                from .native_incremental import PROTOCOL as NATIVE_PROTOCOL, COVERAGE_DISTANCE_M
+                from .native_incremental import PROTOCOL as NATIVE_PROTOCOL, COVERAGE_DISTANCE_M, POSITION_DISTANCE_M
                 payload["native_incremental_supplement"]={"protocol":NATIVE_PROTOCOL,
-                    "distance_m":COVERAGE_DISTANCE_M,"containment":IDENTITY_CONTAINMENT}
+                    "distance_m":COVERAGE_DISTANCE_M,"position_distance_m":POSITION_DISTANCE_M,
+                    "containment":IDENTITY_CONTAINMENT}
             if cfg["identity_group_review"]:
                 from .group_identity_review import PROTOCOL as GROUP_PROTOCOL, PROMPT as GROUP_PROMPT, MAX_MEMBERS
                 payload["source_identity_protocol"] = digest({"protocol":GROUP_PROTOCOL,

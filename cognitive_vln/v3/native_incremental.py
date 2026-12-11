@@ -1,9 +1,9 @@
 """Review rendered geometry first; native RGB-D only fills uncovered landmarks.
 
-This is deliberately a coverage-based *filter*, not identity proof. Raw
+This is deliberately a navigation-landmark proximity/coverage *filter*, not identity proof. Raw
 native masks are never destroyed or unioned into rendered geometry.
 """
-from collections import Counter
+from collections import Counter, defaultdict
 from copy import deepcopy
 from pathlib import Path
 from time import perf_counter
@@ -18,30 +18,56 @@ from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface
 from .identity_containment import IDENTITY_CONTAINMENT, contained
 from .near_identity_premerge import native_glass_protected
 from .pre_review_geometry import cells, safe, _link_evidence
+from ..v2.object_vocabulary import normalize_label
 
-PROTOCOL = "confirmed_render_union_native_supplement_v1"
+PROTOCOL = "confirmed_render_position_union_native_supplement_v2"
+LEGACY_PROTOCOL = "confirmed_render_union_native_supplement_v1"
+POSITION_DISTANCE_M = .75
 COVERAGE_DISTANCE_M = .10
 WORK_KEYS = ("calls","cache_hits","gpt_calls","gpt_cache_hits","input_tokens","output_tokens","seconds")
 
 def _raw_ids(eid,row):
     return {eid}|set(row.get("merged_entity_ids",[]) or [])
 
-def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=()):
-    """Filter ordinary native candidates covered by confirmed rendered surfaces.
+def _position(row):
+    """Use a finite measured world XYZ; no surface-connectivity requirement."""
+    if row.get("experimental_geometry_pending") or not row.get("attributes"):
+        return None
+    if any(o["values"].get("possible_reflection") or
+           o["values"].get("possible_reflection_hint") for o in row["attributes"]):
+        return None
+    try:
+        p=np.asarray(row.get("position"),dtype=float)
+    except (TypeError,ValueError):
+        return None
+    return p if p.shape==(3,) and np.isfinite(p).all() else None
 
-    No category-equality or single-carrier requirement. Use the union of
-    matched *native* cells (never sum overlapping reference counts).
-    Explicit distinct vetoes, glass/point candidates, incomplete geometry
-    and observations with no supported cells stay in the native review queue.
-    Rendered input must be the already verified, exported geometry.
+
+def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=()):
+    """Filter native duplicates by same-name XYZ proximity, then surface coverage.
+
+    Position matching requires only a reliable finite center and the same
+    normalized category; no overlap requirement. Surface fallback retains
+    the existing category-independent union coverage rule. Neither route
+    modifies the confirmed rendered geometry or sends duplicate images to GPT.
     """
     veto={frozenset(p) for p in blocked if len(p)==2}
+    def distinct(a,b):
+        return any(frozenset((x,y)) in veto for x in a for y in b)
     refs={}
+    position_refs=defaultdict(list)
     for eid,row in sorted(rendered_rows.items()):
         v=row.get("vlm_annotation",{})
-        if (observation_domain(row)!="simulator" or not safe(row)
+        if (observation_domain(row)!="simulator"
                 or v.get("status")!="confirmed" or v.get("requires_external_review")
                 or v.get("issues") or v.get("suspect_refs") or not row.get("category")):
+            continue
+        label=normalize_label(row["category"])
+        p=_position(row)
+        raw=_raw_ids(eid,row)
+        if label and p is not None:
+            position_refs[label].append((eid,p,raw))
+        if not safe(row):
             continue
         ps=cells(row)
         if len(ps)<12:
@@ -56,6 +82,29 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=()):
         if native_glass_protected(row,label):
             protected.append(eid)
             decisions[eid]={"reason":"protected_glass_or_point"};continue
+        # Use the existing detector proposal (no new semantic model call).
+        # A matching confirmed simulator landmark is enough for ordinary
+        # navigation landmarks, even when their measured surfaces are disjoint.
+        raw=_raw_ids(eid,row)
+        p=_position(row)
+        matches=[]
+        if p is not None and label:
+            for ref,q,ref_raw in position_refs.get(normalize_label(label),[]):
+                distance=float(np.linalg.norm(p-q))
+                if distance<=POSITION_DISTANCE_M+1e-8:
+                    matches.append((distance,ref,distinct(raw,ref_raw)))
+        if any(blocked_pair for _,_,blocked_pair in matches):
+            decisions[eid]={"reason":"explicit_distinct_evidence",
+                            "position_distinct_ids":sorted(ref for _,ref,b in matches if b)}
+            continue
+        if matches:
+            distance,ref,_=min(matches)
+            d={"reason":"covered_by_same_category_position",
+               "position_distance_m":distance,"matched_category":normalize_label(label),
+               "covering_rendered_ids":[ref],"position_matching_ids":sorted(r for _,r,_ in matches)}
+            filtered[eid]=d
+            decisions[eid]=d
+            continue
         if not safe(row):
             decisions[eid]={"reason":"unreliable_geometry"};continue
         ps=cells(row)
@@ -66,7 +115,6 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=()):
         lo,hi=xyz.min(0),xyz.max(0)
         covered=np.zeros(len(ordered),dtype=bool)
         contributors={}
-        raw=_raw_ids(eid,row)
         # A known distinct rendered identity is not a valid covering surface.
         # If any nearby candidate is explicitly distinct, retain the native
         # candidate rather than allowing another neighbor to erase it.
@@ -78,7 +126,7 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=()):
             n=int(np.count_nonzero(matched))
             if not n:
                 continue
-            if any(frozenset((a,b)) in veto for a in raw for b in ref_raw):
+            if distinct(raw,ref_raw):
                 distinct_near=True
                 continue
             covered|=matched
@@ -101,8 +149,13 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=()):
             filtered[eid]=d
         decisions[eid]=d
     return {"protocol":PROTOCOL,"distance_threshold_m":COVERAGE_DISTANCE_M,
+            "position_distance_threshold_m":POSITION_DISTANCE_M,
             "identity_containment":IDENTITY_CONTAINMENT,
-            "rendered_reference_count":len(refs),"native_before":len(native_rows),
+            "rendered_reference_count":len(refs),
+            "rendered_position_reference_count":sum(map(len,position_refs.values())),
+            "position_filtered_count":sum(d["reason"]=="covered_by_same_category_position" for d in filtered.values()),
+            "surface_filtered_count":sum(d["reason"]=="covered_by_confirmed_rendered_union" for d in filtered.values()),
+            "native_before":len(native_rows),
             "native_after":len(native_rows)-len(filtered),"filtered":filtered,
             "protected_native_glass_ids":protected,"decisions":decisions,
             "reason_counts":dict(Counter(d["reason"] for d in decisions.values()))}
@@ -167,7 +220,8 @@ def annotate_incremental(path, output, config, *, worker_factory, identity=None)
     keep=sorted(set(native_ids)-set(coverage["filtered"]))
     write_json(output/"native_incremental_coverage_audit.json",coverage)
     print(f"Native incremental coverage: {len(native_ids)} -> {len(keep)} "
-          f"({len(coverage['filtered'])} covered; "
+          f"({coverage['position_filtered_count']} same-name within {POSITION_DISTANCE_M:g}m; "
+          f"{coverage['surface_filtered_count']} additional surface-covered; "
           f"{len(coverage['protected_native_glass_ids'])} protected)",flush=True)
     native_audit=run_stage(keep,"native_supplement_review")
     stages=[{"name":"rendered","source_ids":sim_ids,"audit":sim_audit},
@@ -183,7 +237,9 @@ def annotate_incremental(path, output, config, *, worker_factory, identity=None)
     for eid,d in coverage["filtered"].items():
         objects[eid]={"status":"rejected","category":None,"review_stage":"native_coverage",
                       "issues":[],"suspect_refs":[],"requires_external_review":False,
-                      "coverage_filtered":True,"covering_rendered_ids":d["covering_rendered_ids"]}
+                      "coverage_filtered":True,"covering_rendered_ids":d["covering_rendered_ids"],
+                      "coverage_filter_reason":d["reason"],
+                      **({"position_distance_m":d["position_distance_m"]} if "position_distance_m" in d else {})}
     # Keep the normal audit surface for callers. Stage-specific reports retain
     # their exact repair/identity lineage for independent replay.
     audit={**(sim_audit if sim_ids else native_audit)}
@@ -205,6 +261,8 @@ def annotate_incremental(path, output, config, *, worker_factory, identity=None)
                  review_frozen_instances=str(path),seconds=perf_counter()-started,
                  native_incremental={"protocol":PROTOCOL,"stages":stages,"coverage":coverage},
                  native_coverage_filtered_count=len(coverage["filtered"]),
+                 native_position_filtered_count=coverage["position_filtered_count"],
+                 native_surface_filtered_count=coverage["surface_filtered_count"],
                  native_review_candidate_count=len(keep),
                  gpt_status=("partial" if any(a.get("gpt_status") in ("partial","unavailable")
                          for a in (sim_audit,native_audit)) else
@@ -217,7 +275,7 @@ def apply_incremental(frozen, audit):
     """Replay both independently audited stages against original raw rows."""
     from .instance_labeler import apply_labels
     report=audit["native_incremental"]
-    if report.get("protocol")!=PROTOCOL:
+    if report.get("protocol") not in (PROTOCOL,LEGACY_PROTOCOL):
         raise ValueError("unsupported native incremental review protocol")
     seen=set();result={}
     for stage in report["stages"]:
