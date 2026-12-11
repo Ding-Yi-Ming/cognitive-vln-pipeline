@@ -1,5 +1,6 @@
 """Serve a VLN interaction inbox using the model selected for each request."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
 from pathlib import Path
@@ -50,18 +51,33 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inbox", required=True, type=Path)
     parser.add_argument("--until", type=Path, help="Stop when this mapping exit marker exists")
+    parser.add_argument("--workers", type=int, default=4, help="Maximum simultaneous Codex reviews")
     args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("--workers must be positive")
     args.inbox.mkdir(parents=True, exist_ok=True)
     with (args.inbox / ".reviewer.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             parser.error(f"A reviewer already serves {args.inbox}")
-        while args.until is None or not args.until.exists():
-            for request in sorted(args.inbox.glob("*/request.json"), key=lambda path: path.stat().st_mtime_ns):
-                if not request.with_name("response.json").exists():
-                    answer(request)
-            sleep(0.5)
+        with ThreadPoolExecutor(max_workers=args.workers, thread_name_prefix="codex-review") as pool:
+            pending = {}
+            while args.until is None or not args.until.exists():
+                for request, future in tuple(pending.items()):
+                    if future.done():
+                        future.result()
+                        del pending[request]
+                if len(pending) < args.workers:
+                    requests = sorted(args.inbox.glob("*/request.json"), key=lambda path: path.stat().st_mtime_ns)
+                    for request in requests:
+                        if request not in pending and not request.with_name("response.json").exists():
+                            pending[request] = pool.submit(answer, request)
+                            if len(pending) == args.workers:
+                                break
+                sleep(0.5)
+            for future in pending.values():
+                future.result()
 
 
 if __name__ == "__main__":

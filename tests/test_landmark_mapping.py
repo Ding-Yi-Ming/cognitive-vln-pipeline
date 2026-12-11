@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 
@@ -760,6 +761,37 @@ class LandmarkMappingTests(unittest.TestCase):
                                    "evidence_refs":{"a":["v1"],"b":["v2"]}}]}}
         with self.assertRaisesRegex(ValueError,"distinct co-visible"):
             validate_partition(response,context)
+
+    def test_gpt_review_batches_overlap_and_retry_only_the_invalid_instance(self):
+        first_attempts = Barrier(2)
+
+        class ConcurrentReview(External):
+            def json_request(self, prompt, context, images):
+                result = super().json_request(prompt, context, images)
+                eid, item = next(iter(result["objects"].items()))
+                item.update(issues=[], remove_refs={})
+                if context["attempt"] == 0:
+                    first_attempts.wait(timeout=5)
+                    if eid == "a":
+                        item["alternative_categories"] = ["structural wall fragment"]
+                else:
+                    assert eid == "a"
+                    assert context["validation_feedback"] == {"a": "invalid alternative categories"}
+                return result
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            image = root / "rgb.jpg"
+            Image.new("RGB", (100, 100), "white").save(image)
+            manifest = freeze_instances({eid: row(eid) for eid in ("a", "b")}, lambda ref: image,
+                                        root, {}, identity={"scene": "test"}, metadata={})
+            config = {"instance_labeling": {"strategy": "landmark", "landmark_reviewer": "gpt", "batch_size": 1},
+                      "review": {"landmark_workers": 2}}
+            audit = annotate_landmarks(manifest, root / "review", config, teacher_factory=ConcurrentReview)
+            self.assertEqual(audit["gpt_review_workers"], 2)
+            self.assertEqual(audit["gpt_calls"], 3)
+            self.assertEqual(audit["gpt_unreviewed_ids"], [])
+            self.assertEqual(list(audit["gpt_verdicts"]), ["a", "b"])
 
 
 if __name__=="__main__":

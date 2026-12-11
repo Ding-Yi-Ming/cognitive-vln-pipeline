@@ -4,6 +4,8 @@ The only metric authority is the acquired RGB-D geometry. Local and external
 VLMs can propose labels and flag identity/extent problems, never fabricate XYZ.
 """
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from math import ceil
 from pathlib import Path
 from time import perf_counter
@@ -1140,6 +1142,9 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     audit["gpt_required_count"]=len(queue)
     audit["gpt_status"]="disabled" if not cfg["landmark_gpt_review"] else "not_needed"
     if queue and cfg["landmark_gpt_review"]:
+        workers=config.get("review",{}).get("landmark_workers",1)
+        if type(workers) is not int or workers < 1:
+            raise ValueError("review.landmark_workers must be a positive integer")
         dest=output/"gpt_landmark_review";dest.mkdir(exist_ok=True)
         factory=teacher_factory or MappingTeacher
         # No fixed global quota can silently drop required reviews. Allow one
@@ -1157,17 +1162,17 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                 audit["model"]=audit["gpt_model_actual"]
                 audit["model_meta"]={"model":audit["model"]}
             audit["gpt_status"]="completed"
-            for i in range(0,len(queue),cfg["batch_size"]):
-                batch=queue[i:i+cfg["batch_size"]]
+            def review_batch(batch):
+                verdicts, batch_repairs, validation_errors, errors = {}, {}, {}, []
                 for attempt in range(2):
-                    remaining=[eid for eid in batch if eid not in external]
+                    remaining=[eid for eid in batch if eid not in verdicts]
                     if not remaining: break
                     try:
                         refs,images,context=_batch_evidence(frozen,path,remaining,cfg["arbitration_views"],
                             suspects={eid:list(dict.fromkeys([*local.get(eid,{}).get("suspect_refs",[]),*risk_refs[eid]])) for eid in remaining},
                             repair_dir=dest/"suspect-evidence",cfg=cfg)
                     except (OSError,ValueError,KeyError) as error:
-                        audit.setdefault("gpt_errors",[]).append(str(error))
+                        errors.append(str(error))
                         continue
                     try:
                         for eid in remaining:
@@ -1202,8 +1207,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                         payload={"phase":"landmark_final_review","entities":context,"attempt":attempt}
                         prompt=GPT_REPAIR_PROMPT
                         if attempt:
-                            errors_by_id=audit.get("gpt_validation_errors",{})
-                            payload["validation_feedback"]={eid:errors_by_id[eid] for eid in remaining if eid in errors_by_id}
+                            payload["validation_feedback"]={eid:validation_errors[eid] for eid in remaining if eid in validation_errors}
                             prompt += "\n\n" + REVIEW_VOCABULARY_PROMPT + (
                                 "\nUse the validation feedback to reconsider each remaining verdict against its images. "
                                 "Use an exact listed category only when the evidence supports it, otherwise return "
@@ -1215,7 +1219,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                         valid,bad=validate_batch(value,refs,allow_repair=True)
                         from .observation_repair import repair_plan, point_mixed_repair_plan
                         for eid in list(valid):
-                            if eid in external:
+                            if eid in verdicts:
                                 valid.pop(eid)
                                 continue
                             try:
@@ -1230,21 +1234,42 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                                     plan=point_mixed_repair_plan(rows[eid],frozen["evidence"][eid],valid[eid],refs[eid])
                                 else:
                                     plan=repair_plan(rows[eid],frozen["evidence"][eid],valid[eid],refs[eid])
-                                if plan: repairs[eid]=plan
-                                else: repairs.pop(eid,None)
+                                if plan: batch_repairs[eid]=plan
+                                else: batch_repairs.pop(eid,None)
                             except ValueError as error:
                                 bad[eid]=str(error);valid.pop(eid)
-                        external.update(valid)
+                        verdicts.update(valid)
                         for eid in valid:
-                            audit.get("gpt_validation_errors",{}).pop(eid,None)
+                            validation_errors.pop(eid,None)
                         if bad:
-                            audit.setdefault("gpt_validation_errors",{}).update(bad)
+                            validation_errors.update(bad)
                             teacher.reject_review(prompt,payload,images)
                         else:
                             teacher.accept_review(prompt,payload,images,value)
-                        if all(eid in external for eid in batch): break
+                        if all(eid in verdicts for eid in batch): break
                     except (TeacherError,OSError,ValueError,TypeError,KeyError) as error:
-                        audit.setdefault("gpt_errors",[]).append(str(error))
+                        errors.append(str(error))
+                return verdicts, batch_repairs, validation_errors, errors
+
+            def collect(result):
+                verdicts, batch_repairs, validation_errors, errors = result
+                external.update(verdicts)
+                repairs.update(batch_repairs)
+                if validation_errors:
+                    audit.setdefault("gpt_validation_errors",{}).update(validation_errors)
+                if errors:
+                    audit.setdefault("gpt_errors",[]).extend(errors)
+
+            batches=[queue[i:i+cfg["batch_size"]] for i in range(0,len(queue),cfg["batch_size"])]
+            audit["gpt_review_workers"]=min(workers,len(batches))
+            if workers == 1 or len(batches) == 1:
+                for batch in batches:
+                    collect(review_batch(batch))
+            else:
+                with ThreadPoolExecutor(max_workers=workers,thread_name_prefix="landmark-review") as pool:
+                    futures=[pool.submit(copy_context().run,review_batch,batch) for batch in batches]
+                    for future in futures:
+                        collect(future.result())
             # Do not spend another semantic review on ordinary duplicates or
             # already confirmed instances. Only actual GPT mixed verdicts over
             # a core navigation category can trigger measured recovery.

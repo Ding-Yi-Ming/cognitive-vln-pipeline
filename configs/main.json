@@ -273,6 +273,7 @@
     "context_resolution": 320
   },
   "review": {
+    "landmark_workers": 4,
     "region_model": "gpt-6.2-sol",
     "region_reasoning_effort": "medium",
     "max_calls_total": 4,

@@ -84,6 +84,9 @@ checkpointed periodically rather than rewritten each call.
   annotation only, without GPT final-map review. Use `--strategy single_pass`
   for the original single-call sheet prompt baseline on the same input;
   use `--review-model Qwen3.5-9B` for an optional mixed-model experiment.
+- GPT landmark review runs independent batches concurrently. Both production
+  profiles set `review.landmark_workers` to 4. For a Codex inbox, set
+  `cognitive_vln.codex_reviewer --workers` to the same limit to match dispatch.
 
 Example from the repository root (replace paths with actual artifacts):
 

@@ -1,5 +1,6 @@
 """Shared prompts and a budgeted JSON GPT client for mapping and final review."""
 import base64
+import fcntl
 import json
 from pathlib import Path
 from time import perf_counter, sleep
@@ -617,8 +618,10 @@ class MappingTeacher(Teacher):
                   "response":str(response), "phase":context.get("phase","review")}
 
         def update(state, detail=None):
-            write_json(status_path, {**status, "state":state, "detail":detail,
-                                     "elapsed_s":round(perf_counter()-started,2)})
+            row = {**status, "state":state, "detail":detail, "elapsed_s":round(perf_counter()-started,2)}
+            if self.cfg.get("landmark_workers", 1) > 1:
+                write_json(directory / "status.json", row)
+            write_json(status_path, row)
 
         update("waiting_for_gpt")
         heartbeat = started + 60
@@ -668,7 +671,7 @@ class MappingTeacher(Teacher):
             try:
                 write_json(Path(self.cfg["shared_cache_dir"])/f"{key}.json", response)
             except OSError as error:
-                append_jsonl(self.ledger,{"event":"shared_cache_write_failed","request":key,"error":str(error)})
+                self._record_review_event({"event":"shared_cache_write_failed","request":key,"error":str(error)})
 
     def reject_review(self, system, context, images):
         # A bad response must not be replayed from the local cache after resume.
@@ -679,6 +682,17 @@ class MappingTeacher(Teacher):
                 (Path(self.cfg["shared_cache_dir"])/f"{key}.json").unlink(missing_ok=True)
             except OSError:
                 pass
+
+    def _record_review_event(self, row):
+        # Reservations read this same ledger, so all appends use its lock.
+        self.ledger.parent.mkdir(parents=True, exist_ok=True)
+        with self.ledger.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            append_jsonl(self.ledger, row)
+            if row["event"] == "cache_hit":
+                self.cache_hits += 1
+            if row["event"] in {"cache_hit", "response"}:
+                record_gpt(row)
 
     def json_request(self, system, context, images):
         started=perf_counter()
@@ -696,12 +710,10 @@ class MappingTeacher(Teacher):
                     result=read_json(path)
                 except (OSError,ValueError):
                     continue
-                self.cache_hits+=1
                 hit={"event":"cache_hit","scope":scope,"request":request_hash,"model":model,
                      "phase":phase,"seconds":perf_counter()-started,"images":len(images),
                      "timestamp_utc":utc_now(),"mode":"local_cache","usage":None}
-                append_jsonl(self.ledger,hit)
-                record_gpt(hit)
+                self._record_review_event(hit)
                 return result
         if self.mode=="replay":
             raise TeacherError("mapping replay miss")
@@ -758,6 +770,5 @@ class MappingTeacher(Teacher):
                 print(f"GPT request interrupted ({summary['transport_error']}); retrying",flush=True)
             finally:
                 summary["seconds"]=perf_counter()-start
-                append_jsonl(self.ledger,summary)
-                record_gpt(summary)
+                self._record_review_event(summary)
             sleep(min(2**attempt,8))
