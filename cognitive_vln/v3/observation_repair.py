@@ -8,6 +8,8 @@ from ..io import digest
 from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface, voxel_centers
 from ..pipeline.point_landmarks import point_only, representative_point
 
+REPAIR_PROTOCOL = "retained_measured_surface_without_reclustering_v1"
+
 
 def observation_key(obs):
     return digest([obs["frame"], obs["values"].get("polygon")])
@@ -58,23 +60,21 @@ def repair_plan(row, evidence, verdict, presented):
         raise ValueError("repair must retain cited evidence")
     # Only the remaining measured RGB-D surface can determine the new position.
     repaired=trim_observations(row, list(indices.values()))
-    # If the removed mask was the sole bridge between different instances,
-    # the remaining masks must not be falsely certified as one object.
-    if len(retained)>1 and not point_only(row):
-        from ..pipeline.mask_graph_fusion import consolidate_mask_graph
-        from ..pipeline.object_fusion import evidence_policy
-        raw={}
-        for n,o in enumerate(retained):
-            ref=o["frame"];v=o["values"]
-            raw[str(n)]={**row,"attributes":[deepcopy(o)],"views":[ref],
-                         "evidence_refs":[ref],"anchors":[],"position":v["center_xyz"],
-                         "confidence":v.get("confidence",0.)}
-        consolidate_mask_graph(raw,evidence_policy({}))
-        if len(raw)!=1 or sum(len(r["attributes"]) for r in raw.values())!=len(retained):
-            raise ValueError("retained observations need identity split/review after removal")
+    # The reviewer has confirmed the surviving physical identity. A broken
+    # rendered surface or missing connecting view is not evidence of a
+    # distinct object. Do not re-run MaskClustering or require connectivity.
+    # Explicit mixed-object verdicts still use the separate recovery path.
+    if not point_only(row) and (verdict.get("object_type")=="mixed"
+            or "mixed_instances" in verdict.get("issues",[])):
+        raise ValueError("explicit mixed identity requires separate recovery")
+    if repaired["position"] is None or not np.isfinite(repaired["position"]).all():
+        raise ValueError("repair needs a finite measured XYZ")
     return {"removed":list(indices.values()),"before_position":row["position"],
             "after_position":repaired["position"],"before_count":len(row["attributes"]),
-            "after_count":len(repaired["attributes"])}
+            "after_count":len(repaired["attributes"]),
+            "repair_protocol":REPAIR_PROTOCOL,
+            "position_method":("retained_measured_point" if point_only(row)
+                               else "retained_surface_quantile_center")}
 
 
 def point_mixed_repair_plan(row, evidence, verdict, presented):

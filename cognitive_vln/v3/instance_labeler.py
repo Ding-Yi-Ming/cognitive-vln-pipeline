@@ -166,6 +166,8 @@ def annotation_settings_sha256(config):
                                                   "observation_inheritance_containment":OBSERVATION_INHERITANCE_CONTAINMENT})
         from .mixed_instance_recovery import PROTOCOL as MIXED_RECOVERY_PROTOCOL
         payload["mixed_recovery"] = {"protocol":MIXED_RECOVERY_PROTOCOL, "prompt":MIXED_RECOVERY_PROMPT}
+        from .observation_repair import REPAIR_PROTOCOL
+        payload["observation_repair_protocol"] = REPAIR_PROTOCOL
         payload["gpt_routing_protocol"] = GPT_ROUTING_PROTOCOL
         payload["landmark_prompt_sha256"] = digest({
             "detection_protocol": FIXED_DETECTION_PROTOCOL,

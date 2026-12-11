@@ -113,15 +113,50 @@ class ObservationRepairTests(unittest.TestCase):
         plan=repair_plan(row,evidence,v,[ref,"f1:front"])
         self.assertEqual(plan["after_count"],7)
 
-    def test_repair_does_not_confirm_disconnected_surfaces(self):
+    def test_repair_keeps_confirmed_disconnected_surface_and_recomputes_xyz(self):
+        from unittest.mock import patch
+        from cognitive_vln.v3.observation_repair import trim_observations, REPAIR_PROTOCOL
+        from cognitive_vln.pipeline.surface_voxels import decode_surface, voxel_centers
         row=make_row()
+        # Separate two observed ends of a single sofa, leaving a visible gap.
         for o in row["attributes"][4:]:
             v=o["values"]
-            pts=np.array([[x*.025+5.,y*.025,0.] for x in range(12) for y in range(12)])
+            pts=np.array([[x*.025+.01+1.2,y*.025+.01,0.] for x in range(12) for y in range(12)])
             v[GRAPH_FIELD]=encode_surface(pts,GRAPH_VOXEL_M)
             v["center_xyz"]=pts.mean(0).tolist()
+        before=deepcopy(row)
         ref="f0:front"
         evidence={"view_images":{ref:{"observation_index":0,"observation_key":observation_key(row["attributes"][0])}}}
-        with self.assertRaisesRegex(ValueError,"identity split"):
-            repair_plan(row,evidence,{"status":"confirmed","evidence_refs":["f1:front"],
-                "remove_refs":{ref:"bad bridge"}},[ref,"f1:front"])
+        verdict={"status":"confirmed","category":"sofa","object_type":"independent_object",
+                 "issues":[],"evidence_refs":["f1:front","f4:front"],
+                 "remove_refs":{ref:"bad bridge"}}
+        with patch("cognitive_vln.pipeline.mask_graph_fusion.consolidate_mask_graph",
+                   side_effect=AssertionError("repair must not recluster")):
+            plan=repair_plan(row,evidence,verdict,[ref,"f1:front","f4:front"])
+        self.assertEqual(plan["repair_protocol"],REPAIR_PROTOCOL)
+        self.assertEqual(plan["position_method"],"retained_surface_quantile_center")
+        self.assertEqual(plan["after_count"],7)
+        repaired=trim_observations(row,plan["removed"])
+        cells=set().union(*(decode_surface(o["values"][GRAPH_FIELD]) for o in row["attributes"][1:]))
+        expected=np.quantile(voxel_centers(cells,GRAPH_VOXEL_M),[.05,.95],axis=0).mean(0)
+        np.testing.assert_allclose(repaired["position"],expected)
+        np.testing.assert_allclose(plan["after_position"],expected)
+        self.assertGreater(repaired["position"][0],.5)
+        self.assertLess(repaired["position"][0],1.)
+        self.assertEqual(repaired["anchors"],[])
+        self.assertEqual(row,before)
+        with self.assertRaisesRegex(ValueError,"explicit mixed"):
+            repair_plan(row,evidence,{**verdict,"issues":["mixed_instances"]},
+                        [ref,"f1:front","f4:front"])
+
+    def test_repair_rejects_no_surviving_measured_surface(self):
+        row=make_row()
+        ref="f0:front"
+        evidence={"view_images":{ref:{"observation_index":0,
+                    "observation_key":observation_key(row["attributes"][0])}}}
+        for o in row["attributes"][1:]:
+            o["values"]["possible_reflection"]=True
+        with self.assertRaisesRegex(ValueError,"no remaining measured 3D surface"):
+            repair_plan(row,evidence,{"status":"confirmed","category":"sofa",
+                "evidence_refs":["f1:front"],"remove_refs":{ref:"bad mask"}},
+                [ref,"f1:front"])
