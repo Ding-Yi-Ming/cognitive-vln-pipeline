@@ -285,7 +285,10 @@ def build(args,cfg):
             detector=stack.enter_context(open_detector(mapping,root/"detector.log", **({"directed_only": True} if fixed_landmarks else {})))
             detector_meta={**detector.meta,"input":images.metadata(),
                            **({"landmark_detection_protocol":FIXED_DETECTION_PROTOCOL} if fixed_landmarks else {})}
-            cache=root.parent/"sam31-view-cache"
+            cache=(Path(args.sam31_cache_dir).resolve() if getattr(args,"sam31_cache_dir",None)
+                   else root.parent/"sam31-view-cache")
+            if cache==capture or capture in cache.parents:
+                raise ValueError("SAM cache must be outside the capture")
             if fixed_landmarks:
                 prefetch=prefetch_fixed_sam(detector,mapping,detection_paths,classes,cache,
                     root/"detector.log",imgsz=images.imgsz)
@@ -537,6 +540,7 @@ def main(argv=None):
     parser.add_argument("--capture",required=True)
     parser.add_argument("--output",required=True)
     parser.add_argument("--no-detector",action="store_true")
+    parser.add_argument("--sam31-cache-dir",help="Reuse an existing exact-image SAM inference cache")
     parser.add_argument("--sam31-all-views",action="store_true",help="Use historical dense pose sampling")
     parser.add_argument("--sam31-mode",choices=("hybrid","automatic","text"))
     parser.add_argument("--label-model",choices=("Qwen3.8-27B","Qwen3.5-9B"))

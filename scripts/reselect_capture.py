@@ -1,0 +1,164 @@
+"""Re-select semantic photos on an immutable historical Habitat capture.
+
+Restore missing simulator RGB at the recorded pose with the existing calibrated
+renderer. Reuse recorded depth, trajectories and task split. No exploration,
+new robot positions, SAM, GPT or official annotations are used in preparation.
+Run the standard rebuild-map command on the prepared capture afterwards.
+"""
+import argparse
+from collections import Counter
+from copy import deepcopy
+from pathlib import Path
+import shutil
+from time import perf_counter
+
+from cognitive_vln.io import read_json, relpath, write_json
+from cognitive_vln.v2.build import load_depth
+from cognitive_vln.v2.detector_images import DetectorImages
+from cognitive_vln.v2.fusion_checkpoint import NAME as CHECKPOINT_NAME, validate_aliases
+from cognitive_vln.v2.global_photo_selection import refine_global_selection
+from cognitive_vln.v2.original_photos import is_original
+from scripts.replay_historical_sam import (
+    link_or_copy, select_historical_views, select_joint_historical_views)
+
+
+def prepare_frames(frames, capture, historical, meta, *, renderer=DetectorImages):
+    """Restore only missing RGB. The original camera and metric depth stay fixed."""
+    validate_aliases(frames)
+    index={f["id"]:f for f in frames}
+    cfg=deepcopy(historical)
+    cfg["sensors"]=deepcopy(meta.get("capture_sensors") or historical["sensors"])
+    size=cfg["sensors"].get("rgb_resolution",224)
+    cfg["mapping"]["detector_rgb_resolution"]=size if isinstance(size,int) else size[0]
+    stats=Counter()
+    with renderer(cfg,index,capture,capture/"reselected-rgb",meta["scene_identity"]) as images:
+        for frame in frames:
+            if frame.get("geometry_reused_from"):
+                continue
+            for name,record in frame["views"].items():
+                if is_original(record):
+                    raise ValueError("expected raw robot views, not a semantic map overlay")
+                if not relpath(capture,record["depth"]).is_file():
+                    raise FileNotFoundError(record["depth"])
+                rgb=record.get("rgb")
+                if rgb and relpath(capture,rgb).is_file():
+                    stats["reused_rgb"]+=1
+                else:
+                    path=Path(images.path(frame,name,record))
+                    record["rgb"]=str(path.relative_to(capture))
+                    record["rgb_role"]="replayed_candidate"
+                    stats["rendered_rgb"]+=1
+                # Remove only previous semantic eligibility, not sensor data.
+                record.pop("semantic_replaced_by",None)
+                if record.get("rgb_role")=="geometry_only":
+                    record["rgb_role"]="replayed_candidate"
+                if sum(stats.values())%250==0:
+                    print("RGB restoration:",dict(stats),flush=True)
+    for frame in frames:
+        if frame.get("geometry_reused_from"):
+            frame["views"]=deepcopy(index[frame["geometry_reused_from"]]["views"])
+        for key in ("semantic_acquisition","original_acquisition","original_views",
+                    "semantic_original_views","semantic_global_selection"):
+            frame.pop(key,None)
+    validate_aliases(frames)
+    return dict(stats)
+
+
+def run(args):
+    source=Path(args.capture).resolve()
+    out=Path(args.output).resolve()
+    if source==out or source in out.parents or out in source.parents:
+        raise ValueError("choose a new output outside the source capture")
+    if out.exists() and any(out.iterdir()):
+        raise FileExistsError("choose a fresh preparation directory")
+    for name in ("capture.json","frames.json","config.json","split.json",
+                 "teacher_trajectories.jsonl","coverage_progress.json"):
+        if not (source/name).is_file():
+            raise FileNotFoundError(source/name)
+    historical=read_json(source/"config.json")
+    current=read_json(args.config)
+    meta=read_json(source/"capture.json")
+    raw=read_json(source/"frames.json")
+    if not raw or meta.get("mapping_coverage_ready") is not True:
+        raise ValueError("requires a completed historical mapping capture")
+    if current["scene"]!=historical["scene"]:
+        raise ValueError("current config and historical capture must use the same scene")
+    mapping=historical["mapping"]
+    for key in ("coverage_acquisition","global_photo_selection","original_photos"):
+        mapping[key]=deepcopy(current["mapping"][key])
+    if not mapping["coverage_acquisition"].get("independent_source_ledgers"):
+        raise ValueError("use the current independent-source photo selection config")
+    mapping["original_photos"].update(enabled=True,require_dataset=True)
+    started=perf_counter()
+    out.mkdir(parents=True,exist_ok=True)
+    capture=out/"capture"
+    def copy_input(src,dst):
+        # Native RGB-D materialization can overwrite paths, so never hard-link
+        # those writable files to the original capture.
+        if "original_rgbd" in Path(src).relative_to(source).parts:
+            return shutil.copy2(src,dst)
+        return link_or_copy(src,dst)
+    shutil.copytree(source,capture,copy_function=copy_input)
+    # The checkpoint is bound to the old manifest; do not use a stale binding.
+    # Standard rebuild-map safely reconstructs geometry from the same raw rays.
+    (capture/CHECKPOINT_NAME).unlink(missing_ok=True)
+    t=perf_counter()
+    restored=prepare_frames(raw,capture,historical,meta)
+    render_seconds=perf_counter()-t
+    print("RGB restoration complete:",restored,flush=True)
+    write_json(capture/"frames.json",raw)
+    t=perf_counter()
+    report,originals=select_joint_historical_views(
+        capture,raw,mapping,historical["scene"])
+    write_json(out/"acquisition-audit.json",report)
+    write_json(out/"original-photo-audit.json",originals)
+    reference=[{**f,"original_views":{},"original_acquisition":{}} for f in raw]
+    select_historical_views(capture,reference,mapping)
+    global_report=refine_global_selection(raw,capture,mapping,load_depth,
+                                         reference_frames=reference)
+    if global_report.get("status")!="complete":
+        raise RuntimeError("global selection did not complete: "+str(global_report.get("status")))
+    counts=global_report["after_counts"]
+    originals["before_global_refine"]={k:originals[k] for k in (
+        "planned_unique_originals","planned_simulator_views","planned_total_views")}
+    originals.update(planned_unique_originals=counts["original"],
+                     planned_simulator_views=counts["simulator"],
+                     planned_total_views=counts["total"])
+    write_json(out/"original-photo-audit.json",originals)
+    write_json(out/"global-photo-audit.json",global_report)
+    write_json(capture/"global-photo-audit.json",global_report)
+    write_json(capture/"semantic_acquisition.json",report["selector"])
+    write_json(capture/"original_photo_audit.json",originals)
+    validate_aliases(raw)
+    write_json(capture/"frames.json",raw)
+    # The copy retains the historical physical sensor config; only the
+    # semantic photo settings were replaced. Never allow continuation of
+    # exploration from this derived capture.
+    write_json(capture/"config.json",historical)
+    meta.update(semantic_acquisition=report["selector"],original_photos=originals,
+                historical_capture_reselection={"source":str(source),"rgb_restoration":restored,
+                                                "selected_counts":counts})
+    write_json(capture/"capture.json",meta)
+    summary={"status":"selection_only_complete","source_capture":str(source),
+             "prepared_capture":str(capture),"rgb_restoration":restored,
+             "before_global":global_report["before_counts"],"after_global":counts,
+             "surface_retained":global_report["surface_retained"],
+             "independent_retained":global_report["independent_retained"],
+             "reference_coverage_pass":global_report.get("reference_coverage_pass"),
+             "render_seconds":render_seconds,"selection_seconds":perf_counter()-t,
+             "total_seconds":perf_counter()-started,"gpt_calls":0,"sam_calls":0}
+    write_json(out/"summary.json",summary)
+    print(summary,flush=True)
+    return summary
+
+
+def main(argv=None):
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--capture",required=True)
+    p.add_argument("--config",default="configs/gpt_only.json")
+    p.add_argument("--output",required=True)
+    run(p.parse_args(argv))
+
+
+if __name__=="__main__":
+    main()

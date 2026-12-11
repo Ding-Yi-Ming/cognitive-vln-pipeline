@@ -143,6 +143,7 @@ def rebuild_map(argv):
     parser.add_argument("--config",default=CONFIG,help="Source of offline detector and object-review settings")
     parser.add_argument("--vocabulary-tier", choices=("full","core","detail"), help="Override the configured official detector vocabulary tier")
     parser.add_argument("--no-detector",action="store_true")
+    parser.add_argument("--sam31-cache-dir",help="Shared exact-image SAM cache for offline rebuild")
     parser.add_argument("--sam31-all-views",action="store_true",help="Use historical dense SAM 3.1 pose sampling")
     parser.add_argument("--skip-region-refinement",action="store_true",help="Use legacy clearance watershed instead of global GPT semantics for ablation")
     parser.add_argument("--sam31-mode",choices=("hybrid","automatic","text"))
@@ -182,6 +183,7 @@ def rebuild_map(argv):
         effective=root/"rebuild_config.json"
         write_json(effective,cfg)
         build.main(["--config",str(effective),"--capture",str(capture),"--output",str(root/"geometry")]+
+                   (["--sam31-cache-dir",args.sam31_cache_dir] if args.sam31_cache_dir else [])+
                    (["--no-detector"] if args.no_detector else [])+
                    (["--sam31-all-views"] if args.sam31_all_views else []))
         review.main(["--config",str(effective),"--map",str(root/"geometry"/"map.json"),"--output",str(root/"map")]+
