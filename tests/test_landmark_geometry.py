@@ -338,28 +338,29 @@ class LandmarkGeometryTests(unittest.TestCase):
         self.assertFalse(held)
         self.assertEqual(result["small"]["status"],"confirmed")
 
-    def test_final_group_export_rechecks_all_surfaces_and_keeps_attachment_metadata(self):
-        from unittest.mock import patch
-        from cognitive_vln.v3.experimental_group_review import review_groups
-        from cognitive_vln.v3.object_experiment import public_objects
+    def test_final_geometry_export_rechecks_all_surfaces_and_keeps_attachment_metadata(self):
+        # Exercise the production nested geometry and final apply_labels path,
+        # not the removed experimental group export.
         rows=self.fixture()
         middle=grid(65,19,10)[:12176][4000:4200]
         rows["pillow"]=candidate("pillow","pillow",middle,poses=2)
+        original=deepcopy(rows)
         results=accepted(rows)
-        audit={"objects":results,"local_verdicts":results}
-        with TemporaryDirectory() as tmp:
-            root=Path(tmp)
-            with patch("cognitive_vln.v3.experimental_group_review.run_large_instance_review",
-                       return_value={"merged":[],"status":"not_needed"}):
-                final, verdicts, report=review_groups({"instances":rows},rows,audit,root,
-                    {"instance_labeling":{}},root/"review",{},"test")
-            self.assertEqual(set(final),{"large"})
-            self.assertEqual(set(report["final_core_geometry"]["merges"]),{"pillow","seat_a","seat_b"})
-            self.assertEqual(report["final_core_geometry"]["gpt_calls"],0)
-            exported=public_objects(final,verdicts,only_verified=True)
-            self.assertEqual(exported["large"]["subordinate_details"][0]["id"],"pillow")
-            self.assertEqual(measured_cells(final["large"]),measured_cells(rows["large"]))
-            self.assertTrue((root/"review"/"audit.json").is_file())
+        pairs=nested_core_pairs(rows,labels(rows))
+        verdicts,merges=nested_core_merges(rows,results,pairs,set(rows),set())
+        self.assertEqual(set(merges),{"pillow","seat_a","seat_b"})
+        self.assertTrue(all(p["preserve_reference"] and not p["observation_keys"]
+                            for p in merges.values()))
+        self.assertEqual(merges["pillow"]["relation"],"attachment")
+        self.assertEqual(merges["seat_a"]["relation"],"identity")
+        audit={"objects":verdicts,"local_verdicts":results,"identity_merges":merges,
+               "model":"test"}
+        exported=apply_labels({"instances":rows},audit)
+        self.assertEqual(set(exported),{"large"})
+        self.assertEqual(exported["large"]["subordinate_details"][0]["id"],"pillow")
+        self.assertEqual(measured_cells(exported["large"]),measured_cells(rows["large"]))
+        self.assertEqual(exported["large"]["position"],rows["large"]["position"])
+        self.assertEqual(rows,original)
 
     def test_pipeline_routes_shape_and_eliminates_fragment_without_gpt(self):
         rows = self.fixture()

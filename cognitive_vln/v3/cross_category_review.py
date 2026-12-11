@@ -16,7 +16,7 @@ from .identity_containment import (IDENTITY_CONTAINMENT, MIN_SHARED_CELLS,
 from .local_category_agreement import (REVIEW_CLASSES, REVIEW_VOCABULARY_PROMPT,
     review_category, category_check, same_carrier_names)
 
-PROTOCOL = "surface_identity_and_blind_carrier_review_v3"
+PROTOCOL = "surface_identity_and_blind_carrier_review_v4_separate_geometry_candidates"
 PROMPT = """Compare two measured indoor candidates in each pair, separately from other pairs.
 No detector categories are provided. Independently identify each actual physical item.
 Inspect their red-marked contexts/crops and all target survey outlines using the
@@ -46,13 +46,13 @@ shown target outlines must be its integral part, not a separate object.
 """ + "\n" + REVIEW_VOCABULARY_PROMPT
 
 def find_conflicts(frozen, proposals, pending, *, post_label=False):
-    """Re-use conservative bilateral containment or exact nested co-view surface.
+    """Separate initial visual conflict retrieval from measured identity retrieval.
 
-    No center-distance filter, taxonomy blacklist, filled-box overlap or automatic
-    identity decision. Orient smaller -> larger (stable tie-break).
-    After GPT labeling, include asymmetric containment even without a shared
-    camera view: a newly named fragment must not become a second landmark.
-    This only proposes a pair; stricter measured identity rules run separately.
+    Initial pair review keeps its historical co-view/bilateral evidence gates.
+    The pre-review and post-label geometry callers set post_label=True to
+    retrieve every 80% directed containment pair, regardless of carrier coverage.
+    This is candidate retrieval only; no automatic identity decision here.
+    Orient smaller -> larger (stable tie-break).
     """
     rows, cells, index = frozen["instances"], {}, defaultdict(list)
     for eid in sorted(pending):
@@ -76,14 +76,19 @@ def find_conflicts(frozen, proposals, pending, *, post_label=False):
             common=set(rows[target]["views"]) & set(rows[other]["views"])
             same_category=object_category_relation(proposals[target]["proposed_category"],
                                                   proposals[other]["proposed_category"])=="exact"
-            if same_category:
-                # A contained fragment may occupy arbitrarily little of
-                # its carrier. Preserve the older weaker visual candidates.
-                if not (contained(n,len(ps)) or strong_surface_match(ps,cells[other])
-                        or n==len(ps) and common):
+            # 80% one-way containment is for geometry candidate retrieval,
+            # not a reason to schedule another visual pair request. The
+            # deterministic nested-core path handles compatible fragments
+            # after independent labels; genuine co-view conflicts keep the
+            # visual review and its distinct veto.
+            if post_label and contained(n,len(ps)):
+                pass
+            elif same_category:
+                if not (n/len(ps)>=.65 and n/len(cells[other])>=.65
+                        or n==len(ps) and common
+                        or post_label and strong_surface_match(ps,cells[other])):
                     continue
-            elif not (contained(n,len(ps)) or strong_surface_match(ps,cells[other])
-                      or (n==len(ps) and common)):
+            elif not (strong_surface_match(ps,cells[other]) or n==len(ps) and common):
                 continue
             t=frozen["evidence"][target];r=frozen["evidence"][other]
             direct=set(t.get("view_images",{})) & set(r.get("view_images",{}))

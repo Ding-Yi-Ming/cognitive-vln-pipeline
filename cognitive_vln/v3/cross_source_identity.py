@@ -74,7 +74,7 @@ def propose_pairs(rows,result,distinct=(),protected=(), *, render_primary=False,
                     if distance>(.75 if expanded and cross else .35):
                         continue
                 elif np.linalg.norm(np.maximum(0.,np.maximum(
-                        a[7]-b[8], b[7]-a[8]))))>.07500001:
+                        a[7]-b[8], b[7]-a[8])))>.07500001:
                     continue
                 da=b[6].query(a[4],k=1)[0];db=a[6].query(b[4],k=1)[0]
                 fa=float(np.mean(da<=.075));fb=float(np.mean(db<=.075))

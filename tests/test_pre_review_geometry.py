@@ -1,9 +1,10 @@
 import numpy as np
-from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
+from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface, decode_surface
 from cognitive_vln.v3.pre_review_geometry import measured_plan, merged_rows
 
 def row(ref, shift=0, polygon=None):
-    pts=np.array([[i*.025+shift,0,j*.025] for i in range(12) for j in range(12)])
+    # Cell interiors avoid floating-point ambiguity at exact voxel edges.
+    pts=np.array([[i*.025+shift+.01,.01,j*.025+.01] for i in range(12) for j in range(12)])
     return {"category":"unlabeled","position":[.15,0,.15],"views":[ref],
             "attributes":[{"frame":ref,"values":{GRAPH_FIELD:encode_surface(pts,GRAPH_VOXEL_M),
             "polygon":polygon or [[0,0],[.5,0],[.5,.5]],"confidence":.9}}]}
@@ -56,10 +57,14 @@ def test_eighty_percent_premerge_keeps_only_supported_geometry():
     a=row("f001:front")
     original=sorted(cells(a))
     # 80 of 100 measured cells are in the original carrier.
-    donor_cells=set(original[:80])|{(100+i,0,0) for i in range(20)}
+    outside=decode_surface(encode_surface(
+        np.array([[2.51+i*.025,.01,.01] for i in range(20)]),GRAPH_VOXEL_M))
+    assert len(outside)==20 and not (outside & set(original))
+    donor_cells=set(original[:80])|set(outside)
     b=row("f002:front")
     b["attributes"][0]["values"][GRAPH_FIELD]=encode_surface(
         voxel_centers(donor_cells,GRAPH_VOXEL_M),GRAPH_VOXEL_M)
+    assert len(cells(b))==100 and len(cells(b)&cells(a))==80
     rows,labels,pairs=setup(a,b)
     pairs["p1"].update(shared_voxels=80,target_voxels=100,reference_voxels=len(original),
                        target_surface_fraction=.8,reference_surface_fraction=80/len(original))

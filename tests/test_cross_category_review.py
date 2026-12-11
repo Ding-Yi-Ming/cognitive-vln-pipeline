@@ -619,7 +619,12 @@ class CrossCategoryTests(unittest.TestCase):
         frozen={"instances":rows,"evidence":{k:{"views":r["views"],"view_images":{r["views"][0]:{}}}
                     for k,r in rows.items()}}
         proposals={k:proposed_label_evidence(v) for k,v in rows.items()}
+        # Keep the initial visual-pair request narrow, but include asymmetric
+        # containment in the geometry retrieval (including premerge).
         self.assertEqual(find_conflicts(frozen,proposals,list(rows)),{})
+        premerge_pairs=find_conflicts(frozen,proposals,list(rows),post_label=True)
+        self.assertEqual(len(premerge_pairs),1)
+        self.assertEqual(next(iter(premerge_pairs.values()))["target_surface_fraction"],1.)
         result={k:{"status":"confirmed","category":"television","requires_external_review":False} for k in rows}
         _,_,pairs=final_identity_candidates(frozen,result,{},{"new"})
         self.assertEqual(len(pairs),1)
