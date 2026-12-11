@@ -79,6 +79,7 @@ def settings(config):
            "landmark_local_response": "validate", "landmark_local_batch_size": None,
            "landmark_gpt_review": True, "landmark_gpt_model": DEFAULT_GPT_MODEL,
            "landmark_gpt_max_new_tokens": None, "landmark_gpt_timeout_s": 180,
+           "identity_group_review": True,
            **config.get("instance_labeling", {})}
     if cfg["model"] not in MODELS:
         raise ValueError("instance_labeling.model must be Qwen3.8-27B or Qwen3.5-9B")
@@ -106,7 +107,7 @@ def settings(config):
         raise ValueError("invalid instance_labeling.landmark_gpt_max_new_tokens")
     if type(cfg["landmark_gpt_timeout_s"]) is not int or cfg["landmark_gpt_timeout_s"] <= 0:
         raise ValueError("invalid instance_labeling.landmark_gpt_timeout_s")
-    for key in ("arbitration_thinking", "require_gpt_core_review", "landmark_gpt_review"):
+    for key in ("arbitration_thinking", "require_gpt_core_review", "landmark_gpt_review", "identity_group_review"):
         if type(cfg[key]) is not bool:
             raise ValueError(f"invalid instance_labeling.{key}")
     for key in ("batch_size", "views_per_instance", "context_resolution",
@@ -139,8 +140,13 @@ def annotation_settings_sha256(config):
         if config.get("mapping",{}).get("render_primary_instances",False):
             from .cross_source_identity import PAIR_PROMPT
             payload["render_primary_instances"] = True
-            payload["source_identity_protocol"] = digest({"protocol":"render_primary_identity_v1",
-                "prompt":PAIR_PROMPT.replace("drawn on different image sources","drawn on the same or different image sources")})
+            if cfg["identity_group_review"]:
+                from .group_identity_review import PROTOCOL as GROUP_PROTOCOL, PROMPT as GROUP_PROMPT, MAX_MEMBERS
+                payload["source_identity_protocol"] = digest({"protocol":GROUP_PROTOCOL,
+                    "prompt":GROUP_PROMPT,"max_members":MAX_MEMBERS})
+            else:
+                payload["source_identity_protocol"] = digest({"protocol":"render_primary_identity_v1",
+                    "prompt":PAIR_PROMPT.replace("drawn on different image sources","drawn on the same or different image sources")})
         payload["cross_category_review"] = digest({"protocol":CONFLICT_PROTOCOL,"prompt":CONFLICT_PROMPT,
                                                   "final_protocol":GEOMETRY_IDENTITY_PROTOCOL,
                                                   "containment":AUTO_DUPLICATE_CONTAINMENT,

@@ -55,3 +55,46 @@ def test_render_primary_respects_distinct_donors():
     merges=apply_verdicts(result,pairs,verdict,{pid:True for pid in pairs},render_primary=True)
     assert len(merges)==1
     assert result["a"]["status"]=="confirmed"
+
+
+def test_group_partition_covers_edges_and_vetoes_distinct_members():
+    from cognitive_vln.v3.group_identity_review import plan_groups,partition_verdicts
+    pairs={"p1":{"target":"b","reference":"a","cross_source":True},
+           "p2":{"target":"c","reference":"a","cross_source":True},
+           "p3":{"target":"d","reference":"c"}}
+    groups=plan_groups(pairs,max_members=3)
+    assert all(len(g["members"])<=3 for g in groups)
+    assert sorted(pid for g in groups for pid in g["pairs"])==sorted(pairs)
+    raw,distinct=partition_verdicts({"objects":[{"members":["a","b"],"evidence":"same backrest"},
+        {"members":["c"],"evidence":"separate chair"}],
+        "categories":{"a":"chair","b":"chair","c":"chair"},"uncertain":[]},
+        ["a","b","c"],{k:pairs[k] for k in ("p1","p2")})
+    assert raw["p1"]["relation"]=="same_object"
+    assert raw["p2"]["relation"]=="distinct"
+    assert frozenset(("b","c")) in distinct
+
+def test_bad_group_partition_cannot_merge():
+    import pytest
+    from cognitive_vln.v3.group_identity_review import partition_verdicts
+    with pytest.raises(ValueError):
+        partition_verdicts({"objects":[{"members":["a","a"],"evidence":"same"}],
+            "categories":{"a":"chair"},"uncertain":["b"]},["a","b"],{})
+
+def test_group_batching_and_image_indices():
+    from cognitive_vln.v3.group_identity_review import spatial_batches,deduplicate_images
+    assert spatial_batches(["a","b","c","d"],{"p":{"target":"a","reference":"d"}},2)==[["a","d"],["b","c"]]
+    ctx={"a":{"image_layout":[{"image":1},{"image":3}],
+              "identity_conflicts":[{"reference_image_layout":[{"image":4}]}]}}
+    assert deduplicate_images(["outline-a","outline-b","outline-a","outline-b"],ctx)==["outline-a","outline-b"]
+    assert [x["image"] for x in ctx["a"]["image_layout"]]==[1,1]
+    assert ctx["a"]["identity_conflicts"][0]["reference_image_layout"][0]["image"]==2
+
+def test_cross_source_large_carrier_fragment_not_center_gated():
+    # A native fragment lies on one end of a long rendered sofa.
+    pts=np.array([[i*.025,0.,j*.025] for i in range(200) for j in range(12)])
+    full={"position":[2.5,0.,.15],"attributes":[{"frame":"f001:front",
+          "values":{GRAPH_FIELD:encode_surface(pts,GRAPH_VOXEL_M)}}]}
+    rows={"a":full,"b":row(0,True)}
+    result={k:{**v,"category":"sofa"} for k,v in verdicts().items()}
+    pairs=propose_pairs(rows,result,render_primary=True)
+    assert len(pairs)==1 and next(iter(pairs.values()))["reference"]=="a"

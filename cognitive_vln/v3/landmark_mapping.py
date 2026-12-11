@@ -1034,6 +1034,8 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     gpt_only=cfg.get("landmark_reviewer")=="gpt"
     rows=frozen["instances"]
     render_primary=config.get("mapping",{}).get("render_primary_instances",False)
+    group_review=render_primary and cfg.get("identity_group_review",True)
+    from .group_identity_review import spatial_batches,deduplicate_images
     from ..pipeline.mask_graph_fusion import observation_domain
     def same_domain_pairs(pairs,source_rows):
         # Existing geometry-union / suppression paths remain unchanged within
@@ -1236,6 +1238,8 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                                     "reference_image_layout":info["image_layout"]})
                             if identity_conflicts:
                                 context[eid]["identity_conflicts"]=identity_conflicts
+                        if group_review:
+                            images=deduplicate_images(images,context)
                         payload={"phase":"landmark_final_review","entities":context,"attempt":attempt}
                         prompt=GPT_REPAIR_PROMPT
                         if attempt:
@@ -1292,7 +1296,18 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                 if errors:
                     audit.setdefault("gpt_errors",[]).extend(errors)
 
-            batches=[queue[i:i+cfg["batch_size"]] for i in range(0,len(queue),cfg["batch_size"])]
+            if group_review:
+                # Use raw cross-domain conflicts only to schedule nearby
+                # candidates in the same labeling batch, not to suppress them.
+                scheduling_pairs=find_conflicts(frozen,proposals,validation_pending,post_label=True)
+                from .cross_source_identity import propose_pairs
+                tentative={eid:{"status":"confirmed","category":p["proposed_category"]}
+                           for eid,p in proposals.items() if p["proposed_category"]}
+                scheduling_pairs={**scheduling_pairs,**propose_pairs(rows,tentative,render_primary=True)}
+                batches=spatial_batches(queue,scheduling_pairs,cfg["batch_size"])
+                audit["spatial_review_batches"]=batches
+            else:
+                batches=[queue[i:i+cfg["batch_size"]] for i in range(0,len(queue),cfg["batch_size"])]
             audit["gpt_review_workers"]=min(workers,len(batches))
             if workers == 1 or len(batches) == 1:
                 for batch in batches:
