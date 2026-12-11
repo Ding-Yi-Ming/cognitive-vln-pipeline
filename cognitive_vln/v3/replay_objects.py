@@ -10,7 +10,6 @@ from PIL import Image
 from ..io import append_jsonl, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
 from ..pipeline.world import World
-from ..pipeline.point_landmarks import merge_glass_point_spaces
 from ..pipeline.view_pipeline import OrderedViewPipeline, admit_view
 from ..worker import ResidentLabelWorker
 from ..sam31_detector import IMAGE_SIZE, cached_sam_detection, prefetch_fixed_sam, open_detector, segmentation_mode, independent_labeling, detector_mode, prompt_policy
@@ -27,7 +26,7 @@ from ..v2.semantic import previous_base_anchors, LANDMARK_HIERARCHY_PROTOCOL, SP
 from ..v2.object_vocabulary import detector_request, sam31_mapping_detections, prompt_vocabulary, VOCABULARY_REVISION, object_category, object_prompt_audit
 from ..pipeline.object_fusion import PROTOCOL, detector_status, LARGE_OBJECTS
 from ..pipeline.spatial_dedup import continuous_furniture_replay_match
-from ..pipeline.mask_graph_fusion import consolidate_mask_graph, compact_spatial_audit, METHOD, PROTOCOL as MASK_GRAPH_PROTOCOL
+from ..pipeline.mask_graph_fusion import consolidate_mapping_instances, compact_spatial_audit, METHOD, PROTOCOL as MASK_GRAPH_PROTOCOL
 from .annotation import audit_region_connectivity
 from .map import Observations, make_entity, rebuild_semantics, summarize
 from .approach_refine import refine_object_approaches
@@ -504,11 +503,9 @@ def main(argv=None):
                 record_details("sam31_pipeline",pipeline_report)
                 range_report = world.sam31_range_report()
                 write_json(output/"sam31_range_audit.json", range_report)
-                spatial_audit = consolidate_mask_graph(world.entities, world.object_policy)
-                spatial_audit["glass_space_dedup"]=merge_glass_point_spaces(
-                    world.entities,world.object_policy,frames,data.get("geometry",{}).get("nodes",{}))
-                spatial_audit["after"]=len(world.entities)
-                spatial_audit["removed_entities"]=spatial_audit["before"]-spatial_audit["after"]
+                spatial_audit = consolidate_mapping_instances(
+                    world.entities,world.object_policy,frames,data.get("geometry",{}).get("nodes",{}),
+                    render_primary=mapping.get("render_primary_instances",False))
                 write_json(output/"spatial-merge-audit.json", spatial_audit)
                 detector_meta={**detector.meta, "backend":backend, "input":images.metadata(),
                                **({"landmark_detection_protocol":FIXED_DETECTION_PROTOCOL} if fixed_landmarks else {})}

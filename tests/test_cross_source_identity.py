@@ -27,3 +27,31 @@ def test_same_source_and_distinct_veto_and_distant_never_proposed():
     assert not propose_pairs({"a":row(0,False),"b":row(.05,False)},verdicts())
     assert not propose_pairs({"a":row(0,False),"b":row(2,True)},verdicts())
     assert not propose_pairs({"a":row(0,False),"b":row(.05,True)},verdicts(),{frozenset(("a","b"))})
+
+
+def test_render_primary_allows_many_native_witnesses_and_same_source_pairs():
+    rows={"a":row(0,False),"b":row(.025,True),"c":row(.05,True)}
+    result={k:dict(verdicts()["a"]) for k in rows}
+    pairs=propose_pairs(rows,result,render_primary=True)
+    assert len(pairs)==3
+    assert all(p["reference"]=="a" for p in pairs.values() if p["cross_source"])
+    same={"relation":"same_object","target_category":"chair","reference_category":"chair",
+          "target_category_correct":True,"reference_category_correct":True}
+    cross={pid:p for pid,p in pairs.items() if p["cross_source"]}
+    merges=apply_verdicts(result,cross,{pid:same for pid in cross},
+                          {pid:True for pid in cross},render_primary=True)
+    assert set(merges)=={"b","c"}
+    assert all(m["reference"]=="a" and m["preserve_reference"] for m in merges.values())
+    assert result["a"]["status"]=="confirmed"
+
+
+def test_render_primary_respects_distinct_donors():
+    rows={"a":row(0,False),"b":row(.025,True),"c":row(.05,True)}
+    result={k:dict(verdicts()["a"]) for k in rows}
+    pairs=propose_pairs(rows,result,render_primary=True)
+    same={"relation":"same_object","target_category":"chair","reference_category":"chair",
+          "target_category_correct":True,"reference_category_correct":True}
+    verdict={pid:same if p["cross_source"] else {**same,"relation":"distinct"} for pid,p in pairs.items()}
+    merges=apply_verdicts(result,pairs,verdict,{pid:True for pid in pairs},render_primary=True)
+    assert len(merges)==1
+    assert result["a"]["status"]=="confirmed"

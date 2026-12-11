@@ -271,3 +271,8 @@ feature caches. Simulator overlap samples are computed once per query.
 No matching/selection threshold, pose filter, or GPT evidence rule changes.
 Cache hit/miss and per-stage timings are exported in original-photo audits,
 including during actual GPT mapping checkpoints. No saturation skipping.
+
+
+### Render-primary semantic evidence (default)
+
+Keep all simulator H3 keyframes; calibrated native views are supplements, never replacements. Disable global reverse-delete by default. Historical reselection has no default photo count gate; an optional `--max-photos` remains a review gate. When refinement is disabled the replay verifies exact equality of selected simulator IDs with the independent H3 reference. Reuse SAM and MaskClustering independently for the two image sources, including point/glass consolidation. The normal same-source geometry identity gates stay active; cross-source identity is reviewed with existing exact mask evidence and prefers the simulator reference. Native-only candidates require GPT review. Explicit same-object decisions may attach several independent visual witnesses without unioning their geometry. Uncertain or missing pair evidence does not authorize suppression. Review also searches same-source confirmed instances using the existing near-surface gate. This is a source-policy adaptation, not a new clustering algorithm. Compare same-scene recall, independent-instance precision and duplicates before further pruning.

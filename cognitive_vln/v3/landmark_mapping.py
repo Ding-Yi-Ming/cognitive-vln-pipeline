@@ -1013,6 +1013,14 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     frozen,cfg=load_frozen(path),settings(config)
     gpt_only=cfg.get("landmark_reviewer")=="gpt"
     rows=frozen["instances"]
+    render_primary=config.get("mapping",{}).get("render_primary_instances",False)
+    from ..pipeline.mask_graph_fusion import observation_domain
+    def same_domain_pairs(pairs,source_rows):
+        # Existing geometry-union / suppression paths remain unchanged within
+        # each source. Cross-domain identity is decided by exact visual pairs.
+        return {pid:p for pid,p in pairs.items()
+                if not render_primary or observation_domain(source_rows[p["target"]])==
+                    observation_domain(source_rows[p["reference"]])}
     ids=sorted(rows,key=lambda eid:(rows[eid]["position"] is None,
         tuple(int(x//3) for x in (rows[eid]["position"] or [])),eid))
     pending=[eid for eid in ids if frozen["evidence"][eid]["views"]]
@@ -1032,7 +1040,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
            "proposed_labels":proposals,
            "gpt_model_requested":cfg["landmark_gpt_model"],"local_verdicts":local,"gpt_verdicts":external,"errors":errors,
            "missing_images":sorted(set(ids)-set(pending))}
-    conflicts=find_conflicts(frozen,proposals,validation_pending)
+    conflicts=same_domain_pairs(find_conflicts(frozen,proposals,validation_pending),rows)
     conflict_review={"protocol":CONFLICT_PROTOCOL,"pairs":{},"verdicts":{},"coverage":{},"errors":{}}
     suppressed={}
     if validation_pending and not gpt_only:
@@ -1053,6 +1061,10 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     effective,suppressed=apply_pair_verdicts(local,conflict_review)
     primary_reasons={eid:["gpt_only"] if gpt_only else gpt_review_reasons(rows[eid],local.get(eid),cfg)
                      for eid in pending}
+    if render_primary:
+        for eid in pending:
+            if observation_domain(rows[eid])=="original":
+                primary_reasons[eid].append("native_supplement_independence_review")
     # Include programmatic risks before deciding even an otherwise valid
     # duplicate: a later risk must not be lost because its ID was suppressed.
     risk_refs,shape_risks={},{}
@@ -1092,7 +1104,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     audit["gpt_category_conflict_pairs"]=category_conflicts
     # Near-identical measured fragments do not need a second semantic ID.
     # Reuse only a carrier that already passed local validation and routing.
-    pre_pairs=find_conflicts(frozen,proposals,validation_pending,post_label=True)
+    pre_pairs=same_domain_pairs(find_conflicts(frozen,proposals,validation_pending,post_label=True),rows)
     distinct=distinct_endpoints(conflict_review)
     local_after,identity_merges=geometry_identity_merges(
         rows,local,pre_pairs,{eid for eid in pending if not reasons[eid]},distinct,
@@ -1104,7 +1116,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     # extra calls. Ambiguous cross-label pairs use the existing GPT batch.
     nested_labels={eid:local.get(eid,{}).get("category") or proposals[eid]["proposed_category"]
                    for eid in validation_pending if eid not in suppressed and eid not in identity_merges}
-    nested_pairs=nested_core_pairs(rows,nested_labels)
+    nested_pairs=same_domain_pairs(nested_core_pairs(rows,nested_labels),rows)
     local_after,nested_merges=nested_core_merges(
         rows,local,nested_pairs,{eid for eid in pending if not reasons[eid]},distinct,
         protected=set(suppressed.values()) | {m["reference"] for m in identity_merges.values()} |
@@ -1397,6 +1409,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     # deterministic geometry gate, never a second GPT request.
     identity_started=perf_counter()
     final_rows,_,final_pairs=final_identity_candidates(frozen,result,repairs,set(external))
+    final_pairs=same_domain_pairs(final_pairs,final_rows)
     recovered_ids = {eid for eid, plan in repairs.items() if "retained_surfaces" in plan}
     # Reproduce the previous identity policy on the original (non-recovered)
     # population FIRST. A new recovery must never remove or hold a previously
@@ -1419,6 +1432,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
         rec_pairs={f"r{pid[1:]}":p for pid,p in
             find_conflicts({**frozen,"instances":final_rows},final_proposals,active,post_label=True).items()
             if {p["target"],p["reference"]} & recovered_ids}
+        rec_pairs=same_domain_pairs(rec_pairs,final_rows)
     else:
         rec_pairs={}
     final_pairs={**ordinary_pairs,**rec_pairs}
@@ -1434,7 +1448,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                                     "identity_merges":{**identity_merges,**post_merges}})
     active_labels={eid:v["category"] for eid,v in result.items()
                    if v["status"]=="confirmed" and not v.get("requires_external_review") and v.get("category")}
-    final_nested=nested_core_pairs(final_rows,active_labels)
+    final_nested=same_domain_pairs(nested_core_pairs(final_rows,active_labels),final_rows)
     final_shape_risks={eid:risk for eid,c in active_labels.items()
                        if (risk:=landmark_shape_risk(final_rows[eid],c))}
     result,final_nested_merges=nested_core_merges(
@@ -1468,7 +1482,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                   "suppressed_duplicates":final_duplicates,"suppressed_attachments":final_attachments,
                   "held_unresolved":held,
                   "gpt_calls":0}
-    if config.get("mapping",{}).get("coverage_acquisition",{}).get("independent_source_ledgers") and cfg["landmark_gpt_review"]:
+    if (render_primary or config.get("mapping",{}).get("coverage_acquisition",{}).get("independent_source_ledgers")) and cfg["landmark_gpt_review"]:
         from .cross_source_identity import review_cross_source
         protected=(set(repairs)|set(identity_merges)|{m["reference"] for m in identity_merges.values()}
                    |set(suppressed)|set(suppressed.values()))

@@ -21,7 +21,7 @@ or identity proof. Do not conflate adjacent same-category objects. For point
 landmarks, XYZ is approximate. Use uncertain if any outline or identity is unclear.
 """
 
-def propose_pairs(rows,result,distinct=(),protected=()):
+def propose_pairs(rows,result,distinct=(),protected=(), *, render_primary=False):
     """Bidirectional near-surface retrieval; spatial similarity never deletes."""
     groups=defaultdict(list)
     for eid,row in rows.items():
@@ -48,7 +48,7 @@ def propose_pairs(rows,result,distinct=(),protected=()):
     for group in groups.values():
         for i,a in enumerate(group):
             for b in group[i+1:]:
-                if a[1]==b[1] or frozenset((a[0],b[0])) in distinct:
+                if (a[1]==b[1] and not render_primary) or frozenset((a[0],b[0])) in distinct:
                     continue
                 distance=float(np.linalg.norm(a[2]-b[2]))
                 if distance>1.5:
@@ -62,38 +62,57 @@ def propose_pairs(rows,result,distinct=(),protected=()):
                     continue
                 # Retain measured surface over a point, then stronger evidence.
                 rank=lambda x:(not x[3],x[5],len(x[4]),x[0])
-                target,reference=(a,b) if rank(a)<rank(b) else (b,a)
+                if render_primary and a[1]!=b[1]:
+                    target,reference=(a,b) if a[1] else (b,a)
+                else:
+                    target,reference=(a,b) if rank(a)<rank(b) else (b,a)
                 pairs[f"x{len(pairs)+1:05d}"]={"target":target[0],"reference":reference[0],
                     "distance_m":distance,"point_candidate":bool(a[3] or b[3]),
+                    "cross_source":a[1]!=b[1],"native_target":target[1],
                     "target_near_surface_fraction":fa if target is a else fb,
                     "reference_near_surface_fraction":fb if target is a else fa}
     return pairs
 
-def apply_verdicts(result,pairs,verdicts,coverage,distinct=()):
+def apply_verdicts(result,pairs,verdicts,coverage,distinct=(), *, render_primary=False):
     """Only explicit same-object verdicts may suppress; no transitive chaining."""
-    merges={};used=set()
-    order=sorted(pairs,key=lambda k:(pairs[k]["point_candidate"],pairs[k]["distance_m"],k))
+    merges={};used=set();references=set();members=defaultdict(set)
+    distinct=set(distinct) | {frozenset((p["target"],p["reference"])) for pid,p in pairs.items()
+                              if coverage.get(pid) and verdicts.get(pid,{}).get("relation")=="distinct"}
+    order=sorted(pairs,key=lambda k:(not pairs[k].get("cross_source",True),
+                 pairs[k]["point_candidate"],pairs[k]["distance_m"],k))
     for pid in order:
         p=pairs[pid];v=verdicts.get(pid,{});t,r=p["target"],p["reference"]
-        if (t in used or r in used or frozenset((t,r)) in distinct
+        if (t in used or t in references or r in used or
+                (not render_primary and r in references)
+                or any(frozenset((t,x)) in distinct for x in {r}|members[r])
                 or not coverage.get(pid,False) or v.get("relation")!="same_object"
                 or v.get("target_category_correct") is not True or v.get("reference_category_correct") is not True
                 or pair_identity_category_conflict(v)
                 or result[t]["status"]!="confirmed" or result[r]["status"]!="confirmed"):
             continue
+        # No chaining or combining explicitly distinct fragments. Each donor
+        # must independently identify the same retained physical reference.
+        if render_primary and any(frozenset((t,x)) in distinct for x in members[r]):
+            continue
         merges[t]={"reference":r,"reference_category":result[r]["category"],
                    "pair_id":pid,"relation":"identity","preserve_reference":True,
-                   "observation_keys":[],"cross_source":True}
+                   "observation_keys":[],"cross_source":p.get("cross_source",True),
+                   "visual_identity_review":True}
         result[t].update(status="rejected",category=None,duplicate_of=r,
                          requires_external_review=False,review_stage="gpt",
                          issues=[],suspect_refs=[])
-        used.update((t,r))
+        used.add(t);references.add(r);members[r].add(t)
+        if not render_primary:
+            used.add(r)
     return merges
 
 def review_cross_source(frozen,path,result,cfg,config,output,distinct,protected,factory):
     from .landmark_mapping import _batch_evidence, compact_validation_context
     start=perf_counter()
-    pairs=propose_pairs(frozen["instances"],result,distinct,protected)
+    render_primary=config.get("mapping",{}).get("render_primary_instances",False)
+    prompt=(PAIR_PROMPT.replace("drawn on different image sources","drawn on the same or different image sources")
+            if render_primary else PAIR_PROMPT)
+    pairs=propose_pairs(frozen["instances"],result,distinct,protected,render_primary=render_primary)
     verdicts={};coverage={};errors={};calls=0;cache_hits=0
     proposals={eid:{"proposed_category":v["category"]} for eid,v in result.items() if v.get("category")}
     size=min(4,cfg["batch_size"])
@@ -136,11 +155,11 @@ def review_cross_source(frozen,path,result,cfg,config,output,distinct,protected,
                     continue
                 request={"phase":"landmark_cross_source_identity","pairs":payload}
                 try:
-                    value=teacher.json_request(PAIR_PROMPT,request,images)
+                    value=teacher.json_request(prompt,request,images)
                     valid,bad=validate_pair_verdicts(value,batch,proposals)
                     verdicts.update(valid);errors.update(bad)
-                    if bad: teacher.reject_review(PAIR_PROMPT,request,images)
-                    else: teacher.accept_review(PAIR_PROMPT,request,images,value)
+                    if bad: teacher.reject_review(prompt,request,images)
+                    else: teacher.accept_review(prompt,request,images,value)
                 except (TeacherError,OSError,ValueError,KeyError,TypeError) as e:
                     errors.update({pid:str(e) for pid in batch})
             calls=getattr(teacher,"calls",0);cache_hits=getattr(teacher,"cache_hits",0)
@@ -148,7 +167,7 @@ def review_cross_source(frozen,path,result,cfg,config,output,distinct,protected,
             if not isinstance(cache_hits,int): cache_hits=0
         except (TeacherError,OSError,ValueError,KeyError,TypeError) as e:
             errors["_teacher"]=str(e)
-    merges=apply_verdicts(result,pairs,verdicts,coverage,distinct)
-    return merges,{"protocol":PROTOCOL,"pairs":pairs,"verdicts":verdicts,"coverage":coverage,
+    merges=apply_verdicts(result,pairs,verdicts,coverage,distinct,render_primary=render_primary)
+    return merges,{"protocol":"render_primary_identity_v1" if render_primary else PROTOCOL,"pairs":pairs,"verdicts":verdicts,"coverage":coverage,
         "errors":errors,"suppressed_duplicates":{eid:m["reference"] for eid,m in merges.items()},
         "gpt_calls":calls,"gpt_cache_hits":cache_hits,"seconds":perf_counter()-start}

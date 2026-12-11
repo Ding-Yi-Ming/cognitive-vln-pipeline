@@ -64,6 +64,29 @@ def prepare_frames(frames, capture, historical, meta, *, renderer=DetectorImages
     return dict(stats)
 
 
+def retained_h3_report(raw, reference, originals):
+    """Exact retained simulator IDs, not just equal aggregate coverage."""
+    def selected(frames):
+        return {(f["id"],name) for f in frames if not f.get("geometry_reused_from")
+                for name,d in f.get("semantic_acquisition",{}).items() if d["selected"]}
+    actual,expected=selected(raw),selected(reference)
+    native=sum(len(f.get("original_views",{})) for f in raw
+               if not f.get("geometry_reused_from"))
+    if native!=originals["planned_unique_originals"]:
+        raise ValueError("original selection count mismatch")
+    if any(r.get("replaces_simulator") for f in raw for r in f.get("original_views",{}).values()):
+        raise ValueError("a native photo replaced a simulator keyframe")
+    counts={"simulator":len(actual),"original":native,"total":len(actual)+native}
+    return {"protocol":"retained_simulator_h3_v1","status":"complete",
+            "refinement_disabled":True,"before_counts":counts,"after_counts":counts,
+            "removed_counts":{"simulator":0,"original":0,"total":0},
+            "surface_retained":1.,"independent_retained":1.,
+            "reference_coverage_pass":actual==expected,
+            "reference_check":"exact_simulator_keyframe_ids",
+            "missing_reference_views":sorted(expected-actual),
+            "extra_simulator_views":sorted(actual-expected)}
+
+
 def run(args):
     source=Path(args.capture).resolve()
     out=Path(args.output).resolve()
@@ -86,6 +109,7 @@ def run(args):
     mapping=historical["mapping"]
     for key in ("coverage_acquisition","global_photo_selection","original_photos"):
         mapping[key]=deepcopy(current["mapping"][key])
+    mapping["render_primary_instances"]=current["mapping"].get("render_primary_instances",False)
     if not mapping["coverage_acquisition"].get("independent_source_ledgers"):
         raise ValueError("use the current independent-source photo selection config")
     mapping["original_photos"].update(enabled=True,require_dataset=True)
@@ -114,8 +138,11 @@ def run(args):
     write_json(out/"original-photo-audit.json",originals)
     reference=[{**f,"original_views":{},"original_acquisition":{}} for f in raw]
     select_historical_views(capture,reference,mapping)
-    global_report=refine_global_selection(raw,capture,mapping,load_depth,
-                                         reference_frames=reference)
+    if mapping["global_photo_selection"].get("enabled",True):
+        global_report=refine_global_selection(raw,capture,mapping,load_depth,
+                                             reference_frames=reference)
+    else:
+        global_report=retained_h3_report(raw,reference,originals)
     if global_report.get("status")!="complete":
         raise RuntimeError("global selection did not complete: "+str(global_report.get("status")))
     counts=global_report["after_counts"]
@@ -139,7 +166,7 @@ def run(args):
                 historical_capture_reselection={"source":str(source),"rgb_restoration":restored,
                                                 "selected_counts":counts})
     write_json(capture/"capture.json",meta)
-    budget_pass=counts["total"]<=args.max_photos
+    budget_pass=args.max_photos is None or counts["total"]<=args.max_photos
     reference_pass=global_report.get("reference_coverage_pass") is True
     summary={"status":("selection_only_complete" if budget_pass and reference_pass else
                        "selection_requires_review"),"source_capture":str(source),
@@ -163,10 +190,10 @@ def main(argv=None):
     p.add_argument("--capture",required=True)
     p.add_argument("--config",default="configs/gpt_only.json")
     p.add_argument("--output",required=True)
-    p.add_argument("--max-photos",type=int,default=400,
-                   help="Review gate, not a truncation cap; retain complete audit if exceeded")
+    p.add_argument("--max-photos",type=int,default=None,
+                   help="Optional review gate; no default photo-count limit or truncation")
     args=p.parse_args(argv)
-    if args.max_photos<1:
+    if args.max_photos is not None and args.max_photos<1:
         p.error("--max-photos must be positive")
     run(args)
 

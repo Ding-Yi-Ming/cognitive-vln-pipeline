@@ -136,6 +136,10 @@ def annotation_settings_sha256(config):
                                             AUTO_ASYMMETRIC_REFERENCE_FRACTION, OBSERVATION_INHERITANCE_CONTAINMENT)
         from .instance_view_selection import PROTOCOL as VIEW_PROTOCOL
         payload["instance_view_protocol"] = VIEW_PROTOCOL
+        payload["render_primary_instances"] = config.get("mapping",{}).get("render_primary_instances",False)
+        if payload["render_primary_instances"]:
+            from .cross_source_identity import PAIR_PROMPT
+            payload["source_identity_protocol"] = digest({"protocol":"render_primary_identity_v1","prompt":PAIR_PROMPT})
         payload["cross_category_review"] = digest({"protocol":CONFLICT_PROTOCOL,"prompt":CONFLICT_PROMPT,
                                                   "final_protocol":GEOMETRY_IDENTITY_PROTOCOL,
                                                   "containment":AUTO_DUPLICATE_CONTAINMENT,
@@ -548,6 +552,14 @@ def apply_labels(frozen, audit):
             result[plan["reference"]].setdefault("cross_source_aliases",[]).append(
                 {"id":eid,"position":rows[eid]["position"],
                  "evidence_refs":[o["frame"] for o in rows[eid]["attributes"]]})
+        if plan.get("visual_identity_review") and plan["reference"] in result:
+            # Keep supplemental exact visual evidence separate from geometry
+            # observations, so pose, surface and bounds cannot change.
+            target=result[plan["reference"]]
+            target.setdefault("supplementary_visual_observations",[]).extend(
+                {"source_instance":eid,"frame":o["frame"],"polygon":o["values"].get("polygon"),
+                 "identity_pair":plan.get("pair_id")}
+                for o in rows[eid]["attributes"])
         if plan.get("relation")!="attachment" or plan["reference"] not in result:
             continue
         if audit["objects"].get(eid,{}).get("subordinate_of")!=plan["reference"]:

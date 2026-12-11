@@ -13,9 +13,8 @@ from scipy.spatial import cKDTree
 from ..io import append_jsonl, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
 from ..pipeline.world import World
-from ..pipeline.point_landmarks import merge_glass_point_spaces
 from ..pipeline.view_pipeline import OrderedViewPipeline, admit_view
-from ..pipeline.mask_graph_fusion import consolidate_mask_graph, compact_spatial_audit, METHOD as INSTANCE_FUSION_METHOD
+from ..pipeline.mask_graph_fusion import consolidate_mapping_instances, compact_spatial_audit, METHOD as INSTANCE_FUSION_METHOD
 from ..sam31_detector import cached_sam_detection, prefetch_fixed_sam, open_detector, segmentation_mode, independent_labeling, prompt_policy
 from ..v3.instance_labeler import freeze_instances, label_world, use_qwen_label_model
 from ..v3.landmark_mapping import (enabled as landmark_enabled, prepare_fixed_detection,
@@ -469,10 +468,8 @@ def build(args,cfg):
                           and (independent or not mapping.get("detector_expand_observed_cues", False)))
         spatial = None
         if detector_meta is not None:
-            spatial = consolidate_mask_graph(semantic.entities, semantic.object_policy)
-            spatial["glass_space_dedup"]=merge_glass_point_spaces(semantic.entities,semantic.object_policy,frames,nodes)
-            spatial["after"]=len(semantic.entities)
-            spatial["removed_entities"]=spatial["before"]-spatial["after"]
+            spatial = consolidate_mapping_instances(semantic.entities,semantic.object_policy,frames,nodes,
+                render_primary=mapping.get("render_primary_instances",False))
             write_json(root/"spatial-merge-audit.json", spatial)
         if independent:
             # Release SAM before reviewing the frozen instance evidence.

@@ -36,3 +36,16 @@ def test_restore_sparse_rgb_and_keep_aliases(tmp_path):
     assert frame["views"]["front"]["rgb_role"]=="replayed_candidate"
     assert (tmp_path/"depth.npz").read_bytes()==b"depth unchanged"
     assert (tmp_path/"old.jpg").read_bytes()==b"saved RGB"
+
+
+def test_retained_h3_requires_exact_ids_not_equal_counts():
+    from scripts.reselect_capture import retained_h3_report
+    raw=[{"id":"f0","semantic_acquisition":{"front":{"selected":True}},
+          "original_views":{"native":{"replaces_simulator":False}}}]
+    reference=[{"id":"f0","semantic_acquisition":{"front":{"selected":True}}}]
+    originals={"planned_unique_originals":1}
+    report=retained_h3_report(raw,reference,originals)
+    assert report["reference_coverage_pass"]
+    assert report["after_counts"]=={"simulator":1,"original":1,"total":2}
+    reference[0]["semantic_acquisition"]={"left":{"selected":True}}
+    assert not retained_h3_report(raw,reference,originals)["reference_coverage_pass"]

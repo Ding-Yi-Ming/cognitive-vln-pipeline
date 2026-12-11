@@ -515,3 +515,71 @@ def consolidate_mask_graph(entities, policy):
 def compact_spatial_audit(report):
     """Keep counts and lineage in the map, raw evidence in the offline audit."""
     return {k:v for k,v in report.items() if k not in {"clusters", "surface_refinement_edits"}}
+
+
+def observation_domain(row):
+    """Only original RGB-D references mark the native geometry domain."""
+    sources={o["frame"].partition(":")[2].startswith("original_")
+             for o in row.get("attributes",[])}
+    return "original" if sources=={True} else "simulator" if sources=={False} else "mixed"
+
+
+def consolidate_mapping_instances(entities, policy, frames, nodes, *, render_primary=False):
+    """Reuse MaskClustering and glass recovery independently in each source.
+
+    No native point or mask may alter the simulator cluster graph. Both
+    populations remain available for semantic validation and identity review.
+    """
+    from .point_landmarks import merge_glass_point_spaces
+    if not render_primary:
+        report=consolidate_mask_graph(entities,policy)
+        report["glass_space_dedup"]=merge_glass_point_spaces(entities,policy,frames,nodes)
+        report["after"]=len(entities)
+        report["removed_entities"]=report["before"]-report["after"]
+        return report
+    native={eid:row for eid,row in entities.items() if observation_domain(row)=="original"}
+    sim={eid:row for eid,row in entities.items() if eid not in native}
+    if any(observation_domain(row)=="mixed" and row.get("source")=="sam31_rgbd"
+           and row.get("attributes") for row in sim.values()):
+        raise ValueError("render-primary fusion requires source-pure raw SAM observations")
+    reports={}
+    started=perf_counter()
+    before=len(entities)
+    for domain,group in (("simulator",sim),("original",native)):
+        if not group:
+            continue
+        r=consolidate_mask_graph(group,policy)
+        r["glass_space_dedup"]=merge_glass_point_spaces(group,policy,frames,nodes)
+        r["after"]=len(group)
+        r["removed_entities"]=r["before"]-r["after"]
+        reports[domain]=r
+    entities.clear()
+    entities.update(sim)
+    entities.update(native)
+    # Preserve the established audit keys and exact per-source lineage.
+    report={"protocol":PROTOCOL,"method":METHOD,"source_policy":"render_primary_v1",
+            "before":before,"after":len(entities),"removed_entities":before-len(entities),
+            "source_counts":{k:{"before":v["before"],"after":v["after"]} for k,v in reports.items()},
+            "elapsed_seconds":round(perf_counter()-started,3)}
+    for key in ("merged_clusters","surface_merge_count","blocked_distinct_count",
+                "undersegment_removed","missing_surface","observations","observer_views",
+                "surface_refinement_seconds"):
+        report[key]=sum(r.get(key,0) for r in reports.values())
+    for key in ("clusters","surface_merge_edges","blocked_distinct_pairs",
+                "undersegment_observations","iterations","surface_refinement_edits"):
+        report[key]=[item for r in reports.values() for item in r.get(key,[])]
+    report["blocked_distinct_samples_truncated"]=any(r.get("blocked_distinct_samples_truncated") for r in reports.values())
+    for key in ("surface_field","surface_resolution_m"):
+        report[key]=next((r[key] for r in reports.values() if key in r),None)
+    for key in ("surface_refinement","phase_seconds"):
+        totals=Counter()
+        for r in reports.values():
+            totals.update(r.get(key,{}))
+        report[key]=dict(totals)
+    report["point_landmarks"]={"sources":{k:r["point_landmarks"] for k,r in reports.items()}}
+    glass=[r["glass_space_dedup"] for r in reports.values()]
+    report["glass_space_dedup"]={"protocol":glass[0]["protocol"] if glass else "none",
+        "max_distance_m":glass[0]["max_distance_m"] if glass else None,
+        "groups":[g for r in glass for g in r["groups"]],
+        "removed":sum(r["removed"] for r in glass)}
+    return report
