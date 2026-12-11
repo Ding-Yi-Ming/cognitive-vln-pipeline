@@ -24,8 +24,9 @@ or identity proof. Do not conflate adjacent same-category objects. For point
 landmarks, XYZ is approximate. Use uncertain if any outline or identity is unclear.
 """
 
-def propose_pairs(rows,result,distinct=(),protected=(), *, render_primary=False):
+def propose_pairs(rows,result,distinct=(),protected=(), *, render_primary=False, expanded=None):
     """Bidirectional near-surface retrieval; spatial similarity never deletes."""
+    expanded=render_primary if expanded is None else expanded
     groups=defaultdict(list)
     for eid,row in rows.items():
         verdict=result.get(eid,{})
@@ -46,7 +47,7 @@ def propose_pairs(rows,result,distinct=(),protected=(), *, render_primary=False)
         if not point and len(cells)<12:
             continue
         xyz=pos[None,:] if point else voxel_centers(cells,GRAPH_VOXEL_M)
-        groups[verdict["category"]].append((eid,next(iter(sources)),pos,point,xyz,len(obs),cKDTree(xyz)))
+        groups[verdict["category"]].append((eid,next(iter(sources)),pos,point,xyz,len(obs),cKDTree(xyz),xyz.min(axis=0),xyz.max(axis=0)))
     pairs={}
     # The old joint-source profile keeps its exact-category behavior.
     # Separate-source review also retrieves compatible carrier names.
@@ -55,9 +56,9 @@ def propose_pairs(rows,result,distinct=(),protected=(), *, render_primary=False)
         for category_b,b in candidates[i+1:]:
                 cross = a[1]!=b[1]
                 compatible = same_carrier_names(category_a,category_b)
-                if not compatible and not (render_primary and cross and not (a[3] or b[3])):
+                if not compatible and not (expanded and cross and not (a[3] or b[3])):
                     continue
-                if not render_primary and category_a!=category_b:
+                if not expanded and category_a!=category_b:
                     continue
                 if (a[1]==b[1] and not render_primary) or frozenset((a[0],b[0])) in distinct:
                     continue
@@ -66,14 +67,13 @@ def propose_pairs(rows,result,distinct=(),protected=(), *, render_primary=False)
                 # Use a cheap observed-surface box gap before querying the
                 # existing metric near-surface evidence. Never infer identity
                 # from box overlap or a relaxed distance alone.
-                if not (render_primary and cross) and distance>1.5:
+                if not (expanded and cross) and distance>1.5:
                     continue
                 if a[3] or b[3]:
-                    if distance>(.75 if render_primary and cross else .35):
+                    if distance>(.75 if expanded and cross else .35):
                         continue
                 elif np.linalg.norm(np.maximum(0.,np.maximum(
-                        a[4].min(axis=0)-b[4].max(axis=0),
-                        b[4].min(axis=0)-a[4].max(axis=0))))>.07500001:
+                        a[7]-b[8], b[7]-a[8]))))>.07500001:
                     continue
                 da=b[6].query(a[4],k=1)[0];db=a[6].query(b[4],k=1)[0]
                 fa=float(np.mean(da<=.075));fb=float(np.mean(db<=.075))
@@ -84,7 +84,7 @@ def propose_pairs(rows,result,distinct=(),protected=(), *, render_primary=False)
                     if min(np.count_nonzero(da<=.075),np.count_nonzero(db<=.075))<12:
                         continue
                     bilateral=min(fa,fb)>=.25 and max(fa,fb)>=.65
-                    contained=render_primary and cross and max(fa,fb)>=.85
+                    contained=expanded and cross and max(fa,fb)>=.85
                     if not (bilateral or contained):
                         continue
                     if not compatible and not contained:
@@ -140,8 +140,9 @@ def review_cross_source(frozen,path,result,cfg,config,output,distinct,protected,
     render_primary=config.get("mapping",{}).get("render_primary_instances",False)
     prompt=(PAIR_PROMPT.replace("drawn on different image sources","drawn on the same or different image sources")
             if render_primary else PAIR_PROMPT)
-    pairs=propose_pairs(frozen["instances"],result,distinct,protected,render_primary=render_primary)
-    if render_primary and cfg.get("identity_group_review",True):
+    grouped=render_primary and cfg.get("identity_group_review",True)
+    pairs=propose_pairs(frozen["instances"],result,distinct,protected,render_primary=render_primary,expanded=grouped)
+    if grouped:
         return review_identity_groups(frozen,path,result,cfg,config,output,distinct,pairs,factory,start)
     verdicts={};coverage={};errors={};calls=0;cache_hits=0
     proposals={eid:{"proposed_category":v["category"]} for eid,v in result.items() if v.get("category")}
