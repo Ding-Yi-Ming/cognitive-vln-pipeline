@@ -54,7 +54,7 @@
     },
     "detector_imgsz": 1008,
     "sam31_workers": 2,
-    "render_primary_instances": true,
+    "render_primary_instances": false,
     "global_photo_selection": {
       "enabled": false,
       "min_surface_retained": 0.995,
