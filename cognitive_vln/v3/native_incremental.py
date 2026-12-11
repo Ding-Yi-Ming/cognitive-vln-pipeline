@@ -14,21 +14,48 @@ from scipy.spatial import cKDTree
 
 from ..io import file_digest, write_json
 from ..pipeline.mask_graph_fusion import observation_domain
+from ..pipeline.point_landmarks import point_only
 from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface, voxel_centers
 from .identity_containment import IDENTITY_CONTAINMENT, contained
 from .near_identity_premerge import native_glass_protected
 from .local_category_agreement import same_carrier_names
 from .pre_review_geometry import cells, safe, _link_evidence
-from ..v2.object_vocabulary import normalize_label
+from ..v2.object_vocabulary import normalize_label, known_object_category
+from ..v2.official_object_terms import FINE_OBJECT_PARENTS, OFFICIAL_FAMILY_HINTS
 
-PROTOCOL = "confirmed_render_semantic_position_union_native_supplement_v3"
+PROTOCOL = "confirmed_render_vocab_position_surface_native_supplement_v4"
 LEGACY_PROTOCOLS = ("confirmed_render_union_native_supplement_v1",
-                    "confirmed_render_position_union_native_supplement_v2")
+                    "confirmed_render_position_union_native_supplement_v2",
+                    "confirmed_render_semantic_position_union_native_supplement_v3")
 # Generic fixture descriptions can denote any of these specific lights.
 # This relation is local to native position filtering: do not equate
 # different specific light types or change the global review vocabulary.
 _LIGHT_FIXTURE_TYPES = frozenset(("lamp","ceiling light","pendant light",
     "chandelier","wall lamp","floor lamp","table lamp"))
+# Direct broad/specific names from the existing core/detail inventory that
+# can describe the same carrier. This is NOT the full navigation retrieval
+# hierarchy: do not use transitive closure or equate distinct siblings/parts.
+_POSITION_FINE_CHILDREN = frozenset((
+    "armchair","bar stool","ottoman","coffee table","dining table","nightstand",
+    "side table","dresser","wardrobe","bookshelf","vanity","floor lamp",
+    "table lamp","wall lamp","painting","poster","cushion","bath mat",
+    "doormat","shower curtain","bathrobe","coatrack","potted plant",
+    "bunk bed","recliner","rocking chair","office chair","dining chair",
+    "towel rack","radiator","wall clock","alarm clock","step stool"))
+_POSITION_OFFICIAL_CHILDREN = frozenset((
+    "ceiling light","runner carpet","mat","coffee grinder","electric grill",
+    "paper towel roll","paper towel dispenser","tape dispenser","wine rack",
+    "spice rack"))
+_POSITION_VOCAB_PAIRS = frozenset(
+    frozenset((child,parent))
+    for mapping,allowed in ((FINE_OBJECT_PARENTS,_POSITION_FINE_CHILDREN),
+                            (OFFICIAL_FAMILY_HINTS,_POSITION_OFFICIAL_CHILDREN))
+    for child,parent in mapping.items() if child in allowed)
+# Explicitly distinct object parts must not become position aliases via legacy
+# instruction-oriented lookup (e.g. headboard -> bed).
+_POSITION_PART_NAMES = frozenset(("picture frame","photo frame","headboard",
+    "footboard","bed frame","bedframe","bed canopy","tabletop","drawer",
+    "drawers","curtain rod","shower curtain rod","closet rod"))
 POSITION_DISTANCE_M = .75
 COVERAGE_DISTANCE_M = .10
 WORK_KEYS = ("calls","cache_hits","gpt_calls","gpt_cache_hits","input_tokens","output_tokens","seconds")
@@ -37,13 +64,43 @@ def _raw_ids(eid,row):
     return {eid}|set(row.get("merged_entity_ids",[]) or [])
 
 def _position_category_match(a,b):
-    """Same normalized name or vetted broad/specific carrier names."""
+    """Match vocabulary aliases and direct same-carrier relations only."""
     if not a or not b:
         return False
     a,b=normalize_label(a),normalize_label(b)
-    return bool(a and b and (a==b or same_carrier_names(a,b)
+    if not a or not b:
+        return False
+    if a==b:
+        return True
+    if a in _POSITION_PART_NAMES or b in _POSITION_PART_NAMES:
+        return False
+    ca=known_object_category(a,strip_modifiers=False) or a
+    cb=known_object_category(b,strip_modifiers=False) or b
+    if ca in _POSITION_PART_NAMES or cb in _POSITION_PART_NAMES:
+        return False
+    return (ca==cb or same_carrier_names(ca,cb)
+        or frozenset((ca,cb)) in _POSITION_VOCAB_PAIRS
+        or (ca=="light fixture" and cb in _LIGHT_FIXTURE_TYPES)
+        or (cb=="light fixture" and ca in _LIGHT_FIXTURE_TYPES)
         or (a=="light fixture" and b in _LIGHT_FIXTURE_TYPES)
-        or (b=="light fixture" and a in _LIGHT_FIXTURE_TYPES)))
+        or (b=="light fixture" and a in _LIGHT_FIXTURE_TYPES))
+
+
+def _confirmed_surface_cells(row):
+    """Collect valid retained measured surfaces of an already reviewed object.
+
+    Multiple masks from one frame are allowed here: they were not suitable
+    for pre-review mask inheritance, but they do not invalidate the confirmed
+    physical landmark as a reference for coverage. Never use reflected or
+    pending geometry, or synthesize a surface for a point landmark.
+    """
+    if point_only(row) or row.get("experimental_geometry_pending"):
+        return set()
+    return set().union(*(decode_surface(o["values"].get(GRAPH_FIELD) or "")
+        for o in row.get("attributes",[])
+        if not o["values"].get("possible_reflection")
+        and not o["values"].get("possible_reflection_hint")
+        and len(o["values"].get("polygon") or [])>=3))
 
 
 def _position(row):
@@ -72,6 +129,7 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=()):
     def distinct(a,b):
         return any(frozenset((x,y)) in veto for x in a for y in b)
     refs={}
+    restored_surface_refs=[]
     position_refs=defaultdict(list)
     for eid,row in sorted(rendered_rows.items()):
         v=row.get("vlm_annotation",{})
@@ -84,13 +142,13 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=()):
         raw=_raw_ids(eid,row)
         if label and p is not None:
             position_refs[label].append((eid,p,raw))
-        if not safe(row):
-            continue
-        ps=cells(row)
+        ps=_confirmed_surface_cells(row)
         if len(ps)<12:
             continue
         xyz=voxel_centers(ps,GRAPH_VOXEL_M)
-        refs[eid]=(cKDTree(xyz),xyz.min(0),xyz.max(0),_raw_ids(eid,row))
+        refs[eid]=(cKDTree(xyz),xyz.min(0),xyz.max(0),raw)
+        if not safe(row):
+            restored_surface_refs.append(eid)
     filtered={};decisions={};protected=[]
     for eid,row in sorted(native_rows.items()):
         label=proposals.get(eid,{}).get("proposed_category")
@@ -175,6 +233,8 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=()):
             "position_distance_threshold_m":POSITION_DISTANCE_M,
             "identity_containment":IDENTITY_CONTAINMENT,
             "rendered_reference_count":len(refs),
+            "restored_rendered_surface_reference_count":len(restored_surface_refs),
+            "restored_rendered_surface_reference_ids":restored_surface_refs,
             "rendered_position_reference_count":sum(map(len,position_refs.values())),
             "position_filtered_count":sum(d["reason"]=="covered_by_same_category_position" for d in filtered.values()),
             "position_compatible_filtered_count":sum(d.get("position_category_match")=="compatible" for d in filtered.values()),
@@ -246,6 +306,7 @@ def annotate_incremental(path, output, config, *, worker_factory, identity=None)
     print(f"Native incremental coverage: {len(native_ids)} -> {len(keep)} "
           f"({coverage['position_filtered_count']} same/compatible name within {POSITION_DISTANCE_M:g}m, including {coverage['position_compatible_filtered_count']} compatible-name matches; "
           f"{coverage['surface_filtered_count']} additional surface-covered; "
+          f"{coverage['restored_rendered_surface_reference_count']} restored confirmed surface references; "
           f"{len(coverage['protected_native_glass_ids'])} protected)",flush=True)
     native_audit=run_stage(keep,"native_supplement_review")
     stages=[{"name":"rendered","source_ids":sim_ids,"audit":sim_audit},
