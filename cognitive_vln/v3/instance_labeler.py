@@ -517,11 +517,23 @@ def apply_labels(frozen, audit):
     from .observation_repair import repaired_rows
     rows=repaired_rows(frozen,audit)
     result={}
+    # Apply this only to the new normal geometry profile, not historical
+    # frozen maps or the diagnostic full-prompt replay. A residual fragment
+    # may still be named as a pillow by the VLM; keep that verdict in the
+    # audit, rather than creating an independent navigation node.
+    from .navigation_attachment_policy import ATTRIBUTE_ONLY_PROMPTS
+    metadata=frozen.get("metadata",{})
+    carrier_profile=(metadata.get("detector",{}).get("landmark_detection_protocol")
+                     == "sam31_fixed_landmark_v4_carrier_attributes"
+                     and bool(metadata.get("prompt_classes"))
+                     and not (ATTRIBUTE_ONLY_PROMPTS & set(metadata["prompt_classes"])))
     for eid, verdict in audit["objects"].items():
         if verdict["status"] != "confirmed":
             continue
         row=deepcopy(rows[eid])
         category=verdict["category"]
+        if carrier_profile and category in ATTRIBUTE_ONLY_PROMPTS:
+            continue
         row["category"]=category
         row["kind"]="portal" if category in {"door","doorway"} else "landmark"
         row["vlm_annotation"]={**verdict,"model":audit["model"],"protocol":audit.get("annotation_protocol", PROTOCOL),

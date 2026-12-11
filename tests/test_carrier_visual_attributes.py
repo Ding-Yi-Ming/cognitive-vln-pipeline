@@ -47,3 +47,22 @@ class CarrierAttributesTests(unittest.TestCase):
         valid,errors=validate_visual_batch({"s":local},{"s":[ref]},{"s":"sofa"},require_reason=True)
         self.assertFalse(errors)
         self.assertEqual(valid["s"]["visual_attributes"],detail)
+
+    def test_no_residual_detail_nodes_in_new_profile(self):
+        from cognitive_vln.v3.instance_labeler import apply_labels
+        from test_instance_labeler import row
+        from cognitive_vln.v3.landmark_mapping import FIXED_DETECTION_PROTOCOL
+        rows={"s":row("s"),"p":row("p")}
+        detail={"cushions":{"value":"gold cushions","evidence_ref":"s:front"}}
+        verdicts={"s":{"status":"confirmed","category":"sofa","evidence_refs":["s:front"],
+                       "visual_attributes":detail},
+                  "p":{"status":"confirmed","category":"pillow","evidence_refs":["p:front"]}}
+        audit={"model":"test","objects":verdicts}
+        frozen={"instances":rows,"metadata":{"detector":{"landmark_detection_protocol":FIXED_DETECTION_PROTOCOL},
+                                              "prompt_classes":fixed_landmark_prompts()}}
+        result=apply_labels(frozen,audit)
+        self.assertEqual(set(result),{"s"})
+        self.assertEqual(result["s"]["vlm_annotation"]["visual_attributes"],detail)
+        self.assertIn("p",audit["objects"])
+        frozen["metadata"]["prompt_classes"]=fixed_landmark_prompts(include_attribute_only=True)
+        self.assertIn("p",apply_labels(frozen,audit))
