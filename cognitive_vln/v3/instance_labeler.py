@@ -79,7 +79,7 @@ def settings(config):
            "landmark_local_response": "validate", "landmark_local_batch_size": None,
            "landmark_gpt_review": True, "landmark_gpt_model": DEFAULT_GPT_MODEL,
            "landmark_gpt_max_new_tokens": None, "landmark_gpt_timeout_s": 180,
-           "identity_group_review": True,
+           "identity_group_review": True, "pre_review_geometry_merge": True,
            **config.get("instance_labeling", {})}
     if cfg["model"] not in MODELS:
         raise ValueError("instance_labeling.model must be Qwen3.8-27B or Qwen3.5-9B")
@@ -107,7 +107,7 @@ def settings(config):
         raise ValueError("invalid instance_labeling.landmark_gpt_max_new_tokens")
     if type(cfg["landmark_gpt_timeout_s"]) is not int or cfg["landmark_gpt_timeout_s"] <= 0:
         raise ValueError("invalid instance_labeling.landmark_gpt_timeout_s")
-    for key in ("arbitration_thinking", "require_gpt_core_review", "landmark_gpt_review", "identity_group_review"):
+    for key in ("arbitration_thinking", "require_gpt_core_review", "landmark_gpt_review", "identity_group_review", "pre_review_geometry_merge"):
         if type(cfg[key]) is not bool:
             raise ValueError(f"invalid instance_labeling.{key}")
     for key in ("batch_size", "views_per_instance", "context_resolution",
@@ -137,6 +137,9 @@ def annotation_settings_sha256(config):
                                             AUTO_ASYMMETRIC_REFERENCE_FRACTION, OBSERVATION_INHERITANCE_CONTAINMENT)
         from .instance_view_selection import PROTOCOL as VIEW_PROTOCOL
         payload["instance_view_protocol"] = VIEW_PROTOCOL
+        if cfg["pre_review_geometry_merge"]:
+            from .pre_review_geometry import PROTOCOL as PRE_REVIEW_PROTOCOL
+            payload["pre_review_geometry_protocol"] = PRE_REVIEW_PROTOCOL
         if config.get("mapping",{}).get("render_primary_instances",False):
             from .cross_source_identity import PAIR_PROMPT
             payload["render_primary_instances"] = True
@@ -511,7 +514,14 @@ def _annotate_single_pass(path, output, config, *, worker_factory=ModelWorker):
 def annotate(path, output, config, *, worker_factory=ModelWorker):
     if settings(config)["strategy"] == "landmark":
         from .landmark_mapping import annotate_landmarks
-        return annotate_landmarks(path, output, config, worker_factory=worker_factory)
+        from .pre_review_geometry import prepare_review_input
+        review_path = prepare_review_input(path, output, config)
+        audit = annotate_landmarks(review_path, output, config, worker_factory=worker_factory)
+        if Path(review_path).resolve() != Path(path).resolve():
+            audit["pre_review_geometry"] = read_json(review_path)["metadata"]["pre_review_geometry"]
+            audit["review_frozen_instances"] = str(review_path)
+            write_json(Path(output)/"annotation_audit.json", audit)
+        return audit
     if settings(config)["strategy"] == "single_pass":
         return _annotate_single_pass(path, output, config, worker_factory=worker_factory)
     from .verified_instance_labeling import annotate_verified
@@ -521,6 +531,10 @@ def annotate(path, output, config, *, worker_factory=ModelWorker):
 def apply_labels(frozen, audit):
     """Only confirmed semantics enter the active graph; raw geometry is untouched."""
     from .observation_repair import repaired_rows
+    # Public callers may still pass the original frozen artifact. Reproduce
+    # the exact pre-review mask inheritance before applying semantic repairs.
+    from .pre_review_geometry import replay_premerge
+    frozen=replay_premerge(frozen,audit.get("pre_review_geometry"))
     rows=repaired_rows(frozen,audit)
     result={}
     # Apply this only to the new normal geometry profile, not historical
@@ -595,7 +609,7 @@ def label_world(world, frozen_path, output, config, *, identity=None, worker_fac
         raise RuntimeError("No valid VLM verdicts; frozen instances retained, check annotation_audit.json")
     world.entities=apply_labels(frozen,audit)
     return {k:v for k,v in audit.items() if k not in {"objects","errors","missing_images","unresolved",
-                "passes","sam_evidence","stage_errors","local_verdicts","primary_local_verdicts","cross_category_review","post_gpt_identity_review","pre_gpt_identity_review","identity_merges","gpt_verdicts","gpt_required_ids","gpt_required_reasons","observation_repairs","mixed_instance_recovery","core_geometry_review","cross_source_identity_review"}} | {
+                "passes","sam_evidence","stage_errors","local_verdicts","primary_local_verdicts","cross_category_review","post_gpt_identity_review","pre_gpt_identity_review","identity_merges","gpt_verdicts","gpt_required_ids","gpt_required_reasons","observation_repairs","mixed_instance_recovery","core_geometry_review","cross_source_identity_review","pre_review_geometry"}} | {
         "frozen_instances":str(frozen_path),"unresolved_count":len(audit["unresolved"]),
         "missing_images_count":len(audit["missing_images"])}
 

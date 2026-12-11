@@ -1,0 +1,40 @@
+import numpy as np
+from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
+from cognitive_vln.v3.pre_review_geometry import measured_plan, merged_rows
+
+def row(ref, shift=0, polygon=None):
+    pts=np.array([[i*.025+shift,0,j*.025] for i in range(12) for j in range(12)])
+    return {"category":"unlabeled","position":[.15,0,.15],"views":[ref],
+            "attributes":[{"frame":ref,"values":{GRAPH_FIELD:encode_surface(pts,GRAPH_VOXEL_M),
+            "polygon":polygon or [[0,0],[.5,0],[.5,.5]],"confidence":.9}}]}
+
+def setup(a,b):
+    rows={"a":a,"b":b}
+    labels={eid:{"proposed_category":"chair"} for eid in rows}
+    pair={"target":"b","reference":"a","shared_voxels":144,
+          "target_voxels":144,"reference_voxels":144,
+          "target_surface_fraction":1.,"reference_surface_fraction":1.,"same_category":True}
+    return rows,labels,{"p1":pair}
+
+def test_pre_review_merges_measured_masks_before_semantics():
+    rows,labels,pairs=setup(row("f001:front"),row("f002:front"))
+    plans=measured_plan(rows,labels,pairs)
+    assert set(plans)=={"b"}
+    result=merged_rows(rows,plans)
+    assert set(result)=={"a"}
+    assert len(result["a"]["attributes"])==2
+    assert len(rows["a"]["attributes"])==1
+
+def test_pre_review_veto_cross_source_and_distinct_same_frame():
+    for a,b in [(row("f001:front"),row("f002:original_a")),
+                (row("f001:front"),row("f001:front",polygon=[[.5,.5],[.9,.5],[.9,.9]]))]:
+        assert not measured_plan(*setup(a,b))
+    rows,labels,pairs=setup(row("f001:front"),row("f002:front"))
+    assert not measured_plan(rows,labels,pairs,blocked=[["a","b"]])
+
+def test_pre_review_refuses_uncontained_mask_and_category_conflict():
+    rows,labels,pairs=setup(row("f001:front"),row("f002:front",shift=.2))
+    assert not measured_plan(rows,labels,pairs)
+    rows,labels,pairs=setup(row("f001:front"),row("f002:front"))
+    labels["b"]["proposed_category"]="lamp"
+    assert not measured_plan(rows,labels,pairs)
