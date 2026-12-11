@@ -74,6 +74,7 @@ def plan_cross_source(rows, proposals, evidence, blocked=()):
     raw_ids={eid:set(rows[eid].get("merged_entity_ids",[]))|{eid} for eid in allowed}
     veto={frozenset(p) for p in blocked if len(p)==2}
     candidates={}
+    render_evidence_ok={}
     for eid,ps in sorted(native.items()):
         if len(ps)<12 or displayed_masks(rows[eid],evidence[eid]) is None:
             continue
@@ -82,8 +83,11 @@ def plan_cross_source(rows, proposals, evidence, blocked=()):
         for ref,n in counts.items():
             if (proposals[eid]["proposed_category"]!=proposals[ref]["proposed_category"]
                     or not contained(n,len(ps))
-                    or displayed_masks(rows[ref],evidence[ref]) is None
                     or any(frozenset((a,b)) in veto for a in raw_ids[eid] for b in raw_ids[ref])):
+                continue
+            if ref not in render_evidence_ok:
+                render_evidence_ok[ref]=displayed_masks(rows[ref],evidence[ref]) is not None
+            if not render_evidence_ok[ref]:
                 continue
             # Every native outline must have direct measured support; an
             # entirely unrelated view cannot disappear into a supplement.
