@@ -124,10 +124,10 @@ def validate_carrier_attributes(value, category, refs):
     carrier = known_object_category(category) or normalize_label(category or "")
     if not isinstance(value, dict) or len(value) > len(CARRIER_ATTRIBUTE_PARENTS):
         raise ValueError("invalid visual_attributes mapping")
-    nouns = {"cushions": r"\\b(?:cushions?|pillows?)\\b",
-             "blanket": r"\\b(?:blankets?|quilts?|duvets?|comforters?|bedspreads?)\\b",
-             "tablecloth": r"\\b(?:tablecloths?|table cloths?)\\b",
-             "frame": r"\\bframes?\\b"}
+    nouns = {"cushions": r"\b(?:cushions?|pillows?)\b",
+             "blanket": r"\b(?:blankets?|quilts?|duvets?|comforters?|bedspreads?)\b",
+             "tablecloth": r"\b(?:tablecloths?|table cloths?)\b",
+             "frame": r"\bframes?\b"}
     out = {}
     for key, entry in value.items():
         if carrier not in CARRIER_ATTRIBUTE_PARENTS.get(key, ()):
@@ -136,7 +136,7 @@ def validate_carrier_attributes(value, category, refs):
             raise ValueError("invalid visual attribute record")
         phrase, ref = entry["value"], entry["evidence_ref"]
         if (not atom(phrase, 5) or not re.search(nouns[key], phrase, re.I)
-                or re.search(r"\\b(?:no|not|without|possibly|maybe|likely|or)\\b", phrase, re.I)
+                or re.search(r"\b(?:no|not|without|possibly|maybe|likely|or)\b", phrase, re.I)
                 or not isinstance(ref, str) or ref not in refs):
             raise ValueError("unsupported visual attribute or evidence ref")
         out[key] = {"value": phrase.strip().lower(), "evidence_ref": ref}
