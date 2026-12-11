@@ -140,7 +140,7 @@ def run(args):
     mapping["sam31_mode"] = "hybrid"
     mapping["detector_imgsz"] = IMAGE_SIZE
     configure_fixed_landmark_mapping(mapping)
-    classes = fixed_landmark_prompts()
+    classes = fixed_landmark_prompts(include_attribute_only=args.include_attribute_prompts)
     world = World(cfg["scene"], mapping, cfg["sensors"])
     paths = {}
     for ref, frame, view, record in selected:
@@ -176,6 +176,7 @@ def run(args):
     write_json(out / "run-provenance.json",{"head":subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip(),
         "dirty":subprocess.check_output(["git","status","--porcelain"],text=True).splitlines(),
         "config":str(Path(args.config).resolve()),"prompt_classes":classes,
+        "include_attribute_prompts":args.include_attribute_prompts,
         "selected_views":selection["target_refs"],"sam_stats":dict(stats),
         "qwen_calls":0,"gpt_calls":0})
     if file_digest(capture / "frames.json") != manifest_hash:
@@ -196,6 +197,8 @@ def main():
     p.add_argument("--sam-cache",help="optional exact-image SAM cache")
     p.add_argument("--min-pixels",type=int,default=8)
     p.add_argument("--select-only",action="store_true")
+    p.add_argument("--include-attribute-prompts",action="store_true",
+                   help="Diagnostic only: replay the old full SAM prompt list for comparison")
     p.add_argument("--refs",help="optional JSON list restricting to an inspected subset of sofa refs")
     p.add_argument("--variants",nargs="+",choices=("current","historical","no-part-prompts","no-underseg-sofa"),
                    default=["current","no-part-prompts","no-underseg-sofa"])

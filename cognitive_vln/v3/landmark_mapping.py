@@ -24,13 +24,15 @@ from ..pipeline.point_landmarks import point_only
 from .local_category_agreement import (REVIEW_CLASSES, REVIEW_VOCABULARY_PROMPT,
     category_agreement, category_check, review_category, same_carrier_names)
 from .semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
+from .navigation_attachment_policy import (ATTRIBUTE_ONLY_PROMPTS, CARRIER_ATTRIBUTE_PARENTS,
+    CARRIER_ATTRIBUTE_PROMPT, attach_visual_attributes)
 from .verified_instance_labeling import _category, validate_verdict, sam_evidence
 from .instance_labeler import settings, load_frozen, annotation_settings_sha256, PROTOCOL
 
 LANDMARK_PROTOCOL = "vlm_discovery_metric_landmarks_v1"
 DISCOVERY_PROTOCOL = "vlm_category_inventory_v9_precision_first_core_sam"
 DISCOVERY_HARD_TOKEN_CAP = 256
-FIXED_DETECTION_PROTOCOL = "sam31_fixed_full_landmark_v3_material_risks"
+FIXED_DETECTION_PROTOCOL = "sam31_fixed_landmark_v4_carrier_attributes"
 
 # Shared visual admission rules, not a closed vocabulary. Keep the examples
 # about observable evidence rather than disallowing any genuine object class.
@@ -115,7 +117,7 @@ outlines of the same physical object. Name the real marked object accurately
 even if another candidate may represent it; if that identity is clear, do
 not flag duplicate solely because the other outline overlaps. The measured
 geometry stage handles confirmed duplicate IDs. Never confuse a separate
-loose object with the furniture supporting it."""
+loose object with the furniture supporting it.""" + "\n" + CARRIER_ATTRIBUTE_PROMPT
 
 VALIDATION_PROTOCOL = "independent_category_visual_validation_v3"
 VALIDATION_REASON_MAX_CHARS = 96
@@ -160,7 +162,7 @@ Do not repeat the questions or explain outside the JSON. Do not merge or invent 
 Return one compact JSON object keyed directly by the actual input IDs:
 {"ID":{"reason":"Seat and back match; outlines cover the same sofa.","category":"sofa","mask_correct":true,"instance_consistent":true,"suspect_refs":[]}}
 Replace ID with the real input key. No outer wrapper, Markdown or prose. Copy exact view_ref strings (not image numbers); use [] if none. Include every requested ID once.
-""" + "\n" + REVIEW_VOCABULARY_PROMPT
+""" + "\n" + REVIEW_VOCABULARY_PROMPT + "\n" + CARRIER_ATTRIBUTE_PROMPT
 
 GPT_REPAIR_PROMPT = AUDIT_PROMPT + """
 Additional authority: You may correct a measured instance by removing specific
@@ -208,7 +210,7 @@ Confirmed requires an accurate ordinary noun and a physical object_type.
 All other statuses require null category. Issues may be any of wrong_label,
 mixed_instances, duplicate, wrong_position, wrong_extent, weak_evidence,
 possible_missing. Do not invent geometry or identities.
-"""
+""" + "\n" + CARRIER_ATTRIBUTE_PROMPT
 
 ISSUES = {"wrong_label", "mixed_instances", "duplicate", "wrong_position",
           "wrong_extent", "weak_evidence", "possible_missing"}
@@ -336,10 +338,18 @@ def cached_call(worker, request, cache, stats):
     return response
 
 
-def fixed_landmark_prompts():
-    """Retain full canonical vocabulary, add open-vocabulary material prompts."""
+def fixed_landmark_prompts(*, include_attribute_only=False):
+    """Separate the geometry prompt list from the unchanged language vocabulary.
+
+    The opt-in full list exists for controlled diagnostic replay only.
+    Material aliases are derived from the SAME base, so excluded carrier
+    details cannot re-enter through e.g. glass picture frame.
+    """
     from ..pipeline.material_risk import active_material_prompts
-    base=[*CORE_OBJECTS,*DETAIL_OBJECTS]
+    if ATTRIBUTE_ONLY_PROMPTS & set(CORE_OBJECTS):
+        raise ValueError("cannot defer a core navigation landmark")
+    base=[c for c in (*CORE_OBJECTS,*DETAIL_OBJECTS)
+          if include_attribute_only or c not in ATTRIBUTE_ONLY_PROMPTS]
     return list(dict.fromkeys([*base,*active_material_prompts(base)]))
 
 
@@ -392,6 +402,7 @@ def prepare_fixed_detection(config, frames, images, capture, output, *, dense, d
     audit = {"protocol": LANDMARK_PROTOCOL, "detection_protocol": FIXED_DETECTION_PROTOCOL,
              "status": "disabled", "reason": "fixed_full_vocabulary",
              "selected_views": len(paths), "prompt_classes": fixed_landmark_prompts(),
+             "attribute_only_prompts": sorted(ATTRIBUTE_ONLY_PROMPTS),
              "qwen_discovery_calls": 0}
     write_json(output/"vlm_discovery.json", audit)
     record_details("vlm_discovery", audit)
@@ -671,7 +682,14 @@ def validation_response_schema(presented):
             "suspect_refs": {"type":"array","items":{"type":"string",**({"enum":allowed} if allowed else {})},
                              "maxItems":len(allowed)},
         }
-        properties[eid] = {"type":"object","properties":fields,"required":list(fields),
+        required = list(fields)
+        fields["visual_attributes"] = {"type":"object","additionalProperties":False,
+            "properties":{key:{"type":"object","additionalProperties":False,
+                "required":["value","evidence_ref"],
+                "properties":{"value":{"type":"string","maxLength":64},
+                    "evidence_ref":{"type":"string",**({"enum":allowed} if allowed else {})}}}
+                for key in CARRIER_ATTRIBUTE_PARENTS}}
+        properties[eid] = {"type":"object","properties":fields,"required":required,
                            "additionalProperties":False}
     return {"type":"object","properties":properties,"required":list(properties),
             "additionalProperties":False}
@@ -689,7 +707,7 @@ def validate_visual_batch(value, presented, proposed, *, image_refs=None, requir
             row=value["objects"][eid]
             allowed_fields=keys|{"category","suspect_refs","reason"}
             required_fields=allowed_fields if require_reason else keys|{"category"}
-            if not isinstance(row,dict) or not required_fields<=set(row)<=allowed_fields:
+            if not isinstance(row,dict) or not required_fields<=set(row)<=allowed_fields|{"visual_attributes"}:
                 raise ValueError("invalid independent classification fields")
             reason = row.get("reason")
             if (require_reason or "reason" in row) and (
@@ -736,6 +754,8 @@ def validate_visual_batch(value, presented, proposed, *, image_refs=None, requir
                 "suspect_refs":sorted(set(suspects))}
             if reason is not None:
                 records[eid]["reason"] = reason.strip()
+            attach_visual_attributes(records[eid],row.get("visual_attributes",{}),
+                                     records[eid]["evidence_refs"])
         except (ValueError,TypeError,KeyError) as error:
             errors[eid]=str(error)
     if set(value["objects"])-set(presented):

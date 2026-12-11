@@ -36,7 +36,7 @@ def validate_external(frozen,raw,input_sha):
     for eid,entry in sorted(verdicts.items()):
         if not isinstance(entry,dict) or not {"status","category","evidence_refs","reason"}<=entry.keys():
             raise ValueError("incomplete external verdict: "+eid)
-        if set(entry)-{"status","category","evidence_refs","reason","remove_refs"}:
+        if set(entry)-{"status","category","evidence_refs","reason","remove_refs","visual_attributes"}:
             raise ValueError("unexpected external verdict fields: "+eid)
         reason=entry["reason"]
         if not isinstance(reason,str) or not reason.strip():
@@ -52,6 +52,8 @@ def validate_external(frozen,raw,input_sha):
             verdict=result[eid]
         verdict.update(reason=reason,review_stage="gpt",
                        validation_protocol=REVIEW_PROTOCOL,requires_external_review=False)
+        from .navigation_attachment_policy import attach_visual_attributes
+        attach_visual_attributes(verdict,entry.get("visual_attributes",{}),verdict["evidence_refs"])
         removals=entry.get("remove_refs",{})
         if not isinstance(removals,dict) or any(not isinstance(k,str) or not isinstance(v,str)
                 or not v.strip() for k,v in removals.items()):

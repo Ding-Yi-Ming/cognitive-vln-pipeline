@@ -156,6 +156,14 @@ def replace_objects(data, world, capture, *, reviewer=None, independent_labels=F
             entity["mask_geometry_evidence"] = item.get("mask_geometry_evidence", {})
             entity["review_evidence"] = item["vlm_annotation"]["evidence_refs"]
             annotation = item["vlm_annotation"]
+            # Evidence-bound carrier details are semantics, never detections
+            # or geometry; the attribute values remain searchable map atoms.
+            from .navigation_attachment_policy import validate_carrier_attributes
+            details = validate_carrier_attributes(annotation.get("visual_attributes",{}),
+                                                  category, entity["review_evidence"])
+            if details:
+                entity["attributes"].update({key:v["value"] for key,v in details.items()})
+                entity["visual_attribute_evidence"] = {key:v["evidence_ref"] for key,v in details.items()}
             entity["status"] = ("uncertain" if annotation.get("protocol") == "vlm_discovery_metric_landmarks_v1"
                 and annotation.get("requires_external_review") and item.get("gpt_object_review") != "confirmed"
                 else "confirmed")

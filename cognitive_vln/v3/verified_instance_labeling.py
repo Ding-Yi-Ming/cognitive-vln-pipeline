@@ -99,7 +99,7 @@ def validate_verdict(value, refs):
     """Strictly validate a single response, including actual view citations."""
     fields = {"status", "category", "object_type", "alternative_categories",
               "evidence_refs", "visual_cues"}
-    if not isinstance(value, dict) or set(value) != fields:
+    if not isinstance(value, dict) or not fields <= set(value) <= fields | {"visual_attributes"}:
         raise ValueError("invalid verdict schema")
     status, kind = value["status"], value["object_type"]
     if not isinstance(status, str) or status not in STATUSES or not isinstance(kind, str) or kind not in OBJECT_TYPES:
@@ -120,9 +120,11 @@ def validate_verdict(value, refs):
             len(evidence) != len(set(evidence)) or not isinstance(cues, dict) or
             set(cues) != set(evidence) or any(not isinstance(x, str) or not x.strip() or len(x) > 240 for x in cues.values())):
         raise ValueError("invalid visual evidence references or cues")
-    return {"status": status, "category": category, "object_type": kind,
-            "alternative_categories": alternatives, "evidence_refs": evidence,
-            "visual_cues": {k:v.strip() for k,v in cues.items()}}
+    verdict = {"status": status, "category": category, "object_type": kind,
+               "alternative_categories": alternatives, "evidence_refs": evidence,
+               "visual_cues": {k:v.strip() for k,v in cues.items()}}
+    from .navigation_attachment_policy import attach_visual_attributes
+    return attach_visual_attributes(verdict,value.get("visual_attributes",{}),evidence)
 
 
 def parse_verdict(text, refs):

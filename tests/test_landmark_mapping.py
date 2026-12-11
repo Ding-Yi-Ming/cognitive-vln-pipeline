@@ -86,7 +86,11 @@ class LandmarkMappingTests(unittest.TestCase):
                 paths=lm.prepare_fixed_detection(cfg,frames,images,root,root,dense=True,depth_loader=None)
             self.assertTrue(images.closed)
             self.assertEqual(set(paths),{"a:front"})
-            expected_prompts = set(BASE_OBJECTS) | set(active_material_prompts(BASE_OBJECTS))
+            from cognitive_vln.v3.navigation_attachment_policy import ATTRIBUTE_ONLY_PROMPTS
+            base = set(BASE_OBJECTS) - ATTRIBUTE_ONLY_PROMPTS
+            expected_prompts = base | set(active_material_prompts(base))
+            self.assertEqual(set(lm.fixed_landmark_prompts(include_attribute_only=True)),
+                             set(BASE_OBJECTS) | set(active_material_prompts(BASE_OBJECTS)))
             self.assertCountEqual(lm.fixed_landmark_prompts(), expected_prompts)
             audit=json.loads((root/"vlm_discovery.json").read_text())
             self.assertEqual(audit["qwen_discovery_calls"],0)

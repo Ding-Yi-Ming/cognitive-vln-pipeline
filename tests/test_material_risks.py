@@ -11,8 +11,13 @@ CAM={"position":[0.,1.,0.],"rotation_xyzw":[0.,0.,0.,1.],
      "fx":80.,"fy":80.,"cx":49.5,"cy":49.5,"width":100,"height":100}
 
 def test_material_prompts_keep_canonical_vocabulary():
-    active=active_material_prompts(BASE_OBJECTS)
-    assert set(BASE_OBJECTS)<=set(fixed_landmark_prompts())
+    from cognitive_vln.v3.navigation_attachment_policy import ATTRIBUTE_ONLY_PROMPTS
+    base=set(BASE_OBJECTS)-ATTRIBUTE_ONLY_PROMPTS
+    active=active_material_prompts(base)
+    assert base<=set(fixed_landmark_prompts())
+    assert not ATTRIBUTE_ONLY_PROMPTS & set(fixed_landmark_prompts())
+    assert "glass picture frame" not in fixed_landmark_prompts()
+    assert "glass picture frame" in fixed_landmark_prompts(include_attribute_only=True)
     assert "glass table" in active and "glass cabinet" in active
     assert all(v[0] in BASE_OBJECTS for v in active.values())
     row=risk_proposal({"category":"unlabeled","proposal_hint":"cabinet",
