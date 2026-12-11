@@ -265,7 +265,14 @@ def main(argv=None):
         old_detector = data["source"]["object_detector"]
         mapping = cfg["mapping"]
         detector_cfg = config["mapping"]
+        # The capture config records acquisition-time settings. Fusion is a
+        # replay-time choice; use the requested experiment policy in both
+        # geometry and the downstream identity review.
+        render_primary = detector_cfg.get("render_primary_instances", False)
+        if type(render_primary) is not bool:
+            raise ValueError("mapping.render_primary_instances must be boolean")
         mapping.update(
+            render_primary_instances=render_primary,
             detector_weights=args.detector_weights or detector_cfg.get("detector_weights"),
             detector_python=args.detector_python or detector_cfg.get("detector_python", ".sam31/bin/python"),
             detector_rgb_resolution=detector_cfg.get("detector_rgb_resolution"),
@@ -291,6 +298,9 @@ def main(argv=None):
             saved_audit = saved["metadata"].get("spatial_audit") or {}
             if saved_audit.get("method") != METHOD or saved_audit.get("protocol") != MASK_GRAPH_PROTOCOL:
                 raise ValueError("frozen instances were not fused by MaskClustering; replay the raw SAM cache")
+            saved_render_primary = saved_audit.get("source_policy") == "render_primary_v1"
+            if saved_render_primary != render_primary:
+                raise ValueError("frozen source fusion policy differs from requested config; replay the raw SAM cache")
         independent = independent_labeling(mapping)
         if args.freeze_only and (not independent or args.frozen_instances):
             raise ValueError("--freeze-only requires fresh hybrid or automatic SAM mode")
