@@ -98,3 +98,15 @@ def test_cross_source_large_carrier_fragment_not_center_gated():
     result={k:{**v,"category":"sofa"} for k,v in verdicts().items()}
     pairs=propose_pairs(rows,result,render_primary=True)
     assert len(pairs)==1 and next(iter(pairs.values()))["reference"]=="a"
+
+
+def test_disjoint_identity_groups_share_request_without_exceeding_budget():
+    from cognitive_vln.v3.group_identity_review import plan_groups,pack_groups
+    pairs={f"p{i}":{"target":f"t{i}","reference":f"r{i}"} for i in range(12)}
+    groups=plan_groups(pairs)
+    packs=pack_groups(groups)
+    assert len(packs)==3
+    for pack in packs:
+        ids=[eid for _,g in pack for eid in g["members"]]
+        assert len(ids)==len(set(ids))<=8
+    assert sorted(pid for pack in packs for _,g in pack for pid in g["pairs"])==sorted(pairs)

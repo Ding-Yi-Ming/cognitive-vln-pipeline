@@ -12,7 +12,7 @@ from .cross_category_review import PROMPT, validate_pair_verdicts, pair_identity
 from .observation_repair import observation_key
 from .local_category_agreement import same_carrier_names, REVIEW_VOCABULARY_PROMPT
 from .group_identity_review import (PROTOCOL as GROUP_PROTOCOL, PROMPT as GROUP_PROMPT,
-    plan_groups, partition_verdicts, deduplicate_images)
+    plan_groups, pack_groups, partition_verdicts, deduplicate_images)
 
 PROTOCOL="cross_source_confirmed_identity_v1"
 PAIR_PROMPT=PROMPT+"""
@@ -204,58 +204,61 @@ def review_cross_source(frozen,path,result,cfg,config,output,distinct,protected,
 
 
 def review_identity_groups(frozen,path,result,cfg,config,output,distinct,pairs,factory,start):
-    """Review explicit physical-object partitions with each endpoint shown once."""
+    """Review packed physical-object partitions with each endpoint shown once."""
     from .landmark_mapping import _batch_evidence, compact_validation_context
     from copy import deepcopy
     groups=plan_groups(pairs)
+    packs=pack_groups(groups)
     verdicts,coverage,errors,group_audit={},{},{},{}
     veto=set(distinct)
     proposals={eid:{"proposed_category":v["category"]} for eid,v in result.items() if v.get("category")}
     calls=cache_hits=0
     supplied_images=unique_images=0
-    if groups:
+    if packs:
         dest=output/"gpt_cross_source_identity";dest.mkdir(exist_ok=True)
         teacher_cfg={**config.get("review",{}),"model":cfg["landmark_gpt_model"],
-                     "max_calls_total":len(groups),
+                     "max_calls_total":len(packs),
                      "max_output_tokens":cfg["landmark_gpt_max_new_tokens"] or cfg["landmark_audit_max_new_tokens"],
                      "timeout_s":cfg["landmark_gpt_timeout_s"],"retries":0,"image_detail":"high"}
         prompt=GROUP_PROMPT+"\n"+REVIEW_VOCABULARY_PROMPT
         try:
             teacher=factory("gpt",teacher_cfg,dest)
             prepared={}
-            for i,group in enumerate(groups,1):
-                gid=f"g{i:05d}"
-                batch={pid:pairs[pid] for pid in group["pairs"]}
-                ctx={};images=[]
-                missing=set()
-                for eid in group["members"]:
-                    try:
-                        if eid not in prepared:
-                            _,paths,info_map=_batch_evidence(frozen,path,[eid],cfg["arbitration_views"],survey=True)
-                            info=info_map[eid];rec=frozen["evidence"][eid];obs=frozen["instances"][eid]["attributes"]
-                            entries={**rec.get("survey_views",{}),**rec.get("view_images",{})}
-                            indices=set()
-                            for ref in info["allowed_refs"]:
-                                e=entries.get(ref,{});j=e.get("observation_index")
-                                if type(j) is int and 0<=j<len(obs) and obs[j]["frame"]==ref and e.get("observation_key")==observation_key(obs[j]):
-                                    indices.add(j)
-                            if len(indices)!=len(obs) or not any(x["role"]=="outlined_crop" for x in info["image_layout"]):
-                                raise ValueError("incomplete exact mask evidence")
-                            prepared[eid]=(paths,info)
-                        paths,info=prepared[eid]
-                        info=deepcopy(info)
-                        for entry in info["image_layout"]:
-                            entry["image"]+=len(images)
-                        images.extend(paths);ctx[eid]=info
-                    except (OSError,ValueError,KeyError,TypeError) as e:
-                        missing.add(eid);errors[f"{gid}:{eid}"]=str(e)
-                batch={pid:p for pid,p in batch.items() if not ({p["target"],p["reference"]}&missing)}
-                for pid in group["pairs"]:
-                    coverage[pid]=False
-                if not batch:
+            for i,pack in enumerate(packs,1):
+                rid=f"request{i:05d}"
+                ctx={};images=[];active={}
+                for gid,group in pack:
+                    batch={pid:pairs[pid] for pid in group["pairs"]}
+                    missing=set()
+                    for eid in group["members"]:
+                        try:
+                            if eid not in prepared:
+                                _,paths,info_map=_batch_evidence(frozen,path,[eid],cfg["arbitration_views"],survey=True)
+                                info=info_map[eid];rec=frozen["evidence"][eid];obs=frozen["instances"][eid]["attributes"]
+                                entries={**rec.get("survey_views",{}),**rec.get("view_images",{})}
+                                indices=set()
+                                for ref in info["allowed_refs"]:
+                                    e=entries.get(ref,{});j=e.get("observation_index")
+                                    if type(j) is int and 0<=j<len(obs) and obs[j]["frame"]==ref and e.get("observation_key")==observation_key(obs[j]):
+                                        indices.add(j)
+                                if len(indices)!=len(obs) or not any(x["role"]=="outlined_crop" for x in info["image_layout"]):
+                                    raise ValueError("incomplete exact mask evidence")
+                                prepared[eid]=(paths,info)
+                            paths,info=prepared[eid]
+                            info=deepcopy(info)
+                            for entry in info["image_layout"]:
+                                entry["image"]+=len(images)
+                            images.extend(paths);ctx[eid]=info
+                        except (OSError,ValueError,KeyError,TypeError) as e:
+                            missing.add(eid);errors[f"{gid}:{eid}"]=str(e)
+                    batch={pid:p for pid,p in batch.items() if not ({p["target"],p["reference"]}&missing)}
+                    for pid in group["pairs"]:
+                        coverage[pid]=False
+                    if batch:
+                        active[gid]={"members":[eid for eid in group["members"] if eid not in missing],
+                                     "candidate_edges":batch}
+                if not active:
                     continue
-                # Include valid endpoints once, retaining exact ID-specific
-                # outline/crop mappings and all required survey evidence.
                 supplied_images+=len(images)
                 images=deduplicate_images(images,ctx)
                 unique_images+=len(images)
@@ -263,21 +266,35 @@ def review_identity_groups(frozen,path,result,cfg,config,output,distinct,pairs,f
                 for eid in compact:
                     obs=frozen["instances"][eid]["attributes"]
                     compact[eid]["source"]="original" if is_original_ref(obs[0]["frame"]) else "simulator"
-                payload={"phase":"landmark_identity_group","group_id":gid,"entities":compact,
-                         "candidate_edges":batch}
+                payload={"phase":"landmark_identity_group","groups":active,"entities":compact}
                 try:
                     value=teacher.json_request(prompt,payload,images)
-                    raw,separate=partition_verdicts(value,ctx,batch)
-                    valid,bad=validate_pair_verdicts(raw,batch,proposals)
-                    if bad or set(valid)!=set(batch):
-                        raise ValueError("invalid group category or pair verdicts: "+str(bad))
-                    veto.update(separate)
-                    verdicts.update(valid)
-                    coverage.update({pid:True for pid in batch})
-                    group_audit[gid]={**group,"partition":value,"reviewed_pairs":list(batch)}
-                    teacher.accept_review(prompt,payload,images,value)
                 except (TeacherError,OSError,ValueError,KeyError,TypeError) as e:
-                    errors[gid]=str(e)
+                    errors[rid]=str(e)
+                    continue
+                if not isinstance(value,dict) or set(value)!=set(active):
+                    errors[rid]="missing or unexpected group IDs"
+                    teacher.reject_review(prompt,payload,images)
+                    continue
+                valid_request=True
+                for gid,g in active.items():
+                    batch=g["candidate_edges"]
+                    try:
+                        raw,separate=partition_verdicts(value[gid],g["members"],batch)
+                        valid,bad=validate_pair_verdicts(raw,batch,proposals)
+                        if bad or set(valid)!=set(batch):
+                            raise ValueError("invalid group category or pair verdicts: "+str(bad))
+                        veto.update(separate)
+                        verdicts.update(valid)
+                        coverage.update({pid:True for pid in batch})
+                        group_audit[gid]={"members":g["members"],"partition":value[gid],
+                                          "reviewed_pairs":list(batch),"request":rid}
+                    except (ValueError,KeyError,TypeError) as e:
+                        errors[gid]=str(e)
+                        valid_request=False
+                if valid_request:
+                    teacher.accept_review(prompt,payload,images,value)
+                else:
                     teacher.reject_review(prompt,payload,images)
             calls=getattr(teacher,"calls",0);cache_hits=getattr(teacher,"cache_hits",0)
             if not isinstance(calls,int):calls=0
@@ -287,7 +304,8 @@ def review_identity_groups(frozen,path,result,cfg,config,output,distinct,pairs,f
     merges=apply_verdicts(result,pairs,verdicts,coverage,veto,render_primary=True)
     return merges,{"protocol":GROUP_PROTOCOL,"pairs":pairs,"verdicts":verdicts,"coverage":coverage,
         "errors":errors,"groups":group_audit,"planned_groups":len(groups),
-        "reviewed_groups":len(group_audit),"images_before_dedup":supplied_images,
-        "images_after_dedup":unique_images,"distinct_veto_count":len(veto),
+        "planned_requests":len(packs),"reviewed_groups":len(group_audit),
+        "images_before_dedup":supplied_images,"images_after_dedup":unique_images,
+        "distinct_veto_count":len(veto),
         "suppressed_duplicates":{eid:m["reference"] for eid,m in merges.items()},
         "gpt_calls":calls,"gpt_cache_hits":cache_hits,"seconds":perf_counter()-start}

@@ -2,7 +2,7 @@
 from collections import defaultdict
 from itertools import combinations
 
-PROTOCOL = "direct_visual_identity_partition_v1"
+PROTOCOL = "packed_visual_identity_partition_v2"
 MAX_MEMBERS = 8
 PROMPT = """Inspect the marked masks of ALL candidates in this small spatial group.
 Partition them into physical objects. Each candidate ID must appear exactly once:
@@ -23,6 +23,7 @@ Return exactly {"objects":[{"members":["actual_id", "actual_id"],
 Use actual input IDs. categories must cover exactly the certain IDs.
 Each objects entry is one independently verified physical identity, not a
 semantic family. Use singleton entries for clearly separate objects.
+For packed requests, return a JSON object keyed by the supplied group IDs; each value has exactly the above structure. Partition each group independently; never mix IDs from different groups.
 No markdown or extra fields.
 """
 
@@ -143,3 +144,26 @@ def deduplicate_images(images, context):
             for entry in conflict["reference_image_layout"]:
                 entry["image"] = remap[entry["image"]]
     return unique
+
+
+def pack_groups(groups, max_members=MAX_MEMBERS):
+    """Pack disjoint groups into bounded requests without extra evidence.
+
+    Group identities remain independent even when several are sent together.
+    First-fit decreasing reduces calls for the many two-member groups.
+    """
+    indexed = [(f"g{i:05d}", group) for i,group in enumerate(groups,1)]
+    packs, used = [], []
+    for gid,group in sorted(indexed,key=lambda item:(-len(item[1]["members"]),item[0])):
+        members=set(group["members"])
+        if len(members)>max_members:
+            raise ValueError("identity group exceeds request member budget")
+        for i,ids in enumerate(used):
+            if not members.intersection(ids) and len(members)+len(ids)<=max_members:
+                packs[i].append((gid,group))
+                ids.update(members)
+                break
+        else:
+            packs.append([(gid,group)])
+            used.append(set(members))
+    return packs
