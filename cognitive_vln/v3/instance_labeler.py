@@ -139,6 +139,9 @@ def annotation_settings_sha256(config):
         if cfg["pre_review_geometry_merge"]:
             from .pre_review_geometry import PROTOCOL as PRE_REVIEW_PROTOCOL
             payload["pre_review_geometry_protocol"] = PRE_REVIEW_PROTOCOL
+            if config.get("mapping",{}).get("render_primary_instances",False):
+                from .pre_review_cross_source import PROTOCOL as CROSS_PRE_PROTOCOL, REVIEW_INSTRUCTION
+                payload["pre_review_cross_source_protocol"]=digest({"protocol":CROSS_PRE_PROTOCOL,"prompt":REVIEW_INSTRUCTION})
         if config.get("mapping",{}).get("render_primary_instances",False):
             from .cross_source_identity import PAIR_PROMPT
             payload["render_primary_instances"] = True
@@ -370,6 +373,9 @@ def load_frozen(path, *, identity=None):
         row = frozen["instances"][eid]
         if row["category"] != UNLABELED or not set(rec["views"]) <= set(row["views"]):
             raise ValueError("invalid frozen instance or view provenance")
+        if rec.get("cross_source_supplements"):
+            from .pre_review_cross_source import validate_supplements
+            validate_supplements(rec,path.parent)
         if rec["views"]:
             image = (path.parent/rec["image"]).resolve()
             if path.parent not in image.parents or file_digest(image) != rec["image_sha256"]:
@@ -511,13 +517,30 @@ def annotate(path, output, config, *, worker_factory=ModelWorker, identity=None)
     if settings(config)["strategy"] == "landmark":
         from .landmark_mapping import annotate_landmarks
         from .pre_review_geometry import prepare_review_input
-        review_path = prepare_review_input(path, output, config, identity=identity)
+        from .pre_review_cross_source import prepare_cross_source, failed_donors
+        within_path = prepare_review_input(path, output, config, identity=identity)
+        review_path,cross_report = prepare_cross_source(within_path,output,config)
         audit = annotate_landmarks(review_path, output, config, worker_factory=worker_factory)
+        failed=failed_donors(cross_report,audit)
+        # A failed provisional association must not remove a native object.
+        # Restore only the failed donors, reusing normal per-request caches.
+        # A second failure restores every remaining provisional donor.
+        if failed:
+            write_json(Path(output)/"pre_review_cross_source_first_review.json",audit)
+            first_report=cross_report
+            review_path,cross_report=prepare_cross_source(within_path,output,config,excluded=failed)
+            audit=annotate_landmarks(review_path,output,config,worker_factory=worker_factory)
+            if failed_donors(cross_report,audit):
+                review_path,cross_report=prepare_cross_source(within_path,output,config,
+                    excluded=set(first_report["merges"]))
+                audit=annotate_landmarks(review_path,output,config,worker_factory=worker_factory)
+            audit["pre_review_cross_source_restored_ids"]=cross_report["excluded_after_review"]
         report_path=Path(output)/"pre_review_geometry_audit.json"
         if settings(config)["pre_review_geometry_merge"] and report_path.is_file():
             audit["pre_review_geometry"] = read_json(report_path)
-            audit["review_frozen_instances"] = str(review_path)
-            write_json(Path(output)/"annotation_audit.json", audit)
+        audit["pre_review_cross_source"]=cross_report
+        audit["review_frozen_instances"]=str(review_path)
+        write_json(Path(output)/"annotation_audit.json",audit)
         return audit
     if settings(config)["strategy"] == "single_pass":
         return _annotate_single_pass(path, output, config, worker_factory=worker_factory)
@@ -532,6 +555,8 @@ def apply_labels(frozen, audit):
     # the exact pre-review mask inheritance before applying semantic repairs.
     from .pre_review_geometry import replay_premerge
     frozen=replay_premerge(frozen,audit.get("pre_review_geometry"))
+    from .pre_review_cross_source import replay_cross_source
+    frozen=replay_cross_source(frozen,audit.get("pre_review_cross_source"))
     rows=repaired_rows(frozen,audit)
     result={}
     # Apply this only to the new normal geometry profile, not historical
@@ -610,7 +635,7 @@ def label_world(world, frozen_path, output, config, *, identity=None, worker_fac
         raise RuntimeError("No valid VLM verdicts; frozen instances retained, check annotation_audit.json")
     world.entities=apply_labels(frozen,audit)
     return {k:v for k,v in audit.items() if k not in {"objects","errors","missing_images","unresolved",
-                "passes","sam_evidence","stage_errors","local_verdicts","primary_local_verdicts","cross_category_review","post_gpt_identity_review","pre_gpt_identity_review","identity_merges","gpt_verdicts","gpt_required_ids","gpt_required_reasons","observation_repairs","mixed_instance_recovery","core_geometry_review","cross_source_identity_review","pre_review_geometry"}} | {
+                "passes","sam_evidence","stage_errors","local_verdicts","primary_local_verdicts","cross_category_review","post_gpt_identity_review","pre_gpt_identity_review","identity_merges","gpt_verdicts","gpt_required_ids","gpt_required_reasons","observation_repairs","mixed_instance_recovery","core_geometry_review","cross_source_identity_review","pre_review_geometry","pre_review_cross_source"}} | {
         "frozen_instances":str(frozen_path),"unresolved_count":len(audit["unresolved"]),
         "missing_images_count":len(audit["missing_images"])}
 
