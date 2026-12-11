@@ -23,11 +23,12 @@ from .pre_review_geometry import cells, safe, _link_evidence
 from ..v2.object_vocabulary import normalize_label, known_object_category
 from ..v2.official_object_terms import FINE_OBJECT_PARENTS, OFFICIAL_FAMILY_HINTS
 
-PROTOCOL = "confirmed_render_vocab_position_surface_post_review_native_supplement_v5"
+PROTOCOL = "confirmed_render_vocab_point_position_surface_post_review_native_supplement_v6"
 LEGACY_PROTOCOLS = ("confirmed_render_union_native_supplement_v1",
                     "confirmed_render_position_union_native_supplement_v2",
                     "confirmed_render_semantic_position_union_native_supplement_v3",
-                    "confirmed_render_vocab_position_surface_native_supplement_v4")
+                    "confirmed_render_vocab_position_surface_native_supplement_v4",
+                    "confirmed_render_vocab_position_surface_post_review_native_supplement_v5")
 # Generic fixture descriptions can denote any of these specific lights.
 # This relation is local to native position filtering: do not equate
 # different specific light types or change the global review vocabulary.
@@ -58,6 +59,7 @@ _POSITION_PART_NAMES = frozenset(("picture frame","photo frame","headboard",
     "footboard","bed frame","bedframe","bed canopy","tabletop","drawer",
     "drawers","curtain rod","shower curtain rod","closet rod"))
 POSITION_DISTANCE_M = .75
+POINT_POSITION_DISTANCE_M = .15
 COVERAGE_DISTANCE_M = .10
 WORK_KEYS = ("calls","cache_hits","gpt_calls","gpt_cache_hits","input_tokens","output_tokens","seconds")
 
@@ -122,7 +124,11 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
     """Filter native duplicates by compatible-name XYZ proximity, then surface coverage.
 
     Position matching requires only a reliable finite center and a matching
-    or compatible category; no overlap requirement. Surface fallback retains
+    or compatible category; no overlap requirement. Any pair involving a
+    point landmark uses the smaller 15cm XYZ threshold. Native point
+    landmarks, including glass points, use only this semantic position route.
+    Non-point protected furniture/material rules remain unchanged.
+    Surface fallback retains
     the existing category-independent union coverage rule. Neither route
     modifies the confirmed rendered geometry or sends duplicate images to GPT.
     After semantic review, both sides use their confirmed labels and retained
@@ -145,7 +151,7 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
         p=_position(row)
         raw=_raw_ids(eid,row)
         if label and p is not None:
-            position_refs[label].append((eid,p,raw))
+            position_refs[label].append((eid,p,raw,point_only(row)))
         ps=_confirmed_surface_cells(row)
         if len(ps)<12:
             continue
@@ -158,7 +164,8 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
         label=row.get("category") if post_review else proposals.get(eid,{}).get("proposed_category")
         if observation_domain(row)!="original":
             decisions[eid]={"reason":"not_native"};continue
-        if native_glass_protected(row,label):
+        native_point=point_only(row)
+        if not native_point and native_glass_protected(row,label):
             protected.append(eid)
             decisions[eid]={"reason":"protected_glass_or_point"};continue
         if post_review:
@@ -178,23 +185,32 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
             for rendered_label,entries in position_refs.items():
                 if not _position_category_match(native_label,rendered_label):
                     continue
-                for ref,q,ref_raw in entries:
+                for ref,q,ref_raw,reference_point in entries:
+                    threshold=POINT_POSITION_DISTANCE_M if native_point or reference_point else POSITION_DISTANCE_M
                     distance=float(np.linalg.norm(p-q))
-                    if distance<=POSITION_DISTANCE_M+1e-8:
-                        matches.append((distance,ref,distinct(raw,ref_raw),rendered_label))
-        if any(blocked_pair for _,_,blocked_pair,_ in matches):
+                    if distance<=threshold+1e-8:
+                        matches.append((distance,ref,distinct(raw,ref_raw),rendered_label,threshold,reference_point))
+        if any(blocked_pair for _,_,blocked_pair,_,_,_ in matches):
             decisions[eid]={"reason":"explicit_distinct_evidence",
-                            "position_distinct_ids":sorted(ref for _,ref,b,_ in matches if b)}
+                            "position_distinct_ids":sorted(ref for _,ref,b,_,_,_ in matches if b)}
             continue
         if matches:
-            distance,ref,_,rendered_label=min(matches)
+            distance,ref,_,rendered_label,threshold,reference_point=min(matches)
             d={"reason":"covered_by_same_category_position",
-               "position_distance_m":distance,"matched_category":rendered_label,
+               "position_distance_m":distance,"position_distance_threshold_m":threshold,
+               "native_point_landmark":native_point,"reference_point_landmark":reference_point,
+               "matched_category":rendered_label,
                "native_proposed_category":native_label,
                "position_category_match":"exact" if native_label==rendered_label else "compatible",
-               "covering_rendered_ids":[ref],"position_matching_ids":sorted(r for _,r,_,_ in matches)}
+               "covering_rendered_ids":[ref],"position_matching_ids":sorted(r for _,r,_,_,_,_ in matches)}
             filtered[eid]=d
             decisions[eid]=d
+            continue
+        # Point-only landmarks have no measured object extent. Do not let
+        # the ordinary surface fallback or the 75cm threshold erase them.
+        if native_point:
+            decisions[eid]={"reason":"unmatched_point_landmark" if p is not None else "unreliable_point_position",
+                            "position_distance_threshold_m":POINT_POSITION_DISTANCE_M}
             continue
         if post_review:
             ps=_confirmed_surface_cells(row)
@@ -251,6 +267,7 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
     return {"protocol":PROTOCOL,"phase":"post_review" if post_review else "pre_review",
             "distance_threshold_m":COVERAGE_DISTANCE_M,
             "position_distance_threshold_m":POSITION_DISTANCE_M,
+            "point_position_distance_threshold_m":POINT_POSITION_DISTANCE_M,
             "identity_containment":IDENTITY_CONTAINMENT,
             "rendered_reference_count":len(refs),
             "restored_rendered_surface_reference_count":len(restored_surface_refs),
@@ -258,6 +275,7 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
             "rendered_position_reference_count":sum(map(len,position_refs.values())),
             "position_filtered_count":sum(d["reason"]=="covered_by_same_category_position" for d in filtered.values()),
             "position_compatible_filtered_count":sum(d.get("position_category_match")=="compatible" for d in filtered.values()),
+            "point_position_filtered_count":sum(d.get("position_distance_threshold_m")==POINT_POSITION_DISTANCE_M for d in filtered.values()),
             "surface_filtered_count":sum(d["reason"]=="covered_by_confirmed_rendered_union" for d in filtered.values()),
             "native_before":len(native_rows),
             "native_after":len(native_rows)-len(filtered),"filtered":filtered,
@@ -324,7 +342,7 @@ def annotate_incremental(path, output, config, *, worker_factory, identity=None)
     keep=sorted(set(native_ids)-set(coverage["filtered"]))
     write_json(output/"native_incremental_coverage_audit.json",coverage)
     print(f"Native incremental coverage: {len(native_ids)} -> {len(keep)} "
-          f"({coverage['position_filtered_count']} same/compatible name within {POSITION_DISTANCE_M:g}m, including {coverage['position_compatible_filtered_count']} compatible-name matches; "
+          f"({coverage['position_filtered_count']} semantic-position (ordinary {POSITION_DISTANCE_M:g}m, point {POINT_POSITION_DISTANCE_M:g}m), including {coverage['position_compatible_filtered_count']} compatible-name and {coverage['point_position_filtered_count']} point-pair matches; "
           f"{coverage['surface_filtered_count']} additional surface-covered; "
           f"{coverage['restored_rendered_surface_reference_count']} restored confirmed surface references; "
           f"{len(coverage['protected_native_glass_ids'])} protected)",flush=True)
@@ -336,7 +354,7 @@ def annotate_incremental(path, output, config, *, worker_factory, identity=None)
     post_coverage=plan_native_coverage(native_confirmed,rendered,{},blocked,post_review=True)
     write_json(output/"native_post_review_dedup_audit.json",post_coverage)
     print(f"Native post-review dedup: {len(native_confirmed)} -> {post_coverage['native_after']} "
-          f"({post_coverage['position_filtered_count']} semantic-position; "
+          f"({post_coverage['position_filtered_count']} semantic-position, including {post_coverage['point_position_filtered_count']} point-pair matches; "
           f"{post_coverage['surface_filtered_count']} compatible surface-covered; "
           f"{len(post_coverage['protected_native_glass_ids'])} protected; no model calls)",flush=True)
     stages=[{"name":"rendered","source_ids":sim_ids,"audit":sim_audit},
@@ -388,11 +406,13 @@ def annotate_incremental(path, output, config, *, worker_factory, identity=None)
                                      "post_review_coverage":post_coverage},
                  native_post_review_filtered_count=len(post_coverage["filtered"]),
                  native_post_review_position_filtered_count=post_coverage["position_filtered_count"],
+                 native_post_review_point_position_filtered_count=post_coverage["point_position_filtered_count"],
                  native_post_review_surface_filtered_count=post_coverage["surface_filtered_count"],
                  native_final_instance_count=post_coverage["native_after"],
                  final_exported_instance_count=len(rendered)+post_coverage["native_after"],
                  native_coverage_filtered_count=len(coverage["filtered"]),
                  native_position_filtered_count=coverage["position_filtered_count"],
+                 native_point_position_filtered_count=coverage["point_position_filtered_count"],
                  native_position_compatible_filtered_count=coverage["position_compatible_filtered_count"],
                  native_surface_filtered_count=coverage["surface_filtered_count"],
                  native_review_candidate_count=len(keep),
