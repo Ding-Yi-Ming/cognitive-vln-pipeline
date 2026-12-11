@@ -38,3 +38,13 @@ def test_pre_review_refuses_uncontained_mask_and_category_conflict():
     rows,labels,pairs=setup(row("f001:front"),row("f002:front"))
     labels["b"]["proposed_category"]="lamp"
     assert not measured_plan(rows,labels,pairs)
+
+
+def test_small_nested_core_fragment_uses_mask_inheritance_gate():
+    rows,labels,pairs=setup(row("f001:front"),row("f002:front"))
+    pair=pairs["p1"]
+    # Simulate a much larger carrier; all actual donor masks must still
+    # be contained by its measured surface.
+    pair.update(reference_voxels=2000,reference_surface_fraction=144/2000,
+                pre_review_nested=True)
+    assert set(measured_plan(rows,labels,pairs))=={"b"}

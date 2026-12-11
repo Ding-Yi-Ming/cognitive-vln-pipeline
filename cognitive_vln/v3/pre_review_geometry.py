@@ -19,6 +19,7 @@ from ..pipeline.surface_voxels import GRAPH_FIELD, decode_surface
 from .cross_category_review import (find_conflicts, surface_contained,
     OBSERVATION_INHERITANCE_CONTAINMENT)
 from .observation_repair import observation_key, merge_identity_observations
+from .landmark_geometry import nested_core_pairs, NESTED_REVIEW_FRACTION
 
 PROTOCOL = "pre_review_measured_mask_inheritance_v1"
 
@@ -59,7 +60,9 @@ def measured_plan(rows, proposals, pairs, blocked=(), eligible=None):
             continue
         if (observation_domain(rows[t])!=observation_domain(rows[r])
                 or proposals[t]["proposed_category"]!=proposals[r]["proposed_category"]
-                or not surface_contained(p,same_category=True)
+                or not (surface_contained(p,same_category=True) or
+                        (p.get("pre_review_nested") and not p.get("attachment")
+                         and p["shared_voxels"]>=NESTED_REVIEW_FRACTION*p["target_voxels"]))
                 or len(surfaces[t])<12 or len(surfaces[r])<12):
             continue
         if any(frozenset((a,b)) in veto for a in raw_ids[t] for b in raw_ids[r]):
@@ -165,6 +168,9 @@ def prepare_review_input(path, output, config, *, identity=None):
         return path
     frozen=load_frozen(path,identity=identity)
     if frozen.get("metadata",{}).get("pre_review_geometry"):
+        output=Path(output).resolve()
+        output.mkdir(parents=True,exist_ok=True)
+        write_json(output/"pre_review_geometry_audit.json",frozen["metadata"]["pre_review_geometry"])
         return path
     started=perf_counter()
     output=Path(output).resolve()
@@ -209,6 +215,13 @@ def prepare_review_input(path, output, config, *, identity=None):
             pass
     proposals={eid:proposed_label_evidence(rows[eid]) for eid in sorted(eligible)}
     pairs=find_conflicts(frozen,proposals,sorted(eligible),post_label=True)
+    # Reuse the existing small-core-fragment route as well. Only same hint
+    # categories qualify before semantic confirmation; every inherited mask
+    # still has to satisfy the 99.5% measured surface gate.
+    labels={eid:p["proposed_category"] for eid,p in proposals.items() if p["proposed_category"]}
+    for pid,pair in nested_core_pairs(rows,labels).items():
+        if pair["same_category"] and not pair.get("attachment"):
+            pairs[pid]={**pair,"pre_review_nested":True}
     blocked=frozen.get("metadata",{}).get("spatial_audit",{}).get("blocked_distinct_pairs",[])
     plans=measured_plan(rows,proposals,pairs,blocked,eligible)
     report={"protocol":PROTOCOL,"source_frozen_instances":str(path),
