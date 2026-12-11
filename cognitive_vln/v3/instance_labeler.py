@@ -511,14 +511,15 @@ def _annotate_single_pass(path, output, config, *, worker_factory=ModelWorker):
 
 
 @timed("vlm_instance_labeling")
-def annotate(path, output, config, *, worker_factory=ModelWorker):
+def annotate(path, output, config, *, worker_factory=ModelWorker, identity=None):
     if settings(config)["strategy"] == "landmark":
         from .landmark_mapping import annotate_landmarks
         from .pre_review_geometry import prepare_review_input
-        review_path = prepare_review_input(path, output, config)
+        review_path = prepare_review_input(path, output, config, identity=identity)
         audit = annotate_landmarks(review_path, output, config, worker_factory=worker_factory)
-        if Path(review_path).resolve() != Path(path).resolve():
-            audit["pre_review_geometry"] = read_json(review_path)["metadata"]["pre_review_geometry"]
+        report_path=Path(output)/"pre_review_geometry_audit.json"
+        if settings(config)["pre_review_geometry_merge"] and report_path.is_file():
+            audit["pre_review_geometry"] = read_json(report_path)
             audit["review_frozen_instances"] = str(review_path)
             write_json(Path(output)/"annotation_audit.json", audit)
         return audit
@@ -603,8 +604,12 @@ def apply_labels(frozen, audit):
 
 
 def label_world(world, frozen_path, output, config, *, identity=None, worker_factory=ModelWorker):
-    frozen=load_frozen(frozen_path,identity=identity)
-    audit=annotate(frozen_path,output,config,worker_factory=worker_factory)
+    if settings(config)["strategy"]=="landmark":
+        audit=annotate(frozen_path,output,config,worker_factory=worker_factory,identity=identity)
+        frozen=load_frozen(audit.get("review_frozen_instances",frozen_path),identity=identity)
+    else:
+        frozen=load_frozen(frozen_path,identity=identity)
+        audit=annotate(frozen_path,output,config,worker_factory=worker_factory)
     if frozen["instances"] and not audit["objects"]:
         raise RuntimeError("No valid VLM verdicts; frozen instances retained, check annotation_audit.json")
     world.entities=apply_labels(frozen,audit)

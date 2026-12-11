@@ -10,6 +10,7 @@ from pathlib import Path
 from time import perf_counter
 import os
 import shutil
+import tempfile
 
 from ..io import file_digest, read_json, write_json
 from ..pipeline.mask_graph_fusion import observation_domain
@@ -152,15 +153,17 @@ def _link_evidence(rec, source_root, dest_root):
     for e in [*rec.get("survey_pages",[]),*rec.get("projected_contexts",[])]:
         link(e["path"])
 
-def prepare_review_input(path, output, config):
+def prepare_review_input(path, output, config, *, identity=None):
     """Make a derived frozen manifest before Qwen or GPT; preserve raw input."""
     from .instance_labeler import load_frozen, freeze_instances, settings
     from .landmark_mapping import proposed_label_evidence
     from .mixed_instance_recovery import verified_path
     path=Path(path).resolve()
     if not settings(config)["pre_review_geometry_merge"]:
+        if identity is not None:
+            load_frozen(path,identity=identity)
         return path
-    frozen=load_frozen(path)
+    frozen=load_frozen(path,identity=identity)
     if frozen.get("metadata",{}).get("pre_review_geometry"):
         return path
     started=perf_counter()
@@ -181,7 +184,14 @@ def prepare_review_input(path, output, config):
     def image_for(ref):
         if ref not in images:
             if ref in sources:
-                images[ref]=Path(verified_path(sources[ref]))
+                record=sources[ref]
+                if "sha256" in record:
+                    src=Path(record["path"]).resolve(strict=True)
+                    if file_digest(src)!=record["sha256"]:
+                        raise ValueError("original survey RGB changed")
+                    images[ref]=src
+                else:
+                    images[ref]=Path(verified_path(record))
             else:
                 # Old artifacts can lack a recovery catalog. Do not guess
                 # unverified RGB or merge an instance without raw evidence.
@@ -209,8 +219,9 @@ def prepare_review_input(path, output, config):
         report["seconds"]=perf_counter()-started
         write_json(output/"pre_review_geometry_audit.json",report)
         return path
-    root=output/"pre_review_geometry"
-    root.mkdir(exist_ok=True)
+    # Always use a fresh directory: never overwrite an original evidence
+    # hardlink if a later replay changes which representatives are merged.
+    root=Path(tempfile.mkdtemp(prefix="pre_review_geometry-",dir=output))
     merged=merged_rows(rows,plans)
     changed={p["reference"] for p in plans.values()}
     # Regenerate only changed representatives with all inherited exact
@@ -219,6 +230,7 @@ def prepare_review_input(path, output, config):
                                   identity=frozen["identity"],metadata=frozen["metadata"])
     derived=read_json(derived_path)
     # Fail closed if a newly combined mask cannot be displayed exactly.
+    invalid=set()
     for eid in changed:
         rec=derived["evidence"][eid]
         entries={**rec.get("survey_views",{}),**rec.get("view_images",{})}
@@ -228,7 +240,28 @@ def prepare_review_input(path, output, config):
                   and 0<=e["observation_index"]<len(obs)
                   and e.get("observation_key")==observation_key(obs[e["observation_index"]])}
         if observed!=set(range(len(obs))):
-            raise ValueError("pre-review mask evidence incomplete for "+eid)
+            invalid.add(eid)
+    if invalid:
+        # Retain all original candidates of any group whose newly generated
+        # evidence cannot be represented exactly; unrelated groups still run.
+        failed={eid:p for eid,p in plans.items() if p["reference"] in invalid}
+        plans={eid:p for eid,p in plans.items() if eid not in failed}
+        report.update(merges=plans,after=len(rows)-len(plans),
+                      restored_incomplete_evidence=sorted(failed))
+        merged=merged_rows(rows,plans)
+        changed.difference_update(invalid)
+        for eid in invalid:
+            rec=derived["evidence"].pop(eid)
+            paths=[rec.get("image"),*[x["path"] for e in rec.get("view_images",{}).values()
+                     for x in e["images"].values()],
+                   *[e["path"] for e in rec.get("survey_pages",[])]]
+            for relative in filter(None,paths):
+                (root/relative).unlink(missing_ok=True)
+        if not plans:
+            report["seconds"]=perf_counter()-started
+            write_json(output/"pre_review_geometry_audit.json",report)
+            shutil.rmtree(root)
+            return path
     for eid in sorted(set(merged)-changed):
         rec=frozen["evidence"][eid]
         _link_evidence(rec,path.parent,root)
