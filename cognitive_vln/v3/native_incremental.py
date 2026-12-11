@@ -1,0 +1,235 @@
+"""Review rendered geometry first; native RGB-D only fills uncovered landmarks.
+
+This is deliberately a coverage-based *filter*, not identity proof. Raw
+native masks are never destroyed or unioned into rendered geometry.
+"""
+from collections import Counter
+from copy import deepcopy
+from pathlib import Path
+from time import perf_counter
+import tempfile
+
+import numpy as np
+from scipy.spatial import cKDTree
+
+from ..io import file_digest, write_json
+from ..pipeline.mask_graph_fusion import observation_domain
+from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface, voxel_centers
+from .identity_containment import IDENTITY_CONTAINMENT, contained
+from .near_identity_premerge import native_glass_protected
+from .pre_review_geometry import cells, safe, _link_evidence
+
+PROTOCOL = "confirmed_render_union_native_supplement_v1"
+COVERAGE_DISTANCE_M = .10
+WORK_KEYS = ("calls","cache_hits","gpt_calls","gpt_cache_hits","input_tokens","output_tokens","seconds")
+
+def _raw_ids(eid,row):
+    return {eid}|set(row.get("merged_entity_ids",[]) or [])
+
+def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=()):
+    """Filter ordinary native candidates covered by confirmed rendered surfaces.
+
+    No category-equality or single-carrier requirement. Use the union of
+    matched *native* cells (never sum overlapping reference counts).
+    Explicit distinct vetoes, glass/point candidates, incomplete geometry
+    and observations with no supported cells stay in the native review queue.
+    Rendered input must be the already verified, exported geometry.
+    """
+    veto={frozenset(p) for p in blocked if len(p)==2}
+    refs={}
+    for eid,row in sorted(rendered_rows.items()):
+        v=row.get("vlm_annotation",{})
+        if (observation_domain(row)!="simulator" or not safe(row)
+                or v.get("status")!="confirmed" or v.get("requires_external_review")
+                or v.get("issues") or v.get("suspect_refs") or not row.get("category")):
+            continue
+        ps=cells(row)
+        if len(ps)<12:
+            continue
+        xyz=voxel_centers(ps,GRAPH_VOXEL_M)
+        refs[eid]=(cKDTree(xyz),xyz.min(0),xyz.max(0),_raw_ids(eid,row))
+    filtered={};decisions={};protected=[]
+    for eid,row in sorted(native_rows.items()):
+        label=proposals.get(eid,{}).get("proposed_category")
+        if observation_domain(row)!="original":
+            decisions[eid]={"reason":"not_native"};continue
+        if native_glass_protected(row,label):
+            protected.append(eid)
+            decisions[eid]={"reason":"protected_glass_or_point"};continue
+        if not safe(row):
+            decisions[eid]={"reason":"unreliable_geometry"};continue
+        ps=cells(row)
+        if len(ps)<12:
+            decisions[eid]={"reason":"insufficient_measured_surface"};continue
+        ordered=sorted(ps)
+        xyz=voxel_centers(ordered,GRAPH_VOXEL_M)
+        lo,hi=xyz.min(0),xyz.max(0)
+        covered=np.zeros(len(ordered),dtype=bool)
+        contributors={}
+        raw=_raw_ids(eid,row)
+        # A known distinct rendered identity is not a valid covering surface.
+        # If any nearby candidate is explicitly distinct, retain the native
+        # candidate rather than allowing another neighbor to erase it.
+        distinct_near=False
+        for ref,(tree,rlo,rhi,ref_raw) in refs.items():
+            if np.linalg.norm(np.maximum(0.,np.maximum(lo-rhi,rlo-hi)))>COVERAGE_DISTANCE_M+1e-8:
+                continue
+            matched=tree.query(xyz,k=1)[0]<=COVERAGE_DISTANCE_M+1e-8
+            n=int(np.count_nonzero(matched))
+            if not n:
+                continue
+            if any(frozenset((a,b)) in veto for a in raw for b in ref_raw):
+                distinct_near=True
+                continue
+            covered|=matched
+            contributors[ref]=n
+        n=int(np.count_nonzero(covered))
+        matched_cells={c for c,ok in zip(ordered,covered) if ok}
+        unsupported=[o["frame"] for o in row["attributes"]
+                     if not (decode_surface(o["values"].get(GRAPH_FIELD) or "") & matched_cells)]
+        d={"surface_voxels":len(ps),"covered_voxels":n,"coverage_fraction":n/len(ps),
+           "covering_rendered_ids":sorted(contributors),
+           "per_reference_matched_voxels":contributors,"unsupported_refs":unsupported}
+        if distinct_near:
+            d["reason"]="explicit_distinct_evidence"
+        elif not contained(n,len(ps)):
+            d["reason"]="uncovered_surface"
+        elif unsupported:
+            d["reason"]="unsupported_observation"
+        else:
+            d["reason"]="covered_by_confirmed_rendered_union"
+            filtered[eid]=d
+        decisions[eid]=d
+    return {"protocol":PROTOCOL,"distance_threshold_m":COVERAGE_DISTANCE_M,
+            "identity_containment":IDENTITY_CONTAINMENT,
+            "rendered_reference_count":len(refs),"native_before":len(native_rows),
+            "native_after":len(native_rows)-len(filtered),"filtered":filtered,
+            "protected_native_glass_ids":protected,"decisions":decisions,
+            "reason_counts":dict(Counter(d["reason"] for d in decisions.values()))}
+
+def subset_frozen(frozen, ids):
+    ids=set(ids)
+    if not ids<=set(frozen["instances"]):
+        raise ValueError("incremental review subset has unknown IDs")
+    return {**frozen,"instances":{eid:r for eid,r in frozen["instances"].items() if eid in ids},
+            "evidence":{eid:r for eid,r in frozen["evidence"].items() if eid in ids}}
+
+def write_subset(frozen, ids, source_path, output):
+    output=Path(output).resolve()
+    output.mkdir(parents=True,exist_ok=True)
+    root=Path(tempfile.mkdtemp(prefix="frozen_subset-",dir=output))
+    stage=subset_frozen(frozen,ids)
+    for rec in stage["evidence"].values():
+        _link_evidence(rec,Path(source_path).resolve().parent,root)
+    path=root/"frozen_instances.json"
+    write_json(path,stage)
+    return path
+
+def _empty_audit():
+    return {"objects":{},"counts":{},"model":"none","unresolved":[],"missing_images":[],
+            "gpt_status":"not_needed",**{k:0 for k in WORK_KEYS}}
+
+def _stage_work(audit):
+    total=audit.get("pre_review_cross_source_total_work",{})
+    return {k:total.get(k,audit.get(k,0)) for k in WORK_KEYS}
+
+def annotate_incremental(path, output, config, *, worker_factory, identity=None):
+    from .instance_labeler import annotate, apply_labels, load_frozen, annotation_settings_sha256
+    from .landmark_mapping import proposed_label_evidence
+    path,output=Path(path).resolve(),Path(output).resolve()
+    output.mkdir(parents=True,exist_ok=True)
+    frozen=load_frozen(path,identity=identity)
+    if any(frozen.get("metadata",{}).get(k) for k in
+           ("pre_review_geometry","pre_review_cross_source")):
+        raise ValueError("native incremental review needs the original source-frozen instances")
+    started=perf_counter()
+    rows=frozen["instances"]
+    sim_ids=sorted(eid for eid,row in rows.items() if observation_domain(row)=="simulator")
+    native_ids=sorted(set(rows)-set(sim_ids))
+    stage_cfg=deepcopy(config)
+    stage_cfg.setdefault("instance_labeling",{})["native_incremental_supplement"]=False
+    print(f"Render-first review: {len(sim_ids)} rendered candidates; "
+          f"{len(native_ids)} native/mixed candidates deferred",flush=True)
+    def run_stage(ids,name):
+        if not ids:
+            return _empty_audit()
+        dest=output/name
+        stage_path=write_subset(frozen,ids,path,dest)
+        return annotate(stage_path,dest,stage_cfg,worker_factory=worker_factory,identity=identity)
+    sim_audit=run_stage(sim_ids,"rendered_review")
+    rendered=apply_labels(subset_frozen(frozen,sim_ids),sim_audit)
+    native_rows={eid:rows[eid] for eid in native_ids}
+    proposals={eid:proposed_label_evidence(row) for eid,row in native_rows.items()}
+    blocked=frozen.get("metadata",{}).get("spatial_audit",{}).get("blocked_distinct_pairs",[])
+    coverage=plan_native_coverage(native_rows,rendered,proposals,blocked)
+    coverage.update(source_frozen_instances=str(path),source_sha256=file_digest(path),
+                    rendered_confirmed_count=len(rendered))
+    keep=sorted(set(native_ids)-set(coverage["filtered"]))
+    write_json(output/"native_incremental_coverage_audit.json",coverage)
+    print(f"Native incremental coverage: {len(native_ids)} -> {len(keep)} "
+          f"({len(coverage['filtered'])} covered; "
+          f"{len(coverage['protected_native_glass_ids'])} protected)",flush=True)
+    native_audit=run_stage(keep,"native_supplement_review")
+    stages=[{"name":"rendered","source_ids":sim_ids,"audit":sim_audit},
+            {"name":"native","source_ids":keep,"audit":native_audit}]
+    objects={}
+    for stage in stages:
+        overlap=set(objects)&set(stage["audit"]["objects"])
+        if overlap:
+            raise ValueError("incremental stage instance ID collision")
+        objects.update(stage["audit"]["objects"])
+    # Coverage is not a semantic verdict. Keep an explicit rejected audit
+    # record, but never pass these IDs through the semantic exporter.
+    for eid,d in coverage["filtered"].items():
+        objects[eid]={"status":"rejected","category":None,"review_stage":"native_coverage",
+                      "issues":[],"suspect_refs":[],"requires_external_review":False,
+                      "coverage_filtered":True,"covering_rendered_ids":d["covering_rendered_ids"]}
+    # Keep the normal audit surface for callers. Stage-specific reports retain
+    # their exact repair/identity lineage for independent replay.
+    audit={**(sim_audit if sim_ids else native_audit)}
+    for key in ("pre_review_geometry","pre_review_cross_source",
+                "pre_review_cross_source_attempts","pre_review_cross_source_total_work",
+                "pre_review_cross_source_restored_ids"):
+        audit.pop(key,None)
+    for key in ("identity_merges","observation_repairs","mixed_recovery_parents",
+                "mixed_instance_recovery","local_verdicts","primary_local_verdicts",
+                "gpt_verdicts","proposed_labels","errors","gpt_required_reasons"):
+        audit[key]={eid:v for a in (sim_audit,native_audit) for eid,v in a.get(key,{}).items()}
+    for key in ("unresolved","missing_images","gpt_required_ids","gpt_unreviewed_ids"):
+        audit[key]=sorted(set(sim_audit.get(key,[]))|set(native_audit.get(key,[])))
+    for key in WORK_KEYS:
+        audit[key]=sum(_stage_work(a)[key] for a in (sim_audit,native_audit))
+    audit.update(objects=objects,counts=dict(Counter(v["status"] for v in objects.values())),
+                 total_instances=len(objects),source_instance_count=len(rows),
+                 input_sha256=file_digest(path),settings_sha256=annotation_settings_sha256(config),
+                 review_frozen_instances=str(path),seconds=perf_counter()-started,
+                 native_incremental={"protocol":PROTOCOL,"stages":stages,"coverage":coverage},
+                 native_coverage_filtered_count=len(coverage["filtered"]),
+                 native_review_candidate_count=len(keep),
+                 gpt_status=("partial" if any(a.get("gpt_status") in ("partial","unavailable")
+                         for a in (sim_audit,native_audit)) else
+                     "completed" if any(a.get("gpt_status")=="completed" for a in (sim_audit,native_audit))
+                     else sim_audit.get("gpt_status",native_audit.get("gpt_status","not_needed"))))
+    write_json(output/"annotation_audit.json",audit)
+    return audit
+
+def apply_incremental(frozen, audit):
+    """Replay both independently audited stages against original raw rows."""
+    from .instance_labeler import apply_labels
+    report=audit["native_incremental"]
+    if report.get("protocol")!=PROTOCOL:
+        raise ValueError("unsupported native incremental review protocol")
+    seen=set();result={}
+    for stage in report["stages"]:
+        ids=set(stage["source_ids"])
+        if seen&ids:
+            raise ValueError("overlapping incremental review stages")
+        seen.update(ids)
+        part=apply_labels(subset_frozen(frozen,ids),stage["audit"])
+        if set(result)&set(part):
+            raise ValueError("incremental exported instance ID collision")
+        result.update(part)
+    filtered=set(report["coverage"]["filtered"])
+    if seen&filtered or seen|filtered!=set(frozen["instances"]):
+        raise ValueError("incomplete native incremental audit lineage")
+    return result

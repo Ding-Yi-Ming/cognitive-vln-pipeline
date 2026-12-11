@@ -226,6 +226,7 @@
     "model_python": ".model/bin/python",
     "model_root": "models",
     "strategy": "landmark",
+    "native_incremental_supplement": true,
     "landmark_reviewer": "qwen_then_gpt",
     "discovery_max_new_tokens": 128,
     "landmark_audit_max_new_tokens": 4096,

@@ -1,0 +1,69 @@
+"""CPU tests for render-first native coverage filtering; no model requests."""
+from copy import deepcopy
+
+import numpy as np
+
+from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
+from cognitive_vln.v3.native_incremental import plan_native_coverage, apply_incremental, PROTOCOL
+from cognitive_vln.v3.instance_labeler import apply_labels
+
+def row(ref,points,category="chair",confirmed=False):
+    out={"category":category,"position":[0.,0.,0.],"views":[ref],
+         "attributes":[{"frame":ref,"values":{"polygon":[[.1,.1],[.8,.1],[.8,.8]],
+                    GRAPH_FIELD:encode_surface(np.array(points),GRAPH_VOXEL_M),
+                    "proposal_hint":category}}]}
+    if confirmed:
+        out["vlm_annotation"]={"status":"confirmed","category":category,
+                               "requires_external_review":False,"issues":[]}
+    return out
+
+def scene():
+    pts=np.array([[i*.025+.01,.01,.01] for i in range(100)])
+    native={"n":row("f001:original_front",pts)}
+    # Each reference explains only half. Their union explains the full native
+    # surface despite the 5cm depth offset and disagreeing SAM category.
+    render={"a":row("f002:front",pts[:50]+[0,.05,0],"sofa",True),
+            "b":row("f003:front",pts[50:]+[0,.05,0],"cabinet",True)}
+    return native,render,{"n":{"proposed_category":"chair"}}
+
+def test_union_coverage_filters_without_category_match_or_single_carrier():
+    native,render,proposals=scene()
+    before=deepcopy((native,render))
+    report=plan_native_coverage(native,render,proposals)
+    assert set(report["filtered"])=={"n"}
+    assert report["filtered"]["n"]["coverage_fraction"]==1.
+    assert report["filtered"]["n"]["covering_rendered_ids"]==["a","b"]
+    assert plan_native_coverage(native,{"a":render["a"]},proposals)["native_after"]==1
+    assert (native,render)==before
+
+def test_duplicate_coverage_is_not_double_counted_and_uncertain_render_not_used():
+    native,render,proposals=scene()
+    render["b"]=deepcopy(render["a"])
+    assert not plan_native_coverage(native,render,proposals)["filtered"]
+    native,render,proposals=scene()
+    render["b"]["vlm_annotation"]["status"]="uncertain"
+    assert not plan_native_coverage(native,render,proposals)["filtered"]
+
+def test_protected_glass_point_and_distinct_stay_in_queue():
+    native,render,proposals=scene()
+    assert not plan_native_coverage(native,render,proposals,[["n","a"]])["filtered"]
+    native["n"]["attributes"][0]["values"]["material_hint"]="glass"
+    report=plan_native_coverage(native,render,proposals)
+    assert report["protected_native_glass_ids"]==["n"] and not report["filtered"]
+    native,render,proposals=scene()
+    native["n"]["localization_mode"]="semantic_point_only_v1"
+    assert not plan_native_coverage(native,render,proposals)["filtered"]
+
+def test_composite_export_does_not_publish_filtered_native_or_change_render():
+    native,render,_=scene()
+    rows={**native,**render}
+    frozen={"instances":rows,"evidence":{eid:{} for eid in rows}}
+    verdict={"status":"confirmed","category":"sofa"}
+    sim_audit={"objects":{"a":verdict},"model":"test"}
+    audit={"native_incremental":{"protocol":PROTOCOL,
+        "stages":[{"source_ids":["a","b"],"audit":sim_audit},
+                  {"source_ids":[],"audit":{"objects":{},"model":"test"}}],
+        "coverage":{"filtered":{"n":{}}}}}
+    expected=apply_labels({"instances":render},sim_audit)
+    assert apply_incremental(frozen,audit)==expected
+    assert set(expected)=={"a"}

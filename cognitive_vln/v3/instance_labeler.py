@@ -81,6 +81,7 @@ def settings(config):
            "landmark_gpt_max_new_tokens": None, "landmark_gpt_timeout_s": 180,
            "identity_group_review": True, "pre_review_geometry_merge": True,
            "near_visual_premerge": True,
+           "native_incremental_supplement": True,
            **config.get("instance_labeling", {})}
     if cfg["model"] not in MODELS:
         raise ValueError("instance_labeling.model must be Qwen3.8-27B or Qwen3.5-9B")
@@ -108,7 +109,7 @@ def settings(config):
         raise ValueError("invalid instance_labeling.landmark_gpt_max_new_tokens")
     if type(cfg["landmark_gpt_timeout_s"]) is not int or cfg["landmark_gpt_timeout_s"] <= 0:
         raise ValueError("invalid instance_labeling.landmark_gpt_timeout_s")
-    for key in ("arbitration_thinking", "require_gpt_core_review", "landmark_gpt_review", "identity_group_review", "pre_review_geometry_merge", "near_visual_premerge"):
+    for key in ("arbitration_thinking", "require_gpt_core_review", "landmark_gpt_review", "identity_group_review", "pre_review_geometry_merge", "near_visual_premerge", "native_incremental_supplement"):
         if type(cfg[key]) is not bool:
             raise ValueError(f"invalid instance_labeling.{key}")
     for key in ("batch_size", "views_per_instance", "context_resolution",
@@ -148,6 +149,10 @@ def annotation_settings_sha256(config):
         if config.get("mapping",{}).get("render_primary_instances",False):
             from .cross_source_identity import PAIR_PROMPT
             payload["render_primary_instances"] = True
+            if cfg["native_incremental_supplement"]:
+                from .native_incremental import PROTOCOL as NATIVE_PROTOCOL, COVERAGE_DISTANCE_M
+                payload["native_incremental_supplement"]={"protocol":NATIVE_PROTOCOL,
+                    "distance_m":COVERAGE_DISTANCE_M,"containment":IDENTITY_CONTAINMENT}
             if cfg["identity_group_review"]:
                 from .group_identity_review import PROTOCOL as GROUP_PROTOCOL, PROMPT as GROUP_PROMPT, MAX_MEMBERS
                 payload["source_identity_protocol"] = digest({"protocol":GROUP_PROTOCOL,
@@ -518,6 +523,10 @@ def _annotate_single_pass(path, output, config, *, worker_factory=ModelWorker):
 @timed("vlm_instance_labeling")
 def annotate(path, output, config, *, worker_factory=ModelWorker, identity=None):
     if settings(config)["strategy"] == "landmark":
+        if (settings(config)["native_incremental_supplement"]
+                and config.get("mapping",{}).get("render_primary_instances",False)):
+            from .native_incremental import annotate_incremental
+            return annotate_incremental(path,output,config,worker_factory=worker_factory,identity=identity)
         from .landmark_mapping import annotate_landmarks
         from .pre_review_geometry import prepare_review_input
         from .pre_review_cross_source import prepare_cross_source, failed_donors
@@ -564,6 +573,9 @@ def annotate(path, output, config, *, worker_factory=ModelWorker, identity=None)
 
 def apply_labels(frozen, audit):
     """Only confirmed semantics enter the active graph; raw geometry is untouched."""
+    if audit.get("native_incremental"):
+        from .native_incremental import apply_incremental
+        return apply_incremental(frozen,audit)
     from .observation_repair import repaired_rows
     # Public callers may still pass the original frozen artifact. Reproduce
     # the exact pre-review mask inheritance before applying semantic repairs.
@@ -649,7 +661,7 @@ def label_world(world, frozen_path, output, config, *, identity=None, worker_fac
         raise RuntimeError("No valid VLM verdicts; frozen instances retained, check annotation_audit.json")
     world.entities=apply_labels(frozen,audit)
     return {k:v for k,v in audit.items() if k not in {"objects","errors","missing_images","unresolved",
-                "passes","sam_evidence","stage_errors","local_verdicts","primary_local_verdicts","cross_category_review","post_gpt_identity_review","pre_gpt_identity_review","identity_merges","gpt_verdicts","gpt_required_ids","gpt_required_reasons","observation_repairs","mixed_instance_recovery","core_geometry_review","cross_source_identity_review","pre_review_geometry","pre_review_cross_source"}} | {
+                "passes","sam_evidence","stage_errors","local_verdicts","primary_local_verdicts","cross_category_review","post_gpt_identity_review","pre_gpt_identity_review","identity_merges","gpt_verdicts","gpt_required_ids","gpt_required_reasons","observation_repairs","mixed_instance_recovery","core_geometry_review","cross_source_identity_review","pre_review_geometry","pre_review_cross_source","native_incremental"}} | {
         "frozen_instances":str(frozen_path),"unresolved_count":len(audit["unresolved"]),
         "missing_images_count":len(audit["missing_images"])}
 
