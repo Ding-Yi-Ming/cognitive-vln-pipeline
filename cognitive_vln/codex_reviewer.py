@@ -55,6 +55,8 @@ def main():
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers must be positive")
+    # Codex's output file writer does not follow symlinked parent directories.
+    args.inbox = args.inbox.resolve()
     args.inbox.mkdir(parents=True, exist_ok=True)
     with (args.inbox / ".reviewer.lock").open("a") as lock:
         try:

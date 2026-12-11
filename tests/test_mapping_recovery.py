@@ -133,16 +133,21 @@ def test_codex_reviewer_handles_pending_requests_in_parallel(tmp_path, monkeypat
     from cognitive_vln import codex_reviewer
 
     stop = tmp_path / "stop"
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    linked_inbox = tmp_path / "linked-inbox"
+    linked_inbox.symlink_to(inbox, target_is_directory=True)
     for name in ("already-answered", "first", "second"):
-        directory = tmp_path / name
+        directory = inbox / name
         directory.mkdir()
         (directory / "request.json").write_text("{}")
-    (tmp_path / "already-answered" / "response.json").write_text("{}")
+    (inbox / "already-answered" / "response.json").write_text("{}")
     active = Barrier(2)
     completed = Barrier(2)
     seen = []
 
     def answer(path):
+        assert inbox in path.parents
         seen.append(path.parent.name)
         active.wait(timeout=5)
         path.with_name("response.json").write_text("{}")
@@ -150,7 +155,7 @@ def test_codex_reviewer_handles_pending_requests_in_parallel(tmp_path, monkeypat
             stop.touch()
 
     monkeypatch.setattr(codex_reviewer, "answer", answer)
-    monkeypatch.setattr(sys, "argv", ["codex_reviewer", "--inbox", str(tmp_path),
+    monkeypatch.setattr(sys, "argv", ["codex_reviewer", "--inbox", str(linked_inbox),
                                      "--until", str(stop), "--workers", "2"])
     codex_reviewer.main()
     assert sorted(seen) == ["first", "second"]
