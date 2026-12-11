@@ -23,10 +23,11 @@ from .pre_review_geometry import cells, safe, _link_evidence
 from ..v2.object_vocabulary import normalize_label, known_object_category
 from ..v2.official_object_terms import FINE_OBJECT_PARENTS, OFFICIAL_FAMILY_HINTS
 
-PROTOCOL = "confirmed_render_vocab_position_surface_native_supplement_v4"
+PROTOCOL = "confirmed_render_vocab_position_surface_post_review_native_supplement_v5"
 LEGACY_PROTOCOLS = ("confirmed_render_union_native_supplement_v1",
                     "confirmed_render_position_union_native_supplement_v2",
-                    "confirmed_render_semantic_position_union_native_supplement_v3")
+                    "confirmed_render_semantic_position_union_native_supplement_v3",
+                    "confirmed_render_vocab_position_surface_native_supplement_v4")
 # Generic fixture descriptions can denote any of these specific lights.
 # This relation is local to native position filtering: do not equate
 # different specific light types or change the global review vocabulary.
@@ -117,13 +118,16 @@ def _position(row):
     return p if p.shape==(3,) and np.isfinite(p).all() else None
 
 
-def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=()):
+def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, post_review=False):
     """Filter native duplicates by compatible-name XYZ proximity, then surface coverage.
 
     Position matching requires only a reliable finite center and a matching
     or compatible category; no overlap requirement. Surface fallback retains
     the existing category-independent union coverage rule. Neither route
     modifies the confirmed rendered geometry or sends duplicate images to GPT.
+    After semantic review, both sides use their confirmed labels and retained
+    measured surfaces. Only semantically compatible surfaces may cover a
+    confirmed native object; a different known object is not a duplicate.
     """
     veto={frozenset(p) for p in blocked if len(p)==2}
     def distinct(a,b):
@@ -146,18 +150,24 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=()):
         if len(ps)<12:
             continue
         xyz=voxel_centers(ps,GRAPH_VOXEL_M)
-        refs[eid]=(cKDTree(xyz),xyz.min(0),xyz.max(0),raw)
+        refs[eid]=(cKDTree(xyz),xyz.min(0),xyz.max(0),raw,label)
         if not safe(row):
             restored_surface_refs.append(eid)
     filtered={};decisions={};protected=[]
     for eid,row in sorted(native_rows.items()):
-        label=proposals.get(eid,{}).get("proposed_category")
+        label=row.get("category") if post_review else proposals.get(eid,{}).get("proposed_category")
         if observation_domain(row)!="original":
             decisions[eid]={"reason":"not_native"};continue
         if native_glass_protected(row,label):
             protected.append(eid)
             decisions[eid]={"reason":"protected_glass_or_point"};continue
-        # Use the existing detector proposal (no new semantic model call).
+        if post_review:
+            v=row.get("vlm_annotation",{})
+            if (v.get("status")!="confirmed" or v.get("requires_external_review")
+                    or v.get("issues") or v.get("suspect_refs") or not label):
+                decisions[eid]={"reason":"unconfirmed_or_unresolved_native"};continue
+        # Before review use the detector proposal; afterwards use the final
+        # semantic label (no new semantic model call).
         # A matching confirmed simulator landmark is enough for ordinary
         # navigation landmarks, even when their measured surfaces are disjoint.
         raw=_raw_ids(eid,row)
@@ -186,9 +196,12 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=()):
             filtered[eid]=d
             decisions[eid]=d
             continue
-        if not safe(row):
-            decisions[eid]={"reason":"unreliable_geometry"};continue
-        ps=cells(row)
+        if post_review:
+            ps=_confirmed_surface_cells(row)
+        else:
+            if not safe(row):
+                decisions[eid]={"reason":"unreliable_geometry"};continue
+            ps=cells(row)
         if len(ps)<12:
             decisions[eid]={"reason":"insufficient_measured_surface"};continue
         ordered=sorted(ps)
@@ -200,7 +213,9 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=()):
         # If any nearby candidate is explicitly distinct, retain the native
         # candidate rather than allowing another neighbor to erase it.
         distinct_near=False
-        for ref,(tree,rlo,rhi,ref_raw) in refs.items():
+        for ref,(tree,rlo,rhi,ref_raw,ref_label) in refs.items():
+            if post_review and not _position_category_match(label,ref_label):
+                continue
             if np.linalg.norm(np.maximum(0.,np.maximum(lo-rhi,rlo-hi)))>COVERAGE_DISTANCE_M+1e-8:
                 continue
             matched=tree.query(xyz,k=1)[0]<=COVERAGE_DISTANCE_M+1e-8
@@ -215,7 +230,11 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=()):
         n=int(np.count_nonzero(covered))
         matched_cells={c for c,ok in zip(ordered,covered) if ok}
         unsupported=[o["frame"] for o in row["attributes"]
-                     if not (decode_surface(o["values"].get(GRAPH_FIELD) or "") & matched_cells)]
+                     if not (decode_surface(o["values"].get(GRAPH_FIELD) or "") & matched_cells)
+                     and (not post_review or (not o["values"].get("possible_reflection")
+                         and not o["values"].get("possible_reflection_hint")
+                         and len(o["values"].get("polygon") or [])>=3
+                         and decode_surface(o["values"].get(GRAPH_FIELD) or "")))]
         d={"surface_voxels":len(ps),"covered_voxels":n,"coverage_fraction":n/len(ps),
            "covering_rendered_ids":sorted(contributors),
            "per_reference_matched_voxels":contributors,"unsupported_refs":unsupported}
@@ -229,7 +248,8 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=()):
             d["reason"]="covered_by_confirmed_rendered_union"
             filtered[eid]=d
         decisions[eid]=d
-    return {"protocol":PROTOCOL,"distance_threshold_m":COVERAGE_DISTANCE_M,
+    return {"protocol":PROTOCOL,"phase":"post_review" if post_review else "pre_review",
+            "distance_threshold_m":COVERAGE_DISTANCE_M,
             "position_distance_threshold_m":POSITION_DISTANCE_M,
             "identity_containment":IDENTITY_CONTAINMENT,
             "rendered_reference_count":len(refs),
@@ -309,6 +329,16 @@ def annotate_incremental(path, output, config, *, worker_factory, identity=None)
           f"{coverage['restored_rendered_surface_reference_count']} restored confirmed surface references; "
           f"{len(coverage['protected_native_glass_ids'])} protected)",flush=True)
     native_audit=run_stage(keep,"native_supplement_review")
+    # Reuse the final semantic labels and repaired geometry. The first pass
+    # cannot match SAM mistakes such as dishwasher -> oven. Do not request a
+    # further teacher verdict or modify either stage's original audit.
+    native_confirmed=apply_labels(subset_frozen(frozen,keep),native_audit)
+    post_coverage=plan_native_coverage(native_confirmed,rendered,{},blocked,post_review=True)
+    write_json(output/"native_post_review_dedup_audit.json",post_coverage)
+    print(f"Native post-review dedup: {len(native_confirmed)} -> {post_coverage['native_after']} "
+          f"({post_coverage['position_filtered_count']} semantic-position; "
+          f"{post_coverage['surface_filtered_count']} compatible surface-covered; "
+          f"{len(post_coverage['protected_native_glass_ids'])} protected; no model calls)",flush=True)
     stages=[{"name":"rendered","source_ids":sim_ids,"audit":sim_audit},
             {"name":"native","source_ids":keep,"audit":native_audit}]
     objects={}
@@ -323,6 +353,16 @@ def annotate_incremental(path, output, config, *, worker_factory, identity=None)
         objects[eid]={"status":"rejected","category":None,"review_stage":"native_coverage",
                       "issues":[],"suspect_refs":[],"requires_external_review":False,
                       "coverage_filtered":True,"covering_rendered_ids":d["covering_rendered_ids"],
+                      "coverage_filter_reason":d["reason"],
+                      **({"position_distance_m":d["position_distance_m"]} if "position_distance_m" in d else {})}
+    # Keep the original confirmed verdict in the native stage; the composite
+    # view records final-map suppression separately from semantic rejection.
+    for eid,d in post_coverage["filtered"].items():
+        original=objects[eid]
+        objects[eid]={**original,"status":"rejected","category":None,
+                      "semantic_status":original["status"],"semantic_category":original["category"],
+                      "review_stage":"native_post_review_dedup","post_review_duplicate":True,
+                      "covering_rendered_ids":d["covering_rendered_ids"],
                       "coverage_filter_reason":d["reason"],
                       **({"position_distance_m":d["position_distance_m"]} if "position_distance_m" in d else {})}
     # Keep the normal audit surface for callers. Stage-specific reports retain
@@ -344,7 +384,13 @@ def annotate_incremental(path, output, config, *, worker_factory, identity=None)
                  total_instances=len(objects),source_instance_count=len(rows),
                  input_sha256=file_digest(path),settings_sha256=annotation_settings_sha256(config),
                  review_frozen_instances=str(path),seconds=perf_counter()-started,
-                 native_incremental={"protocol":PROTOCOL,"stages":stages,"coverage":coverage},
+                 native_incremental={"protocol":PROTOCOL,"stages":stages,"coverage":coverage,
+                                     "post_review_coverage":post_coverage},
+                 native_post_review_filtered_count=len(post_coverage["filtered"]),
+                 native_post_review_position_filtered_count=post_coverage["position_filtered_count"],
+                 native_post_review_surface_filtered_count=post_coverage["surface_filtered_count"],
+                 native_final_instance_count=post_coverage["native_after"],
+                 final_exported_instance_count=len(rendered)+post_coverage["native_after"],
                  native_coverage_filtered_count=len(coverage["filtered"]),
                  native_position_filtered_count=coverage["position_filtered_count"],
                  native_position_compatible_filtered_count=coverage["position_compatible_filtered_count"],
@@ -363,8 +409,8 @@ def apply_incremental(frozen, audit):
     report=audit["native_incremental"]
     if report.get("protocol") not in (PROTOCOL,*LEGACY_PROTOCOLS):
         raise ValueError("unsupported native incremental review protocol")
-    seen=set();result={}
-    for stage in report["stages"]:
+    seen=set();result={};rendered_export=set();native_export=set()
+    for stage_index,stage in enumerate(report["stages"]):
         ids=set(stage["source_ids"])
         if seen&ids:
             raise ValueError("overlapping incremental review stages")
@@ -373,7 +419,20 @@ def apply_incremental(frozen, audit):
         if set(result)&set(part):
             raise ValueError("incremental exported instance ID collision")
         result.update(part)
+        if stage_index==0:
+            rendered_export.update(part)
+        else:
+            native_export.update(part)
     filtered=set(report["coverage"]["filtered"])
     if seen&filtered or seen|filtered!=set(frozen["instances"]):
         raise ValueError("incomplete native incremental audit lineage")
+    # Replay recorded final-map removals only, including mixed-recovery child
+    # IDs when present. Never delete a rendered carrier or an unknown ID.
+    for eid,d in report.get("post_review_coverage",{}).get("filtered",{}).items():
+        refs=set(d.get("covering_rendered_ids",[]))
+        if eid not in native_export or not refs or not refs<=rendered_export:
+            raise ValueError("invalid native post-review dedup lineage")
+        if observation_domain(result[eid])!="original":
+            raise ValueError("post-review dedup target is not a native instance")
+        result.pop(eid)
     return result
