@@ -139,7 +139,11 @@ def run(args):
                 historical_capture_reselection={"source":str(source),"rgb_restoration":restored,
                                                 "selected_counts":counts})
     write_json(capture/"capture.json",meta)
-    summary={"status":"selection_only_complete","source_capture":str(source),
+    budget_pass=counts["total"]<=args.max_photos
+    reference_pass=global_report.get("reference_coverage_pass") is True
+    summary={"status":("selection_only_complete" if budget_pass and reference_pass else
+                       "selection_requires_review"),"source_capture":str(source),
+             "photo_budget":args.max_photos,"photo_budget_pass":budget_pass,
              "prepared_capture":str(capture),"rgb_restoration":restored,
              "before_global":global_report["before_counts"],"after_global":counts,
              "surface_retained":global_report["surface_retained"],
@@ -149,6 +153,8 @@ def run(args):
              "total_seconds":perf_counter()-started,"gpt_calls":0,"sam_calls":0}
     write_json(out/"summary.json",summary)
     print(summary,flush=True)
+    if not budget_pass or not reference_pass:
+        raise RuntimeError("Photo selection exceeds budget or fails reference coverage; inspect summary.json before SAM")
     return summary
 
 
@@ -157,7 +163,12 @@ def main(argv=None):
     p.add_argument("--capture",required=True)
     p.add_argument("--config",default="configs/gpt_only.json")
     p.add_argument("--output",required=True)
-    run(p.parse_args(argv))
+    p.add_argument("--max-photos",type=int,default=400,
+                   help="Review gate, not a truncation cap; retain complete audit if exceeded")
+    args=p.parse_args(argv)
+    if args.max_photos<1:
+        p.error("--max-photos must be positive")
+    run(args)
 
 
 if __name__=="__main__":

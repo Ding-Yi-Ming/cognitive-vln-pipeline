@@ -108,3 +108,33 @@ def test_local_visual_difference_blocks_global_redundancy(tmp_path):
     assert result["after_counts"]["simulator"]==2
     assert result["after_counts"]["original"]==1
     assert result["reasons"].get("local_visual_evidence_required",0)>=1
+
+
+def test_partial_uniform_depth_hole_does_not_block_valid_depth_certificate(tmp_path):
+    frame=fixture(tmp_path)
+    rows=[frame("f0"),frame("f1")]
+    for stem in ("f0","f1","f0_real","f1_real"):
+        d=np.load(tmp_path/(stem+".npy"))
+        d[:16,:16]=0
+        np.save(tmp_path/(stem+".npy"),d)
+    mapping={"coverage_acquisition":{"independent_source_ledgers":True},
+             "global_photo_selection":{"valid_depth_visual_certificate":True}}
+    result=refine_global_selection(rows,tmp_path,mapping,np.load)
+    assert result["after_counts"]=={"original":1,"simulator":1,"total":2}
+    assert result["surface_retained"]==1.
+
+
+def test_textured_weak_patch_needs_same_domain_witness(tmp_path):
+    frame=fixture(tmp_path)
+    rows=[frame("f0"),frame("f1",native=False)]
+    d=np.load(tmp_path/"f0.npy")
+    d[:16,:16]=0
+    np.save(tmp_path/"f0.npy",d)
+    rgb=np.full((64,64,3),100,np.uint8)
+    rgb[:8,:16]=255
+    rgb[8:16,:16]=0
+    Image.fromarray(rgb).save(tmp_path/"f0.png")
+    mapping={"coverage_acquisition":{"independent_source_ledgers":True},
+             "global_photo_selection":{"valid_depth_visual_certificate":True}}
+    result=refine_global_selection(rows,tmp_path,mapping,np.load)
+    assert result["decisions"]["f0:front"]["selected"]

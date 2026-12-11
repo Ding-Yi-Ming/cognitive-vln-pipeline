@@ -28,6 +28,7 @@ DEFAULTS = {
     "original_gain_bonus": 1.10,
     "independent_source_ledgers": False,
     "protect_local_weak_depth": False,
+    "native_supplement_min_gain": None,
 }
 
 
@@ -45,7 +46,10 @@ def settings(mapping):
             or not 0 < cfg["rgb_only_change"] <= 1
             or not 1. <= cfg["original_gain_bonus"] <= 2.
             or type(cfg["independent_source_ledgers"]) is not bool
-            or type(cfg["protect_local_weak_depth"]) is not bool):
+            or type(cfg["protect_local_weak_depth"]) is not bool
+            or (cfg["native_supplement_min_gain"] is not None and
+                (not 0 < cfg["native_supplement_min_gain"] <= 1
+                 or not cfg["independent_source_ledgers"]))):
         raise ValueError("invalid H3 semantic acquisition settings")
     return cfg
 
@@ -115,7 +119,10 @@ class AdaptiveCoverageAcquisition:
         self.dot = cos(radians(self.cfg["view_angle_deg"]))
         self.pose_dot = cos(radians(self.cfg["rgb_only_angle_deg"])/2.)
         self.native_sampler = (AdaptiveCoverageAcquisition({**mapping,
-            "coverage_acquisition":{**self.cfg,"independent_source_ledgers":False}})
+            "coverage_acquisition":{**self.cfg,"independent_source_ledgers":False,
+                "native_supplement_min_gain":None,
+                **({"independent_views":1,"protect_local_weak_depth":False}
+                   if self.cfg["native_supplement_min_gain"] is not None else {})}})
             if self.cfg["independent_source_ledgers"] else None)
 
     @property
@@ -201,7 +208,8 @@ class AdaptiveCoverageAcquisition:
             self.local_weak_rgb.append((candidate["position"].copy(),candidate["rotation"].copy(),
                 np.rint(candidate["appearance"]*255).astype(np.uint8),tuple(candidate["weak_tiles"])))
 
-    def select_panorama(self, candidates, *, preferred=(), prepared_features=None):
+    def select_panorama(self, candidates, *, preferred=(), prepared_features=None,
+                        supplement_target=None, supplement_min_gain=None):
         """Greedy weighted marginal set coverage over a bounded observation window.
 
         The H3 ScanNet insertion ratio is retained as the initial overlap
@@ -251,6 +259,18 @@ class AdaptiveCoverageAcquisition:
                               "weights":candidate["weights"][mask]}
                 full_weights[name]=max(1.,float(candidate["weights"].sum()))
                 common_weights[name]=np.asarray([target_weights[k] for k in keys])
+        # For supplementary native observations, only robot-observed cells
+        # can contribute to the marginal score. Outside-target surfaces and
+        # window completion are never compulsory native coverage.
+        if supplement_target is not None:
+            if preferred or supplement_min_gain is None:
+                raise ValueError("invalid native supplement selection")
+            for name,candidate in pending.items():
+                mask=np.asarray([k in supplement_target for k in candidate["keys"]],dtype=bool)
+                scored[name]={**candidate,
+                    "keys":[k for k,keep in zip(candidate["keys"],mask) if keep],
+                    "rays":candidate["rays"][mask],"weights":candidate["weights"][mask]}
+                full_weights[name]=max(1.,float(candidate["weights"].sum()))
         window_missing=window_voxels-self.first.keys()
         decisions={}
         # Lazy greedy maximum coverage: all marginal scores can only
@@ -273,6 +293,14 @@ class AdaptiveCoverageAcquisition:
                 rank_gain=float(common_weights[name][unknown|independent].sum())
             else:
                 rank_gain=gain
+            if supplement_target is not None:
+                fraction=gain/full_weights[name]
+                unknown=np.asarray([k not in self.first for k in restricted["keys"]],dtype=bool)
+                novel=float(restricted["weights"][unknown].sum()/full_weights[name])
+                # No native-only compulsory coverage or weak-depth override.
+                # A new native-domain witness needs substantial measured
+                # marginal support within the robot's observed target.
+                return bool(gain>0 and fraction>=supplement_min_gain),gain,fraction,novel,False,False
             weak_depth = self._rgb_only_novel(candidate)
             local_weak = self._local_weak_novel(candidate)
             need_first_coverage = len(window_missing) > (1.-self.cfg["window_surface_coverage"])*len(window_voxels)
@@ -296,6 +324,11 @@ class AdaptiveCoverageAcquisition:
                       "valid_depth_fraction":round(candidate["valid_fraction"],6),
                       "observed_voxels":len(candidate["keys"]),
                       "selection_order":sum(self.stats.values())}
+            if supplement_target is not None:
+                decision.update(target_policy="native_marginal_robot_surface",
+                    target_observed_voxels=len(scored[name]["keys"]),
+                    outside_target_voxels=len(candidate["keys"])-len(scored[name]["keys"]),
+                    supplement_min_gain=supplement_min_gain)
             if preferred:
                 decision.update(target_policy="robot_observed_surface_v2",
                     target_observed_voxels=len(scored[name]["keys"]),
@@ -350,7 +383,10 @@ class AdaptiveCoverageAcquisition:
         decisions=self.select_panorama(candidates)
         for decision in decisions.values():
             decision["source_ledger"]="simulator"
-        native=self.native_sampler.select_panorama({},prepared_features=native_features)
+        minimum=self.cfg["native_supplement_min_gain"]
+        native=self.native_sampler.select_panorama({},prepared_features=native_features,
+            **({"supplement_target":self.observed,"supplement_min_gain":minimum}
+               if minimum is not None else {}))
         for key,decision in native.items():
             decision.update(source="matterport3d_original_rgbd",source_ledger="original")
             if not decision["selected"]:
@@ -422,5 +458,7 @@ class AdaptiveCoverageAcquisition:
             report["candidate_views"]+=native["candidate_views"]
             report["selected_views"]+=native["selected_views"]
             report["counts"]=dict(self.stats+self.native_sampler.stats)
-            report["coverage_domain"]="simulator; original coverage reported separately"
+            report["coverage_domain"]=("simulator; native marginal gain on robot-observed surface"
+                if self.cfg["native_supplement_min_gain"] is not None else
+                "simulator; original coverage reported separately")
         return report

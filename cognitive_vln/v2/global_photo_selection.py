@@ -24,13 +24,16 @@ from .original_photo_selection import appearance_profile, update_appearance_expl
 PROTOCOL="global_reprojected_semantic_cover_v1"
 DEFAULTS={"enabled":True,"min_surface_retained":.995,
           "min_independent_retained":.98,"min_local_retained":.95,
-          "min_visual_explained":.85,"min_local_visual_explained":.85}
+          "min_visual_explained":.85,"min_local_visual_explained":.85,
+          "valid_depth_visual_certificate":False}
 
 
 def settings(mapping):
     cfg={**DEFAULTS,**mapping.get("global_photo_selection",{})}
-    if (type(cfg["enabled"]) is not bool or any(not 0<cfg[k]<=1 for k in DEFAULTS
-            if k!="enabled")):
+    if (type(cfg["enabled"]) is not bool or
+            type(cfg["valid_depth_visual_certificate"]) is not bool or
+            any(not 0<cfg[k]<=1 for k in DEFAULTS
+                if k not in {"enabled","valid_depth_visual_certificate"})):
         raise ValueError("invalid global photo selection settings")
     return cfg
 
@@ -236,20 +239,83 @@ def refine_global_selection(frames, capture, mapping, depth_loader, *, reference
     # Reuse the aligned RGB-D certificate on local image tiles as well as
     # the whole image. Include invalid depth samples in each denominator:
     # a small transparent object must not disappear behind a global average.
+    valid_certificate=cfg["valid_depth_visual_certificate"]
     local_tiles=[]
-    if independent_sources:
+    if independent_sources or valid_certificate:
         for profile in profiles:
             depth=profile["depth"]
             yy,xx=np.indices(depth.shape)
             tiles=(yy*6//depth.shape[0])*6+xx*6//depth.shape[1]
             valid=np.isfinite(depth)&(depth>.15)&(depth<10.)
-            local_tiles.append((tiles[valid],np.bincount(tiles.ravel(),minlength=36)))
+            measured=np.bincount(tiles[valid],minlength=36)
+            total=np.bincount(tiles.ravel(),minlength=36)
+            # Only substantial, textured weak-depth patches demand separate
+            # 2-D evidence. Uniform scan holes are not semantic observations.
+            weak=set()
+            salient=set()
+            for t in range(36):
+                yy0,xx0=np.where(tiles==t)
+                if not len(yy0):
+                    continue
+                crop=profile["color"][max(0,yy0.min()-1):yy0.max()+2,
+                                      max(0,xx0.min()-1):xx0.max()+2]
+                if np.max(np.ptp(crop.reshape(-1,3),axis=0))>=.20:
+                    salient.add(t)
+                missing=profile["color"][(tiles==t)&~valid]
+                if (len(missing)>=max(8,ceil(.25*total[t])) and
+                        np.max(np.ptp(missing,axis=0))>=.20):
+                    weak.add(t)
+            local_tiles.append((tiles[valid],measured,total,tiles,valid,weak,salient))
     def local_visual_ok(i,union):
-        if not independent_sources:
+        if not independent_sources and not valid_certificate:
             return True
-        ids,total=local_tiles[i]
+        ids,measured,total,_,_,_,salient=local_tiles[i]
         explained=np.bincount(ids[union],minlength=len(total))
-        return bool(np.all(explained>=np.ceil(cfg["min_local_visual_explained"]*total)))
+        if not valid_certificate:
+            return bool(np.all(explained>=np.ceil(cfg["min_local_visual_explained"]*total)))
+        # Pool coverage across informative, measured regions instead of
+        # requiring every tile to pass. Also protect a substantial coherent
+        # unmatched patch even when the whole frame is mostly redundant.
+        informative=np.asarray(sorted(salient),dtype=int)
+        if not len(informative):
+            return True
+        support=measured[informative]
+        missing=support-explained[informative]
+        return (int(missing.sum()) <= (1-cfg["min_local_visual_explained"])*int(support.sum())+1e-9
+                and not np.any((missing>=16)&(missing>=.5*support)))
+
+    @lru_cache(maxsize=4096)
+    def weak_pair(i,j):
+        """Bounded same-domain 2-D check; never invent depth for holes."""
+        a,b=profiles[i],profiles[j]
+        if (rows[i][3]!=rows[j][3] or
+                np.linalg.norm(positions[i]-positions[j])>.25 or
+                abs(np.dot(a["quaternion"],b["quaternion"]))<cos(radians(10.)/2)):
+            return frozenset()
+        _,_,_,tiles,valid,weak,_=local_tiles[i]
+        if not weak:
+            return frozenset()
+        # Compare local image patches within a two-sample translation for
+        # nearby camera poses. This is only an appearance witness.
+        ca,cb=a["color"],b["color"]
+        if ca.shape!=cb.shape:
+            return frozenset()
+        matched=set()
+        for t in weak:
+            yy,xx=np.where((tiles==t)&~valid)
+            for dy in range(-2,3):
+                for dx in range(-2,3):
+                    y,x=yy+dy,xx+dx
+                    inside=(y>=0)&(y<cb.shape[0])&(x>=0)&(x<cb.shape[1])
+                    if not inside.any():
+                        continue
+                    delta=np.max(np.abs(ca[yy[inside],xx[inside]]-cb[y[inside],x[inside]]),axis=1)
+                    if np.count_nonzero(delta<=.20)>=ceil(cfg["min_local_visual_explained"]*len(yy)):
+                        matched.add(t)
+                        break
+                if t in matched:
+                    break
+        return frozenset(matched)
     # Cached pairwise aligned appearance. Legacy joint mode uses the original
     # geometry-only simulator-to-native certificate for historical comparisons.
     @lru_cache(maxsize=4096)
@@ -264,24 +330,36 @@ def refine_global_selection(frames, capture, mapping, depth_loader, *, reference
     def certificate(i,available):
         p=profiles[i]
         n=p["count"]
+        # The original whole-frame safeguard still protects observations
+        # without enough measured geometry. Partial holes do not count as
+        # failed reprojections under the new certificate.
+        minimum=(h3["min_valid_depth_fraction"] if valid_certificate else cfg["min_visual_explained"])
         if (rows[i][4].get("reason")=="rgb_only_novel"
-                or len(p["world"])/max(1,n)<cfg["min_visual_explained"]):
+                or len(p["world"])/max(1,n)<minimum):
             return False,0.,set(),"weak_depth_visual_protected"
+        if valid_certificate:
+            n=len(p["world"])
         union=np.zeros(len(p["world"]),bool)
+        weak=local_tiles[i][5] if valid_certificate else set()
+        weak_covered=set()
         used=set()
         for j in sorted(available,key=lambda j:(not rows[j][3],float(np.linalg.norm(positions[i]-positions[j])),j)):
             if (independent_sources and rows[i][3]!=rows[j][3]) or (rows[i][3] and not rows[j][3]):
                 continue
             mask=explained_pair(i,j)
-            if np.any(mask&~union):
+            extra_weak=weak_pair(i,j)-weak_covered if weak else set()
+            if np.any(mask&~union) or extra_weak:
                 used.add(j)
                 union|=mask
+                weak_covered.update(extra_weak)
             frac=float(np.count_nonzero(union)/max(1,n))
-            if frac>=cfg["min_visual_explained"] and local_visual_ok(i,union):
+            if (frac>=cfg["min_visual_explained"] and local_visual_ok(i,union)
+                    and weak<=weak_covered):
                 return True,frac,used,"visual_redundant"
         frac=float(np.count_nonzero(union)/max(1,n))
-        reason=("local_visual_evidence_required" if frac>=cfg["min_visual_explained"]
-                and not local_visual_ok(i,union) else "visual_novel_or_unproven")
+        reason=("visual_novel_or_unproven" if frac<cfg["min_visual_explained"] else
+                "textured_weak_depth_evidence_required" if not weak<=weak_covered else
+                "local_visual_evidence_required")
         return False,frac,used,reason
 
     def local_ok(trial,indices):
@@ -373,7 +451,8 @@ def refine_global_selection(frames, capture, mapping, depth_loader, *, reference
                             "original":sum(rows[i][3] for i in indices),
                             "total":len(indices)}
     audit={"protocol":PROTOCOL,"status":"complete","settings":cfg,
-           "visual_witness_policy":"same_source_local_and_global" if independent_sources else "legacy_joint",
+           "visual_witness_policy":("valid_depth_and_textured_2d_holes" if valid_certificate else
+               "same_source_local_and_global" if independent_sources else "legacy_joint"),
            "target_voxels":len(points),"before_counts":sources(range(len(rows))),
            "after_counts":sources(active),"removed_counts":sources(removed),
            "before_coverage":before,"after_coverage":after,

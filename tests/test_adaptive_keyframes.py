@@ -22,6 +22,7 @@ class AdaptiveKeyframes(TestCase):
         self.cfg=read_json("configs/main.json")
         self.cfg["mapping"]["coverage_acquisition"]["window_poses"]=3
         self.cfg["mapping"]["coverage_acquisition"]["independent_source_ledgers"]=False
+        self.cfg["mapping"]["coverage_acquisition"]["native_supplement_min_gain"]=None
         self.depth=np.full((32,32),2.,np.float32)
         self.rgb=np.zeros((32,32,3),np.uint8)
 
@@ -264,3 +265,18 @@ class AdaptiveKeyframes(TestCase):
         self.assertTrue(decisions["sim"]["selected"])
         self.assertFalse(decisions["real_a"]["selected"])
         self.assertFalse(decisions["real_b"]["selected"])
+
+    def test_native_supplement_does_not_force_outside_robot_target(self):
+        mapping=self.cfg["mapping"]
+        mapping["coverage_acquisition"].update(independent_source_ledgers=True,
+            native_supplement_min_gain=.35)
+        s=AdaptiveCoverageAcquisition(mapping)
+        panel=(Sim([0,0,0]).camera("front"),self.depth,self.rgb)
+        f=s._features(*panel)
+        outside={**f,"keys":[(x,y+1000,z) for x,y,z in f["keys"]]}
+        d=s.select_source_preserving({"sim":panel},{"real":f,"outside":outside})
+        self.assertTrue(d["sim"]["selected"])
+        self.assertTrue(d["real"]["selected"])
+        self.assertFalse(d["outside"]["selected"])
+        self.assertEqual(d["outside"]["target_observed_voxels"],0)
+        self.assertFalse(s.select_source_preserving({"sim":panel},{"repeat":f})["repeat"]["selected"])

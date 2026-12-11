@@ -60,7 +60,8 @@
       "min_independent_retained": 0.98,
       "min_local_retained": 0.95,
       "min_visual_explained": 0.85,
-      "min_local_visual_explained": 0.85
+      "min_local_visual_explained": 0.85,
+      "valid_depth_visual_certificate": true
     },
     "coverage_acquisition": {
       "enabled": true,
@@ -78,7 +79,8 @@
       "rgb_only_change": 0.2,
       "original_gain_bonus": 1.1,
       "independent_source_ledgers": true,
-      "protect_local_weak_depth": true
+      "protect_local_weak_depth": false,
+      "native_supplement_min_gain": 0.35
     },
     "semantic_keyframes": {
       "probe_every": 12,
