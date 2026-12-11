@@ -96,8 +96,12 @@ Do not flag wrong_extent just because its geometry is absent; do not infer
 a surface, precise position, or another object from transmitted background.
 Do not confuse a transparent material hint with a confirmed material label.
 Name the real physical object from the evidence; do not infer a prior verdict.
-If identity/geometry is ambiguous report uncertain, not rejected; reject only
-clear component, structure or reflection. Use short ordinary English nouns.
+If the supplied views are too blurred, distant, occluded, or indistinct to
+reliably recognize a separate physical object, return status="rejected" and
+category=null. Set issues=[] and describe the observed limitation in visual_cues.
+Reserve uncertain for a recognizable object whose mask extent or physical
+identity across views remains unresolved. Reject clear components, structures
+and reflections as well. Use short ordinary English nouns.
 """ + PHYSICAL_OBJECT_RULES + """ Use a broader ordinary noun if fine type is
 uncertain but the physical object is clear.""" + "\n" + MARKED_TARGET_RULES + """
 Return JSON only, one record per requested ID:
@@ -107,7 +111,7 @@ Return JSON only, one record per requested ID:
 "visual_cues":{"frame:view":"short visible evidence"},"issues":[]}}}.
 Confirmed requires a category; other statuses require null. Each cited ref must
 belong to that ID. Issues may be any of wrong_label, mixed_instances, duplicate,
-wrong_position, wrong_extent, weak_evidence, possible_missing. Use issues for
+wrong_position, wrong_extent, possible_missing. Use issues for
 suspected problems; never perform a merge/split or modify geometry yourself.
 A suspected missing landmark must not be returned as an invented ID.
 identity_conflicts contains read-only reference candidates with indexed images.
@@ -180,9 +184,11 @@ mask refs to short visible reasons. Cite only surviving supporting views in
 evidence_refs. Use issues for problems that still remain AFTER the correction.
 Example: "remove_refs":{"f00001:right":"outline includes padded wall"}.
 Return remove_refs={} when no correction is necessary. Do not invent
-coordinates, polygons, unshown refs or identities. If no surviving evidence
-supports the object, mark it rejected or uncertain instead. Minor clipping
-or a legitimate unseen surface is not sufficient reason to remove a mask.
+coordinates, polygons, unshown refs or identities. If the surviving views do
+not reliably identify an object, return status="rejected", category=null,
+issues=[], suspect_refs=[] and remove_refs={}. Explain the limitation in
+visual_cues. Minor clipping or a legitimate unseen surface is not sufficient
+reason to remove a mask.
 """
 
 MIXED_RECOVERY_PROMPT = """Judge each reconstructed indoor navigation landmark
@@ -196,9 +202,13 @@ object. projected_surface_coverage is the fraction of surviving cells shown
 by all supplied depth-checked projections together; do not assume unshown
 geometry is verified. Confirm only if the projected cells across independent views identify
 ONE physical landmark, not a neighboring object, reflection or mixed parts.
-If ambiguous, mark uncertain. Do not guess from room type, majority labels or
-object frequency. No prior semantic category is supplied. Cite at least two
-distinct supporting acquired view_refs from allowed_refs; never cite the plot.
+If the supplied views do not reliably identify a physical object, return
+status="rejected", category=null and issues=[]. Describe the observed
+limitation in visual_cues. Use uncertain for a recognizable object whose
+retained geometry or identity across views remains unresolved. Do not guess
+from room type, majority labels or object frequency. For confirmation, cite
+at least two distinct supporting acquired view_refs from allowed_refs. Never
+cite the plot.
 Do not request further edits. Return remove_refs={} and suspect_refs=[].
 """ + PHYSICAL_OBJECT_RULES + """
 Return JSON only, one record per requested ID:
@@ -208,8 +218,8 @@ Return JSON only, one record per requested ID:
 "issues":[],"remove_refs":{},"suspect_refs":[]}}}.
 Confirmed requires an accurate ordinary noun and a physical object_type.
 All other statuses require null category. Issues may be any of wrong_label,
-mixed_instances, duplicate, wrong_position, wrong_extent, weak_evidence,
-possible_missing. Do not invent geometry or identities.
+mixed_instances, duplicate, wrong_position, wrong_extent, possible_missing.
+Do not invent geometry or identities.
 """ + "\n" + CARRIER_ATTRIBUTE_PROMPT
 
 ISSUES = {"wrong_label", "mixed_instances", "duplicate", "wrong_position",
@@ -1246,8 +1256,9 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                             payload["validation_feedback"]={eid:validation_errors[eid] for eid in remaining if eid in validation_errors}
                             prompt += "\n\n" + REVIEW_VOCABULARY_PROMPT + (
                                 "\nUse the validation feedback to reconsider each remaining verdict against its images. "
-                                "Use an exact listed category only when the evidence supports it, otherwise return "
-                                "uncertain or rejected with category null as appropriate. Leave alternative_categories "
+                                "Use an exact listed category only when the evidence supports it. If the shown views "
+                                "do not reliably identify a physical object, return rejected with category null, "
+                                "issues=[], suspect_refs=[] and remove_refs={}. Leave alternative_categories "
                                 "empty when no supported listed alternatives remain. If retained views still show mixed "
                                 "identities after a proposed removal, report the unresolved mixture instead of confirming it."
                             )
