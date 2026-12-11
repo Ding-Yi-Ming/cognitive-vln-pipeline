@@ -35,7 +35,7 @@ export CUDA_VISIBLE_DEVICES=0
 
 默认按原相机位姿重新渲染 648 RGB（设置取 configs/main.json），沿用原始注册深度，不重新执行导航。若该场景已保存对应的高清 detector RGB，可在命令中加 `--frozen-rgb "$(dirname "$MAP")/detector_rgb"`，严格复用同 capture 的 RGB 字节（默认所有选中照片须存在）。照片目录须确实由同一 capture 产出；文件命名/尺寸本身无法证明位姿正确。若允许不齐时使用原始 RGB，加 `--allow-archived-rgb-fallback`；更建议先统一高清图像。也可在命令中明确加 `--archived-rgb` 直接使用采集 RGB，完全不依赖模拟器重渲染。不要复用标红框/裁剪后的物体审核图代替原始 RGB。更换照片来源或核心配置请创建新 OUT。
 
-Qwen 与 SAM 串行加载，避免显存冲突；同一 OUT 重新执行可复用该实验的新 Qwen/SAM 请求缓存。完成后只运行正式 Quality 审核。默认启用现有 GPT 配置与认证（MAP_LLM_API_KEY/OPENAI_API_KEY 或项目交互接口）；未配置或审核异常会明确记录 pending/unavailable。不再提供跳过 GPT、跳过组审核或提前终止的运行分支；失败仍保留待审证据，不冒充确认。实际模型 Python/权重可通过 `--model-python`、`--model-root`、`--detector-python`、`--detector-weights` 或配置文件指定。
+Qwen 与 SAM 串行加载，避免显存冲突；同一 OUT 重新执行可复用该实验的新 Qwen/SAM 请求缓存。完成后只运行正式 Quality 审核。默认启用现有 GPT 配置与认证（MAP_LLM_API_KEY/OPENAI_API_KEY 或项目交互接口）；未配置或审核异常会明确记录 pending/unavailable。不再提供跳过 GPT或提前终止的运行分支；失败仍保留待审证据，不冒充确认。实际模型 Python/权重可通过 `--model-python`、`--model-root`、`--detector-python`、`--detector-weights` 或配置文件指定。
 
 若已有使用新版完整固定词表的实验的 `manifest.json`、`shared/inference.json` 和原始 RGB 文件，可指定 `--reuse-inference "$OLD_OUT"` 与**新的** `--output`，保持相同 capture、map、refs、SAM 模型以及 RGB 来源参数，跳过 SAM 分割，直接按正式策略从原始深度重新投影。旧终审标签不复用（新簇可能不同）。该入口校验原始 manifest、capture/相机/深度/RGB 哈希和实际 SAM 推理模型；不匹配则拒绝。旧发现驱动词表的推理结果不能替代新版240类。
 
@@ -53,8 +53,8 @@ SAM 掩膜按原始 RGB 前景像素面积过滤（普通物体小于0.3%丢弃�
 - manifest.json 固定视角、RGB/深度哈希和参数；views-*.jpg 样本总览。
 - shared/vlm_discovery.json、shared/inference.json、shared/mask-index.json、shared/mask-overlays/*.jpg：固定全词表与发现关闭状态、SAM、掩膜稳定ID。原始视觉识别阶段不会读人工答案。
 - quality/ 下 raw-instances.json、admissions.json、fusion.json、fused-instances.json：保留被过滤/合并的来源。admission-policy.json 记录实际执行的面积/深度规则和剔除原因。
-- review/annotation_audit.json 和 pending_landmarks.json：逐个实例的 Qwen/GPT 独立结论；group-review/audit.json：仅当实际表面双向重叠或至少两个不同原观测提供共同整物掩膜证据时允许进入组审核，GPT 不能仅凭邻近同类或传递链强行合并。 80 视角归档 CPU 回放中，西侧沙发主簇 s00022 与近景碎片 s00027 在五个独立已采集视角具备共同掩膜支持，按此规则进入同一待审核组；尚未取得新版 GPT 的真实合并结论。
-- provisional-objects.json、before-group-objects.json、objects-3d.json：逐阶段的验证对象位置、实测近似占地、可见视角的相机位置、原mask ID。最后一份不包含仍需外审对象。位置/占地仅代表已测表面，未知区域不凭语义补齐。此次未修改可达点生成；导航可达性需在完整地图的实际几何上另外验证。
+- review/annotation_audit.json 和 pending_landmarks.json：逐个实例的 Qwen/GPT 独立结论，以及现有几何身份归并与修复记录。
+- provisional-objects.json、objects-3d.json：逐阶段的验证对象位置、实测近似占地、可见视角的相机位置、原mask ID。最后一份不包含仍需外审对象。位置/占地仅代表已测表面，未知区域不凭语义补齐。此次未修改可达点生成；导航可达性需在完整地图的实际几何上另外验证。
 - fused-instances.ply、objects-3d.ply 及 *.index.json：按实例着色的真实测量体素点。用 CloudCompare/Open3D 核对物体是否实际融合。
 - summary.json：单次完整流程总墙钟、各阶段计时和调用/掩膜/实例统计。结果数目和模型自己输出的置信度不代表准确率。
 
@@ -129,7 +129,7 @@ GPT 初次实例复核不再接收 Qwen 类别提议、布尔判断、可疑视�
 ### 评价口径（先完成推理，再进行评价）
 
 按参考物体位置、官方语义 ID 和实际红框照片做一对一核对，而不是按名称或旧 ID 匹配。
-分别统计 Qwen 单实例审核、Qwen 冲突审核后和最终 GPT/组审核后的：
+分别统计 Qwen 单实例审核、Qwen 冲突审核后和最终 GPT 审核后的：
 
 1. 10 个原来正确案例保留数（不能把正确小物件或相邻物体删除/误合并）。
 2. 10 个原来错误案例解决数；拆开 5 个身份、4 个虚假和 1 个改名案例。
@@ -141,7 +141,7 @@ GPT 初次实例复核不再接收 Qwen 类别提议、布尔判断、可疑视�
 
 检查 `quality/review/annotation_audit.json`（内部 Qwen 结论与实际 GPT 路由）、
 `quality/instance_view_selection_audit.json`、`quality/fusion.json`、
-`quality/objects-3d.json`、`quality/group-review/`、`summary.json` 与
+`quality/objects-3d.json`、`summary.json` 与
 `shared/mask-overlays/`。若需 mask pair precision/recall，使用新运行生成的 mask IDs
 人工标注 `truth-template.json` 并执行 `object_experiment_eval`；不能把历史 mask ID
 直接当新运行真值。

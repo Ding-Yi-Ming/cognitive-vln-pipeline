@@ -33,7 +33,6 @@ from .approach_refine import refine_object_approaches
 from .object_regions import bind_object_regions
 from .live_semantics import same_instance
 from .targeted_object_review import run_targeted_review, ensure_final_core_regions
-from .large_instance_review import mark_pending
 from .semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
 from .coverage_acquisition import PROTOCOL as ACQUISITION_PROTOCOL, acquisition_decision
 
@@ -170,12 +169,12 @@ def replace_objects(data, world, capture, *, reviewer=None, independent_labels=F
         entities[ident] = entity
     data["semantic"]["entities"] = entities
     data["source"]["reviewed_furniture_replay_links"] = reviewed_furniture_links
+    # Old map metadata must not be reported as a new review in this replay.
+    data["source"].pop("large_instance_review", None)
     # A new replay has a fresh candidate set; do not count the baseline
     # exclusions as exclusions from this run. The frozen map retains its audit.
     data.setdefault("semantic_observation_audit", {}).pop("object_region_binding", None)
     bind_object_regions(data, floors)
-    if reviewer is None:
-        mark_pending(data)
     review_audit = reviewer(data) if reviewer is not None else None
     visual_relations = {k: r for k, r in data["semantic"]["relations"].items()
                         if r.get("status") == "gpt_visual_relation"
@@ -545,7 +544,7 @@ def main(argv=None):
                         image_paths=image_paths,earlier=(earlier or {}).get("object_region_fallback")))
             review_summary = ({"status": "disabled"} if review_audit is None else
                               {k: review_audit[k] for k in ("protocol","status","eligible","selected_count","reviewed_count","unreviewed_count","counts","requests","conflict_eligible","conflict_reviewed_count","presented_count","api_attempts","cache_hits","region_boundary_eligible","region_boundary_selected","region_boundary_resolved","region_boundary_review","object_region_fallback","structural_portal_review","shared_max_calls","object_max_calls","mandatory_core_review","mandatory_spatial_review","effective_shared_max_calls","total_requests","total_api_attempts","total_cache_hits")})
-            performed_review = bool(review_audit and (review_audit["updates"] or data["source"].get("large_instance_review",{}).get("reviewed_groups")))
+            performed_review = bool(review_audit and review_audit["updates"])
             data["source"]["targeted_object_review"] = review_summary
             after = object_stats(data["semantic"]["entities"])
             meta = detector_meta

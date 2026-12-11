@@ -17,7 +17,6 @@ from cognitive_vln.v3.landmark_mapping import (
     AUDIT_PROMPT, VALIDATION_PROMPT, DISCOVERY_PROMPT, DISCOVERY_PROTOCOL, PHYSICAL_OBJECT_RULES, LANDMARK_PROTOCOL, attach_discovery, annotate_landmarks,
     landmark_extent, prepare_discovery, prompts_for_view, validate_discovery, parse_discovery, decode_json, validation_image_refs, validate_visual_batch, validation_response_schema, VALIDATION_REASON_MAX_CHARS, proposed_label_evidence, gpt_review_reasons, compact_validation_context,
 )
-from cognitive_vln.v3.large_instance_review import validate_partition, _discovery_distinct
 from test_instance_labeler import row as raw_row
 
 def row(eid, label="chair"):
@@ -246,16 +245,6 @@ class LandmarkMappingTests(unittest.TestCase):
         self.assertEqual(len(out["detections"]),3)
         self.assertEqual(prompts_for_view(["chair","sofa"],categories),list(CORE_OBJECTS))
         self.assertEqual(prompts_for_view(["sofa","chair"],["chair","sofa"]), list(CORE_OBJECTS))
-        # Two SAM masks of the same category in a single image remain
-        # distinct when measured 2D and 3D support separates them.
-        a["bounds_xyz"] = [[0,0,0],[.1,.1,.1]]
-        b["bounds_xyz"] = [[.3,0,0],[.4,.1,.1]]
-        ar = {"detections":[{"frame":"f:front","values":a}]}
-        br = {"detections":[{"frame":"f:front","values":b}]}
-        self.assertTrue(_discovery_distinct(ar,br))
-        # Nested or overlapping masks are not declared distinct by label alone.
-        br["detections"][0]["values"] = dict(a)
-        self.assertFalse(_discovery_distinct(ar,br))
 
     def test_all_discovery_failures_halt_and_individual_missing_inventories_keep_core_prompts(self):
         with TemporaryDirectory() as tmp:
@@ -752,15 +741,6 @@ class LandmarkMappingTests(unittest.TestCase):
                                    worker_factory=forbidden_worker,teacher_factory=External)
             incomplete=json.loads((root/"incomplete"/"annotation_audit.json").read_text())
             self.assertEqual(incomplete["gpt_unreviewed_ids"],["a","b"])
-
-    def test_group_review_cannot_merge_distinct_discovery_ids(self):
-        context={"g":{"members":{"a":{"category":"chair","views":["v1"]},
-                                  "b":{"category":"chair","views":["v2"]}},
-                      "edges":[{"a":"a","b":"b"}],"cannot_link":[["a","b"]]}}
-        response={"groups":{"g":[{"action":"merge","members":["a","b"],"category":"chair",
-                                   "evidence_refs":{"a":["v1"],"b":["v2"]}}]}}
-        with self.assertRaisesRegex(ValueError,"distinct co-visible"):
-            validate_partition(response,context)
 
     def test_gpt_review_batches_overlap_and_retry_only_the_invalid_instance(self):
         first_attempts = Barrier(2)

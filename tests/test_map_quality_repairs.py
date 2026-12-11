@@ -10,12 +10,23 @@ from PIL import Image
 from cognitive_vln.v2.geometry import Floor
 from cognitive_vln.v3 import portal_review as portals
 from cognitive_vln.v3 import targeted_object_review as review
-from cognitive_vln.v3 import large_instance_review as instances
 from cognitive_vln.v3.evidence_trust import object_trust
 from cognitive_vln.v3.map import route_evidence
 from cognitive_vln.v3.object_regions import bind_object_regions, record_region_fallback
 from cognitive_vln.v3.region_footprints import validated_ownership
-from test_large_instance_review import row
+def row(label, x, prefix, *, status="multi_view_detection"):
+    refs=[f"{prefix}0:front",f"{prefix}1:front"]
+    pos=[x+.5,.5,.4]
+    return {"category":label,"name":label,"source":"sam31_depth","position":pos,
+            "confidence":.85,"status":status,"region":"room","evidence_refs":refs,
+            "views":[{"frame":ref,"node":"n"} for ref in refs],"targets":[],
+            "detections":[{"frame":ref,"values":{"center_xyz":pos,
+                "bounds_xyz":[[x,.1,0],[x+1,.8,.8]],
+                "category":label,"confidence":.85,"depth_supported_pixels":100,
+                "mask_pixels":120,"polygon":[[.1,.1],[.7,.1],[.7,.7],[.1,.7]],
+                "camera_xyz":[x,1.5,2]}} for ref in refs],
+            "detector_evidence":{"tier":"reliable"}}
+
 
 
 def leaf(nav, name):
@@ -43,18 +54,6 @@ class QualityTests(TestCase):
         self.assertEqual(object_trust(rows["picture"]),"reliable")
         yolo={c:row(c,i*3,c) for i,c in enumerate(review.CORE_RISK_REVIEW)}
         self.assertEqual(review.review_candidates(yolo,"yoloe",review.DEFAULTS)[0],[])
-
-    def test_composite_candidates_do_not_merge_without_gpt(self):
-        es={"l1":row("lamp",0,"l1"),"l2":row("lamp",1.2,"l2"),
-            "l3":row("lamp",8,"l3"),"m1":row("mirror",4,"m1"),
-            "m2":row("mirror",5.1,"m2")}
-        data={"semantic":{"entities":es,"regions":{"room":{"floor":0}}}}
-        groups=instances.mark_pending(data)
-        self.assertEqual({tuple(g["members"]) for g in groups.values()},
-                         {("l1","l2"),("m1","m2")})
-        self.assertEqual(len(es),5)
-        self.assertEqual(object_trust(es["l1"]),"possible")
-        self.assertEqual(object_trust(es["l3"]),"possible")
 
     def test_wall_side_rays_make_wrong_exclusive_owner_reviewable(self):
         nav=np.zeros((20,8),bool);nav[:5,:]=True;nav[15:,:]=True

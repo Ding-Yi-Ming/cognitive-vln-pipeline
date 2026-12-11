@@ -16,8 +16,6 @@ from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, decode_surface
 from cognitive_vln.sam31_detector import UNLABELED
 from cognitive_vln.v3 import object_experiment as exp
 from cognitive_vln.v3 import landmark_mapping as lm
-from cognitive_vln.v3.experimental_group_review import pair_gate_factory
-from cognitive_vln.v3.large_instance_review import validate_partition
 from cognitive_vln.v3.object_experiment_eval import metrics, evaluate
 from cognitive_vln.io import write_json, read_json
 
@@ -160,43 +158,6 @@ class ExperimentTests(unittest.TestCase):
         self.assertFalse(w.entities)
         self.assertEqual(w.sam31_range_report()["min_depth_pixels"],9)
 
-    def test_pair_gate_no_proximity_only(self):
-        d=np.full((128,128),2.);w=world()
-        w.detect({"detections":[mask(25,49,35,80,"a")]},"f1:front",d,camera(),None,rgb_size=(128,128))
-        w.detect({"detections":[mask(56,80,35,80,"b")]},"f2:front",d,camera(),None,rgb_size=(128,128))
-        for row in w.entities.values():
-            row["category"]="sofa"
-        a,b=list(w.entities)
-        self.assertIsNone(pair_gate_factory(w.entities,w.entities)(a,b))
-        extra=world()
-        for i in range(2):
-            extra.detect({"detections":[mask(25,80,35,80,"bridge"+str(i))]},f"full{i}:front",
-                         d,camera(),None,rgb_size=(128,128))
-        gate=pair_gate_factory(w.entities,extra.entities)
-        expected={"kind":"repeated_whole_mask_witness","witness_refs":["full0:front","full1:front"]}
-        self.assertEqual(gate(a,b),expected)
-        self.assertEqual(gate(b,a),expected)
-        self.assertEqual(gate(a,b),expected)  # cached support is identical
-
-        # Both objects seen in the same frames, but in separate masks: this
-        # is NOT a shared whole-object witness, even after memoization.
-        separate=world()
-        for i in range(2):
-            separate.detect({"detections":[mask(25,49,35,80,"left"+str(i)),
-                                            mask(56,80,35,80,"right"+str(i))]},
-                            f"both{i}:front",d,camera(),None,rgb_size=(128,128))
-        self.assertIsNone(pair_gate_factory(w.entities,separate.entities)(a,b))
-        # A duplicate or reflective bridge may not satisfy the two-view gate.
-        from copy import deepcopy
-        same_view=deepcopy(extra.entities)
-        for row in same_view.values():
-            for obs in row["attributes"]:
-                obs["frame"]="same:front"
-        self.assertIsNone(pair_gate_factory(w.entities,same_view)(a,b))
-        reflected=deepcopy(extra.entities)
-        next(iter(reflected.values()))["attributes"][0]["values"]["possible_reflection_hint"]=True
-        self.assertIsNone(pair_gate_factory(w.entities,reflected)(a,b))
-
     def test_evaluation_penalizes_dropped_and_wrongly_joined_masks(self):
         truth={"a":{"category":"sofa"},"b":{"category":"sofa"}}
         assignments={"a1":"a","a2":"a","a3":"a","b1":"b","b2":"b"}
@@ -205,47 +166,6 @@ class ExperimentTests(unittest.TestCase):
         self.assertEqual(m["per_object"]["a"]["retention"],2/3)
         self.assertEqual(m["pair_recall_including_dropped"],1/4)
         self.assertEqual(m["pair_precision"],1/3)
-
-    def test_group_review_uses_real_geometry_and_validated_partition(self):
-        from cognitive_vln.v3.experimental_group_review import review_groups
-        from cognitive_vln.v3 import large_instance_review as ir
-        w=world();d=np.full((128,128),2.)
-        for i,x in enumerate([0.,.25]):
-            offset=int(x*32)
-            w.detect({"detections":[mask(25-offset,75-offset,30,85,f"m{i}")]},
-                     f"f{i}:front",d,camera(x),None,rgb_size=(128,128))
-        frozen={"instances":w.entities}
-        verdicts={k:{"status":"confirmed","category":"sofa","requires_external_review":False}
-                  for k in w.entities}
-        audit={"objects":verdicts,"local_verdicts":verdicts}
-        class Teacher:
-            def __init__(self,*a,**kw):self.calls=0;self.cache_hits=0
-            def json_request(self,prompt,context,images):
-                self.calls+=1
-                return {"groups":{gid:[{"action":"merge","members":list(g["members"]),
-                    "category":"sofa","evidence_refs":{k:v["views"] for k,v in g["members"].items()}}]
-                    for gid,g in context["groups"].items()}}
-            def accept_review(self,*a):pass
-            def reject_review(self,*a):pass
-        conf=read_json(Path(__file__).resolve().parents[1]/"configs/main.json")
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp=Path(tmp);photo=tmp/"img.jpg";Image.new("RGB",(128,128)).save(photo)
-            with patch.object(ir,"MappingTeacher",Teacher):
-                final,v,report=review_groups(frozen,w.entities,audit,tmp,conf,tmp/"review",
-                     {f"f{i}:front":str(photo) for i in range(2)},"test")
-            self.assertEqual(len(final),1,report)
-            self.assertEqual(len(report["merged"]),1)
-            self.assertEqual(len(next(iter(final.values()))["attributes"]),2)
-            self.assertEqual(next(iter(v[k] for k in final))["review_stage"],"gpt_group")
-
-    def test_gpt_partition_cannot_chain_without_measured_pair(self):
-        ctx={"g":{"members":{k:{"category":"sofa","views":[k]} for k in "abc"},
-                  "edges":[{"a":"a","b":"b"},{"a":"b","b":"c"}],
-                  "require_all_pair_links":True}}
-        res={"groups":{"g":[{"action":"merge","members":list("abc"),"category":"sofa",
-                           "evidence_refs":{k:[k] for k in "abc"}}]}}
-        with self.assertRaisesRegex(ValueError,"every pair"):
-            validate_partition(res,ctx)
 
     def test_selected_pipeline_cannot_be_switched_to_local_only(self):
         from argparse import Namespace
@@ -262,7 +182,6 @@ class ExperimentTests(unittest.TestCase):
         self.assertIsNone(label["review_model"])
         self.assertTrue(label["landmark_gpt_review"])
         self.assertTrue(label["require_gpt_core_review"])
-        self.assertTrue(selected["object_experiment"]["group_review"])
         self.assertIsNone(selected["mapping"]["object_evidence"]["sam31_max_range_m"])
         self.assertEqual(selected["mapping"]["object_evidence"]["min_mask_area_fraction"],.003)
 
@@ -356,7 +275,7 @@ class ExperimentTests(unittest.TestCase):
             self.assertEqual(summary["sam31_pipeline"]["failed"],0)
             self.assertEqual(set(summary["variants"]),{exp.RESULT_DIR})
             self.assertGreater(summary["variants"][exp.RESULT_DIR]["gpt_reviewed"],0)
-            self.assertTrue((out/exp.RESULT_DIR/"group-review/audit.json").is_file())
+            self.assertFalse((out/exp.RESULT_DIR/"group-review").exists())
             self.assertGreater(summary["pipeline_wall_seconds"],0)
             for name in (exp.RESULT_DIR,):
                 self.assertTrue((out/name/"objects-3d.json").is_file())
@@ -388,7 +307,7 @@ class ExperimentTests(unittest.TestCase):
                 self.assertEqual(replay["variants"]["quality"]["fused_instances"],1)
                 self.assertEqual(replay["reused_inference"],str(out))
                 self.assertGreater(replay["variants"][exp.RESULT_DIR]["gpt_reviewed"],0)
-                self.assertTrue((dest/exp.RESULT_DIR/"group-review/audit.json").is_file())
+                self.assertFalse((dest/exp.RESULT_DIR/"group-review").exists())
                 self.assertEqual(read_json(dest/"quality/admission-policy.json")["depth_quality"],"local_surface_quality_v1")
 
 

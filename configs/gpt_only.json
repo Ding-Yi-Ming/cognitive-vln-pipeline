@@ -221,14 +221,6 @@
     "batch_size": 6,
     "views_per_boundary": 4
   },
-  "large_instance_review": {
-    "max_calls": 6,
-    "groups_per_call": 2,
-    "max_group_members": 24,
-    "max_views_per_group": 24,
-    "extra_views_per_group": 4,
-    "image_resolution": 768
-  },
   "instance_labeling": {
     "model": "Qwen3.8-27B",
     "model_python": ".model/bin/python",
@@ -262,7 +254,6 @@
     "max_calls": 12,
     "navigation_focused": true,
     "mandatory_spatial_review": true,
-    "instance_calls": 4,
     "label_calls": 3,
     "boundary_calls": 2,
     "ownership_calls": 2,

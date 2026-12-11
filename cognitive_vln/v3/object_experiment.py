@@ -188,7 +188,6 @@ def experiment_config(config, capture_cfg, args):
         c["instance_labeling"]["model_python"]=args.model_python
     if args.model_root:
         c["instance_labeling"]["model_root"]=args.model_root
-    c["object_experiment"]={"group_review":True}
     settings(c)
     return c
 
@@ -545,16 +544,7 @@ def run(args):
         provisional=public_objects(reviewed,audit["objects"],only_verified=False)
         verified=public_objects(reviewed,audit["objects"],only_verified=True)
         write_json(dest/"provisional-objects.json",provisional)
-        write_json(dest/"before-group-objects.json",verified)
-        from .experimental_group_review import review_groups
-        group_started=perf_counter()
-        grouped,verdicts,group_audit=review_groups(read_json(frozen),raw,audit,capture,conf,
-            dest/"group-review",shared["images"],cc["scene"])
-        verified=public_objects(grouped,verdicts,only_verified=True)
-        final_rows=grouped
-        stats.update(group_review_status=group_audit["status"],group_review_calls=group_audit["api_attempts"],
-                     group_merges=len(group_audit["merged"]),group_pending=len(group_audit["pending_entities"]),
-                     group_review_seconds=perf_counter()-group_started)
+        final_rows=reviewed
         write_json(dest/"objects-3d.json",verified)
         export_instances(dest/"objects-3d.ply",{k:final_rows[k] for k in verified})
         stats.update(final_confirmed=len(verified),provisional=len(provisional),
@@ -566,8 +556,7 @@ def run(args):
                      pending_confirmed_local=sum(v["status"]=="confirmed" and v.get("requires_external_review",False) for v in audit["objects"].values()),
                      gpt_reviewed=audit.get("gpt_reviewed_count"),unresolved=len(audit["unresolved"]),
                      core_geometry_shape_risks=audit.get("core_geometry_shape_risk_count",0),
-                     core_geometry_nested_merges=audit.get("core_geometry_pre_merge_count",0)+audit.get("core_geometry_final_merge_count",0)
-                         +sum(p.get("relation")=="identity" for p in group_audit.get("final_core_geometry",{}).get("merges",{}).values()),
+                     core_geometry_nested_merges=audit.get("core_geometry_pre_merge_count",0)+audit.get("core_geometry_final_merge_count",0),
                      subordinate_details=sum(len(v.get("subordinate_details",[])) for v in verified.values()),
                      repaired_instance_count=audit.get("repaired_instance_count",0),
                      removed_observation_count=audit.get("removed_observation_count",0),

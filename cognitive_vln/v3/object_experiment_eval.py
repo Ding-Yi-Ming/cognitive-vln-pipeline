@@ -116,7 +116,7 @@ def evaluate(output, truth):
             continue
         arm={"raw":metrics(clusters(read_json(dest/"raw-instances.json")),assignments,objects),
              "fused":metrics(clusters(read_json(dest/"fused-instances.json")),assignments,objects)}
-        for name,file in (("provisional","provisional-objects.json"),("before_group","before-group-objects.json"),("final","objects-3d.json")):
+        for name,file in (("provisional","provisional-objects.json"),("final","objects-3d.json")):
             if (dest/file).exists():
                 p=read_json(dest/file)
                 arm[name]=metrics({k:r["mask_ids"] for k,r in p.items()},assignments,objects,p)

@@ -17,7 +17,6 @@ from .evidence_trust import object_trust
 from .mapping_review_priority import low_value_weak, review_priority, trusted_core_spatial, SpatialReviewQueue
 from ..v2.teacher_mapping import MappingTeacher
 from .review_cache import review_settings
-from .large_instance_review import run_large_instance_review
 from .portal_review import run_portal_review
 from .object_regions import bind_object_regions, priority_region_policy, core_region_required
 from ..v2.geometry import Floor
@@ -38,7 +37,7 @@ RISK_CATEGORIES = {
 }
 DEFAULTS = {"max_calls": 12, "batch_size": 12, "views_per_entity": 2,
             "navigation_focused": True, "mandatory_spatial_review": True, "label_calls": 3, "boundary_calls": 2,
-            "ownership_calls": 2, "portal_calls": 1, "instance_calls": 4,
+            "ownership_calls": 2, "portal_calls": 1,
             "min_candidate_confidence": .50, "crop_resolution": 512, "context_resolution": 320}
 PROMPT = """Verify only the existing detector proposals shown in the annotated
 images. Each row includes an exact entity ID, detector category, and reference
@@ -98,7 +97,7 @@ def settings(config):
         raise ValueError("targeted_object_review.navigation_focused must be boolean")
     if type(defaults["mandatory_spatial_review"]) is not bool:
         raise ValueError("targeted_object_review.mandatory_spatial_review must be boolean")
-    for key in ("label_calls", "boundary_calls", "ownership_calls", "portal_calls", "instance_calls"):
+    for key in ("label_calls", "boundary_calls", "ownership_calls", "portal_calls"):
         if type(defaults[key]) is not int or defaults[key] < 0:
             raise ValueError(f"targeted_object_review.{key} must be a nonnegative integer")
     if defaults["views_per_entity"] < 2:
@@ -657,7 +656,7 @@ def compact_label_context(presented):
 
 
 @timed("targeted_object_review")
-def run_targeted_review(data, capture, config, dest, backend, *, image_paths=None, apply_updates=True, apply_instance_updates=None):
+def run_targeted_review(data, capture, config, dest, backend, *, image_paths=None, apply_updates=True):
     """Bounded verification, retaining original labels and auditing failures."""
     dest = Path(dest); dest.mkdir(parents=True, exist_ok=True)
     cfg = settings(config)
@@ -682,17 +681,11 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
         cat=total;portal=fallback_min=boundary_min=0
     def phase_cap(key,available):
         return min(available,cfg[key]) if cfg["navigation_focused"] else available
-    instance_apply = apply_updates if apply_instance_updates is None else apply_instance_updates
-    instance = run_large_instance_review(data,capture,config,dest/"large_instances",image_for,
-        max_calls=phase_cap("instance_calls",total-cat-portal-fallback_min-boundary_min),
-        apply_updates=instance_apply,ensure_core=cfg["mandatory_spatial_review"]) if backend=="sam31" else {}
-    if instance_apply and instance.get("merged") and data.get("floor_maps"):
-        bind_object_regions(data,[Floor.load(f) for f in data["floor_maps"]])
     def spent(stage):
         # Mandatory spatial overflow is independent; never consume later
         # ordinary/portal reserves just because an important queue was large.
         return stage.get("ordinary_budget_used",max(stage.get("requests",0),stage.get("api_attempts",0)))
-    remaining=max(0,total-spent(instance))
+    remaining=total
     boundary = run_region_boundary_review(data,capture,config,dest/"region_boundaries",
         image_paths=image_paths,max_calls=phase_cap("boundary_calls",max(0,remaining-cat-portal-fallback_min)),
         ensure_core=cfg["mandatory_spatial_review"]) if backend=="sam31" else {}
@@ -731,7 +724,6 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
              "region_boundary_review":{k:v for k,v in boundary.items() if k not in {"updates","selected","errors"}},
              "object_region_fallback":{k:v for k,v in fallback.items()
                 if k not in {"updates","selected","resolved","errors","image_manifest","presented_refs","native_image_refs","eligible_ids","pending_ids","unsupported_ids","not_presented"}},
-             "large_instance_review":{k:v for k,v in instance.items() if k not in {"groups","merged","rejected","uncertain","presented_refs","image_manifest","errors"}},
              "structural_portal_review":{k:v for k,v in structural.items() if k not in {"updates","selected","errors"}},
              "shared_max_calls":cfg["max_calls"],"object_max_calls":object_calls,
              "mandatory_core_review":{"categories":sorted(set(CORE_RISK_REVIEW) |
@@ -744,11 +736,10 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
                 "requests":0,"api_attempts":0,"cache_hits":0,"status":"not_needed"},
              "effective_shared_max_calls":cfg["max_calls"]+mandatory_batches*2+
                 sum(max(0,s.get("effective_max_calls",0)-s.get("ordinary_max_calls",0))
-                    for s in (instance,boundary,fallback)),
+                    for s in (boundary,fallback)),
              "mandatory_spatial_review":{
                 "enabled":backend=="sam31" and cfg["mandatory_spatial_review"],
-                "additional_calls_used":sum(s.get("additional_calls_used",0) for s in (instance,boundary,fallback)),
-                "pending_instance_ids":instance.get("mandatory_pending_entities",[]),
+                "additional_calls_used":sum(s.get("additional_calls_used",0) for s in (boundary,fallback)),
                 "pending_region_ids":fallback.get("mandatory_pending_ids",[]),
                 "unsupported_region_ids":fallback.get("mandatory_unsupported_ids",[])},
              "conflict_eligible": sum("credible_label_conflict" in r for r in reasons.values())}
@@ -765,9 +756,9 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
         audit["region_boundary_resolved"] = fallback.get("resolved_count",0)
         audit["presented_count"] = len(audit["image_manifest"])
         audit["unreviewed_count"] = len(audit["unreviewed"])
-        audit["total_requests"] = audit["requests"]+boundary.get("requests",0)+fallback.get("requests",0)+instance.get("requests",0)+structural.get("requests",0)
-        audit["total_api_attempts"] = audit["api_attempts"]+boundary.get("api_attempts",0)+fallback.get("api_attempts",0)+instance.get("api_attempts",0)+structural.get("api_attempts",0)
-        audit["total_cache_hits"] = audit["cache_hits"]+boundary.get("cache_hits",0)+fallback.get("cache_hits",0)+instance.get("cache_hits",0)+structural.get("cache_hits",0)
+        audit["total_requests"] = audit["requests"]+boundary.get("requests",0)+fallback.get("requests",0)+structural.get("requests",0)
+        audit["total_api_attempts"] = audit["api_attempts"]+boundary.get("api_attempts",0)+fallback.get("api_attempts",0)+structural.get("api_attempts",0)
+        audit["total_cache_hits"] = audit["cache_hits"]+boundary.get("cache_hits",0)+fallback.get("cache_hits",0)+structural.get("cache_hits",0)
         required=audit["mandatory_core_review"]
         required["presented_ids"]=sorted(mandatory_set&set(chosen))
         required["presented_count"]=len(required["presented_ids"])
@@ -793,19 +784,12 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
         audit["image_manifest"].extend(fallback.get("image_manifest",[]))
 
         audit["native_image_refs"] = sorted(set(audit["native_image_refs"])|set(fallback.get("native_image_refs",[])))
-        if instance:
-            summary={k:v for k,v in instance.items() if k not in {"groups","rejected_rows","presented_refs","image_manifest"}}
-            data["source"]["large_instance_review"]=summary
-            audit["presented_refs"]=sorted(set(audit["presented_refs"])|set(instance["presented_refs"]))
-            audit["image_manifest"].extend(instance["image_manifest"])
         spatial=audit["mandatory_spatial_review"]
         remaining_ids=set(entities)-{eid for eid,r in updated.items() if r["status"]=="rejected"}
-        spatial["pending_instance_ids"]=[eid for eid in spatial["pending_instance_ids"]
-                                         if eid in remaining_ids]
         spatial["pending_region_ids"]=[eid for eid in spatial["pending_region_ids"]
                                        if eid in remaining_ids]
         spatial["status"]=("disabled" if not spatial["enabled"] else
-                           "partial" if spatial["pending_instance_ids"] or spatial["pending_region_ids"] else "completed")
+                           "partial" if spatial["pending_region_ids"] else "completed")
         write_json(dest/"audit.json", audit)
         return audit
     def review_stage(ids, max_calls, root, *, required=False):
