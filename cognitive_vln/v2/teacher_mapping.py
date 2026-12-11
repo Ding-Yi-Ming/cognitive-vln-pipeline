@@ -593,9 +593,11 @@ class MappingTeacher(Teacher):
         settings = self.cfg.get("mapping_supplement") if is_mapping_supplement(context) else None
         if settings and settings.get("model"):
             return {"model": settings["model"], "reasoning_effort": settings.get("reasoning_effort", "medium")}
+        effort = self.cfg.get("reasoning_effort")
         if self.inbox:
-            return {"model": self.configured_model, "reasoning_effort": self.cfg.get("codex_reasoning_effort", "medium")}
-        return {"model": self.model}
+            return {"model": self.configured_model,
+                    "reasoning_effort": effort or self.cfg.get("codex_reasoning_effort", "medium")}
+        return {"model": self.model, **({"reasoning_effort": effort} if effort else {})}
 
     def interactive_response(self, call, request_hash, system, context, images):
         directory = Path(self.inbox).resolve() / request_hash

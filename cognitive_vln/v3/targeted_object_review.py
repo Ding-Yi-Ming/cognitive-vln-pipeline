@@ -555,7 +555,7 @@ def run_residual_region_fallback(data,capture,config,dest,cfg,image_for,max_call
     if not candidates or not queue.limit:
         return finish()
     try:
-        teacher=MappingTeacher("gpt",{**review_settings(config["review"],capture),
+        teacher=MappingTeacher("gpt",{**review_settings(config["review"],capture,region=True),
             "max_calls_total":queue.limit,"max_output_tokens":min(config["review"]["max_output_tokens"],4096),
             "image_detail":"high"},dest)
     except TeacherError as error:

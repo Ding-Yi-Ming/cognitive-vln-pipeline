@@ -38,7 +38,7 @@ python3 scripts/prepare_official_mp3d.py --official-archive /path/to/mp3d_habita
 
 ## 唯一运行入口
 
-主配置 `configs/main.json` 默认使用 GPT-6.1 Terra 执行按指令导航、实例 GPT 审核和地图复核。任务途中触发的补图、各任务的局部补图和最后的全局补图使用 `teacher.mapping_supplement` 配置的 GPT-6.2 Sol（medium）。API 模式需要设置 `MAP_LLM_API_KEY`，可用 `MAP_LLM_BASE_URL` 指定服务端。`MAP_LLM_MODEL` 可覆盖普通建图决策和全图复核的默认模型，地标 GPT 复核的模型由 `instance_labeling.landmark_gpt_model` 指定。通过 Codex 建图时，将 `MAP_LLM_INTERACTIVE_DIR` 设为本次运行的请求目录，并启动下文的审核进程。
+主配置 `configs/main.json` 默认使用 GPT-6.1 Terra 执行按指令导航和实例 GPT 审核。区域划分、区域边界和物体区域归属判断使用 `review.region_model` 配置的 GPT-6.2 Sol（medium）。任务途中触发的补图、各任务的局部补图和最后的全局补图使用 `teacher.mapping_supplement` 配置的 GPT-6.2 Sol（medium）。API 模式需要设置 `MAP_LLM_API_KEY`，可用 `MAP_LLM_BASE_URL` 指定服务端。`MAP_LLM_MODEL` 可覆盖普通建图决策和常规复核的默认模型，地标 GPT 复核的模型由 `instance_labeling.landmark_gpt_model` 指定。通过 Codex 建图时，将 `MAP_LLM_INTERACTIVE_DIR` 设为本次运行的请求目录，并启动下文的审核进程。
 
 ```bash
 SIM=.sim/bin/python

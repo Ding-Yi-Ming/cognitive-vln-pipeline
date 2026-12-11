@@ -389,7 +389,7 @@ def run_refinement(data,capture,traces,dest,cfg):
     dest=Path(dest);dest.mkdir(parents=True,exist_ok=True)
     context,images,index=prepare(data,capture,traces,dest,cfg.get("max_visual_review_views",72))
     from .review_cache import review_settings
-    teacher=MappingTeacher("gpt",review_settings(cfg,capture),dest)
+    teacher=MappingTeacher("gpt",review_settings(cfg,capture,region=True),dest)
     for attempt in range(cfg["max_calls_total"]):
         raw=teacher.json_request(PROMPT,context,images)
         write_json(dest/f"raw-region-review-{attempt+1}.json",raw)

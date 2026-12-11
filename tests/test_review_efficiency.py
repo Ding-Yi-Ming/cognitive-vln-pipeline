@@ -9,7 +9,7 @@ from unittest.mock import patch, MagicMock
 
 from PIL import Image
 
-from cognitive_vln.io import write_json
+from cognitive_vln.io import read_json, write_json
 from cognitive_vln.v2.teacher_mapping import MappingTeacher
 from cognitive_vln.v3 import targeted_object_review as review, global_regions as regions
 from cognitive_vln.v3.evidence_trust import object_trust, semantic_hint
@@ -110,6 +110,18 @@ class ReviewEfficiency(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"current RGB"):
             rank(worker,{},[{"id":"A"}],None)
         worker.call.assert_not_called()
+
+    def test_region_review_selects_sol_without_changing_object_review(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict("os.environ", {"MAP_LLM_INTERACTIVE_DIR": d}):
+            root = Path(d)
+            for profile in ("main", "gpt_only"):
+                cfg = read_json(Path("configs") / f"{profile}.json")["review"]
+                with patch.dict("os.environ", {"MAP_LLM_MODEL": "gpt-6.1-terra"}):
+                    ordinary = MappingTeacher("gpt", review_settings(cfg, root), root / "objects")
+                    region = MappingTeacher("gpt", review_settings(cfg, root, region=True), root / "regions")
+                self.assertEqual(ordinary.request_settings({}), {"model": "gpt-6.1-terra", "reasoning_effort": "medium"})
+                self.assertEqual(region.request_settings({}), {"model": "gpt-6.2-sol", "reasoning_effort": "medium"})
+                self.assertNotEqual(ordinary.request_hash("review", {}, []), region.request_hash("review", {}, []))
 
     def test_shared_only_validated_exact_request(self):
         with tempfile.TemporaryDirectory() as d:

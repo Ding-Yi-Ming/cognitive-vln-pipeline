@@ -271,6 +271,8 @@
     "context_resolution": 320
   },
   "review": {
+    "region_model": "gpt-6.2-sol",
+    "region_reasoning_effort": "medium",
     "max_calls_total": 4,
     "max_output_tokens": 12000,
     "timeout_s": 180,

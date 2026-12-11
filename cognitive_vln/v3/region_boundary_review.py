@@ -306,7 +306,7 @@ def run_region_boundary_review(data, capture, config, dest, *, image_paths=None,
         if not shown:break
         if teacher is None:
             try:
-                teacher=MappingTeacher("gpt",{**review_settings(config["review"],capture),
+                teacher=MappingTeacher("gpt",{**review_settings(config["review"],capture,region=True),
                     "max_calls_total":limit,"image_detail":"high"},dest)
             except TeacherError as error:
                 audit["status"]="unavailable";audit["errors"].append(str(error))

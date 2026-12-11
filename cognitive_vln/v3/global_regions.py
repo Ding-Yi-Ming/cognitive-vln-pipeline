@@ -370,7 +370,7 @@ def run_global_review(data,capture,traces,dest,cfg):
     if represented-set(context["scopes"]):
         raise ValueError("represented physical scope has no supplied evidence; cannot review")
     write_json(dest/"region_review_request.json",{"system":PROMPT,"input":context})
-    teacher=MappingTeacher("gpt",review_settings(cfg,capture),dest)
+    teacher=MappingTeacher("gpt",review_settings(cfg,capture,region=True),dest)
     floors={f.id:f for f in (Floor.load(r) for r in scoped["floor_maps"])}
     nodes=scoped["geometry"]["nodes"];edges=scoped["geometry"]["edges"]
     shown=set(context["selected_view_refs"])
