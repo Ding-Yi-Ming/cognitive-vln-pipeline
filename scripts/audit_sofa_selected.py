@@ -15,7 +15,7 @@ import numpy as np
 from scripts import audit_sofa_fusion as audit
 
 
-def select_views(capture, reference_cells, min_pixels):
+def select_views(capture, reference_cells, min_pixels, *, all_selected=False):
     from cognitive_vln.io import read_json, relpath
     from cognitive_vln.v2.build import load_depth
     from cognitive_vln.v2.original_photos import semantic_frames, semantic_views, is_original
@@ -44,6 +44,11 @@ def select_views(capture, reference_cells, min_pixels):
             depth_path = relpath(capture, record["depth"])
             if not rgb_path.is_file() or not depth_path.is_file():
                 raise FileNotFoundError(f"{ref}: missing selected RGB or depth")
+            if all_selected:
+                entries.append({"ref":ref,"source":source,"selected":True,
+                                "rgb":str(rgb_path),"depth":str(depth_path)})
+                selected.append((ref,frame,view,record))
+                continue
             # Cheap frustum test before loading the depth image. Include
             # plausible partially visible / missing-depth views conservatively.
             local = world_to_camera(xyz, camera)
@@ -101,8 +106,13 @@ def run(args):
     if args.min_pixels < 1:
         raise ValueError("min-pixels must be positive")
     manifest_hash = file_digest(capture / "frames.json")
-    ref_cells = audit.reference(args.reference)
-    planned, selected, ledger = select_views(capture, ref_cells, args.min_pixels)
+    all_landmarks = getattr(args,"all_landmarks",False)
+    if all_landmarks:
+        from scripts.audit_landmark_fusion import load_reference
+        load_reference(args.reference)  # Validate provenance; no reference-based input selection.
+    ref_cells = set() if all_landmarks else audit.reference(args.reference)
+    planned, selected, ledger = select_views(capture, ref_cells, args.min_pixels,
+                                              all_selected=all_landmarks)
     photo_audit = selection_root / "original-photo-audit.json"
     if photo_audit.is_file():
         expected = read_json(photo_audit)
@@ -129,7 +139,8 @@ def run(args):
                  "all_frustum_candidates":ledger}
     write_json(out / "sofa-view-audit.json", selection)
     write_json(out / "sofa-refs.json", selection["target_refs"])
-    print("Frozen selected photos:",dict(planned),"Sofa views:",dict(target_counts),flush=True)
+    print("Frozen selected photos:",dict(planned),
+          "All landmark views:" if all_landmarks else "Sofa views:",dict(target_counts),flush=True)
     if not selected:
         raise RuntimeError("no selected sofa views; inspect ROI audit before running SAM")
     if args.select_only:
@@ -181,6 +192,11 @@ def run(args):
         "qwen_calls":0,"gpt_calls":0})
     if file_digest(capture / "frames.json") != manifest_hash:
         raise RuntimeError("source manifest changed during test")
+    if all_landmarks:
+        from scripts.audit_landmark_fusion import evaluate
+        evaluate(raw_file,args.reference,out/"landmark-fusion-audit.json",
+                 render_only=not getattr(args,"skip_render_only",False))
+        return
     audit.run(SimpleNamespace(raw=str(raw_file),reference=args.reference,
         output=str(out / "sofa-ablation.json"),config=args.config,
         inspect_only=False,source_policy="auto",keep_views=None,
@@ -197,6 +213,10 @@ def main():
     p.add_argument("--sam-cache",help="optional exact-image SAM cache")
     p.add_argument("--min-pixels",type=int,default=8)
     p.add_argument("--select-only",action="store_true")
+    p.add_argument("--all-landmarks",action="store_true",
+                   help="Use every frozen selected photo; evaluate the multi-instance reference JSON")
+    p.add_argument("--skip-render-only",action="store_true",
+                   help="With --all-landmarks, omit the extra render-only graph comparison")
     p.add_argument("--include-attribute-prompts",action="store_true",
                    help="Diagnostic only: replay the old full SAM prompt list for comparison")
     p.add_argument("--refs",help="optional JSON list restricting to an inspected subset of sofa refs")
