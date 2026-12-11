@@ -80,6 +80,7 @@ def settings(config):
            "landmark_gpt_review": True, "landmark_gpt_model": DEFAULT_GPT_MODEL,
            "landmark_gpt_max_new_tokens": None, "landmark_gpt_timeout_s": 180,
            "identity_group_review": True, "pre_review_geometry_merge": True,
+           "near_visual_premerge": True,
            **config.get("instance_labeling", {})}
     if cfg["model"] not in MODELS:
         raise ValueError("instance_labeling.model must be Qwen3.8-27B or Qwen3.5-9B")
@@ -107,7 +108,7 @@ def settings(config):
         raise ValueError("invalid instance_labeling.landmark_gpt_max_new_tokens")
     if type(cfg["landmark_gpt_timeout_s"]) is not int or cfg["landmark_gpt_timeout_s"] <= 0:
         raise ValueError("invalid instance_labeling.landmark_gpt_timeout_s")
-    for key in ("arbitration_thinking", "require_gpt_core_review", "landmark_gpt_review", "identity_group_review", "pre_review_geometry_merge"):
+    for key in ("arbitration_thinking", "require_gpt_core_review", "landmark_gpt_review", "identity_group_review", "pre_review_geometry_merge", "near_visual_premerge"):
         if type(cfg[key]) is not bool:
             raise ValueError(f"invalid instance_labeling.{key}")
     for key in ("batch_size", "views_per_instance", "context_resolution",
@@ -141,7 +142,9 @@ def annotation_settings_sha256(config):
             payload["pre_review_geometry_protocol"] = PRE_REVIEW_PROTOCOL
             if config.get("mapping",{}).get("render_primary_instances",False):
                 from .pre_review_cross_source import PROTOCOL as CROSS_PRE_PROTOCOL, REVIEW_INSTRUCTION
-                payload["pre_review_cross_source_protocol"]=digest({"protocol":CROSS_PRE_PROTOCOL,"prompt":REVIEW_INSTRUCTION})
+                from .near_identity_premerge import PROTOCOL as NEAR_PROTOCOL, WITHIN_M, CROSS_M
+                payload["pre_review_cross_source_protocol"]=digest({"protocol":CROSS_PRE_PROTOCOL,
+                    "prompt":REVIEW_INSTRUCTION,"near_protocol":NEAR_PROTOCOL,"within_m":WITHIN_M,"cross_m":CROSS_M})
         if config.get("mapping",{}).get("render_primary_instances",False):
             from .cross_source_identity import PAIR_PROMPT
             payload["render_primary_instances"] = True

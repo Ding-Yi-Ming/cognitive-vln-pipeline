@@ -145,6 +145,10 @@ def review_cross_source(frozen,path,result,cfg,config,output,distinct,protected,
     prompt=(PAIR_PROMPT.replace("drawn on different image sources","drawn on the same or different image sources")
             if render_primary else PAIR_PROMPT)
     grouped=render_primary and cfg.get("identity_group_review",True)
+    if render_primary and cfg.get("near_visual_premerge",True):
+        from .near_identity_premerge import native_glass_protected
+        protected=set(protected)|{eid for eid,row in frozen["instances"].items()
+            if native_glass_protected(row,result.get(eid,{}).get("category"))}
     pairs=propose_pairs(frozen["instances"],result,distinct,protected,render_primary=render_primary,expanded=grouped)
     if grouped:
         return review_identity_groups(frozen,path,result,cfg,config,output,distinct,pairs,factory,start)

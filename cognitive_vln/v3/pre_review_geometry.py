@@ -198,6 +198,17 @@ def prepare_review_input(path, output, config, *, identity=None):
     output=Path(output).resolve()
     output.mkdir(parents=True,exist_ok=True)
     rows=frozen["instances"]
+    if (settings(config)["near_visual_premerge"]
+            and config.get("mapping",{}).get("render_primary_instances",False)):
+        # Use one reversible visual-only near-surface stage for both sources.
+        # Do not clip or suppress a rendered fragment in an irreversible
+        # earlier pass. All original masks remain available for fallback.
+        report={"protocol":PROTOCOL,"source_frozen_instances":str(path),
+                "source_sha256":file_digest(path),"before":len(rows),"after":len(rows),
+                "eligible":len(rows),"merges":{},"seconds":perf_counter()-started,
+                "deferred_to_near_visual_premerge":True}
+        write_json(output/"pre_review_geometry_audit.json",report)
+        return path
     # Only complete, traceable mask evidence may be consolidated. Reuse the
     # acquired RGB recorded by the existing recovery/survey manifest.
     sources={}

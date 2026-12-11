@@ -58,3 +58,46 @@ def test_failed_carrier_restores_native():
     assert failed_donors(report,{"objects":{"sim":{"status":"confirmed","category":"lamp"}}})=={"native"}
     assert failed_donors(report,{"objects":{"sim":{"status":"confirmed","category":"chair"}},
                                   "observation_repairs":{"sim":{}}})=={"native"}
+
+
+def test_near_visual_group_accepts_offset_and_compatible_names():
+    from cognitive_vln.v3.near_identity_premerge import plan_near_sources
+    rows,labels,evidence=scene(100)
+    pts=np.array([[i*.025+.01,.06,.01] for i in range(100)])
+    rows["native"]=row("f002:original_front",pts)
+    labels["native"]["proposed_category"]="armchair"
+    evidence["native"]=rec(rows["native"])
+    plans,stats=plan_near_sources(rows,labels,evidence)
+    assert set(plans)=={"native"}
+    assert plans["native"]["exact_target_surface_fraction"]==0
+    assert plans["native"]["target_surface_fraction"]==1
+    assert plans["native"]["cross_source"]
+    assert stats["cross_source_merges"]==1
+    derived=replay_cross_source({"instances":rows},{"protocol":PROTOCOL,"merges":plans})
+    assert derived["instances"]["sim"]["attributes"]==rows["sim"]["attributes"]
+
+def test_near_group_protects_native_glass_and_keeps_fragment_evidence():
+    from cognitive_vln.v3.near_identity_premerge import plan_near_sources
+    rows,labels,evidence=scene(100)
+    rows["native"]["attributes"][0]["values"]["material_hint"]="glass"
+    plans,stats=plan_near_sources(rows,labels,evidence)
+    assert not plans and stats["protected_native_glass_ids"]==["native"]
+    rows,labels,evidence=scene(100)
+    rows["native"]=row("f002:front",[[i*.025+.01,.035,.01] for i in range(100)])
+    evidence["native"]=rec(rows["native"])
+    plans,stats=plan_near_sources(rows,labels,evidence)
+    assert set(plans)=={"native"} and not plans["native"]["cross_source"]
+    assert stats["within_source_merges"]==1
+    assert plans["native"]["observations"][0]["polygon"]==rows["native"]["attributes"][0]["values"]["polygon"]
+    derived=replay_cross_source({"instances":rows},{"protocol":PROTOCOL,"merges":plans})
+    assert derived["instances"]["sim"]["attributes"]==rows["sim"]["attributes"]
+    assert failed_donors({"merges":plans},{"objects":{"sim":{"status":"uncertain"}}})=={"native"}
+
+def test_near_group_does_not_cross_distinct_veto_or_erase_native_glass_table():
+    from cognitive_vln.v3.near_identity_premerge import plan_near_sources
+    rows,labels,evidence=scene(100)
+    assert not plan_near_sources(rows,labels,evidence,blocked=[["native","sim"]])[0]
+    for label in labels.values():
+        label["proposed_category"]="table"
+    plans,stats=plan_near_sources(rows,labels,evidence)
+    assert not plans and "native" in stats["protected_native_glass_ids"]

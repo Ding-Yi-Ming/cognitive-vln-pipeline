@@ -12,19 +12,18 @@ from .identity_containment import IDENTITY_CONTAINMENT, contained
 from .observation_repair import observation_key
 from .pre_review_geometry import cells, safe, _link_evidence
 
-PROTOCOL = "render_primary_exact_containment_visual_only_v1"
+PROTOCOL = "render_primary_near_containment_visual_only_v2"
 REVIEW_INSTRUCTION = """
-cross_source_supplements are additional exact native RGB-D mask outlines for
-a provisional identity association to the rendered target. Inspect every
-supplied native outline: do they show the SAME physical object as the marked
-rendered target, not merely a nearby same-category object? Appearance may
-differ between acquisition sources. If any identity or mask is doubtful,
-report uncertain (or instance_consistent=false/null in local validation).
-Do not confirm a mixed or distinct group. The native images are read-only
-supplemental visual evidence, not the target's measured geometry: never cite
-their refs in evidence_refs or suspect_refs/remove_refs; never modify the
-rendered object's position or geometry using them. If the association is
-wrong or unclear, the pipeline will restore the native candidate separately.
+cross_source_supplements are original marked RGB-D masks from provisional
+same-source or cross-source identity groups. Inspect ALL supplemental masks:
+do they depict the SAME physical object as the primary target? Partial,
+broken rendered surfaces are valid evidence if the physical identity is clear.
+Appearance and depth may differ between sources. If any supplemental identity
+or mask is doubtful, report uncertain (or instance_consistent=false/null in
+local validation). Do not confirm a mixed or distinct group. Supplements are
+read-only visual evidence, not primary geometry: never cite their refs in
+evidence_refs or suspect_refs/remove_refs or alter primary geometry using them.
+Failed or corrected groups restore the original candidates separately.
 """
 
 def displayed_masks(row, record):
@@ -125,7 +124,7 @@ def plan_cross_source(rows, proposals, evidence, blocked=()):
 def replay_cross_source(frozen, report):
     if not report or not report.get("merges"):
         return frozen
-    if report.get("protocol")!=PROTOCOL:
+    if report.get("protocol") not in (PROTOCOL,"render_primary_exact_containment_visual_only_v1"):
         raise ValueError("unsupported cross-source premerge protocol")
     old=frozen.get("metadata",{}).get("pre_review_cross_source")
     if old:
@@ -135,10 +134,15 @@ def replay_cross_source(frozen, report):
     rows=dict(frozen["instances"])
     for eid,p in report["merges"].items():
         ref=p["reference"]
-        if eid not in rows or ref not in rows or observation_domain(rows[eid])!="original" or observation_domain(rows[ref])!="simulator":
-            raise ValueError("invalid native->rendered premerge lineage")
+        if eid not in rows or ref not in rows:
+            raise ValueError("invalid premerge lineage")
+        source,carrier=observation_domain(rows[eid]),observation_domain(rows[ref])
+        cross=p.get("cross_source",True)
+        if ((cross and (source,carrier)!=("original","simulator"))
+                or (not cross and (source!=carrier or source=="mixed"))):
+            raise ValueError("invalid premerge source domains")
         row=deepcopy(rows[ref])
-        row.setdefault("cross_source_aliases",[]).append(
+        row.setdefault("cross_source_aliases" if cross else "pre_review_same_source_aliases",[]).append(
             {"id":eid,"position":p["position"],"evidence_refs":[o["frame"] for o in p["observations"]],
              "pre_review":True})
         row.setdefault("supplementary_visual_observations",[]).extend(deepcopy(p["observations"]))
@@ -164,17 +168,21 @@ def prepare_cross_source(path, output, config, *, excluded=()):
         return path,prior
     started=perf_counter()
     rows=frozen["instances"]
-    plans={}
+    plans={}; near_stats={}
     if (settings(config)["pre_review_geometry_merge"]
             and config.get("mapping",{}).get("render_primary_instances",False)):
         proposals={eid:proposed_label_evidence(row) for eid,row in rows.items()}
         blocked=frozen.get("metadata",{}).get("spatial_audit",{}).get("blocked_distinct_pairs",[])
-        plans=plan_cross_source(rows,proposals,frozen["evidence"],blocked)
-        plans={eid:p for eid,p in plans.items() if eid not in excluded}
+        if settings(config)["near_visual_premerge"]:
+            from .near_identity_premerge import plan_near_sources
+            plans,near_stats=plan_near_sources(rows,proposals,frozen["evidence"],blocked,excluded)
+        else:
+            plans=plan_cross_source(rows,proposals,frozen["evidence"],blocked)
+            plans={eid:p for eid,p in plans.items() if eid not in excluded}
     report={"protocol":PROTOCOL,"source_frozen_instances":str(path),
             "source_sha256":file_digest(path),"before":len(rows),"after":len(rows)-len(plans),
             "identity_containment":IDENTITY_CONTAINMENT,"merges":plans,
-            "excluded_after_review":sorted(excluded)}
+            "excluded_after_review":sorted(excluded),**near_stats}
     if not plans:
         report["seconds"]=perf_counter()-started
         write_json(output/"pre_review_cross_source_audit.json",report)
@@ -195,8 +203,8 @@ def prepare_cross_source(path, output, config, *, excluded=()):
     dest=root/"frozen_instances.json"
     write_json(dest,derived)
     write_json(output/"pre_review_cross_source_audit.json",report)
-    print(f"Pre-review native supplements: {report['before']} -> {report['after']} "
-          f"({len(plans)} native identities attached to rendered geometry)",flush=True)
+    print(f"Pre-review visual groups: {report['before']} -> {report['after']} "
+          f"({len(plans)} provisional donor identities, carrier geometry unchanged)",flush=True)
     return dest,report
 
 def failed_donors(report,audit):

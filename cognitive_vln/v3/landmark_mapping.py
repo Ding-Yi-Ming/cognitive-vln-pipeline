@@ -1259,7 +1259,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                         if any(item["role"]=="cross_source_supplement"
                                for info in context.values() for item in info["image_layout"]):
                             from .pre_review_cross_source import REVIEW_INSTRUCTION
-                            prompt+=REVIEW_INSTRUCTION+"\nIn image_layout, role=cross_source_supplement carries the native donor ID, original refs and image number."
+                            prompt+=REVIEW_INSTRUCTION+"\nIn image_layout, role=cross_source_supplement carries the donor ID, original refs and image number."
                         if attempt:
                             payload["validation_feedback"]={eid:validation_errors[eid] for eid in remaining if eid in validation_errors}
                             prompt += "\n\n" + REVIEW_VOCABULARY_PROMPT + (
