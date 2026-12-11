@@ -17,17 +17,34 @@ from ..pipeline.mask_graph_fusion import observation_domain
 from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface, voxel_centers
 from .identity_containment import IDENTITY_CONTAINMENT, contained
 from .near_identity_premerge import native_glass_protected
+from .local_category_agreement import same_carrier_names
 from .pre_review_geometry import cells, safe, _link_evidence
 from ..v2.object_vocabulary import normalize_label
 
-PROTOCOL = "confirmed_render_position_union_native_supplement_v2"
-LEGACY_PROTOCOL = "confirmed_render_union_native_supplement_v1"
+PROTOCOL = "confirmed_render_semantic_position_union_native_supplement_v3"
+LEGACY_PROTOCOLS = ("confirmed_render_union_native_supplement_v1",
+                    "confirmed_render_position_union_native_supplement_v2")
+# Generic fixture descriptions can denote any of these specific lights.
+# This relation is local to native position filtering: do not equate
+# different specific light types or change the global review vocabulary.
+_LIGHT_FIXTURE_TYPES = frozenset(("lamp","ceiling light","pendant light",
+    "chandelier","wall lamp","floor lamp","table lamp"))
 POSITION_DISTANCE_M = .75
 COVERAGE_DISTANCE_M = .10
 WORK_KEYS = ("calls","cache_hits","gpt_calls","gpt_cache_hits","input_tokens","output_tokens","seconds")
 
 def _raw_ids(eid,row):
     return {eid}|set(row.get("merged_entity_ids",[]) or [])
+
+def _position_category_match(a,b):
+    """Same normalized name or vetted broad/specific carrier names."""
+    if not a or not b:
+        return False
+    a,b=normalize_label(a),normalize_label(b)
+    return bool(a and b and (a==b or same_carrier_names(a,b)
+        or (a=="light fixture" and b in _LIGHT_FIXTURE_TYPES)
+        or (b=="light fixture" and a in _LIGHT_FIXTURE_TYPES)))
+
 
 def _position(row):
     """Use a finite measured world XYZ; no surface-connectivity requirement."""
@@ -44,10 +61,10 @@ def _position(row):
 
 
 def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=()):
-    """Filter native duplicates by same-name XYZ proximity, then surface coverage.
+    """Filter native duplicates by compatible-name XYZ proximity, then surface coverage.
 
-    Position matching requires only a reliable finite center and the same
-    normalized category; no overlap requirement. Surface fallback retains
+    Position matching requires only a reliable finite center and a matching
+    or compatible category; no overlap requirement. Surface fallback retains
     the existing category-independent union coverage rule. Neither route
     modifies the confirmed rendered geometry or sends duplicate images to GPT.
     """
@@ -89,19 +106,25 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=()):
         p=_position(row)
         matches=[]
         if p is not None and label:
-            for ref,q,ref_raw in position_refs.get(normalize_label(label),[]):
-                distance=float(np.linalg.norm(p-q))
-                if distance<=POSITION_DISTANCE_M+1e-8:
-                    matches.append((distance,ref,distinct(raw,ref_raw)))
-        if any(blocked_pair for _,_,blocked_pair in matches):
+            native_label=normalize_label(label)
+            for rendered_label,entries in position_refs.items():
+                if not _position_category_match(native_label,rendered_label):
+                    continue
+                for ref,q,ref_raw in entries:
+                    distance=float(np.linalg.norm(p-q))
+                    if distance<=POSITION_DISTANCE_M+1e-8:
+                        matches.append((distance,ref,distinct(raw,ref_raw),rendered_label))
+        if any(blocked_pair for _,_,blocked_pair,_ in matches):
             decisions[eid]={"reason":"explicit_distinct_evidence",
-                            "position_distinct_ids":sorted(ref for _,ref,b in matches if b)}
+                            "position_distinct_ids":sorted(ref for _,ref,b,_ in matches if b)}
             continue
         if matches:
-            distance,ref,_=min(matches)
+            distance,ref,_,rendered_label=min(matches)
             d={"reason":"covered_by_same_category_position",
-               "position_distance_m":distance,"matched_category":normalize_label(label),
-               "covering_rendered_ids":[ref],"position_matching_ids":sorted(r for _,r,_ in matches)}
+               "position_distance_m":distance,"matched_category":rendered_label,
+               "native_proposed_category":native_label,
+               "position_category_match":"exact" if native_label==rendered_label else "compatible",
+               "covering_rendered_ids":[ref],"position_matching_ids":sorted(r for _,r,_,_ in matches)}
             filtered[eid]=d
             decisions[eid]=d
             continue
@@ -154,6 +177,7 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=()):
             "rendered_reference_count":len(refs),
             "rendered_position_reference_count":sum(map(len,position_refs.values())),
             "position_filtered_count":sum(d["reason"]=="covered_by_same_category_position" for d in filtered.values()),
+            "position_compatible_filtered_count":sum(d.get("position_category_match")=="compatible" for d in filtered.values()),
             "surface_filtered_count":sum(d["reason"]=="covered_by_confirmed_rendered_union" for d in filtered.values()),
             "native_before":len(native_rows),
             "native_after":len(native_rows)-len(filtered),"filtered":filtered,
@@ -220,7 +244,7 @@ def annotate_incremental(path, output, config, *, worker_factory, identity=None)
     keep=sorted(set(native_ids)-set(coverage["filtered"]))
     write_json(output/"native_incremental_coverage_audit.json",coverage)
     print(f"Native incremental coverage: {len(native_ids)} -> {len(keep)} "
-          f"({coverage['position_filtered_count']} same-name within {POSITION_DISTANCE_M:g}m; "
+          f"({coverage['position_filtered_count']} same/compatible name within {POSITION_DISTANCE_M:g}m, including {coverage['position_compatible_filtered_count']} compatible-name matches; "
           f"{coverage['surface_filtered_count']} additional surface-covered; "
           f"{len(coverage['protected_native_glass_ids'])} protected)",flush=True)
     native_audit=run_stage(keep,"native_supplement_review")
@@ -262,6 +286,7 @@ def annotate_incremental(path, output, config, *, worker_factory, identity=None)
                  native_incremental={"protocol":PROTOCOL,"stages":stages,"coverage":coverage},
                  native_coverage_filtered_count=len(coverage["filtered"]),
                  native_position_filtered_count=coverage["position_filtered_count"],
+                 native_position_compatible_filtered_count=coverage["position_compatible_filtered_count"],
                  native_surface_filtered_count=coverage["surface_filtered_count"],
                  native_review_candidate_count=len(keep),
                  gpt_status=("partial" if any(a.get("gpt_status") in ("partial","unavailable")
@@ -275,7 +300,7 @@ def apply_incremental(frozen, audit):
     """Replay both independently audited stages against original raw rows."""
     from .instance_labeler import apply_labels
     report=audit["native_incremental"]
-    if report.get("protocol") not in (PROTOCOL,LEGACY_PROTOCOL):
+    if report.get("protocol") not in (PROTOCOL,*LEGACY_PROTOCOLS):
         raise ValueError("unsupported native incremental review protocol")
     seen=set();result={}
     for stage in report["stages"]:
