@@ -15,13 +15,13 @@ import tempfile
 from ..io import file_digest, read_json, write_json
 from ..pipeline.mask_graph_fusion import observation_domain
 from ..pipeline.point_landmarks import point_only
-from ..pipeline.surface_voxels import GRAPH_FIELD, decode_surface
-from .cross_category_review import (find_conflicts, surface_contained,
-    OBSERVATION_INHERITANCE_CONTAINMENT)
+from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface
+from ..pipeline.mask_surface_refinement import clipped_observation
+from .cross_category_review import find_conflicts, surface_contained
+from .identity_containment import IDENTITY_CONTAINMENT, OBSERVATION_INHERITANCE_CONTAINMENT, contained
 from .observation_repair import observation_key, merge_identity_observations
-from .landmark_geometry import nested_core_pairs, NESTED_REVIEW_FRACTION
 
-PROTOCOL = "pre_review_measured_mask_inheritance_v1"
+PROTOCOL = "pre_review_measured_mask_inheritance_v2_one_way_80"
 
 def cells(row):
     return set().union(*(decode_surface(o["values"].get(GRAPH_FIELD) or "")
@@ -43,7 +43,10 @@ def safe(row):
 def measured_plan(rows, proposals, pairs, blocked=(), eligible=None):
     """Propose direct donor -> fixed carrier inheritance using existing gates.
 
-    Every donor mask must satisfy the existing near-exact inheritance threshold.
+    Identity eligibility is one-way 80%. Each donor mask with less than
+    99.5% support contributes its original visible outline but only already
+    measured carrier cells. Masks without any shared cells stay independent
+    for review rather than silently losing an entire observation.
     Distinct co-view masks and original MaskClustering vetoes forbid inheritance.
     Cross-source geometry remains separate even when identities may match.
     """
@@ -60,30 +63,31 @@ def measured_plan(rows, proposals, pairs, blocked=(), eligible=None):
             continue
         if (observation_domain(rows[t])!=observation_domain(rows[r])
                 or proposals[t]["proposed_category"]!=proposals[r]["proposed_category"]
-                or not (surface_contained(p,same_category=True) or
-                        (p.get("pre_review_nested") and not p.get("attachment")
-                         and p["shared_voxels"]>=NESTED_REVIEW_FRACTION*p["target_voxels"]))
+                or not contained(len(surfaces[t]&surfaces[r]),len(surfaces[t]))
                 or len(surfaces[t])<12 or len(surfaces[r])<12):
             continue
         if any(frozenset((a,b)) in veto for a in raw_ids[t] for b in raw_ids[r]):
             continue
         ref_frames={o["frame"]:o for o in rows[r]["attributes"]}
-        keys=[]
+        keys=[]; clipped_keys=[]
         for o in rows[t]["attributes"]:
             prior=ref_frames.get(o["frame"])
             ps=decode_surface(o["values"].get(GRAPH_FIELD) or "")
-            if (not ps or len(ps & surfaces[r]) < OBSERVATION_INHERITANCE_CONTAINMENT*len(ps)
-                    or (prior is not None and (observation_key(prior)!=observation_key(o)
+            overlap=ps & surfaces[r]
+            if (not overlap or (prior is not None and (observation_key(prior)!=observation_key(o)
                          or decode_surface(prior["values"].get(GRAPH_FIELD) or "")!=ps))):
                 break
-            keys.append(observation_key(o))
+            key=observation_key(o)
+            keys.append(key)
+            if len(overlap) < OBSERVATION_INHERITANCE_CONTAINMENT*len(ps):
+                clipped_keys.append(key)
         else:
-            candidates[t].append((pid,p,keys))
+            candidates[t].append((pid,p,keys,clipped_keys))
     merges={}; carriers=set(); members=defaultdict(set)
     for t in sorted(candidates,key=lambda eid:(-len(surfaces[eid]),eid)):
         if t in carriers:
             continue
-        for pid,p,keys in sorted(candidates[t],key=lambda link:(
+        for pid,p,keys,clipped_keys in sorted(candidates[t],key=lambda link:(
                 -link[1]["shared_voxels"],-link[1]["reference_voxels"],link[1]["reference"],link[0])):
             r=p["reference"]
             if r in merges:
@@ -101,6 +105,7 @@ def measured_plan(rows, proposals, pairs, blocked=(), eligible=None):
                    for o in rows[t]["attributes"]):
                 continue
             merges[t]={"reference":r,"pair_id":pid,"observation_keys":keys,
+                       "clipped_observation_keys":clipped_keys,
                        "proposal_category":proposals[t]["proposed_category"],
                        "shared_voxels":p["shared_voxels"],
                        "target_surface_fraction":p["target_surface_fraction"],
@@ -115,14 +120,31 @@ def merged_rows(rows, plans):
         raise ValueError("pre-review merge may not chain")
     for donor,plan in plans.items():
         ref=plan["reference"]
-        out[ref]=merge_identity_observations(out[ref],rows[donor],donor,plan)
+        source=rows[donor]
+        clipped=set(plan.get("clipped_observation_keys",[]))
+        if clipped:
+            source=deepcopy(source)
+            # Always clip against the ORIGINAL carrier, not a previously
+            # extended union. The original frozen donor remains immutable.
+            base=cells(rows[ref])
+            for i,o in enumerate(source["attributes"]):
+                if observation_key(o) not in clipped:
+                    continue
+                original=decode_surface(o["values"].get(GRAPH_FIELD) or "")
+                kept=original & base
+                if not kept:
+                    raise ValueError("pre-review clipped mask lost carrier support")
+                new=clipped_observation(o,kept,original,GRAPH_VOXEL_M)
+                new["values"]["pre_review_clipped_mask"]=True
+                source["attributes"][i]=new
+        out[ref]=merge_identity_observations(out[ref],source,donor,plan)
         out.pop(donor)
     return out
 
 def replay_premerge(frozen, report):
     if not report or not report.get("merges"):
         return frozen
-    if report.get("protocol")!=PROTOCOL:
+    if report.get("protocol") not in (PROTOCOL,"pre_review_measured_mask_inheritance_v1"):
         raise ValueError("unsupported pre-review geometry protocol")
     existing=frozen.get("metadata",{}).get("pre_review_geometry")
     if existing:
@@ -215,18 +237,15 @@ def prepare_review_input(path, output, config, *, identity=None):
             pass
     proposals={eid:proposed_label_evidence(rows[eid]) for eid in sorted(eligible)}
     pairs=find_conflicts(frozen,proposals,sorted(eligible),post_label=True)
-    # Reuse the existing small-core-fragment route as well. Only same hint
-    # categories qualify before semantic confirmation; every inherited mask
-    # still has to satisfy the 99.5% measured surface gate.
-    labels={eid:p["proposed_category"] for eid,p in proposals.items() if p["proposed_category"]}
-    for pid,pair in nested_core_pairs(rows,labels).items():
-        if pair["same_category"] and not pair.get("attachment"):
-            pairs[pid]={**pair,"pre_review_nested":True}
+    # The general conflict index now includes every one-way 80% pair,
+    # including tiny same-label fragments; no separate nested branch needed.
     blocked=frozen.get("metadata",{}).get("spatial_audit",{}).get("blocked_distinct_pairs",[])
     plans=measured_plan(rows,proposals,pairs,blocked,eligible)
     report={"protocol":PROTOCOL,"source_frozen_instances":str(path),
             "source_sha256":file_digest(path),"before":len(rows),
             "eligible":len(eligible),"candidate_pairs":len(pairs),
+            "identity_containment":IDENTITY_CONTAINMENT,
+            "geometry_inheritance_containment":OBSERVATION_INHERITANCE_CONTAINMENT,
             "after":len(rows)-len(plans),"merges":plans}
     if not plans:
         report["seconds"]=perf_counter()-started

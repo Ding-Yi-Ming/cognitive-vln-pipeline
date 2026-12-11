@@ -132,9 +132,8 @@ def annotation_settings_sha256(config):
         from .landmark_mapping import (FIXED_DETECTION_PROTOCOL,
                                        VALIDATION_PROTOCOL, VALIDATION_INPUT_PROTOCOL, VALIDATION_PROMPT, GPT_REPAIR_PROMPT, GPT_ROUTING_PROTOCOL, MIXED_RECOVERY_PROMPT)
         from .cross_category_review import (PROTOCOL as CONFLICT_PROTOCOL, PROMPT as CONFLICT_PROMPT,
-                                            GEOMETRY_IDENTITY_PROTOCOL, AUTO_DUPLICATE_CONTAINMENT,
-                                            AUTO_DUPLICATE_REFERENCE_FRACTION, AUTO_ASYMMETRIC_CONTAINMENT,
-                                            AUTO_ASYMMETRIC_REFERENCE_FRACTION, OBSERVATION_INHERITANCE_CONTAINMENT)
+                                            GEOMETRY_IDENTITY_PROTOCOL)
+        from .identity_containment import IDENTITY_CONTAINMENT, OBSERVATION_INHERITANCE_CONTAINMENT
         from .instance_view_selection import PROTOCOL as VIEW_PROTOCOL
         payload["instance_view_protocol"] = VIEW_PROTOCOL
         if cfg["pre_review_geometry_merge"]:
@@ -152,10 +151,7 @@ def annotation_settings_sha256(config):
                     "prompt":PAIR_PROMPT.replace("drawn on different image sources","drawn on the same or different image sources")})
         payload["cross_category_review"] = digest({"protocol":CONFLICT_PROTOCOL,"prompt":CONFLICT_PROMPT,
                                                   "final_protocol":GEOMETRY_IDENTITY_PROTOCOL,
-                                                  "containment":AUTO_DUPLICATE_CONTAINMENT,
-                                                  "reference_fraction":AUTO_DUPLICATE_REFERENCE_FRACTION,
-                                                  "asymmetric_containment":AUTO_ASYMMETRIC_CONTAINMENT,
-                                                  "asymmetric_reference_fraction":AUTO_ASYMMETRIC_REFERENCE_FRACTION,
+                                                  "containment":IDENTITY_CONTAINMENT,
                                                   "observation_inheritance_containment":OBSERVATION_INHERITANCE_CONTAINMENT})
         from .mixed_instance_recovery import PROTOCOL as MIXED_RECOVERY_PROTOCOL
         payload["mixed_recovery"] = {"protocol":MIXED_RECOVERY_PROTOCOL, "prompt":MIXED_RECOVERY_PROMPT}

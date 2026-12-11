@@ -48,3 +48,26 @@ def test_small_nested_core_fragment_uses_mask_inheritance_gate():
     pair.update(reference_voxels=2000,reference_surface_fraction=144/2000,
                 pre_review_nested=True)
     assert set(measured_plan(rows,labels,pairs))=={"b"}
+
+
+def test_eighty_percent_premerge_keeps_only_supported_geometry():
+    from cognitive_vln.v3.pre_review_geometry import cells
+    from cognitive_vln.pipeline.surface_voxels import voxel_centers
+    a=row("f001:front")
+    original=sorted(cells(a))
+    # 80 of 100 measured cells are in the original carrier.
+    donor_cells=set(original[:80])|{(100+i,0,0) for i in range(20)}
+    b=row("f002:front")
+    b["attributes"][0]["values"][GRAPH_FIELD]=encode_surface(
+        voxel_centers(donor_cells,GRAPH_VOXEL_M),GRAPH_VOXEL_M)
+    rows,labels,pairs=setup(a,b)
+    pairs["p1"].update(shared_voxels=80,target_voxels=100,reference_voxels=len(original),
+                       target_surface_fraction=.8,reference_surface_fraction=80/len(original))
+    plans=measured_plan(rows,labels,pairs)
+    assert set(plans)=={"b"}
+    assert len(plans["b"]["clipped_observation_keys"])==1
+    result=merged_rows(rows,plans)
+    assert cells(result["a"])==cells(a)
+    assert len(result["a"]["attributes"])==2
+    assert result["a"]["attributes"][1]["values"]["polygon"]==b["attributes"][0]["values"]["polygon"]
+    assert len(cells(b))==100

@@ -13,15 +13,12 @@ from ..v2.object_vocabulary import known_object_category, object_category_relati
 from .navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
 from .local_category_agreement import same_carrier_names
 
-PROTOCOL = "core_landmark_measured_geometry_v10_any_trusted_containment"
-NESTED_REVIEW_FRACTION = .95
-# MaskClustering-style asymmetric suppression is safe for a verified
-# subordinate detail: it does not claim that the two physical objects are
-# identical. Compatible cross-label furniture fragments use the same 80%
-# threshold, with the existing identity safeguards; other core pairs do not.
-NESTED_ATTACHMENT_FRACTION = .80
-NESTED_CROSS_LABEL_AUTO_FRACTION = .80
-MIN_SHARED_CELLS = 12
+from .identity_containment import IDENTITY_CONTAINMENT, MIN_SHARED_CELLS, contained
+
+PROTOCOL = "core_landmark_measured_geometry_v11_one_way_80"
+# All measured identity routes share one directed surface threshold.
+# Attachments keep their existing independent semantic eligibility checks.
+NESTED_ATTACHMENT_FRACTION = IDENTITY_CONTAINMENT
 # Cross-category consolidation is restricted to alternative descriptions of
 # the same physical body, not arbitrary containment (e.g. sink/counter).
 _BODY_GROUPS = (
@@ -181,14 +178,7 @@ def nested_core_pairs(rows, labels):
             body_fragment = (not attachment and not same and
                              (_compatible_body_fragment(labels[target], labels[ref]) or
                               same_carrier_names(labels[target], labels[ref])))
-            fraction = (NESTED_ATTACHMENT_FRACTION if attachment else
-                        NESTED_CROSS_LABEL_AUTO_FRACTION if body_fragment else
-                        NESTED_REVIEW_FRACTION)
-            if shared < MIN_SHARED_CELLS or shared < fraction * len(ps):
-                continue
-            # Existing policy already handles the ordinary same-label case.
-            # Extend it for very small nested fragments without a carrier ratio.
-            if same and shared >= .10 * len(cells[ref]):
+            if not contained(shared,len(ps)):
                 continue
             common = set(rows[target].get("views", [])) & set(rows[ref].get("views", []))
             pairs[f"n{len(pairs)+1:05d}"] = {
@@ -233,10 +223,9 @@ def nested_core_merges(rows, result, pairs, trusted, distinct, *, protected=(), 
                     pair["shared_voxels"] >= NESTED_ATTACHMENT_FRACTION*pair["target_voxels"])
         if frozenset((a,b)) in distinct:
             return False
-        if object_category_relation(small,large)=="exact":
-            return True
-        return (_compatible_body_fragment(small,large) and
-                pair["shared_voxels"] >= NESTED_CROSS_LABEL_AUTO_FRACTION*pair["target_voxels"])
+        return (contained(pair["shared_voxels"],pair["target_voxels"])
+                and (object_category_relation(small,large)=="exact"
+                     or _compatible_body_fragment(small,large)))
     for pid, pair in pairs.items():
         # Any eligible carrier suffices to suppress a redundant fragment.
         if eligible(pair):

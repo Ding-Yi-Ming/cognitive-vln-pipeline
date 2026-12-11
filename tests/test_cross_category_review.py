@@ -387,7 +387,7 @@ class CrossCategoryTests(unittest.TestCase):
         pair={"target":"new","reference":"old","same_category":True,"target_voxels":400,
               "reference_voxels":576,"shared_voxels":400,"target_surface_fraction":1.,
               "reference_surface_fraction":400/576}
-        for n,distinct in ((400,set()),(360,set()),(359,set()),(400,{frozenset(rows)})):
+        for n,distinct in ((400,set()),(320,set()),(319,set()),(400,{frozenset(rows)})):
             pairs={"p":{**pair,"shared_voxels":n,"target_surface_fraction":n/400}}
             effective,merges=geometry_identity_merges(rows,result,pairs,set(result),distinct)
             held=hold_unresolved_identity(effective,pairs,{"new"},distinct)
@@ -396,7 +396,7 @@ class CrossCategoryTests(unittest.TestCase):
                 self.assertFalse(merges)
                 self.assertFalse(held)
                 self.assertEqual(effective["new"]["status"],"confirmed")
-            elif n>=360:
+            elif n>=320:
                 self.assertEqual(merges["new"]["reference"],"old")
                 self.assertEqual(effective["new"]["status"],"rejected")
                 self.assertFalse(held)
@@ -445,8 +445,9 @@ class CrossCategoryTests(unittest.TestCase):
         self.assertEqual(merged["small"]["reference"],"large")
         self.assertEqual(merged["small"]["observation_keys"],[]) # 5% unsupported surface
         # These are strict integer boundaries, not rounded display scores.
-        self.assertFalse(surface_contained({**pair,"shared_voxels":94}))
-        self.assertFalse(surface_contained({**pair,"reference_voxels":951}))
+        self.assertTrue(surface_contained({**pair,"shared_voxels":80,"reference_voxels":100000}))
+        self.assertFalse(surface_contained({**pair,"shared_voxels":79}))
+        self.assertTrue(surface_contained({**pair,"reference_voxels":951}))
         self.assertFalse(merge(pair,distinct=[frozenset(rows)]))
         wrong={**result,"small":{**result["small"],"category":"pillow"}}
         self.assertFalse(merge({**pair,"same_category":False},wrong))

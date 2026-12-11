@@ -10,6 +10,7 @@ from ..pipeline.teacher import TeacherError
 from ..v2.original_photos import is_original_ref
 from .cross_category_review import PROMPT, validate_pair_verdicts, pair_identity_category_conflict
 from .observation_repair import observation_key
+from .identity_containment import IDENTITY_CONTAINMENT
 from .local_category_agreement import same_carrier_names, REVIEW_VOCABULARY_PROMPT
 from .group_identity_review import (PROTOCOL as GROUP_PROTOCOL, PROMPT as GROUP_PROMPT,
     plan_groups, pack_groups, partition_verdicts, deduplicate_images)
@@ -81,13 +82,16 @@ def propose_pairs(rows,result,distinct=(),protected=(), *, render_primary=False,
                     if not compatible or (not(a[3] and b[3]) and min(float(da.min()),float(db.min()))>.20):
                         continue
                 else:
-                    if min(np.count_nonzero(da<=.075),np.count_nonzero(db<=.075))<12:
+                    # At least 12 measured near-surface cells on one side;
+                    # no requirement on the carrier's covered cell count.
+                    if max(np.count_nonzero(da<=.075),np.count_nonzero(db<=.075))<12:
                         continue
-                    bilateral=min(fa,fb)>=.25 and max(fa,fb)>=.65
-                    contained=expanded and cross and max(fa,fb)>=.85
-                    if not (bilateral or contained):
-                        continue
-                    if not compatible and not contained:
+                    # One-direction near-surface evidence proposes a review,
+                    # never automatic identity. Preserve previously eligible
+                    # compatible weaker visual candidates (65%) without a
+                    # reverse coverage gate. Cross-label candidates use 80%.
+                    near=max(fa,fb)
+                    if near < (0.65 if compatible else IDENTITY_CONTAINMENT):
                         continue
                 # Retain measured surface over a point, then stronger evidence.
                 rank=lambda x:(not x[3],x[5],len(x[4]),x[0])

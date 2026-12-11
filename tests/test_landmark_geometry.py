@@ -106,13 +106,13 @@ class LandmarkGeometryTests(unittest.TestCase):
                 self.assertTrue(pairs)
                 self.assertIn("small", nested_core_merges(rows, accepted(rows), pairs, set(rows), set())[1])
 
-    def test_same_label_nested_fragment_stays_at_95(self):
+    def test_same_label_nested_fragment_uses_one_way_80(self):
         large = grid(60, 20, 10)
-        for shared in (900, 950):
+        for shared in (799, 800, 900, 950):
             rows = {"large":candidate("large","chair",large),
                     "small":candidate("small","chair",np.vstack((large[:shared],grid(1000-shared,1,1,(5.,0.,0.)))))}
             pairs = nested_core_pairs(rows, labels(rows))
-            self.assertEqual(bool(pairs), shared == 950)
+            self.assertEqual(bool(pairs), shared >= 800)
 
     def test_distinct_independent_surface_multiple_parents_and_unsafe_carrier(self):
         large = grid(60, 20, 10)

@@ -11,6 +11,8 @@ from ..io import file_digest
 from ..pipeline.surface_voxels import GRAPH_FIELD, decode_surface, strong_surface_match
 from ..v2.object_vocabulary import object_category_relation
 from ..v2.landmark_tiers import is_core_review_category
+from .identity_containment import (IDENTITY_CONTAINMENT, MIN_SHARED_CELLS,
+    OBSERVATION_INHERITANCE_CONTAINMENT, contained)
 from .local_category_agreement import (REVIEW_CLASSES, REVIEW_VOCABULARY_PROMPT,
     review_category, category_check, same_carrier_names)
 
@@ -75,12 +77,13 @@ def find_conflicts(frozen, proposals, pending, *, post_label=False):
             same_category=object_category_relation(proposals[target]["proposed_category"],
                                                   proposals[other]["proposed_category"])=="exact"
             if same_category:
-                # Same-category duplicates need bilateral support or exact
-                # containment with co-view; don't send every nearby chair.
-                if not (n/len(ps)>=.65 and n/len(cells[other])>=.65 or n==len(ps) and common
-                        or post_label and (strong_surface_match(ps,cells[other]) or n/len(ps)>=.95)):
+                # A contained fragment may occupy arbitrarily little of
+                # its carrier. Preserve the older weaker visual candidates.
+                if not (contained(n,len(ps)) or strong_surface_match(ps,cells[other])
+                        or n==len(ps) and common):
                     continue
-            elif not (strong_surface_match(ps,cells[other]) or (n==len(ps) and common)):
+            elif not (contained(n,len(ps)) or strong_surface_match(ps,cells[other])
+                      or (n==len(ps) and common)):
                 continue
             t=frozen["evidence"][target];r=frozen["evidence"][other]
             direct=set(t.get("view_images",{})) & set(r.get("view_images",{}))
@@ -309,36 +312,16 @@ def unresolved_category_conflicts(review, pending, suppressed):
     return dict(by_id)
 
 
-GEOMETRY_IDENTITY_PROTOCOL = "measured_identity_merge_v7_any_trusted_carrier"
-AUTO_DUPLICATE_CONTAINMENT = .90
-AUTO_DUPLICATE_REFERENCE_FRACTION = .25
-# A clean, independently named fragment can be much smaller than its carrier.
-# Lower the carrier support only when both labels agree exactly.
-AUTO_ASYMMETRIC_CONTAINMENT = .95
-AUTO_ASYMMETRIC_REFERENCE_FRACTION = .10
-# Do not transfer the newly tolerated non-overlapping surface into the map.
-# Keep the previous near-exact threshold for mask inheritance and failed masks.
-OBSERVATION_INHERITANCE_CONTAINMENT = .995
-
+GEOMETRY_IDENTITY_PROTOCOL = "measured_identity_merge_v8_one_way_80"
 
 def surface_contained(pair, *, same_category=None, strict=False):
-    """Require measured bilateral support, with a stricter asymmetric route.
+    """Measured one-way containment. Semantic eligibility is checked by callers.
 
-    Use integer counts rather than the rounded display fractions. Center
-    distance, bounding-box intersection and semantic similarity are not proof.
+    Retain the keyword for call compatibility; it does not change the
+    geometric threshold. Strict is exclusively for observation inheritance.
     """
-    n = pair["shared_voxels"]
-    if n < 12:
-        return False
-    def meets(small, large):
-        return n >= small * pair["target_voxels"] and n >= large * pair["reference_voxels"]
-    if strict:
-        return meets(OBSERVATION_INHERITANCE_CONTAINMENT, AUTO_DUPLICATE_REFERENCE_FRACTION)
-    if same_category is None:
-        same_category = pair.get("same_category", False)
-    return (meets(AUTO_DUPLICATE_CONTAINMENT, AUTO_DUPLICATE_REFERENCE_FRACTION)
-            or (same_category and meets(AUTO_ASYMMETRIC_CONTAINMENT,
-                                        AUTO_ASYMMETRIC_REFERENCE_FRACTION)))
+    return contained(pair["shared_voxels"], pair["target_voxels"],
+                     fraction=OBSERVATION_INHERITANCE_CONTAINMENT if strict else IDENTITY_CONTAINMENT)
 
 
 def distinct_endpoints(review, *, verified=False):
@@ -504,9 +487,8 @@ def covered_recovery(eid, recovered, trusted, hypotheses, distinct):
             continue
         old=_measured_cells(row)
         shared=len(cells&old)
-        # Use the existing stringent asymmetric duplicate containment values.
-        if (shared>=12 and shared>=AUTO_ASYMMETRIC_CONTAINMENT*len(cells)
-                and shared>=AUTO_ASYMMETRIC_REFERENCE_FRACTION*len(old)):
+        # The recovery proposal, not the existing object, must be covered.
+        if contained(shared,len(cells)):
             covered.append(other)
     return sorted(covered)
 
@@ -545,7 +527,8 @@ def protect_existing_from_recovery(rows, result, pairs, recovered, distinct):
         if not active(new):
             continue
         selected=min(((pid,p,old) for pid,p,old in links
-                      if active(old) and p["same_category"] and surface_contained(p)
+                      if active(old) and p["same_category"] and contained(
+                          p["shared_voxels"],p["target_voxels"] if new==p["target"] else p["reference_voxels"])
                       and frozenset((new,old)) not in distinct
                       and all(not o["values"].get("possible_reflection") and
                               not o["values"].get("possible_reflection_hint")
