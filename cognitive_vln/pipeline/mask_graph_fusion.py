@@ -576,7 +576,13 @@ def consolidate_mapping_instances(entities, policy, frames, nodes, *, render_pri
         for r in reports.values():
             totals.update(r.get(key,{}))
         report[key]=dict(totals)
-    report["point_landmarks"]={"sources":{k:r["point_landmarks"] for k,r in reports.items()}}
+    point_reports={k:r["point_landmarks"] for k,r in reports.items()}
+    report["point_landmarks"]={"sources":point_reports,
+        "protocol":next((r["protocol"] for r in point_reports.values() if "protocol" in r),"none"),
+        **{key:sum(r.get(key,0) for r in point_reports.values())
+           for key in ("observations","landmarks","approximate_xyz","view_only")},
+        "merged_observations":[entry for r in point_reports.values()
+                               for entry in r.get("merged_observations",[])]}
     glass=[r["glass_space_dedup"] for r in reports.values()]
     report["glass_space_dedup"]={"protocol":glass[0]["protocol"] if glass else "none",
         "max_distance_m":glass[0]["max_distance_m"] if glass else None,

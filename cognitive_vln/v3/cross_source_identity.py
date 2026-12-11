@@ -92,8 +92,6 @@ def apply_verdicts(result,pairs,verdicts,coverage,distinct=(), *, render_primary
             continue
         # No chaining or combining explicitly distinct fragments. Each donor
         # must independently identify the same retained physical reference.
-        if render_primary and any(frozenset((t,x)) in distinct for x in members[r]):
-            continue
         merges[t]={"reference":r,"reference_category":result[r]["category"],
                    "pair_id":pid,"relation":"identity","preserve_reference":True,
                    "observation_keys":[],"cross_source":p.get("cross_source",True),

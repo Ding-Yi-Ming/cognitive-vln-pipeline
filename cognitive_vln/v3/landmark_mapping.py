@@ -1387,7 +1387,8 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                 or v.get("suspect_refs"))):
             v.update(status="uncertain",category=None,requires_external_review=True)
         if (eid not in suppressed and eid not in external and
-                (eid in category_conflicts or v["mandatory_gpt_required"] or point_only(rows[eid]))):
+                (eid in category_conflicts or v["mandatory_gpt_required"] or point_only(rows[eid])
+                 or (render_primary and observation_domain(rows[eid])=="original"))):
             v.update(status="uncertain",category=None,requires_external_review=True,
                      local_validation_passed=False)
         result[eid]=v

@@ -149,6 +149,9 @@ def replace_objects(data, world, capture, *, reviewer=None, independent_labels=F
         if "detector_evidence" in item:
             entity["detector_evidence"] = item["detector_evidence"]
         entity["detections"] = item.get("attributes", [])
+        for key in ("supplementary_visual_observations","cross_source_aliases"):
+            if key in item:
+                entity[key]=item[key]
         if "vlm_annotation" in item:
             entity["vlm_annotation"] = item["vlm_annotation"]
             entity["mask_geometry_evidence"] = item.get("mask_geometry_evidence", {})

@@ -136,10 +136,11 @@ def annotation_settings_sha256(config):
                                             AUTO_ASYMMETRIC_REFERENCE_FRACTION, OBSERVATION_INHERITANCE_CONTAINMENT)
         from .instance_view_selection import PROTOCOL as VIEW_PROTOCOL
         payload["instance_view_protocol"] = VIEW_PROTOCOL
-        payload["render_primary_instances"] = config.get("mapping",{}).get("render_primary_instances",False)
-        if payload["render_primary_instances"]:
+        if config.get("mapping",{}).get("render_primary_instances",False):
             from .cross_source_identity import PAIR_PROMPT
-            payload["source_identity_protocol"] = digest({"protocol":"render_primary_identity_v1","prompt":PAIR_PROMPT})
+            payload["render_primary_instances"] = True
+            payload["source_identity_protocol"] = digest({"protocol":"render_primary_identity_v1",
+                "prompt":PAIR_PROMPT.replace("drawn on different image sources","drawn on the same or different image sources")})
         payload["cross_category_review"] = digest({"protocol":CONFLICT_PROTOCOL,"prompt":CONFLICT_PROMPT,
                                                   "final_protocol":GEOMETRY_IDENTITY_PROTOCOL,
                                                   "containment":AUTO_DUPLICATE_CONTAINMENT,
