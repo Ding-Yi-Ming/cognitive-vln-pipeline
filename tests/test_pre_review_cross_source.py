@@ -3,7 +3,7 @@ import numpy as np
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
 from cognitive_vln.v3.observation_repair import observation_key
 from cognitive_vln.v3.pre_review_cross_source import (PROTOCOL, plan_cross_source,
-    replay_cross_source, failed_donors)
+    replay_cross_source, prepare_cross_source)
 
 def row(ref, points):
     obs={"frame":ref,"values":{GRAPH_FIELD:encode_surface(np.asarray(points),GRAPH_VOXEL_M),
@@ -37,7 +37,8 @@ def test_native_eighty_percent_preserves_render_geometry_and_masks():
     assert sim["attributes"]==before["sim"]["attributes"]
     assert sim["position"]==before["sim"]["position"]
     assert sim["views"]==before["sim"]["views"]
-    assert sim["supplementary_visual_observations"][0]["frame"]=="f002:original_front"
+    assert sim==before["sim"]
+    assert "supplementary_visual_observations" not in sim
     assert rows==before
 
 def test_low_overlap_wrong_category_and_ambiguous_render_stay_independent():
@@ -49,16 +50,6 @@ def test_low_overlap_wrong_category_and_ambiguous_render_stay_independent():
     rows["sim2"]=deepcopy(rows["sim"])
     labels["sim2"]=deepcopy(labels["sim"]);evidence["sim2"]=deepcopy(evidence["sim"])
     assert not plan_cross_source(rows,labels,evidence)
-
-def test_failed_carrier_restores_native():
-    plans=plan_cross_source(*scene())
-    report={"merges":plans}
-    assert failed_donors(report,{"objects":{"sim":{"status":"confirmed","category":"chair"}}})==set()
-    assert failed_donors(report,{"objects":{"sim":{"status":"uncertain"}}})=={"native"}
-    assert failed_donors(report,{"objects":{"sim":{"status":"confirmed","category":"lamp"}}})=={"native"}
-    assert failed_donors(report,{"objects":{"sim":{"status":"confirmed","category":"chair"}},
-                                  "observation_repairs":{"sim":{}}})=={"native"}
-
 
 def test_near_visual_group_accepts_offset_and_compatible_names():
     from cognitive_vln.v3.near_identity_premerge import plan_near_sources
@@ -91,7 +82,8 @@ def test_near_group_protects_native_glass_and_keeps_fragment_evidence():
     assert plans["native"]["observations"][0]["polygon"]==rows["native"]["attributes"][0]["values"]["polygon"]
     derived=replay_cross_source({"instances":rows},{"protocol":PROTOCOL,"merges":plans})
     assert derived["instances"]["sim"]["attributes"]==rows["sim"]["attributes"]
-    assert failed_donors({"merges":plans},{"objects":{"sim":{"status":"uncertain"}}})=={"native"}
+    assert derived["instances"]["sim"]==rows["sim"]
+    assert "native" not in derived["instances"]
 
 def test_near_group_does_not_cross_distinct_veto_or_erase_native_glass_table():
     from cognitive_vln.v3.near_identity_premerge import plan_near_sources
@@ -101,3 +93,61 @@ def test_near_group_does_not_cross_distinct_veto_or_erase_native_glass_table():
         label["proposed_category"]="table"
     plans,stats=plan_near_sources(rows,labels,evidence)
     assert not plans and "native" in stats["protected_native_glass_ids"]
+
+
+def test_hard_dedup_manifest_never_links_donor_images(tmp_path,monkeypatch):
+    from cognitive_vln.v3 import instance_labeler, landmark_mapping, pre_review_cross_source
+    from cognitive_vln.io import write_json, read_json
+    rows,labels,evidence=scene(100)
+    frozen={"instances":rows,"evidence":evidence,"metadata":{}}
+    before=deepcopy(frozen)
+    source=tmp_path/"source.json"
+    write_json(source,frozen)
+    monkeypatch.setattr(instance_labeler,"load_frozen",lambda *a,**kw:frozen)
+    monkeypatch.setattr(landmark_mapping,"proposed_label_evidence",
+                        lambda r:labels["sim" if r is rows["sim"] else "native"])
+    linked=[]
+    monkeypatch.setattr(pre_review_cross_source,"_link_evidence",
+                        lambda rec,*args:linked.append(rec))
+    out,report=prepare_cross_source(source,tmp_path/"review",
+        {"mapping":{"render_primary_instances":True}})
+    derived=read_json(out)
+    assert report["filtered_count"]==1
+    assert report["removed_mask_observations"]==1
+    assert derived["instances"]=={"sim":rows["sim"]}
+    assert derived["evidence"]=={"sim":evidence["sim"]}
+    assert linked==[evidence["sim"]]
+    assert frozen==before and read_json(source)==before
+
+def test_annotate_does_not_restore_donor_after_carrier_correction(tmp_path,monkeypatch):
+    from cognitive_vln.v3 import instance_labeler, landmark_mapping
+    from cognitive_vln.v3 import pre_review_geometry, pre_review_cross_source
+    from cognitive_vln.io import write_json
+    rows,labels,evidence=scene(100)
+    plans=plan_cross_source(rows,labels,evidence)
+    report={"protocol":PROTOCOL,"merges":plans,"filtered_count":1}
+    original=tmp_path/"source.json"
+    derived=tmp_path/"dedup.json"
+    write_json(original,{"instances":rows})
+    write_json(derived,replay_cross_source({"instances":rows},report))
+    monkeypatch.setattr(pre_review_geometry,"prepare_review_input",lambda *a,**kw:original)
+    prepared=[]
+    def prepare(*a,**kw):
+        prepared.append(1)
+        return derived,report
+    monkeypatch.setattr(pre_review_cross_source,"prepare_cross_source",prepare)
+    called=[]
+    def review(path,*args,**kw):
+        called.append(path)
+        return {"objects":{"sim":{"status":"confirmed","category":"lamp"}},
+                "observation_repairs":{"sim":{}}}
+    monkeypatch.setattr(landmark_mapping,"annotate_landmarks",review)
+    out=tmp_path/"audit"
+    out.mkdir()
+    result=instance_labeler.annotate(original,out,
+        {"mapping":{"render_primary_instances":True},
+         "instance_labeling":{"strategy":"landmark","native_incremental_supplement":False}})
+    assert prepared==[1] and called==[derived]
+    assert result["pre_review_cross_source"]==report
+    assert set(result["objects"])=={"sim"}
+    assert "pre_review_cross_source_attempts" not in result

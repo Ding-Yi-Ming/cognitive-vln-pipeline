@@ -559,7 +559,7 @@ def landmark_extent(row):
             "source":"observed_rgbd_robust_aabb","is_observed_extent":True}
 
 
-def _batch_evidence(frozen,path,ids,views, *, survey=False, suspects=None, repair_dir=None, cfg=None, preferred_refs=None, include_projected_context=True, include_native_supplements=False):
+def _batch_evidence(frozen,path,ids,views, *, survey=False, suspects=None, repair_dir=None, cfg=None, preferred_refs=None, include_projected_context=True):
     refs,images,context = {},[],{}
     for eid in ids:
         rec=frozen["evidence"][eid]
@@ -616,12 +616,6 @@ def _batch_evidence(frozen,path,ids,views, *, survey=False, suspects=None, repai
                 images.append(str(path.parent/projected["path"]))
                 layout.append({"image":len(images),"ref":projected["ref"],"role":"reprojected_context",
                                "coverage":round(projected["coverage"],3)})
-        if include_native_supplements:
-            for supplement in rec.get("cross_source_supplements",[]):
-                for item in supplement["images"]:
-                    images.append(str(path.parent/item["path"]))
-                    layout.append({"image":len(images),"role":"cross_source_supplement",
-                        "donor_id":supplement["donor_id"],"native_role":item["role"],"refs":item["refs"]})
         entries={**rec.get("survey_views",{}),**rec.get("view_images",{})}
         context[eid]={"position":row["position"],"extent":landmark_extent(row),"image_layout":layout,
                       **({"localization_mode":row["localization_mode"]} if point_only(row) else {}),
@@ -778,7 +772,7 @@ def compact_validation_context(context):
     compact = {}
     for eid, info in context.items():
         pairs = {}
-        surveys, legacy, projected, supplements = [], [], [], []
+        surveys, legacy, projected = [], [], []
         for item in info["image_layout"]:
             role = item["role"]
             if role in {"context", "outlined_crop"}:
@@ -789,8 +783,6 @@ def compact_validation_context(context):
                 legacy.append([item["image"], item["refs"]])
             elif role == "reprojected_context":
                 projected.append([item["ref"],item["image"],item["coverage"]])
-            elif role == "cross_source_supplement":
-                supplements.append({k:item[k] for k in ("donor_id","native_role","refs","image")})
             else:
                 raise ValueError(f"unknown local visual evidence role: {role}")
         visible_refs = set(pairs) | {ref for _, page_refs in surveys + legacy for ref in page_refs}
@@ -814,8 +806,6 @@ def compact_validation_context(context):
                        aabb_volume_m3=float(f"{float(np.prod(size)):.2g}"))
         if projected:
             row["projected_contexts"] = projected
-        if supplements:
-            row["cross_source_supplements"]=supplements
         if surveys:
             row["survey_pages"] = surveys
         if legacy:
@@ -837,18 +827,14 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
         remaining=list(batch)
         truncated=False
         for attempt in range(2):
-            refs,images,context=_batch_evidence(frozen,path,remaining,cfg["review_views"],survey=True,include_native_supplements=True)
+            refs,images,context=_batch_evidence(frozen,path,remaining,cfg["review_views"],survey=True)
             local_context=compact_validation_context(context)
-            prompt=VALIDATION_PROMPT
-            if any(v.get("cross_source_supplements") for v in local_context.values()):
-                from .pre_review_cross_source import REVIEW_INSTRUCTION
-                prompt+=REVIEW_INSTRUCTION
             # A bounded reason per ID adds a small actual output, but reserve
             # sufficient worst-case space so the JSON cannot be cut merely
             # for including a reason. The grammar limits the actual generation.
             budget=48+(80+VALIDATION_REASON_MAX_CHARS)*len(remaining)+12*sum(len(r) for r in refs.values())
             cap=min(cfg["landmark_audit_max_new_tokens"],budget*(2 if truncated else 1))
-            request={"images":images,"prompt":prompt+"\n"+json.dumps(local_context,separators=(",",":"))+
+            request={"images":images,"prompt":VALIDATION_PROMPT+"\n"+json.dumps(local_context,separators=(",",":"))+
                      ("\nReturn every requested ID with valid evidence." if attempt else ""),
                      "enable_thinking":False,"max_new_tokens":cap,
                      "json_schema":validation_response_schema(refs)}
@@ -1218,7 +1204,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                     try:
                         refs,images,context=_batch_evidence(frozen,path,remaining,cfg["arbitration_views"],
                             suspects={eid:list(dict.fromkeys([*local.get(eid,{}).get("suspect_refs",[]),*risk_refs[eid]])) for eid in remaining},
-                            repair_dir=dest/"suspect-evidence",cfg=cfg,include_native_supplements=True)
+                            repair_dir=dest/"suspect-evidence",cfg=cfg)
                     except (OSError,ValueError,KeyError) as error:
                         errors.append(str(error))
                         continue
@@ -1256,10 +1242,6 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                             images=deduplicate_images(images,context)
                         payload={"phase":"landmark_final_review","entities":context,"attempt":attempt}
                         prompt=GPT_REPAIR_PROMPT
-                        if any(item["role"]=="cross_source_supplement"
-                               for info in context.values() for item in info["image_layout"]):
-                            from .pre_review_cross_source import REVIEW_INSTRUCTION
-                            prompt+=REVIEW_INSTRUCTION+"\nIn image_layout, role=cross_source_supplement carries the donor ID, original refs and image number."
                         if attempt:
                             payload["validation_feedback"]={eid:validation_errors[eid] for eid in remaining if eid in validation_errors}
                             prompt += "\n\n" + REVIEW_VOCABULARY_PROMPT + (

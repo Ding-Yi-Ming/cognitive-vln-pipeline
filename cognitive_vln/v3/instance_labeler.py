@@ -142,10 +142,10 @@ def annotation_settings_sha256(config):
             from .pre_review_geometry import PROTOCOL as PRE_REVIEW_PROTOCOL
             payload["pre_review_geometry_protocol"] = PRE_REVIEW_PROTOCOL
             if config.get("mapping",{}).get("render_primary_instances",False):
-                from .pre_review_cross_source import PROTOCOL as CROSS_PRE_PROTOCOL, REVIEW_INSTRUCTION
+                from .pre_review_cross_source import PROTOCOL as CROSS_PRE_PROTOCOL
                 from .near_identity_premerge import PROTOCOL as NEAR_PROTOCOL, WITHIN_M, CROSS_M
                 payload["pre_review_cross_source_protocol"]=digest({"protocol":CROSS_PRE_PROTOCOL,
-                    "prompt":REVIEW_INSTRUCTION,"near_protocol":NEAR_PROTOCOL,"within_m":WITHIN_M,"cross_m":CROSS_M})
+                    "near_protocol":NEAR_PROTOCOL,"within_m":WITHIN_M,"cross_m":CROSS_M})
         if config.get("mapping",{}).get("render_primary_instances",False):
             from .cross_source_identity import PAIR_PROMPT
             payload["render_primary_instances"] = True
@@ -529,39 +529,14 @@ def annotate(path, output, config, *, worker_factory=ModelWorker, identity=None)
             return annotate_incremental(path,output,config,worker_factory=worker_factory,identity=identity)
         from .landmark_mapping import annotate_landmarks
         from .pre_review_geometry import prepare_review_input
-        from .pre_review_cross_source import prepare_cross_source, failed_donors
+        from .pre_review_cross_source import prepare_cross_source
         within_path = prepare_review_input(path, output, config, identity=identity)
         review_path,cross_report = prepare_cross_source(within_path,output,config)
         audit = annotate_landmarks(review_path, output, config, worker_factory=worker_factory)
-        def attempt_stats(a,report):
-            return {"native_premerged":len(report["merges"]),
-                    **{k:a.get(k,0) for k in ("calls","cache_hits","gpt_calls","gpt_cache_hits",
-                                               "input_tokens","output_tokens","seconds")}}
-        attempts=[attempt_stats(audit,cross_report)]
-        failed=failed_donors(cross_report,audit)
-        # A failed provisional association must not remove a native object.
-        # Restore only the failed donors, reusing normal per-request caches.
-        # A second failure restores every remaining provisional donor.
-        if failed:
-            write_json(Path(output)/"pre_review_cross_source_first_review.json",audit)
-            first_report=cross_report
-            review_path,cross_report=prepare_cross_source(within_path,output,config,excluded=failed)
-            audit=annotate_landmarks(review_path,output,config,worker_factory=worker_factory)
-            attempts.append(attempt_stats(audit,cross_report))
-            if failed_donors(cross_report,audit):
-                review_path,cross_report=prepare_cross_source(within_path,output,config,
-                    excluded=set(first_report["merges"]))
-                audit=annotate_landmarks(review_path,output,config,worker_factory=worker_factory)
-                attempts.append(attempt_stats(audit,cross_report))
-            audit["pre_review_cross_source_restored_ids"]=cross_report["excluded_after_review"]
         report_path=Path(output)/"pre_review_geometry_audit.json"
         if settings(config)["pre_review_geometry_merge"] and report_path.is_file():
             audit["pre_review_geometry"] = read_json(report_path)
         audit["pre_review_cross_source"]=cross_report
-        audit["pre_review_cross_source_attempts"]=attempts
-        audit["pre_review_cross_source_total_work"]={
-            key:sum(a[key] for a in attempts) for key in
-            ("calls","cache_hits","gpt_calls","gpt_cache_hits","input_tokens","output_tokens","seconds")}
         audit["review_frozen_instances"]=str(review_path)
         write_json(Path(output)/"annotation_audit.json",audit)
         return audit

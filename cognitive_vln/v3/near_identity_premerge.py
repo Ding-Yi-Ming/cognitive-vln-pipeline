@@ -2,7 +2,8 @@
 
 Reuse the existing 25mm measured voxels and cKDTree nearest-surface
 association used by cross_source_identity. No inferred geometry, no
-transitive identity closure. Provisional groups must be visually accepted.
+transitive identity closure. Eligible donors are excluded from review; the
+raw frozen manifest is retained for offline audit.
 """
 from collections import defaultdict
 from copy import deepcopy
@@ -18,10 +19,10 @@ from .identity_containment import contained
 from .local_category_agreement import same_carrier_names
 from .observation_repair import observation_key
 
-PROTOCOL = "near_surface_visual_groups_v1"
+PROTOCOL = "near_surface_hard_dedup_v2"
 WITHIN_M = .05
 CROSS_M = .075
-# Deliberately only for provisional identity grouping, not category agreement.
+# Deliberately only for geometric deduplication, not category agreement.
 _VISUAL_FAMILIES = (
     frozenset(("light fixture","lamp","ceiling light","pendant light","chandelier",
                "wall lamp","floor lamp","table lamp")),
