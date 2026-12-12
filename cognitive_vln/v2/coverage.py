@@ -35,6 +35,7 @@ def candidate_floor(source,radius):
             suspected_hazard=source.suspected_hazard,hazard_regions=source.hazard_regions,
             support_boundary=source.support_boundary)
     f.cross_links=set(source.cross_links)
+    f.support_heights=source.support_heights
     f.walk=walk.copy()
     f.walk_links=set(traversed)
     for x,z in np.argwhere(candidates):

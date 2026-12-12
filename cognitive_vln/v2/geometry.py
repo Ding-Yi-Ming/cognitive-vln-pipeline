@@ -9,6 +9,7 @@ from scipy.ndimage import distance_transform_edt, label
 
 from ..habitat import camera_points
 from .hazards import HazardEvidence
+from .ground_support import landing_support
 from .elevation import ElevationEvidence, MAX_STEP_M, GROUND_RETURN_TOLERANCE_M
 from .support_boundary import MissingGroundEvidence
 
@@ -319,7 +320,21 @@ class Fusion:
                 free_support=np.zeros(size,dtype=bool)
             # Conflicting surface returns remain occupied unless repeatedly contradicted by ray visibility.
             occupied = (hit > 0) & ((hit >= 2) | (rays <= 3)) & (hit * 5 >= rays)
-            occupied = (occupied | blocked | lidar) & ~(walk|hazard)
+            # Compute missing-floor limits before propagating a calibration.
+            # A raw drop may also carry a stronger missing-ground veto.
+            occupied = (occupied | lidar) & ~(walk|hazard)
+            support_boundary=floor["missing_ground"].boundary_mask(
+                offset,ground,walk,occupied,hazard|suspected,ground_height,ground_distance,self.elevation)
+            # Reconcile a pose-to-surface offset only on linked, measured
+            # landings. Keep raw depth, drop counts and checkpoints unchanged.
+            veto=hazard|suspected|lidar|support_boundary|(hit>0)
+            scatter(veto,floor["collision"],True)
+            corrected=landing_support(floor,self.elevation,offset,size,veto)
+            recovered=np.zeros(size,dtype=bool)
+            scatter(recovered,corrected,True)
+            blocked &= ~recovered
+            occupied |= blocked & ~hazard
+            support_boundary &= ~occupied
             suspected &= ~occupied
             filtered=[]
             for region in hazard_regions:
@@ -329,9 +344,11 @@ class Fusion:
             hazard_regions=filtered
             # This is a measured limit of support, not a fictitious occupied
             # wall. No-return geometry must override short ray-based gap fills.
-            support_boundary=floor["missing_ground"].boundary_mask(
-                offset,ground,walk,occupied,hazard|suspected,ground_height,ground_distance,self.elevation)
-            free = ((rays > 0) | (ground > 0) | walk) & free_support & ~(occupied|hazard|suspected|support_boundary)
+            planar = ((rays > 0) | (ground > 0) | walk) & free_support
+            free = (planar | recovered) & ~(occupied|hazard|suspected|support_boundary)
+            for key,(_,y) in corrected.items():
+                if key not in floor["walk"]:
+                    heights[tuple(np.asarray(key)-offset)]=y
             # Robot center is confined to known free space, including around occlusion edges.
             clear = distance_transform_edt(free)*self.cell - self.cell*.5
             nav = free & (clear + 1e-8 >= self.safety)
@@ -344,6 +361,7 @@ class Fusion:
             # safety vetoes, never candidates for passage rechecking.
             f.review_conflict = occupied & (ground > 0) & (rays >= np.maximum(4, hit*2)) & ~(
                 blocked | hazard | suspected | support_boundary)
+            f.support_heights={k:h for k,(h,_) in corrected.items()}
             f.walk=walk
             f.walk_links={tuple(sorted((tuple(np.asarray(a)-offset),tuple(np.asarray(b)-offset))))
                           for a,b in floor["walk_links"]}
@@ -365,6 +383,7 @@ class Floor:
         self.heights, self.links, self.reference = heights, links, None
         self.offsets=offsets
         self.cross_links=set()
+        self.support_heights={}
         self.walk=np.zeros_like(nav)
         self.walk_links=set()
         self.hazard=np.zeros_like(nav) if hazard is None else hazard
@@ -381,6 +400,13 @@ class Floor:
         if self.offsets is not None and self.contains(cell):
             x,z=np.asarray([x,z])+self.offsets[cell]
         return [float(x), float(self.heights[cell]) if self.heights is not None and self.contains(cell,self.free) else self.y, float(z)]
+
+    def support_xyz(self, cell):
+        """Measured ground for tread tests, separate from the navigation pose."""
+        p=self.xyz(cell)
+        if self.support_heights:
+            p[1]=self.support_heights.get(tuple(self.origin+cell),p[1])
+        return p
 
     def contains(self, cell, mask=None):
         x, z = cell

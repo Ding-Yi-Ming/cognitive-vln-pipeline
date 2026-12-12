@@ -6,7 +6,8 @@ from time import perf_counter
 from hashlib import blake2b
 from pathlib import Path
 from .geometry import LAYER_HEIGHT_M
-from .elevation import walked_transition
+from .elevation import GROUND_TOLERANCE_M, HEIGHT_QUANTUM_M, walked_transition
+from .tread_spans import tread_step
 from .multilevel import PASSAGE, elevation_forbidden, same_passage, connected_local_step
 from .loop_guard import MappingLoopGuard, blocked_choice, return_indices
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion, capture_clouds, replay_clouds
@@ -390,6 +391,7 @@ class Recorder:
                      (set(row["drop"])-set(row["floor"])-row["walk"]))
             layer=next((f for f in self.fused_layers if f.id==ident),None)
             if layer is not None:
+                blocked.difference_update(layer.support_heights.keys()-row["collision"])
                 blocked|={tuple(p) for p in np.argwhere(layer.support_boundary)+layer.origin}
             self._hazard_keys[ident]=blocked
         if not blocked and not self.fusion.hazards.votes.get(ident): return False
@@ -414,9 +416,25 @@ class Recorder:
         if forbidden is None:
             forbidden=elevation_forbidden(self.fusion,self.fused_layers,source)
             self._guard_veto[source]=forbidden
-        path=self.fusion.elevation.step(a,b,forbidden)
+        layer=next((f for f in self.fused_layers if f.id==source),None)
+        support=layer.support_heights.get(self.fusion.elevation.key(a)) if layer is not None else None
+        origin=a if support is None else [a[0],support,a[2]]
+        path=self.fusion.elevation.step(origin,b,forbidden)
         if path is not None:
             return path
+        if layer is not None and layer.contains(layer.index(a),layer.walk):
+            row=self.fusion.floor(a[1])
+            def span_veto(p):
+                # A calibrated level approach cannot clear a body hit. A
+                # higher tread still needs explicit riser and headroom proof.
+                key=self.fusion.elevation.key(p)
+                if (support is not None and abs(p[1]-support)<=GROUND_TOLERANCE_M+1e-8
+                        and (row["lidar_hit"][key] or row["hit"][key])):
+                    return True
+                return forbidden(p) or layer.contains(layer.index(p),layer.support_boundary)
+            path=tread_step(self.fusion.elevation,a,b,span_veto,landing_y=support)
+            if path is not None:
+                return path
         path=walked_transition(self.fused_layers,a,b)
         if path is None:
             return None
@@ -470,9 +488,12 @@ class Recorder:
                         endpoint=transition[-1].tolist()
                         row=next((r for r in self.fusion.floors if r["id"]==self.grid.key(endpoint)[1]),None)
                         key=tuple(np.floor(np.asarray(endpoint)[[0,2]]/self.fusion.cell).astype(int))
-                        self.elevation_options[f"{angle:+d}"]={"position":endpoint,
-                            "rise_m":round(endpoint[1]-point[1],3),
-                            "unvisited":row is None or key not in row["walk"]}
+                        origin_y=float(transition[0][1])
+                        rise=endpoint[1]-origin_y
+                        if abs(rise)>GROUND_TOLERANCE_M+1e-8:
+                            self.elevation_options[f"{angle:+d}"]={"position":endpoint,
+                                "support_origin_y_m":origin_y, "rise_m":round(rise,3),
+                                "unvisited":row is None or key not in row["walk"]}
                         limit=1
                         break  # measure again after the actual native step
                 if self.hazard_guard(point,target) or not safe(self.grid, *self.fresh, point, target):
@@ -850,7 +871,10 @@ class Recorder:
             current=np.asarray(self.sim.pose()["position"])
             # The latest capture has already synchronized the entire live
             # safety raster. Never finalize again just to read the same map.
-            near_goal=(np.linalg.norm((current-goal)[[0,2]])<=.22 and abs(current[1]-goal[1])<=.24)
+            # The approach may be a quantized tread top. Keep the same-band
+            # and connected route checks below, with half a voxel of rounding.
+            near_goal=(np.linalg.norm((current-goal)[[0,2]])<=.22 and
+                       abs(current[1]-goal[1])<=LAYER_HEIGHT_M/2+HEIGHT_QUANTUM_M/2)
             if path is not None:
                 # Raster origins can grow while mapping, so validate world
                 # points against the latest layer, not stale array indices.
@@ -1338,8 +1362,9 @@ def collect(args, cfg):
                             endpoint=row["position"]
                             dest=pose_floor(current_layers,endpoint)
                             key=(dest.id,dest.index(endpoint)) if dest is not None else None
+                            origin=[current[0],row["support_origin_y_m"],current[2]]
                             row["exploration_candidate"]=bool(row["unvisited"] and not
-                                connected_local_step(current_layers,[current,endpoint]) and (
+                                connected_local_step(current_layers,[origin,endpoint]) and (
                                 key not in graph[0] or abs(dest.xyz(key[1])[1]-endpoint[1])>.12))
                         plan=rec.survey_plan()
                         routes=frontier_routes(current_layers,current,sim.forward(),options,catalog,graph,

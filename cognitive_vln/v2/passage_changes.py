@@ -69,6 +69,10 @@ class PassageChanges:
         seen = set()
         compared = 0
         for f in floors:
+            support = defaultdict(dict)
+            support_xyz = getattr(f, "support_xyz", f.xyz)
+            for key, y in getattr(f, "support_heights", {}).items():
+                support[self.tile(key)][key] = y
             lo = np.asarray(f.origin, dtype=int)
             hi = lo + np.asarray(f.nav.shape, dtype=int)
             for x in range(lo[0] // n, (hi[0] - 1) // n + 1):
@@ -92,7 +96,10 @@ class PassageChanges:
                     offsets = np.zeros((n,n,2), float)
                     if f.offsets is not None:
                         offsets[dst] = np.where(f.nav[src][...,None], f.offsets[src], 0.)
-                    state = (flags, heights, offsets)
+                    measured = heights.copy() if tile in support else heights
+                    for (i,j), y in support.get(tile, {}).items():
+                        measured[i-base[0], j-base[1]] = y
+                    state = (flags, heights, offsets, measured)
                     old = self.raster_snapshot.get(key)
                     if old is not None and all(np.array_equal(a,b) for a,b in zip(old,state)):
                         continue
@@ -100,7 +107,7 @@ class PassageChanges:
                     dirty.add(tile)
                     cells = np.argwhere(f.nav[src]) + (a-lo)
                     if len(cells):
-                        self.origins[key] = [tuple(f.xyz(tuple(c))) for c in cells]
+                        self.origins[key] = [tuple(support_xyz(tuple(c))) for c in cells]
                     else:
                         self.origins.pop(key, None)
         for key in self.raster_snapshot.keys() - seen:

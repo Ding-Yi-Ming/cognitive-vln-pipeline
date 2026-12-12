@@ -44,7 +44,7 @@ def elevation_forbidden(fusion, floors, source_id):
 
 def connected_point(floors, point, tolerance=GROUND_TOLERANCE_M):
     return any(f.contains(f.index(point)) and
-               abs(f.xyz(f.index(point))[1]-point[1]) <= tolerance+1e-8 for f in floors)
+               abs(f.support_xyz(f.index(point))[1]-point[1]) <= tolerance+1e-8 for f in floors)
 
 
 class ConnectedTreads:
@@ -56,7 +56,7 @@ class ConnectedTreads:
     """
     def __init__(self, fusion, floors):
         self.fusion, self.floors = fusion, floors
-        self.points = np.array([f.xyz(tuple(c)) for f in floors for c in np.argwhere(f.walk)])
+        self.points = np.array([f.support_xyz(tuple(c)) for f in floors for c in np.argwhere(f.walk)])
         self.scale = np.array([1., 5., 1.])
         self.tree = cKDTree(self.points*self.scale) if len(self.points) else None
         self.cache = {}
@@ -108,7 +108,7 @@ def connected_local_step(floors, path):
         return False
     for f in floors:
         if f.contains(f.index(a)) and all(f.contains(f.index(p)) and
-               abs(f.xyz(f.index(p))[1]-p[1])<=GROUND_RETURN_TOLERANCE_M+1e-8
+               abs(f.support_xyz(f.index(p))[1]-p[1])<=GROUND_RETURN_TOLERANCE_M+1e-8
                for p in np.linspace(a,b,5)):
             return True
     return False
@@ -159,6 +159,15 @@ def supported_landing(evidence, a, b, forbidden):
 
 def passage_resolved(fusion, treads, row, forbidden):
     path = row["elevation_path"]
+    # An isolated hypothesis saved before calibration may have used the
+    # navigation pose as its first elevation. Recheck on the observed plane.
+    if len(path) == 2:
+        for f in treads.floors:
+            cell = f.index(path[0])
+            if (f.id == row["floor_id"] and f.contains(cell) and
+                    fusion.elevation.key(path[0]) in f.support_heights and
+                    connected_local_step([f], [f.support_xyz(cell), path[1]])):
+                return True
     if connected_local_step(treads.floors,path) or treads.covers(path,forbidden):
         return True
     # Newly measured hazards or positive obstacle returns may close an entrance.
@@ -180,9 +189,10 @@ def _row(fusion, f, path):
     state = [(f.contains(f.index(p)),f.contains(f.index(p),f.free),f.contains(f.index(p),f.walk),
               f.contains(f.index(p),f.support_boundary)) for p in path]
     signature = [signature,state]
+    approach = f.xyz(f.index(a)) if xz in f.support_heights else list(a)
     return {"classification": PASSAGE, "floor_id": f.id,
-            "frontier_position": list(b), "approach_position": list(a),
-            "approach_positions": [list(a)], "boundary_xz_cells": [list(map(int,xz))],
+            "frontier_position": list(b), "approach_position": approach,
+            "approach_positions": [approach], "boundary_xz_cells": [list(map(int,xz))],
             "boundary_cells": 1, "approach_distance_m": STEP_DISTANCE,
             "expected_gain_cells": len(keys), "elevation_path": [list(p) for p in path],
             "elevation_direction": "up" if sign > 0 else "down",
@@ -260,8 +270,8 @@ class ElevationPassageIndex:
         for f in floors:
             for cell in np.argwhere(f.free|f.nav|f.walk):
                 idx=tuple(cell); key=tuple(cell+f.origin)
-                point=tuple(f.xyz(idx))
-                put(key,("nav",f.id),(bool(f.free[idx]),bool(f.nav[idx]),bool(f.walk[idx]),point))
+                point=tuple(f.support_xyz(idx))
+                put(key,("nav",f.id),(bool(f.free[idx]),bool(f.nav[idx]),bool(f.walk[idx]),point,tuple(f.xyz(idx))))
                 if f.nav[idx]:
                     origins[f.id,self.tile(key)].append(point)
             for cell in np.argwhere(f.support_boundary):
