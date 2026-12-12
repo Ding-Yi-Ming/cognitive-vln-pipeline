@@ -46,24 +46,27 @@ def discovery_batches(data, capture, image_paths, views_per_batch):
     nodes = data["geometry"]["nodes"]
     frames = data.get("frames", {})
     selected = set(data.get("semantic_observation_audit", {}).get("detector_refs", []))
-    selected.update(ref for r in regions.values() for ref in r.get("evidence_refs", []))
+    # The region evidence inventory contains every historical frame, not just
+    # keyframes. Keep the SAM keyframes plus GPT naming seeds rather than
+    # re-reviewing thousands of nearly identical photographs.
+    selected.update(ref for r in regions.values() for ref in r.get("label_evidence", []))
     if not selected:
         selected = {fid+":"+view for fid, row in frames.items() for view in row.get("views", {})}
     # An original photograph may have a matched simulator camera. Use the
     # measured simulator pose and image, never official dataset camera poses.
-    refs = set()
-    for ref in selected:
+    def simulator_ref(ref):
         fid, sep, view = ref.partition(":")
         row = frames.get(fid, {}).get("views", {}).get(view)
         if not sep or not row:
-            continue
+            return None
         if is_original(row):
             view = row.get("matched_simulator_view")
-            if not view:
-                continue
-        refs.add(fid+":"+view)
+            if not view or view not in frames[fid]["views"]:
+                return None
+        return fid+":"+view
+    refs = {r for ref in selected if (r:=simulator_ref(ref))}
     # Ensure even a region without selected detector photos can be reviewed.
-    def item(ref):
+    def item(ref, region_hint=None):
         fid, view = ref.split(":", 1)
         frame = frames.get(fid, {})
         row = frame.get("views", {}).get(view, {})
@@ -72,11 +75,12 @@ def discovery_batches(data, capture, image_paths, views_per_batch):
         if is_original(row) or not isinstance(pos, (list, tuple)) or len(pos)!=3 or not all(isinstance(v,(int,float)) and isfinite(v) for v in pos):
             return None
         robot = frame.get("pose", {}).get("position", pos)
-        f = min(floors.values(), key=lambda f: abs(f.y-robot[1]), default=None)
+        f = (floors[regions[region_hint]["floor"]] if region_hint is not None else
+             min(floors.values(), key=lambda f: abs(f.y-robot[1]), default=None))
         if f is None:
             return None
         cell = f.index(robot)
-        rid = owners.get((f.id, cell))
+        rid = region_hint or owners.get((f.id, cell))
         if rid is None:
             nearby = [(dist(robot, n["position"]), n["regions"][0]) for n in nodes.values()
                       if n["floor"]==f.id and len(n.get("regions",[]))==1]
@@ -96,8 +100,27 @@ def discovery_batches(data, capture, image_paths, views_per_batch):
         value = item(ref)
         if value:
             groups[value[0]].append(value[1])
-    covered = {rid for _, rid in groups}
-    missing = set(regions)-covered
+    # Region naming seeds are explicitly associated with the space by GPT;
+    # retain this evidence even on tiny elevated regions where the camera
+    # position itself is closest to a different nominal floor.
+    for rid, region in sorted(regions.items()):
+        key=(region["floor"],rid)
+        existing={p[1] for p in groups[key]}
+        for ref in region.get("label_evidence", []):
+            ref=simulator_ref(ref)
+            if ref and ref not in existing and (value:=item(ref, rid)):
+                groups[key].append(value[1]);existing.add(ref)
+        if not groups[key]:
+            # Prefer explicitly recorded room evidence for uncovered spaces.
+            # One complete panorama-sized batch is enough to begin reviewing
+            # a room; never claim that rooms without usable photos were reviewed.
+            for ref in region.get("evidence_refs", []):
+                ref=simulator_ref(ref)
+                if ref and ref not in existing and (value:=item(ref, rid)):
+                    groups[key].append(value[1]);existing.add(ref)
+                if len(groups[key])>=views_per_batch:
+                    break
+    missing={rid for rid,r in regions.items() if not groups[(r["floor"],rid)]}
     if missing:
         for fid, row in sorted(frames.items()):
             for view in sorted(row.get("views", {})):
@@ -105,7 +128,7 @@ def discovery_batches(data, capture, image_paths, views_per_batch):
                 if ref in refs:
                     continue
                 value = item(ref)
-                if value and value[0][1] in missing:
+                if value and value[0][1] in missing and len(groups[value[0]])<views_per_batch:
                     groups[value[0]].append(value[1])
     batches = {}
     for (fid,rid), items in sorted(groups.items()):
