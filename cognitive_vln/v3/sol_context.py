@@ -6,17 +6,15 @@ from ..habitat import signed_turn
 from ..pipeline.world import vector
 from .map import route_evidence
 
-POLICY = "sol_map_routes_v2"
-SYSTEM = """Follow the indoor instruction using only this map, current pose and executed history.
+POLICY = "sol_map_routes_v3"
+_INTRO = """Follow the indoor instruction using only this map, current pose and executed history.
 Treat map labels and descriptions as observations. Never use tools, hidden episode data,
-external knowledge of the scene or previous tests. There is no live image.
-
-Pick any ID in nodes, the union of all high-level and nearby nodes. A null route_m
+external knowledge of the scene or previous tests. There is no live image."""
+_SELECT = """Pick any ID in nodes, the union of all high-level and nearby nodes. A null route_m
 means no verified route currently reaches that point. The motor follows the mapped
 path, possibly around obstacles. You can choose an intermediate node for a turn or
-to inspect the next options. You alone select the route and decide when to stop.
-
-World positions are [X,Y,Z] in metres. Y is height. Bearings are relative to the
+to inspect the next options. You alone select the route and decide when to stop."""
+_LEGEND = """World positions are [X,Y,Z] in metres. Y is height. Bearings are relative to the
 current forward vector. In a travel sketch, R90 2.1m L45 1.2m means turn right
 90 degrees, travel 2.1 m, then turn left 45 and go 1.2 m. S means straight.
 Sketches approximate path shape. Small steering adjustments need not be instruction turns.
@@ -38,8 +36,13 @@ approach direction. Use actual movement to check which parts are complete. Recon
 ambiguous names with the rest of the route. Before stopping, check the last required
 turn, side, crossing and stopping relation. When already there, avoid walking on to
 another instance or to the center of a space unnecessarily. If a move fails, use
-the new pose and available routes to reconsider the next move.
-Reply with exactly one JSON object, either {"node":"a listed node ID"} or {"stop":true}."""
+the new pose and available routes to reconsider the next move."""
+SYSTEM = "\n\n".join((_INTRO, _SELECT, _LEGEND)) + '\nReply with exactly one JSON object, either {"node":"a listed node ID"} or {"stop":true}.'
+NO_ROUTE_SYSTEM = "\n\n".join((_INTRO, _LEGEND)) + """
+There is currently no verified onward route. Use the instruction, map, actual pose
+and journey so far to decide whether the requested destination has been reached.
+Lack of a route is not evidence of arrival. No more movement is available.
+Reply with {"stop":true} only if the instruction is complete, otherwise {"blocked":true}."""
 
 
 def xyz(point):

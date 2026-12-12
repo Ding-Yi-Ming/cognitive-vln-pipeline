@@ -83,7 +83,14 @@ def test_decision_offers_all_high_and_nearby_without_target_leakage():
     assert ctx["portals"]["p"]["bearing"] == "R90"
 
 
-def test_history_uses_actual_path_and_sends_no_images(tmp_path):
+@pytest.mark.parametrize("attached, reply, expected", [
+    (True, {"stop": True}, "stop"),
+    (False, {"stop": True}, "stop"),
+    (False, {"blocked": True}, "no_verified_path"),
+    (False, {"stop": 1}, "no_verified_path"),
+    (False, {"node": "b"}, "no_verified_path"),
+])
+def test_history_uses_actual_path_and_sends_no_images(tmp_path, attached, reply, expected):
     data = layout()
     sim = Mock()
     sim.forward.return_value = [0, 0, -1]
@@ -97,20 +104,29 @@ def test_history_uses_actual_path_and_sends_no_images(tmp_path):
 
     motor.execute.side_effect = execute
     teacher = Mock(root=tmp_path)
-    teacher.json_request.side_effect = [{"node": "b"}, {"stop": True}]
+    teacher.json_request.side_effect = [{"node": "b"}, reply]
+    route = {"b": (1., "b", [])}
     planner = SimpleNamespace(nodes=data["geometry"]["nodes"], edges={}, data=data,
                               start_attachment={}, attach_start=Mock(), floor=lambda point: None)
     cfg = {"decision": {"max_decisions": 2}, "evidence": {"local_object_activation_m": 1.}}
     with patch.object(nav, "Planner", return_value=planner), patch.object(nav, "Motor", return_value=motor), \
-            patch.object(nav, "Live"), patch.object(nav, "route_choices", return_value={"b": (1., "b", [])}), \
+            patch.object(nav, "Live"), patch.object(nav, "route_choices", side_effect=[route, route if attached else {}]), \
             patch("cognitive_vln.v3.sol_context.route_evidence", return_value=[]), \
             patch.object(nav, "record_history", return_value={"regions": [], "moved_m": .5, "events": []}):
         result = nav.navigate(sim, SimpleNamespace(instruction="Enter the arch"), data,
                               [], cfg, teacher, map_facts(data))
-    assert result["terminal"] == "stop"
+    assert result["terminal"] == expected
+    assert result["stopped"] == (expected == "stop")
+    assert motor.execute.call_count == 1
+    assert result["steps"] == motor.steps
+    assert teacher.reject_review.call_count == int(not attached and expected != "stop" and "blocked" not in reply)
     calls = teacher.json_request.call_args_list
     assert len(calls) == 2 and all(call.args[2] == [] for call in calls)
     assert calls[0].args[1]["nodes"]["b"]["travel"] == "R90 1.0m"
+    assert calls[1].args[0] == (nav.SYSTEM if attached else nav.NO_ROUTE_SYSTEM)
+    if not attached:
+        assert "Pick any ID" not in calls[1].args[0]
+        assert all(row["route_m"] is None for row in calls[1].args[1]["nodes"].values())
     actual = calls[1].args[1]["executed_history"][0]
     assert actual["travel"] == "S 0.5m" and actual["outcome"] == "local_unverified"
 

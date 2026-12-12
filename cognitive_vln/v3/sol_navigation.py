@@ -15,7 +15,8 @@ from cognitive_vln.v2.teacher_mapping import MappingTeacher
 from cognitive_vln.v3.evaluate import all_scene_episodes, per_episode, summarize, validate_frozen_map
 from cognitive_vln.v3.navigation import Live, Motor, Planner, record_history, smooth_path
 
-from .sol_context import POLICY, SYSTEM, history_entry, map_facts, relative, route_preview, travel_sketch, xyz
+from .sol_context import (NO_ROUTE_SYSTEM, POLICY, SYSTEM, history_entry, map_facts, relative,
+                          route_preview, travel_sketch, xyz)
 
 MODEL = "gpt-6.2-sol"
 EFFORT = "medium"
@@ -63,7 +64,7 @@ def decision_input(data, facts, instruction, planner, live, point, forward, radi
     nearby = [nid for nid, node in sorted(planner.nodes.items()) if dist(point, node["position"]) <= radius]
     offered = set(static["high_level_nodes"]) | set(nearby)
     routes = route_choices(planner, live, point, offered)
-    if not routes:
+    if not routes and not logs:
         return None, {}
     options, rows = {}, {}
     for nid in sorted(offered):
@@ -113,19 +114,23 @@ def navigate(sim, task, data, floors, cfg, teacher, facts):
         context, options = decision_input(data, facts, task.instruction, planner, live,
                                           point, forward, nearby_radius, logs)
         if context is None:
-            terminal = "start_unattached" if not logs else "no_verified_path"
+            terminal = "start_unattached"
             break
+        # Motor availability and instruction completion are separate decisions.
+        no_route = not any(row["route_m"] is not None for row in context["nodes"].values())
+        system = NO_ROUTE_SYSTEM if no_route else SYSTEM
         prompt_started = perf_counter()
-        reply = teacher.json_request(SYSTEM, context, [])
+        reply = teacher.json_request(system, context, [])
         selected = reply.get("node")
         stop = reply.get("stop") is True and set(reply) == {"stop"}
-        valid = isinstance(selected, str) and selected in options and set(reply) == {"node"}
-        if stop or valid:
-            teacher.accept_review(SYSTEM, context, [], reply)
+        valid = not no_route and isinstance(selected, str) and selected in options and set(reply) == {"node"}
+        blocked = no_route and reply.get("blocked") is True and set(reply) == {"blocked"}
+        if stop or valid or blocked:
+            teacher.accept_review(system, context, [], reply)
         else:
-            teacher.reject_review(SYSTEM, context, [])
+            teacher.reject_review(system, context, [])
         log = {"position": point, "selected_id": "stop" if stop else selected,
-               "candidates": list(options.values()), "resolution": "all_high_and_nearby",
+               "candidates": list(options.values()), "resolution": "no_verified_path" if no_route else "all_high_and_nearby",
                "scoring": {"mode": "gpt_sol", "reply": reply, "seconds": perf_counter() - prompt_started,
                            "image_count": 0, "high_nodes": len(context["high_level_nodes"]),
                            "nearby_nodes": len(context["nearby_nodes"])},
@@ -135,6 +140,9 @@ def navigate(sim, task, data, floors, cfg, teacher, facts):
             result = "stop"
             stopped = True
             terminal = result
+        elif no_route:
+            terminal = "no_verified_path"
+            result = terminal if blocked else "invalid_node_reply"
         elif not valid:
             result = "invalid_node_reply"
         elif context["nodes"][selected]["route_m"] is None:
@@ -152,7 +160,7 @@ def navigate(sim, task, data, floors, cfg, teacher, facts):
                 planner.block(option, sim.pose()["position"])
         log.update(result=result, position_after=xyz(sim.pose()["position"]),
                    action_index_end=len(motor.steps)-1)
-        if stopped:
+        if stopped or no_route:
             break
         if result in {"budget", "invalid_observation"}:
             terminal = result
