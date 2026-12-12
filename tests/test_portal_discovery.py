@@ -6,6 +6,7 @@ import numpy as np
 from cognitive_vln.v2.geometry import Floor
 from cognitive_vln.v3.portal_discovery import PROTOCOL, validate_discoveries, discovery_batches
 from cognitive_vln.v3.portal_review import bind_structural_portals, portal_label, _binding
+from cognitive_vln.v3.portal_photo_confirmation import validate_confirmation, distinct_views
 
 
 class PortalDiscoveryTests(unittest.TestCase):
@@ -41,6 +42,31 @@ class PortalDiscoveryTests(unittest.TestCase):
             _,batches,missing=discovery_batches(data,None,None,32,0)
         self.assertEqual(list(batches.values()),[(0,None,[])])
         self.assertEqual(missing,[])
+
+    def test_confirmation_requires_two_distinct_actual_views_and_retains_location(self):
+        f=Floor(0,0.,.1,(0,0),np.ones((10,10),bool),np.zeros((10,10),bool),
+                np.ones((10,10)),np.ones((10,10),bool))
+        shown={"floor":0,"candidate_categories":{"r":"bathroom"},
+               "views":[{"ref":"a:front"},{"ref":"b:front"},{"ref":"c:front"}]}
+        record={"cell":[3,4],"position":f.xyz((3,4)),"connections":["r"]}
+        camera={"position":[0.,1.,0.],"rotation_xyzw":[0.,0.,0.,1.]}
+        picked=[(0.,"a:front",None,camera,["r"]),
+                (0.,"b:front",None,{**camera,"position":[1.,1.,0.]},["r"]),
+                (0.,"c:front",None,camera,["r"])]
+        self.assertEqual(len(distinct_views(picked)),2)
+        row={"status":"confirmed","cell":[4,4],"connects":["r"],
+             "description":"shower entrance","evidence_refs":["a:front","b:front"]}
+        result=validate_confirmation(row,record,picked,shown,f)["portal"]
+        np.testing.assert_allclose(result["position"],f.xyz((4,4)))
+        self.assertEqual(result["photo_evidence_count"],2)
+        self.assertEqual(result["discovery_cell"],[3,4])
+        for refs in ([],["a:front"],["a:front","a:front"],
+                     ["a:front","c:front"],["a:front","missing:front"]):
+            with self.assertRaises(ValueError):
+                validate_confirmation({**row,"evidence_refs":refs},record,picked,shown,f)
+        result=validate_confirmation({"status":"insufficient","evidence_refs":["a:front"]},
+                                     record,picked,shown,f)
+        self.assertEqual(result["status"],"insufficient")
 
     def test_gpt_portal_without_geometry_is_retained(self):
         record={"kind":"portal","floor":0,"cell":[3,4],"position":[.35,0.,.45],

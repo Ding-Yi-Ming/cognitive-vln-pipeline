@@ -77,7 +77,10 @@ def main(argv=None):
              "calls":audit["api_attempts"],"requests":audit["requests"],"review_status":audit["status"],
              "planned_photo_count":audit.get("planned_photo_count",0),
              "reviewed_view_count":audit.get("reviewed_view_count",0),
-             "regions_without_images":audit.get("regions_without_images",[]),**bindings}
+             "regions_without_images":audit.get("regions_without_images",[]),
+             "discovered_portals":audit.get("discovered_portals",0),
+             "discovery_requests":audit.get("discovery_requests",0),
+             "photo_confirmation":audit.get("photo_confirmation",{}),**bindings}
     data["source"]["frozen_structural_portal_review"]=summary
     write_json(dest/"map.json",data)
     write_json(dest/"summary.json",summary)

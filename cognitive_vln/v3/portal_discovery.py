@@ -13,8 +13,8 @@ from ..v2.original_photos import is_original
 from ..v2.teacher_mapping import MappingTeacher
 from .review_cache import review_settings
 
-PROTOCOL = "gpt_global_map_entrance_discovery_v2"
-DISCOVERY_PROTOCOLS = {PROTOCOL, "gpt_space_entrance_discovery_v1"}
+PROTOCOL = "gpt_global_map_photo_entrance_v3"
+DISCOVERY_PROTOCOLS = {PROTOCOL, "gpt_global_map_entrance_discovery_v2", "gpt_space_entrance_discovery_v1"}
 PROMPT = """Your only task is to locate the entrances and exits of indoor spaces.
 Use the full coordinate-labelled floor map as the primary spatial reference.
 A portal is a meaningful entrance/exit of a room, functional area, corridor,
@@ -28,8 +28,10 @@ room center, or a nearby landmark. The cell is the integer [x,z] index on
 the map axes (X right, Z down), NOT world metres or image pixel coordinates.
 Use the accompanying numbered photos and marked camera orientations, if
 available, to refine the map location and discover entrances within a room.
-Trust your spatial understanding of the map. Include map-supported entrances
-even when no photo is needed; evidence_refs may be empty for these.
+Trust your spatial understanding of the map. Propose map-supported entrances
+also when the supplied overview photos do not show them; these are provisional
+and will receive targeted photo confirmation. Cite any actual photos of the
+entrance you can identify, not merely photos of its room.
 For each distinct entrance return its cell, the existing region IDs it
 connects, and a short useful description. For an entrance within one mapped
 region or at an exterior boundary, give one region ID. Return all entrances
@@ -334,18 +336,39 @@ def run_discovery(data,capture,config,dest,*,image_paths=None,max_calls=None):
            "reviewed_view_count":sum(len(manifest[k]["refs"]) for k in done)}
     write_json(dest/"discovery-batches.json",manifest)
     def finish():
-        if done:
-            # New discovery supersedes old architectural candidate verdicts.
-            sem["portal_discovery_protocol"]=PROTOCOL
-            sem["portal_reviews"]=known
         audit["unreviewed"]=sorted(set(batches)-done)
         audit["reviewed_view_count"]=sum(len(manifest[k]["refs"]) for k in done)
-        audit["decisions"]={"portal":len(known)}
+        audit["discovered_portals"]=len(known)
+        audit["discovery_requests"]=audit["requests"]
         if audit["status"] not in {"unavailable","budget_limited"}:
             audit["status"]="partial" if audit["unreviewed"] else "completed"
-        if done:
+        if done and not audit["unreviewed"]:
+            # Do not publish incomplete global discovery as a completed map.
+            sem["portal_discovery_protocol"]=PROTOCOL
+            sem["portal_discoveries"]=known
+            if maximum>0:
+                from .portal_photo_confirmation import confirm_portals
+                remaining=None if max_calls is None else max(0,max_calls-audit["requests"])
+                final,pending,photo_audit=confirm_portals(data,known,floors,capture,config,
+                    dest/"photo-confirmation",image_paths=image_paths,max_calls=remaining)
+                sem["portal_pending_reviews"]=pending
+                audit["photo_confirmation"]=photo_audit
+                for k in ("requests","api_attempts","cache_hits"):
+                    audit[k]+=photo_audit[k]
+                if photo_audit["pending"]:
+                    audit["status"]="completed_with_pending_evidence"
+            else:
+                # Explicit map-only ablation remains available, never mistaken
+                # for the default photo-confirmed experiment.
+                final={k:{**r,"photo_confirmation":"map_only_ablation"} for k,r in known.items()}
+                sem["portal_pending_reviews"]={}
+            sem["portal_reviews"]=final
+            audit["decisions"]={"portal":len(final)}
             for fid in sorted({batches[k][0] for k in done}):
-                render_global_map(data,floors[fid],[],dest/f"located-portals-floor-{fid}.jpg",known)
+                render_global_map(data,floors[fid],[],dest/f"located-portals-floor-{fid}.jpg",final)
+                render_global_map(data,floors[fid],[],dest/f"discovered-portals-floor-{fid}.jpg",known)
+        else:
+            audit["decisions"]={"portal":0}
         write_json(dest/"audit.json",audit)
         return audit
     if not audit["unreviewed"]:
