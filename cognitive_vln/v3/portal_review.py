@@ -17,32 +17,13 @@ from ..v2.geometry import Floor
 from ..v2.teacher_mapping import MappingTeacher
 from .review_cache import review_settings
 
-PROTOCOL = "structural_crossing_visual_review_v2"
+from .portal_discovery import PROTOCOL, PROMPT
 KINDS = {"door", "doorway", "open_passage", "uncertain"}
 DOOR_MOTIONS = {"hinged", "sliding", "folding", "revolving", "unknown"}
 DOOR_MATERIALS = {"glass", "wood", "metal", "mixed", "unknown"}
 PORTAL_HINTS = {"door", "doorway", "shower", "shower head", "shower door",
                 "shower enclosure", "shower curtain", "glass door", "sliding door"}
-PROMPT = """Review only the indicated crossing or its immediate enclosure.
-Yellow cells mark candidate crossing locations, not proof of a doorway.
-Use the numbered photos, their camera positions, and the measured edge
-locations to tell apart adjacent openings. Look for both room-to-room doors
-and doors inside one room, including glass shower doors. Cupboard, cabinet,
-appliance doors, mirrors, fixed shower screens and open-plan seams are not
-doors that a person passes through. A visible movable leaf is door; a real
-framed or walled opening without a visible leaf is doorway. For a clear
-ordinary free-space seam return open_passage. If evidence is ambiguous,
-return uncertain. Door motion and material may both be unknown.
-Choose an existing edge only if its marked crossing actually passes through
-the observed opening. For an interior candidate, use edge=null if a nearby
-real door is clearly visible but its threshold cannot be tied to any
-supplied edge. Never attach a door to a parallel path beside the opening.
-For open_passage and uncertain, choose a provided edge as the candidate
-under review. Cite only the supplied visual references for that candidate.
-Return exactly {"portals":{"candidate_id":{"kind":"door/doorway/open_passage/uncertain",
-"edge":"provided edge ID or null","motion":"hinged/sliding/folding/revolving/unknown",
-"material":"glass/wood/metal/mixed/unknown","evidence_refs":["frame:view"]}}}.
-Use unknown for motion and material when kind is not door."""
+
 
 
 def crossing_candidates(data):
@@ -174,6 +155,8 @@ def _validate(row, shown):
 
 
 def portal_label(portal):
+    if portal["kind"] == "portal":
+        return portal.get("description") or "entrance"
     if portal["kind"] == "doorway":
         return "doorway"
     qualifiers = [portal.get(k, "unknown") for k in ("motion", "material")]
@@ -192,8 +175,9 @@ def route_portal_events(data, geometry_edges, project):
         attached = witnesses.intersection(portal["geometry_edges"])
         if not attached:
             continue
-        where = project(portal["position"],height_aware=True)
-        if where and where[0]<=.30 and abs(where[2][1]-portal["position"][1])<=.25:
+        point=portal.get("threshold_position",portal["position"])
+        where = project(point,height_aware=True)
+        if where and where[0]<=.30 and abs(where[2][1]-point[1])<=.25:
             edge = next(e for e in geometry_edges if e in attached)
             travel = portal.get("directions",{}).get(edge)
             yield portal_event(ident,portal,round(where[1],4),travel)
@@ -219,7 +203,7 @@ def _binding(point, selected, candidates, geometry):
         edge = edges[eid]
         u, v = (np.asarray(nodes[edge[k]]["position"])[[0, 2]] - origin for k in ("from", "to"))
         left, right = float(u @ axis), float(v @ axis)
-        if left * right >= 0 or min(abs(left), abs(right)) < .04:
+        if left * right >= 0:
             continue
         delta = v - u
         span = np.linalg.norm(delta)
@@ -244,6 +228,9 @@ def bind_structural_portals(data):
     for key in list(sem.get("relations",{})):
         if key.startswith("structural:"):
             del sem["relations"][key]
+    if sem.get("portal_discovery_protocol")==PROTOCOL:
+        from .portal_discovery import bind_discovered
+        return bind_discovered(data)
     if not sem.get("portal_reviews"):
         sem["portals"]={}
         sem.pop("unbound_portals", None)
@@ -290,121 +277,9 @@ from ..performance import timed
 
 @timed("portal_review")
 def run_portal_review(data,capture,config,dest,*,image_paths=None,max_calls=None):
-    """Review the whole candidate inventory unless given a shared call budget."""
-    from .region_boundary_review import _view_info, _render
-    dest=Path(dest);dest.mkdir(parents=True,exist_ok=True)
-    cfg=config.get("portal_review",{})
-    batch_size=cfg.get("batch_size",6)
-    attempts=cfg.get("max_attempts",3)
-    if (type(batch_size) is not int or not 1 <= batch_size <= 12
-            or type(attempts) is not int or attempts < 1):
-        raise ValueError("invalid portal review batch size or attempts")
-    audit={"protocol":PROTOCOL,"requests":0,"api_attempts":0,"cache_hits":0,"selected":[],
-           "errors":[],"updates":{},"eligible":0,"candidate_count":0,"status":"not_needed",
-           "without_images":[],"unreviewed":[]}
-    def finish():
-        write_json(dest/"audit.json",audit)
-        return audit
-    if not data.get("floor_maps") or not data.get("geometry",{}).get("edges"):
-        return finish()
-    candidates=crossing_candidates(data)
-    previous=data["semantic"].setdefault("portal_reviews",{})
-    stored=dest/"verdicts.json"
-    if stored.is_file():
-        saved=read_json(stored)
-        if saved.get("protocol") != PROTOCOL or saved.get("candidates") != candidates:
-            raise ValueError("saved portal review differs from the current frozen candidate set")
-        previous.update(saved["verdicts"])
-    audit["candidate_count"]=len(candidates)
-    audit["candidate_scopes"]=dict(Counter(g["scope"] for g in candidates.values()))
-    write_json(dest/"candidates.json",candidates)
-    pending=[k for k in candidates if k not in previous or not isinstance(previous[k],dict) or
-             previous[k].get("kind")=="uncertain" or
-             (previous[k].get("kind")=="door" and not {"motion","material"}<=previous[k].keys()) or
-             (previous[k].get("edge") not in candidates[k]["edges"] and not (
-                 previous[k].get("edge") is None and candidates[k]["scope"]=="within_region"
-                 and previous[k].get("kind") in {"door","doorway"}))]
-    audit["eligible"]=len(pending)
-    audit["unreviewed"]=list(pending)
-    if not pending or (max_calls is not None and max_calls<=0):
-        if pending:audit["status"]="budget_limited"
-        return finish()
-    floors={f.id:f for f in map(Floor.load,data["floor_maps"])}
-    # Use all actual captured views as candidates, not just sparse room seeds.
-    refs={f"{fid}:{v}" for fid,f in data.get("frames",{}).items() for v in f.get("views",{})}
-    # In unrestricted mode budget enough requests for even isolated retry items.
-    budget=max_calls if max_calls is not None else len(pending)*attempts
-    try:
-        teacher=MappingTeacher("gpt",{**review_settings(config["review"],capture,region=True),
-            "max_calls_total":budget,"image_detail":"high"},dest)
-    except TeacherError as error:
-        audit["status"]="unavailable";audit["errors"].append(str(error))
-        return finish()
-    shown_rows={}
-    validation_errors={}
-    tries=Counter()
-    while pending and audit["requests"]<budget:
-        ids,pending=pending[:batch_size],pending[batch_size:]
-        shown={}
-        for ident in ids:
-            if ident in shown_rows:
-                shown[ident]=shown_rows[ident]
-                continue
-            g=candidates[ident];f=floors[g["floor"]]
-            cells=sorted({tuple(map(int,f.index(p))) for p in g["edges"].values()})
-            group={**g,"cells":[list(c) for c in cells],"portal_edges":{
-                eid:data["geometry"]["edges"][eid]["path"] for eid in g["edges"]}}
-            picked=_view_info(data,group,f,capture,image_paths,4,refs)
-            path=dest/f"{ident}.jpg"
-            row=_render(data,ident,group,f,picked,path) if picked else None
-            if row:
-                shown_rows[ident]=shown[ident]={**row,"edges":g["edges"],"scope":g["scope"]}
-            else:
-                audit["without_images"].append(ident)
-        if not shown:
-            continue
-        images=[dest/f"{ident}.jpg" for ident in shown]
-        context={"scene":data["source"].get("scene"),"phase":"structural_portals","crossings":shown}
-        corrections={k:validation_errors[k] for k in shown if k in validation_errors}
-        if corrections:
-            context["validation_feedback"]=corrections
-            context["attempt"]={k:tries[k]+1 for k in shown}
-        tries.update(shown.keys())
-        audit["selected"].extend(k for k in shown if k not in audit["selected"])
-        audit["requests"]+=1
-        n=audit["requests"]
-        write_json(dest/f"request-{n:02d}.json",context)
-        errors={}
-        updates={}
-        try:
-            result=teacher.json_request(PROMPT,context,images)
-            write_json(dest/f"response-{n:02d}.json",result)
-            if (not isinstance(result,dict) or set(result)!={"portals"} or not isinstance(result["portals"],dict)
-                    or result["portals"].keys()-shown.keys()):
-                raise ValueError("expected exactly one decision per crossing")
-            for k,s in shown.items():
-                try:
-                    updates[k]=_validate(result["portals"].get(k),s)
-                except (ValueError,TypeError) as error:
-                    errors[k]=str(error)
-        except (TeacherError,OSError,ValueError,TypeError,KeyError,IndexError) as error:
-            errors={k:str(error) for k in shown}
-        if errors:
-            teacher.reject_review(PROMPT,context,images)
-            validation_errors.update(errors)
-            audit["errors"].append({"request":n,"candidates":errors})
-            pending.extend(k for k in shown if k in errors and tries[k]<attempts)
-        else:
-            teacher.accept_review(PROMPT,context,images,result)
-        if updates:
-            previous.update(updates);audit["updates"].update(updates)
-            write_json(stored,{"protocol":PROTOCOL,"candidates":candidates,"verdicts":previous})
-    audit["api_attempts"]=teacher.calls if isinstance(teacher.calls,int) else 0
-    audit["cache_hits"]=teacher.cache_hits if isinstance(teacher.cache_hits,int) else 0
-    audit["unreviewed"]=[k for k in audit["unreviewed"] if k not in audit["updates"]]
-    audit["decisions"]=dict(Counter(r["kind"] for r in audit["updates"].values()))
-    audit["status"]="partial" if audit["unreviewed"] else "completed"
-    return finish()
+    """Discover navigation entrances directly from archived map photos."""
+    from .portal_discovery import run_discovery
+    return run_discovery(data,capture,config,dest,image_paths=image_paths,max_calls=max_calls)
 
 
 def portal_names_at(data,node):
@@ -421,5 +296,5 @@ def structural_door_hints(planner,anchor,point,forward,direction_to):
         if distance<=3.:
             result.append({"id":ident,"label":portal_label(p),"side":direction_to(point,forward,p["position"]),
                            "m":round(distance,2),"to":[planner.regions[r]["label"] for r in p["connections"]
-                           if r not in node["regions"]],"semantic_confidence":"verified_map_crossing"})
+                           if r not in node["regions"]],"semantic_confidence":("gpt_confirmed_entrance" if p.get("binding_status")=="semantic_only" else "verified_map_crossing")})
     return result

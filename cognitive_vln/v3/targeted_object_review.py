@@ -673,7 +673,7 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
     # workflow. With two slots, a residual ownership conflict takes precedence
     # over category verification; with >=3 slots retain category capacity.
     cat=min(cfg["label_calls"],0 if total==2 else max(1,total//3))
-    portal=min(max(0,total-cat-2),cfg["portal_calls"]) if total>=4 else 0
+    portal=0  # discovery has its own budget, not a shared object-review reserve
     fallback_min=min(total-cat-portal,cfg["ownership_calls"],max(0,total//3)) if total!=2 else min(1,cfg["ownership_calls"])
     boundary_min=min(total-cat-portal-fallback_min,cfg["boundary_calls"])
     # With one call, category review alone remains usable.
@@ -694,10 +694,12 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
         cfg,image_for,phase_cap("ownership_calls",max(0,remaining-cat-portal)),
         ensure_core=cfg["mandatory_spatial_review"]) if backend=="sam31" else {}
     remaining=max(0,remaining-spent(fallback))
+    # Entrance discovery is independent of the object review budget; a single
+    # object-review reserve cannot cover a whole scene. Zero explicitly disables it.
     structural=run_portal_review(data,capture,config,dest/"structural_portals",
-        image_paths=image_paths,max_calls=min(portal,max(0,remaining-cat))) if backend=="sam31" else {}
+        image_paths=image_paths,max_calls=None) if backend=="sam31" and cfg["portal_calls"]>0 else {}
     data["source"]["structural_portal_review"]={k:v for k,v in structural.items() if k not in {"selected","updates","errors"}}
-    object_calls=phase_cap("label_calls",max(0,remaining-spent(structural))) if backend=="sam31" else max(0,remaining-spent(structural))
+    object_calls=phase_cap("label_calls",remaining) if backend=="sam31" else remaining
     entities = data["semantic"]["entities"]
     deferred={}
     candidates, reasons = review_candidates(entities, backend, cfg, deferred=deferred)
@@ -734,7 +736,7 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
                 "required_by_category":dict(Counter(entities[eid]["category"] for eid in mandatory)),
                 "planned_batches":mandatory_batches,"max_calls":mandatory_batches*2,
                 "requests":0,"api_attempts":0,"cache_hits":0,"status":"not_needed"},
-             "effective_shared_max_calls":cfg["max_calls"]+mandatory_batches*2+
+             "effective_shared_max_calls":cfg["max_calls"]+mandatory_batches*2+spent(structural)+
                 sum(max(0,s.get("effective_max_calls",0)-s.get("ordinary_max_calls",0))
                     for s in (boundary,fallback)),
              "mandatory_spatial_review":{

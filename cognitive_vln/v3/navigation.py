@@ -92,21 +92,24 @@ def executed_portal_events(data, points, trace):
             old,old_arc=previous
             left,entered=old-regions,regions-old
             for pid,portal in portals.items():
+                if not portal.get("geometry_edges"):
+                    continue
                 connections=portal.get("connections",[])
                 if len(connections)!=2 or not any(a in left and b in entered
                         for a,b in (connections,connections[::-1])):
                     continue
-                where=project_on_path(points,portal["position"],height_aware=True,
+                point=portal.get("threshold_position",portal["position"])
+                where=project_on_path(points,point,height_aware=True,
                                       min_s=max(0.,old_arc-.25),max_s=min(total,arc+.25))
-                if (where and where[0]<=.30 and abs(where[2][1]-portal["position"][1])<=.25
+                if (where and where[0]<=.30 and abs(where[2][1]-point[1])<=.25
                         and .07<where[1]<total-.07):
                     events.append(portal_event(pid,portal,round(where[1],4),
                                                confidence="executed_region_transition"))
         previous=(regions,arc)
     for pid,portal in portals.items():
-        if portal.get("scope")!="within_region":
+        if portal.get("scope")!="within_region" or not portal.get("geometry_edges"):
             continue
-        point=np.asarray(portal["position"])
+        point=np.asarray(portal.get("threshold_position",portal["position"]))
         axis=np.asarray(portal["normal_xz"])
         arc=0.
         previous_side=None

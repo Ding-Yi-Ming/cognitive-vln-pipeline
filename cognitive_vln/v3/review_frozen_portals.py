@@ -32,7 +32,8 @@ def apply_portal_overlay(data):
         route = edge["geometry_edges"]
         path = route_points(geometry["edges"], route) if witnesses.intersection(route) else []
         update(edge, route, path)
-    return {"bound_portals":len(portals),
+    return {"confirmed_portals":len(portals),
+            "bound_portals":sum(bool(p.get("geometry_edges")) for p in portals.values()),
             "within_region":sum(p.get("scope")=="within_region" for p in portals.values()),
             "visual_only":len(data["semantic"].get("unbound_portals",{})),
             "kinds":dict(Counter(p["kind"] for p in portals.values())),
@@ -59,7 +60,7 @@ def main(argv=None):
         image_paths={ref:args.detector_rgb/fid/(view+".jpg")
                      for ref in refs for fid,view in [ref.split(":",1)]}
     audit=run_portal_review(data,capture,cfg,dest/"portal-review",image_paths=image_paths)
-    if set(audit["unreviewed"])-set(audit["without_images"]):
+    if audit["unreviewed"] or audit.get("regions_without_images"):
         raise RuntimeError(f"Portal review has unresolved requests; see {dest/'portal-review'/'audit.json'}")
     bindings=apply_portal_overlay(data)
     audit_region_connectivity(data)

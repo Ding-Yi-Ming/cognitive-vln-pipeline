@@ -137,7 +137,8 @@ def _render(data, ident, group, floor, picked, path):
     z0=max(0,min(zs)-pad);z1=min(floor.nav.shape[1]-1,max(zs)+pad)
     scale=min(28, max(4, 820//max(x1-x0+1,z1-z0+1)))
     w=max(860,(x1-x0+1)*scale+60)
-    h=(z1-z0+1)*scale+100
+    top=max(65,60+12*((len(colors)+2)//3)) if group.get("discovery") else 65
+    h=(z1-z0+1)*scale+top+35
     photo_w=w//2
     image=Image.new("RGB",(w,h+340*((len(picked)+1)//2)), "#181818")
     draw=ImageDraw.Draw(image)
@@ -145,9 +146,11 @@ def _render(data, ident, group, floor, picked, path):
     portal_edges=group.get("portal_edges",{})
     legend=("yellow=crossing candidates; cyan=measured paths; red numbers=cameras"
             if portal_edges else "yellow=contested; light=nav; dark tint=owned; grey=occupied; red numbers=cameras")
+    if group.get("discovery"):
+        legend="Discover space entrances anywhere; colored regions; red numbers=cameras"
     draw.text((8,20),legend,fill="white")
     def rect(x,z):
-        a=40+(x-x0)*scale;b=65+(z-z0)*scale
+        a=40+(x-x0)*scale;b=top+(z-z0)*scale
         return (a,b,a+scale-1,b+scale-1)
     for x in range(x0,x1+1):
         for z in range(z0,z1+1):
@@ -164,11 +167,12 @@ def _render(data, ident, group, floor, picked, path):
     for edge in portal_edges.values():
         draw.line([((a+c)//2,(b+d)//2) for a,b,c,d in
                    (rect(*floor.index(p)) for p in edge)],fill="#4bd7e8",width=2)
-    for x,z in cells:
-        draw.rectangle(rect(x,z),fill="#ffdc46",outline="#816c11")
+    if not group.get("discovery"):
+        for x,z in cells:
+            draw.rectangle(rect(x,z),fill="#ffdc46",outline="#816c11")
     stride=max(1,round(35/scale))
     for x in range(x0,x1+1):
-        if (x-x0)%stride==0:draw.text((rect(x,z0)[0],52),str(x),fill="white")
+        if (x-x0)%stride==0:draw.text((rect(x,z0)[0],top-13),str(x),fill="white")
     for z in range(z0,z1+1):
         if (z-z0)%stride==0:draw.text((4,rect(x0,z)[1]),str(z),fill="white")
     views=[]
