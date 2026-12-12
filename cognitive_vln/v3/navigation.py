@@ -190,6 +190,32 @@ def record_history(data, steps, result, goal, *, observed_portal_history=True):
             "result":result,"target":goal,"moved_m":round(length(points),3)}
 
 
+def smooth_route(planner, points, local):
+    """Drop a folded attachment only when the rejoin itself is traversable."""
+    floor = planner.floor(points[0])
+    if floor is None or any(abs(p[1] - points[0][1]) > .15 for p in points):
+        return points
+    path = smooth_path(floor, points)
+    if len(path) < 3 or local is None:
+        return path
+    start, anchor, rejoin = path[:3]
+    # The first failed raster link in smooth_path need not lie on the
+    # straight line to the next bend, especially after a backwards snap.
+    if (horizontal(start, rejoin) < max(horizontal(start, anchor), horizontal(anchor, rejoin))
+            and not elevation_summary(points) and planner.floor(rejoin) is floor
+            and line_checked(floor, start, rejoin)
+            and planner.steerable(start, rejoin, local)):
+        return [start, *path[2:]]
+    return path
+
+
+def tracking_projection(path, point, best, *, height_aware=False):
+    # Locate real and proposed steps in the same arc window. On a folded
+    # route the globally nearest segment can already be behind the agent.
+    return project_on_path(path, point, height_aware=height_aware,
+                           min_s=max(0., best-.04), max_s=best+.65)
+
+
 def route_step_candidates(path,p,forward,best,projection):
     """Native 25-cm actions tracking the current 3-D path prefix."""
     remaining=dist(p,path[-1])
@@ -197,7 +223,7 @@ def route_step_candidates(path,p,forward,best,projection):
     options=[]
     for i in range(-11,13):
         point=(np.asarray(p)+heading_vector(yaw+i*15)*MOVES["move_forward"]).tolist()
-        where=project_on_path(path,point,min_s=max(0.,best-.04),max_s=best+.65)
+        where=tracking_projection(path,point,best)
         if where is None: continue
         point[1]=where[2][1]  # validation only, never set simulator height
         end=dist(point,path[-1]);advance=where[1]-best
@@ -784,7 +810,7 @@ class Planner:
             if node in (proposals if mapped is None else mapped):
                 route = row["route"]
                 if not ranking and not row.get("physical_elevation"):
-                    path = smooth_path(self.floor(p), path)
+                    path = smooth_route(self, path, local)
                 via = [row["anchor"], *[self.edges[e]["to"] for e in route]]
                 option = self.candidate(p, forward, node, path, route, via, "known", include_onward=not ranking)
                 if row["gateway"]:
@@ -933,6 +959,8 @@ class Motor:
     def execute(self,route):
         path=route["path"]
         best=0.
+        progress_mark=0.
+        visited=[]
         initial=dist(self.sim.pose()["position"],path[-1])
         tolerance=min(self.arrival,max(.10,initial*.40))
         while self.available():
@@ -940,10 +968,18 @@ class Motor:
             remaining=dist(p,path[-1])
             if remaining<=tolerance and dist(p,path[-1])<=tolerance+.12:
                 return "arrived"
-            projection=project_on_path(path,p,height_aware=True)
+            projection=tracking_projection(path,p,best,height_aware=True)
             if projection is None or projection[0]>.65:
                 return "left_route"
             best=max(best,projection[1])
+            # Only compare positions reached by forward actions in this leg.
+            # Revisiting a crossing later along the route is legitimate.
+            if best-progress_mark > .045:
+                progress_mark=best
+                visited.clear()
+            if any(dist(p,old)<.04 for old in visited):
+                return "route_stalled"
+            visited.append(p)
             options=route_step_candidates(path,p,self.sim.forward(),best,projection)
             valid=next(((i,q) for _,i,q in options if self.planner.steerable(p,q,self.live.local)),None)
             if not valid:

@@ -13,7 +13,7 @@ from cognitive_vln.v2.geometry import Floor, edge_route, graph_distances
 from cognitive_vln.v2.semantic import LOCAL_OBJECT_ACTIVATION_M, route_points
 from cognitive_vln.v2.teacher_mapping import MappingTeacher
 from cognitive_vln.v3.evaluate import all_scene_episodes, per_episode, summarize, validate_frozen_map
-from cognitive_vln.v3.navigation import Live, Motor, Planner, record_history, smooth_path
+from cognitive_vln.v3.navigation import Live, Motor, Planner, record_history, smooth_route
 
 from .sol_context import (DIRECTIONAL_NO_ROUTE, DIRECTIONAL_POLICY, DIRECTIONAL_SYSTEM,
                           NO_ROUTE_SYSTEM, POLICY, SYSTEM, directional_preview, history_entry,
@@ -43,12 +43,9 @@ def route_choices(planner, live, point, ids):
     return routes
 
 
-def checked_path(planner, point, node, edges):
+def checked_path(planner, point, node, edges, local=None):
     path = route_points(planner.edges, edges, point) if edges else [point, node]
-    floor = planner.floor(point)
-    if floor is not None and all(abs(p[1] - point[1]) <= .15 for p in path):
-        path = smooth_path(floor, path)
-    return path
+    return smooth_route(planner, path, local)
 
 
 def usage(root):
@@ -70,12 +67,13 @@ def decision_input(data, facts, instruction, planner, live, point, forward, radi
     if not routes and not logs:
         return None, {}
     options, rows = {}, {}
+    local = live.local if live is not None else None
     for nid in sorted(offered):
         node = planner.nodes[nid]
         route = routes.get(nid)
         end = node["position"]
         edges = route[2] if route else []
-        path = checked_path(planner, point, end, edges) if route else [point]
+        path = checked_path(planner, point, end, edges, local) if route else [point]
         row = {"position": xyz(end), "regions": node["regions"], "roles": node["roles"],
                "route_m": round(route[0], 2) if route else None,
                "bearing": relative(end, point, forward)["bearing"]}
