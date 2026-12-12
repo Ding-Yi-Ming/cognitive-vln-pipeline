@@ -5,7 +5,7 @@ import numpy as np
 
 from cognitive_vln.v2.geometry import Floor
 from cognitive_vln.v3.portal_discovery import (PROTOCOL, validate_discoveries, discovery_batches,
-    joint_inventory, validate_joint_discoveries, run_discovery)
+    joint_inventory, validate_joint_discoveries, run_discovery, fixed_photo_refs)
 from cognitive_vln.v3.portal_review import bind_structural_portals, portal_label, _binding
 from cognitive_vln.v3.portal_photo_confirmation import validate_confirmation, distinct_views
 
@@ -101,7 +101,8 @@ class PortalDiscoveryTests(unittest.TestCase):
                 np.ones((10,10)),np.ones((10,10),bool))
         a=(0.,"a:front",None,{"position":[0.,1.,0.]},["r"])
         b=(0.,"b:front",None,{"position":[1.,1.,0.]},["s"])
-        data={"source":{"scene":"test"},"semantic":{"regions":{"r":{"floor":0},"s":{"floor":1}}}}
+        data={"source":{"scene":"test"},"semantic":{"regions":{"r":{"floor":0},"s":{"floor":1}}},
+              "semantic_observation_audit":{"detector_refs":["a:front","b:front"]}}
         response={"portals":[{"floor":0,"cell":[3,4],"connects":["r","s"],
                   "description":"entrance","status":"confirmed","evidence_refs":["a:front","b:front"]}]}
         def render(data,floor,rows,path,known=None,**kwargs):
@@ -122,27 +123,12 @@ class PortalDiscoveryTests(unittest.TestCase):
             self.assertEqual(result["photo_confirmation"]["requests"],0)
             self.assertEqual(len(data["semantic"]["portal_reviews"]),1)
 
-    def test_entrance_view_coverage_precedes_generic_room_coverage(self):
-        from cognitive_vln.v3.portal_view_selection import greedy_multiview
-        rows=[(0.,str(i),None,{"position":p},[]) for i,p in enumerate(
-            ([0.,1.,0.],[1.,1.,0.],[2.,1.,0.],[3.,1.,0.]))]
-        targets=[{"kind":"crossing_hint"},{"kind":"interior"},{"kind":"perimeter"}]
-        quality=np.array([[.8,0.,0.],[.8,0.,0.],[0.,1.,1.],[0.,1.,1.]])
-        rays=np.array([[[1.,0.]]*3,[[0.,1.]]*3,[[1.,0.]]*3,[[0.,1.]]*3])
-        chosen,count=greedy_multiview(rows,targets,quality,rays,2)
-        self.assertEqual(chosen,[0,1])
-        self.assertEqual(count.tolist(),[2,0,0])
-
-    def test_first_view_for_each_entrance_precedes_second_view(self):
-        from cognitive_vln.v3.portal_view_selection import greedy_multiview
-        rows=[(0.,str(i),None,{"position":p},[]) for i,p in enumerate(
-            ([0.,1.,0.],[1.,1.,0.],[2.,1.,0.]))]
-        targets=[{"kind":"crossing_hint"},{"kind":"crossing_hint"},{"kind":"interior"}]
-        quality=np.array([[1.,0.,.8],[.9,0.,0.],[0.,.6,.8]])
-        rays=np.array([[[1.,0.]]*3,[[0.,1.]]*3,[[-1.,0.]]*3])
-        chosen,count=greedy_multiview(rows,targets,quality,rays,2)
-        self.assertEqual(chosen,[0,2])
-        self.assertEqual(count.tolist(),[1,1,2])
+    def test_fixed_photo_inventory_does_not_expand_to_history(self):
+        data={"semantic_observation_audit":{"detector_refs":["a:front","b:front"]},
+              "frames":{"other":{"views":{"front":{}}}}}
+        self.assertEqual(fixed_photo_refs(data),{"a:front","b:front"})
+        with self.assertRaises(ValueError):
+            fixed_photo_refs({"frames":data["frames"]})
 
     def test_gpt_portal_without_geometry_is_retained(self):
         record={"kind":"portal","floor":0,"cell":[3,4],"position":[.35,0.,.45],
