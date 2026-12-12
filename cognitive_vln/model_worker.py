@@ -23,10 +23,18 @@ class Qwen:
         self.dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
         weights = {p.name: file_metadata(p) for p in sorted(Path(model_path).glob("*.safetensors"))}
         self.processor = AutoProcessor.from_pretrained(model_path, local_files_only=True)
+        # Stream the checkpoint onto the target device during loading.
+        # Staging the entire model on CPU first can evict mapped shards
+        # before the subsequent copy when host memory is smaller than 27B.
+        load_start = perf_counter()
         self.model = Qwen3_5ForConditionalGeneration.from_pretrained(
-            model_path, dtype=self.dtype, local_files_only=True,
-        ).to("cuda").eval()
+            model_path, dtype=self.dtype, local_files_only=True, device_map={"": "cuda:0"},
+        ).eval()
+        if any(p.device != torch.device("cuda:0") for p in self.model.parameters()):
+            raise RuntimeError("Qwen ranker did not load all parameters on CUDA")
         torch.cuda.synchronize()
+        print(f"Qwen ranker loaded on cuda:0 in {perf_counter()-load_start:.2f}s",
+              file=sys.stderr, flush=True)
         self.meta = {"model": Path(model_path).name, "model_path": str(Path(model_path).resolve()),
                      "parameters": sum(p.numel() for p in self.model.parameters()),
                      "cuda": torch.version.cuda, "torch": torch.__version__, "transformers": transformers.__version__,

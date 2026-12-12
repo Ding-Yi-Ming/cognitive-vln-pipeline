@@ -367,7 +367,9 @@ def _evaluate(argv, supplement_stack):
     if missing:
         raise ValueError(f"official reference trajectories missing for {sorted(missing)}")
     with ExitStack() as stack:
-        worker=stack.enter_context(ModelWorker(cfg["student"]["model_python"],"qwen-rank",cfg["student"]["weights"],root/"worker.log",timeout=180))
+        worker=stack.enter_context(ModelWorker(
+            cfg["student"]["model_python"], "qwen-rank", cfg["student"]["weights"],
+            root/"worker.log", timeout=180, startup_timeout=900))
         sim=stack.enter_context(Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=cfg["sensors"]))
         detector=None
         if args.navigation_policy=="extended" and cfg.get("live_semantics",{}).get("enabled",True):

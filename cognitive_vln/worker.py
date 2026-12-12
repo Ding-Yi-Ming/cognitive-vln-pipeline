@@ -15,7 +15,7 @@ class WorkerUnavailable(RuntimeError):
 
 
 class ModelWorker:
-    def __init__(self, python, kind, path, log, timeout=120):
+    def __init__(self, python, kind, path, log, timeout=120, *, startup_timeout=None):
         self.timeout = timeout
         self._output = bytearray()
         log = Path(log)
@@ -26,7 +26,11 @@ class ModelWorker:
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, bufsize=0)
         try:
             os.set_blocking(self.process.stdin.fileno(), False)
-            self.meta = self._read(monotonic() + max(timeout, 180))["meta"]
+            startup = max(timeout, 180) if startup_timeout is None else startup_timeout
+            self.meta = self._read(monotonic() + startup)["meta"]
+        except TimeoutError as error:
+            self.close()
+            raise TimeoutError(f"{kind} did not report ready within {startup}s, see {log}") from error
         except BaseException:
             self.close()
             raise
