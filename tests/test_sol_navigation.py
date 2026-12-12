@@ -5,7 +5,9 @@ from unittest.mock import Mock, patch
 import pytest
 
 from cognitive_vln.v3 import sol_navigation as nav
-from cognitive_vln.v3.sol_context import map_facts, relative, route_preview, travel_sketch
+from cognitive_vln.v3.directional_bindings import PROTOCOL
+from cognitive_vln.v3.sol_context import (directional_preview, history_entry, map_facts,
+                                          movement_details, relative, route_preview, travel_sketch)
 
 
 def layout():
@@ -138,7 +140,6 @@ def test_invalid_shard_is_rejected_before_loading_any_scene():
 
 def test_directional_facts_are_compact_and_independent_of_pose():
     data = layout()
-    from cognitive_vln.v3.directional_bindings import PROTOCOL
     data["source"] = {"directional_bindings": PROTOCOL}
     obj = data["semantic"]["entities"]["o"]
     obj["targets"][0].update(approach_side="N", approach_range_m=.403)
@@ -159,3 +160,60 @@ def test_directional_facts_are_compact_and_independent_of_pose():
             assert "route_regions" not in ctx["nodes"]["b"]
     assert "near_side_m" in nav.DIRECTIONAL_SYSTEM
     assert "Pick any ID" not in nav.DIRECTIONAL_NO_ROUTE
+
+
+def test_review_cue_uses_only_retained_evidence_and_marks_partial_bindings():
+    data = layout()
+    obj = data["semantic"]["entities"]["o"]
+    obj["targets"][0].update(approach_side="E", approach_range_m=.25)
+    obj["review_evidence"] = ["bad", "removed", "kept"]
+    obj["vlm_annotation"] = {
+        "status": "confirmed", "object_type": "partial_object",
+        "evidence_refs": ["bad", "removed", "old", "kept"],
+        "suspect_refs": ["bad"], "remove_refs": {"removed": "wrong mask"},
+        "visual_cues": {"bad": "private", "removed": "private", "old": "private",
+                        "kept": " Blue  upholstery. " + "Visible. " * 30}}
+    assert "cue" not in map_facts(data)[0]["landmarks"]["o"]
+    data["source"] = {"directional_bindings": PROTOCOL}
+    static, bindings = map_facts(data)
+    info = static["landmarks"]["o"]
+    assert info["partial"] and info["cue"].startswith("Blue upholstery.")
+    assert len(info["cue"]) <= 112 and "private" not in str(static)
+    assert bindings["b"] == {"patch_side_m": {"o": ["E", .25]}}
+    obj["vlm_annotation"]["status"] = "uncertain"
+    assert "cue" not in map_facts(data)[0]["landmarks"]["o"]
+
+
+def test_preview_shows_detour_and_requires_crossing_edge_near_smoothed_path():
+    data = layout()
+    path = [[1, 0, 0], [1, 0, 1], [2, 0, 1], [2, 0, 0]]
+    preview = directional_preview(data, path, [1, 0, 0], ["b", "c"], ["bc"])
+    assert relative(path[-1], path[0], [1, 0, 0])["bearing"] == "S"
+    assert preview["travel"] == "R90 1.0m L90 1.0m L90 1.0m"
+    assert "crossings" not in preview
+    direct = [path[0], path[-1]]
+    assert directional_preview(data, direct, [1, 0, 0], ["b", "c"], ["bc"])["crossings"] == [["p", "a", "b"]]
+    assert "crossings" not in directional_preview(data, direct, [1, 0, 0], ["b"], [])
+
+
+def test_progress_uses_actual_motion_and_observation_support():
+    data = layout()
+    data["source"] = {"directional_bindings": PROTOCOL}
+    obj = data["semantic"]["entities"]["o"]
+    obj["targets"][0].update(approach_side="E", approach_range_m=.25)
+    data["semantic"]["entities"]["other"] = dict(obj, targets=[])
+    data["semantic"]["entities"]["piece"] = dict(obj, vlm_annotation={
+        "status": "confirmed", "object_type": "partial_object"})
+    facts = map_facts(data)
+    motion = {"nodes": ["b"], "events": [{"entity": "piece", "type": "pass_landmark"}],
+              "moved_m": 2., "regions": ["one"]}
+    path = [[2.3, 0, .4], [2.3, 0, .8], [2.3, 0, 1.2], [1.5, 0, 1.2]]
+    assert movement_details(facts, motion, path) == {"side_trace": {"o": "E SE S"}}
+    short = path[:2]
+    motion.update(movement_details(facts, motion, short))
+    entry = history_entry({"executed": motion, "selected_id": "c", "result": "local_unverified",
+                           "actual_travel": "S 0.4m", "position_after": short[-1], "forward_after": [0, 0, 1]})
+    assert entry["side_trace"] == {"o": "E"}
+    near = movement_details(facts, {"events": []}, [[1.5, 0, .1]])
+    assert near == {"near_openings": {"p": .1}}
+    assert movement_details(facts, motion, [[1.5, 4, .1]]) == {}

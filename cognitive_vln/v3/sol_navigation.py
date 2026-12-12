@@ -16,8 +16,9 @@ from cognitive_vln.v3.evaluate import all_scene_episodes, per_episode, summarize
 from cognitive_vln.v3.navigation import Live, Motor, Planner, record_history, smooth_path
 
 from .sol_context import (DIRECTIONAL_NO_ROUTE, DIRECTIONAL_POLICY, DIRECTIONAL_SYSTEM,
-                          NO_ROUTE_SYSTEM, POLICY, SYSTEM, history_entry, map_facts, policy_for,
-                          relative, route_preview, route_regions, travel_sketch, xyz)
+                          NO_ROUTE_SYSTEM, POLICY, SYSTEM, directional_preview, history_entry,
+                          map_facts, movement_details, policy_for, relative, route_preview,
+                          travel_sketch, xyz)
 
 MODEL = "gpt-6.2-sol"
 EFFORT = "medium"
@@ -83,9 +84,7 @@ def decision_input(data, facts, instruction, planner, live, point, forward, radi
         if route:
             via = [route[1], *(planner.edges[e]["to"] for e in edges)]
             if policy == DIRECTIONAL_POLICY:
-                regions = route_regions(data, via)
-                if len(regions) > 1:
-                    row["route_regions"] = regions
+                row.update(directional_preview(data, path, forward, via, edges))
             else:
                 row.update(route_preview(data, path, forward, via, edges))
         rows[nid] = row
@@ -162,7 +161,10 @@ def navigate(sim, task, data, floors, cfg, teacher, facts):
             result = motor.execute(option)
             actual = motor.steps[log["action_index_start"]:]
             movement = record_history(planner.data, actual, result, selected)
-            log["actual_travel"] = travel_sketch([step["position"] for step in actual], forward)
+            positions = [step["position"] for step in actual]
+            if context["phase"] == DIRECTIONAL_POLICY:
+                movement.update(movement_details(facts, movement, positions))
+            log["actual_travel"] = travel_sketch(positions, forward)
             log["forward_after"] = xyz(sim.forward())
             history["movements"].append(movement)
             log["executed"] = movement

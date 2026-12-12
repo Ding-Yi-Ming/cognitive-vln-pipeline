@@ -1,14 +1,16 @@
 """Text-only navigation evidence, independent of task labels and evaluation data."""
 from collections import defaultdict
 from math import dist, hypot
+from textwrap import shorten
 
 from ..habitat import signed_turn
 from ..pipeline.world import vector
 from .directional_bindings import PROTOCOL as DIRECTIONAL_PROTOCOL
-from .map import route_evidence
+from .map import project_on_path, route_evidence
+from .portal_review import route_portal_events
 
 POLICY = "sol_map_routes_v3"
-DIRECTIONAL_POLICY = "sol_directional_approaches_v1"
+DIRECTIONAL_POLICY = "sol_directional_approaches_v2"
 
 
 def policy_for(data):
@@ -47,16 +49,24 @@ ambiguous names with the rest of the route. Before stopping, check the last requ
 turn, side, crossing and stopping relation. When already there, avoid walking on to
 another instance or to the center of a space unnecessarily. If a move fails, use
 the new pose and available routes to reconsider the next move."""
-_DIRECTIONAL_LEGEND = """Positions are [X,Y,Z] metres, Y up. Map N is -Z, E is +X. A bearing is relative
-to your current heading (L/R degrees, S straight). route_m follows the walkable path.
-near_side_m maps each landmark ID to [side of the object where the node lies,
-approximate horizontal gap in metres to its observed footprint]. For example, E
-puts you east of that landmark. Other bindings can be observation points.
-Use the same ID across nodes to compare approaches to one object. Check which
-other landmarks and exits share each side. A semantic-only portal is a location
-clue. Only verified crossings have bound edges. Follow the instruction in order.
-Check actual movement, turns, crossings and the required stopping side before
-stopping. In executed travel, R90 2m means turn right 90 degrees and go 2 m."""
+_DIRECTIONAL_LEGEND = """Positions are [X,Y,Z] metres, Y up. N is -Z, E is +X. Bearing points directly
+to the endpoint relative to your heading. For a detour follow the travel sketch
+(S straight, R90 2m turn right 90 degrees and walk 2 m). route_m and route_regions
+refer to the graph. The motor can smooth the path. Crossings give planned verified
+[portal, from side, to side]. A semantic-only opening is a location clue.
+
+Each landmark cue is a mapping observation. Different IDs can describe parts of
+one object. near_side_m gives [world side, horizontal gap in metres] to the observed
+footprint. patch_side_m describes only a partial observation. Its edges cannot
+establish the ends of the whole object. Other bindings can be observation points.
+
+Use executed_history for progress. side_trace follows your actual positions around
+observed bounds in order (inside means inside the XZ box). near_openings records
+proximity only. Check the region entered and where you face separately.
+Match turns to the specified places in order. Initial alignment and obstacle
+steering can produce several turn events in one leg. Before moving on, compare
+stopping here with continuing, especially just beyond an opening or beside an
+object. Check the final relation and the whole route even when a label matches."""
 _REPLY = '\nReply with exactly one JSON object, either {"node":"a listed node ID"} or {"stop":true}.'
 SYSTEM = "\n\n".join((_INTRO, _SELECT, _LEGEND)) + _REPLY
 DIRECTIONAL_SYSTEM = "\n\n".join((_INTRO, _SELECT, _DIRECTIONAL_LEGEND)) + _REPLY
@@ -133,6 +143,24 @@ def _portal(row):
     return info
 
 
+def _review_details(obj):
+    """Only carry a short observation from a retained, reviewed photograph."""
+    review = obj.get("vlm_annotation") or {}
+    if obj.get("status") != "confirmed" or review.get("status") != "confirmed":
+        return {}
+    details = {"partial": True} if review.get("object_type") == "partial_object" else {}
+    cues = review.get("visual_cues") or {}
+    excluded = set(review.get("suspect_refs") or ()) | set(review.get("remove_refs") or ())
+    for ref in review.get("evidence_refs") or ():
+        if ref in excluded or (obj.get("review_evidence") is not None and ref not in obj["review_evidence"]):
+            continue
+        cue = cues.get(ref)
+        if isinstance(cue, str) and cue.strip():
+            details["cue"] = shorten(cue, width=112, placeholder="…")
+            break
+    return details
+
+
 def map_facts(data):
     sem = data["semantic"]
     directional = policy_for(data) == DIRECTIONAL_POLICY
@@ -141,6 +169,8 @@ def map_facts(data):
         if obj["status"] == "rejected":
             continue
         info = {"name": obj["name"], "position": xyz(obj["position"]), "region": obj["region"]}
+        if directional:
+            info.update(_review_details(obj))
         for key in ("aliases", "attributes", "localization_quality"):
             if obj.get(key):
                 info[key] = obj[key]
@@ -154,7 +184,8 @@ def map_facts(data):
         for target in obj["targets"]:
             row = bindings[target["node"]]
             if directional and target["kind"] == "near_landmark" and target.get("approach_side"):
-                row.setdefault("near_side_m", {})[eid] = [
+                key = "patch_side_m" if info.get("partial") else "near_side_m"
+                row.setdefault(key, {})[eid] = [
                     target["approach_side"], round(target["approach_range_m"], 2)]
             else:
                 row[target["kind"]].append(eid)
@@ -181,6 +212,64 @@ def route_regions(data, via):
         if regions and (not sequence or sequence[-1] != regions):
             sequence.append(regions)
     return sequence
+
+
+def directional_preview(data, path, forward, via, edges):
+    """Keep graph context separate from the movements on the smoothed path."""
+    preview = {}
+    regions = route_regions(data, via)
+    if len(regions) > 1:
+        preview["route_regions"] = regions
+    sketch = travel_sketch(path, forward)
+    if sketch:
+        preview["travel"] = sketch
+    if edges:
+        def project(point, **kwargs):
+            return project_on_path(path, point, **kwargs)
+
+        events = sorted(route_portal_events(data, edges, project), key=lambda ev: ev["s_m"])
+        if events:
+            preview["crossings"] = [[ev["portal"], ev.get("from_side"), ev.get("to_side")] for ev in events]
+    return preview
+
+
+def movement_details(facts, movement, positions):
+    """Describe completed motion only, including cases where execution stopped early."""
+    static, bindings = facts
+    supported = {event["entity"] for event in movement["events"] if "entity" in event}
+    for node in movement.get("nodes", ()):
+        supported.update(bindings.get(node, {}).get("near_side_m", {}))
+    traces = {}
+    for eid in sorted(supported):
+        obj = static["landmarks"].get(eid, {})
+        bounds = obj.get("observed_bounds_xz")
+        if not bounds or obj.get("partial") or obj.get("status") or obj.get("position") is None:
+            continue
+        (west, north), (east, south) = bounds
+        sides = []
+        for x, y, z in positions:
+            gap = hypot(max(west - x, 0., x - east), max(north - z, 0., z - south))
+            if gap > 1.5 or abs(obj["position"][1] - y) > 2.:
+                continue
+            side = ("N" if z < north else "S" if z > south else "") + (
+                "W" if x < west else "E" if x > east else "")
+            side = side or "inside"
+            if not sides or side != sides[-1]:
+                sides.append(side)
+        if sides:
+            traces[eid] = " ".join(sides)
+    details = {}
+    if traces:
+        details["side_trace"] = traces
+    near = {}
+    for pid, portal in static["portals"].items():
+        point = portal.get("threshold_position", portal["position"])
+        gap = min(dist(point, p) for p in positions)
+        if gap <= .5:
+            near[pid] = round(gap, 2)
+    if near:
+        details["near_openings"] = near
+    return details
 
 
 def route_preview(data, path, forward, via, edges):
@@ -220,6 +309,9 @@ def history_entry(decision):
            "position_after": decision["position_after"]}
     if "executed" in decision:
         movement = decision["executed"]
+        for key in ("side_trace", "near_openings"):
+            if key in movement:
+                row[key] = movement[key]
         row.update(travel=decision["actual_travel"], moved_m=movement["moved_m"],
                    regions=movement["regions"], forward_after=decision["forward_after"],
                    events=[{k: ev[k] for k in ("type", "label", "entity", "side", "s_m", "portal", "from_side", "to_side")
