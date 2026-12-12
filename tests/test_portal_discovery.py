@@ -4,7 +4,8 @@ from unittest.mock import patch
 import numpy as np
 
 from cognitive_vln.v2.geometry import Floor
-from cognitive_vln.v3.portal_discovery import PROTOCOL, validate_discoveries, discovery_batches
+from cognitive_vln.v3.portal_discovery import (PROTOCOL, validate_discoveries, discovery_batches,
+    joint_inventory, validate_joint_discoveries, run_discovery)
 from cognitive_vln.v3.portal_review import bind_structural_portals, portal_label, _binding
 from cognitive_vln.v3.portal_photo_confirmation import validate_confirmation, distinct_views
 
@@ -67,6 +68,59 @@ class PortalDiscoveryTests(unittest.TestCase):
         result=validate_confirmation({"status":"insufficient","evidence_refs":["a:front"]},
                                      record,picked,shown,f)
         self.assertEqual(result["status"],"insufficient")
+
+    def test_joint_annotation_accepts_cross_layer_connections_and_requires_two_views(self):
+        f=Floor(0,0.,.1,(0,0),np.ones((10,10),bool),np.zeros((10,10),bool),
+                np.ones((10,10)),np.ones((10,10),bool))
+        g=Floor(1,.48,.1,(0,0),np.ones((10,10),bool),np.zeros((10,10),bool),
+                np.ones((10,10)),np.ones((10,10),bool))
+        maps=[{"floor":0,"candidate_categories":{"r":"bathroom"}},
+              {"floor":1,"candidate_categories":{"s":"shower"}}]
+        a=(0.,"a:front",None,{"position":[0.,1.,0.],"rotation_xyzw":[0.,0.,0.,1.]},["r"])
+        b=(0.,"b:front",None,{"position":[1.,1.,0.],"rotation_xyzw":[0.,0.,0.,1.]},["s"])
+        duplicate=(0.,"c:front",None,{"position":[0.,1.,0.],"rotation_xyzw":[0.,0.,0.,-1.]},["r"])
+        picked,by_floor=joint_inventory({"a":(0,None,[a]),"b":(1,None,[a,b,duplicate])})
+        self.assertEqual(len(picked),3)
+        self.assertEqual(by_floor[1],["a:front","b:front","c:front"])
+        row={"floor":0,"cell":[3,4],"connects":["r","s"],"description":"shower entrance",
+             "status":"confirmed","evidence_refs":["a:front","b:front"]}
+        confirmed,pending=validate_joint_discoveries({"portals":[row]},maps,picked,{0:f,1:g})
+        self.assertEqual(len(confirmed),1)
+        self.assertFalse(pending)
+        self.assertEqual(next(iter(confirmed.values()))["connections"],["r","s"])
+        confirmed,pending=validate_joint_discoveries({"portals":[{**row,"evidence_refs":["a:front","c:front"]}]},maps,picked,{0:f,1:g})
+        self.assertFalse(confirmed)
+        self.assertEqual(len(pending),1)
+
+    def test_whole_scene_uses_one_gpt_request(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        f=Floor(0,0.,.1,(0,0),np.ones((10,10),bool),np.zeros((10,10),bool),
+                np.ones((10,10)),np.ones((10,10),bool))
+        g=Floor(1,.48,.1,(0,0),np.ones((10,10),bool),np.zeros((10,10),bool),
+                np.ones((10,10)),np.ones((10,10),bool))
+        a=(0.,"a:front",None,{"position":[0.,1.,0.]},["r"])
+        b=(0.,"b:front",None,{"position":[1.,1.,0.]},["s"])
+        data={"source":{"scene":"test"},"semantic":{"regions":{"r":{"floor":0},"s":{"floor":1}}}}
+        response={"portals":[{"floor":0,"cell":[3,4],"connects":["r","s"],
+                  "description":"entrance","status":"confirmed","evidence_refs":["a:front","b:front"]}]}
+        def render(data,floor,rows,path,known=None,**kwargs):
+            return {"floor":floor.id,"candidate_categories":{("r" if floor.id==0 else "s"):"room"}}
+        with TemporaryDirectory() as dest, patch("cognitive_vln.v3.portal_discovery.discovery_batches",
+             return_value=({0:f,1:g},{"a":(0,None,[a]),"b":(1,None,[b])},[])), patch(
+             "cognitive_vln.v3.portal_discovery.render_global_map",side_effect=render), patch(
+             "cognitive_vln.v3.portal_discovery.render_numbered_photos",return_value=[Path("a.jpg"),Path("b.jpg")]), patch(
+             "cognitive_vln.v3.portal_discovery.MappingTeacher") as factory:
+            teacher=factory.return_value
+            teacher.json_request.return_value=response
+            teacher.calls=1;teacher.cache_hits=0
+            result=run_discovery(data,Path(dest),{"review":{}},Path(dest))
+            teacher.json_request.assert_called_once()
+            self.assertEqual(len(teacher.json_request.call_args.args[1]["maps"]),2)
+            self.assertEqual(len(teacher.json_request.call_args.args[1]["views"]),2)
+            self.assertEqual(result["requests"],1)
+            self.assertEqual(result["photo_confirmation"]["requests"],0)
+            self.assertEqual(len(data["semantic"]["portal_reviews"]),1)
 
     def test_gpt_portal_without_geometry_is_retained(self):
         record={"kind":"portal","floor":0,"cell":[3,4],"position":[.35,0.,.45],

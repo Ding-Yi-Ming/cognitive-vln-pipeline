@@ -47,7 +47,7 @@ def main(argv=None):
     parser.add_argument("--config",required=True,type=Path)
     parser.add_argument("--output",required=True,type=Path)
     parser.add_argument("--detector-rgb",type=Path,help="Optional archived full-resolution image directory")
-    parser.add_argument("--views-per-floor",type=int,help="Maximum supplementary photos per map layer (default 32; 0 = map only)")
+    parser.add_argument("--views-per-floor",type=int,help="Maximum photos per map layer in ONE joint scene request (default 64; 0 = map-only ablation)")
     args=parser.parse_args(argv)
     dest=args.output.resolve()
     if (dest/"map.json").exists() or args.map.resolve()==dest/"map.json":

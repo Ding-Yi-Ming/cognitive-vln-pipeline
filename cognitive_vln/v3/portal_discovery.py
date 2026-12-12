@@ -13,34 +13,42 @@ from ..v2.original_photos import is_original
 from ..v2.teacher_mapping import MappingTeacher
 from .review_cache import review_settings
 
-PROTOCOL = "gpt_global_map_photo_entrance_v3"
-DISCOVERY_PROTOCOLS = {PROTOCOL, "gpt_global_map_entrance_discovery_v2", "gpt_space_entrance_discovery_v1"}
-PROMPT = """Your only task is to locate the entrances and exits of indoor spaces.
-Use the full coordinate-labelled floor map as the primary spatial reference.
-A portal is a meaningful entrance/exit of a room, functional area, corridor,
-or smaller space such as a shower. It need not have a door leaf, frame,
-wall, or narrow passage. Include open entrances and closed physical doors
-when their location is known. Do not include furniture doors or arbitrary
-positions inside one space. Do not classify materials or opening mechanisms,
-review objects, redraw rooms, or select route edges.
-Mark the actual center of each entrance on the map, not a camera position,
-room center, or a nearby landmark. The cell is the integer [x,z] index on
-the map axes (X right, Z down), NOT world metres or image pixel coordinates.
-Use the accompanying numbered photos and marked camera orientations, if
-available, to refine the map location and discover entrances within a room.
-Trust your spatial understanding of the map. Propose map-supported entrances
-also when the supplied overview photos do not show them; these are provisional
-and will receive targeted photo confirmation. Cite any actual photos of the
-entrance you can identify, not merely photos of its room.
-For each distinct entrance return its cell, the existing region IDs it
-connects, and a short useful description. For an entrance within one mapped
-region or at an exterior boundary, give one region ID. Return all entrances
-you identify, not a fixed number. Merge different views of the same physical
-entrance; if updating a supplied known portal, set same_as to its ID.
-Return exactly {"portals":[{"cell":[x,z],"connects":["region ID"],
-"description":"short description","evidence_refs":[],"same_as":null}]}.
-Every entrance must have a concrete map location. Do not list unlocalized
-names or invent an unseen entrance. The program will handle geometry binding."""
+PROTOCOL = "gpt_joint_scene_entrances_v4"
+DISCOVERY_PROTOCOLS = {PROTOCOL, "gpt_global_map_photo_entrance_v3",
+                       "gpt_global_map_entrance_discovery_v2", "gpt_space_entrance_discovery_v1"}
+PROMPT = """In ONE joint annotation, mark ALL meaningful doors and entrances/exits
+of this entire indoor scene on the supplied coordinate-labelled maps.
+Your only task is entrance discovery, localization and identity resolution.
+A portal is where a person enters or leaves a room, functional area,
+corridor or smaller space such as a shower. A door leaf, frame, wall or
+narrow passage is not required. Include open entrances and physical doors.
+Exclude furniture doors and arbitrary locations inside one space.
+All maps and photos describe ONE scene, not independent review tasks.
+Geometric height layers may be adjacent steps, small elevated bathroom
+areas or parts of the same room; they are NOT necessarily different floors.
+Use layer heights, common world coordinates, region labels and photo poses
+to understand the full scene together. Do not output the same physical
+entrance twice because it appears in different images, neighboring rooms,
+or local height layers. Distinguish genuinely different entrances.
+Inspect the supplied photos jointly. For EACH confirmed portal, cite at
+least TWO distinct camera views that actually show the SAME entrance or
+spatial transition, not just the room. Use the map and both views to locate
+the actual entrance center, not a camera, room center or nearby landmark.
+Choose the map layer that best represents its physical location. The cell
+is an integer [x,z] grid index on that layer (X right, Z down), not metres
+or image pixels. Region IDs may belong to different adjacent height layers.
+Return all entrances in a SINGLE list, after resolving duplicates globally.
+If an entrance is plausible but lacks two actual views, mark insufficient
+and retain its best map position; do not invent references. In an explicit
+map-only ablation, use status confirmed for map-supported entrances and
+empty evidence_refs. Do not classify door materials/motion, review objects,
+redraw rooms, or select routing edges.
+Return exactly {"portals":[{"floor":0,"cell":[x,z],
+"connects":["region ID"],"description":"short navigation description",
+"status":"confirmed/insufficient","evidence_refs":["frame:view","frame:view"]}]}.
+Every record must have a concrete map coordinate. There is no fixed number
+of entrances. Do not guess hidden entrances. The program handles geometry
+binding and trusts your semantic judgments."""
 
 
 def discovery_batches(data, capture, image_paths, views_per_batch, max_views_per_floor=32):
@@ -173,7 +181,7 @@ def discovery_batches(data, capture, image_paths, views_per_batch, max_views_per
     return floors, batches, sorted(set(regions)-photo_covered)
 
 
-def render_global_map(data, floor, picked, path, known=None):
+def render_global_map(data, floor, picked, path, known=None, *, view_numbers=None, nearby_layers=()):
     """A full floor map, with exact grid axes and numbered measured cameras."""
     from PIL import Image, ImageDraw, ImageFont
     nx,nz=floor.nav.shape
@@ -203,7 +211,7 @@ def render_global_map(data, floor, picked, path, known=None):
         font=small=ImageFont.load_default()
     def pixel(cell):
         return (left+(float(cell[0])+.5)*scale,top+(float(cell[1])+.5)*scale)
-    draw.text((left,10),f"Floor layer {floor.id} | cell={floor.cell:.3f} m | X right, Z down",font=font,fill="black")
+    draw.text((left,10),f"Layer {floor.id} | y={floor.y:.3f}m | cell={floor.cell:.3f}m | X right, Z down",font=font,fill="black")
     draw.text((left,30),"Read integer grid indices [x,z]. Numbered red arrows = camera positions and headings.",font=small,fill="black")
     step=max(5,5*int(np.ceil(45/(5*scale))))
     for x in range(0,nx,step):
@@ -230,8 +238,22 @@ def render_global_map(data, floor, picked, path, known=None):
             continue
         x,z=pixel(floor.index(n["position"]))
         draw.ellipse((x-1,z-1,x+1,z+1),fill="#292929")
+    # Outline nearby height layers in the same world XZ coordinate frame.
+    # This is a display aid, not a change to free space or region membership.
+    for other in nearby_layers:
+        for oc in np.argwhere(other.nav):
+            x,z=floor.index(other.xyz(tuple(oc)))
+            if 0<=x<nx and 0<=z<nz:
+                px,py=pixel((x,z))
+                draw.rectangle((px-scale/2,py-scale/2,px+scale/2,py+scale/2),outline="#bd00c8",width=2)
+        if np.any(other.nav):
+            x,z=floor.index(other.xyz(tuple(np.argwhere(other.nav)[0])))
+            if 0<=x<nx and 0<=z<nz:
+                px,py=pixel((x,z))
+                draw.text((px+4,py-14),f"Layer {other.id}",font=small,fill="#9b009f",stroke_width=2,stroke_fill="white")
     views=[]
     for i,(_,ref,src,camera,memberships) in enumerate(picked,1):
+        i=(view_numbers or {}).get(ref,i)
         cell=list(map(int,floor.index(camera["position"])))
         x,z=pixel(cell)
         q=camera.get("rotation_xyzw")
@@ -254,7 +276,9 @@ def render_global_map(data, floor, picked, path, known=None):
         draw.ellipse((x-6,z-6,x+6,z+6),fill="#ffe34b",outline="#382900",width=2)
         draw.text((x+7,z+3),f"P{i}",font=small,fill="black",stroke_width=2,stroke_fill="white")
     image.save(path,quality=95)
-    return {"floor":floor.id,"cell_m":floor.cell,"origin_xz_cell":list(map(int,floor.origin)),
+    return {"floor":floor.id,"height_m":floor.y,"cell_m":floor.cell,"origin_xz_cell":list(map(int,floor.origin)),
+            "traversable_cells":int(np.count_nonzero(floor.nav)),
+            "nearby_height_layer_outlines":[other.id for other in nearby_layers],
             "grid_shape_xz":[nx,nz],"coordinate_system":"integer grid indices; X right, Z down",
             "candidate_categories":{rid:r.get("label",r.get("category","room")) for rid,r in regions.items()},
             "views":views,"image":Path(path).name}
@@ -309,114 +333,160 @@ def validate_discoveries(response, shown, known, floors):
     return records
 
 
+def joint_inventory(batches):
+    """Unify all selected views and layer memberships before the only request."""
+    by_ref={}
+    by_floor=defaultdict(list)
+    for _,(fid,_,picked) in sorted(batches.items()):
+        for row in picked:
+            ref=row[1]
+            if ref not in by_ref:
+                by_ref[ref]=row
+            else:
+                old=by_ref[ref]
+                by_ref[ref]=(*old[:4],sorted(set(old[4])|set(row[4])))
+            if ref not in by_floor[fid]:
+                by_floor[fid].append(ref)
+    return list(by_ref.values()),dict(by_floor)
+
+
+def _pose_signature(camera):
+    """Repeated files of the same camera pose cannot count as two views."""
+    q=np.asarray(camera.get("rotation_xyzw") or [],dtype=float)
+    if q.size==4 and np.linalg.norm(q)>1e-8:
+        q=q/np.linalg.norm(q)
+        first=next((v for v in q if abs(v)>1e-8),1.)
+        if first<0:q=-q
+    return tuple(round(float(v),4) for v in [*camera["position"],*q])
+
+
+def validate_joint_discoveries(response,maps,picked,floors,*,map_only=False):
+    """Only check coordinates, region references and actual photo evidence.
+
+    GPT alone decides portal identity and meaning. No proximity/shape gate.
+    Preserve insufficient evidence separately rather than making another call.
+    """
+    if not isinstance(response,dict) or set(response)!={"portals"} or not isinstance(response["portals"],list):
+        raise ValueError("expected one joint list of entrances")
+    by_floor={m["floor"]:m for m in maps}
+    categories={rid:category for m in maps for rid,category in m["candidate_categories"].items()}
+    by_ref={p[1]:p for p in picked}
+    all_views=[{"ref":ref} for ref in by_ref]
+    confirmed={};pending={}
+    for i,row in enumerate(response["portals"]):
+        if not isinstance(row,dict) or type(row.get("floor")) is not int or row["floor"] not in by_floor:
+            raise ValueError("entrance must identify an existing map layer")
+        if row.get("status") not in {"confirmed","insufficient"}:
+            raise ValueError("entrance must give its joint photo verdict")
+        # A connected region can be on an adjacent height layer; do not
+        # reject this semantic decision. The router remains unchanged.
+        shown={**by_floor[row["floor"]],"candidate_categories":categories,"views":all_views}
+        output={k:row[k] for k in ("cell","connects","description","evidence_refs")}
+        record=validate_discoveries({"portals":[output]},shown,{},floors)[0]
+        record.pop("same_as",None)
+        ident="portal_"+sha256(f"scene:{i}".encode()).hexdigest()[:20]
+        count=len({_pose_signature(by_ref[ref][3]) for ref in record["evidence_refs"]})
+        record.update(photo_evidence_count=len(record["evidence_refs"]),distinct_view_count=count)
+        if row["status"]=="confirmed" and (map_only or count>=2):
+            record["photo_confirmation"]="map_only_ablation" if map_only else "confirmed"
+            confirmed[ident]=record
+        else:
+            record["photo_confirmation"]="insufficient"
+            record["confirmation_reason"]="gpt_insufficient" if row["status"]=="insufficient" else "fewer_than_two_distinct_views"
+            pending[ident]=record
+    return confirmed,pending
+
+
 def run_discovery(data,capture,config,dest,*,image_paths=None,max_calls=None):
+    """Send every map layer and all selected photos together, exactly once."""
     dest=Path(dest);dest.mkdir(parents=True,exist_ok=True)
     cfg=config.get("portal_review",{})
-    views=cfg.get("views_per_batch",32);attempts=cfg.get("max_attempts",3)
-    maximum=cfg.get("max_views_per_floor",32)
-    if (type(views) is not int or not 1<=views<=64 or type(attempts) is not int or attempts<1
-            or type(maximum) is not int or maximum<0):
-        raise ValueError("invalid portal discovery batch settings")
-    floors,batches,missing=discovery_batches(data,capture,image_paths,views,maximum)
-    manifest={k:{"floor":fid,"region":rid,"refs":[p[1] for p in picked]} for k,(fid,rid,picked) in batches.items()}
-    stored=dest/"discovery-verdicts.json"
-    sem=data["semantic"]
-    known={}; done=set()
-    if stored.is_file():
-        saved=read_json(stored)
-        if saved.get("protocol")!=PROTOCOL or saved.get("batches")!=manifest:
-            raise ValueError("saved portal discovery differs from current archived views")
-        known=saved["portals"];done=set(saved["completed"])
-    audit={"protocol":PROTOCOL,"requests":0,"api_attempts":0,"cache_hits":0,"selected":[],
-           "errors":[],"updates":{},"eligible":len(batches)-len(done),"candidate_count":len(batches),
-           "candidate_scopes":{"full_floor_maps":len(batches)},"without_images":missing,
-           "unreviewed":sorted(set(batches)-done),"status":"not_needed",
-           "regions_without_images":missing,"max_views_per_floor":maximum,
-           "planned_photo_count":sum(len(m["refs"]) for m in manifest.values()),
-           "reviewed_view_count":sum(len(manifest[k]["refs"]) for k in done)}
+    maximum=cfg.get("max_views_per_floor",64)
+    if type(maximum) is not int or not 0<=maximum<=128:
+        raise ValueError("max_views_per_floor must be an integer in [0,128]")
+    floors,batches,missing=discovery_batches(data,capture,image_paths,max(1,maximum),maximum)
+    picked,by_floor=joint_inventory(batches)
+    map_ids=sorted({r["floor"] for r in data["semantic"]["regions"].values()})
+    manifest={"scene":{"floors":map_ids,"refs":[p[1] for p in picked],
+                       "refs_by_floor":{str(fid):refs for fid,refs in by_floor.items()}}}
     write_json(dest/"discovery-batches.json",manifest)
+    audit={"protocol":PROTOCOL,"requests":0,"api_attempts":0,"cache_hits":0,
+           "selected":[],"errors":[],"updates":{},"eligible":1,"candidate_count":1,
+           "candidate_scopes":{"joint_scene_maps":1,"map_layers":len(map_ids)},
+           "without_images":missing,"unreviewed":["scene"],"status":"not_needed",
+           "regions_without_images":missing,"max_views_per_floor":maximum,
+           "planned_photo_count":len(picked),"reviewed_view_count":0,
+           "discovery_requests":0,"discovered_portals":0}
     def finish():
-        audit["unreviewed"]=sorted(set(batches)-done)
-        audit["reviewed_view_count"]=sum(len(manifest[k]["refs"]) for k in done)
-        audit["discovered_portals"]=len(known)
-        audit["discovery_requests"]=audit["requests"]
-        if audit["status"] not in {"unavailable","budget_limited"}:
-            audit["status"]="partial" if audit["unreviewed"] else "completed"
-        if done and not audit["unreviewed"]:
-            # Do not publish incomplete global discovery as a completed map.
-            sem["portal_discovery_protocol"]=PROTOCOL
-            sem["portal_discoveries"]=known
-            if maximum>0:
-                from .portal_photo_confirmation import confirm_portals
-                remaining=None if max_calls is None else max(0,max_calls-audit["requests"])
-                final,pending,photo_audit=confirm_portals(data,known,floors,capture,config,
-                    dest/"photo-confirmation",image_paths=image_paths,max_calls=remaining)
-                sem["portal_pending_reviews"]=pending
-                audit["photo_confirmation"]=photo_audit
-                for k in ("requests","api_attempts","cache_hits"):
-                    audit[k]+=photo_audit[k]
-                if photo_audit["pending"]:
-                    audit["status"]="completed_with_pending_evidence"
-            else:
-                # Explicit map-only ablation remains available, never mistaken
-                # for the default photo-confirmed experiment.
-                final={k:{**r,"photo_confirmation":"map_only_ablation"} for k,r in known.items()}
-                sem["portal_pending_reviews"]={}
-            sem["portal_reviews"]=final
-            audit["decisions"]={"portal":len(final)}
-            for fid in sorted({batches[k][0] for k in done}):
-                render_global_map(data,floors[fid],[],dest/f"located-portals-floor-{fid}.jpg",final)
-                render_global_map(data,floors[fid],[],dest/f"discovered-portals-floor-{fid}.jpg",known)
-        else:
-            audit["decisions"]={"portal":0}
         write_json(dest/"audit.json",audit)
         return audit
-    if not audit["unreviewed"]:
+    if not map_ids:
+        audit.update(status="not_needed",eligible=0,candidate_count=0,unreviewed=[])
         return finish()
-    budget=max_calls if max_calls is not None else len(audit["unreviewed"])*attempts
-    if budget<=0:
+    if max_calls is not None and max_calls<=0:
         audit["status"]="budget_limited";return finish()
+    if maximum>0 and len(picked)<2:
+        audit.update(status="partial",errors=["fewer than two archived scene views available"])
+        return finish()
     try:
-        teacher=MappingTeacher("gpt",{**review_settings(config["review"],capture,region=True),
-            "max_calls_total":budget,"image_detail":"high"},dest)
+        settings=review_settings(config["review"],capture,region=True)
+        # Deliberately no per-door calls, per-layer calls or semantic retries.
+        teacher=MappingTeacher("gpt",{**settings,"max_calls_total":1,"retries":0,
+            "timeout_s":max(300,settings.get("timeout_s",180)),"image_detail":"high"},dest)
     except TeacherError as error:
         audit["status"]="unavailable";audit["errors"].append(str(error));return finish()
-    regions=sem["regions"];geometry=data["geometry"];nodes=geometry["nodes"]
-    for key,(fid,rid,picked) in batches.items():
-        if key in done or audit["requests"]>=budget:
-            continue
-        f=floors[fid]
-        path=dest/(key+"-map.jpg")
-        shown=render_global_map(data,f,picked,path,known)
-        images=[path]+render_numbered_photos(picked,dest,key)
-        shown["known_portals"]={k:{v:r[v] for v in ("cell","connections","description")}
-                              for k,r in known.items() if r["floor"]==fid}
-        context={"scene":data["source"].get("scene"),"phase":"space_entrance_discovery","map":shown}
-        audit["selected"].append(key)
-        for attempt in range(attempts):
-            if audit["requests"]>=budget:break
-            audit["requests"]+=1;n=audit["requests"]
-            write_json(dest/f"request-{n:03d}.json",context)
-            try:
-                response=teacher.json_request(PROMPT,context,images)
-                write_json(dest/f"response-{n:03d}.json",response)
-                records=validate_discoveries(response,shown,known,floors)
-                teacher.accept_review(PROMPT,context,images,response)
-                for i,record in enumerate(records):
-                    same=record.pop("same_as")
-                    ident=same or "portal_"+sha256(f"{key}:{i}".encode()).hexdigest()[:20]
-                    if same:
-                        record["evidence_refs"]=sorted(set(record["evidence_refs"])|set(known[same]["evidence_refs"]))
-                    known[ident]=record;audit["updates"][ident]=record
-                done.add(key)
-                write_json(stored,{"protocol":PROTOCOL,"batches":manifest,"completed":sorted(done),"portals":known})
-                break
-            except (TeacherError,OSError,ValueError,TypeError,KeyError,IndexError) as error:
-                audit["errors"].append({"batch":key,"error":str(error)})
-                teacher.reject_review(PROMPT,context,images)
-                context={**context,"validation_feedback":str(error)}
-    audit["api_attempts"]=teacher.calls if isinstance(teacher.calls,int) else 0
-    audit["cache_hits"]=teacher.cache_hits if isinstance(teacher.cache_hits,int) else 0
+    by_ref={row[1]:row for row in picked}
+    numbers={row[1]:i for i,row in enumerate(picked,1)}
+    maps=[];images=[]
+    try:
+        for fid in map_ids:
+            floor=floors[fid]
+            rows=[by_ref[ref] for ref in by_floor.get(fid,[])]
+            # Display only nearby-height outlines. Other actual floors keep
+            # their own map panels but are still in the SAME request.
+            near=[floors[oid] for oid in map_ids if oid!=fid
+                  and abs(floors[oid].y-floor.y)<=.60
+                  and np.count_nonzero(floors[oid].nav)<np.count_nonzero(floor.nav)]
+            path=dest/f"scene-layer-{fid}-map.jpg"
+            maps.append(render_global_map(data,floor,rows,path,view_numbers=numbers,nearby_layers=near))
+            images.append(path)
+        images+=render_numbered_photos(picked,dest,"scene")
+        # All photos are numbered globally, including shared observations of
+        # local elevated layers. Provide their exact poses once in the request.
+        views=[{"number":numbers[row[1]],"ref":row[1],"camera_xyz":row[3]["position"],
+                "rotation_xyzw":row[3].get("rotation_xyzw"),"regions":row[4]} for row in picked]
+        context={"scene":data["source"].get("scene"),"phase":"joint_scene_entrance_annotation",
+                 "maps":maps,"views":views,"map_only_ablation":maximum==0,
+                 "coordinate_note":"world XZ=(grid index+origin_xz_cell+0.5)*cell_m; purple outlines show nearby height layers, not new walls"}
+        write_json(dest/"request-001.json",context)
+        audit.update(requests=1,discovery_requests=1,selected=["scene"])
+        response=teacher.json_request(PROMPT,context,images)
+        write_json(dest/"response-001.json",response)
+        confirmed,pending=validate_joint_discoveries(response,maps,picked,floors,map_only=maximum==0)
+        teacher.accept_review(PROMPT,context,images,response)
+    except (TeacherError,OSError,ValueError,TypeError,KeyError,IndexError) as error:
+        audit.update(status="partial",api_attempts=teacher.calls if isinstance(teacher.calls,int) else 0,
+                     cache_hits=teacher.cache_hits if isinstance(teacher.cache_hits,int) else 0)
+        audit["errors"].append(str(error))
+        return finish()
+    all_records={**confirmed,**pending}
+    sem=data["semantic"]
+    sem["portal_discovery_protocol"]=PROTOCOL
+    sem["portal_discoveries"]=all_records
+    sem["portal_reviews"]=confirmed
+    sem["portal_pending_reviews"]=pending
+    write_json(dest/"discovery-verdicts.json",{"protocol":PROTOCOL,"batches":manifest,
+        "completed":["scene"],"portals":all_records,"confirmed":confirmed,"pending":pending})
+    for fid in map_ids:
+        render_global_map(data,floors[fid],[],dest/f"located-portals-floor-{fid}.jpg",confirmed)
+        render_global_map(data,floors[fid],[],dest/f"discovered-portals-floor-{fid}.jpg",all_records)
+    audit.update(status="completed_with_pending_evidence" if pending else "completed",
+        unreviewed=[],reviewed_view_count=len(picked),discovered_portals=len(all_records),
+        decisions={"portal":len(confirmed)},updates=confirmed,
+        api_attempts=teacher.calls if isinstance(teacher.calls,int) else 0,
+        cache_hits=teacher.cache_hits if isinstance(teacher.cache_hits,int) else 0,
+        photo_confirmation={"mode":"joint_scene","requests":0,"confirmed":len(confirmed),
+                            "pending":len(pending),"selected_photo_count":0})
     return finish()
 
 
