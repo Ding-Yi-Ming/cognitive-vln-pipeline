@@ -17,7 +17,7 @@ from ..v2.geometry import Floor
 from ..v2.teacher_mapping import MappingTeacher
 from .review_cache import review_settings
 
-from .portal_discovery import PROTOCOL, PROMPT
+from .portal_discovery import PROTOCOL, PROMPT, DISCOVERY_PROTOCOLS
 KINDS = {"door", "doorway", "open_passage", "uncertain"}
 DOOR_MOTIONS = {"hinged", "sliding", "folding", "revolving", "unknown"}
 DOOR_MATERIALS = {"glass", "wood", "metal", "mixed", "unknown"}
@@ -26,7 +26,7 @@ PORTAL_HINTS = {"door", "doorway", "shower", "shower head", "shower door",
 
 
 
-def crossing_candidates(data):
+def crossing_candidates(data, *, include_interior=True):
     ns=data["geometry"]["nodes"];edges=data["geometry"]["edges"]
     regions=data["semantic"]["regions"]
     floors={f.id:f for f in map(Floor.load,data.get("floor_maps",[]))}
@@ -68,7 +68,7 @@ def crossing_candidates(data):
             ident="passage_"+sha256(json.dumps([fid,pair,cluster],sort_keys=True).encode()).hexdigest()[:20]
             output[ident]={"floor":fid,"candidates":list(pair),"edges":cluster,
                            "scope":"between_regions"}
-    for (fid,rid), clusters in _interior_crossings(data, floors, labels).items():
+    for (fid,rid), clusters in (_interior_crossings(data, floors, labels) if include_interior else {}).items():
         for cluster in clusters:
             cell = floors[fid].index(next(iter(cluster.values())))
             ident = f"interior_{rid}_{fid}_{cell[0]}_{cell[1]}"
@@ -228,7 +228,7 @@ def bind_structural_portals(data):
     for key in list(sem.get("relations",{})):
         if key.startswith("structural:"):
             del sem["relations"][key]
-    if sem.get("portal_discovery_protocol")==PROTOCOL:
+    if sem.get("portal_discovery_protocol") in DISCOVERY_PROTOCOLS:
         from .portal_discovery import bind_discovered
         return bind_discovered(data)
     if not sem.get("portal_reviews"):

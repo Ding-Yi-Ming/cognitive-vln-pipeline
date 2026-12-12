@@ -4,7 +4,7 @@ from unittest.mock import patch
 import numpy as np
 
 from cognitive_vln.v2.geometry import Floor
-from cognitive_vln.v3.portal_discovery import PROTOCOL, validate_discoveries
+from cognitive_vln.v3.portal_discovery import PROTOCOL, validate_discoveries, discovery_batches
 from cognitive_vln.v3.portal_review import bind_structural_portals, portal_label, _binding
 
 
@@ -20,6 +20,27 @@ class PortalDiscoveryTests(unittest.TestCase):
         self.assertEqual(records[0]["kind"],"portal")
         self.assertIsNone(records[0]["edge"])
         self.assertEqual(portal_label(records[0]),"open dining entrance")
+
+    def test_map_only_entrance_has_concrete_world_position(self):
+        f=Floor(0,0.,.1,(10,-5),np.ones((10,10),bool),np.zeros((10,10),bool),
+                np.ones((10,10)),np.ones((10,10),bool))
+        shown={"floor":0,"candidate_categories":{"r":"living room","s":"dining room"},"views":[]}
+        row={"cell":[3,4],"connects":["r","s"],"description":"open entrance","evidence_refs":[]}
+        result=validate_discoveries({"portals":[row]},shown,{}, {0:f})[0]
+        np.testing.assert_allclose(result["position"],f.xyz((3,4)))
+        self.assertEqual(result["position_source"],"gpt_map_grid")
+        self.assertEqual(result["evidence_refs"],[])
+        with self.assertRaises(ValueError):
+            validate_discoveries({"portals":[{**row,"cell":[10,4]}]},shown,{}, {0:f})
+
+    def test_map_only_creates_one_batch_per_layer_without_photos(self):
+        f=Floor(0,0.,.1,(0,0),np.ones((10,10),bool),np.zeros((10,10),bool),
+                np.ones((10,10)),np.ones((10,10),bool))
+        data={"floor_maps":[{}],"semantic":{"regions":{"a":{"floor":0},"b":{"floor":0}}}}
+        with patch("cognitive_vln.v3.portal_discovery.Floor.load",return_value=f):
+            _,batches,missing=discovery_batches(data,None,None,32,0)
+        self.assertEqual(list(batches.values()),[(0,None,[])])
+        self.assertEqual(missing,[])
 
     def test_gpt_portal_without_geometry_is_retained(self):
         record={"kind":"portal","floor":0,"cell":[3,4],"position":[.35,0.,.45],

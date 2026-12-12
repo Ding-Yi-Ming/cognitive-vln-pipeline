@@ -13,35 +13,42 @@ from ..v2.original_photos import is_original
 from ..v2.teacher_mapping import MappingTeacher
 from .review_cache import review_settings
 
-PROTOCOL = "gpt_space_entrance_discovery_v1"
-PROMPT = """Identify all meaningful entrances and exits between distinct indoor spaces
-for vision-language navigation. A portal is where a person enters or leaves
-a room, functional zone, corridor, or smaller space such as a shower.
-A physical door, leaf, frame, wall, or narrow passage is NOT required.
-Include open-plan entrances and openings between distinct functional zones.
-Discover entrances yourself from the photos, camera locations and map.
-You are not restricted to any suggested graph crossing. Do not classify
-door material or motion; include recognizable words such as sliding or
-glass in the short description only when useful. Do not include furniture
-doors, arbitrary positions inside a single space, or paths merely passing
-a closed entrance. Use the coordinate-labelled grid to locate each portal.
-Return {"portals":[{"cell":[x,z],"connects":["region ID","region ID"],
-"description":"short navigation description","evidence_refs":["frame:view"],
-"same_as":null,"edge":null}]}.
-For entrances to a smaller space inside one mapped region, use just that
-region ID and describe the smaller space. Coordinates are the displayed
-integer grid cell indices, not world metres or image pixels. Return every
-confirmed entrance you recognize. If it matches an existing known portal,
-use its ID as same_as; otherwise null. edge is optional: select a supplied
-edge only if it really passes through the entrance, or null. A null edge
-does not invalidate the entrance. Cite only supplied photos. Return an
-empty list if no entrance is supported. Do not guess missing information."""
+PROTOCOL = "gpt_global_map_entrance_discovery_v2"
+DISCOVERY_PROTOCOLS = {PROTOCOL, "gpt_space_entrance_discovery_v1"}
+PROMPT = """Your only task is to locate the entrances and exits of indoor spaces.
+Use the full coordinate-labelled floor map as the primary spatial reference.
+A portal is a meaningful entrance/exit of a room, functional area, corridor,
+or smaller space such as a shower. It need not have a door leaf, frame,
+wall, or narrow passage. Include open entrances and closed physical doors
+when their location is known. Do not include furniture doors or arbitrary
+positions inside one space. Do not classify materials or opening mechanisms,
+review objects, redraw rooms, or select route edges.
+Mark the actual center of each entrance on the map, not a camera position,
+room center, or a nearby landmark. The cell is the integer [x,z] index on
+the map axes (X right, Z down), NOT world metres or image pixel coordinates.
+Use the accompanying numbered photos and marked camera orientations, if
+available, to refine the map location and discover entrances within a room.
+Trust your spatial understanding of the map. Include map-supported entrances
+even when no photo is needed; evidence_refs may be empty for these.
+For each distinct entrance return its cell, the existing region IDs it
+connects, and a short useful description. For an entrance within one mapped
+region or at an exterior boundary, give one region ID. Return all entrances
+you identify, not a fixed number. Merge different views of the same physical
+entrance; if updating a supplied known portal, set same_as to its ID.
+Return exactly {"portals":[{"cell":[x,z],"connects":["region ID"],
+"description":"short description","evidence_refs":[],"same_as":null}]}.
+Every entrance must have a concrete map location. Do not list unlocalized
+names or invent an unseen entrance. The program will handle geometry binding."""
 
 
-def discovery_batches(data, capture, image_paths, views_per_batch):
-    """Cover archived mapping keyframes by room, without door or width gates."""
+def discovery_batches(data, capture, image_paths, views_per_batch, max_views_per_floor=32):
+    """Select globally distributed photo evidence, never portal candidates."""
     floors = {f.id: f for f in map(Floor.load, data["floor_maps"])}
     regions = data["semantic"]["regions"]
+    # Explicit map-only discovery still sends one complete map per mapped layer.
+    if max_views_per_floor == 0:
+        batches = {f"floor_{fid}_0": (fid, None, []) for fid in sorted({r["floor"] for r in regions.values()})}
+        return floors, batches, []
     owners = {(r["floor"], tuple(c)): rid for rid, r in regions.items() for c in r.get("cells", [])}
     nodes = data["geometry"]["nodes"]
     frames = data.get("frames", {})
@@ -130,15 +137,142 @@ def discovery_batches(data, capture, image_paths, views_per_batch):
                 value = item(ref)
                 if value and value[0][1] in missing and len(groups[value[0]])<views_per_batch:
                     groups[value[0]].append(value[1])
+    # Reuse the existing global-region view selection: one station per region
+    # first, then graph-distance coverage and complementary viewing directions.
+    # The cap is on auxiliary photographs, not on the number of entrances.
+    from .global_regions import select_global_views
     batches = {}
-    for (fid,rid), items in sorted(groups.items()):
-        # Stable spatial ordering; distinct measured camera directions retained.
-        items.sort(key=lambda row: (tuple(row[3]["position"]), row[1]))
-        for start in range(0,len(items),views_per_batch):
-            picked=items[start:start+views_per_batch]
-            key="space_"+sha256("|".join(r[1] for r in picked).encode()).hexdigest()[:20]
-            batches[key]=(fid,rid,picked)
-    return floors, batches, sorted(set(regions)-{rid for _,rid,_ in batches.values()})
+    photo_covered = set()
+    for fid in sorted({r["floor"] for r in regions.values()}):
+        floor_regions={rid:r for rid,r in regions.items() if r["floor"]==fid}
+        by_ref={}
+        index={}
+        for rid,region in sorted(floor_regions.items()):
+            station_ids=[n for n in region.get("nodes",[]) if n in nodes and nodes[n]["floor"]==fid]
+            for picked in groups.get((fid,rid),[]):
+                if not station_ids:
+                    continue
+                ref=picked[1]
+                point=picked[3]["position"]
+                n=min(station_ids,key=lambda n:(dist(point,nodes[n]["position"]),n))
+                if ref not in index:
+                    by_ref[ref]=picked
+                    index[ref]=n
+        scoped={**data,"semantic":{**data["semantic"],"regions":floor_regions}}
+        cues=[{"ref":r} for region in floor_regions.values() for ref in region.get("label_evidence",[])
+              if (r:=simulator_ref(ref)) in index]
+        chosen=select_global_views(scoped,index,cues,min(max_views_per_floor,len(index))) if index else []
+        photo_covered.update(rid for ref in chosen for rid in by_ref[ref][4])
+        # No photo is required to identify entrances directly on the map.
+        for start in range(0,max(1,len(chosen)),views_per_batch):
+            picked=[by_ref[ref] for ref in chosen[start:start+views_per_batch]]
+            key=f"floor_{fid}_{start//views_per_batch}"
+            batches[key]=(fid,None,picked)
+    return floors, batches, sorted(set(regions)-photo_covered)
+
+
+def render_global_map(data, floor, picked, path, known=None):
+    """A full floor map, with exact grid axes and numbered measured cameras."""
+    from PIL import Image, ImageDraw, ImageFont
+    nx,nz=floor.nav.shape
+    scale=max(2,min(18,1560//max(nx,nz)))
+    left,top=62,62
+    palette=("#7abdf0","#81c98e","#c8a0eb","#efb279","#76c9d0","#e7a6bb",
+             "#dacb72","#9dafea","#a2d5ac","#cdb0a1","#f0a0a0","#a8c4d8")
+    regions={rid:r for rid,r in data["semantic"]["regions"].items() if r["floor"]==floor.id}
+    colors={rid:palette[i%len(palette)] for i,rid in enumerate(sorted(regions))}
+    rgb=np.zeros((nx,nz,3),dtype=np.uint8)
+    rgb[:]=[24,24,24]
+    rgb[floor.free]=[74,74,74]
+    rgb[floor.nav]=[180,180,180]
+    rgb[floor.occupied]=[98,98,98]
+    for rid,r in regions.items():
+        color=tuple(int(colors[rid][k:k+2],16) for k in (1,3,5))
+        for x,z in r.get("cells",[]):
+            if 0<=x<nx and 0<=z<nz and floor.nav[x,z]:
+                rgb[x,z]=color
+    image=Image.new("RGB",(left+nx*scale+340,max(top+nz*scale+44,80+30*len(regions))),"#ffffff")
+    image.paste(Image.fromarray(rgb.transpose(1,0,2)).resize((nx*scale,nz*scale),Image.Resampling.NEAREST),(left,top))
+    draw=ImageDraw.Draw(image)
+    try:
+        font=ImageFont.truetype("DejaVuSans.ttf",14)
+        small=ImageFont.truetype("DejaVuSans.ttf",11)
+    except OSError:
+        font=small=ImageFont.load_default()
+    def pixel(cell):
+        return (left+(float(cell[0])+.5)*scale,top+(float(cell[1])+.5)*scale)
+    draw.text((left,10),f"Floor layer {floor.id} | cell={floor.cell:.3f} m | X right, Z down",font=font,fill="black")
+    draw.text((left,30),"Read integer grid indices [x,z]. Numbered red arrows = camera positions and headings.",font=small,fill="black")
+    step=max(5,5*int(np.ceil(45/(5*scale))))
+    for x in range(0,nx,step):
+        px,_=pixel((x,0))
+        draw.line((px,top,px,top+nz*scale),fill="#59616b",width=1)
+        draw.text((px-5,top-17),str(x),font=small,fill="black")
+        draw.text((px-5,top+nz*scale+5),str(x),font=small,fill="black")
+    for z in range(0,nz,step):
+        _,py=pixel((0,z))
+        draw.line((left,py,left+nx*scale,py),fill="#59616b",width=1)
+        draw.text((left-30,py-6),str(z),font=small,fill="black")
+    legend_x=left+nx*scale+14
+    nodes=data["geometry"]["nodes"]
+    for i,(rid,r) in enumerate(sorted(regions.items())):
+        yy=top+30*i
+        draw.rectangle((legend_x,yy,legend_x+15,yy+15),fill=colors[rid],outline="#444444")
+        draw.text((legend_x+21,yy),f"{rid}",font=small,fill="black")
+        draw.text((legend_x+21,yy+13),r.get("label",r.get("category","room")),font=small,fill="black")
+        if r.get("anchors") and r["anchors"][0] in nodes:
+            x,z=pixel(floor.index(nodes[r["anchors"][0]]["position"]))
+            draw.text((x+3,z-7),rid.split(".")[-1],font=small,fill="black",stroke_width=2,stroke_fill="white")
+    for n in nodes.values():
+        if n["floor"]!=floor.id:
+            continue
+        x,z=pixel(floor.index(n["position"]))
+        draw.ellipse((x-1,z-1,x+1,z+1),fill="#292929")
+    views=[]
+    for i,(_,ref,src,camera,memberships) in enumerate(picked,1):
+        cell=list(map(int,floor.index(camera["position"])))
+        x,z=pixel(cell)
+        q=camera.get("rotation_xyzw")
+        if isinstance(q,(list,tuple)) and len(q)==4 and all(isinstance(v,(int,float)) and isfinite(v) for v in q):
+            axis=np.asarray(q[:3]);local=np.array([0.,0.,-1.])
+            forward=local+2*np.cross(axis,np.cross(axis,local)+q[3]*local)
+            u=forward[[0,2]]
+            norm=np.linalg.norm(u)
+            if norm>1e-6:
+                tip=np.array([x,z])+u/norm*max(12,scale*2)
+                draw.line((x,z,*tip),fill="#b71c1c",width=3)
+        draw.ellipse((x-3,z-3,x+3,z+3),fill="#d71920",outline="white")
+        draw.text((x+5,z-8-((i-1)%3)*9),str(i),font=small,fill="#bd1118",stroke_width=2,stroke_fill="white")
+        views.append({"number":i,"ref":ref,"camera_cell":cell,"camera_xyz":camera["position"],
+                      "rotation_xyzw":q,"regions":memberships})
+    for i,(ident,p) in enumerate(sorted((known or {}).items()),1):
+        if p["floor"]!=floor.id:
+            continue
+        x,z=pixel(p["cell"])
+        draw.ellipse((x-6,z-6,x+6,z+6),fill="#ffe34b",outline="#382900",width=2)
+        draw.text((x+7,z+3),f"P{i}",font=small,fill="black",stroke_width=2,stroke_fill="white")
+    image.save(path,quality=95)
+    return {"floor":floor.id,"cell_m":floor.cell,"origin_xz_cell":list(map(int,floor.origin)),
+            "grid_shape_xz":[nx,nz],"coordinate_system":"integer grid indices; X right, Z down",
+            "candidate_categories":{rid:r.get("label",r.get("category","room")) for rid,r in regions.items()},
+            "views":views,"image":Path(path).name}
+
+
+def render_numbered_photos(picked, dest, key):
+    """Separate JPEG inputs avoid the huge downscaled contact sheet."""
+    from PIL import Image, ImageDraw
+    paths=[]
+    for i,(_,ref,src,_,_) in enumerate(picked,1):
+        with Image.open(src) as raw:
+            photo=raw.convert("RGB")
+            photo.thumbnail((768,768),Image.Resampling.LANCZOS)
+        canvas=Image.new("RGB",(max(340,photo.width),photo.height+24),"white")
+        ImageDraw.Draw(canvas).text((5,5),f"View {i}: {ref}",fill="black")
+        canvas.paste(photo,(0,24))
+        path=dest/f"{key}-view-{i:02d}.jpg"
+        canvas.save(path,quality=94)
+        paths.append(path)
+    return paths
 
 
 def validate_discoveries(response, shown, known, floors):
@@ -160,26 +294,28 @@ def validate_discoveries(response, shown, known, floors):
             raise ValueError("portal connections must cite shown region IDs")
         if not isinstance(description,str) or not description.strip():
             raise ValueError("missing portal description")
-        if not isinstance(evidence,list) or not evidence or any(not isinstance(r,str) or r not in refs for r in evidence):
-            raise ValueError("portal must cite supplied photographs")
+        if not isinstance(evidence,list) or any(not isinstance(r,str) or r not in refs for r in evidence):
+            raise ValueError("photo references must cite supplied photographs")
         if same is not None and (not isinstance(same,str) or same not in known or known[same]["floor"]!=f.id):
             raise ValueError("unknown existing portal ID")
         # A missing or unsupported edge cannot veto semantic existence.
         edge=edge if isinstance(edge,str) and edge in shown.get("edges",{}) else None
         records.append({"kind":"portal","floor":f.id,"cell":cell,"position":f.xyz(tuple(cell)),
+                        "position_source":"gpt_map_grid","grid_cell_m":f.cell,
                         "connections":connections,"description":description.strip(),
                         "evidence_refs":sorted(set(evidence)),"edge":edge,"same_as":same})
     return records
 
 
 def run_discovery(data,capture,config,dest,*,image_paths=None,max_calls=None):
-    from .region_boundary_review import _render
     dest=Path(dest);dest.mkdir(parents=True,exist_ok=True)
     cfg=config.get("portal_review",{})
-    views=cfg.get("views_per_batch",8);attempts=cfg.get("max_attempts",3)
-    if type(views) is not int or not 1<=views<=12 or type(attempts) is not int or attempts<1:
+    views=cfg.get("views_per_batch",32);attempts=cfg.get("max_attempts",3)
+    maximum=cfg.get("max_views_per_floor",32)
+    if (type(views) is not int or not 1<=views<=64 or type(attempts) is not int or attempts<1
+            or type(maximum) is not int or maximum<0):
         raise ValueError("invalid portal discovery batch settings")
-    floors,batches,missing=discovery_batches(data,capture,image_paths,views)
+    floors,batches,missing=discovery_batches(data,capture,image_paths,views,maximum)
     manifest={k:{"floor":fid,"region":rid,"refs":[p[1] for p in picked]} for k,(fid,rid,picked) in batches.items()}
     stored=dest/"discovery-verdicts.json"
     sem=data["semantic"]
@@ -191,9 +327,11 @@ def run_discovery(data,capture,config,dest,*,image_paths=None,max_calls=None):
         known=saved["portals"];done=set(saved["completed"])
     audit={"protocol":PROTOCOL,"requests":0,"api_attempts":0,"cache_hits":0,"selected":[],
            "errors":[],"updates":{},"eligible":len(batches)-len(done),"candidate_count":len(batches),
-           "candidate_scopes":{"region_view_batches":len(batches)},"without_images":missing,
+           "candidate_scopes":{"full_floor_maps":len(batches)},"without_images":missing,
            "unreviewed":sorted(set(batches)-done),"status":"not_needed",
-           "regions_without_images":missing,"reviewed_view_count":sum(len(manifest[k]["refs"]) for k in done)}
+           "regions_without_images":missing,"max_views_per_floor":maximum,
+           "planned_photo_count":sum(len(m["refs"]) for m in manifest.values()),
+           "reviewed_view_count":sum(len(manifest[k]["refs"]) for k in done)}
     write_json(dest/"discovery-batches.json",manifest)
     def finish():
         if done:
@@ -204,7 +342,10 @@ def run_discovery(data,capture,config,dest,*,image_paths=None,max_calls=None):
         audit["reviewed_view_count"]=sum(len(manifest[k]["refs"]) for k in done)
         audit["decisions"]={"portal":len(known)}
         if audit["status"] not in {"unavailable","budget_limited"}:
-            audit["status"]="partial" if audit["unreviewed"] or missing else "completed"
+            audit["status"]="partial" if audit["unreviewed"] else "completed"
+        if done:
+            for fid in sorted({batches[k][0] for k in done}):
+                render_global_map(data,floors[fid],[],dest/f"located-portals-floor-{fid}.jpg",known)
         write_json(dest/"audit.json",audit)
         return audit
     if not audit["unreviewed"]:
@@ -222,21 +363,9 @@ def run_discovery(data,capture,config,dest,*,image_paths=None,max_calls=None):
         if key in done or audit["requests"]>=budget:
             continue
         f=floors[fid]
-        all_regions=sorted(k for k,r in regions.items() if r["floor"]==fid)
-        cells=regions[rid].get("cells") or [list(f.index(p[3]["position"])) for p in picked]
-        # Existing graph paths are optional location aids, never a discovery gate.
-        edges={eid:e["path"] for eid,e in geometry["edges"].items()
-               if nodes[e["from"]]["floor"]==fid and nodes[e["to"]]["floor"]==fid
-               and (rid in nodes[e["from"]].get("regions",[]) or rid in nodes[e["to"]].get("regions",[]))}
-        group={"floor":fid,"candidates":all_regions,"cells":cells,"discovery":True}
-        path=dest/(key+".jpg")
-        shown=_render(data,key,group,f,picked,path)
-        if not shown:
-            audit["without_images"].append(key);continue
-        shown.pop("cells",None)
-        # Supply edge endpoints and actual paths as coordinate hints, not choices.
-        shown["edges"]={eid:[list(map(int,f.index(p))) for p in points] for eid,points in edges.items()}
-        shown["focus_region"]=rid
+        path=dest/(key+"-map.jpg")
+        shown=render_global_map(data,f,picked,path,known)
+        images=[path]+render_numbered_photos(picked,dest,key)
         shown["known_portals"]={k:{v:r[v] for v in ("cell","connections","description")}
                               for k,r in known.items() if r["floor"]==fid}
         context={"scene":data["source"].get("scene"),"phase":"space_entrance_discovery","map":shown}
@@ -246,10 +375,10 @@ def run_discovery(data,capture,config,dest,*,image_paths=None,max_calls=None):
             audit["requests"]+=1;n=audit["requests"]
             write_json(dest/f"request-{n:03d}.json",context)
             try:
-                response=teacher.json_request(PROMPT,context,[path])
+                response=teacher.json_request(PROMPT,context,images)
                 write_json(dest/f"response-{n:03d}.json",response)
                 records=validate_discoveries(response,shown,known,floors)
-                teacher.accept_review(PROMPT,context,[path],response)
+                teacher.accept_review(PROMPT,context,images,response)
                 for i,record in enumerate(records):
                     same=record.pop("same_as")
                     ident=same or "portal_"+sha256(f"{key}:{i}".encode()).hexdigest()[:20]
@@ -261,7 +390,7 @@ def run_discovery(data,capture,config,dest,*,image_paths=None,max_calls=None):
                 break
             except (TeacherError,OSError,ValueError,TypeError,KeyError,IndexError) as error:
                 audit["errors"].append({"batch":key,"error":str(error)})
-                teacher.reject_review(PROMPT,context,[path])
+                teacher.reject_review(PROMPT,context,images)
                 context={**context,"validation_feedback":str(error)}
     audit["api_attempts"]=teacher.calls if isinstance(teacher.calls,int) else 0
     audit["cache_hits"]=teacher.cache_hits if isinstance(teacher.cache_hits,int) else 0
@@ -273,7 +402,8 @@ def bind_discovered(data):
     from .portal_review import crossing_candidates, _binding
     from .map import project_on_path
     sem=data["semantic"];geometry=data["geometry"];nodes=geometry["nodes"];edges=geometry["edges"]
-    candidates=crossing_candidates(data)
+    # The geometric scan is used only after GPT has located entrances.
+    candidates=crossing_candidates(data,include_interior=False)
     portals={};unbound={};anchors=set()
     for ident,record in sem["portal_reviews"].items():
         point=record["position"];connections=record["connections"];fid=record["floor"]
@@ -305,15 +435,22 @@ def bind_discovered(data):
             if bound:
                 portal.update(bound,threshold_position=threshold,binding_status="verified_crossing")
                 anchors.update(bound["anchors"])
+        # Always retain the GPT grid coordinate and record the closest safe
+        # existing station on each named side, with its actual separation.
+        # A distant node is not misrepresented as the location of the portal.
+        nearest=[]
+        for rid in connections:
+            choices=[(dist(point,n["position"]),nid) for nid,n in nodes.items()
+                     if n["floor"]==fid and rid in n.get("regions",[]) and n.get("adjacent")
+                     and n.get("navigation_attributes",{}).get("can_stop",True)
+                     and n.get("navigation_attributes",{}).get("can_traverse",True)]
+            if choices:
+                gap,nid=min(choices)
+                nearest.append({"region":rid,"node":nid,"distance_m":round(gap,3)})
+                if portal["binding_status"]=="semantic_only" and gap<=1.10:
+                    portal["anchors"].append(nid)
+        portal["nearest_nodes"]=nearest
         if portal["binding_status"]=="semantic_only":
-            # Expose a nearby stopping node, not a claimed traversable door.
-            for rid in connections:
-                choices=[(dist(point,n["position"]),nid) for nid,n in nodes.items()
-                         if n["floor"]==fid and rid in n.get("regions",[]) and n.get("adjacent")
-                         and n.get("navigation_attributes",{}).get("can_stop",True)
-                         and n.get("navigation_attributes",{}).get("can_traverse",True)]
-                if choices and min(choices)[0]<=1.10:
-                    portal["anchors"].append(min(choices)[1])
             portal["anchors"]=sorted(set(portal["anchors"]))
             unbound[ident]={**portal,"reason":"no_verified_crossing"}
         portals[ident]=portal

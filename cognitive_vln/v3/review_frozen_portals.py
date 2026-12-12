@@ -47,12 +47,16 @@ def main(argv=None):
     parser.add_argument("--config",required=True,type=Path)
     parser.add_argument("--output",required=True,type=Path)
     parser.add_argument("--detector-rgb",type=Path,help="Optional archived full-resolution image directory")
+    parser.add_argument("--views-per-floor",type=int,help="Maximum supplementary photos per map layer (default 32; 0 = map only)")
     args=parser.parse_args(argv)
     dest=args.output.resolve()
     if (dest/"map.json").exists() or args.map.resolve()==dest/"map.json":
         parser.error("Use a new output map path")
     data=read_json(args.map)
     cfg=read_json(args.config)
+    if args.views_per_floor is not None:
+        if args.views_per_floor<0:parser.error("--views-per-floor must be nonnegative")
+        cfg.setdefault("portal_review",{})["max_views_per_floor"]=args.views_per_floor
     capture=Path(data["capture_root"])
     image_paths=None
     if args.detector_rgb:
@@ -60,7 +64,7 @@ def main(argv=None):
         image_paths={ref:args.detector_rgb/fid/(view+".jpg")
                      for ref in refs for fid,view in [ref.split(":",1)]}
     audit=run_portal_review(data,capture,cfg,dest/"portal-review",image_paths=image_paths)
-    if audit["unreviewed"] or audit.get("regions_without_images"):
+    if audit["unreviewed"]:
         raise RuntimeError(f"Portal review has unresolved requests; see {dest/'portal-review'/'audit.json'}")
     bindings=apply_portal_overlay(data)
     audit_region_connectivity(data)
@@ -70,7 +74,10 @@ def main(argv=None):
              "uncertain":sum(r["kind"]=="uncertain" for r in data["semantic"].get("portal_reviews",{}).values()),
              "entities":len(data["semantic"]["entities"]),"nodes":len(data["geometry"]["nodes"]),
              "edges":len(data["geometry"]["edges"]),"regions":len(data["semantic"]["regions"]),
-             "calls":audit["api_attempts"],"requests":audit["requests"],"review_status":audit["status"],**bindings}
+             "calls":audit["api_attempts"],"requests":audit["requests"],"review_status":audit["status"],
+             "planned_photo_count":audit.get("planned_photo_count",0),
+             "reviewed_view_count":audit.get("reviewed_view_count",0),
+             "regions_without_images":audit.get("regions_without_images",[]),**bindings}
     data["source"]["frozen_structural_portal_review"]=summary
     write_json(dest/"map.json",data)
     write_json(dest/"summary.json",summary)
