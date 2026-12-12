@@ -24,8 +24,9 @@ from .pre_review_geometry import cells, safe, _link_evidence
 from ..v2.object_vocabulary import normalize_label, known_object_category
 from ..v2.official_object_terms import FINE_OBJECT_PARENTS, OFFICIAL_FAMILY_HINTS
 
-PROTOCOL = "confirmed_render_vocab_all_source_hard_surface_dedup_v8"
-LEGACY_PROTOCOLS = ("confirmed_render_vocab_all_source_post_review_dedup_v7",
+PROTOCOL = "confirmed_render_open_gpt_bidirectional_surface_dedup_v9"
+LEGACY_PROTOCOLS = ("confirmed_render_vocab_all_source_hard_surface_dedup_v8",
+                    "confirmed_render_vocab_all_source_post_review_dedup_v7",
                     "confirmed_render_vocab_point_position_surface_post_review_native_supplement_v6",
                     "confirmed_render_union_native_supplement_v1",
                     "confirmed_render_position_union_native_supplement_v2",
@@ -92,6 +93,16 @@ def _position_category_match(a,b):
         or (b=="light fixture" and a in _LIGHT_FIXTURE_TYPES))
 
 
+def _surface_category_match(a,b):
+    """Geometry-only carrier aliases, never a 75cm position equivalence.
+
+    A shower head and the shower fixture may describe the same installed
+    carrier; require actual surface coverage, not proximity alone.
+    """
+    return (_position_category_match(a,b) or
+            frozenset((normalize_label(a),normalize_label(b)))==frozenset(("shower","shower head")))
+
+
 def _confirmed_surface_cells(row, *, hard=False):
     """Collect valid retained measured surfaces of an already reviewed object.
 
@@ -110,11 +121,11 @@ def _confirmed_surface_cells(row, *, hard=False):
         and len(o["values"].get("polygon") or [])>=3)))
 
 
-def _position(row):
+def _position(row, *, confirmed_point=False):
     """Use a finite measured world XYZ; no surface-connectivity requirement."""
     if row.get("experimental_geometry_pending") or not row.get("attributes"):
         return None
-    if any(o["values"].get("possible_reflection") or
+    if not confirmed_point and any(o["values"].get("possible_reflection") or
            o["values"].get("possible_reflection_hint") for o in row["attributes"]):
         return None
     try:
@@ -166,7 +177,7 @@ def plan_within_source(rows, blocked=()):
 
     def hard_surface(a,b):
         x,y=records[a],records[b]
-        if (x["domain"]!=y["domain"] or not _position_category_match(rows[a]["category"],rows[b]["category"])
+        if (x["domain"]!=y["domain"] or not _surface_category_match(rows[a]["category"],rows[b]["category"])
                 or x["tree"] is None or y["tree"] is None):
             return None
         if np.linalg.norm(np.maximum(0.,np.maximum(x["lo"]-y["hi"],y["lo"]-x["hi"])))>COVERAGE_DISTANCE_M+1e-8:
@@ -291,7 +302,7 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
                 or v.get("issues") or v.get("suspect_refs") or not row.get("category")):
             continue
         label=normalize_label(row["category"])
-        p=_position(row)
+        p=_position(row,confirmed_point=post_review)
         raw=_raw_ids(eid,row)
         if label and p is not None:
             position_refs[label].append((eid,p,raw,point_only(row),_optical_risk(row)))
@@ -299,7 +310,7 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
         if len(ps)<12:
             continue
         xyz=voxel_centers(ps,GRAPH_VOXEL_M)
-        refs[eid]=(cKDTree(xyz),xyz.min(0),xyz.max(0),raw,label)
+        refs[eid]=(cKDTree(xyz),xyz.min(0),xyz.max(0),raw,label,xyz)
         if not safe(row):
             restored_surface_refs.append(eid)
     filtered={};decisions={};protected=[]
@@ -321,7 +332,7 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
         # A matching confirmed simulator landmark is enough for ordinary
         # navigation landmarks, even when their measured surfaces are disjoint.
         raw=_raw_ids(eid,row)
-        p=_position(row)
+        p=_position(row,confirmed_point=post_review)
         matches=[]
         if p is not None and label:
             native_label=normalize_label(label)
@@ -381,8 +392,10 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
         # If any nearby candidate is explicitly distinct, retain the native
         # candidate rather than allowing another neighbor to erase it.
         distinct_near=False
-        for ref,(tree,rlo,rhi,ref_raw,ref_label) in refs.items():
-            if post_review and not _position_category_match(label,ref_label):
+        reverse_matches={}
+        native_tree=cKDTree(xyz) if post_review else None
+        for ref,(tree,rlo,rhi,ref_raw,ref_label,ref_xyz) in refs.items():
+            if post_review and not _surface_category_match(label,ref_label):
                 continue
             if np.linalg.norm(np.maximum(0.,np.maximum(lo-rhi,rlo-hi)))>COVERAGE_DISTANCE_M+1e-8:
                 continue
@@ -396,6 +409,10 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
                     continue
             covered|=matched
             contributors[ref]=n
+            if post_review:
+                rev=int(np.count_nonzero(native_tree.query(ref_xyz,k=1)[0]<=COVERAGE_DISTANCE_M+1e-8))
+                if contained(rev,len(ref_xyz)):
+                    reverse_matches[ref]=rev/len(ref_xyz)
         n=int(np.count_nonzero(covered))
         matched_cells={c for c,ok in zip(ordered,covered) if ok}
         unsupported=[o["frame"] for o in row["attributes"]
@@ -407,7 +424,12 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
         d={"surface_voxels":len(ps),"covered_voxels":n,"coverage_fraction":n/len(ps),
            "covering_rendered_ids":sorted(contributors),
            "per_reference_matched_voxels":contributors,"unsupported_refs":unsupported}
-        if distinct_near and not post_review:
+        if reverse_matches and post_review and not contained(n,len(ps)):
+            ref=max(reverse_matches,key=lambda eid:(reverse_matches[eid],contributors[eid],eid))
+            d.update(reason="covered_by_confirmed_rendered_reverse_surface",
+                     covering_rendered_ids=[ref],reverse_coverage_fraction=reverse_matches[ref])
+            filtered[eid]=d
+        elif distinct_near and not post_review:
             d["reason"]="explicit_distinct_evidence"
         elif not contained(n,len(ps)):
             d["reason"]="explicit_distinct_evidence" if distinct_near else "uncovered_surface"
@@ -429,7 +451,8 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
             "position_filtered_count":sum(d["reason"]=="covered_by_same_category_position" for d in filtered.values()),
             "position_compatible_filtered_count":sum(d.get("position_category_match")=="compatible" for d in filtered.values()),
             "point_position_filtered_count":sum(d.get("position_distance_threshold_m")==POINT_POSITION_DISTANCE_M for d in filtered.values()),
-            "surface_filtered_count":sum(d["reason"]=="covered_by_confirmed_rendered_union" for d in filtered.values()),
+            "surface_filtered_count":sum(d["reason"] in ("covered_by_confirmed_rendered_union",
+                "covered_by_confirmed_rendered_reverse_surface") for d in filtered.values()),
             "native_before":len(native_rows),
             "native_after":len(native_rows)-len(filtered),"filtered":filtered,
             "protected_native_glass_ids":protected,"decisions":decisions,

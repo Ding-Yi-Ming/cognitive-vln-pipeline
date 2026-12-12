@@ -43,9 +43,28 @@ PROTOCOL = "closed_vocabulary_review_agreement_v1"
 
 def same_carrier_names(a, b):
     """Names may describe the same body, not proof that two IDs are identical."""
+    a, b = normalize_label(a), normalize_label(b)
+    if a and a == b:
+        return True
     a = known_object_category(a, strip_modifiers=False)
     b = known_object_category(b, strip_modifiers=False)
     return bool(a and b and (a == b or frozenset((a, b)) in SEMANTIC_COMPATIBLE_PAIRS))
+
+
+OPEN_GPT_CATEGORY_PROMPT = ("Name the actual physical object with a short ordinary English noun phrase. "
+    "The detector vocabulary is not a whitelist; use the accurate name even when it is new. "
+    "Do not invent objects or return instructions, vague fragments or a scene description. "
+    "Use null when identity cannot be established.")
+
+
+def gpt_category(value):
+    """Preserve a validated open GPT name; never require detector-list membership."""
+    if value is None:
+        return None
+    from .verified_instance_labeling import _category
+    if _category(value) is None:
+        raise ValueError("invalid GPT physical object category")
+    return normalize_label(value)
 
 
 def review_category(value):

@@ -1254,12 +1254,13 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                         prompt=GPT_REPAIR_PROMPT
                         if attempt:
                             payload["validation_feedback"]={eid:validation_errors[eid] for eid in remaining if eid in validation_errors}
-                            prompt += "\n\n" + REVIEW_VOCABULARY_PROMPT + (
+                            from .local_category_agreement import OPEN_GPT_CATEGORY_PROMPT
+                            prompt += "\n\n" + OPEN_GPT_CATEGORY_PROMPT + (
                                 "\nUse the validation feedback to reconsider each remaining verdict against its images. "
-                                "Use an exact listed category only when the evidence supports it. If the shown views "
+                                "Use the accurate physical category, including names outside the detector vocabulary. If the shown views "
                                 "do not reliably identify a physical object, return rejected with category null, "
                                 "issues=[], suspect_refs=[] and remove_refs={}. Leave alternative_categories "
-                                "empty when no supported listed alternatives remain. If retained views still show mixed "
+                                "empty when no supported alternatives remain. If retained views still show mixed "
                                 "identities after a proposed removal, report the unresolved mixture instead of confirming it."
                             )
                         value=teacher.json_request(prompt,payload,images)

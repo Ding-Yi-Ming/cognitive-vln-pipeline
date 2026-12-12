@@ -110,3 +110,33 @@ def test_disjoint_identity_groups_share_request_without_exceeding_budget():
         ids=[eid for _,g in pack for eid in g["members"]]
         assert len(ids)==len(set(ids))<=8
     assert sorted(pid for pack in packs for _,g in pack for pid in g["pairs"])==sorted(pairs)
+
+
+def test_gpt_same_object_overrules_prior_labels_and_open_name():
+    from cognitive_vln.v3.cross_source_identity import apply_verdicts
+    from cognitive_vln.v3.local_category_agreement import gpt_category
+    result={k:{"status":"confirmed","category":"refrigerator"} for k in ("a","b")}
+    pairs={"x":{"target":"b","reference":"a","point_candidate":False,"distance_m":.4}}
+    v={"relation":"same_object","target_category":"dishwasher","reference_category":"dishwasher",
+       "target_category_correct":False,"reference_category_correct":False}
+    assert set(apply_verdicts(result,pairs,{"x":v},{"x":True},render_primary=True))=={"b"}
+    assert result["a"]["category"]=="dishwasher"
+    assert result["b"]["status"]=="rejected"
+    assert gpt_category("wall mounted soap holder")=="wall mounted soap holder"
+    result={k:{"status":"confirmed","category":"table"} for k in ("a","b")}
+    v.update(relation="distinct",target_category="soap holder",reference_category="dishwasher")
+    assert not apply_verdicts(result,pairs,{"x":v},{"x":True},render_primary=True)
+    assert result["a"]["category"]=="dishwasher"
+    assert result["b"]["category"]=="soap holder"
+
+
+def test_cached_identity_replay_uses_old_wrong_label_verdict():
+    from cognitive_vln.v3.cross_source_identity import replay_identity_reviews
+    rows={k:{"category":"refrigerator","attributes":[]} for k in ("a","b")}
+    review={"pairs":{"x":{"target":"b","reference":"a","point_candidate":False,"distance_m":.4}},
+            "verdicts":{"x":{"relation":"same_object","target_category":"dishwasher","reference_category":"dishwasher",
+                             "target_category_correct":False,"reference_category_correct":False}},
+            "coverage":{"x":True}}
+    final,report=replay_identity_reviews(rows,{"cross_source_identity_review":review})
+    assert set(final)=={"a"} and final["a"]["category"]=="dishwasher"
+    assert rows["a"]["category"]=="refrigerator" and report["gpt_calls"]==0

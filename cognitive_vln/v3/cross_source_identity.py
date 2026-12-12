@@ -8,15 +8,18 @@ from ..pipeline.point_landmarks import point_only
 from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface, voxel_centers
 from ..pipeline.teacher import TeacherError
 from ..v2.original_photos import is_original_ref
-from .cross_category_review import PROMPT, validate_pair_verdicts, pair_identity_category_conflict
+from .cross_category_review import PROMPT, validate_pair_verdicts
 from .observation_repair import observation_key
 from .identity_containment import IDENTITY_CONTAINMENT
-from .local_category_agreement import same_carrier_names, REVIEW_VOCABULARY_PROMPT
+from .local_category_agreement import same_carrier_names, REVIEW_VOCABULARY_PROMPT, OPEN_GPT_CATEGORY_PROMPT, gpt_category
 from .group_identity_review import (PROTOCOL as GROUP_PROTOCOL, PROMPT as GROUP_PROMPT,
     plan_groups, pack_groups, partition_verdicts, deduplicate_images)
 
-PROTOCOL="cross_source_confirmed_identity_v1"
-PAIR_PROMPT=PROMPT+"""
+PROTOCOL="cross_source_confirmed_identity_v2_open_gpt_names"
+PAIR_PROMPT=(PROMPT.replace(REVIEW_VOCABULARY_PROMPT,OPEN_GPT_CATEGORY_PROMPT)
+    .replace("using one allowed category, or null.","using an accurate short noun phrase, or null.")
+    .replace("Use only allowed categories or null.","Use accurate open-vocabulary object names or null.")
+    +"\nFor same_object, name both endpoints with the same physical carrier name.\n")+"""
 Both endpoints have complete mask outlines, drawn on different image sources.
 Texture, lighting, holes and scan displacement can differ. Identify the same
 physical carrier by its distinctive structure and placement relative to fixed
@@ -108,35 +111,119 @@ def propose_pairs(rows,result,distinct=(),protected=(), *, render_primary=False,
     return pairs
 
 def apply_verdicts(result,pairs,verdicts,coverage,distinct=(), *, render_primary=False):
-    """Only explicit same-object verdicts may suppress; no transitive chaining."""
+    """Use GPT's independently named physical identity, not prior label agreement.
+
+    Confirmed same-object decisions may correct the carrier category and suppress
+    a donor even when both previous labels were wrong. No transitive chaining.
+    Clear distinct decisions can also correct a category. Conflicting independent
+    names for a surviving singleton are not resolved by arbitrary vote order.
+    """
     merges={};used=set();references=set();members=defaultdict(set)
     distinct=set(distinct) | {frozenset((p["target"],p["reference"])) for pid,p in pairs.items()
                               if coverage.get(pid) and verdicts.get(pid,{}).get("relation")=="distinct"}
+    labels=defaultdict(set)
+    parsed={}
+    for pid,p in pairs.items():
+        v=verdicts.get(pid,{})
+        if not coverage.get(pid) or v.get("relation") not in ("same_object","distinct"):
+            continue
+        try:
+            tcat=gpt_category(v.get("target_category"))
+            rcat=gpt_category(v.get("reference_category"))
+        except ValueError:
+            continue
+        parsed[pid]=(tcat,rcat)
+        for side,cat in (("target",tcat),("reference",rcat)):
+            if cat and p[side] in result and result[p[side]].get("status")=="confirmed":
+                labels[p[side]].add(cat)
+    def correct(eid,cat):
+        old=result[eid].get("category")
+        if old!=cat:
+            result[eid].setdefault("pre_identity_category",old)
+            result[eid].update(category=cat,review_stage="gpt",
+                identity_category_source="gpt_visual_identity")
     order=sorted(pairs,key=lambda k:(not pairs[k].get("cross_source",True),
                  pairs[k]["point_candidate"],pairs[k]["distance_m"],k))
     for pid in order:
         p=pairs[pid];v=verdicts.get(pid,{});t,r=p["target"],p["reference"]
-        if (t in used or t in references or r in used or
+        tcat,rcat=parsed.get(pid,(None,None))
+        if (t not in result or r not in result or t in used or t in references or r in used or
                 (not render_primary and r in references)
                 or any(frozenset((t,x)) in distinct for x in {r}|members[r])
-                or not coverage.get(pid,False) or v.get("relation")!="same_object"
-                or v.get("target_category_correct") is not True or v.get("reference_category_correct") is not True
-                or pair_identity_category_conflict(v)
+                or v.get("relation")!="same_object" or not tcat or not rcat
                 or result[t]["status"]!="confirmed" or result[r]["status"]!="confirmed"):
             continue
-        # No chaining or combining explicitly distinct fragments. Each donor
-        # must independently identify the same retained physical reference.
-        merges[t]={"reference":r,"reference_category":result[r]["category"],
+        # Use the retained carrier's GPT name; do not gate on SAM/Qwen's old
+        # names. Keep both independently returned names in the identity audit.
+        if r in references and result[r]["category"]!=rcat:
+            # Two paid visual decisions disagree on the retained carrier's
+            # name. Preserve its earlier selected label, but still suppress
+            # the directly confirmed duplicate.
+            rcat=result[r]["category"]
+        correct(r,rcat)
+        merges[t]={"reference":r,"reference_category":rcat,
                    "pair_id":pid,"relation":"identity","preserve_reference":True,
                    "observation_keys":[],"cross_source":p.get("cross_source",True),
-                   "visual_identity_review":True}
+                   "visual_identity_review":True,"gpt_target_category":tcat,
+                   "gpt_reference_category":v.get("reference_category")}
         result[t].update(status="rejected",category=None,duplicate_of=r,
                          requires_external_review=False,review_stage="gpt",
                          issues=[],suspect_refs=[])
         used.add(t);references.add(r);members[r].add(t)
         if not render_primary:
             used.add(r)
+    for eid,names in labels.items():
+        if eid not in references and result[eid].get("status")=="confirmed" and len(names)==1:
+            correct(eid,next(iter(names)))
     return merges
+
+
+def replay_identity_reviews(rows,audit):
+    """Reapply saved GPT identity decisions to already-exported rows, zero requests.
+
+    Use the full pre-final-dedup instance map when possible: removed rows cannot
+    be recovered from an already-pruned map. Raw observations are unchanged.
+    """
+    from copy import deepcopy
+    out=dict(rows)
+    verdicts={eid:{"status":"confirmed","category":r.get("category")} for eid,r in out.items()}
+    stages=audit.get("native_incremental",{}).get("stages")
+    reviews=[s["audit"].get("cross_source_identity_review",{}) for s in stages] if stages else [audit.get("cross_source_identity_review",{})]
+    removed={}
+    for review in reviews:
+        pairs={pid:p for pid,p in review.get("pairs",{}).items()
+               if p["target"] in out and p["reference"] in out}
+        veto=set()
+        for g in review.get("groups",{}).values():
+            groups=g.get("partition",{}).get("objects",[])
+            for i,group in enumerate(groups):
+                for other in groups[i+1:]:
+                    veto.update(frozenset((a,b)) for a in group["members"] for b in other["members"])
+        merges=apply_verdicts(verdicts,pairs,review.get("verdicts",{}),review.get("coverage",{}),veto,render_primary=True)
+        for eid,m in merges.items():
+            ref=m["reference"]
+            if eid not in out or ref not in out:
+                continue
+            carrier=deepcopy(out[ref])
+            carrier.setdefault("supplementary_visual_observations",[]).extend(
+                {"source_instance":eid,"frame":o["frame"],"polygon":o["values"].get("polygon"),
+                 "identity_pair":m["pair_id"]} for o in out[eid].get("attributes",[]))
+            out[ref]=carrier
+            removed[eid]=m
+            out.pop(eid)
+    corrected={}
+    for eid,row in list(out.items()):
+        cat=verdicts[eid]["category"]
+        if cat!=row.get("category"):
+            corrected[eid]={"before":row.get("category"),"after":cat}
+            row=deepcopy(row)
+            row["category"]=cat
+            row["vlm_annotation"]={**row.get("vlm_annotation",{}),"category":cat,
+                "review_stage":"gpt","identity_category_source":"gpt_visual_identity"}
+            for o in row.get("attributes",[]):
+                o["values"]["category"]=cat
+            out[eid]=row
+    return out,{"merged":removed,"category_corrections":corrected,"gpt_calls":0}
 
 def review_cross_source(frozen,path,result,cfg,config,output,distinct,protected,factory):
     from .landmark_mapping import _batch_evidence, compact_validation_context
@@ -195,7 +282,7 @@ def review_cross_source(frozen,path,result,cfg,config,output,distinct,protected,
                 request={"phase":"landmark_cross_source_identity","pairs":payload}
                 try:
                     value=teacher.json_request(prompt,request,images)
-                    valid,bad=validate_pair_verdicts(value,batch,proposals)
+                    valid,bad=validate_pair_verdicts(value,batch,proposals,open_gpt=True)
                     verdicts.update(valid);errors.update(bad)
                     if bad: teacher.reject_review(prompt,request,images)
                     else: teacher.accept_review(prompt,request,images,value)
@@ -229,7 +316,7 @@ def review_identity_groups(frozen,path,result,cfg,config,output,distinct,pairs,f
                      "max_calls_total":len(packs),
                      "max_output_tokens":cfg["landmark_gpt_max_new_tokens"] or cfg["landmark_audit_max_new_tokens"],
                      "timeout_s":cfg["landmark_gpt_timeout_s"],"retries":0,"image_detail":"high"}
-        prompt=GROUP_PROMPT+"\n"+REVIEW_VOCABULARY_PROMPT
+        prompt=GROUP_PROMPT+"\n"+OPEN_GPT_CATEGORY_PROMPT
         try:
             teacher=factory("gpt",teacher_cfg,dest)
             prepared={}
@@ -290,7 +377,7 @@ def review_identity_groups(frozen,path,result,cfg,config,output,distinct,pairs,f
                     batch=g["candidate_edges"]
                     try:
                         raw,separate=partition_verdicts(value[gid],g["members"],batch)
-                        valid,bad=validate_pair_verdicts(raw,batch,proposals)
+                        valid,bad=validate_pair_verdicts(raw,batch,proposals,open_gpt=True)
                         if bad or set(valid)!=set(batch):
                             raise ValueError("invalid group category or pair verdicts: "+str(bad))
                         veto.update(separate)

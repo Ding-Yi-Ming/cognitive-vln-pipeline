@@ -2,7 +2,7 @@
 from collections import defaultdict
 from itertools import combinations
 
-PROTOCOL = "packed_visual_identity_partition_v2"
+PROTOCOL = "packed_visual_identity_partition_v3_open_gpt_names"
 MAX_MEMBERS = 8
 PROMPT = """Inspect the marked masks of ALL candidates in this small spatial group.
 Partition them into physical objects. Each candidate ID must appear exactly once:
@@ -14,8 +14,10 @@ Same scene, similar color, nearby coordinates and proposed category are NOT
 identity evidence. Compare distinctive structure, installation and surroundings.
 Rendered and native RGB-D can differ in appearance and measured coordinates.
 Inspect all provided survey outlines; use uncertain for any unresolved identity
-or mixed candidate. Independently name every certain candidate with an allowed
-category. A partial view of an identifiable carrier can have the carrier category.
+or mixed candidate. Name the physical carrier with the most accurate short
+ordinary English noun phrase, even if outside the detector vocabulary.
+Use the SAME category for every member of one physical identity group.
+A partial view of an identifiable carrier can have the carrier category.
 Do not change positions, invent geometry or infer identity through a chain.
 Return exactly {"objects":[{"members":["actual_id", "actual_id"],
 "evidence":"one short distinctive visual reason"}],

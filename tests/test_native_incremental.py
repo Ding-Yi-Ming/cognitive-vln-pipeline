@@ -155,3 +155,28 @@ def test_final_cross_source_hard_surface_ignores_optical_and_extra_view():
     assert report["filtered"]["b"]["coverage_fraction"]>=.80
     assert report["filtered"]["b"]["reason"]=="covered_by_confirmed_rendered_union"
     assert not plan_native_coverage({"b":b},{"a":a},{"b":{"proposed_category":"mirror"}},post_review=False)["filtered"]
+
+
+def test_shower_alias_requires_surface_not_75cm_position():
+    pts=np.array([[i*.025+.01,.01,.01] for i in range(100)])
+    a=row("f001:front",pts,"shower head",True)
+    b=row("f002:original_front",pts+[0,.05,0],"shower",True)
+    b["position"]=[0,.05,0]
+    assert plan_native_coverage({"b":b},{"a":a},{},post_review=True)["filtered"]
+    b["attributes"][0]["values"][GRAPH_FIELD]=encode_surface(pts+[0,.5,0],GRAPH_VOXEL_M)
+    assert not plan_native_coverage({"b":b},{"a":a},{},post_review=True)["filtered"]
+
+
+def test_reverse_surface_and_reflected_point_cross_source():
+    pts=np.array([[i*.025+.01,.01,.01] for i in range(100)])
+    a=row("f001:front",pts[:60],"oven",True)
+    b=row("f002:original_front",pts,"oven",True)
+    b["attributes"][0]["values"]["material_hint"]="specular"
+    report=plan_native_coverage({"b":b},{"a":a},{},post_review=True)
+    assert report["filtered"]["b"]["reason"]=="covered_by_confirmed_rendered_reverse_surface"
+    a["category"]=b["category"]="mirror"
+    a["localization_mode"]="semantic_point_only_v1"
+    b["position"]=[.08,0,0]
+    b["attributes"][0]["values"]["possible_reflection_hint"]=True
+    report=plan_native_coverage({"b":b},{"a":a},{},post_review=True)
+    assert report["filtered"]["b"]["reason"]=="covered_by_same_category_position"

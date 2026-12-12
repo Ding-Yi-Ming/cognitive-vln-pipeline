@@ -14,7 +14,7 @@ from ..v2.landmark_tiers import is_core_review_category
 from .identity_containment import (IDENTITY_CONTAINMENT, MIN_SHARED_CELLS,
     OBSERVATION_INHERITANCE_CONTAINMENT, contained)
 from .local_category_agreement import (REVIEW_CLASSES, REVIEW_VOCABULARY_PROMPT,
-    review_category, category_check, same_carrier_names)
+    review_category, gpt_category, category_check, same_carrier_names)
 
 PROTOCOL = "surface_identity_and_blind_carrier_review_v4_separate_geometry_candidates"
 PROMPT = """Compare two measured indoor candidates in each pair, separately from other pairs.
@@ -111,7 +111,7 @@ def pair_response_schema(pairs):
             "required":list(pairs),"additionalProperties":False}
 
 
-def validate_pair_verdicts(value, expected, proposals, local=None):
+def validate_pair_verdicts(value, expected, proposals, local=None, *, open_gpt=False):
     keys={"relation","target_category","reference_category","evidence"}
     from .landmark_mapping import normalize_id_map
     value = {"pairs": normalize_id_map(value, "pairs", expected)}
@@ -123,7 +123,8 @@ def validate_pair_verdicts(value, expected, proposals, local=None):
                     v["relation"] not in ("component","same_object","distinct","uncertain") or
                     not isinstance(v["evidence"],str) or not v["evidence"].strip() or len(v["evidence"])>240):
                 raise ValueError("invalid pair")
-            categories={side:review_category(v[side+"_category"]) for side in ("target","reference")}
+            parse_category=gpt_category if open_gpt else review_category
+            categories={side:parse_category(v[side+"_category"]) for side in ("target","reference")}
             def agrees(side):
                 eid=pair[side]
                 observed=categories[side]
