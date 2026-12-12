@@ -94,7 +94,7 @@ def executed_portal_events(data, points, trace):
             for pid,portal in portals.items():
                 if not portal.get("geometry_edges"):
                     continue
-                connections=portal.get("connections",[])
+                connections=portal.get("bound_regions",portal.get("connections",[]))
                 if len(connections)!=2 or not any(a in left and b in entered
                         for a,b in (connections,connections[::-1])):
                     continue

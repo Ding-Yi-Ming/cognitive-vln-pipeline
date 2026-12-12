@@ -5,7 +5,7 @@ import numpy as np
 
 from cognitive_vln.v2.geometry import Floor
 from cognitive_vln.v3.portal_discovery import (PROTOCOL, validate_discoveries, discovery_batches,
-    joint_inventory, validate_joint_discoveries, run_discovery, fixed_photo_refs)
+    joint_inventory, validate_joint_discoveries, run_discovery, fixed_photo_refs, entrance_photo_pair)
 from cognitive_vln.v3.portal_review import bind_structural_portals, portal_label, _binding
 from cognitive_vln.v3.portal_photo_confirmation import validate_confirmation, distinct_views
 
@@ -91,6 +91,31 @@ class PortalDiscoveryTests(unittest.TestCase):
         confirmed,pending=validate_joint_discoveries({"portals":[{**row,"evidence_refs":["a:front","c:front"]}]},maps,picked,{0:f,1:g})
         self.assertFalse(confirmed)
         self.assertEqual(len(pending),1)
+
+    def test_three_regions_and_bad_row_do_not_lose_good_portals(self):
+        f=Floor(0,0.,.1,(0,0),np.ones((10,10),bool),np.zeros((10,10),bool),
+                np.ones((10,10)),np.ones((10,10),bool))
+        maps=[{"floor":0,"candidate_categories":{"r":"bathroom","s":"shower","t":"step"}}]
+        picked=[(0.,str(i),None,{"position":[float(i),1.,0.]},[]) for i in range(2)]
+        row={"floor":0,"cell":[3,4],"connects":["r","s","t"],"description":"entrance",
+             "status":"confirmed","evidence_refs":["0","1"]}
+        errors=[]
+        confirmed,pending=validate_joint_discoveries(
+            {"portals":[row,{**row,"cell":[999,0]},{**row,"evidence_refs":["0"],"status":"insufficient"}]},
+            maps,picked,{0:f},row_errors=errors)
+        self.assertEqual(len(confirmed),1)
+        self.assertEqual(len(pending),1)
+        self.assertEqual(len(errors),1)
+        self.assertEqual(next(iter(confirmed.values()))["connections"],["r","s","t"])
+
+    def test_photo_pair_prefers_visible_target_and_distinct_camera(self):
+        camera={"position":[0.,1.,0.],"rotation_xyzw":[0.,0.,0.,1.],
+                "fx":100.,"fy":100.,"cx":100.,"cy":100.,"width":200,"height":200}
+        rows=[(0.,"away",None,{**camera,"rotation_xyzw":[0.,1.,0.,0.]},[]),
+              (1.,"front",None,camera,[]),
+              (1.1,"duplicate",None,camera,[]),
+              (2.,"second",None,{**camera,"position":[.4,1.,0.]},[])]
+        self.assertEqual([r[1] for r in entrance_photo_pair(rows,[0.,0.,-2.])],["front","second"])
 
     def test_whole_scene_uses_one_gpt_request(self):
         from pathlib import Path

@@ -13,8 +13,8 @@ from ..v2.original_photos import is_original
 from ..v2.teacher_mapping import MappingTeacher
 from .review_cache import review_settings
 
-PROTOCOL = "gpt_joint_scene_fixed_photos_v6"
-DISCOVERY_PROTOCOLS = {PROTOCOL, "gpt_joint_scene_entrance_coverage_v5",
+PROTOCOL = "gpt_joint_scene_fixed_photos_v7"
+DISCOVERY_PROTOCOLS = {PROTOCOL, "gpt_joint_scene_fixed_photos_v6", "gpt_joint_scene_entrance_coverage_v5",
                        "gpt_joint_scene_entrances_v4", "gpt_global_map_photo_entrance_v3",
                        "gpt_global_map_entrance_discovery_v2", "gpt_space_entrance_discovery_v1"}
 PROMPT = """In ONE joint annotation, mark ALL meaningful doors and entrances/exits
@@ -38,6 +38,13 @@ the actual entrance center, not a camera, room center or nearby landmark.
 Choose the map layer that best represents its physical location. The cell
 is an integer [x,z] grid index on that layer (X right, Z down), not metres
 or image pixels. Region IDs may belong to different adjacent height layers.
+List every directly associated region, even when one physical opening spans
+three or more map subdivisions. Do not invent separate doors for subdivisions.
+Before returning, check all rooms and their internal enclosures, including
+bathroom/shower/toilet partitions, physical sliding doors and distinct
+open-plan connections. Preserve recognizable visual descriptors such as
+sliding door, frosted glass or doorway beside the bed in the description
+when supported, without requiring architectural classification.
 Return all entrances in a SINGLE list, after resolving duplicates globally.
 If an entrance is plausible but lacks two actual views, mark insufficient
 and retain its best map position; do not invent references. In an explicit
@@ -58,6 +65,52 @@ def fixed_photo_refs(data):
     if not isinstance(refs,list) or not refs:
         raise ValueError("fixed mapping photo inventory (detector_refs) is missing")
     return set(refs)
+
+
+def entrance_photo_pair(rows,position,evidence=()):
+    """Rank already selected mapping RGB by target projection and viewpoint.
+
+    Projection is a prioritization proxy, not a visibility or semantic test.
+    Do not discard known useful evidence just because the old coordinate errs.
+    """
+    point=np.asarray(position,dtype=float)
+    known=set(evidence)
+    unique={row[1]:row for row in rows}
+    ranked=[]
+    for row in unique.values():
+        camera=row[3];pos=np.asarray(camera["position"],dtype=float)
+        delta=point-pos
+        distance=float(np.linalg.norm(delta[[0,2]]))
+        q=np.asarray(camera.get("rotation_xyzw") or [],dtype=float)
+        projected=False
+        if q.size==4 and np.linalg.norm(q)>1e-8 and all(
+                isinstance(camera.get(k),(int,float)) for k in ("fx","fy","cx","cy","width","height")):
+            q=q/np.linalg.norm(q);axis=-q[:3]
+            for height in (.65,1.25):
+                world=delta.copy();world[1]+=height
+                local=world+2*np.cross(axis,np.cross(axis,world)+q[3]*world)
+                depth=-local[2]
+                if depth<=.15:continue
+                u=camera["cx"]+camera["fx"]*local[0]/depth
+                v=camera["cy"]-camera["fy"]*local[1]/depth
+                if 0<=u<camera["width"] and 0<=v<camera["height"]:
+                    projected=True;break
+        # Prioritize views of the actual target, with close and centered
+        # poses preferred by the existing boundary retrieval score.
+        rank=(row[1] not in known,not projected,float(row[0]),distance,row[1])
+        ranked.append((rank,row))
+    ranked.sort(key=lambda x:x[0])
+    if not ranked:return []
+    first=ranked[0][1]
+    first_pos=np.asarray(first[3]["position"],float)
+    first_pose=_pose_signature(first[3])
+    others=[(rank,row) for rank,row in ranked[1:] if _pose_signature(row[3])!=first_pose]
+    if not others:return [first]
+    def second_score(pair):
+        rank,row=pair
+        d=float(np.linalg.norm(np.asarray(row[3]["position"],float)-first_pos))
+        return (rank[0],rank[1],d<.20,rank[2],rank[3],rank[4])
+    return [first,min(others,key=second_score)[1]]
 
 
 def discovery_batches(data, capture, image_paths, views_per_batch=32, max_views_per_floor=None):
@@ -197,10 +250,43 @@ def discovery_batches(data, capture, image_paths, views_per_batch=32, max_views_
             rows=_view_info(photo_source,group,floors[fid],capture,image_paths,2,refs)
             if rows:
                 door_groups.append(rows)
-        for _,p in sorted(data["semantic"].get("portals",{}).items()):
-            if p.get("floor")!=fid:
+        # Prior discoveries may have valid coordinates but no reusable
+        # evidence in the fixed inventory. Retrieve replacement pictures
+        # around those coordinates instead of silently dropping the hint.
+        previous={}
+        for key in ("portal_discoveries","portal_pending_reviews","portals"):
+            previous.update(data["semantic"].get(key,{}))
+        def local_photos(position, connections, evidence=()):
+            cell=tuple(map(int,floors[fid].index(position)))
+            if not floors[fid].contains(cell):
+                return []
+            group={"floor":fid,"candidates":connections,"cells":[list(cell)]}
+            rows=_view_info(photo_source,group,floors[fid],capture,image_paths,12,refs)
+            return entrance_photo_pair(rows,position,evidence)
+        for _,p in sorted(previous.items()):
+            if p.get("floor")!=fid or p.get("position") is None:
                 continue
-            rows=[by_ref[r] for r in dict.fromkeys(p.get("evidence_refs",[])) if r in by_ref][:2]
+            connections=[rid for rid in p.get("connections",[]) if rid in regions]
+            if not connections:
+                continue
+            evidence=list(dict.fromkeys(p.get("evidence_refs",[])))
+            existing=[by_ref[r] for r in evidence if r in by_ref]
+            rows=entrance_photo_pair(existing+local_photos(p["position"],connections,evidence),
+                                     p["position"],evidence)
+            if rows:
+                door_groups.append(rows)
+        # A door inside a bathroom may not have a graph boundary at all.
+        # Use the existing confirmed shower/toilet/door object observations
+        # as image retrieval cues, not as a prediction that a door exists.
+        for _,obj in sorted(data["semantic"].get("entities",{}).items()):
+            rid=obj.get("region")
+            if (rid not in floor_regions or obj.get("position") is None
+                or obj.get("status") not in {"confirmed","corrected","gpt_observed"}
+                or obj.get("category") not in {"shower","shower door","shower enclosure",
+                                              "toilet","door","doorway","sliding door","glass door"}):
+                continue
+            evidence=obj.get("vlm_annotation",{}).get("evidence_refs",[])
+            rows=local_photos(obj["position"],[rid],evidence)
             if rows:
                 door_groups.append(rows)
         # One view of each opening first, then a second. There is no
@@ -382,7 +468,7 @@ def validate_discoveries(response, shown, known, floors):
         description=row["description"]; same=row.get("same_as"); edge=row.get("edge")
         if not isinstance(cell,list) or len(cell)!=2 or any(type(v) is not int for v in cell) or any(not 0<=v<n for v,n in zip(cell,f.nav.shape)):
             raise ValueError("portal cell must be an in-map grid coordinate")
-        if not isinstance(connections,list) or not 1<=len(connections)<=2 or any(not isinstance(r,str) or r not in allowed for r in connections) or len(set(connections))!=len(connections):
+        if not isinstance(connections,list) or not connections or any(not isinstance(r,str) or r not in allowed for r in connections) or len(set(connections))!=len(connections):
             raise ValueError("portal connections must cite shown region IDs")
         if not isinstance(description,str) or not description.strip():
             raise ValueError("missing portal description")
@@ -426,7 +512,7 @@ def _pose_signature(camera):
     return tuple(round(float(v),4) for v in [*camera["position"],*q])
 
 
-def validate_joint_discoveries(response,maps,picked,floors,*,map_only=False):
+def validate_joint_discoveries(response,maps,picked,floors,*,map_only=False,row_errors=None):
     """Only check coordinates, region references and actual photo evidence.
 
     GPT alone decides portal identity and meaning. No proximity/shape gate.
@@ -440,26 +526,35 @@ def validate_joint_discoveries(response,maps,picked,floors,*,map_only=False):
     all_views=[{"ref":ref} for ref in by_ref]
     confirmed={};pending={}
     for i,row in enumerate(response["portals"]):
-        if not isinstance(row,dict) or type(row.get("floor")) is not int or row["floor"] not in by_floor:
-            raise ValueError("entrance must identify an existing map layer")
-        if row.get("status") not in {"confirmed","insufficient"}:
-            raise ValueError("entrance must give its joint photo verdict")
-        # A connected region can be on an adjacent height layer; do not
-        # reject this semantic decision. The router remains unchanged.
-        shown={**by_floor[row["floor"]],"candidate_categories":categories,"views":all_views}
-        output={k:row[k] for k in ("cell","connects","description","evidence_refs")}
-        record=validate_discoveries({"portals":[output]},shown,{},floors)[0]
-        record.pop("same_as",None)
-        ident="portal_"+sha256(f"scene:{i}".encode()).hexdigest()[:20]
-        count=len({_pose_signature(by_ref[ref][3]) for ref in record["evidence_refs"]})
-        record.update(photo_evidence_count=len(record["evidence_refs"]),distinct_view_count=count)
-        if row["status"]=="confirmed" and (map_only or count>=2):
-            record["photo_confirmation"]="map_only_ablation" if map_only else "confirmed"
-            confirmed[ident]=record
-        else:
-            record["photo_confirmation"]="insufficient"
-            record["confirmation_reason"]="gpt_insufficient" if row["status"]=="insufficient" else "fewer_than_two_distinct_views"
-            pending[ident]=record
+        try:
+            if not isinstance(row,dict) or type(row.get("floor")) is not int or row["floor"] not in by_floor:
+                raise ValueError("entrance must identify an existing map layer")
+            if row.get("status") not in {"confirmed","insufficient"}:
+                raise ValueError("entrance must give its joint photo verdict")
+            # A connected region can be on an adjacent height layer; do not
+            # reject this semantic decision. The router remains unchanged.
+            shown={**by_floor[row["floor"]],"candidate_categories":categories,"views":all_views}
+            output={k:row[k] for k in ("cell","connects","description","evidence_refs")}
+            record=validate_discoveries({"portals":[output]},shown,{},floors)[0]
+            record.pop("same_as",None)
+            ident="portal_"+sha256(f"scene:{i}".encode()).hexdigest()[:20]
+            count=len({_pose_signature(by_ref[ref][3]) for ref in record["evidence_refs"]})
+            record.update(photo_evidence_count=len(record["evidence_refs"]),distinct_view_count=count)
+            if row["status"]=="confirmed" and (map_only or count>=2):
+                record["photo_confirmation"]="map_only_ablation" if map_only else "confirmed"
+                confirmed[ident]=record
+            else:
+                record["photo_confirmation"]="insufficient"
+                record["confirmation_reason"]="gpt_insufficient" if row["status"]=="insufficient" else "fewer_than_two_distinct_views"
+                pending[ident]=record
+        except (ValueError,TypeError,KeyError,IndexError) as error:
+            if row_errors is None:
+                raise
+            # Preserve the raw malformed row for inspection. Never throw
+            # away the other independent, valid GPT annotations.
+            row_errors.append({"row_index":i,"error":str(error),"raw":row})
+    if row_errors and not confirmed and not pending:
+        raise ValueError("all portal rows invalid")
     return confirmed,pending
 
 
@@ -531,8 +626,14 @@ def run_discovery(data,capture,config,dest,*,image_paths=None,max_calls=None):
         audit.update(requests=1,discovery_requests=1,selected=["scene"])
         response=teacher.json_request(PROMPT,context,images)
         write_json(dest/"response-001.json",response)
-        confirmed,pending=validate_joint_discoveries(response,maps,picked,floors,map_only=maximum==0)
-        teacher.accept_review(PROMPT,context,images,response)
+        row_errors=[]
+        confirmed,pending=validate_joint_discoveries(response,maps,picked,floors,map_only=maximum==0,row_errors=row_errors)
+        write_json(dest/"invalid-portal-rows.json",row_errors)
+        audit["invalid_rows"]=row_errors
+        if row_errors:
+            teacher.reject_review(PROMPT,context,images)
+        else:
+            teacher.accept_review(PROMPT,context,images,response)
     except (TeacherError,OSError,ValueError,TypeError,KeyError,IndexError) as error:
         audit.update(status="partial",api_attempts=teacher.calls if isinstance(teacher.calls,int) else 0,
                      cache_hits=teacher.cache_hits if isinstance(teacher.cache_hits,int) else 0)
@@ -544,12 +645,13 @@ def run_discovery(data,capture,config,dest,*,image_paths=None,max_calls=None):
     sem["portal_discoveries"]=all_records
     sem["portal_reviews"]=confirmed
     sem["portal_pending_reviews"]=pending
+    sem["portal_invalid_rows"]=row_errors
     write_json(dest/"discovery-verdicts.json",{"protocol":PROTOCOL,"batches":manifest,
-        "completed":["scene"],"portals":all_records,"confirmed":confirmed,"pending":pending})
+        "completed":["scene"],"portals":all_records,"confirmed":confirmed,"pending":pending,"invalid_rows":row_errors})
     for fid in map_ids:
         render_global_map(data,floors[fid],[],dest/f"located-portals-floor-{fid}.jpg",confirmed)
         render_global_map(data,floors[fid],[],dest/f"discovered-portals-floor-{fid}.jpg",all_records)
-    audit.update(status="completed_with_pending_evidence" if pending else "completed",
+    audit.update(status="completed_with_invalid_rows" if row_errors else ("completed_with_pending_evidence" if pending else "completed"),
         unreviewed=[],reviewed_view_count=len(picked),discovered_portals=len(all_records),
         decisions={"portal":len(confirmed)},updates=confirmed,
         api_attempts=teacher.calls if isinstance(teacher.calls,int) else 0,
@@ -569,15 +671,30 @@ def bind_discovered(data):
     portals={};unbound={};anchors=set()
     for ident,record in sem["portal_reviews"].items():
         point=record["position"];connections=record["connections"];fid=record["floor"]
-        scope="between_regions" if len(connections)==2 else "within_region"
+        scope="between_regions" if len(connections)>1 else "within_region"
         portal={**record,"scope":scope,"motion":"unknown","material":"unknown",
                 "geometry_edges":[],"directions":{},"sides":{},"normal_xz":[0.,0.],"anchors":[],
                 "binding_status":"semantic_only"}
         options={}
         if scope=="between_regions":
-            for g in candidates.values():
-                if g["floor"]==fid and set(g["candidates"])==set(connections):
-                    options.update({eid:p for eid,p in g["edges"].items() if dist(point,p)<=.40})
+            # A physical doorway may touch several local height subdivisions.
+            # Keep all GPT regions, but bind at most one observed crossing
+            # group. Never invent links between every possible region pair.
+            matches=[]
+            for gid,g in candidates.items():
+                if g["floor"]!=fid or not set(g["candidates"])<=set(connections):
+                    continue
+                close={eid:p for eid,p in g["edges"].items() if dist(point,p)<=.40}
+                if close:
+                    matches.append((min(dist(point,p) for p in close.values()),gid,g,close))
+            if matches:
+                matches.sort(key=lambda item:(item[0],item[1]))
+                _,_,g,close=matches[0]
+                # Multiple distinct competing crossings are not proof of a
+                # passage. Retain the landmark without an ambiguous binding.
+                if len(connections)==2 or len(matches)==1:
+                    options=close
+                    portal["bound_regions"]=g["candidates"]
         else:
             # A same-room entrance may be a nearby parallel path. Require GPT
             # to explicitly identify the crossing edge before attaching it.
@@ -603,7 +720,7 @@ def bind_discovered(data):
         nearest=[]
         for rid in connections:
             choices=[(dist(point,n["position"]),nid) for nid,n in nodes.items()
-                     if n["floor"]==fid and rid in n.get("regions",[]) and n.get("adjacent")
+                     if n["floor"]==sem["regions"][rid].get("floor",fid) and rid in n.get("regions",[]) and n.get("adjacent")
                      and n.get("navigation_attributes",{}).get("can_stop",True)
                      and n.get("navigation_attributes",{}).get("can_traverse",True)]
             if choices:
@@ -619,7 +736,7 @@ def bind_discovered(data):
         for rid in connections:
             sem["regions"][rid].setdefault("portals",[]).append(ident)
         if scope=="between_regions" and portal["geometry_edges"]:
-            ra,rb=connections
+            ra,rb=portal.get("bound_regions",connections)
             sem["relations"][f"structural:{ident}"]={"subject":ra,"object":rb,
                 "type":"connected_by_door","portal":ident,"status":"verified_geometry_and_visual",
                 "edges":portal["geometry_edges"],"evidence_refs":record["evidence_refs"]}
