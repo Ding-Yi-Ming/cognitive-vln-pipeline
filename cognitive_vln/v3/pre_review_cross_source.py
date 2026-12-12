@@ -111,7 +111,7 @@ def plan_cross_source(rows, proposals, evidence, blocked=()):
         for i,a in enumerate(ids):
             for b in ids[i+1:]:
                 if (any(frozenset((x,y)) in veto for x in raw_ids[a] for y in raw_ids[b])
-                        or same_frame_conflict(rows[a],rows[b]))
+                        or same_frame_conflict(rows[a],rows[b])):
                     rejected.update((a,b))
     return {eid:p for eid,p in candidates.items() if eid not in rejected}
 
