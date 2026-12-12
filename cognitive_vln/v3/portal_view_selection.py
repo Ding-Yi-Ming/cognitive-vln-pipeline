@@ -148,12 +148,16 @@ def greedy_multiview(rows,targets,quality,bearings,limit):
     first=np.full(m,-1,dtype=int)
     chosen=[];used=np.zeros(n,dtype=bool)
     positions=np.asarray([r[3]["position"] for r in rows])
-    for phase in (high,~high):
+    # First cover as many distinct entrance locations as possible, then
+    # seek independent second views; generic space coverage comes last.
+    for phase,desired in ((high,1),(high,2),(~high,1),(~high,2)):
         while len(chosen)<limit:
-            active=phase&(count<2)
+            active=phase&(count<desired)
             if not active.any():break
-            eligible=(quality>0)&active
-            second=np.flatnonzero(active&(count==1))
+            # A selected photograph contributes to ALL locations it covers,
+            # even locations outside the currently prioritized phase.
+            eligible=(quality>0)&(count<2)
+            second=np.flatnonzero(count==1)
             if second.size:
                 prior=first[second]
                 dot=np.einsum("ijk,jk->ij",bearings[:,second,:],bearings[prior,second,:])
@@ -161,7 +165,7 @@ def greedy_multiview(rows,targets,quality,bearings,limit):
                 # Independent support is preferred in selection, not a
                 # semantic acceptance gate for GPT's confirmed entrances.
                 eligible[:,second]&=(dot<=cos(radians(12)))&(displacement>=.20)
-            gain=np.sum(eligible*quality*weights,axis=1)
+            gain=np.sum(eligible*active*quality*weights,axis=1)
             gain[used]=-1
             best=int(np.argmax(gain))
             if gain[best]<=0:break
