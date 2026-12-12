@@ -278,6 +278,14 @@ from ..performance import timed
 @timed("portal_review")
 def run_portal_review(data,capture,config,dest,*,image_paths=None,max_calls=None):
     """Discover navigation entrances directly from archived map photos."""
+    if not data.get("floor_maps") or not data.get("geometry",{}).get("nodes"):
+        audit={"protocol":PROTOCOL,"requests":0,"api_attempts":0,"cache_hits":0,
+               "selected":[],"errors":[],"updates":{},"eligible":0,"candidate_count":0,
+               "candidate_scopes":{},"without_images":[],"unreviewed":[],
+               "regions_without_images":[],"status":"not_needed"}
+        dest=Path(dest);dest.mkdir(parents=True,exist_ok=True)
+        write_json(dest/"audit.json",audit)
+        return audit
     from .portal_discovery import run_discovery
     return run_discovery(data,capture,config,dest,image_paths=image_paths,max_calls=max_calls)
 
