@@ -31,6 +31,7 @@ from .task_query import region_matches, matches_target, target_approaches
 from .visual_evidence import save_current, decision_visual
 from .evidence_trust import usable_object, semantic_hint, object_trust
 from .entity_proximity import prefer_closer_verified_bindings
+from .portal_review import portal_event
 
 
 DEFAULT_START_SNAP_M = .94
@@ -82,6 +83,7 @@ def executed_portal_events(data, points, trace):
     total=length(points)
     events=[]
     previous=None
+    portals=data["semantic"].get("portals",{})
     for ident,arc in trace:
         regions=set(nodes[ident]["regions"])
         if not regions:
@@ -89,7 +91,7 @@ def executed_portal_events(data, points, trace):
         if previous:
             old,old_arc=previous
             left,entered=old-regions,regions-old
-            for pid,portal in data["semantic"].get("portals",{}).items():
+            for pid,portal in portals.items():
                 connections=portal.get("connections",[])
                 if len(connections)!=2 or not any(a in left and b in entered
                         for a,b in (connections,connections[::-1])):
@@ -98,9 +100,35 @@ def executed_portal_events(data, points, trace):
                                       min_s=max(0.,old_arc-.25),max_s=min(total,arc+.25))
                 if (where and where[0]<=.30 and abs(where[2][1]-portal["position"][1])<=.25
                         and .07<where[1]<total-.07):
-                    events.append({"type":"cross_portal","label":portal["kind"],"portal":pid,
-                                   "s_m":round(where[1],4),"confidence":"executed_region_transition"})
+                    events.append(portal_event(pid,portal,round(where[1],4),
+                                               confidence="executed_region_transition"))
         previous=(regions,arc)
+    for pid,portal in portals.items():
+        if portal.get("scope")!="within_region":
+            continue
+        point=np.asarray(portal["position"])
+        axis=np.asarray(portal["normal_xz"])
+        arc=0.
+        previous_side=None
+        for i,p in enumerate(points):
+            end=np.asarray(p)
+            if i:
+                arc+=dist(points[i-1],p)
+            v=float((end-point)[[0,2]] @ axis)
+            if abs(v)<1e-7:
+                continue
+            if previous_side is not None and (u:=previous_side[0])*v<0:
+                _,start,start_arc=previous_side
+                t=float(u/(u-v))
+                cross=start+(end-start)*t
+                along=start_arc+t*(arc-start_arc)
+                if horizontal(point,cross)<=.30 and abs(cross[1]-point[1])<=.25 and .07<along<total-.07:
+                    side="a" if u<v else "b"
+                    travel=next((r for r in portal["directions"].values() if r["from_side"]==side),None)
+                    if travel and not any(e["portal"]==pid and abs(e["s_m"]-along)<.20 for e in events):
+                        events.append(portal_event(pid,portal,round(along,4),travel,
+                                                   confidence="executed_portal_threshold"))
+            previous_side=(v,end,arc)
     return events
 
 

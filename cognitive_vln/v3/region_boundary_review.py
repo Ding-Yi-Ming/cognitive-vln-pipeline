@@ -101,6 +101,14 @@ def _view_info(data, group, floor, capture, image_paths, limit, object_refs):
         match=next((r for r in candidates if rid in r[4] and r not in picked),None)
         if match is not None and len(picked)<limit:
             picked.append(match)
+    if group.get("portal_edges") and len(group["candidates"])==1:
+        edge=next(iter(group["portal_edges"].values()))
+        axis=np.asarray(edge[-1])[[0,2]]-np.asarray(edge[0])[[0,2]]
+        for sign in (-1,1):
+            match=next((r for r in candidates if sign*float(
+                (np.asarray(r[3]["position"])[[0,2]]-center)@axis)>.02 and r not in picked),None)
+            if match is not None and len(picked)<limit:
+                picked.append(match)
     for r in sorted(candidates,key=lambda r:(r[1] not in object_refs,r[0],r[1])):
         if len(picked)>=limit:
             break
@@ -134,7 +142,10 @@ def _render(data, ident, group, floor, picked, path):
     image=Image.new("RGB",(w,h+340*((len(picked)+1)//2)), "#181818")
     draw=ImageDraw.Draw(image)
     draw.text((8,5), f"{ident} | floor {floor.id} | {floor.cell:.2f}m/cell | X right, Z down",fill="white")
-    draw.text((8,20),"yellow=contested; light=nav; dark tint=owned; grey=occupied; red numbers=cameras",fill="white")
+    portal_edges=group.get("portal_edges",{})
+    legend=("yellow=crossing candidates; cyan=measured paths; red numbers=cameras"
+            if portal_edges else "yellow=contested; light=nav; dark tint=owned; grey=occupied; red numbers=cameras")
+    draw.text((8,20),legend,fill="white")
     def rect(x,z):
         a=40+(x-x0)*scale;b=65+(z-z0)*scale
         return (a,b,a+scale-1,b+scale-1)
@@ -150,6 +161,9 @@ def _render(data, ident, group, floor, picked, path):
                 if x0<=x<=x1 and z0<=z<=z1:
                     draw.rectangle(rect(x,z),fill=fill)
         draw.text((8+(i%3)*280,36+(i//3)*12),f"{rid}: {region.get('category','room')}",fill=color)
+    for edge in portal_edges.values():
+        draw.line([((a+c)//2,(b+d)//2) for a,b,c,d in
+                   (rect(*floor.index(p)) for p in edge)],fill="#4bd7e8",width=2)
     for x,z in cells:
         draw.rectangle(rect(x,z),fill="#ffdc46",outline="#816c11")
     stride=max(1,round(35/scale))

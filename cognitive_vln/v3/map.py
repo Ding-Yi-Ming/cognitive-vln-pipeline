@@ -25,7 +25,7 @@ from ..v2.coverage import assert_connected_graph, pose_floor
 from ..v2.navigation import line_checked
 from .review import run_review, representative_refs, validate_detector_owned_objects
 from ..v2.landmark_tiers import core_risk_needs_visual_review
-from .portal_review import bind_structural_portals
+from .portal_review import bind_structural_portals, route_portal_events
 from .object_regions import bind_object_regions
 from .approach_refine import refine_object_approaches, point_approach, APPROACH_DIRECTION_DEG
 from .entity_proximity import prefer_closer_verified_bindings, restore_entity_approaches
@@ -509,13 +509,7 @@ def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None,prep
                            "region":row["regions"][0],"s_m":where[1],"confidence":"map_inferred"})
         if row["regions"]:
             member_regions=row["regions"]
-    for pid,portal in data["semantic"].get("portals",{}).items():
-        if not set(geometry_edges)&set(portal["geometry_edges"]):
-            continue
-        where=project(portal["position"],height_aware=True)
-        if where and where[0]<=.30 and abs(where[2][1]-portal["position"][1])<=.25:
-            result.append({"type":"cross_portal","label":portal["kind"],"portal":pid,
-                           "s_m":where[1],"confidence":"verified_geometry_and_visual"})
+    result.extend(route_portal_events(data,geometry_edges,project))
     for eid in route_entity_ids(data,path,node_ids,geometry_edges):
         obj=entities[eid]
         if (obj.get("requires_instance_review") or obj.get("status") in {"rejected","uncertain"}

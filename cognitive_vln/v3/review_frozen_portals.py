@@ -1,0 +1,80 @@
+"""Supplement structural doors on a frozen map using its archived evidence."""
+import argparse
+from collections import Counter
+from pathlib import Path
+
+from ..io import read_json, write_json
+from ..v2.semantic import route_points
+from .annotation import audit_region_connectivity
+from .map import project_on_path
+from .portal_review import bind_structural_portals, route_portal_events, run_portal_review
+
+
+def apply_portal_overlay(data):
+    """Leave all instance bindings and graph topology in place."""
+    bind_structural_portals(data)
+    geometry = data["geometry"]
+    portals = data["semantic"]["portals"]
+    witnesses = {eid for p in portals.values() for eid in p["geometry_edges"]}
+    def update(edge, route, path):
+        previous = edge.get("events", [])
+        events = [event for event in previous if not (
+            event["type"] == "cross_portal" and "portal" in event)]
+        if witnesses.intersection(route):
+            def project(point, **kwargs):
+                return project_on_path(path, point, **kwargs)
+            events.extend(route_portal_events(data, route, project))
+        if events != previous:
+            edge["events"] = sorted(events, key=lambda event:event["s_m"])
+    for eid, edge in geometry["edges"].items():
+        update(edge, [eid], edge["path"])
+    for edge in data["decision_graph"]["edges"].values():
+        route = edge["geometry_edges"]
+        path = route_points(geometry["edges"], route) if witnesses.intersection(route) else []
+        update(edge, route, path)
+    return {"bound_portals":len(portals),
+            "within_region":sum(p.get("scope")=="within_region" for p in portals.values()),
+            "visual_only":len(data["semantic"].get("unbound_portals",{})),
+            "kinds":dict(Counter(p["kind"] for p in portals.values())),
+            "motions":dict(Counter(p["motion"] for p in portals.values() if p["kind"]=="door")),
+            "materials":dict(Counter(p["material"] for p in portals.values() if p["kind"]=="door"))}
+
+
+def main(argv=None):
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--map",required=True,type=Path)
+    parser.add_argument("--config",required=True,type=Path)
+    parser.add_argument("--output",required=True,type=Path)
+    parser.add_argument("--detector-rgb",type=Path,help="Optional archived full-resolution image directory")
+    args=parser.parse_args(argv)
+    dest=args.output.resolve()
+    if (dest/"map.json").exists() or args.map.resolve()==dest/"map.json":
+        parser.error("Use a new output map path")
+    data=read_json(args.map)
+    cfg=read_json(args.config)
+    capture=Path(data["capture_root"])
+    image_paths=None
+    if args.detector_rgb:
+        refs=data.get("semantic_observation_audit",{}).get("detector_refs",[])
+        image_paths={ref:args.detector_rgb/fid/(view+".jpg")
+                     for ref in refs for fid,view in [ref.split(":",1)]}
+    audit=run_portal_review(data,capture,cfg,dest/"portal-review",image_paths=image_paths)
+    if set(audit["unreviewed"])-set(audit["without_images"]):
+        raise RuntimeError(f"Portal review has unresolved requests; see {dest/'portal-review'/'audit.json'}")
+    bindings=apply_portal_overlay(data)
+    audit_region_connectivity(data)
+    summary={"input_map":str(args.map.resolve()), "candidate_scopes":audit.get("candidate_scopes",{}),
+             "candidate_count":audit["candidate_count"],"unreviewed_count":len(audit["unreviewed"]),
+             "reviewed_candidates":len(data["semantic"].get("portal_reviews",{})),
+             "uncertain":sum(r["kind"]=="uncertain" for r in data["semantic"].get("portal_reviews",{}).values()),
+             "entities":len(data["semantic"]["entities"]),"nodes":len(data["geometry"]["nodes"]),
+             "edges":len(data["geometry"]["edges"]),"regions":len(data["semantic"]["regions"]),
+             "calls":audit["api_attempts"],"requests":audit["requests"],"review_status":audit["status"],**bindings}
+    data["source"]["frozen_structural_portal_review"]=summary
+    write_json(dest/"map.json",data)
+    write_json(dest/"summary.json",summary)
+    print(summary,flush=True)
+
+
+if __name__ == "__main__":
+    main()

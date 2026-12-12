@@ -144,3 +144,74 @@ class QualityTests(TestCase):
         data["semantic"]["portal_reviews"][ident]["edge"]="invented"
         self.assertEqual(portals.bind_structural_portals(data),[])
         self.assertFalse(data["semantic"]["portals"])
+
+    def test_same_room_shower_door_has_real_sides_without_a_region_self_loop(self):
+        from cognitive_vln.v3.navigation import executed_portal_events
+        from cognitive_vln.v3.review_frozen_portals import apply_portal_overlay
+
+        nav = np.ones((12,6),bool)
+        floor = Floor(0,0,.1,(0,0),nav.copy(),~nav,np.ones_like(nav,float),nav)
+        a,b = [.25,0,.25],[.95,0,.25]
+        edges = {"a>b":{"from":"a","to":"b","path":[a,b]},
+                 "b>a":{"from":"b","to":"a","path":[b,a]}}
+        data = {"floor_maps":[floor.dictionary()],
+                "geometry":{"nodes":{"a":{"floor":0,"regions":["bath"],"position":a},
+                                     "b":{"floor":0,"regions":["bath"],"position":b}},"edges":edges},
+                "semantic":{"regions":{"bath":leaf(nav,"bathroom")},
+                            "entities":{"fixture":{"status":"confirmed","category":"shower",
+                                                   "region":"bath","position":b}},"relations":{}},
+                "decision_graph":{"nodes":["a"],"edges":{}},
+                "frames":{"f":{"views":{"front":{}}}}}
+        candidates = portals.crossing_candidates(data)
+        self.assertEqual(len(candidates),1)
+        ident,g = next(iter(candidates.items()))
+        self.assertEqual(g["scope"],"within_region")
+        decision = {"kind":"door","motion":"sliding","material":"glass","edge":"a>b",
+                    "evidence_refs":["f:front"]}
+        shown = {**g,"views":[{"ref":"f:front"}]}
+        data["semantic"]["portal_reviews"] = {ident:portals._validate(decision,shown)}
+        summary = apply_portal_overlay(data)
+        self.assertEqual(summary["within_region"],1)
+        record = data["semantic"]["portals"][ident]
+        self.assertEqual(record["connections"],["bath"])
+        self.assertEqual(data["semantic"]["relations"],{})
+        self.assertEqual(record["sides"]["a"]["node"],"a")
+        self.assertEqual(record["sides"]["b"]["node"],"b")
+        self.assertEqual(record["directions"]["b>a"]["heading_xz"],[-1.,0.])
+        self.assertEqual(edges["a>b"]["events"][0]["label"],"sliding glass door")
+        self.assertEqual(edges["b>a"]["events"][0]["from_side"],"b")
+        center=record["position"]
+        history=executed_portal_events(data,[a,center,b],[("a",0),("b",.7)])
+        self.assertEqual([event["to_side"] for event in history],["b"])
+        self.assertEqual(executed_portal_events(data,[a,center,a],[("a",0)]),[])
+        data["semantic"]["portal_reviews"][ident] = portals._validate({**decision,"edge":None},shown)
+        summary = apply_portal_overlay(data)
+        self.assertEqual(summary["visual_only"],1)
+        self.assertEqual(edges["b>a"]["events"],[])
+        self.assertNotIn(ident,data["semantic"]["regions"]["bath"]["portals"])
+
+    def test_unrestricted_replay_batches_every_candidate_and_retries_missing_reply(self):
+        nav = np.ones((8,6),bool)
+        floor = Floor(0,0,.1,(0,0),nav.copy(),~nav,np.ones_like(nav,float),nav)
+        point = [.25,0,.25]
+        data = {"source":{"scene":"test"},"semantic":{},
+                "geometry":{"edges":{"a>b":{"path":[point,[.65,0,.25]]}}},
+                "floor_maps":[floor.dictionary()]}
+        cases = {f"p{i:02d}":{"floor":0,"candidates":["bath"],"scope":"within_region",
+                             "edges":{"a>b":point}} for i in range(13)}
+        def response(prompt,context,images):
+            shown = context["crossings"]
+            omitted = "p00" if "validation_feedback" not in context else None
+            return {"portals":{ident:{"kind":"open_passage","edge":"a>b","evidence_refs":["f:front"]}
+                               for ident in shown if ident!=omitted}}
+        with TemporaryDirectory() as tmp, \
+             patch.object(portals,"crossing_candidates",return_value=cases), \
+             patch("cognitive_vln.v3.region_boundary_review._view_info",return_value=[True]), \
+             patch("cognitive_vln.v3.region_boundary_review._render",return_value={"views":[{"ref":"f:front"}]}), \
+             patch.object(portals,"MappingTeacher") as teacher:
+            teacher.return_value.json_request.side_effect=response
+            audit = portals.run_portal_review(data,tmp,{"review":{}, "portal_review":{"batch_size":6}},tmp)
+        self.assertEqual(audit["status"],"completed")
+        self.assertEqual(set(audit["updates"]),set(cases))
+        self.assertEqual(audit["requests"],3)
+        self.assertEqual(audit["unreviewed"],[])

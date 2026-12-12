@@ -14,7 +14,7 @@ from .sam31_detector import (
 )
 from .v2.range_observations import EVIDENCE_PROTOCOL
 from .v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL
-from .v3 import evaluate, map as review, region_refine, replay_objects, instance_labeler
+from .v3 import evaluate, map as review, region_refine, replay_objects, instance_labeler, review_frozen_portals
 from .v3.semantic_keyframes import SemanticKeyframes
 
 CONFIG = "configs/main.json"
@@ -193,13 +193,13 @@ def rebuild_map(argv):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(prog="cognitive-vln", description=__doc__)
-    parser.add_argument("command", choices=["map", "rebuild-map", "evaluate", "reference-audit", "refine-regions", "replay-objects", "label-instances"],
+    parser.add_argument("command", choices=["map", "rebuild-map", "evaluate", "reference-audit", "refine-regions", "replay-objects", "label-instances", "review-portals"],
                         help="map: complete GPT mapping; rebuild-map: offline capture replay; evaluate: frozen-map navigation; reference-audit: independent post-freeze GT audit; refine-regions: region-only map ablation; replay-objects: object replay (legacy resolution or current vocabulary/fusion)")
     if not argv or argv[0] in ("-h","--help"):
         parser.print_help()
         return
     command = parser.parse_args(argv[:1]).command
-    return {"map":map_scene,"rebuild-map":rebuild_map,"evaluate":evaluate.main,"reference-audit":reference_audit.main,"refine-regions":region_refine.main,"replay-objects":replay_objects.main,"label-instances":instance_labeler.main}[command](argv[1:])
+    return {"map":map_scene,"rebuild-map":rebuild_map,"evaluate":evaluate.main,"reference-audit":reference_audit.main,"refine-regions":region_refine.main,"replay-objects":replay_objects.main,"label-instances":instance_labeler.main,"review-portals":review_frozen_portals.main}[command](argv[1:])
 
 
 if __name__ == "__main__":
