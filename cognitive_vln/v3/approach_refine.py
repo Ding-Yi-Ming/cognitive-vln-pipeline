@@ -10,6 +10,7 @@ from ..pipeline.point_landmarks import (point_only, captured_poses, glass_distan
                                         GLASS_SPACE_PROTOCOL, GLASS_SPACE_M)
 from ..v2.coverage import pose_floor
 from .annotation import approach_fact
+from .large_physical_approaches import physical_landings, PHYSICAL_STATUS
 from .evidence_trust import object_trust
 from .navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
 from ..v2.object_vocabulary import known_object_category
@@ -18,7 +19,7 @@ from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface
 NEAR_M = 1.10
 POINT_PREFERRED_M = 3.0
 APPROACH_DIRECTION_DEG = 35.0
-PROTOCOL = "geometry_first_multiview_landing_v6_shared_detail"
+PROTOCOL = "geometry_first_multiview_landing_v7_large_physical_alternatives"
 ATTACHMENT_PROTOCOL = "measured_semantic_carrier_shared_landing_v2"
 ATTACHMENT_CONTAINMENT = .80
 ATTACHMENT_SUPPORT = .25
@@ -296,8 +297,10 @@ def deduplicate_glass_regions(data):
 def refine_object_approaches(data, floors, observer):
     """Prefer visible, <=1.1m landings; add at most one missing landing per
     trusted entity. Only existing verified floor cells and links may be used.
-    Geometry-only candidates remain explicitly unverified until visibility
-    is established; remote sightings are never semantic arrival goals.
+    Geometry-only recovery candidates remain explicitly unverified until visibility
+    is established; remote sightings are never semantic arrival goals. A separate
+    final pass completes large-object physical alternatives from measured surfaces
+    without changing legacy primary/coarse choices or inventing graph nodes.
     """
     nodes, edges = data["geometry"]["nodes"], data["geometry"]["edges"]
     regions = data["semantic"]["regions"]
@@ -568,6 +571,9 @@ def refine_object_approaches(data, floors, observer):
     unbound_points=[]
     for obj in entities.values():
         obj.pop("navigation_attachment", None)
+        # Recompute the physical overlay from the frozen geometry, not from its
+        # previous output. Never feed these alternatives into visual refinement.
+        obj["targets"] = [t for t in obj.get("targets", []) if t.get("status") != PHYSICAL_STATUS]
     attachments = navigation_attachment_candidates(entities, regions)
     shared_links = {}
     # Refine carriers before their details, including a tray/vase which itself
@@ -687,6 +693,29 @@ def refine_object_approaches(data, floors, observer):
             obj["approach_state"] = "observation_only" if far else "no_visible_landing"
             obj["approach_refinement_reason"] = "no_supported_near_landing" if trusted else "unconfirmed_entity_no_new_node"
             audit[obj["approach_state"]] += 1
+    # Complete large landmarks AFTER the legacy primary/attachment and angular
+    # filtering pass. These are physical near relations, not observed viewpoints.
+    # Keep the existing main/high-level representatives and add no graph nodes.
+    for obj in entities.values():
+        rid = obj.get("region")
+        if (object_trust(obj) not in {"verified", "reliable"} or point_only(obj)
+                or obj.get("position") is None or rid not in regions):
+            continue
+        f = floors[regions[rid]["floor"]]
+        extra = physical_landings(obj, nodes, f, rid, reachable[f.id], near_m=NEAR_M)
+        if not extra:
+            continue
+        if not obj.get("targets") and not obj.get("anchor"):
+            primary = min(extra, key=lambda t: (t["approach_range_m"], t["node"]))
+            primary["approach_role"] = "primary"
+            extra = [primary] + [t for t in extra if t is not primary]
+            obj["anchor"] = primary["node"]
+            obj["approach_state"] = "near"
+            obj.pop("approach_refinement_reason", None)
+            audit["large_physical_new_primary"] += 1
+        obj.setdefault("targets", []).extend(extra)
+        audit["large_physical_entities"] += 1
+        audit["large_physical_added"] += len(extra)
     data["approach_revisit_requests"]=[{"node":n,"position":nodes[n]["position"],
         "region":nodes[n]["regions"][0],"entities":rows,"reason":"verify_object_visibility"}
         for n,rows in sorted(revisits.items())]
@@ -715,5 +744,8 @@ def refine_object_approaches(data, floors, observer):
         "point_preferred_center_radius_m":POINT_PREFERRED_M,
         "directional_dedup_degrees":APPROACH_DIRECTION_DEG,
         "directional_targets_removed":audit["directional_targets_removed"],
+        "large_physical_entities": audit["large_physical_entities"],
+        "large_physical_added": audit["large_physical_added"],
+        "large_physical_new_primary": audit["large_physical_new_primary"],
         "revisit_stations":len(revisits)}
     return data

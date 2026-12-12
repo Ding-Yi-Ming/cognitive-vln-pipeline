@@ -14,6 +14,7 @@ from cognitive_vln.v2.semantic import decision_graph, refresh_dimensions
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
 from cognitive_vln.v3.approach_refine import refine_object_approaches, navigation_attachment_candidates
 from cognitive_vln.v3.entity_proximity import prefer_closer_verified_bindings
+from cognitive_vln.v3.large_physical_approaches import physical_landings, PHYSICAL_STATUS
 from cognitive_vln.v3.ordered_retrieval import instruction_mentions
 from cognitive_vln.v3.map_only_policy import query_anchors
 from cognitive_vln.v3.navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
@@ -264,6 +265,59 @@ class SharedLandmarkApproaches(unittest.TestCase):
         prefer_closer_verified_bindings(nodes, edges, data["semantic"]["entities"], set())
         self.assertNotIn("navigation_attachment", child)
         self.assertEqual(child["anchor"], previous)
+
+
+class LargePhysicalApproaches(unittest.TestCase):
+    def large_fixture(self):
+        data, f, obj = fixture()
+        obj.update(category="sofa", region="r", position=[1.2, .8, .15],
+                   views=[], evidence_refs=[])
+        points = [[float(x), .8, .15] for x in np.arange(.2, 2.01, .025)]
+        obj["detections"] = [{"frame": "f:front", "values": {
+            "bounds_xyz": [[.2, .8, .15], [2., .8, .15]],
+            GRAPH_FIELD: encode_surface(points, GRAPH_VOXEL_M)}}]
+        obj["targets"] = [{"node": "g00001", "kind": "near_landmark",
+                           "approach_role": "primary", "status": "observation_supported_landing"}]
+        obj["anchor"] = "g00001"
+        return data, f, obj
+
+    def test_final_pass_adds_same_direction_node_without_view_or_primary_change(self):
+        data, f, obj = self.large_fixture()
+        before_nodes = set(data["geometry"]["nodes"])
+        refine_object_approaches(data, [f], Observer(f.xyz((25, 1)), False))
+        self.assertEqual(obj["anchor"], "g00001")
+        self.assertEqual(set(data["geometry"]["nodes"]), before_nodes)
+        new = [t for t in obj["targets"] if t.get("status") == PHYSICAL_STATUS]
+        self.assertEqual([t["node"] for t in new], ["g00000"])
+        self.assertEqual(new[0]["approach_role"], "alternative")
+        self.assertEqual(new[0]["kind"], "near_landmark")
+        self.assertNotIn("visibility_method", new[0])
+        self.assertEqual(data["semantic_observation_audit"]["approach_refinement"]["large_physical_added"], 1)
+        refine_object_approaches(data, [f], Observer(f.xyz((25, 1)), False))
+        self.assertEqual(obj["anchor"], "g00001")
+        self.assertEqual([t["node"] for t in obj["targets"]], ["g00001", "g00000"])
+
+    def test_rejects_occupied_ray_wrong_region_and_unreachable_node(self):
+        data, f, obj = self.large_fixture()
+        nodes = data["geometry"]["nodes"]
+        reachable = {tuple(c) for c in np.argwhere(f.nav)}
+        nodes["g00000"]["regions"] = ["other"]
+        self.assertFalse(physical_landings(obj, nodes, f, "r", reachable, near_m=1.1))
+        nodes["g00000"]["regions"] = ["r"]
+        self.assertFalse(physical_landings(obj, nodes, f, "r", set(), near_m=1.1))
+        f.occupied[1, :] = True
+        f.free[1, :] = False
+        self.assertFalse(physical_landings(obj, nodes, f, "r", reachable, near_m=1.1))
+
+    def test_no_bbox_only_or_small_surface_completion(self):
+        data, f, obj = self.large_fixture()
+        nodes = data["geometry"]["nodes"]
+        reachable = {tuple(c) for c in np.argwhere(f.nav)}
+        values = obj["detections"][0]["values"]
+        values.pop(GRAPH_FIELD)
+        self.assertFalse(physical_landings(obj, nodes, f, "r", reachable, near_m=1.1))
+        values[GRAPH_FIELD] = encode_surface([[.2, .8, .15], [.3, .8, .15]], GRAPH_VOXEL_M)
+        self.assertFalse(physical_landings(obj, nodes, f, "r", reachable, near_m=1.1))
 
 
 class NearApproaches(unittest.TestCase):

@@ -270,8 +270,9 @@ class Observations:
     def visible_approaches(self, position, views, detections=()):
         """Keep the old closest visible primary, plus diverse local landings.
 
-        Extent and spacing only control redundancy/representation, not whether
-        a point can see an object. Never add a geometry-only, unobserved goal.
+        This is the legacy visual seed pass, not the final physical coverage.
+        Extent and spacing only control its visual representatives. Large-object
+        physical alternatives are completed independently in approach_refine.
         """
         if position is None or not views:
             return []
