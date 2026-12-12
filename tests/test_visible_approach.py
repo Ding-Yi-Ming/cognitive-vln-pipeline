@@ -90,13 +90,14 @@ class VisibleApproachTests(unittest.TestCase):
         assert not entity(obs,target)["targets"]
 
 
-    def multi_view_fixture(self):
+    def multi_view_fixture(self, lateral=1.5):
         obs,_,_=fixture(self.tmp_path)
         obs.nodes.clear(); obs.frames.clear()
         # Three distinct positions on the same long side, one redundant
         # viewpoint and a farther point on the same ray from the object.
-        for node,x,z in [("middle",2.,-1.),("left",1.,-1.),
-                         ("right",3.,-1.),("duplicate",2.1,-1.),
+        # At 2 m range, 1.5 m lateral separation clears the 35 degree gate.
+        for node,x,z in [("middle",2.,-1.),("left",2.-lateral,-1.),
+                         ("right",2.+lateral,-1.),("duplicate",2.1,-1.),
                          ("farther",2.,-.2)]:
             pos=[x,0.,z]
             obs.nodes[node]={"position":pos,"floor":0,"adjacent":["linked"],"regions":["room"]}
@@ -118,6 +119,14 @@ class VisibleApproachTests(unittest.TestCase):
                          ["primary","alternative","alternative"])
         self.assertEqual(len(result["views"]),5)
         self.assertEqual(len(result["evidence_refs"]),5)
+
+    def test_close_angles_on_one_side_stay_suppressed(self):
+        obs,refs,pos=self.multi_view_fixture(lateral=1.)
+        detections=[{"frame":r,"values":{"center_xyz":pos,
+                      "bounds_xyz":[[.6,.3,-3.2],[3.4,1.,-2.8]]}} for r in refs]
+        result=make_entity("sofa","sofa","sofa",[],pos,refs,obs,"multi_view_detection",
+                           "sam31_depth",detections=detections)
+        self.assertEqual([t["node"] for t in result["targets"]],["middle"])
 
     def test_same_views_of_small_object_still_have_one_target(self):
         obs,refs,pos=self.multi_view_fixture()
@@ -156,10 +165,11 @@ class VisibleApproachTests(unittest.TestCase):
         obs,pos,_=fixture(self.tmp_path)
         # Distinct projected section of the object, within pose-registration
         # range. It would be a representative if its ray were supported.
+        pos = [2.05, .75, -2.]  # About 47 degrees between the two candidate directions.
         obs.nodes["closer"]["position"]=[2.75,0.,-1.35]
         obs.depths["f:front"]=np.full((64,64),.3,dtype=np.float32)
         detection={"frame":"f:front","values":{"center_xyz":pos,
-                    "bounds_xyz":[[.6,.4,-4.1],[3.4,1.,-3.8]]}}
+                    "bounds_xyz":[[.6,.4,-2.1],[3.4,1.,-1.8]]}}
         from unittest.mock import patch
         with patch.object(obs,"depth_visible",wraps=obs.depth_visible) as visibility:
             result=make_entity("bed","bed","bed",[],pos,["f:front"],obs,

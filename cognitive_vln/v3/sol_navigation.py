@@ -15,8 +15,9 @@ from cognitive_vln.v2.teacher_mapping import MappingTeacher
 from cognitive_vln.v3.evaluate import all_scene_episodes, per_episode, summarize, validate_frozen_map
 from cognitive_vln.v3.navigation import Live, Motor, Planner, record_history, smooth_path
 
-from .sol_context import (NO_ROUTE_SYSTEM, POLICY, SYSTEM, history_entry, map_facts, relative,
-                          route_preview, travel_sketch, xyz)
+from .sol_context import (DIRECTIONAL_NO_ROUTE, DIRECTIONAL_POLICY, DIRECTIONAL_SYSTEM,
+                          NO_ROUTE_SYSTEM, POLICY, SYSTEM, history_entry, map_facts, policy_for,
+                          relative, route_preview, route_regions, travel_sketch, xyz)
 
 MODEL = "gpt-6.2-sol"
 EFFORT = "medium"
@@ -61,6 +62,7 @@ def usage(root):
 
 def decision_input(data, facts, instruction, planner, live, point, forward, radius, logs):
     static, bindings = facts
+    policy = policy_for(data)
     nearby = [nid for nid, node in sorted(planner.nodes.items()) if dist(point, node["position"]) <= radius]
     offered = set(static["high_level_nodes"]) | set(nearby)
     routes = route_choices(planner, live, point, offered)
@@ -80,13 +82,18 @@ def decision_input(data, facts, instruction, planner, live, point, forward, radi
             row["landmark_bindings"] = dict(bindings[nid])
         if route:
             via = [route[1], *(planner.edges[e]["to"] for e in edges)]
-            row.update(route_preview(data, path, forward, via, edges))
+            if policy == DIRECTIONAL_POLICY:
+                regions = route_regions(data, via)
+                if len(regions) > 1:
+                    row["route_regions"] = regions
+            else:
+                row.update(route_preview(data, path, forward, via, edges))
         rows[nid] = row
         options[nid] = {"id": nid, "kind": "known", "path": path, "edges": edges}
     portals = {pid: {**portal, **relative(portal["position"], point, forward)}
                for pid, portal in static["portals"].items()}
     history = [history_entry(d) for d in logs]
-    return {"phase": POLICY, "instruction": instruction, **static, "portals": portals, "nearby_radius_m": radius,
+    return {"phase": policy, "instruction": instruction, **static, "portals": portals, "nearby_radius_m": radius,
             "nearby_nodes": nearby, "nodes": rows,
             "pose": {"position": xyz(point), "forward_vector": xyz(forward)},
             "executed_history": history}, options
@@ -118,7 +125,10 @@ def navigate(sim, task, data, floors, cfg, teacher, facts):
             break
         # Motor availability and instruction completion are separate decisions.
         no_route = not any(row["route_m"] is not None for row in context["nodes"].values())
-        system = NO_ROUTE_SYSTEM if no_route else SYSTEM
+        if context["phase"] == DIRECTIONAL_POLICY:
+            system = DIRECTIONAL_NO_ROUTE if no_route else DIRECTIONAL_SYSTEM
+        else:
+            system = NO_ROUTE_SYSTEM if no_route else SYSTEM
         prompt_started = perf_counter()
         reply = teacher.json_request(system, context, [])
         selected = reply.get("node")
@@ -165,7 +175,7 @@ def navigate(sim, task, data, floors, cfg, teacher, facts):
         if result in {"budget", "invalid_observation"}:
             terminal = result
             break
-    return {"navigation_policy": POLICY, "terminal": terminal, "stopped": stopped,
+    return {"navigation_policy": policy_for(data), "terminal": terminal, "stopped": stopped,
             "steps": motor.steps, "decisions": logs, "history": history,
             "start_attachment": planner.start_attachment, "gpt_calls": len(logs),
             "llm": {**usage(teacher.root), "calls": len(logs)},
@@ -200,7 +210,7 @@ def main(argv=None):
         parser.error("--shard must be a zero-based index below a positive --shards")
     cfg, data, assets, episodes = setup(args)
     out = args.output
-    run = {"model": MODEL, "reasoning_effort": EFFORT, "policy": POLICY,
+    run = {"model": MODEL, "reasoning_effort": EFFORT, "policy": policy_for(data),
            "map": str(args.map.resolve()), "map_metadata": file_metadata(args.map),
            "config": str(args.config.resolve()), "config_metadata": file_metadata(args.config),
            "annotation_metadata": file_metadata(cfg["annotation"]), "reference_metadata": file_metadata(cfg["reference"]),
@@ -217,7 +227,7 @@ def main(argv=None):
         rows = [read_json(out / "episodes" / (episode["id"] + ".json")) for episode in episodes]
         for ep, row in zip(episodes, rows):
             if (row["episode_id"] != ep["id"] or row["instruction"] != ep["instruction"]
-                    or row["navigation_policy"] != POLICY):
+                    or row["navigation_policy"] != run["policy"]):
                 raise ValueError("Mismatched episode in Sol summary")
         summarize(out, rows)
         write_jsonl(out / "student_trajectories.jsonl", rows)

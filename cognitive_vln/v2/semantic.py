@@ -405,7 +405,8 @@ def previous_base_anchors(nodes, high, entities, *, layered=False):
 
 
 def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchors=None, mandatory_region_anchors=(),
-                   core_landmarks=False, retained_base_anchors=(), sam31_landmarks=False):
+                   core_landmarks=False, retained_base_anchors=(), sam31_landmarks=False,
+                   additional_object_anchors=()):
     # Mandatory anchors cannot be suppressed by a score or Euclidean spacing.
     # Regional gateway anchors are selected from verified graph crossings.
     # Generated semantic spurs are not independently discovered structural
@@ -496,6 +497,10 @@ def decision_graph(nodes, edges, entities, events_builder=None, *, region_anchor
                     dist(obj["position"],nodes[n]["position"]) if obj["position"] is not None else 0.,-nodes[n].get("clearance_m",0),n))
                 obj["decision_anchor"]=anchor
                 important.add(anchor); object_nodes.add(anchor)
+    # Directional alternatives participate in routing only after the primary
+    # decision anchors are chosen. They must not become structural anchors.
+    object_nodes.update(n for n in additional_object_anchors if n in nodes)
+    important.update(object_nodes)
     for n,row in nodes.items():
         row.setdefault("navigation_attributes",{})["decision_anchor"]=n in important
         row.setdefault("topology_attributes",{})

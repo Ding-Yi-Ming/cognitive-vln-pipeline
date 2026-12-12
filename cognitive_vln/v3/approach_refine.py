@@ -654,12 +654,12 @@ def refine_object_approaches(data, floors, observer):
                 near.append(recovered)
         before_direction=len(near)+len(far)
         near=directional_approaches(nodes,obj["position"],near)
+        # The shared landing is independently verified for both objects. Keep
+        # the child's nearer fallback too, in case the carrier is invalidated.
+        if shared is not None and not any(t["node"] == shared["node"] for t in near):
+            near.append(shared)
         far=directional_approaches(nodes,obj["position"],far)
         audit["directional_targets_removed"]+=before_direction-len(near)-len(far)
-        if shared is not None and not any(t is shared for t in near):
-            obj.pop("navigation_attachment",None)
-            shared_links.pop(eid,None)
-            shared=None
         if near:
             obj.pop("approach_refinement_reason", None)
             near.sort(key=lambda t: (t is not shared if shared is not None else False,

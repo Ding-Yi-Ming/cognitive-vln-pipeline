@@ -1,4 +1,4 @@
-"""80% measured containment is restricted to attachments and compatible bodies."""
+"""Containment candidates only suppress attachments and compatible bodies."""
 import unittest
 
 import numpy as np
@@ -45,9 +45,14 @@ class NestedAttachmentContainmentTests(unittest.TestCase):
         for small,large in (("sink","counter"),("wall lamp","sofa")):
             with self.subTest(small=small):
                 rows,result,pairs=self.candidates(18,small,large)
-                self.assertFalse(pairs)
-                _,merges=nested_core_merges(rows,result,pairs,{"b"},set())
+                # The unified 80% pass records a geometric pair. Only the
+                # identity decision can suppress an independent landmark.
+                pair, = pairs.values()
+                self.assertFalse(pair["attachment"])
+                self.assertEqual(pair["target_surface_fraction"], .9)
+                updated,merges=nested_core_merges(rows,result,pairs,{"b"},set())
                 self.assertFalse(merges)
+                self.assertEqual(updated, result)
 
     def test_compatible_furniture_is_identity_not_attachment(self):
         rows,result,pairs=self.candidates(16,"chair","sofa")

@@ -134,3 +134,28 @@ def test_history_uses_actual_path_and_sends_no_images(tmp_path, attached, reply,
 def test_invalid_shard_is_rejected_before_loading_any_scene():
     with pytest.raises(SystemExit):
         nav.main(["--config", "unused", "--map", "unused", "--output", "unused", "--shard", "2", "--shards", "2"])
+
+
+def test_directional_facts_are_compact_and_independent_of_pose():
+    data = layout()
+    from cognitive_vln.v3.directional_bindings import PROTOCOL
+    data["source"] = {"directional_bindings": PROTOCOL}
+    obj = data["semantic"]["entities"]["o"]
+    obj["targets"][0].update(approach_side="N", approach_range_m=.403)
+    obj["targets"].append({"node": "c", "kind": "near_landmark", "approach_side": "E",
+                           "approach_range_m": .81, "visibility_evidence_refs": ["private"]})
+    planner = SimpleNamespace(nodes=data["geometry"]["nodes"], edges=data["geometry"]["edges"],
+                              floor=lambda point: None)
+    with patch.object(nav, "route_choices", return_value={"b": (1., "b", []), "c": (2., "b", ["bc"])}), \
+            patch.object(nav, "route_preview", side_effect=AssertionError):
+        for forward in ([0, 0, -1], [0, 0, 1]):
+            ctx, choices = nav.decision_input(data, map_facts(data), "Reach the bench", planner, None,
+                                              [0, 0, 0], forward, 1., [])
+            assert ctx["phase"] == nav.DIRECTIONAL_POLICY and "private" not in str(ctx)
+            assert set(choices) == set(ctx["nodes"]) == {"a", "b", "c"}
+            assert ctx["nodes"]["b"]["landmark_bindings"] == {"near_side_m": {"o": ["N", .4]}}
+            assert ctx["nodes"]["c"]["landmark_bindings"] == {"near_side_m": {"o": ["E", .81]}}
+            assert ctx["nodes"]["c"]["route_regions"] == [["one"], ["two"]]
+            assert "route_regions" not in ctx["nodes"]["b"]
+    assert "near_side_m" in nav.DIRECTIONAL_SYSTEM
+    assert "Pick any ID" not in nav.DIRECTIONAL_NO_ROUTE

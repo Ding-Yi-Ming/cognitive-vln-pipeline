@@ -2,7 +2,7 @@
 import unittest
 from copy import deepcopy
 from math import cos, sin, pi, dist
-from cognitive_vln.v2.semantic import decision_graph, previous_base_anchors
+from cognitive_vln.v2.semantic import decision_graph, previous_base_anchors, SPARSE_DECISION_ANCHOR_POLICY
 from cognitive_vln.v2.geometry import graph_distances
 from cognitive_vln.v2.coverage import assert_connected_graph
 
@@ -55,9 +55,13 @@ class HighGraphBaseTests(unittest.TestCase):
         self.assertIsNone(new["cup"]["decision_anchor"])
         self.assertIsNone(new["risky"]["decision_anchor"])
         self.assertEqual(edges, geometry_before)
+        # The sparse policy uses region representatives, portals and one
+        # gateway pair per neighboring region, independent of object density.
+        self.assertEqual(graph2["anchor_policy"], SPARSE_DECISION_ANCHOR_POLICY)
+        self.assertIn(base - {"1", "14", "3"}, ({"9", "10"}, {"19", "0"}))
         for n in nodes:
             costs, _ = graph_distances(nodes, edges, n)
-            self.assertLessEqual(min(costs[a] for a in base), 1.25)
+            self.assertTrue(base <= costs.keys())
         assert_connected_graph(nodes, edges, graph2)
 
     def test_multi_landing_alternatives_do_not_change_high_graph(self):
@@ -85,18 +89,19 @@ class HighGraphBaseTests(unittest.TestCase):
         self.assertNotIn(alternative, high["nodes"])
         assert_connected_graph(nodes, edges, high)
 
-    def test_legacy_replay_retains_unambiguous_base_and_portal_threshold(self):
+    def test_legacy_replay_retains_portals_and_rebuilds_sparse_base(self):
         nodes, edges, regions = fixture()
         # Legacy graph does not record provenance; old target 6 is an
         # object-only candidate, but threshold 7 remains a structural node.
         old = {"old": obj("sofa", "6", nodes), "door": obj("door", "7", nodes, threshold="7")}
         high = {"nodes": ["1", "3", "6", "7", "14", "15"], "edges": {}}
         retained = previous_base_anchors(nodes, high, old)
-        self.assertEqual(retained, {"1", "3", "7", "14", "15"})
+        self.assertEqual(retained, {"3", "7"})
         self.assertNotIn("6", retained)
         graph = decision_graph(nodes, edges, {}, region_anchors=regions, core_landmarks=True,
                                retained_base_anchors=retained, events_builder=lambda *_: [])
-        self.assertTrue(retained <= set(graph["base_nodes"]))
+        self.assertTrue(retained | {"1", "14"} <= set(graph["base_nodes"]))
+        self.assertNotIn("15", graph["nodes"])
         self.assertEqual(graph["object_nodes"], [])
         assert_connected_graph(nodes, edges, graph)
 

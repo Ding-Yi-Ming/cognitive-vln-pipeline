@@ -118,3 +118,15 @@ class SparseDecisionAnchorsTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+
+def test_directional_anchors_keep_object_provenance_and_primary():
+    nodes, edges = graph({str(i): [float(i), 0., 0.] for i in range(4)},
+                         [(str(i), str(i+1)) for i in range(3)])
+    obj = {"status": "confirmed", "navigation_role": "global_landmark", "name": "chair",
+           "position": [1., 0., .4], "targets": [{"node": "1"}, {"node": "2", "approach_role": "alternative"}]}
+    high = decision_graph(nodes, edges, {"chair": obj}, region_anchors={"r": ["0"]},
+                          additional_object_anchors={"2"})
+    assert obj["decision_anchor"] == "1"
+    assert high["object_nodes"] == ["1", "2"] and high["base_nodes"] == ["0"]
+    assert_connected_graph(nodes, edges, high)

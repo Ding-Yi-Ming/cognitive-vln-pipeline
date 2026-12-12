@@ -463,7 +463,7 @@ class NearApproaches(unittest.TestCase):
     def test_multiview_sightline_combines_measured_free_space(self):
         from cognitive_vln.v3.map import Observations
         from unittest.mock import patch
-        observer=Observations({},None,{},[])
+        observer=Observations({"a": {"views": {"front": {}}}},None,{},[])
         points=np.zeros((4,3))
         with patch.object(observer,"_ray_samples",return_value=points), \
              patch.object(observer,"_visibility_views",return_value=["b:front"]), \

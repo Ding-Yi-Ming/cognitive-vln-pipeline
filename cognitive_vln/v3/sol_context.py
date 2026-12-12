@@ -4,9 +4,19 @@ from math import dist, hypot
 
 from ..habitat import signed_turn
 from ..pipeline.world import vector
+from .directional_bindings import PROTOCOL as DIRECTIONAL_PROTOCOL
 from .map import route_evidence
 
 POLICY = "sol_map_routes_v3"
+DIRECTIONAL_POLICY = "sol_directional_approaches_v1"
+
+
+def policy_for(data):
+    if data.get("source", {}).get("directional_bindings") == DIRECTIONAL_PROTOCOL:
+        return DIRECTIONAL_POLICY
+    return POLICY
+
+
 _INTRO = """Follow the indoor instruction using only this map, current pose and executed history.
 Treat map labels and descriptions as observations. Never use tools, hidden episode data,
 external knowledge of the scene or previous tests. There is no live image."""
@@ -37,12 +47,28 @@ ambiguous names with the rest of the route. Before stopping, check the last requ
 turn, side, crossing and stopping relation. When already there, avoid walking on to
 another instance or to the center of a space unnecessarily. If a move fails, use
 the new pose and available routes to reconsider the next move."""
-SYSTEM = "\n\n".join((_INTRO, _SELECT, _LEGEND)) + '\nReply with exactly one JSON object, either {"node":"a listed node ID"} or {"stop":true}.'
-NO_ROUTE_SYSTEM = "\n\n".join((_INTRO, _LEGEND)) + """
+_DIRECTIONAL_LEGEND = """Positions are [X,Y,Z] metres, Y up. Map N is -Z, E is +X. A bearing is relative
+to your current heading (L/R degrees, S straight). route_m follows the walkable path.
+near_side_m maps each landmark ID to [side of the object where the node lies,
+approximate horizontal gap in metres to its observed footprint]. For example, E
+puts you east of that landmark. Other bindings can be observation points.
+Use the same ID across nodes to compare approaches to one object. Check which
+other landmarks and exits share each side. A semantic-only portal is a location
+clue. Only verified crossings have bound edges. Follow the instruction in order.
+Check actual movement, turns, crossings and the required stopping side before
+stopping. In executed travel, R90 2m means turn right 90 degrees and go 2 m."""
+_REPLY = '\nReply with exactly one JSON object, either {"node":"a listed node ID"} or {"stop":true}.'
+SYSTEM = "\n\n".join((_INTRO, _SELECT, _LEGEND)) + _REPLY
+DIRECTIONAL_SYSTEM = "\n\n".join((_INTRO, _SELECT, _DIRECTIONAL_LEGEND)) + _REPLY
+_BLOCKED = """
 There is currently no verified onward route. Use the instruction, map, actual pose
 and journey so far to decide whether the requested destination has been reached.
 Lack of a route is not evidence of arrival. No more movement is available.
 Reply with {"stop":true} only if the instruction is complete, otherwise {"blocked":true}."""
+
+
+NO_ROUTE_SYSTEM = "\n\n".join((_INTRO, _LEGEND)) + _BLOCKED
+DIRECTIONAL_NO_ROUTE = "\n\n".join((_INTRO, _DIRECTIONAL_LEGEND)) + _BLOCKED
 
 
 def xyz(point):
@@ -109,6 +135,7 @@ def _portal(row):
 
 def map_facts(data):
     sem = data["semantic"]
+    directional = policy_for(data) == DIRECTIONAL_POLICY
     objects, bindings = {}, defaultdict(lambda: defaultdict(list))
     for eid, obj in sem["entities"].items():
         if obj["status"] == "rejected":
@@ -125,7 +152,12 @@ def map_facts(data):
             info["observed_bounds_xz"] = [xyz(point) for point in bounds]
         objects[eid] = info
         for target in obj["targets"]:
-            bindings[target["node"]][target["kind"]].append(eid)
+            row = bindings[target["node"]]
+            if directional and target["kind"] == "near_landmark" and target.get("approach_side"):
+                row.setdefault("near_side_m", {})[eid] = [
+                    target["approach_side"], round(target["approach_range_m"], 2)]
+            else:
+                row[target["kind"]].append(eid)
     regions = {rid: {k: row[k] for k in ("label", "anchors", "floor", "features") if k in row}
                for rid, row in sem["regions"].items()}
     portals = {pid: _portal(row) for pid, row in sem.get("portals", {}).items()}
@@ -142,14 +174,18 @@ def relative(position, origin, forward):
             "bearing": _turn(signed_turn(forward, delta)) if hypot(delta[0], delta[2]) > .06 else "here"}
 
 
-def route_preview(data, path, forward, via, edges):
-    """Describe the path the motor will actually receive, without selecting or scoring it."""
+def route_regions(data, via):
     sequence = []
     for nid in via:
         regions = data["geometry"]["nodes"][nid]["regions"]
         if regions and (not sequence or sequence[-1] != regions):
             sequence.append(regions)
-    preview = {"route_regions": sequence, "travel": travel_sketch(path, forward)}
+    return sequence
+
+
+def route_preview(data, path, forward, via, edges):
+    """Describe the path the motor will actually receive, without selecting or scoring it."""
+    preview = {"route_regions": route_regions(data, via), "travel": travel_sketch(path, forward)}
     crossings, seen, end_near = [], set(), {}
     # Keep the event order through clutter. The full inventory and bindings remain available.
     landmarks = []

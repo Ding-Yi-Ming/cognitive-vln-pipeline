@@ -531,6 +531,9 @@ def annotate_incremental(path, output, config, *, worker_factory, identity=None)
     final_blocked.update(_stage_distinct(sim_audit))
     final_blocked.update(_stage_distinct(native_audit))
     within=plan_within_source({**rendered,**native_confirmed},final_blocked)
+    if config.get("mapping", {}).get("directional_bindings"):
+        from .directional_bindings import inherited_views
+        write_json(output / "directional-views.json", inherited_views({**rendered, **native_confirmed}, within))
     within_ids=set(within["filtered"])
     rendered_final={eid:r for eid,r in rendered.items() if eid not in within_ids}
     native_final={eid:r for eid,r in native_confirmed.items() if eid not in within_ids}

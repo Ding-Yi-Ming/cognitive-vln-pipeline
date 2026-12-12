@@ -615,6 +615,12 @@ def rebuild_semantics(result, floors, *, retained_base_anchors=(), require_objec
     result["semantic"]["relations"]=bind_automatic_relations(nodes,edges,entities,regions)
     portal_anchors=bind_structural_portals(result)
     refresh_dimensions(nodes,edges,entities)
+    return rebuild_route_graph(result, retained_base_anchors=retained_base_anchors, portal_anchors=portal_anchors)
+
+
+def rebuild_route_graph(result, *, retained_base_anchors=(), portal_anchors=(), additional_object_anchors=()):
+    nodes, edges = result["geometry"]["nodes"], result["geometry"]["edges"]
+    regions, entities = result["semantic"]["regions"], result["semantic"]["entities"]
     # Freeze short-edge evidence before assembling high-level routes. Runtime
     # reprojects onto an altered/smoothed path rather than reusing stale directions.
     for eid,edge in edges.items():
@@ -634,9 +640,10 @@ def rebuild_semantics(result, floors, *, retained_base_anchors=(), require_objec
         return events
     result["decision_graph"]=decision_graph(nodes,edges,entities,high_events,
         region_anchors={rid:r["anchors"] for rid,r in regions.items()} if layered else None,
-        mandatory_region_anchors=portal_anchors+([n for r in regions.values() for n in r["anchors"]]
+        mandatory_region_anchors=list(portal_anchors)+([n for r in regions.values() for n in r["anchors"]]
         if result["source"].get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL else []),
         core_landmarks=fixed, retained_base_anchors=retained_base_anchors,
+        additional_object_anchors=additional_object_anchors,
         sam31_landmarks=result["source"].get("object_label_source")=="sam31_fixed")
     return result
 
@@ -950,6 +957,11 @@ def main(argv=None):
         result["region_connectivity_audit"]=audit_region_connectivity(result)
         write_json(dest/"region_connectivity_audit.json",result["region_connectivity_audit"])
     write_json(dest/"approach_revisit_requests.json",result.get("approach_revisit_requests",[]))
+    if cfg.get("mapping", {}).get("directional_bindings"):
+        from .directional_bindings import enrich
+        hints = detector_root / "instance_labels" / "directional-views.json"
+        enrich(result, read_json(hints) if hints.exists() else {})
+        write_json(dest / "directional-bindings.json", result["semantic_observation_audit"]["directional_bindings"])
     write_json(dest/"map.json",result)
     write_json(dest/"construction.json",summarize(result))
 
