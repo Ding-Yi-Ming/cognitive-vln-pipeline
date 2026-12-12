@@ -89,7 +89,13 @@ def decision_input(data, facts, instruction, planner, live, point, forward, radi
         options[nid] = {"id": nid, "kind": "known", "path": path, "edges": edges}
     portals = {pid: {**portal, **relative(portal["position"], point, forward)}
                for pid, portal in static["portals"].items()}
-    history = [history_entry(d) for d in logs]
+    for pid, portal in portals.items():
+        for link in portal.get("nearest_nodes", []):
+            if link["node"] in rows:
+                rows[link["node"]].setdefault("nearest_openings", []).append({
+                    "portal": pid, "description": portal["description"],
+                    "distance_m": link["distance_m"], "binding_status": portal["binding_status"]})
+    history = [history_entry(d, portals) for d in logs]
     return {"phase": policy, "instruction": instruction, **static, "portals": portals, "nearby_radius_m": radius,
             "nearby_nodes": nearby, "nodes": rows,
             "pose": {"position": xyz(point), "forward_vector": xyz(forward)},

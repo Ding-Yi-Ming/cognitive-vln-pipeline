@@ -10,7 +10,7 @@ from ..pipeline.point_landmarks import (point_only, captured_poses, glass_distan
                                         GLASS_SPACE_PROTOCOL, GLASS_SPACE_M)
 from ..v2.coverage import pose_floor
 from .annotation import approach_fact
-from .large_physical_approaches import physical_landings, PHYSICAL_STATUS
+from .large_physical_approaches import clear_surface_ray, physical_landings, PHYSICAL_STATUS
 from .evidence_trust import object_trust
 from .navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
 from ..v2.object_vocabulary import known_object_category
@@ -18,6 +18,7 @@ from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface
 
 NEAR_M = 1.10
 POINT_PREFERRED_M = 3.0
+POINT_RAY = "approximate_point_clear_floor_ray_v1"
 APPROACH_DIRECTION_DEG = 35.0
 PROTOCOL = "geometry_first_multiview_landing_v7_large_physical_alternatives"
 ATTACHMENT_PROTOCOL = "measured_semantic_carrier_shared_landing_v2"
@@ -189,14 +190,23 @@ def directional_approaches(nodes, position, targets, *, preferred=None):
     return selected
 
 
-def point_approach(nodes, views, position, *, region=None, safe=None, poses=(), refs=()):
+def point_approach(nodes, views, position, *, region=None, safe=None, poses=(), refs=(), floors=None):
     """Select one existing safe node, with a soft point-centre distance
     preference instead of the measured object's 1.1 m surface gate.
     Never invent object coordinates or claim a fallback is a verified sightline.
     """
+    blocked = {fid: floor.blocked for fid, floor in (floors or {}).items()}
+
     def eligible(n):
         row=nodes[n]
         attrs=row.get("navigation_attributes",{})
+        if floors is not None:
+            floor = floors.get(row["floor"])
+            if floor is None:
+                return False
+            cell = floor.index(row["position"])
+            if not floor.contains(cell) or blocked[row["floor"]][cell]:
+                return False
         return (bool(row.get("adjacent")) and attrs.get("can_stop",True)
                 and attrs.get("can_traverse",True) and (safe is None or safe(n)))
     valid={n for n in nodes if eligible(n)}
@@ -215,7 +225,31 @@ def point_approach(nodes, views, position, *, region=None, safe=None, poses=(), 
     def pose_gap(n):
         p=nodes[n]["position"]
         return min((dist(p,q) for _,q in poses if abs(p[1]-q[1])<=.45),default=float("inf"))
-    if position is not None and region_nodes:
+    def clear(n):
+        row = nodes[n]
+        floor = floors[row["floor"]]
+        start = row["position"]
+        return (abs(position[1] - start[1]) <= 2.
+                and clear_surface_ray(floor, start, np.asarray(position), blocked[row["floor"]]))
+
+    # A point can be on the wrong face of a wall in its assigned room.
+    # A stored camera station is still useful, but only as a viewpoint.
+    if floors is not None:
+        candidates = region_nodes if region is not None else list(observed)
+        nearby = [n for n in candidates if position is not None and clear(n)]
+        if nearby:
+            candidates = nearby
+            method = "approximate_point_proximity"
+        elif observed:
+            n = min(observed, key=lambda n: (pose_gap(n), gap(n), n))
+            return [{"node": n, "kind": "observe_landmark", "status": "archived_point_viewpoint",
+                     "approach_quality": "observation_only", "approach_role": "primary",
+                     "evidence_ref": observed[n], "visibility_method": "registered_observation",
+                     "localization_quality": "approximate" if position is not None else "view_only",
+                     "requires_visual_confirmation": True}]
+        else:
+            return []
+    elif position is not None and region_nodes:
         candidates=region_nodes
         method="approximate_point_proximity"
     elif observed:
@@ -253,8 +287,21 @@ def point_approach(nodes, views, position, *, region=None, safe=None, poses=(), 
              "visibility_method":"registered_observation" if n in observed else method,
              "localization_quality":"approximate" if position is not None else "view_only",
              "requires_visual_confirmation":True,
+             **({"physical_proximity_method":POINT_RAY} if floors is not None else {}),
              **({"approximate_range_m":round(gap(n),3),
                  "outside_preferred_radius":gap(n)>POINT_PREFERRED_M} if position is not None else {})}]
+
+
+def bind_point(obj, nodes, floors, frames):
+    refs = obj.get("evidence_refs", [])
+    targets = point_approach(nodes, obj.get("views", []), obj.get("position"),
+                             region=obj.get("region"), floors=floors,
+                             poses=captured_poses(refs, frames), refs=refs)
+    obj["targets"] = targets
+    obj["anchor"] = targets[0]["node"] if targets else None
+    obj["approach_state"] = ("no_visible_landing" if not targets else
+                             "observation_only" if targets[0]["kind"] == "observe_landmark"
+                             else "point_approach")
 
 
 def deduplicate_glass_regions(data):
@@ -582,18 +629,9 @@ def refine_object_approaches(data, floors, observer):
         if object_trust(obj) == "rejected":
             continue
         if point_only(obj):
-            def safe(n):
-                row=nodes[n]
-                f=floors[row["floor"]]
-                c=f.index(row["position"])
-                return f.contains(c) and not blocked[f.id][c]
-            refs=obj.get("evidence_refs",[])
-            obj["targets"]=point_approach(nodes,obj.get("views",[]),obj.get("position"),
-                                          region=obj.get("region"),safe=safe,
-                                          poses=captured_poses(refs,data.get("frames",{})),refs=refs)
-            obj["anchor"]=obj["targets"][0]["node"] if obj["targets"] else None
-            obj["approach_state"]="point_approach" if obj["targets"] else "no_visible_landing"
-            audit["point_approach_entities"]+=bool(obj["targets"])
+            bind_point(obj, nodes, floors, data.get("frames", {}))
+            audit["point_approach_entities"]+=obj["approach_state"] == "point_approach"
+            audit["point_observation_only"]+=obj["approach_state"] == "observation_only"
             audit["point_without_approach"]+=not obj["targets"]
             if not obj["targets"]:
                 unbound_points.append(eid)
@@ -739,6 +777,7 @@ def refine_object_approaches(data, floors, observer):
         "trusted_pending_visibility":audit["candidate_near"]+audit["candidate_fallback"],
         "trusted_without_safe_candidate":audit["trusted_entities"]-audit["trusted_near_after"]-audit["candidate_near"]-audit["candidate_fallback"]-audit["fallback_visible"],
         "point_approach_entities":audit["point_approach_entities"],
+        "point_observation_only":audit["point_observation_only"],
         "point_without_approach":audit["point_without_approach"],
         "point_without_approach_ids":unbound_points,
         "point_preferred_center_radius_m":POINT_PREFERRED_M,

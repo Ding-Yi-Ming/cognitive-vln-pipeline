@@ -27,7 +27,8 @@ from .review import run_review, representative_refs, validate_detector_owned_obj
 from ..v2.landmark_tiers import core_risk_needs_visual_review
 from .portal_review import bind_structural_portals, route_portal_events
 from .object_regions import bind_object_regions
-from .approach_refine import refine_object_approaches, point_approach, APPROACH_DIRECTION_DEG
+from .approach_refine import (refine_object_approaches, bind_point, point_approach, POINT_RAY,
+                              APPROACH_DIRECTION_DEG)
 from .entity_proximity import prefer_closer_verified_bindings, restore_entity_approaches
 
 
@@ -530,13 +531,14 @@ def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None,prep
                                vector(where[3],where[4]),vector(where[2],obj["position"] or threshold)))})
             continue
         if point_only(obj):
-            target=next((t for t in obj.get("targets",[]) if t["node"] in node_ids),None)
+            target=next((t for t in obj.get("targets",[]) if t["node"] in via_nodes
+                         and t.get("physical_proximity_method")==POINT_RAY),None)
             if target:
                 where=project(nodes[target["node"]]["position"],height_aware=True)
                 if where and where[0]<.4:
-                    result.append({"type":"approach_landmark" if where[1]>=total-.26 else "pass_landmark",
+                    result.append({"type":"near_point_estimate",
                                    "label":obj["name"],"entity":eid,"s_m":where[1],
-                                   "confidence":"approximate_point_approach"})
+                                   "confidence":"approximate_point_approach","requires_visual_confirmation":True})
                     continue
         if obj["position"] is None or point_only(obj):
             viewpoints=[x for x in obj["views"] if x["node"] in node_ids]
@@ -594,6 +596,7 @@ def rebuild_semantics(result, floors, *, retained_base_anchors=(), require_objec
     restore_entity_approaches(entities)
     if not objects_already_bound:
         bind_object_regions(result, floors, require_bound=require_object_regions)
+    layers = {f.id: f for f in floors}
     for r in regions.values(): r["entities"]=[];r["portals"]=[]
     for n in nodes.values():
         n["entities"]=[];n.pop("observation_entities",None)
@@ -605,6 +608,8 @@ def rebuild_semantics(result, floors, *, retained_base_anchors=(), require_objec
         if obj.get("status")=="rejected":
             obj["targets"]=[];obj["threshold"]=None;obj["connections"]=[]
             continue
+        if point_only(obj):
+            bind_point(obj, nodes, layers, result.get("frames", {}))
         if obj.get("region") in regions: regions[obj["region"]]["entities"].append(eid)
         for n in {t["node"] for t in obj["targets"]}|{v["node"] for v in obj["views"]}:
             if n in nodes: nodes[n]["entities"].append(eid)
@@ -654,6 +659,7 @@ def make_entity(eid, name, category, aliases, pos, refs, observer, status, sourc
     views=[v for ref in refs if ":" in ref and (v:=observer.viewpoint(ref,pos))]
     if is_point:
         targets=point_approach(observer.nodes,views,pos,
+                               floors={f.id:f for f in observer.floors} if hasattr(observer,"floors") else None,
                                poses=captured_poses(refs,getattr(observer,"frames",{})),refs=refs)
     else:
         targets=observer.visible_approaches(pos,views,detections)

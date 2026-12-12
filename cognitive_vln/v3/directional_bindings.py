@@ -13,7 +13,8 @@ from ..v2.geometry import Floor
 from ..v2.original_photos import is_original
 from ..v2.semantic import refresh_dimensions
 from .annotation import approach_fact
-from .approach_refine import NEAR_M, approach_range, directional_approaches, verified_near_target
+from .approach_refine import (NEAR_M, POINT_RAY, approach_range, bind_point,
+                              directional_approaches, verified_near_target)
 from .evidence_trust import object_trust
 from .large_physical_approaches import PHYSICAL_STATUS
 
@@ -143,11 +144,37 @@ def _alternatives(obj, nodes, floor, blocked, observer, measurements, bounds, hi
             break
 
 
+def _refresh_points(data, floors):
+    """Upgrade frozen point targets and both directions of the node index."""
+    nodes = data["geometry"]["nodes"]
+    changes = {}
+    for eid, obj in data["semantic"]["entities"].items():
+        if not point_only(obj) or obj.get("status") == "rejected":
+            continue
+        previous = obj.get("anchor")
+        bind_point(obj, nodes, floors, data["frames"])
+        linked = {v["node"] for v in obj.get("views", [])} | {obj["anchor"]}
+        for nid, node in nodes.items():
+            ids = node.get("entities", [])
+            if (eid in ids) != (nid in linked):
+                node["entities"] = sorted(set(ids) | {eid} if nid in linked else set(ids) - {eid})
+        changes[eid] = {"before": previous, "after": obj["anchor"], "state": obj["approach_state"]}
+    audit = data.get("semantic_observation_audit", {}).get("approach_refinement")
+    if audit is not None:
+        missing = sorted(eid for eid, row in changes.items() if row["after"] is None)
+        audit.update(point_approach_entities=sum(r["state"] == "point_approach" for r in changes.values()),
+                     point_observation_only=sum(r["state"] == "observation_only" for r in changes.values()),
+                     point_without_approach=len(missing), point_without_approach_ids=missing)
+    return changes
+
+
 def enrich(data, inherited=None):
-    """Add validated alternatives without reassigning identities, rooms or primary targets."""
+    """Refresh point bindings and add alternatives for measured objects."""
     from .map import Observations, rebuild_route_graph
-    if data["source"].get("directional_bindings") == PROTOCOL:
-        return data["semantic_observation_audit"]["directional_bindings"]
+    existing = data["source"].get("directional_bindings") == PROTOCOL
+    previous = data.get("semantic_observation_audit", {}).get("directional_bindings", {})
+    if existing and previous.get("point_protocol") == POINT_RAY:
+        return previous
     nodes, edges = data["geometry"]["nodes"], data["geometry"]["edges"]
     floors = {r["id"]: Floor.load(r) for r in data["floor_maps"]}
     blocked = {fid: f.blocked for fid, f in floors.items()}
@@ -157,7 +184,9 @@ def enrich(data, inherited=None):
     high = set(graph["nodes"])
     base = set(graph.get("base_nodes", high - set(graph.get("object_nodes", []))))
     anchors, added, represented = set(), {}, {}
-    for eid, obj in entities.items():
+    points = _refresh_points(data, floors)
+    # A frozen directional map already has its measured alternatives.
+    for eid, obj in (() if existing else entities.items()):
         room = data["semantic"]["regions"].get(obj.get("region"))
         extent = obj.get("landmark_extent") or {}
         if (not room or obj.get("decision_anchor") not in high or point_only(obj)
@@ -215,6 +244,10 @@ def enrich(data, inherited=None):
              "inherited_views": sum(map(len, (inherited or {}).values())),
              "inherited_proofs": sum(t.get("directional_source") not in (None, "retained")
                                      for obj in entities.values() for t in obj["targets"])}
+    if existing:
+        audit = {**previous, "high_after": len(new_high),
+                 "promoted": sorted(set(previous.get("promoted", [])) | (new_high - high))}
+    audit.update(point_protocol=POINT_RAY, point_bindings=points)
     data["source"]["directional_bindings"] = PROTOCOL
     data.setdefault("semantic_observation_audit", {})["directional_bindings"] = audit
     return audit
@@ -242,4 +275,4 @@ def main(argv=None):
     validate_frozen_map(data, "map_only")
     write_json(args.output / "directional-bindings.json", audit)
     write_json(args.output / "map.json", data)
-    print({k: v for k, v in audit.items() if k not in {"added", "distinct_sides"}})
+    print({k: v for k, v in audit.items() if k not in {"added", "distinct_sides", "point_bindings"}})

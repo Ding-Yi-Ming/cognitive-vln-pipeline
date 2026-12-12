@@ -155,8 +155,11 @@ def _validate(row, shown):
 
 
 def portal_label(portal):
+    description = (portal.get("description") or "").strip()
+    if description and description.lower() not in {"door", "doorway", "entrance", "portal"}:
+        return description
     if portal["kind"] == "portal":
-        return portal.get("description") or "entrance"
+        return "entrance"
     if portal["kind"] == "doorway":
         return "doorway"
     qualifiers = [portal.get(k, "unknown") for k in ("motion", "material")]
@@ -253,6 +256,8 @@ def bind_structural_portals(data):
         record={"kind":r["kind"],"floor":g["floor"],"scope":g["scope"],
                 "connections":g["candidates"],"evidence_refs":r["evidence_refs"],
                 "motion":r.get("motion","unknown"),"material":r.get("material","unknown")}
+        if r.get("description"):
+            record["description"] = r["description"]
         point=g["edges"].get(r.get("edge"))
         bound=_binding(point,r["edge"],g["edges"],data["geometry"]) if point is not None else None
         if bound is None:

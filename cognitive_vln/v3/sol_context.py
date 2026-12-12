@@ -1,16 +1,19 @@
 """Text-only navigation evidence, independent of task labels and evaluation data."""
 from collections import defaultdict
-from math import dist, hypot
+from math import dist, hypot, isfinite
 from textwrap import shorten
 
 from ..habitat import signed_turn
+from ..pipeline.point_landmarks import point_only
 from ..pipeline.world import vector
+from .approach_refine import POINT_RAY
 from .directional_bindings import PROTOCOL as DIRECTIONAL_PROTOCOL
 from .map import project_on_path, route_evidence
-from .portal_review import route_portal_events
+from .portal_discovery import SEMANTIC_ANCHOR_M
+from .portal_review import portal_label, route_portal_events
 
-POLICY = "sol_map_routes_v3"
-DIRECTIONAL_POLICY = "sol_directional_approaches_v2"
+POLICY = "sol_map_routes_v4"
+DIRECTIONAL_POLICY = "sol_directional_approaches_v3"
 
 
 def policy_for(data):
@@ -67,9 +70,17 @@ Match turns to the specified places in order. Initial alignment and obstacle
 steering can produce several turn events in one leg. Before moving on, compare
 stopping here with continuing, especially just beyond an opening or beside an
 object. Check the final relation and the whole route even when a label matches."""
+_EVIDENCE = """Observed size is [X span, height, Z span] in metres. observed_bounds_xz
+gives [[west,north],[east,south]] for the measured part only. To walk around
+an object check the ends and change of side against the actual path.
+near_point_estimate is approximate proximity with a clear floor ray only.
+observe_landmark names a historical viewpoint. Neither proves visibility or
+arrival. Compare door descriptions and connected rooms. nearest_openings,
+route_near_openings and near_openings give distance in metres only. A route
+can pass close to a door without crossing it. Verify which side you reached."""
 _REPLY = '\nReply with exactly one JSON object, either {"node":"a listed node ID"} or {"stop":true}.'
-SYSTEM = "\n\n".join((_INTRO, _SELECT, _LEGEND)) + _REPLY
-DIRECTIONAL_SYSTEM = "\n\n".join((_INTRO, _SELECT, _DIRECTIONAL_LEGEND)) + _REPLY
+SYSTEM = "\n\n".join((_INTRO, _SELECT, _LEGEND, _EVIDENCE)) + _REPLY
+DIRECTIONAL_SYSTEM = "\n\n".join((_INTRO, _SELECT, _DIRECTIONAL_LEGEND, _EVIDENCE)) + _REPLY
 _BLOCKED = """
 There is currently no verified onward route. Use the instruction, map, actual pose
 and journey so far to decide whether the requested destination has been reached.
@@ -77,8 +88,8 @@ Lack of a route is not evidence of arrival. No more movement is available.
 Reply with {"stop":true} only if the instruction is complete, otherwise {"blocked":true}."""
 
 
-NO_ROUTE_SYSTEM = "\n\n".join((_INTRO, _LEGEND)) + _BLOCKED
-DIRECTIONAL_NO_ROUTE = "\n\n".join((_INTRO, _DIRECTIONAL_LEGEND)) + _BLOCKED
+NO_ROUTE_SYSTEM = "\n\n".join((_INTRO, _LEGEND, _EVIDENCE)) + _BLOCKED
+DIRECTIONAL_NO_ROUTE = "\n\n".join((_INTRO, _DIRECTIONAL_LEGEND, _EVIDENCE)) + _BLOCKED
 
 
 def xyz(point):
@@ -127,13 +138,24 @@ def travel_sketch(path, forward):
     return " ".join(legs)
 
 
-def _portal(row):
+def _portal(row, regions):
     # A visual impression, verified threshold and neighboring regions have different roles.
     info = {k: row[k] for k in ("kind", "scope", "description", "motion", "material",
                                "context_regions", "bound_regions", "nearest_nodes", "sides",
                                "directions") if row.get(k)}
     info.update(position=xyz(row["position"]), regions=row.get("connections", []),
                 binding_status="verified_crossing" if row.get("geometry_edges") else "semantic_only")
+    label = portal_label(row)
+    linked = info.get("bound_regions") if row.get("geometry_edges") else None
+    rooms = [regions[r]["label"] for r in (linked or info["regions"]) if r in regions]
+    if rooms:
+        info["room_labels"] = rooms
+        if label in {"entrance", "door", "doorway"}:
+            if len(rooms) == 2:
+                label += " between " + " and ".join(rooms)
+            elif len(rooms) == 1:
+                label += " in " + rooms[0]
+    info["description"] = label
     if row.get("threshold_position") is not None:
         info["threshold_position"] = xyz(row["threshold_position"])
     if not row.get("geometry_edges"):
@@ -161,6 +183,29 @@ def _review_details(obj):
     return details
 
 
+def _observed_dimensions(obj):
+    """Use only measured extents, never infer a footprint from point landmarks."""
+    extent = obj.get("landmark_extent") or {}
+    if point_only(obj) or not extent.get("is_observed_extent"):
+        return {}
+    bounds = extent.get("footprint_xz")
+    if not bounds or len(bounds) != 2 or any(len(p) != 2 for p in bounds):
+        return {}
+    lo, hi = bounds
+    if not all(isfinite(a) and isfinite(b) and a <= b for a, b in zip(lo, hi)):
+        return {}
+    size = extent.get("size_xyz_m")
+    measured = size and len(size) == 3 and all(isfinite(v) and v >= 0 for v in size)
+    if dist(lo, hi) < .75 and not (measured and size[1] >= .75):
+        return {}
+    info = {"observed_bounds_xz": [xyz(lo), xyz(hi)]}
+    if measured:
+        info["observed_size_xyz_m"] = xyz(size)
+    else:
+        info["observed_size_xz_m"] = xyz([b-a for a, b in zip(lo, hi)])
+    return info
+
+
 def map_facts(data):
     sem = data["semantic"]
     directional = policy_for(data) == DIRECTIONAL_POLICY
@@ -176,11 +221,24 @@ def map_facts(data):
                 info[key] = obj[key]
         if obj["status"] != "confirmed":
             info["status"] = obj["status"]
-        extent = obj.get("landmark_extent") or {}
-        bounds = extent.get("footprint_xz")
-        if bounds and extent.get("is_observed_extent") and len(bounds) == 2 and dist(*bounds) >= .75:
-            info["observed_bounds_xz"] = [xyz(point) for point in bounds]
+        info.update(_observed_dimensions(obj))
         objects[eid] = info
+        if point_only(obj):
+            info["requires_visual_confirmation"] = True
+            # Keep the point and the archived viewpoint separate on older
+            # maps too. A region assigned from a point can be across a wall.
+            checked = [t for t in obj["targets"] if t.get("physical_proximity_method") == POINT_RAY]
+            if checked:
+                for target in checked:
+                    bindings[target["node"]]["near_point_estimate"].append(eid)
+            else:
+                info["region"] = None
+                views = sorted({v["node"] for v in obj.get("views", [])})
+                info["viewpoint_regions"] = sorted({r for n in views
+                    for r in data["geometry"]["nodes"].get(n, {}).get("regions", [])})
+                for node in views:
+                    bindings[node]["observe_landmark"].append(eid)
+            continue
         for target in obj["targets"]:
             row = bindings[target["node"]]
             if directional and target["kind"] == "near_landmark" and target.get("approach_side"):
@@ -191,7 +249,7 @@ def map_facts(data):
                 row[target["kind"]].append(eid)
     regions = {rid: {k: row[k] for k in ("label", "anchors", "floor", "features") if k in row}
                for rid, row in sem["regions"].items()}
-    portals = {pid: _portal(row) for pid, row in sem.get("portals", {}).items()}
+    portals = {pid: _portal(row, regions) for pid, row in sem.get("portals", {}).items()}
     high_edges = {nid: [] for nid in sorted(data["decision_graph"]["nodes"])}
     for edge in data["decision_graph"]["edges"].values():
         high_edges[edge["from"]].append([edge["to"], round(edge["length_m"], 2)])
@@ -214,6 +272,18 @@ def route_regions(data, via):
     return sequence
 
 
+def _opening_range(rooms, transitions):
+    # Use the existing semantic anchor radius only for a matching room pair.
+    # A transition alone does not identify which door was used.
+    if len(rooms) == 2 and frozenset(rooms) in transitions:
+        return SEMANTIC_ANCHOR_M
+    return .5
+
+
+def _room_pairs(sequence):
+    return {frozenset((a, b)) for a, b in zip(sequence, sequence[1:]) if a and b and a != b}
+
+
 def directional_preview(data, path, forward, via, edges):
     """Keep graph context separate from the movements on the smoothed path."""
     preview = {}
@@ -230,6 +300,21 @@ def directional_preview(data, path, forward, via, edges):
         events = sorted(route_portal_events(data, edges, project), key=lambda ev: ev["s_m"])
         if events:
             preview["crossings"] = [[ev["portal"], ev.get("from_side"), ev.get("to_side")] for ev in events]
+    # A semantic opening may have no selectable station on either side.
+    # Report only proximity to the actual smoothed path, never a crossing.
+    transitions = _room_pairs([r[0] if len(r) == 1 else None for r in regions])
+    close = []
+    for pid, portal in data["semantic"].get("portals", {}).items():
+        if portal.get("geometry_edges"):
+            continue
+        point = portal["position"]
+        near = project_on_path(path, point, height_aware=True)
+        if near and near[1] > .5:
+            gap = dist(near[2], point)
+            if gap <= _opening_range(portal.get("connections", []), transitions):
+                close.append((near[1], pid, round(gap, 2)))
+    if close:
+        preview["route_near_openings"] = {pid: gap for _, pid, gap in sorted(close)}
     return preview
 
 
@@ -262,10 +347,13 @@ def movement_details(facts, movement, positions):
     if traces:
         details["side_trace"] = traces
     near = {}
+    transitions = _room_pairs(movement.get("regions", []))
     for pid, portal in static["portals"].items():
         point = portal.get("threshold_position", portal["position"])
         gap = min(dist(point, p) for p in positions)
-        if gap <= .5:
+        limit = (_opening_range(portal["regions"], transitions)
+                 if portal["binding_status"] == "semantic_only" else .5)
+        if gap <= limit:
             near[pid] = round(gap, 2)
     if near:
         details["near_openings"] = near
@@ -304,7 +392,7 @@ def route_preview(data, path, forward, via, edges):
     return preview
 
 
-def history_entry(decision):
+def history_entry(decision, portals=None):
     row = {"selected": decision["selected_id"], "outcome": decision["result"],
            "position_after": decision["position_after"]}
     if "executed" in decision:
@@ -312,8 +400,12 @@ def history_entry(decision):
         for key in ("side_trace", "near_openings"):
             if key in movement:
                 row[key] = movement[key]
+        if portals and movement.get("near_openings"):
+            row["opening_descriptions"] = {pid: portals[pid]["description"]
+                                           for pid in movement["near_openings"] if pid in portals}
         row.update(travel=decision["actual_travel"], moved_m=movement["moved_m"],
                    regions=movement["regions"], forward_after=decision["forward_after"],
-                   events=[{k: ev[k] for k in ("type", "label", "entity", "side", "s_m", "portal", "from_side", "to_side")
+                   events=[{k: ev[k] for k in ("type", "label", "entity", "side", "s_m", "portal", "from_side", "to_side",
+                                                "requires_visual_confirmation")
                             if k in ev} for ev in movement["events"]])
     return row

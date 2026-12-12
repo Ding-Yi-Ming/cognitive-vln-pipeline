@@ -10,6 +10,7 @@ import numpy as np
 
 from ..habitat import MOVES, direction, heading_vector, signed_turn
 from ..pipeline.planning import yaw_from_forward
+from ..pipeline.point_landmarks import point_only
 from ..pipeline.world import clearance, length, vector
 from ..v2.geometry import edge_route, extend_floor, floor_edges, graph_distances
 from ..v2.manual import safe
@@ -27,6 +28,7 @@ from .candidate_ranker import select_candidates
 from .candidate_supplement import propose, ACTION_LABELS, PROTOCOL as SUPPLEMENT_PROTOCOL
 from .live_semantics import LiveSemantic
 from .annotation import approach_clear
+from .approach_refine import POINT_RAY
 from .task_query import region_matches, matches_target, target_approaches
 from .visual_evidence import save_current, decision_visual
 from .evidence_trust import usable_object, semantic_hint, object_trust
@@ -283,6 +285,13 @@ class Planner:
                 self.nodes,self.edges,self.entities,self.high)
         self.targets={}
         for eid,e in self.entities.items():
+            if point_only(e):
+                # Historical proximity-only records lack a checked ray. Do
+                # not reinstate them when loading a map before it is rebound.
+                e["targets"] = [t for t in e["targets"] if t["kind"] != "near_landmark"
+                                or t.get("physical_proximity_method") == POINT_RAY]
+                if not e["targets"]:
+                    e["anchor"] = e["decision_anchor"] = e["coarse_anchor"] = None
             for target in e["targets"]:
                 self.targets.setdefault(target["node"],[]).append((eid,target["kind"]))
         self.local_object_activation_m=self.cfg.get("local_object_activation_m",LOCAL_OBJECT_ACTIVATION_M)
@@ -532,8 +541,9 @@ class Planner:
         """Existing map evidence schema, also used by semantic recall."""
         obj=self.entities[eid]
         item={"entity":eid,"name":obj["name"],"kind":kind,**semantic_hint(obj)}
-        if obj.get("localization_mode") == "semantic_point_only_v1":
-            item.update(requires_visual_confirmation=True, approach_quality="near")
+        if point_only(obj):
+            item.update(requires_visual_confirmation=True,
+                        approach_quality="observation_only" if kind=="observe_landmark" else "near")
         if kind=="candidate_landmark":
             approach=next((t for t in obj["targets"] if t["node"]==node and t["kind"]==kind),{})
             item.update(requires_visual_confirmation=True,

@@ -5,6 +5,7 @@ from math import dist
 import numpy as np
 
 from ..habitat import direction, signed_turn
+from ..pipeline.point_landmarks import point_only
 from ..pipeline.world import vector
 from ..v2.semantic import concepts
 from ..v2.stair_graph import route_elevation_summary
@@ -102,7 +103,10 @@ def environment(planner,anchor,point,forward,compact):
         approachable=any(t.get("approach_quality") in {None,"near"} and
                          dist(point,planner.nodes[t["node"]]["position"])<=.95 for t in targets)
         if approachable:
-            close.append(dict(item,relation="near_verified_approach"))
+            if point_only(obj):
+                close.append(dict(item,relation="near_point_estimate",requires_visual_confirmation=True))
+            else:
+                close.append(dict(item,relation="near_verified_approach"))
         views=any(x["node"]==anchor for x in obj["views"])
         if eid in associated and views:
             visible.append(dict(item,relation="seen_from_map_viewpoint"))

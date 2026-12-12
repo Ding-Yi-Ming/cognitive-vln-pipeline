@@ -81,7 +81,8 @@ def environment(planner,anchor,point,forward,compact):
             continue
         p=obj["position"]
         if obj.get("localization_mode") == "semantic_point_only_v1":
-            targets=[t for t in obj.get("targets",[]) if t["node"] in planner.nodes]
+            targets=[t for t in obj.get("targets",[]) if t["node"] in planner.nodes
+                     and t["kind"]=="near_landmark"]
             if targets:
                 t=min(targets,key=lambda t:dist(point,planner.nodes[t["node"]]["position"]))
                 gap=dist(point,planner.nodes[t["node"]]["position"])

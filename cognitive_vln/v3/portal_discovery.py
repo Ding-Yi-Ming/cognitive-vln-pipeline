@@ -14,8 +14,9 @@ from ..v2.original_photos import is_original
 from ..v2.teacher_mapping import MappingTeacher
 from .review_cache import review_settings
 
-PROTOCOL = "gpt_joint_scene_fixed_photos_v8"
-DISCOVERY_PROTOCOLS = {PROTOCOL, "gpt_joint_scene_fixed_photos_v7", "gpt_joint_scene_fixed_photos_v6", "gpt_joint_scene_entrance_coverage_v5",
+SEMANTIC_ANCHOR_M = 1.10
+PROTOCOL = "gpt_joint_scene_fixed_photos_v9"
+DISCOVERY_PROTOCOLS = {PROTOCOL, "gpt_joint_scene_fixed_photos_v8", "gpt_joint_scene_fixed_photos_v7", "gpt_joint_scene_fixed_photos_v6", "gpt_joint_scene_entrance_coverage_v5",
                        "gpt_joint_scene_entrances_v4", "gpt_global_map_photo_entrance_v3",
                        "gpt_global_map_entrance_discovery_v2", "gpt_space_entrance_discovery_v1"}
 PROMPT = """In ONE joint annotation, mark ALL meaningful doors and entrances/exits
@@ -52,9 +53,10 @@ returning even an insufficient candidate. A door edge alone does not imply
 a second doorway. Keep nearby distinct openings separate.
 Before returning, check all rooms and their internal enclosures, including
 bathroom/shower/toilet partitions, physical sliding doors and distinct
-open-plan connections. Preserve recognizable visual descriptors such as
-sliding door, frosted glass or doorway beside the bed in the description
-when supported, without requiring architectural classification.
+open-plan connections. Give each opening a short distinguishing description.
+Identify what it connects or where it leads and a nearby landmark or visible
+feature when available. Mention a sliding door, frosted glass, frame color
+or bed beside the opening only if supported. Avoid generic names like "door".
 Return all entrances in a SINGLE list, after resolving duplicates globally.
 Look for enclosure entrances from the approach as well as inside. A fixture
 or panel alone is not an entrance. If an independent entrance is plausible
@@ -802,7 +804,7 @@ def bind_discovered(data):
             if choices:
                 gap,nid=min(choices)
                 nearest.append({"region":rid,"node":nid,"distance_m":round(gap,3)})
-                if portal["binding_status"]=="semantic_only" and gap<=1.10:
+                if portal["binding_status"]=="semantic_only" and gap<=SEMANTIC_ANCHOR_M:
                     portal["anchors"].append(nid)
         portal["nearest_nodes"]=nearest
         if portal["binding_status"]=="semantic_only":
