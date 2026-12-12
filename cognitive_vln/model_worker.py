@@ -131,6 +131,9 @@ def main():
                 worker = Qwen(model)
             elif mode == "text-embed":
                 worker = TextEncoder(model)
+            elif mode == "blink-supplement":
+                from .v3.candidate_supplement import BlinkSupplement
+                worker = BlinkSupplement(model)
             elif mode == "sam31-auto":
                 from .sam31_detector import SAM31AutomaticDetector
                 worker = SAM31AutomaticDetector(model)
@@ -149,7 +152,11 @@ def main():
         for line in sys.stdin:
             try:
                 request = json.loads(line)
-                result = worker.rank(request) if mode == "qwen-rank" else worker.infer(request)
+                if mode == "blink-supplement":
+                    scores = worker.score(request["query"], request["passages"])
+                    result = {"scores": scores.tolist()}
+                else:
+                    result = worker.rank(request) if mode == "qwen-rank" else worker.infer(request)
             except Exception as error:
                 if mode in {"sam31-detector", "sam31-auto"}:
                     from traceback import print_exc

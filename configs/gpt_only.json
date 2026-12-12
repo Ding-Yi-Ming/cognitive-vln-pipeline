@@ -169,7 +169,7 @@
   },
   "execution": {
     "max_actions": 500,
-    "max_decisions": 500,
+    "max_decisions": 30,
     "max_travel_m": 125,
     "macro_actions": 24,
     "waypoint_tolerance_m": 0.14,
@@ -203,7 +203,9 @@
     "details_char_budget": 2400,
     "global_targets": 3,
     "local_target_m": 1.65,
-    "max_decisions": 500
+    "max_decisions": 30,
+    "max_stationary_repeats": 3,
+    "max_consecutive_invalid": 3
   },
   "evidence": {
     "start_snap_m": 0.94,

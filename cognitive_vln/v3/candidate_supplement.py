@@ -61,6 +61,19 @@ class BlinkSupplement:
         return vectors[1:] @ vectors[0]
 
 
+class WorkerBlinkSupplement:
+    """Use the identical CPU encoder in the model environment on older simulators."""
+
+    def __init__(self, worker, *, gap=DEFAULT_GAP, strategy="clauses"):
+        self.worker = worker
+        self.gap = gap
+        self.strategy = strategy
+        self.meta = {**worker.meta, "gap": gap, "strategy": strategy}
+
+    def score(self, query, passages):
+        return self.worker.call({"query": query, "passages": passages})["scores"]
+
+
 def load_supplement(name, directory, *, gap=DEFAULT_GAP, strategy="clauses"):
     """Same additive policy for all tiny encoders; never invoke replacement."""
     if name in STATIC_MODELS:

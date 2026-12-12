@@ -15,6 +15,7 @@ from cognitive_vln.v2.teacher_mapping import MappingTeacher
 from cognitive_vln.v3.evaluate import all_scene_episodes, per_episode, summarize, validate_frozen_map
 from cognitive_vln.v3.navigation import Live, Motor, Planner, record_history, smooth_route
 
+from .decision_limits import DecisionGuard
 from .sol_context import (DIRECTIONAL_NO_ROUTE, DIRECTIONAL_POLICY, DIRECTIONAL_SYSTEM,
                           NO_ROUTE_SYSTEM, POLICY, SYSTEM, directional_preview, history_entry,
                           map_facts, movement_details, policy_for, relative, route_preview,
@@ -115,7 +116,8 @@ def navigate(sim, task, data, floors, cfg, teacher, facts):
     logs = []
     stopped = False
     terminal = "decision_budget" if ready else "invalid_observation"
-    for _ in range(cfg["decision"]["max_decisions"] if ready else 0):
+    guard = DecisionGuard(cfg["decision"])
+    for _ in range(guard.budget if ready else 0):
         if not motor.available():
             terminal = "action_or_distance_budget"
             break
@@ -182,6 +184,10 @@ def navigate(sim, task, data, floors, cfg, teacher, facts):
             break
         if result in {"budget", "invalid_observation"}:
             terminal = result
+            break
+        failure = guard.observe(log, selected if valid else None)
+        if failure:
+            terminal = failure
             break
     return {"navigation_policy": policy_for(data), "terminal": terminal, "stopped": stopped,
             "steps": motor.steps, "decisions": logs, "history": history,

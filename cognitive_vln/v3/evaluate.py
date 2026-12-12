@@ -3,6 +3,7 @@ import argparse
 from collections import Counter
 import csv
 from contextlib import ExitStack
+from importlib.util import find_spec
 from math import dist
 from pathlib import Path
 from statistics import mean
@@ -23,7 +24,7 @@ from ..v2.semantic import LANDMARK_HIERARCHY_PROTOCOL, LOCAL_OBJECT_ACTIVATION_M
 from .embedding_search import EmbeddingSearch
 from .ordered_retrieval import ORDERED_RETRIEVAL_PROTOCOL
 from .candidate_ranker import EttinRanker
-from .candidate_supplement import load_supplement, DEFAULT_GAP, SUPPLEMENT_MODELS
+from .candidate_supplement import load_supplement, DEFAULT_GAP, SUPPLEMENT_MODELS, WorkerBlinkSupplement
 from .entity_proximity import PROTOCOL as ENTITY_BINDING_PROTOCOL
 
 
@@ -285,6 +286,11 @@ def policy_protocol(policy):
 
 
 def main(argv=None):
+    with ExitStack() as stack:
+        return _evaluate(argv, stack)
+
+
+def _evaluate(argv, supplement_stack):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config",default="configs/main.json")
     p.add_argument("--map",required=True)
@@ -332,9 +338,17 @@ def main(argv=None):
     if args.weights:
         cfg["student"]["weights"]=args.weights
     candidate_ranker=EttinRanker(args.candidate_ranker) if args.candidate_ranker else None
-    candidate_supplement=load_supplement(args.candidate_supplement_model or "blink-8m-int8",args.candidate_supplement,
-        gap=DEFAULT_GAP if args.candidate_supplement_gap is None else args.candidate_supplement_gap,
-        strategy=args.candidate_supplement_strategy or "clauses") if args.candidate_supplement else None
+    candidate_supplement = None
+    if args.candidate_supplement:
+        name = args.candidate_supplement_model or "blink-8m-int8"
+        gap = DEFAULT_GAP if args.candidate_supplement_gap is None else args.candidate_supplement_gap
+        strategy = args.candidate_supplement_strategy or "clauses"
+        if name == "blink-8m-int8" and find_spec("model2vec") is None:
+            encoder = supplement_stack.enter_context(ModelWorker(cfg["student"]["model_python"], "blink-supplement",
+                                                       args.candidate_supplement, root/"blink-worker.log"))
+            candidate_supplement = WorkerBlinkSupplement(encoder, gap=gap, strategy=strategy)
+        else:
+            candidate_supplement = load_supplement(name, args.candidate_supplement, gap=gap, strategy=strategy)
     immutable(root/"protocol.json",{"settings":cfg,"source":runtime(),"map_sha256":file_digest(args.map),
                                     "split":split,"radii_m":list(RADII),
                                     **policy_protocol(args.navigation_policy),"map_compatibility":map_compatibility,

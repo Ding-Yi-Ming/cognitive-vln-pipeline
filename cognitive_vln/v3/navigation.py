@@ -24,6 +24,7 @@ from ..v2.semantic import (describe_topology, route_points, LANDMARK_HIERARCHY_P
 from .map import horizontal, nearest, project_on_path, route_evidence
 from .retrieval import decision_input
 from . import map_only_policy, map_only_retrieval
+from .decision_limits import DecisionGuard
 from .candidate_ranker import select_candidates
 from .candidate_supplement import propose, ACTION_LABELS, PROTOCOL as SUPPLEMENT_PROTOCOL
 from .live_semantics import LiveSemantic
@@ -1151,7 +1152,8 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
     stopped=False
     unattached=ready and planner.start_attachment["kind"]=="unattached"
     terminal="start_unattached" if unattached else "decision_budget" if ready else "invalid_observation"
-    for index in range(cfg["decision"]["max_decisions"] if ready and not unattached else 0):
+    guard=DecisionGuard(cfg["decision"])
+    for index in range(guard.budget if ready and not unattached else 0):
         if not motor.available():
             terminal="action_or_distance_budget"
             break
@@ -1217,6 +1219,10 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
                                          "target":"REPLAN","moved_m":0.})
             log["result"]="replan"
             log["action_index_end"]=len(motor.steps)-1
+            failure=guard.observe(log)
+            if failure:
+                terminal=failure
+                break
             continue
         if chosen["kind"]=="scan":
             result="scanned"
@@ -1227,6 +1233,7 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
             log["result"]=result
             log["action_index_end"]=len(motor.steps)-1
             history["movements"].append(record_history(planner.data,motor.steps[log["action_index_start"]:],result,"SCAN"))
+            guard.observe(log)
             if result not in {"scanned","target_observed"}:
                 terminal=result;break
             continue
@@ -1249,6 +1256,10 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
             break
         if result=="invalid_observation":
             terminal=result
+            break
+        failure=guard.observe(log,chosen["goal"])
+        if failure:
+            terminal=failure
             break
         if result not in {"arrived","target_observed"}:
             planner.block(chosen,sim.pose()["position"])
