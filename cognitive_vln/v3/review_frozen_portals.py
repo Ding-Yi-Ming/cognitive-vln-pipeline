@@ -80,7 +80,8 @@ def main(argv=None):
              "regions_without_images":audit.get("regions_without_images",[]),
              "discovered_portals":audit.get("discovered_portals",0),
              "discovery_requests":audit.get("discovery_requests",0),
-             "photo_confirmation":audit.get("photo_confirmation",{}),**bindings}
+             "photo_confirmation":audit.get("photo_confirmation",{}),
+             "entrance_photo_coverage":audit.get("entrance_photo_coverage",{}),**bindings}
     data["source"]["frozen_structural_portal_review"]=summary
     write_json(dest/"map.json",data)
     write_json(dest/"summary.json",summary)

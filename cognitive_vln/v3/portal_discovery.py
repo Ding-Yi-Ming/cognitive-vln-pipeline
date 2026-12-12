@@ -13,8 +13,8 @@ from ..v2.original_photos import is_original
 from ..v2.teacher_mapping import MappingTeacher
 from .review_cache import review_settings
 
-PROTOCOL = "gpt_joint_scene_entrances_v4"
-DISCOVERY_PROTOCOLS = {PROTOCOL, "gpt_global_map_photo_entrance_v3",
+PROTOCOL = "gpt_joint_scene_entrance_coverage_v5"
+DISCOVERY_PROTOCOLS = {PROTOCOL, "gpt_joint_scene_entrances_v4", "gpt_global_map_photo_entrance_v3",
                        "gpt_global_map_entrance_discovery_v2", "gpt_space_entrance_discovery_v1"}
 PROMPT = """In ONE joint annotation, mark ALL meaningful doors and entrances/exits
 of this entire indoor scene on the supplied coordinate-labelled maps.
@@ -51,8 +51,8 @@ of entrances. Do not guess hidden entrances. The program handles geometry
 binding and trusts your semantic judgments."""
 
 
-def discovery_batches(data, capture, image_paths, views_per_batch, max_views_per_floor=32):
-    """Select globally distributed photo evidence, never portal candidates."""
+def discovery_batches(data, capture, image_paths, views_per_batch, max_views_per_floor=32, *, coverage_audit=None):
+    """Prioritize entrance evidence, then supplement with global room views."""
     floors = {f.id: f for f in map(Floor.load, data["floor_maps"])}
     regions = data["semantic"]["regions"]
     # Explicit map-only discovery still sends one complete map per mapped layer.
@@ -151,6 +151,9 @@ def discovery_batches(data, capture, image_paths, views_per_batch, max_views_per
     # first, then graph-distance coverage and complementary viewing directions.
     # The cap is on auxiliary photographs, not on the number of entrances.
     from .global_regions import select_global_views
+    from .portal_view_selection import prioritize_entrance_views
+    priority,coverage=prioritize_entrance_views(data,floors,capture,image_paths,max_views_per_floor)
+    if coverage_audit is not None:coverage_audit.update(coverage)
     batches = {}
     photo_covered = set()
     for fid in sorted({r["floor"] for r in regions.values()}):
@@ -171,7 +174,13 @@ def discovery_batches(data, capture, image_paths, views_per_batch, max_views_per
         scoped={**data,"semantic":{**data["semantic"],"regions":floor_regions}}
         cues=[{"ref":r} for region in floor_regions.values() for ref in region.get("label_evidence",[])
               if (r:=simulator_ref(ref)) in index]
-        chosen=select_global_views(scoped,index,cues,min(max_views_per_floor,len(index))) if index else []
+        # Retain entrance-priority views before any generic room coverage.
+        preferred=priority.get(fid,[])
+        for row in preferred:by_ref[row[1]]=row
+        chosen=list(dict.fromkeys(row[1] for row in preferred))
+        if len(chosen)<max_views_per_floor and index:
+            fallback=select_global_views(scoped,index,cues,min(max_views_per_floor,len(index)))
+            chosen=list(dict.fromkeys(chosen+fallback))[:max_views_per_floor]
         photo_covered.update(rid for ref in chosen for rid in by_ref[ref][4])
         # No photo is required to identify entrances directly on the map.
         for start in range(0,max(1,len(chosen)),views_per_batch):
@@ -404,8 +413,11 @@ def run_discovery(data,capture,config,dest,*,image_paths=None,max_calls=None):
     maximum=cfg.get("max_views_per_floor",64)
     if type(maximum) is not int or not 0<=maximum<=128:
         raise ValueError("max_views_per_floor must be an integer in [0,128]")
-    floors,batches,missing=discovery_batches(data,capture,image_paths,max(1,maximum),maximum)
+    coverage_audit={}
+    floors,batches,missing=discovery_batches(data,capture,image_paths,max(1,maximum),maximum,coverage_audit=coverage_audit)
     picked,by_floor=joint_inventory(batches)
+    write_json(dest/"entrance-photo-coverage.json",{"method":"estimated_frustum_and_view_diversity_not_visual_ground_truth",
+        "layers":coverage_audit})
     map_ids=sorted({r["floor"] for r in data["semantic"]["regions"].values()})
     manifest={"scene":{"floors":map_ids,"refs":[p[1] for p in picked],
                        "refs_by_floor":{str(fid):refs for fid,refs in by_floor.items()}}}
@@ -416,6 +428,8 @@ def run_discovery(data,capture,config,dest,*,image_paths=None,max_calls=None):
            "without_images":missing,"unreviewed":["scene"],"status":"not_needed",
            "regions_without_images":missing,"max_views_per_floor":maximum,
            "planned_photo_count":len(picked),"reviewed_view_count":0,
+           "entrance_photo_coverage":{fid:{k:v for k,v in row.items() if k!="coverage"}
+                                     for fid,row in coverage_audit.items()},
            "discovery_requests":0,"discovered_portals":0}
     def finish():
         write_json(dest/"audit.json",audit)

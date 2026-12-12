@@ -122,6 +122,17 @@ class PortalDiscoveryTests(unittest.TestCase):
             self.assertEqual(result["photo_confirmation"]["requests"],0)
             self.assertEqual(len(data["semantic"]["portal_reviews"]),1)
 
+    def test_entrance_view_coverage_precedes_generic_room_coverage(self):
+        from cognitive_vln.v3.portal_view_selection import greedy_multiview
+        rows=[(0.,str(i),None,{"position":p},[]) for i,p in enumerate(
+            ([0.,1.,0.],[1.,1.,0.],[2.,1.,0.],[3.,1.,0.]))]
+        targets=[{"kind":"crossing_hint"},{"kind":"interior"},{"kind":"perimeter"}]
+        quality=np.array([[.8,0.,0.],[.8,0.,0.],[0.,1.,1.],[0.,1.,1.]])
+        rays=np.array([[[1.,0.]]*3,[[0.,1.]]*3,[[1.,0.]]*3,[[0.,1.]]*3])
+        chosen,count=greedy_multiview(rows,targets,quality,rays,2)
+        self.assertEqual(chosen,[0,1])
+        self.assertEqual(count.tolist(),[2,0,0])
+
     def test_gpt_portal_without_geometry_is_retained(self):
         record={"kind":"portal","floor":0,"cell":[3,4],"position":[.35,0.,.45],
                 "connections":["r"],"description":"shower entrance","evidence_refs":["f:front"],"edge":None}
