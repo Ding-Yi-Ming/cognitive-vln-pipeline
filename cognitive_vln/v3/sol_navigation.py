@@ -163,6 +163,8 @@ def navigate(sim, task, data, floors, cfg, teacher, facts):
         else:
             option = options[selected]
             result = motor.execute(option)
+            if motor.recovery is not None:
+                log["motor_recovery"] = motor.recovery
             actual = motor.steps[log["action_index_start"]:]
             movement = record_history(planner.data, actual, result, selected)
             positions = [step["position"] for step in actual]

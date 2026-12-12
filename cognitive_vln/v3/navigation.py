@@ -34,6 +34,7 @@ from .visual_evidence import save_current, decision_visual
 from .evidence_trust import usable_object, semantic_hint, object_trust
 from .entity_proximity import prefer_closer_verified_bindings
 from .portal_review import portal_event
+from .nav2_recovery import PositionGoalChecker, SmacLattice, recover, forward_endpoint
 
 
 DEFAULT_START_SNAP_M = .94
@@ -233,6 +234,23 @@ def route_step_candidates(path,p,forward,best,projection):
             priority=1.75*advance-1.5*where[0]+.65*(remaining-end)-.026*abs(i)
             options.append((priority,i,point))
     return sorted(options,key=lambda x:-x[0])
+
+
+def verified_step(planner,p,options,local):
+    """Prefer a verified step that won't strand the agent between height bins."""
+    floors=getattr(planner,"floors",())
+    first=None
+    for _,turn,q in options:
+        if not planner.steerable(p,q,local):
+            continue
+        if first is None:
+            first=turn,q
+        # Only actual overlapping navigation cells count. The nearest-floor
+        # fallback for an unmapped column is not a second support surface.
+        flat=[q[0],p[1],q[2]]
+        if pose_floor(floors,flat) is pose_floor(floors,q) or planner.steerable(p,flat,local):
+            return turn,q
+    return first
 
 
 class Planner:
@@ -934,8 +952,12 @@ class Motor:
         self.steps=[]
         self.distance=0.
         self.supplement=None
+        self.reached_goal=None
+        self.recovery=None
 
     def reset(self,task):
+        self.reached_goal=None
+        self.recovery=None
         raw=self.sim.reset(task.start,task.rotation)
         self.steps=[self.sim.pose()]
         return self.live.capture(raw)
@@ -968,20 +990,93 @@ class Motor:
 
     def execute(self,route):
         path=route["path"]
-        best=0.
-        progress_mark=0.
+        goal=tuple(path[-1])
+        initial=dist(self.sim.pose()["position"],goal)
+        # A new, very short command can still request a full forward step.
+        # Use Habitat's 0.75-step acceptance radius for it. Preserve the
+        # configured arrival radius when the same destination is reissued.
+        radius=self.arrival
+        if initial<=radius and goal!=self.reached_goal:
+            radius=min(radius,.75*MOVES["move_forward"])
+        checker=PositionGoalChecker(radius)
+        self.recovery=None
+        self.route_arc=0.
+        result=recover(lambda:self._track(path,checker,radius),
+                       lambda failure:self._rejoin(path,failure))
+        self.reached_goal=goal if result=="arrived" else None
+        return result
+
+    def _rejoin(self,path,failure):
+        p=self.sim.pose()["position"]
+        floor=pose_floor(getattr(self.planner,"floors",()),p)
+        if floor is None or floor.links is None or self.planner.floor(p) is not floor:
+            return failure
+        # Plan to a point one local-plan window ahead on the original
+        # route, never to a different graph node or across floors.
+        arc=min(length(path),self.route_arc+1.)
+        projection=project_on_path(path,p,min_s=arc,max_s=arc)
+        if projection is None or self.planner.floor(projection[2]) is not floor:
+            return failure
+        target=projection[2]
+        def verified(a,b):
+            return (self.planner.floor(a) is floor and self.planner.floor(b) is floor
+                    and line_checked(floor,a,b) and self.planner.steerable(a,b,self.live.local))
+        lattice=SmacLattice(floor,self.sim.forward(),verified)
+        tolerance=min(.75*MOVES["move_forward"],self.arrival)
+        plan=lattice.create_path(p,target,tolerance)
+        self.recovery={"trigger":failure,"target":target,"planned_actions":len(plan),"executed":0}
+        if not plan:
+            return failure
+        if (len(self.steps)-1+len(plan)>self.config["max_actions"]
+                or self.distance+plan.count("move_forward")*MOVES["move_forward"]>self.config["max_travel_m"]):
+            return "budget"
+        for key in plan:
+            if key=="move_forward":
+                # Rotations update live depth. Recheck the actual ray from
+                # the current pose, even if planning passed before the turn.
+                p=self.sim.pose()["position"]
+                dest=forward_endpoint(floor,p,np.asarray(self.sim.forward())*MOVES["move_forward"])
+                if dest is None or not verified(p,dest):
+                    return "local_unverified"
+            status=self.action(key)
+            self.recovery["executed"]+=1
+            if status:
+                return status
+            if key=="move_forward":
+                # End the detour as soon as we regain the verified path
+                # past the blockage. Discard the unused suffix.
+                p=self.sim.pose()["position"]
+                on_path=project_on_path(path,p,height_aware=True,min_s=self.route_arc,max_s=arc)
+                if (on_path and on_path[1]>=self.route_arc+MOVES["move_forward"]
+                        and dist(p,on_path[2])<=tolerance and verified(p,on_path[2])):
+                    self.route_arc=on_path[1]
+                    return None
+        p=self.sim.pose()["position"]
+        if dist(p,target)>tolerance or not verified(p,target):
+            return failure
+        self.route_arc=arc
+        return None
+
+    def _track(self,path,checker,radius):
+        best=self.route_arc
+        progress_mark=best
         visited=[]
-        initial=dist(self.sim.pose()["position"],path[-1])
-        tolerance=min(self.arrival,max(.10,initial*.40))
+        total=length(path)
         while self.available():
             p=self.sim.pose()["position"]
-            remaining=dist(p,path[-1])
-            if remaining<=tolerance and dist(p,path[-1])<=tolerance+.12:
-                return "arrived"
             projection=tracking_projection(path,p,best,height_aware=True)
+            if projection is not None:
+                best=max(best,projection[1])
+                self.route_arc=best
+            gap=dist(p,path[-1])
+            # A short command may start inside tolerance on the other
+            # side of a barrier. Never skip a detour on proximity alone.
+            if (gap<=radius and (gap<=.02 or (best>0 and total-best<=radius)
+                    or self.planner.steerable(p,path[-1],self.live.local))
+                    and checker.is_goal_reached(p,path[-1],total-best)):
+                return "arrived"
             if projection is None or projection[0]>.65:
                 return "left_route"
-            best=max(best,projection[1])
             # Only compare positions reached by forward actions in this leg.
             # Revisiting a crossing later along the route is legitimate.
             if best-progress_mark > .045:
@@ -991,7 +1086,7 @@ class Motor:
                 return "route_stalled"
             visited.append(p)
             options=route_step_candidates(path,p,self.sim.forward(),best,projection)
-            valid=next(((i,q) for _,i,q in options if self.planner.steerable(p,q,self.live.local)),None)
+            valid=verified_step(self.planner,p,options,self.live.local)
             if not valid:
                 return "local_unverified"
             steps,target=valid
@@ -1141,6 +1236,8 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
             log["execution_path"] = path
             execution = {**chosen,"path":path}
         result=motor.execute(execution)
+        if motor.recovery is not None:
+            log["motor_recovery"]=motor.recovery
         log["result"]=result
         log["action_index_end"]=len(motor.steps)-1
         receipt=record_history(planner.data,motor.steps[log["action_index_start"]:],result,chosen["goal"],
