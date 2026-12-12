@@ -123,6 +123,35 @@ class PortalDiscoveryTests(unittest.TestCase):
             self.assertEqual(result["photo_confirmation"]["requests"],0)
             self.assertEqual(len(data["semantic"]["portal_reviews"]),1)
 
+    def test_door_photo_selection_does_not_fill_a_quota(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        f=Floor(0,0.,.1,(0,0),np.ones((10,10),bool),np.zeros((10,10),bool),
+                np.ones((10,10)),np.ones((10,10),bool))
+        with TemporaryDirectory() as dest:
+            path=Path(dest)/"photo.jpg"
+            path.touch()
+            camera={"position":[.25,1.,.25],"rotation_xyzw":[0.,0.,0.,1.]}
+            refs=["f%d:front"%i for i in range(8)]
+            frames={r.split(":")[0]:{"pose":{"position":[.25,0.,.25]},
+                     "views":{"front":{"camera":camera,"rgb":"photo.jpg"}}} for r in refs}
+            data={"floor_maps":[{}],"geometry":{"nodes":{},"edges":{}},"frames":frames,
+                  "semantic":{"regions":{"r":{"floor":0,"cells":[[2,2]],"evidence_refs":refs}}},
+                  "semantic_observation_audit":{"detector_refs":refs}}
+            rows=[(0.,ref,path,camera,["r"]) for ref in refs[:2]]
+            hints={"door":{"floor":0,"candidates":["r"],"edges":{"e":[.25,0.,.25]}}}
+            with patch("cognitive_vln.v3.portal_discovery.Floor.load",return_value=f), patch(
+                 "cognitive_vln.v3.portal_review.crossing_candidates",return_value=hints), patch(
+                 "cognitive_vln.v3.region_boundary_review._view_info",return_value=rows) as retrieve:
+                _,batches,missing=discovery_batches(data,Path(dest),None)
+                picked,_=joint_inventory(batches)
+                self.assertEqual([p[1] for p in picked],refs[:2])
+                self.assertEqual(retrieve.call_args.args[5],2)
+                self.assertEqual(missing,[])
+                # A high explicit cap is not a request to pad the input.
+                _,batches,_=discovery_batches(data,Path(dest),None,32,100)
+                self.assertEqual(len(joint_inventory(batches)[0]),2)
+
     def test_fixed_photo_inventory_does_not_expand_to_history(self):
         data={"semantic_observation_audit":{"detector_refs":["a:front","b:front"]},
               "frames":{"other":{"views":{"front":{}}}}}

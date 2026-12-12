@@ -60,7 +60,7 @@ def fixed_photo_refs(data):
     return set(refs)
 
 
-def discovery_batches(data, capture, image_paths, views_per_batch, max_views_per_floor=32):
+def discovery_batches(data, capture, image_paths, views_per_batch=32, max_views_per_floor=None):
     """Prepare GPT inputs only, using the fixed mapping photo inventory."""
     floors = {f.id: f for f in map(Floor.load, data["floor_maps"])}
     regions = data["semantic"]["regions"]
@@ -156,10 +156,8 @@ def discovery_batches(data, capture, image_paths, views_per_batch, max_views_per
                 value = item(ref)
                 if value and value[0][1] in missing and len(groups[value[0]])<views_per_batch:
                     groups[value[0]].append(value[1])
-    # Reuse the existing global-region view selection: one station per region
-    # first, then graph-distance coverage and complementary viewing directions.
-    # The cap is on auxiliary photographs, not on the number of entrances.
-    from .global_regions import select_global_views
+    # Use existing boundary photo retrieval on the frozen inventory.
+    # Select useful evidence, not a fixed-size global room sample.
     from .region_boundary_review import _view_info
     from .portal_review import crossing_candidates
     # Reuse the existing door/boundary photo retrieval, but expose only the
@@ -179,21 +177,15 @@ def discovery_batches(data, capture, image_paths, views_per_batch, max_views_per
     for fid in sorted({r["floor"] for r in regions.values()}):
         floor_regions={rid:r for rid,r in regions.items() if r["floor"]==fid}
         by_ref={}
-        index={}
-        for rid,region in sorted(floor_regions.items()):
-            station_ids=[n for n in region.get("nodes",[]) if n in nodes and nodes[n]["floor"]==fid]
+        for rid in sorted(floor_regions):
             for picked in groups.get((fid,rid),[]):
-                if not station_ids:
-                    continue
                 ref=picked[1]
-                point=picked[3]["position"]
-                n=min(station_ids,key=lambda n:(dist(point,nodes[n]["position"]),n))
-                if ref not in index:
+                if ref in by_ref:
+                    previous=by_ref[ref]
+                    by_ref[ref]=(*previous[:4],sorted(set(previous[4])|set(picked[4])))
+                else:
                     by_ref[ref]=picked
-                    index[ref]=n
-        scoped={**data,"semantic":{**data["semantic"],"regions":floor_regions}}
-        cues=[{"ref":r} for region in floor_regions.values() for ref in region.get("label_evidence",[])
-              if (r:=simulator_ref(ref)) in index]
+
         # Existing portal evidence is reused only if it belongs to the fixed
         # measured photo inventory. Old portal IDs/labels are not sent to GPT.
         door_groups=[]
@@ -202,30 +194,50 @@ def discovery_batches(data, capture, image_paths, views_per_batch, max_views_per
                 continue
             cells=[list(map(int,floors[fid].index(p))) for p in g["edges"].values()]
             group={"floor":fid,"candidates":g["candidates"],"cells":cells}
-            rows=_view_info(photo_source,group,floors[fid],capture,image_paths,4,refs)
+            rows=_view_info(photo_source,group,floors[fid],capture,image_paths,2,refs)
             if rows:
                 door_groups.append(rows)
         for _,p in sorted(data["semantic"].get("portals",{}).items()):
             if p.get("floor")!=fid:
                 continue
-            rows=[by_ref[r] for r in p.get("evidence_refs",[]) if r in by_ref]
+            rows=[by_ref[r] for r in dict.fromkeys(p.get("evidence_refs",[])) if r in by_ref][:2]
             if rows:
                 door_groups.append(rows)
-        # Arrange existing retrieved photos by round-robin: one view of each
-        # opening first, then additional views. The original photo inventory,
-        # geometry, and keyframe algorithms are unchanged.
+        # One view of each opening first, then a second. There is no
+        # default image quota, and no padding with unrelated room photos.
         chosen=[]
-        for i in range(max((len(rows) for rows in door_groups),default=0)):
+        def include(row):
+            ref=row[1]
+            if ref in by_ref:
+                previous=by_ref[ref]
+                by_ref[ref]=(*previous[:4],sorted(set(previous[4])|set(row[4])))
+            else:
+                by_ref[ref]=row
+            if ref not in chosen and (max_views_per_floor is None or len(chosen)<max_views_per_floor):
+                chosen.append(ref)
+
+        for i in range(2):
             for rows in door_groups:
-                if i>=len(rows):
+                if i<len(rows):
+                    include(rows[i])
+
+        # Only rooms with no selected evidence get a small discovery aid.
+        # Preserve opportunities to find entrances absent from graph hints,
+        # without filling any arbitrary image budget.
+        for rid,region in sorted(floor_regions.items()):
+            if any(rid in by_ref[ref][4] for ref in chosen):
+                continue
+            seeds={r for ref in region.get("label_evidence",[]) if (r:=simulator_ref(ref))}
+            rows=sorted(groups.get((fid,rid),[]),key=lambda row:(row[1] not in seeds,row[1]))
+            used_frames=set()
+            for row in rows:
+                frame_id=row[1].split(":",1)[0]
+                if frame_id in used_frames:
                     continue
-                row=rows[i]
-                by_ref.setdefault(row[1],row)
-                if row[1] not in chosen and len(chosen)<max_views_per_floor:
-                    chosen.append(row[1])
-        if len(chosen)<max_views_per_floor and index:
-            fallback=select_global_views(scoped,index,cues,min(max_views_per_floor,len(index)))
-            chosen=list(dict.fromkeys(chosen+fallback))[:max_views_per_floor]
+                include(row)
+                used_frames.add(frame_id)
+                if len(used_frames)>=2:
+                    break
         photo_covered.update(rid for ref in chosen for rid in by_ref[ref][4])
         # No photo is required to identify entrances directly on the map.
         for start in range(0,max(1,len(chosen)),views_per_batch):
@@ -455,13 +467,14 @@ def run_discovery(data,capture,config,dest,*,image_paths=None,max_calls=None):
     """Send every map layer and all selected photos together, exactly once."""
     dest=Path(dest);dest.mkdir(parents=True,exist_ok=True)
     cfg=config.get("portal_review",{})
-    maximum=cfg.get("max_views_per_floor",64)
-    if type(maximum) is not int or not 0<=maximum<=128:
-        raise ValueError("max_views_per_floor must be an integer in [0,128]")
-    floors,batches,missing=discovery_batches(data,capture,image_paths,max(1,maximum),maximum)
+    maximum=cfg.get("max_views_per_floor")
+    if maximum is not None and (type(maximum) is not int or maximum<0):
+        raise ValueError("max_views_per_floor must be null or a nonnegative integer")
+    # Explicit experimental caps are optional, not the normal policy.
+    floors,batches,missing=discovery_batches(data,capture,image_paths,32,maximum)
     picked,by_floor=joint_inventory(batches)
     map_ids=sorted({r["floor"] for r in data["semantic"]["regions"].values()})
-    if maximum>0 and not {p[1] for p in picked}<=fixed_photo_refs(data):
+    if maximum!=0 and not {p[1] for p in picked}<=fixed_photo_refs(data):
         raise ValueError("GPT photo input escaped the fixed mapping inventory")
     manifest={"scene":{"floors":map_ids,"refs":[p[1] for p in picked],
                        "refs_by_floor":{str(fid):refs for fid,refs in by_floor.items()}}}
@@ -481,7 +494,7 @@ def run_discovery(data,capture,config,dest,*,image_paths=None,max_calls=None):
         return finish()
     if max_calls is not None and max_calls<=0:
         audit["status"]="budget_limited";return finish()
-    if maximum>0 and len(picked)<2:
+    if maximum!=0 and len(picked)<2:
         audit.update(status="partial",errors=["fewer than two archived scene views available"])
         return finish()
     try:
