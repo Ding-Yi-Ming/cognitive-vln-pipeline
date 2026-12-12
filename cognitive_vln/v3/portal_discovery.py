@@ -258,7 +258,9 @@ def discovery_batches(data, capture, image_paths, views_per_batch=32, max_views_
             previous.update(data["semantic"].get(key,{}))
         def local_photos(position, connections, evidence=()):
             cell=tuple(map(int,floors[fid].index(position)))
-            if not floors[fid].contains(cell):
+            # A toilet, partition or closed doorway may occupy a blocked
+            # cell. Bounds, not walkability, determine photo search validity.
+            if not all(0<=v<n for v,n in zip(cell,floors[fid].nav.shape)):
                 return []
             group={"floor":fid,"candidates":connections,"cells":[list(cell)]}
             rows=_view_info(photo_source,group,floors[fid],capture,image_paths,12,refs)
@@ -286,7 +288,14 @@ def discovery_batches(data, capture, image_paths, views_per_batch=32, max_views_
                                               "toilet","door","doorway","sliding door","glass door"}):
                 continue
             evidence=obj.get("vlm_annotation",{}).get("evidence_refs",[])
-            rows=local_photos(obj["position"],[rid],evidence)
+            point=list(obj["position"])
+            # Fixture centers are elevated object coordinates, whereas the
+            # photo projection helper expects a ground-level location.
+            cell=tuple(map(int,floors[fid].index(point)))
+            if not all(0<=v<n for v,n in zip(cell,floors[fid].nav.shape)):
+                continue
+            point[1]=floors[fid].xyz(cell)[1]
+            rows=local_photos(point,[rid],evidence)
             if rows:
                 door_groups.append(rows)
         # One view of each opening first, then a second. There is no
@@ -627,9 +636,11 @@ def run_discovery(data,capture,config,dest,*,image_paths=None,max_calls=None):
         response=teacher.json_request(PROMPT,context,images)
         write_json(dest/"response-001.json",response)
         row_errors=[]
-        confirmed,pending=validate_joint_discoveries(response,maps,picked,floors,map_only=maximum==0,row_errors=row_errors)
-        write_json(dest/"invalid-portal-rows.json",row_errors)
-        audit["invalid_rows"]=row_errors
+        try:
+            confirmed,pending=validate_joint_discoveries(response,maps,picked,floors,map_only=maximum==0,row_errors=row_errors)
+        finally:
+            write_json(dest/"invalid-portal-rows.json",row_errors)
+            audit["invalid_rows"]=row_errors
         if row_errors:
             teacher.reject_review(PROMPT,context,images)
         else:
