@@ -24,8 +24,9 @@ from .pre_review_geometry import cells, safe, _link_evidence
 from ..v2.object_vocabulary import normalize_label, known_object_category
 from ..v2.official_object_terms import FINE_OBJECT_PARENTS, OFFICIAL_FAMILY_HINTS
 
-PROTOCOL = "confirmed_render_vocab_all_source_post_review_dedup_v7"
-LEGACY_PROTOCOLS = ("confirmed_render_vocab_point_position_surface_post_review_native_supplement_v6",
+PROTOCOL = "confirmed_render_vocab_all_source_hard_surface_dedup_v8"
+LEGACY_PROTOCOLS = ("confirmed_render_vocab_all_source_post_review_dedup_v7",
+                    "confirmed_render_vocab_point_position_surface_post_review_native_supplement_v6",
                     "confirmed_render_union_native_supplement_v1",
                     "confirmed_render_position_union_native_supplement_v2",
                     "confirmed_render_semantic_position_union_native_supplement_v3",
@@ -91,21 +92,22 @@ def _position_category_match(a,b):
         or (b=="light fixture" and a in _LIGHT_FIXTURE_TYPES))
 
 
-def _confirmed_surface_cells(row):
+def _confirmed_surface_cells(row, *, hard=False):
     """Collect valid retained measured surfaces of an already reviewed object.
 
     Multiple masks from one frame are allowed here: they were not suitable
     for pre-review mask inheritance, but they do not invalidate the confirmed
-    physical landmark as a reference for coverage. Never use reflected or
-    pending geometry, or synthesize a surface for a point landmark.
+    physical landmark as a reference for coverage. For final hard dedup,
+    use all retained measured voxels including optical-risk observations.
+    Never synthesize a point landmark surface or use pending geometry.
     """
     if point_only(row) or row.get("experimental_geometry_pending"):
         return set()
     return set().union(*(decode_surface(o["values"].get(GRAPH_FIELD) or "")
         for o in row.get("attributes",[])
-        if not o["values"].get("possible_reflection")
+        if hard or (not o["values"].get("possible_reflection")
         and not o["values"].get("possible_reflection_hint")
-        and len(o["values"].get("polygon") or [])>=3))
+        and len(o["values"].get("polygon") or [])>=3)))
 
 
 def _position(row):
@@ -141,8 +143,9 @@ def plan_within_source(rows, blocked=()):
     """Final-label deduplication without a 75cm same-source position rule.
 
     Retain a fixed confirmed carrier and never average coordinates or invent
-    geometry. Every donor must directly match its carrier; distinct evidence
-    and incompatible co-view masks veto suppression.
+    geometry. Final compatible-label 10cm/80% surface coverage is a hard
+    suppression rule, independent of material, reflection and old vetoes.
+    Distinct evidence still gates the weaker mask/point routes.
     """
     veto={frozenset(p) for p in blocked if len(p)==2}
     records={}
@@ -150,7 +153,7 @@ def plan_within_source(rows, blocked=()):
         domain=observation_domain(row)
         if domain not in ("simulator","original") or not _confirmed(row):
             continue
-        ps=_confirmed_surface_cells(row)
+        ps=_confirmed_surface_cells(row,hard=True)
         xyz=voxel_centers(ps,GRAPH_VOXEL_M) if len(ps)>=12 else None
         records[eid]={"domain":domain,"point":point_only(row),"pos":_position(row),
                       "risk":_optical_risk(row),"ids":_raw_ids(eid,row),
@@ -161,7 +164,19 @@ def plan_within_source(rows, blocked=()):
         return (any(frozenset((x,y)) in veto for x in records[a]["ids"] for y in records[b]["ids"])
                 or same_frame_conflict(rows[a],rows[b]))
 
-    def direct(a,b):
+    def hard_surface(a,b):
+        x,y=records[a],records[b]
+        if (x["domain"]!=y["domain"] or not _position_category_match(rows[a]["category"],rows[b]["category"])
+                or x["tree"] is None or y["tree"] is None):
+            return None
+        if np.linalg.norm(np.maximum(0.,np.maximum(x["lo"]-y["hi"],y["lo"]-x["hi"])))>COVERAGE_DISTANCE_M+1e-8:
+            return None
+        n=int(np.count_nonzero(y["tree"].query(x["xyz"],k=1)[0]<=COVERAGE_DISTANCE_M+1e-8))
+        if not contained(n,x["n"]):
+            return None
+        return {"reason":"same_source_surface_coverage","coverage_fraction":n/x["n"]}
+
+    def weak(a,b):
         x,y=records[a],records[b]
         if (x["domain"]!=y["domain"] or not _position_category_match(rows[a]["category"],rows[b]["category"])
                 or conflicts(a,b)):
@@ -173,35 +188,47 @@ def plan_within_source(rows, blocked=()):
                 d=float(np.linalg.norm(x["pos"]-y["pos"]))
                 if d<=POINT_POSITION_DISTANCE_M+1e-8:
                     return {"reason":"same_source_point_position","position_distance_m":d}
-            return None
-        # Optical-risk surfaces need direct visual evidence, not just a
-        # potentially shared background proxy.
-        if x["risk"] or y["risk"] or x["tree"] is None or y["tree"] is None:
-            return None
-        if np.linalg.norm(np.maximum(0.,np.maximum(x["lo"]-y["hi"],y["lo"]-x["hi"])))>COVERAGE_DISTANCE_M+1e-8:
-            return None
-        n=int(np.count_nonzero(y["tree"].query(x["xyz"],k=1)[0]<=COVERAGE_DISTANCE_M+1e-8))
-        if not contained(n,x["n"]):
-            return None
-        for o in rows[a].get("attributes",[]):
-            ps=decode_surface(o["values"].get(GRAPH_FIELD) or "")
-            if (not ps or len(o["values"].get("polygon") or [])<3
-                    or not np.any(y["tree"].query(voxel_centers(ps,GRAPH_VOXEL_M),k=1)[0]<=COVERAGE_DISTANCE_M+1e-8)):
-                return None
-        return {"reason":"same_source_surface_coverage","coverage_fraction":n/x["n"]}
+        return None
 
-    # Reliable measured carriers first, then larger measured surface and
-    # more views. Each carrier stays unchanged throughout this pass.
-    order=sorted(records,key=lambda eid:(records[eid]["point"],records[eid]["risk"],
-                 -records[eid]["n"],-len(rows[eid].get("attributes",[])),eid))
-    filtered={};survivors=[];members=defaultdict(list)
+    # Compute both directed coverages once. Prefer the larger measured
+    # carrier, then cleaner geometry and more views. A carrier stays fixed;
+    # no inferred transitive identity or arbitrary ambiguous-candidate veto.
+    order=sorted(records,key=lambda eid:(records[eid]["point"],-records[eid]["n"],
+                 records[eid]["risk"],-len(rows[eid].get("attributes",[])),eid))
+    incoming=defaultdict(dict)
+    for i,a in enumerate(order):
+        for b in order[i+1:]:
+            for donor,carrier in ((a,b),(b,a)):
+                d=hard_surface(donor,carrier)
+                if d is not None:
+                    incoming[carrier][donor]=d
+    filtered={};fixed=set();members=defaultdict(list)
+    # Prefer fixed direct carriers with many measured cells. If only the
+    # reverse direction meets 80%, that direction is also eligible.
+    for b in order:
+        if b in filtered:
+            continue
+        donors={a:d for a,d in incoming[b].items() if a not in filtered and a not in fixed}
+        if not donors:
+            continue
+        fixed.add(b)
+        for a,d in donors.items():
+            filtered[a]={**d,"reference":b,"source_domain":records[a]["domain"]}
+            members[b].append(a)
+    # Preserve existing point/mask behavior for everything not resolved by
+    # hard surface coverage. Never remove a fixed hard-surface carrier.
+    survivors=[]
     for a in order:
+        if a in filtered:
+            continue
+        if a in fixed:
+            survivors.append(a)
+            continue
         options=[]
         for b in survivors:
-            d=direct(a,b)
+            d=weak(a,b)
             if d is not None and not any(conflicts(a,c) for c in members[b]):
                 options.append((b,d))
-        # Never resolve an ambiguous donor by arbitrary ID ordering.
         if len(options)!=1:
             survivors.append(a)
             continue
@@ -242,8 +269,10 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
     landmarks, including glass points, use only this semantic position route.
     Broad non-point furniture protection applies before semantic review.
     After review material-risk centers cannot alone trigger a 75cm removal.
-    Surface fallback retains
-    the existing category-independent union coverage rule. Neither route
+    Before review the existing category-independent union rule is unchanged.
+    After review compatible-label 10cm/80% coverage is a hard rule: optical
+    flags, historical distinct vetoes and extra observations do not block it.
+    Neither route
     modifies the confirmed rendered geometry or sends duplicate images to GPT.
     After semantic review, both sides use their confirmed labels and retained
     measured surfaces. Only semantically compatible surfaces may cover a
@@ -266,7 +295,7 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
         raw=_raw_ids(eid,row)
         if label and p is not None:
             position_refs[label].append((eid,p,raw,point_only(row),_optical_risk(row)))
-        ps=_confirmed_surface_cells(row)
+        ps=_confirmed_surface_cells(row,hard=post_review)
         if len(ps)<12:
             continue
         xyz=voxel_centers(ps,GRAPH_VOXEL_M)
@@ -312,7 +341,11 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
         if any(blocked_pair for _,_,blocked_pair,_,_,_ in matches):
             decisions[eid]={"reason":"explicit_distinct_evidence",
                             "position_distinct_ids":sorted(ref for _,ref,b,_,_,_ in matches if b)}
-            continue
+            if not post_review or native_point:
+                continue
+            # A distinct position match does not veto the final hard
+            # compatible-label surface rule.
+            matches=[]
         if matches:
             distance,ref,_,rendered_label,threshold,reference_point=min(matches)
             d={"reason":"covered_by_same_category_position",
@@ -332,7 +365,7 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
                             "position_distance_threshold_m":POINT_POSITION_DISTANCE_M}
             continue
         if post_review:
-            ps=_confirmed_surface_cells(row)
+            ps=_confirmed_surface_cells(row,hard=True)
         else:
             if not safe(row):
                 decisions[eid]={"reason":"unreliable_geometry"};continue
@@ -359,7 +392,8 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
                 continue
             if distinct(raw,ref_raw):
                 distinct_near=True
-                continue
+                if not post_review:
+                    continue
             covered|=matched
             contributors[ref]=n
         n=int(np.count_nonzero(covered))
@@ -373,11 +407,11 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
         d={"surface_voxels":len(ps),"covered_voxels":n,"coverage_fraction":n/len(ps),
            "covering_rendered_ids":sorted(contributors),
            "per_reference_matched_voxels":contributors,"unsupported_refs":unsupported}
-        if distinct_near:
+        if distinct_near and not post_review:
             d["reason"]="explicit_distinct_evidence"
         elif not contained(n,len(ps)):
-            d["reason"]="uncovered_surface"
-        elif unsupported:
+            d["reason"]="explicit_distinct_evidence" if distinct_near else "uncovered_surface"
+        elif unsupported and not post_review:
             d["reason"]="unsupported_observation"
         else:
             d["reason"]="covered_by_confirmed_rendered_union"

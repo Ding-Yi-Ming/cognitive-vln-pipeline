@@ -79,7 +79,7 @@ def test_same_source_never_uses_75cm_for_ordinary_objects():
         assert not plan_within_source({"a":a,"b":b})["filtered"]
         b["attributes"][0]["values"][GRAPH_FIELD]=encode_surface(pts+[0,0,.05],GRAPH_VOXEL_M)
         assert len(plan_within_source({"a":a,"b":b})["filtered"])==1
-        assert not plan_within_source({"a":a,"b":b},[["a","b"]])["filtered"]
+        assert len(plan_within_source({"a":a,"b":b},[["a","b"]])["filtered"])==1
 
 
 def test_same_source_point_and_overlapping_glass_masks():
@@ -128,3 +128,30 @@ def test_within_source_replay_and_cross_domain_rejection():
     report["post_review_coverage"]["within_source_dedup"]["filtered"]["b"]["reference"]="n"
     with pytest.raises(ValueError):
         apply_incremental(frozen,{"native_incremental":report})
+
+
+def test_final_hard_surface_ignores_optical_and_old_distinct_vetoes():
+    from cognitive_vln.v3.native_incremental import plan_within_source
+    pts=np.array([[i*.025+.01,.01,.01] for i in range(40)])
+    for prefix in ("front","original_front"):
+        a=row("f001:"+prefix,pts,"mirror",True)
+        b=row("f002:"+prefix,pts+[0,.05,0],"mirror",True)
+        b["attributes"][0]["values"].update(material_hint="specular",possible_reflection_hint=True)
+        report=plan_within_source({"a":a,"b":b},[["a","b"]])
+        assert len(report["filtered"])==1
+        assert next(iter(report["filtered"].values()))["coverage_fraction"]==1.
+        b["category"]="chair"
+        assert not plan_within_source({"a":a,"b":b})["filtered"]
+
+
+def test_final_cross_source_hard_surface_ignores_optical_and_extra_view():
+    pts=np.array([[i*.025+.01,.01,.01] for i in range(100)])
+    a=row("f001:front",pts,"mirror",True)
+    b=row("f002:original_front",pts+[0,.05,0],"mirror",True)
+    b["attributes"][0]["values"].update(material_hint="specular",possible_reflection=True)
+    extra=row("f003:original_front",pts[:12]+[0,.5,0],"mirror",True)["attributes"][0]
+    b["attributes"].append(extra)
+    report=plan_native_coverage({"b":b},{"a":a},{},[["a","b"]],post_review=True)
+    assert report["filtered"]["b"]["coverage_fraction"]>=.80
+    assert report["filtered"]["b"]["reason"]=="covered_by_confirmed_rendered_union"
+    assert not plan_native_coverage({"b":b},{"a":a},{"b":{"proposed_category":"mirror"}},post_review=False)["filtered"]
