@@ -18,13 +18,15 @@ from ..pipeline.point_landmarks import point_only
 from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface, voxel_centers
 from .identity_containment import IDENTITY_CONTAINMENT, contained
 from .near_identity_premerge import native_glass_protected
+from .mask_identity import all_masks_covered, same_frame_conflict
 from .local_category_agreement import same_carrier_names
 from .pre_review_geometry import cells, safe, _link_evidence
 from ..v2.object_vocabulary import normalize_label, known_object_category
 from ..v2.official_object_terms import FINE_OBJECT_PARENTS, OFFICIAL_FAMILY_HINTS
 
-PROTOCOL = "confirmed_render_vocab_point_position_surface_post_review_native_supplement_v6"
-LEGACY_PROTOCOLS = ("confirmed_render_union_native_supplement_v1",
+PROTOCOL = "confirmed_render_vocab_all_source_post_review_dedup_v7"
+LEGACY_PROTOCOLS = ("confirmed_render_vocab_point_position_surface_post_review_native_supplement_v6",
+                    "confirmed_render_union_native_supplement_v1",
                     "confirmed_render_position_union_native_supplement_v2",
                     "confirmed_render_semantic_position_union_native_supplement_v3",
                     "confirmed_render_vocab_position_surface_native_supplement_v4",
@@ -120,6 +122,117 @@ def _position(row):
     return p if p.shape==(3,) and np.isfinite(p).all() else None
 
 
+def _optical_risk(row):
+    # Broad category names (table, cabinet, vase) are NOT material evidence.
+    return any(o["values"].get("material_hint") in ("glass","transparent_plastic","specular")
+               or o["values"].get("possible_reflection")
+               or o["values"].get("possible_reflection_hint")
+               for o in row.get("attributes",[]))
+
+
+def _confirmed(row):
+    v=row.get("vlm_annotation",{})
+    return (v.get("status")=="confirmed" and not v.get("requires_external_review")
+            and not v.get("issues") and not v.get("suspect_refs")
+            and not row.get("experimental_geometry_pending") and bool(row.get("category")))
+
+
+def plan_within_source(rows, blocked=()):
+    """Final-label deduplication without a 75cm same-source position rule.
+
+    Retain a fixed confirmed carrier and never average coordinates or invent
+    geometry. Every donor must directly match its carrier; distinct evidence
+    and incompatible co-view masks veto suppression.
+    """
+    veto={frozenset(p) for p in blocked if len(p)==2}
+    records={}
+    for eid,row in rows.items():
+        domain=observation_domain(row)
+        if domain not in ("simulator","original") or not _confirmed(row):
+            continue
+        ps=_confirmed_surface_cells(row)
+        xyz=voxel_centers(ps,GRAPH_VOXEL_M) if len(ps)>=12 else None
+        records[eid]={"domain":domain,"point":point_only(row),"pos":_position(row),
+                      "risk":_optical_risk(row),"ids":_raw_ids(eid,row),
+                      "n":len(ps),"xyz":xyz,"tree":cKDTree(xyz) if xyz is not None else None,
+                      "lo":xyz.min(0) if xyz is not None else None,
+                      "hi":xyz.max(0) if xyz is not None else None}
+    def conflicts(a,b):
+        return (any(frozenset((x,y)) in veto for x in records[a]["ids"] for y in records[b]["ids"])
+                or same_frame_conflict(rows[a],rows[b]))
+
+    def direct(a,b):
+        x,y=records[a],records[b]
+        if (x["domain"]!=y["domain"] or not _position_category_match(rows[a]["category"],rows[b]["category"])
+                or conflicts(a,b)):
+            return None
+        if all_masks_covered(rows[a],rows[b]):
+            return {"reason":"same_source_mask_identity"}
+        if x["point"] or y["point"]:
+            if x["pos"] is not None and y["pos"] is not None:
+                d=float(np.linalg.norm(x["pos"]-y["pos"]))
+                if d<=POINT_POSITION_DISTANCE_M+1e-8:
+                    return {"reason":"same_source_point_position","position_distance_m":d}
+            return None
+        # Optical-risk surfaces need direct visual evidence, not just a
+        # potentially shared background proxy.
+        if x["risk"] or y["risk"] or x["tree"] is None or y["tree"] is None:
+            return None
+        if np.linalg.norm(np.maximum(0.,np.maximum(x["lo"]-y["hi"],y["lo"]-x["hi"])))>COVERAGE_DISTANCE_M+1e-8:
+            return None
+        n=int(np.count_nonzero(y["tree"].query(x["xyz"],k=1)[0]<=COVERAGE_DISTANCE_M+1e-8))
+        if not contained(n,x["n"]):
+            return None
+        for o in rows[a].get("attributes",[]):
+            ps=decode_surface(o["values"].get(GRAPH_FIELD) or "")
+            if (not ps or len(o["values"].get("polygon") or [])<3
+                    or not np.any(y["tree"].query(voxel_centers(ps,GRAPH_VOXEL_M),k=1)[0]<=COVERAGE_DISTANCE_M+1e-8)):
+                return None
+        return {"reason":"same_source_surface_coverage","coverage_fraction":n/x["n"]}
+
+    # Reliable measured carriers first, then larger measured surface and
+    # more views. Each carrier stays unchanged throughout this pass.
+    order=sorted(records,key=lambda eid:(records[eid]["point"],records[eid]["risk"],
+                 -records[eid]["n"],-len(rows[eid].get("attributes",[])),eid))
+    filtered={};survivors=[];members=defaultdict(list)
+    for a in order:
+        options=[]
+        for b in survivors:
+            d=direct(a,b)
+            if d is not None and not any(conflicts(a,c) for c in members[b]):
+                options.append((b,d))
+        # Never resolve an ambiguous donor by arbitrary ID ordering.
+        if len(options)!=1:
+            survivors.append(a)
+            continue
+        b,d=options[0]
+        filtered[a]={**d,"reference":b,"source_domain":records[a]["domain"]}
+        members[b].append(a)
+    return {"filtered":filtered,"before":len(rows),"after":len(rows)-len(filtered),
+            "reason_counts":dict(Counter(d["reason"] for d in filtered.values())),
+            "gpt_calls":0}
+
+
+def _stage_distinct(audit):
+    # Reuse existing visual distinct verdicts, including non-edge members
+    # of previously validated identity partitions.
+    from .cross_category_review import distinct_endpoints
+    out=set()
+    review=audit.get("cross_category_review") or {}
+    if all(k in review for k in ("pairs","verdicts","coverage")):
+        out.update(distinct_endpoints(review))
+    review=audit.get("cross_source_identity_review") or {}
+    for pid,p in review.get("pairs",{}).items():
+        if review.get("coverage",{}).get(pid) and review.get("verdicts",{}).get(pid,{}).get("relation")=="distinct":
+            out.add(frozenset((p["target"],p["reference"])))
+    for g in review.get("groups",{}).values():
+        objects=g.get("partition",{}).get("objects",[])
+        for i,group in enumerate(objects):
+            for other in objects[i+1:]:
+                out.update(frozenset((a,b)) for a in group["members"] for b in other["members"])
+    return out
+
+
 def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, post_review=False):
     """Filter native duplicates by compatible-name XYZ proximity, then surface coverage.
 
@@ -127,7 +240,8 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
     or compatible category; no overlap requirement. Any pair involving a
     point landmark uses the smaller 15cm XYZ threshold. Native point
     landmarks, including glass points, use only this semantic position route.
-    Non-point protected furniture/material rules remain unchanged.
+    Broad non-point furniture protection applies before semantic review.
+    After review material-risk centers cannot alone trigger a 75cm removal.
     Surface fallback retains
     the existing category-independent union coverage rule. Neither route
     modifies the confirmed rendered geometry or sends duplicate images to GPT.
@@ -151,7 +265,7 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
         p=_position(row)
         raw=_raw_ids(eid,row)
         if label and p is not None:
-            position_refs[label].append((eid,p,raw,point_only(row)))
+            position_refs[label].append((eid,p,raw,point_only(row),_optical_risk(row)))
         ps=_confirmed_surface_cells(row)
         if len(ps)<12:
             continue
@@ -165,7 +279,7 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
         if observation_domain(row)!="original":
             decisions[eid]={"reason":"not_native"};continue
         native_point=point_only(row)
-        if not native_point and native_glass_protected(row,label):
+        if not post_review and not native_point and native_glass_protected(row,label):
             protected.append(eid)
             decisions[eid]={"reason":"protected_glass_or_point"};continue
         if post_review:
@@ -185,7 +299,12 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
             for rendered_label,entries in position_refs.items():
                 if not _position_category_match(native_label,rendered_label):
                     continue
-                for ref,q,ref_raw,reference_point in entries:
+                for ref,q,ref_raw,reference_point,reference_risk in entries:
+                    # Preserve the 75cm hard filter across sources for ordinary
+                    # objects. Optical-risk centers alone are not reliable;
+                    # measured surfaces still enter the coverage fallback.
+                    if post_review and not (native_point or reference_point) and (_optical_risk(row) or reference_risk):
+                        continue
                     threshold=POINT_POSITION_DISTANCE_M if native_point or reference_point else POSITION_DISTANCE_M
                     distance=float(np.linalg.norm(p-q))
                     if distance<=threshold+1e-8:
@@ -351,7 +470,17 @@ def annotate_incremental(path, output, config, *, worker_factory, identity=None)
     # cannot match SAM mistakes such as dishwasher -> oven. Do not request a
     # further teacher verdict or modify either stage's original audit.
     native_confirmed=apply_labels(subset_frozen(frozen,keep),native_audit)
-    post_coverage=plan_native_coverage(native_confirmed,rendered,{},blocked,post_review=True)
+    final_blocked=set(frozenset(p) for p in blocked if len(p)==2)
+    final_blocked.update(_stage_distinct(sim_audit))
+    final_blocked.update(_stage_distinct(native_audit))
+    within=plan_within_source({**rendered,**native_confirmed},final_blocked)
+    within_ids=set(within["filtered"])
+    rendered_final={eid:r for eid,r in rendered.items() if eid not in within_ids}
+    native_final={eid:r for eid,r in native_confirmed.items() if eid not in within_ids}
+    write_json(output/"within_source_post_review_dedup_audit.json",within)
+    post_coverage=plan_native_coverage(native_final,rendered_final,{},final_blocked,post_review=True)
+    post_coverage["within_source_dedup"]=within
+    print(f"Same-source post-review dedup: {within['before']} -> {within['after']} (no model calls)",flush=True)
     write_json(output/"native_post_review_dedup_audit.json",post_coverage)
     print(f"Native post-review dedup: {len(native_confirmed)} -> {post_coverage['native_after']} "
           f"({post_coverage['position_filtered_count']} semantic-position, including {post_coverage['point_position_filtered_count']} point-pair matches; "
@@ -376,13 +505,19 @@ def annotate_incremental(path, output, config, *, worker_factory, identity=None)
     # Keep the original confirmed verdict in the native stage; the composite
     # view records final-map suppression separately from semantic rejection.
     for eid,d in post_coverage["filtered"].items():
-        original=objects[eid]
+        original=objects.get(eid,{"status":"confirmed","category":native_confirmed[eid]["category"]})
         objects[eid]={**original,"status":"rejected","category":None,
                       "semantic_status":original["status"],"semantic_category":original["category"],
                       "review_stage":"native_post_review_dedup","post_review_duplicate":True,
                       "covering_rendered_ids":d["covering_rendered_ids"],
                       "coverage_filter_reason":d["reason"],
                       **({"position_distance_m":d["position_distance_m"]} if "position_distance_m" in d else {})}
+    for eid,d in within["filtered"].items():
+        original=objects.get(eid,{"status":"confirmed","category":(rendered.get(eid) or native_confirmed[eid])["category"]})
+        objects[eid]={**original,"status":"rejected","category":None,
+                      "semantic_status":original["status"],"semantic_category":original["category"],
+                      "review_stage":"within_source_post_review_dedup","post_review_duplicate":True,
+                      "covering_instance_ids":[d["reference"]],"coverage_filter_reason":d["reason"]}
     # Keep the normal audit surface for callers. Stage-specific reports retain
     # their exact repair/identity lineage for independent replay.
     audit={**(sim_audit if sim_ids else native_audit)}
@@ -408,8 +543,10 @@ def annotate_incremental(path, output, config, *, worker_factory, identity=None)
                  native_post_review_position_filtered_count=post_coverage["position_filtered_count"],
                  native_post_review_point_position_filtered_count=post_coverage["point_position_filtered_count"],
                  native_post_review_surface_filtered_count=post_coverage["surface_filtered_count"],
+                 within_source_post_review_filtered_count=len(within_ids),
+                 rendered_final_instance_count=len(rendered_final),
                  native_final_instance_count=post_coverage["native_after"],
-                 final_exported_instance_count=len(rendered)+post_coverage["native_after"],
+                 final_exported_instance_count=len(rendered_final)+post_coverage["native_after"],
                  native_coverage_filtered_count=len(coverage["filtered"]),
                  native_position_filtered_count=coverage["position_filtered_count"],
                  native_point_position_filtered_count=coverage["point_position_filtered_count"],
@@ -446,8 +583,19 @@ def apply_incremental(frozen, audit):
     filtered=set(report["coverage"]["filtered"])
     if seen&filtered or seen|filtered!=set(frozen["instances"]):
         raise ValueError("incomplete native incremental audit lineage")
-    # Replay recorded final-map removals only, including mixed-recovery child
-    # IDs when present. Never delete a rendered carrier or an unknown ID.
+    # Replay the same-source pass before cross-source suppression.
+    within=report.get("post_review_coverage",{}).get("within_source_dedup",{}).get("filtered",{})
+    for eid,d in within.items():
+        ref=d.get("reference")
+        if (eid not in result or ref not in result or ref in within
+                or observation_domain(result[eid])!=observation_domain(result[ref])
+                or observation_domain(result[eid]) not in ("simulator","original")):
+            raise ValueError("invalid same-source post-review dedup lineage")
+    for eid in within:
+        result.pop(eid)
+        rendered_export.discard(eid)
+        native_export.discard(eid)
+    # Replay recorded cross-source removals only, including mixed-recovery child IDs.
     for eid,d in report.get("post_review_coverage",{}).get("filtered",{}).items():
         refs=set(d.get("covering_rendered_ids",[]))
         if eid not in native_export or not refs or not refs<=rendered_export:

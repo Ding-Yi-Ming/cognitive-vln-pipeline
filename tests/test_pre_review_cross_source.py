@@ -151,3 +151,14 @@ def test_annotate_does_not_restore_donor_after_carrier_correction(tmp_path,monke
     assert result["pre_review_cross_source"]==report
     assert set(result["objects"])=={"sim"}
     assert "pre_review_cross_source_attempts" not in result
+
+
+def test_near_premerge_same_frame_overlapping_outlines_not_distinct():
+    from cognitive_vln.v3.mask_identity import same_frame_conflict, all_masks_covered
+    a={"attributes":[{"frame":"f001:front","values":{"polygon":[[.1,.1],[.8,.1],[.8,.8]]}}]}
+    b={"attributes":[{"frame":"f001:front","values":{"polygon":[[.11,.1],[.8,.1],[.8,.8]]}}]}
+    assert not same_frame_conflict(a,b)
+    assert all_masks_covered(a,b)
+    b["attributes"][0]["values"]["polygon"]=[[.01,.9],[.1,.9],[.1,.99]]
+    assert same_frame_conflict(a,b)
+    assert not all_masks_covered(a,b)

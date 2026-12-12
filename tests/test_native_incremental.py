@@ -67,3 +67,64 @@ def test_composite_export_does_not_publish_filtered_native_or_change_render():
     expected=apply_labels({"instances":render},sim_audit)
     assert apply_incremental(frozen,audit)==expected
     assert set(expected)=={"a"}
+
+
+def test_same_source_never_uses_75cm_for_ordinary_objects():
+    from cognitive_vln.v3.native_incremental import plan_within_source
+    pts=np.array([[i*.025+.01,.01,.01] for i in range(20)])
+    for prefix in ("front","original_front"):
+        a=row("f001:"+prefix,pts,"chair",True)
+        b=row("f002:"+prefix,pts+[0,0,.5],"chair",True)
+        b["position"]=[0,0,.5]
+        assert not plan_within_source({"a":a,"b":b})["filtered"]
+        b["attributes"][0]["values"][GRAPH_FIELD]=encode_surface(pts+[0,0,.05],GRAPH_VOXEL_M)
+        assert len(plan_within_source({"a":a,"b":b})["filtered"])==1
+        assert not plan_within_source({"a":a,"b":b},[["a","b"]])["filtered"]
+
+
+def test_same_source_point_and_overlapping_glass_masks():
+    from cognitive_vln.v3.native_incremental import plan_within_source
+    pts=np.array([[i*.025+.01,.01,.01] for i in range(20)])
+    a=row("f001:original_front",pts,"coffee table",True)
+    b=row("f001:original_front",pts,"coffee table",True)
+    for r in (a,b):
+        r["localization_mode"]="semantic_point_only_v1"
+        r["attributes"][0]["values"]["material_hint"]="glass"
+    b["position"]=[2,0,0]
+    b["attributes"][0]["values"]["polygon"]=[[.11,.1],[.8,.1],[.8,.8]]
+    assert len(plan_within_source({"a":a,"b":b})["filtered"])==1
+    b["position"]=[.1,0,0]
+    b["attributes"][0]["values"]["polygon"]=[[.01,.9],[.1,.9],[.1,.99]]
+    assert not plan_within_source({"a":a,"b":b})["filtered"]
+    b["attributes"][0]["frame"]="f002:original_front"
+    assert len(plan_within_source({"a":a,"b":b})["filtered"])==1
+    b["position"]=[.2,0,0]
+    assert not plan_within_source({"a":a,"b":b})["filtered"]
+
+
+def test_cross_source_75cm_retained_and_post_review_table_no_longer_exempt():
+    pts=np.array([[i*.025+.01,.01,.01] for i in range(20)])
+    a=row("f001:front",pts,"table",True)
+    b=row("f002:original_front",pts+[0,0,.6],"table",True)
+    b["position"]=[0,0,.6]
+    assert not plan_native_coverage({"b":b},{"a":a},{"b":{"proposed_category":"table"}})["filtered"]
+    assert plan_native_coverage({"b":b},{"a":a},{},post_review=True)["filtered"]["b"]["reason"]=="covered_by_same_category_position"
+    b["attributes"][0]["values"]["material_hint"]="glass"
+    assert not plan_native_coverage({"b":b},{"a":a},{},post_review=True)["filtered"]
+
+
+def test_within_source_replay_and_cross_domain_rejection():
+    import pytest
+    pts=np.array([[i*.025+.01,.01,.01] for i in range(20)])
+    rows={"a":row("f001:front",pts),"b":row("f002:front",pts),"n":row("f003:original_front",pts)}
+    frozen={"instances":rows,"evidence":{eid:{} for eid in rows}}
+    verdict={"status":"confirmed","category":"chair"}
+    stages=[{"source_ids":["a","b"],"audit":{"objects":{"a":verdict,"b":verdict},"model":"test"}},
+            {"source_ids":["n"],"audit":{"objects":{"n":verdict},"model":"test"}}]
+    report={"protocol":PROTOCOL,"stages":stages,"coverage":{"filtered":{}},
+            "post_review_coverage":{"filtered":{"n":{"covering_rendered_ids":["a"]}},
+                                    "within_source_dedup":{"filtered":{"b":{"reference":"a"}}}}}
+    assert set(apply_incremental(frozen,{"native_incremental":report}))=={"a"}
+    report["post_review_coverage"]["within_source_dedup"]["filtered"]["b"]["reference"]="n"
+    with pytest.raises(ValueError):
+        apply_incremental(frozen,{"native_incremental":report})

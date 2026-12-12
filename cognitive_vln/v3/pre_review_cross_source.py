@@ -15,6 +15,7 @@ from ..pipeline.mask_graph_fusion import observation_domain
 from ..pipeline.surface_voxels import GRAPH_FIELD, decode_surface
 from .identity_containment import IDENTITY_CONTAINMENT, contained
 from .observation_repair import observation_key
+from .mask_identity import same_frame_conflict
 from .pre_review_geometry import cells, safe, _link_evidence
 
 PROTOCOL = "render_primary_hard_containment_dedup_v3"
@@ -108,11 +109,9 @@ def plan_cross_source(rows, proposals, evidence, blocked=()):
     rejected=set()
     for ids in grouped.values():
         for i,a in enumerate(ids):
-            frames={o["frame"]:observation_key(o) for o in rows[a]["attributes"]}
             for b in ids[i+1:]:
                 if (any(frozenset((x,y)) in veto for x in raw_ids[a] for y in raw_ids[b])
-                        or any(o["frame"] in frames and observation_key(o)!=frames[o["frame"]]
-                               for o in rows[b]["attributes"])):
+                        or same_frame_conflict(rows[a],rows[b]))
                     rejected.update((a,b))
     return {eid:p for eid,p in candidates.items() if eid not in rejected}
 

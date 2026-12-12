@@ -17,9 +17,9 @@ from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface
 from ..pipeline.material_risk import MATERIAL_PROMPTS, INTRINSIC
 from .identity_containment import contained
 from .local_category_agreement import same_carrier_names
-from .observation_repair import observation_key
+from .mask_identity import same_frame_conflict
 
-PROTOCOL = "near_surface_hard_dedup_v2"
+PROTOCOL = "near_surface_hard_dedup_v3_mask_overlap"
 WITHIN_M = .05
 CROSS_M = .075
 # Deliberately only for geometric deduplication, not category agreement.
@@ -83,11 +83,9 @@ def plan_near_sources(rows, proposals, evidence, blocked=(), excluded=()):
         records[eid]=(ps,xyz,cKDTree(xyz),xyz.min(0),xyz.max(0))
     veto={frozenset(p) for p in blocked if len(p)==2}
     raw_ids={eid:set(rows[eid].get("merged_entity_ids",[]))|{eid} for eid in records}
-    frames={eid:{o["frame"]:observation_key(o) for o in rows[eid]["attributes"]}
-            for eid in records}
     def separated(a,b):
         return (any(frozenset((x,y)) in veto for x in raw_ids[a] for y in raw_ids[b])
-                or any(ref in frames[b] and key!=frames[b][ref] for ref,key in frames[a].items()))
+                or same_frame_conflict(rows[a],rows[b]))
     # Direct matches against the original carrier, not the evolving group.
     options=defaultdict(list)
     for a,(ps,xyz,tree,lo,hi) in records.items():
