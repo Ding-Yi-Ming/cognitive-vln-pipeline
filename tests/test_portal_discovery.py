@@ -1,16 +1,73 @@
 """Regression coverage for broad GPT-confirmed navigation entrances."""
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 import numpy as np
 
 from cognitive_vln.v2.geometry import Floor
 from cognitive_vln.v3.portal_discovery import (PROTOCOL, validate_discoveries, discovery_batches,
-    joint_inventory, validate_joint_discoveries, run_discovery, fixed_photo_refs, entrance_photo_pair)
-from cognitive_vln.v3.portal_review import bind_structural_portals, portal_label, _binding
+    joint_inventory, validate_joint_discoveries, run_discovery, fixed_photo_refs, entrance_photo_pair,
+    _near_obstruction)
+from cognitive_vln.v3.portal_review import (bind_structural_portals, portal_label, _binding,
+    structural_door_hints)
 from cognitive_vln.v3.portal_photo_confirmation import validate_confirmation, distinct_views
 
 
 class PortalDiscoveryTests(unittest.TestCase):
+    def test_joint_context_regions_are_not_endpoints(self):
+        f=Floor(0,0.,.1,(0,0),np.ones((10,10),bool),np.zeros((10,10),bool),
+                np.ones((10,10)),np.ones((10,10),bool))
+        categories={"room":"bathroom","step":"bathroom","other":"sitting area"}
+        picked=[(0.,str(i),None,{"position":[float(i),1.,0.]},[]) for i in range(2)]
+        row={"floor":0,"cell":[3,4],"connects":["room"],"context_regions":["room","step","other","step"],
+             "description":"shower entrance","status":"confirmed","evidence_refs":["0","1"]}
+        incomplete={**row,"status":"insufficient","evidence_gap":"only one view","evidence_refs":["0"]}
+        confirmed,pending=validate_joint_discoveries({"portals":[row,incomplete]},
+            [{"floor":0,"candidate_categories":categories}],picked,{0:f})
+        self.assertEqual(next(iter(pending.values()))["evidence_gap"],"only one view")
+        self.assertEqual(next(iter(confirmed.values()))["context_regions"],["step","other"])
+        sem={"regions":{rid:{"portals":[]} for rid in categories},"relations":{},
+             "portal_discovery_protocol":PROTOCOL,"portal_reviews":confirmed}
+        data={"geometry":{"nodes":{},"edges":{}},"semantic":sem}
+        with patch("cognitive_vln.v3.portal_review.crossing_candidates",return_value={}):
+            bind_structural_portals(data)
+        self.assertEqual(sem["regions"]["room"]["portals"],list(confirmed))
+        self.assertEqual(sem["regions"]["step"]["portals"],[])
+        self.assertEqual(sem["regions"]["other"]["portals"],[])
+        self.assertEqual(next(iter(sem["portals"].values()))["scope"],"within_region")
+
+    def test_legacy_multi_region_does_not_advertise_unverified_destinations(self):
+        p={"kind":"portal","position":[0.,0.,0.],"floor":0,"connections":["a","b","c"],
+           "binding_status":"semantic_only","geometry_edges":[]}
+        planner=SimpleNamespace(nodes={"n":{"floor":0,"regions":["a"]}},
+            regions={r:{"label":r} for r in p["connections"]},data={"semantic":{"portals":{"p":p}}})
+        def hints():
+            return structural_door_hints(planner,"n",[0.,0.,0.],None,lambda *args:"ahead")
+        self.assertEqual(hints()[0]["to"],[])
+        p.update(geometry_edges=["edge"],bound_regions=["a","c"],binding_status="verified_crossing")
+        self.assertEqual(hints()[0]["to"],["c"])
+        planner.nodes["n"]["regions"]=["b"]
+        self.assertEqual(hints(),[])
+
+    def test_approach_photos_prefer_unobstructed_views_with_standoff(self):
+        depth=np.full((20,20),3.)
+        wall=np.full((20,20),.13)
+        self.assertTrue(_near_obstruction(wall))
+        self.assertFalse(_near_obstruction(None))
+        self.assertFalse(_near_obstruction(np.zeros_like(wall)))
+        self.assertFalse(_near_obstruction(np.hstack([wall,depth])))
+        def row(i,z):
+            cam={"position":[0.,1.,z],"rotation_xyzw":[0.,0.,0.,1.],
+                 "fx":10.,"fy":10.,"cx":10.,"cy":10.,"width":20,"height":20}
+            return (float(i),str(i),None,cam,[])
+        rows=[row(0,1.),row(1,.5),row(2,1.5),row(3,2.)]
+        def loaded(ref):
+            return wall if ref=="0" else depth
+        picked=entrance_photo_pair(rows,[0.,0.,0.],depth_for=loaded,approach=True)
+        self.assertEqual([r[1] for r in picked],["2","3"])
+        known=entrance_photo_pair(rows,[0.,0.,0.],["1"],depth_for=loaded,approach=True)
+        self.assertEqual(known[0][1],"1")
+
     def test_open_transition_without_edge_is_valid(self):
         f=Floor(0,0.,.1,(0,0),np.ones((10,10),bool),np.zeros((10,10),bool),
                 np.ones((10,10)),np.ones((10,10),bool))

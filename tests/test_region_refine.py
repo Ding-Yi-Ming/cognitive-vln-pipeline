@@ -127,17 +127,19 @@ def frozen_fixture():
 
 
 def test_actual_refinement_stage_and_connection_without_door(tmp_path):
-    from unittest.mock import patch
-    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
     from cognitive_vln.v3 import region_refine
     from cognitive_vln.v3.annotation import audit_region_connectivity, bind_automatic_relations
     from cognitive_vln.v3.navigation import Planner
     from cognitive_vln.v3.map_only_retrieval import decision_input
     import pytest
     data,index,review=frozen_fixture()
+    teacher=Mock(spec=region_refine.MappingTeacher)
+    teacher.json_request.return_value=review
     with patch.object(region_refine,"prepare",return_value=({"selected_view_refs":list(index)},[],index)), \
-            patch.object(region_refine,"MappingTeacher",return_value=SimpleNamespace(json_request=lambda *args:review)):
+            patch.object(region_refine,"MappingTeacher",return_value=teacher):
         refined=region_refine.run_refinement(data,tmp_path,[],tmp_path,{"max_calls_total":1})
+    teacher.accept_review.assert_called_once()
     assert refined["region_refinement"]["after_regions"]==2
     audit=refined["region_connectivity_audit"]
     assert audit["connected"] and audit["connection_pairs"]==1

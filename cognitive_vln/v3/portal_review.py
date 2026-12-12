@@ -21,7 +21,7 @@ from .portal_discovery import PROTOCOL, PROMPT, DISCOVERY_PROTOCOLS
 KINDS = {"door", "doorway", "open_passage", "uncertain"}
 DOOR_MOTIONS = {"hinged", "sliding", "folding", "revolving", "unknown"}
 DOOR_MATERIALS = {"glass", "wood", "metal", "mixed", "unknown"}
-PORTAL_HINTS = {"door", "doorway", "shower", "shower head", "shower door",
+PORTAL_HINTS = {"door", "doorway", "toilet", "shower", "shower head", "shower door",
                 "shower enclosure", "shower curtain", "glass door", "sliding door"}
 
 
@@ -298,11 +298,15 @@ def structural_door_hints(planner,anchor,point,forward,direction_to):
     node=planner.nodes[anchor]
     result=[]
     for ident,p in planner.data.get("semantic",{}).get("portals",{}).items():
-        if p["floor"]!=node.get("floor") or not set(node["regions"])&set(p["connections"]):
+        # Old joint reviews may name several overlapping map patches. Only
+        # the measured pair can resolve destinations for such an opening.
+        regions=p.get("bound_regions") if p.get("geometry_edges") else None
+        regions=regions or p["connections"]
+        if p["floor"]!=node.get("floor") or not set(node["regions"])&set(regions):
             continue
         distance=dist(point,p["position"])
         if distance<=3.:
             result.append({"id":ident,"label":portal_label(p),"side":direction_to(point,forward,p["position"]),
-                           "m":round(distance,2),"to":[planner.regions[r]["label"] for r in p["connections"]
-                           if r not in node["regions"]],"semantic_confidence":("gpt_confirmed_entrance" if p.get("binding_status")=="semantic_only" else "verified_map_crossing")})
+                           "m":round(distance,2),"to":[planner.regions[r]["label"] for r in regions
+                           if len(regions)==2 and r not in node["regions"]],"semantic_confidence":("gpt_confirmed_entrance" if p.get("binding_status")=="semantic_only" else "verified_map_crossing")})
     return result

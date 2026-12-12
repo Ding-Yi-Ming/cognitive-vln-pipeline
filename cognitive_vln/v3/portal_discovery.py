@@ -1,5 +1,6 @@
 """GPT-first navigation entrances; semantic existence is independent of routing."""
 from collections import Counter, defaultdict
+from functools import lru_cache
 from hashlib import sha256
 from math import dist, isfinite
 from pathlib import Path
@@ -13,8 +14,8 @@ from ..v2.original_photos import is_original
 from ..v2.teacher_mapping import MappingTeacher
 from .review_cache import review_settings
 
-PROTOCOL = "gpt_joint_scene_fixed_photos_v7"
-DISCOVERY_PROTOCOLS = {PROTOCOL, "gpt_joint_scene_fixed_photos_v6", "gpt_joint_scene_entrance_coverage_v5",
+PROTOCOL = "gpt_joint_scene_fixed_photos_v8"
+DISCOVERY_PROTOCOLS = {PROTOCOL, "gpt_joint_scene_fixed_photos_v7", "gpt_joint_scene_fixed_photos_v6", "gpt_joint_scene_entrance_coverage_v5",
                        "gpt_joint_scene_entrances_v4", "gpt_global_map_photo_entrance_v3",
                        "gpt_global_map_entrance_discovery_v2", "gpt_space_entrance_discovery_v1"}
 PROMPT = """In ONE joint annotation, mark ALL meaningful doors and entrances/exits
@@ -38,21 +39,33 @@ the actual entrance center, not a camera, room center or nearby landmark.
 Choose the map layer that best represents its physical location. The cell
 is an integer [x,z] grid index on that layer (X right, Z down), not metres
 or image pixels. Region IDs may belong to different adjacent height layers.
-List every directly associated region, even when one physical opening spans
-three or more map subdivisions. Do not invent separate doors for subdivisions.
+For connects give only the one or two region IDs directly on the sides
+of this opening, one representative per physical side.
+Use just one region for an internal enclosure without its own room, or an
+exterior door. A step or small height patch can be part of the same room.
+Put additional nearby map subdivisions in context_regions, never in connects
+solely due to grid overlap, photographic viewpoint or a line of sight.
+Check what a person reaches immediately after crossing, before any other door.
+Use the center of the passage at floor level, not the open leaf or its handle.
+Match the two faces, hinges, reflections and frame to a single opening before
+returning even an insufficient candidate. A door edge alone does not imply
+a second doorway. Keep nearby distinct openings separate.
 Before returning, check all rooms and their internal enclosures, including
 bathroom/shower/toilet partitions, physical sliding doors and distinct
 open-plan connections. Preserve recognizable visual descriptors such as
 sliding door, frosted glass or doorway beside the bed in the description
 when supported, without requiring architectural classification.
 Return all entrances in a SINGLE list, after resolving duplicates globally.
-If an entrance is plausible but lacks two actual views, mark insufficient
-and retain its best map position; do not invent references. In an explicit
+Look for enclosure entrances from the approach as well as inside. A fixture
+or panel alone is not an entrance. If an independent entrance is plausible
+but lacks two actual views, mark insufficient and explain the missing evidence
+in evidence_gap. Retain its best position and do not invent references. In an explicit
 map-only ablation, use status confirmed for map-supported entrances and
 empty evidence_refs. Do not classify door materials/motion, review objects,
 redraw rooms, or select routing edges.
 Return exactly {"portals":[{"floor":0,"cell":[x,z],
-"connects":["region ID"],"description":"short navigation description",
+"connects":["region ID"],"context_regions":[],"description":"short navigation description",
+"evidence_gap":"empty for confirmed, otherwise what is missing",
 "status":"confirmed/insufficient","evidence_refs":["frame:view","frame:view"]}]}.
 Every record must have a concrete map coordinate. There is no fixed number
 of entrances. Do not guess hidden entrances. The program handles geometry
@@ -67,7 +80,14 @@ def fixed_photo_refs(data):
     return set(refs)
 
 
-def entrance_photo_pair(rows,position,evidence=()):
+def _near_obstruction(depth):
+    """An almost entirely close surface provides little approach context."""
+    if depth is None or not depth.size:
+        return False
+    return np.mean(np.isfinite(depth) & (depth > 0) & (depth < .30)) >= .95
+
+
+def entrance_photo_pair(rows,position,evidence=(),*,depth_for=None,approach=False):
     """Rank already selected mapping RGB by target projection and viewpoint.
 
     Projection is a prioritization proxy, not a visibility or semantic test.
@@ -83,6 +103,7 @@ def entrance_photo_pair(rows,position,evidence=()):
         distance=float(np.linalg.norm(delta[[0,2]]))
         q=np.asarray(camera.get("rotation_xyzw") or [],dtype=float)
         projected=False
+        visibility=None
         if q.size==4 and np.linalg.norm(q)>1e-8 and all(
                 isinstance(camera.get(k),(int,float)) for k in ("fx","fy","cx","cy","width","height")):
             q=q/np.linalg.norm(q);axis=-q[:3]
@@ -94,10 +115,23 @@ def entrance_photo_pair(rows,position,evidence=()):
                 u=camera["cx"]+camera["fx"]*local[0]/depth
                 v=camera["cy"]-camera["fy"]*local[1]/depth
                 if 0<=u<camera["width"] and 0<=v<camera["height"]:
-                    projected=True;break
+                    projected=True
+                    measured=depth_for(row[1]) if depth_for else None
+                    if measured is None:
+                        break
+                    x,y=int(u),int(v)
+                    patch=measured[max(0,y-2):y+3,max(0,x-2):x+3]
+                    good=patch[np.isfinite(patch)&(patch>0)]
+                    if good.size:
+                        # Rank a clear line of sight ahead of a nearer wall.
+                        # A panel at the opening itself is useful evidence.
+                        visibility=bool(np.median(good)>=depth-.25)
+                        if visibility:
+                            break
         # Prioritize views of the actual target, with close and centered
         # poses preferred by the existing boundary retrieval score.
-        rank=(row[1] not in known,not projected,float(row[0]),distance,row[1])
+        rank=(row[1] not in known,not projected,visibility is False,
+              approach and distance<.8,float(row[0]),distance,row[1])
         ranked.append((rank,row))
     ranked.sort(key=lambda x:x[0])
     if not ranked:return []
@@ -109,7 +143,7 @@ def entrance_photo_pair(rows,position,evidence=()):
     def second_score(pair):
         rank,row=pair
         d=float(np.linalg.norm(np.asarray(row[3]["position"],float)-first_pos))
-        return (rank[0],rank[1],d<.20,rank[2],rank[3],rank[4])
+        return (*rank[:4],d<.20,*rank[4:])
     return [first,min(others,key=second_score)[1]]
 
 
@@ -224,6 +258,24 @@ def discovery_batches(data, capture, image_paths, views_per_batch=32, max_views_
             scoped_frames[fid]={**frames[fid],"views":{}}
         scoped_frames[fid]["views"][view]=frames[fid]["views"][view]
     photo_source={**data,"frames":scoped_frames}
+    @lru_cache(maxsize=128)
+    def depth_for(ref):
+        frame_id,view=ref.split(":",1)
+        record=scoped_frames[frame_id]["views"][view]
+        if not record.get("depth") or capture is None:
+            return None
+        from ..v2.build import load_depth
+        try:
+            depth=load_depth(relpath(capture,record["depth"])).squeeze()
+        except (OSError,ValueError,KeyError):
+            return None
+        cam=record["camera"]
+        return depth if depth.shape==(cam.get("height"),cam.get("width")) else None
+
+    @lru_cache(maxsize=None)
+    def blocked(ref):
+        return _near_obstruction(depth_for(ref))
+
     boundary_hints=crossing_candidates(data)
     batches = {}
     photo_covered = set()
@@ -247,7 +299,11 @@ def discovery_batches(data, capture, image_paths, views_per_batch=32, max_views_
                 continue
             cells=[list(map(int,floors[fid].index(p))) for p in g["edges"].values()]
             group={"floor":fid,"candidates":g["candidates"],"cells":cells}
-            rows=_view_info(photo_source,group,floors[fid],capture,image_paths,2,refs)
+            interior=g.get("scope")=="within_region"
+            rows=_view_info(photo_source,group,floors[fid],capture,image_paths,12 if interior else 2,refs)
+            if interior:
+                center=np.mean(list(g["edges"].values()),axis=0)
+                rows=entrance_photo_pair(rows,center,depth_for=depth_for,approach=True)
             if rows:
                 door_groups.append(rows)
         # Prior discoveries may have valid coordinates but no reusable
@@ -264,7 +320,7 @@ def discovery_batches(data, capture, image_paths, views_per_batch=32, max_views_
                 return []
             group={"floor":fid,"candidates":connections,"cells":[list(cell)]}
             rows=_view_info(photo_source,group,floors[fid],capture,image_paths,12,refs)
-            return entrance_photo_pair(rows,position,evidence)
+            return entrance_photo_pair(rows,position,evidence,depth_for=depth_for)
         for _,p in sorted(previous.items()):
             if p.get("floor")!=fid or p.get("position") is None:
                 continue
@@ -313,7 +369,7 @@ def discovery_batches(data, capture, image_paths, views_per_batch=32, max_views_
 
         for i in range(2):
             for rows in door_groups:
-                if i<len(rows):
+                if i<len(rows) and not blocked(rows[i][1]):
                     include(rows[i])
 
         # Only rooms with no selected evidence get a small discovery aid.
@@ -324,6 +380,8 @@ def discovery_batches(data, capture, image_paths, views_per_batch=32, max_views_
                 continue
             seeds={r for ref in region.get("label_evidence",[]) if (r:=simulator_ref(ref))}
             rows=sorted(groups.get((fid,rid),[]),key=lambda row:(row[1] not in seeds,row[1]))
+            # Keep even a poor view if it is the room's only evidence.
+            rows=[row for row in rows if not blocked(row[1])] or rows
             used_frames=set()
             for row in rows:
                 frame_id=row[1].split(":",1)[0]
@@ -546,6 +604,10 @@ def validate_joint_discoveries(response,maps,picked,floors,*,map_only=False,row_
             output={k:row[k] for k in ("cell","connects","description","evidence_refs")}
             record=validate_discoveries({"portals":[output]},shown,{},floors)[0]
             record.pop("same_as",None)
+            context=row.get("context_regions",[])
+            if not isinstance(context,list) or any(not isinstance(r,str) or r not in categories for r in context):
+                raise ValueError("context_regions must cite shown region IDs")
+            record["context_regions"]=list(dict.fromkeys(r for r in context if r not in record["connections"]))
             ident="portal_"+sha256(f"scene:{i}".encode()).hexdigest()[:20]
             count=len({_pose_signature(by_ref[ref][3]) for ref in record["evidence_refs"]})
             record.update(photo_evidence_count=len(record["evidence_refs"]),distinct_view_count=count)
@@ -555,6 +617,9 @@ def validate_joint_discoveries(response,maps,picked,floors,*,map_only=False,row_
             else:
                 record["photo_confirmation"]="insufficient"
                 record["confirmation_reason"]="gpt_insufficient" if row["status"]=="insufficient" else "fewer_than_two_distinct_views"
+                gap=row.get("evidence_gap")
+                if isinstance(gap,str) and gap.strip():
+                    record["evidence_gap"]=gap.strip()
                 pending[ident]=record
         except (ValueError,TypeError,KeyError,IndexError) as error:
             if row_errors is None:

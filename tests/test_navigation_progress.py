@@ -11,10 +11,11 @@ def fixture():
         "geometry":{"nodes":{
             "left":{"position":[-.5,0.,0.],"regions":["a"]},
             "right":{"position":[.5,0.,0.],"regions":["b"]}},
-            "edges":{}},
+            "edges":{"left>right":{"from":"left","to":"right","path":[[-.5,0.,0.],[.5,0.,0.]]},
+                     "right>left":{"from":"right","to":"left","path":[[.5,0.,0.],[-.5,0.,0.]]}}},
         "semantic":{"regions":{"a":{"label":"hall"},"b":{"label":"bathroom"}},
             "entities":{},"portals":{"p":{"position":[0.,0.,0.],
-            "connections":["a","b"],"kind":"doorway","geometry_edges":[]}}}}
+            "connections":["a","b"],"kind":"doorway","geometry_edges":["left>right","right>left"]}}}}
 
 
 def receipt(xs, result="arrived", y=0.):
@@ -22,6 +23,20 @@ def receipt(xs, result="arrived", y=0.):
 
 
 class NavigationProgressTests(unittest.TestCase):
+    def test_only_measured_pair_reports_a_crossing(self):
+        data=fixture()
+        portal=data["semantic"]["portals"]["p"]
+        steps=[{"position":[x,0.,0.]} for x in [-.5,-.25,0.,.25,.5]]
+        def crossings():
+            return [e for e in record_history(data,steps,"arrived","right")["events"]
+                    if e["type"]=="cross_portal"]
+        portal.update(connections=["a","b","c"],bound_regions=["a","c"])
+        self.assertFalse(crossings())
+        portal["bound_regions"]=["a","b"]
+        self.assertEqual(len(crossings()),1)
+        portal["geometry_edges"]=[]
+        self.assertFalse(crossings())
+
     def test_crossing_from_actual_path_in_either_direction(self):
         for xs in ([-.5,-.25,0.,.25,.5],[.5,.25,0.,-.25,-.5]):
             events=[e for e in receipt(xs)["events"] if e["type"]=="cross_portal"]
