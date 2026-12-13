@@ -250,7 +250,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("config", "map", "output"):
         parser.add_argument("--"+arg, type=Path, required=True)
-    parser.add_argument("--lexical-only", action="store_true", help="Disable the MiniLM encoder")
+    encoding = parser.add_mutually_exclusive_group()
+    encoding.add_argument("--lexical-only", action="store_true", help="Disable the text encoder")
+    encoding.add_argument("--encoder-weights", type=Path, help="Override the local sentence encoder for this run")
     parser.add_argument("--ranker", type=Path, help="Optional local Qwen checkpoint for route reranking")
     parser.add_argument("--height-aware", action="store_true",
                         help="Rerank graph candidates by instructed height changes")
@@ -318,7 +320,7 @@ def main(argv=None):
     with ExitStack() as stack:
         def worker(kind, path):
             return stack.enter_context(ModelWorker(cfg["student"]["model_python"], kind, path, out/(kind+".log")))
-        encoder = None if args.lexical_only else worker("text-embed", cfg["embedding"]["weights"])
+        encoder = None if args.lexical_only else worker("text-embed", args.encoder_weights or cfg["embedding"]["weights"])
         ranker = worker("qwen-rank", args.ranker) if args.ranker else None
         immutable(out/"run.json", dict(policy=POLICY, map=str(args.map.resolve()), config=str(args.config.resolve()),
                   map_metadata=file_metadata(args.map), config_metadata=file_metadata(args.config),
