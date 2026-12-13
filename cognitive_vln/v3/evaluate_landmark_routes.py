@@ -23,6 +23,7 @@ from .route_relations import choose_spatial_route
 from .route_guard import arbitrate
 from .pilot import route_groups, selected_episodes
 from .joint_route_search import joint_proposals
+from .contrast_stops import contrast_stops as compile_stops, replay_slot
 from .route_recovery import alternatives, quarantine, recover_route
 from .navigation import Live, Motor, Planner, record_history, smooth_route
 from .sol_context import route_regions, travel_sketch
@@ -128,7 +129,9 @@ def guarded_proposals(index, instruction, planner, start, forward, point, local)
 
 def navigate(sim, task, data, floors, cfg, index, ranker, *, height_aware=False, check_progress=False,
              instruction_aware=False, adaptive_execution=False, spatial_routes=False, guarded_routes=False,
-             joint_routes=False, entrance_aware=False):
+             joint_routes=False, entrance_aware=False, contrast_stops=False, contrast_slot=1):
+    if contrast_stops:
+        joint_routes = entrance_aware = True
     started = perf_counter()
     planner = Planner(data, floors, cfg, policy="map_only")
     live = Live(sim, planner, cfg)
@@ -149,11 +152,19 @@ def navigate(sim, task, data, floors, cfg, index, ranker, *, height_aware=False,
         args = (index, task.instruction, planner, start, forward, point, live.local)
         if joint_routes:
             routes, cues, embedding, ranked = joint_proposals(*args, proposals, entrance_aware=entrance_aware)
+            if contrast_stops and routes:
+                routes, ranked = compile_stops(routes, ranked, planner, index, point, forward,
+                                               live.local, materialize, describe)
         elif guarded_routes:
             routes, cues, embedding, ranked = guarded_proposals(*args)
         else:
             routes, cues, embedding = proposals(*args)
         terminal = "ungrounded_instruction" if not routes else "decision_budget"
+        if contrast_stops and routes and contrast_slot != 1:
+            ranked = replay_slot(routes, ranked, contrast_slot)
+            if ranked is None:
+                routes = []
+                terminal = "contrast_slot_unavailable"
     for attempt in range(guard.budget if start and routes else 0):
         if not motor.available():
             terminal = "action_or_distance_budget"
@@ -253,6 +264,9 @@ def main(argv=None):
     parser.add_argument("--guarded-routes", action="store_true", help="Compare ordered and spatial proposals")
     parser.add_argument("--joint-routes", action="store_true", help="Cross-score every ordered and spatial walk")
     parser.add_argument("--entrance-aware", action="store_true", help="Use local entry evidence in joint ranking")
+    parser.add_argument("--contrast-stops", action="store_true", help="Choose three distinct R2R stopping alternatives")
+    parser.add_argument("--contrast-slot", type=int, choices=(1, 2, 3), default=1,
+                        help="Replay a fixed alternative for motor diagnostics, with --contrast-stops")
     parser.add_argument("--route-split", choices=("development", "validation"))
     parser.add_argument("--development-ids", nargs="+", help="Keep these instructions and siblings in development")
     parser.add_argument("--split-seed", type=int, default=0)
@@ -260,6 +274,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.development_ids and not args.route_split:
         parser.error("--development-ids requires --route-split")
+    if args.contrast_slot != 1 and not args.contrast_stops:
+        parser.error("--contrast-slot requires --contrast-stops")
+    if args.contrast_stops:
+        args.entrance_aware = True
     if args.entrance_aware:
         args.joint_routes = True
     if args.guarded_routes and args.joint_routes:
@@ -280,7 +298,9 @@ def main(argv=None):
         parser.error("--height-aware is a graph-only reranker and excludes --ranker")
     options = {name: True for name in ("height_aware", "check_progress", "instruction_aware",
                                        "adaptive_execution", "spatial_routes", "guarded_routes",
-                                       "joint_routes", "entrance_aware") if getattr(args, name)}
+                                       "joint_routes", "entrance_aware", "contrast_stops") if getattr(args, name)}
+    if args.contrast_slot != 1:
+        options["contrast_slot"] = args.contrast_slot
     indexing = {}
     if args.contextual_landmarks:
         indexing = dict(contextual=True, roles=args.route_roles)
