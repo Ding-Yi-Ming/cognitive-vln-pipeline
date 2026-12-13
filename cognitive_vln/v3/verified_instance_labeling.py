@@ -95,7 +95,7 @@ def _category(value):
                               "wall", "floor", "ceiling"} else None
 
 
-def validate_verdict(value, refs):
+def validate_verdict(value, refs, *, allow_unclear_rejection=False):
     """Strictly validate a single response, including actual view citations."""
     fields = {"status", "category", "object_type", "alternative_categories",
               "evidence_refs", "visual_cues"}
@@ -108,7 +108,9 @@ def validate_verdict(value, refs):
     if status == "confirmed":
         if kind not in PHYSICAL or category is None:
             raise ValueError("confirmed requires a physical object category")
-    elif value["category"] is not None or (status == "rejected" and kind not in NON_OBJECT):
+    elif value["category"] is not None or (
+            status == "rejected" and kind not in NON_OBJECT and
+            not (allow_unclear_rejection and kind == "unclear" and value["alternative_categories"] == [])):
         raise ValueError("invalid non-confirmed verdict")
     alternatives = value["alternative_categories"]
     if not isinstance(alternatives, list) or len(alternatives) > 3 or any(_category(x) is None for x in alternatives):

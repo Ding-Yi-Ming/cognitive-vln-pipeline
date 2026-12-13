@@ -526,7 +526,11 @@ def validate_batch(value, presented, *, allow_repair=False):
                 raise ValueError("invalid observation removal")
             if not isinstance(issues,list) or any(not isinstance(x,str) or x not in ISSUES for x in issues):
                 raise ValueError("invalid landmark issues")
-            records[eid] = {**validate_verdict(row,refs),"issues":sorted(set(issues)),
+            # Only the GPT repair contract asks for an explicit rejection of
+            # indistinct pixels. Keep the older three-pass validator strict.
+            clean_rejection = allow_repair and explicit_repair and not (issues or suspects or edits)
+            verdict = validate_verdict(row, refs, allow_unclear_rejection=clean_rejection)
+            records[eid] = {**verdict,"issues":sorted(set(issues)),
                             "suspect_refs":sorted(set(suspects)), **({"remove_refs":edits,"repair_decision_present":explicit_repair} if allow_repair else {})}
         except (ValueError,TypeError,KeyError) as error:
             errors[eid]=str(error)
@@ -1260,7 +1264,13 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                                 "Use the accurate physical category, including names outside the detector vocabulary. If the shown views "
                                 "do not reliably identify a physical object, return rejected with category null, "
                                 "issues=[], suspect_refs=[] and remove_refs={}. Leave alternative_categories "
-                                "empty when no supported alternatives remain. If retained views still show mixed "
+                                "empty when no supported alternatives remain. Use object_type=unclear for "
+                                "indistinct evidence. Doors, windows and railings belong to the structural "
+                                "map. If the marked target is such a structure, return rejected with "
+                                "object_type=structure and category null. For a clearly visible lamp or "
+                                "light fixture, name the physical fixture, not the illumination 'light'. "
+                                "Cite only exact allowed_refs and give each cited ref its own visual cue. "
+                                "If retained views still show mixed "
                                 "identities after a proposed removal, report the unresolved mixture instead of confirming it."
                             )
                         value=teacher.json_request(prompt,payload,images)

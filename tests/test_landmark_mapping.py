@@ -61,6 +61,26 @@ class External:
 
 
 class LandmarkMappingTests(unittest.TestCase):
+    def test_gpt_can_reject_indistinct_pixels_only_with_clean_cited_evidence(self):
+        from cognitive_vln.v3.landmark_mapping import validate_batch
+        refs = {"a": ["f:front"]}
+        row = dict(verdict(["f:front"], None), status="rejected", object_type="unclear",
+                   visual_cues={"f:front": "Blurred outline only."}, remove_refs={})
+        def check(record, repair=True):
+            return validate_batch({"objects": {"a": record}}, refs, allow_repair=repair)
+        valid, errors = check(row)
+        self.assertEqual(errors, {})
+        self.assertEqual(valid["a"]["status"], "rejected")
+        self.assertIsNone(valid["a"]["category"])
+        for change in ({"category": "chair"}, {"issues": ["weak_evidence"]},
+                       {"visual_cues": {}}, {"evidence_refs": ["wrong:ref"]},
+                       {"alternative_categories": ["chair"]}, {"remove_refs": {"f:front": "blur"}},
+                       {"object_type": "mixed"}, {"suspect_refs": ["f:front"]}):
+            self.assertIn("a", check({**row, **change})[1])
+        row.pop("remove_refs")
+        self.assertIn("a", check(row)[1])
+        self.assertIn("a", check(row, repair=False)[1])
+
     def test_fixed_detection_full_vocabulary_without_qwen_evidence(self):
         from cognitive_vln.v3 import landmark_mapping as lm
         from cognitive_vln.pipeline.material_risk import active_material_prompts
@@ -697,6 +717,8 @@ class LandmarkMappingTests(unittest.TestCase):
             self.assertEqual(cfg["landmark_gpt_timeout_s"], 300)
             self.assertEqual(cfg["arbitration_views"], 5)
         pure_raw["instance_labeling"]["landmark_reviewer"] = "qwen_then_gpt"
+        # GPT-only navigation separately enables directional approach bindings.
+        self.assertIs(pure_raw["mapping"].pop("directional_bindings"), True)
         self.assertEqual(pure_raw, hybrid_raw)
         self.assertEqual(settings({})["landmark_gpt_model"], "gpt-6.1-terra")
         self.assertIsNone(settings({})["landmark_gpt_max_new_tokens"])
@@ -720,7 +742,9 @@ class LandmarkMappingTests(unittest.TestCase):
                     else:
                         test.assertEqual(set(context["entities"]), {"a"})
                         test.assertEqual(context["validation_feedback"], {"a": "invalid alternative categories"})
-                        test.assertIn("Allowed physical object categories", prompt)
+                        test.assertIn("The detector vocabulary is not a whitelist", prompt)
+                        test.assertIn("object_type=unclear", prompt)
+                        test.assertIn("object_type=structure", prompt)
                 return result
 
         test = self
