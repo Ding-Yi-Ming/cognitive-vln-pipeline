@@ -14,6 +14,8 @@ from ..worker import ModelWorker
 from .decision_limits import DecisionGuard
 from .evaluate import per_episode, summarize
 from .landmark_routes import LandmarkIndex
+from .nav2_recovery import DecisionProgressChecker
+from .route_elevation import choose_by_height
 from .navigation import Live, Motor, Planner, smooth_route
 from .sol_context import route_regions, travel_sketch
 from .sol_navigation import checked_path, route_choices, setup
@@ -79,7 +81,7 @@ def choose(instruction, routes, ranker):
         "mode": "qwen_logits", "calls": len(passes), "passes": passes, "combined": scores, **stats}
 
 
-def navigate(sim, task, data, floors, cfg, index, ranker):
+def navigate(sim, task, data, floors, cfg, index, ranker, *, height_aware=False, check_progress=False):
     started = perf_counter()
     planner = Planner(data, floors, cfg, policy="map_only")
     live = Live(sim, planner, cfg)
@@ -88,6 +90,7 @@ def navigate(sim, task, data, floors, cfg, index, ranker):
     point = motor.steps[0]["position"]
     start = planner.attach_start(point, live.local)["node"] if ready else None
     guard = DecisionGuard(cfg["decision"])
+    progress = DecisionProgressChecker(point, guard.max_stationary) if check_progress else None
     llm = dict(calls=0, input_tokens=0, output_tokens=0, compute_seconds=0., bypasses=0)
     embedding = dict(calls=0, input_tokens=0, compute_seconds=0.)
     logs, cues = [], []
@@ -104,7 +107,10 @@ def navigate(sim, task, data, floors, cfg, index, ranker):
             terminal = "action_or_distance_budget"
             break
         if attempt == 0:
-            choice, scoring = choose(task.instruction, routes, ranker)
+            if height_aware:
+                choice, scoring = choose_by_height(task.instruction, routes)
+            else:
+                choice, scoring = choose(task.instruction, routes, ranker)
             llm.update(calls=scoring["calls"], input_tokens=scoring.get("input_tokens", 0),
                        compute_seconds=scoring.get("seconds", 0.))
             goal = choice["goal"]
@@ -139,6 +145,12 @@ def navigate(sim, task, data, floors, cfg, index, ranker):
             break
         if result == "collision":
             planner.block(choice, point)
+        if progress and result != "arrived":
+            advancing = progress.check(point)
+            log["failed_near_baseline"] = progress.count
+            if not advancing:
+                terminal = "repeated_stationary_goal"
+                break
         failure = guard.observe(log, goal)
         if failure:
             terminal = failure
@@ -154,7 +166,14 @@ def main(argv=None):
         parser.add_argument("--"+arg, type=Path, required=True)
     parser.add_argument("--lexical-only", action="store_true", help="Disable the MiniLM encoder")
     parser.add_argument("--ranker", type=Path, help="Optional local Qwen checkpoint for route reranking")
+    parser.add_argument("--height-aware", action="store_true",
+                        help="Rerank graph candidates by instructed height changes")
+    parser.add_argument("--check-progress", action="store_true",
+                        help="Bound repeated local failures near a baseline pose")
     args = parser.parse_args(argv)
+    if args.height_aware and args.ranker:
+        parser.error("--height-aware is a graph-only reranker and excludes --ranker")
+    options = {name: True for name in ("height_aware", "check_progress") if getattr(args, name)}
     cfg, data, assets, episodes = setup(args)
     out = args.output
     out.mkdir(exist_ok=True, parents=True)
@@ -167,7 +186,7 @@ def main(argv=None):
                   map_metadata=file_metadata(args.map), config_metadata=file_metadata(args.config),
                   encoder=encoder.meta if encoder else None, ranker=str(args.ranker) if ranker else None,
                   weights=ranker.meta["weight_files"] if ranker else None, rgb=False, blink=False,
-                  episode_ids=[e["id"] for e in episodes]))
+                  episode_ids=[e["id"] for e in episodes], **options))
         index = LandmarkIndex(data, encoder)
         write_json(out/"models.json", dict(index_stats=index.cost, encoder=encoder.meta if encoder else None,
                                            ranker=ranker.meta if ranker else None))
@@ -180,7 +199,7 @@ def main(argv=None):
                 eid = episode["id"]
                 path = out/"episodes"/(eid+".json")
                 if not path.exists():
-                    raw = navigate(sim, task_from(episode), data, floors, cfg, index, ranker)
+                    raw = navigate(sim, task_from(episode), data, floors, cfg, index, ranker, **options)
                     row = per_episode(sim, raw, episode, goals, refs, cfg)
                     write_json(path, row)
                 else:

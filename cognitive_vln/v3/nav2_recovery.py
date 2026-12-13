@@ -175,3 +175,26 @@ class SmacLattice:
                     closest, best = gap, child
                 heappush(queue, (child.cost + gap/self.resolution, next(sequence), child))
         return backtrace(best) if best is not None else []
+
+
+class DecisionProgressChecker:
+    """Nav2 SimpleProgressChecker adapted to synchronous failed movement commands.
+
+    nav2_controller/plugins/simple_progress_checker.cpp uses a baseline pose
+    and a time allowance. Sample XYZ once per failed command and use the
+    configured repeat limit as the clock, independent of inference speed.
+    """
+
+    def __init__(self, start, allowance, radius=.5):
+        self.radius = radius
+        self.allowance = allowance
+        self.baseline = tuple(start)
+        self.count = 0
+
+    def check(self, position):
+        if dist(self.baseline, position) > self.radius:
+            self.baseline = tuple(position)
+            self.count = 0
+        else:
+            self.count += 1
+        return self.count < self.allowance
