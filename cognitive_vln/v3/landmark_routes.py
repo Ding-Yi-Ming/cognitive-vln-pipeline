@@ -14,6 +14,7 @@ from .landmark_search import align, backtrack, propagate
 from .ordered_retrieval import instruction_mentions, words
 from .sol_context import map_facts
 
+WALK_COST = .072
 OPENINGS = (ALIASES["door"] - {"exit"}) | {"doorways", "doors", "entryway", "gate"}
 FILLER = FUNCTION_WORDS | set("take stand reach get keep once make way veer face facing "
                               "step steps slightly next down towards again ahead straight "
@@ -217,12 +218,12 @@ class LandmarkIndex:
             layers[-1] = {n: 1.8 * score for n, score in layers[-1].items()}
         return retained, layers, stats
 
-    def routes(self, instruction, planner, start, forward, limit=10):
-        cues, rewards, stats = self.ground(instruction, planner)
+    def routes(self, instruction, planner, start, forward, limit=10, *, grounded=None):
+        cues, rewards, stats = grounded if grounded is not None else self.ground(instruction, planner)
         if not rewards:
             return [], cues, stats
         nodes, edges = planner.nodes, planner.edges
-        scores, tables = align(nodes, edges, start, rewards, .072, planner.blocked)
+        scores, tables = align(nodes, edges, start, rewards, WALK_COST, planner.blocked)
         for n in scores:
             scores[n] += heading_preference(instruction, forward, nodes[start]["position"],
                                             nodes[n]["position"])

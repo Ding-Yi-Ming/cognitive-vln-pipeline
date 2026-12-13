@@ -183,7 +183,7 @@ def score_walk(plan, route, cues, index, planner, forward):
     return dict(**feats, adjustments=parts)
 
 
-def choose_spatial_route(instruction, routes, cues, index, planner, forward):
+def spatial_plan(instruction, cues, index):
     text = normalize(instruction, index.semantic)
     plan = parse(text)
     plan["ordinal_request"] = opening_request(text, index.semantic)
@@ -191,6 +191,11 @@ def choose_spatial_route(instruction, routes, cues, index, planner, forward):
         plan["terminal"] = ""
     plan["other_side"] = bool(re.search(r"\b(?:other|opposite|far) side of\b", text))
     plan["destination"] = cues[focus_index(cues)]["phrase"]
+    return plan
+
+
+def choose_spatial_route(instruction, routes, cues, index, planner, forward):
+    plan = spatial_plan(instruction, cues, index)
     _, meta = choose_by_height(instruction, routes)
     scores, evidence = {}, {}
     for route in routes:

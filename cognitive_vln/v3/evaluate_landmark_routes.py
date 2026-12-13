@@ -21,7 +21,8 @@ from .instruction_progress import choose_route
 from .instruction_roles import focus_index
 from .route_relations import choose_spatial_route
 from .route_guard import arbitrate
-from .pilot import selected_episodes
+from .pilot import route_groups, selected_episodes
+from .joint_route_search import joint_proposals
 from .route_recovery import alternatives, quarantine, recover_route
 from .navigation import Live, Motor, Planner, record_history, smooth_route
 from .sol_context import route_regions, travel_sketch
@@ -88,8 +89,8 @@ def choose(instruction, routes, ranker):
         "mode": "qwen_logits", "calls": len(passes), "passes": passes, "combined": scores, **stats}
 
 
-def proposals(index, instruction, planner, start, forward, point, local):
-    routes, cues, embedding = index.routes(instruction, planner, start, forward)
+def proposals(index, instruction, planner, start, forward, point, local, **search):
+    routes, cues, embedding = index.routes(instruction, planner, start, forward, **search)
     for route in routes:
         route.update(id=route["goal"], kind="known", path=materialize(planner, route, point, local))
         route["description"] = describe(index, planner, route, forward)
@@ -126,7 +127,8 @@ def guarded_proposals(index, instruction, planner, start, forward, point, local)
 
 
 def navigate(sim, task, data, floors, cfg, index, ranker, *, height_aware=False, check_progress=False,
-             instruction_aware=False, adaptive_execution=False, spatial_routes=False, guarded_routes=False):
+             instruction_aware=False, adaptive_execution=False, spatial_routes=False, guarded_routes=False,
+             joint_routes=False, entrance_aware=False):
     started = perf_counter()
     planner = Planner(data, floors, cfg, policy="map_only")
     live = Live(sim, planner, cfg)
@@ -145,8 +147,10 @@ def navigate(sim, task, data, floors, cfg, index, ranker, *, height_aware=False,
     if start:
         forward = sim.forward()
         args = (index, task.instruction, planner, start, forward, point, live.local)
-        if guarded_routes:
-            routes, cues, embedding, guarded = guarded_proposals(*args)
+        if joint_routes:
+            routes, cues, embedding, ranked = joint_proposals(*args, proposals, entrance_aware=entrance_aware)
+        elif guarded_routes:
+            routes, cues, embedding, ranked = guarded_proposals(*args)
         else:
             routes, cues, embedding = proposals(*args)
         terminal = "ungrounded_instruction" if not routes else "decision_budget"
@@ -155,8 +159,8 @@ def navigate(sim, task, data, floors, cfg, index, ranker, *, height_aware=False,
             terminal = "action_or_distance_budget"
             break
         if attempt == 0:
-            if guarded_routes:
-                choice, scoring = guarded
+            if guarded_routes or joint_routes:
+                choice, scoring = ranked
             elif spatial_routes:
                 choice, scoring = choose_spatial_route(task.instruction, routes, cues, index, planner, forward)
             elif instruction_aware:
@@ -247,9 +251,20 @@ def main(argv=None):
     parser.add_argument("--route-roles", action="store_true", help="Separate travel and stopping landmarks")
     parser.add_argument("--spatial-routes", action="store_true", help="Score relations on all candidate routes")
     parser.add_argument("--guarded-routes", action="store_true", help="Compare ordered and spatial proposals")
+    parser.add_argument("--joint-routes", action="store_true", help="Cross-score every ordered and spatial walk")
+    parser.add_argument("--entrance-aware", action="store_true", help="Use local entry evidence in joint ranking")
+    parser.add_argument("--route-split", choices=("development", "validation"))
+    parser.add_argument("--development-ids", nargs="+", help="Keep these instructions and siblings in development")
+    parser.add_argument("--split-seed", type=int, default=0)
     parser.add_argument("--episode-ids", nargs="+")
     args = parser.parse_args(argv)
-    if args.guarded_routes:
+    if args.development_ids and not args.route_split:
+        parser.error("--development-ids requires --route-split")
+    if args.entrance_aware:
+        args.joint_routes = True
+    if args.guarded_routes and args.joint_routes:
+        parser.error("choose either --guarded-routes or joint route ranking")
+    if args.guarded_routes or args.joint_routes:
         args.spatial_routes = True
     if args.spatial_routes:
         args.route_roles = True
@@ -264,11 +279,19 @@ def main(argv=None):
     if args.height_aware and args.ranker:
         parser.error("--height-aware is a graph-only reranker and excludes --ranker")
     options = {name: True for name in ("height_aware", "check_progress", "instruction_aware",
-                                       "adaptive_execution", "spatial_routes", "guarded_routes") if getattr(args, name)}
+                                       "adaptive_execution", "spatial_routes", "guarded_routes",
+                                       "joint_routes", "entrance_aware") if getattr(args, name)}
     indexing = {}
     if args.contextual_landmarks:
         indexing = dict(contextual=True, roles=args.route_roles)
     cfg, data, assets, episodes = setup(args)
+    split = {}
+    if args.route_split:
+        mapping = read_json(Path(data["capture_root"])/"split.json")["mapping"]
+        groups = route_groups(episodes, mapping, development_ids=args.development_ids, seed=args.split_seed)
+        episodes = groups[args.route_split]
+        split = dict(route_split=args.route_split, split_seed=args.split_seed,
+                     split_routes={k: sorted({str(e["trajectory_id"]) for e in v}) for k, v in groups.items()})
     episodes = selected_episodes(episodes, args.episode_ids)
     out = args.output
     out.mkdir(exist_ok=True, parents=True)
@@ -281,7 +304,7 @@ def main(argv=None):
                   map_metadata=file_metadata(args.map), config_metadata=file_metadata(args.config),
                   encoder=encoder.meta if encoder else None, ranker=str(args.ranker) if ranker else None,
                   weights=ranker.meta["weight_files"] if ranker else None, rgb=False, blink=False,
-                  episode_ids=[e["id"] for e in episodes], **options, **indexing))
+                  episode_ids=[e["id"] for e in episodes], **options, **indexing, **split))
         index = LandmarkIndex(data, encoder, **indexing)
         if args.contextual_landmarks:
             write_json(out/"landmark-context.json", index.context)
