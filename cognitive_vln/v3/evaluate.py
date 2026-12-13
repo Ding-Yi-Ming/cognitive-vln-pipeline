@@ -310,7 +310,11 @@ def _evaluate(argv, supplement_stack):
     p.add_argument("--candidate-supplement-model",choices=SUPPLEMENT_MODELS,default=None)
     p.add_argument("--candidate-supplement-strategy", choices=["full","clauses"], default=None)
     p.add_argument("--candidate-supplement-gap",type=float,default=None,help="Relative score gap; zero selects at most one point per query")
+    p.add_argument("--episode-ids", nargs="+", help="Exact subset of the configured split")
+    p.add_argument("--progress-aware", action="store_true", help="Trace turns and portals and guard against premature STOP")
     args=p.parse_args(argv)
+    if args.progress_aware and args.navigation_policy != "map_only":
+        p.error("--progress-aware is only for the map_only RGB policy")
     if not args.candidate_supplement and (args.candidate_supplement_model is not None or args.candidate_supplement_strategy is not None or args.candidate_supplement_gap is not None):
         p.error("supplement strategy/gap requires --candidate-supplement")
     if args.candidate_supplement_gap is not None and not 0 <= args.candidate_supplement_gap <= 1:
@@ -333,6 +337,12 @@ def _evaluate(argv, supplement_stack):
     if args.all_scene_tasks:
         mapping = split["mapping"] if cfg["dataset_split"] == split["split"] else []
         split = all_scene_episodes(cfg, mapping)
+    if args.episode_ids:
+        from .pilot import selected_episodes
+        rows = selected_episodes(split["evaluation"], args.episode_ids)
+        ids = {row["id"] for row in rows}
+        split = {**split, "evaluation": rows, "selection": "explicit subset",
+                 "mapping_episode_ids_in_evaluation": sorted(ids & {str(r["id"]) for r in split["mapping"]})}
     map_compatibility=validate_frozen_map(data,args.navigation_policy,args.allow_legacy_flat_map,
                                          allow_coarse=args.allow_coarse_experimental_map)
     if args.weights:
@@ -352,6 +362,10 @@ def _evaluate(argv, supplement_stack):
     immutable(root/"protocol.json",{"settings":cfg,"source":runtime(),"map_sha256":file_digest(args.map),
                                     "split":split,"radii_m":list(RADII),
                                     **policy_protocol(args.navigation_policy),"map_compatibility":map_compatibility,
+                                    **({"instruction_progress": "travel_and_openings_v1",
+                                        "v3_high_level_selection": "eligible_logit_argmax",
+                                        "executed_portal_history": "observed_region_transition_and_geometry_v1"}
+                                       if args.progress_aware else {}),
                                     **({"candidate_ranker":candidate_ranker.meta} if candidate_ranker is not None else {}),
                                     **({"candidate_supplement":candidate_supplement.meta} if candidate_supplement is not None else {}),
                                     "geometry_mode":data["settings"]["geometry_mode"],
@@ -404,7 +418,8 @@ def _evaluate(argv, supplement_stack):
                         if target.is_file():
                             row=read_json(target)
                         else:
-                            run=navigate(sim,task_from(episode),data,floors,cfg,worker,mode,detector,out/"live_semantics"/eid,search=search,policy=args.navigation_policy,candidate_ranker=candidate_ranker,candidate_supplement=candidate_supplement)
+                            run=navigate(sim,task_from(episode),data,floors,cfg,worker,mode,detector,out/"live_semantics"/eid,search=search,policy=args.navigation_policy,candidate_ranker=candidate_ranker,candidate_supplement=candidate_supplement,
+                                         **({"progress_aware": True} if args.progress_aware else {}))
                             row=per_episode(sim,run,episode,goals,references,cfg)
                             write_json(target,row)
                         rows.append(row)

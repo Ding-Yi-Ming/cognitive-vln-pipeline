@@ -62,3 +62,21 @@ MiniLM 在 CPU 上运行，参数量为 22,713,216。模型规模仅指导航时
 run_landmark_navigation --height-aware --output "$OUT/height"
 run_landmark_navigation --height-aware --check-progress --output "$OUT/height-progress"
 ```
+
+## 跨场景小样本实验
+
+以下开关都默认关闭。在两个评测入口用 `--episode-ids` 指定逐条 ID。缺失或重复的 ID 会报错。比较时先固定未参加建图的轨迹，保留每条轨迹的全部指令，分别核对相同起点下的改善和退化。同轨迹的指令存在相关性，不能按独立样本估算总体收益。
+
+* 地图实验需要可选依赖 `room-refinement`。本项目移植了 [HOV-SG 的距离变换、Otsu 和标记分水岭](https://github.com/hovsg/HOV-SG/blob/main/hovsg/utils/graph_utils.py)，保留 [MIT 许可](../cognitive_vln/pipeline/upstream_licenses/HOV-SG.txt)。输入改用冻结地图的实测通行栅格。项目新增的区域生长沿已验证的连接传播，分水岭只影响代价。固定语义锚点，要求区域连通、目标门口绑定数增加、原有门口绑定保留。跨高度绑定要求唯一一组双向实测通路。仅对归属待定的核心物体调用已有审核，检查 `partition.json` 中的 `pending_core`。不重新识别物体。
+* 轻量导航使用 `--instruction-aware` 对高度排序前五名按转向顺序、序数门、终点线索和往返情况加软分。`--adaptive-execution` 启用原进度检查和任务内故障边隔离，优先重试原目标，再尝试同一区域、同一终点线索、图距离不超过 1.25 米的接近点。英文规则可能误解否定、指代和复杂回程。
+* RGB 导航使用 `evaluate --navigation-policy map_only --progress-aware`。候选的预计转向与经过门口、已执行动作和已确认穿越分开呈现。指令明确要求移动且有移动选项时，累计位移不足 0.1 米会暂时屏蔽停止。保存原始分数和改选记录。此限制可能影响本可原地结束的任务。
+
+```bash
+.sim/bin/python -m cognitive_vln.v3.refine_navigation_map \
+  --map "$MAP" --review-config "$CFG" --output "$OUT/refined"
+.sim/bin/python -m cognitive_vln.v3.evaluate_landmark_routes \
+  --map "$OUT/refined/map.json" --config "$CFG" --episode-ids "${IDS[@]}" \
+  --instruction-aware --adaptive-execution --output "$OUT/joint"
+```
+
+轻量实验可用同一批 ID 比较原图与新图、原策略与新策略四种组合。原策略保留 `--height-aware --check-progress`。除 3 米成功率外，另记 SPL、终点误差、途中到达率和 0.75 米成功率，区分选择、执行及停车问题。仅用任务起点、英文指令、实测地图及运行时观测决策，官方目标和参考轨迹只用于事后计分。

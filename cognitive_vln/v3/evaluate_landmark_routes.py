@@ -16,7 +16,10 @@ from .evaluate import per_episode, summarize
 from .landmark_routes import LandmarkIndex
 from .nav2_recovery import DecisionProgressChecker
 from .route_elevation import choose_by_height
-from .navigation import Live, Motor, Planner, smooth_route
+from .instruction_progress import choose_route
+from .pilot import selected_episodes
+from .route_recovery import alternatives, quarantine, recover_route
+from .navigation import Live, Motor, Planner, record_history, smooth_route
 from .sol_context import route_regions, travel_sketch
 from .sol_navigation import checked_path, route_choices, setup
 
@@ -81,7 +84,8 @@ def choose(instruction, routes, ranker):
         "mode": "qwen_logits", "calls": len(passes), "passes": passes, "combined": scores, **stats}
 
 
-def navigate(sim, task, data, floors, cfg, index, ranker, *, height_aware=False, check_progress=False):
+def navigate(sim, task, data, floors, cfg, index, ranker, *, height_aware=False, check_progress=False,
+             instruction_aware=False, adaptive_execution=False):
     started = perf_counter()
     planner = Planner(data, floors, cfg, policy="map_only")
     live = Live(sim, planner, cfg)
@@ -94,6 +98,8 @@ def navigate(sim, task, data, floors, cfg, index, ranker, *, height_aware=False,
     llm = dict(calls=0, input_tokens=0, output_tokens=0, compute_seconds=0., bypasses=0)
     embedding = dict(calls=0, input_tokens=0, compute_seconds=0.)
     logs, cues = [], []
+    attempted = set()
+    nearby = {}
     terminal = "start_unattached" if ready else "invalid_observation"
     if start:
         forward = sim.forward()
@@ -107,13 +113,17 @@ def navigate(sim, task, data, floors, cfg, index, ranker, *, height_aware=False,
             terminal = "action_or_distance_budget"
             break
         if attempt == 0:
-            if height_aware:
+            if instruction_aware:
+                choice, scoring = choose_route(task.instruction, routes, cues, index, planner, forward)
+            elif height_aware:
                 choice, scoring = choose_by_height(task.instruction, routes)
             else:
                 choice, scoring = choose(task.instruction, routes, ranker)
             llm.update(calls=scoring["calls"], input_tokens=scoring.get("input_tokens", 0),
                        compute_seconds=scoring.get("seconds", 0.))
             goal = choice["goal"]
+            if adaptive_execution:
+                nearby = alternatives(planner, goal, cues[-1], index)
         elif logs[-1]["result"] == "arrived":
             # An explicit controller STOP only after reaching the selected endpoint.
             logs.append(dict(position=point, selected_id="stop", result="stop", candidates=[],
@@ -121,6 +131,14 @@ def navigate(sim, task, data, floors, cfg, index, ranker, *, height_aware=False,
                              scoring={"mode": "endpoint_arrival"}))
             terminal = "stop"
             break
+        elif adaptive_execution:
+            choice = recover_route(planner, live, point, goal, nearby, attempted)
+            if not choice:
+                terminal = "no_verified_path"
+                break
+            routes = [choice]
+            scoring = dict(mode="verified_alternate", original=goal,
+                           substitute=choice["goal"] != goal, blocked=sorted(planner.blocked))
         else:
             # Never change the semantic destination on physical failure.
             retry = route_choices(planner, live, point, [goal]).get(goal)
@@ -130,7 +148,8 @@ def navigate(sim, task, data, floors, cfg, index, ranker, *, height_aware=False,
             path = checked_path(planner, point, planner.nodes[goal]["position"], retry[2], live.local)
             choice = dict(id=goal, kind="known", edges=retry[2], path=path)
             routes, scoring = [choice], {"mode": "recover_endpoint"}
-        log = dict(position=point, selected_id=goal, candidates=routes, scoring=scoring,
+        selected = choice["id"]
+        log = dict(position=point, selected_id=selected, candidates=routes, scoring=scoring,
                    action_index_start=len(motor.steps)-1, resolution="landmark_walk")
         result = motor.execute(choice)
         point = sim.pose()["position"]
@@ -143,7 +162,13 @@ def navigate(sim, task, data, floors, cfg, index, ranker, *, height_aware=False,
         if result in {"budget", "invalid_observation"}:
             terminal = result
             break
-        if result == "collision":
+        if adaptive_execution:
+            log["executed"] = record_history(planner.data, motor.steps[log["action_index_start"]:],
+                                             result, selected)
+            if result != "arrived":
+                attempted.add((selected, tuple(choice["edges"])))
+                log["excluded_edge"] = quarantine(planner, choice, point)
+        elif result == "collision":
             planner.block(choice, point)
         if progress and result != "arrived":
             advancing = progress.check(point)
@@ -151,7 +176,7 @@ def navigate(sim, task, data, floors, cfg, index, ranker, *, height_aware=False,
             if not advancing:
                 terminal = "repeated_stationary_goal"
                 break
-        failure = guard.observe(log, goal)
+        failure = guard.observe(log, selected)
         if failure:
             terminal = failure
             break
@@ -170,11 +195,19 @@ def main(argv=None):
                         help="Rerank graph candidates by instructed height changes")
     parser.add_argument("--check-progress", action="store_true",
                         help="Bound repeated local failures near a baseline pose")
+    parser.add_argument("--instruction-aware", action="store_true", help="Rerank five height-ranked routes")
+    parser.add_argument("--adaptive-execution", action="store_true", help="Avoid failed edges and recover nearby")
+    parser.add_argument("--episode-ids", nargs="+")
     args = parser.parse_args(argv)
+    if args.instruction_aware:
+        args.height_aware = True
+    if args.adaptive_execution:
+        args.check_progress = True
     if args.height_aware and args.ranker:
         parser.error("--height-aware is a graph-only reranker and excludes --ranker")
-    options = {name: True for name in ("height_aware", "check_progress") if getattr(args, name)}
+    options = {name: True for name in ("height_aware", "check_progress", "instruction_aware", "adaptive_execution") if getattr(args, name)}
     cfg, data, assets, episodes = setup(args)
+    episodes = selected_episodes(episodes, args.episode_ids)
     out = args.output
     out.mkdir(exist_ok=True, parents=True)
     with ExitStack() as stack:

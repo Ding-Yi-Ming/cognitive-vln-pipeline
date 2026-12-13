@@ -1124,7 +1124,7 @@ def rank(worker, payload, options, image=None):
     return selected, {"mode": "qwen_logits", "input": request, "rule": "raw_logit_argmax", **out}
 
 
-def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,search=None,policy="extended",candidate_ranker=None,candidate_supplement=None):
+def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,search=None,policy="extended",candidate_ranker=None,candidate_supplement=None,progress_aware=False):
     started=perf_counter()
     planner=Planner(data,floors,cfg,policy=policy,candidate_ranker=candidate_ranker,candidate_supplement=candidate_supplement)
     extended=policy=="extended"
@@ -1181,6 +1181,10 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
                                             **({"supplement_previous_options":supplement_previous_options} if candidate_supplement is not None else {}))
         pack=decision_input if extended else map_only_retrieval.decision_input
         payload=pack(planner,anchor,point,sim.forward(),options,history,task.instruction,mode,level)
+        travel_pending = False
+        if progress_aware:
+            from .instruction_progress import add_progress
+            travel_pending = add_progress(payload, options, planner, sim.forward(), history)
         image,manifest=decision_visual(current_image) if current_image else (None,[])
         payload["environment"]["visual_evidence"]=manifest
         try:
@@ -1195,9 +1199,17 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
                          **({"target_retrieval":planner.target_retrieval} if not extended else {}),
                          **({"candidate_ranking":planner.candidate_ranking} if candidate_ranker is not None or candidate_supplement is not None else {})})
             break
+        masked = []
+        if travel_pending and any(o["kind"] in ("known", "local") for o in options):
+            masked = [o["id"] for o in options if o["kind"] == "stop"]
+            if selected in masked:
+                scoring["unconstrained"] = selected
+                selected = max((o["id"] for o in options if o["id"] not in masked),
+                               key=scoring["scores"].__getitem__)
+                scoring["rule"] = "requires_executed_travel"
         chosen=next(r for r in options if r["id"]==selected)
         log={"index":index,"position":pose["position"],"decision_input":payload,"candidates":options,"resolution":level,
-             "masked_ids":[],"selected_id":chosen["id"],"scoring":scoring,"scores":scoring["scores"],
+             "masked_ids":masked,"selected_id":chosen["id"],"scoring":scoring,"scores":scoring["scores"],
              "action_index_start":len(motor.steps)-1,
              "rgb_frame_at_decision":current_image,"visual_input":image}
         if not extended:
@@ -1248,7 +1260,7 @@ def navigate(sim,task,data,floors,cfg,worker,mode,detector=None,live_dir=None,*,
         log["result"]=result
         log["action_index_end"]=len(motor.steps)-1
         receipt=record_history(planner.data,motor.steps[log["action_index_start"]:],result,chosen["goal"],
-                               observed_portal_history=policy!="map_only")
+                               observed_portal_history=progress_aware or policy!="map_only")
         history["movements"].append(receipt)
         log["executed"]=receipt
         if result=="budget":

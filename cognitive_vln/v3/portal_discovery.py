@@ -739,6 +739,31 @@ def run_discovery(data,capture,config,dest,*,image_paths=None,max_calls=None):
     return finish()
 
 
+def elevation_threshold(record, geometry):
+    """Allow only a unique reciprocal walked crossing of the two named height bands."""
+    from ..v2.stair_graph import verified_elevation_direction
+    from .map import project_on_path
+    nodes, edges = geometry["nodes"], geometry["edges"]
+    pair = set(record["connections"])
+    matches = {}
+    if len(pair) != 2:
+        return matches
+    for key, edge in edges.items():
+        if not verified_elevation_direction(nodes, edge):
+            continue
+        a, b = nodes[edge["from"]], nodes[edge["to"]]
+        if (record["floor"] not in (a["floor"], b["floor"])
+                or set(a["regions"] + b["regions"]) != pair):
+            continue
+        where = project_on_path(edge["path"], record["position"], height_aware=True)
+        if where and dist(where[2], record["position"]) <= .4:
+            matches[key] = where[2]
+    if len(matches) != 2:
+        return {}
+    first, second = (edges[k] for k in matches)
+    return matches if (first["from"], first["to"]) == (second["to"], second["from"]) else {}
+
+
 def bind_discovered(data):
     """Keep every GPT portal. Attach only already measured, compatible crossings."""
     from .portal_review import crossing_candidates, _binding
@@ -785,6 +810,8 @@ def bind_discovered(data):
                         options[selected]=where[2]
                         reverse=e["to"]+">"+e["from"]
                         if reverse in edges:options[reverse]=where[2]
+        if not options and data.get("source", {}).get("navigation_partition") == "measured_portal_partition_v1":
+            options = elevation_threshold(record, geometry)
         if options:
             selected=record.get("edge") if record.get("edge") in options else min(options,key=lambda e:(dist(point,options[e]),e))
             threshold=options[selected]
