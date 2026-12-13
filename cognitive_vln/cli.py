@@ -195,7 +195,7 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(prog="cognitive-vln", description=__doc__)
     parser.add_argument("command", choices=["map", "rebuild-map", "evaluate", "evaluate-sol", "rebind-directions", "reference-audit", "refine-regions", "replay-objects", "label-instances", "review-portals"],
-                        help="map: complete GPT mapping; rebuild-map: offline capture replay; evaluate: frozen-map navigation; evaluate-sol: text-only Sol navigation; rebind-directions: verify directional approaches; reference-audit: independent post-freeze GT audit; refine-regions: region-only map ablation; replay-objects: object replay (legacy resolution or current vocabulary/fusion)")
+                        help="map: complete GPT mapping; rebuild-map: offline capture replay; evaluate: frozen-map navigation; evaluate-sol: Sol navigation with optional current RGB; rebind-directions: verify directional approaches; reference-audit: independent post-freeze GT audit; refine-regions: region-only map ablation; replay-objects: object replay (legacy resolution or current vocabulary/fusion)")
     if not argv or argv[0] in ("-h","--help"):
         parser.print_help()
         return

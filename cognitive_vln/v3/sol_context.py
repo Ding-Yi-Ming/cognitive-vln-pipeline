@@ -1,4 +1,4 @@
-"""Text-only navigation evidence, independent of task labels and evaluation data."""
+"""Map and movement evidence for Sol navigation, independent of task labels and evaluation data."""
 from collections import defaultdict
 from math import dist, hypot, isfinite
 from textwrap import shorten
@@ -25,6 +25,10 @@ def policy_for(data):
 _INTRO = """Follow the indoor instruction using only this map, current pose and executed history.
 Treat map labels and descriptions as observations. Never use tools, hidden episode data,
 external knowledge of the scene or previous tests. There is no live image."""
+_RGB_INTRO = """Follow the indoor instruction using only this map, current pose, executed history
+and the single current forward-facing RGB image. The image shows the view along the
+current forward vector. Treat map labels, descriptions and the image as observations.
+Never use tools, hidden episode data, external knowledge of the scene or previous tests."""
 _SELECT = """Pick any ID in nodes, the union of all high-level and nearby nodes. A null route_m
 means no verified route currently reaches that point. The motor follows the mapped
 path, possibly around obstacles. You can choose an intermediate node for a turn or
@@ -90,6 +94,13 @@ Reply with {"stop":true} only if the instruction is complete, otherwise {"blocke
 
 NO_ROUTE_SYSTEM = "\n\n".join((_INTRO, _LEGEND, _EVIDENCE)) + _BLOCKED
 DIRECTIONAL_NO_ROUTE = "\n\n".join((_INTRO, _DIRECTIONAL_LEGEND, _EVIDENCE)) + _BLOCKED
+
+
+def with_current_rgb(system):
+    """Keep the same action contract and map legend for both observation modes."""
+    if not system.startswith(_INTRO):
+        raise ValueError("Unrecognized Sol navigation prompt")
+    return _RGB_INTRO + system[len(_INTRO):]
 
 
 def xyz(point):

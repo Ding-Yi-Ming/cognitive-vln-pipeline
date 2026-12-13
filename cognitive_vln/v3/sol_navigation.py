@@ -1,4 +1,4 @@
-"""Evaluate unrestricted, text-only Sol node selection with the native motor."""
+"""Evaluate unrestricted Sol node selection with the native motor."""
 import argparse
 import fcntl
 import json
@@ -16,10 +16,11 @@ from cognitive_vln.v3.evaluate import all_scene_episodes, per_episode, summarize
 from cognitive_vln.v3.navigation import Live, Motor, Planner, record_history, smooth_route
 
 from .decision_limits import DecisionGuard
+from .visual_evidence import save_current
 from .sol_context import (DIRECTIONAL_NO_ROUTE, DIRECTIONAL_POLICY, DIRECTIONAL_SYSTEM,
                           NO_ROUTE_SYSTEM, POLICY, SYSTEM, directional_preview, history_entry,
                           map_facts, movement_details, policy_for, relative, route_preview,
-                          travel_sketch, xyz)
+                          travel_sketch, with_current_rgb, xyz)
 
 MODEL = "gpt-6.2-sol"
 EFFORT = "medium"
@@ -103,7 +104,7 @@ def decision_input(data, facts, instruction, planner, live, point, forward, radi
             "executed_history": history}, options
 
 
-def navigate(sim, task, data, floors, cfg, teacher, facts):
+def navigate(sim, task, data, floors, cfg, teacher, facts, *, rgb_dir=None):
     started = perf_counter()
     planner = Planner(data, floors, cfg, policy="map_only")
     live = Live(sim, planner, cfg)
@@ -134,22 +135,30 @@ def navigate(sim, task, data, floors, cfg, teacher, facts):
             system = DIRECTIONAL_NO_ROUTE if no_route else DIRECTIONAL_SYSTEM
         else:
             system = NO_ROUTE_SYSTEM if no_route else SYSTEM
+        images = []
+        if rgb_dir is not None:
+            if "front" not in live.last_views or live.last_views["front"].get("rgb") is None:
+                raise ValueError("Current front RGB is required for visual Sol decisions")
+            images = [save_current(live, rgb_dir, len(logs))]
+            system = with_current_rgb(system)
         prompt_started = perf_counter()
-        reply = teacher.json_request(system, context, [])
+        reply = teacher.json_request(system, context, images)
         selected = reply.get("node")
         stop = reply.get("stop") is True and set(reply) == {"stop"}
         valid = not no_route and isinstance(selected, str) and selected in options and set(reply) == {"node"}
         blocked = no_route and reply.get("blocked") is True and set(reply) == {"blocked"}
         if stop or valid or blocked:
-            teacher.accept_review(system, context, [], reply)
+            teacher.accept_review(system, context, images, reply)
         else:
-            teacher.reject_review(system, context, [])
+            teacher.reject_review(system, context, images)
         log = {"position": point, "selected_id": "stop" if stop else selected,
                "candidates": list(options.values()), "resolution": "no_verified_path" if no_route else "all_high_and_nearby",
                "scoring": {"mode": "gpt_sol", "reply": reply, "seconds": perf_counter() - prompt_started,
-                           "image_count": 0, "high_nodes": len(context["high_level_nodes"]),
+                           "image_count": len(images), "high_nodes": len(context["high_level_nodes"]),
                            "nearby_nodes": len(context["nearby_nodes"])},
                "action_index_start": len(motor.steps)-1}
+        if images:
+            log["rgb_frame_at_decision"] = images[0]
         logs.append(log)
         if stop:
             result = "stop"
@@ -215,6 +224,8 @@ def main(argv=None):
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--map", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--current-rgb", action="store_true",
+                        help="Attach the live front RGB frame to each decision (default: text only)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--shard", type=int, help="Run only this zero-based shard")
     mode.add_argument("--summarize-only", action="store_true", help="Collect all completed shards")
@@ -229,6 +240,8 @@ def main(argv=None):
            "config": str(args.config.resolve()), "config_metadata": file_metadata(args.config),
            "annotation_metadata": file_metadata(cfg["annotation"]), "reference_metadata": file_metadata(cfg["reference"]),
            "scene": data["source"]["scene"]}
+    if args.current_rgb:
+        run["visual_input"] = "current_front_rgb"
     manifest = out / "sol-run.json"
     out.mkdir(parents=True, exist_ok=True)
     with (out / ".manifest.lock").open("a") as lock:
@@ -266,7 +279,8 @@ def main(argv=None):
             request_log = out / "requests" / eid
             request_log.mkdir(parents=True, exist_ok=True)
             teacher = MappingTeacher("gpt", teacher_cfg, request_log)
-            trajectory = navigate(sim, task_from(episode), data, floors, cfg, teacher, facts)
+            rgb_dir = out / "rgb" / eid if args.current_rgb else None
+            trajectory = navigate(sim, task_from(episode), data, floors, cfg, teacher, facts, rgb_dir=rgb_dir)
             row = per_episode(sim, trajectory, episode, goals, refs, cfg)
             write_json(target, row)
             print(eid, row["terminal"], "SR3", row["metrics"]["sr"], "calls", row["gpt_calls"], flush=True)

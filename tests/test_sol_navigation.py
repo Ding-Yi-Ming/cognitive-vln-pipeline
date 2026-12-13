@@ -2,6 +2,8 @@
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import numpy as np
+from PIL import Image
 import pytest
 
 from cognitive_vln.v3 import sol_navigation as nav
@@ -92,7 +94,8 @@ def test_decision_offers_all_high_and_nearby_without_target_leakage():
     (False, {"stop": 1}, "no_verified_path"),
     (False, {"node": "b"}, "no_verified_path"),
 ])
-def test_history_uses_actual_path_and_sends_no_images(tmp_path, attached, reply, expected):
+@pytest.mark.parametrize("rgb", [False, True])
+def test_history_and_current_frame_follow_actual_path(tmp_path, attached, reply, expected, rgb):
     data = layout()
     sim = Mock()
     sim.forward.return_value = [0, 0, -1]
@@ -100,7 +103,10 @@ def test_history_uses_actual_path_and_sends_no_images(tmp_path, attached, reply,
     motor = Mock()
     motor.steps = [sim.pose()]
 
+    live = SimpleNamespace(local=None, last_views={"front": {"rgb": np.zeros((2, 2, 3), dtype=np.uint8)}})
+
     def execute(option):
+        live.last_views["front"]["rgb"][:] = 187
         motor.steps.append({"position": [0, 0, -.5]})
         return "local_unverified"
 
@@ -112,20 +118,36 @@ def test_history_uses_actual_path_and_sends_no_images(tmp_path, attached, reply,
                               start_attachment={}, attach_start=Mock(), floor=lambda point: None)
     cfg = {"decision": {"max_decisions": 2}, "evidence": {"local_object_activation_m": 1.}}
     with patch.object(nav, "Planner", return_value=planner), patch.object(nav, "Motor", return_value=motor), \
-            patch.object(nav, "Live"), patch.object(nav, "route_choices", side_effect=[route, route if attached else {}]), \
+            patch.object(nav, "Live", return_value=live), patch.object(nav, "route_choices", side_effect=[route, route if attached else {}]), \
             patch("cognitive_vln.v3.sol_context.route_evidence", return_value=[]), \
             patch.object(nav, "record_history", return_value={"regions": [], "moved_m": .5, "events": []}):
         result = nav.navigate(sim, SimpleNamespace(instruction="Enter the arch"), data,
-                              [], cfg, teacher, map_facts(data))
+                              [], cfg, teacher, map_facts(data), rgb_dir=tmp_path if rgb else None)
     assert result["terminal"] == expected
     assert result["stopped"] == (expected == "stop")
     assert motor.execute.call_count == 1
     assert result["steps"] == motor.steps
     assert teacher.reject_review.call_count == int(not attached and expected != "stop" and "blocked" not in reply)
     calls = teacher.json_request.call_args_list
-    assert len(calls) == 2 and all(call.args[2] == [] for call in calls)
+    assert len(calls) == 2
+    for i, call in enumerate(calls):
+        images = call.args[2]
+        log = result["decisions"][i]
+        assert len(images) == log["scoring"]["image_count"] == int(rgb)
+        if i == 1 and teacher.reject_review.called:
+            assert teacher.reject_review.call_args.args == call.args
+        else:
+            assert teacher.accept_review.call_args_list[i].args[:3] == call.args
+        if rgb:
+            assert "There is no live image" not in call.args[0]
+            assert images == [log["rgb_frame_at_decision"]]
+            with Image.open(images[0]) as image:
+                assert image.getpixel((0, 0)) == (187*i,)*3
+        else:
+            assert "rgb_frame_at_decision" not in log
     assert calls[0].args[1]["nodes"]["b"]["travel"] == "R90 1.0m"
-    assert calls[1].args[0] == (nav.SYSTEM if attached else nav.NO_ROUTE_SYSTEM)
+    system = nav.SYSTEM if attached else nav.NO_ROUTE_SYSTEM
+    assert calls[1].args[0] == (nav.with_current_rgb(system) if rgb else system)
     if not attached:
         assert "Pick any ID" not in calls[1].args[0]
         assert all(row["route_m"] is None for row in calls[1].args[1]["nodes"].values())
@@ -217,3 +239,41 @@ def test_progress_uses_actual_motion_and_observation_support():
     near = movement_details(facts, {"events": []}, [[1.5, 0, .1]])
     assert near == {"near_openings": {"p": .1}}
     assert movement_details(facts, motion, [[1.5, 4, .1]]) == {}
+
+
+@pytest.mark.parametrize("system", [nav.DIRECTIONAL_SYSTEM, nav.DIRECTIONAL_NO_ROUTE])
+def test_rgb_directional_prompt_preserves_action_contract(system):
+    visual = nav.with_current_rgb(system)
+    assert "forward-facing RGB" in visual and "no live image" not in visual
+    assert visual.split("\n\n", 1)[1] == system.split("\n\n", 1)[1]
+
+
+def test_rgb_mode_fails_before_inference_if_front_is_missing(tmp_path):
+    data = layout()
+    sim = Mock()
+    sim.pose.return_value = {"position": [0., 0., 0.]}
+    sim.forward.return_value = [0, 0, -1]
+    teacher = Mock(root=tmp_path)
+    live = SimpleNamespace(local=None, last_views={"left": {"rgb": np.zeros((2, 2, 3))}})
+    cfg = {"decision": {"max_decisions": 1}, "evidence": {}}
+    context = {"phase": nav.DIRECTIONAL_POLICY, "nodes": {}}
+    with patch.object(nav, "Planner"), patch.object(nav, "Motor"), patch.object(nav, "Live", return_value=live), \
+            patch.object(nav, "decision_input", return_value=(context, {})), \
+            pytest.raises(ValueError, match="front RGB"):
+        nav.navigate(sim, SimpleNamespace(instruction="Wait"), data, [], cfg, teacher, map_facts(data), rgb_dir=tmp_path)
+    teacher.json_request.assert_not_called()
+
+
+def test_rgb_summary_cannot_reuse_text_run(tmp_path):
+    asset = tmp_path / "source"
+    asset.write_text('{"episodes":[]}')
+    cfg = {"annotation": str(asset), "reference": str(asset), "teacher": {},
+           "decision": {"max_decisions": 30}, "seed": 0, "gpu": 0, "sensors": {}}
+    data = {**layout(), "source": {"scene": "example"}, "floor_maps": []}
+    args = ["--config", str(asset), "--map", str(asset), "--output", str(tmp_path)]
+    with patch.object(nav, "setup", return_value=(cfg, data, SimpleNamespace(path=asset), [])), \
+            patch.object(nav, "Habitat"), patch.object(nav, "summarize"), \
+            patch.object(nav, "annotation", return_value={"episodes": []}):
+        nav.main(args)
+        with pytest.raises(ValueError, match="run config differs"):
+            nav.main(args + ["--current-rgb", "--summarize-only"])
