@@ -148,11 +148,14 @@ class LandmarkIndex:
         self.cost = dict(calls=0, input_tokens=0, compute_seconds=0.)
         if encoder:
             texts = [self.documents[k] for k in self.ids]
+            # Keep the final partial batch identical to ordered search. With
+            # dynamic padding, adding longer context rows to it can perturb a
+            # near-tie in alignment, changing the motor's smoothing anchors.
+            self.embeddings, self.cost = _encode(encoder, texts)
             if self.contextual:
-                texts += [self.context[k]["text"] for k in self.ids]
-            vectors, self.cost = _encode(encoder, texts)
-            self.embeddings = vectors[:len(self.ids)]
-            self.enriched = vectors[len(self.ids):]
+                self.enriched, extra = _encode(encoder, [self.context[k]["text"] for k in self.ids])
+                for key, value in extra.items():
+                    self.cost[key] += value
 
     def ground(self, instruction, planner):
         if self.roles:

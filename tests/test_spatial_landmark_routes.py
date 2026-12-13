@@ -207,3 +207,27 @@ def test_guard_reuses_index_without_changing_either_route_or_hiding_costs():
     assert idx.roles and idx.contextual
     assert meta["guard"]["pools"] == {"ordered": ["a"], "spatial": ["c"]}
     assert cost == dict(calls=2, input_tokens=18)
+
+
+def test_context_preserves_partial_batch_and_ordered_embeddings_exactly():
+    class PaddingSensitiveEncoder:
+        def __init__(self):
+            self.sizes = []
+
+        def call(self, request):
+            texts = request["texts"]
+            self.sizes.append(len(texts))
+            width = max(map(len, texts))
+            return dict(vectors=[[len(t), width] for t in texts], input_tokens=len(texts), seconds=.1)
+
+    rooms = {str(i): dict(label="kitchen", category="kitchen", nodes=[str(i)]) for i in range(129)}
+    sem = dict(entities={}, regions=rooms)
+    facts = dict(regions=rooms, landmarks={}, portals={})
+    first, second = PaddingSensitiveEncoder(), PaddingSensitiveEncoder()
+    with patch("cognitive_vln.v3.landmark_routes.map_facts", return_value=(facts, {})):
+        pure = LandmarkIndex({"semantic": sem}, first)
+        extra = LandmarkIndex({"semantic": sem}, second, roles=True)
+    assert first.sizes == [128, 1]
+    assert second.sizes == first.sizes * 2
+    assert (pure.embeddings == extra.embeddings).all()
+    assert extra.cost["calls"] == 4 and extra.cost["compute_seconds"] == pytest.approx(.4)
