@@ -91,29 +91,8 @@ class Qwen:
                 "peak_gpu_mib": torch.cuda.max_memory_allocated() / 2**20,
                 "peak_rss_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, **vision}
 
-
-def sentence_settings(path):
-    """Read the local, merged Sentence Transformers inference recipe."""
-    root = Path(path)
-    pool_file = root / "1_Pooling" / "config.json"
-    config_file = root / "config_sentence_transformers.json"
-    pooling, prefix = "mean_tokens", ""
-    if pool_file.exists():
-        active = [key[len("pooling_mode_"):] for key, enabled in json.loads(pool_file.read_text()).items()
-                  if key.startswith("pooling_mode_") and enabled]
-        if active not in (["mean_tokens"], ["lasttoken"]):
-            raise ValueError(f"unsupported sentence pooling modes: {active}")
-        pooling = active[0]
-    if config_file.exists():
-        config = json.loads(config_file.read_text())
-        name = config.get("default_prompt_name")
-        if name:
-            prefix = config["prompts"][name]
-    return pooling, prefix
-
-
 class TextEncoder:
-    """Frozen, local sentence embeddings; no generation and no GPU."""
+    """Frozen, local MiniLM sentence embeddings; no generation and no GPU."""
     def __init__(self, model_path):
         import torch
         from transformers import AutoTokenizer, AutoModel
@@ -121,20 +100,14 @@ class TextEncoder:
         self.torch = torch
         torch.set_num_threads(min(4, os.cpu_count() or 1))
         weights = {p.name: file_metadata(p) for p in sorted(Path(model_path).glob("*.safetensors"))}
-        self.pooling, self.prefix = sentence_settings(model_path)
-        self.tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True, trust_remote_code=False)
+        self.tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
         self.model = AutoModel.from_pretrained(model_path, local_files_only=True,
-                                               use_safetensors=True, trust_remote_code=False,
-                                               dtype=torch.float32).cpu().eval()
+                                               use_safetensors=True).cpu().eval()
         self.meta = {"model": Path(model_path).name, "device": "cpu",
                      "parameters": sum(p.numel() for p in self.model.parameters()),
                      "dimensions": self.model.config.hidden_size,
                      "pooling": "attention-mask mean, L2 normalized",
                      "weight_files": weights}
-        if self.pooling == "lasttoken":
-            self.meta["pooling"] = "last non-padding token, L2 normalized"
-        if self.prefix:
-            self.meta["prefix"] = self.prefix
 
     def infer(self, request):
         texts = request["texts"]
@@ -143,18 +116,12 @@ class TextEncoder:
             raise ValueError("expected 1–128 non-empty texts")
         torch = self.torch
         start = perf_counter()
-        inputs = self.tokenizer([self.prefix + t for t in texts], padding=True, truncation=True, max_length=256,
+        inputs = self.tokenizer(texts, padding=True, truncation=True, max_length=256,
                                 return_tensors="pt")
         with torch.inference_mode():
             hidden = self.model(**inputs).last_hidden_state
-            mask = inputs["attention_mask"]
-            if self.pooling == "lasttoken":
-                # EOS and padding can share an ID. Use the mask for either padding side.
-                last = mask.shape[1] - 1 - mask.flip(1).long().argmax(1)
-                pooled = hidden[torch.arange(len(texts)), last]
-            else:
-                mask = mask.unsqueeze(-1).to(hidden.dtype)
-                pooled = (hidden * mask).sum(1) / mask.sum(1).clamp_min(1)
+            mask = inputs["attention_mask"].unsqueeze(-1).to(hidden.dtype)
+            pooled = (hidden * mask).sum(1) / mask.sum(1).clamp_min(1)
             vectors = torch.nn.functional.normalize(pooled, p=2, dim=1)
         return {"vectors": vectors.tolist(), "seconds": perf_counter() - start,
                 "input_tokens": int(inputs["attention_mask"].sum().item())}
