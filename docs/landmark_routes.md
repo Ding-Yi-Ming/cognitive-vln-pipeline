@@ -104,3 +104,18 @@ run_landmark_navigation --spatial-routes --adaptive-execution \
 图搜索继续使用已移植的 LM-Nav 有序地标算法。参考 [HOV-SG 的房间与物体分层查询](https://github.com/hovsg/HOV-SG/blob/main/hovsg/graph/graph.py) 和 [HSGM 的有序子任务分解](https://github.com/Teacher-Tom/HSGM_public/blob/main/src/agent/agent.py)。本地实现用现有语义绑定、英文短语规则、MiniLM 和有向图做软匹配，未引入上游的分割建图、CLIP 或大模型规划器。各项分数为开发阶段的启发式权重。
 
 `landmark-context.json` 保存接近方向、物体所属房间、相邻物体以及门两侧的索引。只有几何边与规划路线吻合、同时路径经过门槛附近时才给穿门分。语义门口可以支持定位。两者均为规划证据，实际执行仍以控制器轨迹为准。首轮 `decisions[0].scoring` 保存高度分、逐条证据和重排结果，`cues` 的索引对应规范化后的指令。门口缺失、未绑定的物体、复杂指代和重复房型仍会导致误判。未观测到终点以外的门时，不凭候选数猜测“最后一扇门”。
+
+### 保守切换候选路线
+
+`--guarded-routes` 包含 `--spatial-routes`，同时用原始有序搜索独立生成另一组候选。两组共用冻结图、文本编码器和已有地图向量，分别生成最多 10 条路线。新增的指令编码计入开销。两组的原始分数受分词和线索数影响，不能直接相加。
+
+两组首选用同一份停车描述比较。终点相同、空间方案没有目标的直接接近点、跨层要求匹配更差、丢失所属房间或同时满足的位置限定时，保留原始方案。其他情况需要直接绑定、所属房间、共同地标、楼层变化、描述用词或区域横穿距离至少一项有明确改善，才会切换。接近门边只证明位置，穿门证据依旧单独核对。该策略会放弃仅有转弯或门序支持的调整。地图本身存在漏标时，两组也可能同时出错。
+
+```bash
+run_landmark_navigation --height-aware --adaptive-execution \
+    --episode-ids "${IDS[@]}" --output "$OUT/ordered-recovery"
+run_landmark_navigation --guarded-routes --adaptive-execution \
+    --episode-ids "${IDS[@]}" --output "$OUT/guarded-recovery"
+```
+
+`decisions[0].scoring.guard` 记录两组候选终点、首选证据、切换原因及结构化线索。最终候选覆盖率只按入选组计算。使用同一批诊断样本迭代后的比较属于开发集回归。

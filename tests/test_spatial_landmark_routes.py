@@ -161,3 +161,49 @@ def test_context_vectors_do_not_create_a_match_to_an_unrelated_head():
     assert idx.cost["input_tokens"] == 2*len(idx.ids)
     _, planner = fixture_index()
     assert not idx.ground("Stop by the mural.", planner)[0]
+
+
+def test_guard_rejects_unrequested_height_and_semantic_only_approach():
+    from cognitive_vln.v3.route_guard import arbitrate
+    idx, planner = fixture_index()
+    planner.floors = [SimpleNamespace(cell=.1)]
+    def route(goal, rise=0.):
+        return dict(goal=goal, edges=[], path=[[0., 0., 0.], [1., rise, 0.]])
+    text = "Stop by the table in the kitchen."
+    cues = parse(text)
+    def audit(a, b):
+        return arbitrate(text, route(a), b, cues, idx, planner)
+    assert audit("a", route("c"))["selected"] == "spatial"
+    assert audit("a", route("c", -2.))["reason"] == "worse_height"
+    assert audit("a", route("e"))["reason"] == "no_direct_landing"
+    assert audit("c", route("a"))["selected"] == "ordered"
+    assert audit("c", route("c"))["reason"] == "same_endpoint"
+
+
+def test_guard_safeguards_qualifier_and_ignores_marginal_traversal_difference():
+    from cognitive_vln.v3.route_guard import prefer_spatial
+    prior = dict(goal="a", bindings=["x"], matched_words=["table"], owner=False,
+                 qualifiers=["chair"], vertical_cost=0., across_m=2.)
+    other = dict(prior, goal="b", bindings=["y"], across_m=2.1)
+    assert prefer_spatial(prior, other, .1) == (False, "insufficient_change")
+    assert prefer_spatial(prior, dict(other, across_m=3.), .1) == (True, "area_traversal")
+    assert prefer_spatial(prior, dict(other, qualifiers=[], across_m=3.), .1) == (False, "lost_qualifier")
+
+
+def test_guard_reuses_index_without_changing_either_route_or_hiding_costs():
+    from cognitive_vln.v3.evaluate_landmark_routes import guarded_proposals
+    idx, planner = fixture_index()
+    planner.floors = [SimpleNamespace(cell=.1)]
+    def generate(index, *args):
+        key = "c" if index.roles else "a"
+        option = dict(id=key, goal=key, score=1. if index.roles else 20., edges=[],
+                      matched=[key, key], path=[[0., 0., 0.], [1., 0., 0.]])
+        return [option], parse("Wait by the table in the kitchen."), dict(calls=1, input_tokens=9)
+    idx.semantic["portals"] = {}
+    with patch("cognitive_vln.v3.evaluate_landmark_routes.proposals", side_effect=generate):
+        pool, _, cost, (choice, meta) = guarded_proposals(
+            idx, "Wait by the table in the kitchen.", planner, "a", [1., 0., 0.], [0., 0., 0.], None)
+    assert choice is pool[0] and choice["goal"] == "c"
+    assert idx.roles and idx.contextual
+    assert meta["guard"]["pools"] == {"ordered": ["a"], "spatial": ["c"]}
+    assert cost == dict(calls=2, input_tokens=18)

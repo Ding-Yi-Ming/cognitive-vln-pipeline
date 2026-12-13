@@ -1,6 +1,7 @@
 """Evaluate ordered landmark search with the native Habitat motor on a frozen map."""
 import argparse
 from contextlib import ExitStack
+from copy import copy
 from math import dist, isfinite
 from pathlib import Path
 from time import perf_counter
@@ -19,6 +20,7 @@ from .route_elevation import choose_by_height
 from .instruction_progress import choose_route
 from .instruction_roles import focus_index
 from .route_relations import choose_spatial_route
+from .route_guard import arbitrate
 from .pilot import selected_episodes
 from .route_recovery import alternatives, quarantine, recover_route
 from .navigation import Live, Motor, Planner, record_history, smooth_route
@@ -86,8 +88,45 @@ def choose(instruction, routes, ranker):
         "mode": "qwen_logits", "calls": len(passes), "passes": passes, "combined": scores, **stats}
 
 
+def proposals(index, instruction, planner, start, forward, point, local):
+    routes, cues, embedding = index.routes(instruction, planner, start, forward)
+    for route in routes:
+        route.update(id=route["goal"], kind="known", path=materialize(planner, route, point, local))
+        route["description"] = describe(index, planner, route, forward)
+    return routes, cues, embedding
+
+
+def guarded_proposals(index, instruction, planner, start, forward, point, local):
+    # Share immutable corpus, worker and base vectors. Never change the
+    # live index or combine raw scores from differently segmented queries.
+    plain = copy(index)
+    plain.contextual = plain.roles = False
+    args = (instruction, planner, start, forward, point, local)
+    base, original, cost = proposals(plain, *args)
+    rich, cues, extra = proposals(index, *args)
+    for key, value in extra.items():
+        cost[key] += value
+    if not base and not rich:
+        return [], [], cost, None
+    if base:
+        old, prior = choose_by_height(instruction, base)
+    if rich:
+        new, spatial = choose_spatial_route(instruction, rich, cues, index, planner, forward)
+    if base and rich:
+        evidence = arbitrate(instruction, old, new, cues, index, planner)
+    else:
+        evidence = dict(selected="spatial" if rich else "ordered", reason="only_proposal")
+    evidence["pools"] = dict(ordered=[r["goal"] for r in base], spatial=[r["goal"] for r in rich])
+    evidence["interpreted_cues"] = cues
+    if evidence["selected"] == "spatial":
+        spatial["guard"] = evidence
+        return rich, cues, cost, (new, spatial)
+    prior["guard"] = evidence
+    return base, original, cost, (old, prior)
+
+
 def navigate(sim, task, data, floors, cfg, index, ranker, *, height_aware=False, check_progress=False,
-             instruction_aware=False, adaptive_execution=False, spatial_routes=False):
+             instruction_aware=False, adaptive_execution=False, spatial_routes=False, guarded_routes=False):
     started = perf_counter()
     planner = Planner(data, floors, cfg, policy="map_only")
     live = Live(sim, planner, cfg)
@@ -105,17 +144,20 @@ def navigate(sim, task, data, floors, cfg, index, ranker, *, height_aware=False,
     terminal = "start_unattached" if ready else "invalid_observation"
     if start:
         forward = sim.forward()
-        routes, cues, embedding = index.routes(task.instruction, planner, start, forward)
-        for route in routes:
-            route.update(id=route["goal"], kind="known", path=materialize(planner, route, point, live.local))
-            route["description"] = describe(index, planner, route, forward)
+        args = (index, task.instruction, planner, start, forward, point, live.local)
+        if guarded_routes:
+            routes, cues, embedding, guarded = guarded_proposals(*args)
+        else:
+            routes, cues, embedding = proposals(*args)
         terminal = "ungrounded_instruction" if not routes else "decision_budget"
     for attempt in range(guard.budget if start and routes else 0):
         if not motor.available():
             terminal = "action_or_distance_budget"
             break
         if attempt == 0:
-            if spatial_routes:
+            if guarded_routes:
+                choice, scoring = guarded
+            elif spatial_routes:
                 choice, scoring = choose_spatial_route(task.instruction, routes, cues, index, planner, forward)
             elif instruction_aware:
                 choice, scoring = choose_route(task.instruction, routes, cues, index, planner, forward)
@@ -204,8 +246,11 @@ def main(argv=None):
     parser.add_argument("--contextual-landmarks", action="store_true", help="Encode room and approach context")
     parser.add_argument("--route-roles", action="store_true", help="Separate travel and stopping landmarks")
     parser.add_argument("--spatial-routes", action="store_true", help="Score relations on all candidate routes")
+    parser.add_argument("--guarded-routes", action="store_true", help="Compare ordered and spatial proposals")
     parser.add_argument("--episode-ids", nargs="+")
     args = parser.parse_args(argv)
+    if args.guarded_routes:
+        args.spatial_routes = True
     if args.spatial_routes:
         args.route_roles = True
     if args.route_roles:
@@ -219,7 +264,7 @@ def main(argv=None):
     if args.height_aware and args.ranker:
         parser.error("--height-aware is a graph-only reranker and excludes --ranker")
     options = {name: True for name in ("height_aware", "check_progress", "instruction_aware",
-                                       "adaptive_execution", "spatial_routes") if getattr(args, name)}
+                                       "adaptive_execution", "spatial_routes", "guarded_routes") if getattr(args, name)}
     indexing = {}
     if args.contextual_landmarks:
         indexing = dict(contextual=True, roles=args.route_roles)
