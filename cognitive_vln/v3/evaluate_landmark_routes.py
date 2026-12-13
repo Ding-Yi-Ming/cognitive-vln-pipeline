@@ -17,6 +17,8 @@ from .landmark_routes import LandmarkIndex
 from .nav2_recovery import DecisionProgressChecker
 from .route_elevation import choose_by_height
 from .instruction_progress import choose_route
+from .instruction_roles import focus_index
+from .route_relations import choose_spatial_route
 from .pilot import selected_episodes
 from .route_recovery import alternatives, quarantine, recover_route
 from .navigation import Live, Motor, Planner, record_history, smooth_route
@@ -85,7 +87,7 @@ def choose(instruction, routes, ranker):
 
 
 def navigate(sim, task, data, floors, cfg, index, ranker, *, height_aware=False, check_progress=False,
-             instruction_aware=False, adaptive_execution=False):
+             instruction_aware=False, adaptive_execution=False, spatial_routes=False):
     started = perf_counter()
     planner = Planner(data, floors, cfg, policy="map_only")
     live = Live(sim, planner, cfg)
@@ -113,7 +115,9 @@ def navigate(sim, task, data, floors, cfg, index, ranker, *, height_aware=False,
             terminal = "action_or_distance_budget"
             break
         if attempt == 0:
-            if instruction_aware:
+            if spatial_routes:
+                choice, scoring = choose_spatial_route(task.instruction, routes, cues, index, planner, forward)
+            elif instruction_aware:
                 choice, scoring = choose_route(task.instruction, routes, cues, index, planner, forward)
             elif height_aware:
                 choice, scoring = choose_by_height(task.instruction, routes)
@@ -123,7 +127,7 @@ def navigate(sim, task, data, floors, cfg, index, ranker, *, height_aware=False,
                        compute_seconds=scoring.get("seconds", 0.))
             goal = choice["goal"]
             if adaptive_execution:
-                nearby = alternatives(planner, goal, cues[-1], index)
+                nearby = alternatives(planner, goal, cues[focus_index(cues)], index)
         elif logs[-1]["result"] == "arrived":
             # An explicit controller STOP only after reaching the selected endpoint.
             logs.append(dict(position=point, selected_id="stop", result="stop", candidates=[],
@@ -197,15 +201,28 @@ def main(argv=None):
                         help="Bound repeated local failures near a baseline pose")
     parser.add_argument("--instruction-aware", action="store_true", help="Rerank five height-ranked routes")
     parser.add_argument("--adaptive-execution", action="store_true", help="Avoid failed edges and recover nearby")
+    parser.add_argument("--contextual-landmarks", action="store_true", help="Encode room and approach context")
+    parser.add_argument("--route-roles", action="store_true", help="Separate travel and stopping landmarks")
+    parser.add_argument("--spatial-routes", action="store_true", help="Score relations on all candidate routes")
     parser.add_argument("--episode-ids", nargs="+")
     args = parser.parse_args(argv)
-    if args.instruction_aware:
+    if args.spatial_routes:
+        args.route_roles = True
+    if args.route_roles:
+        args.contextual_landmarks = True
+    if args.contextual_landmarks and (args.instruction_aware or args.ranker):
+        parser.error("contextual search excludes --ranker and --instruction-aware")
+    if args.instruction_aware or args.spatial_routes:
         args.height_aware = True
     if args.adaptive_execution:
         args.check_progress = True
     if args.height_aware and args.ranker:
         parser.error("--height-aware is a graph-only reranker and excludes --ranker")
-    options = {name: True for name in ("height_aware", "check_progress", "instruction_aware", "adaptive_execution") if getattr(args, name)}
+    options = {name: True for name in ("height_aware", "check_progress", "instruction_aware",
+                                       "adaptive_execution", "spatial_routes") if getattr(args, name)}
+    indexing = {}
+    if args.contextual_landmarks:
+        indexing = dict(contextual=True, roles=args.route_roles)
     cfg, data, assets, episodes = setup(args)
     episodes = selected_episodes(episodes, args.episode_ids)
     out = args.output
@@ -219,8 +236,10 @@ def main(argv=None):
                   map_metadata=file_metadata(args.map), config_metadata=file_metadata(args.config),
                   encoder=encoder.meta if encoder else None, ranker=str(args.ranker) if ranker else None,
                   weights=ranker.meta["weight_files"] if ranker else None, rgb=False, blink=False,
-                  episode_ids=[e["id"] for e in episodes], **options))
-        index = LandmarkIndex(data, encoder)
+                  episode_ids=[e["id"] for e in episodes], **options, **indexing))
+        index = LandmarkIndex(data, encoder, **indexing)
+        if args.contextual_landmarks:
+            write_json(out/"landmark-context.json", index.context)
         write_json(out/"models.json", dict(index_stats=index.cost, encoder=encoder.meta if encoder else None,
                                            ranker=ranker.meta if ranker else None))
         floors = [Floor.load(f) for f in data["floor_maps"]]

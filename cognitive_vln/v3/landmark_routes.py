@@ -8,6 +8,8 @@ from ..habitat import signed_turn
 from ..v2.geometry import graph_distances
 from ..v2.semantic import ALIASES
 from .embedding_search import FUNCTION_WORDS
+from .instruction_roles import SKIP, assign_roles, normalize, terminal_rewards
+from .landmark_context import build_context, contextual_bonus, qualify
 from .landmark_search import align, backtrack, propagate
 from .ordered_retrieval import instruction_mentions, words
 from .sol_context import map_facts
@@ -20,8 +22,9 @@ FILLER = FUNCTION_WORDS | set("take stand reach get keep once make way veer face
                               "immediately done behind front direction".split())
 
 
-def landmarks(instruction, semantic):
+def landmarks(instruction, semantic, *, contextual=False, roles=False):
     """Keep the map's alias and taxonomy rules. Also retain unmatched noun phrases."""
+    filler = FILLER | SKIP if roles else FILLER
     tokens = words(instruction)
     groups = semantic.get("region_groups", {})
     matches = instruction_mentions(instruction, semantic["entities"], semantic["regions"], groups)
@@ -36,24 +39,33 @@ def landmarks(instruction, semantic):
             rooms = set(row["regions"])
             rooms.update(r for gid in row["groups"] for r in groups[gid]["leaf_regions"])
             ids = rooms | set(row["objects"])
+        elif (roles and tokens[i] in {"step", "stair"} and i and
+              tokens[i-1] in {"first", "last", "second", "bottom", "top"}):
+            ids = {r for r, row in semantic["regions"].items() if row["category"] in ALIASES["stairs"]}
+            end = i+1
         elif tokens[i] in OPENINGS:
             ids, end = set(semantic.get("portals", {})), i + 1
-        elif tokens[i] in FILLER:
+        elif tokens[i] in filler:
             i += 1
             continue
         else:
             ids, end = set(), i + 1
-            while end < len(tokens) and tokens[end] not in FILLER | OPENINGS and end not in at:
+            while end < len(tokens) and tokens[end] not in filler | OPENINGS and end not in at:
                 end += 1
             if end in at or (end < len(tokens) and tokens[end] in OPENINGS):
                 i = end  # adjectives are included with the following head
                 continue
         left = i
-        while left > max(i-3, previous_end) and tokens[left-1] not in FILLER | OPENINGS:
+        while left > max(i-3, previous_end) and tokens[left-1] not in filler | OPENINGS:
             left -= 1
         phrase = " ".join(tokens[left:end])
         if ids or phrase not in {"room", "area", "space", "foot"}:
-            result.append({"phrase": phrase, "ids": sorted(ids), "index": i})
+            cue = {"phrase": phrase, "ids": sorted(ids), "index": i}
+            if contextual:
+                cue["end"] = end
+                if i in at and at[i].get("preferred_regions"):
+                    cue["preferred_regions"] = at[i]["preferred_regions"]
+            result.append(cue)
         previous_end = end
         i = end
     return result
@@ -94,7 +106,9 @@ def heading_preference(instruction, forward, origin, endpoint):
 class LandmarkIndex:
     """Read-only corpus. A node may only claim the map's existing physical bindings."""
 
-    def __init__(self, data, encoder=None):
+    def __init__(self, data, encoder=None, *, contextual=False, roles=False):
+        self.roles = roles
+        self.contextual = contextual or roles
         self.semantic = data["semantic"]
         self.encoder = encoder
         facts, bindings = map_facts(data)
@@ -129,17 +143,29 @@ class LandmarkIndex:
         self.ids = sorted(k for k in self.links if self.links[k])
         if not self.ids:
             raise ValueError("no mapped landmark approaches")
+        if self.contextual:
+            self.context = build_context(facts, bindings, self.links, self.local, self.documents)
         self.cost = dict(calls=0, input_tokens=0, compute_seconds=0.)
         if encoder:
             texts = [self.documents[k] for k in self.ids]
-            self.embeddings, self.cost = _encode(encoder, texts)
+            if self.contextual:
+                texts += [self.context[k]["text"] for k in self.ids]
+            vectors, self.cost = _encode(encoder, texts)
+            self.embeddings = vectors[:len(self.ids)]
+            self.enriched = vectors[len(self.ids):]
 
     def ground(self, instruction, planner):
-        cues = landmarks(instruction, self.semantic)
+        if self.roles:
+            instruction = normalize(instruction, self.semantic)
+        cues = landmarks(instruction, self.semantic, contextual=self.contextual, roles=self.roles)
+        if self.contextual:
+            qualify(cues, self, words(instruction))
         stats = dict(calls=0, input_tokens=0, compute_seconds=0.)
         if self.encoder and cues:
             matrix, stats = _encode(self.encoder, [c["phrase"] for c in cues])
             similarity = matrix @ self.embeddings.T
+            if self.contextual:
+                contextual = matrix @ self.enriched.T
         # Reverse relaxation gives distance *to* an approach on the directed graph.
         reverse = {n: {"adjacent": []} for n in planner.nodes}
         edges = {}
@@ -161,6 +187,9 @@ class LandmarkIndex:
                     continue
                 bonus = .38 * lexical + .82 * max(0., dense)
                 value = (1. if direct else 0.) + bonus
+                if self.contextual and direct:
+                    rich = float(contextual[i, j]) if self.encoder else 0.
+                    value += contextual_bonus(cue, self.context[key], dense, rich)
                 for n, quality in self.links[key].items():
                     seeds[n] = max(seeds.get(n, 0.), value * quality)
             if not seeds:
@@ -170,7 +199,10 @@ class LandmarkIndex:
             field, _ = propagate(reverse, edges, seeds, .42)
             layers.append({n: max(0., score) for n, score in field.items()})
             retained.append(cue)
-        if layers:
+        if layers and self.roles:
+            assign_roles(retained, words(instruction))
+            terminal_rewards(retained, layers)
+        elif layers:
             # A terminal relation often refers to more than one landmark,
             # e.g. a chair next to a counter. Reward staying close to both.
             tokens = words(instruction)

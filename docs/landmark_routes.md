@@ -80,3 +80,27 @@ run_landmark_navigation --height-aware --check-progress --output "$OUT/height-pr
 ```
 
 轻量实验可用同一批 ID 比较原图与新图、原策略与新策略四种组合。原策略保留 `--height-aware --check-progress`。除 3 米成功率外，另记 SPL、终点误差、途中到达率和 0.75 米成功率，区分选择、执行及停车问题。仅用任务起点、英文指令、实测地图及运行时观测决策，官方目标和参考轨迹只用于事后计分。
+
+## 冻结图上的指令角色与空间关系对照
+
+以下三个选项逐级包含前一项，均默认关闭。可以在相同的 MiniLM 权重、地图、任务列表及运动控制设置下分别评测。每次选路最多保留 10 条可达候选。导航阶段不使用官方目标、参考路径和任务编号进行匹配。不能与旧的 `--instruction-aware` 或 Qwen 重排同时启用。
+
+| 选项 | 新增的处理 |
+|---|---|
+| `--contextual-landmarks` | 以物体的真实接近点、所属房间、共享接近点的同室物体、门口对应的房间补充索引。原文和带上下文的文本分别编码。上下文只能辅助已匹配的地标消歧。 |
+| `--route-roles` | 对英文指令区分起点、途经、目的地、停车、位置限定和面向参照。停车位置与限定物在同一终点计分。保留不同楼梯段的候选，优先使用地图中已有的房间名称。 |
+| `--spatial-routes` | 包含高度排序。对每条完整候选检查有序转向、房间进出、经过与横穿、门口方位和序号、楼梯端点、物体另一侧。各项只改变排序分数，不新增可通行边。 |
+
+```bash
+# IDS 为要配对评测的指令 ID 数组，沿用上文函数与路径变量。
+for mode in contextual-landmarks route-roles spatial-routes; do
+    run_landmark_navigation --height-aware --check-progress "--$mode" \
+        --episode-ids "${IDS[@]}" --output "$OUT/$mode"
+done
+run_landmark_navigation --spatial-routes --adaptive-execution \
+    --episode-ids "${IDS[@]}" --output "$OUT/spatial-recovery"
+```
+
+图搜索继续使用已移植的 LM-Nav 有序地标算法。参考 [HOV-SG 的房间与物体分层查询](https://github.com/hovsg/HOV-SG/blob/main/hovsg/graph/graph.py) 和 [HSGM 的有序子任务分解](https://github.com/Teacher-Tom/HSGM_public/blob/main/src/agent/agent.py)。本地实现用现有语义绑定、英文短语规则、MiniLM 和有向图做软匹配，未引入上游的分割建图、CLIP 或大模型规划器。各项分数为开发阶段的启发式权重。
+
+`landmark-context.json` 保存接近方向、物体所属房间、相邻物体以及门两侧的索引。只有几何边与规划路线吻合、同时路径经过门槛附近时才给穿门分。语义门口可以支持定位。两者均为规划证据，实际执行仍以控制器轨迹为准。首轮 `decisions[0].scoring` 保存高度分、逐条证据和重排结果，`cues` 的索引对应规范化后的指令。门口缺失、未绑定的物体、复杂指代和重复房型仍会导致误判。未观测到终点以外的门时，不凭候选数猜测“最后一扇门”。
