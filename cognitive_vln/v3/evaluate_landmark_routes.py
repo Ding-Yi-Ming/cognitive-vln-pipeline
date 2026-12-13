@@ -1,0 +1,197 @@
+"""Evaluate ordered landmark search with the native Habitat motor on a frozen map."""
+import argparse
+from contextlib import ExitStack
+from math import dist, isfinite
+from pathlib import Path
+from time import perf_counter
+
+from ..habitat import Habitat
+from ..io import file_metadata, read_json, write_json
+from ..pipeline.cli import annotation, immutable, task_from, write_jsonl
+from ..v2.geometry import Floor
+from ..v2.semantic import route_points
+from ..worker import ModelWorker
+from .decision_limits import DecisionGuard
+from .evaluate import per_episode, summarize
+from .landmark_routes import LandmarkIndex
+from .navigation import Live, Motor, Planner, smooth_route
+from .sol_context import route_regions, travel_sketch
+from .sol_navigation import checked_path, route_choices, setup
+
+POLICY = "ordered_landmark_walk_v1"
+SYSTEM = ("Choose one complete route and stopping place for the indoor instruction. "
+          "Match the sequence of rooms, turns and landmarks, especially the final clause. "
+          "S = straight, L/R = left/right in degrees. Door proximity does not prove crossing. "
+          "Room labels can repeat. Waypoints are approximate. Reply with one option letter.")
+
+
+def materialize(planner, option, point, local):
+    """Smooth within legs only, so an instructed detour cannot be shortcut."""
+    path = [point]
+    segment = []
+    anchors = set(option["matched"])
+    for key in option["edges"]:
+        segment.append(key)
+        if planner.edges[key]["to"] in anchors:
+            leg = smooth_route(planner, route_points(planner.edges, segment, path[-1]), local)
+            path.extend(leg[1:])
+            segment = []
+    if segment:
+        raise ValueError("missing final landmark alignment")
+    if not option["edges"]:
+        path.append(planner.nodes[option["goal"]]["position"])
+    return path
+
+
+def describe(index, planner, option, forward):
+    nodes = [planner.start_attachment["node"]] + [planner.edges[k]["to"] for k in option["edges"]]
+    rooms = route_regions(planner.data, nodes)
+    room_path = " > ".join("/".join(index.names[r] for r in group) for group in rooms)
+    goal = option["goal"]
+    region_info = [index.documents[r] for r in planner.nodes[goal]["regions"]]
+    nearby = [index.documents[k] for k in index.local[goal]]
+    turns = travel_sketch(option["path"], forward)
+    return (f"{room_path}. Travel: {turns or 'here'}. "
+            f"Stop in {', '.join(region_info) or 'unlabelled area'}. "
+            f"Nearby: {'; '.join(nearby) or 'no bound landmark'}")
+
+
+def choose(instruction, routes, ranker):
+    """Counterbalance letter/position preference and retain a map score prior."""
+    if not ranker or len(routes) == 1:
+        return routes[0], {"mode": "graph", "calls": 0}
+    letters = list("ABCDEFGHIJKLMNOP"[:len(routes)])
+    scores = {r["id"]: 2. * r["score"] for r in routes}
+    passes = []
+    for order in (routes, routes[::-1]):
+        lines = [f"{letter}. {row['description']}" for letter, row in zip(letters, order)]
+        request = dict(ids=letters, system=SYSTEM,
+                       prompt="Instruction: " + instruction + "\n" + "\n".join(lines) + "\nBest letter:")
+        result = ranker.call(request)
+        logits = result["scores"]
+        if set(logits) != set(letters) or not all(map(isfinite, logits.values())):
+            raise ValueError("invalid route logits")
+        for letter, row in zip(letters, order):
+            scores[row["id"]] += .5 * logits[letter]
+        passes.append({"order": [r["id"] for r in order], **result})
+    stats = {k: sum(p[k] for p in passes) for k in ("input_tokens", "output_tokens", "seconds")}
+    return max(routes, key=lambda r: scores[r["id"]]), {
+        "mode": "qwen_logits", "calls": len(passes), "passes": passes, "combined": scores, **stats}
+
+
+def navigate(sim, task, data, floors, cfg, index, ranker):
+    started = perf_counter()
+    planner = Planner(data, floors, cfg, policy="map_only")
+    live = Live(sim, planner, cfg)
+    motor = Motor(sim, planner, live, cfg)
+    ready = motor.reset(task)
+    point = motor.steps[0]["position"]
+    start = planner.attach_start(point, live.local)["node"] if ready else None
+    guard = DecisionGuard(cfg["decision"])
+    llm = dict(calls=0, input_tokens=0, output_tokens=0, compute_seconds=0., bypasses=0)
+    embedding = dict(calls=0, input_tokens=0, compute_seconds=0.)
+    logs, cues = [], []
+    terminal = "start_unattached" if ready else "invalid_observation"
+    if start:
+        forward = sim.forward()
+        routes, cues, embedding = index.routes(task.instruction, planner, start, forward)
+        for route in routes:
+            route.update(id=route["goal"], kind="known", path=materialize(planner, route, point, live.local))
+            route["description"] = describe(index, planner, route, forward)
+        terminal = "ungrounded_instruction" if not routes else "decision_budget"
+    for attempt in range(guard.budget if start and routes else 0):
+        if not motor.available():
+            terminal = "action_or_distance_budget"
+            break
+        if attempt == 0:
+            choice, scoring = choose(task.instruction, routes, ranker)
+            llm.update(calls=scoring["calls"], input_tokens=scoring.get("input_tokens", 0),
+                       compute_seconds=scoring.get("seconds", 0.))
+            goal = choice["goal"]
+        elif logs[-1]["result"] == "arrived":
+            # An explicit controller STOP only after reaching the selected endpoint.
+            logs.append(dict(position=point, selected_id="stop", result="stop", candidates=[],
+                             action_index_start=len(motor.steps)-1, action_index_end=len(motor.steps)-1,
+                             scoring={"mode": "endpoint_arrival"}))
+            terminal = "stop"
+            break
+        else:
+            # Never change the semantic destination on physical failure.
+            retry = route_choices(planner, live, point, [goal]).get(goal)
+            if not retry:
+                terminal = "no_verified_path"
+                break
+            path = checked_path(planner, point, planner.nodes[goal]["position"], retry[2], live.local)
+            choice = dict(id=goal, kind="known", edges=retry[2], path=path)
+            routes, scoring = [choice], {"mode": "recover_endpoint"}
+        log = dict(position=point, selected_id=goal, candidates=routes, scoring=scoring,
+                   action_index_start=len(motor.steps)-1, resolution="landmark_walk")
+        result = motor.execute(choice)
+        point = sim.pose()["position"]
+        positions = [s["position"] for s in motor.steps[log["action_index_start"]:]]
+        log.update(result=result, action_index_end=len(motor.steps)-1, position_after=point,
+                   executed={"moved_m": sum(dist(a, b) for a, b in zip(positions, positions[1:]))})
+        logs.append(log)
+        if motor.recovery:
+            log["motor_recovery"] = motor.recovery
+        if result in {"budget", "invalid_observation"}:
+            terminal = result
+            break
+        if result == "collision":
+            planner.block(choice, point)
+        failure = guard.observe(log, goal)
+        if failure:
+            terminal = failure
+            break
+    return dict(navigation_policy=POLICY, terminal=terminal, stopped=terminal == "stop",
+                steps=motor.steps, decisions=logs, cues=cues, start_attachment=planner.start_attachment,
+                gpt_calls=0, llm=llm, embedding=embedding, seconds=perf_counter()-started)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    for arg in ("config", "map", "output"):
+        parser.add_argument("--"+arg, type=Path, required=True)
+    parser.add_argument("--lexical-only", action="store_true", help="Disable the MiniLM encoder")
+    parser.add_argument("--ranker", type=Path, help="Optional local Qwen checkpoint for route reranking")
+    args = parser.parse_args(argv)
+    cfg, data, assets, episodes = setup(args)
+    out = args.output
+    out.mkdir(exist_ok=True, parents=True)
+    with ExitStack() as stack:
+        def worker(kind, path):
+            return stack.enter_context(ModelWorker(cfg["student"]["model_python"], kind, path, out/(kind+".log")))
+        encoder = None if args.lexical_only else worker("text-embed", cfg["embedding"]["weights"])
+        ranker = worker("qwen-rank", args.ranker) if args.ranker else None
+        immutable(out/"run.json", dict(policy=POLICY, map=str(args.map.resolve()), config=str(args.config.resolve()),
+                  map_metadata=file_metadata(args.map), config_metadata=file_metadata(args.config),
+                  encoder=encoder.meta if encoder else None, ranker=str(args.ranker) if ranker else None,
+                  weights=ranker.meta["weight_files"] if ranker else None, rgb=False, blink=False,
+                  episode_ids=[e["id"] for e in episodes]))
+        index = LandmarkIndex(data, encoder)
+        write_json(out/"models.json", dict(index_stats=index.cost, encoder=encoder.meta if encoder else None,
+                                           ranker=ranker.meta if ranker else None))
+        floors = [Floor.load(f) for f in data["floor_maps"]]
+        goals = {str(e["episode_id"]): e for e in annotation(cfg["annotation"])["episodes"]}
+        refs = annotation(cfg["reference"])
+        rows = []
+        with Habitat(assets.path, cfg["seed"], cfg["gpu"], sensors=cfg["sensors"]) as sim:
+            for episode in episodes:
+                eid = episode["id"]
+                path = out/"episodes"/(eid+".json")
+                if not path.exists():
+                    raw = navigate(sim, task_from(episode), data, floors, cfg, index, ranker)
+                    row = per_episode(sim, raw, episode, goals, refs, cfg)
+                    write_json(path, row)
+                else:
+                    row = read_json(path)
+                    if row["episode_id"] != eid or row["instruction"] != episode["instruction"]:
+                        raise ValueError("episode mismatch")
+                rows.append(row)
+                print(eid, row["terminal"], "SR3", row["metrics"]["sr"], flush=True)
+        summarize(out, rows)
+        write_jsonl(out/"student_trajectories.jsonl", rows)
+
+
+if __name__ == "__main__":
+    main()

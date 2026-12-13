@@ -1,0 +1,208 @@
+"""Ground instruction phrases on reviewed map observations, then search complete routes."""
+from collections import defaultdict
+from math import cos, radians
+
+import numpy as np
+
+from ..habitat import signed_turn
+from ..v2.geometry import graph_distances
+from ..v2.semantic import ALIASES
+from .embedding_search import FUNCTION_WORDS
+from .landmark_search import align, backtrack, propagate
+from .ordered_retrieval import instruction_mentions, words
+from .sol_context import map_facts
+
+OPENINGS = (ALIASES["door"] - {"exit"}) | {"doorways", "doors", "entryway", "gate"}
+FILLER = FUNCTION_WORDS | set("take stand reach get keep once make way veer face facing "
+                              "step steps slightly next down towards again ahead straight "
+                              "end side inside outside first last second one two three here "
+                              "other cross along another between passed spot when just "
+                              "immediately done behind front direction".split())
+
+
+def landmarks(instruction, semantic):
+    """Keep the map's alias and taxonomy rules. Also retain unmatched noun phrases."""
+    tokens = words(instruction)
+    groups = semantic.get("region_groups", {})
+    matches = instruction_mentions(instruction, semantic["entities"], semantic["regions"], groups)
+    at = {row["word_index"]: row for row in matches}
+    result = []
+    previous_end = 0
+    i = 0
+    while i < len(tokens):
+        if i in at:
+            row = at[i]
+            end = i + len(words(row["text"]))
+            rooms = set(row["regions"])
+            rooms.update(r for gid in row["groups"] for r in groups[gid]["leaf_regions"])
+            ids = rooms | set(row["objects"])
+        elif tokens[i] in OPENINGS:
+            ids, end = set(semantic.get("portals", {})), i + 1
+        elif tokens[i] in FILLER:
+            i += 1
+            continue
+        else:
+            ids, end = set(), i + 1
+            while end < len(tokens) and tokens[end] not in FILLER | OPENINGS and end not in at:
+                end += 1
+            if end in at or (end < len(tokens) and tokens[end] in OPENINGS):
+                i = end  # adjectives are included with the following head
+                continue
+        left = i
+        while left > max(i-3, previous_end) and tokens[left-1] not in FILLER | OPENINGS:
+            left -= 1
+        phrase = " ".join(tokens[left:end])
+        if ids or phrase not in {"room", "area", "space", "foot"}:
+            result.append({"phrase": phrase, "ids": sorted(ids), "index": i})
+        previous_end = end
+        i = end
+    return result
+
+
+def _encode(worker, texts):
+    vectors, tokens, seconds, calls = [], 0, 0., 0
+    for i in range(0, len(texts), 128):
+        batch = texts[i:i+128]
+        response = worker.call({"texts": batch})
+        vectors.extend(response["vectors"])
+        calls += 1
+        tokens += response["input_tokens"]
+        seconds += response["seconds"]
+    matrix = np.asarray(vectors, dtype=np.float32)
+    if matrix.ndim != 2 or len(matrix) != len(texts) or not np.isfinite(matrix).all():
+        raise ValueError("invalid landmark embeddings")
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    if np.any(norms <= 0):
+        raise ValueError("empty landmark embedding")
+    return matrix / norms, dict(calls=calls, input_tokens=tokens, compute_seconds=seconds)
+
+
+def heading_preference(instruction, forward, origin, endpoint):
+    """A soft prior only for explicit initial headings, never a geometric veto."""
+    prefix = ' '.join(words(instruction)[:3])
+    delta = np.subtract(endpoint, origin)
+    if np.linalg.norm(delta[[0, 2]]) < .1:
+        return 0.
+    angle = signed_turn(forward, delta)
+    for phrase, target in (("turn around", 180), ("turn left", 90), ("turn right", -90),
+                           ("walk straight", 0), ("go straight", 0), ("walk forward", 0)):
+        if prefix.startswith(phrase):
+            return .24 * cos(radians(angle-target))
+    return 0.
+
+
+class LandmarkIndex:
+    """Read-only corpus. A node may only claim the map's existing physical bindings."""
+
+    def __init__(self, data, encoder=None):
+        self.semantic = data["semantic"]
+        self.encoder = encoder
+        facts, bindings = map_facts(data)
+        self.names, self.documents = {}, {}
+        self.links = defaultdict(dict)
+        self.local = defaultdict(list)
+        for rid, row in facts["regions"].items():
+            name = row["label"]
+            self.names[rid] = name
+            self.documents[rid] = ", ".join([name, *row.get("features", [])])
+            for n in self.semantic["regions"][rid]["nodes"]:
+                self.links[rid][n] = 1.
+        for eid, row in facts["landmarks"].items():
+            self.names[eid] = row["name"]
+            self.documents[eid] = " ".join([row["name"], row.get("cue", ""),
+                                             *map(str, row.get("attributes", {}).values())]).strip()
+        for n, links in bindings.items():
+            for kind, entities in links.items():
+                if kind not in {"near_side_m", "patch_side_m", "near_landmark", "near_point_estimate"}:
+                    continue  # a viewpoint alone does not establish a landing
+                for eid in entities:
+                    quality = .80 if kind in {"patch_side_m", "near_point_estimate"} else 1.
+                    self.links[eid][n] = quality
+                    self.local[n].append(eid)
+        for pid, row in facts["portals"].items():
+            self.names[pid] = "doorway " + " ".join(row.get("room_labels", []))
+            self.documents[pid] = row["description"]
+            for link in row.get("nearest_nodes", []):
+                n = link["node"]
+                self.links[pid][n] = 1 / (1 + .2 * link["distance_m"])
+                self.local[n].append(pid)
+        self.ids = sorted(k for k in self.links if self.links[k])
+        if not self.ids:
+            raise ValueError("no mapped landmark approaches")
+        self.cost = dict(calls=0, input_tokens=0, compute_seconds=0.)
+        if encoder:
+            texts = [self.documents[k] for k in self.ids]
+            self.embeddings, self.cost = _encode(encoder, texts)
+
+    def ground(self, instruction, planner):
+        cues = landmarks(instruction, self.semantic)
+        stats = dict(calls=0, input_tokens=0, compute_seconds=0.)
+        if self.encoder and cues:
+            matrix, stats = _encode(self.encoder, [c["phrase"] for c in cues])
+            similarity = matrix @ self.embeddings.T
+        # Reverse relaxation gives distance *to* an approach on the directed graph.
+        reverse = {n: {"adjacent": []} for n in planner.nodes}
+        edges = {}
+        for key, edge in planner.edges.items():
+            if key not in planner.blocked:
+                reverse[edge["to"]]["adjacent"].append(key)
+                edges[key] = {"to": edge["from"], "length_m": edge["length_m"]}
+        layers, retained = [], []
+        for i, cue in enumerate(cues):
+            direct = set(cue["ids"]) & self.links.keys()
+            phrase = set(words(cue["phrase"]))
+            seeds = {}
+            for j, key in enumerate(self.ids):
+                if direct and key not in direct:
+                    continue
+                lexical = len(phrase & set(words(self.documents[key]))) / max(1, len(phrase))
+                dense = float(similarity[i, j]) if self.encoder else 0.
+                if not direct and max(lexical, dense) < .43:
+                    continue
+                bonus = .38 * lexical + .82 * max(0., dense)
+                value = (1. if direct else 0.) + bonus
+                for n, quality in self.links[key].items():
+                    seeds[n] = max(seeds.get(n, 0.), value * quality)
+            if not seeds:
+                continue
+            # Allow an intermediate mention beside the route, using graph distance
+            # instead of carrying an object through the wall to a nearby node.
+            field, _ = propagate(reverse, edges, seeds, .42)
+            layers.append({n: max(0., score) for n, score in field.items()})
+            retained.append(cue)
+        if layers:
+            # A terminal relation often refers to more than one landmark,
+            # e.g. a chair next to a counter. Reward staying close to both.
+            tokens = words(instruction)
+            if len(layers) > 1:
+                between = tokens[retained[-2]["index"]+1:retained[-1]["index"]]
+                if set(between) & {"by", "next", "beside", "near", "with", "between", "of"}:
+                    for n in layers[-1]:
+                        layers[-1][n] += .55 * layers[-2].get(n, 0.)
+            layers[-1] = {n: 1.8 * score for n, score in layers[-1].items()}
+        return retained, layers, stats
+
+    def routes(self, instruction, planner, start, forward, limit=10):
+        cues, rewards, stats = self.ground(instruction, planner)
+        if not rewards:
+            return [], cues, stats
+        nodes, edges = planner.nodes, planner.edges
+        scores, tables = align(nodes, edges, start, rewards, .072, planner.blocked)
+        for n in scores:
+            scores[n] += heading_preference(instruction, forward, nodes[start]["position"],
+                                            nodes[n]["position"])
+        # Diversity on navigable distance. A nearby point behind a wall can be
+        # a distinct alternative. No arbitrary generated node IDs.
+        suppressed, routes = set(), []
+        for n in sorted(scores, key=lambda key: (-scores[key], key)):
+            if n in suppressed or not nodes[n].get("navigation_attributes", {}).get("can_stop", True):
+                continue
+            walk, matched = backtrack(edges, tables, n)
+            if not walk and n == start and len(cues) > 1:
+                continue
+            routes.append(dict(goal=n, edges=walk, matched=matched, score=round(scores[n], 4)))
+            if len(routes) == limit:
+                break
+            distances, _ = graph_distances(nodes, edges, n, planner.blocked)
+            suppressed.update(v for v, distance in distances.items() if distance < 1.65)
+        return routes, cues, stats
