@@ -31,6 +31,35 @@ MiniLM 使用配置中的 `embedding.weights`，默认检查点为 `models/all-M
 4. 默认执行最高分路线。可选的 Qwen 对相同候选按正序和倒序各做一次单字母打分，用平均 logit 加两倍图搜索评分排序。模型能看到指令、区域序列、转向和终点描述。模型看不到目标、参考路径或任务 ID，导航不向模型输入实时 RGB。
 5. 沿用 Habitat 原生动作、实时深度避障及局部恢复。只在控制器返回到达后 STOP。运动出错时重新规划到已选终点。到达选中节点不保证完成指令，官方可通行距离和参考路径只在执行结束后评分。
 
+## 有序地标评分消融
+
+默认的 `orig` 保留第一版（`289b07b`）的经验权重。这些数值没有经过独立校准。下列实验固定指令、地图和编码器，不更新参数。非默认组只用于基础有序搜索，关闭额外的候选重排和上下文增强。
+
+沿用上文的 `CFG`、`MAP` 和 `OUT`。快速检查只在 Habitat 中初始化起点，比较规划终点。完整导航用相同评分组实际执行动作。
+
+```bash
+.sim/bin/python -m scripts.audit_landmark_weights \
+    --config "$CFG" --map "$MAP" --output "$OUT/endpoint-audit"
+
+run_landmark_navigation --landmark-ablation binary --output "$OUT/binary"
+run_landmark_navigation --landmark-ablation local --output "$OUT/local"
+```
+
+快速检查默认运行 `orig` 与七组单项消融。可用 `--variants unit keepwalk walkonly global local` 选择其他对照，始终包含 `orig`。两个入口都支持 `--episode-ids`。每组使用独立输出目录，非默认权重写入 `run.json`，切换评分组时不能复用旧轨迹。
+
+| 组名 | 相对原版的改动 |
+|---|---|
+| `binary` | 通过准入的地标候选统一计 1 分，保留 0.43 回退阈值、绑定质量和空间衰减 |
+| `terminal`、`head`、`relation` | 分别取消终点放大、起始方向偏好、末尾相邻地标奖励 |
+| `equal_text`、`round_text` | 词面与语义系数分别改为 (1, 1) 或 (0.4, 0.8) |
+| `round_walk` | 每米代价从 0.072 改为 0.07 |
+| `unit`、`keepwalk`、`walkonly` | 全部评分系数设为 1、仅保留原行走代价、仅将行走代价改为 1 |
+| `global`、`local` | 在 `unit` 基础上将距离换算成地图尺度单位 |
+
+全图尺度为冻结有向图中可达节点对的正最短路长度中位数。局部尺度为相邻节点对的正边长中位数，平行边取最短边。两组都用全图尺度换算行走距离。`global` 对地标距离和门口距离也使用全图尺度，`local` 对这两项使用局部尺度。
+
+`plans.json` 保存首选终点、边和地标对齐节点。所有方案完成规划后才用官方目标判分。`comparison.json` 统计终点可通行距离小于 3 米的指令数、相对原版的变化及剔除建图同路线指令后的结果。无可用终点的指令计为未命中。实际成功率和 SPL 以完整导航的 `summary.json` 为准。
+
 ## 场景一回归
 
 同一冻结地图、原始起点及朝向，3 米成功标准。81 条指令对应 27 条路线。下表的 66 条排除了建图用的 5 条路线，仍与建图处于同一场景。该场景已用于开发和误差分析，不能代表新场景泛化。

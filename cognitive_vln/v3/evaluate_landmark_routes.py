@@ -2,6 +2,7 @@
 import argparse
 from contextlib import ExitStack
 from copy import copy
+from dataclasses import asdict
 from math import dist, isfinite
 from pathlib import Path
 from time import perf_counter
@@ -15,6 +16,7 @@ from ..worker import ModelWorker
 from .decision_limits import DecisionGuard
 from .evaluate import per_episode, summarize
 from .landmark_routes import LandmarkIndex
+from .landmark_weights import ABLATIONS, resolve_weights
 from .nav2_recovery import DecisionProgressChecker
 from .route_elevation import choose_by_height
 from .instruction_progress import choose_route
@@ -251,6 +253,8 @@ def main(argv=None):
     for arg in ("config", "map", "output"):
         parser.add_argument("--"+arg, type=Path, required=True)
     parser.add_argument("--lexical-only", action="store_true", help="Disable the MiniLM encoder")
+    parser.add_argument("--landmark-ablation", choices=ABLATIONS, default="orig",
+                        help="Scoring control for plain ordered landmark search")
     parser.add_argument("--ranker", type=Path, help="Optional local Qwen checkpoint for route reranking")
     parser.add_argument("--height-aware", action="store_true",
                         help="Rerank graph candidates by instructed height changes")
@@ -304,7 +308,13 @@ def main(argv=None):
     indexing = {}
     if args.contextual_landmarks:
         indexing = dict(contextual=True, roles=args.route_roles)
+    if args.landmark_ablation != "orig" and (args.ranker or indexing or args.height_aware):
+        parser.error("--landmark-ablation requires ordered search without reranking")
     cfg, data, assets, episodes = setup(args)
+    weights = resolve_weights(args.landmark_ablation, data["geometry"])
+    scoring = {}
+    if args.landmark_ablation != "orig":
+        scoring = dict(landmark_ablation=args.landmark_ablation, landmark_weights=asdict(weights))
     split = {}
     if args.route_split:
         mapping = read_json(Path(data["capture_root"])/"split.json")["mapping"]
@@ -324,8 +334,8 @@ def main(argv=None):
                   map_metadata=file_metadata(args.map), config_metadata=file_metadata(args.config),
                   encoder=encoder.meta if encoder else None, ranker=str(args.ranker) if ranker else None,
                   weights=ranker.meta["weight_files"] if ranker else None, rgb=False, blink=False,
-                  episode_ids=[e["id"] for e in episodes], **options, **indexing, **split))
-        index = LandmarkIndex(data, encoder, **indexing)
+                  episode_ids=[e["id"] for e in episodes], **options, **indexing, **split, **scoring))
+        index = LandmarkIndex(data, encoder, weights=weights, **indexing)
         if args.contextual_landmarks:
             write_json(out/"landmark-context.json", index.context)
         write_json(out/"models.json", dict(index_stats=index.cost, encoder=encoder.meta if encoder else None,

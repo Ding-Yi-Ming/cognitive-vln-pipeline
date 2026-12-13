@@ -11,10 +11,11 @@ from .embedding_search import FUNCTION_WORDS
 from .instruction_roles import SKIP, assign_roles, normalize, terminal_rewards
 from .landmark_context import build_context, contextual_bonus, qualify
 from .landmark_search import align, backtrack, propagate
+from .landmark_weights import ORIGINAL
 from .ordered_retrieval import instruction_mentions, words
 from .sol_context import map_facts
 
-WALK_COST = .072
+WALK_COST = ORIGINAL.walk
 OPENINGS = (ALIASES["door"] - {"exit"}) | {"doorways", "doors", "entryway", "gate"}
 FILLER = FUNCTION_WORDS | set("take stand reach get keep once make way veer face facing "
                               "step steps slightly next down towards again ahead straight "
@@ -90,7 +91,7 @@ def _encode(worker, texts):
     return matrix / norms, dict(calls=calls, input_tokens=tokens, compute_seconds=seconds)
 
 
-def heading_preference(instruction, forward, origin, endpoint):
+def heading_preference(instruction, forward, origin, endpoint, *, weight=ORIGINAL.heading):
     """A soft prior only for explicit initial headings, never a geometric veto."""
     prefix = ' '.join(words(instruction)[:3])
     delta = np.subtract(endpoint, origin)
@@ -100,14 +101,15 @@ def heading_preference(instruction, forward, origin, endpoint):
     for phrase, target in (("turn around", 180), ("turn left", 90), ("turn right", -90),
                            ("walk straight", 0), ("go straight", 0), ("walk forward", 0)):
         if prefix.startswith(phrase):
-            return .24 * cos(radians(angle-target))
+            return weight * cos(radians(angle-target))
     return 0.
 
 
 class LandmarkIndex:
     """Read-only corpus. A node may only claim the map's existing physical bindings."""
 
-    def __init__(self, data, encoder=None, *, contextual=False, roles=False):
+    def __init__(self, data, encoder=None, *, contextual=False, roles=False, weights=ORIGINAL):
+        self.weights = weights
         self.roles = roles
         self.contextual = contextual or roles
         self.semantic = data["semantic"]
@@ -131,7 +133,7 @@ class LandmarkIndex:
                 if kind not in {"near_side_m", "patch_side_m", "near_landmark", "near_point_estimate"}:
                     continue  # a viewpoint alone does not establish a landing
                 for eid in entities:
-                    quality = .80 if kind in {"patch_side_m", "near_point_estimate"} else 1.
+                    quality = weights.weak_binding if kind in {"patch_side_m", "near_point_estimate"} else 1.
                     self.links[eid][n] = quality
                     self.local[n].append(eid)
         for pid, row in facts["portals"].items():
@@ -139,7 +141,7 @@ class LandmarkIndex:
             self.documents[pid] = row["description"]
             for link in row.get("nearest_nodes", []):
                 n = link["node"]
-                self.links[pid][n] = 1 / (1 + .2 * link["distance_m"])
+                self.links[pid][n] = 1 / (1 + weights.portal * link["distance_m"])
                 self.local[n].append(pid)
         self.ids = sorted(k for k in self.links if self.links[k])
         if not self.ids:
@@ -189,8 +191,7 @@ class LandmarkIndex:
                 dense = float(similarity[i, j]) if self.encoder else 0.
                 if not direct and max(lexical, dense) < .43:
                     continue
-                bonus = .38 * lexical + .82 * max(0., dense)
-                value = (1. if direct else 0.) + bonus
+                value = self.weights.match(direct, lexical, dense)
                 if self.contextual and direct:
                     rich = float(contextual[i, j]) if self.encoder else 0.
                     value += contextual_bonus(cue, self.context[key], dense, rich)
@@ -200,7 +201,7 @@ class LandmarkIndex:
                 continue
             # Allow an intermediate mention beside the route, using graph distance
             # instead of carrying an object through the wall to a nearby node.
-            field, _ = propagate(reverse, edges, seeds, .42)
+            field, _ = propagate(reverse, edges, seeds, self.weights.proximity)
             layers.append({n: max(0., score) for n, score in field.items()})
             retained.append(cue)
         if layers and self.roles:
@@ -214,8 +215,8 @@ class LandmarkIndex:
                 between = tokens[retained[-2]["index"]+1:retained[-1]["index"]]
                 if set(between) & {"by", "next", "beside", "near", "with", "between", "of"}:
                     for n in layers[-1]:
-                        layers[-1][n] += .55 * layers[-2].get(n, 0.)
-            layers[-1] = {n: 1.8 * score for n, score in layers[-1].items()}
+                        layers[-1][n] += self.weights.relation * layers[-2].get(n, 0.)
+            layers[-1] = {n: self.weights.terminal * score for n, score in layers[-1].items()}
         return retained, layers, stats
 
     def routes(self, instruction, planner, start, forward, limit=10, *, grounded=None):
@@ -223,10 +224,10 @@ class LandmarkIndex:
         if not rewards:
             return [], cues, stats
         nodes, edges = planner.nodes, planner.edges
-        scores, tables = align(nodes, edges, start, rewards, WALK_COST, planner.blocked)
+        scores, tables = align(nodes, edges, start, rewards, self.weights.walk, planner.blocked)
         for n in scores:
             scores[n] += heading_preference(instruction, forward, nodes[start]["position"],
-                                            nodes[n]["position"])
+                                            nodes[n]["position"], weight=self.weights.heading)
         # Diversity on navigable distance. A nearby point behind a wall can be
         # a distinct alternative. No arbitrary generated node IDs.
         suppressed, routes = set(), []
