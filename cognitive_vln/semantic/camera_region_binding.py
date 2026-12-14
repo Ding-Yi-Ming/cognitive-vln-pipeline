@@ -1,5 +1,6 @@
 """Camera-cell ownership and separately verified sparse geometry anchors."""
 from heapq import heappush, heappop
+from copy import deepcopy
 from .evidence_registry import evidence_registry
 
 class CameraViewIndex(dict):
@@ -20,7 +21,7 @@ class CameraViewIndex(dict):
                 "camera_floor_id":row["camera_floor_id"],
                 "geometry_anchor_position":nodes[self[ref]]["position"]}
 
-def _seed(floor,cell,stations,allowed,maximum):
+def safe_anchor(floor,cell,stations,allowed,maximum):
     costs={cell:0.}; queue=[(0.,cell)]
     while queue:
         d,p=heappop(queue)
@@ -32,9 +33,11 @@ def _seed(floor,cell,stations,allowed,maximum):
                 costs[q]=total;heappush(queue,(total,q))
     return None
 
-def bind_camera_views(frames,floors,regions,nodes,*,max_anchor_m=.95):
+def bind_camera_views(frames,floors,regions,nodes,*,max_anchor_m=.95,registry=None,root=None):
     """Use measured camera XZ, base Y only as the rigid rig's floor-height reference."""
-    rows=evidence_registry(frames)
+    rows=deepcopy(registry) if registry is not None else evidence_registry(frames,root=root)
+    for row in rows.values():
+        row.update(camera_floor_id=None,camera_grid_cell=None,camera_region=None,geometry_anchor_node=None)
     owner={}; cells_by_region={}; stations={}
     for rid,region in regions.items():
         cells={tuple(c) for c in region["cells"]}
@@ -50,11 +53,15 @@ def bind_camera_views(frames,floors,regions,nodes,*,max_anchor_m=.95):
     for row in rows.values():
         row["binding_status"]="missing_camera_pose"
         pose,base=row["camera_pose_world"],row["robot_pose_world"]
-        if frames[row["frame_id"]]["views"][row["view"]].get("source")=="matterport3d_original_rgbd":
+        if row.get("source")=="matterport3d_original_rgbd":
             row["binding_status"]="original_photo_not_spatial_evidence";continue
         if row["rgb_role"]=="geometry_only" or not row["rgb_path"]:
             row["binding_status"]="not_semantic_rgb";continue
         if not pose:continue
+        if row.get("camera_intrinsics") is None:
+            row["binding_status"]="invalid_camera_intrinsics";continue
+        if row.get("files_checked") and (not row.get("rgb_sha256") or not row.get("depth_sha256")):
+            row["binding_status"]="missing_evidence_file";continue
         if not base:
             row["binding_status"]="missing_floor_height_reference";continue
         p=pose["position"]; candidates=[]
@@ -73,8 +80,8 @@ def bind_camera_views(frames,floors,regions,nodes,*,max_anchor_m=.95):
             neighbor[axis]=int(round(coord))-1 if cell[axis]==round(coord) else int(round(coord))
             other=owner.get((floor.id,tuple(neighbor)))
             if other is not None and other!=rid:
-                row["binding_status"]="ambiguous";break
+                row.update(binding_status="ambiguous",camera_region=None);break
         else:
-            anchor=_seed(floor,cell,stations[rid],cells_by_region[rid],max_anchor_m)
+            anchor=safe_anchor(floor,cell,stations[rid],cells_by_region[rid],max_anchor_m)
             row.update(geometry_anchor_node=anchor,binding_status="bound" if anchor else "no_safe_anchor")
     return rows

@@ -103,7 +103,7 @@ def scope_map(data,capture, *, camera_pose_evidence=False):
     scopes=geometry_review_scopes(floors,nodes)
     if camera_pose_evidence:
         from .camera_region_binding import bind_camera_views
-        rows=bind_camera_views(result["frames"],floors,scopes,nodes)
+        rows=bind_camera_views(result["frames"],floors,scopes,nodes,root=capture)
         result["_camera_evidence"]=rows
         for ref,row in rows.items():
             if row["binding_status"]=="bound":
@@ -212,7 +212,8 @@ def _partition_scope(sid,scope,patch,nodes,edges,floors,selected,index):
         return rid
     for item in patch["regions"]:visit(item)
     station_sets=[{index[r] for r in descriptors[rid]["label_evidence"]} for rid in leaf_ids]
-    if sum(map(len,station_sets))!=len(set().union(*station_sets)):
+    camera_cells=getattr(index,"cell",None)
+    if not camera_cells and sum(map(len,station_sets))!=len(set().union(*station_sets)):
         raise RegionPatchError("different semantic leaves claim the same observation station",
             [r for i,rid in enumerate(leaf_ids) if any(station_sets[i]&other for j,other in enumerate(station_sets) if i!=j) for r in descriptors[rid]["label_evidence"]])
     if any(n not in scope["nodes"] for stations in station_sets for n in stations):
@@ -220,15 +221,28 @@ def _partition_scope(sid,scope,patch,nodes,edges,floors,selected,index):
     floor=floors[scope["floor"]]
     # Pure verified geodesic Voronoi from GPT seeds. No clearance cores or
     # watershed hard boundaries, and no distance across blocked cells.
-    camera_cells=getattr(index,"cell",None)
     seeds=([{camera_cells(r) for r in descriptors[rid]["label_evidence"]} for rid in leaf_ids]
            if camera_cells else [{tuple(nodes[n]["cell"]) for n in ss} for ss in station_sets])
+    if camera_cells and sum(map(len,seeds))!=len(set().union(*seeds)):
+        raise RegionPatchError("different semantic leaves claim the same measured camera cell",
+                               [r for rid in leaf_ids for r in descriptors[rid]["label_evidence"]])
     cell_groups,owners=partition(floor,scope,seeds,clearance_bias=0.)
     members=[[] for _ in leaf_ids]
     for n in scope["nodes"]:
         members[owners[tuple(nodes[n]["cell"])]].append(n)
     for i,rid in enumerate(leaf_ids):
         cells=cell_groups[i];ns=members[i]
+        if camera_cells:
+            # A sparse station can be shared by two cameras before partition;
+            # rebind each camera to a station inside its actual leaf afterwards.
+            from .camera_region_binding import safe_anchor
+            stations={}
+            for n in sorted(ns):
+                stations.setdefault(tuple(nodes[n]["cell"]),n)
+            rebound={safe_anchor(floor,cell,stations,cells,.95) for cell in seeds[i]}
+            if None in rebound:
+                raise RegionPatchError("camera seed lacks an in-leaf safe anchor",descriptors[rid]["label_evidence"])
+            station_sets[i]=rebound
         if not ns or not station_sets[i]<=set(ns) or len(region_components(nodes,edges,ns))!=1:
             raise RegionPatchError("semantic leaf navigation subgraph disconnected or lacks seed",descriptors[rid]["label_evidence"])
         area=len(cells)*floor.cell**2
@@ -447,7 +461,16 @@ def run_global_review(data,capture,traces,dest,cfg,*,initial_request=None,initia
     if "_camera_evidence" in scoped:
         from .camera_region_binding import bind_camera_views
         final_rows=bind_camera_views(result["frames"],list(floors.values()),
-                                     result["semantic"]["regions"],result["geometry"]["nodes"])
+                                     result["semantic"]["regions"],result["geometry"]["nodes"],
+                                     registry=scoped["_camera_evidence"])
+        for rid,leaf in result["semantic"]["regions"].items():
+            invalid=[ref for ref in leaf.get("label_evidence",[]) if
+                     final_rows.get(ref,{}).get("camera_region")!=rid or
+                     final_rows.get(ref,{}).get("binding_status")!="bound"]
+            if invalid:
+                write_json(dest/"region_evidence_audit.json",{"physical_scopes":scoped["_camera_evidence"],
+                          "final_regions":final_rows,"invalid_seed_refs":invalid})
+                raise RegionPatchError("final camera evidence contradicts leaf membership",invalid)
         write_json(dest/"region_evidence_audit.json",{"physical_scopes":scoped["_camera_evidence"],
                                                       "final_regions":final_rows})
     write_json(dest/"region_review.json",raw)

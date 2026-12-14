@@ -9,7 +9,7 @@ def test_camera_origins_not_frame_anchor():
     regions={"dining":{"floor":0,"cells":[[x,z] for x in (0,1) for z in (0,1)],"nodes":["a"]},
              "foyer":{"floor":0,"cells":[[x,z] for x in (2,3) for z in (0,1)],"nodes":["b"]}}
     def view(x):
-        return {"rgb":"rgb.jpg","camera":{"position":[x,1.25,.25],"rotation_xyzw":[0,0,0,1]}}
+        return {"rgb":"rgb.jpg","camera":{"position":[x,1.25,.25],"rotation_xyzw":[0,0,0,1],"fx":10.,"fy":10.,"cx":10.,"cy":10.,"width":21,"height":21}}
     frames={"f":{"pose":{"position":[.25,0,.25],"rotation_xyzw":[0,0,0,1]},
                  "views":{"front":view(.25),"right":view(1.75),"boundary":view(1.),"missing":{"rgb":"rgb.jpg"}}}}
     rows=bind_camera_views(frames,[floor],regions,nodes)
@@ -19,3 +19,22 @@ def test_camera_origins_not_frame_anchor():
     assert rows["f:boundary"]["binding_status"]=="ambiguous"
     assert rows["f:missing"]["binding_status"]=="missing_camera_pose"
     assert rows["f:missing"]["geometry_anchor_node"] is None
+
+def test_historical_pose_missing_intrinsics_and_anchor_are_not_region_seeds():
+    from cognitive_vln.semantic.camera_region_binding import CameraViewIndex
+    nav=np.ones((8,2),dtype=bool)
+    floor=Floor(0,0.,.5,(0,0),nav,~nav,nav.astype(float),nav)
+    nodes={"a":{"cell":[0,0]}}
+    regions={"r":{"floor":0,"cells":[[x,z] for x in range(8) for z in range(2)],"nodes":["a"]}}
+    camera={"position":[3.25,1.25,.25],"rotation_xyzw":[0,0,0,1],"fx":10.,"fy":10.,
+            "cx":10.,"cy":10.,"width":21,"height":21}
+    frames={"f":{"pose":{"position":[3.25,0,.25],"rotation_xyzw":[0,0,0,1]},
+        "views":{"front":{"rgb":"rgb.jpg","camera":camera},
+                 "bad":{"rgb":"bad.jpg","camera":{**camera,"fx":0}},
+                 "original":{"rgb":"history.jpg","camera":camera,"source":"matterport3d_original_rgbd"}}}}
+    rows=bind_camera_views(frames,[floor],regions,nodes)
+    assert rows["f:front"]["binding_status"]=="no_safe_anchor"
+    assert rows["f:bad"]["binding_status"]=="invalid_camera_intrinsics"
+    assert rows["f:original"]["camera_pose_world"] is None
+    assert rows["f:original"]["binding_status"]=="original_photo_not_spatial_evidence"
+    assert not CameraViewIndex(rows)

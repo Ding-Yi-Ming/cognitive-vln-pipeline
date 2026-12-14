@@ -150,3 +150,16 @@ def test_global_view_selection_covers_distinct_stations():
     selected=gr.select_global_views(scoped,index,[],12)
     assert len(selected)==12
     assert len({index[r] for r in selected})>=8
+
+def test_distinct_camera_cells_can_share_prepartition_sparse_anchor():
+    from cognitive_vln.semantic.camera_region_binding import CameraViewIndex
+    old,scoped,idx,review,sid=fixture()
+    rows={}
+    for ref,n in idx.items():
+        node=scoped["geometry"]["nodes"][n]
+        rows[ref]={"geometry_anchor_node":n,"binding_status":"bound",
+                   "camera_grid_cell":node["cell"]}
+    # Two cameras on opposite sides can initially bind to the same sparse node.
+    rows["n05_1:front"]["geometry_anchor_node"]="n02_1"
+    result=gr.apply_global_review(old,scoped,review,list(idx),CameraViewIndex(rows))
+    assert result["geometry"]["nodes"]["n05_1"]["regions"]!=result["geometry"]["nodes"]["n02_1"]["regions"]
