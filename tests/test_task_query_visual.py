@@ -39,7 +39,7 @@ class FakeEncoder:
 def test_embedding_search_index_cached_and_missing_detector_label(tmp_path):
     cfg,floor,data=objects(tmp_path)
     encoder=FakeEncoder()
-    search=EmbeddingSearch(encoder,data,["tissue box","toilet","sofa"],cfg["embedding"])
+    search=EmbeddingSearch(encoder,data,["facial tissue holder","toilet","sofa"],cfg["embedding"])
     calls=len(encoder.calls)
     queries,log=search.search("Pass the long couch then stop beside the curved couch.")
     assert queries["goal_targets"][0]["attributes"]=={"shape":"curved"}
@@ -50,10 +50,10 @@ def test_embedding_search_index_cached_and_missing_detector_label(tmp_path):
     assert search.search("Pass the long couch then stop beside the curved couch.")[0]==queries
     assert len(encoder.calls)==calls
     missing,report=search.search("Enter the bathroom then stop beside the paper tissues.")
-    assert missing["goal_targets"][0]["category"] in {"tissue box","facial tissue holder"}
-    assert report["matches"][-1]["source"] in {"detector_vocabulary","language_family_hint"}
+    assert missing["goal_targets"][0]["category"]=="facial tissue holder"
+    assert report["matches"][-1]["source"]=="detector_vocabulary"
     from cognitive_vln.mapping.object_vocabulary import detector_prompt_candidates
-    assert "tissue box" in detector_prompt_candidates(missing["goal_targets"][0]["category"],["tissue box","toilet","sofa"])
+    assert detector_prompt_candidates(missing["goal_targets"][0]["category"],["facial tissue holder","toilet","sofa"])==["facial tissue holder"]
     assert not report["matches"][-1]["exact_text"]
     assert search.search("Turn left and walk forward.")[0]=={"route_targets":[],"goal_targets":[]}
     assert all(set(req)=={"texts"} for req in encoder.calls)
@@ -63,7 +63,7 @@ def test_embedding_search_index_cached_and_missing_detector_label(tmp_path):
 
 def test_coarse_alias_retrieval_without_adding_prompt_or_inventing_subtype(tmp_path):
     cfg, floor, data = objects(tmp_path)
-    search = EmbeddingSearch(FakeEncoder(), data, ["cabinet", "box", "tissue box", "stand"], cfg["embedding"])
+    search = EmbeddingSearch(FakeEncoder(), data, ["cabinet", "box", "facial tissue holder", "stand"], cfg["embedding"])
     for text, expected in [("Stop beside the bathroom cabinets", "cabinet"),
                            ("Wait near the guitar case", "box"),
                            ("Wait near the mailbox", "mailbox")]:
@@ -75,7 +75,7 @@ def test_coarse_alias_retrieval_without_adding_prompt_or_inventing_subtype(tmp_p
             assert "box" in detector_prompt_candidates(expected,["box"])
         else:assert receipt["matches"][-1]["coarse_alias"]
     assert search.search("Turn left and stand there.")[0]["goal_targets"] == []
-    assert search.search("Stop beside the tissue box.")[0]["goal_targets"][0]["category"] == "tissue box"
+    assert search.search("Stop beside the tissue box.")[0]["goal_targets"][0]["category"] == "facial tissue holder"
 
 
 def test_history_window_retains_early_facts_and_recent_order():
