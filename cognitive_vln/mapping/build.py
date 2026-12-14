@@ -492,7 +492,7 @@ def build(args,cfg):
         spatial = None
         if detector_meta is not None:
             from ..semantic.map_knowledge_state import atomic_json
-            fusion_input={"manifest":ledger.summary()["manifest_sha256"],"frames":manifest["frames_sha256"],"traces":manifest["traces_sha256"],"policy":semantic.object_policy,"algorithm":INSTANCE_FUSION_METHOD,"render_primary":mapping.get("render_primary_instances",False)}
+            fusion_input={"manifest":ledger.summary()["manifest_sha256"],"admitted_entities":digest(semantic.entities),"frames":manifest["frames_sha256"],"traces":manifest["traces_sha256"],"policy":semantic.object_policy,"algorithm":INSTANCE_FUSION_METHOD,"render_primary":mapping.get("render_primary_instances",False)}
             fusion_key=identity(fusion_input)
             checkpoint=root/("canonical-fusion-"+fusion_key+".json")
             prior=ledger.stage("fusion",fusion_key)

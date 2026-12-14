@@ -10,7 +10,18 @@ def freeze_and_export(store,data,output):
     output=Path(output)
     from ..mapping.token_ledger import TokenLedger
     atomic_json(store.root/"token_audit.json",TokenLedger(store.root).summary())
+    from ..mapping.processing_ledger import ProcessingLedger
+    ledger=ProcessingLedger(store.root)
+    processing={"protocol":"processing_ledger_v6","summary":ledger.summary(),"table_hashes":ledger.verify()}
+    store.apply_event(event_id=uuid4().hex,base_revision=store.state["revision"],source="mapping_controller",operation="record_processing_manifest",evidence_refs=[],reason="validated immutable processing ledger",updates={"processing_manifest":processing})
     payload=deepcopy(data)
+    gaps=sorted(k for k,v in store.state["knowledge_gaps"].items() if v.get("status") not in {"resolved","rejected"})
+    lineage=payload.get("source",{}).get("instance_lineage_summary",{})
+    unresolved_portals=payload.get("semantic",{}).get("unresolved_online_portals",{})
+    partial=bool(gaps or unresolved_portals or lineage.get("unresolved",0) or any(n for k,n in processing["summary"]["detection_status"].items() if k not in {"completed","completed_empty"}))
+    payload.setdefault("source",{})["processing_manifest"]=processing
+    payload["source"]["freeze_status"]="partial" if partial else "complete"
+    payload["source"]["unresolved_knowledge_gaps"]=gaps
     if payload.get("schema_version")!=7:raise ValueError("formal export requires schema 7")
     validate_frozen_map(payload,"map_only")
     if store.state["phase"]!="freeze":raise ValueError("run not in freeze phase")
@@ -18,7 +29,7 @@ def freeze_and_export(store,data,output):
     store.apply_event(event_id=uuid4().hex,base_revision=store.state["revision"],
         source="freeze_validator",operation="freeze_schema7",evidence_refs=[],
         reason="reference-free geometry and semantic gates passed",
-        updates={"frozen_map":{"sha256":map_hash,"payload":payload}})
+        updates={"frozen_map":{"sha256":map_hash,"payload":payload,"freeze_revision":store.state["revision"]+1}})
     return export_frozen(store,output)
 
 def export_frozen(store,output):
@@ -27,9 +38,17 @@ def export_frozen(store,output):
     if frozen is None or digest(frozen["payload"])!=frozen["sha256"]:
         raise ValueError("frozen payload absent or inconsistent")
     output.mkdir(parents=True,exist_ok=True)
-    atomic_json(output/"map.json",frozen["payload"])
-    manifest={"run_id":store.state["run_id"],"state_revision":store.state["revision"],
+    target=output/"map.json"
+    if target.exists():
+        import json
+        if digest(json.loads(target.read_text(encoding="utf-8")))!=frozen["sha256"]:
+            raise ValueError("refusing to overwrite a different frozen map")
+    else:atomic_json(target,frozen["payload"])
+    manifest={"run_id":store.state["run_id"],"state_revision":frozen.get("freeze_revision",store.state["revision"]),
               "schema_version":7,"payload_sha256":frozen["sha256"],
+              "status":frozen["payload"].get("source",{}).get("freeze_status","legacy"),
+              "processing_manifest":frozen["payload"].get("source",{}).get("processing_manifest",{}),
+              "offline_input_manifest":frozen["payload"].get("source",{}).get("offline_input_manifest",{}),
               "file_sha256":file_digest(output/"map.json"),
               "evidence_registry_sha256":digest(store.state["evidence_index"]),
               "unresolved_knowledge_gaps":sorted(k for k,v in store.state["knowledge_gaps"].items() if v.get("status") not in {"resolved","rejected"})}

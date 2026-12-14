@@ -163,6 +163,15 @@ class ProcessingLedger:
         with self.connect() as db:
             r=db.execute(f"SELECT * FROM {table} WHERE id=?",(key,)).fetchone()
             return {"status":r["status"],**json.loads(r["record"])} if r else None
+    def verify(self):
+        """Validate relational integrity and hash the immutable input records."""
+        with self.connect() as db:
+            if db.execute("PRAGMA integrity_check").fetchone()[0]!="ok":raise ValueError("processing ledger integrity check failed")
+            broken=db.execute("SELECT COUNT(*) FROM detection d LEFT JOIN batches b ON d.batch=b.id WHERE d.status IN ('completed','completed_empty') AND (b.id IS NULL OR b.evidence!=d.evidence OR b.artifact!=d.artifact OR b.detector!=d.detector)").fetchone()[0]
+            if broken:raise ValueError("completed detection has missing or inconsistent batch")
+            orphan=db.execute("SELECT COUNT(*) FROM masks m LEFT JOIN batches b ON m.batch=b.id WHERE b.id IS NULL").fetchone()[0]
+            if orphan:raise ValueError("orphan raw mask")
+            return {t:identity([tuple(row) for row in db.execute(f"SELECT * FROM {t} ORDER BY id")]) for t in ("evidence","artifacts","detection","batches","masks","reviews","cognition","fusion")}
     def summary(self):
         with self.connect() as db:
             counts={t:db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("evidence","artifacts","batches","masks","reviews","cognition","fusion")}

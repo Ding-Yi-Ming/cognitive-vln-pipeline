@@ -22,10 +22,34 @@ def instance_lineage(history,current,canonical):
         elif len(matches)==1:
             status="partial_overlap_unverified";ident=None
         elif matches:
-            status="ambiguous_or_split";ident=None
+            parts=[keys&by_id[eid] for eid in matches]
+            split=(len(parts)>1 and set.union(*parts)==keys and sum(map(len,parts))==len(keys))
+            status="split" if split else "ambiguous_or_split";ident=None
         else:
             status="no_exact_evidence_match";ident=None
         output[version]={"provisional_id":row.get("provisional_id"),"canonical_id":ident,
                          "status":status,"candidate_canonical_ids":sorted(matches),
                          "shared_observation_counts":matches,"provisional_mask_count":len(keys)}
+    # Many-to-one candidates are reported but never used as identity mappings.
+    by_target={}
+    for version,row in output.items():
+        if row["status"]=="partial_overlap_unverified":
+            target=row["candidate_canonical_ids"][0];by_target.setdefault(target,[]).append(version)
+    for target,ids in by_target.items():
+        if len({output[v]["provisional_id"] for v in ids})>1:
+            for v in ids:output[v]["merge_candidate"]=target
     return output
+
+def resolve_online_relations(state,lineage,canonical,regions):
+    """Preserve historical references; only exact unique identities are executable candidates."""
+    exact={}
+    for pid,row in state.get("online_instances",{}).items():
+        entry=lineage.get(pid+":"+row["signature"],{})
+        if entry.get("canonical_id") in canonical:exact[pid]=entry["canonical_id"]
+    result={}
+    for rid,row in state.get("working_relations",{}).items():
+        # Do not reinterpret arbitrary relation schemas or turn them into graph edges.
+        refs={k:row[k] for k in ("subject_id","object_id","entity_id","region_id") if isinstance(row.get(k),str)}
+        resolved={k:exact.get(v,v if v in canonical or v in regions else None) for k,v in refs.items()}
+        result[rid]={"original":row,"resolved_references":resolved,"status":"resolved_references" if refs and all(resolved.values()) else "unresolved"}
+    return result
