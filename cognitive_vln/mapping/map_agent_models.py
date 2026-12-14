@@ -78,6 +78,10 @@ class MapUpdateProposal(Proposal):
     reason:str=Field(min_length=1,max_length=300)
 
 class LandmarkCandidate(Proposal):
+    landmark_id:Optional[str]=None
+    region_id:Optional[str]=None
+    candidate_entity_ids:list[str]=Field(default_factory=list,max_length=8)
+    visual_attributes:list[str]=Field(default_factory=list,max_length=8)
     visual_description:str=Field(min_length=1,max_length=250)
     proposed_category:str=Field(min_length=1,max_length=100)
     navigation_role:Literal["instruction_target","distinctive_region_cue","route_landmark","spatial_anchor","none"]

@@ -107,6 +107,9 @@ def validate_joint(decision,request,state,phase):
         if any(r not in regions for r in row.adjacent_region_ids):raise ValueError("unknown adjacent region")
     for row in decision.landmark_discovery:
         refs(row.evidence_refs)
+        if row.landmark_id is not None and row.landmark_id not in state.get("working_landmarks",{}):raise ValueError("unknown landmark memory ID")
+        if row.region_id is not None and row.region_id not in regions:raise ValueError("unknown landmark region")
+        if not set(row.candidate_entity_ids)<=entity_ids:raise ValueError("unknown landmark entity candidate")
         if row.requested_viewpoint is not None and row.requested_viewpoint not in {t["id"] for t in request.get("navigation_targets",[])}:raise ValueError("unknown landmark observation viewpoint")
     for row in decision.entity_associations:
         refs(row.evidence_refs)

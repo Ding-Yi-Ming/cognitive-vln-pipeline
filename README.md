@@ -310,3 +310,5 @@ done
 ```
 
 配置生成不等同于实验完成。地图质量、False-Sufficient Rate（独立标注）、GPU 故障注入以及小模型 SR/SPL/nDTW/sDTW 必须在同一真实场景和冻结评测协议下实测。
+
+独立房间充分性标注格式为 JSON `{"room_id": true}`（每个房间一个布尔标签，评估员独立判断）。使用 `python scripts/evaluate_v7_room_sufficiency.py --rooms <冻结地图目录>/room-knowledge.json --labels <独立标注.json> --output <评估结果.json>` 计算 precision、recall、False-Sufficient Rate 及 blocked/partial；缺失标签不会按正确或零错误处理。

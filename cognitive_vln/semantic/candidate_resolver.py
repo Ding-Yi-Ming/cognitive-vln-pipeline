@@ -91,8 +91,12 @@ def resolve_candidates(state,key,row):
             gap(ident,"portal","portal_evidence_unresolved",new["evidence_refs"])
         portals[ident]=new
     for i,item in enumerate(row.get("spatial_relations",[])):
-        ident=_id(state,key,"relation",i)
-        relations[ident]={**base(item),**{k:item[k] for k in ("subject_id","relation","object_id")}}
+        fields=("subject_id","relation","object_id")
+        ident=next((k for k,v in relations.items() if all(v.get(field)==item[field] for field in fields)),_id(state,key,"relation",i))
+        old=relations.get(ident,{});fresh=base(item)
+        relations[ident]={**old,**fresh,**{k:item[k] for k in fields},
+            "evidence_refs":_union(old.get("evidence_refs",[]),item["evidence_refs"]),
+            "evidence_fingerprints":{**old.get("evidence_fingerprints",{}),**fresh["evidence_fingerprints"]}}
     for i,item in enumerate(row.get("entity_associations",[])):
         ident=_id(state,key,"assessment",i)
         entities[ident]={**base(item),**{k:item[k] for k in ("category","candidate_entity_ids","hypothesis","requires_detection")}}
@@ -104,15 +108,28 @@ def resolve_candidates(state,key,row):
         # Merge only evidence-overlapping descriptions; same category in a room is
         # not sufficient proof of object identity.
         description=" ".join(item["visual_description"].casefold().split())
-        ident=next((k for k,v in landmarks.items() if
+        ident=item.get("landmark_id") or next((k for k,v in landmarks.items() if
             " ".join(v.get("visual_description","").casefold().split())==description and
             v.get("detector_category")==normalized and
             set(v.get("evidence_refs",[]))&set(item["evidence_refs"])),_id(state,key,"landmark",i))
         old=landmarks.get(ident,{})
         fresh=base(item)
+        conflict=bool(old and ((old.get("detector_category") and normalized and old["detector_category"]!=normalized) or
+            (old.get("region_id") and item.get("region_id") and old["region_id"]!=item["region_id"])))
+        if conflict:
+            # Preserve the identity hypothesis, but do not silently replace
+            # its category/region when a new view contradicts it.
+            gap(ident,"landmark","landmark_identity_conflict",_union(old.get("evidence_refs",[]),item["evidence_refs"]))
+            landmarks[ident]={**old,"semantic_status":"unresolved","last_assessed_revision":revision,
+                "conflicting_proposals":[*old.get("conflicting_proposals",[]),{**fresh,**item}]}
+            continue
         landmarks[ident]={**old,**fresh,**item,"landmark_id":ident,"detector_category":normalized,
+            "region_id":item.get("region_id") or old.get("region_id"),
+            "candidate_entity_ids":_union(old.get("candidate_entity_ids",[]),item.get("candidate_entity_ids",[])),
+            "visual_attributes":_union(old.get("visual_attributes",[]),item.get("visual_attributes",[])),
+            "canonical_entity_id":old.get("canonical_entity_id"),
             "evidence_refs":_union(old.get("evidence_refs",[]),item["evidence_refs"]),
             "evidence_fingerprints":{**old.get("evidence_fingerprints",{}),**fresh["evidence_fingerprints"]},
-            "detection_status":"pending" if normalized and item["requested_detection"] else "unsupported_open_vocab" if normalized is None else "not_requested"}
+            "detection_status":"pending" if normalized and item["requested_detection"] and not set(item["evidence_refs"])<=set(old.get("detection_tasks",{})) else "unsupported_open_vocab" if normalized is None else old.get("detection_status","not_requested")}
     return {"working_regions":regions,"working_portals":portals,"working_relations":relations,"working_landmarks":landmarks,
             "working_entity_assessments":entities,"knowledge_gaps":gaps}

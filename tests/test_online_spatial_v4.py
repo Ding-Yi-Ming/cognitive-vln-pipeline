@@ -64,3 +64,27 @@ def test_image_dedup_and_missing_provider_usage(tmp_path):
     assert report["gpt_calls"]==2 and report["input_tokens"]==30 and report["output_tokens"]==5
     assert report["usage_missing_calls"]==1 and report["repeated_image_inputs"]==1
     assert report["cache_read_tokens"]==10 and not report["usage_complete"]
+
+
+def test_landmark_memory_reuses_explicit_identity_across_new_views():
+    s=state()
+    a={"visual_description":"curved sofa","proposed_category":"sofa","navigation_role":"route_landmark",
+       "importance":"high","reason":"distinctive route cue","requested_detection":False,"status":"candidate",
+       "evidence_refs":["f1:front"],"visual_attributes":["curved"]}
+    s.update(resolve_candidates(s,"t:1",{"landmark_discovery":[a]}))
+    ident=next(iter(s["working_landmarks"]))
+    s.update(resolve_candidates(s,"new_task:1",{"landmark_discovery":[{**a,"landmark_id":ident,"evidence_refs":["f2:front"]}]}))
+    assert list(s["working_landmarks"])==[ident]
+    assert s["working_landmarks"][ident]["evidence_refs"]==["f1:front","f2:front"]
+    assert s["working_landmarks"][ident]["canonical_entity_id"] is None
+    s.update(resolve_candidates(s,"new_task:2",{"landmark_discovery":[{**a,"landmark_id":ident,"proposed_category":"bed","evidence_refs":["f3:front"]}]}))
+    assert s["working_landmarks"][ident]["semantic_status"]=="unresolved"
+    assert s["working_landmarks"][ident]["proposed_category"]=="sofa"
+
+def test_exact_relation_reuses_record_across_tasks():
+    s=state()
+    rel={"subject_id":"entity","relation":"object_region","object_id":"room","evidence_refs":["f1:front"]}
+    s.update(resolve_candidates(s,"t1:1",{"spatial_relations":[rel]}))
+    s.update(resolve_candidates(s,"t2:1",{"spatial_relations":[{**rel,"evidence_refs":["f2:front"]}]}))
+    assert len(s["working_relations"])==1
+    assert next(iter(s["working_relations"].values()))["evidence_refs"]==["f1:front","f2:front"]
