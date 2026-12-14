@@ -926,24 +926,34 @@ def main(argv=None):
     auto=build_automatic_evidence(old,capture,traces,
                                 region_mode="watershed" if args.skip_region_refinement else "physical")
     cfg=read_json(args.config)
+    from ..mapping.map_agent import MapAgent,agent_context,PROTOCOL as AGENT_PROTOCOL
+    from ..mapping.map_agent_models import MapAgentPhase
+    agent=MapAgent.open(dest,cfg,old["source"].get("mapping_evidence_protocol"),old["source"]["scene"])
+    if agent is not None:
+        agent.sync_map(auto,MapAgentPhase.SPATIAL_UNDERSTANDING)
     if not args.skip_region_refinement:
         from .global_regions import run_global_review
-        auto=run_global_review(auto,capture,traces,dest/"gpt_region_review",cfg["review"])
+        with agent_context(agent):
+            auto=run_global_review(auto,capture,traces,dest/"gpt_region_review",cfg["review"])
     else:
         auto["source"]["region_partition_protocol"]="clearance_watershed_ablation"
     # Prefer the native same-pose RGB used by SAM, not 224px archive images.
     detector_root = Path(args.map).resolve().parent
     image_paths = {ref: detector_root/"detector_rgb"/(ref.split(":")[0])/(ref.split(":")[1]+".jpg")
                    for ref in old.get("semantic_observation_audit", {}).get("detector_refs", [])}
-    review=run_review(auto,capture,traces,dest/"gpt_review",cfg,image_paths=image_paths)
+    if agent is not None:agent.sync_map(auto,MapAgentPhase.ENTITY_REVIEW)
+    with agent_context(agent):
+        review=run_review(auto,capture,traces,dest/"gpt_review",cfg,image_paths=image_paths)
     review_path=dest/"gpt_review"/"review.json"
     write_json(review_path,review)
     if review["scene"]!=old["source"]["scene"]:
         raise ValueError("review scene differs from capture")
     from .targeted_object_review import ensure_final_core_regions
-    result=build_geometry_evidence(auto,review,capture,traces,region_reviewer=lambda current:
-        ensure_final_core_regions(current,capture,cfg,dest/"gpt_final_core_regions",
-            image_paths=image_paths,earlier=auto["source"].get("targeted_object_review",{}).get("object_region_fallback")))
+    with agent_context(agent):
+        result=build_geometry_evidence(auto,review,capture,traces,region_reviewer=lambda current:
+            ensure_final_core_regions(current,capture,cfg,dest/"gpt_final_core_regions",
+                image_paths=image_paths,earlier=auto["source"].get("targeted_object_review",{}).get("object_region_fallback")))
+    if agent is not None:agent.sync_map(result,MapAgentPhase.KNOWLEDGE_AUDIT)
     request=read_json(dest/"gpt_review"/"review_request.json")["input"]
     selected=set(request["selected_view_refs"])
     result["semantic_observation_audit"].update(review_selected_views=len(selected),
@@ -961,6 +971,7 @@ def main(argv=None):
                "actionable_frontier_groups":old["exploration_audit"]["actionable_frontier_groups"],
                "true_coverage":None,"reference_used":False})
     if requests:
+        if agent is not None:agent.transition(MapAgentPhase.BLOCKED)
         raise ValueError("whole-map review unresolved: revisit requested nodes; no final map written")
     result["source"].update(v2_map_sha256=file_digest(args.map),review_sha256=file_digest(review_path),
                             teacher_trace_sha256=file_digest(capture/"teacher_trajectories.jsonl"),
@@ -974,7 +985,11 @@ def main(argv=None):
         hints = detector_root / "instance_labels" / "directional-views.json"
         enrich(result, read_json(hints) if hints.exists() else {})
         write_json(dest / "directional-bindings.json", result["semantic_observation_audit"]["directional_bindings"])
+    if agent is not None:
+        agent.sync_map(result,MapAgentPhase.FREEZE)
+        result["source"]["map_agent_protocol"]=AGENT_PROTOCOL
     write_json(dest/"map.json",result)
     write_json(dest/"construction.json",summarize(result))
+    if agent is not None:agent.finish()
 
 

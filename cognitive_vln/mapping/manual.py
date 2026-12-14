@@ -1112,7 +1112,8 @@ def collect(args, cfg):
                 if "gpt_exploration" in cfg["mapping"]:
                     previous_mapping["gpt_exploration"]=cfg["mapping"]["gpt_exploration"]
                 previous_mapping["post_task_exploration"]["final_global_max_actions"]=mapping["post_task_exploration"]["final_global_max_actions"]
-            if previous_cfg!=cfg:
+            from .map_agent import compatible_config
+            if compatible_config(previous_cfg)!=compatible_config(cfg):
                 raise ValueError("resume requires an existing capture and identical active mapping config")
             if (read_json(root/"capture.json").get("task_mapping_protocol")!="random_task_semantic_local_then_global"
                     or read_json(root/"capture.json").get("mapping_evidence_protocol")!=EVIDENCE_PROTOCOL):
@@ -1140,6 +1141,9 @@ def collect(args, cfg):
                 raise ValueError("teacher budget must be positive")
             teacher_cfg["max_calls_total"]=args.teacher_max_calls
         teacher=MappingTeacher("gpt",teacher_cfg,root)
+        from .map_agent import MapAgent
+        from .map_agent_models import MapAgentPhase,legacy_phase
+        agent=MapAgent.open(root,cfg,EVIDENCE_PROTOCOL)
         write_json(root/"mapping_prompt.json",{"system":MAPPING_PROMPT,"capture_sensors":sensors,
                    "geometry_validation":"RGB-D, measured range packets and executed motions only; true coverage unknown"})
         assets=scene(cfg); asset_identity=assets.identity()
@@ -1198,6 +1202,10 @@ def collect(args, cfg):
                 write_json(root/"original_photo_audit.json",rec.original_photos.report())
                 write_json(root/"semantic_acquisition.json",{**rec.photo_sampler.report(),"rgb_archive":rec.capture_rgb_report()})
                 write_json(root/"mapping_task_selection.json",selection)
+                if agent is not None:
+                    agent.sync_capture(rec.frames,coverage[-1] if coverage else {},
+                                       [t["id"] for t in split["mapping"]])
+                    if finalize:agent.transition(MapAgentPhase.SPATIAL_UNDERSTANDING)
                 if continuing:
                     write_json(root/"config.json",cfg)
                 write_json(root/"capture.json",{"scene":cfg["scene"],"scene_identity":asset_identity,
@@ -1529,7 +1537,11 @@ def collect(args, cfg):
                                 loop_review_called=review
                                 try:
                                     with rec.timed("gpt"):
-                                        raw=mapping_decision(teacher,request,images,supplement_enabled=supplement_enabled)
+                                        if agent is not None:
+                                            agent.observe(indexed_frames[frame])
+                                            raw=agent.decide(teacher,request,images,supplement_enabled=supplement_enabled)
+                                        else:
+                                            raw=mapping_decision(teacher,request,images,supplement_enabled=supplement_enabled)
                                 except TeacherError:
                                     if not review: raise
                                     raw=blocked_choice(request,"GPT loop recovery unavailable; stop without claiming completion.")
@@ -1555,7 +1567,9 @@ def collect(args, cfg):
                                     correction={**request,"validation_feedback":str(exc),"previous_invalid_response":raw}
                                     if count_global: global_gpt_requests+=1
                                     with rec.timed("gpt"):
-                                        corrected=mapping_decision(teacher,correction,images,supplement_enabled=supplement_enabled)
+                                        corrected=(agent.decide(teacher,correction,images,supplement_enabled=supplement_enabled)
+                                                   if agent is not None else
+                                                   mapping_decision(teacher,correction,images,supplement_enabled=supplement_enabled))
                                     try:
                                         choice=validate_action(corrected,request)
                                     except ValueError as exc:
@@ -1580,6 +1594,9 @@ def collect(args, cfg):
                                     "Recovery repeated a failed loop action without new evidence; stop."),request)
                                 decision_source="geometry";loop_stop=True
                             write_json(command,choice)
+                            if agent is not None:
+                                agent.transition(legacy_phase(request))
+                                agent.record_validated(request,choice,decision_source)
                         except (TeacherError,ValueError,OSError,KeyError,TypeError) as exc:
                             error=exc;phase_terminal="teacher_error"
                             break

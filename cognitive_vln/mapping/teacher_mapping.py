@@ -695,6 +695,14 @@ class MappingTeacher(Teacher):
                 record_gpt(row)
 
     def json_request(self, system, context, images):
+        from .map_agent import active_agent
+        agent=active_agent()
+        if agent is not None:
+            return agent.audit_request(self,system,context,images,
+                                       lambda:self._json_request(system,context,images))
+        return self._json_request(system,context,images)
+
+    def _json_request(self, system, context, images):
         started=perf_counter()
         phase=context.get("phase") or self.root.name
         settings=self.request_settings(context)

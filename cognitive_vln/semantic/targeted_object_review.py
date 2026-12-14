@@ -696,9 +696,14 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
     remaining=max(0,remaining-spent(fallback))
     # Entrance discovery is independent of the object review budget; a single
     # object-review reserve cannot cover a whole scene. Zero explicitly disables it.
+    from ..mapping.map_agent import active_agent
+    from ..mapping.map_agent_models import MapAgentPhase
+    agent=active_agent()
+    if agent is not None:agent.sync_map(data,MapAgentPhase.SPATIAL_UNDERSTANDING)
     structural=run_portal_review(data,capture,config,dest/"structural_portals",
         image_paths=image_paths,max_calls=None) if backend=="sam31" and cfg["portal_calls"]>0 else {}
     data["source"]["structural_portal_review"]={k:v for k,v in structural.items() if k not in {"selected","updates","errors"}}
+    if agent is not None:agent.sync_map(data,MapAgentPhase.ENTITY_REVIEW)
     object_calls=phase_cap("label_calls",remaining) if backend=="sam31" else remaining
     entities = data["semantic"]["entities"]
     deferred={}

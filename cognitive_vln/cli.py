@@ -47,7 +47,8 @@ def map_scene(argv):
         cfg = read_json(args.config)
         if args.resume and (capture/"capture.json").exists():
             capture_meta=read_json(capture/"capture.json")
-            if not args.continue_global and read_json(capture/"config.json")!=cfg:
+            from .mapping.map_agent import compatible_config
+            if not args.continue_global and compatible_config(read_json(capture/"config.json"))!=compatible_config(cfg):
                 raise ValueError("resume requires identical mapping settings")
             collect_more=capture_meta["tasks"]<cfg["mapping_tasks"]
             if not (args.continue_global or collect_more):
@@ -162,6 +163,8 @@ def rebuild_map(argv):
         cfg["targeted_object_review"]=current_cfg.get("targeted_object_review",{})
         cfg["review"]=current_cfg.get("review",cfg.get("review",{}))
         cfg["instance_labeling"]=current_cfg.get("instance_labeling",{})
+        for key in ("map_agent","portal_review"):
+            if key in current_cfg:cfg[key]=current_cfg[key]
         if args.label_model:
             instance_labeler.use_qwen_label_model(cfg, args.label_model)
         cfg["mapping"]["detector_weights"]=detector_cfg.get("detector_weights",f"models/{CHECKPOINT}")
