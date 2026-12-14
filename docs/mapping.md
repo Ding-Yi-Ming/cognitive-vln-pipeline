@@ -1,6 +1,8 @@
+> 当前主流程为任务整合 GPT Mapping Agent，正式执行方式见 [README](../README.md) 与 [实施记录](unified_map_agent.md)。本页其余内容保留几何、安全和历史技术说明；若与任务整合协议冲突，以新协议为准。逐任务结束后的局部补图不再是可运行阶段。
+
 > 当前默认已切换为 [SAM 3.1 无类别分割 + 独立 VLM 标注](instance_labeling.md)。下文涉及固定类别提示词、SAM 类别投票及其类别审核的描述适用于旧版对照 `--sam31-mode text`。
 
-# 当前建图协议：R2R-CE 官方设置、GPT 语义局部探索与最终全图补漏
+# 当前建图协议：R2R-CE 官方设置、任务内联合导航与建图、最终全图补漏
 
 仓库仅保留 `configs/main.json` 和 `cognitive_vln.cli` 的当前协议入口。旧地图不能当作新协议地图。
 

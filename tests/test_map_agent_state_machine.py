@@ -7,7 +7,7 @@ from cognitive_vln.mapping.run import MappingRun
 from cognitive_vln.mapping.map_agent import active_agent
 
 def request():
-    return {"phase":"TASK","exploration_scope":"local_region","views":["front"],
+    return {"phase":"TASK","exploration_scope":"task_integrated","views":["front"],
             "navigation_targets":[{"id":"P12"}],"max_forward_steps_by_yaw":{"+0":1},
             "scan_yaws":[15],"survey_available":True}
 
@@ -31,7 +31,7 @@ def test_single_run_context_and_phase_audit(tmp_path):
     with MappingRun(tmp_path,cfg,"sensor") as run:
         agent=active_agent()
         assert agent is run.agent
-        agent.transition(MapAgentPhase.LOCAL_INSPECT)
+        assert not hasattr(MapAgentPhase,"LOCAL_INSPECT")
         agent.transition(MapAgentPhase.GLOBAL_COVERAGE)
         assert agent.phase==MapAgentPhase.GLOBAL_COVERAGE
     assert active_agent() is None

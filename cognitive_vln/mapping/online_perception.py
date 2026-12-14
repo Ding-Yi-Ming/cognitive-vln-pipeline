@@ -144,7 +144,7 @@ class OnlinePerception:
         confirmed=[]
         for eid,row in holder.entities.items():
             key="online:"+eid
-            if key in rows:
+            if key in rows and sorted(set(row.get("evidence_refs",[])))==rows[key]["evidence_refs"] and sorted(row.get("merged_entity_ids",[eid]))==rows[key]["raw_entity_ids"]:
                 rows[key].update(category=row["category"],review_status="confirmed_by_review",requires_independent_review=False)
                 confirmed.append(key)
         return {**result,"status":"reviewed" if confirmed else "unresolved","confirmed_online_ids":confirmed,

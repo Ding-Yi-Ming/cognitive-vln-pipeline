@@ -79,6 +79,9 @@ class MapAgent:
 
     def record_execution(self,request,result,frames,root):
         refs=evidence_registry({f["id"]:f for f in frames},root=root)
+        prior_refs=set(self.store.state["evidence_index"])
+        independent_ids={f["id"] for f in frames if not f.get("geometry_reused_from")}
+        new_visual=sorted(k for k,v in refs.items() if k not in prior_refs and v.get("frame_id") in independent_ids and v.get("rgb_sha256") and v.get("depth_sha256") and v.get("camera_pose_world"))
         self.store.register_evidence(refs)
         row={"seq":request.get("seq"),"task":request.get("task"),"phase":self.phase.value,
              "result":deepcopy(result),"evidence_refs":sorted(refs)}
@@ -89,8 +92,8 @@ class MapAgent:
         state=self.store.state;key=f"{request.get('task')}:{request.get('seq')}"
         if state["joint_decisions"].get(key,{}).get("observation_request"):
             decisions=deepcopy(state["joint_decisions"])
-            decisions[key]["observation_status"]="new_evidence_unverified" if refs and not result.get("failure") else "unresolved"
-            decisions[key]["observation_result_refs"]=sorted(refs)
+            decisions[key]["observation_status"]="new_evidence_unverified" if new_visual and not result.get("failure") else "unresolved"
+            decisions[key]["observation_result_refs"]=new_visual
             self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],source="perception_executor",
                 operation="observation_result",evidence_refs=sorted(refs),reason="guarded observation executed; semantic verification remains separate",updates={"joint_decisions":decisions})
 

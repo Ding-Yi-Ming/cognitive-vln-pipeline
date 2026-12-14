@@ -28,7 +28,7 @@ windows, carpets, dry reflective floor, unobserved space, or ordinary stair rise
 A hazard record has category (swimming_pool/water/drop_off/void/glass), view and normalized polygon.
 Historical photos can aid object/room recognition only, never certify geometry or movement.
 
-In observations record only visual facts on supplied views: room is an atomic functional category,
+In observations record only visual facts on supplied views: room is an atomic functional category only when scene_understanding has the same category and perspective camera_inside_candidate; visible_only is not evidence that the camera is inside the region.
 room_features up to three distinguishing facts, cues maps current view names to short object nouns,
 survey_cues maps supplied survey labels to object nouns. No task-specific route memories, invented
 objects, geometry coordinates or inferred semantic confirmations. Deferred frontier entries must

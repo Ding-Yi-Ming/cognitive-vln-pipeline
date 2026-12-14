@@ -83,6 +83,9 @@ def validate_joint(decision,request,state,phase):
     def refs(values):
         if not values or any(v not in allowed or v not in evidence or not evidence[v].get("rgb_sha256") or not evidence[v].get("camera_pose_world") for v in values):
             raise ValueError("proposal has no offered measured RGB evidence")
+    notes=decision.navigation.observations
+    if notes.room and (not decision.scene_understanding or decision.scene_understanding.perspective!="camera_inside_candidate" or notes.room!=decision.scene_understanding.region_category):
+        raise ValueError("room observation requires matching inside-camera candidate")
     if decision.scene_understanding:
         refs(decision.scene_understanding.evidence_refs)
         if decision.scene_understanding.region_category:

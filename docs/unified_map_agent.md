@@ -1,30 +1,29 @@
-# Unified GPT Mapping Agent — Clean Architecture 实施记录
+# Task-Integrated GPT Mapping Agent
 
-依据 2026-12-14 正式重构任务书 2.0。旧代码归档在 `archive/pre-unified-map-agent-2026-12-14`，基线 `55f73583be2e4e3f4d40b20d4f07736aa6fa0737`。开发直接在 main 进行；旧 Agent 不作为正式建图的隐式后端。
+基于最新任务书 3.0。新采集协议 task_integrated_semantic_then_global_v3；最终地图保持 Schema 7。旧实现归 Git 历史，重构前基线 35d6b88c02cf252bf6a6652abc78731eaf8f18ca。请使用新输出目录，不混用旧 capture。
 
-## 当前代码路径
+## 运行结构
 
-- CLI `map` / `rebuild-map` → MappingRun（统一 Agent 上下文）。
-- `mapping/agent_prompts.py`、`map_agent_models.py`、`map_agent_tools.py`：正式操作 schema、候选 ID 与原有安全执行器。
-- `mapping/manual.py`：仍包含固定任务、局部和全局采集调度；GPT 决策统一通过 MapAgent，不再调用旧 mapping_decision。
-- `semantic/evidence_registry.py`、`camera_region_binding.py`：独立相机 pose、来源、文件校验、camera cell 和稀疏 anchor。
-- `semantic/spatial_understanding.py`：正式联合 Region/Portal 请求与显式修复；Portal 坐标来自测量。
-- `semantic/map_knowledge_state.py`：版本、快照、事件日志、工具来源权限和语义提案。
-- `semantic/map_export.py`：原有地图冻结校验、冻结状态载荷及可重复导出。
+- MappingRun 持有单一 MapAgent 与 MapKnowledgeState；固定任务不换序。程序执行安全导航，事件触发 JointMappingDecision，任务结束直接开始下一任务；全部任务结束仅一次全局覆盖。
+- 联合决策包括导航、场景、实例关联、空间关系、Portal、地图提议、感知/观察请求及任务进度。候选 ID 和真实证据引用需通过验证；GPT 不得写几何或确认实例身份。
+- 在线感知复用现有 SAM 3.1、RGB-D 反投影、World、MaskClustering 与独立标注审核入口。在线实例是候选，不直接等同最终实例。保留最终成熟批量融合与审核作为一致性验证。
+- Region/Portal 在线候选经最终联合空间理解核验，摄像机位置、深度、像素、几何连接和真实运动保持独立证据。观察请求目前仅支持安全 survey/scan，真实结果不自动关闭语义缺口。
+- 最终冻结和评测入口检查新协议及 Schema 7 原安全约束。
 
-## 任务书验收状态
+## 实施与验收状态
 
-| Phase | 实施情况 |
+| 功能 | 状态 |
 | --- | --- |
-| 0 | Git 归档分支；场景及历史性能基线未重跑 |
-| 1 | Camera/Portal 修复及测试代码；Scene 17 未回归 |
-| 2 | 状态事件、权限、快照、重放、冻结载荷；所有工具仅通过 StateStore 更新尚未完成 |
-| 3 | 统一结构化 AgentAction、候选校验及审计；并非全部操作已有可用工具 |
-| 4 | CLI 共享生命周期；采集循环尚未完全拆分成 Agent 调度 |
-| 5 | 正式建图联合空间理解，无隐式旧 Portal fallback |
-| 6 | 保留成熟检测、融合、审核及缓存；仅阶段级工具调度，实时增量调度待实现 |
-| 7 | 缺口诊断和安全候选路径规划；未接通真实复访及增量检测/融合闭环 |
-| 8 | Schema 7 冻结 manifest 和 README；未通过全量测试、真实建图和 Scene 17 验收 |
+| 单 Agent / State / 固定任务 | 已接入 |
+| 删除逐任务局部补图，保留一次全局覆盖 | 已修改控制流；仍使用内部 POST_TASK 标签表示最终全局段 |
+| 联合决策、事件认知、预算 | 已接入；初始阈值尚未实测标定 |
+| SAM、MaskClustering、独立审核任务内调度 | 已接入；未完成真实模型回归 |
+| Region、Portal、关系的任务内认知 | 候选；最终空间验证保留 |
+| 主动知识缺口闭环 | 原地观察请求及结果审计；安全远距复访和自动缺口关闭未完成 |
+| 在线实例身份持久化与最终图一致性 | 未完成完整验证；在线候选与最终重建分开 |
+| 全量 pytest、Habitat、Scene 17 与 SR/SPL 回归 | 未验收 |
+
+默认联合决策上限每任务 12、全局总 120；观察请求每任务 3，SAM 5、独立审核 3。初始触发间隔 2m/30s/45°，需要实测调整，不能解释为性能保证。
 
 ## 测试
 
@@ -32,12 +31,7 @@
 .sim/bin/python -m compileall -q cognitive_vln
 .sim/bin/python -m pytest --collect-only -q
 .sim/bin/python -m pytest -q
-```
+.sim/bin/python -m cognitive_vln.cli map --output artifacts/task-integrated-new
+````
 
-定向测试包含相机证据、Portal、MapKnowledgeState、MapAgent、联合空间理解和缺口诊断。移除了已经废弃的大物体联合审核模块的过时测试依赖，不以删除现行算法测试规避失败。不能将提交测试代码视为已运行通过。
-
-真实回归需使用 scene1-region-audit-17DRP5sb8fy.zip、原始 capture 及历史冻结地图；对照 495 格共同可走区域、302 格旧错分、相机/seed、Portal 验证、实例质量、固定任务及预算、SR/SPL。当前阈值 8 px、0.20m、0.35m 是开发初值，需要真实数据标定。
-
-## 产物
-
-agent/ 下记录知识状态快照、事件 journal、phase transitions、patches、decisions、knowledge gaps。正式 map/ 下记录 map.json 和 freeze_manifest.json。未知及未验证状态不能升级为 confirmed。当前代码为开发中，不是任务书 Definition of Done。
+真实回归须提供原始 capture、Scene 17 审核包和历史冻结地图，并比较任务 SR/SPL、地图区域/入口、核心实例召回与准确率、模型调用数、时延、内存和移动开销。不得将提交测试代码等同通过真实测试。
