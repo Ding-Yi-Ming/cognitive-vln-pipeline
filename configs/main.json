@@ -284,6 +284,14 @@
     "crop_resolution": 512,
     "context_resolution": 320
   },
+  "spatial_understanding": {
+    "portal_pixel_tolerance_px": 8,
+    "portal_depth_tolerance_m": 0.20,
+    "portal_position_tolerance_m": 0.35,
+    "min_distinct_camera_poses": 2,
+    "min_distinct_camera_sides": 2,
+    "calibration_status": "unvalidated_development_values"
+  },
   "portal_review": {"verify_threshold_pixels": false, "position_tolerance_m": 0.35},
   "review": {
     "camera_pose_evidence": false,

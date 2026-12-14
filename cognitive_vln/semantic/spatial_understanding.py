@@ -14,7 +14,7 @@ from .global_regions import run_global_review,PROMPT as REGION_PROMPT
 from .portal_discovery import (fixed_photo_refs,render_global_map,render_numbered_photos,
                               validate_joint_discoveries,PROTOCOL as PORTAL_PROTOCOL)
 from .camera_region_binding import bind_camera_views
-from .portal_consistency import threshold_check
+from .portal_consistency import threshold_check,threshold_settings
 
 PROTOCOL="joint_region_portal_semantics_v1"
 PROMPT=REGION_PROMPT+"""
@@ -151,7 +151,7 @@ def run_spatial_understanding(data,capture,traces,config,output_dir):
         ident="portal_"+sha256(f"scene:{i}".encode()).hexdigest()[:20]
         record=all_records[ident]
         record["portal_consistency"]=threshold_check(record,row.get("threshold_pixels",{}),by_ref,depth_for,
-            config.get("map_agent",{}).get("portal_position_tolerance_m",.35))
+            **threshold_settings(config))
     sem=result["semantic"]
     sem.update(portal_discovery_protocol=PORTAL_PROTOCOL,portal_discoveries=all_records,
                portal_reviews=confirmed,portal_pending_reviews=pending,portal_invalid_rows=[])

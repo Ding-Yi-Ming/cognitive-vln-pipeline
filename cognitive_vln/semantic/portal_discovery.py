@@ -738,7 +738,7 @@ def run_discovery(data,capture,config,dest,*,image_paths=None,max_calls=None):
         else:
             teacher.accept_review(prompt,context,images,response)
         if strict:
-            from .portal_consistency import threshold_check
+            from .portal_consistency import threshold_check,threshold_settings
             from ..mapping.build import load_depth
             def depth_for(ref):
                 fid,view=ref.split(":",1)
@@ -752,7 +752,7 @@ def run_discovery(data,capture,config,dest,*,image_paths=None,max_calls=None):
                 record=confirmed.get(ident) or pending.get(ident)
                 if record is None:continue
                 record["portal_consistency"]=threshold_check(record,row.get("threshold_pixels",{}),
-                    by_ref,depth_for,cfg.get("position_tolerance_m",.35))
+                    by_ref,depth_for,**threshold_settings(config))
             write_json(dest/"portal_consistency_audit.json",
                 {ident:record["portal_consistency"] for ident,record in {**confirmed,**pending}.items()})
     except (TeacherError,OSError,ValueError,TypeError,KeyError,IndexError) as error:
@@ -859,7 +859,8 @@ def bind_discovered(data):
         if consistency is not None:
             tolerance=consistency["tolerance_m"]
             options={eid:where for eid,where in options.items() if dist(point,where)<=tolerance}
-            consistency={**consistency,"cross_region_edge_support":"supported" if options else "absent"}
+            consistency={**consistency,"cross_region_edge_support":"supported" if options else "absent",
+                         "geometric_crossing_support":"supported" if options else "absent"}
             if consistency["binding_status"]!="candidate" or not options:
                 options={}
                 consistency["binding_status"]="needs_review"
