@@ -149,7 +149,7 @@ def entrance_photo_pair(rows,position,evidence=(),*,depth_for=None,approach=Fals
     return [first,min(others,key=second_score)[1]]
 
 
-def discovery_batches(data, capture, image_paths, views_per_batch=32, max_views_per_floor=None):
+def discovery_batches(data, capture, image_paths, views_per_batch=32, max_views_per_floor=None, *, camera_pose_evidence=False):
     """Prepare GPT inputs only, using the fixed mapping photo inventory."""
     floors = {f.id: f for f in map(Floor.load, data["floor_maps"])}
     regions = data["semantic"]["regions"]
@@ -160,6 +160,10 @@ def discovery_batches(data, capture, image_paths, views_per_batch=32, max_views_
     owners = {(r["floor"], tuple(c)): rid for rid, r in regions.items() for c in r.get("cells", [])}
     nodes = data["geometry"]["nodes"]
     frames = data.get("frames", {})
+    camera_rows={}
+    if camera_pose_evidence:
+        from .camera_region_binding import bind_camera_views
+        camera_rows=bind_camera_views(frames,list(floors.values()),regions,nodes)
     selected = fixed_photo_refs(data)
     # Keep the existing measured-camera policy. A native RGB-D reference
     # may resolve to its matched simulator image ONLY if that image was
@@ -189,19 +193,27 @@ def discovery_batches(data, capture, image_paths, views_per_batch=32, max_views_
         pos = camera.get("position")
         if is_original(row) or not isinstance(pos, (list, tuple)) or len(pos)!=3 or not all(isinstance(v,(int,float)) and isfinite(v) for v in pos):
             return None
-        robot = frame.get("pose", {}).get("position", pos)
-        f = (floors[regions[region_hint]["floor"]] if region_hint is not None else
-             min(floors.values(), key=lambda f: abs(f.y-robot[1]), default=None))
-        if f is None:
-            return None
-        cell = f.index(robot)
-        rid = region_hint or owners.get((f.id, cell))
-        if rid is None:
-            nearby = [(dist(robot, n["position"]), n["regions"][0]) for n in nodes.values()
-                      if n["floor"]==f.id and len(n.get("regions",[]))==1]
-            if not nearby:
+        if camera_pose_evidence:
+            binding=camera_rows.get(ref,{})
+            if binding.get("binding_status") not in {"bound","no_safe_anchor"}:
                 return None
-            rid = min(nearby)[1]
+            rid=binding["camera_region"];f=floors[binding["camera_floor_id"]]
+            if region_hint is not None and rid!=region_hint:
+                return None
+        else:
+            robot = frame.get("pose", {}).get("position", pos)
+            f = (floors[regions[region_hint]["floor"]] if region_hint is not None else
+                 min(floors.values(), key=lambda f: abs(f.y-robot[1]), default=None))
+            if f is None:
+                return None
+            cell = f.index(robot)
+            rid = region_hint or owners.get((f.id, cell))
+            if rid is None:
+                nearby = [(dist(robot, n["position"]), n["regions"][0]) for n in nodes.values()
+                          if n["floor"]==f.id and len(n.get("regions",[]))==1]
+                if not nearby:
+                    return None
+                rid = min(nearby)[1]
         path = (image_paths or {}).get(ref)
         if path is None or not Path(path).is_file():
             if not row.get("rgb"):
@@ -642,7 +654,9 @@ def run_discovery(data,capture,config,dest,*,image_paths=None,max_calls=None):
     if maximum is not None and (type(maximum) is not int or maximum<0):
         raise ValueError("max_views_per_floor must be null or a nonnegative integer")
     # Explicit experimental caps are optional, not the normal policy.
-    floors,batches,missing=discovery_batches(data,capture,image_paths,32,maximum)
+    strict=cfg.get("verify_threshold_pixels",False) and maximum!=0
+    floors,batches,missing=(discovery_batches(data,capture,image_paths,32,maximum,camera_pose_evidence=True)
+                            if strict else discovery_batches(data,capture,image_paths,32,maximum))
     picked,by_floor=joint_inventory(batches)
     map_ids=sorted({r["floor"] for r in data["semantic"]["regions"].values()})
     if maximum!=0 and not {p[1] for p in picked}<=fixed_photo_refs(data):
@@ -700,7 +714,13 @@ def run_discovery(data,capture,config,dest,*,image_paths=None,max_calls=None):
                  "coordinate_note":"world XZ=(grid index+origin_xz_cell+0.5)*cell_m; purple outlines show nearby height layers, not new walls"}
         write_json(dest/"request-001.json",context)
         audit.update(requests=1,discovery_requests=1,selected=["scene"])
-        response=teacher.json_request(PROMPT,context,images)
+        prompt= PROMPT
+        if strict:
+            prompt += (" For each portal add threshold_pixels: an object mapping each cited frame:view "
+                       "to [x,y] normalized 0..1 coordinates of the SAME visible floor-level passage center. "
+                       "Do not mark handles or door leaves. Omit a pixel if the floor threshold is not visible. "
+                       "The program checks these pixels against calibrated depth and the map location.")
+        response=teacher.json_request(prompt,context,images)
         write_json(dest/"response-001.json",response)
         row_errors=[]
         try:
@@ -709,9 +729,27 @@ def run_discovery(data,capture,config,dest,*,image_paths=None,max_calls=None):
             write_json(dest/"invalid-portal-rows.json",row_errors)
             audit["invalid_rows"]=row_errors
         if row_errors:
-            teacher.reject_review(PROMPT,context,images)
+            teacher.reject_review(prompt,context,images)
         else:
-            teacher.accept_review(PROMPT,context,images,response)
+            teacher.accept_review(prompt,context,images,response)
+        if strict:
+            from .portal_consistency import threshold_check
+            from ..mapping.build import load_depth
+            def depth_for(ref):
+                fid,view=ref.split(":",1)
+                item=data["frames"][fid]["views"][view]
+                try:
+                    return load_depth(relpath(capture,item["depth"])).squeeze()
+                except (OSError,ValueError,KeyError):
+                    return None
+            for i,row in enumerate(response["portals"]):
+                ident="portal_"+sha256(f"scene:{i}".encode()).hexdigest()[:20]
+                record=confirmed.get(ident) or pending.get(ident)
+                if record is None:continue
+                record["portal_consistency"]=threshold_check(record,row.get("threshold_pixels",{}),
+                    by_ref,depth_for,cfg.get("position_tolerance_m",.35))
+            write_json(dest/"portal_consistency_audit.json",
+                {ident:record["portal_consistency"] for ident,record in {**confirmed,**pending}.items()})
     except (TeacherError,OSError,ValueError,TypeError,KeyError,IndexError) as error:
         audit.update(status="partial",api_attempts=teacher.calls if isinstance(teacher.calls,int) else 0,
                      cache_hits=teacher.cache_hits if isinstance(teacher.cache_hits,int) else 0)
@@ -812,12 +850,24 @@ def bind_discovered(data):
                         if reverse in edges:options[reverse]=where[2]
         if not options and data.get("source", {}).get("navigation_partition") == "measured_portal_partition_v1":
             options = elevation_threshold(record, geometry)
+        consistency=record.get("portal_consistency")
+        if consistency is not None:
+            tolerance=consistency["tolerance_m"]
+            options={eid:where for eid,where in options.items() if dist(point,where)<=tolerance}
+            consistency={**consistency,"cross_region_edge_support":"supported" if options else "absent"}
+            if consistency["binding_status"]!="candidate" or not options:
+                options={}
+                consistency["binding_status"]="needs_review"
+            portal["portal_consistency"]=consistency
         if options:
             selected=record.get("edge") if record.get("edge") in options else min(options,key=lambda e:(dist(point,options[e]),e))
             threshold=options[selected]
             bound=_binding(threshold,selected,options,geometry)
             if bound:
                 portal.update(bound,threshold_position=threshold,binding_status="verified_crossing")
+                if consistency is not None:
+                    portal["portal_consistency"]={**consistency,"binding_status":"verified_geometry",
+                                                  "motion_verification":"unknown"}
                 anchors.update(bound["anchors"])
         # Always retain the GPT grid coordinate and record the closest safe
         # existing station on each named side, with its actual separation.
@@ -836,6 +886,8 @@ def bind_discovered(data):
         portal["nearest_nodes"]=nearest
         if portal["binding_status"]=="semantic_only":
             portal["anchors"]=sorted(set(portal["anchors"]))
+            if consistency is not None:
+                portal["portal_consistency"]["binding_status"]="needs_review"
             unbound[ident]={**portal,"reason":"no_verified_crossing"}
         portals[ident]=portal
         for rid in connections:
