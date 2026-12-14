@@ -980,6 +980,10 @@ def main(argv=None):
         enrich(result, read_json(hints) if hints.exists() else {})
         write_json(dest / "directional-bindings.json", result["semantic_observation_audit"]["directional_bindings"])
     if agent is not None:
+        from .instance_lineage import instance_lineage
+        lineage=instance_lineage(agent.store.state["online_instance_history"],agent.store.state["online_instances"],result["semantic"]["entities"])
+        write_json(dest/"instance_lineage.json",lineage)
+        result["source"]["instance_lineage_summary"]={"versions":len(lineage),"exact":sum(v["canonical_id"] is not None for v in lineage.values())}
         agent.sync_map(result,MapAgentPhase.FREEZE)
         result["source"]["map_agent_protocol"]=AGENT_PROTOCOL
     from .map_export import freeze_and_export

@@ -344,6 +344,9 @@ class MappingTeacher(Teacher):
             sleep(min(.25,deadline-now))
 
     def request_hash(self, system, context, images):
+        from .token_ledger import deduplicate_images
+        images,aliases=deduplicate_images(images)
+        if aliases:context={**context,"duplicate_image_aliases":aliases}
         # Keep unchanged API settings compatible with existing cache entries.
         # Codex answers and supplemental requests include their effective model and effort.
         return digest({"protocol":"mapping_teacher_v2","system":system,"context":context,
@@ -388,10 +391,10 @@ class MappingTeacher(Teacher):
     def json_request(self, system, context, images):
         from .map_agent import active_agent
         agent=active_agent()
+        from .token_ledger import deduplicate_images
+        images,aliases=deduplicate_images(images)
+        if aliases:context={**context,"duplicate_image_aliases":aliases}
         if agent is not None:
-            from .token_ledger import deduplicate_images
-            images,aliases=deduplicate_images(images)
-            if aliases:context={**context,"duplicate_image_aliases":aliases}
             return agent.audit_request(self,system,context,images,
                                        lambda:self._json_request(system,context,images),aliases=aliases)
         return self._json_request(system,context,images)

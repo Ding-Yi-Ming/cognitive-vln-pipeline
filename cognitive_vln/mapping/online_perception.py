@@ -106,11 +106,13 @@ class OnlinePerception:
         rows={}
         for eid,row in self.fused.items():
             lineage=sorted(row.get("merged_entity_ids",[eid]));refs=sorted(set(row["evidence_refs"]))
-            signature=digest({"lineage":lineage,"evidence":refs})
+            from ..semantic.instance_lineage import observation_keys
+            mask_keys=observation_keys(row)
+            signature=digest({"lineage":lineage,"evidence":refs,"mask_observation_keys":mask_keys})
             key="online:"+eid
             prior=self.store.state["online_instances"].get(key,{})
             current={"status":"candidate","source":"sam31_maskclustering_online","category":row["category"],
-                "position":row["position"],"evidence_refs":refs,"raw_entity_ids":lineage,"signature":signature,
+                "position":row["position"],"evidence_refs":refs,"raw_entity_ids":lineage,"signature":signature,"mask_observation_keys":mask_keys,
                 "requires_independent_review":True,"association_status":"ambiguous" if row.get("fusion_geometry_review_required") else "provisional"}
             if prior.get("signature")==signature and prior.get("review_status")=="confirmed_by_review":
                 current.update(category=prior["category"],review_status=prior["review_status"],requires_independent_review=False)
@@ -169,6 +171,7 @@ class OnlinePerception:
                       seconds=round(perf_counter()-started,3),
                       cache_counts={k:v-before.get(k,0) for k,v in self.stats.items()})
         if self.world is None:return result,None
+        if not any(v["status"]=="admitted" for v in result["views"]):return result,None
         # Existing MaskClustering/point fusion on a copy. Raw inputs remain
         # stable for later viewpoints and exact replay. Global geometry binding
         # and independent category review are deliberately not claimed here.

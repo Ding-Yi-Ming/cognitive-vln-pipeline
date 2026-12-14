@@ -96,8 +96,13 @@ class MapAgent:
             decisions=deepcopy(state["joint_decisions"])
             decisions[key]["observation_status"]="new_evidence_unverified" if new_visual and not result.get("failure") else "unresolved"
             decisions[key]["observation_result_refs"]=new_visual
+            gaps=deepcopy(state["knowledge_gaps"])
+            target=decisions[key]["navigation"].get("target_knowledge_gap")
+            if target in gaps:
+                gaps[target]["last_observation_status"]=decisions[key]["observation_status"]
+                if new_visual:gaps[target]["observation_evidence_refs"]=sorted(set(gaps[target].get("observation_evidence_refs",[]))|set(new_visual))
             self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],source="perception_executor",
-                operation="observation_result",evidence_refs=sorted(refs),reason="guarded observation executed; semantic verification remains separate",updates={"joint_decisions":decisions})
+                operation="observation_result",evidence_refs=sorted(refs),reason="guarded observation executed; semantic verification remains separate",updates={"joint_decisions":decisions,"knowledge_gaps":gaps})
 
     def run_tool(self,operation,call):
         ident=uuid4().hex
@@ -265,7 +270,11 @@ class MapAgent:
         previous=[v for k,v in state["joint_decisions"].items() if k!=key and v["task"]==request["task"]]
         current=joint.scene_understanding
         earlier=next((v.get("scene_understanding") for v in reversed(previous) if v.get("scene_understanding")),None)
-        if service.cfg.get("perception",{}).get("sam_core_on_new_region",True) and current and current.region_category and (not earlier or earlier.get("region_category")!=current.region_category) and not any(x["tool"]=="sam" for x in requests):
+        new_inside=bool(current and current.perspective=="camera_inside_candidate" and current.region_category and (
+            current.region_action=="create_candidate" or (current.region_id is not None and not any(
+                v.get("scene_understanding",{}).get("region_id")==current.region_id and v.get("scene_understanding",{}).get("perspective")=="camera_inside_candidate"
+                for v in previous if v.get("scene_understanding")))))
+        if not service.disabled and service.cfg.get("perception",{}).get("sam_core_on_new_region",True) and new_inside and not any(x["tool"]=="sam" for x in requests):
             requests.insert(0,{"tool":"sam","frame_refs":current.evidence_refs[:2],"vocabulary_tier":"core",
                          "requested_categories":[],"target_entity_ids":[],"reason":"new region semantic candidate"})
         results=[]
@@ -285,7 +294,11 @@ class MapAgent:
                     rows=None
             state=self.store.state
             updates={"perception_results":state["perception_results"]+[result]}
-            if rows is not None:updates["online_instances"]=rows
+            if rows is not None:
+                updates["online_instances"]=rows
+                history=dict(state["online_instance_history"])
+                for pid,row in rows.items():history[pid+":"+row["signature"]]=dict(row,provisional_id=pid)
+                updates["online_instance_history"]=history
             self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],source="perception_executor",
                 operation="task_time_perception",evidence_refs=req["frame_refs"],reason="actual tool result; provisional identity only",updates=updates)
             results.append(result["status"])

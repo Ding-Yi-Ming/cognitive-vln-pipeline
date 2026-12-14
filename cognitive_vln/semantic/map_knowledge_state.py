@@ -17,7 +17,7 @@ PHASES={"explore_task","global_coverage","spatial_understanding",
         "entity_review","approach_generation","knowledge_audit","targeted_observation","freeze","done","blocked"}
 SECTIONS={"phase","coverage","regions","entities","portals","approaches",
           "knowledge_gaps","pending_reviews","evidence_index","budgets","last_update",
-          "geometry","tasks","tool_history","observation_history","frozen_map","joint_candidates","joint_decisions","online_instances","perception_results","working_regions","working_portals","working_relations","working_entity_assessments"}
+          "geometry","tasks","tool_history","observation_history","frozen_map","joint_candidates","joint_decisions","online_instances","perception_results","working_regions","working_portals","working_relations","working_entity_assessments","online_instance_history"}
 OPERATIONS={
     "update_entity_review":("entities",{"status","reason"}),
     "add_region_semantics":("regions",{"category","features","status"}),
@@ -61,7 +61,7 @@ class MapKnowledgeState:
         self.events=self.root/"knowledge_state_events.jsonl"
         self.lock=self.root/"knowledge_state.lock"
         self.identity={"scene_id":scene_id,"config_sha256":digest(config),
-                       "sensor_protocol":sensor_protocol,"state_schema_version":5,
+                       "sensor_protocol":sensor_protocol,state_schema_version":6,
                        "map_schema_version":7}
         with self.lock.open("a") as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
@@ -72,7 +72,7 @@ class MapKnowledgeState:
                          "portals":{},"approaches":{},"knowledge_gaps":{},"pending_reviews":[],
                          "evidence_index":{},"budgets":{},"last_update":{},
                          "geometry":{},"tasks":{},"tool_history":[],"observation_history":[],
-                         "frozen_map":None,"joint_candidates":{},"joint_decisions":{},"online_instances":{},"perception_results":[],"working_regions":{},"working_portals":{},"working_relations":{},"working_entity_assessments":{}}
+                         "frozen_map":None,"joint_candidates":{},"joint_decisions":{},"online_instances":{},"perception_results":[],"working_regions":{},"working_portals":{},"working_relations":{},"working_entity_assessments":{},"online_instance_history":{}}
                 append_event(self.events,{"kind":"genesis","state":initial})
             self.state,self.ids=self._replay()
             atomic_json(self.path,self.state)
@@ -151,7 +151,7 @@ class MapKnowledgeState:
             "semantic_validator":{"regions","entities","portals","approaches","geometry","knowledge_gaps","pending_reviews","evidence_index","phase"},
             "mapping_controller":{"tool_history","budgets","phase"},
             "joint_validator":{"joint_candidates","joint_decisions","working_regions","working_portals","working_relations","working_entity_assessments","knowledge_gaps"},
-            "perception_executor":{"online_instances","perception_results","joint_decisions"},
+            "perception_executor":{"online_instances","perception_results","joint_decisions","online_instance_history","knowledge_gaps"},
             "freeze_validator":{"frozen_map","phase"},
         }
         envelope={"event_id":event_id,"base_revision":base_revision,"source":source,
