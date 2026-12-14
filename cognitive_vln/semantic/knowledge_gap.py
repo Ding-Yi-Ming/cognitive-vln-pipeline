@@ -12,13 +12,14 @@ def detect_knowledge_gaps(data,evidence):
     sem=data["semantic"];regions=sem.get("regions",{})
     nodes=data.get("geometry",{}).get("nodes",{})
     edges=data.get("geometry",{}).get("edges",{})
+    incident={n for e in edges.values() for n in (e.get("from"),e.get("to"))}
     gaps={}
     def eligible(n):
         row=nodes.get(n)
-        if not row:return False
+        if row is None:return False
         attrs=row.get("navigation_attributes",{})
         if not attrs.get("can_stop",True) or not attrs.get("can_traverse",True):return False
-        return any(e.get("from")==n or e.get("to")==n for e in edges.values())
+        return n in incident
     def refs(row):
         return sorted({r for key in ("evidence_refs","label_evidence") for r in (row.get(key) or [])
                        if isinstance(r,str) and r in evidence})
