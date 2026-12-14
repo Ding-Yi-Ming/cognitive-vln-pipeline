@@ -1,8 +1,4 @@
-"""Single compatibility orchestrator around the original safe mapping tools.
-
-No extra model calls, actions, target IDs, or budgets are introduced here.
-New planning and active observation are intentionally not enabled yet.
-"""
+"""Mapping control plane using formal AgentAction operations and guarded tools."""
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -12,51 +8,30 @@ from pathlib import Path
 from uuid import uuid4
 import fcntl
 
-from .map_agent_models import MapAgentPhase,legacy_phase
-from .map_agent_tools import legacy_action_adapter
+from .map_agent_models import MapAgentPhase,AgentAction
+from .map_agent_tools import operation_catalog,public_catalog,execution_choice
+from .agent_prompts import ACTION_PROMPT
 from ..semantic.map_knowledge_state import MapKnowledgeState,append_event,atomic_json,utc
 from ..semantic.evidence_registry import evidence_registry
 
 _ACTIVE=ContextVar("mapping_agent",default=None)
-PROTOCOL="unified_map_agent_compatibility_v1"
-DEFAULTS={"enabled":False,"mode":"compatibility","state_version":1,"shared_state":True,
-          "unified_region_portal":False,"knowledge_acquisition":False,
-          "max_agent_decisions":120,"max_additional_observations":40,"max_review_calls":12,
-          "max_local_inspections_per_task":4,"require_camera_pose_for_region_evidence":True,
-          "require_multi_pose_portal_evidence":True,"portal_position_tolerance_m":.35,
-          "allow_gpt_geometry_edits":False,"allow_gpt_topology_edits":False}
+PROTOCOL="unified_map_agent_operations_v2"
+DEFAULTS={"max_total_decisions":550,"max_additional_observations":40,"max_review_calls":12,
+          "max_local_inspections_per_task":4,"max_global_observations":40,"max_retries_per_decision":1}
 
 def settings(config):
-    result={**DEFAULTS,**config.get("map_agent",{})}
-    if set(result)!=set(DEFAULTS):raise ValueError("unknown map_agent option")
-    for key,default in DEFAULTS.items():
-        if type(default) is bool and type(result[key]) is not bool:raise ValueError("invalid boolean "+key)
-        if key.startswith("max_") and (type(result[key]) is not int or result[key]<0):
-            raise ValueError("invalid budget "+key)
-    t=result["portal_position_tolerance_m"]
-    if type(t) not in (int,float) or not isfinite(t) or t<=0:raise ValueError("invalid portal tolerance")
-    if result["allow_gpt_geometry_edits"] or result["allow_gpt_topology_edits"]:
-        raise ValueError("GPT geometry/topology edits are forbidden")
-    if result["mode"]!="compatibility" or result["state_version"]!=1:
-        raise ValueError("unsupported map_agent mode/state version")
-    if result["enabled"] and not result["shared_state"]:raise ValueError("agent requires shared state")
-    if result["knowledge_acquisition"]:
-        raise ValueError("active acquisition backend not yet validated")
-    if result["unified_region_portal"] and (not result["enabled"] or
-            not result["require_camera_pose_for_region_evidence"] or
-            not result["require_multi_pose_portal_evidence"]):
-        raise ValueError("joint spatial mode requires enabled agent and strict camera/portal evidence")
+    result={**DEFAULTS,**config.get("mapping_agent",{})}
+    if set(result)!=set(DEFAULTS):raise ValueError("unknown mapping_agent option")
+    if any(type(v) is not int or v<0 for v in result.values()):
+        raise ValueError("mapping agent budgets must be nonnegative integers")
     return result
 
-def compatible_config(config):
-    """An absent disabled feature equals its explicit default in legacy captures."""
+def capture_config_identity(config):
+    """Only explicitly allowed continuation budgets may vary on a resumed run."""
     result=deepcopy(config)
-    if result.get("map_agent")==DEFAULTS:result.pop("map_agent")
-    review=result.get("review",{})
-    if review.get("camera_pose_evidence") is False:review.pop("camera_pose_evidence")
-    portal=result.get("portal_review")
-    if portal=={"verify_threshold_pixels":False,"position_tolerance_m":.35}:
-        result.pop("portal_review")
+    mapping=result.get("mapping",{})
+    mapping.get("post_task_exploration",{}).pop("final_global_max_actions",None)
+    mapping.pop("gpt_exploration",None)
     return result
 
 def agent_dir(stage_root):
@@ -82,8 +57,7 @@ class MapAgent:
     @classmethod
     def open(cls,stage_root,config,sensor_protocol,scene_id=None):
         opts=settings(config)
-        if not opts["enabled"]:return None
-        store=MapKnowledgeState(agent_dir(stage_root),scene_id or config["scene"],config,sensor_protocol)
+        store=MapKnowledgeState(agent_dir(stage_root),scene_id or config["scene"],capture_config_identity(config),sensor_protocol)
         return cls(store,opts)
 
     @property
@@ -106,7 +80,7 @@ class MapAgent:
         refs=evidence_registry({f["id"]:f for f in frames})
         self.store.program_update(evidence_index=refs,
             coverage=_selected(coverage,("ready","coverage_status","actionable_frontier_groups","new_observed_cells")),
-            budgets={"fixed_task_ids":list(task_ids),"policy":"legacy_budget_authority"})
+            budgets={**self.store.state["budgets"],"fixed_task_ids":list(task_ids),"policy":"guarded_executor"})
 
     def sync_map(self,data,phase=None):
         semantic=data["semantic"]
@@ -131,12 +105,49 @@ class MapAgent:
         if phase in {MapAgentPhase.KNOWLEDGE_AUDIT,MapAgentPhase.FREEZE}:
             atomic_json(self.store.root/"knowledge_gaps.json",gap_report(gaps))
 
+    def decide_next_operation(self,teacher,request,images,*,supplement_enabled):
+        from .teacher_mapping import is_mapping_supplement
+        from ..pipeline.teacher import TeacherError
+        from pydantic import ValidationError
+        catalog=operation_catalog(request,self.phase)
+        state=self.store.state
+        gaps={k:v for k,v in state["knowledge_gaps"].items() if v.get("status") not in {"resolved","rejected"}}
+        context={**request,"agent_phase":self.phase.value,"state_revision":state["revision"],
+                 "knowledge_summary":self.summarize(),"open_knowledge_gaps":dict(list(gaps.items())[:12]),
+                 "operation_catalog":public_catalog(catalog),"action_schema":AgentAction.model_json_schema()}
+        def ask(context):
+            budgets=dict(self.store.state["budgets"])
+            used=budgets.get("agent_decisions",0)
+            if used>=self.config["max_total_decisions"]:
+                self.audit({"event":"agent_budget_exhausted","decisions":used})
+                raise TeacherError("mapping Agent decision budget exhausted")
+            budgets["agent_decisions"]=used+1
+            self.store.program_update(budgets=budgets)
+            with agent_context(self):
+                raw=teacher.json_request(ACTION_PROMPT,context,images)
+            try:
+                action=AgentAction.model_validate(raw)
+                execution_choice(action,request,self.phase,known_gaps=gaps)
+            except (ValidationError,ValueError,TypeError,KeyError) as error:
+                self.audit({"event":"agent_action_rejected","response":raw,"reason":str(error)})
+                return None,{"_invalid_agent_action":raw,"_validation_error":str(error)[:1000]}
+            self.audit({"event":"agent_action_accepted","action":action.model_dump(mode="json")})
+            return action,None
+        action,error=ask(context)
+        if error:return None,error
+        if (supplement_enabled and self.phase==MapAgentPhase.EXPLORE_TASK and
+                not is_mapping_supplement(request) and action.operation=="REQUEST_SURVEY"):
+            action,error=ask({**context,"mapping_supplement":True,
+                "previous_operation":action.model_dump(mode="json"),
+                "supplement_instruction":"Review the need for this observation using the same allowed operations."})
+            if error:return None,error
+        return action,None
+
     def decide(self,teacher,request,images,*,supplement_enabled):
-        from .teacher_mapping import mapping_decision
-        self.transition(legacy_phase(request))
-        with agent_context(self):
-            raw=mapping_decision(teacher,request,images,supplement_enabled=supplement_enabled)
-        return legacy_action_adapter(raw,request)
+        """Dispatch only schema-validated actions to the existing guarded executor."""
+        action,error=self.decide_next_operation(teacher,request,images,supplement_enabled=supplement_enabled)
+        if error:return error
+        return execution_choice(action,request,self.phase,known_gaps=self.store.state["knowledge_gaps"])
 
     def run_spatial(self,data,capture,traces,config,dest):
         from ..semantic.spatial_understanding import run_spatial_understanding,SpatialRepairRequired
@@ -159,7 +170,7 @@ class MapAgent:
                 "phase":self.phase.value,"state_revision":self.store.state["revision"],**row})
 
     def record_validated(self,request,choice,source):
-        self.audit({"event":"validated_legacy_action","seq":request.get("seq"),"task":request.get("task"),
+        self.audit({"event":"validated_tool_action","seq":request.get("seq"),"task":request.get("task"),
                     "robot_pose_ref":request.get("frame"),"decision_source":source,"choice":choice})
 
     def audit_request(self,teacher,system,context,images,call):
@@ -182,7 +193,7 @@ class MapAgent:
              "request_hash":teacher.request_hash(system,context,images),
              "prompt_hash":sha256(system.encode()).hexdigest(),
              "model":teacher.request_settings(context)["model"],
-             "input_evidence_refs":sorted(refs),"legacy_phase":context.get("phase"),
+             "input_evidence_refs":sorted(refs),"capture_phase":context.get("phase"),
              "image_manifest":[{"path":str(p),"sha256":file_digest(p)} for p in images],
              "allowed_actions":{k:context[k] for k in ("navigation_targets","frontier_catalog","scan_yaws",
                                  "max_forward_steps_by_yaw") if k in context}}

@@ -71,7 +71,8 @@ class SpatialRepairRequired(ValueError):
 
 def portal_inventory(scoped,capture,region_refs,config):
     rows=scoped["_camera_evidence"];frames=scoped["frames"]
-    selected=fixed_photo_refs(scoped)
+    selected=(set(r for r,v in rows.items() if v["binding_status"] in {"bound","no_safe_anchor"})
+              if scoped["source"].get("object_detector") is None else fixed_photo_refs(scoped))
     refs=set()
     for ref in selected:
         fid,_,view=ref.partition(":")

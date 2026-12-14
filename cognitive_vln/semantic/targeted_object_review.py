@@ -701,7 +701,7 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
     agent=active_agent()
     if agent is not None:agent.sync_map(data,MapAgentPhase.SPATIAL_UNDERSTANDING)
     joint=data["source"].get("joint_spatial_portal_audit",{})
-    if agent is not None and agent.config["unified_region_portal"]:
+    if agent is not None:
         if not joint.get("status","").startswith("completed"):
             raise ValueError("joint spatial understanding must validate before object review")
         structural=joint

@@ -43,12 +43,12 @@ def map_scene(argv):
         raise FileExistsError("final map already exists; choose a new output directory")
     if not args.resume and (capture/"capture.json").exists():
         raise FileExistsError("capture exists; use --resume or a new output directory")
-    with run_metrics(root, "map"):
-        cfg = read_json(args.config)
+    cfg = read_json(args.config)
+    from .mapping.run import MappingRun
+    with run_metrics(root, "map"), MappingRun(root,cfg,EVIDENCE_PROTOCOL):
         if args.resume and (capture/"capture.json").exists():
             capture_meta=read_json(capture/"capture.json")
-            from .mapping.map_agent import compatible_config
-            if not args.continue_global and compatible_config(read_json(capture/"config.json"))!=compatible_config(cfg):
+            if not args.continue_global and read_json(capture/"config.json")!=cfg:
                 raise ValueError("resume requires identical mapping settings")
             collect_more=capture_meta["tasks"]<cfg["mapping_tasks"]
             if not (args.continue_global or collect_more):
@@ -163,7 +163,8 @@ def rebuild_map(argv):
         cfg["targeted_object_review"]=current_cfg.get("targeted_object_review",{})
         cfg["review"]=current_cfg.get("review",cfg.get("review",{}))
         cfg["instance_labeling"]=current_cfg.get("instance_labeling",{})
-        for key in ("map_agent","portal_review"):
+        cfg.pop("map_agent",None)
+        for key in ("mapping_agent","portal_review","spatial_understanding"):
             if key in current_cfg:cfg[key]=current_cfg[key]
         if args.label_model:
             instance_labeler.use_qwen_label_model(cfg, args.label_model)
@@ -186,12 +187,14 @@ def rebuild_map(argv):
         root.mkdir(parents=True,exist_ok=True)
         effective=root/"rebuild_config.json"
         write_json(effective,cfg)
-        build.main(["--config",str(effective),"--capture",str(capture),"--output",str(root/"geometry")]+
-                   (["--sam31-cache-dir",args.sam31_cache_dir] if args.sam31_cache_dir else [])+
-                   (["--no-detector"] if args.no_detector else [])+
-                   (["--sam31-all-views"] if args.sam31_all_views else []))
-        review.main(["--config",str(effective),"--map",str(root/"geometry"/"map.json"),"--output",str(root/"map")]+
-                    (["--skip-region-refinement"] if args.skip_region_refinement else []))
+        from .mapping.run import MappingRun
+        with MappingRun(root,cfg,EVIDENCE_PROTOCOL):
+            build.main(["--config",str(effective),"--capture",str(capture),"--output",str(root/"geometry")]+
+                       (["--sam31-cache-dir",args.sam31_cache_dir] if args.sam31_cache_dir else [])+
+                       (["--no-detector"] if args.no_detector else [])+
+                       (["--sam31-all-views"] if args.sam31_all_views else []))
+            review.main(["--config",str(effective),"--map",str(root/"geometry"/"map.json"),"--output",str(root/"map")]+
+                        (["--skip-region-refinement"] if args.skip_region_refinement else []))
 
 
 def main(argv=None):

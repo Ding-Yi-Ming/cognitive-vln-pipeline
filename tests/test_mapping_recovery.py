@@ -15,7 +15,7 @@ from cognitive_vln.pipeline.teacher import TeacherError
 from cognitive_vln.mapping import manual
 from cognitive_vln.mapping.build import replay_completion
 from cognitive_vln.mapping.fusion_checkpoint import VERSION as FUSION_VERSION
-from cognitive_vln.mapping.teacher_mapping import MappingTeacher, mapping_decision
+from cognitive_vln.mapping.teacher_mapping import MappingTeacher, is_mapping_supplement
 from cognitive_vln.worker import ModelWorker
 from test_waypoint_navigation import Sim, points
 
@@ -90,6 +90,7 @@ def test_mapping_supplement_uses_sol_for_local_global_and_in_task_support(tmp_pa
     contexts = [
         {"phase": "TASK", "seq": 1, "survey_available": True},
         {"phase": "TASK", "seq": 2, "survey_available": True},
+        {"phase": "TASK", "seq": 2, "mapping_supplement": True},
         {"phase": "TASK", "seq": 3, "route_survey": {"frames": {"left": "f00001"}}},
         {"phase": "TASK", "seq": 4, "mapping_loop_recovery": {"recovery_active": True}},
         {"phase": "POST_TASK", "exploration_scope": "local_region"},
@@ -97,7 +98,7 @@ def test_mapping_supplement_uses_sol_for_local_global_and_in_task_support(tmp_pa
     ]
     with patch("cognitive_vln.mapping.teacher_mapping.urllib.request.urlopen", side_effect=respond):
         for context in contexts:
-            assert mapping_decision(teacher, context, [], supplement_enabled=True) == {"end": True}
+            teacher.json_request("formal operation request", context, [])
         assert teacher.json_request("map review", {"phase": "review"}, []) == {"end": True}
     assert [(body["model"], body.get("reasoning_effort")) for body in bodies] == (
         [("gpt-6.1-terra", None)] * 2 + [("gpt-6.2-sol", "medium")] * 5 + [("gpt-6.1-terra", None)]

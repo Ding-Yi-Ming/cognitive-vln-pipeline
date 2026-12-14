@@ -176,22 +176,13 @@
     "scan_deg": 60,
     "max_scans_without_motion": 5
   },
-  "map_agent": {
-    "enabled": false,
-    "mode": "compatibility",
-    "state_version": 1,
-    "shared_state": true,
-    "unified_region_portal": false,
-    "knowledge_acquisition": false,
-    "max_agent_decisions": 120,
+  "mapping_agent": {
+    "max_total_decisions": 550,
     "max_additional_observations": 40,
     "max_review_calls": 12,
     "max_local_inspections_per_task": 4,
-    "require_camera_pose_for_region_evidence": true,
-    "require_multi_pose_portal_evidence": true,
-    "portal_position_tolerance_m": 0.35,
-    "allow_gpt_geometry_edits": false,
-    "allow_gpt_topology_edits": false
+    "max_global_observations": 40,
+    "max_retries_per_decision": 1
   },
   "teacher": {
     "model": null,
@@ -294,7 +285,6 @@
   },
   "portal_review": {"verify_threshold_pixels": false, "position_tolerance_m": 0.35},
   "review": {
-    "camera_pose_evidence": false,
     "landmark_workers": 4,
     "region_model": "gpt-6.2-sol",
     "region_reasoning_effort": "medium",

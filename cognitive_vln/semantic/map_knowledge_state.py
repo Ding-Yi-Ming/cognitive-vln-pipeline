@@ -14,7 +14,7 @@ from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
 PHASES={"explore_task","local_inspect","global_coverage","spatial_understanding",
-        "entity_review","knowledge_audit","freeze","done","blocked"}
+        "entity_review","approach_generation","knowledge_audit","targeted_observation","freeze","done","blocked"}
 SECTIONS={"phase","coverage","regions","entities","portals","approaches",
           "knowledge_gaps","pending_reviews","evidence_index","budgets","last_update"}
 OPERATIONS={

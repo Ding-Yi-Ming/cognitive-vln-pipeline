@@ -926,22 +926,15 @@ def main(argv=None):
     auto=build_automatic_evidence(old,capture,traces,
                                 region_mode="watershed" if args.skip_region_refinement else "physical")
     cfg=read_json(args.config)
-    from ..mapping.map_agent import MapAgent,agent_context,PROTOCOL as AGENT_PROTOCOL
+    from ..mapping.map_agent import MapAgent,active_agent,agent_context,PROTOCOL as AGENT_PROTOCOL
     from ..mapping.map_agent_models import MapAgentPhase
-    agent=MapAgent.open(dest,cfg,old["source"].get("mapping_evidence_protocol"),old["source"]["scene"])
+    agent=active_agent() or MapAgent.open(dest,cfg,old["source"].get("mapping_evidence_protocol"),old["source"]["scene"])
     if agent is not None:
         agent.sync_map(auto,MapAgentPhase.SPATIAL_UNDERSTANDING)
-    if not args.skip_region_refinement:
-        from .global_regions import run_global_review
-        with agent_context(agent):
-            if agent is not None and agent.config["unified_region_portal"]:
-                if old["source"].get("object_label_source")!="sam31_fixed" or cfg.get("targeted_object_review",{}).get("portal_calls",1)<=0:
-                    raise ValueError("joint spatial mode requires fixed SAM inventory and enabled portal review")
-                auto,_=agent.run_spatial(auto,capture,traces,cfg,dest/"spatial_understanding")
-            else:
-                auto=run_global_review(auto,capture,traces,dest/"gpt_region_review",cfg["review"])
-    else:
-        auto["source"]["region_partition_protocol"]="clearance_watershed_ablation"
+    if args.skip_region_refinement:
+        raise ValueError("formal mapping requires joint spatial understanding")
+    with agent_context(agent):
+        auto,_=agent.run_spatial(auto,capture,traces,cfg,dest/"spatial_understanding")
     # Prefer the native same-pose RGB used by SAM, not 224px archive images.
     detector_root = Path(args.map).resolve().parent
     image_paths = {ref: detector_root/"detector_rgb"/(ref.split(":")[0])/(ref.split(":")[1]+".jpg")

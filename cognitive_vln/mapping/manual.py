@@ -17,7 +17,8 @@ from .hazards import apply_marks, replay_detector_marks
 from .black_void import footprint as black_void_footprint, replay_black_void
 from . import geometry_repair
 from .capture_profile import capture_sensors, image_tile
-from .teacher_mapping import MAPPING_PROMPT, MappingTeacher, mapping_decision, validate_action
+from .teacher_mapping import MappingTeacher, validate_action
+from .agent_prompts import ACTION_PROMPT
 from ..pipeline.teacher import TeacherError
 from .coverage import TaskMapMonitor, validate_task_traces, assess, pose_floor, geometry_completion_reasons, candidate_floor
 from .task_selection import next_random_task
@@ -1112,8 +1113,7 @@ def collect(args, cfg):
                 if "gpt_exploration" in cfg["mapping"]:
                     previous_mapping["gpt_exploration"]=cfg["mapping"]["gpt_exploration"]
                 previous_mapping["post_task_exploration"]["final_global_max_actions"]=mapping["post_task_exploration"]["final_global_max_actions"]
-            from .map_agent import compatible_config
-            if compatible_config(previous_cfg)!=compatible_config(cfg):
+            if previous_cfg!=cfg:
                 raise ValueError("resume requires an existing capture and identical active mapping config")
             if (read_json(root/"capture.json").get("task_mapping_protocol")!="random_task_semantic_local_then_global"
                     or read_json(root/"capture.json").get("mapping_evidence_protocol")!=EVIDENCE_PROTOCOL):
@@ -1141,10 +1141,10 @@ def collect(args, cfg):
                 raise ValueError("teacher budget must be positive")
             teacher_cfg["max_calls_total"]=args.teacher_max_calls
         teacher=MappingTeacher("gpt",teacher_cfg,root)
-        from .map_agent import MapAgent
-        from .map_agent_models import MapAgentPhase,legacy_phase
-        agent=MapAgent.open(root,cfg,EVIDENCE_PROTOCOL)
-        write_json(root/"mapping_prompt.json",{"system":MAPPING_PROMPT,"capture_sensors":sensors,
+        from .map_agent import MapAgent,active_agent
+        from .map_agent_models import MapAgentPhase
+        agent=active_agent() or MapAgent.open(root,cfg,EVIDENCE_PROTOCOL)
+        write_json(root/"mapping_prompt.json",{"system":ACTION_PROMPT,"capture_sensors":sensors,
                    "geometry_validation":"RGB-D, measured range packets and executed motions only; true coverage unknown"})
         assets=scene(cfg); asset_identity=assets.identity()
         if args.resume and read_json(root/"capture.json")["scene_identity"]!=asset_identity:
@@ -1311,6 +1311,8 @@ def collect(args, cfg):
                     rec.integrate(obs)
                 for phase in (("POST_TASK",) if previous and interrupted!="TASK" else ("TASK","POST_TASK")):
                     if phase=="POST_TASK" and not post_requested: break
+                    agent.transition(MapAgentPhase.EXPLORE_TASK if phase=="TASK" else
+                        (MapAgentPhase.GLOBAL_COVERAGE if final_task else MapAgentPhase.LOCAL_INSPECT))
                     rec.phase=phase
                     phase_budget=task_budget if phase=="TASK" else (
                         mapping["post_task_exploration"]["final_global_max_actions"]+1 if final_task else cfg["execution"]["max_actions"])
@@ -1496,7 +1498,7 @@ def collect(args, cfg):
                             deferred_images=rec.deferred_images(deferred+task_deferred,serial)
                             images.extend(deferred_images)
                             request["deferred_evidence_images"]=[p.name for p in deferred_images]
-                        write_json(root/"request.json",{**request,"teacher_system":MAPPING_PROMPT})
+                        write_json(root/"request.json",{**request,"teacher_system":ACTION_PROMPT})
                         print(f"Decision {serial} {phase} {ident}: {options}",flush=True)
                         command=root/f"action-{serial:03}.json"
                         try:
@@ -1537,11 +1539,8 @@ def collect(args, cfg):
                                 loop_review_called=review
                                 try:
                                     with rec.timed("gpt"):
-                                        if agent is not None:
-                                            agent.observe(indexed_frames[frame])
-                                            raw=agent.decide(teacher,request,images,supplement_enabled=supplement_enabled)
-                                        else:
-                                            raw=mapping_decision(teacher,request,images,supplement_enabled=supplement_enabled)
+                                        agent.observe(indexed_frames[frame])
+                                        raw=agent.decide(teacher,request,images,supplement_enabled=supplement_enabled)
                                 except TeacherError:
                                     if not review: raise
                                     raw=blocked_choice(request,"GPT loop recovery unavailable; stop without claiming completion.")
@@ -1559,7 +1558,7 @@ def collect(args, cfg):
                                     choice=validate_action(blocked_choice(request,
                                         "GPT loop recovery proposed an invalid action; stop without claiming completion."),request)
                                     decision_source="geometry";loop_stop=True
-                                elif count_global and global_limit is not None and global_gpt_requests>=global_limit:
+                                elif agent.config["max_retries_per_decision"]==0 or (count_global and global_limit is not None and global_gpt_requests>=global_limit):
                                     choice=validate_action(blocked_choice(request,
                                         "Ambiguity review budget exhausted after invalid response."),request)
                                     decision_source="geometry"
@@ -1567,9 +1566,7 @@ def collect(args, cfg):
                                     correction={**request,"validation_feedback":str(exc),"previous_invalid_response":raw}
                                     if count_global: global_gpt_requests+=1
                                     with rec.timed("gpt"):
-                                        corrected=(agent.decide(teacher,correction,images,supplement_enabled=supplement_enabled)
-                                                   if agent is not None else
-                                                   mapping_decision(teacher,correction,images,supplement_enabled=supplement_enabled))
+                                        corrected=agent.decide(teacher,correction,images,supplement_enabled=supplement_enabled)
                                     try:
                                         choice=validate_action(corrected,request)
                                     except ValueError as exc:
@@ -1595,7 +1592,6 @@ def collect(args, cfg):
                                 decision_source="geometry";loop_stop=True
                             write_json(command,choice)
                             if agent is not None:
-                                agent.transition(legacy_phase(request))
                                 agent.record_validated(request,choice,decision_source)
                         except (TeacherError,ValueError,OSError,KeyError,TypeError) as exc:
                             error=exc;phase_terminal="teacher_error"
