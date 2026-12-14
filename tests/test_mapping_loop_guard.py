@@ -1,3 +1,4 @@
+from mapping_joint_fixture import JointTeacherFixture
 """Evidence-aware loop detection and real collector recovery decisions."""
 import tempfile
 import unittest
@@ -137,9 +138,9 @@ class CollectorLoop(unittest.TestCase):
         sim.obs["mapping_clouds"]=[{"source":"ground_depth","origin":[.55,.6,2.55],
                                    "points":points(0,11,0,30)}]
         calls=[];auto_calls=[]
-        class GPT:
+        class GPT(JointTeacherFixture):
             def __init__(self,*args): pass
-            def json_request(self,system,request,images):
+            def legacy_request(self,system,request,images):
                 calls.append(request)
                 if request["phase"]=="TASK":
                     return {"stop":True}
@@ -184,9 +185,9 @@ class CollectorLoop(unittest.TestCase):
         sim.obs["mapping_clouds"]=[{"source":"ground_depth","origin":[.55,.6,2.55],
                                    "points":points(0,11,0,30)}]
         calls=[]
-        class GPT:
+        class GPT(JointTeacherFixture):
             def __init__(self,*args): pass
-            def json_request(self,system,request,images):
+            def legacy_request(self,system,request,images):
                 calls.append(request)
                 if request["phase"]=="POST_TASK":
                     return {"end":True,"blocked":True,"reason":"synthetic incomplete scene"}

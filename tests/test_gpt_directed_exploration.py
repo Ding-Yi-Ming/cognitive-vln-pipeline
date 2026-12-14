@@ -1,3 +1,4 @@
+from mapping_joint_fixture import JointTeacherFixture
 """GPT chooses mapping targets and deliberate looks; native safety stays in control."""
 import tempfile
 import unittest
@@ -47,7 +48,7 @@ class GPTDirectedExploration(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_action(action,req)
 
-    def test_required_local_review_and_gpt_global_waypoint_then_look(self):
+    def test_no_local_review_and_gpt_global_waypoint_then_look(self):
         cfg=self.config()
         cfg["mapping_tasks"]=2
         cfg["mapping"]["post_task_exploration"]["final_global_max_actions"]=100
@@ -56,16 +57,16 @@ class GPTDirectedExploration(unittest.TestCase):
         sim.obs["mapping_clouds"]=[{"source":"ground_depth","origin":[.55,.6,2.55],
                                     "points":points(0,11,0,30)}]
         seen=[]
-        class GPT:
+        class GPT(JointTeacherFixture):
             def __init__(self,*args): pass
-            def json_request(self,system,request,images):
+            def legacy_request(self,system,request,images):
                 seen.append(request)
                 assert request["exploration_strategy"]=="gpt_directed"
                 if request["phase"]=="TASK":
-                    assert request["local_review_required"]==(request["task"]=="0")
-                    return {"stop":True,"explore_after_stop":False}
+                    assert not request.get("local_review_required",False)
+                    return {"stop":True}
                 if request["exploration_scope"]=="local_region":
-                    return {"end":True,"local_blocked":True,"reason":"Synthetic test local review"}
+                    raise AssertionError("non-final task started forbidden local exploration")
                 calls=[r for r in seen if r["phase"]=="POST_TASK" and r["task"]=="1"]
                 if len(calls)==1:
                     target=min(request["navigation_targets"],key=lambda t:t["known_path_distance_m"])
@@ -84,20 +85,20 @@ class GPTDirectedExploration(unittest.TestCase):
                 patch.object(manual,"select",return_value={"mapping":tasks,"evaluation":[]}), \
                 patch.object(manual,"MappingTeacher",GPT), \
                 patch.object(manual,"automatic_global_choice",side_effect=AssertionError("GPT bypassed")):
-            args=SimpleNamespace(output=tmp,resume=False,revisit=None,teacher="gpt",teacher_max_calls=None,max_decisions=5)
+            args=SimpleNamespace(output=tmp,resume=False,revisit=None,teacher="gpt",teacher_max_calls=None,max_decisions=5,no_detector=True)
             manual.collect(args,cfg)
             traces=manual.read_traces(Path(tmp)/"teacher_trajectories.jsonl")
             self.assertEqual(len(traces),2)
-            self.assertTrue(traces[0]["post_task"]["local_review_required"])
-            self.assertTrue(traces[0]["post_task"]["requested"])
-            self.assertFalse(traces[0]["decisions"][0]["choice"]["explore_after_stop"])
+            self.assertFalse(traces[0]["post_task"].get("local_review_required",False))
+            self.assertFalse(traces[0]["post_task"]["requested"])
+            self.assertNotIn("explore_after_stop",traces[0]["decisions"][0]["choice"])
             self.assertEqual(traces[0]["task_end_step"],0)
             global_trace=traces[1]
             self.assertEqual(global_trace["global_gpt_requests"],3)
             self.assertEqual(global_trace["global_geometry_decisions"],0)
             post=[d for d in global_trace["decisions"] if d["phase"]=="POST_TASK"]
             self.assertTrue(post[0]["motion"]["arrived"])
-            self.assertEqual(post[1]["choice"],{"yaw":30,"steps":0})
+            self.assertEqual({k:post[1]["choice"][k] for k in ("yaw","steps")},{"yaw":30,"steps":0})
             self.assertEqual(post[1]["motion"]["start"],post[1]["motion"]["end"])
             self.assertEqual(global_trace["post_task"]["termination"],"global_blocked")
             manual.validate_task_traces(traces,2)
@@ -110,9 +111,9 @@ class GPTDirectedExploration(unittest.TestCase):
         sim.obs["mapping_clouds"]=[{"source":"ground_depth","origin":[.55,.6,2.55],
                                     "points":points(0,11,0,30)}]
         requests=[]
-        class GPT:
+        class GPT(JointTeacherFixture):
             def __init__(self,*args): pass
-            def json_request(self,system,request,images):
+            def legacy_request(self,system,request,images):
                 requests.append(request)
                 return {"stop":True} if request["phase"]=="TASK" else {"yaw":0,"steps":1}
         tasks=[{"id":"0","start":[.55,0,2.55],"rotation":[0,0,0,1],"instruction":"Inspect the room."}]

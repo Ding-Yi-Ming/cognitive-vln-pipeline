@@ -1,3 +1,4 @@
+from mapping_joint_fixture import JointTeacherFixture
 import io
 import json
 import subprocess
@@ -173,9 +174,9 @@ def test_resume_preserves_endpoint_and_task_after_teacher_failure(tmp_path, monk
     requests=[]
     available=False
 
-    class Teacher:
+    class Teacher(JointTeacherFixture):
         def __init__(self,*args): pass
-        def json_request(self,system,request,images):
+        def legacy_request(self,system,request,images):
             requests.append(request)
             if not available and request["phase"]==interrupted_phase:
                 if sum(r["phase"]==interrupted_phase for r in requests)==1:

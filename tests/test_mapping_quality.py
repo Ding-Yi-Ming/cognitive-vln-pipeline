@@ -1,3 +1,4 @@
+from mapping_joint_fixture import JointTeacherFixture
 """Regression tests for coverage, physical links and evidence-constrained GPT mapping."""
 import copy
 import unittest
@@ -341,27 +342,23 @@ class MappingQuality(unittest.TestCase):
         self.assertTrue(c["global_pass_finished"])
         with self.assertRaises(ValueError):validate_task_traces([final],2)
 
-    def test_collector_local_opt_in_and_mandatory_last_global_pass(self):
+    def test_collector_forbids_local_pass_and_runs_only_final_global_pass(self):
         for explore in (False,True):
             with self.subTest(explore=explore):
                 cfg=read_json("configs/main.json");cfg["mapping_tasks"]=2
                 cfg["mapping"]["gpt_exploration"]["enabled"]=False  # legacy optional-local policy
                 cfg["mapping"]["route_survey"]["max_targets_per_station"]=1
                 sim=self.fake_sim();calls=[]
-                class GPT:
+                class GPT(JointTeacherFixture):
                     def __init__(self,*a): pass
-                    def json_request(self,system,request,images):
+                    def legacy_request(self,system,request,images):
                         calls.append(request)
                         task=request["task"]
                         if request["phase"]=="TASK":
                             assert request["route_survey"] and len(images)==3
                             assert request["is_final_mapping_task"]==(task=="1")
-                            return {"stop":True,"explore_after_stop":explore and task=="0"}
-                        if task=="0":
-                            assert request["exploration_scope"]=="local_region"
-                            if len([r for r in calls if r["task"]=="0" and r["phase"]=="POST_TASK"])==1:
-                                return {"yaw":0,"steps":1,"local_intent":"fill_nearby_gap"}
-                            return {"end":True,"local_blocked":True,"reason":"simulated sensor has no depth"}
+                            return {"stop":True}
+                        assert task=="1", "non-final task started forbidden local exploration"
                         assert request["exploration_scope"]=="global_completion"
                         assert request["task_completed"]
                         global_calls=[r for r in calls if r["task"]=="1" and r["phase"]=="POST_TASK"]
@@ -377,14 +374,15 @@ class MappingQuality(unittest.TestCase):
                     self.assertEqual([t["episode_id"] for t in traces],["0","1"])
                     local,final=traces
                     self.assertEqual(local["terminal"],"teacher_stop")
-                    self.assertEqual(local["post_task"]["actions"],int(explore))
+                    self.assertEqual(local["post_task"]["actions"],0)
+                    self.assertFalse(local["post_task"]["requested"])
                     self.assertEqual(local["task_end_step"],local["decisions"][0]["step_index"])
                     self.assertEqual(local["task_end_step"],local["survey_turn_actions"])
                     self.assertEqual(final["post_task"]["scope"],"global_completion")
                     self.assertTrue(final["post_task"]["requested"])
                     self.assertEqual(final["post_task"]["actions"],1)
                     self.assertEqual(final["post_task"]["termination"],"global_blocked")
-                    self.assertFalse(final["decisions"][0]["choice"]["explore_after_stop"])
+                    self.assertNotIn("explore_after_stop",final["decisions"][0]["choice"])
                     self.assertTrue(any(r.get("validation_feedback") for r in calls))
                     self.assertFalse(read_json(Path(folder)/"coverage_progress.json")[-1]["ready"])
                     validate_task_traces(traces,2)

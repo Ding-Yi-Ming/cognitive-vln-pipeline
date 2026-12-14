@@ -1,3 +1,4 @@
+from mapping_joint_fixture import JointTeacherFixture
 """Sensor-only waypoint macro regression tests (no Habitat or API required)."""
 import tempfile
 import unittest
@@ -139,9 +140,9 @@ class WaypointNavigation(unittest.TestCase):
         sim.obs["mapping_clouds"]=[{"source":"ground_depth","origin":[.55,.6,2.55],
                                    "points":points(0,11,0,30)}]
         calls=[]
-        class GPT:
+        class GPT(JointTeacherFixture):
             def __init__(self,*args): pass
-            def json_request(self,system,request,images):
+            def legacy_request(self,system,request,images):
                 calls.append(request)
                 if request["phase"]=="TASK":
                     if len([r for r in calls if r["phase"]=="TASK"])==1:
