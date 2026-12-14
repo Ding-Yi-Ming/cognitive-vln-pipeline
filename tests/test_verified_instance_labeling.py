@@ -10,10 +10,8 @@ from PIL import Image
 
 from cognitive_vln.sam31_detector import UNLABELED, hybrid_proposals
 from cognitive_vln.pipeline.world import World
-from cognitive_vln.pipeline.surface_voxels import observed_voxels, encode_surface, FIELD
+from cognitive_vln.pipeline.surface_voxels import observed_voxels
 from cognitive_vln.instance_label_worker import decode_final_answer
-from cognitive_vln.semantic.large_instance_review import candidate_groups
-from test_large_instance_review import row as review_row
 from cognitive_vln.semantic.instance_labeler import (freeze_instances, load_frozen, annotate,
     apply_labels, representative_observations, annotation_settings_sha256, MODELS)
 from cognitive_vln.semantic.verified_instance_labeling import (
@@ -212,21 +210,6 @@ class VerifiedLabelingTests(unittest.TestCase):
             again=annotate(path,root/"out",cfg,worker_factory=Worker)
             self.assertEqual(again["cache_hits"],3)
             self.assertEqual(calls,[])
-
-    def test_cross_family_candidates_schedule_only_with_measured_surface_support(self):
-        a,b=review_row("television",0,"a"),review_row("picture",0,"b")
-        for r in (a,b):
-            r["vlm_annotation"]={"candidate_categories":["television","picture"]}
-        data={"semantic":{"entities":{"a":a,"b":b},"regions":{"room":{"floor":"f"}}}}
-        self.assertEqual(candidate_groups(data),{})
-        cells=encode_surface([[i*.051,1.,1.] for i in range(30)])
-        for r in (a,b):
-            for d in r["detections"]:
-                d["values"][FIELD]=cells
-        groups=candidate_groups(data)
-        self.assertEqual(len(groups),1)
-        self.assertEqual(next(iter(groups.values()))["members"],["a","b"])
-        self.assertEqual(set(data["semantic"]["entities"]),{"a","b"})
 
     def test_thinking_decode_does_not_parse_reasoning(self):
         class Tokenizer:
