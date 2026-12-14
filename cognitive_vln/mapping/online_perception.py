@@ -1,0 +1,133 @@
+"""Bounded, task-time SAM + native MaskClustering tool.
+
+Raw mask observations are kept separately from the provisional fused snapshot:
+the existing MaskClustering expects one observation per raw row. Never use a
+previous fused cluster as a new raw input. Global rebuild remains authoritative.
+"""
+from collections import Counter
+from copy import deepcopy
+from pathlib import Path
+from time import perf_counter
+from ..io import relpath
+from ..semantic.map_knowledge_state import digest
+from .object_vocabulary import BASE_OBJECTS,CORE_OBJECTS,DETAIL_OBJECTS,detector_request,sam31_mapping_detections
+
+class OnlinePerception:
+    def __init__(self,cfg,root,store,*,disabled=False):
+        self.cfg=cfg
+        self.root=Path(root)
+        self.store=store
+        self.disabled=disabled
+        self.detector=None
+        self.world=None
+        self.admitted={}
+        self.stats=Counter()
+
+    def __enter__(self):return self
+    def __exit__(self,*exc):
+        if self.detector is not None:self.detector.close()
+
+    def _start(self):
+        from ..pipeline.world import World
+        from ..sam31_detector import open_detector
+        from ..semantic.landmark_mapping import configure_fixed_landmark_mapping
+        if self.world is None:
+            mapping=deepcopy(self.cfg["mapping"])
+            configure_fixed_landmark_mapping(mapping)
+            self.world=World(self.cfg["scene"],mapping,self.cfg["sensors"])
+            self.detector=open_detector(mapping,self.root/"online-sam31.log",directed_only=True)
+
+    def _classes(self,request):
+        from ..semantic.landmark_mapping import fixed_landmark_prompts
+        from ..pipeline.material_risk import active_material_prompts
+        permitted={"core":CORE_OBJECTS,"extended":DETAIL_OBJECTS,"full":BASE_OBJECTS}[request["vocabulary_tier"]]
+        selected=request["requested_categories"] or list(permitted)
+        actual=set(fixed_landmark_prompts())
+        base=[c for c in selected if c in permitted and c in actual]
+        return list(dict.fromkeys([*base,*[c for c in active_material_prompts(base) if c in actual]]))
+
+    def _one(self,ref,classes):
+        from ..sam31_detector import cached_sam_detection,IMAGE_SIZE
+        from ..semantic.landmark_mapping import mark_fixed_proposals
+        from ..pipeline.view_pipeline import admit_view
+        from .build import load_depth
+        evidence=self.store.state["evidence_index"][ref]
+        if not all(evidence.get(k) for k in ("rgb_sha256","depth_sha256","camera_pose_world","camera_intrinsics")):
+            raise ValueError("online SAM requires calibrated paired RGB-D")
+        signature=digest({k:evidence[k] for k in ("rgb_sha256","depth_sha256","camera_pose_world","camera_intrinsics")})
+        if signature in self.admitted:
+            old=self.admitted[signature]
+            if set(classes)<=set(old["classes"]):
+                return {"status":"already_admitted","ref":ref,"canonical_ref":old["ref"]}
+            return {"status":"needs_new_view","ref":ref,"canonical_ref":old["ref"]}
+        self._start()
+        from ..io import file_digest
+        image=relpath(self.root,evidence["rgb_path"])
+        depth=relpath(self.root,evidence["depth_path"])
+        if file_digest(image)!=evidence["rgb_sha256"] or file_digest(depth)!=evidence["depth_sha256"]:
+            raise ValueError("online RGB-D evidence changed")
+        camera={**evidence["camera_pose_world"],**evidence["camera_intrinsics"]}
+        req=detector_request(image,self.detector.meta["weights"],classes,
+            imgsz=self.cfg["mapping"].get("detector_imgsz",IMAGE_SIZE),hybrid_auto_policy="never")
+        response=cached_sam_detection(self.detector,req,self.root.parent/"sam31-view-cache",self.stats)
+        accepted,excluded=sam31_mapping_detections(response,classes)
+        accepted=mark_fixed_proposals(accepted)
+        # Roll back raw world if admission raises midway.
+        original=deepcopy(self.world.entities)
+        counts=self.world.sam31_range_counts.copy()
+        try:
+            result,new_count=admit_view(self.world,accepted,ref,load_depth(depth),camera,image,source="sam31_rgbd")
+        except Exception:
+            self.world.entities=original
+            self.world.sam31_range_counts=counts
+            raise
+        self.admitted[signature]={"ref":ref,"classes":classes}
+        return {"status":"admitted","ref":ref,"classes":classes,
+                "accepted_categories":result["accepted_categories"],"new_raw_masks":new_count,
+                "range_rejected":len(result["rejected"]),"vocabulary_excluded":len(excluded)}
+
+    def restore(self):
+        """Replay only previously admitted requests, using the exact sensor cache."""
+        if self.disabled:return
+        for row in self.store.state["perception_results"]:
+            for item in row.get("views",[]):
+                if item["status"]=="admitted":
+                    self._one(item["ref"],item["classes"])
+
+    def execute(self,request,task,decision):
+        started=perf_counter()
+        result={"task":task,"decision":decision,"request":request,"views":[]}
+        if self.disabled:
+            return {**result,"status":"disabled"},None
+        if request["tool"]!="sam":
+            return {**result,"status":"pending_unimplemented_tool"},None
+        classes=self._classes(request)
+        if not classes:return {**result,"status":"no_eligible_geometry_prompts"},None
+        before=dict(self.stats)
+        for ref in request["frame_refs"]:
+            try:result["views"].append(self._one(ref,classes))
+            except Exception as error:
+                result["views"].append({"status":"failed","ref":ref,"error":type(error).__name__,"reason":str(error)[:300]})
+        result.update(status="observed" if any(v["status"] in {"admitted","already_admitted"} for v in result["views"]) else "unresolved",
+                      seconds=round(perf_counter()-started,3),
+                      cache_counts={k:v-before.get(k,0) for k,v in self.stats.items()})
+        if self.world is None:return result,None
+        # Existing MaskClustering/point fusion on a copy. Raw inputs remain
+        # stable for later viewpoints and exact replay. Global geometry binding
+        # and independent category review are deliberately not claimed here.
+        from ..pipeline.mask_graph_fusion import consolidate_mask_graph
+        entities=deepcopy(self.world.entities)
+        try:
+            report=consolidate_mask_graph(entities,self.world.object_policy)
+        except Exception as error:
+            return {**result,"fusion_status":"failed","fusion_error":type(error).__name__},None
+        result["fusion_status"]="provisional"
+        result["fusion_counts"]={k:report.get(k) for k in ("before","after","merged_clusters","blocked_distinct_count")}
+        rows={"online:"+eid:{"status":"candidate","source":"sam31_maskclustering_online",
+                 "category":row["category"],"position":row["position"],
+                 "evidence_refs":sorted(set(row["evidence_refs"])),
+                 "raw_entity_ids":row.get("merged_entity_ids",[eid]),
+                 "requires_independent_review":True,
+                 "association_status":"ambiguous" if row.get("fusion_geometry_review_required") else "provisional"}
+              for eid,row in entities.items()}
+        return result,rows

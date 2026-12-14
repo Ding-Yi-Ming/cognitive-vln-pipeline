@@ -78,6 +78,8 @@ def validate_joint(decision,request,state,phase):
     allowed=set(request.get("joint_evidence_refs",[]))
     known=set().union(*(set(state[k]) for k in ("regions","entities","portals","approaches","knowledge_gaps")))
     known.update(state.get("joint_candidates",{}))
+    entity_ids=set(state["entities"])|set(state.get("online_instances",{}))
+    known.update(entity_ids)
     def refs(values):
         if not values or any(v not in allowed or v not in evidence or not evidence[v].get("rgb_sha256") or not evidence[v].get("camera_pose_world") for v in values):
             raise ValueError("proposal has no offered measured RGB evidence")
@@ -87,7 +89,7 @@ def validate_joint(decision,request,state,phase):
             region_fields(decision.scene_understanding.region_category,decision.scene_understanding.features)
     for row in decision.entity_associations:
         refs(row.evidence_refs)
-        if row.category not in BASE_OBJECTS or any(v not in state["entities"] for v in row.candidate_entity_ids):
+        if row.category not in BASE_OBJECTS or any(v not in entity_ids for v in row.candidate_entity_ids):
             raise ValueError("unknown entity category or ID")
     for row in decision.spatial_relations:
         refs(row.evidence_refs)
@@ -99,7 +101,7 @@ def validate_joint(decision,request,state,phase):
     for row in decision.perception_requests:
         refs(row.frame_refs)
         vocabulary={"core":CORE_OBJECTS,"extended":DETAIL_OBJECTS,"full":BASE_OBJECTS}[row.vocabulary_tier]
-        if any(c not in vocabulary for c in row.requested_categories) or any(v not in state["entities"] for v in row.target_entity_ids):
+        if any(c not in vocabulary for c in row.requested_categories) or any(v not in entity_ids for v in row.target_entity_ids):
             raise ValueError("unknown perception category or target")
     if decision.observation_request:
         if decision.navigation.operation!="REQUEST_SURVEY" or decision.observation_request.target_id!=decision.navigation.target_id:

@@ -18,7 +18,9 @@ from .black_void import footprint as black_void_footprint, replay_black_void
 from . import geometry_repair
 from .capture_profile import capture_sensors, image_tile
 from .teacher_mapping import MappingTeacher, validate_action
-from .agent_prompts import ACTION_PROMPT
+from .agent_prompts import JOINT_PROMPT
+from .event_detector import EventDetector
+from .online_perception import OnlinePerception
 from ..pipeline.teacher import TeacherError
 from .coverage import TaskMapMonitor, validate_task_traces, assess, pose_floor, geometry_completion_reasons, candidate_floor
 from .task_selection import next_random_task
@@ -1144,12 +1146,14 @@ def collect(args, cfg):
         from .map_agent import MapAgent,active_agent
         from .map_agent_models import MapAgentPhase
         agent=active_agent() or MapAgent.open(root,cfg,EVIDENCE_PROTOCOL)
-        write_json(root/"mapping_prompt.json",{"system":ACTION_PROMPT,"capture_sensors":sensors,
+        write_json(root/"mapping_prompt.json",{"system":JOINT_PROMPT,"capture_sensors":sensors,
                    "geometry_validation":"RGB-D, measured range packets and executed motions only; true coverage unknown"})
         assets=scene(cfg); asset_identity=assets.identity()
         if args.resume and read_json(root/"capture.json")["scene_identity"]!=asset_identity:
             raise ValueError("cannot resume with different scene assets")
-        with Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=sensors) as sim:
+        with Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=sensors) as sim, OnlinePerception(cfg,root,agent.store,disabled=args.no_detector) as perception:
+            agent.online_perception=perception
+            if args.resume:perception.restore()
             rec=Recorder(root,sim,cfg)
             rec.original_photos=OriginalPhotos(mapping,assets.path,root)
             coverage=[]; serial=0; seen=[]
@@ -1262,6 +1266,7 @@ def collect(args, cfg):
                 if task is None: break
                 ident=task["id"]
                 rec.begin_task()
+                event_detector=EventDetector(cfg.get("event_triggers",{}))
                 final_task=len(rec.traces)+1==cfg["mapping_tasks"]
                 rec.post_scope="global_completion" if final_task else "task_integrated"
                 deferred=[row for t in rec.traces for row in t.get("deferred_frontiers",[])]
@@ -1489,7 +1494,11 @@ def collect(args, cfg):
                             deferred_images=rec.deferred_images(deferred+task_deferred,serial)
                             images.extend(deferred_images)
                             request["deferred_evidence_images"]=[p.name for p in deferred_images]
-                        write_json(root/"request.json",{**request,"teacher_system":ACTION_PROMPT})
+                        event=event_detector.detect(task=ident,position=current,heading=yaw_from_forward(sim.forward()),
+                            now=perf_counter(),needs_navigation=True,
+                            signals=[("MAP_OBSERVATION_CONFLICT",str(r["id"])) for r in repairs])
+                        request["cognition_event"]={"type":event.event_type,"reasons":list(event.reasons)}
+                        write_json(root/"request.json",{**request,"teacher_system":JOINT_PROMPT})
                         print(f"Decision {serial} {phase} {ident}: {options}",flush=True)
                         command=root/f"action-{serial:03}.json"
                         try:

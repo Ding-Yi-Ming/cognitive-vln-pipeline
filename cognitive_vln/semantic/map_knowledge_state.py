@@ -17,7 +17,7 @@ PHASES={"explore_task","global_coverage","spatial_understanding",
         "entity_review","approach_generation","knowledge_audit","targeted_observation","freeze","done","blocked"}
 SECTIONS={"phase","coverage","regions","entities","portals","approaches",
           "knowledge_gaps","pending_reviews","evidence_index","budgets","last_update",
-          "geometry","tasks","tool_history","observation_history","frozen_map","joint_candidates","joint_decisions"}
+          "geometry","tasks","tool_history","observation_history","frozen_map","joint_candidates","joint_decisions","online_instances","perception_results"}
 OPERATIONS={
     "update_entity_review":("entities",{"status","reason"}),
     "add_region_semantics":("regions",{"category","features","status"}),
@@ -72,7 +72,7 @@ class MapKnowledgeState:
                          "portals":{},"approaches":{},"knowledge_gaps":{},"pending_reviews":[],
                          "evidence_index":{},"budgets":{},"last_update":{},
                          "geometry":{},"tasks":{},"tool_history":[],"observation_history":[],
-                         "frozen_map":None,"joint_candidates":{},"joint_decisions":{}}
+                         "frozen_map":None,"joint_candidates":{},"joint_decisions":{},"online_instances":{},"perception_results":[]}
                 append_event(self.events,{"kind":"genesis","state":initial})
             self.state,self.ids=self._replay()
             atomic_json(self.path,self.state)
@@ -151,6 +151,7 @@ class MapKnowledgeState:
             "semantic_validator":{"regions","entities","portals","approaches","geometry","knowledge_gaps","pending_reviews","evidence_index","phase"},
             "mapping_controller":{"tool_history","budgets","phase"},
             "joint_validator":{"joint_candidates","joint_decisions"},
+            "perception_executor":{"online_instances","perception_results","joint_decisions"},
             "freeze_validator":{"frozen_map","phase"},
         }
         envelope={"event_id":event_id,"base_revision":base_revision,"source":source,

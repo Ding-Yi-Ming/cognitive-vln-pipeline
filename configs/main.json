@@ -42,7 +42,7 @@
       "require_dataset": true,
       "max_position_m": 1.5,
       "max_angle_deg": 60,
-      "min_overlap": 0.10,
+      "min_overlap": 0.1,
       "min_agreement": 0.7,
       "replace_agreement": 0.7,
       "replace_position_m": 0.45,
@@ -192,7 +192,7 @@
       "reasoning_effort": "medium"
     },
     "max_calls_total": 550,
-    "max_output_tokens": 1400,
+    "max_output_tokens": 3000,
     "timeout_s": 45,
     "retries": 1,
     "min_confidence": 0.6
@@ -277,13 +277,16 @@
   },
   "spatial_understanding": {
     "portal_pixel_tolerance_px": 8,
-    "portal_depth_tolerance_m": 0.20,
+    "portal_depth_tolerance_m": 0.2,
     "portal_position_tolerance_m": 0.35,
     "min_distinct_camera_poses": 2,
     "min_distinct_camera_sides": 2,
     "calibration_status": "unvalidated_development_values"
   },
-  "portal_review": {"verify_threshold_pixels": false, "position_tolerance_m": 0.35},
+  "portal_review": {
+    "verify_threshold_pixels": false,
+    "position_tolerance_m": 0.35
+  },
   "review": {
     "landmark_workers": 4,
     "region_model": "gpt-6.2-sol",
@@ -308,5 +311,17 @@
     "max_object_range_m": 2.5,
     "min_label_similarity": 0.82,
     "instance_merge_m": 0.15
+  },
+  "event_triggers": {
+    "max_cognition_distance_m": 2,
+    "max_cognition_interval_s": 30,
+    "pose_change_trigger_deg": 45
+  },
+  "perception": {
+    "sam_core_on_new_region": true,
+    "sam_extended_on_demand": true,
+    "reuse_cache": true,
+    "max_sam_requests_per_task": 5,
+    "max_review_requests_per_task": 3
   }
 }

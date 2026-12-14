@@ -53,6 +53,7 @@ def _selected(row,keys):
 class MapAgent:
     def __init__(self,state_store,config):
         self.store=state_store;self.config=config
+        self.online_perception=None
 
     @classmethod
     def open(cls,stage_root,config,sensor_protocol,scene_id=None):
@@ -166,7 +167,10 @@ class MapAgent:
         context={**request,"agent_phase":self.phase.value,"state_revision":state["revision"],
                  "knowledge_summary":self.summarize(),"open_knowledge_gaps":dict(list(gaps.items())[:12]),
                  "operation_catalog":public_catalog(catalog),"action_schema":JointMappingDecision.model_json_schema(),
-                 "known_semantic_ids":{k:list(state[k])[:40] for k in ("regions","entities","portals","joint_candidates")}}
+                 "known_semantic_ids":{k:list(state[k])[-40:] for k in ("regions","entities","portals","joint_candidates","online_instances")},
+                 "recent_online_instances":{k:_selected(v,("category","status","association_status","evidence_refs")) for k,v in list(state["online_instances"].items())[-24:]},
+                 "recent_region_candidates":{k:_selected(v,("region_category","features","evidence_refs")) for k,v in list(state["joint_candidates"].items())[-24:] if v.get("kind")=="region_candidate"},
+                 "available_perception_tools":["sam"] if self.online_perception is not None and not self.online_perception.disabled else []}
         def ask(context):
             budgets=dict(self.store.state["budgets"])
             used=budgets.get("agent_decisions",0)
@@ -185,6 +189,7 @@ class MapAgent:
                 self.audit({"event":"agent_action_rejected","response":raw,"reason":str(error)})
                 return None,{"_invalid_agent_action":raw,"_validation_error":str(error)[:1000]}
             self.commit_joint_proposals(joint,request)
+            self.execute_joint_perception(joint,request)
             self.audit({"event":"agent_action_accepted","action":action.model_dump(mode="json")})
             return action,None
         action,error=ask(context)
@@ -213,6 +218,44 @@ class MapAgent:
             source="joint_validator",operation="joint_proposals",evidence_refs=sorted(refs),
             reason="validated proposals; semantic/geometry verification still required",
             updates={"joint_candidates":candidates,"joint_decisions":{**state["joint_decisions"],key:row}})
+
+    def execute_joint_perception(self,joint,request):
+        service=self.online_perception
+        if service is None:return
+        state=self.store.state
+        key=f"{request['task']}:{request['seq']}"
+        requests=[x.model_dump(mode="json") for x in joint.perception_requests]
+        # First semantic region on a task or newly observed region category:
+        # request core SAM by default, preserving the fixed vocabulary.
+        previous=[v for k,v in state["joint_decisions"].items() if k!=key and v["task"]==request["task"]]
+        current=joint.scene_understanding
+        earlier=next((v.get("scene_understanding") for v in reversed(previous) if v.get("scene_understanding")),None)
+        if current and current.region_category and (not earlier or earlier.get("region_category")!=current.region_category) and not any(x["tool"]=="sam" for x in requests):
+            requests.insert(0,{"tool":"sam","frame_refs":current.evidence_refs[:2],"vocabulary_tier":"core",
+                         "requested_categories":[],"target_entity_ids":[],"reason":"new region semantic candidate"})
+        results=[]
+        for req in requests:
+            state=self.store.state
+            used=sum(x.get("task")==request["task"] and x.get("request",{}).get("tool")=="sam" for x in state["perception_results"])
+            limit=service.cfg.get("perception",{}).get("max_sam_requests_per_task",5)
+            if req["tool"]=="sam" and used>=limit:
+                result={"task":request["task"],"decision":key,"request":req,"status":"budget_exhausted","views":[]}
+                rows=None
+            else:
+                result,rows=self.run_tool("online_"+req["tool"],lambda:service.execute(req,request["task"],key))
+            state=self.store.state
+            updates={"perception_results":state["perception_results"]+[result]}
+            if rows is not None:updates["online_instances"]=rows
+            self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],source="perception_executor",
+                operation="task_time_perception",evidence_refs=req["frame_refs"],reason="actual tool result; provisional identity only",updates=updates)
+            results.append(result["status"])
+        if requests:
+            state=self.store.state
+            decisions=deepcopy(state["joint_decisions"])
+            decisions[key]["perception_status"]="results_recorded"
+            decisions[key]["perception_outcomes"]=results
+            self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],source="perception_executor",
+                operation="joint_perception_outcome",evidence_refs=[],reason="perception results recorded separately",updates={"joint_decisions":decisions})
 
     def decide(self,teacher,request,images,*,supplement_enabled):
         """Dispatch only schema-validated actions to the existing guarded executor."""
