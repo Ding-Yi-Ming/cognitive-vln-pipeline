@@ -99,6 +99,10 @@ def read_house(path):
                 raise ValueError(f"{path}:{line_no}: malformed {t[0]} record: {exc}") from exc
     if not house or not rooms or not objects or not categories:
         raise ValueError(f"incomplete MP3D house annotations: {path}")
+    # Habitat's MP3D archive can use "H - -" for an unnamed house.
+    # Only infer its identity from a matching <scan>/<scan>.house pair.
+    if house == "-" and Path(path).parent.name == Path(path).stem:
+        house = Path(path).stem
     for sid, (rid, normal) in surfaces.items():
         pts = np.asarray(vertices[sid])
         if rid in rooms and len(pts) >= 3 and abs(normal[1]) >= .5:
@@ -234,14 +238,16 @@ def make_floors(points, links, active, cell):
         offsets = np.zeros((*shape, 2))
         local = set()
         cross = set()
+        # Floor stores verified links directly in JSON. Keep native integer indices.
+        indices = {k: tuple(c) for k, c in zip(keys, (xz - origin).tolist())}
         for k in keys:
-            a = tuple(np.asarray(k[1:])-origin)
+            a = indices[k]
             nav[a] = True
             heights[a] = points[k][1]
             offsets[a] = points[k][[0, 2]]-(np.asarray(k[1:])+.5)*cell
             for q in links[k] & active:
                 if q[0] == band:
-                    local.add(tuple(sorted((a, tuple(np.asarray(q[1:])-origin)))))
+                    local.add(tuple(sorted((a, indices[q]))))
                 else:
                     cross.add((k[1:], ids[q[0]], q[1:]))
         # NavMesh already contains the configured agent-radius erosion. Do not erode twice.

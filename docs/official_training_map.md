@@ -21,6 +21,9 @@ python -m cognitive_vln.semantic.official_training_map \
 
 Add repeatable `--scene <training-scene-id>` for a pilot. Omit to convert
 every scene present in the training annotation. The output must be new/empty.
+Some Habitat archives use `H - -` for an unnamed house. In that case the
+converter takes the scan ID from the matching `<scan>/<scan>.house` path.
+An explicit house name that differs from the training scene still fails.
 No target positions or instructions are used to construct geometry; training
 episode endpoints are used only in a final coverage audit. Keep the test split
 and its maps outside the training input directory. The filename check is a guard,

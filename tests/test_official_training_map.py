@@ -1,11 +1,15 @@
+import gzip
+import json
 import tempfile
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 import numpy as np
 
+from cognitive_vln.mapping.geometry import Floor
 from cognitive_vln.semantic.official_training_map import (
     habitat_xyz, read_house, room_at, raster_navmesh, verified_cell_links,
-    connected_parts, make_floors, object_targets, training_scenes, convert,
+    connected_parts, make_floors, object_targets, training_scenes, convert, main,
 )
 
 
@@ -45,6 +49,40 @@ P abc 0 0 0 1 -1 1 0 0 0 0 0
 
 
 class OfficialTrainingMap(unittest.TestCase):
+    def test_unnamed_house_cli_round_trip(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            base = root / "mp3d" / "fixture" / "fixture"
+            base.parent.mkdir(parents=True)
+            base.with_suffix(".navmesh").touch()
+            house = base.with_suffix(".house")
+            house.write_text(HOUSE.replace("H fixture", "H - -"))
+            train = root / "train" / "train.json.gz"
+            train.parent.mkdir()
+            with gzip.open(train, "wt") as handle:
+                json.dump({"episodes": [{"scene_id": "mp3d/fixture/fixture.glb", "episode_id": 1,
+                                         "start_position": [1, 0, 1], "goals": [{"position": [1, 0, 1]}]}]}, handle)
+            output = root / "output"
+            args = ["--scene-root", str(root), "--train-annotation", str(train),
+                    "--scene", "fixture", "--output", str(output)]
+            with patch("cognitive_vln.semantic.official_training_map.open_pathfinder", return_value=FlatPathfinder()):
+                main(args)
+            files = json.loads((output / "manifest.json").read_text())["scenes"]["fixture"]
+            data = json.loads((output / files["map"]).read_text())
+            self.assertEqual(data["official_conversion_audit"], json.loads((output / files["audit"]).read_text()))
+            floor = Floor.load(data["floor_maps"][0])
+            self.assertEqual(len(floor.links), 2 * 20 * 19 + 2 * 19 * 19)
+            self.assertTrue(data["source"]["official_training_only"])
+            house.write_text(HOUSE.replace("H fixture", "H wrong_scan"))
+            with self.assertRaisesRegex(ValueError, "house identity mismatch"):
+                main(args[:-1] + [str(root / "mismatch")])
+
+    def test_unnamed_house_requires_matching_scan_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "fixture.house"
+            path.write_text(HOUSE.replace("H fixture", "H - -"))
+            self.assertEqual(read_house(path)["name"], "-")
+
     def test_house_coordinate_and_portal(self):
         np.testing.assert_allclose(habitat_xyz([1,2,3]), [1,3,-2])
         with tempfile.TemporaryDirectory() as root:
