@@ -8,9 +8,8 @@ from .map_agent_models import AgentAction, MapAgentPhase
 def operation_catalog(request,phase):
     phase=MapAgentPhase(phase)
     task=phase==MapAgentPhase.EXPLORE_TASK
-    local=phase==MapAgentPhase.LOCAL_INSPECT
     global_phase=phase==MapAgentPhase.GLOBAL_COVERAGE
-    if not (task or local or global_phase):raise ValueError("not a capture operation phase")
+    if not (task or global_phase):raise ValueError("not a capture operation phase")
     motion="EXECUTE_TASK_WAYPOINT" if task else "NAVIGATE_TO_VIEWPOINT"
     rows={}
     def offer(op,ident,choice,description):
@@ -37,12 +36,10 @@ def operation_catalog(request,phase):
                 "evidence_refs":row["evidence_refs"]}},"inspect program-supplied geometry hypothesis")
     if not repair_only:
         if task:offer("STOP",None,{"stop":True},"finish current task")
-        elif local:offer("COMPLETE_LOCAL_INSPECTION",None,{"end":True},"finish local inspection")
         elif request.get("global_geometry_ready"):
             offer("COMPLETE_GLOBAL_COVERAGE",None,{"end":True},"finish global coverage")
     blocked={"end":True}
     if global_phase:blocked["blocked"]=True
-    elif local:blocked["local_blocked"]=True
     offer("BLOCKED",None,blocked,"report specific unresolved or unsafe condition")
     return rows
 
@@ -61,12 +58,50 @@ def execution_choice(action,request,phase,*,known_gaps=()):
         raise ValueError("unknown knowledge gap ID")
     if not action.reason.strip() or not action.purpose.strip():raise ValueError("operation needs a specific reason and purpose")
     choice=deepcopy(offered["choice"]);notes=action.observations.model_dump(exclude_defaults=True,exclude_none=True)
-    inspect=notes.pop("inspect_after_stop",False);verdict=notes.pop("repair_verdict",None)
-    if inspect and action.operation!="STOP":raise ValueError("only task STOP may request local inspection")
+    verdict=notes.pop("repair_verdict",None)
     if verdict is not None and "geometry_repair" not in choice:raise ValueError("repair verdict without offered repair")
     if "geometry_repair" in choice:
         choice["geometry_repair"]["reason"]=action.reason
         if verdict is not None:choice["geometry_repair"]["verdict"]=verdict
-    if action.operation=="STOP":choice["explore_after_stop"]=inspect
     choice.update(notes,reason=action.reason)
     return validate_action(choice,request)
+
+def validate_joint(decision,request,state,phase):
+    """Only measured registered RGB evidence and offered IDs may enter proposals."""
+    from .map_agent_models import JointMappingDecision
+    from .object_vocabulary import BASE_OBJECTS, CORE_OBJECTS, DETAIL_OBJECTS
+    from ..semantic.semantic_atoms import region_fields
+    if not isinstance(decision,JointMappingDecision):
+        decision=JointMappingDecision.model_validate(decision)
+    choice=execution_choice(decision.navigation,request,phase,known_gaps=state["knowledge_gaps"])
+    evidence=state["evidence_index"]
+    allowed=set(request.get("joint_evidence_refs",[]))
+    known=set().union(*(set(state[k]) for k in ("regions","entities","portals","approaches","knowledge_gaps")))
+    known.update(state.get("joint_candidates",{}))
+    def refs(values):
+        if not values or any(v not in allowed or v not in evidence or not evidence[v].get("rgb_sha256") or not evidence[v].get("camera_pose_world") for v in values):
+            raise ValueError("proposal has no offered measured RGB evidence")
+    if decision.scene_understanding:
+        refs(decision.scene_understanding.evidence_refs)
+        if decision.scene_understanding.region_category:
+            region_fields(decision.scene_understanding.region_category,decision.scene_understanding.features)
+    for row in decision.entity_associations:
+        refs(row.evidence_refs)
+        if row.category not in BASE_OBJECTS or any(v not in state["entities"] for v in row.candidate_entity_ids):
+            raise ValueError("unknown entity category or ID")
+    for row in decision.spatial_relations:
+        refs(row.evidence_refs)
+        if row.subject_id not in known or row.object_id not in known:
+            raise ValueError("unregistered spatial relation ID")
+    for row in decision.map_updates:
+        refs(row.evidence_refs)
+        if row.target_id not in known:raise ValueError("unknown proposal target")
+    for row in decision.perception_requests:
+        refs(row.frame_refs)
+        vocabulary={"core":CORE_OBJECTS,"extended":DETAIL_OBJECTS,"full":BASE_OBJECTS}[row.vocabulary_tier]
+        if any(c not in vocabulary for c in row.requested_categories) or any(v not in state["entities"] for v in row.target_entity_ids):
+            raise ValueError("unknown perception category or target")
+    if decision.observation_request:
+        if decision.navigation.operation!="REQUEST_SURVEY" or decision.observation_request.target_id!=decision.navigation.target_id:
+            raise ValueError("observation must be an offered survey executed before task STOP")
+    return choice

@@ -211,7 +211,7 @@ def connected_floor(source,start,*,radius,frontier_min_width_m=.2,frontier_appro
 
 
 def validate_task_traces(traces,mapping_task_budget=None):
-    """Preserve task endpoints; local extensions are optional, the last global pass is distinct."""
+    """Task-integrated capture forbids local extensions after a fixed task endpoint."""
     ids=set()
     for task_index,t in enumerate(traces,1):
         final=len(t["steps"])-1;boundary=t.get("task_end_step")
@@ -277,7 +277,7 @@ def validate_task_traces(traces,mapping_task_budget=None):
         if mapping_task_budget is not None:
             if task_index>mapping_task_budget or global_pass!=(task_index==mapping_task_budget):
                 raise ValueError("global completion pass must follow the final fixed random task")
-            if meta.get("scope") not in {"local_region","global_completion"}:
+            if meta.get("scope") not in {"task_integrated","global_completion"}:
                 raise ValueError("missing explicit local/global scope")
         if global_pass:
             request=t["terminal"]!="teacher_error"
@@ -289,20 +289,13 @@ def validate_task_traces(traces,mapping_task_budget=None):
                     or not post[-1]["choice"].get("blocked")):
                 raise ValueError("blocked global pass requires an explicit blocked decision")
         else:
-            forced=meta.get("local_review_required",False)
-            if type(forced) is not bool or (forced and t["terminal"]=="teacher_error"):
-                raise ValueError("invalid forced local mapping review")
-            request=bool(forced or (stopped and task[-1]["choice"].get("explore_after_stop")))
+            if meta.get("local_review_required",False) or post or final!=boundary or any(d["choice"].get("explore_after_stop") for d in task):
+                raise ValueError("post-task local mapping is forbidden")
+            request=False
         if meta.get("requested")!=request or meta.get("actions")!=final-boundary:
             raise ValueError("post-task metadata disagrees with the scheduled scope and task boundary")
         if (post or final>boundary) and not request:
             raise ValueError("unrequested local exploration or invalid global pass")
-        if not global_pass and mapping_task_budget is not None:
-            for d in post:
-                c=d["choice"]
-                if (c.get("steps",0)>0 or c.get("navigate_to")) and c.get("local_intent") not in {
-                        "fill_nearby_gap","inspect_ambiguous_boundary","return_to_local_gap"}:
-                    raise ValueError("local mapping motion lacks a local gap intent")
         if any(d["choice"].get("stop") for d in post):
             raise ValueError("optional exploration may not change the recorded task result")
         if final>boundary and not any("motion" in d and d["step_index"]<final for d in post):
@@ -406,7 +399,7 @@ def completion_status(audit,history,traces,mapping_task_budget=None):
             "multilevel_exploration_complete":bool(ready and global_complete and
                 audit.get("multilevel",{}).get("elevation_evidence_available") and
                 audit.get("multilevel",{}).get("all_connected_levels_observed_frontiers_resolved")),
-            "completion_claim":"local_then_global_sensor_evidence_only"}
+            "completion_claim":"task_integrated_then_global_sensor_evidence_only"}
 
 
 def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None,search_elevation=True):

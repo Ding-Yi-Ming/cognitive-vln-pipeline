@@ -81,7 +81,7 @@ class Recorder:
         self.frontier_history=FrontierHistory(max_no_gain_attempts=cfg["mapping"].get("frontier",{}).get("max_no_gain_attempts",3))
         self.attempted_views=set()
         self.phase="TASK"
-        self.post_scope="local_region"
+        self.post_scope="task_integrated"
         self.task_boundary=None
         self.survey_history=[]
         self.route_station_checks=[]
@@ -524,7 +524,7 @@ class Recorder:
         frontier={p for p in costs if any(q not in known and q not in occupied for q in neighbors(p))}
         # Candidate distances guide GPT but do not define semantic regional scope.
         targets={self.grid.key(f["approach_position"]) for f in frontier_groups}&costs.keys()
-        if self.phase=="POST_TASK" and self.post_scope=="local_region": frontier=targets
+        # Local knowledge gaps are handled during TASK, not after STOP.
         frontier_cost={p:0 for p in frontier}; pending=deque(frontier)
         while pending:
             p=pending.popleft()
@@ -649,7 +649,7 @@ class Recorder:
     def begin_task(self):
         self._capture_by_pose.clear()
         self.phase="TASK"
-        self.post_scope="local_region"
+        self.post_scope="task_integrated"
         self.task_boundary=None
         self.survey_history=[]
         self.route_station_checks=[]
@@ -1115,7 +1115,7 @@ def collect(args, cfg):
                 previous_mapping["post_task_exploration"]["final_global_max_actions"]=mapping["post_task_exploration"]["final_global_max_actions"]
             if previous_cfg!=cfg:
                 raise ValueError("resume requires an existing capture and identical active mapping config")
-            if (read_json(root/"capture.json").get("task_mapping_protocol")!="random_task_semantic_local_then_global"
+            if (read_json(root/"capture.json").get("task_mapping_protocol")!="task_integrated_semantic_then_global_v3"
                     or read_json(root/"capture.json").get("mapping_evidence_protocol")!=EVIDENCE_PROTOCOL):
                 raise ValueError("old captures must be recollected with the random-task adaptive mapping protocol")
             split=read_json(root/"split.json")
@@ -1223,7 +1223,7 @@ def collect(args, cfg):
                     "multilevel":coverage[-1].get("multilevel") if coverage else None,
                     "multilevel_exploration_complete":coverage[-1].get("multilevel_exploration_complete") if coverage else None,
                     "uses_reference_geometry":False,"true_coverage":None,
-                    "task_mapping_protocol":"random_task_semantic_local_then_global",
+                    "task_mapping_protocol":"task_integrated_semantic_then_global_v3",
                     "mapping_evidence_protocol":EVIDENCE_PROTOCOL,
                     "pose_source":"habitat_exact_pose_not_slam",
                     "range_source":"simulated_metric_depth_sectors" if sensors.get("mapping_range",{}).get("enabled") else "rgbd_only",
@@ -1263,7 +1263,7 @@ def collect(args, cfg):
                 ident=task["id"]
                 rec.begin_task()
                 final_task=len(rec.traces)+1==cfg["mapping_tasks"]
-                rec.post_scope="global_completion" if final_task else "local_region"
+                rec.post_scope="global_completion" if final_task else "task_integrated"
                 deferred=[row for t in rec.traces for row in t.get("deferred_frontiers",[])]
                 task_deferred=[]
                 decisions=[];terminal="decision_budget"
@@ -1309,10 +1309,10 @@ def collect(args, cfg):
                     if not rec.traces: initial=pose
                     rec.grid.traverse(pose,pose)
                     rec.integrate(obs)
-                for phase in (("POST_TASK",) if previous and interrupted!="TASK" else ("TASK","POST_TASK")):
+                for phase in (("POST_TASK",) if previous and interrupted!="TASK" else (("TASK","POST_TASK") if final_task else ("TASK",))):
                     if phase=="POST_TASK" and not post_requested: break
                     agent.transition(MapAgentPhase.EXPLORE_TASK if phase=="TASK" else
-                        (MapAgentPhase.GLOBAL_COVERAGE if final_task else MapAgentPhase.LOCAL_INSPECT))
+                        MapAgentPhase.GLOBAL_COVERAGE)
                     rec.phase=phase
                     phase_budget=task_budget if phase=="TASK" else (
                         mapping["post_task_exploration"]["final_global_max_actions"]+1 if final_task else cfg["execution"]["max_actions"])
@@ -1389,26 +1389,17 @@ def collect(args, cfg):
                                   "known_route_from_current":route_map.get(f["id"])} for f in catalog]
                         deferred_ids={f["id"] for f in task_deferred}
                         local_catalog=[f for f in catalog if f["id"] not in deferred_ids]
-                        if phase=="POST_TASK" and rec.post_scope=="local_region":
-                            waypoints=[t for t in waypoints if t.get("frontier_id") not in deferred_ids]
-                            for route in routes:
-                                if route["id"] in deferred_ids: route.pop("target_id",None)
-                        targets=local_catalog if rec.post_scope=="local_region" else catalog
+                        targets=local_catalog if phase=="TASK" else catalog
                         context=rec.exploration_context(options,targets)
                         remaining=rec.action_limit()-(len(sim.steps)-1)
-                        post_plan=rec.survey_plan("POST_TASK") if phase=="TASK" and mapping.get("post_task_exploration",{}).get("enabled",False) else []
-                        force_local_review=(guided and not final_task and phase=="TASK" and
-                            mapping.get("post_task_exploration",{}).get("enabled",False) and remaining>0)
-                        can_continue=(phase=="TASK" and
-                                      (final_task or force_local_review or (mapping.get("post_task_exploration",{}).get("enabled",False)
-                                       and remaining>0 and bool(options or post_plan or waypoints)
-                                       and bool(local_catalog or post_plan or revisit or any(elevation_frontier(r) for r in rec.elevation_options.values())))))
+                        post_plan=[]
+                        force_local_review=False
+                        can_continue=False  # Task STOP never schedules a local mapping pass.
                         global_geometry_ready=bool(live_audit is not None and not geometry_completion_reasons(live_audit)
                             and not any(elevation_frontier(r) for r in rec.elevation_options.values()))
                         image=root/f"view-{serial:03}.jpg"; grid_image=root/f"grid-{serial:03}.jpg"
                         instruction=task["instruction"] if phase=="TASK" else (
-                            "FINAL GLOBAL MAPPING: resolve remaining reachable gaps." if final_task else
-                            "LOCAL MAPPING: fill nearby gaps, defer visible onward areas.")
+                            "FINAL GLOBAL MAPPING: resolve remaining reachable gaps.")
                         preview(image,obs,options,sim.pose()["position"],instruction)
                         indexed_frames={f["id"]:f for f in rec.frames}
                         with rec.timed("geometry_repair_catalog"):
@@ -1540,7 +1531,7 @@ def collect(args, cfg):
                                 try:
                                     with rec.timed("gpt"):
                                         agent.observe(indexed_frames[frame],root=root)
-                                        raw=agent.decide(teacher,request,images,supplement_enabled=supplement_enabled)
+                                        raw=agent.decide(teacher,request,images,supplement_enabled=False)
                                 except TeacherError:
                                     if not review: raise
                                     raw=blocked_choice(request,"GPT loop recovery unavailable; stop without claiming completion.")
@@ -1566,7 +1557,7 @@ def collect(args, cfg):
                                     correction={**request,"validation_feedback":str(exc),"previous_invalid_response":raw}
                                     if count_global: global_gpt_requests+=1
                                     with rec.timed("gpt"):
-                                        corrected=agent.decide(teacher,correction,images,supplement_enabled=supplement_enabled)
+                                        corrected=agent.decide(teacher,correction,images,supplement_enabled=False)
                                     try:
                                         choice=validate_action(corrected,request)
                                     except ValueError as exc:
@@ -1624,7 +1615,7 @@ def collect(args, cfg):
                                     "teacher_stop" if choice.get("stop") else (
                                     "teacher_end" if phase=="POST_TASK" else "teacher_unresolved"))
                             if phase=="TASK":
-                                post_requested=bool(choice.get("stop") and choice.get("explore_after_stop") and can_continue)
+                                post_requested=False
                             break
                         execution_frame_start=len(rec.frames)
                         if choice.get("geometry_repair"):
@@ -1683,12 +1674,8 @@ def collect(args, cfg):
                         task_end=len(sim.steps)-1
                         rec.task_boundary=task_end
                         rec.save(obs,ident,"task_end")
-                        # A task STOP is not a mapping STOP. Schedule a separate
-                        # GPT local review even if the task response did not ask for it.
-                        local_review_required=(guided and not final_task and error is None and
-                            mapping.get("post_task_exploration",{}).get("enabled",False) and
-                            len(sim.steps)-1<rec.action_limit("POST_TASK"))
-                        if local_review_required: post_requested=True
+                        # Do not start a local mapping pass after the task endpoint.
+                        local_review_required=False
                         # The final random task always schedules the global completion pass,
                         # even after task budget exhaustion or a model-declared task failure.
                         if final_task and error is None: post_requested=True
@@ -1737,7 +1724,7 @@ def main(argv=None):
     parser.add_argument("--resume",action="store_true",help="continue the next pre-sampled random task within the existing task budget")
     parser.add_argument("--continue-global",action="store_true",
                         help="resume incomplete global exploration from its last recorded pose")
-    parser.add_argument("--no-detector",action="store_true",help="legacy compatibility; capture no longer runs SAM")
+    parser.add_argument("--no-detector",action="store_true",help="disable semantic detector during diagnostic capture")
     parser.add_argument("--revisit",help="whole-map review_status.json with known node revisits")
     args = parser.parse_args(argv)
     if args.max_decisions is not None and args.max_decisions<=0:

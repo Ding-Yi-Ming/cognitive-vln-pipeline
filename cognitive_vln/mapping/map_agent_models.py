@@ -5,7 +5,6 @@ from pydantic import BaseModel, ConfigDict, Field
 
 class MapAgentPhase(str,Enum):
     EXPLORE_TASK="explore_task"
-    LOCAL_INSPECT="local_inspect"
     GLOBAL_COVERAGE="global_coverage"
     SPATIAL_UNDERSTANDING="spatial_understanding"
     ENTITY_REVIEW="entity_review"
@@ -27,14 +26,13 @@ class ObservationNotes(BaseModel):
     frontier_id:Optional[str]=None
     local_intent:Optional[Literal["fill_nearby_gap","inspect_ambiguous_boundary","return_to_local_gap"]]=None
     uncertainty:Optional[str]=None
-    inspect_after_stop:bool=False
     repair_verdict:Optional[Literal["confirmed","false_positive","uncertain"]]=None
 
 class AgentAction(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
     operation:Literal["EXECUTE_TASK_WAYPOINT","REQUEST_SURVEY","REQUEST_SAM_DETECTION",
         "REQUEST_ENTITY_REVIEW","REQUEST_SPATIAL_UNDERSTANDING","NAVIGATE_TO_VIEWPOINT",
-        "REQUEST_PORTAL_VERIFICATION","COMPLETE_LOCAL_INSPECTION","COMPLETE_GLOBAL_COVERAGE",
+        "REQUEST_PORTAL_VERIFICATION","COMPLETE_GLOBAL_COVERAGE",
         "REQUEST_FREEZE_AUDIT","STOP","BLOCKED"]
     target_id:Optional[str]=None
     purpose:str=Field(min_length=1,max_length=200)
@@ -42,3 +40,61 @@ class AgentAction(BaseModel):
     expected_evidence:list[str]=Field(default_factory=list,max_length=8)
     reason:str=Field(min_length=1,max_length=1000)
     observations:ObservationNotes=Field(default_factory=ObservationNotes)
+
+class Proposal(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    evidence_refs:list[str]=Field(min_length=1,max_length=8)
+    status:Literal["candidate","inferred","uncertain"]="candidate"
+
+class SceneUnderstanding(Proposal):
+    region_category:Optional[str]=None
+    features:list[str]=Field(default_factory=list,max_length=3)
+
+class EntityAssociationProposal(Proposal):
+    category:str
+    candidate_entity_ids:list[str]=Field(default_factory=list,max_length=8)
+    hypothesis:Literal["new_candidate","possible_match","ambiguous"]
+    requires_detection:bool=False
+
+class SpatialRelationProposal(Proposal):
+    subject_id:str
+    relation:Literal["object_region","region_portal","connects","near","visible_from"]
+    object_id:str
+
+class MapUpdateProposal(Proposal):
+    target_id:str
+    operation:Literal["add_semantic_evidence","request_review"]
+    reason:str=Field(min_length=1,max_length=300)
+
+class PerceptionRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    tool:Literal["sam","entity_review","spatial_understanding","portal_verification"]
+    frame_refs:list[str]=Field(min_length=1,max_length=8)
+    vocabulary_tier:Literal["core","extended","full"]="core"
+    requested_categories:list[str]=Field(default_factory=list,max_length=30)
+    target_entity_ids:list[str]=Field(default_factory=list,max_length=8)
+    reason:str=Field(min_length=1,max_length=300)
+
+class ObservationRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    target_id:str
+    expected_knowledge:str=Field(min_length=1,max_length=300)
+
+class TaskProgressAssessment(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    completed:list[str]=Field(default_factory=list,max_length=8)
+    remaining:list[str]=Field(default_factory=list,max_length=8)
+    possible_goal:bool=False
+
+class JointMappingDecision(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    navigation:AgentAction
+    scene_understanding:Optional[SceneUnderstanding]=None
+    entity_associations:list[EntityAssociationProposal]=Field(default_factory=list,max_length=16)
+    spatial_relations:list[SpatialRelationProposal]=Field(default_factory=list,max_length=16)
+    map_updates:list[MapUpdateProposal]=Field(default_factory=list,max_length=16)
+    perception_requests:list[PerceptionRequest]=Field(default_factory=list,max_length=4)
+    observation_request:Optional[ObservationRequest]=None
+    task_progress:TaskProgressAssessment
+    unresolved_questions:list[str]=Field(default_factory=list,max_length=8)
+    decision_summary:str=Field(min_length=1,max_length=500)

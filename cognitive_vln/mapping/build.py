@@ -150,7 +150,7 @@ def build(args,cfg):
             raise ValueError("only the current official sensor-connected mapping protocol is supported")
         if (meta.get("uses_reference_geometry") is not False
             or meta.get("mapping_geometry_validation")!=mode
-            or meta.get("task_mapping_protocol")!="random_task_semantic_local_then_global"
+            or meta.get("task_mapping_protocol")!="task_integrated_semantic_then_global_v3"
             or meta.get("mapping_evidence_protocol")!=EVIDENCE_PROTOCOL):
             raise ValueError("a fresh capture from the current semantic exploration protocol is required")
         validate_task_traces(traces,cfg["mapping_tasks"])

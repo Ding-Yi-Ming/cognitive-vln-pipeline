@@ -8,14 +8,14 @@ from pathlib import Path
 from uuid import uuid4
 import fcntl
 
-from .map_agent_models import MapAgentPhase,AgentAction
-from .map_agent_tools import operation_catalog,public_catalog,execution_choice
-from .agent_prompts import ACTION_PROMPT
+from .map_agent_models import MapAgentPhase,JointMappingDecision
+from .map_agent_tools import operation_catalog,public_catalog,execution_choice,validate_joint
+from .agent_prompts import JOINT_PROMPT
 from ..semantic.map_knowledge_state import MapKnowledgeState,append_event,atomic_json,utc
 from ..semantic.evidence_registry import evidence_registry
 
 _ACTIVE=ContextVar("mapping_agent",default=None)
-PROTOCOL="unified_map_agent_operations_v2"
+PROTOCOL="task_integrated_joint_mapping_v3"
 DEFAULTS={"max_total_decisions":550,"max_additional_observations":40,"max_review_calls":12,
           "max_local_inspections_per_task":4,"max_global_observations":40,"max_retries_per_decision":1}
 
@@ -161,9 +161,12 @@ class MapAgent:
         catalog=operation_catalog(request,self.phase)
         state=self.store.state
         gaps={k:v for k,v in state["knowledge_gaps"].items() if v.get("status") not in {"resolved","rejected"}}
+        refs=sorted(k for k,v in state["evidence_index"].items() if v.get("frame_id")==request.get("frame") and v.get("rgb_sha256") and v.get("camera_pose_world"))
+        request={**request,"joint_evidence_refs":refs}
         context={**request,"agent_phase":self.phase.value,"state_revision":state["revision"],
                  "knowledge_summary":self.summarize(),"open_knowledge_gaps":dict(list(gaps.items())[:12]),
-                 "operation_catalog":public_catalog(catalog),"action_schema":AgentAction.model_json_schema()}
+                 "operation_catalog":public_catalog(catalog),"action_schema":JointMappingDecision.model_json_schema(),
+                 "known_semantic_ids":{k:list(state[k])[:40] for k in ("regions","entities","portals","joint_candidates")}}
         def ask(context):
             budgets=dict(self.store.state["budgets"])
             used=budgets.get("agent_decisions",0)
@@ -173,24 +176,43 @@ class MapAgent:
             budgets["agent_decisions"]=used+1
             self.store.program_update(budgets=budgets)
             with agent_context(self):
-                raw=teacher.json_request(ACTION_PROMPT,{**context,"state_revision":self.store.state["revision"]},images)
+                raw=teacher.json_request(JOINT_PROMPT,{**context,"state_revision":self.store.state["revision"]},images)
             try:
-                action=AgentAction.model_validate(raw)
-                execution_choice(action,request,self.phase,known_gaps=gaps)
+                joint=JointMappingDecision.model_validate(raw)
+                validate_joint(joint,request,self.store.state,self.phase)
+                action=joint.navigation
             except (ValidationError,ValueError,TypeError,KeyError) as error:
                 self.audit({"event":"agent_action_rejected","response":raw,"reason":str(error)})
                 return None,{"_invalid_agent_action":raw,"_validation_error":str(error)[:1000]}
+            self.commit_joint_proposals(joint,request)
             self.audit({"event":"agent_action_accepted","action":action.model_dump(mode="json")})
             return action,None
         action,error=ask(context)
         if error:return None,error
-        if (supplement_enabled and self.phase==MapAgentPhase.EXPLORE_TASK and
-                not is_mapping_supplement(request) and action.operation=="REQUEST_SURVEY"):
-            action,error=ask({**context,"mapping_supplement":True,
-                "previous_operation":action.model_dump(mode="json"),
-                "supplement_instruction":"Review the need for this observation using the same allowed operations."})
-            if error:return None,error
         return action,None
+
+    def commit_joint_proposals(self,joint,request):
+        """Commit validated proposals only, never inferred geometry or instance identity."""
+        state=self.store.state
+        key=f"{request['task']}:{request['seq']}"
+        row=joint.model_dump(mode="json")
+        row.update(task=request["task"],frame=request["frame"],phase=self.phase.value,
+                   perception_status="pending_not_executed" if joint.perception_requests else "not_requested")
+        candidates=deepcopy(state["joint_candidates"])
+        refs=set()
+        if joint.scene_understanding:
+            proposal=joint.scene_understanding.model_dump(mode="json")
+            refs.update(proposal["evidence_refs"])
+            candidates[key+":scene"]={**proposal,"kind":"region_candidate"}
+        for group in ("entity_associations","spatial_relations","map_updates"):
+            for index,proposal in enumerate(row[group]):
+                refs.update(proposal["evidence_refs"])
+                candidates[f"{key}:{group}:{index}"]={**proposal,"kind":group}
+        for proposal in row["perception_requests"]:refs.update(proposal["frame_refs"])
+        self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],
+            source="joint_validator",operation="joint_proposals",evidence_refs=sorted(refs),
+            reason="validated proposals; semantic/geometry verification still required",
+            updates={"joint_candidates":candidates,"joint_decisions":{**state["joint_decisions"],key:row}})
 
     def decide(self,teacher,request,images,*,supplement_enabled):
         """Dispatch only schema-validated actions to the existing guarded executor."""
