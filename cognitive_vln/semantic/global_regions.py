@@ -96,16 +96,24 @@ SCHEMA={"scene":"exact scene ID","scopes":{"scope_id":{"regions":[
      "evidence_refs":["supplied frame:view"],"children":[]}]}}}
 
 
-def scope_map(data,capture):
+def scope_map(data,capture, *, camera_pose_evidence=False):
     """Rebuild review domains directly from physical geometry, ignoring old labels."""
     result=deepcopy(data);nodes=result["geometry"]["nodes"]
     floors=[Floor.load(r) for r in result["floor_maps"]]
     scopes=geometry_review_scopes(floors,nodes)
-    observer=Observations(result["frames"],capture,nodes,floors)
-    for frame,record in result["frames"].items():
-        n=observer.floor_anchor(frame,.95,allow_cell_path=True)
-        if n:
-            scopes[nodes[n]["regions"][0]]["evidence_refs"].extend(f"{frame}:{v}" for v,item in record["views"].items() if item.get("rgb_role")!="geometry_only")
+    if camera_pose_evidence:
+        from .camera_region_binding import bind_camera_views
+        rows=bind_camera_views(result["frames"],floors,scopes,nodes)
+        result["_camera_evidence"]=rows
+        for ref,row in rows.items():
+            if row["binding_status"]=="bound":
+                scopes[row["camera_region"]]["evidence_refs"].append(ref)
+    else:
+        observer=Observations(result["frames"],capture,nodes,floors)
+        for frame,record in result["frames"].items():
+            n=observer.floor_anchor(frame,.95,allow_cell_path=True)
+            if n:
+                scopes[nodes[n]["regions"][0]]["evidence_refs"].extend(f"{frame}:{v}" for v,item in record["views"].items() if item.get("rgb_role")!="geometry_only")
     result["semantic"]["regions"]=scopes
     result["semantic"].pop("region_groups",None)
     return result
@@ -212,8 +220,10 @@ def _partition_scope(sid,scope,patch,nodes,edges,floors,selected,index):
     floor=floors[scope["floor"]]
     # Pure verified geodesic Voronoi from GPT seeds. No clearance cores or
     # watershed hard boundaries, and no distance across blocked cells.
-    cell_groups,owners=partition(floor,scope,[{tuple(nodes[n]["cell"]) for n in ss} for ss in station_sets],
-                                 clearance_bias=0.)
+    camera_cells=getattr(index,"cell",None)
+    seeds=([{camera_cells(r) for r in descriptors[rid]["label_evidence"]} for rid in leaf_ids]
+           if camera_cells else [{tuple(nodes[n]["cell"]) for n in ss} for ss in station_sets])
+    cell_groups,owners=partition(floor,scope,seeds,clearance_bias=0.)
     members=[[] for _ in leaf_ids]
     for n in scope["nodes"]:
         members[owners[tuple(nodes[n]["cell"])]].append(n)
@@ -226,7 +236,8 @@ def _partition_scope(sid,scope,patch,nodes,edges,floors,selected,index):
             raise RegionPatchError(f"region {rid} has only {len(ns)} geometry node; prefer natural larger regions",descriptors[rid]["label_evidence"])
         if descriptors[rid]["parent_region"] is not None and (len(ns)<MIN_SUBREGION_NODES or area+1e-9<MIN_SUBREGION_AREA_M2):
             raise RegionPatchError(f"optional subregion {rid} is too fine ({len(ns)} nodes, {area:.2f} m2); keep the natural larger room",descriptors[rid]["label_evidence"])
-        refs=[r for r in scope["evidence_refs"] if index.get(r) in ns]
+        refs=[r for r in scope["evidence_refs"] if r in index and
+              (owners.get(camera_cells(r))==i if camera_cells else index[r] in ns)]
         lo=(min(p[0] for p in cells),min(p[1] for p in cells));hi=(max(p[0] for p in cells),max(p[1] for p in cells))
         leaves[rid]={**descriptors[rid],"nodes":ns,"cells":[list(c) for c in sorted(cells)],
                      "anchors":sorted(station_sets[i],key=lambda n:(-nodes[n]["clearance_m"],n))[:1],
@@ -240,7 +251,9 @@ def _partition_scope(sid,scope,patch,nodes,edges,floors,selected,index):
         for child in children:descendant.extend(groups[child]["leaf_regions"] if child in groups else [child])
         ns=sorted({n for rid in descendant for n in leaves[rid]["nodes"]})
         # Parent evidence must originate inside its descendants, not a distant view.
-        if any(index[r] not in ns for r in descriptor["label_evidence"]):
+        descendant_cells={tuple(c) for rid in descendant for c in leaves[rid]["cells"]}
+        if any((camera_cells(r) not in descendant_cells if camera_cells else index[r] not in ns)
+               for r in descriptor["label_evidence"]):
             raise RegionPatchError("parent evidence station outside its descendants",descriptor["label_evidence"])
         if len(region_components(nodes,edges,ns))!=1:
             raise RegionPatchError("parent must be a connected union of descendant leaves",descriptor["label_evidence"])
@@ -343,7 +356,8 @@ def _repair_request(scoped,capture,dest,context,index,sid,previous,error,focus,s
     prior=context["scopes"].get(sid,{})
     request={"scene":context["scene"],"schema":SCHEMA,
         "scopes":{sid:{**{k:v for k,v in prior.items() if k!="views"},
-            "views":{r:{"node":index[r],"position":nodes[index[r]]["position"]} for r in sorted(permitted)}}},
+            "views":{r:(index.context(r,nodes) if hasattr(index,"context") else
+                        {"node":index[r],"position":nodes[index[r]]["position"]}) for r in sorted(permitted)}}},
         "previous_scope_tree":previous,"validation_error":error[:500],
         "focus_refs":refs,"selected_view_refs":actual,
         "previously_supplied_view_refs":sorted(allowed&shown),
@@ -356,7 +370,10 @@ from ..performance import timed
 @timed("global_region_review")
 def run_global_review(data,capture,traces,dest,cfg):
     dest=Path(dest);dest.mkdir(parents=True,exist_ok=True)
-    scoped=scope_map(data,capture)
+    scoped=(scope_map(data,capture,camera_pose_evidence=True) if cfg.get("camera_pose_evidence",False)
+            else scope_map(data,capture))
+    if "_camera_evidence" in scoped:
+        write_json(dest/"region_evidence_audit.json",scoped["_camera_evidence"])
     context,images,index=prepare(scoped,capture,traces,dest,cfg.get("max_visual_review_views",72),
                                  selector=select_global_views)
     context["scopes"]=context.pop("regions")
@@ -423,6 +440,12 @@ def run_global_review(data,capture,traces,dest,cfg):
     result["region_refinement"].update(review_requests=len(audit["requests"]),review_cache_hits=teacher.cache_hits,
         review_api_attempts=teacher.calls,local_repair_requests=max(0,len(audit["requests"])-1),
         review_images_total=sum(r["image_count"] for r in audit["requests"]))
+    if "_camera_evidence" in scoped:
+        from .camera_region_binding import bind_camera_views
+        final_rows=bind_camera_views(result["frames"],list(floors.values()),
+                                     result["semantic"]["regions"],result["geometry"]["nodes"])
+        write_json(dest/"region_evidence_audit.json",{"physical_scopes":scoped["_camera_evidence"],
+                                                      "final_regions":final_rows})
     write_json(dest/"region_review.json",raw)
     result["source"]["region_review_sha256"]=file_digest(dest/"region_review.json")
     write_json(dest/"region_refinement.json",result["region_refinement"])

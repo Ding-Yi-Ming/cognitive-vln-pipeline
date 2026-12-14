@@ -73,6 +73,9 @@ approach positions, physical edges or safety constraints. Output only structured
 
 def view_index(data, floors):
     """Bind each archived view to an existing, same-floor, physically reachable station."""
+    if "_camera_evidence" in data:
+        from .camera_region_binding import CameraViewIndex
+        return CameraViewIndex(data["_camera_evidence"])
     observer = Observations(data["frames"], data["capture_root"], data["geometry"]["nodes"], floors)
     regions = data["semantic"]["regions"]
     by_frame = {}
@@ -371,7 +374,8 @@ def prepare(data,capture,traces,dest,limit, *, selector=select_views):
           "boundary_evidence":["supplied frame:view; only for split"]}}},
         "map_legend":"Colors distinguish existing geometric basins, dark is blocked, gray is unknown; node IDs identify actual geometry stations. A colored region is not a confirmed room.",
         "regions":{rid:{"label":r["label"],"floor":r["floor"],"area_m2":r["area_m2"],
-                    "views":{ref:{"node":index[ref],"position":nodes[index[ref]]["position"]}
+                    "views":{ref:(index.context(ref,nodes) if hasattr(index,"context") else
+                                  {"node":index[ref],"position":nodes[index[ref]]["position"]})
                              for ref in selected if ref in r["evidence_refs"]}}
                    for rid,r in data["semantic"]["regions"].items()
                    if set(selected)&set(r["evidence_refs"])},
