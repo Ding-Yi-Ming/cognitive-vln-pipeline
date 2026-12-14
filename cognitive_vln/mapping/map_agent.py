@@ -15,10 +15,10 @@ from ..semantic.map_knowledge_state import MapKnowledgeState,append_event,atomic
 from ..semantic.evidence_registry import evidence_registry
 
 _ACTIVE=ContextVar("mapping_agent",default=None)
-PROTOCOL="task_integrated_joint_mapping_v3"
+PROTOCOL="task_integrated_joint_mapping_v4"
 DEFAULTS={"max_total_decisions":550,"max_additional_observations":40,"max_review_calls":12,
           "max_joint_decisions_per_task":12,"max_observation_subtasks_per_task":3,
-          "max_global_observations":40,"max_retries_per_decision":1}
+          "max_global_observations":40,"max_retries_per_decision":1,"max_observation_detour_m":4}
 
 def settings(config):
     result={**DEFAULTS,**config.get("mapping_agent",{})}
@@ -189,7 +189,8 @@ class MapAgent:
         obs_used=sum(v.get("task")==request["task"] and v.get("observation_request") is not None for v in state["joint_decisions"].values())
         available=["sam","entity_review"] if self.online_perception is not None and not self.online_perception.disabled else []
         request={**request,"joint_evidence_refs":refs,"available_perception_tools":available,
-                 "remaining_observation_budget":max(0,self.config["max_observation_subtasks_per_task"]-obs_used)}
+                 "remaining_observation_budget":max(0,self.config["max_observation_subtasks_per_task"]-obs_used),
+                 "max_observation_detour_m":self.config["max_observation_detour_m"]}
         context={**request,"agent_phase":self.phase.value,"state_revision":state["revision"],
                  "knowledge_summary":self.summarize(),"open_knowledge_gaps":dict(list(gaps.items())[-12:]),
                  "operation_catalog":public_catalog(catalog),"action_schema":JointMappingDecision.model_json_schema(),

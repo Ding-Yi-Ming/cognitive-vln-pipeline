@@ -148,7 +148,7 @@ def coverage_summary(count, independent):
             "independent_fraction":double/max(1,n)}
 
 
-def refine_global_selection(frames, capture, mapping, depth_loader, *, reference_frames=None):
+def refine_global_selection(frames, capture, mapping, depth_loader, *, reference_frames=None,protected_refs=()):
     """Cull retained images globally with cumulative, non-transitive certificates.
 
     The optional pure-simulator H3 reference is audit-only and uses the same
@@ -372,7 +372,17 @@ def refine_global_selection(frames, capture, mapping, depth_loader, *, reference
     order=sorted(active,key=lambda i:(False if independent_sources else rows[i][3],
                     int(np.count_nonzero(count[supports[i]]==1)),
                     len(supports[i]),i))
+    protected_refs=set(protected_refs)
+    aliases={f["id"]:f.get("geometry_reused_from") for f in frames}
+    for ref in tuple(protected_refs):
+        fid,_,view=ref.partition(":")
+        while aliases.get(fid):
+            fid=aliases[fid];protected_refs.add(fid+":"+view)
     for index,i in enumerate(order,1):
+        if rows[i][0]["id"]+":"+rows[i][1] in protected_refs:
+            reasons["online_semantic_evidence_required"]+=1
+            checks[i]={"reason":"online_semantic_evidence_required"}
+            continue
         ids=supports[i]
         trial=count.copy();trial[ids]-=1
         if h3["independent_views"]==1:

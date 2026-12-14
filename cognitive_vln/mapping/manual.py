@@ -1254,7 +1254,7 @@ def collect(args, cfg):
                     with rec.timed("global_semantic_photo_selection"):
                         try:
                             photo_audit=refine_global_selection(
-                                rec.frames,root,mapping,load_depth)
+                                rec.frames,root,mapping,load_depth,protected_refs={ref for table in ("working_regions","working_portals","online_instances","online_instance_history") for record in agent.store.state[table].values() for ref in record.get("evidence_refs",[])})
                         except Exception as exc:
                             import traceback
                             traceback.print_exc()
@@ -1561,6 +1561,8 @@ def collect(args, cfg):
                                 try:
                                     with rec.timed("gpt"):
                                         agent.observe(indexed_frames[frame],root=root)
+                                        for fid in set((current_survey or {}).get("frames",{}).values())-{frame}:
+                                            if fid in indexed_frames:agent.observe(indexed_frames[fid],root=root)
                                         raw=agent.decide(teacher,request,images,supplement_enabled=False)
                                 except TeacherError:
                                     if not review: raise
@@ -1670,6 +1672,9 @@ def collect(args, cfg):
                             loop_guard.acknowledge_repair(current,audit["connected_gain_cells"])
                             note["motion"]={"moves":0,"geometry_repair":audit["status"]}
                             loop_guard.record(choice,request,note["motion"])
+                            joint_row=agent.store.state["joint_decisions"].get(f"{ident}:{serial}",{})
+                            if joint_row.get("observation_request") and (note["motion"].get("arrived") or (choice.get("survey") or choice.get("steps")==0) and not note["motion"].get("failure")):
+                                rec.save(obs,ident,"decision")
                             agent.record_execution(request,note["motion"],rec.frames[execution_frame_start:],root)
                             continue
                         if choice.get("survey"):
@@ -1691,6 +1696,9 @@ def collect(args, cfg):
                             note["motion"]=motion
                             if motion.get("surveys"): pending_survey=motion["surveys"][-1]
                         loop_guard.record(choice,request,note["motion"])
+                        joint_row=agent.store.state["joint_decisions"].get(f"{ident}:{serial}",{})
+                        if joint_row.get("observation_request") and (note["motion"].get("arrived") or (choice.get("survey") or choice.get("steps")==0) and not note["motion"].get("failure")):
+                            rec.save(obs,ident,"decision")
                         agent.record_execution(request,note["motion"],rec.frames[execution_frame_start:],root)
                         if choice.get("frontier_id"):
                             motion=note["motion"]

@@ -122,6 +122,16 @@ def validate_joint(decision,request,state,phase):
             raise ValueError("unknown perception category or target")
     if decision.observation_request:
         if request.get("remaining_observation_budget",0)<=0:raise ValueError("observation budget exhausted")
-        if decision.navigation.operation!="REQUEST_SURVEY" or decision.observation_request.target_id!=decision.navigation.target_id or (decision.navigation.target_id!="survey" and not (decision.navigation.target_id or "").startswith("scan:")):
-            raise ValueError("observation must be an offered survey executed before task STOP")
+        action=decision.navigation
+        if decision.observation_request.target_id!=action.target_id:
+            raise ValueError("observation target must equal offered navigation target")
+        if action.operation=="REQUEST_SURVEY" and (action.target_id=="survey" or (action.target_id or "").startswith("scan:")):
+            pass
+        elif action.operation in {"EXECUTE_TASK_WAYPOINT","NAVIGATE_TO_VIEWPOINT"}:
+            target=next((t for t in request.get("navigation_targets",[]) if t["id"]==action.target_id),None)
+            if target is None or type(target.get("known_path_distance_m")) not in (int,float) or not 0<=target["known_path_distance_m"]<=request.get("max_observation_detour_m",0):
+                raise ValueError("observation needs a bounded, offered connected viewpoint")
+            gap=state["knowledge_gaps"].get(action.target_knowledge_gap)
+            if not gap or gap.get("status") in {"resolved","rejected"}:raise ValueError("moving observation requires a pending knowledge gap")
+        else:raise ValueError("observation must use a safe survey or connected viewpoint before STOP")
     return choice

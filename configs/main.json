@@ -129,7 +129,6 @@
       "reserve_navigation_actions": 64
     },
     "post_task_exploration": {
-      "enabled": true,
       "final_global_max_actions": 500
     },
     "range_sensor": {
@@ -183,7 +182,8 @@
     "max_global_observations": 40,
     "max_retries_per_decision": 1,
     "max_joint_decisions_per_task": 12,
-    "max_observation_subtasks_per_task": 3
+    "max_observation_subtasks_per_task": 3,
+    "max_observation_detour_m": 4
   },
   "teacher": {
     "model": null,

@@ -42,7 +42,7 @@
       "require_dataset": true,
       "max_position_m": 1.5,
       "max_angle_deg": 60,
-      "min_overlap": 0.10,
+      "min_overlap": 0.1,
       "min_agreement": 0.7,
       "replace_agreement": 0.7,
       "replace_position_m": 0.45,
@@ -130,7 +130,6 @@
       "reserve_navigation_actions": 64
     },
     "post_task_exploration": {
-      "enabled": true,
       "final_global_max_actions": 500
     },
     "range_sensor": {
@@ -292,5 +291,8 @@
     "max_object_range_m": 2.5,
     "min_label_similarity": 0.82,
     "instance_merge_m": 0.15
+  },
+  "mapping_agent": {
+    "max_observation_detour_m": 4
   }
 }
