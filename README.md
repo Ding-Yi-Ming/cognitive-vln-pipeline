@@ -293,3 +293,20 @@ done
 只比较语义时可直接调用 `label-instances --input .../frozen_instances.json
 --model Qwen3.5-9B --output artifacts/labels-9b`，无需 Habitat/SAM GPU 推理。
 详见 [独立标注接口](docs/instance_labeling.md)。
+
+### 房间自主探索与受控消融
+
+默认启用 `room_exploration` 的四项能力：自主地标发现、导航相关房间充分性、主动观察、在线感知。普通连续运动由原生安全执行器负责；认知事件才调用联合 GPT 决策。GPT 只能选择已提供的安全观察点，获取新证据不自动解决 gap；语义充分不等于 Portal 几何可通行。所有 unresolved、blocked、partial 均保留，最后一次全局覆盖独立执行。
+
+运行状态位于输出目录的 `agent/knowledge_state.json`、`agent/knowledge_state_events.jsonl`、处理账本及冻结 manifest。旧产物的语义证据与真实采集证据不混用。在线区域/入口检查只生成测量候选，离线继续独立验证几何、两侧照片和实走跨越；局部未确认 scope 不能变成 verified。
+
+生成四组匹配配置（保持同一基础配置的场景、任务、模型、预算等字段，分别使用独立输出目录）：
+
+```bash
+python scripts/prepare_v7_ablation.py --config configs/main.json --output configs/ablation_v7
+for ARM in core45_offline gpt_landmarks gpt_room_sufficiency full_agent; do
+  .sim/bin/python -m cognitive_vln.cli map --config "configs/ablation_v7/$ARM.json" --output "artifacts/ablation_v7/$ARM"
+done
+```
+
+配置生成不等同于实验完成。地图质量、False-Sufficient Rate（独立标注）、GPU 故障注入以及小模型 SR/SPL/nDTW/sDTW 必须在同一真实场景和冻结评测协议下实测。

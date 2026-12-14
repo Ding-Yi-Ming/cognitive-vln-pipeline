@@ -51,3 +51,13 @@ def cognition_fingerprint(request,state,refs,images,model,prompt):
     relevant={key:state.get(key,{}) for key in ("working_regions","working_portals","working_landmarks","online_instances","knowledge_gaps","room_knowledge","active_room")}
     safety={key:request.get(key) for key in ("pose","instruction","navigation_targets","scan_yaws","max_forward_steps_by_yaw","remaining_action_budget","last_action_feedback","task_region_observations","route_survey","geometry_repair_candidates")}
     return identity({"task":request["task"],"event":request.get("cognition_event"),"evidence_ids":sorted(state["evidence_index"][ref].get("evidence_id",ref) for ref in refs),"image_hashes":[file_hash(p) for p in images],"relevant_state":relevant,"navigation":safety,"model":model,"prompt":prompt})
+
+
+def request_fingerprint(request,state,refs,images,model,prompt):
+    """Stable input key for replay of one concrete decision, not semantic state."""
+    fields=("task","seq","frame","phase","instruction","pose","cognition_event","navigation_targets",
+            "scan_yaws","max_forward_steps_by_yaw","remaining_action_budget","last_action_feedback",
+            "route_survey","geometry_repair_candidates","survey_available","action_budget_exhausted")
+    return identity({"request":{k:request.get(k) for k in fields},
+        "evidence":[(ref,state["evidence_index"][ref].get("evidence_id"),state["evidence_index"][ref].get("rgb_sha256")) for ref in refs],
+        "images":[file_hash(p) for p in images],"model":model,"prompt":prompt})

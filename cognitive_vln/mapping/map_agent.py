@@ -207,7 +207,10 @@ class MapAgent:
         refs=sorted(k for k,v in state["evidence_index"].items() if (v.get("frame_id")==request.get("frame") or (v.get("frame_id") in survey_frames and v.get("view")=="front")) and v.get("rgb_sha256"))
         if "retrieved_evidence_refs" in request:
             refs=[ref for ref in request["retrieved_evidence_refs"] if ref in state["evidence_index"] and state["evidence_index"][ref].get("rgb_sha256")]
-        from .evidence_retriever import cognition_fingerprint
+        from .evidence_retriever import cognition_fingerprint,request_fingerprint
+        replay_id=request_fingerprint(request,state,refs,images,teacher.request_settings(request),JOINT_PROMPT)
+        decision_key=f"{request['task']}:{request['seq']}"
+        previous=state["joint_decisions"].get(decision_key,{})
         cognition_id=cognition_fingerprint(request,state,refs,images,teacher.request_settings(request),JOINT_PROMPT)
         cached=self.processing_ledger.stage("cognition",cognition_id)
         obs_used=sum(v.get("task")==request["task"] and v.get("observation_request") is not None for v in state["joint_decisions"].values())
@@ -229,6 +232,26 @@ class MapAgent:
                  "working_portals":{k:_selected(v,("description","candidate_region_ids","semantic_status","evidence_refs")) for k,v in list(state["working_portals"].items())[-30:]},
                  "available_perception_tools":available}
         def ask(context):
+            # An exact replay of a journaled decision is not a fresh cognition
+            # event merely because its own commit advanced semantic revision.
+            if previous.get("request_fingerprint")==replay_id and previous.get("validated_action"):
+                if previous.get("observation_request") and previous.get("observation_status")!="requested":
+                    return None,{"_invalid_agent_action":True,"_validation_error":"observation already executed; request reassessment with new evidence"}
+                try:
+                    prior=JointMappingDecision.model_validate({k:v for k,v in previous.items() if k in JointMappingDecision.model_fields})
+                    action=AgentAction.model_validate(previous["validated_action"])
+                    execution_choice(action,request,self.phase,known_gaps=self.store.state["knowledge_gaps"])
+                except (ValueError,KeyError,TypeError):
+                    return None,{"_invalid_agent_action":True,"_validation_error":"previous decision is no longer safe; request a new decision"}
+                # Durable per-request receipts make interrupted perception
+                # resumable without calling GPT for the same event again.
+                if previous.get("perception_status")=="pending_not_executed":
+                    self.execute_joint_perception(prior,request)
+                self.processing_ledger.record_stage("cognition",previous["cognition_task_id"],"completed",
+                    {"decision_key":decision_key,"joint":prior.model_dump(mode="json"),"action":action.model_dump(mode="json"),
+                     "request_fingerprint":replay_id,"recovered":True})
+                self.audit({"event":"cognition_reused","decision_key":decision_key,"cognition_task_id":previous["cognition_task_id"]})
+                return action,None
             if cached and cached.get("status")=="completed" and cached.get("decision_key") in self.store.state["joint_decisions"]:
                 # Reuse only a decision without side-effecting perception or
                 # observation requests; never repeat a physical subtask on cache hit.
@@ -278,7 +301,7 @@ class MapAgent:
                 self.processing_ledger.record_stage("cognition",cognition_id,"failed",{**info,"error":str(error)[:500]})
                 self.audit({"event":"agent_action_rejected","response":raw,"reason":str(error)})
                 return None,{"_invalid_agent_action":raw,"_validation_error":str(error)[:1000]}
-            self.commit_joint_proposals(joint,request)
+            self.commit_joint_proposals(joint,request,cognition_task_id=cognition_id,request_fingerprint=replay_id,validated_action=action)
             receipt={**info,"decision_key":f"{request['task']}:{request['seq']}","joint":joint.model_dump(mode="json"),"action":action.model_dump(mode="json")}
             self.processing_ledger.record_stage("cognition",cognition_id,"validated",receipt)
             self.execute_joint_perception(joint,request)
@@ -289,14 +312,16 @@ class MapAgent:
         if error:return None,error
         return action,None
 
-    def commit_joint_proposals(self,joint,request):
+    def commit_joint_proposals(self,joint,request,*,cognition_task_id=None,request_fingerprint=None,validated_action=None):
         """Commit validated proposals only, never inferred geometry or instance identity."""
         state=self.store.state
         key=f"{request['task']}:{request['seq']}"
         row=joint.model_dump(mode="json")
         row.update(task=request["task"],frame=request["frame"],phase=self.phase.value,
-                   perception_status="pending_not_executed" if joint.perception_requests else "not_requested",
+                   perception_status="pending_not_executed" if joint.perception_requests or any(x.requested_detection for x in joint.landmark_discovery) else "not_requested",
                    observation_status="requested" if joint.observation_request else "not_requested")
+        if cognition_task_id is not None:
+            row.update(cognition_task_id=cognition_task_id,request_fingerprint=request_fingerprint,validated_action=validated_action.model_dump(mode="json"))
         candidates=deepcopy(state["joint_candidates"])
         refs=set()
         if joint.scene_understanding:
@@ -349,8 +374,13 @@ class MapAgent:
             requests.insert(0,{"tool":"sam","frame_refs":current.evidence_refs[:2],"vocabulary_tier":"core",
                          "requested_categories":[],"target_entity_ids":[],"reason":"new region semantic candidate"})
         results=[]
+        from .processing_ledger import identity
         for req in requests:
             state=self.store.state
+            request_id=identity([key,req])
+            prior=next((x for x in state["perception_results"] if x.get("request_id")==request_id),None)
+            if prior is not None:
+                results.append(prior["status"]);continue
             used=sum(x.get("task")==request["task"] and x.get("request",{}).get("tool")=="sam" for x in state["perception_results"])
             limit=service.cfg.get("perception",{}).get("max_sam_requests_per_task",5)
             review_used=sum(x.get("task")==request["task"] and x.get("request",{}).get("tool")=="entity_review" for x in state["perception_results"])
@@ -365,6 +395,7 @@ class MapAgent:
                     result={"task":request["task"],"decision":key,"request":req,"status":"failed","views":[],"error":type(error).__name__,"reason":str(error)[:300]}
                     rows=None
             state=self.store.state
+            result={**result,"request_id":request_id}
             updates={"perception_results":state["perception_results"]+[result]}
             if rows is not None:
                 updates["online_instances"]=rows

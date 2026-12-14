@@ -97,3 +97,62 @@ def test_room_gap_resolution_requires_new_observation(tmp_path):
     joint=decision(store.state,req,unresolved_knowledge=[gap])
     store.program_update(**apply_room(store.state,{},joint,req,"task:1"))
     with pytest.raises(ValueError):validate_room(decision(store.state,req,unresolved_knowledge=[{**gap,"status":"resolved"}]),req,store.state)
+
+
+def test_agent_observation_round_trip_and_exact_replay(tmp_path):
+    from cognitive_vln.mapping.map_agent import MapAgent
+    from cognitive_vln.mapping.room_exploration import begin_observation
+    from PIL import Image
+    import numpy as np
+    agent=MapAgent.open(tmp_path,{"scene":"s"},"sensor")
+    def frame(i):
+        rgb=f"f{i}.png";depth=f"f{i}.npy"
+        Image.new("RGB",(4,4),(i*100,0,0)).save(tmp_path/rgb)
+        np.save(tmp_path/depth,np.ones((4,4),dtype=np.float32))
+        pose={"position":[float(i),0.,0.],"rotation_xyzw":[0.,0.,0.,1.]}
+        return {"id":f"f{i}","pose":pose,"views":{"front":{"rgb":rgb,"depth":depth,
+            "camera":{**pose,"fx":2.,"fy":2.,"cx":1.5,"cy":1.5,"width":4,"height":4}}}}
+    f0=frame(0);f1=frame(1)
+    agent.observe(f0,root=tmp_path)
+    base={"task":"t","seq":1,"frame":"f0","phase":"TASK","exploration_scope":"task_integrated",
+        "instruction":"Find a useful landmark","views":["front"],"navigation_targets":[],
+        "scan_yaws":[15],"max_forward_steps_by_yaw":{},"survey_available":True}
+    class Teacher:
+        calls=0
+        def request_settings(self,request):return {"model":"test"}
+        def json_request(self,prompt,request,images):
+            self.calls+=1;ctx=request["room_context"];ref=request["frame"]+":front"
+            rid=ctx["active_room_id"] or ctx["room_candidate_id"]
+            old=ctx["rooms"].get(rid,{})
+            gid=(next(iter(old["knowledge_gaps"])) if old else ctx["new_room_gap_ids"][rid][0])
+            scene={"evidence_refs":[ref],"region_category":"living room","perspective":"camera_inside_candidate",
+                "region_action":"same_region" if old else "create_candidate","region_id":old.get("region_id")}
+            gap={"gap_id":gid,"kind":"landmark","description":"identify landmark","evidence_refs":[ref]}
+            room={"room_id":rid,"region_category":"living room","room_understanding":"navigation room",
+                "sufficiency_reason":"new evidence needed" if not old else "new evidence identifies landmark",
+                "evidence_refs":[ref],"exploration_status":"continue" if not old else "sufficient"}
+            if not old:
+                room.update(unresolved_knowledge=[gap],candidate_viewpoint_id="survey",next_observation_goal="inspect landmark")
+                nav={"operation":"REQUEST_SURVEY","target_id":"survey","target_knowledge_gap":gid,"purpose":"observe","reason":"inspect"}
+                observation={"target_id":"survey","expected_knowledge":"identify landmark"}
+            else:
+                room.update(unresolved_knowledge=[{**gap,"status":"resolved"}],resolved_knowledge_refs=[gid])
+                nav={"operation":"STOP","purpose":"complete task","reason":"observed evidence"}
+                observation=None
+            return {"navigation":nav,"scene_understanding":scene,"room_exploration":room,
+                "observation_request":observation,"task_progress":{},"decision_summary":"test"}
+    teacher=Teacher()
+    assert agent.decide(teacher,base,[tmp_path/"f0.png"],supplement_enabled=False)["survey"]
+    assert agent.decide(teacher,base,[tmp_path/"f0.png"],supplement_enabled=False)["survey"]
+    assert teacher.calls==1
+    rid=agent.store.state["active_room"];gid=next(iter(agent.store.state["room_knowledge"][rid]["knowledge_gaps"]))
+    begin_observation(agent.store,base)
+    assert agent.store.state["room_knowledge"][rid]["phase"]=="OBSERVATION_EXECUTING"
+    agent.record_execution(base,{"moves":1,"arrived":True},[f1],tmp_path)
+    assert agent.store.state["knowledge_gaps"][gid]["status"]=="pending"
+    assert agent.store.state["knowledge_gaps"][gid]["observation_evidence_refs"]==["f1:front"]
+    resumed=MapAgent.open(tmp_path,{"scene":"s"},"sensor")
+    assert resumed.decide(teacher,{**base,"frame":"f1","seq":2},[tmp_path/"f1.png"],supplement_enabled=False)["stop"]
+    assert resumed.store.state["room_knowledge"][rid]["status"]=="sufficient"
+    assert resumed.store.state["knowledge_gaps"][gid]["status"]=="resolved"
+    assert teacher.calls==2
