@@ -9,7 +9,7 @@ from pathlib import Path
 from time import time,perf_counter
 from hashlib import sha256
 import sqlite3,json,fcntl
-from ..semantic.raw_mask_store import encode,identity,raw_records
+from ..semantic.raw_mask_store import encode,identity,raw_records,validate_raw_record
 
 DONE={"completed","completed_empty"}
 PROTOCOL="processing_ledger_v6"
@@ -182,6 +182,12 @@ class ProcessingLedger:
             if broken:raise ValueError("completed detection has missing or inconsistent batch")
             orphan=db.execute("SELECT COUNT(*) FROM masks m LEFT JOIN batches b ON m.batch=b.id WHERE b.id IS NULL").fetchone()[0]
             if orphan:raise ValueError("orphan raw mask")
+            for row in db.execute("SELECT m.id,m.batch,m.record,b.evidence,b.artifact,b.detector FROM masks m JOIN batches b ON m.batch=b.id"):
+                raw=json.loads(row["record"])
+                if (validate_raw_record(raw)!=row["id"] or raw["detection_batch_id"]!=row["batch"]
+                        or raw["evidence_id"]!=row["evidence"] or raw["artifact_id"]!=row["artifact"]
+                        or raw["detector_fingerprint"]!=row["detector"]):
+                    raise ValueError("raw mask provenance mismatch")
             return {t:identity([tuple(row) for row in db.execute(f"SELECT * FROM {t} ORDER BY id")]) for t in ("evidence","artifacts","detection","batches","masks","reviews","cognition","fusion")}
     def summary(self):
         with self.connect() as db:

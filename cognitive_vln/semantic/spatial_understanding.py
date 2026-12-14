@@ -179,7 +179,7 @@ def derive_portal_position(pixels,by_ref,depth_for,floor,settings):
         return None,None,"threshold_not_at_floor_height"
     return list(cell),[float(center[0]),float(y),float(center[2])],None
 
-def validate_spatial_response(data,scoped,index,picked,portal_refs,context,raw,config,depth_for,*,stable_ids=None,portal_ids=None):
+def validate_spatial_response(data,scoped,index,picked,portal_refs,context,raw,config,depth_for,*,stable_ids=None,portal_ids=None,unresolved_scopes=()):
     if not isinstance(raw,dict) or set(raw)!={"scene","spatial_revision","scopes","portals","unresolved"}:
         raise SpatialRepairRequired("invalid joint response schema",response=raw)
     if raw["scene"]!=context["scene"] or raw["spatial_revision"]!=context["spatial_revision"]:
@@ -187,7 +187,7 @@ def validate_spatial_response(data,scoped,index,picked,portal_refs,context,raw,c
     if not isinstance(raw["portals"],list) or not isinstance(raw["unresolved"],list) or any(not isinstance(x,str) for x in raw["unresolved"]):
         raise SpatialRepairRequired("invalid portal/unresolved lists",response=raw)
     result=apply_global_review(data,scoped,{"scene":raw["scene"],"scopes":raw["scopes"]},
-                               context["selected_view_refs"],index,stable_ids=stable_ids)
+                               context["selected_view_refs"],index,stable_ids=stable_ids,unresolved_scopes=unresolved_scopes)
     floors={f.id:f for f in map(Floor.load,result["floor_maps"])}
     regions=result["semantic"]["regions"]
     bindings=bind_camera_views(result["frames"],list(floors.values()),regions,result["geometry"]["nodes"],

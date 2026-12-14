@@ -98,7 +98,12 @@ def consolidate_online_spatial(data,capture,traces,config,dest,state):
             "validated_scopes":{sid:p for sid,p in patches.items() if sid not in audit["unreviewed_scopes"]},
             "stable_ids":{k:v for k,v in stable.items() if k.rsplit(".",1)[0] not in audit["unreviewed_scopes"]},
             "unresolved_scopes":audit["unreviewed_scopes"],"unresolved_regions":unresolved})
-        raise SpatialRepairRequired("targeted spatial repair incomplete; validated scopes preserved")
+        # Do not discard validated spatial scopes due to a local semantic
+        # failure. Preserve unresolved physical domains as geometry-only,
+        # not as verified rooms or traversable semantic portals.
+        blocked=set(audit["unreviewed_scopes"])
+        patches={sid:p for sid,p in patches.items() if sid not in blocked}
+        stable={k:v for k,v in stable.items() if k.rsplit(".",1)[0] not in blocked}
     audit["reused_online_region_ids"]=sorted(stable.values())
     # Build portal input from archived measured views already interpreted online.
     # No images are rendered or sent to GPT for these portals.
@@ -133,13 +138,13 @@ def consolidate_online_spatial(data,capture,traces,config,dest,state):
         try:return load_depth(relpath(capture,scoped["frames"][fid]["views"][view]["depth"])).squeeze()
         except (OSError,ValueError,KeyError):return None
     try:
-        result,bindings,confirmed,unverified=validate_spatial_response(data,scoped,index,picked,refs_available,ctx,raw,config,depth_for,stable_ids=stable,portal_ids=portal_ids)
+        result,bindings,confirmed,unverified=validate_spatial_response(data,scoped,index,picked,refs_available,ctx,raw,config,depth_for,stable_ids=stable,portal_ids=portal_ids,unresolved_scopes=audit["unreviewed_scopes"])
     except (ValueError,TypeError,KeyError,IndexError) as error:
         audit.update(status="blocked_geometry_conflict",reason=str(error));save()
         raise SpatialRepairRequired(str(error)) from error
     # Unbound proposals stay in the audit; never insert missing coordinates into
     # the executable portal graph. Known portal IDs remain stable.
-    audit.update(status="completed_with_pending_evidence" if pending or unverified or unresolved else "completed",
+    audit.update(status="completed_with_pending_evidence" if pending or unverified or unresolved or audit["unreviewed_scopes"] else "completed",
                  requests=len(audit["targeted_scope_requests"]),updates=confirmed,
                  reused_portal_ids=portal_ids,pending_online_portals=pending,
                  unresolved_portal_ids=sorted(set(unverified)|set(pending)),
@@ -151,6 +156,7 @@ def consolidate_online_spatial(data,capture,traces,config,dest,state):
     result["source"]["joint_spatial_portal_audit"]={k:v for k,v in audit.items() if k not in {"updates","pending_online_portals"}}
     result["source"]["online_region_lineage"]={rid:{"canonical_id":rid if rid in stable.values() else None,"geometry_membership_revision":revision,"status":"exact_reuse" if rid in stable.values() else "unresolved"} for rid in state["working_regions"]}
     result["semantic"]["unresolved_online_portals"]=pending
+    result["source"]["unresolved_spatial_scopes"]=list(audit["unreviewed_scopes"])
     write_json(dest/"region_lineage.json",result["source"]["online_region_lineage"])
     write_json(dest/"region_evidence_audit.json",{"physical_scopes":rows,"final_regions":bindings})
     write_json(dest/"portal_consistency_audit.json",{k:v.get("portal_consistency",{"binding_status":"needs_review"}) for k,v in {**confirmed,**unverified,**pending,**result["semantic"].get("portals",{})}.items()})

@@ -54,8 +54,17 @@ def validate_room(joint,request,state):
             scene and scene.perspective=="camera_inside_candidate" and scene.region_category):
         raise ValueError("new room cannot be sufficient without inside-camera region candidate")
     old=state.get("room_knowledge",{}).get(d.room_id,{})
-    if old.get("region_id") and scene and scene.region_id and old["region_id"]!=scene.region_id:
+    if old.get("region_id") and scene and scene.perspective=="camera_inside_candidate" and (
+            (scene.region_id and old["region_id"]!=scene.region_id) or scene.region_action=="create_candidate"):
         raise ValueError("room decision conflicts with current region")
+    if scene and scene.region_id and scene.perspective=="camera_inside_candidate":
+        owners=[k for k,v in state.get("room_knowledge",{}).items() if v.get("region_id")==scene.region_id]
+        if owners and d.room_id not in owners:raise ValueError("reuse the existing room identity")
+    if d.exploration_status=="sufficient":
+        inside=set(scene.evidence_refs) if scene and scene.perspective=="camera_inside_candidate" else set(
+            state.get("working_regions",{}).get(old.get("region_id"),{}).get("inside_evidence_refs",[]))
+        if not inside&set(d.evidence_refs)&set(ctx["room_candidate_evidence"]):
+            raise ValueError("sufficiency needs current inside-camera evidence")
     for p in d.unresolved_knowledge:
         if not set(p.evidence_refs)<=allowed:raise ValueError("gap evidence not offered")
     known=set().union(*(set(state.get(k,{})) for k in ("entities","online_instances","working_landmarks",
@@ -90,9 +99,47 @@ def validate_room(joint,request,state):
         if not target_gap or target_gap.get("room_id")!=d.room_id or target_gap.get("status")!="pending":
             raise ValueError("room observation must target an open gap in the selected room")
 
+def observing_without_assessment(state,working,joint,request):
+    """Preserve an unassessed room on missing/legacy GPT room output.
+
+    No semantic completion is inferred. Create a new candidate only on a
+    measured inside-region proposal or the initial measured task view.
+    """
+    refs=[r for r in request.get("joint_evidence_refs",[]) if
+          physical(state["evidence_index"].get(r,{})) and state["evidence_index"][r].get("frame_id")==request.get("frame")]
+    if not refs:return {}
+    rooms=deepcopy(state.get("room_knowledge",{}));prior=state.get("active_room")
+    scene=joint.scene_understanding;region_id=None
+    if scene and scene.perspective=="camera_inside_candidate":
+        matches=[rid for rid,v in working.get("working_regions",{}).items()
+                 if set(scene.evidence_refs)<=set(v.get("inside_evidence_refs",[]))]
+        if len(matches)==1:region_id=matches[0]
+    if region_id:
+        rid=next((rid for rid,row in rooms.items() if row.get("region_id")==region_id),None)
+        if rid is None and prior and not rooms.get(prior,{}).get("region_id"):rid=prior
+        rid=rid or room_candidate_id(state,request)
+    else:rid=prior or room_candidate_id(state,request)
+    rev=state["revision"]+1
+    if prior and prior!=rid and prior in rooms:
+        old=rooms[prior];old.update(left=True,phase="LEFT",revision=rev)
+        if old["status"] not in {"sufficient","blocked"}:old["status"]="partial"
+    row=rooms.get(rid,new_room(rid,rev))
+    row["task_ids"]=union(row["task_ids"],[request["task"]])
+    row["evidence_refs"]=union(row["evidence_refs"],refs)
+    if region_id:
+        region=working["working_regions"][region_id]
+        row.update(region_id=region_id,region_category=region.get("category"),
+                   region_features=region.get("features",[]),
+                   region_evidence_refs=region.get("inside_evidence_refs",[]))
+    row.update(left=False,revision=rev)
+    if row["status"] not in {"sufficient","blocked"}:
+        row.update(status="observing",phase="INITIAL_OBSERVATION",source="measured_candidate")
+    rooms[rid]=row
+    return {"room_knowledge":rooms,"active_room":rid}
+
 def apply_room(state,working,joint,request,key):
     d=joint.room_exploration
-    if d is None:return {}
+    if d is None:return observing_without_assessment(state,working,joint,request)
     rooms=deepcopy(state.get("room_knowledge",{}))
     prior=state.get("active_room")
     rev=state["revision"]+1
@@ -166,4 +213,34 @@ def record_observation(store,room_id,refs,result,gap_id=None):
     row["revision"]=state["revision"]+1
     row["last_observation"]={"evidence_refs":list(refs),"status":"new_evidence_unverified" if refs and not result.get("failure") else "unresolved",
                               "source":"capture_executor","revision":row["revision"],"gap_id":gap_id}
+    row["knowledge_gaps"]={k:deepcopy(v) for k,v in state["knowledge_gaps"].items() if v.get("room_id")==room_id}
+    for ref in refs:
+        evidence=state["evidence_index"].get(ref,{})
+        if physical(evidence) and not any(v["evidence_ref"]==ref for v in row["observed_view_sectors"]):
+            row["observed_view_sectors"].append(dict(evidence_ref=ref,evidence_refs=[ref],
+                camera_pose_world=evidence["camera_pose_world"],source="measured",status="observed",revision=row["revision"]))
     store.program_update(room_knowledge=rooms)
+
+def update_landmark_detection(state,result):
+    """Track actual per-category detector completion; never infer identity."""
+    landmarks=deepcopy(state.get("working_landmarks",{}))
+    for landmark in landmarks.values():
+        category=landmark.get("detector_category")
+        if not category:continue
+        tasks=dict(landmark.get("detection_tasks",{}))
+        for view in result.get("views",[]):
+            ref=view.get("ref")
+            if ref in landmark.get("evidence_refs",[]) and category in view.get("category_status",{}):
+                tasks[ref]={"status":view["category_status"][category],
+                    "evidence_id":view.get("evidence_id"),"artifact_id":view.get("artifact_id"),
+                    "detector_fingerprint":view.get("detector_fingerprint"),"source":"sam_ledger",
+                    "revision":state["revision"]+1}
+        if not tasks:continue
+        landmark["detection_tasks"]=tasks
+        statuses={v["status"] for v in tasks.values()}
+        landmark["detection_status"]="detector_mask_available" if "completed" in statuses else (
+            "detector_completed_empty" if statuses=={"completed_empty"} else "partial_or_failed")
+    rooms=deepcopy(state.get("room_knowledge",{}))
+    for room in rooms.values():
+        room["landmarks"]={k:deepcopy(landmarks.get(k,v)) for k,v in room.get("landmarks",{}).items()}
+    return {"working_landmarks":landmarks,"room_knowledge":rooms}

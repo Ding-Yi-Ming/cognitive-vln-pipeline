@@ -75,13 +75,21 @@ class OnlinePerception:
             cached_sam_detection(self.detector,{**req,"classes":categories},self.root.parent/"sam31-view-cache",self.stats))
         return {"status":"admitted" if missing else "already_admitted","ref":ref,
                 "canonical_ref":canonical,"evidence_id":eid,"artifact_id":aid,
+                "detector_fingerprint":did,
+                "category_status":{c:self.ledger.status(eid,aid,did,c)["status"] for c in classes},
                 "classes":classes,"executed_categories":missing,"skipped_categories":len(classes)-len(missing),
                 "raw_batches":len(responses)}
 
     def restore(self):
         """Read durable native observations without running the detector."""
         if self.disabled:return
-        if self.ledger.replay_inputs("online"):self._fuse()
+        if self.ledger.replay_inputs("online"):
+            try:self._fuse()
+            except Exception:
+                # _fuse records retryable failure; collection can continue,
+                # and the offline pass independently replays committed masks.
+                return {"status":"failed_retryable","raw_mask_count":len(self.ledger.raw_masks())}
+        return {"status":"restored"}
 
     def _replay_world(self):
         from ..pipeline.world import World
@@ -207,7 +215,8 @@ class OnlinePerception:
         # and independent category review are deliberately not claimed here.
         try:report=self._fuse()
         except Exception as error:
-            return {**result,"status":"partial" if successes else "unresolved","fusion_status":"failed_retryable","fusion_error":type(error).__name__},{}
+            return {**result,"status":"partial" if successes else "unresolved","fusion_status":"failed_retryable",
+                    "fusion_error":type(error).__name__,"raw_mask_count":len(self.ledger.raw_masks())},None
         result["fusion_status"]="provisional"
         result["fusion_counts"]={k:report.get(k) for k in ("before","after","merged_clusters","blocked_distinct_count")}
         rows=self._rows()

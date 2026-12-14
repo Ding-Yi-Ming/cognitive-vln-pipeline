@@ -1478,11 +1478,16 @@ def collect(args, cfg):
                                 signals.append(("APPROACH_PORTAL" if obj.get("category") in {"door","doorway"} else "NEW_LANDMARK_CANDIDATE",eid))
                         previous_motion=decisions[-1].get("motion",{}) if decisions else {}
                         prior_choice=decisions[-1].get("choice",{}) if decisions else {}
-                        active_target=next((t for t in waypoints if t["id"]==prior_choice.get("navigate_to")
-                            and t.get("position")==previous_motion.get("target_position")),None)
+                        active_target=next((t for t in waypoints if
+                            previous_motion.get("target_position") is not None and
+                            t.get("floor_id")==previous_motion.get("target_floor_id") and
+                            dist(t["position"],previous_motion["target_position"])<=.05),None)
                         active_target=active_target if previous_motion.get("failure")=="cognition_due" else None
                         active_room=agent.store.state.get("active_room")
                         room=agent.store.state.get("room_knowledge",{}).get(active_room,{})
+                        acquisition=indexed_frames[frame].get("semantic_acquisition",{})
+                        if room.get("status") in {"observing","needs_more_evidence"} and any(v.get("selected") for v in acquisition.values()):
+                            signals.append(("ROOM_SELECTED_VIEW",str(indexed_frames[frame].get("geometry_reused_from") or frame)))
                         last_observation=room.get("last_observation",{})
                         if last_observation.get("revision",0)>room.get("last_assessed_revision",0):
                             signals.append(("ROOM_GAP_REASSESSMENT",str(last_observation["revision"])))

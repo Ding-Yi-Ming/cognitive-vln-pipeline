@@ -220,8 +220,9 @@ class MapAgent:
                 # observation requests; never repeat a physical subtask on cache hit.
                 try:
                     prior=JointMappingDecision.model_validate(cached["joint"])
-                    if not prior.perception_requests and not prior.observation_request and not any(x.requested_detection for x in prior.landmark_discovery):
-                        validate_joint(prior,request,self.store.state,self.phase)
+                    if not prior.observation_request:
+                        # Validated semantic proposals and perception requests
+                        # are already journaled; never run their tools twice.
                         action=AgentAction.model_validate(cached["action"])
                         execution_choice(action,request,self.phase,known_gaps=gaps)
                         self.audit({"event":"cognition_reused","cognition_task_id":cognition_id,"decision_key":cached["decision_key"]})
@@ -354,6 +355,9 @@ class MapAgent:
                 history=dict(state["online_instance_history"])
                 for pid,row in rows.items():history[pid+":"+row["signature"]]=dict(row,provisional_id=pid)
                 updates["online_instance_history"]=history
+            if req["tool"]=="sam":
+                from .room_exploration import update_landmark_detection
+                updates.update(update_landmark_detection(state,result))
             self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],source="perception_executor",
                 operation="task_time_perception",evidence_refs=req["frame_refs"],reason="actual tool result; provisional identity only",updates=updates)
             results.append(result["status"])

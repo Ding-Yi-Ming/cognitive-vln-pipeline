@@ -8,6 +8,14 @@ def encode(value):
 def identity(value):
     return hashlib.sha256(encode(value).encode()).hexdigest()
 
+def validate_raw_record(record):
+    expected=identity([record["evidence_id"],record["artifact_id"],record["detector_fingerprint"],
+                       record["category"],record["mask"]["polygon"]])
+    if expected!=record["raw_mask_id"]:raise ValueError("raw mask identity mismatch")
+    if record["status"] not in {"active","suppressed","failed_category"}:
+        raise ValueError("invalid raw mask status")
+    return expected
+
 def raw_records(evidence_id,artifact_id,detector_id,batch_id,response,source):
     """Preserve suppressed/overflow masks too; only accepted rows are replayed."""
     records={}

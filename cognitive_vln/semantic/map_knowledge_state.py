@@ -156,7 +156,7 @@ class MapKnowledgeState:
             "semantic_validator":{"regions","entities","portals","approaches","geometry","knowledge_gaps","pending_reviews","evidence_index","phase"},
             "mapping_controller":{"tool_history","budgets","phase","processing_manifest"},
             "joint_validator":{"joint_candidates","joint_decisions","working_regions","working_portals","working_relations","working_entity_assessments","knowledge_gaps","working_landmarks","room_knowledge","active_room"},
-            "perception_executor":{"online_instances","perception_results","joint_decisions","online_instance_history","knowledge_gaps"},
+            "perception_executor":{"online_instances","perception_results","joint_decisions","online_instance_history","knowledge_gaps","working_landmarks","room_knowledge"},
             "freeze_validator":{"frozen_map","phase"},
         }
         envelope={"event_id":event_id,"base_revision":base_revision,"source":source,

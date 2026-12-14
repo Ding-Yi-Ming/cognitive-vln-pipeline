@@ -41,3 +41,17 @@ def test_artifact_is_not_new_evidence(tmp_path):
     e2,a2=l.register("f1:front",{"source":"measured_capture","depth_sha256":"depth"},p)
     assert e==e2 and a!=a2
     assert l.missing(e2,a2,d,["sofa"])==["sofa"]
+
+def test_unreplayed_raw_groups_and_integrity(tmp_path):
+    l,e,a,d=setup(tmp_path)
+    l.detect(e,a,d,["sofa"],"online",lambda c:{"detections":[{"category":"sofa","polygon":[[0,0],[1,0],[1,1]]}]})
+    assert len(l.unreplayed_inputs(set(),"online"))==1
+    assert not l.unreplayed_inputs({(e,a,d)},"online")
+    assert "masks" in l.verify()
+    import json
+    import pytest
+    with l.connect() as db:
+        row=db.execute("SELECT id,record FROM masks").fetchone()
+        raw=json.loads(row["record"]);raw["category"]="chair"
+        db.execute("UPDATE masks SET record=? WHERE id=?",(json.dumps(raw),row["id"]))
+    with pytest.raises(ValueError):l.verify()

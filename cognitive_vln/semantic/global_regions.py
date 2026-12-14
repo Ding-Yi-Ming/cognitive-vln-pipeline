@@ -280,21 +280,27 @@ def _partition_scope(sid,scope,patch,nodes,edges,floors,selected,index,*,stable_
     return leaves,groups
 
 
-def apply_global_review(original,scoped,review,selected,index,*,stable_ids=None):
+def apply_global_review(original,scoped,review,selected,index,*,stable_ids=None,unresolved_scopes=()):
     """Build exclusive semantic leaves and connected parent unions; no geometry changes."""
     if not isinstance(review,dict) or review.get("scene")!=original["source"]["scene"]:
         raise ValueError("global region review scene differs from map")
     scopes=scoped["semantic"]["regions"];patches=review.get("scopes")
     represented={rid for rid,s in scopes.items() if s["nodes"]}
-    if not isinstance(patches,dict) or set(patches)!=represented:
-        raise ValueError("review exactly every represented physical scope")
+    unresolved_scopes=set(unresolved_scopes)
+    if not isinstance(patches,dict) or not unresolved_scopes<=represented or set(patches)!=represented-unresolved_scopes:
+        raise ValueError("review exactly every represented physical scope except explicitly unresolved scopes")
     result=deepcopy(original);nodes=result["geometry"]["nodes"];edges=result["geometry"]["edges"]
     floors={f.id:f for f in (Floor.load(r) for r in result["floor_maps"])}
     leaves={};groups={};selected=set(selected)
     for sid,scope in sorted(scopes.items()):
-        if not scope["nodes"]:
-            # Preserve geometry-only cells with no navigable graph node.
+        if not scope["nodes"] or sid in unresolved_scopes:
+            # Preserve the measured physical domain without inventing a room
+            # label or seed. It is a geometry-only unknown semantic scope.
             leaves[sid]={**deepcopy(scope),"parent_region":None,"scope":sid}
+            if sid in unresolved_scopes:
+                leaves[sid].update(status="geometry_only",semantic_status="unresolved",
+                    boundary_status="unresolved_physical_scope",label_evidence=[])
+                for n in scope["nodes"]:nodes[n]["regions"]=[sid]
             continue
         scoped_leaves,scoped_groups=_partition_scope(sid,scope,patches[sid],nodes,edges,floors,selected,index,stable_ids=stable_ids)
         if set(scoped_leaves)&set(leaves) or set(scoped_groups)&set(groups):raise ValueError("stable region ID repeated across scopes")
@@ -317,6 +323,7 @@ def apply_global_review(original,scoped,review,selected,index,*,stable_ids=None)
         "before_regions":len(original["semantic"]["regions"]),"physical_scopes":len(scopes),
         "after_regions":len(leaves),"parent_regions":len(groups),
         "selected_view_count":len(selected),"discarded_old_semantic_boundaries":True,
+        "unresolved_physical_scopes":sorted(unresolved_scopes),
         "optional_subregion_min_nodes":MIN_SUBREGION_NODES,"optional_subregion_min_area_m2":MIN_SUBREGION_AREA_M2}
     return result
 

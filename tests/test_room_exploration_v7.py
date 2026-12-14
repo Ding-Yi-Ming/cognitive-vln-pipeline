@@ -79,3 +79,21 @@ def test_historical_view_cannot_support_room_decision(tmp_path):
     store.program_update(evidence_index=rows)
     with pytest.raises(ValueError):
         validate_room(decision(store.state,req,"sufficient",resolved_knowledge_refs=["f0:front"]),req,store.state)
+
+def test_missing_room_response_remains_observing(tmp_path):
+    store,req=fixture(tmp_path)
+    joint=decision(store.state,req).model_copy(update={"room_exploration":None})
+    updates=apply_room(store.state,{},joint,req,"task:1")
+    assert updates["room_knowledge"][updates["active_room"]]["status"]=="observing"
+    store.program_update(**updates)
+    finish_room(store,"decision_budget")
+    assert next(iter(store.state["room_knowledge"].values()))["status"]=="partial"
+
+def test_room_gap_resolution_requires_new_observation(tmp_path):
+    store,req=fixture(tmp_path)
+    rid=room_candidate_id(store.state,req)
+    gid=f"online:room:{rid}:slot:1"
+    gap={"gap_id":gid,"kind":"landmark","description":"identify landmark","evidence_refs":["f0:front"]}
+    joint=decision(store.state,req,unresolved_knowledge=[gap])
+    store.program_update(**apply_room(store.state,{},joint,req,"task:1"))
+    with pytest.raises(ValueError):validate_room(decision(store.state,req,unresolved_knowledge=[{**gap,"status":"resolved"}]),req,store.state)
