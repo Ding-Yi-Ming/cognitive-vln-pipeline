@@ -934,7 +934,16 @@ def main(argv=None):
     if not args.skip_region_refinement:
         from .global_regions import run_global_review
         with agent_context(agent):
-            auto=run_global_review(auto,capture,traces,dest/"gpt_region_review",cfg["review"])
+            if agent is not None and agent.config["unified_region_portal"]:
+                if old["source"].get("object_label_source")!="sam31_fixed" or cfg.get("targeted_object_review",{}).get("portal_calls",1)<=0:
+                    raise ValueError("joint spatial mode requires fixed SAM inventory and enabled portal review")
+                from .spatial_understanding import run_spatial_understanding
+                auto,_=run_spatial_understanding(auto,capture,traces,cfg,dest/"spatial_understanding")
+                # A rejected joint proposal may fall back to the original portal call.
+                cfg={**cfg,"portal_review":{**cfg.get("portal_review",{}),
+                      "verify_threshold_pixels":True,"position_tolerance_m":agent.config["portal_position_tolerance_m"]}}
+            else:
+                auto=run_global_review(auto,capture,traces,dest/"gpt_region_review",cfg["review"])
     else:
         auto["source"]["region_partition_protocol"]="clearance_watershed_ablation"
     # Prefer the native same-pose RGB used by SAM, not 224px archive images.

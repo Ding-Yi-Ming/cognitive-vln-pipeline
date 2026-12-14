@@ -700,8 +700,12 @@ def run_targeted_review(data, capture, config, dest, backend, *, image_paths=Non
     from ..mapping.map_agent_models import MapAgentPhase
     agent=active_agent()
     if agent is not None:agent.sync_map(data,MapAgentPhase.SPATIAL_UNDERSTANDING)
-    structural=run_portal_review(data,capture,config,dest/"structural_portals",
-        image_paths=image_paths,max_calls=None) if backend=="sam31" and cfg["portal_calls"]>0 else {}
+    joint=data["source"].get("joint_spatial_portal_audit",{})
+    if agent is not None and agent.config["unified_region_portal"] and joint.get("status","").startswith("completed"):
+        structural=joint
+    else:
+        structural=run_portal_review(data,capture,config,dest/"structural_portals",
+            image_paths=image_paths,max_calls=None) if backend=="sam31" and cfg["portal_calls"]>0 else {}
     data["source"]["structural_portal_review"]={k:v for k,v in structural.items() if k not in {"selected","updates","errors"}}
     if agent is not None:agent.sync_map(data,MapAgentPhase.ENTITY_REVIEW)
     object_calls=phase_cap("label_calls",remaining) if backend=="sam31" else remaining

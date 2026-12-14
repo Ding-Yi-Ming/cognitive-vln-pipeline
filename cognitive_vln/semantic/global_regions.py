@@ -368,7 +368,7 @@ def _repair_request(scoped,capture,dest,context,index,sid,previous,error,focus,s
 from ..performance import timed
 
 @timed("global_region_review")
-def run_global_review(data,capture,traces,dest,cfg):
+def run_global_review(data,capture,traces,dest,cfg,*,initial_request=None,initial_response=None):
     dest=Path(dest);dest.mkdir(parents=True,exist_ok=True)
     scoped=(scope_map(data,capture,camera_pose_evidence=True) if cfg.get("camera_pose_evidence",False)
             else scope_map(data,capture))
@@ -398,6 +398,8 @@ def run_global_review(data,capture,traces,dest,cfg):
         audit["requests"].append(entry)
         try:
             raw=teacher.json_request(prompt,request,files)
+            if attempt==1 and initial_response is not None:
+                initial_response(raw,teacher,prompt,request,files)
             write_json(dest/f"raw-region-review-{attempt}.json",raw)
             patches=raw.get("scopes",{}) if isinstance(raw,dict) and raw.get("scene")==data["source"]["scene"] else {}
             if not isinstance(patches,dict):patches={}
@@ -411,7 +413,8 @@ def run_global_review(data,capture,traces,dest,cfg):
                 else:
                     valid[sid]=patch;failed.pop(sid,None)
             if set(patches)==expected and not (expected-valid.keys()):
-                teacher.accept_review(prompt,request,files,raw)
+                if attempt!=1 or initial_response is None:
+                    teacher.accept_review(prompt,request,files,raw)
             else:teacher.reject_review(prompt,request,files)
         except (TeacherError,OSError,ValueError,TypeError,KeyError) as error:
             for sid in expected-valid.keys():failed[sid]=(str(error),[])
@@ -419,7 +422,8 @@ def run_global_review(data,capture,traces,dest,cfg):
         entry["errors"]={sid:failed[sid][0] for sid in expected if sid in failed}
         write_json(dest/"region_repair_audit.json",audit)
     if cfg["max_calls_total"]>0:
-        review_request(PROMPT,context,images,represented,1)
+        first=(initial_request(scoped,context,images) if initial_request is not None else (PROMPT,context,images))
+        review_request(*first,represented,1)
     for attempt in range(2,cfg["max_calls_total"]+1):
         if represented<=valid.keys():break
         # Round-robin across invalid scopes; accepted scopes are never re-sent.

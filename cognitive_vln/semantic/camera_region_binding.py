@@ -50,6 +50,8 @@ def bind_camera_views(frames,floors,regions,nodes,*,max_anchor_m=.95):
     for row in rows.values():
         row["binding_status"]="missing_camera_pose"
         pose,base=row["camera_pose_world"],row["robot_pose_world"]
+        if frames[row["frame_id"]]["views"][row["view"]].get("source")=="matterport3d_original_rgbd":
+            row["binding_status"]="original_photo_not_spatial_evidence";continue
         if row["rgb_role"]=="geometry_only" or not row["rgb_path"]:
             row["binding_status"]="not_semantic_rgb";continue
         if not pose:continue

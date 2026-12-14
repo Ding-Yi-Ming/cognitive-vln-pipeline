@@ -373,6 +373,11 @@ def discovery_batches(data, capture, image_paths, views_per_batch=32, max_views_
         chosen=[]
         def include(row):
             ref=row[1]
+            if camera_pose_evidence:
+                bound=camera_rows.get(ref,{})
+                if bound.get("binding_status") not in {"bound","no_safe_anchor"} or bound["camera_floor_id"]!=fid:
+                    return
+                row=(*row[:4],[bound["camera_region"]])
             if ref in by_ref:
                 previous=by_ref[ref]
                 by_ref[ref]=(*previous[:4],sorted(set(previous[4])|set(row[4])))

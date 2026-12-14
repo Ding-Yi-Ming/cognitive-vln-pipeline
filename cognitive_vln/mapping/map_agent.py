@@ -40,8 +40,12 @@ def settings(config):
     if result["mode"]!="compatibility" or result["state_version"]!=1:
         raise ValueError("unsupported map_agent mode/state version")
     if result["enabled"] and not result["shared_state"]:raise ValueError("agent requires shared state")
-    if result["unified_region_portal"] or result["knowledge_acquisition"]:
-        raise ValueError("joint spatial/active acquisition backends not yet validated")
+    if result["knowledge_acquisition"]:
+        raise ValueError("active acquisition backend not yet validated")
+    if result["unified_region_portal"] and (not result["enabled"] or
+            not result["require_camera_pose_for_region_evidence"] or
+            not result["require_multi_pose_portal_evidence"]):
+        raise ValueError("joint spatial mode requires enabled agent and strict camera/portal evidence")
     return result
 
 def compatible_config(config):
