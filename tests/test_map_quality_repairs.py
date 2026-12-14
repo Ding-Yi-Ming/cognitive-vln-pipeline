@@ -121,16 +121,9 @@ class QualityTests(TestCase):
         self.assertEqual(len(candidates),1)
         ident,g=next(iter(candidates.items()))
         self.assertEqual(set(g["edges"]),set(edges))
-        with TemporaryDirectory() as tmp:
-            image=Path(tmp)/"actual.jpg";Image.new("RGB",(180,180),"gray").save(image)
-            def response(prompt,context,images):
-                self.assertEqual(len(images),1)
-                return {"portals":{ident:{"kind":"doorway","edge":"a>b","evidence_refs":["f:front"]}}}
-            with patch.object(portals,"MappingTeacher") as teacher:
-                teacher.return_value.json_request.side_effect=response
-                audit=portals.run_portal_review(data,tmp,{"review":{"max_output_tokens":1000}},
-                    Path(tmp)/"review",image_paths={"f:front":image})
-            self.assertEqual(audit["status"],"completed")
+        # Test binding, not the removed per-crossing GPT transport. The
+        # current joint discovery and RGB-D checks have separate regression tests.
+        data["semantic"]["portal_reviews"]={ident:{"kind":"doorway","edge":"a>b","evidence_refs":["f:front"]}}
         self.assertEqual(portals.bind_structural_portals(data),["a","b"])
         self.assertEqual(data["geometry"],original)
         self.assertEqual(data["semantic"]["portals"][ident]["kind"],"doorway")
@@ -190,28 +183,12 @@ class QualityTests(TestCase):
         self.assertEqual(edges["b>a"]["events"],[])
         self.assertNotIn(ident,data["semantic"]["regions"]["bath"]["portals"])
 
-    def test_unrestricted_replay_batches_every_candidate_and_retries_missing_reply(self):
-        nav = np.ones((8,6),bool)
-        floor = Floor(0,0,.1,(0,0),nav.copy(),~nav,np.ones_like(nav,float),nav)
-        point = [.25,0,.25]
-        data = {"source":{"scene":"test"},"semantic":{},
-                "geometry":{"edges":{"a>b":{"path":[point,[.65,0,.25]]}}},
-                "floor_maps":[floor.dictionary()]}
-        cases = {f"p{i:02d}":{"floor":0,"candidates":["bath"],"scope":"within_region",
-                             "edges":{"a>b":point}} for i in range(13)}
-        def response(prompt,context,images):
-            shown = context["crossings"]
-            omitted = "p00" if "validation_feedback" not in context else None
-            return {"portals":{ident:{"kind":"open_passage","edge":"a>b","evidence_refs":["f:front"]}
-                               for ident in shown if ident!=omitted}}
-        with TemporaryDirectory() as tmp, \
-             patch.object(portals,"crossing_candidates",return_value=cases), \
-             patch("cognitive_vln.semantic.region_boundary_review._view_info",return_value=[True]), \
-             patch("cognitive_vln.semantic.region_boundary_review._render",return_value={"views":[{"ref":"f:front"}]}), \
-             patch.object(portals,"MappingTeacher") as teacher:
-            teacher.return_value.json_request.side_effect=response
-            audit = portals.run_portal_review(data,tmp,{"review":{}, "portal_review":{"batch_size":6}},tmp)
-        self.assertEqual(audit["status"],"completed")
-        self.assertEqual(set(audit["updates"]),set(cases))
-        self.assertEqual(audit["requests"],3)
-        self.assertEqual(audit["unreviewed"],[])
+    def test_portal_review_without_physical_nodes_does_not_invent_geometry(self):
+        data={"source":{"scene":"test"},"semantic":{"regions":{}},
+              "geometry":{"nodes":{},"edges":{}},"floor_maps":[{}]}
+        with TemporaryDirectory() as tmp, patch.object(portals,"MappingTeacher") as teacher:
+            audit=portals.run_portal_review(data,tmp,{"review":{}},tmp)
+            teacher.assert_not_called()
+            self.assertEqual(audit["status"],"not_needed")
+            self.assertEqual(audit["updates"],{})
+            self.assertEqual(audit["requests"],0)

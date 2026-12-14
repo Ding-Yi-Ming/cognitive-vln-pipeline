@@ -269,13 +269,12 @@ class MixedRecoveryTests(unittest.TestCase):
             result={k:deepcopy(verdict) for k in rows}
             m,h=protect_existing_from_recovery(rows,result,pairs,{"new"},distinct)
             self.assertEqual(result["old"],verdict)
-            self.assertNotEqual(result["new"]["status"],"confirmed")
-            if distinct:
-                self.assertIn("new",h)
-                self.assertFalse(m)
-            else:
-                self.assertEqual(result["new"]["duplicate_of"],"old")
-                self.assertEqual(repaired_rows(frozen,{"identity_merges":m})["old"],old)
+            self.assertFalse(m)
+            self.assertEqual(repaired_rows(frozen,{"identity_merges":m})["old"],old)
+            self.assertNotIn("duplicate_of",result["new"])
+            # A larger, independently confirmed core entity cannot be rejected
+            # merely because it contains the smaller old one. Keep identity unmerged.
+            self.assertEqual(result["new"]["status"],"confirmed")
         self.assertEqual(covered_recovery("new",old,{"old":(old,"chair")},{"chair"},set()),["old"])
         self.assertFalse(covered_recovery("new",new,{"old":(old,"chair")},{"chair"},set()))
         self.assertFalse(covered_recovery("new",old,{"old":(old,"chair")},{"table"},set()))
@@ -321,43 +320,13 @@ class MixedRecoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"depth-consistent"):
                 projected_evidence(row,r,src,root,"test",cfg)
 
-    def test_group_review_cannot_revive_or_recontaminate_recovered_objects(self):
-        from unittest.mock import patch
-        from cognitive_vln.semantic.experimental_group_review import review_groups
-        from cognitive_vln.semantic.observation_repair import observation_key
+    def test_recovered_rows_preserve_trimmed_geometry_and_existing_carrier(self):
         row=contaminated()
         plan,clean=prepare(row)
-        pending=deepcopy(row)
-        for i,o in enumerate(pending["attributes"]):
-            o["frame"]=f"pending{i}:front"
-        pending["views"]=[o["frame"] for o in pending["attributes"]]
         old=make_row()
-        for i,o in enumerate(old["attributes"]):
-            o["frame"]=f"old{i}:front"
-        old["views"]=[o["frame"] for o in old["attributes"]]
-        frozen={"instances":{"old":old,"recovered":row,"pending":pending}}
-        verdict={"status":"confirmed","category":"sofa","issues":[],"suspect_refs":[],
-                 "review_stage":"gpt","requires_external_review":False,"evidence_refs":clean["views"]}
-        audit={"model":"test","objects":{"old":deepcopy(verdict),"recovered":deepcopy(verdict),
-                "pending":{**verdict,"status":"uncertain","category":None,"requires_external_review":True}},
-                "gpt_verdicts":{"pending":deepcopy(verdict)},
-                "observation_repairs":{"recovered":plan},
-                "mixed_instance_recovery":{"recovered":{},"pending":{}}}
-        raw={f"{eid}_{i}":{**r,"attributes":[o]} for eid,r in frozen["instances"].items()
-             for i,o in enumerate(r["attributes"])}
-        def gate(rows,raw_rows):
-            self.assertEqual(set(rows),{"old"})
-            self.assertEqual({observation_key(o) for r in raw_rows.values() for o in r["attributes"]},
-                             {observation_key(o) for o in old["attributes"]})
-            return lambda a,b:None
-        def group(data,*args,**kwargs):
-            self.assertEqual(set(data["semantic"]["entities"]),{"old"})
-            return {}
-        with TemporaryDirectory() as td, patch("cognitive_vln.semantic.experimental_group_review.pair_gate_factory",gate), \
-                patch("cognitive_vln.semantic.experimental_group_review.run_large_instance_review",group):
-            rows,verdicts,report=review_groups(frozen,raw,audit,Path(td),{"instance_labeling":{}},
-                                            Path(td),{},"test")
-        self.assertEqual(set(rows),{"old","recovered"})
-        self.assertEqual(rows["recovered"]["position"],clean["position"])
-        self.assertEqual(verdicts["pending"]["status"],"uncertain")
-        self.assertEqual(report["mixed_recovery_excluded_ids"],["pending","recovered"])
+        frozen={"instances":{"old":old,"recovered":row}}
+        result=repaired_rows(frozen,{"observation_repairs":{"recovered":plan},
+                 "identity_merges":{"recovered":{"reference":"old","preserve_reference":True}}})
+        self.assertEqual(result["old"],old)
+        self.assertEqual(result["recovered"]["position"],clean["position"])
+        self.assertEqual(result["recovered"]["attributes"],clean["attributes"])

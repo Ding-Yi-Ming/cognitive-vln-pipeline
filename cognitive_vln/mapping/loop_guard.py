@@ -189,7 +189,16 @@ class MappingLoopGuard:
         visits=return_indices([rows[0]["start"]]+[r["end"] for r in rows],self.radius,self.height)
         if len(visits)>=self.repeats:
             tail=rows[visits[-self.repeats]:]
-            if self._no_gain(tail):
+            # A short A-B shuttle can keep adding derived raster cells as
+            # fusion settles. Three returns over the same two measured poses
+            # are a hard loop even if the evidence counter is still increasing.
+            endpoints=[tail[0]["start"]]+[r["end"] for r in tail] if tail else []
+            clusters=[]
+            for position in endpoints:
+                if not any(self.near(position,p) for p in clusters):clusters.append(position)
+            shuttle=len(clusters)==2 and len(tail)>=2*(self.repeats-1) and all(
+                r["action"]["kind"]=="move" and not self.near(r["start"],r["end"]) for r in tail)
+            if self._no_gain(tail) or shuttle:
                 return self._trigger("repeated_position_cycle",tail)
         # In-place turns, failed advances and redundant surveys can also stall.
         tail=rows[-self.stationary:]

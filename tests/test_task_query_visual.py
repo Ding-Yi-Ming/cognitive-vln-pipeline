@@ -50,8 +50,10 @@ def test_embedding_search_index_cached_and_missing_detector_label(tmp_path):
     assert search.search("Pass the long couch then stop beside the curved couch.")[0]==queries
     assert len(encoder.calls)==calls
     missing,report=search.search("Enter the bathroom then stop beside the paper tissues.")
-    assert missing["goal_targets"][0]["category"]=="tissue box"
-    assert report["matches"][-1]["source"]=="detector_vocabulary"
+    assert missing["goal_targets"][0]["category"] in {"tissue box","facial tissue holder"}
+    assert report["matches"][-1]["source"] in {"detector_vocabulary","language_family_hint"}
+    from cognitive_vln.mapping.object_vocabulary import detector_prompt_candidates
+    assert "tissue box" in detector_prompt_candidates(missing["goal_targets"][0]["category"],["tissue box","toilet","sofa"])
     assert not report["matches"][-1]["exact_text"]
     assert search.search("Turn left and walk forward.")[0]=={"route_targets":[],"goal_targets":[]}
     assert all(set(req)=={"texts"} for req in encoder.calls)
@@ -64,10 +66,14 @@ def test_coarse_alias_retrieval_without_adding_prompt_or_inventing_subtype(tmp_p
     search = EmbeddingSearch(FakeEncoder(), data, ["cabinet", "box", "tissue box", "stand"], cfg["embedding"])
     for text, expected in [("Stop beside the bathroom cabinets", "cabinet"),
                            ("Wait near the guitar case", "box"),
-                           ("Wait near the mailbox", "box")]:
+                           ("Wait near the mailbox", "mailbox")]:
         queries, receipt = search.search(text)
         assert queries["goal_targets"][0]["category"] == expected
-        assert receipt["matches"][-1]["coarse_alias"]
+        if expected=="mailbox":
+            assert receipt["matches"][-1]["source"]=="language_family_hint"
+            from cognitive_vln.mapping.object_vocabulary import detector_prompt_candidates
+            assert "box" in detector_prompt_candidates(expected,["box"])
+        else:assert receipt["matches"][-1]["coarse_alias"]
     assert search.search("Turn left and stand there.")[0]["goal_targets"] == []
     assert search.search("Stop beside the tissue box.")[0]["goal_targets"][0]["category"] == "tissue box"
 

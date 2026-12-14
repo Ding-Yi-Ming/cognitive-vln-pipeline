@@ -132,7 +132,10 @@ class WaypointNavigation(unittest.TestCase):
         self.assertEqual(motion["failure"],"action_budget")
         self.assertEqual(motion["actions"],3)
 
-    def test_collect_calls_gpt_only_at_waypoint_endpoint_not_each_step(self):
+    def test_collect_calls_gpt_at_waypoint_endpoint_not_each_step_without_cognition_event(self):
+        # Isolate macro execution; the normal V6 distance/time cognition event
+        # is allowed to interrupt a route at a guarded step boundary.
+        self.cfg.setdefault("cognition",{}).update(max_cognition_distance_m=100,max_cognition_interval_s=3600)
         self.cfg["mapping_tasks"]=1
         self.cfg["evaluation_tasks"]=0
         self.cfg["mapping"]["automatic_frontier"]["enabled"]=False

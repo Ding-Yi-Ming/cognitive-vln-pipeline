@@ -117,9 +117,9 @@ def frozen_fixture():
     data.update(schema_version=7,floor_maps=[f.dictionary()],
                 settings={"geometry_mode":"sensor_connected","robot_clearance_m":.1},
                 exploration_audit={"ready":True,"reference_used":False,
-                    "completion_claim":"local_then_global_sensor_evidence_only"})
+                    "completion_claim":"task_integrated_then_global_sensor_evidence_only"})
     data["source"].update(uses_reference_geometry=False,whole_map_review_mode="gpt",
-        task_mapping_protocol="random_task_semantic_local_then_global",
+        task_mapping_protocol="task_integrated_semantic_then_global_v3",
         elevation_connector_protocol=ELEVATION_CONNECTOR_PROTOCOL,
         landmark_hierarchy_protocol=LANDMARK_HIERARCHY_PROTOCOL)
     rebuild_semantics(data,[f])

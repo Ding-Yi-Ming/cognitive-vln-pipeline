@@ -50,6 +50,12 @@ class Guard(unittest.TestCase):
             event=self.step({"yaw":90,"steps":1},p)
         self.assertEqual(event["stage"],"stop")
 
+    def test_shuttle_with_raster_growth_still_has_bounded_recovery(self):
+        for i,(point,yaw) in enumerate(((self.b,0),(self.a,180),(self.b,0),(self.a,180))):
+            event=self.step({"yaw":yaw,"steps":1},point,new=8)
+        self.assertEqual(event["kind"],"repeated_position_cycle")
+        self.assertEqual(event["stage"],"gpt_review")
+
     def test_transient_waypoint_ids_do_not_hide_repeated_target(self):
         for i in range(3):
             req={**self.req,"navigation_targets":[{"id":f"P{i}","position":self.b,"floor_id":0}]}

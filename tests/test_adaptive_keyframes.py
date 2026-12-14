@@ -218,7 +218,7 @@ class AdaptiveKeyframes(TestCase):
         sampler=AdaptiveCoverageAcquisition(self.cfg["mapping"])
         panel=(sim.camera("front"),self.depth,self.rgb)
         decisions=sampler.select_panorama({"a":panel,"b":panel},
-                                          preferred={"a","b"})
+                                          preferred={"b"})
         self.assertTrue(decisions["a"]["selected"])
         self.assertFalse(decisions["b"]["selected"])
         with tempfile.TemporaryDirectory() as tmp:

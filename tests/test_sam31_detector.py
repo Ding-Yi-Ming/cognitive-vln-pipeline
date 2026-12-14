@@ -217,6 +217,8 @@ def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path, skip
         world.entities = {}
         world.detect.return_value = {"accepted_categories": ["chair"], "rejected": []}
         world.sam31_range_report.return_value = {}
+        if skip_review:
+            replace.return_value = None
         if not skip_review:
             review_counts = dict.fromkeys((
                 "conflict_eligible", "conflict_reviewed_count", "presented_count",

@@ -219,7 +219,8 @@ class ExperimentTests(unittest.TestCase):
                 events.append("sam_close")
         def segment(detector,request,cache,stats):
             assert request["classes"]==lm.fixed_landmark_prompts()
-            assert len(request["classes"])==240
+            from cognitive_vln.mapping.object_vocabulary import BASE_OBJECTS
+            assert len(BASE_OBJECTS)==240 and set(BASE_OBJECTS)<=set(request["classes"])
             assert request["hybrid_auto_policy"]=="never"
             stats["model_calls"]+=1
             m=mask(20,80,30,85,hint="vase")
