@@ -382,13 +382,18 @@ class MappingTeacher(Teacher):
                 self.cache_hits += 1
             if row["event"] in {"cache_hit", "response"}:
                 record_gpt(row)
+                from .token_ledger import record_transport
+                record_transport(row)
 
     def json_request(self, system, context, images):
         from .map_agent import active_agent
         agent=active_agent()
         if agent is not None:
+            from .token_ledger import deduplicate_images
+            images,aliases=deduplicate_images(images)
+            if aliases:context={**context,"duplicate_image_aliases":aliases}
             return agent.audit_request(self,system,context,images,
-                                       lambda:self._json_request(system,context,images))
+                                       lambda:self._json_request(system,context,images),aliases=aliases)
         return self._json_request(system,context,images)
 
     def _json_request(self, system, context, images):

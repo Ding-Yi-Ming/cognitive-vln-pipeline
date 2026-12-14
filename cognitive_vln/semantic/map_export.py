@@ -8,6 +8,8 @@ from ..io import file_digest
 def freeze_and_export(store,data,output):
     from .evaluate import validate_frozen_map
     output=Path(output)
+    from ..mapping.token_ledger import TokenLedger
+    atomic_json(store.root/"token_audit.json",TokenLedger(store.root).summary())
     payload=deepcopy(data)
     if payload.get("schema_version")!=7:raise ValueError("formal export requires schema 7")
     validate_frozen_map(payload,"map_only")

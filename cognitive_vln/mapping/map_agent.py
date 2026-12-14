@@ -55,6 +55,8 @@ class MapAgent:
     def __init__(self,state_store,config):
         self.store=state_store;self.config=config
         self.online_perception=None
+        from .token_ledger import TokenLedger
+        self.token_ledger=TokenLedger(self.store.root)
 
     @classmethod
     def open(cls,stage_root,config,sensor_protocol,scene_id=None):
@@ -316,7 +318,7 @@ class MapAgent:
         self.audit({"event":"validated_tool_action","seq":request.get("seq"),"task":request.get("task"),
                     "robot_pose_ref":request.get("frame"),"decision_source":source,"choice":choice})
 
-    def audit_request(self,teacher,system,context,images,call):
+    def audit_request(self,teacher,system,context,images,call,*,aliases=()):
         from ..io import file_digest
         request_id=uuid4().hex
         refs=set()
@@ -341,7 +343,9 @@ class MapAgent:
              "allowed_actions":{k:context[k] for k in ("navigation_targets","frontier_catalog","scan_yaws",
                                  "max_forward_steps_by_yaw") if k in context}}
         self.audit(row)
-        try:result=call()
+        try:
+            with self.token_ledger.track(request_id,teacher,system,context,images,list(aliases),self.store.state["revision"]):
+                result=call()
         except Exception as error:
             self.audit({"event":"gpt_response","request_id":request_id,"result":"error","error_type":type(error).__name__})
             raise
@@ -366,3 +370,4 @@ class MapAgent:
     def finish(self):
         self.transition(MapAgentPhase.DONE)
         atomic_json(self.store.root/"audit_summary.json",self.summarize())
+        atomic_json(self.store.root/"token_audit.json",self.token_ledger.summary())

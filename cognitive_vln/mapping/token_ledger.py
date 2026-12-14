@@ -1,0 +1,116 @@
+"""Logical image requests and measured transport usage, not estimated billing."""
+from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
+from hashlib import sha256
+from pathlib import Path
+from uuid import uuid4
+import fcntl,json
+
+_CURRENT=ContextVar("mapping_token_request",default=None)
+
+def _hash(path):
+    h=sha256()
+    with Path(path).open("rb") as f:
+        for block in iter(lambda:f.read(1048576),b""):h.update(block)
+    return h.hexdigest()
+
+def deduplicate_images(images):
+    seen={};unique=[];aliases=[]
+    for path in images:
+        key=_hash(path)
+        if key in seen:
+            aliases.append({"duplicate":str(path),"representative":str(seen[key]),"sha256":key})
+        else:seen[key]=path;unique.append(path)
+    return unique,aliases
+
+def _usage(row):
+    u=row.get("usage")
+    if not isinstance(u,dict):return None
+    inp=u.get("prompt_tokens",u.get("input_tokens"))
+    out=u.get("completion_tokens",u.get("output_tokens"))
+    details=u.get("prompt_tokens_details") or u.get("input_tokens_details") or {}
+    cached=details.get("cached_tokens",u.get("cache_read_input_tokens"))
+    return {"input_tokens":inp,"output_tokens":out,"cache_read_tokens":cached}
+
+def summarize(rows):
+    requests={r["request_id"]:r for r in rows if r["event"]=="request"}
+    transport=[r for r in rows if r["event"]=="transport"]
+    actual=[r for r in transport if r.get("status") in {"ok","failed"}]
+    hashes=set();repeats=0;count=0;purposes=set();same_purpose=0
+    phases=defaultdict(lambda:{"requests":0,"input_tokens":0,"output_tokens":0,"usage_missing":0})
+    tasks=defaultdict(lambda:{"requests":0,"input_tokens":0,"output_tokens":0,"usage_missing":0})
+    regions=defaultdict(lambda:{"requests":0,"input_tokens":0,"output_tokens":0,"usage_missing":0})
+    inp=out=cached=missing=cache_missing=0
+    for req in requests.values():
+        for image in req["images"]:
+            key=image["sha256"];count+=1
+            repeats+=key in hashes;hashes.add(key)
+            scope=(req["purpose"],req.get("task"),req.get("region_id"),key)
+            same_purpose+=scope in purposes;purposes.add(scope)
+        phases[req["phase"]]["requests"]+=1
+        if req.get("task") is not None:tasks[req["task"]]["requests"]+=1
+        if req.get("region_id") is not None:regions[req["region_id"]]["requests"]+=1
+    for row in actual:
+        req=requests.get(row["request_id"],{})
+        buckets=[phases[req.get("phase","unknown")]]
+        if req.get("task") is not None:buckets.append(tasks[req["task"]])
+        if req.get("region_id") is not None:buckets.append(regions[req["region_id"]])
+        u=_usage(row)
+        if not u or type(u["input_tokens"]) is not int or type(u["output_tokens"]) is not int:
+            missing+=1
+            for b in buckets:b["usage_missing"]+=1
+            continue
+        inp+=u["input_tokens"];out+=u["output_tokens"]
+        if type(u["cache_read_tokens"]) is int:cached+=u["cache_read_tokens"]
+        else:cache_missing+=1
+        for b in buckets:
+            b["input_tokens"]+=u["input_tokens"];b["output_tokens"]+=u["output_tokens"]
+    return {"logical_gpt_requests":len(requests),"gpt_calls":len(actual),"local_cache_hits":sum(r.get("event_type")=="cache_hit" for r in transport),
+            "input_tokens":inp,"output_tokens":out,"cache_read_tokens":cached,
+            "usage_missing_calls":missing,"cache_read_usage_missing_calls":cache_missing,"usage_complete":missing==0,
+            "image_inputs":count,"unique_image_hashes":len(hashes),"repeated_image_inputs":repeats,
+            "same_task_region_purpose_repeated_images":same_purpose,
+            "in_request_duplicate_images_removed":sum(len(r.get("aliases",[])) for r in requests.values()),
+            "tokens_by_phase":dict(phases),"tokens_by_task":dict(tasks),"tokens_by_region":dict(regions),
+            "offline_reanalysis_calls":sum(req["purpose"]=="joint_region_portal" for req in requests.values()),
+            "image_counts_are_logical_requests_not_provider_transmissions":True,
+            "tokens_are_reported_subtotals_not_estimates":True}
+
+class TokenLedger:
+    def __init__(self,root):
+        self.root=Path(root);self.path=self.root/"token_ledger.jsonl"
+    def append(self,row):
+        with self.path.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            with self.path.open("a",encoding="utf-8") as f:f.write(json.dumps(row,ensure_ascii=False,allow_nan=False)+"\n")
+    @contextmanager
+    def track(self,request_id,teacher,system,context,images,aliases,revision):
+        manifest=[]
+        from PIL import Image
+        for path in images:
+            with Image.open(path) as img:width,height=img.size
+            manifest.append({"path":str(path),"sha256":_hash(path),"width":width,"height":height,
+                             "role":"request_image"})
+        self.append({"event":"request","request_id":request_id,"request_hash":teacher.request_hash(system,context,images),
+                     "prompt_hash":sha256(system.encode()).hexdigest(),"model":teacher.request_settings(context)["model"],
+                     "state_revision":revision,"phase":context.get("agent_phase") or context.get("phase") or "review",
+                     "purpose":context.get("phase") or "review","task":context.get("task"),"region_id":context.get("region_id"),
+                     "images":manifest,"aliases":aliases})
+        token=_CURRENT.set((self,request_id))
+        try:yield
+        finally:_CURRENT.reset(token)
+    def summary(self):
+        if not self.path.is_file():return summarize([])
+        with self.path.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock,fcntl.LOCK_SH)
+            rows=[json.loads(l) for l in self.path.read_text().splitlines() if l]
+        return summarize(rows)
+
+def record_transport(row):
+    active=_CURRENT.get()
+    if active is None or row["event"] not in {"response","cache_hit"}:return
+    ledger,ident=active
+    ledger.append({"event":"transport","request_id":ident,"event_type":row["event"],
+                   "model":row.get("model"),"status":row.get("status"),"usage":row.get("usage"),
+                   "usage_source":row.get("usage_source"),"images":row.get("images")})
