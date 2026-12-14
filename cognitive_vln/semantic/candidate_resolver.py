@@ -7,6 +7,15 @@ def _id(state,key,kind,index):
 
 def _union(a,b):return sorted(set(a)|set(b))
 
+EVIDENCE_FIELDS=("rgb_sha256","depth_sha256","camera_pose_world","camera_intrinsics")
+
+def evidence_fingerprint(row):
+    return {k:deepcopy(row.get(k)) for k in EVIDENCE_FIELDS}
+
+def evidence_matches(record,ref,row):
+    expected=record.get("evidence_fingerprints",{}).get(ref)
+    return bool(expected and all(expected.get(k) is not None for k in EVIDENCE_FIELDS) and expected==evidence_fingerprint(row))
+
 def resolve_candidates(state,key,row):
     revision=state["revision"]+1
     regions=deepcopy(state["working_regions"])
@@ -16,12 +25,18 @@ def resolve_candidates(state,key,row):
     gaps=deepcopy(state["knowledge_gaps"])
     def gap(ident,kind,reason,refs):
         k="online:"+ident+":"+reason
-        gaps[k]={"kind":kind,"target_id":ident,"reason":reason,"status":"pending",
-                 "evidence_refs":list(refs),"candidate_nodes":[]}
+        old=gaps.get(k,{})
+        gaps[k]={**old,"kind":kind,"target_id":ident,"reason":reason,"status":"pending",
+                 "evidence_refs":_union(old.get("evidence_refs",[]),refs),"candidate_nodes":[]}
+    def resolve_semantic_gap(ident,reason,refs):
+        k="online:"+ident+":"+reason
+        if k in gaps and set(refs)&set(gaps[k].get("observation_evidence_refs",[])):
+            gaps[k].update(status="resolved",resolved_revision=revision,resolution="GPT semantic reassessment using acquired observation; geometry still separate")
     def base(proposal):
         return {"semantic_status":"unresolved" if proposal.get("status")=="uncertain" else "gpt_assessed",
                 "geometry_status":"pending","evidence_refs":list(proposal["evidence_refs"]),
-                "last_assessed_revision":revision,"source":"gpt_task_semantics"}
+                "last_assessed_revision":revision,"source":"gpt_task_semantics",
+                "evidence_fingerprints":{ref:evidence_fingerprint(state["evidence_index"][ref]) for ref in proposal["evidence_refs"]}}
     items=([row["scene_understanding"]] if row.get("scene_understanding") else [])+row.get("region_updates",[])
     for i,item in enumerate(items):
         action=item.get("region_action","uncertain")
@@ -37,6 +52,7 @@ def resolve_candidates(state,key,row):
         new["inside_evidence_refs"]=_union(old.get("inside_evidence_refs",[]),refs if inside else [])
         new["visible_evidence_refs"]=_union(old.get("visible_evidence_refs",[]),[] if inside else refs)
         new["evidence_refs"]=_union(old.get("evidence_refs",[]),refs)
+        new["evidence_fingerprints"]={**old.get("evidence_fingerprints",{}),**new["evidence_fingerprints"]}
         new["category"]=item.get("region_category") or old.get("category")
         new["features"]=item.get("features") or old.get("features",[])
         new["observation_status"]="inside_observed" if new["inside_evidence_refs"] else "visible_candidate"
@@ -49,7 +65,17 @@ def resolve_candidates(state,key,row):
             new["semantic_status"]="unresolved"
         if new["semantic_status"]=="unresolved" or not new["inside_evidence_refs"]:
             gap(ident,"region","region_inside_or_semantics_unresolved",new["evidence_refs"])
+        else:resolve_semantic_gap(ident,"region_inside_or_semantics_unresolved",refs)
         regions[ident]=new
+    # A physical view cannot be the inside observation of two distinct leaves.
+    claims={}
+    for ident,region in regions.items():
+        for ref in region["inside_evidence_refs"]:claims.setdefault(ref,[]).append(ident)
+    for ref,ids in claims.items():
+        if len(ids)>1:
+            for ident in ids:
+                regions[ident]["semantic_status"]="unresolved"
+                gap(ident,"region","conflicting_inside_evidence",[ref])
     for i,item in enumerate(row.get("portal_proposals",[])):
         ident=item.get("portal_id") or _id(state,key,"portal",i)
         old=portals.get(ident,{})
@@ -58,7 +84,8 @@ def resolve_candidates(state,key,row):
                    candidate_region_ids=item["candidate_region_ids"] or old.get("candidate_region_ids",[]),
                    evidence_refs=_union(old.get("evidence_refs",[]),item["evidence_refs"]),
                    threshold_pixels={**old.get("threshold_pixels",{}),**item.get("threshold_pixels",{})},
-                   motion_status="unknown")
+                   motion_status="unknown",
+                   evidence_fingerprints={**old.get("evidence_fingerprints",{}),**new["evidence_fingerprints"]})
         if not new["candidate_region_ids"] or not new["threshold_pixels"] or new["semantic_status"]=="unresolved":
             gap(ident,"portal","portal_evidence_unresolved",new["evidence_refs"])
         portals[ident]=new

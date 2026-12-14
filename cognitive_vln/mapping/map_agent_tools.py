@@ -96,7 +96,7 @@ def validate_joint(decision,request,state,phase):
             raise ValueError("region update must name an existing working region")
         if row.region_action=="create_candidate" and (row.region_id is not None or not row.region_category):
             raise ValueError("new region needs a category and a program-assigned ID")
-        if row.region_id is not None and row.region_id not in regions:raise ValueError("unknown region ID")
+        if row.region_id is not None and row.region_id not in state.get("working_regions",{}):raise ValueError("unknown working region ID")
         if any(r not in regions for r in row.adjacent_region_ids):raise ValueError("unknown adjacent region")
     for row in decision.entity_associations:
         refs(row.evidence_refs)

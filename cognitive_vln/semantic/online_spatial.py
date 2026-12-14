@@ -14,26 +14,8 @@ from .global_regions import scope_map,_repair_request,SCHEMA,REPAIR_PROMPT
 from .review_cache import review_settings
 from .spatial_understanding import validate_spatial_response,SpatialRepairRequired
 
-def online_region_plan(state,rows,scopes):
-    grouped=defaultdict(list)
-    unresolved={}
-    for rid,record in sorted(state["working_regions"].items()):
-        refs=sorted(r for r in record["inside_evidence_refs"] if rows.get(r,{}).get("binding_status")=="bound")
-        owners={rows[r]["camera_region"] for r in refs}
-        if record["semantic_status"]!="gpt_assessed" or not record.get("category") or len(owners)!=1:
-            unresolved[rid]={"reason":"semantic_or_inside_scope_unresolved","refs":refs,"candidate_scopes":sorted(owners)}
-            continue
-        sid=next(iter(owners))
-        if sid not in scopes:raise ValueError("unknown physical scope")
-        grouped[sid].append((rid,{"category":record["category"],"features":record["features"],
-                                    "status":"confirmed","evidence_refs":refs,"children":[]}))
-    patches={};stable={};selected=set()
-    for sid,items in grouped.items():
-        patches[sid]={"regions":[item for _,item in items]}
-        for i,(rid,item) in enumerate(items,1):
-            stable[f"{sid}.r{i:03d}"]=rid
-            selected.update(item["evidence_refs"])
-    return patches,stable,selected,unresolved
+from .online_spatial_plan import online_region_plan
+from .candidate_resolver import evidence_matches
 
 def consolidate_online_spatial(data,capture,traces,config,dest,state):
     dest=Path(dest);dest.mkdir(parents=True,exist_ok=True)
@@ -50,6 +32,12 @@ def consolidate_online_spatial(data,capture,traces,config,dest,state):
            "targeted_scope_requests":[],"unreviewed_scopes":missing,"offline_reanalysis_calls":0}
     def save():write_json(dest/"online-spatial-audit.json",audit)
     save()
+    # Preserve explicit known-region conflicts rather than silently extending a
+    # neighboring region over the disputed seed cells.
+    conflicting={rid:v for rid,v in unresolved.items() if v["refs"] and any(s in patches for s in v["candidate_scopes"])}
+    if conflicting:
+        audit.update(status="blocked_targeted_region_repair_required",conflicting_regions=conflicting);save()
+        raise SpatialRepairRequired("online region conflict needs targeted identity/seed repair")
     # Scope without any usable online seed: targeted review of that physical
     # scope only, not the already assessed scopes. Keep old IDs untouched.
     teacher=None
@@ -94,7 +82,7 @@ def consolidate_online_spatial(data,capture,traces,config,dest,state):
         if path.is_file():picked.append((0.,ref,path,item["camera"],[rows[ref]["camera_region"]]))
     refs_available={r[1] for r in picked}
     for pid,row in sorted(state["working_portals"].items()):
-        refs=sorted(set(row["evidence_refs"])&refs_available)
+        refs=sorted(ref for ref in set(row["evidence_refs"])&refs_available if evidence_matches(row,ref,rows[ref]))
         pixels={ref:uv for ref,uv in row["threshold_pixels"].items() if ref in refs}
         sides=row["candidate_region_ids"]
         floor_ids={rows[ref]["camera_floor_id"] for ref in pixels}

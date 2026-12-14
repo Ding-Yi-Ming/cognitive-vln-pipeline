@@ -32,6 +32,6 @@ def export_frozen(store,output):
               "schema_version":7,"payload_sha256":frozen["sha256"],
               "file_sha256":file_digest(output/"map.json"),
               "evidence_registry_sha256":digest(store.state["evidence_index"]),
-              "unresolved_knowledge_gaps":sorted(store.state["knowledge_gaps"])}
+              "unresolved_knowledge_gaps":sorted(k for k,v in store.state["knowledge_gaps"].items() if v.get("status") not in {"resolved","rejected"})}
     atomic_json(output/"freeze_manifest.json",manifest)
     return manifest
