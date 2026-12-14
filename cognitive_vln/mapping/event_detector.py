@@ -1,12 +1,20 @@
 """Deterministic triggers from measured motion, not GPT-generated coordinates."""
 from dataclasses import dataclass
 from math import dist
+from hashlib import sha256
+import json
 
 @dataclass(frozen=True)
 class CognitionEvent:
     event_type:str
     reasons:tuple[str,...]
     requires_joint_cognition:bool
+    navigation_replan_required:bool=False
+    event_fingerprint:str=""
+
+    @property
+    def spatial_cognition_required(self):
+        return self.requires_joint_cognition
 
 class EventDetector:
     def __init__(self,settings=None):
@@ -41,6 +49,7 @@ class EventDetector:
                 self.signals.add(signal)
         cognition=bool(causes)
         if cognition:self.last=key
-        if needs_navigation and not causes:causes.append("NAVIGATION_REPLAN")
+        if needs_navigation:causes.append("NAVIGATION_REPLAN")
+        fingerprint=sha256(json.dumps([task, sorted(set(causes)), sorted((str(k),str(v)) for k,v in signals)],separators=(",",":")).encode()).hexdigest()
         return CognitionEvent(causes[0] if causes else "CONTINUE_APPROVED_MOTION",
-                              tuple(dict.fromkeys(causes)),cognition)
+                              tuple(dict.fromkeys(causes)),cognition,bool(needs_navigation),fingerprint)
