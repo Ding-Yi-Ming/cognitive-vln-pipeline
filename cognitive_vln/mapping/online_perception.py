@@ -42,10 +42,11 @@ class OnlinePerception:
     def _classes(self,request):
         from ..semantic.landmark_mapping import fixed_landmark_prompts
         from ..pipeline.material_risk import active_material_prompts
+        from .landmark_discovery import normalize_detection_category
         permitted={"core":CORE_OBJECTS,"extended":DETAIL_OBJECTS,"full":BASE_OBJECTS}[request["vocabulary_tier"]]
         selected=request["requested_categories"] or list(permitted)
         actual=set(fixed_landmark_prompts())
-        base=[c for c in selected if c in permitted and c in actual]
+        base=list(dict.fromkeys(c for label in selected if (c:=normalize_detection_category(label)) in permitted and c in actual))
         return list(dict.fromkeys([*base,*[c for c in active_material_prompts(base) if c in actual]]))
 
     def _one(self,ref,classes):
@@ -65,7 +66,7 @@ class OnlinePerception:
         camera={**evidence["camera_pose_world"],**evidence["camera_intrinsics"]}
         record=sensor_record(evidence["source"],evidence["rgb_path"],evidence["depth_path"],
                              evidence["rgb_sha256"],evidence["depth_sha256"],camera)
-        eid,aid=self.ledger.register(canonical,record,image)
+        eid,aid=self.ledger.register(canonical,record,image,stage="online")
         self._start()
         req=detector_request(image,self.detector.meta["weights"],classes,
             imgsz=self.cfg["mapping"].get("detector_imgsz",IMAGE_SIZE),hybrid_auto_policy="never")
@@ -184,7 +185,11 @@ class OnlinePerception:
         if request["tool"]!="sam":
             return {**result,"status":"pending_unimplemented_tool"},None
         classes=self._classes(request)
-        if not classes:return {**result,"status":"no_eligible_geometry_prompts"},None
+        from .landmark_discovery import normalize_detection_category
+        from ..semantic.landmark_mapping import fixed_landmark_prompts
+        permitted=set({"core":CORE_OBJECTS,"extended":DETAIL_OBJECTS,"full":BASE_OBJECTS}[request["vocabulary_tier"]])
+        result["unsupported_categories"]=[label for label in request["requested_categories"] if normalize_detection_category(label) not in permitted or normalize_detection_category(label) not in set(fixed_landmark_prompts())]
+        if not classes:return {**result,"status":"unsupported_open_vocab"},None
         before=dict(self.stats)
         for ref in request["frame_refs"]:
             try:result["views"].append(self._one(ref,classes))

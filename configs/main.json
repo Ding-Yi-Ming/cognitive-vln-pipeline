@@ -320,7 +320,7 @@
     "portal_proximity_m": 1.5
   },
   "perception": {
-    "sam_core_on_new_region": true,
+    "sam_core_on_new_region": false,
     "sam_extended_on_demand": true,
     "reuse_cache": true,
     "max_sam_requests_per_task": 5,

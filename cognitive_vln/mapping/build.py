@@ -264,7 +264,7 @@ def build(args,cfg):
         from .processing_ledger import ProcessingLedger,sensor_record,detector_identity,combine_responses,identity
         agent=active_agent()
         ledger=ProcessingLedger(agent.store.root if agent is not None else agent_dir(root))
-        online_refs={row["ref"] for row in ledger.evidence_records() if row["source"]!="matterport3d_original_rgbd"}
+        online_refs=ledger.online_evidence_refs()
         archived_refs={f"{fid}:{view}" for fid,frame in frames.items() for view,record in frame["views"].items() if record.get("rgb") and record.get("depth")}
         if online_refs-archived_refs:raise ValueError("online raw observations absent from committed capture: "+str(sorted(online_refs-archived_refs)))
         manifest={"frames_sha256":file_digest(capture/"frames.json"),"traces_sha256":file_digest(capture/"teacher_trajectories.jsonl"),"online_evidence_refs":sorted(online_refs),"state_revision":agent.store.state["revision"] if agent else None}

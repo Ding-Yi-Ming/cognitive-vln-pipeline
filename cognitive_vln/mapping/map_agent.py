@@ -57,6 +57,8 @@ class MapAgent:
         self.online_perception=None
         from .token_ledger import TokenLedger
         self.token_ledger=TokenLedger(self.store.root)
+        from .processing_ledger import ProcessingLedger
+        self.processing_ledger=ProcessingLedger(self.store.root)
 
     @classmethod
     def open(cls,stage_root,config,sensor_protocol,scene_id=None):
@@ -248,7 +250,7 @@ class MapAgent:
             proposal=joint.scene_understanding.model_dump(mode="json")
             refs.update(proposal["evidence_refs"])
             candidates[key+":scene"]={**proposal,"kind":"region_candidate"}
-        for group in ("region_updates","entity_associations","spatial_relations","portal_proposals","map_updates"):
+        for group in ("region_updates","landmark_discovery","entity_associations","spatial_relations","portal_proposals","map_updates"):
             for index,proposal in enumerate(row[group]):
                 refs.update(proposal["evidence_refs"])
                 candidates[f"{key}:{group}:{index}"]={**proposal,"kind":group}
@@ -266,6 +268,16 @@ class MapAgent:
         state=self.store.state
         key=f"{request['task']}:{request['seq']}"
         requests=[x.model_dump(mode="json") for x in joint.perception_requests]
+        from .landmark_discovery import normalize_detection_category
+        from .object_vocabulary import CORE_OBJECTS
+        covered={(ref,normalize_detection_category(c)) for req in requests if req["tool"]=="sam" for ref in req["frame_refs"] for c in req["requested_categories"]}
+        for landmark in joint.landmark_discovery:
+            if not landmark.requested_detection:continue
+            category=normalize_detection_category(landmark.proposed_category)
+            refs=[ref for ref in landmark.evidence_refs if all(state["evidence_index"][ref].get(k) for k in ("depth_sha256","camera_pose_world","camera_intrinsics")) and (ref,category) not in covered]
+            if category and refs:
+                requests.append({"tool":"sam","frame_refs":refs,"vocabulary_tier":"core" if category in CORE_OBJECTS else "extended","requested_categories":[category],"target_entity_ids":[],"reason":landmark.reason})
+                covered.update((ref,category) for ref in refs)
         # First semantic region on a task or newly observed region category:
         # request core SAM by default, preserving the fixed vocabulary.
         previous=[v for k,v in state["joint_decisions"].items() if k!=key and v["task"]==request["task"]]
@@ -275,7 +287,7 @@ class MapAgent:
             current.region_action=="create_candidate" or (current.region_id is not None and not any(
                 v.get("scene_understanding",{}).get("region_id")==current.region_id and v.get("scene_understanding",{}).get("perspective")=="camera_inside_candidate"
                 for v in previous if v.get("scene_understanding")))))
-        if not service.disabled and service.cfg.get("perception",{}).get("sam_core_on_new_region",True) and new_inside and not any(x["tool"]=="sam" for x in requests):
+        if not service.disabled and service.cfg.get("perception",{}).get("sam_core_on_new_region",False) and new_inside and not any(x["tool"]=="sam" for x in requests):
             requests.insert(0,{"tool":"sam","frame_refs":current.evidence_refs[:2],"vocabulary_tier":"core",
                          "requested_categories":[],"target_entity_ids":[],"reason":"new region semantic candidate"})
         results=[]
@@ -306,7 +318,7 @@ class MapAgent:
         if requests:
             state=self.store.state
             decisions=deepcopy(state["joint_decisions"])
-            decisions[key]["perception_status"]="results_recorded"
+            decisions[key]["perception_status"]="completed" if all(x in {"observed","reviewed"} for x in results) else "partial_or_unresolved"
             decisions[key]["perception_outcomes"]=results
             self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],source="perception_executor",
                 operation="joint_perception_outcome",evidence_refs=[],reason="perception results recorded separately",updates={"joint_decisions":decisions})

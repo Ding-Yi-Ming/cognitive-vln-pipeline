@@ -64,7 +64,7 @@ class ProcessingLedger:
             yield
     def event(self,db,kind,record):
         db.execute("INSERT INTO events(kind,record) VALUES(?,?)",(kind,encode(record)))
-    def register(self,ref,record,image):
+    def register(self,ref,record,image,*,stage=None):
         """Logical capture identity is separate from detector RGB bytes."""
         source=record.get("source") or "measured_capture"
         eid=evidence_id(ref,source)
@@ -77,7 +77,11 @@ class ProcessingLedger:
                 raise ValueError("immutable detection evidence changed: "+ref)
             db.execute("INSERT OR IGNORE INTO evidence VALUES(?,?,?)",(eid,ref,encode(payload)))
             db.execute("INSERT OR IGNORE INTO artifacts VALUES(?,?,?,?,?)",(aid,eid,sha,str(Path(image).resolve()),encode({"derived_artifact_of":eid,"sha256":sha})))
+            if stage=="online":self.event(db,"online_evidence_requested",{"evidence":eid,"ref":ref})
         return eid,aid
+    def online_evidence_refs(self):
+        with self.connect() as db:
+            return {json.loads(row["record"])["ref"] for row in db.execute("SELECT record FROM events WHERE kind='online_evidence_requested'")}
     def evidence_records(self):
         with self.connect() as db:return [json.loads(r["record"]) for r in db.execute("SELECT record FROM evidence ORDER BY rowid")]
     def replay_inputs(self,source=None):
@@ -127,13 +131,18 @@ class ProcessingLedger:
                 records=raw_records(eid,aid,did,batch_id,response,source)
                 present={x["category"] for x in records}
                 for row in records:
+                    for field in ("proposal_alternatives","alternative_categories"):
+                        present.update(a.get("category") for a in row["mask"].get(field,[]) if isinstance(a,dict))
+                failed=set(response.get("failed_categories",[]))
+                if failed-set(missing):raise ValueError("detector reported failure outside requested categories")
+                for row in records:
                     row["detection_task_id"]=self._task_id(eid,aid,did,row["category"])
                 with self.connect() as db:
                     db.execute("INSERT OR IGNORE INTO batches VALUES(?,?,?,?,?,?,?,?)",(batch_id,eid,aid,did,encode(missing),source,encode(response),perf_counter()-started))
                     for row in records:
                         db.execute("INSERT OR IGNORE INTO masks VALUES(?,?,?)",(row["raw_mask_id"],batch_id,encode(row)))
                     for c in missing:
-                        status="completed" if c in present else "completed_empty"
+                        status="failed" if c in failed else "completed" if c in present else "completed_empty"
                         db.execute("UPDATE detection SET status=?,batch=?,updated=? WHERE id=?",(status,batch_id,time(),self._task_id(eid,aid,did,c)))
                     self.event(db,"detection_committed",{"batch":batch_id,"source":source,"categories":missing,"mask_count":len(records)})
             except Exception as error:
@@ -142,6 +151,7 @@ class ProcessingLedger:
                         db.execute("UPDATE detection SET status='failed',error=?,updated=? WHERE id=?",(str(error)[:500],time(),self._task_id(eid,aid,did,c)))
                     self.event(db,"detection_failed",{"evidence":eid,"categories":missing,"source":source,"error":str(error)[:500]})
                 raise
+            if failed:raise RuntimeError("detector returned failed categories: "+str(sorted(failed)))
             return missing,self.responses(eid,aid,did)
     def record_stage(self,table,key,status,record):
         if table not in {"reviews","cognition","fusion"}:raise ValueError("unknown stage")

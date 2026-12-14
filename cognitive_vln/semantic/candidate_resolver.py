@@ -22,6 +22,7 @@ def resolve_candidates(state,key,row):
     portals=deepcopy(state["working_portals"])
     relations=deepcopy(state["working_relations"])
     entities=deepcopy(state["working_entity_assessments"])
+    landmarks=deepcopy(state.get("working_landmarks",{}))
     gaps=deepcopy(state["knowledge_gaps"])
     def gap(ident,kind,reason,refs):
         k="online:"+ident+":"+reason
@@ -97,5 +98,10 @@ def resolve_candidates(state,key,row):
         entities[ident]={**base(item),**{k:item[k] for k in ("category","candidate_entity_ids","hypothesis","requires_detection")}}
         if item["requires_detection"] or item["hypothesis"]=="ambiguous":
             gap(ident,"entity","instance_association_unresolved",item["evidence_refs"])
-    return {"working_regions":regions,"working_portals":portals,"working_relations":relations,
+    for i,item in enumerate(row.get("landmark_discovery",[])):
+        from ..mapping.landmark_discovery import normalize_detection_category
+        ident=_id(state,key,"landmark",i)
+        normalized=normalize_detection_category(item["proposed_category"])
+        landmarks[ident]={**base(item),**item,"detector_category":normalized,"detection_status":"pending" if normalized and item["requested_detection"] else "unsupported_open_vocab" if normalized is None else "not_requested"}
+    return {"working_regions":regions,"working_portals":portals,"working_relations":relations,"working_landmarks":landmarks,
             "working_entity_assessments":entities,"knowledge_gaps":gaps}

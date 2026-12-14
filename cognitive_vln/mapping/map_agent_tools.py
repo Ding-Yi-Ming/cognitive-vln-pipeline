@@ -83,14 +83,14 @@ def validate_joint(decision,request,state,phase):
     known.update(state.get("working_portals",{}))
     entity_ids=set(state["entities"])|set(state.get("online_instances",{}))
     known.update(entity_ids)
-    def refs(values):
-        if not values or any(v not in allowed or v not in evidence or not evidence[v].get("rgb_sha256") or not evidence[v].get("camera_pose_world") for v in values):
+    def refs(values,*,physical=False):
+        if not values or any(v not in allowed or v not in evidence or not evidence[v].get("rgb_sha256") or (physical and not all(evidence[v].get(k) for k in ("camera_pose_world","camera_intrinsics","depth_sha256"))) for v in values):
             raise ValueError("proposal has no offered measured RGB evidence")
     notes=decision.navigation.observations
     if notes.room and (not decision.scene_understanding or decision.scene_understanding.perspective!="camera_inside_candidate" or notes.room!=decision.scene_understanding.region_category):
         raise ValueError("room observation requires matching inside-camera candidate")
     for row in ([decision.scene_understanding] if decision.scene_understanding else [])+decision.region_updates:
-        refs(row.evidence_refs)
+        refs(row.evidence_refs,physical=row.perspective=="camera_inside_candidate")
         if row.region_category:region_fields(row.region_category,row.features)
         if row.region_action in {"same_region","update_existing"} and row.region_id not in state.get("working_regions",{}):
             raise ValueError("region update must name an existing working region")
@@ -98,9 +98,12 @@ def validate_joint(decision,request,state,phase):
             raise ValueError("new region needs a category and a program-assigned ID")
         if row.region_id is not None and row.region_id not in state.get("working_regions",{}):raise ValueError("unknown working region ID")
         if any(r not in regions for r in row.adjacent_region_ids):raise ValueError("unknown adjacent region")
+    for row in decision.landmark_discovery:
+        refs(row.evidence_refs)
+        if row.requested_viewpoint is not None and row.requested_viewpoint not in {t["id"] for t in request.get("navigation_targets",[])}:raise ValueError("unknown landmark observation viewpoint")
     for row in decision.entity_associations:
         refs(row.evidence_refs)
-        if row.category not in BASE_OBJECTS or any(v not in entity_ids for v in row.candidate_entity_ids):
+        if not row.category.strip() or len(row.category)>100 or any(v not in entity_ids for v in row.candidate_entity_ids):
             raise ValueError("unknown entity category or ID")
     for row in decision.spatial_relations:
         refs(row.evidence_refs)
@@ -115,11 +118,11 @@ def validate_joint(decision,request,state,phase):
         refs(row.evidence_refs)
         if row.target_id not in known:raise ValueError("unknown proposal target")
     for row in decision.perception_requests:
-        refs(row.frame_refs)
+        refs(row.frame_refs,physical=row.tool=="sam")
         if row.tool not in request.get("available_perception_tools",[]):raise ValueError("perception tool is not currently available")
         vocabulary={"core":CORE_OBJECTS,"extended":DETAIL_OBJECTS,"full":BASE_OBJECTS}[row.vocabulary_tier]
-        if any(c not in vocabulary for c in row.requested_categories) or any(v not in entity_ids for v in row.target_entity_ids):
-            raise ValueError("unknown perception category or target")
+        if any(not c.strip() or len(c)>100 for c in row.requested_categories) or any(v not in entity_ids for v in row.target_entity_ids):
+            raise ValueError("invalid perception category or target")
     if decision.observation_request:
         if request.get("remaining_observation_budget",0)<=0:raise ValueError("observation budget exhausted")
         action=decision.navigation

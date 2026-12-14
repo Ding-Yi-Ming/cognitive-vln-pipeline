@@ -294,5 +294,8 @@
   },
   "mapping_agent": {
     "max_observation_detour_m": 4
+  },
+  "perception": {
+    "sam_core_on_new_region": false
   }
 }

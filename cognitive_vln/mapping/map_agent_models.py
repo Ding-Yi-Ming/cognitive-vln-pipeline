@@ -77,6 +77,15 @@ class MapUpdateProposal(Proposal):
     operation:Literal["add_semantic_evidence","request_review"]
     reason:str=Field(min_length=1,max_length=300)
 
+class LandmarkCandidate(Proposal):
+    visual_description:str=Field(min_length=1,max_length=250)
+    proposed_category:str=Field(min_length=1,max_length=100)
+    navigation_role:Literal["instruction_target","distinctive_region_cue","route_landmark","spatial_anchor","none"]
+    importance:Literal["high","medium","low"]
+    reason:str=Field(min_length=1,max_length=300)
+    requested_detection:bool=False
+    requested_viewpoint:Optional[str]=None
+
 class PerceptionRequest(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
     tool:Literal["sam","entity_review","spatial_understanding","portal_verification"]
@@ -102,6 +111,7 @@ class JointMappingDecision(BaseModel):
     navigation:AgentAction
     scene_understanding:Optional[SceneUnderstanding]=None
     region_updates:list[SceneUnderstanding]=Field(default_factory=list,max_length=6)
+    landmark_discovery:list[LandmarkCandidate]=Field(default_factory=list,max_length=12)
     entity_associations:list[EntityAssociationProposal]=Field(default_factory=list,max_length=16)
     spatial_relations:list[SpatialRelationProposal]=Field(default_factory=list,max_length=16)
     portal_proposals:list[PortalProposal]=Field(default_factory=list,max_length=8)
