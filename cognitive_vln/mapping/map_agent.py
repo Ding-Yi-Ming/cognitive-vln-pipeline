@@ -8,7 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 import fcntl
 
-from .map_agent_models import MapAgentPhase,JointMappingDecision
+from .map_agent_models import AgentAction,MapAgentPhase,JointMappingDecision
 from .map_agent_tools import operation_catalog,public_catalog,execution_choice,validate_joint
 from .agent_prompts import JOINT_PROMPT
 from ..semantic.map_knowledge_state import MapKnowledgeState,append_event,atomic_json,utc

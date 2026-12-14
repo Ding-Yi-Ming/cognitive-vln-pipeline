@@ -19,7 +19,7 @@ def raw_records(evidence_id,artifact_id,detector_id,batch_id,response,source):
             record={"raw_mask_id":mask_id,"evidence_id":evidence_id,"artifact_id":artifact_id,
                     "detector_fingerprint":detector_id,"detection_batch_id":batch_id,
                     "category":category,"source":source,"mask":row,
-                    "status":"active" if field!="same_mask_suppressed" else "suppressed",
+                    "status":"failed_category" if category in response.get("failed_categories",[]) else "active" if field!="same_mask_suppressed" else "suppressed",
                     "projection_ref":None}
             records.setdefault(mask_id,record)
     return list(records.values())

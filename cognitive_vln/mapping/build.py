@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image
 from scipy.spatial import cKDTree
 
-from ..io import append_jsonl, file_digest, read_json, relpath, write_json
+from ..io import append_jsonl, digest, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
 from ..pipeline.world import World
 from ..pipeline.view_pipeline import OrderedViewPipeline, admit_view

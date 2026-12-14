@@ -189,7 +189,7 @@ class Recorder:
 
     def _archive_rgb(self, record, folder, name, rgb, role):
         if "rgb" in record:
-            if role=="semantic_keyframe":
+            if role=="semantic_keyframe" or (role=="navigation_evidence" and record.get("rgb_role")=="raw_observation"):
                 record["rgb_role"]=role
             return
         path=folder/f"{name}.jpg"
@@ -296,7 +296,8 @@ class Recorder:
             if not self.sparse_rgb:
                 self._archive_rgb(views[view],folder,view,item["rgb"],"legacy_dense")
             else:
-                views[view]["rgb_role"]="geometry_only"
+                # Raw RGB is recoverable; H3 still owns semantic selection.
+                self._archive_rgb(views[view],folder,view,item["rgb"],"raw_observation")
             self.remember_view(self.sim.pose()["position"],camera,item["depth"])
         if self.sparse_rgb:
             self._navigation_rgb(views,obs,folder,event)

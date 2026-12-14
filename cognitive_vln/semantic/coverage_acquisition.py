@@ -188,4 +188,7 @@ def acquisition_decision(frame,view,dense=False):
                 "protocol":frame.get("semantic_acquisition",{}).get(view,{}).get("protocol",PROTOCOL)}
     if dense:
         return None
-    return frame.get("semantic_acquisition",{}).get(view)
+    decision=frame.get("semantic_acquisition",{}).get(view)
+    if decision is None and record.get("rgb_role")=="raw_observation":
+        return {"selected":False,"reason":"not_selected_by_h3","protocol":PROTOCOL}
+    return decision

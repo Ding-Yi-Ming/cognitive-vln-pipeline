@@ -192,6 +192,7 @@ def combine_responses(responses,*,eid=None,aid=None,did=None):
                 result[flag]=response[flag]
         for field in ("detections","max_detections_excluded","same_mask_suppressed"):
             for row in response.get(field,[]):
+                if row.get("proposal_hint",row.get("category")) in response.get("failed_categories",[]):continue
                 key=identity([field=="same_mask_suppressed",row.get("proposal_hint",row.get("category")),row.get("polygon")])
                 if key not in seen:
                     if eid is not None and row.get("polygon"):
