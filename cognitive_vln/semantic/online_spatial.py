@@ -32,46 +32,74 @@ def consolidate_online_spatial(data,capture,traces,config,dest,state):
            "targeted_scope_requests":[],"unreviewed_scopes":missing,"offline_reanalysis_calls":0}
     def save():write_json(dest/"online-spatial-audit.json",audit)
     save()
-    # Preserve explicit known-region conflicts rather than silently extending a
-    # neighboring region over the disputed seed cells.
-    conflicting={rid:v for rid,v in unresolved.items() if v["refs"] and any(s in patches for s in v["candidate_scopes"])}
-    if conflicting:
-        audit.update(status="blocked_targeted_region_repair_required",conflicting_regions=conflicting);save()
-        raise SpatialRepairRequired("online region conflict needs targeted identity/seed repair")
-    # Scope without any usable online seed: targeted review of that physical
-    # scope only, not the already assessed scopes. Keep old IDs untouched.
+    # Validate independently, and repair only missing or conflicting scopes.
+    # Do not overwrite a valid scope when a different scope fails.
+    from .global_regions import _partition_scope
+    floors={f.id:f for f in map(Floor.load,scoped["floor_maps"])}
+    conflicts={}
+    for rid,v in unresolved.items():
+        if v["refs"]:
+            for sid in v["candidate_scopes"]:
+                if sid in represented:conflicts.setdefault(sid,[]).extend(v["refs"])
+    failures={}
+    for sid in sorted(represented):
+        if sid not in patches:
+            failures[sid]="missing online region assessment"
+        else:
+            try:_partition_scope(sid,scopes[sid],patches[sid],nodes,scoped["geometry"]["edges"],floors,selected,index,stable_ids=stable)
+            except (ValueError,TypeError,KeyError,IndexError) as error:
+                failures[sid]=str(error);conflicts.setdefault(sid,[]).extend(getattr(error,"refs",[]))
+        if sid in conflicts:failures.setdefault(sid,"conflicting online region evidence")
     teacher=None
     budget=config["review"]["max_calls_total"]
     context={"scene":data["source"]["scene"],"scopes":{sid:{"floor":s["floor"],"area_m2":s["area_m2"]}
                                                        for sid,s in scopes.items()}}
-    for sid in missing:
+    audit["unreviewed_scopes"]=sorted(failures)
+    for sid,error in sorted(failures.items()):
         if budget<=0 or not (set(scopes[sid]["evidence_refs"])&set(index)):
-            audit["status"]="blocked_missing_scope";save()
-            raise SpatialRepairRequired("missing independent inside evidence or review budget for "+sid)
-        request,images,actual=_repair_request(scoped,capture,dest,context,index,sid,None,
-            "This physical scope has no usable online region assessment. Review only this scope.",[],set(),
-            min(24,config["review"].get("max_visual_review_views",72)),len(audit["targeted_scope_requests"])+1)
-        if not images or not actual:raise SpatialRepairRequired("no readable targeted scope evidence")
-        request["phase"]="targeted_missing_region_scope"
+            audit.setdefault("blocked_scopes",{})[sid]=error
+            continue
+        previous=patches.get(sid)
+        request,images,actual=_repair_request(scoped,capture,dest,context,index,sid,previous,
+            error,conflicts.get(sid,[]),set(),min(24,config["review"].get("max_visual_review_views",72)),
+            len(audit["targeted_scope_requests"])+1)
+        if not images or not actual:
+            audit.setdefault("blocked_scopes",{})[sid]="no readable targeted scope evidence";continue
+        request["phase"]="targeted_missing_or_conflicting_region_scope"
         request["schema"]=SCHEMA
         if teacher is None:teacher=MappingTeacher("gpt",review_settings(config["review"],capture,region=True),dest)
-        raw=teacher.json_request(REPAIR_PROMPT,request,images)
         budget-=1
-        audit["targeted_scope_requests"].append({"scope":sid,"refs":actual})
-        if raw.get("scene")!=context["scene"] or set(raw.get("scopes",{}))!={sid}:
+        audit["targeted_scope_requests"].append({"scope":sid,"refs":actual,"reason":error})
+        try:
+            raw=teacher.json_request(REPAIR_PROMPT,request,images)
+            if raw.get("scene")!=context["scene"] or set(raw.get("scopes",{}))!={sid}:
+                raise ValueError("invalid targeted region response")
+            replacement=raw["scopes"][sid]
+            # Changed identities are unresolved, not guessed from proximity.
+            # Retain IDs only for a unique identical category and seed set.
+            proposed_stable={k:v for k,v in stable.items() if not k.startswith(sid+".")}
+            old=previous.get("regions",[]) if previous else []
+            for i,new in enumerate(replacement.get("regions",[]),1):
+                matches=[j for j,item in enumerate(old,1) if item==new]
+                if len(matches)==1 and replacement["regions"].count(new)==1:
+                    old_key=f"{sid}.r{matches[0]:03d}"
+                    if old_key in stable:proposed_stable[f"{sid}.r{i:03d}"]=stable[old_key]
+            _partition_scope(sid,scopes[sid],replacement,nodes,scoped["geometry"]["edges"],floors,
+                             set(actual),index,stable_ids=proposed_stable)
+        except (ValueError,TypeError,KeyError,IndexError,RuntimeError) as exc:
             teacher.reject_review(REPAIR_PROMPT,request,images)
-            audit["status"]="blocked_invalid_targeted_response";save()
-            raise SpatialRepairRequired("invalid targeted region response")
-        # Validate the supplied scope before publishing its review.
-        from .global_regions import _partition_scope
-        floors={f.id:f for f in map(Floor.load,scoped["floor_maps"])}
-        try:_partition_scope(sid,scopes[sid],raw["scopes"][sid],nodes,scoped["geometry"]["edges"],floors,set(actual),index)
-        except (ValueError,TypeError,KeyError,IndexError) as error:
-            teacher.reject_review(REPAIR_PROMPT,request,images);audit["status"]="blocked_invalid_targeted_seeds";save()
-            raise SpatialRepairRequired(str(error)) from error
+            audit.setdefault("blocked_scopes",{})[sid]=str(exc);save();continue
         teacher.accept_review(REPAIR_PROMPT,request,images,raw)
-        patches[sid]=raw["scopes"][sid];selected.update(actual)
+        patches[sid]=replacement;stable=proposed_stable;selected.update(actual)
         audit["unreviewed_scopes"].remove(sid);save()
+    if audit["unreviewed_scopes"]:
+        audit["status"]="partial_blocked";save()
+        write_json(dest/"partial-spatial.json",{"status":"partial","scene":context["scene"],
+            "validated_scopes":{sid:p for sid,p in patches.items() if sid not in audit["unreviewed_scopes"]},
+            "stable_ids":{k:v for k,v in stable.items() if k.rsplit(".",1)[0] not in audit["unreviewed_scopes"]},
+            "unresolved_scopes":audit["unreviewed_scopes"],"unresolved_regions":unresolved})
+        raise SpatialRepairRequired("targeted spatial repair incomplete; validated scopes preserved")
+    audit["reused_online_region_ids"]=sorted(stable.values())
     # Build portal input from archived measured views already interpreted online.
     # No images are rendered or sent to GPT for these portals.
     picked=[];portals=[];portal_ids=[];pending={}
@@ -121,7 +149,8 @@ def consolidate_online_spatial(data,capture,traces,config,dest,state):
         result["semantic"]["regions"][rid].update(semantic_status="gpt_assessed",geometry_status="geometry_supported",
             semantic_record_revision=record["last_assessed_revision"],geometry_membership_revision=revision)
     result["source"]["joint_spatial_portal_audit"]={k:v for k,v in audit.items() if k not in {"updates","pending_online_portals"}}
-    result["source"]["online_region_lineage"]={rid:{"canonical_id":rid,"geometry_membership_revision":revision} for rid in stable.values()}
+    result["source"]["online_region_lineage"]={rid:{"canonical_id":rid if rid in stable.values() else None,"geometry_membership_revision":revision,"status":"exact_reuse" if rid in stable.values() else "unresolved"} for rid in state["working_regions"]}
+    result["semantic"]["unresolved_online_portals"]=pending
     write_json(dest/"region_lineage.json",result["source"]["online_region_lineage"])
     write_json(dest/"region_evidence_audit.json",{"physical_scopes":rows,"final_regions":bindings})
     write_json(dest/"portal_consistency_audit.json",{k:v.get("portal_consistency",{"binding_status":"needs_review"}) for k,v in {**confirmed,**unverified,**pending,**result["semantic"].get("portals",{})}.items()})
