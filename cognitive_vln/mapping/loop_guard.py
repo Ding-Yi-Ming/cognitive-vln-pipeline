@@ -103,7 +103,7 @@ class MappingLoopGuard:
         action=_action(choice,request,self.heading)
         if action is not None:
             self.pending={"start":list(self.current),"start_heading":_heading(self.heading),
-                          "action":action,"outcome":motion.get("failure") or
+                          "action":action,"outcome":(None if motion.get("failure")=="cognition_due" else motion.get("failure")) or
                           ("arrived" if motion.get("arrived") else
                            "advanced" if motion.get("moves") else "inspected")}
 
@@ -245,5 +245,6 @@ def blocked_choice(request,reason):
     """A loop stop is never a successful task STOP or global completion."""
     result={"end":True,"reason":reason}
     if request["phase"]=="POST_TASK":
-        result["blocked" if request.get("exploration_scope")=="global_completion" else "local_blocked"]=True
+        if request.get("exploration_scope")!="global_completion":raise ValueError("no local post-task mapping phase")
+        result["blocked"]=True
     return result

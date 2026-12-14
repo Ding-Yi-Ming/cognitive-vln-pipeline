@@ -908,8 +908,8 @@ def main(argv=None):
             or audit.get("reference_used") is not False
             or not audit.get("ready")
             or old["source"].get("uses_reference_geometry") is not False
-            or old["source"].get("task_mapping_protocol")!="random_task_semantic_local_then_global"
-            or audit.get("completion_claim")!="local_then_global_sensor_evidence_only"):
+            or old["source"].get("task_mapping_protocol")!="task_integrated_semantic_then_global_v3"
+            or audit.get("completion_claim")!="task_integrated_then_global_sensor_evidence_only"):
         raise ValueError("current reference-free geometry must pass the final global sensor evidence gate")
     if (old["source"].get("instance_fusion_protocol")!=INSTANCE_FUSION_PROTOCOL
             or (old["source"].get("object_detector") is not None

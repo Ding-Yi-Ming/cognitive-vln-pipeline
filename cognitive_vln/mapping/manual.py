@@ -106,6 +106,7 @@ class Recorder:
                             else CoverageAcquisition(cfg["mapping"]))
         self.sparse_rgb = self.sparse_rgb and self.photo_sampler.enabled
         self._photo_window=[]
+        self.event_detector=None
 
     @contextmanager
     def timed(self,name):
@@ -852,7 +853,10 @@ class Recorder:
             self.integrate(obs)
             self.save(obs, task_id, "forward")
             obs,_=self.check_route_station(obs,task_id,"after_forward")
-        # Observations never consume a GPT decision or interrupt a safe macro.
+            if advanced<count and self.phase=="TASK" and self.event_detector and self.event_detector.due(
+                    position=self.sim.pose()["position"],heading=yaw_from_forward(self.sim.forward()),now=perf_counter()):
+                failure="cognition_due";break
+        # A cognition event yields control only at a guarded native step boundary.
         return obs, {"moves": advanced, "failure": failure, "start": start, "end": self.sim.pose()["position"],
                      "surveys":self.survey_history[survey_begin:]}
 
@@ -942,6 +946,11 @@ class Recorder:
                     failure=segment["failure"];break
             else:
                 failures=0
+            after=np.asarray(self.sim.pose()["position"])
+            if self.phase=="TASK" and self.event_detector and moves and self.event_detector.due(
+                    position=after,heading=yaw_from_forward(self.sim.forward()),now=perf_counter()) and (
+                    np.linalg.norm((after-goal)[[0,2]])>.22 or abs(after[1]-goal[1])>LAYER_HEIGHT_M/2+HEIGHT_QUANTUM_M/2):
+                failure="cognition_due";break
         return obs,{"moves":moves,"failure":failure,"start":start,"end":self.sim.pose()["position"],
                     "target_id":target["id"],"target_position":goal.tolist(),"target_floor_id":target["floor_id"],
                     "known_path_distance_m":target.get("known_path_distance_m"),
@@ -1153,12 +1162,17 @@ def collect(args, cfg):
             raise ValueError("cannot resume with different scene assets")
         with Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=sensors) as sim, OnlinePerception(cfg,root,agent.store,disabled=args.no_detector) as perception:
             agent.online_perception=perception
-            if args.resume:perception.restore()
             rec=Recorder(root,sim,cfg)
             rec.original_photos=OriginalPhotos(mapping,assets.path,root)
             coverage=[]; serial=0; seen=[]
             if args.resume:
                 restore(rec, asset_identity)
+                # Do not reuse a task-time candidate whose frame was never committed
+                # to the capture checkpoint (e.g. process crash mid-task).
+                committed={f"{f['id']}:{v}" for f in rec.frames for v in f["views"]}
+                admitted={v["ref"] for row in agent.store.state["perception_results"] for v in row.get("views",[]) if v["status"]=="admitted"}
+                if admitted-committed:raise ValueError("online evidence exceeds durable capture checkpoint; use a new run or restore the complete checkpoint")
+                perception.restore()
                 rec.original_photos.restore(rec.frames)
                 rec.photo_sampler.restore(rec.frames,root,load_depth)
                 coverage=read_json(root/"coverage_progress.json") if (root/"coverage_progress.json").exists() else []
@@ -1267,6 +1281,7 @@ def collect(args, cfg):
                 ident=task["id"]
                 rec.begin_task()
                 event_detector=EventDetector(cfg.get("event_triggers",{}))
+                rec.event_detector=event_detector
                 final_task=len(rec.traces)+1==cfg["mapping_tasks"]
                 rec.post_scope="global_completion" if final_task else "task_integrated"
                 deferred=[row for t in rec.traces for row in t.get("deferred_frontiers",[])]
@@ -1494,9 +1509,12 @@ def collect(args, cfg):
                             deferred_images=rec.deferred_images(deferred+task_deferred,serial)
                             images.extend(deferred_images)
                             request["deferred_evidence_images"]=[p.name for p in deferred_images]
-                        event=event_detector.detect(task=ident,position=current,heading=yaw_from_forward(sim.forward()),
-                            now=perf_counter(),needs_navigation=True,
-                            signals=[("MAP_OBSERVATION_CONFLICT",str(r["id"])) for r in repairs])
+                        signals=[("MAP_OBSERVATION_CONFLICT",str(r["id"])) for r in repairs]
+                        for eid,obj in agent.store.state["online_instances"].items():
+                            if obj.get("position") is not None and dist(current,obj["position"])<=cfg.get("event_triggers",{}).get("portal_proximity_m",1.5):
+                                signals.append(("APPROACH_PORTAL" if obj.get("category") in {"door","doorway"} else "NEW_LANDMARK_CANDIDATE",eid))
+                        event=event_detector.detect(task=(ident,phase),position=current,heading=yaw_from_forward(sim.forward()),
+                            now=perf_counter(),needs_navigation=True,signals=signals)
                         request["cognition_event"]={"type":event.event_type,"reasons":list(event.reasons)}
                         write_json(root/"request.json",{**request,"teacher_system":JOINT_PROMPT})
                         print(f"Decision {serial} {phase} {ident}: {options}",flush=True)
@@ -1534,6 +1552,9 @@ def collect(args, cfg):
                                 raw=blocked_choice(request,"Global GPT decision budget exhausted; keep unresolved geometry unknown.")
                                 decision_source="geometry"
                                 loop_stop=loop_guard.recovering
+                            if raw is None and not agent.decision_budget_available(request):
+                                raw=blocked_choice(request,"Joint cognition budget exhausted; preserve unknown knowledge and task result.")
+                                decision_source="geometry"
                             if raw is None:
                                 if count_global: global_gpt_requests+=1
                                 loop_review_called=review
@@ -1558,7 +1579,7 @@ def collect(args, cfg):
                                     choice=validate_action(blocked_choice(request,
                                         "GPT loop recovery proposed an invalid action; stop without claiming completion."),request)
                                     decision_source="geometry";loop_stop=True
-                                elif agent.config["max_retries_per_decision"]==0 or (count_global and global_limit is not None and global_gpt_requests>=global_limit):
+                                elif not agent.decision_budget_available(request) or agent.config["max_retries_per_decision"]==0 or (count_global and global_limit is not None and global_gpt_requests>=global_limit):
                                     choice=validate_action(blocked_choice(request,
                                         "Ambiguity review budget exhausted after invalid response."),request)
                                     decision_source="geometry"

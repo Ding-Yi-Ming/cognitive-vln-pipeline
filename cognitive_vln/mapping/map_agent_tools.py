@@ -95,15 +95,20 @@ def validate_joint(decision,request,state,phase):
         refs(row.evidence_refs)
         if row.subject_id not in known or row.object_id not in known:
             raise ValueError("unregistered spatial relation ID")
+    for row in decision.portal_proposals:
+        refs(row.evidence_refs)
+        if any(v not in known for v in row.candidate_region_ids):raise ValueError("unregistered portal side")
     for row in decision.map_updates:
         refs(row.evidence_refs)
         if row.target_id not in known:raise ValueError("unknown proposal target")
     for row in decision.perception_requests:
         refs(row.frame_refs)
+        if row.tool not in request.get("available_perception_tools",[]):raise ValueError("perception tool is not currently available")
         vocabulary={"core":CORE_OBJECTS,"extended":DETAIL_OBJECTS,"full":BASE_OBJECTS}[row.vocabulary_tier]
         if any(c not in vocabulary for c in row.requested_categories) or any(v not in entity_ids for v in row.target_entity_ids):
             raise ValueError("unknown perception category or target")
     if decision.observation_request:
-        if decision.navigation.operation!="REQUEST_SURVEY" or decision.observation_request.target_id!=decision.navigation.target_id:
+        if request.get("remaining_observation_budget",0)<=0:raise ValueError("observation budget exhausted")
+        if decision.navigation.operation!="REQUEST_SURVEY" or decision.observation_request.target_id!=decision.navigation.target_id or (decision.navigation.target_id!="survey" and not (decision.navigation.target_id or "").startswith("scan:")):
             raise ValueError("observation must be an offered survey executed before task STOP")
     return choice

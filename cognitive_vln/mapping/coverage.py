@@ -279,6 +279,8 @@ def validate_task_traces(traces,mapping_task_budget=None):
                 raise ValueError("global completion pass must follow the final fixed random task")
             if meta.get("scope") not in {"task_integrated","global_completion"}:
                 raise ValueError("missing explicit local/global scope")
+        if any(d["choice"].get("explore_after_stop") for d in task):
+            raise ValueError("task stop must not schedule local exploration")
         if global_pass:
             request=t["terminal"]!="teacher_error"
             if meta.get("termination")=="global_complete" and (not post or

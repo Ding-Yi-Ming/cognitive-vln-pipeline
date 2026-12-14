@@ -21,6 +21,7 @@ class OnlinePerception:
         self.detector=None
         self.world=None
         self.admitted={}
+        self.fused={}
         self.stats=Counter()
 
     def __enter__(self):return self
@@ -31,11 +32,10 @@ class OnlinePerception:
         from ..pipeline.world import World
         from ..sam31_detector import open_detector
         from ..semantic.landmark_mapping import configure_fixed_landmark_mapping
-        if self.world is None:
-            mapping=deepcopy(self.cfg["mapping"])
-            configure_fixed_landmark_mapping(mapping)
-            self.world=World(self.cfg["scene"],mapping,self.cfg["sensors"])
-            self.detector=open_detector(mapping,self.root/"online-sam31.log",directed_only=True)
+        mapping=deepcopy(self.cfg["mapping"])
+        configure_fixed_landmark_mapping(mapping)
+        if self.world is None:self.world=World(self.cfg["scene"],mapping,self.cfg["sensors"])
+        if self.detector is None:self.detector=open_detector(mapping,self.root/"online-sam31.log",directed_only=True)
 
     def _classes(self,request):
         from ..semantic.landmark_mapping import fixed_landmark_prompts
@@ -93,12 +93,69 @@ class OnlinePerception:
             for item in row.get("views",[]):
                 if item["status"]=="admitted":
                     self._one(item["ref"],item["classes"])
+        if self.world is not None:self._fuse()
+
+    def _fuse(self):
+        from ..pipeline.mask_graph_fusion import consolidate_mask_graph
+        entities=deepcopy(self.world.entities)
+        report=consolidate_mask_graph(entities,self.world.object_policy)
+        self.fused=entities
+        return report
+
+    def _rows(self):
+        rows={}
+        for eid,row in self.fused.items():
+            lineage=sorted(row.get("merged_entity_ids",[eid]));refs=sorted(set(row["evidence_refs"]))
+            signature=digest({"lineage":lineage,"evidence":refs})
+            key="online:"+eid
+            prior=self.store.state["online_instances"].get(key,{})
+            current={"status":"candidate","source":"sam31_maskclustering_online","category":row["category"],
+                "position":row["position"],"evidence_refs":refs,"raw_entity_ids":lineage,"signature":signature,
+                "requires_independent_review":True,"association_status":"ambiguous" if row.get("fusion_geometry_review_required") else "provisional"}
+            if prior.get("signature")==signature and prior.get("review_status")=="confirmed_by_review":
+                current.update(category=prior["category"],review_status=prior["review_status"],requires_independent_review=False)
+            rows[key]=current
+        return rows
+
+    def review(self,request,task,decision):
+        from types import SimpleNamespace
+        from ..semantic.instance_labeler import freeze_instances,label_world
+        result={"task":task,"decision":decision,"request":request,"views":[]}
+        keys=[x.removeprefix("online:") for x in request["target_entity_ids"] if x.startswith("online:")]
+        ids=[eid for eid in keys if eid in self.fused]
+        if not ids:return {**result,"status":"no_reviewable_online_entities"},None
+        # Reuse the established independent-review pipeline; close resident SAM
+        # before loading Qwen. No change to its classifier/fusion thresholds.
+        if self.detector is not None:
+            detector_meta=deepcopy(self.detector.meta);self.detector.close();self.detector=None
+        else:detector_meta={}
+        selected={eid:deepcopy(self.fused[eid]) for eid in ids}
+        identity={"scene":self.cfg["scene"],"online_instance_digest":digest({k:sorted(v["evidence_refs"]) for k,v in selected.items()})}
+        dest=self.root/"online-review"/digest({"decision":decision,"ids":ids})[:20]
+        def image_for(ref):return relpath(self.root,self.store.state["evidence_index"][ref]["rgb_path"])
+        from ..semantic.landmark_mapping import FIXED_DETECTION_PROTOCOL,fixed_landmark_prompts
+        metadata={"detector":{**detector_meta,"landmark_detection_protocol":FIXED_DETECTION_PROTOCOL},
+                  "refs":sorted({ref for row in selected.values() for ref in row["evidence_refs"]}),
+                  "object_policy":self.world.object_policy,"prompt_classes":fixed_landmark_prompts()}
+        frozen=freeze_instances(selected,image_for,dest,self.cfg,identity=identity,metadata=metadata)
+        holder=SimpleNamespace(entities=selected)
+        audit=label_world(holder,frozen,dest/"labels",self.cfg,identity=identity)
+        rows=self._rows()
+        confirmed=[]
+        for eid,row in holder.entities.items():
+            key="online:"+eid
+            if key in rows:
+                rows[key].update(category=row["category"],review_status="confirmed_by_review",requires_independent_review=False)
+                confirmed.append(key)
+        return {**result,"status":"reviewed" if confirmed else "unresolved","confirmed_online_ids":confirmed,
+                "audit_path":str(dest/"labels"),"summary":audit},rows
 
     def execute(self,request,task,decision):
         started=perf_counter()
         result={"task":task,"decision":decision,"request":request,"views":[]}
         if self.disabled:
             return {**result,"status":"disabled"},None
+        if request["tool"]=="entity_review":return self.review(request,task,decision)
         if request["tool"]!="sam":
             return {**result,"status":"pending_unimplemented_tool"},None
         classes=self._classes(request)
@@ -115,19 +172,10 @@ class OnlinePerception:
         # Existing MaskClustering/point fusion on a copy. Raw inputs remain
         # stable for later viewpoints and exact replay. Global geometry binding
         # and independent category review are deliberately not claimed here.
-        from ..pipeline.mask_graph_fusion import consolidate_mask_graph
-        entities=deepcopy(self.world.entities)
-        try:
-            report=consolidate_mask_graph(entities,self.world.object_policy)
+        try:report=self._fuse()
         except Exception as error:
             return {**result,"fusion_status":"failed","fusion_error":type(error).__name__},None
         result["fusion_status"]="provisional"
         result["fusion_counts"]={k:report.get(k) for k in ("before","after","merged_clusters","blocked_distinct_count")}
-        rows={"online:"+eid:{"status":"candidate","source":"sam31_maskclustering_online",
-                 "category":row["category"],"position":row["position"],
-                 "evidence_refs":sorted(set(row["evidence_refs"])),
-                 "raw_entity_ids":row.get("merged_entity_ids",[eid]),
-                 "requires_independent_review":True,
-                 "association_status":"ambiguous" if row.get("fusion_geometry_review_required") else "provisional"}
-              for eid,row in entities.items()}
+        rows=self._rows()
         return result,rows

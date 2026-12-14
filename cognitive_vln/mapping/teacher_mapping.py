@@ -177,8 +177,8 @@ def validate_action(choice, request):
         raise ValueError("phase/action flags must be JSON booleans")
     if sum(bool(choice.get(k)) for k in ("stop","end","survey"))>1:
         raise ValueError("choose just one of STOP, END or SURVEY")
-    if "explore_after_stop" in choice and not choice.get("stop"):
-        raise ValueError("post-task exploration can only be requested with task STOP")
+    if "explore_after_stop" in choice or "local_blocked" in choice:
+        raise ValueError("post-task local exploration is not a supported operation")
     from .hazards import validate_hazard_marks
     validate_hazard_marks(choice.get("hazards",[]),set(request["views"])|set((request.get("route_survey") or {}).get("frames",{})))
     if request.get("geometry_repair_only_on_final_recovery") and not (
@@ -188,6 +188,8 @@ def validate_action(choice, request):
         from .geometry_repair import validate_choice
         return validate_choice(choice,request)
     scope=request.get("exploration_scope")
+    if request["phase"]=="POST_TASK" and scope!="global_completion":
+        raise ValueError("the only after-task phase is final global coverage")
     if "frontier_id" in choice:
         if not isinstance(choice["frontier_id"],str) or choice["frontier_id"] not in {
                 row["id"] for row in request.get("frontier_catalog",[])}:
@@ -218,9 +220,6 @@ def validate_action(choice, request):
             choice={**choice,"frontier_id":target["frontier_id"]}
         elif "frontier_id" in choice:
             raise ValueError("ordinary waypoint cannot claim a frontier approach")
-        if scope=="local_region" and request["phase"]=="POST_TASK" and target.get("frontier_id") in {
-                row["id"] for row in (choice.get("deferred_frontiers") if isinstance(choice.get("deferred_frontiers"),list) else []) if isinstance(row,dict) and "id" in row}:
-            raise ValueError("cannot travel to a frontier deferred in the same local decision")
     if choice.get("blocked") and (scope!="global_completion" or request["phase"]!="POST_TASK" or not choice.get("end")):
         raise ValueError("blocked is reserved for ending an incomplete global pass")
     if request["phase"]=="POST_TASK" and scope=="global_completion" and choice.get("end"):
@@ -228,10 +227,6 @@ def validate_action(choice, request):
             raise ValueError("global gaps remain; continue or explicitly report why safe progress is blocked")
         if choice.get("blocked") and (not isinstance(choice.get("reason"),str) or not choice["reason"].strip()):
             raise ValueError("blocked global pass requires a specific reason")
-    if choice.get("local_blocked") and (scope!="local_region" or not (
-            choice.get("stop") or request["phase"]=="POST_TASK" and choice.get("end")) or
-            not isinstance(choice.get("reason"),str) or not choice["reason"].strip()):
-        raise ValueError("local_blocked requires a terminal local decision and specific reason")
     if "deferred_frontiers" in choice:
         rows=choice["deferred_frontiers"]
         ids={row["id"] for row in request.get("frontier_catalog",[])}
@@ -243,27 +238,9 @@ def validate_action(choice, request):
         labels=set(request["views"])|set((request.get("route_survey") or {}).get("frames",{}))
         if any("view" in row and row["view"] not in labels for row in rows):
             raise ValueError("deferred frontier visual label is not an acquired view")
-    if scope=="local_region":
-        deferred={row["id"] for row in choice.get("deferred_frontiers",[])}
-        pending={row["id"] for row in request.get("local_frontier_candidates",[])}-deferred
-        ending_local=(choice.get("stop") and not choice.get("explore_after_stop")
-                      and request.get("post_task_available") and not request.get("local_review_required")
-                      or request["phase"]=="POST_TASK" and choice.get("end"))
-        if pending and ending_local and not choice.get("local_blocked"):
-            raise ValueError("local gaps remain: continue, defer a visibly onward boundary, or report a specific blockage")
-        if (choice.get("stop") and choice.get("explore_after_stop") and "route_station_check" in request
-                and not request.get("local_review_required") and not pending and not request.get("post_task_possible_survey_yaws") and not request.get("revisit_requests")
-                and not any(x.get("unvisited") for x in request.get("observed_elevation_steps",{}).values())):
-            raise ValueError("no remaining local evidence gap: finish without redundant free exploration")
-    if (request["phase"]=="POST_TASK" and scope=="local_region" and not any(choice.get(k) for k in ("stop","end","survey"))
-            and (choice.get("steps",0)>0 or choice.get("navigate_to")) and choice.get("local_intent") not in
-            {"fill_nearby_gap","inspect_ambiguous_boundary","return_to_local_gap"}):
-        raise ValueError("local movement must target a nearby unresolved gap, not a new region")
     if choice.get("stop"):
         if request["phase"]!="TASK":
             raise ValueError("STOP is reserved for the task phase")
-        if choice.get("explore_after_stop") and not request.get("post_task_available",False):
-            raise ValueError("optional post-task exploration is unavailable")
     elif choice.get("survey"):
         if not request.get("survey_available"):
             raise ValueError("survey unavailable at this pose or action budget")

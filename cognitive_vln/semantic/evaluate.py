@@ -245,9 +245,9 @@ def validate_frozen_map(data, policy, allow_legacy=False, *, allow_coarse=False)
             and (data.get("region_refinement") or {}).get("protocol")==GLOBAL_REGION_PROTOCOL)
     if (not audit.get("ready") or audit.get("reference_used") is not False
             or source.get("uses_reference_geometry") is not False
-            or source.get("task_mapping_protocol")!="random_task_semantic_local_then_global"
+            or source.get("task_mapping_protocol")!="task_integrated_semantic_then_global_v3"
             or (source.get("whole_map_review_mode")!="gpt" and not coarse)
-            or audit.get("completion_claim")!="local_then_global_sensor_evidence_only"
+            or audit.get("completion_claim")!="task_integrated_then_global_sensor_evidence_only"
             or data["settings"].get("geometry_mode")!="sensor_connected"):
         raise ValueError("evaluation requires a GPT-reviewed reference-free sensor-connected map")
     geometry=data["geometry"]

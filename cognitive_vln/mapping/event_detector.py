@@ -19,6 +19,12 @@ class EventDetector:
         self.last=None
         self.signals=set()
 
+    def due(self,*,position,heading,now):
+        if self.last is None:return True
+        old=self.last
+        return (dist(position,old[1])>=self.distance or now-old[3]>=self.interval or
+                abs((heading-old[2]+180)%360-180)>=self.heading)
+
     def detect(self,*,task,position,heading,now,signals=(),needs_navigation=False):
         key=(task,tuple(position),float(heading),float(now))
         causes=[]

@@ -252,6 +252,19 @@ def run_spatial_understanding(data,capture,traces,config,output_dir,*,repair=Non
     """Execute exactly one joint GPT request; return a repair error, never an old backend."""
     dest=Path(output_dir);dest.mkdir(parents=True,exist_ok=True)
     scoped,index,picked,refs,context,files=prepare_spatial_request(data,capture,traces,config,dest)
+    # Previous task-time proposals are hints, never inside-camera seeds.
+    from ..mapping.map_agent import active_agent
+    agent=active_agent()
+    if agent is not None:
+        offered={r[1] for r in picked}
+        hints=[]
+        for ident,row in agent.store.state.get("joint_candidates",{}).items():
+            refs=sorted(set(row.get("evidence_refs",[]))&offered)
+            if refs and row.get("kind") in {"region_candidate","portal_proposals"}:
+                hints.append({"id":ident,"kind":row["kind"],"evidence_refs":refs,
+                    **{k:row[k] for k in ("region_category","features","perspective","opening_description") if k in row}})
+        context["task_time_provisional_hints"]=hints[-60:]
+        context["task_time_hint_policy"]="Use only as tentative hints; validate with supplied measured images and camera-cell geometry."
     if repair is not None:context["repair_request"]=repair
     write_json(dest/f"joint-request-{attempt:02d}.json",{"system":PROMPT,"input":context})
     # Keep a single ledger and original review budget across explicitly scheduled repairs.
@@ -282,6 +295,6 @@ def run_spatial_understanding(data,capture,traces,config,output_dir,*,repair=Non
         "decisions":{"portal":len(confirmed)},"photo_confirmation":{"mode":"joint_region_portal","confirmed":len(confirmed),"pending":len(pending)}}
     write_json(dest/"joint-audit.json",audit)
     write_json(dest/"region_evidence_audit.json",{"physical_scopes":scoped["_camera_evidence"],"final_regions":bindings})
-    write_json(dest/"portal_consistency_audit.json",{k:v["portal_consistency"] for k,v in {**all_records,**sem.get("portals",{})}.items()})
+    write_json(dest/"portal_consistency_audit.json",{k:v.get("portal_consistency",{"binding_status":"not_evaluated"}) for k,v in {**all_records,**sem.get("portals",{})}.items()})
     result["source"]["joint_spatial_portal_audit"]={k:v for k,v in audit.items() if k not in {"updates","errors"}}
     return result,audit

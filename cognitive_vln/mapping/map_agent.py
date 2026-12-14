@@ -17,7 +17,8 @@ from ..semantic.evidence_registry import evidence_registry
 _ACTIVE=ContextVar("mapping_agent",default=None)
 PROTOCOL="task_integrated_joint_mapping_v3"
 DEFAULTS={"max_total_decisions":550,"max_additional_observations":40,"max_review_calls":12,
-          "max_local_inspections_per_task":4,"max_global_observations":40,"max_retries_per_decision":1}
+          "max_joint_decisions_per_task":12,"max_observation_subtasks_per_task":3,
+          "max_global_observations":40,"max_retries_per_decision":1}
 
 def settings(config):
     result={**DEFAULTS,**config.get("mapping_agent",{})}
@@ -85,6 +86,13 @@ class MapAgent:
         self.store.apply_event(event_id=uuid4().hex,base_revision=self.store.state["revision"],
             source="capture_executor",operation="motion_result",evidence_refs=sorted(refs),
             reason="native executor returned",updates={"observation_history":self.store.state["observation_history"]+[row]})
+        state=self.store.state;key=f"{request.get('task')}:{request.get('seq')}"
+        if state["joint_decisions"].get(key,{}).get("observation_request"):
+            decisions=deepcopy(state["joint_decisions"])
+            decisions[key]["observation_status"]="new_evidence_unverified" if refs and not result.get("failure") else "unresolved"
+            decisions[key]["observation_result_refs"]=sorted(refs)
+            self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],source="perception_executor",
+                operation="observation_result",evidence_refs=sorted(refs),reason="guarded observation executed; semantic verification remains separate",updates={"joint_decisions":decisions})
 
     def run_tool(self,operation,call):
         ident=uuid4().hex
@@ -155,29 +163,39 @@ class MapAgent:
             atomic_json(self.store.root/"knowledge_observation_plans.json",
                         {"start_node":start,"active_observation":False,"plans":plans})
 
-    def decide_next_operation(self,teacher,request,images,*,supplement_enabled):
-        from .teacher_mapping import is_mapping_supplement
+    def decision_budget_available(self,request):
+        budgets=self.store.state["budgets"]
+        if budgets.get("agent_decisions",0)>=self.config["max_total_decisions"]:return False
+        return (self.phase!=MapAgentPhase.EXPLORE_TASK or budgets.get("task_joint_decisions",{}).get(request["task"],0)<self.config["max_joint_decisions_per_task"])
+
+    def joint_decide(self,teacher,request,images,*,supplement_enabled=False):
         from ..pipeline.teacher import TeacherError
         from pydantic import ValidationError
         catalog=operation_catalog(request,self.phase)
         state=self.store.state
         gaps={k:v for k,v in state["knowledge_gaps"].items() if v.get("status") not in {"resolved","rejected"}}
         refs=sorted(k for k,v in state["evidence_index"].items() if v.get("frame_id")==request.get("frame") and v.get("rgb_sha256") and v.get("camera_pose_world"))
-        request={**request,"joint_evidence_refs":refs}
+        obs_used=sum(v.get("task")==request["task"] and v.get("observation_request") is not None for v in state["joint_decisions"].values())
+        available=["sam","entity_review"] if self.online_perception is not None and not self.online_perception.disabled else []
+        request={**request,"joint_evidence_refs":refs,"available_perception_tools":available,
+                 "remaining_observation_budget":max(0,self.config["max_observation_subtasks_per_task"]-obs_used)}
         context={**request,"agent_phase":self.phase.value,"state_revision":state["revision"],
                  "knowledge_summary":self.summarize(),"open_knowledge_gaps":dict(list(gaps.items())[:12]),
                  "operation_catalog":public_catalog(catalog),"action_schema":JointMappingDecision.model_json_schema(),
                  "known_semantic_ids":{k:list(state[k])[-40:] for k in ("regions","entities","portals","joint_candidates","online_instances")},
                  "recent_online_instances":{k:_selected(v,("category","status","association_status","evidence_refs")) for k,v in list(state["online_instances"].items())[-24:]},
                  "recent_region_candidates":{k:_selected(v,("region_category","features","evidence_refs")) for k,v in list(state["joint_candidates"].items())[-24:] if v.get("kind")=="region_candidate"},
-                 "available_perception_tools":["sam"] if self.online_perception is not None and not self.online_perception.disabled else []}
+                 "available_perception_tools":available}
         def ask(context):
             budgets=dict(self.store.state["budgets"])
             used=budgets.get("agent_decisions",0)
-            if used>=self.config["max_total_decisions"]:
+            if not self.decision_budget_available(request):
                 self.audit({"event":"agent_budget_exhausted","decisions":used})
                 raise TeacherError("mapping Agent decision budget exhausted")
             budgets["agent_decisions"]=used+1
+            if self.phase==MapAgentPhase.EXPLORE_TASK:
+                counts=dict(budgets.get("task_joint_decisions",{}));counts[request["task"]]=counts.get(request["task"],0)+1
+                budgets["task_joint_decisions"]=counts
             self.store.program_update(budgets=budgets)
             with agent_context(self):
                 raw=teacher.json_request(JOINT_PROMPT,{**context,"state_revision":self.store.state["revision"]},images)
@@ -185,6 +203,12 @@ class MapAgent:
                 joint=JointMappingDecision.model_validate(raw)
                 validate_joint(joint,request,self.store.state,self.phase)
                 action=joint.navigation
+                # Preserve task-time semantic observations in the normal trace
+                # so the final full-map tool can re-evaluate them against images.
+                scene=joint.scene_understanding
+                if scene and scene.region_category and scene.perspective=="camera_inside_candidate" and not action.observations.room:
+                    action=action.model_copy(update={"observations":action.observations.model_copy(update={"room":scene.region_category,"room_features":scene.features})})
+                    execution_choice(action,request,self.phase,known_gaps=gaps)
             except (ValidationError,ValueError,TypeError,KeyError) as error:
                 self.audit({"event":"agent_action_rejected","response":raw,"reason":str(error)})
                 return None,{"_invalid_agent_action":raw,"_validation_error":str(error)[:1000]}
@@ -202,14 +226,15 @@ class MapAgent:
         key=f"{request['task']}:{request['seq']}"
         row=joint.model_dump(mode="json")
         row.update(task=request["task"],frame=request["frame"],phase=self.phase.value,
-                   perception_status="pending_not_executed" if joint.perception_requests else "not_requested")
+                   perception_status="pending_not_executed" if joint.perception_requests else "not_requested",
+                   observation_status="requested" if joint.observation_request else "not_requested")
         candidates=deepcopy(state["joint_candidates"])
         refs=set()
         if joint.scene_understanding:
             proposal=joint.scene_understanding.model_dump(mode="json")
             refs.update(proposal["evidence_refs"])
             candidates[key+":scene"]={**proposal,"kind":"region_candidate"}
-        for group in ("entity_associations","spatial_relations","map_updates"):
+        for group in ("entity_associations","spatial_relations","portal_proposals","map_updates"):
             for index,proposal in enumerate(row[group]):
                 refs.update(proposal["evidence_refs"])
                 candidates[f"{key}:{group}:{index}"]={**proposal,"kind":group}
@@ -230,7 +255,7 @@ class MapAgent:
         previous=[v for k,v in state["joint_decisions"].items() if k!=key and v["task"]==request["task"]]
         current=joint.scene_understanding
         earlier=next((v.get("scene_understanding") for v in reversed(previous) if v.get("scene_understanding")),None)
-        if current and current.region_category and (not earlier or earlier.get("region_category")!=current.region_category) and not any(x["tool"]=="sam" for x in requests):
+        if service.cfg.get("perception",{}).get("sam_core_on_new_region",True) and current and current.region_category and (not earlier or earlier.get("region_category")!=current.region_category) and not any(x["tool"]=="sam" for x in requests):
             requests.insert(0,{"tool":"sam","frame_refs":current.evidence_refs[:2],"vocabulary_tier":"core",
                          "requested_categories":[],"target_entity_ids":[],"reason":"new region semantic candidate"})
         results=[]
@@ -238,11 +263,16 @@ class MapAgent:
             state=self.store.state
             used=sum(x.get("task")==request["task"] and x.get("request",{}).get("tool")=="sam" for x in state["perception_results"])
             limit=service.cfg.get("perception",{}).get("max_sam_requests_per_task",5)
-            if req["tool"]=="sam" and used>=limit:
+            review_used=sum(x.get("task")==request["task"] and x.get("request",{}).get("tool")=="entity_review" for x in state["perception_results"])
+            review_limit=service.cfg.get("perception",{}).get("max_review_requests_per_task",3)
+            if (req["tool"]=="sam" and used>=limit) or (req["tool"]=="entity_review" and review_used>=review_limit):
                 result={"task":request["task"],"decision":key,"request":req,"status":"budget_exhausted","views":[]}
                 rows=None
             else:
-                result,rows=self.run_tool("online_"+req["tool"],lambda:service.execute(req,request["task"],key))
+                try:result,rows=self.run_tool("online_"+req["tool"],lambda:service.execute(req,request["task"],key))
+                except Exception as error:
+                    result={"task":request["task"],"decision":key,"request":req,"status":"failed","views":[],"error":type(error).__name__,"reason":str(error)[:300]}
+                    rows=None
             state=self.store.state
             updates={"perception_results":state["perception_results"]+[result]}
             if rows is not None:updates["online_instances"]=rows
@@ -259,7 +289,7 @@ class MapAgent:
 
     def decide(self,teacher,request,images,*,supplement_enabled):
         """Dispatch only schema-validated actions to the existing guarded executor."""
-        action,error=self.decide_next_operation(teacher,request,images,supplement_enabled=supplement_enabled)
+        action,error=self.joint_decide(teacher,request,images,supplement_enabled=supplement_enabled)
         if error:return error
         return execution_choice(action,request,self.phase,known_gaps=self.store.state["knowledge_gaps"])
 

@@ -48,6 +48,7 @@ class Proposal(BaseModel):
 
 class SceneUnderstanding(Proposal):
     region_category:Optional[str]=None
+    perspective:Literal["camera_inside_candidate","visible_only"]="visible_only"
     features:list[str]=Field(default_factory=list,max_length=3)
 
 class EntityAssociationProposal(Proposal):
@@ -60,6 +61,10 @@ class SpatialRelationProposal(Proposal):
     subject_id:str
     relation:Literal["object_region","region_portal","connects","near","visible_from"]
     object_id:str
+
+class PortalProposal(Proposal):
+    opening_description:str=Field(min_length=1,max_length=200)
+    candidate_region_ids:list[str]=Field(default_factory=list,max_length=2)
 
 class MapUpdateProposal(Proposal):
     target_id:str
@@ -92,6 +97,7 @@ class JointMappingDecision(BaseModel):
     scene_understanding:Optional[SceneUnderstanding]=None
     entity_associations:list[EntityAssociationProposal]=Field(default_factory=list,max_length=16)
     spatial_relations:list[SpatialRelationProposal]=Field(default_factory=list,max_length=16)
+    portal_proposals:list[PortalProposal]=Field(default_factory=list,max_length=8)
     map_updates:list[MapUpdateProposal]=Field(default_factory=list,max_length=16)
     perception_requests:list[PerceptionRequest]=Field(default_factory=list,max_length=4)
     observation_request:Optional[ObservationRequest]=None
