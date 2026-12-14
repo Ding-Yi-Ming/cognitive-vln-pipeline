@@ -919,9 +919,8 @@ def main(argv=None):
     for key, filename in (("frames_sha256","frames.json"),("teacher_trace_sha256","teacher_trajectories.jsonl")):
         if old["source"].get(key)!=file_digest(capture/filename):
             raise ValueError("capture changed after geometry freeze; rebuild geometry before review")
-    # The default path never calls clearance watershed. Physical scopes simply
-    # bound global GPT semantic seed assignment; the resulting regions are then
-    # locked during the separate object review.
+    # Physical scopes are only the domains of deterministic partition.
+    # Reuse task-time semantic records; review missing scopes only.
     auto=build_automatic_evidence(old,capture,traces,
                                 region_mode="physical")
     cfg=read_json(args.config)

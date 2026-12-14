@@ -302,18 +302,9 @@ class MapAgent:
         return execution_choice(action,request,self.phase,known_gaps=self.store.state["knowledge_gaps"])
 
     def run_spatial(self,data,capture,traces,config,dest):
-        from ..semantic.spatial_understanding import run_spatial_understanding,SpatialRepairRequired
-        repair=None
-        for attempt in range(1,config["review"]["max_calls_total"]+1):
-            try:
-                with agent_context(self):
-                    return run_spatial_understanding(data,capture,traces,config,dest,repair=repair,attempt=attempt)
-            except SpatialRepairRequired as error:
-                repair={"reason":str(error),"previous_response":error.response,
-                        "instruction":"Regenerate region tree and all portals together"}
-                self.audit({"event":"spatial_repair_required","attempt":attempt,"reason":str(error)})
-        self.transition(MapAgentPhase.BLOCKED)
-        raise SpatialRepairRequired("joint spatial repair budget exhausted; no final map",response=repair)
+        from ..semantic.online_spatial import consolidate_online_spatial
+        # No whole-scene GPT fallback in the task-integrated protocol.
+        return consolidate_online_spatial(data,capture,traces,config,dest,self.store.snapshot())
 
     def audit(self,row):
         with (self.store.root/"decisions.lock").open("a") as lock:

@@ -189,7 +189,7 @@ class RegionPatchError(ValueError):
         self.refs=list(refs)
 
 
-def _partition_scope(sid,scope,patch,nodes,edges,floors,selected,index):
+def _partition_scope(sid,scope,patch,nodes,edges,floors,selected,index,*,stable_ids=None):
     """Validate one physical scope independently without mutating the map."""
     leaves={};groups={}
     if not isinstance(patch,dict) or set(patch)!={"regions"} or not isinstance(patch["regions"],list) or not patch["regions"]:
@@ -204,7 +204,9 @@ def _partition_scope(sid,scope,patch,nodes,edges,floors,selected,index):
         except (ValueError,KeyError,TypeError) as error:
             refs=item.get("evidence_refs",[]) if isinstance(item,dict) else []
             raise RegionPatchError(str(error),[r for r in refs if isinstance(r,str)] if isinstance(refs,list) else []) from error
-        rid=f"{sid}.{'g' if children else 'r'}{len(group_ids if children else leaf_ids)+1:03d}"
+        generated=f"{sid}.{'g' if children else 'r'}{len(group_ids if children else leaf_ids)+1:03d}"
+        rid=(stable_ids or {}).get(generated,generated)
+        if rid in descriptors:raise ValueError("duplicate stable region ID")
         (group_ids if children else leaf_ids).append(rid)
         descriptors[rid]={**fields,"parent_region":parent,"scope":sid,"floor":scope["floor"]}
         if children:
@@ -278,7 +280,7 @@ def _partition_scope(sid,scope,patch,nodes,edges,floors,selected,index):
     return leaves,groups
 
 
-def apply_global_review(original,scoped,review,selected,index):
+def apply_global_review(original,scoped,review,selected,index,*,stable_ids=None):
     """Build exclusive semantic leaves and connected parent unions; no geometry changes."""
     if not isinstance(review,dict) or review.get("scene")!=original["source"]["scene"]:
         raise ValueError("global region review scene differs from map")
@@ -294,7 +296,8 @@ def apply_global_review(original,scoped,review,selected,index):
             # Preserve geometry-only cells with no navigable graph node.
             leaves[sid]={**deepcopy(scope),"parent_region":None,"scope":sid}
             continue
-        scoped_leaves,scoped_groups=_partition_scope(sid,scope,patches[sid],nodes,edges,floors,selected,index)
+        scoped_leaves,scoped_groups=_partition_scope(sid,scope,patches[sid],nodes,edges,floors,selected,index,stable_ids=stable_ids)
+        if set(scoped_leaves)&set(leaves) or set(scoped_groups)&set(groups):raise ValueError("stable region ID repeated across scopes")
         leaves.update(scoped_leaves);groups.update(scoped_groups)
         for rid,leaf in scoped_leaves.items():
             for n in leaf["nodes"]:nodes[n]["regions"]=[rid]
