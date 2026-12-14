@@ -23,6 +23,10 @@ def file_hash(path):
 def evidence_id(ref,source="measured_capture"):
     return identity([PROTOCOL,source,ref])
 
+def sensor_record(source,rgb_path,depth_path,rgb_sha256,depth_sha256,camera):
+    return {"source":source or "measured_capture","rgb_path":rgb_path,"depth_path":depth_path,
+            "rgb_sha256":rgb_sha256,"depth_sha256":depth_sha256,"camera":{k:camera[k] for k in ("position","rotation_xyzw","fx","fy","cx","cy","width","height")}}
+
 def detector_identity(meta,parameters):
     # Every preprocessing/model parameter except the prompt list is part of
     # compatibility; changing any of these creates a new detection namespace.
@@ -76,6 +80,14 @@ class ProcessingLedger:
         return eid,aid
     def evidence_records(self):
         with self.connect() as db:return [json.loads(r["record"]) for r in db.execute("SELECT record FROM evidence ORDER BY rowid")]
+    def replay_inputs(self,source=None):
+        """Each committed observation/artifact/model group, ordered by first detection."""
+        with self.connect() as db:
+            sql="SELECT b.evidence,b.artifact,b.detector,e.record,a.path,a.sha,MIN(b.rowid) AS first FROM batches b JOIN evidence e ON b.evidence=e.id JOIN artifacts a ON b.artifact=a.id"
+            args=()
+            if source is not None:sql+=" WHERE b.source=?";args=(source,)
+            sql+=" GROUP BY b.evidence,b.artifact,b.detector ORDER BY first"
+            return [{**dict(row),"record":json.loads(row["record"])} for row in db.execute(sql,args)]
     def successful_artifacts(self,eid,detector):
         with self.connect() as db:
             return [dict(r) for r in db.execute("SELECT DISTINCT a.* FROM artifacts a JOIN detection d ON a.id=d.artifact WHERE d.evidence=? AND d.detector=? AND d.status IN ('completed','completed_empty') ORDER BY a.rowid",(eid,detector))]
@@ -150,7 +162,7 @@ class ProcessingLedger:
             counts["manifest_sha256"]=identity([tuple(r) for r in db.execute("SELECT id,status,batch FROM detection ORDER BY id")])
             return counts
 
-def combine_responses(responses):
+def combine_responses(responses,*,eid=None,aid=None,did=None):
     """Replay native masks once per observation, retaining model hint semantics."""
     result={"detections":[],"max_detections_excluded":[],"same_mask_suppressed":[]}
     seen=set()
@@ -162,7 +174,10 @@ def combine_responses(responses):
         for field in ("detections","max_detections_excluded","same_mask_suppressed"):
             for row in response.get(field,[]):
                 key=identity([field=="same_mask_suppressed",row.get("proposal_hint",row.get("category")),row.get("polygon")])
-                if key not in seen:result[field].append(row);seen.add(key)
+                if key not in seen:
+                    if eid is not None and row.get("polygon"):
+                        row={**row,"raw_mask_id":identity([eid,aid,did,row.get("proposal_hint",row.get("category")),row["polygon"]])}
+                    result[field].append(row);seen.add(key)
         for field in ("raw_proposal_count","invalid_masks","low_confidence_excluded"):
             result[field]=result.get(field,0)+response.get(field,0)
     return result

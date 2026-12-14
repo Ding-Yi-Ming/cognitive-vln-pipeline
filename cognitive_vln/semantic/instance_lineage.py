@@ -3,7 +3,7 @@ from hashlib import sha256
 import json
 
 def observation_keys(row):
-    return sorted({sha256(json.dumps([o["frame"],o["values"]["polygon"]],sort_keys=True,
+    return sorted({o["values"].get("raw_mask_id") or sha256(json.dumps([o["frame"],o["values"]["polygon"]],sort_keys=True,
                                       separators=(",",":"),allow_nan=False).encode()).hexdigest()
                    for o in row.get("attributes",row.get("detections",[]))
                    if o.get("frame") and o.get("values",{}).get("polygon")})

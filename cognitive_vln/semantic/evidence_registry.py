@@ -38,7 +38,9 @@ def evidence_registry(frames, *, root=None):
                     or not 0<=intrinsics["cx"]<intrinsics["width"]
                     or not 0<=intrinsics["cy"]<intrinsics["height"]):
                 intrinsics=None
-            rows[ref]={"ref":ref,"frame_id":fid,"view":view,"rgb_path":item.get("rgb"),
+            from ..mapping.processing_ledger import evidence_id
+            canonical_ref=f"{frame.get('geometry_reused_from') or fid}:{view}"
+            rows[ref]={"ref":ref,"canonical_ref":canonical_ref,"evidence_id":evidence_id(canonical_ref,item.get("source") or "measured_capture"),"frame_id":fid,"view":view,"rgb_path":item.get("rgb"),
                        "depth_path":item.get("depth"),"rgb_role":item.get("rgb_role"),
                        "robot_pose_world":valid_pose(frame.get("pose")),"camera_pose_world":pose,
                        "camera_intrinsics":intrinsics,
