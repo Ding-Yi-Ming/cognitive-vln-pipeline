@@ -61,7 +61,7 @@ class MapKnowledgeState:
         self.events=self.root/"knowledge_state_events.jsonl"
         self.lock=self.root/"knowledge_state.lock"
         self.identity={"scene_id":scene_id,"config_sha256":digest(config),
-                       "sensor_protocol":sensor_protocol,state_schema_version":6,
+                       "sensor_protocol":sensor_protocol,"state_schema_version":6,
                        "map_schema_version":7}
         with self.lock.open("a") as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
