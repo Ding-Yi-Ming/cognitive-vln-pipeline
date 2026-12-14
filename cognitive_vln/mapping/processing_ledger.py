@@ -1,0 +1,168 @@
+"""Run-scoped SQLite evidence, detection, review and fusion ledger.
+
+Successful empty detections are terminal. Raw model outputs and raw-mask
+records commit in the same transaction as category coverage. Fusion can fail
+independently: replay reads raw detections, never a provisional cluster.
+"""
+from contextlib import contextmanager
+from pathlib import Path
+from time import time,perf_counter
+from hashlib import sha256
+import sqlite3,json,fcntl
+from ..semantic.raw_mask_store import encode,identity,raw_records
+
+DONE={"completed","completed_empty"}
+PROTOCOL="processing_ledger_v6"
+
+def file_hash(path):
+    h=sha256()
+    with Path(path).open("rb") as f:
+        for block in iter(lambda:f.read(1048576),b""):h.update(block)
+    return h.hexdigest()
+
+def evidence_id(ref,source="measured_capture"):
+    return identity([PROTOCOL,source,ref])
+
+def detector_identity(meta,parameters):
+    # Every preprocessing/model parameter except the prompt list is part of
+    # compatibility; changing any of these creates a new detection namespace.
+    return identity([PROTOCOL,meta,{k:v for k,v in parameters.items() if k not in {"image","classes"}}])
+
+class ProcessingLedger:
+    def __init__(self,root):
+        self.root=Path(root);self.root.mkdir(parents=True,exist_ok=True)
+        self.path=self.root/"processing.sqlite3"
+        with self.connect() as db:
+            db.executescript("""
+            CREATE TABLE IF NOT EXISTS evidence(id TEXT PRIMARY KEY, ref TEXT NOT NULL, record TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS artifacts(id TEXT PRIMARY KEY, evidence TEXT NOT NULL, sha TEXT NOT NULL, path TEXT NOT NULL, record TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS detection(id TEXT PRIMARY KEY, evidence TEXT NOT NULL, artifact TEXT NOT NULL, detector TEXT NOT NULL, category TEXT NOT NULL, status TEXT NOT NULL, batch TEXT, attempts INTEGER NOT NULL DEFAULT 0, error TEXT, updated REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, evidence TEXT NOT NULL, artifact TEXT NOT NULL, detector TEXT NOT NULL, categories TEXT NOT NULL, source TEXT NOT NULL, response TEXT NOT NULL, seconds REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS masks(id TEXT PRIMARY KEY, batch TEXT NOT NULL, record TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS reviews(id TEXT PRIMARY KEY, status TEXT NOT NULL, record TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS cognition(id TEXT PRIMARY KEY, status TEXT NOT NULL, record TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS fusion(id TEXT PRIMARY KEY, status TEXT NOT NULL, record TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, record TEXT NOT NULL);
+            """)
+    @contextmanager
+    def connect(self):
+        db=sqlite3.connect(self.path,timeout=60)
+        db.row_factory=sqlite3.Row
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=FULL")
+            with db:yield db
+        finally:db.close()
+    @contextmanager
+    def lock(self):
+        with (self.root/"processing.lock").open("a") as f:
+            fcntl.flock(f,fcntl.LOCK_EX)
+            yield
+    def event(self,db,kind,record):
+        db.execute("INSERT INTO events(kind,record) VALUES(?,?)",(kind,encode(record)))
+    def register(self,ref,record,image):
+        """Logical capture identity is separate from detector RGB bytes."""
+        source=record.get("source") or "measured_capture"
+        eid=evidence_id(ref,source)
+        sha=file_hash(image)
+        aid=identity([eid,sha])
+        payload={**record,"ref":ref,"evidence_id":eid}
+        with self.connect() as db:
+            existing=db.execute("SELECT record FROM evidence WHERE id=?",(eid,)).fetchone()
+            if existing and json.loads(existing["record"])!=payload:
+                raise ValueError("immutable detection evidence changed: "+ref)
+            db.execute("INSERT OR IGNORE INTO evidence VALUES(?,?,?)",(eid,ref,encode(payload)))
+            db.execute("INSERT OR IGNORE INTO artifacts VALUES(?,?,?,?,?)",(aid,eid,sha,str(Path(image).resolve()),encode({"derived_artifact_of":eid,"sha256":sha})))
+        return eid,aid
+    def evidence_records(self):
+        with self.connect() as db:return [json.loads(r["record"]) for r in db.execute("SELECT record FROM evidence ORDER BY rowid")]
+    def successful_artifacts(self,eid,detector):
+        with self.connect() as db:
+            return [dict(r) for r in db.execute("SELECT DISTINCT a.* FROM artifacts a JOIN detection d ON a.id=d.artifact WHERE d.evidence=? AND d.detector=? AND d.status IN ('completed','completed_empty') ORDER BY a.rowid",(eid,detector))]
+    def _task_id(self,eid,aid,did,category):
+        return identity([eid,aid,did,category])
+    def status(self,eid,aid,did,category):
+        with self.connect() as db:
+            row=db.execute("SELECT * FROM detection WHERE id=?",(self._task_id(eid,aid,did,category),)).fetchone()
+            return dict(row) if row else {"status":"pending","attempts":0}
+    def missing(self,eid,aid,did,categories):
+        return [c for c in dict.fromkeys(categories) if self.status(eid,aid,did,c)["status"] not in DONE]
+    def responses(self,eid,aid,did):
+        with self.connect() as db:
+            return [json.loads(r["response"]) for r in db.execute("SELECT response FROM batches WHERE evidence=? AND artifact=? AND detector=? ORDER BY rowid",(eid,aid,did))]
+    def raw_masks(self):
+        with self.connect() as db:
+            return [json.loads(r["record"]) for r in db.execute("SELECT record FROM masks ORDER BY rowid")]
+    def detect(self,eid,aid,did,categories,source,invoke):
+        """invoke(missing_classes) must return a successful native SAM response."""
+        with self.lock():
+            missing=self.missing(eid,aid,did,categories)
+            if not missing:return [],self.responses(eid,aid,did)
+            now=time()
+            with self.connect() as db:
+                for c in missing:
+                    tid=self._task_id(eid,aid,did,c)
+                    db.execute("INSERT INTO detection VALUES(?,?,?,?,?,'running',NULL,1,NULL,?) ON CONFLICT(id) DO UPDATE SET status='running',attempts=attempts+1,error=NULL,updated=excluded.updated",(tid,eid,aid,did,c,now))
+                self.event(db,"detection_started",{"evidence":eid,"categories":missing,"source":source})
+            started=perf_counter()
+            try:
+                response=invoke(missing)
+                if not isinstance(response,dict) or not isinstance(response.get("detections"),list) or response.get("error") or response.get("status") in {"failed","partial","error"}:
+                    raise ValueError("incomplete detector response")
+                # Include suppressed candidates in coverage accounting; the
+                # raw detector result remains immutable even after rejection.
+                batch_id=identity([eid,aid,did,missing,response])
+                records=raw_records(eid,aid,did,batch_id,response,source)
+                present={x["category"] for x in records}
+                for row in records:
+                    row["detection_task_id"]=self._task_id(eid,aid,did,row["category"])
+                with self.connect() as db:
+                    db.execute("INSERT OR IGNORE INTO batches VALUES(?,?,?,?,?,?,?,?)",(batch_id,eid,aid,did,encode(missing),source,encode(response),perf_counter()-started))
+                    for row in records:
+                        db.execute("INSERT OR IGNORE INTO masks VALUES(?,?,?)",(row["raw_mask_id"],batch_id,encode(row)))
+                    for c in missing:
+                        status="completed" if c in present else "completed_empty"
+                        db.execute("UPDATE detection SET status=?,batch=?,updated=? WHERE id=?",(status,batch_id,time(),self._task_id(eid,aid,did,c)))
+                    self.event(db,"detection_committed",{"batch":batch_id,"source":source,"categories":missing,"mask_count":len(records)})
+            except Exception as error:
+                with self.connect() as db:
+                    for c in missing:
+                        db.execute("UPDATE detection SET status='failed',error=?,updated=? WHERE id=?",(str(error)[:500],time(),self._task_id(eid,aid,did,c)))
+                    self.event(db,"detection_failed",{"evidence":eid,"categories":missing,"source":source,"error":str(error)[:500]})
+                raise
+            return missing,self.responses(eid,aid,did)
+    def record_stage(self,table,key,status,record):
+        if table not in {"reviews","cognition","fusion"}:raise ValueError("unknown stage")
+        with self.connect() as db:
+            db.execute(f"INSERT INTO {table} VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,record=excluded.record",(key,status,encode(record)))
+            self.event(db,table,{"id":key,"status":status,**record})
+    def stage(self,table,key):
+        if table not in {"reviews","cognition","fusion"}:raise ValueError("unknown stage")
+        with self.connect() as db:
+            r=db.execute(f"SELECT * FROM {table} WHERE id=?",(key,)).fetchone()
+            return {"status":r["status"],**json.loads(r["record"])} if r else None
+    def summary(self):
+        with self.connect() as db:
+            counts={t:db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("evidence","artifacts","batches","masks","reviews","cognition","fusion")}
+            counts["detection_status"]={r[0]:r[1] for r in db.execute("SELECT status,COUNT(*) FROM detection GROUP BY status")}
+            counts["detection_seconds"]=db.execute("SELECT COALESCE(SUM(seconds),0) FROM batches").fetchone()[0]
+            counts["by_source"]={r[0]:r[1] for r in db.execute("SELECT source,COUNT(*) FROM batches GROUP BY source")}
+            counts["manifest_sha256"]=identity([tuple(r) for r in db.execute("SELECT id,status,batch FROM detection ORDER BY id")])
+            return counts
+
+def combine_responses(responses):
+    """Replay native masks once per observation, retaining model hint semantics."""
+    result={"detections":[],"max_detections_excluded":[],"same_mask_suppressed":[]}
+    seen=set()
+    for response in responses:
+        for flag in ("class_agnostic","hybrid_protocol"):
+            if flag in response:
+                if flag in result and result[flag]!=response[flag]:raise ValueError("incompatible detector responses")
+                result[flag]=response[flag]
+        for field in ("detections","max_detections_excluded","same_mask_suppressed"):
+            for row in response.get(field,[]):
+                key=identity([field=="same_mask_suppressed",row.get("proposal_hint",row.get("category")),row.get("polygon")])
+                if key not in seen:result[field].append(row);seen.add(key)
+        for field in ("raw_proposal_count","invalid_masks","low_confidence_excluded"):
+            result[field]=result.get(field,0)+response.get(field,0)
+    return result
