@@ -23,8 +23,10 @@ def test_event_heading_wrap_and_replan():
     d=EventDetector()
     event(d, heading=350)
     assert not event(d, heading=5, now=1).requires_joint_cognition
-    assert event(d, heading=50, now=2).event_type=="VIEWPOINT_CHANGE"
-    assert event(d, heading=50, now=3, needs_navigation=True).event_type=="NAVIGATION_REPLAN"
+    assert not event(d, heading=50, now=2).requires_joint_cognition
+    replan=event(d, heading=50, now=3, needs_navigation=True)
+    assert replan.event_type=="NAVIGATION_REPLAN" and not replan.requires_joint_cognition
+    assert event(d, heading=50, now=4, signals=[("NEW_LANDMARK_CANDIDATE","x")]).requires_joint_cognition
 
 
 def decision():

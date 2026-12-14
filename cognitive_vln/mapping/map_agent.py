@@ -187,13 +187,19 @@ class MapAgent:
         state=self.store.state
         gaps={k:v for k,v in state["knowledge_gaps"].items() if v.get("status") not in {"resolved","rejected"}}
         survey_frames=set((request.get("route_survey") or {}).get("frames",{}).values())
-        refs=sorted(k for k,v in state["evidence_index"].items() if (v.get("frame_id")==request.get("frame") or (v.get("frame_id") in survey_frames and v.get("view")=="front")) and v.get("rgb_sha256") and v.get("camera_pose_world"))
+        refs=sorted(k for k,v in state["evidence_index"].items() if (v.get("frame_id")==request.get("frame") or (v.get("frame_id") in survey_frames and v.get("view")=="front")) and v.get("rgb_sha256"))
+        if "retrieved_evidence_refs" in request:
+            refs=[ref for ref in request["retrieved_evidence_refs"] if ref in state["evidence_index"] and state["evidence_index"][ref].get("rgb_sha256")]
+        from .evidence_retriever import cognition_fingerprint
+        cognition_id=cognition_fingerprint(request,state,refs,images,teacher.request_settings(request),JOINT_PROMPT)
+        cached=self.processing_ledger.stage("cognition",cognition_id)
         obs_used=sum(v.get("task")==request["task"] and v.get("observation_request") is not None for v in state["joint_decisions"].values())
         available=["sam","entity_review"] if self.online_perception is not None and not self.online_perception.disabled else []
         request={**request,"joint_evidence_refs":refs,"available_perception_tools":available,
                  "remaining_observation_budget":max(0,self.config["max_observation_subtasks_per_task"]-obs_used),
                  "max_observation_detour_m":self.config["max_observation_detour_m"]}
-        context={**request,"agent_phase":self.phase.value,"state_revision":state["revision"],
+        context={**request,"cognition_task_id":cognition_id,"agent_phase":self.phase.value,"state_revision":state["revision"],
+                 "input_evidence_ids":[state["evidence_index"][r].get("evidence_id",r) for r in refs],
                  "knowledge_summary":self.summarize(),"open_knowledge_gaps":dict(list(gaps.items())[-12:]),
                  "operation_catalog":public_catalog(catalog),"action_schema":JointMappingDecision.model_json_schema(),
                  "known_semantic_ids":{k:list(state[k])[-40:] for k in ("regions","entities","portals","joint_candidates","online_instances")},
@@ -203,6 +209,18 @@ class MapAgent:
                  "working_portals":{k:_selected(v,("description","candidate_region_ids","semantic_status","evidence_refs")) for k,v in list(state["working_portals"].items())[-30:]},
                  "available_perception_tools":available}
         def ask(context):
+            if cached and cached.get("status")=="completed" and cached.get("decision_key") in self.store.state["joint_decisions"]:
+                # Reuse only a decision without side-effecting perception or
+                # observation requests; never repeat a physical subtask on cache hit.
+                try:
+                    prior=JointMappingDecision.model_validate(cached["joint"])
+                    if not prior.perception_requests and not prior.observation_request and not any(x.requested_detection for x in prior.landmark_discovery):
+                        validate_joint(prior,request,self.store.state,self.phase)
+                        action=AgentAction.model_validate(cached["action"])
+                        execution_choice(action,request,self.phase,known_gaps=gaps)
+                        self.audit({"event":"cognition_reused","cognition_task_id":cognition_id,"decision_key":cached["decision_key"]})
+                        return action,None
+                except (ValueError,KeyError,TypeError):pass
             budgets=dict(self.store.state["budgets"])
             used=budgets.get("agent_decisions",0)
             if not self.decision_budget_available(request):
@@ -213,8 +231,13 @@ class MapAgent:
                 counts=dict(budgets.get("task_joint_decisions",{}));counts[request["task"]]=counts.get(request["task"],0)+1
                 budgets["task_joint_decisions"]=counts
             self.store.program_update(budgets=budgets)
-            with agent_context(self):
-                raw=teacher.json_request(JOINT_PROMPT,{**context,"state_revision":self.store.state["revision"]},images)
+            info={"task":request["task"],"purpose":"joint_cognition" if request.get("cognition_event",{}).get("requires_joint_cognition",True) else "navigation_replan","event":request.get("cognition_event"),"input_evidence_ids":context["input_evidence_ids"],"input_revision":state["revision"],"model":teacher.request_settings(request),"prompt_hash":sha256(JOINT_PROMPT.encode()).hexdigest()}
+            self.processing_ledger.record_stage("cognition",cognition_id,"running",info)
+            try:
+                with agent_context(self):raw=teacher.json_request(JOINT_PROMPT,{**context,"state_revision":self.store.state["revision"]},images)
+            except Exception as error:
+                self.processing_ledger.record_stage("cognition",cognition_id,"failed",{**info,"error":str(error)[:500]})
+                raise
             try:
                 joint=JointMappingDecision.model_validate(raw)
                 validate_joint(joint,request,self.store.state,self.phase)
@@ -226,9 +249,11 @@ class MapAgent:
                     action=action.model_copy(update={"observations":action.observations.model_copy(update={"room":scene.region_category,"room_features":scene.features})})
                     execution_choice(action,request,self.phase,known_gaps=gaps)
             except (ValidationError,ValueError,TypeError,KeyError) as error:
+                self.processing_ledger.record_stage("cognition",cognition_id,"failed",{**info,"error":str(error)[:500]})
                 self.audit({"event":"agent_action_rejected","response":raw,"reason":str(error)})
                 return None,{"_invalid_agent_action":raw,"_validation_error":str(error)[:1000]}
             self.commit_joint_proposals(joint,request)
+            self.processing_ledger.record_stage("cognition",cognition_id,"completed",{**info,"decision_key":f"{request['task']}:{request['seq']}","joint":joint.model_dump(mode="json"),"action":action.model_dump(mode="json")})
             self.execute_joint_perception(joint,request)
             self.audit({"event":"agent_action_accepted","action":action.model_dump(mode="json")})
             return action,None

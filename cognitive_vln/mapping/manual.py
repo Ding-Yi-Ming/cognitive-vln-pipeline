@@ -1330,6 +1330,7 @@ def collect(args, cfg):
                     rec.grid.traverse(pose,pose)
                     rec.integrate(obs)
                 for phase in (("POST_TASK",) if previous and interrupted!="TASK" else (("TASK","POST_TASK") if final_task else ("TASK",))):
+                    if phase=="POST_TASK" and not final_task:raise ValueError("only the final task may enter global coverage")
                     if phase=="POST_TASK" and not post_requested: break
                     agent.transition(MapAgentPhase.EXPLORE_TASK if phase=="TASK" else
                         MapAgentPhase.GLOBAL_COVERAGE)
@@ -1471,20 +1472,8 @@ def collect(args, cfg):
                         if loop_context is not None:
                             request["mapping_loop_recovery"]=loop_context
                         images=[image,grid_image]
-                        # These are local, separately calibrated photographs,
-                        # not the current simulator pixels or safety evidence.
-                        local_photos=indexed_frames[frame].get("original_views",{})
-                        if local_photos and rec.original_photos is not None:
-                            real_images,photo_evidence=teacher_photo_evidence(
-                                local_photos.values(),root,rec.original_photos.cfg["max_gpt_photos"],len(images))
-                            images.extend(real_images)
-                            if photo_evidence:
-                                request["local_original_photo_evidence"]=photo_evidence
-                                request["original_photo_policy"]=(
-                                    "Supplementary historical real photos near the current acquired pose; "
-                                    "use for recognizing visible objects and room identity only. "
-                                    "Not the exact current camera, not motion, clearance, frontier or repair evidence. "
-                                    "All physical actions and geometry edits must use the current simulator observations.")
+                        # V6: approved Matterport RGB-D stays in offline perception.
+                        # No historical original photo is supplied as online observation.
                         final_repair_review=bool(loop_event and loop_event["stage"]=="stop" and
                             loop_guard.reserve_final_repair_review(bool(repairs)))
                         if final_repair_review:
@@ -1505,17 +1494,15 @@ def collect(args, cfg):
                             survey_image=root/f"survey-{serial:03}.jpg"
                             rec.survey_image(current_survey,survey_image);images.append(survey_image)
                             request["survey_image"]=survey_image.name
-                        if phase=="POST_TASK" and final_task and index==0:
-                            deferred_images=rec.deferred_images(deferred+task_deferred,serial)
-                            images.extend(deferred_images)
-                            request["deferred_evidence_images"]=[p.name for p in deferred_images]
+                        # Deferred frontier summaries remain in the structured context.
+                        # Do not resend the whole historical photo pool.
                         signals=[("MAP_OBSERVATION_CONFLICT",str(r["id"])) for r in repairs]
                         for eid,obj in agent.store.state["online_instances"].items():
                             if obj.get("position") is not None and dist(current,obj["position"])<=cfg.get("event_triggers",{}).get("portal_proximity_m",1.5):
                                 signals.append(("APPROACH_PORTAL" if obj.get("category") in {"door","doorway"} else "NEW_LANDMARK_CANDIDATE",eid))
                         event=event_detector.detect(task=(ident,phase),position=current,heading=yaw_from_forward(sim.forward()),
                             now=perf_counter(),needs_navigation=True,signals=signals)
-                        request["cognition_event"]={"type":event.event_type,"reasons":list(event.reasons)}
+                        request["cognition_event"]={"type":event.event_type,"reasons":list(event.reasons),"requires_joint_cognition":event.requires_joint_cognition}
                         write_json(root/"request.json",{**request,"teacher_system":JOINT_PROMPT})
                         print(f"Decision {serial} {phase} {ident}: {options}",flush=True)
                         command=root/f"action-{serial:03}.json"
@@ -1563,6 +1550,11 @@ def collect(args, cfg):
                                         agent.observe(indexed_frames[frame],root=root)
                                         for fid in set((current_survey or {}).get("frames",{}).values())-{frame}:
                                             if fid in indexed_frames:agent.observe(indexed_frames[fid],root=root)
+                                        from .evidence_retriever import retrieve
+                                        refs,images,retrieved=retrieve(agent.store.state,request,images,root,
+                                            cfg.get("cognition",{}).get("max_images",3),cfg.get("cognition",{}).get("complex_max_images",4))
+                                        request["retrieved_evidence_refs"]=refs
+                                        request["retrieved_history_images"]=retrieved
                                         raw=agent.decide(teacher,request,images,supplement_enabled=False)
                                 except TeacherError:
                                     if not review: raise

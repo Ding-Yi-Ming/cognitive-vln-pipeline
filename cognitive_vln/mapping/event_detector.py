@@ -22,8 +22,7 @@ class EventDetector:
     def due(self,*,position,heading,now):
         if self.last is None:return True
         old=self.last
-        return (dist(position,old[1])>=self.distance or now-old[3]>=self.interval or
-                abs((heading-old[2]+180)%360-180)>=self.heading)
+        return dist(position,old[1])>=self.distance or now-old[3]>=self.interval
 
     def detect(self,*,task,position,heading,now,signals=(),needs_navigation=False):
         key=(task,tuple(position),float(heading),float(now))
@@ -33,8 +32,6 @@ class EventDetector:
             self.signals.clear()
         else:
             old=self.last
-            if abs((heading-old[2]+180)%360-180)>=self.heading:
-                causes.append("VIEWPOINT_CHANGE")
             if dist(position,old[1])>=self.distance or now-old[3]>=self.interval:
                 causes.append("PERIODIC_COGNITION")
         for kind,identifier in signals:
@@ -42,7 +39,8 @@ class EventDetector:
             if signal not in self.signals:
                 causes.append(kind)
                 self.signals.add(signal)
+        cognition=bool(causes)
+        if cognition:self.last=key
         if needs_navigation and not causes:causes.append("NAVIGATION_REPLAN")
-        if causes:self.last=key
         return CognitionEvent(causes[0] if causes else "CONTINUE_APPROVED_MOTION",
-                              tuple(dict.fromkeys(causes)),bool(causes))
+                              tuple(dict.fromkeys(causes)),cognition)

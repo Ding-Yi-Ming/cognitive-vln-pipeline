@@ -1,0 +1,48 @@
+"""Retrieve related existing evidence, not a second keyframe selector."""
+from pathlib import Path
+from .processing_ledger import file_hash,identity
+
+def retrieve(state,request,images,root,max_images=3,complex_max_images=4):
+    event=request.get("cognition_event",{})
+    complex_event=bool(request.get("geometry_repair_candidates") or request.get("route_survey") or
+                       any("CONFLICT" in x or "PORTAL" in x or "GAP" in x for x in event.get("reasons",[])))
+    budget=complex_max_images if complex_event else max_images
+    if not 2<=max_images<=complex_max_images<=4:raise ValueError("invalid cognition image budgets")
+    # Existing measured navigation preview, geometry preview and any repair/
+    # survey panels are mandatory; do not delete safety-critical inputs.
+    images=list(images)
+    if len(images)>complex_max_images:raise ValueError("too many mandatory navigation evidence panels")
+    current=request.get("frame")
+    survey=set((request.get("route_survey") or {}).get("frames",{}).values())
+    evidence=state["evidence_index"]
+    refs=[ref for ref,row in sorted(evidence.items()) if row.get("rgb_sha256") and
+          (row.get("frame_id")==current or row.get("frame_id") in survey and row.get("view")=="front")]
+    seen={evidence[ref].get("evidence_id",ref) for ref in refs}
+    seen_hashes={evidence[ref]["rgb_sha256"] for ref in refs}
+    related=[]
+    if event.get("requires_joint_cognition",True):
+        previous=[v for v in state["joint_decisions"].values() if v.get("task")==request["task"]]
+        last=previous[-1] if previous else {}
+        gap=state["knowledge_gaps"].get(last.get("navigation",{}).get("target_knowledge_gap"),{})
+        related.extend((r,"pending_gap") for r in [*gap.get("observation_evidence_refs",[]),*gap.get("evidence_refs",[])])
+        last_frame=last.get("frame")
+        rooms=[(rid,row) for rid,row in state.get("working_regions",{}).items() if any(ref.split(":")[0] in {current,last_frame} for ref in row.get("inside_evidence_refs",[]))]
+        for rid,row in sorted(rooms,key=lambda item:(-item[1].get("last_assessed_revision",0),item[0])):
+            related.extend((r,"related_region:"+rid) for r in row.get("representative_evidence_refs",[]))
+    selected=[]
+    for ref,reason in related:
+        if len(images)>=budget:break
+        row=evidence.get(ref,{})
+        eid=row.get("evidence_id",ref)
+        if eid in seen or row.get("rgb_sha256") in seen_hashes or not row.get("rgb_path") or row.get("source")=="matterport3d_original_rgbd":continue
+        path=Path(root)/row["rgb_path"]
+        if not path.is_file() or file_hash(path)!=row.get("rgb_sha256"):continue
+        images.append(path);refs.append(ref);seen.add(eid);seen_hashes.add(row["rgb_sha256"])
+        selected.append({"ref":ref,"evidence_id":eid,"image_index_1based":len(images),"reason":reason})
+    return refs,images,selected
+
+def cognition_fingerprint(request,state,refs,images,model,prompt):
+    # Exclude audit/budget-only revisions: they do not change semantic evidence.
+    relevant={key:state.get(key,{}) for key in ("working_regions","working_portals","working_landmarks","online_instances","knowledge_gaps")}
+    safety={key:request.get(key) for key in ("pose","instruction","navigation_targets","scan_yaws","max_forward_steps_by_yaw","remaining_action_budget","last_action_feedback","task_region_observations","route_survey","geometry_repair_candidates")}
+    return identity({"task":request["task"],"event":request.get("cognition_event"),"evidence_ids":sorted(state["evidence_index"][ref].get("evidence_id",ref) for ref in refs),"image_hashes":[file_hash(p) for p in images],"relevant_state":relevant,"navigation":safety,"model":model,"prompt":prompt})

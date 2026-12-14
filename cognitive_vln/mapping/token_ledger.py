@@ -95,7 +95,8 @@ class TokenLedger:
         self.append({"event":"request","request_id":request_id,"request_hash":teacher.request_hash(system,context,images),
                      "prompt_hash":sha256(system.encode()).hexdigest(),"model":teacher.request_settings(context)["model"],
                      "state_revision":revision,"phase":context.get("agent_phase") or context.get("phase") or "review",
-                     "purpose":context.get("phase") or "review","task":context.get("task"),"region_id":context.get("region_id"),
+                     "purpose":("joint_cognition" if context.get("cognition_event",{}).get("requires_joint_cognition") else "navigation_replan") if context.get("cognition_task_id") else context.get("phase") or "review","task":context.get("task"),"region_id":context.get("region_id"),
+                     "cognition_task_id":context.get("cognition_task_id"),"input_evidence_ids":context.get("input_evidence_ids",[])
                      "images":manifest,"aliases":aliases})
         token=_CURRENT.set((self,request_id))
         try:yield
