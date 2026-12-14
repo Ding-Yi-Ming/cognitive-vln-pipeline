@@ -137,6 +137,22 @@ class MapAgent:
             reason="validated tool output",updates=updates)
         if phase in {MapAgentPhase.KNOWLEDGE_AUDIT,MapAgentPhase.FREEZE}:
             atomic_json(self.store.root/"knowledge_gaps.json",gap_report(gaps))
+            from .knowledge_acquisition import inspection_plans
+            # Anchor the diagnostic only to the latest measured robot pose.
+            # Nearest graph station is not a proof of a live route to that station.
+            frames=list(data.get("frames",{}).values())
+            nodes=data["geometry"]["nodes"]
+            last=next((f.get("pose",{}).get("position") for f in reversed(frames)
+                       if f.get("pose",{}).get("position") is not None),None)
+            plans={};start=None
+            if last is not None and nodes:
+                from math import dist
+                start=min(nodes,key=lambda n:dist(nodes[n]["position"],last))
+                if dist(nodes[start]["position"],last)<=.25:
+                    plans=inspection_plans(data["geometry"],gaps,start)
+                else:start=None
+            atomic_json(self.store.root/"knowledge_observation_plans.json",
+                        {"start_node":start,"active_observation":False,"plans":plans})
 
     def decide_next_operation(self,teacher,request,images,*,supplement_enabled):
         from .teacher_mapping import is_mapping_supplement

@@ -1,32 +1,43 @@
-# Unified GPT Mapping Agent：实施状态与验收
+# Unified GPT Mapping Agent — Clean Architecture 实施记录
 
-基线提交：`431d99b4b268df0ce03a86b154bf4ce7d610519d`。本页记录实际代码改动；上传的完整任务书另行保存，不以本文替代其完整验收要求。
+依据 2026-12-14 正式重构任务书 2.0。旧代码归档在 `archive/pre-unified-map-agent-2026-12-14`，基线 `55f73583be2e4e3f4d40b20d4f07736aa6fa0737`。开发直接在 main 进行；旧 Agent 不作为正式建图的隐式后端。
 
-## 统一流程
+## 当前代码路径
 
-固定任务探索 → 每个任务局部检查 → 全局覆盖检查 → 区域与 Portal 空间理解 → 实例审核 → 知识缺口审计 → 原有冻结校验。共享状态是独立 sidecar，不替换 schema 7。几何通行、SAM 3.1、实例融合、Qwen 审核、原有导航执行器与动作预算仍由旧实现负责。GPT 只能提出语义意见和已知目标的观察需求，不能写入新几何边或伪造证据。
+- CLI `map` / `rebuild-map` → MappingRun（统一 Agent 上下文）。
+- `mapping/agent_prompts.py`、`map_agent_models.py`、`map_agent_tools.py`：正式操作 schema、候选 ID 与原有安全执行器。
+- `mapping/manual.py`：仍包含固定任务、局部和全局采集调度；GPT 决策统一通过 MapAgent，不再调用旧 mapping_decision。
+- `semantic/evidence_registry.py`、`camera_region_binding.py`：独立相机 pose、来源、文件校验、camera cell 和稀疏 anchor。
+- `semantic/spatial_understanding.py`：正式联合 Region/Portal 请求与显式修复；Portal 坐标来自测量。
+- `semantic/map_knowledge_state.py`：版本、快照、事件日志、工具来源权限和语义提案。
+- `semantic/map_export.py`：原有地图冻结校验、冻结状态载荷及可重复导出。
 
-| 阶段 | 代码状态 |
+## 任务书验收状态
+
+| Phase | 实施情况 |
 | --- | --- |
-| 0 基线 | 记录提交；真实基线测试未运行 |
-| 1 相机与区域证据 | 独立真实 camera pose、grid cell 与安全几何锚点；严格模式可选 |
-| 2 Portal | 多视角阈值像素/深度、双方相机位置、现有几何 crossing 验证；运动仍为 unknown |
-| 3 共享知识状态 | 原子 snapshot、可回放 revision journal、证据约束的语义提案 |
-| 4 兼容 Agent | 采集/审核/冻结入口及 GPT 请求审计；原有预算为权威，不增加动作 |
-| 5 联合空间理解 | 联合请求、原有区域分区与独立 Portal 验证；区域修复后允许旧 Portal 审核回退 |
-| 6 知识缺口 | 已实现确定性诊断与现有候选节点目录；主动观察执行/再建图闭环未实现 |
-| 7 冻结回归 | 原有冻结 gate 保留；真实场景 17 和跨场景回归未完成 |
+| 0 | Git 归档分支；场景及历史性能基线未重跑 |
+| 1 | Camera/Portal 修复及测试代码；Scene 17 未回归 |
+| 2 | 状态事件、权限、快照、重放、冻结载荷；所有工具仅通过 StateStore 更新尚未完成 |
+| 3 | 统一结构化 AgentAction、候选校验及审计；并非全部操作已有可用工具 |
+| 4 | CLI 共享生命周期；采集循环尚未完全拆分成 Agent 调度 |
+| 5 | 正式建图联合空间理解，无隐式旧 Portal fallback |
+| 6 | 保留成熟检测、融合、审核及缓存；仅阶段级工具调度，实时增量调度待实现 |
+| 7 | 缺口诊断和安全候选路径规划；未接通真实复访及增量检测/融合闭环 |
+| 8 | Schema 7 冻结 manifest 和 README；未通过全量测试、真实建图和 Scene 17 验收 |
 
-## 开关与测试
-
-默认全部关闭，直到完成回归。兼容模式实验使用新的配置文件与输出目录，不覆盖历史冻结地图。可先只启用 `map_agent.enabled`，验证动作序列和预算等价；然后独立启用 `review.camera_pose_evidence`、`portal_review.verify_threshold_pixels`；最后启用 `map_agent.unified_region_portal`。阈值默认 0.35m。联合审核自动使用严格相机/Portal 验证。主动补图开关 `map_agent.knowledge_acquisition` 仍被拒绝，防止把诊断候选当作可执行运动命令。
+## 测试
 
 ```bash
-.sim/bin/python -m pytest tests/test_camera_region_binding.py tests/test_portal_consistency.py tests/test_map_knowledge_state.py tests/test_map_agent_state_machine.py tests/test_spatial_understanding.py tests/test_knowledge_gap.py
+.sim/bin/python -m compileall -q cognitive_vln
+.sim/bin/python -m pytest --collect-only -q
+.sim/bin/python -m pytest -q
 ```
 
-验收需在用户的 Habitat/SAM/Qwen 环境中，用原始 scene 17 采集、区域审计包及历史冻结地图做对照；比较区域归属、Portal 错绑/漏绑、一级地标召回与准确率、拓扑连通、动作数、GPT 请求数、地图协议兼容性以及同一任务集 SR/SPL。缺失证据不能被当成已验证通过。当前不能声称这些指标已保持或改善。
+定向测试包含相机证据、Portal、MapKnowledgeState、MapAgent、联合空间理解和缺口诊断。移除了已经废弃的大物体联合审核模块的过时测试依赖，不以删除现行算法测试规避失败。不能将提交测试代码视为已运行通过。
 
-## 审计产物
+真实回归需使用 scene1-region-audit-17DRP5sb8fy.zip、原始 capture 及历史冻结地图；对照 495 格共同可走区域、302 格旧错分、相机/seed、Portal 验证、实例质量、固定任务及预算、SR/SPL。当前阈值 8 px、0.20m、0.35m 是开发初值，需要真实数据标定。
 
-运行目录下的 `agent/` 包含 `knowledge_state.json`、`knowledge_state_events.jsonl`、`phase_transitions.jsonl`、`patches.jsonl`、`decisions.jsonl`、`knowledge_gaps.json` 和完成后的 `audit_summary.json`（按实际执行阶段生成）。区域与 Portal 审核另有各自审计文件。知识缺口的 candidate_nodes 只表示地图中已有可停靠候选，尚未验证当前机器人到达路径、实时障碍或观察效果；不得直接执行。当前兼容 Agent 不是经过端到端验收的主动建图系统。
+## 产物
+
+agent/ 下记录知识状态快照、事件 journal、phase transitions、patches、decisions、knowledge gaps。正式 map/ 下记录 map.json 和 freeze_manifest.json。未知及未验证状态不能升级为 confirmed。当前代码为开发中，不是任务书 Definition of Done。

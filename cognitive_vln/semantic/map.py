@@ -895,7 +895,6 @@ def main(argv=None):
     p.add_argument("--map",required=True)
     p.add_argument("--config",default="configs/main.json")
     p.add_argument("--output",required=True)
-    p.add_argument("--skip-region-refinement",action="store_true",help="Keep geometric regions for a controlled ablation")
     args=p.parse_args(argv)
     old=read_json(args.map)
     capture=Path(old["capture_root"])
@@ -924,15 +923,13 @@ def main(argv=None):
     # bound global GPT semantic seed assignment; the resulting regions are then
     # locked during the separate object review.
     auto=build_automatic_evidence(old,capture,traces,
-                                region_mode="watershed" if args.skip_region_refinement else "physical")
+                                region_mode="physical")
     cfg=read_json(args.config)
     from ..mapping.map_agent import MapAgent,active_agent,agent_context,PROTOCOL as AGENT_PROTOCOL
     from ..mapping.map_agent_models import MapAgentPhase
     agent=active_agent() or MapAgent.open(dest,cfg,old["source"].get("mapping_evidence_protocol"),old["source"]["scene"])
     if agent is not None:
         agent.sync_map(auto,MapAgentPhase.SPATIAL_UNDERSTANDING)
-    if args.skip_region_refinement:
-        raise ValueError("formal mapping requires joint spatial understanding")
     with agent_context(agent):
         auto,_=agent.run_tool("REQUEST_SPATIAL_UNDERSTANDING",lambda:agent.run_spatial(auto,capture,traces,cfg,dest/"spatial_understanding"))
     # Prefer the native same-pose RGB used by SAM, not 224px archive images.
