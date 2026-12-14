@@ -47,9 +47,13 @@ class Proposal(BaseModel):
     status:Literal["candidate","inferred","uncertain"]="candidate"
 
 class SceneUnderstanding(Proposal):
+    region_action:Literal["create_candidate","update_existing","same_region","uncertain"]="uncertain"
+    region_id:Optional[str]=None
     region_category:Optional[str]=None
     perspective:Literal["camera_inside_candidate","visible_only"]="visible_only"
     features:list[str]=Field(default_factory=list,max_length=3)
+    boundary_hypotheses:list[str]=Field(default_factory=list,max_length=4)
+    adjacent_region_ids:list[str]=Field(default_factory=list,max_length=6)
 
 class EntityAssociationProposal(Proposal):
     category:str
@@ -63,8 +67,10 @@ class SpatialRelationProposal(Proposal):
     object_id:str
 
 class PortalProposal(Proposal):
+    portal_id:Optional[str]=None
     opening_description:str=Field(min_length=1,max_length=200)
     candidate_region_ids:list[str]=Field(default_factory=list,max_length=2)
+    threshold_pixels:dict[str,list[float]]=Field(default_factory=dict)
 
 class MapUpdateProposal(Proposal):
     target_id:str
@@ -95,6 +101,7 @@ class JointMappingDecision(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
     navigation:AgentAction
     scene_understanding:Optional[SceneUnderstanding]=None
+    region_updates:list[SceneUnderstanding]=Field(default_factory=list,max_length=6)
     entity_associations:list[EntityAssociationProposal]=Field(default_factory=list,max_length=16)
     spatial_relations:list[SpatialRelationProposal]=Field(default_factory=list,max_length=16)
     portal_proposals:list[PortalProposal]=Field(default_factory=list,max_length=8)

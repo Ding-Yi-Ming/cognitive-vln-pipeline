@@ -78,6 +78,9 @@ def validate_joint(decision,request,state,phase):
     allowed=set(request.get("joint_evidence_refs",[]))
     known=set().union(*(set(state[k]) for k in ("regions","entities","portals","approaches","knowledge_gaps")))
     known.update(state.get("joint_candidates",{}))
+    regions=set(state.get("working_regions",{}))|set(state["regions"])
+    known.update(regions)
+    known.update(state.get("working_portals",{}))
     entity_ids=set(state["entities"])|set(state.get("online_instances",{}))
     known.update(entity_ids)
     def refs(values):
@@ -86,10 +89,15 @@ def validate_joint(decision,request,state,phase):
     notes=decision.navigation.observations
     if notes.room and (not decision.scene_understanding or decision.scene_understanding.perspective!="camera_inside_candidate" or notes.room!=decision.scene_understanding.region_category):
         raise ValueError("room observation requires matching inside-camera candidate")
-    if decision.scene_understanding:
-        refs(decision.scene_understanding.evidence_refs)
-        if decision.scene_understanding.region_category:
-            region_fields(decision.scene_understanding.region_category,decision.scene_understanding.features)
+    for row in ([decision.scene_understanding] if decision.scene_understanding else [])+decision.region_updates:
+        refs(row.evidence_refs)
+        if row.region_category:region_fields(row.region_category,row.features)
+        if row.region_action in {"same_region","update_existing"} and row.region_id not in state.get("working_regions",{}):
+            raise ValueError("region update must name an existing working region")
+        if row.region_action=="create_candidate" and (row.region_id is not None or not row.region_category):
+            raise ValueError("new region needs a category and a program-assigned ID")
+        if row.region_id is not None and row.region_id not in regions:raise ValueError("unknown region ID")
+        if any(r not in regions for r in row.adjacent_region_ids):raise ValueError("unknown adjacent region")
     for row in decision.entity_associations:
         refs(row.evidence_refs)
         if row.category not in BASE_OBJECTS or any(v not in entity_ids for v in row.candidate_entity_ids):
@@ -100,7 +108,9 @@ def validate_joint(decision,request,state,phase):
             raise ValueError("unregistered spatial relation ID")
     for row in decision.portal_proposals:
         refs(row.evidence_refs)
-        if any(v not in known for v in row.candidate_region_ids):raise ValueError("unregistered portal side")
+        if any(v not in regions for v in row.candidate_region_ids) or len(set(row.candidate_region_ids))!=len(row.candidate_region_ids):raise ValueError("unregistered or duplicated portal side")
+        if row.portal_id is not None and row.portal_id not in state.get("working_portals",{}):raise ValueError("unknown portal ID")
+        if any(ref not in row.evidence_refs or len(uv)!=2 or any(not 0<=x<=1 for x in uv) for ref,uv in row.threshold_pixels.items()):raise ValueError("invalid normalized threshold pixels")
     for row in decision.map_updates:
         refs(row.evidence_refs)
         if row.target_id not in known:raise ValueError("unknown proposal target")

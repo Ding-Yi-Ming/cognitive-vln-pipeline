@@ -137,7 +137,7 @@ class MapAgent:
             semantic.get("regions",{}),data["geometry"]["nodes"],root=data.get("capture_root"))
         # Keep historical provenance separate from measured current camera ownership.
         evidence={**self.store.state["evidence_index"],**evidence}
-        gaps=detect_knowledge_gaps(data,evidence)
+        gaps={**{k:v for k,v in self.store.state["knowledge_gaps"].items() if k.startswith("online:")},**detect_knowledge_gaps(data,evidence)}
         updates={"regions":regions,"entities":entities,"portals":portals,"approaches":approaches,
                  "geometry":{"floor_maps":data["floor_maps"],"graph":data["geometry"]},
                  "knowledge_gaps":gaps,"evidence_index":evidence,
@@ -177,17 +177,20 @@ class MapAgent:
         catalog=operation_catalog(request,self.phase)
         state=self.store.state
         gaps={k:v for k,v in state["knowledge_gaps"].items() if v.get("status") not in {"resolved","rejected"}}
-        refs=sorted(k for k,v in state["evidence_index"].items() if v.get("frame_id")==request.get("frame") and v.get("rgb_sha256") and v.get("camera_pose_world"))
+        survey_frames=set((request.get("route_survey") or {}).get("frames",{}).values())
+        refs=sorted(k for k,v in state["evidence_index"].items() if (v.get("frame_id")==request.get("frame") or (v.get("frame_id") in survey_frames and v.get("view")=="front")) and v.get("rgb_sha256") and v.get("camera_pose_world"))
         obs_used=sum(v.get("task")==request["task"] and v.get("observation_request") is not None for v in state["joint_decisions"].values())
         available=["sam","entity_review"] if self.online_perception is not None and not self.online_perception.disabled else []
         request={**request,"joint_evidence_refs":refs,"available_perception_tools":available,
                  "remaining_observation_budget":max(0,self.config["max_observation_subtasks_per_task"]-obs_used)}
         context={**request,"agent_phase":self.phase.value,"state_revision":state["revision"],
-                 "knowledge_summary":self.summarize(),"open_knowledge_gaps":dict(list(gaps.items())[:12]),
+                 "knowledge_summary":self.summarize(),"open_knowledge_gaps":dict(list(gaps.items())[-12:]),
                  "operation_catalog":public_catalog(catalog),"action_schema":JointMappingDecision.model_json_schema(),
                  "known_semantic_ids":{k:list(state[k])[-40:] for k in ("regions","entities","portals","joint_candidates","online_instances")},
                  "recent_online_instances":{k:_selected(v,("category","status","association_status","evidence_refs")) for k,v in list(state["online_instances"].items())[-24:]},
                  "recent_region_candidates":{k:_selected(v,("region_category","features","evidence_refs")) for k,v in list(state["joint_candidates"].items())[-24:] if v.get("kind")=="region_candidate"},
+                 "working_regions":{k:_selected(v,("category","features","semantic_status","observation_status","representative_evidence_refs","adjacent_region_ids")) for k,v in list(state["working_regions"].items())[-40:]},
+                 "working_portals":{k:_selected(v,("description","candidate_region_ids","semantic_status","evidence_refs")) for k,v in list(state["working_portals"].items())[-30:]},
                  "available_perception_tools":available}
         def ask(context):
             budgets=dict(self.store.state["budgets"])
@@ -237,15 +240,17 @@ class MapAgent:
             proposal=joint.scene_understanding.model_dump(mode="json")
             refs.update(proposal["evidence_refs"])
             candidates[key+":scene"]={**proposal,"kind":"region_candidate"}
-        for group in ("entity_associations","spatial_relations","portal_proposals","map_updates"):
+        for group in ("region_updates","entity_associations","spatial_relations","portal_proposals","map_updates"):
             for index,proposal in enumerate(row[group]):
                 refs.update(proposal["evidence_refs"])
                 candidates[f"{key}:{group}:{index}"]={**proposal,"kind":group}
         for proposal in row["perception_requests"]:refs.update(proposal["frame_refs"])
+        from ..semantic.candidate_resolver import resolve_candidates
+        working=resolve_candidates(state,key,row)
         self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],
             source="joint_validator",operation="joint_proposals",evidence_refs=sorted(refs),
             reason="validated proposals; semantic/geometry verification still required",
-            updates={"joint_candidates":candidates,"joint_decisions":{**state["joint_decisions"],key:row}})
+            updates={**working,"joint_candidates":candidates,"joint_decisions":{**state["joint_decisions"],key:row}})
 
     def execute_joint_perception(self,joint,request):
         service=self.online_perception
