@@ -892,7 +892,7 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
                     v["judged_refs"]=list(refs[eid])
                     v["evidence_refs"]=[ref for ref in context[eid]["primary_refs"] if ref not in v["suspect_refs"]]
                 for eid,v in valid.items():
-                    remember(review_ledger,fingerprints[eid],v,review_type="qwen_mask_category",model=worker.meta,refs=refs[eid])
+                    remember(review_ledger,fingerprints[eid],v,review_type="qwen_mask_category",model=getattr(worker,"meta",None),refs=refs[eid])
                 local.update(valid)
                 errors.update(bad)
                 for eid in valid: errors.pop(eid,None)

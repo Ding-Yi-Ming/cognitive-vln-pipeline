@@ -1160,7 +1160,7 @@ def collect(args, cfg):
         assets=scene(cfg); asset_identity=assets.identity()
         if args.resume and read_json(root/"capture.json")["scene_identity"]!=asset_identity:
             raise ValueError("cannot resume with different scene assets")
-        with Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=sensors) as sim, OnlinePerception(cfg,root,agent.store,disabled=args.no_detector) as perception:
+        with Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=sensors) as sim, OnlinePerception(cfg,root,agent.store,disabled=getattr(args,"no_detector",False)) as perception:
             agent.online_perception=perception
             rec=Recorder(root,sim,cfg)
             rec.original_photos=OriginalPhotos(mapping,assets.path,root)
