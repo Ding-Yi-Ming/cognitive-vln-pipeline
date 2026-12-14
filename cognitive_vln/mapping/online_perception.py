@@ -174,7 +174,7 @@ class OnlinePerception:
             if key in rows and sorted(set(row.get("evidence_refs",[])))==rows[key]["evidence_refs"] and sorted(row.get("merged_entity_ids",[eid]))==rows[key]["raw_entity_ids"] and observation_keys(row)==rows[key]["mask_observation_keys"] and (row.get("vlm_annotation") or {}).get("status")=="confirmed":
                 rows[key].update(category=row["category"],review_status="confirmed_by_review",requires_independent_review=False)
                 confirmed.append(key)
-        return {**result,"status":"reviewed" if confirmed else "unresolved","confirmed_online_ids":confirmed,
+        return {**result,"status":"reviewed" if len(confirmed)==len(selected) else "partial" if confirmed else "unresolved","confirmed_online_ids":confirmed,
                 "audit_path":str(dest/"labels"),"summary":audit},rows
 
     def execute(self,request,task,decision):
@@ -196,7 +196,8 @@ class OnlinePerception:
             try:result["views"].append(self._one(ref,classes))
             except Exception as error:
                 result["views"].append({"status":"failed","ref":ref,"error":type(error).__name__,"reason":str(error)[:300]})
-        result.update(status="observed" if any(v["status"] in {"admitted","already_admitted"} for v in result["views"]) else "unresolved",
+        successes=sum(v["status"] in {"admitted","already_admitted"} for v in result["views"])
+        result.update(status="observed" if successes and successes==len(result["views"]) and not result["unsupported_categories"] else "partial" if successes else "unresolved",
                       seconds=round(perf_counter()-started,3),
                       cache_counts={k:v-before.get(k,0) for k,v in self.stats.items()})
         if not any(v["status"]=="admitted" for v in result["views"]) and self.fused:return result,None
@@ -206,7 +207,7 @@ class OnlinePerception:
         # and independent category review are deliberately not claimed here.
         try:report=self._fuse()
         except Exception as error:
-            return {**result,"fusion_status":"failed_retryable","fusion_error":type(error).__name__},{}
+            return {**result,"status":"partial" if successes else "unresolved","fusion_status":"failed_retryable","fusion_error":type(error).__name__},{}
         result["fusion_status"]="provisional"
         result["fusion_counts"]={k:report.get(k) for k in ("before","after","merged_clusters","blocked_distinct_count")}
         rows=self._rows()

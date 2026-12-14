@@ -82,6 +82,13 @@ class ProcessingLedger:
     def online_evidence_refs(self):
         with self.connect() as db:
             return {json.loads(row["record"])["ref"] for row in db.execute("SELECT record FROM events WHERE kind='online_evidence_requested'")}
+    def online_requested_categories(self,eid):
+        with self.connect() as db:
+            categories=set()
+            for row in db.execute("SELECT record FROM events WHERE kind='detection_started'"):
+                event=json.loads(row["record"])
+                if event.get("evidence")==eid and event.get("source")=="online":categories.update(event.get("categories",[]))
+            return sorted(categories)
     def evidence_records(self):
         with self.connect() as db:return [json.loads(r["record"]) for r in db.execute("SELECT record FROM evidence ORDER BY rowid")]
     def replay_inputs(self,source=None):

@@ -410,7 +410,7 @@ def semantic_frames(raw):
 def semantic_views(frame):
     """Do not render or segment replaced simulator RGB; preserve all real RGB-D."""
     return ((name,record) for name,record in frame["views"].items()
-            if not record.get("semantic_replaced_by") and record.get("rgb_role")!="geometry_only")
+            if not record.get("semantic_replaced_by") and record.get("rgb_role") not in {"geometry_only","raw_observation"})
 
 
 def is_original(record):

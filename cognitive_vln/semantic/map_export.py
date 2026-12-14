@@ -18,7 +18,7 @@ def freeze_and_export(store,data,output):
     gaps=sorted(k for k,v in store.state["knowledge_gaps"].items() if v.get("status") not in {"resolved","rejected"})
     lineage=payload.get("source",{}).get("instance_lineage_summary",{})
     unresolved_portals=payload.get("semantic",{}).get("unresolved_online_portals",{})
-    partial=bool(payload.get("exploration_audit",{}).get("coverage_status")=="partial" or gaps or unresolved_portals or lineage.get("unresolved",0) or any(n for k,n in processing["summary"]["detection_status"].items() if k not in {"completed","completed_empty"}))
+    partial=bool(payload.get("exploration_audit",{}).get("coverage_status")=="partial" or gaps or store.state.get("pending_reviews") or unresolved_portals or lineage.get("unresolved",0) or any(n for k,n in processing["summary"]["detection_status"].items() if k not in {"completed","completed_empty"}))
     payload.setdefault("source",{})["processing_manifest"]=processing
     payload["source"]["freeze_status"]="partial" if partial else "complete"
     payload["source"]["unresolved_knowledge_gaps"]=gaps

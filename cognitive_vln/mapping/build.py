@@ -272,6 +272,7 @@ def build(args,cfg):
         if manifest_path.is_file():
             prior=read_json(manifest_path)
             if any(prior.get(k)!=manifest[k] for k in ("frames_sha256","traces_sha256","online_evidence_refs")):raise ValueError("offline capture inputs changed; use a new output directory")
+            manifest=prior
         else:write_json(manifest_path,manifest)
         if fixed_landmarks:
             configure_fixed_landmark_mapping(mapping)
@@ -425,12 +426,15 @@ def build(args,cfg):
                             raw_rgb=relpath(capture,record["rgb"]);raw_depth=relpath(capture,record["depth"])
                             evidence=sensor_record(record.get("source"),record["rgb"],record["depth"],file_digest(raw_rgb),file_digest(raw_depth),camera)
                             eid,aid=ledger.register(ref,evidence,image)
+                            # Preserve every explicitly requested online category, even if an artifact/model revision requires rerunning it.
+                            view_classes=list(dict.fromkeys([*classes,*ledger.online_requested_categories(eid)]))
+                            request={**request,"classes":view_classes}
                             did=detector_identity(detector.meta,request)
                             missing,responses=ledger.detect(eid,aid,did,view_classes,"offline",lambda categories:
                                 cached_sam_detection(detector,{**request,"classes":categories},cache,sampling))
                             sampling["offline_missing_category_tasks"]+=len(missing)
                             sampling["offline_skipped_category_tasks"]+=len(view_classes)-len(missing)
-                            if not missing:sampling["offline_skipped_all_core_views"]+=1
+                            if not set(missing).intersection(classes):sampling["offline_skipped_all_core_views"]+=1
                             response=combine_responses(responses,eid=eid,aid=aid,did=did)
                             active,excluded=sam31_mapping_detections(response,fixed_landmark_prompts())
                         else:
@@ -439,7 +443,7 @@ def build(args,cfg):
                         if fixed_landmarks:
                             active=mark_fixed_proposals(active)
                             append_jsonl(root/"vlm_localization_audit.jsonl",{"view":ref,
-                                "detection_protocol":FIXED_DETECTION_PROTOCOL,"sam_prompt_count":len(missing),"required_core_count":len(view_classes),
+                                "detection_protocol":FIXED_DETECTION_PROTOCOL,"sam_prompt_count":len(missing),"required_core_count":len(classes),"required_total_count":len(view_classes),
                                 "discovery_status":"disabled"})
                         proposal_report.update(raw_proposals=response.get("raw_proposal_count",0),
                             invalid_masks=response.get("invalid_masks",0),

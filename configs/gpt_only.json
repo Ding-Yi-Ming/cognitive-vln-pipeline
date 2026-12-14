@@ -184,7 +184,7 @@
       "reasoning_effort": "medium"
     },
     "max_calls_total": 550,
-    "max_output_tokens": 1400,
+    "max_output_tokens": 3000,
     "timeout_s": 45,
     "retries": 1,
     "min_confidence": 0.6
@@ -293,10 +293,21 @@
     "instance_merge_m": 0.15
   },
   "mapping_agent": {
+    "max_total_decisions": 120,
+    "max_additional_observations": 40,
+    "max_review_calls": 12,
+    "max_global_observations": 40,
+    "max_retries_per_decision": 1,
+    "max_joint_decisions_per_task": 12,
+    "max_observation_subtasks_per_task": 3,
     "max_observation_detour_m": 4
   },
   "perception": {
-    "sam_core_on_new_region": false
+    "sam_core_on_new_region": false,
+    "sam_extended_on_demand": true,
+    "reuse_cache": true,
+    "max_sam_requests_per_task": 5,
+    "max_review_requests_per_task": 3
   },
   "spatial_understanding": {
     "portal_pixel_tolerance_px": 8,
