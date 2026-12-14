@@ -217,15 +217,17 @@ class AdaptiveKeyframes(TestCase):
         sim=Sim([0,0,0])
         sampler=AdaptiveCoverageAcquisition(self.cfg["mapping"])
         panel=(sim.camera("front"),self.depth,self.rgb)
-        decisions=sampler.select_panorama({"a":panel,"b":panel},
-                                          preferred={"b"})
+        decisions=sampler.select_panorama({"sim":panel,"a":panel,"b":panel},
+                                          preferred={"a","b"})
         self.assertTrue(decisions["a"]["selected"])
         self.assertFalse(decisions["b"]["selected"])
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
             Image.fromarray(self.rgb).save(root/"native.jpg")
             np.savez_compressed(root/"native.npz",depth=self.depth)
-            frame={"views":{},"original_acquisition":decisions,
+            frame={"views":{"sim":{"depth":"native.npz","camera":panel[0]}},
+                   "semantic_acquisition":{"sim":decisions["sim"]},
+                   "original_acquisition":{k:decisions[k] for k in ("a","b")},
                    "original_views":{"a":{"rgb":"native.jpg","depth":"native.npz",
                                            "camera":panel[0]}}}
             restored=AdaptiveCoverageAcquisition(self.cfg["mapping"])
