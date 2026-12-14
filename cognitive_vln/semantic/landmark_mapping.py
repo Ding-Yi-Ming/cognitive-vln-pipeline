@@ -363,6 +363,12 @@ def fixed_landmark_prompts(*, include_attribute_only=False):
     return list(dict.fromkeys([*base,*active_material_prompts(base)]))
 
 
+def required_core_prompts():
+    """Core45 base categories plus their established material-safety aliases."""
+    from ..pipeline.material_risk import active_material_prompts
+    return list(dict.fromkeys([*CORE_OBJECTS,*active_material_prompts(CORE_OBJECTS)]))
+
+
 def configure_fixed_landmark_mapping(mapping):
     """Effective landmark detection never depends on a stale tier/override."""
     mapping.pop("detector_classes", None)
@@ -378,7 +384,7 @@ def mark_fixed_proposals(response):
                                      for item in response["detections"]]}
 
 
-def _prepare_detection_images(config, frames, images, capture, *, dense, depth_loader):
+def _prepare_detection_images(config, frames, images, capture, *, dense, depth_loader, forced_refs=()):
     """Preserve acquired-keyframe selection and release the renderer before SAM."""
     from ..io import relpath
     from ..mapping.original_photos import semantic_views, is_original
@@ -387,31 +393,34 @@ def _prepare_detection_images(config, frames, images, capture, *, dense, depth_l
     seen, paths = set(), {}
     for frame in frames.values():
         priority = frame.get("event") in {"decision","decision_after_survey","task_end","post_task_end"}
-        for view, record in (frame["views"].items() if dense else semantic_views(frame)):
+        for view, record in frame["views"].items():
+            ref=f"{frame['id']}:{view}"
+            forced=ref in forced_refs
+            if not dense and not forced and (record.get("semantic_replaced_by") or record.get("rgb_role")=="geometry_only"):continue
             camera = record["camera"]
             original=is_original(record)
             sig = ("original",record["photo_id"]) if original else pose_signature(camera) if dense else None
             if frame.get("geometry_reused_from") or (dense and sig in seen):
                 continue
             plan=acquisition_decision(frame,view,dense)
-            if plan is not None and not plan["selected"]:
+            if not forced and plan is not None and not plan["selected"]:
                 continue
-            if plan is None and not original and keyframes is not None and not keyframes.keep(camera,
+            if not forced and plan is None and not original and keyframes is not None and not keyframes.keep(camera,
                     depth_loader(relpath(capture,record["depth"])),
                     rgb_profile(relpath(capture,record["rgb"])),priority):
                 continue
-            paths[f"{frame['id']}:{view}"] = str(images.path(frame, view, record))
+            paths[ref] = str(images.archived_fallback(frame,view,record) if forced else images.path(frame, view, record))
             if dense:
                 seen.add(sig)
     images.__exit__(None,None,None)
     return paths
 
 
-def prepare_fixed_detection(config, frames, images, capture, output, *, dense, depth_loader):
-    paths = _prepare_detection_images(config, frames, images, capture, dense=dense, depth_loader=depth_loader)
+def prepare_fixed_detection(config, frames, images, capture, output, *, dense, depth_loader, forced_refs=()):
+    paths = _prepare_detection_images(config, frames, images, capture, dense=dense, depth_loader=depth_loader,forced_refs=forced_refs)
     audit = {"protocol": LANDMARK_PROTOCOL, "detection_protocol": FIXED_DETECTION_PROTOCOL,
-             "status": "disabled", "reason": "fixed_full_vocabulary",
-             "selected_views": len(paths), "prompt_classes": fixed_landmark_prompts(),
+             "status": "disabled", "reason": "core_missing_only",
+             "selected_views": len(paths), "prompt_classes": required_core_prompts(),"online_evidence_overrides":sorted(forced_refs),
              "attribute_only_prompts": sorted(ATTRIBUTE_ONLY_PROMPTS),
              "qwen_discovery_calls": 0}
     write_json(output/"vlm_discovery.json", audit)

@@ -73,12 +73,12 @@ def map_scene(argv):
             source=read_json(path).get("source",{})
             mapping = {**cfg["mapping"], "sam31_mode":args.sam31_mode or segmentation_mode(cfg["mapping"])}
             independent=independent_labeling(mapping) and not args.no_detector
-            from .semantic.landmark_mapping import (enabled as landmark_enabled, fixed_landmark_prompts,
+            from .semantic.landmark_mapping import (enabled as landmark_enabled, required_core_prompts,
                                               configure_fixed_landmark_mapping, FIXED_DETECTION_PROTOCOL)
             fixed_landmarks = landmark_enabled({**cfg, "mapping": mapping})
             if fixed_landmarks:
                 configure_fixed_landmark_mapping(mapping)
-                expected_classes = fixed_landmark_prompts()
+                expected_classes = required_core_prompts()
             else:
                 expected_classes=[] if segmentation_mode(mapping) == "automatic" else prompt_vocabulary(mapping,build.read_traces(capture/"teacher_trajectories.jsonl"),
                                                    {r["id"]:r for r in read_json(capture/"frames.json")})

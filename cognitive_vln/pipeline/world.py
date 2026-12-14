@@ -504,7 +504,7 @@ class World:
                                     "confidence":item["confidence"],"center_xyz":center,"bounds_xyz":bounds,
                                     **({"localization_mode":POINT_MODE} if point_mode else {}),
                                     "from_detection_cap":bool(item.get("from_detection_cap")),
-                                    **{k:item[k] for k in ("landmark_proposal","discovery_category","discovery_instance","experiment_mask_id","material_hint","material_prompt","surface_risk_profile") if k in item},
+                                    **{k:item[k] for k in ("landmark_proposal","discovery_category","discovery_instance","experiment_mask_id","raw_mask_id","material_hint","material_prompt","surface_risk_profile") if k in item},
                                     **({"proposal_source":item["proposal_source"]} if item.get("proposal_source") else {}),
                                     # Separate from category/alternative_categories: these are
                                     # hints for later semantic review, not fusion votes.

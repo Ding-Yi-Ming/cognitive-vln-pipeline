@@ -18,7 +18,7 @@ from ..pipeline.mask_graph_fusion import consolidate_mapping_instances, compact_
 from ..sam31_detector import cached_sam_detection, prefetch_fixed_sam, open_detector, segmentation_mode, independent_labeling, prompt_policy
 from ..semantic.instance_labeler import freeze_instances, label_world, use_qwen_label_model
 from ..semantic.landmark_mapping import (enabled as landmark_enabled, prepare_fixed_detection,
-    fixed_landmark_prompts, configure_fixed_landmark_mapping, mark_fixed_proposals, FIXED_DETECTION_PROTOCOL)
+    fixed_landmark_prompts, required_core_prompts, configure_fixed_landmark_mapping, mark_fixed_proposals, FIXED_DETECTION_PROTOCOL)
 from ..semantic.semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
 from ..semantic.coverage_acquisition import PROTOCOL as ACQUISITION_PROTOCOL, acquisition_decision
 from ..worker import WorkerUnavailable, ResidentLabelWorker
@@ -260,9 +260,22 @@ def build(args,cfg):
         semantic=World(meta["scene"],mapping,cfg["sensors"])
         independent=independent_labeling(mapping) and not args.no_detector
         fixed_landmarks=landmark_enabled(cfg)
+        from .map_agent import active_agent,agent_dir
+        from .processing_ledger import ProcessingLedger,sensor_record,detector_identity,combine_responses,identity
+        agent=active_agent()
+        ledger=ProcessingLedger(agent.store.root if agent is not None else agent_dir(root))
+        online_refs={row["ref"] for row in ledger.evidence_records() if row["source"]!="matterport3d_original_rgbd"}
+        archived_refs={f"{fid}:{view}" for fid,frame in frames.items() for view,record in frame["views"].items() if record.get("rgb") and record.get("depth")}
+        if online_refs-archived_refs:raise ValueError("online raw observations absent from committed capture: "+str(sorted(online_refs-archived_refs)))
+        manifest={"frames_sha256":file_digest(capture/"frames.json"),"traces_sha256":file_digest(capture/"teacher_trajectories.jsonl"),"online_evidence_refs":sorted(online_refs),"state_revision":agent.store.state["revision"] if agent else None}
+        manifest_path=root/"offline_run_manifest.json"
+        if manifest_path.is_file():
+            prior=read_json(manifest_path)
+            if any(prior.get(k)!=manifest[k] for k in ("frames_sha256","traces_sha256","online_evidence_refs")):raise ValueError("offline capture inputs changed; use a new output directory")
+        else:write_json(manifest_path,manifest)
         if fixed_landmarks:
             configure_fixed_landmark_mapping(mapping)
-            classes=fixed_landmark_prompts()
+            classes=required_core_prompts()
         else:
             classes=[] if segmentation_mode(mapping) == "automatic" else prompt_vocabulary(mapping,traces,frames)
         label_images={}
@@ -280,7 +293,7 @@ def build(args,cfg):
             successful_original=set()
             images=stack.enter_context(DetectorImages(cfg,frames,capture,root,meta["scene_identity"]))
             detection_paths = prepare_fixed_detection(cfg,frames,images,capture,root,dense=dense,
-                depth_loader=load_depth) if fixed_landmarks else {}
+                depth_loader=load_depth,forced_refs=online_refs) if fixed_landmarks else {}
             detector=stack.enter_context(open_detector(mapping,root/"detector.log", **({"directed_only": True} if fixed_landmarks else {})))
             detector_meta={**detector.meta,"input":images.metadata(),
                            **({"landmark_detection_protocol":FIXED_DETECTION_PROTOCOL} if fixed_landmarks else {})}
@@ -289,14 +302,9 @@ def build(args,cfg):
             if cache==capture or capture in cache.parents:
                 raise ValueError("SAM cache must be outside the capture")
             if fixed_landmarks:
-                prefetch=prefetch_fixed_sam(detector,mapping,detection_paths,classes,cache,
-                    root/"detector.log",imgsz=images.imgsz)
-                write_json(root/"sam31-prefetch.json",prefetch)
-                record_details("sam31_prefetch",prefetch)
-                for key,value in prefetch.get("counts",{}).items():
-                    sampling["prefetch_"+key]=value
-                print(f"SAM fixed prefetch: {prefetch}",flush=True)
-                detector_seconds+=prefetch["wall_seconds"]
+                # Full-vocabulary prefetch bypasses per-category completion.
+                # The ledger is the only scheduling authority in this path.
+                write_json(root/"sam31-prefetch.json",{"status":"disabled","reason":"ledger_missing_categories_only"})
             consecutive_errors=0
             def admission_error(ctx, error):
                 nonlocal consecutive_errors
@@ -347,6 +355,8 @@ def build(args,cfg):
                     sampling["original_candidates" if original else "captured_views"]+=1
                     fallback=False
                     plan=acquisition_decision(frame,view,dense)
+                    forced=ref in online_refs
+                    if forced:plan={"selected":True,"reason":"online_evidence_override"}
                     if plan is not None:
                         sampling["coverage_plan_selected" if plan["selected"] else "coverage_plan_skipped"]+=1
                         if not plan["selected"]:
@@ -354,7 +364,7 @@ def build(args,cfg):
                             sampling["rgb_not_acquired"]+=int(plan["reason"]=="rgb_not_acquired")
                             append_jsonl(sampling_path,{"view":ref,**plan})
                             continue
-                    if not dense and record.get("semantic_replaced_by"):
+                    if not dense and not forced and record.get("semantic_replaced_by"):
                         pipeline.drain()
                         replacement=f"{ident}:{record['semantic_replaced_by']}"
                         if replacement in successful_original:
@@ -401,7 +411,7 @@ def build(args,cfg):
                         if fixed_landmarks:
                             sampling["landmark_selected_views"] += 1
                             sampling["landmark_text_prompts"] += len(view_classes)
-                            sampling["landmark_fixed_full_views"] += 1
+                            sampling["landmark_core_required_views"] += 1
                             extra = {"hybrid_auto_policy": "never"}
                         if fallback and fixed_landmarks:
                             image=images.archived_fallback(frame,view,record)
@@ -411,12 +421,25 @@ def build(args,cfg):
                         request=detector_request(image,detector.meta["weights"],view_classes,imgsz=images.imgsz,**extra)
                         if independent:
                             label_images[ref]=request["image"]
-                        response=cached_sam_detection(detector,request,cache,sampling)
-                        active, excluded=sam31_mapping_detections(response,view_classes)
+                        if fixed_landmarks:
+                            raw_rgb=relpath(capture,record["rgb"]);raw_depth=relpath(capture,record["depth"])
+                            evidence=sensor_record(record.get("source"),record["rgb"],record["depth"],file_digest(raw_rgb),file_digest(raw_depth),camera)
+                            eid,aid=ledger.register(ref,evidence,image)
+                            did=detector_identity(detector.meta,request)
+                            missing,responses=ledger.detect(eid,aid,did,view_classes,"offline",lambda categories:
+                                cached_sam_detection(detector,{**request,"classes":categories},cache,sampling))
+                            sampling["offline_missing_category_tasks"]+=len(missing)
+                            sampling["offline_skipped_category_tasks"]+=len(view_classes)-len(missing)
+                            if not missing:sampling["offline_skipped_all_core_views"]+=1
+                            response=combine_responses(responses,eid=eid,aid=aid,did=did)
+                            active,excluded=sam31_mapping_detections(response,fixed_landmark_prompts())
+                        else:
+                            response=cached_sam_detection(detector,request,cache,sampling)
+                            active,excluded=sam31_mapping_detections(response,view_classes)
                         if fixed_landmarks:
                             active=mark_fixed_proposals(active)
                             append_jsonl(root/"vlm_localization_audit.jsonl",{"view":ref,
-                                "detection_protocol":FIXED_DETECTION_PROTOCOL,"sam_prompt_count":len(view_classes),
+                                "detection_protocol":FIXED_DETECTION_PROTOCOL,"sam_prompt_count":len(missing),"required_core_count":len(view_classes),
                                 "discovery_status":"disabled"})
                         proposal_report.update(raw_proposals=response.get("raw_proposal_count",0),
                             invalid_masks=response.get("invalid_masks",0),
@@ -468,8 +491,23 @@ def build(args,cfg):
                           and (independent or not mapping.get("detector_expand_observed_cues", False)))
         spatial = None
         if detector_meta is not None:
-            spatial = consolidate_mapping_instances(semantic.entities,semantic.object_policy,frames,nodes,
-                render_primary=mapping.get("render_primary_instances",False))
+            from ..semantic.map_knowledge_state import atomic_json
+            fusion_input={"manifest":ledger.summary()["manifest_sha256"],"frames":manifest["frames_sha256"],"traces":manifest["traces_sha256"],"policy":semantic.object_policy,"algorithm":INSTANCE_FUSION_METHOD,"render_primary":mapping.get("render_primary_instances",False)}
+            fusion_key=identity(fusion_input)
+            checkpoint=root/("canonical-fusion-"+fusion_key+".json")
+            prior=ledger.stage("fusion",fusion_key)
+            if fixed_landmarks and prior and prior["status"]=="succeeded" and checkpoint.is_file() and prior.get("output_sha256")==file_digest(checkpoint):
+                saved=read_json(checkpoint);semantic.entities=saved["entities"];spatial=saved["spatial"]
+            else:
+                ledger.record_stage("fusion",fusion_key,"running",{"source":"offline","input":fusion_input})
+                fusion_started=perf_counter()
+                try:
+                    spatial=consolidate_mapping_instances(semantic.entities,semantic.object_policy,frames,nodes,render_primary=mapping.get("render_primary_instances",False))
+                    atomic_json(checkpoint,{"entities":semantic.entities,"spatial":spatial})
+                    ledger.record_stage("fusion",fusion_key,"succeeded",{"source":"offline","input":fusion_input,"output_sha256":file_digest(checkpoint),"seconds":perf_counter()-fusion_started})
+                except Exception as error:
+                    ledger.record_stage("fusion",fusion_key,"failed_retryable",{"source":"offline","input":fusion_input,"error":str(error)[:500],"seconds":perf_counter()-fusion_started})
+                    raise
             write_json(root/"spatial-merge-audit.json", spatial)
         if independent:
             # Release SAM before reviewing the frozen instance evidence.
@@ -493,7 +531,9 @@ def build(args,cfg):
         connectors=connector_catalog(nodes)
         validation["verified_elevation_connectors"]=len(connectors)
         write_json(root/"exploration_audit.json",validation)
-        meta={**meta,"instance_fusion_protocol":INSTANCE_FUSION_PROTOCOL,
+        processing=ledger.summary()
+        write_json(root/"processing_audit.json",processing)
+        meta={**meta,"processing_ledger_protocol":"processing_ledger_v6","processing_ledger":processing,"offline_input_manifest":manifest,"instance_fusion_protocol":INSTANCE_FUSION_PROTOCOL,
               "instance_fusion_method":INSTANCE_FUSION_METHOD,"object_vocabulary_protocol":OBJECT_PROTOCOL,
               "object_vocabulary_revision":VOCABULARY_REVISION,"object_evidence_policy":semantic.object_policy,
               "object_detector":detector_meta,"object_candidate_classes":classes,"semantic_sampling":sampling_report,
