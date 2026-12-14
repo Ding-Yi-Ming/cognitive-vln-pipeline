@@ -71,15 +71,40 @@ class MapAgent:
         self.store.program_update(phase=phase.value)
         return self.phase
 
-    def observe(self,frame):
-        refs=evidence_registry({frame["id"]:frame})
-        current={**self.store.state["evidence_index"],**refs}
-        self.store.program_update(evidence_index=current)
+    def observe(self,frame,root=None):
+        refs=evidence_registry({frame["id"]:frame},root=root)
+        self.store.register_evidence(refs)
 
-    def sync_capture(self,frames,coverage,task_ids):
-        refs=evidence_registry({f["id"]:f for f in frames})
-        self.store.program_update(evidence_index=refs,
-            coverage=_selected(coverage,("ready","coverage_status","actionable_frontier_groups","new_observed_cells")),
+    def record_execution(self,request,result,frames,root):
+        refs=evidence_registry({f["id"]:f for f in frames},root=root)
+        self.store.register_evidence(refs)
+        row={"seq":request.get("seq"),"task":request.get("task"),"phase":self.phase.value,
+             "result":deepcopy(result),"evidence_refs":sorted(refs)}
+        # Motion is recorded as executed by the native guard, never a GPT assertion.
+        self.store.apply_event(event_id=uuid4().hex,base_revision=self.store.state["revision"],
+            source="capture_executor",operation="motion_result",evidence_refs=sorted(refs),
+            reason="native executor returned",updates={"observation_history":self.store.state["observation_history"]+[row]})
+
+    def run_tool(self,operation,call):
+        ident=uuid4().hex
+        def record(status,error=None):
+            row={"tool_id":ident,"operation":operation,"status":status}
+            if error is not None:row["error"]=type(error).__name__
+            self.store.apply_event(event_id=uuid4().hex,base_revision=self.store.state["revision"],
+                source="mapping_controller",operation=operation,evidence_refs=[],
+                reason="tool lifecycle",updates={"tool_history":self.store.state["tool_history"]+[row]})
+        record("started")
+        try:result=call()
+        except Exception as error:
+            record("failed",error);raise
+        record("completed")
+        return result
+
+    def sync_capture(self,frames,coverage,task_ids,root=None):
+        refs=evidence_registry({f["id"]:f for f in frames},root=root)
+        self.store.register_evidence(refs)
+        self.store.program_update(coverage=_selected(coverage,("ready","coverage_status","actionable_frontier_groups","new_observed_cells")),
+            tasks={"fixed_task_ids":list(task_ids),"executed_task_ids":list(coverage.get("task_ids",[]))},
             budgets={**self.store.state["budgets"],"fixed_task_ids":list(task_ids),"policy":"guarded_executor"})
 
     def sync_map(self,data,phase=None):
@@ -94,14 +119,22 @@ class MapAgent:
         approaches={k:[_selected(t,("node","kind","status","approach_quality","evidence_ref"))
                        for t in v.get("targets",[])] for k,v in semantic.get("entities",{}).items()}
         from ..semantic.knowledge_gap import detect_knowledge_gaps,gap_report
-        evidence={**self.store.state["evidence_index"],**evidence_registry(data.get("frames",{}))}
+        from ..semantic.camera_region_binding import bind_camera_views
+        from .geometry import Floor
+        evidence=bind_camera_views(data.get("frames",{}),[Floor.load(row) for row in data["floor_maps"]],
+            semantic.get("regions",{}),data["geometry"]["nodes"],root=data.get("capture_root"))
+        # Keep historical provenance separate from measured current camera ownership.
+        evidence={**self.store.state["evidence_index"],**evidence}
         gaps=detect_knowledge_gaps(data,evidence)
         updates={"regions":regions,"entities":entities,"portals":portals,"approaches":approaches,
+                 "geometry":{"floor_maps":data["floor_maps"],"graph":data["geometry"]},
                  "knowledge_gaps":gaps,"evidence_index":evidence,
                  "pending_reviews":[k for k,v in entities.items() if v.get("status") not in
                                     {"confirmed","corrected","gpt_observed","rejected"}]}
         if phase is not None:updates["phase"]=MapAgentPhase(phase).value
-        self.store.program_update(**updates)
+        self.store.apply_event(event_id=uuid4().hex,base_revision=self.store.state["revision"],
+            source="semantic_validator",operation="sync_validated_map",evidence_refs=[],
+            reason="validated tool output",updates=updates)
         if phase in {MapAgentPhase.KNOWLEDGE_AUDIT,MapAgentPhase.FREEZE}:
             atomic_json(self.store.root/"knowledge_gaps.json",gap_report(gaps))
 
@@ -124,7 +157,7 @@ class MapAgent:
             budgets["agent_decisions"]=used+1
             self.store.program_update(budgets=budgets)
             with agent_context(self):
-                raw=teacher.json_request(ACTION_PROMPT,context,images)
+                raw=teacher.json_request(ACTION_PROMPT,{**context,"state_revision":self.store.state["revision"]},images)
             try:
                 action=AgentAction.model_validate(raw)
                 execution_choice(action,request,self.phase,known_gaps=gaps)

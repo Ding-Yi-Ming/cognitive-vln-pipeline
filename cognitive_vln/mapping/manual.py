@@ -1204,7 +1204,7 @@ def collect(args, cfg):
                 write_json(root/"mapping_task_selection.json",selection)
                 if agent is not None:
                     agent.sync_capture(rec.frames,coverage[-1] if coverage else {},
-                                       [t["id"] for t in split["mapping"]])
+                                       [t["id"] for t in split["mapping"]],root=root)
                     if finalize:agent.transition(MapAgentPhase.SPATIAL_UNDERSTANDING)
                 if continuing:
                     write_json(root/"config.json",cfg)
@@ -1539,7 +1539,7 @@ def collect(args, cfg):
                                 loop_review_called=review
                                 try:
                                     with rec.timed("gpt"):
-                                        agent.observe(indexed_frames[frame])
+                                        agent.observe(indexed_frames[frame],root=root)
                                         raw=agent.decide(teacher,request,images,supplement_enabled=supplement_enabled)
                                 except TeacherError:
                                     if not review: raise
@@ -1626,6 +1626,7 @@ def collect(args, cfg):
                             if phase=="TASK":
                                 post_requested=bool(choice.get("stop") and choice.get("explore_after_stop") and can_continue)
                             break
+                        execution_frame_start=len(rec.frames)
                         if choice.get("geometry_repair"):
                             edit=choice["geometry_repair"]
                             target=next(r for r in repairs if r["id"]==edit["target_id"])
@@ -1648,6 +1649,7 @@ def collect(args, cfg):
                             loop_guard.acknowledge_repair(current,audit["connected_gain_cells"])
                             note["motion"]={"moves":0,"geometry_repair":audit["status"]}
                             loop_guard.record(choice,request,note["motion"])
+                            agent.record_execution(request,note["motion"],rec.frames[execution_frame_start:],root)
                             continue
                         if choice.get("survey"):
                             focused=by_id.get(choice.get("frontier_id"),{}).get("frontier_position") if phase=="POST_TASK" and final_task else None
@@ -1668,6 +1670,7 @@ def collect(args, cfg):
                             note["motion"]=motion
                             if motion.get("surveys"): pending_survey=motion["surveys"][-1]
                         loop_guard.record(choice,request,note["motion"])
+                        agent.record_execution(request,note["motion"],rec.frames[execution_frame_start:],root)
                         if choice.get("frontier_id"):
                             motion=note["motion"]
                             outcome=motion.get("failure") or ("arrived" if motion.get("arrived") else "advanced" if motion.get("moves") else "view_inspected")

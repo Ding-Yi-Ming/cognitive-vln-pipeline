@@ -934,14 +934,14 @@ def main(argv=None):
     if args.skip_region_refinement:
         raise ValueError("formal mapping requires joint spatial understanding")
     with agent_context(agent):
-        auto,_=agent.run_spatial(auto,capture,traces,cfg,dest/"spatial_understanding")
+        auto,_=agent.run_tool("REQUEST_SPATIAL_UNDERSTANDING",lambda:agent.run_spatial(auto,capture,traces,cfg,dest/"spatial_understanding"))
     # Prefer the native same-pose RGB used by SAM, not 224px archive images.
     detector_root = Path(args.map).resolve().parent
     image_paths = {ref: detector_root/"detector_rgb"/(ref.split(":")[0])/(ref.split(":")[1]+".jpg")
                    for ref in old.get("semantic_observation_audit", {}).get("detector_refs", [])}
     if agent is not None:agent.sync_map(auto,MapAgentPhase.ENTITY_REVIEW)
     with agent_context(agent):
-        review=run_review(auto,capture,traces,dest/"gpt_review",cfg,image_paths=image_paths)
+        review=agent.run_tool("REQUEST_ENTITY_REVIEW",lambda:run_review(auto,capture,traces,dest/"gpt_review",cfg,image_paths=image_paths))
     review_path=dest/"gpt_review"/"review.json"
     write_json(review_path,review)
     if review["scene"]!=old["source"]["scene"]:
@@ -986,7 +986,8 @@ def main(argv=None):
     if agent is not None:
         agent.sync_map(result,MapAgentPhase.FREEZE)
         result["source"]["map_agent_protocol"]=AGENT_PROTOCOL
-    write_json(dest/"map.json",result)
+    from .map_export import freeze_and_export
+    freeze_and_export(agent.store,result,dest)
     write_json(dest/"construction.json",summarize(result))
     if agent is not None:agent.finish()
 

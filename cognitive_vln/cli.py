@@ -31,7 +31,6 @@ def map_scene(argv):
     parser.add_argument("--teacher-max-calls", type=int)
     parser.add_argument("--no-detector", action="store_true", help="Use GPT and RGB-D without SAM 3.1")
     parser.add_argument("--sam31-all-views", action="store_true", help="Use historical dense SAM 3.1 pose sampling")
-    parser.add_argument("--skip-region-refinement",action="store_true",help="Use legacy clearance watershed instead of global GPT semantics for ablation")
     parser.add_argument("--sam31-mode",choices=("hybrid","automatic","text"))
     parser.add_argument("--label-model",choices=instance_labeler.MODELS)
     args = parser.parse_args(argv)
@@ -45,7 +44,7 @@ def map_scene(argv):
         raise FileExistsError("capture exists; use --resume or a new output directory")
     cfg = read_json(args.config)
     from .mapping.run import MappingRun
-    with run_metrics(root, "map"), MappingRun(root,cfg,EVIDENCE_PROTOCOL):
+    with run_metrics(root, "map"), MappingRun(root,cfg,EVIDENCE_PROTOCOL) as run:
         if args.resume and (capture/"capture.json").exists():
             capture_meta=read_json(capture/"capture.json")
             if not args.continue_global and read_json(capture/"config.json")!=cfg:
@@ -127,13 +126,12 @@ def map_scene(argv):
             if (geometry/"map.json").exists() and not compatible(geometry/"map.json"):
                 raise ValueError("incompatible intermediate map; use a fresh output directory")
         if not (geometry/"map.json").exists():
-            build.main(["--config",args.config,"--capture",str(capture),"--output",str(geometry)]+
+            run.agent.run_tool("REQUEST_SAM_DETECTION",lambda:build.main(["--config",args.config,"--capture",str(capture),"--output",str(geometry)]+
                        (["--no-detector"] if args.no_detector else [])+
                        (["--sam31-all-views"] if args.sam31_all_views else [])+
                        (["--sam31-mode",args.sam31_mode] if args.sam31_mode else [])+
-                       (["--label-model",args.label_model] if args.label_model else []))
-        review.main(["--map",str(geometry/"map.json"),"--config",args.config,"--output",str(final)]+
-                    (["--skip-region-refinement"] if args.skip_region_refinement else []))
+                       (["--label-model",args.label_model] if args.label_model else [])))
+        review.main(["--map",str(geometry/"map.json"),"--config",args.config,"--output",str(final)])
 
 
 
@@ -147,7 +145,6 @@ def rebuild_map(argv):
     parser.add_argument("--no-detector",action="store_true")
     parser.add_argument("--sam31-cache-dir",help="Shared exact-image SAM cache for offline rebuild")
     parser.add_argument("--sam31-all-views",action="store_true",help="Use historical dense SAM 3.1 pose sampling")
-    parser.add_argument("--skip-region-refinement",action="store_true",help="Use legacy clearance watershed instead of global GPT semantics for ablation")
     parser.add_argument("--sam31-mode",choices=("hybrid","automatic","text"))
     parser.add_argument("--label-model",choices=instance_labeler.MODELS)
     args=parser.parse_args(argv)
@@ -188,13 +185,12 @@ def rebuild_map(argv):
         effective=root/"rebuild_config.json"
         write_json(effective,cfg)
         from .mapping.run import MappingRun
-        with MappingRun(root,cfg,EVIDENCE_PROTOCOL):
-            build.main(["--config",str(effective),"--capture",str(capture),"--output",str(root/"geometry")]+
+        with MappingRun(root,cfg,EVIDENCE_PROTOCOL) as run:
+            run.agent.run_tool("REQUEST_SAM_DETECTION",lambda:build.main(["--config",str(effective),"--capture",str(capture),"--output",str(root/"geometry")]+
                        (["--sam31-cache-dir",args.sam31_cache_dir] if args.sam31_cache_dir else [])+
                        (["--no-detector"] if args.no_detector else [])+
-                       (["--sam31-all-views"] if args.sam31_all_views else []))
-            review.main(["--config",str(effective),"--map",str(root/"geometry"/"map.json"),"--output",str(root/"map")]+
-                        (["--skip-region-refinement"] if args.skip_region_refinement else []))
+                       (["--sam31-all-views"] if args.sam31_all_views else [])))
+            review.main(["--config",str(effective),"--map",str(root/"geometry"/"map.json"),"--output",str(root/"map")])
 
 
 def main(argv=None):
