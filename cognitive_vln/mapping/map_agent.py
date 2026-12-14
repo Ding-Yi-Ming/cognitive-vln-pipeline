@@ -85,7 +85,8 @@ class MapAgent:
         refs=evidence_registry({f["id"]:f for f in frames},root=root)
         prior_refs=set(self.store.state["evidence_index"])
         independent_ids={f["id"] for f in frames if not f.get("geometry_reused_from")}
-        new_visual=sorted(k for k,v in refs.items() if k not in prior_refs and v.get("frame_id") in independent_ids and v.get("rgb_sha256") and v.get("depth_sha256") and v.get("camera_pose_world"))
+        known_evidence_ids={v.get("evidence_id",k) for k,v in self.store.state["evidence_index"].items()}
+        new_visual=sorted(k for k,v in refs.items() if k not in prior_refs and v.get("evidence_id",k) not in known_evidence_ids and v.get("frame_id") in independent_ids and v.get("rgb_sha256") and v.get("depth_sha256") and v.get("camera_pose_world"))
         self.store.register_evidence(refs)
         row={"seq":request.get("seq"),"task":request.get("task"),"phase":self.phase.value,
              "result":deepcopy(result),"evidence_refs":sorted(refs)}
@@ -256,7 +257,8 @@ class MapAgent:
                 scene=joint.scene_understanding
                 if scene and scene.region_category and scene.perspective=="camera_inside_candidate" and not action.observations.room:
                     action=action.model_copy(update={"observations":action.observations.model_copy(update={"room":scene.region_category,"room_features":scene.features})})
-                    execution_choice(action,request,self.phase,known_gaps=gaps)
+                    from .room_exploration import proposed_gaps
+                    execution_choice(action,request,self.phase,known_gaps=proposed_gaps(self.store.state,joint.room_exploration))
             except (ValidationError,ValueError,TypeError,KeyError) as error:
                 self.processing_ledger.record_stage("cognition",cognition_id,"failed",{**info,"error":str(error)[:500]})
                 self.audit({"event":"agent_action_rejected","response":raw,"reason":str(error)})

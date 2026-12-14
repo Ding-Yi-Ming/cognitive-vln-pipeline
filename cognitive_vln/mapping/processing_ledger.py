@@ -99,6 +99,10 @@ class ProcessingLedger:
             if source is not None:sql+=" WHERE b.source=?";args=(source,)
             sql+=" GROUP BY b.evidence,b.artifact,b.detector ORDER BY first"
             return [{**dict(row),"record":json.loads(row["record"])} for row in db.execute(sql,args)]
+    def unreplayed_inputs(self,admitted,source=None):
+        """Return durable native detector groups not yet admitted by the global pass."""
+        return [row for row in self.replay_inputs(source)
+                if (row["evidence"],row["artifact"],row["detector"]) not in admitted]
     def successful_artifacts(self,eid,detector):
         with self.connect() as db:
             return [dict(r) for r in db.execute("SELECT DISTINCT a.* FROM artifacts a JOIN detection d ON a.id=d.artifact WHERE d.evidence=? AND d.detector=? AND d.status IN ('completed','completed_empty') ORDER BY a.rowid",(eid,detector))]

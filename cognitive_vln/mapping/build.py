@@ -307,6 +307,7 @@ def build(args,cfg):
                 # The ledger is the only scheduling authority in this path.
                 write_json(root/"sam31-prefetch.json",{"status":"disabled","reason":"ledger_missing_categories_only"})
             consecutive_errors=0
+            admitted_ledger_groups=set()
             def admission_error(ctx, error):
                 nonlocal consecutive_errors
                 if isinstance(error, (TimeoutError, WorkerUnavailable)):
@@ -327,7 +328,8 @@ def build(args,cfg):
                 if range_result["rejected"]:
                     append_jsonl(root/"sam31_range_rejections.jsonl",
                                  {"view":ref,"detections":range_result["rejected"]})
-                detector_refs.append(ref)
+                if ctx.get("ledger_group"):admitted_ledger_groups.add(ctx["ledger_group"])
+                if ref not in detector_refs:detector_refs.append(ref)
                 sampling["original_selected_views" if ctx.get("reason")=="original_rgbd" else "simulator_selected_views"]+=1
                 accepted=range_result["accepted_categories"]
                 if ctx["reason"]=="original_rgbd" and any(is_core_review_category(c) for c in accepted):
@@ -436,6 +438,7 @@ def build(args,cfg):
                             sampling["offline_skipped_category_tasks"]+=len(view_classes)-len(missing)
                             if not set(missing).intersection(classes):sampling["offline_skipped_all_core_views"]+=1
                             response=combine_responses(responses,eid=eid,aid=aid,did=did)
+                            ctx["ledger_group"]=(eid,aid,did)
                             active,excluded=sam31_mapping_detections(response,fixed_landmark_prompts())
                         else:
                             response=cached_sam_detection(detector,request,cache,sampling)
@@ -470,6 +473,30 @@ def build(args,cfg):
                     print(f"SAM 3.1: {index}/{len(raw)} poses, {sampling['model_calls']} model calls, "
                           f"{sampling['cache_hits']} cached, {len(errors)} errors",flush=True)
             pipeline.drain()
+            if fixed_landmarks:
+                # Online raw batches remain independent observations even when
+                # the offline detector artifact/model differs. Do not rerun SAM
+                # merely to reconstruct these previously committed native masks.
+                for entry in ledger.unreplayed_inputs(admitted_ledger_groups,"online"):
+                    eid,aid,did=entry["evidence"],entry["artifact"],entry["detector"]
+                    record=entry["record"];ref=record["ref"]
+                    image=Path(entry["path"]);depth_path=relpath(capture,record["depth_path"])
+                    if file_digest(image)!=entry["sha"] or file_digest(depth_path)!=record["depth_sha256"]:
+                        raise ValueError("online raw mask artifact changed: "+ref)
+                    response=combine_responses(ledger.responses(eid,aid,did),eid=eid,aid=aid,did=did)
+                    active,excluded=sam31_mapping_detections(response,fixed_landmark_prompts())
+                    active=mark_fixed_proposals(active)
+                    fid,view=ref.split(":",1)
+                    ctx={"ident":fid,"view":view,"ref":ref,"signature":None,"reason":"online_raw_replay",
+                         "ledger_group":(eid,aid,did),"raw_proposals":response.get("raw_proposal_count",0),"excluded":len(excluded)}
+                    # The canonical geometry uses the original measured camera;
+                    # review image paths remain the paired archived RGB.
+                    detection_paths.setdefault(ref,str(image))
+                    depth=load_depth(depth_path)
+                    pipeline.submit(ctx,lambda active=active,ref=ref,depth=depth,camera=record["camera"],image=image:
+                                    admit_view(semantic,active,ref,depth,camera,image,source="sam31_rgbd"))
+                    pipeline.drain()
+                    sampling["online_raw_groups_replayed"]+=1
             pipeline_report=pipeline.report()
             detector_seconds+=pipeline_report["cpu_admission_seconds"]+pipeline_report["ordered_commit_seconds"]
             write_json(root/"sam31-pipeline.json",pipeline_report)

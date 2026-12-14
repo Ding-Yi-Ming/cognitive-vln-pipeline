@@ -50,3 +50,32 @@ def test_event_distinguishes_navigation_and_cognition():
     assert not idle.spatial_cognition_required and not idle.navigation_replan_required
     nav=e.detect(task="t",position=(0,0,0),heading=0,now=2,needs_navigation=True)
     assert nav.navigation_replan_required and not nav.spatial_cognition_required
+
+def test_new_gap_slot_and_guarded_viewpoint(tmp_path):
+    store,req=fixture(tmp_path)
+    req.update(navigation_targets=[{"id":"P1","known_path_distance_m":1.0},
+        {"id":"P2","known_path_distance_m":9.0}])
+    rid=room_candidate_id(store.state,req)
+    gid=f"online:room:{rid}:slot:1"
+    joint=decision(store.state,req,unresolved_knowledge=[{"gap_id":gid,"kind":"landmark",
+        "description":"identify landmark","evidence_refs":["f0:front"]}],
+        candidate_viewpoint_id="P1",next_observation_goal="new view")
+    raw=joint.model_dump(mode="json")
+    raw["navigation"]={"operation":"NAVIGATE_TO_VIEWPOINT","target_id":"P1",
+        "target_knowledge_gap":gid,"purpose":"observe","reason":"gap"}
+    raw["observation_request"]={"target_id":"P1","expected_knowledge":"new view"}
+    joint=JointMappingDecision.model_validate(raw)
+    validate_room(joint,req,store.state)
+    updates=apply_room(store.state,{},joint,req,"task:1")
+    assert updates["knowledge_gaps"][gid]["status"]=="pending"
+    assert updates["room_knowledge"][rid]["pending_observation"]["target_id"]=="P1"
+    raw["room_exploration"]["candidate_viewpoint_id"]="P2"
+    with pytest.raises(ValueError):validate_room(JointMappingDecision.model_validate(raw),req,store.state)
+
+def test_historical_view_cannot_support_room_decision(tmp_path):
+    store,req=fixture(tmp_path)
+    rows=store.state["evidence_index"].copy()
+    rows["f0:front"]={**rows["f0:front"],"source":"matterport3d_original_rgbd"}
+    store.program_update(evidence_index=rows)
+    with pytest.raises(ValueError):
+        validate_room(decision(store.state,req,"sufficient",resolved_knowledge_refs=["f0:front"]),req,store.state)

@@ -986,6 +986,8 @@ def main(argv=None):
         result["source"]["instance_lineage_summary"]={"versions":len(lineage),"exact":sum(v["canonical_id"] is not None for v in lineage.values()),"unresolved":sum(v["canonical_id"] is None for v in lineage.values())}
         result["semantic"]["online_relation_audit"]=resolve_online_relations(agent.store.state,lineage,result["semantic"]["entities"],result["semantic"]["regions"])
         result["semantic"]["online_landmark_hypotheses"]=agent.store.state.get("working_landmarks",{})
+        result["semantic"]["room_knowledge"]=agent.store.state.get("room_knowledge",{})
+        write_json(dest/"room-knowledge.json",result["semantic"]["room_knowledge"])
         agent.sync_map(result,MapAgentPhase.FREEZE)
         result["source"]["map_agent_protocol"]=AGENT_PROTOCOL
     from .map_export import freeze_and_export

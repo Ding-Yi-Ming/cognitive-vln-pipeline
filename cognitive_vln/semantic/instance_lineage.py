@@ -37,7 +37,9 @@ def instance_lineage(history,current,canonical):
             target=row["candidate_canonical_ids"][0];by_target.setdefault(target,[]).append(version)
     for target,ids in by_target.items():
         if len({output[v]["provisional_id"] for v in ids})>1:
-            for v in ids:output[v]["merge_candidate"]=target
+            for v in ids:
+                output[v]["merge_candidate"]=target
+                output[v]["merge_status"]="many_to_one_candidate_unverified"
     return output
 
 def resolve_online_relations(state,lineage,canonical,regions):

@@ -18,7 +18,12 @@ def freeze_and_export(store,data,output):
     gaps=sorted(k for k,v in store.state["knowledge_gaps"].items() if v.get("status") not in {"resolved","rejected"})
     lineage=payload.get("source",{}).get("instance_lineage_summary",{})
     unresolved_portals=payload.get("semantic",{}).get("unresolved_online_portals",{})
-    partial=bool(payload.get("exploration_audit",{}).get("coverage_status")=="partial" or gaps or store.state.get("pending_reviews") or unresolved_portals or lineage.get("unresolved",0) or any(n for k,n in processing["summary"]["detection_status"].items() if k not in {"completed","completed_empty"}))
+    rooms=deepcopy(store.state.get("room_knowledge",{}))
+    unresolved_rooms=sorted(k for k,v in rooms.items() if v.get("status")!="sufficient")
+    payload.setdefault("semantic",{})["room_knowledge"]=rooms
+    payload.setdefault("source",{})["room_knowledge_sha256"]=digest(rooms)
+    payload["source"]["unresolved_room_ids"]=unresolved_rooms
+    partial=bool(unresolved_rooms or payload.get("exploration_audit",{}).get("coverage_status")=="partial" or gaps or store.state.get("pending_reviews") or unresolved_portals or lineage.get("unresolved",0) or any(n for k,n in processing["summary"]["detection_status"].items() if k not in {"completed","completed_empty"}))
     payload.setdefault("source",{})["processing_manifest"]=processing
     payload["source"]["freeze_status"]="partial" if partial else "complete"
     payload["source"]["unresolved_knowledge_gaps"]=gaps
@@ -49,6 +54,8 @@ def export_frozen(store,output):
               "status":frozen["payload"].get("source",{}).get("freeze_status","legacy"),
               "processing_manifest":frozen["payload"].get("source",{}).get("processing_manifest",{}),
               "offline_input_manifest":frozen["payload"].get("source",{}).get("offline_input_manifest",{}),
+              "room_knowledge_sha256":frozen["payload"].get("source",{}).get("room_knowledge_sha256"),
+              "unresolved_room_ids":frozen["payload"].get("source",{}).get("unresolved_room_ids",[]),
               "file_sha256":file_digest(output/"map.json"),
               "evidence_registry_sha256":digest(store.state["evidence_index"]),
               "unresolved_knowledge_gaps":sorted(k for k,v in store.state["knowledge_gaps"].items() if v.get("status") not in {"resolved","rejected"})}

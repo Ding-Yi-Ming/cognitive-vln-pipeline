@@ -6,6 +6,19 @@ A live executor must independently revalidate path, footprint and budget.
 from heapq import heappush, heappop
 from math import isfinite
 
+def live_viewpoint_candidates(targets,max_distance_m):
+    """Filter native route catalogue only; execution still applies the live guard.
+
+    IDs and measured distances are supplied by navigation_targets, never GPT.
+    """
+    if not isfinite(max_distance_m) or max_distance_m<0:raise ValueError("invalid observation detour")
+    return [{"id":t["id"],"known_path_distance_m":t["known_path_distance_m"],
+             "status":"requires_live_guard","can_traverse":True,"can_stop":True,
+             "footprint_safety":"revalidate_at_execution","detour_estimate_m":t["known_path_distance_m"]}
+            for t in targets if type(t.get("known_path_distance_m")) in (float,int)
+            and isfinite(t["known_path_distance_m"]) and 0<=t["known_path_distance_m"]<=max_distance_m
+            and t.get("can_stop",True) and t.get("can_traverse",True)]
+
 def inspection_plans(graph,gaps,start_node,*,max_distance_m=20.0):
     nodes=graph["nodes"]; edges=graph["edges"]
     if start_node not in nodes or not isfinite(max_distance_m) or max_distance_m<0:
