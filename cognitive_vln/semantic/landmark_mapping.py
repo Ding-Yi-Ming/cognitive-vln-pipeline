@@ -844,6 +844,8 @@ def compact_validation_context(context):
 
 
 def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, output, local, errors, proposals):
+    from .review_ledger import active_review_ledger,review_fingerprint,reuse,remember
+    review_ledger=active_review_ledger()
     batch_size=cfg.get("landmark_local_batch_size") or cfg["batch_size"]
     for i in range(0,len(pending),batch_size):
         batch=pending[i:i+batch_size]
@@ -851,6 +853,18 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
         truncated=False
         for attempt in range(2):
             refs,images,context=_batch_evidence(frozen,path,remaining,cfg["review_views"],survey=True)
+            review_prompt=VALIDATION_PROMPT+("\\nReturn every requested ID with valid evidence." if attempt else "")
+            def key_for(eid):
+                return review_fingerprint(frozen["instances"][eid],refs[eid],images,context[eid],"qwen_mask_category",review_prompt,worker.meta,{"review_views":cfg["review_views"],"proposed_category":proposals[eid]["proposed_category"],"validation_protocol":VALIDATION_PROTOCOL}) if review_ledger is not None else None
+            fingerprints={eid:key_for(eid) for eid in remaining}
+            for eid in list(remaining):
+                cached=reuse(review_ledger,fingerprints[eid])
+                if cached is not None:
+                    local[eid]=cached;errors.pop(eid,None);stats["review_ledger_hits"]+=1
+            remaining=[eid for eid in remaining if eid not in local]
+            if not remaining:break
+            refs,images,context=_batch_evidence(frozen,path,remaining,cfg["review_views"],survey=True)
+            fingerprints={eid:key_for(eid) for eid in remaining}
             local_context=compact_validation_context(context)
             # A bounded reason per ID adds a small actual output, but reserve
             # sufficient worst-case space so the JSON cannot be cut merely
@@ -877,6 +891,8 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
                 for eid,v in valid.items():
                     v["judged_refs"]=list(refs[eid])
                     v["evidence_refs"]=[ref for ref in context[eid]["primary_refs"] if ref not in v["suspect_refs"]]
+                for eid,v in valid.items():
+                    remember(review_ledger,fingerprints[eid],v,review_type="qwen_mask_category",model=worker.meta,refs=refs[eid])
                 local.update(valid)
                 errors.update(bad)
                 for eid in valid: errors.pop(eid,None)
@@ -1220,6 +1236,8 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                 audit["model_meta"]={"model":audit["model"]}
             audit["gpt_status"]="completed"
             def review_batch(batch):
+                from .review_ledger import active_review_ledger,review_fingerprint,reuse,remember,restrict_context
+                review_ledger=active_review_ledger()
                 verdicts, batch_repairs, validation_errors, errors = {}, {}, {}, []
                 for attempt in range(2):
                     remaining=[eid for eid in batch if eid not in verdicts]
@@ -1261,6 +1279,18 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                                     "reference_image_layout":info["image_layout"]})
                             if identity_conflicts:
                                 context[eid]["identity_conflicts"]=identity_conflicts
+                        # Only independently valid verdicts without cross-entity repair
+                        # dependencies can be reused across provisional/canonical IDs.
+                        reviewer=teacher.request_settings({"phase":"landmark_final_review"}) if review_ledger is not None else None
+                        fingerprints={eid:review_fingerprint(rows[eid],refs[eid],images,context[eid],"gpt_mask_review",GPT_REPAIR_PROMPT,reviewer,{"arbitration_views":cfg["arbitration_views"],"model":cfg["landmark_gpt_model"]}) if review_ledger is not None and not attempt and not context[eid].get("identity_conflicts") else None for eid in remaining}
+                        for eid in remaining:
+                            cached=reuse(review_ledger,fingerprints[eid])
+                            if cached is not None:verdicts[eid]=cached
+                        remaining=[eid for eid in remaining if eid not in verdicts]
+                        if not remaining:break
+                        if len(remaining)!=len(context):
+                            context,images=restrict_context(context,images,remaining)
+                            refs={eid:refs[eid] for eid in remaining}
                         if group_review:
                             images=deduplicate_images(images,context)
                         payload={"phase":"landmark_final_review","entities":context,"attempt":attempt}
@@ -1302,7 +1332,10 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                                 else:
                                     plan=repair_plan(rows[eid],frozen["evidence"][eid],valid[eid],refs[eid])
                                 if plan: batch_repairs[eid]=plan
-                                else: batch_repairs.pop(eid,None)
+                                else:
+                                    batch_repairs.pop(eid,None)
+                                    if not mixed and valid[eid]["status"]=="confirmed" and not valid[eid].get("issues"):
+                                        remember(review_ledger,fingerprints[eid],valid[eid],review_type="gpt_mask_review",model=reviewer,refs=refs[eid])
                             except ValueError as error:
                                 bad[eid]=str(error);valid.pop(eid)
                         verdicts.update(valid)

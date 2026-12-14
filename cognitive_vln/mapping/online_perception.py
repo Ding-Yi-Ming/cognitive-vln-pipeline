@@ -170,7 +170,8 @@ class OnlinePerception:
         confirmed=[]
         for eid,row in holder.entities.items():
             key="online:"+eid
-            if key in rows and sorted(set(row.get("evidence_refs",[])))==rows[key]["evidence_refs"] and sorted(row.get("merged_entity_ids",[eid]))==rows[key]["raw_entity_ids"]:
+            from ..semantic.instance_lineage import observation_keys
+            if key in rows and sorted(set(row.get("evidence_refs",[])))==rows[key]["evidence_refs"] and sorted(row.get("merged_entity_ids",[eid]))==rows[key]["raw_entity_ids"] and observation_keys(row)==rows[key]["mask_observation_keys"] and (row.get("vlm_annotation") or {}).get("status")=="confirmed":
                 rows[key].update(category=row["category"],review_status="confirmed_by_review",requires_independent_review=False)
                 confirmed.append(key)
         return {**result,"status":"reviewed" if confirmed else "unresolved","confirmed_online_ids":confirmed,

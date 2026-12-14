@@ -301,7 +301,8 @@ class MapAgent:
                 result={"task":request["task"],"decision":key,"request":req,"status":"budget_exhausted","views":[]}
                 rows=None
             else:
-                try:result,rows=self.run_tool("online_"+req["tool"],lambda:service.execute(req,request["task"],key))
+                try:
+                    with agent_context(self):result,rows=self.run_tool("online_"+req["tool"],lambda:service.execute(req,request["task"],key))
                 except Exception as error:
                     result={"task":request["task"],"decision":key,"request":req,"status":"failed","views":[],"error":type(error).__name__,"reason":str(error)[:300]}
                     rows=None
