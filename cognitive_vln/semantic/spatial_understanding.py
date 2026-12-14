@@ -158,12 +158,12 @@ def run_spatial_understanding(data,capture,traces,config,output_dir):
     from .map import rebuild_semantics
     rebuild_semantics(result,list(floors.values()))
     audit.update(status="completed_with_pending_evidence" if pending or any(
-        p["portal_consistency"]["binding_status"]=="needs_review" for p in all_records.values()) else "completed",
+        p.get("portal_consistency",{}).get("binding_status")=="needs_review" for p in sem.get("portals",{}).values()) else "completed",
         selected=["scene"],updates=confirmed,unreviewed=[],unresolved=raw["unresolved"],
         discovered_portals=len(all_records),reviewed_view_count=len(picked),
         decisions={"portal":len(confirmed)},photo_confirmation={"mode":"joint_region_portal","confirmed":len(confirmed),"pending":len(pending)})
     joint["teacher"].accept_review(joint["prompt"],joint["request"],joint["files"],raw)
     write_json(dest/"joint-audit.json",audit)
-    write_json(dest/"portal_consistency_audit.json",{k:v["portal_consistency"] for k,v in all_records.items()})
+    write_json(dest/"portal_consistency_audit.json",{k:v["portal_consistency"] for k,v in {**all_records,**sem.get("portals",{})}.items()})
     result["source"]["joint_spatial_portal_audit"]={k:v for k,v in audit.items() if k not in {"updates","errors"}}
     return result,audit

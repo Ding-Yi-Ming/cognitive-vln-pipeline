@@ -6,6 +6,10 @@
 
 详细要求：[当前建图协议](docs/mapping.md)。唯一仓库默认配置：[configs/main.json](configs/main.json)。
 
+## Unified GPT Mapping Agent（实验性重构）
+
+已接入兼容编排、共享知识状态、逐视角区域证据、独立 Portal 校验及可选联合空间审核。所有新模式默认关闭，主动补图闭环尚未完成；参见[实施状态与验收](docs/unified_map_agent.md)。
+
 ## 环境和资源
 
 仿真使用 Python 3.9、Habitat-Sim 0.3.3 headless EGL 和 NumPy 1.26.4。Qwen 与独立文本编码器使用 Python 3.12 模型环境、PyTorch 2.8.0 和 Transformers 5.3.0。SAM 3.1 使用独立的 Python 3.12 环境。Qwen 和 SAM 在 CUDA 上运行，文本编码器在 CPU 上运行。

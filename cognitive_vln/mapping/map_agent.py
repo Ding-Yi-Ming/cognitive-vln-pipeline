@@ -119,12 +119,17 @@ class MapAgent:
                  for k,v in {**semantic.get("portal_discoveries",{}),**semantic.get("portals",{})}.items()}
         approaches={k:[_selected(t,("node","kind","status","approach_quality","evidence_ref"))
                        for t in v.get("targets",[])] for k,v in semantic.get("entities",{}).items()}
+        from ..semantic.knowledge_gap import detect_knowledge_gaps,gap_report
+        evidence={**self.store.state["evidence_index"],**evidence_registry(data.get("frames",{}))}
+        gaps=detect_knowledge_gaps(data,evidence)
         updates={"regions":regions,"entities":entities,"portals":portals,"approaches":approaches,
-                 "evidence_index":{**self.store.state["evidence_index"],**evidence_registry(data.get("frames",{}))},
+                 "knowledge_gaps":gaps,"evidence_index":evidence,
                  "pending_reviews":[k for k,v in entities.items() if v.get("status") not in
                                     {"confirmed","corrected","gpt_observed","rejected"}]}
         if phase is not None:updates["phase"]=MapAgentPhase(phase).value
         self.store.program_update(**updates)
+        if phase in {MapAgentPhase.KNOWLEDGE_AUDIT,MapAgentPhase.FREEZE}:
+            atomic_json(self.store.root/"knowledge_gaps.json",gap_report(gaps))
 
     def decide(self,teacher,request,images,*,supplement_enabled):
         from .teacher_mapping import mapping_decision
