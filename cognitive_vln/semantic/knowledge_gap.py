@@ -57,7 +57,7 @@ def detect_knowledge_gaps(data,evidence):
     return gaps
 
 def gap_report(gaps):
-    return {"protocol":"diagnostic_knowledge_gaps_v1","active_observation":False,
+    return {"protocol":"diagnostic_knowledge_gaps_v1","active_observation":any(g.get("room_id") and g.get("observation_evidence_refs") for g in gaps.values()),
             "count":len(gaps),"counts_by_kind":dict(Counter(g["kind"] for g in gaps.values())),
             "with_candidate_nodes":sum(bool(g["candidate_nodes"]) for g in gaps.values()),
             "gaps":gaps}

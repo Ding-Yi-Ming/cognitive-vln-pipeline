@@ -105,6 +105,9 @@ class MapAgent:
                 if new_visual:gaps[target]["observation_evidence_refs"]=sorted(set(gaps[target].get("observation_evidence_refs",[]))|set(new_visual))
             self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],source="perception_executor",
                 operation="observation_result",evidence_refs=sorted(refs),reason="guarded observation executed; semantic verification remains separate",updates={"joint_decisions":decisions,"knowledge_gaps":gaps})
+            room=(decisions[key].get("room_exploration") or {}).get("room_id") or self.store.state.get("active_room")
+            from .room_exploration import record_observation
+            record_observation(self.store,room,new_visual,result,target)
 
     def run_tool(self,operation,call):
         ident=uuid4().hex
@@ -198,6 +201,8 @@ class MapAgent:
         request={**request,"joint_evidence_refs":refs,"available_perception_tools":available,
                  "remaining_observation_budget":max(0,self.config["max_observation_subtasks_per_task"]-obs_used),
                  "max_observation_detour_m":self.config["max_observation_detour_m"]}
+        from .room_exploration import room_context
+        request["room_context"]=room_context(state,request,refs)
         context={**request,"cognition_task_id":cognition_id,"agent_phase":self.phase.value,"state_revision":state["revision"],
                  "input_evidence_ids":[state["evidence_index"][r].get("evidence_id",r) for r in refs],
                  "knowledge_summary":self.summarize(),"open_knowledge_gaps":dict(list(gaps.items())[-12:]),
@@ -240,6 +245,10 @@ class MapAgent:
                 raise
             try:
                 joint=JointMappingDecision.model_validate(raw)
+                if joint.room_exploration:
+                    room=joint.room_exploration
+                    joint=joint.model_copy(update={"landmark_discovery":list({x.model_dump_json():x for x in [*joint.landmark_discovery,*room.important_landmarks]}.values()),
+                        "perception_requests":list({x.model_dump_json():x for x in [*joint.perception_requests,*room.perception_requests]}.values())})
                 validate_joint(joint,request,self.store.state,self.phase)
                 action=joint.navigation
                 # Preserve task-time semantic observations in the normal trace
@@ -282,6 +291,11 @@ class MapAgent:
         for proposal in row["perception_requests"]:refs.update(proposal["frame_refs"])
         from ..semantic.candidate_resolver import resolve_candidates
         working=resolve_candidates(state,key,row)
+        from .room_exploration import apply_room
+        working.update(apply_room(state,working,joint,request,key))
+        if joint.room_exploration:
+            refs.update(joint.room_exploration.evidence_refs)
+            for gap in joint.room_exploration.unresolved_knowledge:refs.update(gap.evidence_refs)
         self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],
             source="joint_validator",operation="joint_proposals",evidence_refs=sorted(refs),
             reason="validated proposals; semantic/geometry verification still required",
@@ -312,7 +326,7 @@ class MapAgent:
             current.region_action=="create_candidate" or (current.region_id is not None and not any(
                 v.get("scene_understanding",{}).get("region_id")==current.region_id and v.get("scene_understanding",{}).get("perspective")=="camera_inside_candidate"
                 for v in previous if v.get("scene_understanding")))))
-        if not service.disabled and service.cfg.get("perception",{}).get("sam_core_on_new_region",False) and new_inside and not any(x["tool"]=="sam" for x in requests):
+        if not joint.room_exploration and not service.disabled and service.cfg.get("perception",{}).get("sam_core_on_new_region",False) and new_inside and not any(x["tool"]=="sam" for x in requests):
             requests.insert(0,{"tool":"sam","frame_refs":current.evidence_refs[:2],"vocabulary_tier":"core",
                          "requested_categories":[],"target_entity_ids":[],"reason":"new region semantic candidate"})
         results=[]

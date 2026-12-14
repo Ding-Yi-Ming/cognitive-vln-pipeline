@@ -17,7 +17,7 @@ PHASES={"explore_task","global_coverage","spatial_understanding",
         "entity_review","approach_generation","knowledge_audit","targeted_observation","freeze","done","blocked"}
 SECTIONS={"phase","coverage","regions","entities","portals","approaches",
           "knowledge_gaps","pending_reviews","evidence_index","budgets","last_update",
-          "geometry","tasks","tool_history","observation_history","frozen_map","joint_candidates","joint_decisions","online_instances","perception_results","working_regions","working_portals","working_relations","working_entity_assessments","online_instance_history","working_landmarks","processing_manifest"}
+          "geometry","tasks","tool_history","observation_history","frozen_map","joint_candidates","joint_decisions","online_instances","perception_results","working_regions","working_portals","working_relations","working_entity_assessments","online_instance_history","working_landmarks","processing_manifest","room_knowledge","active_room"}
 OPERATIONS={
     "update_entity_review":("entities",{"status","reason"}),
     "add_region_semantics":("regions",{"category","features","status"}),
@@ -72,7 +72,7 @@ class MapKnowledgeState:
                          "portals":{},"approaches":{},"knowledge_gaps":{},"pending_reviews":[],
                          "evidence_index":{},"budgets":{},"last_update":{},
                          "geometry":{},"tasks":{},"tool_history":[],"observation_history":[],
-                         "frozen_map":None,"joint_candidates":{},"joint_decisions":{},"online_instances":{},"perception_results":[],"working_regions":{},"working_portals":{},"working_relations":{},"working_entity_assessments":{},"online_instance_history":{},"working_landmarks":{},"processing_manifest":{}}
+                         "frozen_map":None,"joint_candidates":{},"joint_decisions":{},"online_instances":{},"perception_results":[],"working_regions":{},"working_portals":{},"working_relations":{},"working_entity_assessments":{},"online_instance_history":{},"working_landmarks":{},"processing_manifest":{},"room_knowledge":{},"active_room":None}
                 append_event(self.events,{"kind":"genesis","state":initial})
             self.state,self.ids=self._replay()
             atomic_json(self.path,self.state)
@@ -106,7 +106,7 @@ class MapKnowledgeState:
         def migrate(row):
             if row.get("state_schema_version")==6:
                 row={**row,"state_schema_version":7,"working_landmarks":row.get("working_landmarks",{}),"processing_manifest":row.get("processing_manifest",{})}
-            return row
+            return {**row,"room_knowledge":row.get("room_knowledge",{}),"active_room":row.get("active_room")}
         state=migrate(state)
         if self.path.exists():
             snapshot=migrate(json.loads(self.path.read_text(encoding="utf-8")))
@@ -155,7 +155,7 @@ class MapKnowledgeState:
             "evidence_registry":{"evidence_index"},
             "semantic_validator":{"regions","entities","portals","approaches","geometry","knowledge_gaps","pending_reviews","evidence_index","phase"},
             "mapping_controller":{"tool_history","budgets","phase","processing_manifest"},
-            "joint_validator":{"joint_candidates","joint_decisions","working_regions","working_portals","working_relations","working_entity_assessments","knowledge_gaps","working_landmarks"},
+            "joint_validator":{"joint_candidates","joint_decisions","working_regions","working_portals","working_relations","working_entity_assessments","knowledge_gaps","working_landmarks","room_knowledge","active_room"},
             "perception_executor":{"online_instances","perception_results","joint_decisions","online_instance_history","knowledge_gaps"},
             "freeze_validator":{"frozen_map","phase"},
         }

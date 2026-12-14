@@ -1,0 +1,160 @@
+"""Room exploration controller: GPT determines semantics; native tools determine safety."""
+from copy import deepcopy
+from .room_knowledge_state import room_candidate_id,new_room,physical,union,summarize,gap_id
+
+def room_context(state,request,refs):
+    rooms=state.get("room_knowledge",{})
+    active=state.get("active_room")
+    candidate=room_candidate_id(state,request)
+    visible=[r for r in refs if physical(state["evidence_index"].get(r,{})) and
+             state["evidence_index"][r].get("frame_id")==request.get("frame")]
+    return {"room_candidate_id":candidate,"active_room_id":active,
+            "room_candidate_evidence":visible,
+            "rooms":{k:summarize(v) for k,v in list(rooms.items())[-12:]},
+            "room_viewpoint_candidates":safe_viewpoints(request)}
+
+def safe_viewpoints(request):
+    limit=request.get("max_observation_detour_m",4)
+    from math import isfinite
+    return [{"id":t["id"],"known_path_distance_m":t["known_path_distance_m"],
+             "status":"requires_live_guard","can_traverse":True,"can_stop":True}
+            for t in request.get("navigation_targets",[]) if
+            type(t.get("known_path_distance_m")) in (float,int) and
+            isfinite(t["known_path_distance_m"]) and 0<=t["known_path_distance_m"]<=limit
+            and t.get("can_stop",True) and t.get("can_traverse",True)]
+
+def proposed_gaps(state,decision):
+    result=deepcopy(state["knowledge_gaps"])
+    if decision is None:return result
+    for proposal in decision.unresolved_knowledge:
+        ident=proposal.gap_id or gap_id(decision.room_id,proposal)
+        old=result.get(ident,{})
+        if proposal.gap_id and (not old or old.get("room_id")!=decision.room_id):
+            raise ValueError("room gap ID is not owned by this room")
+        if proposal.status=="resolved" and (not old or not set(proposal.evidence_refs)&set(old.get("observation_evidence_refs",[]))):
+            raise ValueError("gap resolution requires newly acquired observation evidence")
+        result[ident]={**old,"room_id":decision.room_id,"target_id":decision.room_id,
+            "kind":proposal.kind,"reason":proposal.description,"importance":proposal.importance,
+            "status":proposal.status,"source":"gpt_room_exploration","candidate_nodes":old.get("candidate_nodes",[]),
+            "evidence_refs":union(old.get("evidence_refs",[]),proposal.evidence_refs),
+            "revision":state["revision"]+1}
+    return result
+
+def validate_room(joint,request,state):
+    d=joint.room_exploration
+    if d is None:return
+    ctx=room_context(state,request,request.get("joint_evidence_refs",[]))
+    if d.room_id not in {ctx["room_candidate_id"],*state.get("room_knowledge",{})}:
+        raise ValueError("unknown room ID")
+    allowed=set(request.get("joint_evidence_refs",[]))
+    if not set(d.evidence_refs)<=allowed or not all(r in state["evidence_index"] for r in d.evidence_refs):
+        raise ValueError("room decision requires offered evidence")
+    if not set(d.evidence_refs)&set(ctx["room_candidate_evidence"]):
+        raise ValueError("room decision requires current measured camera evidence")
+    scene=joint.scene_understanding
+    if d.room_id==ctx["room_candidate_id"] and d.exploration_status=="sufficient" and not (
+            scene and scene.perspective=="camera_inside_candidate" and scene.region_category):
+        raise ValueError("new room cannot be sufficient without inside-camera region candidate")
+    old=state.get("room_knowledge",{}).get(d.room_id,{})
+    if old.get("region_id") and scene and scene.region_id and old["region_id"]!=scene.region_id:
+        raise ValueError("room decision conflicts with current region")
+    for p in d.unresolved_knowledge:
+        if not set(p.evidence_refs)<=allowed:raise ValueError("gap evidence not offered")
+    known=set().union(*(set(state.get(k,{})) for k in ("entities","online_instances","working_landmarks",
+            "working_relations","working_portals","working_regions","knowledge_gaps","room_knowledge")))
+    if not set(d.important_entities)<=set(state["entities"])|set(state.get("online_instances",{})):
+        raise ValueError("unknown room entity")
+    if not set(d.important_relations)<=set(state.get("working_relations",{})):
+        raise ValueError("unknown room relation")
+    if not set(d.portal_assessments)<=set(state.get("working_portals",{}))|set(state.get("portals",{})):
+        raise ValueError("unknown room portal")
+    gaps=proposed_gaps(state,d)
+    if not set(d.resolved_knowledge_refs)<=known|allowed:raise ValueError("unknown sufficiency reference")
+    if d.exploration_status=="sufficient":
+        if not d.resolved_knowledge_refs or not d.sufficiency_reason.strip():
+            raise ValueError("sufficiency requires reason and knowledge references")
+        if not (d.region_category or old.get("region_category") or (scene and scene.region_category)):
+            raise ValueError("sufficiency requires region understanding")
+        if any(g.get("room_id")==d.room_id and g.get("importance")=="high" and g.get("status")!="resolved"
+               for g in gaps.values()):
+            raise ValueError("important room knowledge remains unresolved")
+    if d.candidate_viewpoint_id is not None:
+        offered={t["id"] for t in ctx["room_viewpoint_candidates"]}
+        offered.update("scan:%+d"%y for y in request.get("scan_yaws",[]) if type(y) is int)
+        if request.get("survey_available"):offered.add("survey")
+        if d.exploration_status!="continue" or d.candidate_viewpoint_id not in offered or not d.next_observation_goal:
+            raise ValueError("invalid room observation viewpoint")
+        if not joint.observation_request or joint.observation_request.target_id!=d.candidate_viewpoint_id:
+            raise ValueError("room observation must match the guarded native observation request")
+
+def apply_room(state,working,joint,request,key):
+    d=joint.room_exploration
+    if d is None:return {}
+    rooms=deepcopy(state.get("room_knowledge",{}))
+    prior=state.get("active_room")
+    rev=state["revision"]+1
+    if prior and prior!=d.room_id and prior in rooms:
+        previous=rooms[prior]
+        previous.update(left=True,phase="LEFT",revision=rev)
+        if previous["status"] not in {"sufficient","blocked"}:previous["status"]="partial"
+    row=rooms.get(d.room_id,new_room(d.room_id,rev))
+    row["task_ids"]=union(row["task_ids"],[request["task"]])
+    row["left"]=False
+    row["evidence_refs"]=union(row["evidence_refs"],d.evidence_refs)
+    row["region_evidence_refs"]=union(row["region_evidence_refs"],d.evidence_refs)
+    scene=joint.scene_understanding
+    if scene and scene.perspective=="camera_inside_candidate":
+        matches=[rid for rid,v in working.get("working_regions",{}).items()
+                 if set(scene.evidence_refs)<=set(v.get("inside_evidence_refs",[]))]
+        if len(matches)==1:row["region_id"]=matches[0]
+    row["region_category"]=d.region_category or (scene.region_category if scene else None) or row["region_category"]
+    row["region_features"]=union(row["region_features"],d.distinguishing_features)
+    for ref in d.evidence_refs:
+        evidence=state["evidence_index"][ref]
+        if physical(evidence) and not any(v["evidence_ref"]==ref for v in row["observed_view_sectors"]):
+            row["observed_view_sectors"].append(dict(evidence_ref=ref,evidence_refs=[ref],
+                camera_pose_world=evidence["camera_pose_world"],source="measured",status="observed",revision=rev))
+    for ident,landmark in working.get("working_landmarks",{}).items():
+        if set(landmark.get("evidence_refs",[]))&set(d.evidence_refs):row["landmarks"][ident]=landmark
+    for ident in d.important_entities:
+        row["entity_candidates"][ident]={**deepcopy(state.get("online_instances",{}).get(ident,state["entities"].get(ident,{}))),"revision":rev}
+    for ident in d.important_relations:
+        row["spatial_relations"][ident]=deepcopy(state["working_relations"][ident])
+    for ident in d.portal_assessments:
+        row["portals"][ident]=deepcopy(state.get("working_portals",{}).get(ident,state.get("portals",{}).get(ident,{})))
+    gaps=proposed_gaps({**state,"knowledge_gaps":working.get("knowledge_gaps",state["knowledge_gaps"])},d)
+    row["knowledge_gaps"]={k:v for k,v in gaps.items() if v.get("room_id")==d.room_id}
+    row["unexplored_hypotheses"]=[v["reason"] for v in row["knowledge_gaps"].values() if v["status"]!="resolved"]
+    status={"continue":"needs_more_evidence","sufficient":"sufficient","blocked":"blocked"}[d.exploration_status]
+    if status=="needs_more_evidence" and request.get("remaining_observation_budget",1)<=0:
+        status="partial"
+    if status=="sufficient" and (joint.perception_requests or any(l.requested_detection for l in joint.landmark_discovery)):
+        status="needs_more_evidence"
+    row.update(status=status,phase="REASSESSMENT" if status=="needs_more_evidence" else status.upper(),
+        last_assessed_revision=rev,revision=rev,source="gpt_room_exploration",
+        completion_decision_id=key if status=="sufficient" else None)
+    row["exploration_decisions"].append({**d.model_dump(mode="json"),"decision_id":key,"revision":rev,"source":"gpt",
+                                         "status":status})
+    rooms[d.room_id]=row
+    return {"room_knowledge":rooms,"active_room":d.room_id,"knowledge_gaps":gaps}
+
+def finish_room(store,reason):
+    state=store.state
+    room_id=state.get("active_room")
+    if not room_id:return
+    rooms=deepcopy(state["room_knowledge"])
+    row=rooms[room_id]
+    if row["status"] not in {"sufficient","blocked"}:row["status"]="partial"
+    row.update(left=True,phase="LEFT",revision=state["revision"]+1,exit_reason=reason)
+    store.program_update(room_knowledge=rooms,active_room=None)
+
+def record_observation(store,room_id,refs,result,gap_id=None):
+    state=store.state
+    if room_id not in state.get("room_knowledge",{}):return
+    rooms=deepcopy(state["room_knowledge"]);row=rooms[room_id]
+    row["evidence_refs"]=union(row["evidence_refs"],refs)
+    row["phase"]="REASSESSMENT"
+    row["revision"]=state["revision"]+1
+    row["last_observation"]={"evidence_refs":list(refs),"status":"new_evidence_unverified" if refs and not result.get("failure") else "unresolved",
+                              "source":"capture_executor","revision":row["revision"],"gap_id":gap_id}
+    store.program_update(room_knowledge=rooms)

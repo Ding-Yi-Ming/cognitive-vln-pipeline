@@ -33,6 +33,7 @@ class EventDetector:
         return dist(position,old[1])>=self.distance or now-old[3]>=self.interval
 
     def detect(self,*,task,position,heading,now,signals=(),needs_navigation=False):
+        signals=tuple(signals)
         key=(task,tuple(position),float(heading),float(now))
         causes=[]
         if self.last is None or self.last[0]!=task:

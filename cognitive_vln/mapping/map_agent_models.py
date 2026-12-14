@@ -106,6 +106,49 @@ class TaskProgressAssessment(BaseModel):
     remaining:list[str]=Field(default_factory=list,max_length=8)
     possible_goal:bool=False
 
+class KnowledgeGapProposal(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    gap_id:Optional[str]=None
+    kind:Literal["region","landmark","entity","portal","relation","approach","task","viewpoint"]
+    description:str=Field(min_length=1,max_length=300)
+    importance:Literal["high","medium","low"]="high"
+    status:Literal["pending","resolved","blocked"]="pending"
+    evidence_refs:list[str]=Field(min_length=1,max_length=8)
+
+class RoomExplorationDecision(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    room_id:str
+    room_understanding:str=Field(min_length=1,max_length=500)
+    region_category:Optional[str]=None
+    distinguishing_features:list[str]=Field(default_factory=list,max_length=8)
+    important_landmarks:list[LandmarkCandidate]=Field(default_factory=list,max_length=12)
+    important_entities:list[str]=Field(default_factory=list,max_length=16)
+    important_relations:list[str]=Field(default_factory=list,max_length=16)
+    portal_assessments:list[str]=Field(default_factory=list,max_length=8)
+    unresolved_knowledge:list[KnowledgeGapProposal]=Field(default_factory=list,max_length=12)
+    exploration_status:Literal["continue","sufficient","blocked"]
+    sufficiency_reason:str=Field(min_length=1,max_length=500)
+    resolved_knowledge_refs:list[str]=Field(default_factory=list,max_length=24)
+    evidence_refs:list[str]=Field(min_length=1,max_length=8)
+    next_observation_goal:Optional[str]=None
+    candidate_viewpoint_id:Optional[str]=None
+    expected_evidence:list[str]=Field(default_factory=list,max_length=8)
+    perception_requests:list[PerceptionRequest]=Field(default_factory=list,max_length=4)
+
+class RoomKnowledgeSummary(BaseModel):
+    room_id:str
+    status:str
+    region_category:Optional[str]=None
+    region_features:list[str]=Field(default_factory=list)
+    evidence_refs:list[str]=Field(default_factory=list)
+    landmarks:dict[str,Any]=Field(default_factory=dict)
+    entity_candidates:dict[str,Any]=Field(default_factory=dict)
+    portals:dict[str,Any]=Field(default_factory=dict)
+    spatial_relations:dict[str,Any]=Field(default_factory=dict)
+    knowledge_gaps:dict[str,Any]=Field(default_factory=dict)
+    observed_view_sectors:list[dict[str,Any]]=Field(default_factory=list)
+    last_assessed_revision:int=0
+
 class JointMappingDecision(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
     navigation:AgentAction
@@ -118,6 +161,7 @@ class JointMappingDecision(BaseModel):
     map_updates:list[MapUpdateProposal]=Field(default_factory=list,max_length=16)
     perception_requests:list[PerceptionRequest]=Field(default_factory=list,max_length=4)
     observation_request:Optional[ObservationRequest]=None
+    room_exploration:Optional[RoomExplorationDecision]=None
     task_progress:TaskProgressAssessment
     unresolved_questions:list[str]=Field(default_factory=list,max_length=8)
     decision_summary:str=Field(min_length=1,max_length=500)

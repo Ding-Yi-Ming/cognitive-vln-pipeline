@@ -73,7 +73,10 @@ def validate_joint(decision,request,state,phase):
     from ..semantic.semantic_atoms import region_fields
     if not isinstance(decision,JointMappingDecision):
         decision=JointMappingDecision.model_validate(decision)
-    choice=execution_choice(decision.navigation,request,phase,known_gaps=state["knowledge_gaps"])
+    from .room_exploration import validate_room, proposed_gaps
+    validate_room(decision,request,state)
+    room_gaps=proposed_gaps(state,decision.room_exploration)
+    choice=execution_choice(decision.navigation,request,phase,known_gaps=room_gaps)
     evidence=state["evidence_index"]
     allowed=set(request.get("joint_evidence_refs",[]))
     known=set().union(*(set(state[k]) for k in ("regions","entities","portals","approaches","knowledge_gaps")))
@@ -84,7 +87,7 @@ def validate_joint(decision,request,state,phase):
     entity_ids=set(state["entities"])|set(state.get("online_instances",{}))
     known.update(entity_ids)
     def refs(values,*,physical=False):
-        if not values or any(v not in allowed or v not in evidence or not evidence[v].get("rgb_sha256") or (physical and not all(evidence[v].get(k) for k in ("camera_pose_world","camera_intrinsics","depth_sha256"))) for v in values):
+        if not values or any(v not in allowed or v not in evidence or not evidence[v].get("rgb_sha256") or (physical and (evidence[v].get("source")=="matterport3d_original_rgbd" or not all(evidence[v].get(k) for k in ("camera_pose_world","camera_intrinsics","depth_sha256")))) for v in values):
             raise ValueError("proposal has no offered measured RGB evidence")
     notes=decision.navigation.observations
     if notes.room and (not decision.scene_understanding or decision.scene_understanding.perspective!="camera_inside_candidate" or notes.room!=decision.scene_understanding.region_category):
@@ -134,7 +137,7 @@ def validate_joint(decision,request,state,phase):
             target=next((t for t in request.get("navigation_targets",[]) if t["id"]==action.target_id),None)
             if target is None or type(target.get("known_path_distance_m")) not in (int,float) or not 0<=target["known_path_distance_m"]<=request.get("max_observation_detour_m",0):
                 raise ValueError("observation needs a bounded, offered connected viewpoint")
-            gap=state["knowledge_gaps"].get(action.target_knowledge_gap)
+            gap=room_gaps.get(action.target_knowledge_gap)
             if not gap or gap.get("status") in {"resolved","rejected"}:raise ValueError("moving observation requires a pending knowledge gap")
         else:raise ValueError("observation must use a safe survey or connected viewpoint before STOP")
     return choice

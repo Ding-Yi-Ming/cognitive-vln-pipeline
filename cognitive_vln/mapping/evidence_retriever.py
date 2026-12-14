@@ -25,6 +25,11 @@ def retrieve(state,request,images,root,max_images=3,complex_max_images=4):
         last=previous[-1] if previous else {}
         gap=state["knowledge_gaps"].get(last.get("navigation",{}).get("target_knowledge_gap"),{})
         related.extend((r,"pending_gap") for r in [*gap.get("observation_evidence_refs",[]),*gap.get("evidence_refs",[])])
+        room=state.get("room_knowledge",{}).get(state.get("active_room"),{})
+        related.extend((r,"room_observation") for r in room.get("last_observation",{}).get("evidence_refs",[]))
+        related.extend((r,"room_representative") for r in reversed(room.get("region_evidence_refs",[])))
+        for portal in room.get("portals",{}).values():related.extend((r,"room_portal") for r in portal.get("evidence_refs",[]))
+        for entity in room.get("entity_candidates",{}).values():related.extend((r,"room_entity") for r in entity.get("evidence_refs",[]))
         last_frame=last.get("frame")
         rooms=[(rid,row) for rid,row in state.get("working_regions",{}).items() if any(ref.split(":")[0] in {current,last_frame} for ref in row.get("inside_evidence_refs",[]))]
         for rid,row in sorted(rooms,key=lambda item:(-item[1].get("last_assessed_revision",0),item[0])):
@@ -43,6 +48,6 @@ def retrieve(state,request,images,root,max_images=3,complex_max_images=4):
 
 def cognition_fingerprint(request,state,refs,images,model,prompt):
     # Exclude audit/budget-only revisions: they do not change semantic evidence.
-    relevant={key:state.get(key,{}) for key in ("working_regions","working_portals","working_landmarks","online_instances","knowledge_gaps")}
+    relevant={key:state.get(key,{}) for key in ("working_regions","working_portals","working_landmarks","online_instances","knowledge_gaps","room_knowledge","active_room")}
     safety={key:request.get(key) for key in ("pose","instruction","navigation_targets","scan_yaws","max_forward_steps_by_yaw","remaining_action_budget","last_action_feedback","task_region_observations","route_survey","geometry_repair_candidates")}
     return identity({"task":request["task"],"event":request.get("cognition_event"),"evidence_ids":sorted(state["evidence_index"][ref].get("evidence_id",ref) for ref in refs),"image_hashes":[file_hash(p) for p in images],"relevant_state":relevant,"navigation":safety,"model":model,"prompt":prompt})

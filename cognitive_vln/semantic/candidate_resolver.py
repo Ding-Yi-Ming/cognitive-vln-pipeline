@@ -100,8 +100,19 @@ def resolve_candidates(state,key,row):
             gap(ident,"entity","instance_association_unresolved",item["evidence_refs"])
     for i,item in enumerate(row.get("landmark_discovery",[])):
         from ..mapping.landmark_discovery import normalize_detection_category
-        ident=_id(state,key,"landmark",i)
         normalized=normalize_detection_category(item["proposed_category"])
-        landmarks[ident]={**base(item),**item,"detector_category":normalized,"detection_status":"pending" if normalized and item["requested_detection"] else "unsupported_open_vocab" if normalized is None else "not_requested"}
+        # Merge only evidence-overlapping descriptions; same category in a room is
+        # not sufficient proof of object identity.
+        description=" ".join(item["visual_description"].casefold().split())
+        ident=next((k for k,v in landmarks.items() if
+            " ".join(v.get("visual_description","").casefold().split())==description and
+            v.get("detector_category")==normalized and
+            set(v.get("evidence_refs",[]))&set(item["evidence_refs"])),_id(state,key,"landmark",i))
+        old=landmarks.get(ident,{})
+        fresh=base(item)
+        landmarks[ident]={**old,**fresh,**item,"landmark_id":ident,"detector_category":normalized,
+            "evidence_refs":_union(old.get("evidence_refs",[]),item["evidence_refs"]),
+            "evidence_fingerprints":{**old.get("evidence_fingerprints",{}),**fresh["evidence_fingerprints"]},
+            "detection_status":"pending" if normalized and item["requested_detection"] else "unsupported_open_vocab" if normalized is None else "not_requested"}
     return {"working_regions":regions,"working_portals":portals,"working_relations":relations,"working_landmarks":landmarks,
             "working_entity_assessments":entities,"knowledge_gaps":gaps}

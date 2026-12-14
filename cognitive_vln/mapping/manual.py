@@ -1476,9 +1476,26 @@ def collect(args, cfg):
                         for eid,obj in agent.store.state["online_instances"].items():
                             if obj.get("position") is not None and dist(current,obj["position"])<=cfg.get("event_triggers",{}).get("portal_proximity_m",1.5):
                                 signals.append(("APPROACH_PORTAL" if obj.get("category") in {"door","doorway"} else "NEW_LANDMARK_CANDIDATE",eid))
+                        previous_motion=decisions[-1].get("motion",{}) if decisions else {}
+                        prior_choice=decisions[-1].get("choice",{}) if decisions else {}
+                        active_target=next((t for t in waypoints if t["id"]==prior_choice.get("navigate_to")
+                            and t.get("position")==previous_motion.get("target_position")),None)
+                        active_target=active_target if previous_motion.get("failure")=="cognition_due" else None
+                        active_room=agent.store.state.get("active_room")
+                        room=agent.store.state.get("room_knowledge",{}).get(active_room,{})
+                        last_observation=room.get("last_observation",{})
+                        if last_observation.get("revision",0)>room.get("last_assessed_revision",0):
+                            signals.append(("ROOM_GAP_REASSESSMENT",str(last_observation["revision"])))
+                        last_joint=agent.store.state["joint_decisions"].get(f"{ident}:{serial-1}",{})
+                        if last_joint.get("perception_status") in {"completed","partial_or_unresolved"}:
+                            signals.append(("PERCEPTION_RESULT",str(serial-1)))
                         event=event_detector.detect(task=(ident,phase),position=current,heading=yaw_from_forward(sim.forward()),
-                            now=perf_counter(),needs_navigation=True,signals=signals)
-                        request["cognition_event"]={"type":event.event_type,"reasons":list(event.reasons),"requires_joint_cognition":event.requires_joint_cognition}
+                            now=perf_counter(),needs_navigation=active_target is None or bool(loop_event),signals=signals)
+                        request["cognition_event"]={"type":event.event_type,"reasons":list(event.reasons),
+                            "requires_joint_cognition":event.requires_joint_cognition,
+                            "spatial_cognition_required":event.spatial_cognition_required,
+                            "navigation_replan_required":event.navigation_replan_required,
+                            "event_fingerprint":event.event_fingerprint}
                         write_json(root/"request.json",{**request,"teacher_system":JOINT_PROMPT})
                         print(f"Decision {serial} {phase} {ident}: {options}",flush=True)
                         command=root/f"action-{serial:03}.json"
@@ -1506,6 +1523,8 @@ def collect(args, cfg):
                                 loop_stop=True
                             if raw is None and automatic and not review:
                                 raw=automatic_global_choice(request)
+                            if raw is None and not event.navigation_replan_required and not event.spatial_cognition_required and active_target is not None:
+                                raw={"navigate_to":active_target["id"],"reason":"continue previously approved guarded subgoal"}
                             decision_source="geometry" if raw is not None else "gpt"
                             count_global=global_phase
                             global_limit=(mapping.get("gpt_exploration",{}).get("max_global_requests",120)
@@ -1676,6 +1695,8 @@ def collect(args, cfg):
                                                         heading=float(yaw_from_forward(sim.forward())),
                                                         approach_position=route_map.get(choice["frontier_id"],{}).get("approach_position"))
                     if phase=="TASK":
+                        from .room_exploration import finish_room
+                        finish_room(agent.store,phase_terminal)
                         terminal=phase_terminal
                         task_end=len(sim.steps)-1
                         rec.task_boundary=task_end
