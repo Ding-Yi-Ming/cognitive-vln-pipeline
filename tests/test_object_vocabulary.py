@@ -14,7 +14,8 @@ from cognitive_vln.mapping.object_vocabulary import (
 from cognitive_vln.semantic.map import build_automatic_evidence, build_geometry_evidence
 from cognitive_vln.mapping.semantic import bind
 from cognitive_vln.semantic.review import validate_detector_owned_objects, validate_review
-from cognitive_vln.mapping.teacher_mapping import MAPPING_PROMPT, REVIEW_PROMPT, SEMANTIC_MAP_ANNOTATION_GUIDE
+from cognitive_vln.mapping.teacher_mapping import REVIEW_PROMPT, SEMANTIC_MAP_ANNOTATION_GUIDE
+from cognitive_vln.mapping.agent_prompts import JOINT_PROMPT
 from test_annotation_pipeline import fixture
 
 
@@ -137,10 +138,12 @@ def test_alias_lookup_is_category_level_not_subtype_evidence():
 
 
 def test_both_gpt_stages_share_the_annotation_contract():
-    assert SEMANTIC_MAP_ANNOTATION_GUIDE in MAPPING_PROMPT
+    assert "Build reusable semantic knowledge" in JOINT_PROMPT
+    assert "joint_evidence_refs" in JOINT_PROMPT
     assert SEMANTIC_MAP_ANNOTATION_GUIDE in REVIEW_PROMPT
     assert "small on-device navigation model" in SEMANTIC_MAP_ANNOTATION_GUIDE
-    assert 'room:"kitchen"' in MAPPING_PROMPT
+    assert "atomic functional category" in JOINT_PROMPT
+    assert "camera_inside_candidate" in JOINT_PROMPT
     assert "duplicate of an already recorded physical instance" in REVIEW_PROMPT
     assert "never guess" in SEMANTIC_MAP_ANNOTATION_GUIDE
 
