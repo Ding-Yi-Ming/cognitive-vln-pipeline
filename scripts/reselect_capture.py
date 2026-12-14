@@ -13,11 +13,11 @@ import shutil
 from time import perf_counter
 
 from cognitive_vln.io import read_json, relpath, write_json
-from cognitive_vln.v2.build import load_depth
-from cognitive_vln.v2.detector_images import DetectorImages
-from cognitive_vln.v2.fusion_checkpoint import NAME as CHECKPOINT_NAME, validate_aliases
-from cognitive_vln.v2.global_photo_selection import refine_global_selection
-from cognitive_vln.v2.original_photos import is_original
+from cognitive_vln.mapping.build import load_depth
+from cognitive_vln.mapping.detector_images import DetectorImages
+from cognitive_vln.mapping.fusion_checkpoint import NAME as CHECKPOINT_NAME, validate_aliases
+from cognitive_vln.mapping.global_photo_selection import refine_global_selection
+from cognitive_vln.mapping.original_photos import is_original
 from scripts.replay_historical_sam import (
     link_or_copy, select_historical_views, select_joint_historical_views)
 

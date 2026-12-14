@@ -3,11 +3,11 @@ import unittest
 from copy import deepcopy
 from math import dist
 from types import SimpleNamespace
-from cognitive_vln.v3.map_only_policy import query_anchors
+from cognitive_vln.semantic.map_only_policy import query_anchors
 
-from cognitive_vln.v2.coverage import assert_connected_graph
-from cognitive_vln.v2.geometry import graph_distances
-from cognitive_vln.v2.semantic import (articulation_branch_counts, decision_graph,
+from cognitive_vln.mapping.coverage import assert_connected_graph
+from cognitive_vln.mapping.geometry import graph_distances
+from cognitive_vln.mapping.semantic import (articulation_branch_counts, decision_graph,
     previous_base_anchors, SPARSE_DECISION_ANCHOR_POLICY)
 
 

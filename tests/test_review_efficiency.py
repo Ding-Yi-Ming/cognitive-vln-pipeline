@@ -10,12 +10,12 @@ from unittest.mock import patch, MagicMock
 from PIL import Image
 
 from cognitive_vln.io import read_json, write_json
-from cognitive_vln.v2.teacher_mapping import MappingTeacher
-from cognitive_vln.v3 import targeted_object_review as review, global_regions as regions
-from cognitive_vln.v3.evidence_trust import object_trust, semantic_hint
-from cognitive_vln.v3.map_only_policy import matched_target_ids, rank
-from cognitive_vln.v3.map_only_retrieval import scoped_events
-from cognitive_vln.v3.review_cache import review_settings
+from cognitive_vln.mapping.teacher_mapping import MappingTeacher
+from cognitive_vln.semantic import targeted_object_review as review, global_regions as regions
+from cognitive_vln.semantic.evidence_trust import object_trust, semantic_hint
+from cognitive_vln.semantic.map_only_policy import matched_target_ids, rank
+from cognitive_vln.semantic.map_only_retrieval import scoped_events
+from cognitive_vln.semantic.review_cache import review_settings
 from test_map_review_recall import entity, scene
 
 

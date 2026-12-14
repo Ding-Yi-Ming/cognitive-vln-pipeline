@@ -3,13 +3,13 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from cognitive_vln.v2.geometry import Floor
-from cognitive_vln.v3.instruction_progress import (parse, turns, alignment, ordinal_score,
+from cognitive_vln.mapping.geometry import Floor
+from cognitive_vln.semantic.instruction_progress import (parse, turns, alignment, ordinal_score,
                                                     opening_sequence, add_progress, score)
-from cognitive_vln.v3.pilot import selected_episodes
-from cognitive_vln.v3.portal_discovery import elevation_threshold
-from cognitive_vln.v3.refine_navigation_map import grow, watershed, threshold_pair
-from cognitive_vln.v3.route_recovery import quarantine, recover_route, alternatives
+from cognitive_vln.semantic.pilot import selected_episodes
+from cognitive_vln.semantic.portal_discovery import elevation_threshold
+from cognitive_vln.semantic.refine_navigation_map import grow, watershed, threshold_pair
+from cognitive_vln.semantic.route_recovery import quarantine, recover_route, alternatives
 
 
 def test_scene_subset_has_no_silent_fallback():
@@ -119,7 +119,7 @@ def test_recovery_excludes_only_the_failed_direction(monkeypatch):
     key = quarantine(p, {"edges": ["a>b"]}, [-.4, 0, 0])
     assert key == "a>b" and p.blocked == {key}
     assert not alternatives(p, "b", {"ids": ["seat"]}, SimpleNamespace(links={"seat": {"a": 1, "b": 1}}))
-    monkeypatch.setattr("cognitive_vln.v3.route_recovery.route_choices",
+    monkeypatch.setattr("cognitive_vln.semantic.route_recovery.route_choices",
                         lambda *args: {"b": (1., "a", ["a>b"])})
     assert recover_route(p, None, [-.4, 0, 0], "b", {}, {("b", ("a>b",))}) is None
 

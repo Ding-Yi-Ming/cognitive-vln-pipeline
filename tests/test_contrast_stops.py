@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from cognitive_vln.v3.contrast_stops import contrast_stops, progress_cost, replay_slot, select_stops
+from cognitive_vln.semantic.contrast_stops import contrast_stops, progress_cost, replay_slot, select_stops
 
 
 def fork():

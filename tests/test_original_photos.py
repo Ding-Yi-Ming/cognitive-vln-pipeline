@@ -6,11 +6,11 @@ from unittest import TestCase
 import numpy as np
 from PIL import Image
 
-from cognitive_vln.v2.original_photos import (
+from cognitive_vln.mapping.original_photos import (
     MP3D_TO_HABITAT, OriginalPhotos, measured_overlap, semantic_frames, semantic_views,
 )
-from cognitive_vln.v2.detector_images import DetectorImages
-from cognitive_vln.v2.build import load_depth
+from cognitive_vln.mapping.detector_images import DetectorImages
+from cognitive_vln.mapping.build import load_depth
 
 
 class OriginalPhotoTests(TestCase):
@@ -98,7 +98,7 @@ class OriginalPhotoTests(TestCase):
 
     def test_calibrated_pitch_rejects_upward_only(self):
         from scipy.spatial.transform import Rotation
-        from cognitive_vln.v2.original_photos import camera_pitch_deg
+        from cognitive_vln.mapping.original_photos import camera_pitch_deg
         for pitch in (-42.,0.,42.):
             camera={"rotation_xyzw":Rotation.from_euler("x",pitch,degrees=True).as_quat()}
             self.assertAlmostEqual(camera_pitch_deg(camera),pitch)
@@ -114,7 +114,7 @@ class OriginalPhotoTests(TestCase):
 
 
     def test_cached_projection_matches_public_overlap(self):
-        from cognitive_vln.v2.original_photos import overlap_stats, overlap_samples, overlap_from_samples
+        from cognitive_vln.mapping.original_photos import overlap_stats, overlap_samples, overlap_from_samples
         with TemporaryDirectory() as tmp:
             root=Path(tmp)
             self.fixture(root)

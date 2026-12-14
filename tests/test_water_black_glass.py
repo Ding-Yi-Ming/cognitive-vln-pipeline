@@ -3,11 +3,11 @@ from math import sqrt
 
 import numpy as np
 
-from cognitive_vln.v2.black_void import scan_hole_mask, footprint
-from cognitive_vln.v2.geometry import Fusion
-from cognitive_vln.v2.black_void import replay_black_void
-from cognitive_vln.v2.geometry_repair import WATER_REVIEW, validate_choice, replay
-from cognitive_vln.v3.landmark_mapping import mark_fixed_proposals, fixed_landmark_prompts
+from cognitive_vln.mapping.black_void import scan_hole_mask, footprint
+from cognitive_vln.mapping.geometry import Fusion
+from cognitive_vln.mapping.black_void import replay_black_void
+from cognitive_vln.mapping.geometry_repair import WATER_REVIEW, validate_choice, replay
+from cognitive_vln.semantic.landmark_mapping import mark_fixed_proposals, fixed_landmark_prompts
 from cognitive_vln.io import digest
 
 CAM={"position":[0.,1.25,0.],"rotation_xyzw":[-sqrt(.5),0.,0.,sqrt(.5)],
@@ -78,7 +78,7 @@ def test_black_and_zero_depth_must_form_a_large_joint_component():
 
 
 def test_checkpoint_preserves_source_bound_water_votes():
-    from cognitive_vln.v2.fusion_checkpoint import payload, restore_payload
+    from cognitive_vln.mapping.fusion_checkpoint import payload, restore_payload
     cfg={"mapping":{"cell_m":.1,"safety_margin_m":0.,"max_depth_m":10.},
          "sensors":{"radius_m":.1,"agent_height_m":1.5}}
     f=Fusion(.1,.1,0.,10.,1.5)

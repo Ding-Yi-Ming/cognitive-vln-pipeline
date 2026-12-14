@@ -140,7 +140,7 @@ def main():
             elif mode == "text-embed":
                 worker = TextEncoder(model)
             elif mode == "blink-supplement":
-                from .v3.candidate_supplement import BlinkSupplement
+                from .semantic.candidate_supplement import BlinkSupplement
                 worker = BlinkSupplement(model)
             elif mode == "sam31-auto":
                 from .sam31_detector import SAM31AutomaticDetector

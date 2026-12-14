@@ -390,7 +390,7 @@ class World:
                 **({"experiment_mask_id": item["experiment_mask_id"]} if "experiment_mask_id" in item else {}), **details})
 
         candidates = []
-        from ..v2.landmark_tiers import is_core_review_category
+        from ..mapping.landmark_tiers import is_core_review_category
         for item in response["detections"]:
             polygon = item["polygon"]
             if len(polygon) < 3:

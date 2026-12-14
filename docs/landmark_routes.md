@@ -9,7 +9,7 @@
 ```bash
 OUT="artifacts/landmark-routes-$(date +%Y%m%d-%H%M%S)"
 run_landmark_navigation() {
-    .sim/bin/python -u -m cognitive_vln.v3.evaluate_landmark_routes \
+    .sim/bin/python -u -m cognitive_vln.semantic.evaluate_landmark_routes \
         --config "$CFG" --map "$MAP" "$@"
 }
 run_landmark_navigation --lexical-only --output "$OUT/lexical"
@@ -101,9 +101,9 @@ run_landmark_navigation --height-aware --check-progress --output "$OUT/height-pr
 * RGB 导航使用 `evaluate --navigation-policy map_only --progress-aware`。候选的预计转向与经过门口、已执行动作和已确认穿越分开呈现。指令明确要求移动且有移动选项时，累计位移不足 0.1 米会暂时屏蔽停止。保存原始分数和改选记录。此限制可能影响本可原地结束的任务。
 
 ```bash
-.sim/bin/python -m cognitive_vln.v3.refine_navigation_map \
+.sim/bin/python -m cognitive_vln.semantic.refine_navigation_map \
   --map "$MAP" --review-config "$CFG" --output "$OUT/refined"
-.sim/bin/python -m cognitive_vln.v3.evaluate_landmark_routes \
+.sim/bin/python -m cognitive_vln.semantic.evaluate_landmark_routes \
   --map "$OUT/refined/map.json" --config "$CFG" --episode-ids "${IDS[@]}" \
   --instruction-aware --adaptive-execution --output "$OUT/joint"
 ```

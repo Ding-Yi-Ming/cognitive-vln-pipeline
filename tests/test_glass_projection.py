@@ -1,7 +1,7 @@
 """Regression: a distant window cannot join a foreground jamb to a false wall."""
 import unittest
 import numpy as np
-from cognitive_vln.v2.hazards import glass_boundary, HazardEvidence, detector_marks
+from cognitive_vln.mapping.hazards import glass_boundary, HazardEvidence, detector_marks
 
 CAMERA={"position":[0,1.25,0],"rotation_xyzw":[0,0,0,1],
         "fx":128,"fy":128,"cx":127.5,"cy":127.5}

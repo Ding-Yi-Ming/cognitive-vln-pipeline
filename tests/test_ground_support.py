@@ -5,13 +5,13 @@ import numpy as np
 import pytest
 
 from cognitive_vln.io import read_json
-from cognitive_vln.v2.coverage import assess
-from cognitive_vln.v2.elevation import ElevationEvidence
-from cognitive_vln.v2.geometry import Fusion
-from cognitive_vln.v2.ground_support import step_filter
-from cognitive_vln.v2.manual import Recorder
-from cognitive_vln.v2.multilevel import elevation_passages
-from cognitive_vln.v2.tread_spans import span_connections, tread_step
+from cognitive_vln.mapping.coverage import assess
+from cognitive_vln.mapping.elevation import ElevationEvidence
+from cognitive_vln.mapping.geometry import Fusion
+from cognitive_vln.mapping.ground_support import step_filter
+from cognitive_vln.mapping.manual import Recorder
+from cognitive_vln.mapping.multilevel import elevation_passages
+from cognitive_vln.mapping.tread_spans import span_connections, tread_step
 
 
 def test_two_pass_step_filter_counts_only_supported_cells():

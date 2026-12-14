@@ -7,13 +7,13 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
-from cognitive_vln.v2.geometry import Floor
-from cognitive_vln.v3 import portal_review as portals
-from cognitive_vln.v3 import targeted_object_review as review
-from cognitive_vln.v3.evidence_trust import object_trust
-from cognitive_vln.v3.map import route_evidence
-from cognitive_vln.v3.object_regions import bind_object_regions, record_region_fallback
-from cognitive_vln.v3.region_footprints import validated_ownership
+from cognitive_vln.mapping.geometry import Floor
+from cognitive_vln.semantic import portal_review as portals
+from cognitive_vln.semantic import targeted_object_review as review
+from cognitive_vln.semantic.evidence_trust import object_trust
+from cognitive_vln.semantic.map import route_evidence
+from cognitive_vln.semantic.object_regions import bind_object_regions, record_region_fallback
+from cognitive_vln.semantic.region_footprints import validated_ownership
 def row(label, x, prefix, *, status="multi_view_detection"):
     refs=[f"{prefix}0:front",f"{prefix}1:front"]
     pos=[x+.5,.5,.4]
@@ -146,8 +146,8 @@ class QualityTests(TestCase):
         self.assertFalse(data["semantic"]["portals"])
 
     def test_same_room_shower_door_has_real_sides_without_a_region_self_loop(self):
-        from cognitive_vln.v3.navigation import executed_portal_events
-        from cognitive_vln.v3.review_frozen_portals import apply_portal_overlay
+        from cognitive_vln.semantic.navigation import executed_portal_events
+        from cognitive_vln.semantic.review_frozen_portals import apply_portal_overlay
 
         nav = np.ones((12,6),bool)
         floor = Floor(0,0,.1,(0,0),nav.copy(),~nav,np.ones_like(nav,float),nav)
@@ -206,8 +206,8 @@ class QualityTests(TestCase):
                                for ident in shown if ident!=omitted}}
         with TemporaryDirectory() as tmp, \
              patch.object(portals,"crossing_candidates",return_value=cases), \
-             patch("cognitive_vln.v3.region_boundary_review._view_info",return_value=[True]), \
-             patch("cognitive_vln.v3.region_boundary_review._render",return_value={"views":[{"ref":"f:front"}]}), \
+             patch("cognitive_vln.semantic.region_boundary_review._view_info",return_value=[True]), \
+             patch("cognitive_vln.semantic.region_boundary_review._render",return_value={"views":[{"ref":"f:front"}]}), \
              patch.object(portals,"MappingTeacher") as teacher:
             teacher.return_value.json_request.side_effect=response
             audit = portals.run_portal_review(data,tmp,{"review":{}, "portal_review":{"batch_size":6}},tmp)

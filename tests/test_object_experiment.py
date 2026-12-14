@@ -11,12 +11,12 @@ from cognitive_vln.habitat import camera_points
 from cognitive_vln.pipeline.depth_quality import DepthQuality
 from cognitive_vln.pipeline.mask_graph_fusion import consolidate_mask_graph
 from cognitive_vln.pipeline.world import World
-from cognitive_vln.v2.landmark_tiers import CORE_OBJECTS
+from cognitive_vln.mapping.landmark_tiers import CORE_OBJECTS
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, decode_surface
 from cognitive_vln.sam31_detector import UNLABELED
-from cognitive_vln.v3 import object_experiment as exp
-from cognitive_vln.v3 import landmark_mapping as lm
-from cognitive_vln.v3.object_experiment_eval import metrics, evaluate
+from cognitive_vln.semantic import object_experiment as exp
+from cognitive_vln.semantic import landmark_mapping as lm
+from cognitive_vln.semantic.object_experiment_eval import metrics, evaluate
 from cognitive_vln.io import write_json, read_json
 
 
@@ -56,7 +56,7 @@ class ExperimentTests(unittest.TestCase):
             exp.read_refs(path,capture_frames_sha256="other")
 
     def test_visual_admission_manifest_and_evaluation(self):
-        from cognitive_vln.v3.discovery_quality_eval import evaluate
+        from cognitive_vln.semantic.discovery_quality_eval import evaluate
         root=Path(__file__).resolve().parents[1]/"configs"/"experiments"
         name="17DRP5sb8fy_discovery_quality_16views"
         manifest=read_json(root/(name+".json"))

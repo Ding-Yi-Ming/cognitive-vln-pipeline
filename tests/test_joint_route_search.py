@@ -3,10 +3,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from cognitive_vln.v3.entrance_context import destination_context, entrance_evidence
-from cognitive_vln.v3.evaluate_landmark_routes import main
-from cognitive_vln.v3.joint_route_search import align_walk, fuse_walks, joint_proposals
-from cognitive_vln.v3.pilot import route_groups
+from cognitive_vln.semantic.entrance_context import destination_context, entrance_evidence
+from cognitive_vln.semantic.evaluate_landmark_routes import main
+from cognitive_vln.semantic.joint_route_search import align_walk, fuse_walks, joint_proposals
+from cognitive_vln.semantic.pilot import route_groups
 
 
 def test_groups_are_per_route_and_exclude_mapping_siblings():

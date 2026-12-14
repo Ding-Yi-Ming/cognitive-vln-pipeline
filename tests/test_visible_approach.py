@@ -5,9 +5,9 @@ from pathlib import Path
 
 import numpy as np
 
-from cognitive_vln.v2.geometry import Floor
-from cognitive_vln.v3.annotation import approach_clear
-from cognitive_vln.v3.map import Observations, make_entity
+from cognitive_vln.mapping.geometry import Floor
+from cognitive_vln.semantic.annotation import approach_clear
+from cognitive_vln.semantic.map import Observations, make_entity
 
 
 def fixture(tmp_path):

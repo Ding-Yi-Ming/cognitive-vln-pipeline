@@ -2,9 +2,9 @@
 import unittest
 from copy import deepcopy
 from math import cos, sin, pi, dist
-from cognitive_vln.v2.semantic import decision_graph, previous_base_anchors, SPARSE_DECISION_ANCHOR_POLICY
-from cognitive_vln.v2.geometry import graph_distances
-from cognitive_vln.v2.coverage import assert_connected_graph
+from cognitive_vln.mapping.semantic import decision_graph, previous_base_anchors, SPARSE_DECISION_ANCHOR_POLICY
+from cognitive_vln.mapping.geometry import graph_distances
+from cognitive_vln.mapping.coverage import assert_connected_graph
 
 
 def fixture():

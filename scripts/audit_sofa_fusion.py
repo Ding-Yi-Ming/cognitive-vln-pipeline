@@ -187,7 +187,7 @@ def run(args):
 
 
 def capture(args):
-    from cognitive_vln.v3 import replay_objects
+    from cognitive_vln.semantic import replay_objects
     old=replay_objects.consolidate_mapping_instances
     def intercept(entities,policy,frames,nodes,**kw):
         path=Path(args.output);path.parent.mkdir(parents=True,exist_ok=True)

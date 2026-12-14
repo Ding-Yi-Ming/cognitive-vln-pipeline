@@ -11,7 +11,7 @@ from PIL import Image
 from cognitive_vln.io import read_json
 from cognitive_vln.pipeline.mask_graph_fusion import consolidate_mask_graph
 from cognitive_vln.pipeline.view_pipeline import OrderedViewPipeline, admit_view
-from cognitive_vln.v3.instance_labeler import freeze_instances
+from cognitive_vln.semantic.instance_labeler import freeze_instances
 from test_object_experiment import camera, mask, world
 
 

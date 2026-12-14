@@ -3,8 +3,8 @@ from copy import deepcopy
 
 import numpy as np
 from PIL import Image
-from cognitive_vln.v2.capture_profile import capture_sensors, image_tile
-from cognitive_vln.v2.manual import preview
+from cognitive_vln.mapping.capture_profile import capture_sensors, image_tile
+from cognitive_vln.mapping.manual import preview
 
 
 def test_independent_capture_and_navigation_profile():

@@ -6,7 +6,7 @@ import numpy as np
 from PIL import Image
 
 from cognitive_vln.io import digest, file_digest, read_json, write_json
-from cognitive_vln.v3.object_far_audit import measure, stratified_sample, summarize, run, visible_recall
+from cognitive_vln.semantic.object_far_audit import measure, stratified_sample, summarize, run, visible_recall
 
 
 class FarAuditTests(unittest.TestCase):

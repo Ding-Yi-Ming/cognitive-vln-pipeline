@@ -10,15 +10,15 @@ import numpy as np
 
 from cognitive_vln.io import read_json
 from cognitive_vln.pipeline.world import Grid
-from cognitive_vln.v2.build import topology_audit
-from cognitive_vln.v2.coverage import assess, assert_connected_graph
-from cognitive_vln.v2.elevation import ElevationEvidence
-from cognitive_vln.v2.geometry import Floor, Fusion, geometry, graph_distances
-from cognitive_vln.v2.manual import Recorder
-from cognitive_vln.v2.semantic import bind, decision_graph
-from cognitive_vln.v2.stair_graph import connector_catalog, trace_runs, elevation_summary, route_elevation_summary
-from cognitive_vln.v3.navigation import Motor, Planner, rank, record_history
-from cognitive_vln.v3.retrieval import decision_input
+from cognitive_vln.mapping.build import topology_audit
+from cognitive_vln.mapping.coverage import assess, assert_connected_graph
+from cognitive_vln.mapping.elevation import ElevationEvidence
+from cognitive_vln.mapping.geometry import Floor, Fusion, geometry, graph_distances
+from cognitive_vln.mapping.manual import Recorder
+from cognitive_vln.mapping.semantic import bind, decision_graph
+from cognitive_vln.mapping.stair_graph import connector_catalog, trace_runs, elevation_summary, route_elevation_summary
+from cognitive_vln.semantic.navigation import Motor, Planner, rank, record_history
+from cognitive_vln.semantic.retrieval import decision_input
 from test_stair_navigation import StairSim, cloud
 
 

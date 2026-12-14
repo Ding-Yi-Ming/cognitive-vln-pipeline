@@ -15,7 +15,7 @@ from zipfile import ZipFile
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from cognitive_vln.io import file_digest
-from cognitive_vln.v3.candidate_supplement import SUPPLEMENT_MODELS
+from cognitive_vln.semantic.candidate_supplement import SUPPLEMENT_MODELS
 from check_candidate_regression import compare, read_run
 
 VARIANTS={"E0":None,"E1":("full",.10),"E2":("clauses",0.),

@@ -7,12 +7,12 @@ import numpy as np
 from scipy.ndimage import distance_transform_edt
 
 from cognitive_vln.io import read_json
-from cognitive_vln.v2.coverage import assess, geometry_completion_reasons
-from cognitive_vln.v2.frontier import (FrontierHistory, automatic_global_choice, frontier_routes,
+from cognitive_vln.mapping.coverage import assess, geometry_completion_reasons
+from cognitive_vln.mapping.frontier import (FrontierHistory, automatic_global_choice, frontier_routes,
                                        known_routes, navigation_targets)
-from cognitive_vln.v2.geometry import Floor, Fusion
-from cognitive_vln.v2.manual import Recorder
-from cognitive_vln.v2.multilevel import PASSAGE, elevation_passages, supported_landing
+from cognitive_vln.mapping.geometry import Floor, Fusion
+from cognitive_vln.mapping.manual import Recorder
+from cognitive_vln.mapping.multilevel import PASSAGE, elevation_passages, supported_landing
 from test_stair_navigation import StairSim
 
 

@@ -5,18 +5,18 @@ import sys
 
 from .io import file_digest, read_json, write_json
 from .performance import run_metrics
-from .v2 import build, manual, reference_audit
-from .v2.object_vocabulary import OBJECT_PROTOCOL, VOCABULARY_REVISION, prompt_vocabulary
+from .mapping import build, manual, reference_audit
+from .mapping.object_vocabulary import OBJECT_PROTOCOL, VOCABULARY_REVISION, prompt_vocabulary
 from .pipeline.object_fusion import evidence_policy
 from .sam31_detector import (
     CHECKPOINT, IMAGE_SIZE, checkpoint, detector_mode, independent_labeling, matches_detector_weights,
     prompt_policy, segmentation_mode,
 )
-from .v2.range_observations import EVIDENCE_PROTOCOL
-from .v2.stair_graph import ELEVATION_CONNECTOR_PROTOCOL
-from .v3 import evaluate, map as review, region_refine, replay_objects, instance_labeler, review_frozen_portals
-from .v3.semantic_keyframes import SemanticKeyframes
-from .v3 import directional_bindings, sol_navigation
+from .mapping.range_observations import EVIDENCE_PROTOCOL
+from .mapping.stair_graph import ELEVATION_CONNECTOR_PROTOCOL
+from .semantic import evaluate, map as review, region_refine, replay_objects, instance_labeler, review_frozen_portals
+from .semantic.semantic_keyframes import SemanticKeyframes
+from .semantic import directional_bindings, sol_navigation
 
 CONFIG = "configs/main.json"
 
@@ -73,7 +73,7 @@ def map_scene(argv):
             source=read_json(path).get("source",{})
             mapping = {**cfg["mapping"], "sam31_mode":args.sam31_mode or segmentation_mode(cfg["mapping"])}
             independent=independent_labeling(mapping) and not args.no_detector
-            from .v3.landmark_mapping import (enabled as landmark_enabled, fixed_landmark_prompts,
+            from .semantic.landmark_mapping import (enabled as landmark_enabled, fixed_landmark_prompts,
                                               configure_fixed_landmark_mapping, FIXED_DETECTION_PROTOCOL)
             fixed_landmarks = landmark_enabled({**cfg, "mapping": mapping})
             if fixed_landmarks:
@@ -175,7 +175,7 @@ def rebuild_map(argv):
         if args.vocabulary_tier is not None:
             cfg["mapping"]["detector_vocabulary_tier"] = args.vocabulary_tier
             cfg["mapping"].pop("detector_classes", None)
-        from .v3.landmark_mapping import enabled as landmark_enabled, configure_fixed_landmark_mapping
+        from .semantic.landmark_mapping import enabled as landmark_enabled, configure_fixed_landmark_mapping
         if landmark_enabled(cfg):
             configure_fixed_landmark_mapping(cfg["mapping"])
         if segmentation_mode(cfg["mapping"]) != "automatic":

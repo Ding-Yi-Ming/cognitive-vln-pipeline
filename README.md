@@ -1,5 +1,7 @@
 # Cognitive-VLN
 
+当前仓库只有一套建图与导航实现，按功能组织：`cognitive_vln/mapping/` 负责传感器采集、几何建图和环境探索，`cognitive_vln/semantic/` 负责语义地图审核、地标检索与闭环导航，`cognitive_vln/pipeline/` 保存共享算法。统一入口为 `python -m cognitive_vln.cli`（或 `cognitive-vln`）。既有地图的协议标识和外部模型名称保持不变。
+
 当前唯一研究协议：R2R-CE 官方仿真设置、随机任务驱动的 GPT 语义局部建图、最后一次全局补漏、冻结后的统一证据地图导航（当前默认仅使用冻结地图；实验性现场增量感知可独立恢复）。旧实验入口和历史场景专用复核文件不再提供。
 
 详细要求：[当前建图协议](docs/mapping.md)。唯一仓库默认配置：[configs/main.json](configs/main.json)。
@@ -92,7 +94,7 @@ Sol 每步收到完整地标表、出入口及其连接状态、全部高层节�
 实机采用成熟的 [RTAB-Map ROS2](https://github.com/introlab/rtabmap_ros/tree/ros2)，而非在 Python 中自研 SLAM。已有 Livox MID-360 驱动输出 PointCloud2、RealSense 对齐 RGB-D、时间同步及标定 TF 后，按实际话题设置环境变量，运行 `scripts/rtabmap_mid360.sh`（可选已有 FAST-LIO2 里程计）。另开终端执行：
 
 ```bash
-python -m cognitive_vln.v2.ros_slam --base-frame "$BASE_FRAME" \
+python -m cognitive_vln.mapping.ros_slam --base-frame "$BASE_FRAME" \
   --radius "$ROBOT_RADIUS_WITH_MARGIN_M" --height "$ROBOT_HEIGHT_M" \
   --output artifacts/robot/traversability.json
 ```

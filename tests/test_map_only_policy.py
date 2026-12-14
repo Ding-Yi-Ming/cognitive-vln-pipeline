@@ -9,9 +9,9 @@ from unittest.mock import patch
 
 import numpy as np
 
-from cognitive_vln.v3 import evaluate, navigation
-from cognitive_vln.v3.evaluate import policy_protocol, validate_frozen_map
-from cognitive_vln.v3.map_only_policy import query_anchors, rank
+from cognitive_vln.semantic import evaluate, navigation
+from cognitive_vln.semantic.evaluate import policy_protocol, validate_frozen_map
+from cognitive_vln.semantic.map_only_policy import query_anchors, rank
 
 
 def minimal_map():
@@ -34,7 +34,7 @@ def minimal_map():
 
 class MapOnlyTests(unittest.TestCase):
     def test_stop_payload_omits_approach_node_distance_only(self):
-        from cognitive_vln.v3.map_only_retrieval import decision_input
+        from cognitive_vln.semantic.map_only_retrieval import decision_input
         planner=navigation.Planner(minimal_map(),[],{"evidence":{
             "history_full":12,"history_compact":4}},policy="map_only")
         observations=[{"current_region":"bath","name":"bathroom"},
@@ -283,8 +283,8 @@ class MapOnlyTests(unittest.TestCase):
         self.assertEqual(obj,before)
 
     def test_dynamic_coarse_compares_walked_route_not_straight_line(self):
-        from cognitive_vln.v2.geometry import graph_distances
-        from cognitive_vln.v3.map_only_policy import nearer_coarse_approach
+        from cognitive_vln.mapping.geometry import graph_distances
+        from cognitive_vln.semantic.map_only_policy import nearer_coarse_approach
         positions={"start":[0.,0.,0.],"near_across_wall":[1.,0.,0.],
                    "detour":[0.,0.,4.],"open_side":[4.,0.,0.],"fixed":[6.,0.,0.]}
         nodes={n:{"position":pos,"adjacent":[]} for n,pos in positions.items()}
@@ -314,7 +314,7 @@ class MapOnlyTests(unittest.TestCase):
         self.assertIsNone(nearer_coarse_approach(planner,obj,targets,goals,distances,"start"))
 
     def test_dynamic_coarse_rejects_untrusted_or_non_global_objects(self):
-        from cognitive_vln.v3.map_only_policy import nearer_coarse_approach
+        from cognitive_vln.semantic.map_only_policy import nearer_coarse_approach
         target={"node":"alt","kind":"near_landmark","approach_quality":"near",
                 "approach_range_m":.5,"status":"observation_supported_landing",
                 "visibility_method":"registered_observation","evidence_ref":"frame:front"}
@@ -328,7 +328,7 @@ class MapOnlyTests(unittest.TestCase):
                                                [target],goals,distances,None))
 
     def test_region_hint_both_sides_in_executable_candidate_groups(self):
-        from cognitive_vln.v2.geometry import graph_distances
+        from cognitive_vln.mapping.geometry import graph_distances
         data=minimal_map();nodes=data["geometry"]["nodes"];edges=data["geometry"]["edges"]
         for i,n in enumerate(("a","kitchen_sink","bath_sink","unknown_sink")):
             nodes[n]={"position":[float(i),0.,0.],"floor":0,"roles":[],"regions":[],
@@ -359,7 +359,7 @@ class MapOnlyTests(unittest.TestCase):
         self.assertEqual(set(r["node"] for r in groups[1]),set(proposals))
 
     def test_ordered_retrieval_preserves_topology_candidate_group(self):
-        from cognitive_vln.v2.geometry import graph_distances
+        from cognitive_vln.mapping.geometry import graph_distances
         data=minimal_map(); nodes=data["geometry"]["nodes"]; edges=data["geometry"]["edges"]
         for i,n in enumerate(("a","sink","near_bed","far_bed")):
             nodes[n]={"position":[float(i),0.,0.],"floor":0,"roles":[],"regions":[],"entities":[],"adjacent":[]}

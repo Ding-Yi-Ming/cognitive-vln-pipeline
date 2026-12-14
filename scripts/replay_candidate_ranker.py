@@ -17,10 +17,10 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from cognitive_vln.pipeline.world import Grid
-from cognitive_vln.v2.geometry import Floor
-from cognitive_vln.v3.candidate_ranker import EttinRanker
-from cognitive_vln.v3.candidate_supplement import BlinkSupplement
-from cognitive_vln.v3.navigation import Planner
+from cognitive_vln.mapping.geometry import Floor
+from cognitive_vln.semantic.candidate_ranker import EttinRanker
+from cognitive_vln.semantic.candidate_supplement import BlinkSupplement
+from cognitive_vln.semantic.navigation import Planner
 
 
 def forward(rotation):

@@ -5,8 +5,8 @@ from unittest.mock import Mock, patch
 import pytest
 
 from cognitive_vln.io import read_json
-from cognitive_vln.v3 import sol_navigation as nav
-from cognitive_vln.v3.decision_limits import DecisionGuard
+from cognitive_vln.semantic import sol_navigation as nav
+from cognitive_vln.semantic.decision_limits import DecisionGuard
 
 
 @pytest.mark.parametrize("name", ["main", "gpt_only"])
@@ -67,7 +67,7 @@ def test_free_node_exit_conditions(actions, count, terminal, tmp_path):
 
 
 def test_remote_blink_preserves_scores_and_caller_settings():
-    from cognitive_vln.v3.candidate_supplement import WorkerBlinkSupplement
+    from cognitive_vln.semantic.candidate_supplement import WorkerBlinkSupplement
     worker = Mock(meta={"gap": .15, "strategy": "clauses", "model": "blink"})
     worker.call.return_value = {"scores": [.82, .21]}
     ranker = WorkerBlinkSupplement(worker, gap=.1, strategy="full")

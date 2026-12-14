@@ -10,10 +10,10 @@ from cognitive_vln.pipeline.surface_voxels import FIELD, decode_surface
 from cognitive_vln.pipeline.view_pipeline import admit_view
 from cognitive_vln.pipeline.world import World
 from cognitive_vln.sam31_detector import hybrid_proposals
-from cognitive_vln.v2.build import load_depth
-from cognitive_vln.v2.landmark_tiers import is_core_review_category
-from cognitive_vln.v2.object_vocabulary import sam31_mapping_detections
-from cognitive_vln.v3.landmark_mapping import mark_fixed_proposals
+from cognitive_vln.mapping.build import load_depth
+from cognitive_vln.mapping.landmark_tiers import is_core_review_category
+from cognitive_vln.mapping.object_vocabulary import sam31_mapping_detections
+from cognitive_vln.semantic.landmark_mapping import mark_fixed_proposals
 
 
 def read_jsonl(path):

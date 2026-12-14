@@ -3,12 +3,12 @@ from unittest.mock import patch
 
 import pytest
 
-from cognitive_vln.v3.evaluate_landmark_routes import main
-from cognitive_vln.v3.instruction_roles import (assign_roles, focus_index, normalize, opening_request,
+from cognitive_vln.semantic.evaluate_landmark_routes import main
+from cognitive_vln.semantic.instruction_roles import (assign_roles, focus_index, normalize, opening_request,
                                                terminal_rewards)
-from cognitive_vln.v3.landmark_routes import LandmarkIndex, landmarks
-from cognitive_vln.v3.ordered_retrieval import words
-from cognitive_vln.v3.route_relations import (choose_spatial_route, end_of_flight, opening_evidence,
+from cognitive_vln.semantic.landmark_routes import LandmarkIndex, landmarks
+from cognitive_vln.semantic.ordered_retrieval import words
+from cognitive_vln.semantic.route_relations import (choose_spatial_route, end_of_flight, opening_evidence,
                                              opposite_side, transitions)
 
 
@@ -69,7 +69,7 @@ def fixture_index(roles=True):
     nodes = {k: dict(adjacent=[], position=[i-1, 0, 0], regions=[k]) for i, k in enumerate("abcde")}
     planner = SimpleNamespace(nodes=nodes, edges={}, blocked=set(), regions=sem["regions"],
                               data=dict(semantic=sem))
-    with patch("cognitive_vln.v3.landmark_routes.map_facts", return_value=(facts, bindings)):
+    with patch("cognitive_vln.semantic.landmark_routes.map_facts", return_value=(facts, bindings)):
         return LandmarkIndex({"semantic": sem}, roles=roles), planner
 
 
@@ -156,7 +156,7 @@ def test_context_vectors_do_not_create_a_match_to_an_unrelated_head():
     sem = semantic()
     facts = dict(regions=sem["regions"], landmarks=sem["entities"], portals={})
     bindings = {"a": {"near_landmark": ["x"]}}
-    with patch("cognitive_vln.v3.landmark_routes.map_facts", return_value=(facts, bindings)):
+    with patch("cognitive_vln.semantic.landmark_routes.map_facts", return_value=(facts, bindings)):
         idx = LandmarkIndex({"semantic": sem}, Encoder(), contextual=True)
     assert idx.cost["input_tokens"] == 2*len(idx.ids)
     _, planner = fixture_index()
@@ -164,7 +164,7 @@ def test_context_vectors_do_not_create_a_match_to_an_unrelated_head():
 
 
 def test_guard_rejects_unrequested_height_and_semantic_only_approach():
-    from cognitive_vln.v3.route_guard import arbitrate
+    from cognitive_vln.semantic.route_guard import arbitrate
     idx, planner = fixture_index()
     planner.floors = [SimpleNamespace(cell=.1)]
     def route(goal, rise=0.):
@@ -181,7 +181,7 @@ def test_guard_rejects_unrequested_height_and_semantic_only_approach():
 
 
 def test_guard_safeguards_qualifier_and_ignores_marginal_traversal_difference():
-    from cognitive_vln.v3.route_guard import prefer_spatial
+    from cognitive_vln.semantic.route_guard import prefer_spatial
     prior = dict(goal="a", bindings=["x"], matched_words=["table"], owner=False,
                  qualifiers=["chair"], vertical_cost=0., across_m=2.)
     other = dict(prior, goal="b", bindings=["y"], across_m=2.1)
@@ -191,7 +191,7 @@ def test_guard_safeguards_qualifier_and_ignores_marginal_traversal_difference():
 
 
 def test_guard_reuses_index_without_changing_either_route_or_hiding_costs():
-    from cognitive_vln.v3.evaluate_landmark_routes import guarded_proposals
+    from cognitive_vln.semantic.evaluate_landmark_routes import guarded_proposals
     idx, planner = fixture_index()
     planner.floors = [SimpleNamespace(cell=.1)]
     def generate(index, *args):
@@ -200,7 +200,7 @@ def test_guard_reuses_index_without_changing_either_route_or_hiding_costs():
                       matched=[key, key], path=[[0., 0., 0.], [1., 0., 0.]])
         return [option], parse("Wait by the table in the kitchen."), dict(calls=1, input_tokens=9)
     idx.semantic["portals"] = {}
-    with patch("cognitive_vln.v3.evaluate_landmark_routes.proposals", side_effect=generate):
+    with patch("cognitive_vln.semantic.evaluate_landmark_routes.proposals", side_effect=generate):
         pool, _, cost, (choice, meta) = guarded_proposals(
             idx, "Wait by the table in the kitchen.", planner, "a", [1., 0., 0.], [0., 0., 0.], None)
     assert choice is pool[0] and choice["goal"] == "c"
@@ -224,7 +224,7 @@ def test_context_preserves_partial_batch_and_ordered_embeddings_exactly():
     sem = dict(entities={}, regions=rooms)
     facts = dict(regions=rooms, landmarks={}, portals={})
     first, second = PaddingSensitiveEncoder(), PaddingSensitiveEncoder()
-    with patch("cognitive_vln.v3.landmark_routes.map_facts", return_value=(facts, {})):
+    with patch("cognitive_vln.semantic.landmark_routes.map_facts", return_value=(facts, {})):
         pure = LandmarkIndex({"semantic": sem}, first)
         extra = LandmarkIndex({"semantic": sem}, second, roles=True)
     assert first.sizes == [128, 1]

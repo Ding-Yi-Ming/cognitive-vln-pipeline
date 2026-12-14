@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from cognitive_vln.pipeline.point_landmarks import POINT_MODE
-from cognitive_vln.v3.directional_bindings import (
+from cognitive_vln.semantic.directional_bindings import (
     _alternatives, _eligible, _measurements, inherited_views, side,
 )
 

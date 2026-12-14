@@ -2,8 +2,8 @@
 import unittest
 from types import SimpleNamespace
 
-from cognitive_vln.v3.navigation import record_history
-from cognitive_vln.v3.map_only_policy import rank
+from cognitive_vln.semantic.navigation import record_history
+from cognitive_vln.semantic.map_only_policy import rank
 
 
 def fixture():

@@ -4,9 +4,9 @@ from unittest.mock import patch
 
 import pytest
 
-from cognitive_vln.v3.evaluate_landmark_routes import main
-from cognitive_vln.v3.landmark_routes import LandmarkIndex
-from cognitive_vln.v3.landmark_weights import ORIGINAL, SINGLE_CHANGES, map_scales, resolve_weights
+from cognitive_vln.semantic.evaluate_landmark_routes import main
+from cognitive_vln.semantic.landmark_routes import LandmarkIndex
+from cognitive_vln.semantic.landmark_weights import ORIGINAL, SINGLE_CHANGES, map_scales, resolve_weights
 from scripts.audit_landmark_weights import compare
 
 
@@ -55,7 +55,7 @@ def test_binary_keeps_admission_and_spatial_binding_rules():
     obj = {"name": "bed", "category": "bed", "status": "confirmed"}
     data = {"semantic": {"entities": {"e": obj}, "regions": {}}}
     planner = SimpleNamespace(**geometry(), blocked=set())
-    with patch("cognitive_vln.v3.landmark_routes.map_facts",
+    with patch("cognitive_vln.semantic.landmark_routes.map_facts",
                return_value=(facts, {"c": {"patch_side_m": ["e"]}})):
         idx = LandmarkIndex(data, weights=SINGLE_CHANGES["binary"])
     assert idx.ground("Walk to the bed", planner)[1][0]["c"] == pytest.approx(.8 * 1.8)

@@ -2,9 +2,9 @@ from unittest.mock import Mock, patch
 from types import SimpleNamespace
 import pytest
 
-from cognitive_vln.v3.nav2_recovery import DecisionProgressChecker
-from cognitive_vln.v3.route_elevation import choose_by_height, elevation_intent, height_penalty
-from cognitive_vln.v3.evaluate_landmark_routes import navigate
+from cognitive_vln.semantic.nav2_recovery import DecisionProgressChecker
+from cognitive_vln.semantic.route_elevation import choose_by_height, elevation_intent, height_penalty
+from cognitive_vln.semantic.evaluate_landmark_routes import navigate
 
 
 @pytest.mark.parametrize("instruction,directions", [
@@ -56,7 +56,7 @@ def test_loops_are_failed_movements_not_stops():
     sim.pose.return_value = {"position": [0., 0., 0.]}
     index.routes.return_value = ([dict(goal="a")], [], {})
     cfg = {"decision": {"max_decisions": 10, "max_stationary_repeats": 3}}
-    module = "cognitive_vln.v3.evaluate_landmark_routes."
+    module = "cognitive_vln.semantic.evaluate_landmark_routes."
     with patch(module+"Planner") as planner, patch(module+"Motor") as motor, patch(module+"Live"), \
             patch(module+"materialize"), patch(module+"route_choices", return_value={"a": (0,0,[])}), \
             patch(module+"checked_path"), patch(module+"describe"):

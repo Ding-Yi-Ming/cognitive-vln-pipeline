@@ -13,9 +13,9 @@ from cognitive_vln.sam31_detector import (
     HybridSAM31Worker, UNLABELED, cached_sam_detection, hybrid_proposals,
     segmentation_mode, independent_labeling, detector_mode, prompt_policy,
 )
-from cognitive_vln.v2.object_vocabulary import sam31_mapping_detections
-from cognitive_vln.v3.instance_labeler import parse_response
-from cognitive_vln.v3.targeted_object_review import panel
+from cognitive_vln.mapping.object_vocabulary import sam31_mapping_detections
+from cognitive_vln.semantic.instance_labeler import parse_response
+from cognitive_vln.semantic.targeted_object_review import panel
 
 
 def mask(category, x0,y0,x1,y1,confidence=.8):

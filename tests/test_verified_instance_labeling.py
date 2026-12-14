@@ -12,16 +12,16 @@ from cognitive_vln.sam31_detector import UNLABELED, hybrid_proposals
 from cognitive_vln.pipeline.world import World
 from cognitive_vln.pipeline.surface_voxels import observed_voxels, encode_surface, FIELD
 from cognitive_vln.instance_label_worker import decode_final_answer
-from cognitive_vln.v3.large_instance_review import candidate_groups
+from cognitive_vln.semantic.large_instance_review import candidate_groups
 from test_large_instance_review import row as review_row
-from cognitive_vln.v3.instance_labeler import (freeze_instances, load_frozen, annotate,
+from cognitive_vln.semantic.instance_labeler import (freeze_instances, load_frozen, annotate,
     apply_labels, representative_observations, annotation_settings_sha256, MODELS)
-from cognitive_vln.v3.verified_instance_labeling import (
+from cognitive_vln.semantic.verified_instance_labeling import (
     validate_verdict, resolve, needs_arbitration, sam_evidence, ROLES,
 )
-from cognitive_vln.v2.landmark_tiers import gpt_visual_confirmation
-from cognitive_vln.v3.evidence_trust import object_trust
-from cognitive_vln.v3.targeted_object_review import mandatory_core_review
+from cognitive_vln.mapping.landmark_tiers import gpt_visual_confirmation
+from cognitive_vln.semantic.evidence_trust import object_trust
+from cognitive_vln.semantic.targeted_object_review import mandatory_core_review
 from test_instance_labeler import row
 from test_sam31_area_range_policy import CAM as CAMERA
 

@@ -10,10 +10,10 @@ from PIL import Image
 
 from cognitive_vln.pipeline.object_fusion import landmark_hint_conflict
 from cognitive_vln.pipeline.teacher import TeacherError
-from cognitive_vln.v2.landmark_tiers import CORE_OBJECTS
-from cognitive_vln.v3.evidence_trust import object_trust
-from cognitive_vln.v3.instance_labeler import apply_labels, freeze_instances, load_frozen, annotation_settings_sha256
-from cognitive_vln.v3.landmark_mapping import (
+from cognitive_vln.mapping.landmark_tiers import CORE_OBJECTS
+from cognitive_vln.semantic.evidence_trust import object_trust
+from cognitive_vln.semantic.instance_labeler import apply_labels, freeze_instances, load_frozen, annotation_settings_sha256
+from cognitive_vln.semantic.landmark_mapping import (
     AUDIT_PROMPT, VALIDATION_PROMPT, DISCOVERY_PROMPT, DISCOVERY_PROTOCOL, PHYSICAL_OBJECT_RULES, LANDMARK_PROTOCOL, attach_discovery, annotate_landmarks,
     landmark_extent, prepare_discovery, prompts_for_view, validate_discovery, parse_discovery, decode_json, validation_image_refs, validate_visual_batch, validation_response_schema, VALIDATION_REASON_MAX_CHARS, proposed_label_evidence, gpt_review_reasons, compact_validation_context,
 )
@@ -62,7 +62,7 @@ class External:
 
 class LandmarkMappingTests(unittest.TestCase):
     def test_gpt_can_reject_indistinct_pixels_only_with_clean_cited_evidence(self):
-        from cognitive_vln.v3.landmark_mapping import validate_batch
+        from cognitive_vln.semantic.landmark_mapping import validate_batch
         refs = {"a": ["f:front"]}
         row = dict(verdict(["f:front"], None), status="rejected", object_type="unclear",
                    visual_cues={"f:front": "Blurred outline only."}, remove_refs={})
@@ -82,9 +82,9 @@ class LandmarkMappingTests(unittest.TestCase):
         self.assertIn("a", check(row, repair=False)[1])
 
     def test_fixed_detection_full_vocabulary_without_qwen_evidence(self):
-        from cognitive_vln.v3 import landmark_mapping as lm
+        from cognitive_vln.semantic import landmark_mapping as lm
         from cognitive_vln.pipeline.material_risk import active_material_prompts
-        from cognitive_vln.v2.object_vocabulary import BASE_OBJECTS
+        from cognitive_vln.mapping.object_vocabulary import BASE_OBJECTS
         from unittest.mock import patch
         with TemporaryDirectory() as tmp:
             root=Path(tmp)
@@ -106,7 +106,7 @@ class LandmarkMappingTests(unittest.TestCase):
                 paths=lm.prepare_fixed_detection(cfg,frames,images,root,root,dense=True,depth_loader=None)
             self.assertTrue(images.closed)
             self.assertEqual(set(paths),{"a:front"})
-            from cognitive_vln.v3.navigation_attachment_policy import ATTRIBUTE_ONLY_PROMPTS
+            from cognitive_vln.semantic.navigation_attachment_policy import ATTRIBUTE_ONLY_PROMPTS
             base = set(BASE_OBJECTS) - ATTRIBUTE_ONLY_PROMPTS
             expected_prompts = base | set(active_material_prompts(base))
             self.assertEqual(set(lm.fixed_landmark_prompts(include_attribute_only=True)),
@@ -169,10 +169,10 @@ class LandmarkMappingTests(unittest.TestCase):
         cfg = {"instance_labeling": {"strategy": "landmark"}}
         current = annotation_settings_sha256(cfg)
         baseline = annotation_settings_sha256({})
-        with patch("cognitive_vln.v3.landmark_mapping.DISCOVERY_PROMPT", "old prompt"):
+        with patch("cognitive_vln.semantic.landmark_mapping.DISCOVERY_PROMPT", "old prompt"):
             self.assertEqual(current, annotation_settings_sha256(cfg))
             self.assertEqual(baseline, annotation_settings_sha256({}))
-        with patch("cognitive_vln.v3.landmark_mapping.FIXED_DETECTION_PROTOCOL", "old policy"):
+        with patch("cognitive_vln.semantic.landmark_mapping.FIXED_DETECTION_PROTOCOL", "old policy"):
             self.assertNotEqual(current, annotation_settings_sha256(cfg))
         self.assertEqual(DISCOVERY_PROTOCOL, "vlm_category_inventory_v9_precision_first_core_sam")
         self.assertIn("Precision is more important than recall", DISCOVERY_PROMPT)
@@ -393,9 +393,9 @@ class LandmarkMappingTests(unittest.TestCase):
         self.assertEqual(context(None)["view_pairs"],[["f:front",1,2]])
 
     def test_blind_request_is_identical_for_different_sam_hypotheses(self):
-        from cognitive_vln.v3.local_category_agreement import REVIEW_CLASSES
-        from cognitive_vln.v3.landmark_mapping import review_landmark_batches
-        from cognitive_vln.v3.instance_labeler import settings
+        from cognitive_vln.semantic.local_category_agreement import REVIEW_CLASSES
+        from cognitive_vln.semantic.landmark_mapping import review_landmark_batches
+        from cognitive_vln.semantic.instance_labeler import settings
         from collections import Counter
         with TemporaryDirectory() as tmp:
             root=Path(tmp); image=root/"rgb.jpg"
@@ -409,7 +409,7 @@ class LandmarkMappingTests(unittest.TestCase):
                 seen.append(request)
                 return {"text":json.dumps({"a":checks("chair")})}
             outcomes=[]
-            with patch("cognitive_vln.v3.landmark_mapping.cached_call",side_effect=call):
+            with patch("cognitive_vln.semantic.landmark_mapping.cached_call",side_effect=call):
                 for label in ("chair","sofa"):
                     local, errors={},{}
                     review_landmark_batches(None,path,frozen,["a"],cfg,root,Counter(),root,
@@ -426,7 +426,7 @@ class LandmarkMappingTests(unittest.TestCase):
             self.assertFalse(outcomes[1]["checks"]["category_correct"])
 
     def test_independent_category_agreement_is_not_exact_string_or_blind_approval(self):
-        from cognitive_vln.v3.local_category_agreement import REVIEW_CLASSES
+        from cognitive_vln.semantic.local_category_agreement import REVIEW_CLASSES
         self.assertEqual(len(REVIEW_CLASSES),240)
         cases=[("television","tv","television",True),
                ("sofa","couch","sofa",True),
@@ -456,8 +456,8 @@ class LandmarkMappingTests(unittest.TestCase):
             self.assertIn("a",errors);self.assertIn("_unexpected_ids",errors)
 
     def test_blind_category_agreement_downstream_trust_and_risk(self):
-        from cognitive_vln.v2.landmark_tiers import local_visual_confirmation, gpt_visual_confirmation
-        from cognitive_vln.v3.instance_labeler import settings
+        from cognitive_vln.mapping.landmark_tiers import local_visual_confirmation, gpt_visual_confirmation
+        from cognitive_vln.semantic.instance_labeler import settings
         r=row("a","picture")
         refs=r["views"]
         v,_=validate_visual_batch({"a":checks("painting")},{"a":refs},{"a":"picture"})
@@ -524,8 +524,8 @@ class LandmarkMappingTests(unittest.TestCase):
 
     def test_routing_strong_core_and_conflicting_or_weak_evidence(self):
         from copy import deepcopy
-        from cognitive_vln.v3.instance_labeler import settings
-        from cognitive_vln.v2.landmark_tiers import core_risk_needs_visual_review, gpt_visual_confirmation
+        from cognitive_vln.semantic.instance_labeler import settings
+        from cognitive_vln.mapping.landmark_tiers import core_risk_needs_visual_review, gpt_visual_confirmation
         r=row("a","television")
         for i in range(1,4):
             q=deepcopy(r["attributes"][0]);q["frame"]=f"f{i}:front";q["values"]["camera_xyz"]=[.2*i,0,1]
@@ -554,8 +554,8 @@ class LandmarkMappingTests(unittest.TestCase):
 
     def test_mandatory_risk_review_overrides_strong_local_checks_but_not_sofa(self):
         from copy import deepcopy
-        from cognitive_vln.v3.instance_labeler import settings
-        from cognitive_vln.v2.landmark_tiers import mandatory_gpt_category, core_risk_needs_visual_review
+        from cognitive_vln.semantic.instance_labeler import settings
+        from cognitive_vln.mapping.landmark_tiers import mandatory_gpt_category, core_risk_needs_visual_review
         cfg=settings({"instance_labeling":{"strategy":"landmark","require_gpt_core_review":False}})
         for label in ("curtain","mirror","blind","glass table","cabinet","table","sofa"):
             r=row("a",label)
@@ -582,7 +582,7 @@ class LandmarkMappingTests(unittest.TestCase):
             self.assertEqual(gpt_review_reasons(r,v,cfg),ordinary_reasons)
 
     def test_single_position_is_not_a_standalone_gpt_reason(self):
-        from cognitive_vln.v3.instance_labeler import settings
+        from cognitive_vln.semantic.instance_labeler import settings
         cfg = settings({"instance_labeling":{"strategy":"landmark"}})
         r = row("a", "pillow")
         refs = r["views"]
@@ -695,7 +695,7 @@ class LandmarkMappingTests(unittest.TestCase):
             self.assertEqual(pending_obj["vlm_annotation"]["protocol"],LANDMARK_PROTOCOL)
 
     def test_large_gpt_batch_profiles_keep_local_review_unchanged(self):
-        from cognitive_vln.v3.instance_labeler import settings
+        from cognitive_vln.semantic.instance_labeler import settings
         configs = Path(__file__).resolve().parents[1] / "configs"
         hybrid_raw = json.loads((configs / "main.json").read_text())
         pure_raw = json.loads((configs / "gpt_only.json").read_text())

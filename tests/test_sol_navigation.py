@@ -6,9 +6,9 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from cognitive_vln.v3 import sol_navigation as nav
-from cognitive_vln.v3.directional_bindings import PROTOCOL
-from cognitive_vln.v3.sol_context import (directional_preview, history_entry, map_facts,
+from cognitive_vln.semantic import sol_navigation as nav
+from cognitive_vln.semantic.directional_bindings import PROTOCOL
+from cognitive_vln.semantic.sol_context import (directional_preview, history_entry, map_facts,
                                           movement_details, relative, route_preview, travel_sketch)
 
 
@@ -73,7 +73,7 @@ def test_decision_offers_all_high_and_nearby_without_target_leakage():
     planner = SimpleNamespace(nodes=data["geometry"]["nodes"], edges=data["geometry"]["edges"],
                               floor=lambda point: None)
     with patch.object(nav, "route_choices", return_value={"b": (1., "b", [])}), \
-            patch("cognitive_vln.v3.sol_context.route_evidence", return_value=[
+            patch("cognitive_vln.semantic.sol_context.route_evidence", return_value=[
                 {"type": "pass_landmark", "label": "arch", "side": "right"},
                 {"type": "approach_landmark", "entity": "o", "side": "left"}]):
         ctx, choices = nav.decision_input(data, facts, "Find the arch", planner, None,
@@ -119,7 +119,7 @@ def test_history_and_current_frame_follow_actual_path(tmp_path, attached, reply,
     cfg = {"decision": {"max_decisions": 2}, "evidence": {"local_object_activation_m": 1.}}
     with patch.object(nav, "Planner", return_value=planner), patch.object(nav, "Motor", return_value=motor), \
             patch.object(nav, "Live", return_value=live), patch.object(nav, "route_choices", side_effect=[route, route if attached else {}]), \
-            patch("cognitive_vln.v3.sol_context.route_evidence", return_value=[]), \
+            patch("cognitive_vln.semantic.sol_context.route_evidence", return_value=[]), \
             patch.object(nav, "record_history", return_value={"regions": [], "moved_m": .5, "events": []}):
         result = nav.navigate(sim, SimpleNamespace(instruction="Enter the arch"), data,
                               [], cfg, teacher, map_facts(data), rgb_dir=tmp_path if rgb else None)

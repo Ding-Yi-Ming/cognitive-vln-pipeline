@@ -1,8 +1,8 @@
 from copy import deepcopy
 import numpy as np
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
-from cognitive_vln.v3.observation_repair import observation_key
-from cognitive_vln.v3.pre_review_cross_source import (PROTOCOL, plan_cross_source,
+from cognitive_vln.semantic.observation_repair import observation_key
+from cognitive_vln.semantic.pre_review_cross_source import (PROTOCOL, plan_cross_source,
     replay_cross_source, prepare_cross_source)
 
 def row(ref, points):
@@ -52,7 +52,7 @@ def test_low_overlap_wrong_category_and_ambiguous_render_stay_independent():
     assert not plan_cross_source(rows,labels,evidence)
 
 def test_near_visual_group_accepts_offset_and_compatible_names():
-    from cognitive_vln.v3.near_identity_premerge import plan_near_sources
+    from cognitive_vln.semantic.near_identity_premerge import plan_near_sources
     rows,labels,evidence=scene(100)
     pts=np.array([[i*.025+.01,.06,.01] for i in range(100)])
     rows["native"]=row("f002:original_front",pts)
@@ -68,7 +68,7 @@ def test_near_visual_group_accepts_offset_and_compatible_names():
     assert derived["instances"]["sim"]["attributes"]==rows["sim"]["attributes"]
 
 def test_near_group_protects_native_glass_and_keeps_fragment_evidence():
-    from cognitive_vln.v3.near_identity_premerge import plan_near_sources
+    from cognitive_vln.semantic.near_identity_premerge import plan_near_sources
     rows,labels,evidence=scene(100)
     rows["native"]["attributes"][0]["values"]["material_hint"]="glass"
     plans,stats=plan_near_sources(rows,labels,evidence)
@@ -86,7 +86,7 @@ def test_near_group_protects_native_glass_and_keeps_fragment_evidence():
     assert "native" not in derived["instances"]
 
 def test_near_group_does_not_cross_distinct_veto_or_erase_native_glass_table():
-    from cognitive_vln.v3.near_identity_premerge import plan_near_sources
+    from cognitive_vln.semantic.near_identity_premerge import plan_near_sources
     rows,labels,evidence=scene(100)
     assert not plan_near_sources(rows,labels,evidence,blocked=[["native","sim"]])[0]
     for label in labels.values():
@@ -96,7 +96,7 @@ def test_near_group_does_not_cross_distinct_veto_or_erase_native_glass_table():
 
 
 def test_hard_dedup_manifest_never_links_donor_images(tmp_path,monkeypatch):
-    from cognitive_vln.v3 import instance_labeler, landmark_mapping, pre_review_cross_source
+    from cognitive_vln.semantic import instance_labeler, landmark_mapping, pre_review_cross_source
     from cognitive_vln.io import write_json, read_json
     rows,labels,evidence=scene(100)
     frozen={"instances":rows,"evidence":evidence,"metadata":{}}
@@ -120,8 +120,8 @@ def test_hard_dedup_manifest_never_links_donor_images(tmp_path,monkeypatch):
     assert frozen==before and read_json(source)==before
 
 def test_annotate_does_not_restore_donor_after_carrier_correction(tmp_path,monkeypatch):
-    from cognitive_vln.v3 import instance_labeler, landmark_mapping
-    from cognitive_vln.v3 import pre_review_geometry, pre_review_cross_source
+    from cognitive_vln.semantic import instance_labeler, landmark_mapping
+    from cognitive_vln.semantic import pre_review_geometry, pre_review_cross_source
     from cognitive_vln.io import write_json
     rows,labels,evidence=scene(100)
     plans=plan_cross_source(rows,labels,evidence)
@@ -154,7 +154,7 @@ def test_annotate_does_not_restore_donor_after_carrier_correction(tmp_path,monke
 
 
 def test_near_premerge_same_frame_overlapping_outlines_not_distinct():
-    from cognitive_vln.v3.mask_identity import same_frame_conflict, all_masks_covered
+    from cognitive_vln.semantic.mask_identity import same_frame_conflict, all_masks_covered
     a={"attributes":[{"frame":"f001:front","values":{"polygon":[[.1,.1],[.8,.1],[.8,.8]]}}]}
     b={"attributes":[{"frame":"f001:front","values":{"polygon":[[.11,.1],[.8,.1],[.8,.8]]}}]}
     assert not same_frame_conflict(a,b)

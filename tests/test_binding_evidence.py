@@ -6,12 +6,12 @@ import numpy as np
 import pytest
 
 from cognitive_vln.pipeline.point_landmarks import POINT_MODE
-from cognitive_vln.v2.geometry import Floor
-from cognitive_vln.v3 import sol_navigation as sol
-from cognitive_vln.v3.approach_refine import POINT_RAY
-from cognitive_vln.v3.directional_bindings import PROTOCOL, _refresh_points
-from cognitive_vln.v3.map import route_evidence
-from cognitive_vln.v3.sol_context import directional_preview, history_entry, map_facts
+from cognitive_vln.mapping.geometry import Floor
+from cognitive_vln.semantic import sol_navigation as sol
+from cognitive_vln.semantic.approach_refine import POINT_RAY
+from cognitive_vln.semantic.directional_bindings import PROTOCOL, _refresh_points
+from cognitive_vln.semantic.map import route_evidence
+from cognitive_vln.semantic.sol_context import directional_preview, history_entry, map_facts
 
 
 def scene():

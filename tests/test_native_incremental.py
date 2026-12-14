@@ -4,8 +4,8 @@ from copy import deepcopy
 import numpy as np
 
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
-from cognitive_vln.v3.native_incremental import plan_native_coverage, apply_incremental, PROTOCOL
-from cognitive_vln.v3.instance_labeler import apply_labels
+from cognitive_vln.semantic.native_incremental import plan_native_coverage, apply_incremental, PROTOCOL
+from cognitive_vln.semantic.instance_labeler import apply_labels
 
 def row(ref,points,category="chair",confirmed=False):
     out={"category":category,"position":[0.,0.,0.],"views":[ref],
@@ -70,7 +70,7 @@ def test_composite_export_does_not_publish_filtered_native_or_change_render():
 
 
 def test_same_source_never_uses_75cm_for_ordinary_objects():
-    from cognitive_vln.v3.native_incremental import plan_within_source
+    from cognitive_vln.semantic.native_incremental import plan_within_source
     pts=np.array([[i*.025+.01,.01,.01] for i in range(20)])
     for prefix in ("front","original_front"):
         a=row("f001:"+prefix,pts,"chair",True)
@@ -83,7 +83,7 @@ def test_same_source_never_uses_75cm_for_ordinary_objects():
 
 
 def test_same_source_point_and_overlapping_glass_masks():
-    from cognitive_vln.v3.native_incremental import plan_within_source
+    from cognitive_vln.semantic.native_incremental import plan_within_source
     pts=np.array([[i*.025+.01,.01,.01] for i in range(20)])
     a=row("f001:original_front",pts,"coffee table",True)
     b=row("f001:original_front",pts,"coffee table",True)
@@ -131,7 +131,7 @@ def test_within_source_replay_and_cross_domain_rejection():
 
 
 def test_final_hard_surface_ignores_optical_and_old_distinct_vetoes():
-    from cognitive_vln.v3.native_incremental import plan_within_source
+    from cognitive_vln.semantic.native_incremental import plan_within_source
     pts=np.array([[i*.025+.01,.01,.01] for i in range(40)])
     for prefix in ("front","original_front"):
         a=row("f001:"+prefix,pts,"mirror",True)

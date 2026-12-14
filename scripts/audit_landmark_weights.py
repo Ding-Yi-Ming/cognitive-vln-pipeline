@@ -7,12 +7,12 @@ from pathlib import Path
 from cognitive_vln.habitat import Habitat
 from cognitive_vln.io import file_metadata, read_json, write_json
 from cognitive_vln.pipeline.cli import annotation, immutable, task_from
-from cognitive_vln.v2.geometry import Floor
-from cognitive_vln.v3.landmark_routes import LandmarkIndex
-from cognitive_vln.v3.landmark_weights import ABLATIONS, SINGLE_CHANGES, resolve_weights
-from cognitive_vln.v3.navigation import Live, Motor, Planner
-from cognitive_vln.v3.pilot import selected_episodes
-from cognitive_vln.v3.sol_navigation import setup
+from cognitive_vln.mapping.geometry import Floor
+from cognitive_vln.semantic.landmark_routes import LandmarkIndex
+from cognitive_vln.semantic.landmark_weights import ABLATIONS, SINGLE_CHANGES, resolve_weights
+from cognitive_vln.semantic.navigation import Live, Motor, Planner
+from cognitive_vln.semantic.pilot import selected_episodes
+from cognitive_vln.semantic.sol_navigation import setup
 from cognitive_vln.worker import ModelWorker
 
 

@@ -6,10 +6,10 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pytest
 
-from cognitive_vln.v2.geometry import Floor
-from cognitive_vln.v2.navigation import smooth_path
-from cognitive_vln.v3 import navigation as nav
-from cognitive_vln.v3.sol_navigation import checked_path
+from cognitive_vln.mapping.geometry import Floor
+from cognitive_vln.mapping.navigation import smooth_path
+from cognitive_vln.semantic import navigation as nav
+from cognitive_vln.semantic.sol_navigation import checked_path
 from test_waypoint_navigation import Sim
 
 

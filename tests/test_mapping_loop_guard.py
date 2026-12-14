@@ -6,9 +6,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from cognitive_vln.io import read_json
-from cognitive_vln.v2 import manual
-from cognitive_vln.v2.loop_guard import MappingLoopGuard, blocked_choice, return_indices
-from cognitive_vln.v2.teacher_mapping import validate_action
+from cognitive_vln.mapping import manual
+from cognitive_vln.mapping.loop_guard import MappingLoopGuard, blocked_choice, return_indices
+from cognitive_vln.mapping.teacher_mapping import validate_action
 from cognitive_vln.pipeline.teacher import TeacherError
 from test_waypoint_navigation import Sim, points
 

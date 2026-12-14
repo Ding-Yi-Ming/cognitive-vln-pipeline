@@ -1,10 +1,10 @@
-# V3 discrete navigation recovery
+# Discrete navigation recovery
 
 Both text-only Sol and Qwen navigation use `v3.navigation.Motor`. Node arrival ends one movement command. Only the policy can issue STOP. The controller has no access to the annotation goal, reference route or simulator shortest paths.
 
 ## Source and scope
 
-`cognitive_vln/v3/nav2_recovery.py` translates the following components of [Navigation2 at 5cc04dc901fb](https://github.com/ros-navigation/navigation2/tree/5cc04dc901fb0316364ade345cdf77173500c641) to Python under [Apache 2.0](../cognitive_vln/pipeline/upstream_licenses/Navigation2.txt). The upstream C++ implementations, configurations and the [Nav2](https://arxiv.org/abs/2003.00368) and [Smac](https://arxiv.org/abs/2401.13078) papers inform the port.
+`cognitive_vln/semantic/nav2_recovery.py` translates the following components of [Navigation2 at 5cc04dc901fb](https://github.com/ros-navigation/navigation2/tree/5cc04dc901fb0316364ade345cdf77173500c641) to Python under [Apache 2.0](../cognitive_vln/pipeline/upstream_licenses/Navigation2.txt). The upstream C++ implementations, configurations and the [Nav2](https://arxiv.org/abs/2003.00368) and [Smac](https://arxiv.org/abs/2401.13078) papers inform the port.
 
 | Upstream implementation | Behavior retained | Local adaptation |
 | --- | --- | --- |

@@ -1,6 +1,6 @@
 import unittest
-from cognitive_vln.v3.mapping_review_priority import low_value_weak
-from cognitive_vln.v3.targeted_object_review import compact_label_context, review_candidates, settings
+from cognitive_vln.semantic.mapping_review_priority import low_value_weak
+from cognitive_vln.semantic.targeted_object_review import compact_label_context, review_candidates, settings
 
 def row(category, views=1, tier="candidate", **extra):
     return {"category":category,"confidence":.85,"status":"unconfirmed_detection",

@@ -6,10 +6,10 @@ import numpy as np
 import pytest
 from scipy.ndimage import distance_transform_edt
 
-from cognitive_vln.v2.geometry import Fusion, Floor, geometry
-from cognitive_vln.v2.coverage import assess
-from cognitive_vln.v2.teacher_mapping import validate_action
-from cognitive_vln.v2.hazards import apply_marks, detector_marks
+from cognitive_vln.mapping.geometry import Fusion, Floor, geometry
+from cognitive_vln.mapping.coverage import assess
+from cognitive_vln.mapping.teacher_mapping import validate_action
+from cognitive_vln.mapping.hazards import apply_marks, detector_marks
 
 
 MARK={"category":"swimming_pool","view":"front","polygon":[[.2,.2],[.8,.2],[.8,.8],[.2,.8]]}

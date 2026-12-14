@@ -9,12 +9,12 @@ import numpy as np
 from PIL import Image
 
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, FIELD, decode_surface, encode_surface
-from cognitive_vln.v3.instance_labeler import freeze_instances, load_frozen, apply_labels
-from cognitive_vln.v3.landmark_mapping import annotate_landmarks, VALIDATION_PROMPT, landmark_extent
-from cognitive_vln.v3.mixed_instance_recovery import prepare, prepare_candidates, apply, projected_evidence, file_record, pose_count
-from cognitive_vln.v3.cross_category_review import find_conflicts, protect_existing_from_recovery, covered_recovery
-from cognitive_vln.v3.observation_repair import repaired_rows
-from cognitive_vln.v3.landmark_mapping import review_mixed_batch
+from cognitive_vln.semantic.instance_labeler import freeze_instances, load_frozen, apply_labels
+from cognitive_vln.semantic.landmark_mapping import annotate_landmarks, VALIDATION_PROMPT, landmark_extent
+from cognitive_vln.semantic.mixed_instance_recovery import prepare, prepare_candidates, apply, projected_evidence, file_record, pose_count
+from cognitive_vln.semantic.cross_category_review import find_conflicts, protect_existing_from_recovery, covered_recovery
+from cognitive_vln.semantic.observation_repair import repaired_rows
+from cognitive_vln.semantic.landmark_mapping import review_mixed_batch
 from test_observation_repair import make_row
 
 
@@ -252,7 +252,7 @@ class MixedRecoveryTests(unittest.TestCase):
         self.assertTrue(any("multiple substantial separated" in r for r in failures.values()))
 
     def test_existing_carrier_is_never_replaced_by_larger_recovery(self):
-        from cognitive_vln.v3.cross_category_review import geometry_identity_merges
+        from cognitive_vln.semantic.cross_category_review import geometry_identity_merges
         old,new=make_row(),make_row()
         for name,row,n in [("old",old,10),("new",new,20)]:
             cells=encode_surface(np.array([[x*.025+.0125,.5125,z*.025+.0125] for x in range(n) for z in range(10)]),GRAPH_VOXEL_M)
@@ -323,8 +323,8 @@ class MixedRecoveryTests(unittest.TestCase):
 
     def test_group_review_cannot_revive_or_recontaminate_recovered_objects(self):
         from unittest.mock import patch
-        from cognitive_vln.v3.experimental_group_review import review_groups
-        from cognitive_vln.v3.observation_repair import observation_key
+        from cognitive_vln.semantic.experimental_group_review import review_groups
+        from cognitive_vln.semantic.observation_repair import observation_key
         row=contaminated()
         plan,clean=prepare(row)
         pending=deepcopy(row)
@@ -353,8 +353,8 @@ class MixedRecoveryTests(unittest.TestCase):
         def group(data,*args,**kwargs):
             self.assertEqual(set(data["semantic"]["entities"]),{"old"})
             return {}
-        with TemporaryDirectory() as td, patch("cognitive_vln.v3.experimental_group_review.pair_gate_factory",gate), \
-                patch("cognitive_vln.v3.experimental_group_review.run_large_instance_review",group):
+        with TemporaryDirectory() as td, patch("cognitive_vln.semantic.experimental_group_review.pair_gate_factory",gate), \
+                patch("cognitive_vln.semantic.experimental_group_review.run_large_instance_review",group):
             rows,verdicts,report=review_groups(frozen,raw,audit,Path(td),{"instance_labeling":{}},
                                             Path(td),{},"test")
         self.assertEqual(set(rows),{"old","recovered"})

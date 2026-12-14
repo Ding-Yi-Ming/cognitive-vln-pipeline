@@ -12,8 +12,8 @@ from PIL import Image
 from cognitive_vln import cli
 from cognitive_vln.io import read_json, write_json
 from cognitive_vln.sam31_detector import IMAGE_SIZE
-from cognitive_vln.v2.detector_images import DetectorImages
-from cognitive_vln.v3.replay_objects import pose_signature
+from cognitive_vln.mapping.detector_images import DetectorImages
+from cognitive_vln.semantic.replay_objects import pose_signature
 
 
 class DetectorResolution(unittest.TestCase):
@@ -29,8 +29,8 @@ class DetectorResolution(unittest.TestCase):
 
     def test_native_rgb_replay_keeps_other_sensors(self):
         before = deepcopy(self.cfg)
-        with TemporaryDirectory() as root, patch("cognitive_vln.v2.detector_images.scene") as assets, \
-                patch("cognitive_vln.v2.detector_images.Habitat") as habitat:
+        with TemporaryDirectory() as root, patch("cognitive_vln.mapping.detector_images.scene") as assets, \
+                patch("cognitive_vln.mapping.detector_images.Habitat") as habitat:
             capture, output = Path(root)/"capture", Path(root)/"out"
             capture.mkdir()
             assets.return_value = SimpleNamespace(path="scene.glb", identity=lambda: self.identity)
@@ -54,8 +54,8 @@ class DetectorResolution(unittest.TestCase):
             self.assertEqual(self.cfg["sensors"]["rgb_resolution"], 224)
 
     def test_calibration_mismatch_rejected(self):
-        with TemporaryDirectory() as root, patch("cognitive_vln.v2.detector_images.scene") as assets, \
-                patch("cognitive_vln.v2.detector_images.Habitat") as habitat:
+        with TemporaryDirectory() as root, patch("cognitive_vln.mapping.detector_images.scene") as assets, \
+                patch("cognitive_vln.mapping.detector_images.Habitat") as habitat:
             assets.return_value = SimpleNamespace(path="scene.glb", identity=lambda: self.identity)
             simulator = habitat.return_value.__enter__.return_value
             simulator.camera.return_value = {**self.camera, "fx": 150}
@@ -66,7 +66,7 @@ class DetectorResolution(unittest.TestCase):
     def test_archived_rgb_and_sam_input_defaults(self):
         del self.cfg["mapping"]["detector_rgb_resolution"]
         del self.cfg["mapping"]["detector_imgsz"]
-        with TemporaryDirectory() as root, patch("cognitive_vln.v2.detector_images.Habitat") as habitat:
+        with TemporaryDirectory() as root, patch("cognitive_vln.mapping.detector_images.Habitat") as habitat:
             with DetectorImages(self.cfg, {"f0": self.frame}, root, root, self.identity) as images:
                 self.assertEqual(images.path(self.frame, "front", self.record), Path(root)/self.record["rgb"])
                 self.assertEqual(images.imgsz, IMAGE_SIZE)

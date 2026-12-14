@@ -1,17 +1,17 @@
 """Regression tests for the fixed 45/195 profiles and explicit review priority."""
 import unittest
 
-from cognitive_vln.v2.landmark_tiers import (
+from cognitive_vln.mapping.landmark_tiers import (
     CORE_OBJECTS, CORE_REVIEW_SUBTYPES, is_core_review_category,
     core_risk_needs_visual_review,
 )
-from cognitive_vln.v2.object_vocabulary import (
+from cognitive_vln.mapping.object_vocabulary import (
     BASE_OBJECTS, DETAIL_OBJECTS, object_category, object_category_relation,
     object_prompt_audit, detector_prompt_candidates, mentioned_object_categories,
     prompt_vocabulary,
 )
-from cognitive_vln.v3.mapping_review_priority import trusted_core_spatial
-from cognitive_vln.v3.landmark_geometry import is_core
+from cognitive_vln.semantic.mapping_review_priority import trusted_core_spatial
+from cognitive_vln.semantic.landmark_geometry import is_core
 
 
 class LandmarkVocabularyExpansion(unittest.TestCase):
@@ -67,7 +67,7 @@ class LandmarkVocabularyExpansion(unittest.TestCase):
 
 
     def test_decision_graph_preserves_painting_role_but_not_attachment(self):
-        from cognitive_vln.v2.semantic import decision_graph
+        from cognitive_vln.mapping.semantic import decision_graph
         for label,expected in (("picture","global_landmark"),("painting","global_landmark"),
                                ("dining chair","global_landmark"),("pillow","local_object"),
                                ("picture frame","local_object")):

@@ -204,7 +204,7 @@ def review_html(out, rows):
     (out/"review.html").write_text('<meta charset="utf-8"><style>body{font:14px sans-serif}main{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px}img{width:100%;image-rendering:auto}article{border:1px solid #aaa;padding:5px}</style><h1>Blind candidate review (not ground truth)</h1><p>In review.csv label water_present as yes/no/uncertain; mask_verified=yes only if target mask is a valid visible water/pool mask. Review all visible water, not only the target object.</p><main>'+"".join(body)+"</main>",encoding="utf-8")
 
 def benchmark_config(args):
-    from cognitive_vln.v2.capture_profile import capture_sensors
+    from cognitive_vln.mapping.capture_profile import capture_sensors
     cfg = load(args.config)
     if args.rgb_resolution is not None:
         cfg["mapping"]["capture_rgb_resolution"] = args.rgb_resolution
@@ -497,8 +497,8 @@ def mask_from_marks(marks, shape):
 
 def infer(args):
     from cognitive_vln.sam31_detector import open_detector
-    from cognitive_vln.v2.object_vocabulary import HAZARD_CLASSES
-    from cognitive_vln.v2.hazards import detector_marks
+    from cognitive_vln.mapping.object_vocabulary import HAZARD_CLASSES
+    from cognitive_vln.mapping.hazards import detector_marks
     cfg=load(args.config)
     frozen=load(args.out/"frozen.json")
     pred=args.out/"predictions"

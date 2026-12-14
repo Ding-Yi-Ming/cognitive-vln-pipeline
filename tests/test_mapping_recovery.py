@@ -12,10 +12,10 @@ import pytest
 
 from cognitive_vln.io import read_json
 from cognitive_vln.pipeline.teacher import TeacherError
-from cognitive_vln.v2 import manual
-from cognitive_vln.v2.build import replay_completion
-from cognitive_vln.v2.fusion_checkpoint import VERSION as FUSION_VERSION
-from cognitive_vln.v2.teacher_mapping import MappingTeacher, mapping_decision
+from cognitive_vln.mapping import manual
+from cognitive_vln.mapping.build import replay_completion
+from cognitive_vln.mapping.fusion_checkpoint import VERSION as FUSION_VERSION
+from cognitive_vln.mapping.teacher_mapping import MappingTeacher, mapping_decision
 from cognitive_vln.worker import ModelWorker
 from test_waypoint_navigation import Sim, points
 
@@ -45,9 +45,9 @@ def test_gpt_api_retries_transient_failure_within_call_budget(tmp_path, monkeypa
     cfg = {"model":"test-model","timeout_s":1,"retries":1,"max_calls_total":2,"max_output_tokens":100}
     teacher = MappingTeacher("gpt", cfg, tmp_path)
     reply = {"choices":[{"message":{"content":'{"end": true}'}}]}
-    with patch("cognitive_vln.v2.teacher_mapping.urllib.request.urlopen",
+    with patch("cognitive_vln.mapping.teacher_mapping.urllib.request.urlopen",
                side_effect=[URLError("disconnected"),io.BytesIO(json.dumps(reply).encode())]) as request, \
-         patch("cognitive_vln.v2.teacher_mapping.sleep"):
+         patch("cognitive_vln.mapping.teacher_mapping.sleep"):
         assert teacher.json_request("test", {}, []) == {"end":True}
         assert teacher.json_request("test", {}, []) == {"end":True}
     assert request.call_count == 2
@@ -67,7 +67,7 @@ def test_interactive_wait_recovers_from_incomplete_response(tmp_path, monkeypatc
         assert status["state"] == "invalid_response"
         assert Path(status["response"]) == response
         response.write_text('{"end": true}')
-    with patch("cognitive_vln.v2.teacher_mapping.sleep",side_effect=replace):
+    with patch("cognitive_vln.mapping.teacher_mapping.sleep",side_effect=replace):
         assert teacher.interactive_response(1,"evidence","test",{},[]) == {"end":True}
     assert json.loads((tmp_path/"teacher_status.json").read_text())["state"] == "response_received"
 
@@ -95,7 +95,7 @@ def test_mapping_supplement_uses_sol_for_local_global_and_in_task_support(tmp_pa
         {"phase": "POST_TASK", "exploration_scope": "local_region"},
         {"phase": "POST_TASK", "exploration_scope": "global_completion"},
     ]
-    with patch("cognitive_vln.v2.teacher_mapping.urllib.request.urlopen", side_effect=respond):
+    with patch("cognitive_vln.mapping.teacher_mapping.urllib.request.urlopen", side_effect=respond):
         for context in contexts:
             assert mapping_decision(teacher, context, [], supplement_enabled=True) == {"end": True}
         assert teacher.json_request("map review", {"phase": "review"}, []) == {"end": True}
@@ -122,7 +122,7 @@ def test_codex_reviewer_uses_request_model_and_effort(tmp_path, monkeypatch):
         Path(command[command.index("-o") + 1]).write_text('{"end": true}')
 
     with patch("cognitive_vln.codex_reviewer.subprocess.run", side_effect=codex), \
-            patch("cognitive_vln.v2.teacher_mapping.sleep", side_effect=lambda _: answer(request)):
+            patch("cognitive_vln.mapping.teacher_mapping.sleep", side_effect=lambda _: answer(request)):
         assert teacher.interactive_response(1, "evidence", "test", context, []) == {"end": True}
     request_hash = teacher.request_hash("test", context, [])
     teacher.cfg = {**cfg, "mapping_supplement": {**cfg["mapping_supplement"], "reasoning_effort": "high"}}

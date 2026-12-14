@@ -6,14 +6,14 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from cognitive_vln.v3.task_query import query, retrieve, matches_target, target_approaches
-from cognitive_vln.v3.embedding_search import EmbeddingSearch
-from cognitive_vln.v3.visual_evidence import save_current, decision_visual
-from cognitive_vln.v3.navigation import Planner, rank, navigate
-from cognitive_vln.v3.retrieval import history_window, decision_input
-from cognitive_vln.v3.annotation import approach_nodes
-from cognitive_vln.v3.map import bind_approach_pins
-from cognitive_vln.v2.geometry import Floor
+from cognitive_vln.semantic.task_query import query, retrieve, matches_target, target_approaches
+from cognitive_vln.semantic.embedding_search import EmbeddingSearch
+from cognitive_vln.semantic.visual_evidence import save_current, decision_visual
+from cognitive_vln.semantic.navigation import Planner, rank, navigate
+from cognitive_vln.semantic.retrieval import history_window, decision_input
+from cognitive_vln.semantic.annotation import approach_nodes
+from cognitive_vln.semantic.map import bind_approach_pins
+from cognitive_vln.mapping.geometry import Floor
 from cognitive_vln.pipeline.world import Grid
 from test_live_semantics import fixture
 
@@ -177,7 +177,7 @@ def test_navigation_qwen_only_ranks_each_decision(monkeypatch,tmp_path,has_match
             self.local=Grid(.1,.7,.1)
             self.last_views={'front':{'rgb':np.full((24,24,3),[255,0,0],dtype=np.uint8)}}
         def capture(self,raw): return True
-    monkeypatch.setattr('cognitive_vln.v3.navigation.Live',FakeLive)
+    monkeypatch.setattr('cognitive_vln.semantic.navigation.Live',FakeLive)
     class Sim:
         def reset(self,start,rotation): return {}
         def pose(self): return {'position':data['geometry']['nodes']['a']['position'],'rotation_xyzw':[0,0,0,1]}

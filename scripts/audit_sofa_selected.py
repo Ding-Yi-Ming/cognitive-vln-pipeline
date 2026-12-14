@@ -17,9 +17,9 @@ from scripts import audit_sofa_fusion as audit
 
 def select_views(capture, reference_cells, min_pixels, *, all_selected=False):
     from cognitive_vln.io import read_json, relpath
-    from cognitive_vln.v2.build import load_depth
-    from cognitive_vln.v2.original_photos import semantic_frames, semantic_views, is_original
-    from cognitive_vln.v3.coverage_acquisition import acquisition_decision
+    from cognitive_vln.mapping.build import load_depth
+    from cognitive_vln.mapping.original_photos import semantic_frames, semantic_views, is_original
+    from cognitive_vln.semantic.coverage_acquisition import acquisition_decision
     from cognitive_vln.pipeline.surface_voxels import voxel_centers
     from cognitive_vln.pipeline.instance_view_geometry import world_to_camera, visible_projection
 
@@ -80,13 +80,13 @@ def select_views(capture, reference_cells, min_pixels, *, all_selected=False):
 
 def run(args):
     from cognitive_vln.io import read_json, write_json, relpath, file_digest
-    from cognitive_vln.v2.original_photos import is_original
-    from cognitive_vln.v2.build import load_depth
+    from cognitive_vln.mapping.original_photos import is_original
+    from cognitive_vln.mapping.build import load_depth
     from cognitive_vln.pipeline.world import World
     from cognitive_vln.pipeline.view_pipeline import admit_view
     from cognitive_vln.sam31_detector import IMAGE_SIZE, open_detector, cached_sam_detection, prefetch_fixed_sam
-    from cognitive_vln.v2.object_vocabulary import detector_request, sam31_mapping_detections
-    from cognitive_vln.v3.landmark_mapping import configure_fixed_landmark_mapping, fixed_landmark_prompts, mark_fixed_proposals
+    from cognitive_vln.mapping.object_vocabulary import detector_request, sam31_mapping_detections
+    from cognitive_vln.semantic.landmark_mapping import configure_fixed_landmark_mapping, fixed_landmark_prompts, mark_fixed_proposals
 
     root = Path(args.selection).resolve()
     capture = root / "capture" if (root / "capture" / "frames.json").is_file() else root

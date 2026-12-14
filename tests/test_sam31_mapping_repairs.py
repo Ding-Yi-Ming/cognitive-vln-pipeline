@@ -11,11 +11,11 @@ from PIL import Image
 from cognitive_vln.pipeline.object_fusion import evidence_policy, summarize_observations
 from cognitive_vln.pipeline.mask_graph_fusion import consolidate_mask_graph
 from cognitive_vln.pipeline.world import World
-from cognitive_vln.v2.object_vocabulary import sam31_mapping_detections
-from cognitive_vln.v3 import targeted_object_review as targeted
-from cognitive_vln.v3.annotation import GLOBAL_REGION_PROTOCOL
-from cognitive_vln.v3.review import run_review
-from cognitive_vln.v3.semantic_keyframes import SemanticKeyframes
+from cognitive_vln.mapping.object_vocabulary import sam31_mapping_detections
+from cognitive_vln.semantic import targeted_object_review as targeted
+from cognitive_vln.semantic.annotation import GLOBAL_REGION_PROTOCOL
+from cognitive_vln.semantic.review import run_review
+from cognitive_vln.semantic.semantic_keyframes import SemanticKeyframes
 
 
 def polygon(x1, x2, y1=.4, y2=.6):
@@ -131,7 +131,7 @@ class MappingRepairs(unittest.TestCase):
             self.assertEqual(request["native_image_refs"],["f:front"])
 
     def test_unresolved_conflict_not_advertised_as_route_landmark(self):
-        from cognitive_vln.v3.map import route_evidence
+        from cognitive_vln.semantic.map import route_evidence
         obj={"category":"sofa","name":"sofa","position":[1.,0.,.1],
              "status":"multi_view_detection","detector_evidence":{"tier":"reliable"},
              "requires_gpt_confirmation":True,"views":[],"targets":[]}

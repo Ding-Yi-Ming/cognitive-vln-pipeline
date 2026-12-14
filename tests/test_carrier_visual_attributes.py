@@ -1,10 +1,10 @@
 """CPU contracts for deferring low-value details before SAM and retaining semantics."""
 import unittest
 
-from cognitive_vln.v2.object_vocabulary import BASE_OBJECTS, object_category
-from cognitive_vln.v2.landmark_tiers import CORE_OBJECTS, CORE_REVIEW_SUBTYPES
-from cognitive_vln.v3.landmark_mapping import fixed_landmark_prompts, validate_batch, validate_visual_batch
-from cognitive_vln.v3.navigation_attachment_policy import ATTRIBUTE_ONLY_PROMPTS, validate_carrier_attributes
+from cognitive_vln.mapping.object_vocabulary import BASE_OBJECTS, object_category
+from cognitive_vln.mapping.landmark_tiers import CORE_OBJECTS, CORE_REVIEW_SUBTYPES
+from cognitive_vln.semantic.landmark_mapping import fixed_landmark_prompts, validate_batch, validate_visual_batch
+from cognitive_vln.semantic.navigation_attachment_policy import ATTRIBUTE_ONLY_PROMPTS, validate_carrier_attributes
 
 
 class CarrierAttributesTests(unittest.TestCase):
@@ -49,9 +49,9 @@ class CarrierAttributesTests(unittest.TestCase):
         self.assertEqual(valid["s"]["visual_attributes"],detail)
 
     def test_no_residual_detail_nodes_in_new_profile(self):
-        from cognitive_vln.v3.instance_labeler import apply_labels
+        from cognitive_vln.semantic.instance_labeler import apply_labels
         from test_instance_labeler import row
-        from cognitive_vln.v3.landmark_mapping import FIXED_DETECTION_PROTOCOL
+        from cognitive_vln.semantic.landmark_mapping import FIXED_DETECTION_PROTOCOL
         rows={"s":row("s"),"p":row("p")}
         detail={"cushions":{"value":"gold cushions","evidence_ref":"s:front"}}
         verdicts={"s":{"status":"confirmed","category":"sofa","evidence_refs":["s:front"],

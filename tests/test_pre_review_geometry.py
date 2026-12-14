@@ -1,6 +1,6 @@
 import numpy as np
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface, decode_surface
-from cognitive_vln.v3.pre_review_geometry import measured_plan, merged_rows
+from cognitive_vln.semantic.pre_review_geometry import measured_plan, merged_rows
 
 def row(ref, shift=0, polygon=None):
     # Cell interiors avoid floating-point ambiguity at exact voxel edges.
@@ -52,7 +52,7 @@ def test_small_nested_core_fragment_uses_mask_inheritance_gate():
 
 
 def test_eighty_percent_premerge_keeps_only_supported_geometry():
-    from cognitive_vln.v3.pre_review_geometry import cells
+    from cognitive_vln.semantic.pre_review_geometry import cells
     from cognitive_vln.pipeline.surface_voxels import voxel_centers
     a=row("f001:front")
     original=sorted(cells(a))

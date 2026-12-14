@@ -14,8 +14,8 @@ import numpy as np
 from PIL import Image, ImageDraw
 from cognitive_vln.io import read_json, write_json, file_digest
 from cognitive_vln.sam31_detector import open_detector, cached_sam_detection
-from cognitive_vln.v2.object_vocabulary import detector_request, sam31_mapping_detections
-from cognitive_vln.v3.landmark_mapping import fixed_landmark_prompts, mark_fixed_proposals
+from cognitive_vln.mapping.object_vocabulary import detector_request, sam31_mapping_detections
+from cognitive_vln.semantic.landmark_mapping import fixed_landmark_prompts, mark_fixed_proposals
 
 SCENE = "17DRP5sb8fy"
 DINING = (
@@ -84,7 +84,7 @@ def manifest(args, cfg):
             "imgsz":cfg["mapping"]["detector_imgsz"],"samples":rows}
 
 def infer(args, cfg):
-    from cognitive_vln.v3.landmark_mapping import enabled
+    from cognitive_vln.semantic.landmark_mapping import enabled
     if not enabled(cfg): raise ValueError("Experiment requires current production landmark/hybrid profile")
     out=args.out
     m=manifest(args,cfg)
@@ -120,11 +120,11 @@ def infer(args, cfg):
                 "note":"Prompt hypotheses only; inspect masks, not a measured table recall."})
 
 def fuse(args,cfg):
-    from cognitive_vln.v2.original_photos import parse_conf, SIZE
+    from cognitive_vln.mapping.original_photos import parse_conf, SIZE
     from cognitive_vln.pipeline.world import World
     from cognitive_vln.pipeline.view_pipeline import admit_view
     from cognitive_vln.pipeline.mask_graph_fusion import consolidate_mask_graph
-    from cognitive_vln.v3.instance_labeler import freeze_instances
+    from cognitive_vln.semantic.instance_labeler import freeze_instances
     out=args.out
     m=manifest(args,cfg)
     if not (out/"manifest.json").exists() or read_json(out/"manifest.json")!=m:

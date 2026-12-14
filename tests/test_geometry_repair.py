@@ -7,11 +7,11 @@ import numpy as np
 from PIL import Image
 from scipy.ndimage import label
 from cognitive_vln.io import digest,read_json
-from cognitive_vln.v2.geometry import Fusion
-from cognitive_vln.v2 import geometry_repair as repair
-from cognitive_vln.v2.teacher_mapping import validate_action
-from cognitive_vln.v2.fusion_checkpoint import payload,restore_payload
-from cognitive_vln.v2.loop_guard import MappingLoopGuard
+from cognitive_vln.mapping.geometry import Fusion
+from cognitive_vln.mapping import geometry_repair as repair
+from cognitive_vln.mapping.teacher_mapping import validate_action
+from cognitive_vln.mapping.fusion_checkpoint import payload,restore_payload
+from cognitive_vln.mapping.loop_guard import MappingLoopGuard
 
 
 def ground():
@@ -129,7 +129,7 @@ class RepairTests(unittest.TestCase):
         from contextlib import nullcontext
         from types import SimpleNamespace
         from unittest.mock import ANY, patch
-        from cognitive_vln.v2 import manual
+        from cognitive_vln.mapping import manual
         from test_waypoint_navigation import Sim,points
         cfg=read_json("configs/main.json")
         cfg["mapping_tasks"]=1

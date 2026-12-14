@@ -6,10 +6,10 @@ from unittest.mock import patch
 import numpy as np
 from scipy.ndimage import distance_transform_edt
 
-from cognitive_vln.v2.coverage import assess, geometry_completion_reasons
-from cognitive_vln.v2.frontier import FrontierHistory
-from cognitive_vln.v2.geometry import Floor, Fusion
-from cognitive_vln.v2.multilevel import (PASSAGE, elevation_passages, connected_local_step,
+from cognitive_vln.mapping.coverage import assess, geometry_completion_reasons
+from cognitive_vln.mapping.frontier import FrontierHistory
+from cognitive_vln.mapping.geometry import Floor, Fusion
+from cognitive_vln.mapping.multilevel import (PASSAGE, elevation_passages, connected_local_step,
                                          _row)
 from test_multilevel_exploration import cloud
 
@@ -144,7 +144,7 @@ class IncrementalPassages(unittest.TestCase):
         self.assertFalse(row["exploration_suspended"])
 
     def test_repair_preview_cannot_claim_elevation_completion(self):
-        with patch("cognitive_vln.v2.coverage.elevation_passages",
+        with patch("cognitive_vln.mapping.coverage.elevation_passages",
                    side_effect=AssertionError("repair used elevation search")):
             _,audit,_=assess(self.fusion.finalize(),self.start,
                 {"robot_clearance_m":.1},fusion=self.fusion,search_elevation=False)

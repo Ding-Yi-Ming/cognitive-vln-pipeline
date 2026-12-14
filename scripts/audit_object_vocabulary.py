@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cognitive_vln.v2.object_vocabulary import (
+from cognitive_vln.mapping.object_vocabulary import (
     BASE_OBJECTS, LEGACY_BASE_OBJECTS, KNOWN_OBJECTS, LEGACY_KNOWN_OBJECTS,
     mentioned_object_categories, COARSE_BASE_OBJECTS, object_prompt_audit,
     PREVIOUS_BASE_OBJECTS, detector_prompt_candidates, VOCABULARY_TIERS,

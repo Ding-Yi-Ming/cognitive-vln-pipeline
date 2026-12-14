@@ -4,13 +4,13 @@ from unittest.mock import patch
 from types import SimpleNamespace
 import numpy as np
 
-from cognitive_vln.v2.geometry import Floor
-from cognitive_vln.v3.portal_discovery import (PROTOCOL, validate_discoveries, discovery_batches,
+from cognitive_vln.mapping.geometry import Floor
+from cognitive_vln.semantic.portal_discovery import (PROTOCOL, validate_discoveries, discovery_batches,
     joint_inventory, validate_joint_discoveries, run_discovery, fixed_photo_refs, entrance_photo_pair,
     _near_obstruction)
-from cognitive_vln.v3.portal_review import (bind_structural_portals, portal_label, _binding,
+from cognitive_vln.semantic.portal_review import (bind_structural_portals, portal_label, _binding,
     structural_door_hints)
-from cognitive_vln.v3.portal_photo_confirmation import validate_confirmation, distinct_views
+from cognitive_vln.semantic.portal_photo_confirmation import validate_confirmation, distinct_views
 
 
 class PortalDiscoveryTests(unittest.TestCase):
@@ -29,7 +29,7 @@ class PortalDiscoveryTests(unittest.TestCase):
         sem={"regions":{rid:{"portals":[]} for rid in categories},"relations":{},
              "portal_discovery_protocol":PROTOCOL,"portal_reviews":confirmed}
         data={"geometry":{"nodes":{},"edges":{}},"semantic":sem}
-        with patch("cognitive_vln.v3.portal_review.crossing_candidates",return_value={}):
+        with patch("cognitive_vln.semantic.portal_review.crossing_candidates",return_value={}):
             bind_structural_portals(data)
         self.assertEqual(sem["regions"]["room"]["portals"],list(confirmed))
         self.assertEqual(sem["regions"]["step"]["portals"],[])
@@ -96,7 +96,7 @@ class PortalDiscoveryTests(unittest.TestCase):
         f=Floor(0,0.,.1,(0,0),np.ones((10,10),bool),np.zeros((10,10),bool),
                 np.ones((10,10)),np.ones((10,10),bool))
         data={"floor_maps":[{}],"semantic":{"regions":{"a":{"floor":0},"b":{"floor":0}}}}
-        with patch("cognitive_vln.v3.portal_discovery.Floor.load",return_value=f):
+        with patch("cognitive_vln.semantic.portal_discovery.Floor.load",return_value=f):
             _,batches,missing=discovery_batches(data,None,None,32,0)
         self.assertEqual(list(batches.values()),[(0,None,[])])
         self.assertEqual(missing,[])
@@ -189,11 +189,11 @@ class PortalDiscoveryTests(unittest.TestCase):
                   "description":"entrance","status":"confirmed","evidence_refs":["a:front","b:front"]}]}
         def render(data,floor,rows,path,known=None,**kwargs):
             return {"floor":floor.id,"candidate_categories":{("r" if floor.id==0 else "s"):"room"}}
-        with TemporaryDirectory() as dest, patch("cognitive_vln.v3.portal_discovery.discovery_batches",
+        with TemporaryDirectory() as dest, patch("cognitive_vln.semantic.portal_discovery.discovery_batches",
              return_value=({0:f,1:g},{"a":(0,None,[a]),"b":(1,None,[b])},[])), patch(
-             "cognitive_vln.v3.portal_discovery.render_global_map",side_effect=render), patch(
-             "cognitive_vln.v3.portal_discovery.render_numbered_photos",return_value=[Path("a.jpg"),Path("b.jpg")]), patch(
-             "cognitive_vln.v3.portal_discovery.MappingTeacher") as factory:
+             "cognitive_vln.semantic.portal_discovery.render_global_map",side_effect=render), patch(
+             "cognitive_vln.semantic.portal_discovery.render_numbered_photos",return_value=[Path("a.jpg"),Path("b.jpg")]), patch(
+             "cognitive_vln.semantic.portal_discovery.MappingTeacher") as factory:
             teacher=factory.return_value
             teacher.json_request.return_value=response
             teacher.calls=1;teacher.cache_hits=0
@@ -222,9 +222,9 @@ class PortalDiscoveryTests(unittest.TestCase):
                   "semantic_observation_audit":{"detector_refs":refs}}
             rows=[(0.,ref,path,camera,["r"]) for ref in refs[:2]]
             hints={"door":{"floor":0,"candidates":["r"],"edges":{"e":[.25,0.,.25]}}}
-            with patch("cognitive_vln.v3.portal_discovery.Floor.load",return_value=f), patch(
-                 "cognitive_vln.v3.portal_review.crossing_candidates",return_value=hints), patch(
-                 "cognitive_vln.v3.region_boundary_review._view_info",return_value=rows) as retrieve:
+            with patch("cognitive_vln.semantic.portal_discovery.Floor.load",return_value=f), patch(
+                 "cognitive_vln.semantic.portal_review.crossing_candidates",return_value=hints), patch(
+                 "cognitive_vln.semantic.region_boundary_review._view_info",return_value=rows) as retrieve:
                 _,batches,missing=discovery_batches(data,Path(dest),None)
                 picked,_=joint_inventory(batches)
                 self.assertEqual([p[1] for p in picked],refs[:2])
@@ -247,7 +247,7 @@ class PortalDiscoveryTests(unittest.TestCase):
         data={"geometry":{"nodes":{},"edges":{}},"semantic":{
             "regions":{"r":{"portals":[]}},"relations":{},"portal_discovery_protocol":PROTOCOL,
             "portal_reviews":{"p":record}}}
-        with patch("cognitive_vln.v3.portal_review.crossing_candidates",return_value={}):
+        with patch("cognitive_vln.semantic.portal_review.crossing_candidates",return_value={}):
             self.assertEqual(bind_structural_portals(data),[])
         p=data["semantic"]["portals"]["p"]
         self.assertEqual(p["binding_status"],"semantic_only")

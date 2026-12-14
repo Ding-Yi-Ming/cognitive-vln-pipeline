@@ -4,8 +4,8 @@
 
 ## 类别策略
 
-策略以 `v2/object_vocabulary.py` 当前 240 个官方类别为范围，见
-`v3/navigation_attachment_policy.py` 的 `ATTACHMENT_GROUPS` 和 `DETAIL_CARRIERS`。
+策略以 `mapping/object_vocabulary.py` 当前 240 个官方类别为范围，见
+`semantic/navigation_attachment_policy.py` 的 `ATTACHMENT_GROUPS` 和 `DETAIL_CARRIERS`。
 当前允许 123 个类别作为从属候选，51 个类别作为主地标候选，
 共有 1755 个有方向的类别组合。并不是每次识别到这些类别都建立从属，也不改变任何检测提示词。
 

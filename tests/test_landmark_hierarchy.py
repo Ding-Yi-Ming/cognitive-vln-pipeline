@@ -6,13 +6,13 @@ from unittest.mock import patch
 
 import pytest
 
-from cognitive_vln.v2.coverage import assert_connected_graph
-from cognitive_vln.v2.geometry import graph_distances
-from cognitive_vln.v2.semantic import decision_graph, LANDMARK_HIERARCHY_PROTOCOL
-from cognitive_vln.v3.navigation import Planner
-from cognitive_vln.v3.map_only_policy import query_anchors
-from cognitive_vln.v3.map_only_retrieval import decision_input, scoped_events
-from cognitive_vln.v3.review import validate_review
+from cognitive_vln.mapping.coverage import assert_connected_graph
+from cognitive_vln.mapping.geometry import graph_distances
+from cognitive_vln.mapping.semantic import decision_graph, LANDMARK_HIERARCHY_PROTOCOL
+from cognitive_vln.semantic.navigation import Planner
+from cognitive_vln.semantic.map_only_policy import query_anchors
+from cognitive_vln.semantic.map_only_retrieval import decision_input, scoped_events
+from cognitive_vln.semantic.review import validate_review
 
 
 def fixture():

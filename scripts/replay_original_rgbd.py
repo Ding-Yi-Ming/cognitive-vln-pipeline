@@ -18,15 +18,15 @@ from cognitive_vln.pipeline.mask_graph_fusion import consolidate_mask_graph
 from cognitive_vln.pipeline.view_pipeline import admit_view
 from cognitive_vln.pipeline.world import World
 from cognitive_vln.sam31_detector import IMAGE_SIZE, hybrid_proposals, open_detector
-from cognitive_vln.v2.build import load_depth
-from cognitive_vln.v2.landmark_tiers import is_core_review_category
-from cognitive_vln.v2.object_vocabulary import sam31_mapping_detections
-from cognitive_vln.v2.original_photos import OriginalPhotos
-from cognitive_vln.v3.landmark_mapping import fixed_landmark_prompts, mark_fixed_proposals
-from cognitive_vln.v3.instance_labeler import freeze_instances
+from cognitive_vln.mapping.build import load_depth
+from cognitive_vln.mapping.landmark_tiers import is_core_review_category
+from cognitive_vln.mapping.object_vocabulary import sam31_mapping_detections
+from cognitive_vln.mapping.original_photos import OriginalPhotos
+from cognitive_vln.semantic.landmark_mapping import fixed_landmark_prompts, mark_fixed_proposals
+from cognitive_vln.semantic.instance_labeler import freeze_instances
 from PIL import Image
 import numpy as np
-from cognitive_vln.v2.original_photo_selection import select_adaptive
+from cognitive_vln.mapping.original_photo_selection import select_adaptive
 
 
 def prepare(source, out, config):
@@ -218,7 +218,7 @@ def run(source, out, config, workers, freeze):
     audit = consolidate_mask_graph(world.entities, world.object_policy)
     write_json(out / "fusion-audit.json", audit)
     write_json(out / "fused-instances.json", world.entities)
-    from cognitive_vln.v3.landmark_mapping import landmark_extent, proposed_label_evidence
+    from cognitive_vln.semantic.landmark_mapping import landmark_extent, proposed_label_evidence
     published = {}
     for eid, row in world.entities.items():
         extent = landmark_extent(row)

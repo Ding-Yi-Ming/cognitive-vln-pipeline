@@ -2,7 +2,7 @@ import unittest
 from types import SimpleNamespace
 from collections import defaultdict
 import numpy as np
-from cognitive_vln.v2.passage_changes import PassageChanges, HeightColumns
+from cognitive_vln.mapping.passage_changes import PassageChanges, HeightColumns
 
 class Floor:
     def __init__(self, origin, shape=(24,24), ident=0):

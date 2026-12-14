@@ -5,12 +5,12 @@ from unittest.mock import patch
 import numpy as np
 from scipy.ndimage import distance_transform_edt
 
-from cognitive_vln.v2.build import topology_audit
-from cognitive_vln.v2.coverage import assess, assert_connected_graph, geometry_completion_reasons
-from cognitive_vln.v2.frontier import FrontierHistory, frontier_routes
-from cognitive_vln.v2.geometry import Floor, Fusion, geometry
-from cognitive_vln.v2.teacher_mapping import validate_action
-from cognitive_vln.v3.review import map_image
+from cognitive_vln.mapping.build import topology_audit
+from cognitive_vln.mapping.coverage import assess, assert_connected_graph, geometry_completion_reasons
+from cognitive_vln.mapping.frontier import FrontierHistory, frontier_routes
+from cognitive_vln.mapping.geometry import Floor, Fusion, geometry
+from cognitive_vln.mapping.teacher_mapping import validate_action
+from cognitive_vln.semantic.review import map_image
 
 
 SETTINGS={"robot_clearance_m":.1,"frontier":{"frontier_min_width_m":.2,"frontier_approach_m":.5}}
@@ -81,7 +81,7 @@ def test_ground_is_relative_to_actual_foot_and_has_measured_height():
     foot=[.05,.20,.05];camera={"position":[.05,1.45,.05]}
     def points(u,v,depth,camera):
         return np.tile([.45,.205,-.25],(len(u),1))
-    with patch("cognitive_vln.v2.geometry.camera_points",side_effect=points):
+    with patch("cognitive_vln.mapping.geometry.camera_points",side_effect=points):
         f.observe(np.ones((16,16)),camera,foot)
     layer=f.finalize()[0]
     key=layer.index([.45,.205,-.25])
@@ -143,7 +143,7 @@ def test_known_approach_route_uses_only_offered_actions():
 
 
 def test_reference_audit_includes_unobserved_height_layer():
-    from cognitive_vln.v2.reference_audit import audit_map
+    from cognitive_vln.mapping.reference_audit import audit_map
     class TwoLevels:
         def get_bounds(self): return [0.,0.,0.],[.2,1.44,.2]
         def get_island(self,p): return 0

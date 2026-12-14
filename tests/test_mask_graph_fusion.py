@@ -103,8 +103,8 @@ class MaskGraphFusionTests(unittest.TestCase):
         self.assertEqual(audit["after"],1)
 
     def test_representative_view_prefers_complete_measured_surface(self):
-        from cognitive_vln.v3.instance_labeler import representative_observations
-        from cognitive_vln.v3.landmark_mapping import landmark_extent
+        from cognitive_vln.semantic.instance_labeler import representative_observations
+        from cognitive_vln.semantic.landmark_mapping import landmark_extent
         a,b=patch(0),patch(1.4)
         partial=row("close",a)["attributes"][0]
         whole=row("far",np.vstack([a,b]))["attributes"][0]

@@ -8,9 +8,9 @@ from PIL import Image
 
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
 from cognitive_vln.sam31_detector import UNLABELED
-from cognitive_vln.v3.instance_labeler import freeze_instances,load_frozen,apply_labels
-from cognitive_vln.v3.landmark_mapping import annotate_landmarks, VALIDATION_PROMPT, landmark_extent
-from cognitive_vln.v3.observation_repair import repair_plan, observation_key
+from cognitive_vln.semantic.instance_labeler import freeze_instances,load_frozen,apply_labels
+from cognitive_vln.semantic.landmark_mapping import annotate_landmarks, VALIDATION_PROMPT, landmark_extent
+from cognitive_vln.semantic.observation_repair import repair_plan, observation_key
 
 
 def make_row():
@@ -79,7 +79,7 @@ class ObservationRepairTests(unittest.TestCase):
 
     def test_point_mixed_repair_keeps_confirmed_physical_landmark(self):
         from cognitive_vln.pipeline.point_landmarks import POINT_MODE
-        from cognitive_vln.v3.observation_repair import point_mixed_repair_plan, trim_observations
+        from cognitive_vln.semantic.observation_repair import point_mixed_repair_plan, trim_observations
         row=make_row()
         row["localization_mode"]=POINT_MODE
         row["glass_distance_supports"]=[{"points":[[0,9,0]]}]
@@ -115,7 +115,7 @@ class ObservationRepairTests(unittest.TestCase):
 
     def test_repair_keeps_confirmed_disconnected_surface_and_recomputes_xyz(self):
         from unittest.mock import patch
-        from cognitive_vln.v3.observation_repair import trim_observations, REPAIR_PROTOCOL
+        from cognitive_vln.semantic.observation_repair import trim_observations, REPAIR_PROTOCOL
         from cognitive_vln.pipeline.surface_voxels import decode_surface, voxel_centers
         row=make_row()
         # Separate two observed ends of a single sofa, leaving a visible gap.

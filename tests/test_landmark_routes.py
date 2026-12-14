@@ -4,10 +4,10 @@ from unittest.mock import patch
 
 import pytest
 
-from cognitive_vln.v2.geometry import graph_distances
-from cognitive_vln.v3.landmark_search import align, backtrack, propagate
-from cognitive_vln.v3.landmark_routes import LandmarkIndex, landmarks, heading_preference
-from cognitive_vln.v3.evaluate_landmark_routes import choose, navigate
+from cognitive_vln.mapping.geometry import graph_distances
+from cognitive_vln.semantic.landmark_search import align, backtrack, propagate
+from cognitive_vln.semantic.landmark_routes import LandmarkIndex, landmarks, heading_preference
+from cognitive_vln.semantic.evaluate_landmark_routes import choose, navigate
 
 
 def graph():
@@ -65,7 +65,7 @@ def test_view_only_is_not_an_approach_and_never_cross_a_disconnected_wall():
     facts = dict(regions={}, portals={}, landmarks={"obj": {"name": "bed"}})
     bindings = {"b": {"observe_landmark": ["obj"]}, "e": {"near_landmark": ["obj"]}}
     obj = {"name": "bed", "category": "bed", "status": "confirmed"}
-    with patch("cognitive_vln.v3.landmark_routes.map_facts", return_value=(facts, bindings)):
+    with patch("cognitive_vln.semantic.landmark_routes.map_facts", return_value=(facts, bindings)):
         idx = LandmarkIndex({"semantic": {"entities": {"obj": obj}, "regions": {}}})
     nodes, edges = graph()
     assert idx.links["obj"] == {"e": 1.}
@@ -94,7 +94,7 @@ def test_controller_stops_only_after_verified_arrival():
     sim.pose.return_value = {"position": point}
     index = Mock()
     index.routes.return_value = ([dict(goal="a")], [], {})
-    module = "cognitive_vln.v3.evaluate_landmark_routes."
+    module = "cognitive_vln.semantic.evaluate_landmark_routes."
     with patch(module+"Planner") as planner, patch(module+"Motor") as motor, patch(module+"Live"), \
             patch(module+"materialize"), patch(module+"describe"), patch(module+"route_choices", return_value={}):
         m = motor.return_value

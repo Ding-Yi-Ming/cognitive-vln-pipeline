@@ -3,7 +3,7 @@ import importlib.util
 import json
 import unittest
 
-from cognitive_vln.v3.landmark_mapping import validation_response_schema, VALIDATION_REASON_MAX_CHARS
+from cognitive_vln.semantic.landmark_mapping import validation_response_schema, VALIDATION_REASON_MAX_CHARS
 
 
 @unittest.skipUnless(importlib.util.find_spec("xgrammar"), "XGrammar model dependency unavailable")

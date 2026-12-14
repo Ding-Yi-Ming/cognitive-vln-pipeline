@@ -1,6 +1,6 @@
 import numpy as np
 from cognitive_vln.pipeline.surface_voxels import encode_surface, GRAPH_FIELD, GRAPH_VOXEL_M
-from cognitive_vln.v3.cross_source_identity import propose_pairs,apply_verdicts
+from cognitive_vln.semantic.cross_source_identity import propose_pairs,apply_verdicts
 
 def row(x,original):
     pts=np.array([[x+i*.025,0.,j*.025] for i in range(12) for j in range(12)])
@@ -58,7 +58,7 @@ def test_render_primary_respects_distinct_donors():
 
 
 def test_group_partition_covers_edges_and_vetoes_distinct_members():
-    from cognitive_vln.v3.group_identity_review import plan_groups,partition_verdicts
+    from cognitive_vln.semantic.group_identity_review import plan_groups,partition_verdicts
     pairs={"p1":{"target":"b","reference":"a","cross_source":True},
            "p2":{"target":"c","reference":"a","cross_source":True},
            "p3":{"target":"d","reference":"c"}}
@@ -75,13 +75,13 @@ def test_group_partition_covers_edges_and_vetoes_distinct_members():
 
 def test_bad_group_partition_cannot_merge():
     import pytest
-    from cognitive_vln.v3.group_identity_review import partition_verdicts
+    from cognitive_vln.semantic.group_identity_review import partition_verdicts
     with pytest.raises(ValueError):
         partition_verdicts({"objects":[{"members":["a","a"],"evidence":"same"}],
             "categories":{"a":"chair"},"uncertain":["b"]},["a","b"],{})
 
 def test_group_batching_and_image_indices():
-    from cognitive_vln.v3.group_identity_review import spatial_batches,deduplicate_images
+    from cognitive_vln.semantic.group_identity_review import spatial_batches,deduplicate_images
     assert spatial_batches(["a","b","c","d"],{"p":{"target":"a","reference":"d"}},2)==[["a","d"],["b","c"]]
     ctx={"a":{"image_layout":[{"image":1},{"image":3}],
               "identity_conflicts":[{"reference_image_layout":[{"image":4}]}]}}
@@ -101,7 +101,7 @@ def test_cross_source_large_carrier_fragment_not_center_gated():
 
 
 def test_disjoint_identity_groups_share_request_without_exceeding_budget():
-    from cognitive_vln.v3.group_identity_review import plan_groups,pack_groups
+    from cognitive_vln.semantic.group_identity_review import plan_groups,pack_groups
     pairs={f"p{i}":{"target":f"t{i}","reference":f"r{i}"} for i in range(12)}
     groups=plan_groups(pairs)
     packs=pack_groups(groups)
@@ -113,8 +113,8 @@ def test_disjoint_identity_groups_share_request_without_exceeding_budget():
 
 
 def test_gpt_same_object_overrules_prior_labels_and_open_name():
-    from cognitive_vln.v3.cross_source_identity import apply_verdicts
-    from cognitive_vln.v3.local_category_agreement import gpt_category
+    from cognitive_vln.semantic.cross_source_identity import apply_verdicts
+    from cognitive_vln.semantic.local_category_agreement import gpt_category
     result={k:{"status":"confirmed","category":"refrigerator"} for k in ("a","b")}
     pairs={"x":{"target":"b","reference":"a","point_candidate":False,"distance_m":.4}}
     v={"relation":"same_object","target_category":"dishwasher","reference_category":"dishwasher",
@@ -131,7 +131,7 @@ def test_gpt_same_object_overrules_prior_labels_and_open_name():
 
 
 def test_cached_identity_replay_uses_old_wrong_label_verdict():
-    from cognitive_vln.v3.cross_source_identity import replay_identity_reviews
+    from cognitive_vln.semantic.cross_source_identity import replay_identity_reviews
     rows={k:{"category":"refrigerator","attributes":[]} for k in ("a","b")}
     review={"pairs":{"x":{"target":"b","reference":"a","point_candidate":False,"distance_m":.4}},
             "verdicts":{"x":{"relation":"same_object","target_category":"dishwasher","reference_category":"dishwasher",

@@ -5,9 +5,9 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-from cognitive_vln.v3.candidate_ranker import select_candidates, passage_text
-from cognitive_vln.v3.navigation import Planner
-from cognitive_vln.v2.geometry import graph_distances
+from cognitive_vln.semantic.candidate_ranker import select_candidates, passage_text
+from cognitive_vln.semantic.navigation import Planner
+from cognitive_vln.mapping.geometry import graph_distances
 
 
 def option(node, label="sink", confidence="verified"):

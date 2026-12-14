@@ -7,14 +7,14 @@ import pytest
 
 from cognitive_vln import cli
 from cognitive_vln.io import read_json
-from cognitive_vln.v2.object_vocabulary import (
+from cognitive_vln.mapping.object_vocabulary import (
     BASE_OBJECTS, ALIASES, HAZARD_CLASSES, OBJECT_PROTOCOL, detector_request, filter_detections,
     object_category, prompt_vocabulary,
 )
-from cognitive_vln.v3.map import build_automatic_evidence, build_geometry_evidence
-from cognitive_vln.v2.semantic import bind
-from cognitive_vln.v3.review import validate_detector_owned_objects, validate_review
-from cognitive_vln.v2.teacher_mapping import MAPPING_PROMPT, REVIEW_PROMPT, SEMANTIC_MAP_ANNOTATION_GUIDE
+from cognitive_vln.semantic.map import build_automatic_evidence, build_geometry_evidence
+from cognitive_vln.mapping.semantic import bind
+from cognitive_vln.semantic.review import validate_detector_owned_objects, validate_review
+from cognitive_vln.mapping.teacher_mapping import MAPPING_PROMPT, REVIEW_PROMPT, SEMANTIC_MAP_ANNOTATION_GUIDE
 from test_annotation_pipeline import fixture
 
 
@@ -77,7 +77,7 @@ def test_fixed_default_vocabulary_is_unique_and_independent_of_gpt():
         "frame": "f1", "choice": {"cues": {"front": ["saxophone", "wall", "guitar"]},
                                   "room_features": ["bedroom"]}}]}]
     classes = prompt_vocabulary(cfg, traces, frames)
-    from cognitive_vln.v2.object_vocabulary import CORE_OBJECTS
+    from cognitive_vln.mapping.object_vocabulary import CORE_OBJECTS
     assert classes == list(BASE_OBJECTS)
     assert len(classes) == len(set(classes)) and len(classes) == 240
     assert prompt_vocabulary({**cfg, "detector_vocabulary_tier": "core"}, traces, frames) == list(CORE_OBJECTS)
@@ -121,8 +121,8 @@ def test_resolution_replay_preserves_archived_subtype_prompt():
 
 
 def test_alias_lookup_is_category_level_not_subtype_evidence():
-    from cognitive_vln.v2.semantic import concepts
-    from cognitive_vln.v3.task_query import query, matches_target
+    from cognitive_vln.mapping.semantic import concepts
+    from cognitive_vln.semantic.task_query import query, matches_target
     assert "box" in concepts("Stop beside the guitar case")
     assert "cabinet" in concepts("Walk past the bathroom cabinets")
     assert matches_target(query({"kind": "object", "category": "mailbox"}),
@@ -131,7 +131,7 @@ def test_alias_lookup_is_category_level_not_subtype_evidence():
                               {"category": "box"}, relaxed=True)
     assert query({"kind": "region", "category": "bathroom"})["category"] == "bathroom"
     assert query({"kind": "object", "category": "cabinet", "attributes": {"color": "orange"}})["attributes"] == {"color": "orange"}
-    from cognitive_vln.v2.object_vocabulary import mentioned_object_categories
+    from cognitive_vln.mapping.object_vocabulary import mentioned_object_categories
     assert "stand" not in set(mentioned_object_categories("Turn left and stand near the door."))
     assert "stand" in set(mentioned_object_categories("Stop beside the stand."))
 

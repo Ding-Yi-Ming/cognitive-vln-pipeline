@@ -82,7 +82,7 @@ class SurfaceRefinementTests(unittest.TestCase):
         self.assertEqual(kept,a|tail); self.assertEqual(n,0)
 
     def test_risk_routes_to_gpt_without_experimental_permanent_hold(self):
-        from cognitive_vln.v3.landmark_mapping import gpt_review_reasons
+        from cognitive_vln.semantic.landmark_mapping import gpt_review_reasons
         r=row("a",voxel_centers(patch(0),.025))
         r["fusion_geometry_review_required"]=True
         reasons=gpt_review_reasons(r,None,{})

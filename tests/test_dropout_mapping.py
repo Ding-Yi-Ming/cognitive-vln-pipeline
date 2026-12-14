@@ -9,11 +9,11 @@ import pytest
 from scipy.ndimage import distance_transform_edt
 
 from cognitive_vln.io import read_json
-from cognitive_vln.v2.coverage import TaskMapMonitor, assess, completion_status, assert_connected_graph
-from cognitive_vln.v2.frontier import FrontierHistory, automatic_global_choice, frontier_routes
-from cognitive_vln.v2.geometry import Floor, geometry
-from cognitive_vln.v2.manual import Recorder
-from cognitive_vln.v2.semantic import bind, decision_graph
+from cognitive_vln.mapping.coverage import TaskMapMonitor, assess, completion_status, assert_connected_graph
+from cognitive_vln.mapping.frontier import FrontierHistory, automatic_global_choice, frontier_routes
+from cognitive_vln.mapping.geometry import Floor, geometry
+from cognitive_vln.mapping.manual import Recorder
+from cognitive_vln.mapping.semantic import bind, decision_graph
 
 
 def dropout_floor(disconnected_visit=False):

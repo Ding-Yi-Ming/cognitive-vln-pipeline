@@ -40,10 +40,10 @@ CAP=artifacts/scene1-continuation-20261205/capture
 MAP=artifacts/scene1-latest-3f1d59e/map/map.json
 OUT=artifacts/object-e2e-120-qwen27b
 # 单一完整流程，所有近远和遮挡照片共同参与融合。
-.sim/bin/python -u -m cognitive_vln.v3.object_experiment --capture "$CAP" --map "$MAP" \
+.sim/bin/python -u -m cognitive_vln.semantic.object_experiment --capture "$CAP" --map "$MAP" \
   --refs configs/experiments/17DRP5sb8fy_objects_120views.json --output "$OUT"
 # CPU 审计仅统计同一次实验的结果，不改变流程。
-.sim/bin/python -m cognitive_vln.v3.object_far_audit --capture "$CAP" --output "$OUT"
+.sim/bin/python -m cognitive_vln.semantic.object_far_audit --capture "$CAP" --output "$OUT"
 ```
 
 80/100张清单只保留历史可复现性。不要单独跑新增视角作为替代，不要修改已有 OUT 的 manifest；本次从固定120张共同推理、投影、融合和复核。
@@ -59,7 +59,7 @@ far-audit/measurements.json：逐个去重后、距离过滤前的真实提议�
 ```bash
 cp "$OUT/far-audit/review-template.json" "$OUT/far-audit/review.json"
 # 完成独立审核，按需填 truth.json，然后：
-.sim/bin/python -m cognitive_vln.v3.object_far_audit --capture "$CAP" --output "$OUT" --review "$OUT/far-audit/review.json" --truth "$OUT/truth.json"
+.sim/bin/python -m cognitive_vln.semantic.object_far_audit --capture "$CAP" --output "$OUT" --review "$OUT/far-audit/review.json" --truth "$OUT/truth.json"
 ```
 
 summary.json 显示每层提议总数、已审核有效局部比例/标签正确比例、实际几何流程接纳的错误标签/错误区域与丢失的可用观察，可选真值分别统计 Qwen 未发现类别、SAM 在类别已发现条件下仍未分割出的独立物体。未知不得被计为正确，也不能将未出掩膜的对象从召回分母消去。结合原实验 evaluation.json 统计实例误并、漏并、占地/中心误差和最终审核后的结果。

@@ -3,8 +3,8 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from cognitive_vln.v3.candidate_supplement import MODEL_ID, PROTOCOL, propose
-from cognitive_vln.v3.navigation import Planner
+from cognitive_vln.semantic.candidate_supplement import MODEL_ID, PROTOCOL, propose
+from cognitive_vln.semantic.navigation import Planner
 
 
 class RouteOnlyBlinkTests(TestCase):
@@ -62,10 +62,10 @@ class RouteOnlyBlinkTests(TestCase):
                     patch.object(p,"candidate",side_effect=materialize), \
                     patch.object(p,"nearby_approaches",return_value=[]), \
                     patch.object(p,"floor",return_value=None), \
-                    patch("cognitive_vln.v3.navigation.smooth_path",side_effect=lambda f,path:path), \
+                    patch("cognitive_vln.semantic.navigation.smooth_path",side_effect=lambda f,path:path), \
                     patch.object(p,"update_target_scope"), \
-                    patch("cognitive_vln.v3.navigation.map_only_policy.cached_mentions",return_value=[]), \
-                    patch("cognitive_vln.v3.navigation.map_only_policy.query_anchors",
+                    patch("cognitive_vln.semantic.navigation.map_only_policy.cached_mentions",return_value=[]), \
+                    patch("cognitive_vln.semantic.navigation.map_only_policy.query_anchors",
                           side_effect=lambda p,*a,**kw:(setattr(p,"pending_objective_nodes",set()) or (set(),set()))):
                 _,out,_=p.options([0.,0.,0.],[1.,0.,0.],None,"Walk to sofa",{"movements":[]},set())
             return out,p.candidate_ranking

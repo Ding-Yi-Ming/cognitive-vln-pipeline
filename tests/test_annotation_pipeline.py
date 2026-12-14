@@ -4,13 +4,13 @@ import numpy as np
 import pytest
 
 from cognitive_vln.pipeline.world import World
-from cognitive_vln.v2.geometry import Floor
-from cognitive_vln.v3.annotation import partition_regions
-from cognitive_vln.v3.map import build_automatic_evidence, build_geometry_evidence, route_evidence
-from cognitive_vln.v3.review import validate_review, representative_refs, select_review_views
-from cognitive_vln.v3.navigation import Planner
-from cognitive_vln.v3.task_query import query, matches_target
-from cognitive_vln.v3.retrieval import decision_input
+from cognitive_vln.mapping.geometry import Floor
+from cognitive_vln.semantic.annotation import partition_regions
+from cognitive_vln.semantic.map import build_automatic_evidence, build_geometry_evidence, route_evidence
+from cognitive_vln.semantic.review import validate_review, representative_refs, select_review_views
+from cognitive_vln.semantic.navigation import Planner
+from cognitive_vln.semantic.task_query import query, matches_target
+from cognitive_vln.semantic.retrieval import decision_input
 from cognitive_vln.io import read_json
 
 
@@ -104,7 +104,7 @@ def test_atomic_region_review_and_dynamic_query(tmp_path):
 
 
 def test_dynamic_path_features_and_direction_are_not_frozen_prose(tmp_path):
-    from cognitive_vln.v3.map import rebuild_semantics
+    from cognitive_vln.semantic.map import rebuild_semantics
     old,traces=fixture();data=build_automatic_evidence(old,tmp_path,traces)
     r1=next(iter(data['semantic']['regions']));r2='theater'
     r=data['semantic']['regions'][r1]
@@ -155,9 +155,9 @@ def test_review_prefers_high_quality_representative_frame():
     assert select_review_views(data,max_views=1)==['f1:front']
 
 def test_atomic_region_names_in_map_only_packet(tmp_path):
-    from cognitive_vln.v3.semantic_atoms import region_fields
-    from cognitive_vln.v3.map_only_retrieval import decision_input
-    from cognitive_vln.v3.map_only_policy import query_anchors
+    from cognitive_vln.semantic.semantic_atoms import region_fields
+    from cognitive_vln.semantic.map_only_retrieval import decision_input
+    from cognitive_vln.semantic.map_only_policy import query_anchors
     old,traces=fixture();auto=build_automatic_evidence(old,tmp_path,traces)
     rid=next(iter(auto["semantic"]["regions"]))
     for title in ("room with sofa", "mixed functional area", "mixed-use zone",

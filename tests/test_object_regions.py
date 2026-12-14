@@ -3,8 +3,8 @@ import unittest
 
 import numpy as np
 
-from cognitive_vln.v2.geometry import Floor
-from cognitive_vln.v3.object_regions import ObjectRegionIndex, bind_object_regions
+from cognitive_vln.mapping.geometry import Floor
+from cognitive_vln.semantic.object_regions import ObjectRegionIndex, bind_object_regions
 
 
 def fixture():

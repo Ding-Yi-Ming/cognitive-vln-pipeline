@@ -13,10 +13,10 @@ import tarfile
 
 from PIL import Image
 from cognitive_vln.io import file_digest, read_json, write_json
-from cognitive_vln.v3.instance_labeler import load_frozen
-from cognitive_vln.v3.external_instance_review import REVIEW_PROTOCOL, reviewable_refs
-from cognitive_vln.v3.observation_repair import observation_key
-from cognitive_vln.v2.landmark_tiers import CORE_OBJECTS
+from cognitive_vln.semantic.instance_labeler import load_frozen
+from cognitive_vln.semantic.external_instance_review import REVIEW_PROTOCOL, reviewable_refs
+from cognitive_vln.semantic.observation_repair import observation_key
+from cognitive_vln.mapping.landmark_tiers import CORE_OBJECTS
 
 OBS_FIELDS=("polygon","center_xyz","bounds_xyz","camera_xyz","confidence",
             "proposal_hint","proposal_alternatives","proposal_source",
