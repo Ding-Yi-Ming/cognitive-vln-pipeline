@@ -38,3 +38,9 @@ class MainCLI(unittest.TestCase):
             cli.main(["evaluate","--baseline","old"])
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             cli.main(["map","--teacher","interactive"])
+
+    def test_official_training_converter_is_separate(self):
+        from cognitive_vln.semantic import official_training_map
+        with patch.object(official_training_map, "main") as convert:
+            cli.main(["convert-training-map", "--help"])
+        convert.assert_called_once_with(["--help"])

@@ -194,12 +194,15 @@ def rebuild_map(argv):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(prog="cognitive-vln", description=__doc__)
-    parser.add_argument("command", choices=["map", "rebuild-map", "evaluate", "evaluate-sol", "rebind-directions", "reference-audit", "refine-regions", "replay-objects", "label-instances", "review-portals"],
-                        help="map: complete GPT mapping; rebuild-map: offline capture replay; evaluate: frozen-map navigation; evaluate-sol: Sol navigation with optional current RGB; rebind-directions: verify directional approaches; reference-audit: independent post-freeze GT audit; refine-regions: region-only map ablation; replay-objects: object replay (legacy resolution or current vocabulary/fusion)")
+    parser.add_argument("command", choices=["map", "rebuild-map", "evaluate", "evaluate-sol", "rebind-directions", "reference-audit", "refine-regions", "replay-objects", "label-instances", "review-portals", "convert-training-map"],
+                        help="map: complete GPT mapping; rebuild-map: offline capture replay; evaluate: frozen-map navigation; evaluate-sol: Sol navigation with optional current RGB; rebind-directions: verify directional approaches; reference-audit: independent post-freeze GT audit; refine-regions: region-only map ablation; replay-objects: object replay (legacy resolution or current vocabulary/fusion); convert-training-map: independent official MP3D training maps only")
     if not argv or argv[0] in ("-h","--help"):
         parser.print_help()
         return
     command = parser.parse_args(argv[:1]).command
+    if command == "convert-training-map":
+        from .semantic import official_training_map
+        return official_training_map.main(argv[1:])
     return {"map":map_scene,"rebuild-map":rebuild_map,"evaluate":evaluate.main,"evaluate-sol":sol_navigation.main,"rebind-directions":directional_bindings.main,"reference-audit":reference_audit.main,"refine-regions":region_refine.main,"replay-objects":replay_objects.main,"label-instances":instance_labeler.main,"review-portals":review_frozen_portals.main}[command](argv[1:])
 
 

@@ -18,6 +18,10 @@ scripts/setup_env.sh sam31
 scripts/download_models.sh
 ```
 
+### 官方训练地图转换（独立离线数据准备）
+
+使用 Matterport3D 官方 HOUSE 和 NavMesh，将 R2R-CE train 场景转换成与当前冻结地图相同的语义图结构。该入口只用于训练数据准备，不进入自主建图或无真值评测流程。完整命令和限制见 [官方训练地图转换](docs/official_training_map.md)。
+
 ### 官方场景与任务资源
 
 场景只从 Matterport3D / Habitat 官方渠道获取，不使用其他 VLN 项目的场景包、镜像、修改版网格或任务数据。默认仍使用 Habitat 发布的 `17DRP5sb8fy` 官方示例；以下脚本直接从官方地址下载并校验固定 SHA-256，按现有 `configs/main.json` 的路径安装原始 GLB、NavMesh、HOUSE、语义 PLY 和官方场景配置：

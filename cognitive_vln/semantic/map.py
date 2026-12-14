@@ -510,7 +510,11 @@ def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None,prep
                            "region":row["regions"][0],"s_m":where[1],"confidence":"map_inferred"})
         if row["regions"]:
             member_regions=row["regions"]
-    result.extend(route_portal_events(data,geometry_edges,project))
+    portal_events = list(route_portal_events(data,geometry_edges,project))
+    if data.get("source",{}).get("official_training_only") is True:
+        for event in portal_events:
+            event["confidence"] = "official_annotation_and_navmesh"
+    result.extend(portal_events)
     for eid in route_entity_ids(data,path,node_ids,geometry_edges):
         obj=entities[eid]
         if (obj.get("requires_instance_review") or obj.get("status") in {"rejected","uncertain"}
@@ -574,7 +578,9 @@ def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None,prep
         if require_support and not (end or route_supported()): continue
         side=direction(signed_turn(vector(where[3],where[4]),vector(where[2],obj["position"])))
         result.append({"type":"approach_landmark" if end else "pass_landmark","label":obj["name"],
-                       "entity":eid,"s_m":where[1],"side":side,"confidence":"verified_approach" if end else "archived_map_proximity"})
+                       "entity":eid,"s_m":where[1],"side":side,
+                       "confidence":("official_geometry_proximity" if data.get("source",{}).get("official_training_only") is True
+                                     else "verified_approach" if end else "archived_map_proximity")})
     arc=0.
     for a,b,c in zip(path,path[1:],path[2:]):
         arc+=dist(a,b)

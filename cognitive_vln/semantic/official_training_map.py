@@ -1,0 +1,504 @@
+"""Offline Matterport3D ground-truth maps for TRAINING ONLY.
+
+The autonomous mapping/evaluation entry points must never consume these maps.
+Official format: https://github.com/niessner/Matterport/blob/master/data_organization.md
+Navigation API: https://aihabitat.org/docs/habitat-sim/habitat_sim.nav.PathFinder.html
+"""
+import argparse
+from collections import Counter, defaultdict
+from itertools import product
+from math import dist
+from pathlib import Path
+
+import numpy as np
+from scipy.ndimage import distance_transform_edt
+
+from ..io import write_json
+from ..pipeline.cli import annotation
+from ..mapping.geometry import Floor, geometry, LAYER_HEIGHT_M
+from ..mapping.coverage import assert_connected_graph
+from ..mapping.reference_audit import open_pathfinder
+from ..mapping.object_vocabulary import object_category, OFFICIAL_OBJECTS
+from ..mapping.landmark_tiers import is_core_review_category
+from ..mapping.semantic import refresh_dimensions, LANDMARK_HIERARCHY_PROTOCOL, CORE_LANDMARK_POLICY
+from .map import rebuild_route_graph, summarize
+from .portal_review import crossing_candidates, _binding
+
+PROTOCOL = "official_mp3d_training_map_v1"
+ROOMS = dict(zip("abcdefghijklmnoprstuvwxyz", (
+    "bathroom", "bedroom", "closet", "dining room", "entryway", "family room",
+    "garage", "hallway", "library", "laundry room", "kitchen", "living room",
+    "meeting room", "lounge", "office", "porch", "recreation room", "stairs",
+    "toilet", "utility room", "theater room", "gym", "outdoor area", "balcony",
+    "room")))
+ROOMS.update(B="bar", C="classroom", D="dining booth", S="spa", Z="area")
+ROOMS["-"] = "area"
+
+
+def habitat_xyz(p):
+    """Official MP3D Z-up world -> Habitat Y-up, minus Z forward."""
+    x, y, z = map(float, p)
+    return np.array([x, z, -y])
+
+
+def bounds(lo, hi):
+    p, q = habitat_xyz(lo), habitat_xyz(hi)
+    return np.minimum(p, q), np.maximum(p, q)
+
+
+def read_house(path):
+    """Read the documented ASCII records; distinguish portals from panoramas."""
+    rooms, objects, categories, portals, surfaces, vertices, levels = {}, {}, {}, {}, {}, defaultdict(list), {}
+    house = None
+    invalid_objects = {}
+    with Path(path).open(encoding="utf-8") as stream:
+        for line_no, line in enumerate(stream, 1):
+            t = line.split()
+            if not t:
+                continue
+            try:
+                k = t[0]
+                if k == "H":
+                    house = t[1]
+                elif k == "L":
+                    levels[int(t[1])] = {"label": t[3], "position": habitat_xyz(t[4:7]).tolist(),
+                                         "bounds_xyz": [x.tolist() for x in bounds(t[7:10], t[10:13])]}
+                elif k == "R":
+                    lo, hi = bounds(t[9:12], t[12:15])
+                    rooms[int(t[1])] = dict(level=int(t[2]), label=t[5],
+                        position=habitat_xyz(t[6:9]), lo=lo, hi=hi, height=float(t[15]), polygons=[])
+                elif k == "C":
+                    categories[int(t[1])] = (t[3].replace("#", " ").replace("_", " "),
+                                              t[5].replace("#", " ").replace("_", " "))
+                elif k == "O":
+                    center = habitat_xyz(t[4:7])
+                    a, b = habitat_xyz(t[7:10]), habitat_xyz(t[10:13])
+                    radii = np.asarray(t[13:16], dtype=float)
+                    if not np.isfinite(np.r_[center, a, b, radii]).all() or np.any(radii < 0):
+                        invalid_objects[int(t[1])] = "nonfinite or negative OBB"
+                        continue
+                    if np.linalg.norm(a) < 1e-8 or np.linalg.norm(np.cross(a, b)) < 1e-8:
+                        invalid_objects[int(t[1])] = "degenerate object OBB axes"
+                        continue
+                    a /= np.linalg.norm(a)
+                    b -= a * np.dot(a, b)
+                    b /= np.linalg.norm(b)
+                    axes = np.stack([a, b, np.cross(a, b)])
+                    corners = center + (np.asarray(list(product((-1, 1), repeat=3))) * radii) @ axes
+                    objects[int(t[1])] = dict(region=int(t[2]), category=int(t[3]), center=center,
+                        axes=axes, radii=radii, lo=corners.min(axis=0), hi=corners.max(axis=0))
+                elif k == "S":
+                    surfaces[int(t[1])] = (int(t[2]), habitat_xyz(t[8:11]))
+                elif k == "V":
+                    vertices[int(t[2])].append(habitat_xyz(t[4:7]))
+                elif k == "P" and len(t) == 15:
+                    # The portal record has 15 tokens; panorama records have 13.
+                    lo, hi = bounds(t[5:8], t[8:11])
+                    portals[int(t[1])] = dict(regions=(int(t[2]), int(t[3])), label=t[4], lo=lo, hi=hi)
+            except (ValueError, IndexError) as exc:
+                raise ValueError(f"{path}:{line_no}: malformed {t[0]} record: {exc}") from exc
+    if not house or not rooms or not objects or not categories:
+        raise ValueError(f"incomplete MP3D house annotations: {path}")
+    for sid, (rid, normal) in surfaces.items():
+        pts = np.asarray(vertices[sid])
+        if rid in rooms and len(pts) >= 3 and abs(normal[1]) >= .5:
+            # Use the annotated horizontal polygon and its actual elevation.
+            rooms[rid]["polygons"].append((float(np.median(pts[:, 1])), pts[:, [0, 2]]))
+    return dict(name=house, rooms=rooms, objects=objects, categories=categories,
+                portals=portals, levels=levels, invalid_objects=invalid_objects)
+
+
+def inside_polygon(point, polygon):
+    """Even-odd test, including boundary points."""
+    x, z = point
+    inside = False
+    for a, b in zip(polygon, np.roll(polygon, -1, axis=0)):
+        delta = b - a
+        if abs(delta[0] * (z-a[1]) - delta[1] * (x-a[0])) < 1e-8 and np.dot(point-a, point-b) <= 1e-8:
+            return True
+        if (a[1] > z) != (b[1] > z) and x < (b[0]-a[0]) * (z-a[1]) / (b[1]-a[1]) + a[0]:
+            inside = not inside
+    return inside
+
+
+def room_at(p, rooms):
+    """Prefer floor polygon ownership; fall back only inside annotated bounds."""
+    candidates = []
+    for rid, room in rooms.items():
+        lo, hi = room["lo"], room["hi"]
+        if room["label"] == "Z" or np.any(p[[0, 2]] < lo[[0, 2]]-.05) or np.any(p[[0, 2]] > hi[[0, 2]]+.05):
+            continue
+        if not lo[1]-.25 <= p[1] <= hi[1]+.15:
+            continue
+        near_polygons = [(y, poly) for y, poly in room["polygons"] if abs(y-p[1]) <= .45]
+        polygon_gap = min((abs(y-p[1]) for y, poly in near_polygons
+                           if inside_polygon(p[[0, 2]], poly)), default=float("inf"))
+        if near_polygons and not np.isfinite(polygon_gap):
+            continue
+        floor_gap = abs(p[1]-lo[1])
+        candidates.append((not np.isfinite(polygon_gap), floor_gap if not np.isfinite(polygon_gap)
+                           else polygon_gap, float(np.prod(np.maximum(hi[[0, 2]]-lo[[0, 2]], .01))), rid))
+    return min(candidates)[-1] if candidates else None
+
+
+def raster_navmesh(pf, island, cell):
+    """Rasterize Detour triangles in XZ, keeping actual triangle Y per height layer."""
+    vertices = np.asarray(pf.build_navmesh_vertices(island), dtype=float).reshape(-1, 3)
+    indices = np.asarray(pf.build_navmesh_vertex_indices(island), dtype=int).reshape(-1, 3)
+    samples = {}
+    for triangle in vertices[indices]:
+        a, b, c = triangle
+        u, v = b-a, c-a
+        det = u[0]*v[2]-u[2]*v[0]
+        if abs(det) < 1e-10:
+            continue
+        lo = np.ceil(triangle[:, [0, 2]].min(0)/cell-.5-1e-7).astype(int)
+        hi = np.floor(triangle[:, [0, 2]].max(0)/cell-.5+1e-7).astype(int)
+        for ix in range(lo[0], hi[0]+1):
+            for iz in range(lo[1], hi[1]+1):
+                x, z = (np.asarray([ix, iz])+.5)*cell
+                dx, dz = x-a[0], z-a[2]
+                s, t = (dx*v[2]-dz*v[0])/det, (u[0]*dz-u[2]*dx)/det
+                if min(s, t, 1-s-t) < -1e-7:
+                    continue
+                y = float(a[1]+s*u[1]+t*v[1])
+                layer = int(np.floor(y/LAYER_HEIGHT_M+.5))
+                key = (layer, ix, iz)
+                p = np.array([x, y, z])
+                if key in samples and abs(samples[key][1]-y) > .12:
+                    raise ValueError("two distinct surfaces collide in one height cell")
+                samples[key] = p
+    if not samples:
+        raise ValueError("no navigable triangle cell centers")
+    # Detour snap validates the raster and records actual navigable surface height.
+    accepted = {}
+    for key, p in samples.items():
+        q = np.asarray(pf.snap_point(p.astype(np.float32), island), dtype=float)
+        if np.isfinite(q).all() and np.linalg.norm((q-p)[[0, 2]]) <= .015 and abs(q[1]-p[1]) <= .10:
+            accepted[key] = q
+    return accepted
+
+
+def verified_cell_links(pf, points):
+    """Both directions must reach the actual adjacent cell without sliding."""
+    links = defaultdict(set)
+    for a, p in points.items():
+        layer, x, z = a
+        for d in (-1, 0, 1):
+            for dx, dz in ((0, 0), (1, 0), (0, 1), (1, 1), (1, -1)):
+                b = (layer+d, x+dx, z+dz)
+                if b == a or b not in points or (dx == dz == 0):
+                    continue
+                q = points[b]
+                if abs(q[1]-p[1]) > .22:
+                    continue
+                def reaches(start, end):
+                    reached = np.asarray(pf.try_step_no_sliding(start.astype(np.float32), end.astype(np.float32)))
+                    return (np.isfinite(reached).all() and np.linalg.norm((reached-end)[[0, 2]]) <= .012
+                            and abs(reached[1]-end[1]) <= .035)
+                if reaches(p, q) and reaches(q, p):
+                    links[a].add(b)
+                    links[b].add(a)
+    return links
+
+
+def connected_parts(points, links):
+    remaining = set(points)
+    parts = []
+    while remaining:
+        a = min(remaining)
+        remaining.remove(a)
+        part, todo = {a}, [a]
+        while todo:
+            for b in links[todo.pop()]:
+                if b in remaining:
+                    remaining.remove(b)
+                    part.add(b)
+                    todo.append(b)
+        parts.append(part)
+    return sorted(parts, key=lambda p: (-len(p), min(p)))
+
+
+def make_floors(points, links, active, cell):
+    """Reuse native Floor with explicit links, actual heights and cross-layer pairs."""
+    bands = sorted({k[0] for k in active})
+    ids = {band: i for i, band in enumerate(bands)}
+    floors = []
+    for band in bands:
+        keys = sorted(k for k in active if k[0] == band)
+        xz = np.asarray([k[1:] for k in keys], dtype=int)
+        origin = xz.min(0)-1
+        shape = tuple(xz.max(0)-origin+2)
+        nav = np.zeros(shape, dtype=bool)
+        heights = np.zeros(shape, dtype=float)
+        offsets = np.zeros((*shape, 2))
+        local = set()
+        cross = set()
+        for k in keys:
+            a = tuple(np.asarray(k[1:])-origin)
+            nav[a] = True
+            heights[a] = points[k][1]
+            offsets[a] = points[k][[0, 2]]-(np.asarray(k[1:])+.5)*cell
+            for q in links[k] & active:
+                if q[0] == band:
+                    local.add(tuple(sorted((a, tuple(np.asarray(q[1:])-origin)))))
+                else:
+                    cross.add((k[1:], ids[q[0]], q[1:]))
+        # NavMesh already contains the configured agent-radius erosion. Do not erode twice.
+        clearance = np.maximum(0., distance_transform_edt(nav)*cell-cell*.5)
+        f = Floor(ids[band], float(np.median(heights[nav])), cell, origin, nav.copy(),
+                  np.zeros(shape, dtype=bool), clearance, nav, heights=heights, links=local, offsets=offsets)
+        f.cross_links = cross
+        floors.append(f)
+    return floors
+
+
+def build_regions(floors, nodes, house):
+    """One native region per official room and geometric height layer."""
+    regions, owners = {}, {}
+    for f in floors:
+        for cell in np.argwhere(f.nav):
+            c = tuple(map(int, cell))
+            room_id = room_at(np.asarray(f.xyz(c)), house["rooms"])
+            rid = f"mp3d_r{room_id}_f{f.id}" if room_id is not None else f"unlabelled_f{f.id}"
+            room = house["rooms"].get(room_id)
+            label = ROOMS.get(room["label"], "area") if room else "area"
+            row = regions.setdefault(rid, dict(category=label, label=label, features=[], floor=f.id,
+                official_room_id=room_id, official_level_id=room["level"] if room else None,
+                nodes=[], anchors=[], cells=[], entities=[], portals=[], parent_region=None,
+                status="confirmed" if room else "geometry_only", source=PROTOCOL, evidence_refs=[]))
+            row["cells"].append(list(c))
+            owners[(f.id, c)] = rid
+        for rid, row in regions.items():
+            if row["floor"] == f.id:
+                row["area_m2"] = round(len(row["cells"])*f.cell**2, 4)
+                xy = np.asarray(row["cells"])
+                row["observed_bounds_xz"] = [f.xyz(tuple(xy.min(0)))[::2], f.xyz(tuple(xy.max(0)))[::2]]
+    for n, node in nodes.items():
+        rid = owners[(node["floor"], tuple(node["cell"]))]
+        node.update(regions=[rid], entities=[], roles=["transit"], evidence_refs=[])
+        regions[rid]["nodes"].append(n)
+    for row in regions.values():
+        row["anchors"] = sorted(row["nodes"], key=lambda n: (-nodes[n]["clearance_m"], n))[:1]
+    return regions
+
+
+def object_targets(obj, candidates, nodes, *, max_targets=4):
+    """Same-official-room, navigable-node proximity, NOT a visibility claim."""
+    lo, hi, center = obj["lo"], obj["hi"], obj["center"]
+    ranked = []
+    for n in candidates:
+        p = np.asarray(nodes[n]["position"])
+        if not lo[1]-2.2 <= p[1] <= hi[1]+.25:
+            continue
+        # Horizontal gap to the OBB's enclosing AABB is an approximation.
+        # It is not a line-of-sight or actual surface distance measurement.
+        gap = float(np.linalg.norm(np.maximum(np.maximum(lo[[0,2]]-p[[0,2]], p[[0,2]]-hi[[0,2]]), 0)))
+        if gap <= 1.10:
+            ranked.append((gap, dist(p[[0,2]], center[[0,2]]), -nodes[n]["clearance_m"], n))
+    chosen = []
+    for gap, center_range, _, n in sorted(ranked):
+        if any(dist(nodes[n]["position"], nodes[t["node"]]["position"]) < .55 for t in chosen):
+            continue
+        chosen.append(dict(node=n, kind="near_landmark", status="official_geometry_proximity",
+            approach_quality="near", approach_role="primary" if not chosen else "alternative",
+            approach_range_m=round(gap, 4), object_range_m=round(center_range, 4),
+            visibility_method="not_verified", evidence_ref=None, requires_visual_confirmation=True))
+        if len(chosen) >= max_targets:
+            break
+    return chosen
+
+
+def build_entities(house, regions, nodes):
+    entities, excluded = {}, Counter()
+    by_room = defaultdict(list)
+    for rid, row in regions.items():
+        by_room[row["official_room_id"]].append(rid)
+    for i, obj in sorted(house["objects"].items()):
+        raw, coarse = house["categories"].get(obj["category"], ("", ""))
+        category = object_category(raw)
+        if category not in OFFICIAL_OBJECTS:
+            # Never replace a known but unsupported fine label by a guessed object.
+            excluded[raw or "<unlabelled>"] += 1
+            continue
+        room_ids = by_room.get(obj["region"], [])
+        candidates = [n for rid in room_ids for n in regions[rid]["nodes"]]
+        targets = object_targets(obj, candidates, nodes)
+        anchor = targets[0]["node"] if targets else None
+        rid = nodes[anchor]["regions"][0] if anchor else min(room_ids,
+            key=lambda rid: min((abs(nodes[n]["position"][1]-obj["lo"][1])
+                                  for n in regions[rid]["nodes"]), default=float("inf")), default=None)
+        eid = f"s{i:05d}"
+        row = dict(name=category, category=category, aliases=[], region=rid, position=obj["center"].tolist(),
+            anchor=anchor, views=[], targets=targets, evidence_refs=[], threshold=None, connections=[],
+            source=PROTOCOL, status="confirmed", confidence=None, attributes={},
+            official_object_id=i, official_room_id=obj["region"], official_raw_category=raw,
+            official_mpcat40=coarse, bounds_xyz=[obj["lo"].tolist(), obj["hi"].tolist()],
+            extent={"bounds_xyz":[obj["lo"].tolist(), obj["hi"].tolist()],
+                    "size_xyz_m":(obj["hi"]-obj["lo"]).tolist(), "source":"official_obb"},
+            official_obb={"axes":obj["axes"].tolist(), "radii":obj["radii"].tolist()},
+            navigation_role="global_landmark" if is_core_review_category(category) and targets else "local_object")
+        entities[eid] = row
+        if rid is not None:
+            regions[rid]["entities"].append(eid)
+        for t in targets:
+            nodes[t["node"]]["entities"].append(eid)
+    return entities, dict(excluded)
+
+
+def add_portals(data, house):
+    """Bind official portal annotations only to real region-crossing graph edges."""
+    sem, geo = data["semantic"], data["geometry"]
+    crossings = crossing_candidates(data, include_interior=False)
+    anchors, unmatched = set(), []
+    for pid, p in sorted(house["portals"].items()):
+        pair = set(p["regions"])
+        candidates = []
+        for c in crossings.values():
+            actual = {sem["regions"][rid]["official_room_id"] for rid in c["candidates"]}
+            if actual != pair:
+                continue
+            for eid, point in c["edges"].items():
+                q = np.asarray(point)
+                delta = np.maximum(np.maximum(p["lo"]-q, q-p["hi"]), 0)
+                gap = float(np.linalg.norm(delta))
+                if gap <= .65:
+                    candidates.append((gap, eid, point, c))
+        if not candidates:
+            unmatched.append(pid)
+            continue
+        _, eid, point, c = min(candidates, key=lambda q:(q[0], q[1]))
+        binding = _binding(point, eid, c["edges"], geo)
+        if not binding:
+            unmatched.append(pid)
+            continue
+        ident = f"mp3d_portal_{pid}"
+        row = dict(kind="portal", floor=c["floor"], position=point, threshold_position=point,
+            connections=c["candidates"], description="entrance", evidence_refs=[], scope="between_regions",
+            source=PROTOCOL, official_portal_id=pid, binding_status="verified_crossing",
+            position_source="official_portal_and_navmesh", motion="unknown", material="unknown", **binding)
+        sem["portals"][ident] = row
+        anchors.update(row["anchors"])
+        for rid in row["connections"]:
+            sem["regions"][rid]["portals"].append(ident)
+    return sorted(anchors), unmatched
+
+
+def convert(house, pf, scene, *, cell=.1, radius=.1, island=None, episodes=()):
+    if not .04 <= cell <= .25 or not 0 < radius <= .5:
+        raise ValueError("invalid cell or robot radius")
+    # Do not choose geometry based on ground-truth goals, routes or instructions.
+    if island is None:
+        island = max(range(pf.num_islands), key=lambda i: pf.island_area(i))
+    points = raster_navmesh(pf, island, cell)
+    links = verified_cell_links(pf, points)
+    parts = connected_parts(points, links)
+    if not parts:
+        raise ValueError("no verified NavMesh cells")
+    floors = make_floors(points, links, parts[0], cell)
+    nodes, edges = geometry(floors)
+    for edge in edges.values():
+        edge["evidence"] = "official_navmesh_bidirectional_step"
+    regions = build_regions(floors, nodes, house)
+    entities, excluded = build_entities(house, regions, nodes)
+    relations = {}
+    for eid, edge in edges.items():
+        a, b = (nodes[edge[k]]["regions"][0] for k in ("from", "to"))
+        if a != b:
+            x, y = sorted((a, b))
+            row = relations.setdefault(f"geometry:{x}:{y}", dict(subject=x, object=y,
+                type="connected_passage", status="verified_geometry", edges=[], evidence_refs=[]))
+            row["edges"].append(eid)
+    data = dict(schema_version=7, source=dict(scene=scene, uses_reference_geometry=True,
+        official_training_only=True, training_map_protocol=PROTOCOL, dataset_split="train",
+        object_label_source="official_mp3d", whole_map_review_mode="official_annotations",
+        landmark_hierarchy_protocol=LANDMARK_HIERARCHY_PROTOCOL, core_landmark_policy=CORE_LANDMARK_POLICY,
+        region_partition_protocol="official_mp3d_room_polygons", mapping_start_xyz=next(iter(nodes.values()))["position"]),
+        capture_root=None, floor_maps=[f.dictionary() for f in floors],
+        geometry=dict(nodes=nodes, edges=edges, elevation_connectors=[]), decision_graph={},
+        semantic=dict(regions=regions, entities=entities, relations=relations, portals={}, region_groups={}),
+        frames={}, settings=dict(cell_m=cell, robot_clearance_m=radius, regular_spacing_m=.85,
+                                 narrow_spacing_m=.55, geometry_mode="official_navmesh"),
+        semantic_observation_audit=dict(semantic_complete=False, visual_visibility_verified=False),
+        exploration_audit={}, hazard_observations=[], geometry_repair_audit=[])
+    anchors, unmatched = add_portals(data, house)
+    refresh_dimensions(nodes, edges, entities)
+    rebuild_route_graph(data, portal_anchors=anchors)
+    assert_connected_graph(nodes, edges, data["decision_graph"])
+    missing = []
+    for row in episodes:
+        for field, p in [("start", row["start_position"]), ("goal", row["goals"][0]["position"])]:
+            if min(dist(p, node["position"]) for node in nodes.values()) > .94:
+                missing.append({"episode_id":str(row["episode_id"]), "endpoint":field})
+    audit = dict(protocol=PROTOCOL, selected_island=island, official_islands=pf.num_islands,
+        official_island_area_m2=float(pf.island_area(island)), raster_cells=len(points),
+        retained_cells=len(parts[0]), dropped_disconnected_cells=len(points)-len(parts[0]),
+        components=len(parts), official_rooms=len(house["rooms"]),
+        official_objects=len(house["objects"])+len(house.get("invalid_objects",{})),
+        invalid_official_objects=house.get("invalid_objects",{}), excluded_categories=excluded, entities_without_approach=sum(not o["targets"] for o in entities.values()),
+        entities_without_region=sum(o["region"] is None for o in entities.values()),
+        official_portals=len(house["portals"]), unmatched_portal_ids=unmatched,
+        training_episodes=len(episodes), endpoints_without_near_graph_node=missing,
+        visual_visibility_verified=False, **summarize(data))
+    data["official_conversion_audit"] = audit
+    data["official_levels"] = {str(k):v for k,v in house["levels"].items()}
+    return data, audit
+
+
+def training_scenes(train_annotation):
+    path = Path(train_annotation)
+    if path.name != "train.json.gz" or path.parent.name != "train":
+        raise ValueError("only the official R2R-CE train/train.json.gz split is accepted")
+    grouped = defaultdict(list)
+    for row in annotation(path)["episodes"]:
+        scene = row["scene_id"].removeprefix("data/scene_datasets/")
+        parts = Path(scene).parts
+        if len(parts) != 3 or parts[0] != "mp3d" or parts[2] != parts[1]+".glb":
+            raise ValueError(f"unexpected MP3D scene path {scene}")
+        grouped[scene].append(row)
+    if not grouped:
+        raise ValueError("empty training annotation")
+    return grouped
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--scene-root", required=True, type=Path)
+    p.add_argument("--train-annotation", required=True, type=Path)
+    p.add_argument("--output", required=True, type=Path)
+    p.add_argument("--scene", action="append", help="Training scene ID; repeatable; default all")
+    p.add_argument("--cell-m", type=float, default=.1)
+    p.add_argument("--robot-radius-m", type=float, default=.1)
+    a = p.parse_args(argv)
+    grouped = training_scenes(a.train_annotation)
+    available = {Path(scene).stem for scene in grouped}
+    if a.scene and not set(a.scene) <= available:
+        p.error(f"scene is not in training split: {sorted(set(a.scene)-available)}")
+    selected = sorted(scene for scene in grouped if not a.scene or Path(scene).stem in a.scene)
+    if a.output.exists() and any(a.output.iterdir()):
+        p.error("choose a fresh output directory; existing maps are immutable")
+    # Preflight every selected scene before starting expensive conversion.
+    for scene in selected:
+        base = a.scene_root/scene
+        for path in (base.with_suffix(".house"), base.with_suffix(".navmesh")):
+            if not path.is_file():
+                raise FileNotFoundError(path)
+    a.output.mkdir(parents=True, exist_ok=True)
+    manifest = dict(protocol=PROTOCOL, split="train", annotation=str(a.train_annotation.resolve()), scenes={})
+    for scene in selected:
+        base = a.scene_root/scene
+        house = read_house(base.with_suffix(".house"))
+        if house["name"] != base.stem:
+            raise ValueError(f"house identity mismatch: {house['name']} != {base.stem}")
+        pf = open_pathfinder(base.with_suffix(".navmesh"))
+        data, audit = convert(house, pf, scene, cell=a.cell_m, radius=a.robot_radius_m, episodes=grouped[scene])
+        root = a.output/base.stem
+        write_json(root/"map.json", data)
+        write_json(root/"conversion-audit.json", audit)
+        manifest["scenes"][base.stem] = {"map":f"{base.stem}/map.json", "audit":f"{base.stem}/conversion-audit.json"}
+        print(f"{base.stem}: {len(data['geometry']['nodes'])} nodes, {len(data['semantic']['entities'])} objects", flush=True)
+        write_json(a.output/"manifest.json", manifest)
+
+
+if __name__ == "__main__":
+    main()
