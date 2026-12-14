@@ -93,6 +93,8 @@ class PerceptionRequest(BaseModel):
     vocabulary_tier:Literal["core","extended","full"]="core"
     requested_categories:list[str]=Field(default_factory=list,max_length=30)
     target_entity_ids:list[str]=Field(default_factory=list,max_length=8)
+    target_region_ids:list[str]=Field(default_factory=list,max_length=8)
+    target_portal_ids:list[str]=Field(default_factory=list,max_length=8)
     reason:str=Field(min_length=1,max_length=300)
 
 class ObservationRequest(BaseModel):
@@ -138,6 +140,13 @@ class RoomExplorationDecision(BaseModel):
 class RoomKnowledgeSummary(BaseModel):
     room_id:str
     status:str
+    phase:str="ENTERED"
+    region_id:Optional[str]=None
+    task_ids:list[str]=Field(default_factory=list)
+    pending_observation:Optional[dict[str,Any]]=None
+    last_observation:Optional[dict[str,Any]]=None
+    resume_task_subgoal:Optional[dict[str,Any]]=None
+    completion_decision_id:Optional[str]=None
     region_category:Optional[str]=None
     region_features:list[str]=Field(default_factory=list)
     evidence_refs:list[str]=Field(default_factory=list)

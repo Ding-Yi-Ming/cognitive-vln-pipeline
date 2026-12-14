@@ -27,6 +27,18 @@ def settings(config):
         raise ValueError("mapping agent budgets must be nonnegative integers")
     return result
 
+ROOM_POLICY_DEFAULTS={"landmark_discovery":True,"room_sufficiency":True,"active_observation":True,"online_perception":True}
+
+def room_policy(config):
+    result={**ROOM_POLICY_DEFAULTS,**config.get("room_exploration",{})}
+    if set(result)!=set(ROOM_POLICY_DEFAULTS) or any(type(v) is not bool for v in result.values()):
+        raise ValueError("invalid room exploration policy")
+    if result["active_observation"] and not result["room_sufficiency"]:
+        raise ValueError("active room observation requires room sufficiency")
+    if result["room_sufficiency"] and not result["landmark_discovery"]:
+        raise ValueError("room sufficiency requires landmark discovery")
+    return result
+
 def capture_config_identity(config):
     """Only explicitly allowed continuation budgets may vary on a resumed run."""
     result=deepcopy(config)
@@ -52,8 +64,9 @@ def _selected(row,keys):
     return {k:row[k] for k in keys if k in row}
 
 class MapAgent:
-    def __init__(self,state_store,config):
+    def __init__(self,state_store,config,room_options=None):
         self.store=state_store;self.config=config
+        self.room_policy=room_policy({"room_exploration":room_options or {}})
         self.online_perception=None
         from .token_ledger import TokenLedger
         self.token_ledger=TokenLedger(self.store.root)
@@ -64,7 +77,7 @@ class MapAgent:
     def open(cls,stage_root,config,sensor_protocol,scene_id=None):
         opts=settings(config)
         store=MapKnowledgeState(agent_dir(stage_root),scene_id or config["scene"],capture_config_identity(config),sensor_protocol)
-        return cls(store,opts)
+        return cls(store,opts,room_policy(config))
 
     @property
     def phase(self):
@@ -198,12 +211,13 @@ class MapAgent:
         cognition_id=cognition_fingerprint(request,state,refs,images,teacher.request_settings(request),JOINT_PROMPT)
         cached=self.processing_ledger.stage("cognition",cognition_id)
         obs_used=sum(v.get("task")==request["task"] and v.get("observation_request") is not None for v in state["joint_decisions"].values())
-        available=["sam","entity_review"] if self.online_perception is not None and not self.online_perception.disabled else []
+        available=["sam","entity_review","spatial_understanding","portal_verification"] if self.room_policy["online_perception"] and self.online_perception is not None and not self.online_perception.disabled else []
         request={**request,"joint_evidence_refs":refs,"available_perception_tools":available,
-                 "remaining_observation_budget":max(0,self.config["max_observation_subtasks_per_task"]-obs_used),
+                 "remaining_observation_budget":max(0,self.config["max_observation_subtasks_per_task"]-obs_used) if self.room_policy["active_observation"] else 0,
+                 "room_exploration_policy":dict(self.room_policy),
                  "max_observation_detour_m":self.config["max_observation_detour_m"]}
         from .room_exploration import room_context
-        request["room_context"]=room_context(state,request,refs)
+        request["room_context"]=room_context(state,request,refs) if self.room_policy["room_sufficiency"] else {}
         context={**request,"cognition_task_id":cognition_id,"agent_phase":self.phase.value,"state_revision":state["revision"],
                  "input_evidence_ids":[state["evidence_index"][r].get("evidence_id",r) for r in refs],
                  "knowledge_summary":self.summarize(),"open_knowledge_gaps":dict(list(gaps.items())[-12:]),
@@ -265,8 +279,10 @@ class MapAgent:
                 self.audit({"event":"agent_action_rejected","response":raw,"reason":str(error)})
                 return None,{"_invalid_agent_action":raw,"_validation_error":str(error)[:1000]}
             self.commit_joint_proposals(joint,request)
-            self.processing_ledger.record_stage("cognition",cognition_id,"completed",{**info,"decision_key":f"{request['task']}:{request['seq']}","joint":joint.model_dump(mode="json"),"action":action.model_dump(mode="json")})
+            receipt={**info,"decision_key":f"{request['task']}:{request['seq']}","joint":joint.model_dump(mode="json"),"action":action.model_dump(mode="json")}
+            self.processing_ledger.record_stage("cognition",cognition_id,"validated",receipt)
             self.execute_joint_perception(joint,request)
+            self.processing_ledger.record_stage("cognition",cognition_id,"completed",receipt)
             self.audit({"event":"agent_action_accepted","action":action.model_dump(mode="json")})
             return action,None
         action,error=ask(context)
@@ -295,7 +311,7 @@ class MapAgent:
         from ..semantic.candidate_resolver import resolve_candidates
         working=resolve_candidates(state,key,row)
         from .room_exploration import apply_room
-        working.update(apply_room(state,working,joint,request,key))
+        if self.room_policy["room_sufficiency"]:working.update(apply_room(state,working,joint,request,key))
         if joint.room_exploration:
             refs.update(joint.room_exploration.evidence_refs)
             for gap in joint.room_exploration.unresolved_knowledge:refs.update(gap.evidence_refs)
@@ -306,7 +322,7 @@ class MapAgent:
 
     def execute_joint_perception(self,joint,request):
         service=self.online_perception
-        if service is None:return
+        if service is None or not self.room_policy["online_perception"]:return
         state=self.store.state
         key=f"{request['task']}:{request['seq']}"
         requests=[x.model_dump(mode="json") for x in joint.perception_requests]

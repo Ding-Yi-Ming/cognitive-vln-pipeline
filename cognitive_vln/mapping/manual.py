@@ -1161,7 +1161,7 @@ def collect(args, cfg):
         assets=scene(cfg); asset_identity=assets.identity()
         if args.resume and read_json(root/"capture.json")["scene_identity"]!=asset_identity:
             raise ValueError("cannot resume with different scene assets")
-        with Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=sensors) as sim, OnlinePerception(cfg,root,agent.store,disabled=getattr(args,"no_detector",False)) as perception:
+        with Habitat(assets.path,cfg["seed"],cfg["gpu"],sensors=sensors) as sim, OnlinePerception(cfg,root,agent.store,disabled=getattr(args,"no_detector",False) or not agent.room_policy["online_perception"]) as perception:
             agent.online_perception=perception
             rec=Recorder(root,sim,cfg)
             rec.original_photos=OriginalPhotos(mapping,assets.path,root)
@@ -1641,6 +1641,8 @@ def collect(args, cfg):
                             if phase=="TASK":
                                 post_requested=False
                             break
+                        from .room_exploration import begin_observation
+                        begin_observation(agent.store,request)
                         execution_frame_start=len(rec.frames)
                         if choice.get("geometry_repair"):
                             edit=choice["geometry_repair"]

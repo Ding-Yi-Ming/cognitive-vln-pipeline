@@ -73,6 +73,10 @@ def validate_joint(decision,request,state,phase):
     from ..semantic.semantic_atoms import region_fields
     if not isinstance(decision,JointMappingDecision):
         decision=JointMappingDecision.model_validate(decision)
+    policy=request.get("room_exploration_policy",{})
+    if not policy.get("landmark_discovery",True) and decision.landmark_discovery:raise ValueError("landmark discovery disabled by experiment policy")
+    if not policy.get("room_sufficiency",True) and decision.room_exploration:raise ValueError("room sufficiency disabled by experiment policy")
+    if not policy.get("active_observation",True) and decision.observation_request:raise ValueError("active observation disabled by experiment policy")
     from .room_exploration import validate_room, proposed_gaps
     validate_room(decision,request,state)
     room_gaps=proposed_gaps(state,decision.room_exploration)
@@ -121,11 +125,14 @@ def validate_joint(decision,request,state,phase):
         refs(row.evidence_refs)
         if row.target_id not in known:raise ValueError("unknown proposal target")
     for row in decision.perception_requests:
-        refs(row.frame_refs,physical=row.tool=="sam")
+        refs(row.frame_refs,physical=row.tool in {"sam","spatial_understanding","portal_verification"})
         if row.tool not in request.get("available_perception_tools",[]):raise ValueError("perception tool is not currently available")
         vocabulary={"core":CORE_OBJECTS,"extended":DETAIL_OBJECTS,"full":BASE_OBJECTS}[row.vocabulary_tier]
         if any(not c.strip() or len(c)>100 for c in row.requested_categories) or any(v not in entity_ids for v in row.target_entity_ids):
             raise ValueError("invalid perception category or target")
+        if not set(row.target_region_ids)<=set(state["working_regions"]) or not set(row.target_portal_ids)<=set(state["working_portals"]):raise ValueError("unknown spatial perception target")
+        if row.tool=="spatial_understanding" and not row.target_region_ids:raise ValueError("spatial understanding requires a registered region target")
+        if row.tool=="portal_verification" and not row.target_portal_ids:raise ValueError("portal verification requires a registered portal target")
     if decision.observation_request:
         if request.get("remaining_observation_budget",0)<=0:raise ValueError("observation budget exhausted")
         action=decision.navigation

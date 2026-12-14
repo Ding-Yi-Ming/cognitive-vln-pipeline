@@ -191,8 +191,11 @@ class OnlinePerception:
         if self.disabled:
             return {**result,"status":"disabled"},None
         if request["tool"]=="entity_review":return self.review(request,task,decision)
+        if request["tool"] in {"spatial_understanding","portal_verification"}:
+            from .online_spatial_verification import verify_online_spatial
+            return {**result,**verify_online_spatial(self.store.state,request,self.root,self.cfg)},None
         if request["tool"]!="sam":
-            return {**result,"status":"pending_unimplemented_tool"},None
+            raise ValueError("unknown online perception tool")
         classes=self._classes(request)
         from .landmark_discovery import normalize_detection_category
         from ..semantic.landmark_mapping import fixed_landmark_prompts

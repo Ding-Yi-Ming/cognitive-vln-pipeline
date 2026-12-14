@@ -185,7 +185,7 @@ def apply_room(state,working,joint,request,key):
     else:row.pop("pending_observation",None)
     if status=="sufficient" and (joint.perception_requests or any(l.requested_detection for l in joint.landmark_discovery)):
         status="needs_more_evidence"
-    row.update(status=status,phase="REASSESSMENT" if status=="needs_more_evidence" else status.upper(),
+    row.update(status=status,phase=("OBSERVATION_PLANNING" if row.get("pending_observation") else "REASSESSMENT") if status=="needs_more_evidence" else status.upper(),
         last_assessed_revision=rev,revision=rev,source="gpt_room_exploration",
         completion_decision_id=key if status=="sufficient" else None)
     row["exploration_decisions"].append({**d.model_dump(mode="json"),"decision_id":key,"revision":rev,"source":"gpt",
@@ -202,6 +202,20 @@ def finish_room(store,reason):
     if row["status"] not in {"sufficient","blocked"}:row["status"]="partial"
     row.update(left=True,phase="LEFT",revision=state["revision"]+1,exit_reason=reason)
     store.program_update(room_knowledge=rooms,active_room=None)
+
+def begin_observation(store,request):
+    state=store.state;key=f"{request.get('task')}:{request.get('seq')}"
+    decision=state["joint_decisions"].get(key,{})
+    if not decision.get("observation_request"):return
+    room_id=(decision.get("room_exploration") or {}).get("room_id")
+    if room_id not in state.get("room_knowledge",{}):return
+    rooms=deepcopy(state["room_knowledge"]);row=rooms[room_id]
+    if not row.get("pending_observation"):return
+    row["pending_observation"]["status"]="executing"
+    row["phase"]="OBSERVATION_EXECUTING"
+    row["resume_task_subgoal"]={"task":request.get("task"),"instruction":request.get("instruction"),"last_action_feedback":deepcopy(request.get("last_action_feedback"))}
+    row["revision"]=state["revision"]+1
+    store.program_update(room_knowledge=rooms)
 
 def record_observation(store,room_id,refs,result,gap_id=None):
     state=store.state
