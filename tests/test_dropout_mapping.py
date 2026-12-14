@@ -82,7 +82,7 @@ def test_partial_requires_actual_final_pass_and_existing_support():
     t["post_task"]["termination"]="teacher_error"
     assert not TaskMapMonitor(SETTINGS).observe([dropout_floor()],START,[t])["ready"]
     assert not TaskMapMonitor({**SETTINGS,"mapping_task_budget":2}).observe(
-        [dropout_floor()],START,[{**t,"post_task":{"scope":"local_region","requested":False,"termination":None,"actions":0}}])["ready"]
+        [dropout_floor()],START,[{**t,"post_task":{"scope":"task_integrated","requested":False,"termination":None,"actions":0}}])["ready"]
 
 
 def test_frontier_no_gain_is_persistent_and_new_local_evidence_reopens():

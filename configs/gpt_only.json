@@ -297,5 +297,23 @@
   },
   "perception": {
     "sam_core_on_new_region": false
+  },
+  "spatial_understanding": {
+    "portal_pixel_tolerance_px": 8,
+    "portal_depth_tolerance_m": 0.2,
+    "portal_position_tolerance_m": 0.35,
+    "min_distinct_camera_poses": 2,
+    "min_distinct_camera_sides": 2,
+    "calibration_status": "unvalidated_development_values"
+  },
+  "portal_review": {
+    "verify_threshold_pixels": false,
+    "position_tolerance_m": 0.35
+  },
+  "event_triggers": {
+    "max_cognition_distance_m": 2,
+    "max_cognition_interval_s": 30,
+    "pose_change_trigger_deg": 45,
+    "portal_proximity_m": 1.5
   }
 }

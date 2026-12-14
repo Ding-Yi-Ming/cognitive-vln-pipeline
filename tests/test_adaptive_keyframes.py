@@ -63,23 +63,23 @@ class AdaptiveKeyframes(TestCase):
         self.assertTrue(s.select(sim.camera("front"),d,np.full_like(self.rgb,255))["selected"])
         self.assertEqual(s.report()["covered_surface_voxels"],0)
 
-    def test_recorder_writes_only_selected_rgb_retains_all_depth_and_aliases(self):
+    def test_recorder_preserves_raw_rgb_but_h3_controls_semantic_selection_and_aliases(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
             sim=Sim([0,0,0])
             rec=Recorder(root,sim,self.cfg)
             sim.obs={"rgb":self.rgb,"depth":self.depth}
             first=rec.save(sim.obs,"one","forward")
-            self.assertFalse(list(root.rglob("*.jpg")))
+            self.assertEqual(len(list(root.rglob("*.jpg"))),1)
             # Simulate a second episode observing exactly the same pixels.
             second=rec.save(sim.obs,"two","forward")
             rec.flush_semantic_photos()
             self.assertEqual(len(list(root.rglob("*.npz"))),2)
-            self.assertEqual(len(list(root.rglob("*.jpg"))),1)
+            self.assertEqual(len(list(root.rglob("*.jpg"))),2)
             self.assertEqual(rec.capture_rgb_report()["semantic_rgb_views"],1)
             rejected=next(f for f in rec.frames if not f["semantic_acquisition"]["front"]["selected"])
-            self.assertEqual(rejected["views"]["front"]["rgb_role"],"geometry_only")
-            self.assertFalse(acquisition_decision(rejected,"front",dense=True)["selected"])
+            self.assertEqual(rejected["views"]["front"]["rgb_role"],"raw_observation")
+            self.assertIsNone(acquisition_decision(rejected,"front",dense=True))
             self.assertEqual(list(semantic_views(rejected)),[])
             # If GPT later visits this exact pose, preserve its visual evidence
             # without changing the semantic acquisition result.

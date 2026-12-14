@@ -18,10 +18,10 @@ def minimal_map():
     return {
         "schema_version": 3,
         "source": {"uses_reference_geometry": False,
-                   "task_mapping_protocol": "random_task_semantic_local_then_global",
+                   "task_mapping_protocol": "task_integrated_semantic_then_global_v3",
                    "whole_map_review_mode": "gpt"},
         "exploration_audit": {"ready": True, "reference_used": False,
-                              "completion_claim": "local_then_global_sensor_evidence_only"},
+                              "completion_claim": "task_integrated_then_global_sensor_evidence_only"},
         "floor_maps": [{"id": 0, "verified_links": []}],
         "geometry": {"nodes": {"a": {"position": [0., 0., 0.], "floor": 0,
                                      "roles": [], "regions": [], "entities": [], "adjacent": []}},

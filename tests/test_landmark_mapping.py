@@ -81,7 +81,7 @@ class LandmarkMappingTests(unittest.TestCase):
         self.assertIn("a", check(row)[1])
         self.assertIn("a", check(row, repair=False)[1])
 
-    def test_fixed_detection_full_vocabulary_without_qwen_evidence(self):
+    def test_fixed_detection_core_completion_preserves_full_allowed_vocabulary(self):
         from cognitive_vln.semantic import landmark_mapping as lm
         from cognitive_vln.pipeline.material_risk import active_material_prompts
         from cognitive_vln.mapping.object_vocabulary import BASE_OBJECTS
@@ -115,7 +115,7 @@ class LandmarkMappingTests(unittest.TestCase):
             audit=json.loads((root/"vlm_discovery.json").read_text())
             self.assertEqual(audit["qwen_discovery_calls"],0)
             self.assertEqual(audit["status"],"disabled")
-            self.assertEqual(audit["prompt_classes"],lm.fixed_landmark_prompts())
+            self.assertEqual(audit["prompt_classes"],lm.required_core_prompts())
             raw={"detections":[{"proposal_hint":"sink"},{"proposal_hint":"pillow"}]}
             active=lm.mark_fixed_proposals(raw)
             self.assertTrue(all(v["landmark_proposal"] and "discovery_category" not in v for v in active["detections"]))

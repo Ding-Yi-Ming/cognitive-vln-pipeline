@@ -217,7 +217,8 @@ class WaypointNavigation(unittest.TestCase):
                  "post_task_possible_survey_yaws":[],"route_station_check":{"status":"no_sampled_visible_gap"}}
         with self.assertRaises(ValueError):
             validate_action({"stop":True,"explore_after_stop":True},request)
-        self.assertTrue(validate_action({"stop":True,"explore_after_stop":False},request)["stop"])
+        self.assertTrue(validate_action({"stop":True},{**request,"exploration_scope":"task_integrated"})["stop"])
+        with self.assertRaises(ValueError): validate_action({"stop":True,"explore_after_stop":False},request)
 
     def test_gpt_and_automatic_choice_use_offered_connected_ids_in_all_phases(self):
         rec=self.recorder([.55,0,2.55],points(0,11,0,30))
@@ -241,7 +242,7 @@ class WaypointNavigation(unittest.TestCase):
             with self.assertRaises(ValueError):validate_action(bad,request)
         local={**request,"phase":"POST_TASK"}
         with self.assertRaises(ValueError):validate_action({"navigate_to":"F1"},local)
-        validate_action({"navigate_to":"F1","local_intent":"return_to_local_gap"},local)
+        with self.assertRaises(ValueError): validate_action({"navigate_to":"F1","local_intent":"return_to_local_gap"},local)
         global_request={**local,"exploration_scope":"global_completion"}
         choice=automatic_global_choice(global_request)
         self.assertEqual(choice["navigate_to"],"F1")

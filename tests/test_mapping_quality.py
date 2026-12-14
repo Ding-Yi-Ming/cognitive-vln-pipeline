@@ -96,7 +96,7 @@ class MappingQuality(unittest.TestCase):
         a=monitor.observe([source()],[.25,0,.35],[self.task(0)])
         self.assertTrue(a["ready"])
         self.assertGreater(a["new_observed_cells"],10)
-        self.assertEqual(a["completion_claim"],"local_then_global_sensor_evidence_only")
+        self.assertEqual(a["completion_claim"],"task_integrated_then_global_sensor_evidence_only")
         self.assertIsNone(a["true_coverage"])
         self.assertFalse(a["reference_used"])
         # A genuine visited island cannot be hidden simply by excluding it from the graph.
@@ -120,19 +120,20 @@ class MappingQuality(unittest.TestCase):
             else: bad["decisions"].append({"phase":"TASK","choice":{"yaw":0,"steps":1},"motion":{}})
             with self.assertRaises(ValueError): validate_task_traces([bad])
 
-    def test_explicit_post_task_does_not_change_task_endpoint(self):
+    def test_only_final_global_pass_preserves_task_endpoint(self):
         t=self.task(0)
-        t["decisions"][0]["choice"]["explore_after_stop"]=True
         t["decisions"]+=[{"phase":"POST_TASK","step_index":0,"choice":{"yaw":0,"steps":1},"motion":{"moves":1}},
                         {"phase":"POST_TASK","step_index":1,"choice":{"end":True}}]
         t["steps"].append({"position":[.25,0,.10],"action":"move_forward","collided":False})
-        t["post_task"]={"requested":True,"termination":"teacher_end","actions":1}
-        validate_task_traces([t])
+        t["post_task"]={"scope":"global_completion","requested":True,"termination":"global_complete","actions":1}
+        validate_task_traces([t],1)
         self.assertEqual(len(t["steps"][:t["task_end_step"]+1]),1)
-        bad=copy.deepcopy(t);bad["decisions"][0]["choice"]["explore_after_stop"]=False
-        with self.assertRaises(ValueError): validate_task_traces([bad])
+        bad=copy.deepcopy(t);bad["decisions"][0]["choice"]["explore_after_stop"]=True
+        with self.assertRaises(ValueError): validate_task_traces([bad],1)
         bad=copy.deepcopy(t);bad["decisions"][-1]["choice"]={"stop":True}
-        with self.assertRaises(ValueError): validate_task_traces([bad])
+        with self.assertRaises(ValueError): validate_task_traces([bad],1)
+        bad=copy.deepcopy(t);bad["post_task"]["scope"]="task_integrated"
+        with self.assertRaises(ValueError): validate_task_traces([bad],1)
 
     def test_tasks_follow_fixed_random_order_not_coverage(self):
         pool=[{"id":"0","start":[.25,0,.35],"instruction":"walk through the hall"},
@@ -207,9 +208,9 @@ class MappingQuality(unittest.TestCase):
             with self.assertRaises(ValueError): validate_action(choice,request)
 
         with self.assertRaises(ValueError): validate_action({"stop":True},{**request,"phase":"POST_TASK"})
-        self.assertEqual(validate_action({"end":True},{**request,"phase":"POST_TASK"}),{"end":True})
+        self.assertEqual(validate_action({"end":True},{**request,"phase":"POST_TASK","exploration_scope":"global_completion","global_geometry_ready":True}),{"end":True})
         with self.assertRaises(ValueError): validate_action({"stop":True,"explore_after_stop":True},request)
-        self.assertEqual(validate_action({"stop":True,"explore_after_stop":True},{**request,"post_task_available":True})["explore_after_stop"],True)
+        with self.assertRaises(ValueError): validate_action({"stop":True,"explore_after_stop":True},{**request,"post_task_available":True})
 
     def test_survey_cues_are_bound_to_real_direction_frames(self):
         request={"phase":"TASK","views":["front"],"scan_yaws":[],"max_forward_steps_by_yaw":{},
@@ -294,21 +295,20 @@ class MappingQuality(unittest.TestCase):
             self.assertEqual(rec.action_limit(),900)
             self.assertEqual(rec.action_limit("TASK"),500)
 
-    def test_local_gap_cannot_be_silently_deferred_as_already_complete(self):
+    def test_gaps_remain_pending_without_local_post_task_motion(self):
         portal={"id":"portal"};gap={"id":"gap"}
-        request={"phase":"TASK","exploration_scope":"local_region","views":["front"],"post_task_available":True,
-                 "frontier_catalog":[portal,gap],"local_frontier_candidates":[portal,gap]}
-        defer=[{"id":"portal","reason":"open doorway leads into a room already visible from here","view":"front"}]
+        request={"phase":"TASK","exploration_scope":"task_integrated","views":["front"],
+                 "frontier_catalog":[portal,gap]}
+        defer=[{"id":"portal","reason":"opening still needs global inspection","view":"front"}]
+        result=validate_action({"stop":True,"deferred_frontiers":defer},request)
+        self.assertEqual(result["deferred_frontiers"],defer)
         with self.assertRaises(ValueError):
-            validate_action({"stop":True,"explore_after_stop":False,"deferred_frontiers":defer},request)
-        self.assertTrue(validate_action({"stop":True,"explore_after_stop":True,"deferred_frontiers":defer},request)["explore_after_stop"])
-        # If only the visible continuation remains, zero extra local motion is valid.
-        request["local_frontier_candidates"]=[portal]
-        self.assertFalse(validate_action({"stop":True,"explore_after_stop":False,"deferred_frontiers":defer},request)["explore_after_stop"])
-        request["phase"]="POST_TASK";request["max_forward_steps_by_yaw"]={"+0":1}
-        with self.assertRaises(ValueError): validate_action({"yaw":0,"steps":1},request)
-        self.assertEqual(validate_action({"yaw":0,"steps":1,"local_intent":"fill_nearby_gap"},request)["steps"],1)
-        with self.assertRaises(ValueError): validate_action({"end":True,"deferred_frontiers":[{"id":"fake","reason":"unknown"}]},request)
+            validate_action({"stop":True,"explore_after_stop":True},request)
+        with self.assertRaises(ValueError):
+            validate_action({"end":True,"deferred_frontiers":defer},
+                            {**request,"phase":"POST_TASK","exploration_scope":"global_completion"})
+        with self.assertRaises(ValueError):
+            validate_action({"yaw":0,"steps":1},{**request,"phase":"POST_TASK","exploration_scope":"local_region"})
 
     def test_final_global_sweep_cannot_declare_completion_with_remaining_gaps(self):
         request={"phase":"POST_TASK","exploration_scope":"global_completion","views":["front"],
@@ -323,7 +323,7 @@ class MappingQuality(unittest.TestCase):
     def test_only_final_global_pass_can_freeze_map_even_if_early_geometry_closed(self):
         mapping={"robot_clearance_m":.1,"mapping_task_budget":2}
         monitor=TaskMapMonitor(mapping)
-        local=self.task(0);local["post_task"]={"scope":"local_region","requested":False,"termination":None,"actions":0}
+        local=self.task(0);local["post_task"]={"scope":"task_integrated","requested":False,"termination":None,"actions":0}
         a=monitor.observe([source()],[.25,0,.35],[local])
         self.assertFalse(a["ready"]);self.assertIn("fixed random mapping tasks not yet finished",a["stop_reasons"])
         final=self.task(1)
