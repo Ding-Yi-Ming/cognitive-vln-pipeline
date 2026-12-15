@@ -39,17 +39,9 @@ def room_policy(config):
         raise ValueError("room sufficiency requires landmark discovery")
     return result
 
-def capture_config_identity(config):
-    """Only explicitly allowed continuation budgets may vary on a resumed run."""
-    result=deepcopy(config)
-    mapping=result.get("mapping",{})
-    mapping.get("post_task_exploration",{}).pop("final_global_max_actions",None)
-    mapping.pop("gpt_exploration",None)
-    return result
-
 def agent_dir(stage_root):
     path=Path(stage_root).resolve()
-    return (path.parent if path.name in {"capture","geometry","geometry_current","map"} else path)/"agent"
+    return (path.parent if path.name in {"capture","geometry","map"} else path)/"agent"
 
 def active_agent():
     return _ACTIVE.get()
@@ -78,7 +70,7 @@ class MapAgent:
     @classmethod
     def open(cls,stage_root,config,sensor_protocol,scene_id=None):
         opts=settings(config)
-        store=MapKnowledgeState(agent_dir(stage_root),scene_id or config["scene"],capture_config_identity(config),sensor_protocol)
+        store=MapKnowledgeState(agent_dir(stage_root),scene_id or config["scene"],config,sensor_protocol)
         return cls(store,opts,room_policy(config))
 
     @property

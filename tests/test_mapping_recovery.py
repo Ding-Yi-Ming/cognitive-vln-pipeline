@@ -14,8 +14,7 @@ import pytest
 from cognitive_vln.io import read_json
 from cognitive_vln.pipeline.teacher import TeacherError
 from cognitive_vln.mapping import manual
-from cognitive_vln.mapping.build import replay_completion
-from cognitive_vln.mapping.fusion_checkpoint import VERSION as FUSION_VERSION
+from cognitive_vln.mapping.coverage import completion_status
 from cognitive_vln.mapping.teacher_mapping import MappingTeacher, is_mapping_supplement
 from cognitive_vln.worker import ModelWorker
 from test_waypoint_navigation import Sim, points
@@ -212,7 +211,7 @@ def test_resume_preserves_endpoint_and_task_after_teacher_failure(tmp_path, monk
     manual.validate_task_traces([trace],1)
 
 
-def test_legacy_replay_checks_current_geometry_without_claiming_completion():
+def test_changed_geometry_cannot_reuse_old_completion_certificate():
     traces=[{"episode_id":"test","terminal":"teacher_stop","task_end_step":0,"steps":[{}],
              "decisions":[{"phase":"TASK","step_index":0,"choice":{"stop":True}},
                           {"phase":"POST_TASK","step_index":0,"choice":{"end":True}}],
@@ -222,10 +221,6 @@ def test_legacy_replay_checks_current_geometry_without_claiming_completion():
     audit={"observed_evidence_digest":"new","components":1,"active_cells":12,
            "observed_free_beyond_path_cells":5,"unattached_visited_cells":0,
            "actionable_frontier_groups":0}
-    meta={"mapping_coverage_ready":True}
-    result=replay_completion(audit,old,traces,1,meta,False)
-    assert result["ready"] and result["coverage_status"]=="partial"
-    assert not result["global_pass_accepted"]
-    assert result["legacy_geometry_reaudit"]["previous_digest"]=="old"
-    assert not replay_completion({**audit,"unattached_visited_cells":1},old,traces,1,meta,False)["ready"]
-    assert not replay_completion(audit,old,traces,1,{**meta,"fusion_checkpoint_version":FUSION_VERSION},False)["ready"]
+    result=completion_status(audit,old,traces,1)
+    assert not result["ready"]
+    assert "missing current task-boundary evidence check" in result["stop_reasons"]

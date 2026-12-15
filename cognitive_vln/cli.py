@@ -5,6 +5,9 @@ import sys
 
 from .io import file_digest, read_json, write_json
 from .performance import run_metrics
+from .run_identity import code_revision, require_current_revision
+from .mapping.exploration_goals import POLICY_VERSION
+from .pipeline.cli import immutable
 from .mapping import build, manual, reference_audit
 from .mapping.object_vocabulary import OBJECT_PROTOCOL, VOCABULARY_REVISION, prompt_vocabulary
 from .pipeline.object_fusion import evidence_policy
@@ -33,7 +36,7 @@ def map_scene(argv):
                         help="With --resume, continue an incomplete global pass from its last recorded pose")
     parser.add_argument("--teacher-max-calls", type=int)
     parser.add_argument("--no-detector", action="store_true", help="Use GPT and RGB-D without SAM 3.1")
-    parser.add_argument("--sam31-all-views", action="store_true", help="Use historical dense SAM 3.1 pose sampling")
+    parser.add_argument("--sam31-all-views", action="store_true", help="Use dense SAM 3.1 pose sampling for a current-version experiment")
     parser.add_argument("--sam31-mode",choices=("hybrid","automatic","text"))
     parser.add_argument("--label-model",choices=instance_labeler.MODELS)
     args = parser.parse_args(argv)
@@ -46,6 +49,21 @@ def map_scene(argv):
     if not args.resume and (capture/"capture.json").exists():
         raise FileExistsError("capture exists; use --resume or a new output directory")
     cfg = read_json(args.config)
+    revision=code_revision()
+    if args.resume:
+        if not (capture/"capture.json").exists():
+            raise ValueError("resume requires an existing capture")
+        saved=read_json(capture/"capture.json")
+        require_current_revision(saved,revision)
+        if saved.get("exploration_policy_version")!=POLICY_VERSION or read_json(capture/"config.json")!=cfg:
+            raise ValueError("resume requires identical mapping settings and observation policy")
+    options={"code_revision":revision,"teacher_max_calls":args.teacher_max_calls,
+             "no_detector":args.no_detector,"sam31_all_views":args.sam31_all_views,
+             "sam31_mode":args.sam31_mode,"label_model":args.label_model}
+    root.mkdir(parents=True,exist_ok=True)
+    if args.resume and not (root/"mapping_options.json").is_file():
+        raise ValueError("run options missing; start a new run")
+    immutable(root/"mapping_options.json",options)
     from .mapping.run import MappingRun
     capture_args = ["--config", args.config, "--output", str(capture)]
     if args.tasks_only:
@@ -57,15 +75,9 @@ def map_scene(argv):
     with run_metrics(root, "map"), MappingRun(root,cfg,EVIDENCE_PROTOCOL) as run:
         if args.resume and (capture/"capture.json").exists():
             capture_meta=read_json(capture/"capture.json")
-            if not args.continue_global and read_json(capture/"config.json")!=cfg:
-                raise ValueError("resume requires identical mapping settings")
             collect_more=capture_meta["tasks"]<cfg["mapping_tasks"]
             if not (args.continue_global or collect_more):
-                if "interrupted_phase" in capture_meta:
-                    collect_more=bool(capture_meta["interrupted_phase"])
-                else:
-                    traces=build.read_traces(capture/"teacher_trajectories.jsonl")
-                    collect_more=bool(traces and manual.interrupted_phase(traces[-1]))
+                collect_more=bool(capture_meta["interrupted_phase"])
             if args.continue_global or collect_more:
                 manual.main(capture_args + ["--resume"] + (["--continue-global"] if args.continue_global else []))
                 if args.continue_global and not read_json(capture/"capture.json")["mapping_coverage_ready"]:
@@ -114,7 +126,9 @@ def map_scene(argv):
             label_cfg = {**cfg, "instance_labeling": dict(cfg.get("instance_labeling", {}))}
             if args.label_model:
                 instance_labeler.use_qwen_label_model(label_cfg, args.label_model)
-            return (source.get("object_vocabulary_protocol")==OBJECT_PROTOCOL
+            return (source.get("code_revision")==revision
+                    and source.get("exploration_policy_version")==POLICY_VERSION
+                    and source.get("object_vocabulary_protocol")==OBJECT_PROTOCOL
                     and source.get("object_prompt_policy")==prompt_policy(mapping)
                     and (not independent or (source.get("instance_labeling") or {}).get("settings_sha256")
                          == instance_labeler.annotation_settings_sha256(label_cfg))
@@ -127,17 +141,14 @@ def map_scene(argv):
                     and source.get("object_evidence_policy")==evidence_policy(cfg["mapping"])
                     and source.get("mapping_evidence_protocol")==EVIDENCE_PROTOCOL
                     and source.get("elevation_connector_protocol")==ELEVATION_CONNECTOR_PROTOCOL
-                    and source.get("semantic_sampling",{}).get("policy",sampling_policy)==sampling_policy
+                    and source.get("semantic_sampling",{}).get("policy")==sampling_policy
                     and (keyframes is None or all(
                         source.get("semantic_sampling",{}).get(k)==getattr(keyframes,k)
                         for k in ("probe_every","max_probes","range_m","range_margin_m","near_only")))
                     and source.get("frames_sha256")==file_digest(capture/"frames.json")
                     and source.get("teacher_trace_sha256")==file_digest(capture/"teacher_trajectories.jsonl"))
         if (geometry/"map.json").exists() and not compatible(geometry/"map.json"):
-            # Preserve old intermediate outputs, but never reuse incompatible instance associations.
-            geometry=root/"geometry_current"
-            if (geometry/"map.json").exists() and not compatible(geometry/"map.json"):
-                raise ValueError("incompatible intermediate map; use a fresh output directory")
+            raise ValueError("incompatible intermediate map; use a fresh output directory")
         if not (geometry/"map.json").exists():
             run.agent.run_tool("REQUEST_SAM_DETECTION",lambda:build.main(["--config",args.config,"--capture",str(capture),"--output",str(geometry)]+
                        (["--no-detector"] if args.no_detector else [])+
@@ -157,7 +168,7 @@ def rebuild_map(argv):
     parser.add_argument("--vocabulary-tier", choices=("full","core","detail"), help="Override the configured official detector vocabulary tier")
     parser.add_argument("--no-detector",action="store_true")
     parser.add_argument("--sam31-cache-dir",help="Shared exact-image SAM cache for offline rebuild")
-    parser.add_argument("--sam31-all-views",action="store_true",help="Use historical dense SAM 3.1 pose sampling")
+    parser.add_argument("--sam31-all-views",action="store_true",help="Use dense SAM 3.1 pose sampling for a current-version experiment")
     parser.add_argument("--sam31-mode",choices=("hybrid","automatic","text"))
     parser.add_argument("--label-model",choices=instance_labeler.MODELS)
     args=parser.parse_args(argv)
@@ -165,6 +176,7 @@ def rebuild_map(argv):
     capture=Path(args.capture).resolve()
     if root==capture or capture in root.parents or (root.exists() and any(root.iterdir())):
         raise FileExistsError("rebuild requires a fresh output directory outside the capture")
+    require_current_revision(read_json(capture/"capture.json"))
     with run_metrics(root, "rebuild-map"):
         cfg=read_json(capture/"config.json")
         current_cfg=read_json(args.config)
@@ -213,7 +225,7 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(prog="cognitive-vln", description=__doc__)
     parser.add_argument("command", choices=["map", "rebuild-map", "evaluate", "evaluate-sol", "rebind-directions", "reference-audit", "refine-regions", "replay-objects", "label-instances", "review-portals", "convert-training-map"],
-                        help="map: complete GPT mapping; rebuild-map: offline capture replay; evaluate: frozen-map navigation; evaluate-sol: Sol navigation with optional current RGB; rebind-directions: verify directional approaches; reference-audit: independent post-freeze GT audit; refine-regions: region-only map ablation; replay-objects: object replay (legacy resolution or current vocabulary/fusion); convert-training-map: independent official MP3D training maps only")
+                        help="map: complete GPT mapping; rebuild-map: offline capture replay; evaluate: frozen-map navigation; evaluate-sol: Sol navigation with optional current RGB; rebind-directions: verify directional approaches; reference-audit: independent post-freeze GT audit; refine-regions: region-only map ablation; replay-objects: current-version object replay; convert-training-map: independent official MP3D training maps only")
     if not argv or argv[0] in ("-h","--help"):
         parser.print_help()
         return

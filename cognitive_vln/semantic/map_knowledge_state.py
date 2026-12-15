@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
+from ..run_identity import code_revision
 
 PHASES={"explore_task","global_coverage","spatial_understanding",
         "entity_review","approach_generation","knowledge_audit","targeted_observation","freeze","done","blocked"}
@@ -60,7 +61,7 @@ class MapKnowledgeState:
         self.path=self.root/"knowledge_state.json"
         self.events=self.root/"knowledge_state_events.jsonl"
         self.lock=self.root/"knowledge_state.lock"
-        self.identity={"scene_id":scene_id,"config_sha256":digest(config),
+        self.identity={"scene_id":scene_id,"config_sha256":digest(config),"code_revision":code_revision(),
                        "sensor_protocol":sensor_protocol,"state_schema_version":7,
                        "map_schema_version":7}
         with self.lock.open("a") as lock:
@@ -92,8 +93,8 @@ class MapKnowledgeState:
         first=json.loads(lines[0])
         if first.get("kind")!="genesis":raise ValueError("invalid knowledge genesis")
         state=first["state"]
-        if state.get("state_schema_version") not in {6,7} or any(state.get(k)!=v for k,v in self.identity.items() if k!="state_schema_version"):
-            raise ValueError("knowledge state scene/config/protocol changed")
+        if any(state.get(k)!=v for k,v in self.identity.items()) or not SECTIONS<=state.keys():
+            raise ValueError("knowledge state scene/config/protocol changed or code revision differs; start a new run")
         ids={}
         for line in lines[1:]:
             event=json.loads(line)
@@ -103,13 +104,8 @@ class MapKnowledgeState:
                 raise ValueError("invalid knowledge journal revision")
             state.update(event["updates"]);state["revision"]=event["revision"]
             ids[event["patch_id"]]=event["fingerprint"]
-        def migrate(row):
-            if row.get("state_schema_version")==6:
-                row={**row,"state_schema_version":7,"working_landmarks":row.get("working_landmarks",{}),"processing_manifest":row.get("processing_manifest",{})}
-            return {**row,"room_knowledge":row.get("room_knowledge",{}),"active_room":row.get("active_room")}
-        state=migrate(state)
         if self.path.exists():
-            snapshot=migrate(json.loads(self.path.read_text(encoding="utf-8")))
+            snapshot=json.loads(self.path.read_text(encoding="utf-8"))
             if (snapshot.get("run_id")!=state["run_id"] or snapshot.get("revision",-1)>state["revision"]
                     or (snapshot["revision"]==state["revision"] and snapshot!=state)):
                 raise ValueError("knowledge snapshot/journal mismatch")

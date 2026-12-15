@@ -107,7 +107,7 @@ class GPTDirectedExploration(unittest.TestCase):
             self.assertEqual(global_trace["post_task"]["termination"],"global_blocked")
             manual.validate_task_traces(traces,2)
 
-    def test_continue_global_keeps_the_original_task_and_reopens_its_last_pose(self):
+    def test_continue_global_rejects_changed_config(self):
         cfg=self.config()
         cfg["mapping_tasks"]=1
         cfg["mapping"]["post_task_exploration"]["final_global_max_actions"]=1
@@ -142,23 +142,11 @@ class GPTDirectedExploration(unittest.TestCase):
             continued_cfg["mapping"]["post_task_exploration"]["final_global_max_actions"]=2
             args.resume=args.continue_global=True
             requests.clear()
-            manual.collect(args,continued_cfg)
-            traces=manual.read_traces(root/"teacher_trajectories.jsonl")
-            self.assertEqual(len(traces),1)
-            trace=traces[0]
-            self.assertEqual(requests[0]["phase"],"POST_TASK")
-            self.assertEqual(requests[0]["pose"]["position"],original["steps"][-1]["position"])
-            self.assertEqual(trace["task_end_step"],original["task_end_step"])
-            self.assertEqual(trace["steps"][:len(original["steps"])],original["steps"])
-            self.assertTrue(trace["decisions"][len(original["decisions"])-1]["continued_global_pass"])
-            self.assertGreaterEqual(trace["post_task"]["actions"],1)
-            self.assertLessEqual(trace["post_task"]["actions"],2)
-            # A remaining budget is not permission to move without a goal.
-            if trace["post_task"]["actions"]==1:
-                self.assertTrue(trace["decisions"][-1]["choice"]["blocked"])
-                self.assertFalse(any(r.get("goal_id") and (r.get("target_id")=="motion:+0:1" or str(r.get("target_id")).startswith("scan:") and abs(int(r["target_id"].split(":")[1]))==15) for r in requests[0]["operation_catalog"]))
-            self.assertEqual(read_json(root/"config.json"),continued_cfg)
-            manual.validate_task_traces(traces,1)
+            with self.assertRaisesRegex(ValueError,"identical active mapping config"):
+                manual.collect(args,continued_cfg)
+            self.assertFalse(requests)
+            self.assertEqual(read_json(root/"config.json"),cfg)
+            self.assertEqual(manual.read_traces(root/"teacher_trajectories.jsonl"),[original])
 
 if __name__=="__main__":
     unittest.main()

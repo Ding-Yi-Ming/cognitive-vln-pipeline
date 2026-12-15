@@ -12,7 +12,7 @@ DEFAULTS={"overlap_fraction":.7,"local_radius_m":.5,"max_duplicate_distance_m":1
 def policy(mapping):
     result={**DEFAULTS,**mapping.get("exploration_goals",{})}
     if set(result)!=set(DEFAULTS):
-        raise ValueError("obsolete exploration strategy options: migrate config to the single formal goal policy")
+        raise ValueError("obsolete exploration strategy options: use the current configuration")
     if not 0<result["overlap_fraction"]<=1 or result["local_radius_m"]<=0 or result["max_duplicate_distance_m"]<=0:
         raise ValueError("invalid observation goal parameters")
     return result

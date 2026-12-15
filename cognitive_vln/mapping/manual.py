@@ -39,6 +39,7 @@ from PIL import Image, ImageDraw
 from ..habitat import Habitat, heading_vector, signed_turn
 from ..io import append_jsonl, read_json, write_json, relpath
 from ..pipeline.cli import locked, scene, select, write_jsonl
+from ..run_identity import code_revision, require_current_revision
 from ..pipeline.planning import yaw_from_forward
 from ..pipeline.world import Grid, clearance
 from math import dist
@@ -250,7 +251,7 @@ class Recorder:
     def capture_rgb_report(self):
         rows=[v for frame in self.frames if not frame.get("geometry_reused_from")
               for v in frame["views"].values()]
-        roles=Counter(v.get("rgb_role","legacy_dense") for v in rows)
+        roles=Counter(v["rgb_role"] for v in rows)
         originals={v["photo_id"] for frame in self.frames if not frame.get("geometry_reused_from")
                    for v in frame.get("original_views",{}).values()}
         return {"unique_sensor_views":len(rows),"archived_simulator_rgb_views":sum("rgb" in v for v in rows),
@@ -312,7 +313,7 @@ class Recorder:
                     append_jsonl(self.root/"exploration_goals.jsonl",{"event":"native_camera_observation",**record})
             views[view] = {"depth": str(depth.relative_to(self.root)), "camera": camera}
             if not self.sparse_rgb:
-                self._archive_rgb(views[view],folder,view,item["rgb"],"legacy_dense")
+                self._archive_rgb(views[view],folder,view,item["rgb"],"dense_observation")
             else:
                 # Raw RGB is recoverable; H3 still owns semantic selection.
                 self._archive_rgb(views[view],folder,view,item["rgb"],"raw_observation")
@@ -335,14 +336,12 @@ class Recorder:
                                                    "depth": np.array(item["depth"],copy=True)}
                                                for name,item in live.items()}))
         elif self.photo_sampler.enabled:
-            # Legacy archive compatibility: historical selectors used JPEG pixels.
             # Decide semantic acquisition from the live simulator/robot
             # sensors BEFORE looking up any official image or camera.
             with self.timed("coverage_semantic_acquisition"):
                 frame["semantic_acquisition"]={}
                 for view,item in panorama(obs).items():
-                    with Image.open(relpath(self.root,views[view]["rgb"])) as rgb:
-                        decision=self.photo_sampler.select(views[view]["camera"],item["depth"],np.asarray(rgb.convert("RGB")))
+                    decision=self.photo_sampler.select(views[view]["camera"],item["depth"],item["rgb"])
                     frame["semantic_acquisition"][view]=decision
         if self.original_photos is not None and not self.sparse_rgb:
             with self.timed("original_photo_matching"):
@@ -1145,6 +1144,7 @@ def collect(args, cfg):
         raise ValueError("task-only capture cannot continue global exploration")
     if continuing and not args.resume:
         raise ValueError("global continuation requires --resume")
+    revision=code_revision()
     with locked(root):
         mapping=cfg["mapping"]
         exploration_policy(mapping)
@@ -1156,15 +1156,11 @@ def collect(args, cfg):
         if args.resume:
             if not existing:
                 raise ValueError("resume requires an existing capture")
-            if read_json(root/"capture.json").get("exploration_policy_version")!=POLICY_VERSION:
-                raise ValueError("capture uses another observation policy; start a new run (historical evidence remains readable)")
-            previous_cfg=read_json(root/"config.json")
-            if continuing:
-                previous_mapping=previous_cfg["mapping"]
-                if "gpt_exploration" in cfg["mapping"]:
-                    previous_mapping["gpt_exploration"]=cfg["mapping"]["gpt_exploration"]
-                previous_mapping["post_task_exploration"]["final_global_max_actions"]=mapping["post_task_exploration"]["final_global_max_actions"]
-            if previous_cfg!=cfg:
+            saved_meta=read_json(root/"capture.json")
+            require_current_revision(saved_meta,revision)
+            if saved_meta.get("exploration_policy_version")!=POLICY_VERSION:
+                raise ValueError("capture uses another observation policy; start a new run")
+            if read_json(root/"config.json")!=cfg:
                 raise ValueError("resume requires an existing capture and identical active mapping config")
             if (read_json(root/"capture.json").get("task_mapping_protocol")!="task_integrated_semantic_then_global_v3"
                     or read_json(root/"capture.json").get("mapping_evidence_protocol")!=EVIDENCE_PROTOCOL):
@@ -1269,9 +1265,8 @@ def collect(args, cfg):
                     agent.sync_capture(rec.frames,coverage[-1] if coverage else {},
                                        [t["id"] for t in split["mapping"]],root=root)
                     if finalize:agent.transition(MapAgentPhase.SPATIAL_UNDERSTANDING)
-                if continuing:
-                    write_json(root/"config.json",cfg)
                 write_json(root/"capture.json",{"scene":cfg["scene"],"scene_identity":asset_identity,
+                    "code_revision":revision,
                     "teacher":("Qoder " + teacher_cfg["model"] if teacher_cfg.get("interactive_provider")=="qoder"
                                else "GPT mapping Teacher"),"capture_sensors":sensors,
                     "original_photos":rec.original_photos.report(),
@@ -1319,7 +1314,7 @@ def collect(args, cfg):
                     rec.task_boundary=task_end
                     steps=previous["steps"]
                     if continuing and not interrupted and len(steps)-1>=rec.action_limit("POST_TASK"):
-                        raise ValueError("increase the total global action budget before continuing")
+                        raise ValueError("original global action budget exhausted; start a new run")
                     endpoint=steps[-1]
                     obs=sim.reset(endpoint["position"],endpoint["rotation_xyzw"])
                     pose=sim.pose()

@@ -1,6 +1,6 @@
 """A MappingRun owns one Agent and one store across acquisition and export."""
 from pathlib import Path
-from .map_agent import MapAgent,agent_context,capture_config_identity,settings,room_policy
+from .map_agent import MapAgent,agent_context,settings,room_policy
 from ..semantic.map_knowledge_state import MapKnowledgeState
 from .map_agent_models import MapAgentPhase
 
@@ -10,7 +10,7 @@ class MappingRun:
         policy(config.get("mapping",{}))
         self.root=Path(root).resolve()
         self.agent=MapAgent(MapKnowledgeState(self.root/"agent",config["scene"],
-            capture_config_identity(config),sensor_protocol),settings(config),room_policy(config))
+            config,sensor_protocol),settings(config),room_policy(config))
         self._context=None
 
     def __enter__(self):

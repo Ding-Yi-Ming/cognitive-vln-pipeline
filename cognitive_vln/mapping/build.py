@@ -12,6 +12,8 @@ from scipy.spatial import cKDTree
 
 from ..io import append_jsonl, digest, file_digest, read_json, relpath, write_json
 from ..pipeline.cli import locked
+from ..run_identity import require_current_revision
+from .exploration_goals import POLICY_VERSION
 from ..pipeline.world import World
 from ..pipeline.view_pipeline import OrderedViewPipeline, admit_view
 from ..pipeline.mask_graph_fusion import consolidate_mapping_instances, compact_spatial_audit, METHOD as INSTANCE_FUSION_METHOD
@@ -25,7 +27,7 @@ from ..worker import WorkerUnavailable, ResidentLabelWorker
 from .geometry import Floor, component_sets, geometry
 from .stair_graph import ELEVATION_CONNECTOR_PROTOCOL, connector_catalog
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion, replay_clouds
-from .fusion_checkpoint import VERSION as FUSION_VERSION, load_checkpoint, validate_aliases
+from .fusion_checkpoint import load_checkpoint, validate_aliases
 from .hazards import apply_marks, replay_detector_marks
 from .black_void import replay_black_void
 from .geometry_repair import replay_decision
@@ -102,38 +104,17 @@ def topology_audit(floors,nodes,edges):
     return covers
 
 
-def replay_completion(audit, progress, traces, task_budget, meta, checkpoint_used):
-    status=completion_status(audit,progress,traces,task_budget)
-    previous=progress[-1] if progress else {}
-    if (checkpoint_used or meta.get("fusion_checkpoint_version")==FUSION_VERSION
-            or status["stop_reasons"]!=["missing current task-boundary evidence check"]
-            or meta.get("mapping_coverage_ready") is not True or previous.get("ready") is not True
-            or previous.get("task_ids")!=[t["episode_id"] for t in traces]
-            or previous.get("observed_evidence_digest")==audit["observed_evidence_digest"]):
-        return status
-    # A new fusion protocol can change which old observations are accepted.
-    # Recheck a completed capture against the new raster while retaining the
-    # earlier certificate and requiring a fresh semantic review.
-    replayed={**audit,"task_ids":previous["task_ids"]}
-    status=completion_status(audit,[replayed],traces,task_budget)
-    if status["ready"]:
-        status.update(coverage_status="partial",global_pass_accepted=False,
-                      multilevel_exploration_complete=False,
-                      legacy_geometry_reaudit={
-                          "previous_digest":previous["observed_evidence_digest"],
-                          "current_digest":audit["observed_evidence_digest"],
-                          "fusion_checkpoint_version":FUSION_VERSION})
-        status["unresolved_coverage_reasons"].append("legacy capture revalidated under changed fusion evidence")
-    return status
-
-
 from ..performance import timed, record_details
 
 @timed("geometry_and_detection")
 def build(args,cfg):
     root=Path(args.output).resolve()
     capture=Path(args.capture).resolve()
-    meta,raw=read_json(capture/"capture.json"),read_json(capture/"frames.json")
+    meta=read_json(capture/"capture.json")
+    require_current_revision(meta)
+    if meta.get("exploration_policy_version")!=POLICY_VERSION:
+        raise ValueError("capture uses another observation policy; start a new run")
+    raw=read_json(capture/"frames.json")
     validate_aliases(raw)
     frames={r["id"]:r for r in raw}
     traces=read_traces(capture/"teacher_trajectories.jsonl")
@@ -223,7 +204,7 @@ def build(args,cfg):
         floors,validation,_=assess(floors,traces[0]["steps"][0]["position"],settings,
             fusion=fusion,previous_passages=history.get("records",{}).values())
         progress=read_json(capture/"coverage_progress.json")
-        validation.update(replay_completion(validation,progress,traces,cfg["mapping_tasks"],meta,checkpoint_used))
+        validation.update(completion_status(validation,progress,traces,cfg["mapping_tasks"]))
         if history_path.exists():
             tracker=FrontierHistory(history,
                 max_no_gain_attempts=mapping.get("frontier",{}).get("max_no_gain_attempts",3))

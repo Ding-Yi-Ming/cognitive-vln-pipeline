@@ -39,7 +39,8 @@ class MainCLI(unittest.TestCase):
             cli.write_json(capture/"config.json",read_json(cli.CONFIG))
             def collect(args):
                 self.assertIn("--tasks-only",args)
-                cli.write_json(capture/"capture.json",{"tasks":5,"interrupted_phase":None})
+                cli.write_json(capture/"capture.json",{"tasks":5,"interrupted_phase":None,
+                    "code_revision":cli.code_revision(),"exploration_policy_version":cli.POLICY_VERSION})
             traces=[{"post_task":{"termination":"skipped_by_request"}} for _ in range(5)]
             with patch.object(cli.manual,"main",side_effect=collect) as collect_stage, \
                  patch.object(cli.build,"read_traces",return_value=traces), \
@@ -49,7 +50,8 @@ class MainCLI(unittest.TestCase):
                 cli.main(args)
                 cli.main(args+["--resume"])
                 self.assertEqual(collect_stage.call_count,1)
-                cli.write_json(capture/"capture.json",{"tasks":4})
+                cli.write_json(capture/"capture.json",{"tasks":4,"interrupted_phase":None,
+                    "code_revision":cli.code_revision(),"exploration_policy_version":cli.POLICY_VERSION})
                 cli.main(args+["--resume"])
                 self.assertIn("--resume",collect_stage.call_args.args[0])
                 traces[-1]["post_task"]["termination"]="global_complete"
