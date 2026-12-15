@@ -101,6 +101,8 @@ def run(args):
     historical=read_json(source/"config.json")
     current=read_json(args.config)
     meta=read_json(source/"capture.json")
+    from cognitive_vln.run_identity import require_current_revision
+    require_current_revision(meta)
     raw=read_json(source/"frames.json")
     if not raw or meta.get("mapping_coverage_ready") is not True:
         raise ValueError("requires a completed historical mapping capture")

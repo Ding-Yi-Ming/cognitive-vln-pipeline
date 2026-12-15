@@ -184,13 +184,16 @@ def test_sam31_replay_routes_fixed_prompts_and_preserves_baseline(tmp_path, skip
     frame = {"id": "f0", "episode_id": "0",
              "views": {"front": {"camera": camera, "depth": "depth.npy", "rgb": "front.jpg"},
                        "duplicate": {"camera": camera, "depth": "depth.npy", "rgb": "front.jpg"}}}
+    from cognitive_vln.run_identity import code_revision
+    revision=code_revision()
     original_detector = {"weights_sha256": "original", "prompt_free": False}
-    old = {"source": {"scene": cfg["scene"], "scene_identity": {},
+    old = {"source": {"scene": cfg["scene"], "scene_identity": {}, "code_revision":revision,
                        "object_detector": original_detector,
                        "object_candidate_classes": ["chair"]},
            "frames": {"f0": frame}, "semantic": {"entities": {}}}
     write_json(config, cfg)
     write_json(capture / "config.json", cfg)
+    write_json(capture / "capture.json", {"code_revision":revision})
     Image.new("RGB",(4,4)).save(capture/"front.jpg")
     write_json(capture / "frames.json", [frame])
     write_json(capture / "split.json", {"mapping": [{"id": "0"}]})

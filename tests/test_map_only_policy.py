@@ -426,7 +426,10 @@ class MapOnlyTests(unittest.TestCase):
                    "annotation": "goals", "reference": "references", "scene": "fixture",
                    "live_semantics": {"enabled": True}}
             data = minimal_map()
-            data["source"]["scene_identity"] = {"fixture": True}
+            from cognitive_vln.run_identity import code_revision
+            data["schema_version"]=7
+            data["source"].update(scene_identity={"fixture": True},code_revision=code_revision(),
+                                  elevation_connector_protocol=evaluate.ELEVATION_CONNECTOR_PROTOCOL)
             data["capture_root"] = str(root)
             for name, obj in (("config.json", cfg), ("split.json", {"evaluation": [], "scene": "fixture"}),
                               ("map.json", data)):
@@ -445,7 +448,7 @@ class MapOnlyTests(unittest.TestCase):
                     patch.object(evaluate, "annotation", side_effect=[{"episodes": []}, {}]), \
                     patch.object(evaluate, "EmbeddingSearch", side_effect=AssertionError("embedding initialized")):
                 evaluate.main(["--config", str(root/"config.json"), "--map", str(root/"map.json"),
-                               "--output", str(root/"result"), "--allow-legacy-flat-map"])
+                               "--output", str(root/"result")])
             self.assertEqual(kinds, ["qwen-rank"])
             protocol = json.loads((root/"result"/"protocol.json").read_text())
             self.assertEqual(protocol["navigation_policy"], "map_only")

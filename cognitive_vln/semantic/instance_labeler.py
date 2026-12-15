@@ -17,6 +17,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from ..io import digest, file_digest, read_json, write_json
+from ..run_identity import code_revision, require_current_revision
 from ..sam31_detector import UNLABELED, segmentation_mode
 from ..worker import ModelWorker
 from ..performance import timed, record_details
@@ -24,7 +25,7 @@ from ..pipeline.teacher import DEFAULT_GPT_MODEL
 from ..mapping.object_vocabulary import object_category, normalize_label
 from .targeted_object_review import panel
 
-# The geometry/frozen contract is unchanged; old manifests are still readable.
+# The frozen geometry contract is used only within the producing code revision.
 PROTOCOL = "sam31_geometry_then_vlm_v1"
 ANNOTATION_PROTOCOL = "sam31_vlm_evidence_review_v2"
 EVIDENCE_STYLE = "separate_context_outline_dimmed_crop_v2"
@@ -352,6 +353,7 @@ def freeze_instances(entities, image_for, output, config, *, identity, metadata,
                 collect(executor.map(render,items[offset:offset+2*workers]))
     evidence_seconds=perf_counter()-evidence_started
     artifact = {"protocol": PROTOCOL, "identity": identity, "metadata": metadata,
+                "code_revision":code_revision(),
                 "instances": entities, "evidence": records, "evidence_style":EVIDENCE_STYLE}
     recovery_started=perf_counter()
     if cfg["strategy"]=="landmark" and view_catalog is not None:
@@ -377,6 +379,7 @@ def freeze_instances(entities, image_for, output, config, *, identity, metadata,
 def load_frozen(path, *, identity=None):
     path = Path(path).resolve()
     frozen = read_json(path)
+    require_current_revision(frozen)
     if frozen.get("protocol") != PROTOCOL or (
             identity is not None and frozen.get("identity") != identity):
         raise ValueError("frozen instances do not belong to the current source capture")

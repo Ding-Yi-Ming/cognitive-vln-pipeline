@@ -204,6 +204,8 @@ def run(args):
         raise ValueError("output must be independent of source capture")
     if out.exists() and any(out.iterdir()):
         raise FileExistsError("choose a fresh experiment output directory")
+    from cognitive_vln.run_identity import require_current_revision
+    require_current_revision(read_json(source/"capture.json"))
     config=read_json(args.config)
     historical=read_json(source/"config.json")
     raw=read_json(source/"frames.json")

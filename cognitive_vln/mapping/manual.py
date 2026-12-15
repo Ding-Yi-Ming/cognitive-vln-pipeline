@@ -1145,6 +1145,9 @@ def collect(args, cfg):
     if continuing and not args.resume:
         raise ValueError("global continuation requires --resume")
     revision=code_revision()
+    acquisition_options={"teacher_max_calls":getattr(args,"teacher_max_calls",None),
+                         "max_decisions":getattr(args,"max_decisions",None),
+                         "no_detector":bool(getattr(args,"no_detector",False))}
     with locked(root):
         mapping=cfg["mapping"]
         exploration_policy(mapping)
@@ -1160,8 +1163,8 @@ def collect(args, cfg):
             require_current_revision(saved_meta,revision)
             if saved_meta.get("exploration_policy_version")!=POLICY_VERSION:
                 raise ValueError("capture uses another observation policy; start a new run")
-            if read_json(root/"config.json")!=cfg:
-                raise ValueError("resume requires an existing capture and identical active mapping config")
+            if read_json(root/"config.json")!=cfg or saved_meta.get("acquisition_options")!=acquisition_options:
+                raise ValueError("resume requires an existing capture and identical active mapping config and acquisition options")
             if (read_json(root/"capture.json").get("task_mapping_protocol")!="task_integrated_semantic_then_global_v3"
                     or read_json(root/"capture.json").get("mapping_evidence_protocol")!=EVIDENCE_PROTOCOL):
                 raise ValueError("old captures must be recollected with the random-task adaptive mapping protocol")
@@ -1266,7 +1269,7 @@ def collect(args, cfg):
                                        [t["id"] for t in split["mapping"]],root=root)
                     if finalize:agent.transition(MapAgentPhase.SPATIAL_UNDERSTANDING)
                 write_json(root/"capture.json",{"scene":cfg["scene"],"scene_identity":asset_identity,
-                    "code_revision":revision,
+                    "code_revision":revision,"acquisition_options":acquisition_options,
                     "teacher":("Qoder " + teacher_cfg["model"] if teacher_cfg.get("interactive_provider")=="qoder"
                                else "GPT mapping Teacher"),"capture_sensors":sensors,
                     "original_photos":rec.original_photos.report(),

@@ -32,6 +32,8 @@ from cognitive_vln.mapping.original_photo_selection import select_adaptive
 def prepare(source, out, config):
     manifest = read_json(source / "views.json")
     capture = Path((source / "source-mapping.txt").read_text().strip()).resolve() / "capture"
+    from cognitive_vln.run_identity import require_current_revision
+    require_current_revision(read_json(capture / "capture.json"))
     captured = read_json(capture / "config.json")
     if manifest["scene"] != captured["scene"]:
         raise ValueError("capture/manifest scene mismatch")
@@ -143,6 +145,8 @@ def run(source, out, config, workers, freeze):
     started = perf_counter()
     plan = read_json(out / "original-plan.json")
     capture = Path(plan["capture"])
+    from cognitive_vln.run_identity import require_current_revision
+    require_current_revision(read_json(capture / "capture.json"))
     if (plan.get("selection_protocol") != "adaptive_original_novelty_v1"
             or plan["source_manifest_sha256"] != file_digest(source / "views.json")
             or plan["source_capture_frames_sha256"] != file_digest(capture / "frames.json")

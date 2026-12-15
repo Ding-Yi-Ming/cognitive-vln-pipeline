@@ -618,7 +618,7 @@ def main(argv=None):
     parser.add_argument("--output",required=True)
     parser.add_argument("--no-detector",action="store_true")
     parser.add_argument("--sam31-cache-dir",help="Reuse an existing exact-image SAM inference cache")
-    parser.add_argument("--sam31-all-views",action="store_true",help="Use historical dense pose sampling")
+    parser.add_argument("--sam31-all-views",action="store_true",help="Use dense pose sampling in a current-version experiment")
     parser.add_argument("--sam31-mode",choices=("hybrid","automatic","text"))
     parser.add_argument("--label-model",choices=("Qwen3.8-27B","Qwen3.5-9B"))
     args=parser.parse_args(argv)

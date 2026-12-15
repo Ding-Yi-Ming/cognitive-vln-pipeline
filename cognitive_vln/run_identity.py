@@ -16,7 +16,7 @@ def code_revision():
     if Path(git("rev-parse", "--show-toplevel")).resolve() != _ROOT:
         raise ValueError("mapping requires its own committed Git checkout")
     revision = git("rev-parse", "--verify", "HEAD")
-    if git("status", "--porcelain", "--untracked-files=normal", "--", "cognitive_vln"):
+    if git("status", "--porcelain", "--untracked-files=normal", "--", "cognitive_vln", "scripts", "pyproject.toml"):
         raise ValueError("commit source changes before starting or resuming an experiment")
     return revision
 
