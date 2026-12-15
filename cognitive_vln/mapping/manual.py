@@ -22,6 +22,7 @@ from .agent_prompts import JOINT_PROMPT
 from .event_detector import EventDetector
 from .online_perception import OnlinePerception
 from ..pipeline.teacher import TeacherError
+from .exploration_goals import dispatch_rows,policy as exploration_policy
 from .coverage import TaskMapMonitor, validate_task_traces, assess, pose_floor, geometry_completion_reasons, candidate_floor
 from .task_selection import next_random_task
 from .build import load_depth, read_traces
@@ -94,6 +95,8 @@ class Recorder:
         self.fused_layers=[]
         self._capture_by_pose={}
         self.timings=Counter()
+        self.timing_self=Counter()
+        self._timing_stack=[]
         self.timing_counts=Counter()
         self.passage_search_counts=Counter()
         self._guard_veto={}
@@ -111,16 +114,22 @@ class Recorder:
     @contextmanager
     def timed(self,name):
         start=perf_counter()
+        span=[name,0.0]
+        self._timing_stack.append(span)
         try:
             yield
         finally:
-            self.timings[name]+=perf_counter()-start
+            elapsed=perf_counter()-start
+            self._timing_stack.pop()
+            self.timings[name]+=elapsed
+            self.timing_self[name]+=max(0.,elapsed-span[1])
+            if self._timing_stack:self._timing_stack[-1][1]+=elapsed
             self.timing_counts[name]+=1
             if name=="elevation_passage_search" and hasattr(self.fusion,"_passage_index"):
                 self.passage_search_counts.update(self.fusion._passage_index.last_stats)
 
     def timing_report(self):
-        report={k:{"seconds":round(v,3),"calls":self.timing_counts[k]}
+        report={k:{"seconds":round(v,3),"self_seconds":round(self.timing_self[k],3),"calls":self.timing_counts[k]}
                 for k,v in sorted(self.timings.items())}
         if "elevation_passage_search" in report:
             report["elevation_passage_search"]["work_counts"]=dict(self.passage_search_counts)
@@ -569,7 +578,7 @@ class Recorder:
         with self.timed("global_coverage_audit"):
             audit=monitor.observe(self.fused_layers,start,traces,fusion=self.fusion,
                                   previous_passages=self.frontier_history.records.values(),timed=self.timed)
-        audit.update(self.frontier_history.summary(audit["actionable_frontiers"]))
+        audit.update(self.frontier_history.summary(dispatch_rows(audit)))
         return audit
 
     @staticmethod
@@ -1350,7 +1359,7 @@ def collect(args, cfg):
                         if loop_event is not None:
                             loop_events.append({"phase":phase,"decision":serial,**loop_event})
                             print(f"Mapping loop {loop_event['kind']}: {loop_event['stage']}",flush=True)
-                        local_frontiers=live_audit["actionable_frontiers"]
+                        local_frontiers=dispatch_rows(live_audit)
                         at=pose_floor(connected,current)
                         current_attached=at is not None and abs(at.xyz(at.index(current))[1]-current[1])<=.24
                         current_layers=connected
@@ -1359,11 +1368,14 @@ def collect(args, cfg):
                                 current_layers,local_audit,_=assess(floors,current,mapping,fusion=rec.fusion,timed=rec.timed)
                             # Retain the original connected area's unresolved targets
                             # as well as those available from this disconnected reset.
-                            local_frontiers=local_frontiers+[r for r in local_audit["actionable_frontiers"]
+                            local_frontiers=local_frontiers+[r for r in dispatch_rows(local_audit)
                                 if r.get("classification")!=PASSAGE or not any(
                                     old.get("classification")==PASSAGE and same_passage(r,old)
                                     for old in local_frontiers)]
                         tracked=rec.frontier_catalog(local_frontiers)
+                        if live_audit.get("exploration_policy_active"):
+                            live_audit["schedulable_goal_count"]=sum(not f.get("exploration_suspended") for f in tracked)
+                            live_audit["unresolved_sensor_limited_count"]+=sum(bool(f.get("exploration_suspended")) for f in tracked)
                         suspended=[f for f in tracked if f.get("exploration_suspended")]
                         catalog=[f for f in tracked if not f.get("exploration_suspended")]
                         with rec.timed("route_catalog"):
@@ -1387,7 +1399,7 @@ def collect(args, cfg):
                         route_map={r["id"]:r for r in routes}
                         # Boundary coordinates are for matching and planning, not GPT
                         # tokens; the labelled raster and compact history are sufficient.
-                        catalog=[{**{k:v for k,v in f.items() if k not in {"boundary_xz_cells","local_evidence_signature"}},
+                        catalog=[{**{k:v for k,v in f.items() if k not in {"boundary_xz_cells","local_evidence_signature","unknown_interface_cells","conflict_interface_cells","unknown_target_cells"}},
                                   "known_route_from_current":route_map.get(f["id"])} for f in catalog]
                         deferred_ids={f["id"] for f in task_deferred}
                         local_catalog=[f for f in catalog if f["id"] not in deferred_ids]
@@ -1416,6 +1428,7 @@ def collect(args, cfg):
                                  "global_geometry_blockers":(geometry_completion_reasons(live_audit) if live_audit else [])+
                                      (["unvisited supported elevation transitions"] if any(elevation_frontier(r) for r in rec.elevation_options.values()) else []),
                                  "frontier_catalog":catalog,"local_frontier_candidates":local_catalog,
+                                  "exploration_prompt_projection":exploration_policy(mapping)["prompt_projection"],
                                  "suspended_frontier_groups":len(suspended),
                                  "suspended_frontier_ids":[f["id"] for f in suspended],
                                  "known_frontier_routes":routes,"navigation_targets":waypoints,"current_attached_to_start":current_attached,
@@ -1448,7 +1461,7 @@ def collect(args, cfg):
                                  "remaining_action_budget":remaining,"action_budget_exhausted":exhausted,
                                  "distance_since_last_survey_check_m":rec.survey_distance,
                                  "route_station_check":rec.route_station_checks[-1] if phase=="TASK" and rec.route_station_checks else None,
-                                 "sensor_frontier_audit":({k:v for k,v in live_audit.items() if k not in {"observed_evidence_digest","actionable_frontiers"}} if live_audit else None)}
+                                 "sensor_frontier_audit":({k:v for k,v in live_audit.items() if k not in {"observed_evidence_digest","actionable_frontiers","raw_frontier_candidates","observation_goals","alternate_viewpoints","suppression_audit","dispatch_frontiers"}} if live_audit else None)}
                         loop_context=loop_guard.context(loop_event)
                         if loop_context is not None:
                             request["mapping_loop_recovery"]=loop_context

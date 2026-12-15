@@ -127,7 +127,7 @@ def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_app
     seam=conflict & far_clear & ~source.hazard & ~source.support_boundary & ~source.suspected_hazard
     adjacent=binary_dilation(seam)&source.free
     for p in depth:
-        if adjacent[p] and not eligible[p]:
+        if adjacent[p]:
             recheck[p]=True
     groups,count=label(eligible|recheck,structure=np.ones((3,3),dtype=int))
     frontier=[];minor=0
@@ -156,8 +156,16 @@ def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_app
         # Count neighbouring unknown cells (not an invented room size).
         # This is a cheap local expected information gain proxy.
         target_mask=np.zeros_like(border);target_mask[tuple(cells.T)]=True
-        gain=int((binary_dilation(target_mask,iterations=max(1,int(np.ceil(.5/source.cell))))&
-                  (unknown|other)).sum())
+        neighbourhood=binary_dilation(target_mask,iterations=max(1,int(np.ceil(.5/source.cell))))
+        gain=int((neighbourhood & (unknown|other)).sum())
+        # Use bounded local masks; retain raw classifications for compatibility.
+        def global_cells(mask):
+            return (np.argwhere(mask)+source.origin).astype(int).tolist()
+        unknown_interfaces=global_cells(target_mask&eligible)
+        conflict_interfaces=global_cells(target_mask&recheck)
+        unknown_targets=global_cells(neighbourhood&unknown)
+        connectivity_gain=int((neighbourhood&other).sum())
+        conflict_gain=int((neighbourhood&seam).sum())
         # Track local evidence, not the global map digest or only the group size.
         # A distant observation must not reopen a repeatedly unobservable boundary.
         pad=max(1,int(np.ceil(.5/source.cell)))
@@ -177,7 +185,10 @@ def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_app
                          "boundary_cells":len(cells),"approach_distance_m":depth[p]*source.cell,
                          "classification":"contradictory_passage" if review else "unconfirmed_open_boundary",
                          "approach_positions":[f.xyz(v) for v in viewpoints],
-                         "expected_gain_cells":gain})
+                         "expected_gain_cells":gain,
+                         "unknown_interface_cells":unknown_interfaces,"conflict_interface_cells":conflict_interfaces,
+                         "unknown_target_cells":unknown_targets,"unknown_observation_gain":len(unknown_targets),
+                         "connectivity_review_gain":connectivity_gain,"conflict_resolution_gain":conflict_gain})
     # Keep per-state evidence separate so a newly measured occupied cell or changed classification
     # cannot be hidden by a net-area delta. Coordinates are globally aligned within this floor.
     observed={(int(x+source.origin[0]),int(z+source.origin[1]),kind,source.id)
@@ -345,7 +356,10 @@ def geometry_safety_reasons(audit):
 def geometry_completion_reasons(audit):
     """Strict exploration completion, distinct from a safe exportable map."""
     reasons=geometry_safety_reasons(audit)
-    if audit["actionable_frontier_groups"]: reasons.append("unresolved actionable frontiers")
+    if audit.get("exploration_policy_active"):
+        if audit.get("pending_high_value_geometry_count"):reasons.append("unresolved observation goals")
+        if audit.get("unresolved_sensor_limited_count"):reasons.append("unresolved sensor-limited or diagnostic boundaries")
+    elif audit["actionable_frontier_groups"]: reasons.append("unresolved actionable frontiers")
     if audit.get("multilevel",{}).get("remaining_elevation_passages"): reasons.append("unresolved elevation entrances")
     if audit.get("multilevel",{}).get("elevation_search_deferred"): reasons.append("elevation search deferred")
     return reasons
@@ -468,6 +482,10 @@ def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None,se
                          "passage_search_stats":(fusion._passage_index.last_stats.copy()
                              if search_elevation and fusion is not None and hasattr(fusion,"_passage_index") else {})},
            "observed_evidence_digest":digest(sorted(observed)),"cell_m":mapping.get("cell_m",floors[0].cell if floors else .1)}
+    from .exploration_goals import build_observation_goals,policy
+    if policy(mapping)["mode"]!="off":
+        with (timed("observation_goal_audit") if timed else nullcontext()):
+            audit.update(build_observation_goals(frontiers,results,mapping))
     if not search_elevation:
         audit["multilevel"]["all_connected_levels_observed_frontiers_resolved"]=False
     return results,audit,observed

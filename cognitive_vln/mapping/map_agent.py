@@ -280,7 +280,9 @@ class MapAgent:
             info={"task":request["task"],"purpose":"joint_cognition" if request.get("cognition_event",{}).get("requires_joint_cognition",True) else "navigation_replan","event":request.get("cognition_event"),"input_evidence_ids":context["input_evidence_ids"],"input_revision":state["revision"],"model":teacher.request_settings(request),"prompt_hash":sha256(JOINT_PROMPT.encode()).hexdigest()}
             self.processing_ledger.record_stage("cognition",cognition_id,"running",info)
             try:
-                with agent_context(self):raw=teacher.json_request(JOINT_PROMPT,{**context,"state_revision":self.store.state["revision"]},images)
+                from .exploration_goals import project_prompt_context
+                model_context=project_prompt_context(context) if request.get("exploration_prompt_projection",True) else context
+                with agent_context(self):raw=teacher.json_request(JOINT_PROMPT,{**model_context,"state_revision":self.store.state["revision"]},images)
             except Exception as error:
                 self.processing_ledger.record_stage("cognition",cognition_id,"failed",{**info,"error":str(error)[:500]})
                 raise

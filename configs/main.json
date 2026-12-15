@@ -115,6 +115,16 @@
     "geometry_mode": "sensor_connected",
     "capture_panoramic": true,
     "capture_each_action": false,
+    "exploration_goals": {
+      "enabled": false,
+      "mode": "shadow",
+      "prompt_projection": true,
+      "use_visibility_checks": true,
+      "use_marginal_gain": true,
+      "overlap_fraction": 0.7,
+      "local_radius_m": 0.5,
+      "max_duplicate_distance_m": 1.5
+    },
     "frontier": {
       "frontier_min_width_m": 0.2,
       "frontier_approach_m": 0.5

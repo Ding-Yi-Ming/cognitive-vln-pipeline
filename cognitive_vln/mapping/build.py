@@ -227,7 +227,8 @@ def build(args,cfg):
         if history_path.exists():
             tracker=FrontierHistory(history,
                 max_no_gain_attempts=mapping.get("frontier",{}).get("max_no_gain_attempts",3))
-            validation.update(tracker.summary(validation["actionable_frontiers"]))
+            from .exploration_goals import dispatch_rows
+            validation.update(tracker.summary(dispatch_rows(validation)))
         write_json(root/"exploration_audit.json",validation)
         hazard_observations=fusion.hazards.report()
         write_json(root/"hazard_observations.json",hazard_observations)
