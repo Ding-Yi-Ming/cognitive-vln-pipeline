@@ -4,6 +4,9 @@ Predictions are conservative 2-D opportunities, not sensor receipts or proof of
 visibility, free space, or traversability. The existing native guards remain authoritative.
 """
 import numpy as np
+from collections import defaultdict
+from math import floor as floor_int
+from copy import deepcopy
 from ..io import digest
 from .spatial_tiles import fingerprint
 
@@ -58,10 +61,10 @@ def visible_potential(floor,start,target,blocked=None):
             return cell==target
     return False
 
-def safe_viewpoints(row,floor,p):
+def safe_viewpoints(row,floor,p,blocked=None):
     targets=cells(row.get("unknown_target_cells",[]))
     origin=tuple(map(int,floor.origin))
-    blocked=floor.blocked
+    blocked=floor.blocked if blocked is None else blocked
     result=[]
     # Existing approach generation and connected nav mask provide positions.
     for position in row.get("approach_positions") or [row["approach_position"]]:
@@ -84,7 +87,7 @@ def safe_viewpoints(row,floor,p):
             "clearance_m":float(floor.clearance[start]),"aperture_width_m":None})
     return sorted(result,key=lambda v:(-v["expected_novelty"],v["viewpoint_id"]))
 
-def compatible(a,b,p,floor):
+def compatible(a,b,p,floor,blocked=None):
     """Require overlap, compatible directions and a known unobstructed approach link."""
     if a["floor_id"]!=b["floor_id"] or not a["viewpoints"] or not b["viewpoints"]:
         return False
@@ -102,13 +105,14 @@ def compatible(a,b,p,floor):
         return False
     if np.linalg.norm(np.subtract(va["position"],vb["position"]))>p["max_duplicate_distance_m"]:
         return False
-    blocked=floor.blocked
+    blocked=floor.blocked if blocked is None else blocked
     return all(floor.contains(c,floor.free) and not blocked[c]
                for c in ray_cells(floor.index(va["position"]),floor.index(vb["position"])))
 
 def build_observation_goals(raw_candidates,floors,config,*,spatial_by_floor=None):
     """One deterministic, stage-independent registry. Retain all raw candidates."""
     p=policy(config); by_floor={f.id:f for f in floors}
+    blocked_by_floor={f.id:f.blocked for f in floors}
     raw=[]; admitted=[]; diagnostic=[]
     spatial_by_floor=spatial_by_floor or {}
     view_keys={fid:set() for fid in spatial_by_floor}
@@ -132,13 +136,15 @@ def build_observation_goals(raw_candidates,floors,config,*,spatial_by_floor=None
             endpoints=np.asarray(endpoints)
             lo=np.maximum(0,endpoints.min(axis=0));hi=np.minimum(floor.nav.shape,endpoints.max(axis=0)+1)
             key=row["candidate_id"];view_keys[row["floor_id"]].add(key)
-            sig=fingerprint(floor.origin,lo,hi,(floor.nav,floor.free,floor.blocked,floor.clearance),
-                (POLICY_VERSION,digest([positions,row["frontier_position"],row.get("unknown_target_cells",[]),p]),floor.cell))
+            clearance=tuple(float(floor.clearance[ij]) if floor.contains(ij) else None
+                            for ij in map(floor.index,positions))
+            sig=fingerprint(floor.origin,lo,hi,(floor.nav,floor.free,blocked_by_floor[floor.id]),
+                (POLICY_VERSION,digest([positions,row["frontier_position"],row.get("unknown_target_cells",[]),p]),floor.cell,clearance))
             # Goal merging extends lists: always copy the cached native views.
-            from copy import deepcopy
-            views=deepcopy(spatial.get("visibility_goals",key,sig,lambda:safe_viewpoints(row,floor,p)))
+            views=deepcopy(spatial.get("visibility_goals",key,sig,
+                lambda:safe_viewpoints(row,floor,p,blocked_by_floor[floor.id])))
         else:
-            views=safe_viewpoints(row,floor,p) if floor is not None else []
+            views=safe_viewpoints(row,floor,p,blocked_by_floor[floor.id]) if floor is not None else []
         potential=set().union(*(cells(v["visibility_potential"]) for v in views)) if views else set()
         # Preserve existing elevation and measured connectivity-review hypotheses;
         # do not let a zero unknown count remove an independent native repair.
@@ -164,10 +170,19 @@ def build_observation_goals(raw_candidates,floors,config,*,spatial_by_floor=None
               "admission_reason":reason,"source":row}
         (admitted if admit else diagnostic).append(goal)
     for fid,spatial in spatial_by_floor.items():spatial.retain("visibility_goals",view_keys[fid])
-    primary=[]; aliases=[]
+    primary=[];aliases=[];nearby=defaultdict(list)
+    size=p["max_duplicate_distance_m"]
+    def bucket(goal):
+        pos=goal["viewpoints"][0]["position"]
+        return (goal["floor_id"],floor_int(pos[0]/size),floor_int(pos[2]/size))
     for goal in sorted(admitted,key=lambda g:(-g["gain_unknown"],-g["gain_connectivity"],g["goal_id"])):
-        parent=next((g for g in primary if compatible(goal,g,p,by_floor[goal["floor_id"]])),None)
+        parent=None;key=None
+        if goal["viewpoints"] and "ELEVATION" not in goal["kind_flags"]:
+            fid,x,z=key=bucket(goal)
+            local=sorted(i for dx in (-1,0,1) for dz in (-1,0,1) for i in nearby[(fid,x+dx,z+dz)])
+            parent=next((primary[i] for i in local if compatible(goal,primary[i],p,by_floor[fid],blocked_by_floor[fid])),None)
         if parent is None:
+            if key is not None:nearby[key].append(len(primary))
             primary.append(goal);continue
         parent["source_candidate_ids"]+=goal["source_candidate_ids"]
         parent["alternate_viewpoint_ids"] += [v["viewpoint_id"] for v in goal["viewpoints"]]

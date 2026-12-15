@@ -12,6 +12,7 @@ from .hazards import HazardEvidence
 from .ground_support import landing_support
 from .elevation import ElevationEvidence, MAX_STEP_M, GROUND_RETURN_TOLERANCE_M
 from .support_boundary import MissingGroundEvidence
+from .spatial_tiles import SpatialTiles, clearance_raster
 
 
 LAYER_HEIGHT_M = .48
@@ -251,9 +252,9 @@ class Fusion:
         return out
 
     def finalize(self, *, incremental=False):
-        # The live map can reuse unaffected layers while maintaining an exact
-        # clearance raster for every dirty layer. Offline callers can force a
-        # full independent pass (also useful for auditing the cache).
+        # Reuse unchanged layers and certified world-aligned clearance tiles.
+        # Support/hazard reconciliation remains exact on the native raster;
+        # offline callers can force an independent full EDT.
         out = []
         for floor in sorted(self.floors, key=lambda row: row["y"]):
             ident=floor["id"]
@@ -263,6 +264,7 @@ class Fusion:
             votes = set(floor["ray"]) | set(floor["hit"]) | set(floor["floor"]) | floor["walk"] | hazard_keys | set(floor["drop"]) | floor["collision"]
             if not votes:
                 self._finalized_layers.pop(ident,None)
+                self._coverage_cache.pop(ident,None)
                 self._dirty_layers.discard(ident)
                 continue
             # Large visible no-return patches may extend beyond the finite
@@ -364,7 +366,14 @@ class Fusion:
                 if key not in floor["walk"]:
                     heights[tuple(np.asarray(key)-offset)]=y
             # Robot center is confined to known free space, including around occlusion edges.
-            clear = distance_transform_edt(free)*self.cell - self.cell*.5
+            if incremental:
+                entry=self._coverage_cache.setdefault(ident,{})
+                spatial=entry.setdefault("spatial",SpatialTiles())
+                clear=clearance_raster(free,offset,self.cell,spatial)
+                clearance_stats={k:v for k,v in spatial.stats.items() if k.startswith("clearance_tiles_")}
+            else:
+                clear = distance_transform_edt(free)*self.cell - self.cell*.5
+                clearance_stats={}
             nav = free & (clear + 1e-8 >= self.safety)
             f=Floor(floor["id"],floor["y"],self.cell,offset.tolist(),free,occupied,clear,nav,heights=heights,
                     hazard=hazard,suspected_hazard=suspected,hazard_regions=hazard_regions,
@@ -373,6 +382,7 @@ class Fusion:
             # vote merits new observations, not automatic obstacle clearing.
             # Explicit collisions, drops, hazards and support limits are final
             # safety vetoes, never candidates for passage rechecking.
+            f.clearance_tile_stats=clearance_stats
             f.review_conflict = occupied & (ground > 0) & (rays >= np.maximum(4, hit*2)) & ~(
                 blocked | hazard | suspected | support_boundary)
             f.support_heights={k:h for k,(h,_) in corrected.items()}
