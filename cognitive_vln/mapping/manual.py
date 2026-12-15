@@ -1620,7 +1620,7 @@ def collect(args, cfg):
                             if raw is None:
                                 if count_global: global_gpt_requests+=1
                                 from .information_retriever import NativeInformation
-                                information_native=NativeInformation(current_layers,graph,request.get("exploration_registry_revision"))
+                                information_native=NativeInformation(current_layers,graph,request.get("exploration_registry_revision"),cfg)
                                 request["information_supplement_budget"]=max(0,global_limit-global_gpt_requests) if count_global and global_limit is not None else 1
                                 loop_review_called=review
                                 try:

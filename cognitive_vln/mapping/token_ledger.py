@@ -117,7 +117,10 @@ def summarize(rows):
     def percentile(p):
         return measured[max(0,min(len(measured)-1,int(__import__("math").ceil(p*len(measured)))-1))] if measured else None
     waits=[r["elapsed_seconds"] for r in rows if r["event"]=="request_end"]
-    decisions=[r for r in rows if r["event"]=="information_decision"]
+    attempts=[r for r in rows if r["event"]=="information_decision"]
+    grouped=defaultdict(list)
+    for row in attempts:grouped[row["decision_id"]].append(row)
+    decisions=[group[-1] for group in grouped.values()]
     completed=[r for r in decisions if r.get("outcome")=="validated"]
     decision_usage=defaultdict(lambda:{"initial_input_tokens":0,"final_call_input_tokens":0,"usage_missing":False})
     for req_id,req in requests.items():
@@ -133,19 +136,21 @@ def summarize(rows):
     totals={k:sum(v[k] for v in decision_usage.values()) for k in
             ("initial_input_tokens","supplement_input_tokens","final_call_input_tokens","total_decision_input_tokens")}
     full_decisions=sorted(v["total_decision_input_tokens"] for v in decision_usage.values() if not v["usage_missing"])
-    first=sum(r.get("decision_sufficient_first_pass",False) and r.get("outcome")=="validated" for r in decisions)
+    first=sum(len(group)==1 and group[0].get("decision_sufficient_first_pass",False) and
+              group[0].get("outcome")=="validated" for group in grouped.values())
     after=sum(r.get("decision_sufficient_after_supplement",False) and r.get("outcome")=="validated" for r in decisions)
     information={"information_decisions":len(decisions),"validated_information_decisions":len(completed),
         "decision_sufficient_first_pass":first,"decision_sufficient_after_supplement":after,
         "first_pass_sufficient_rate":first/len(decisions) if decisions else None,
-        "information_request_rate":sum(bool(r.get("information_request_count")) for r in decisions)/len(decisions) if decisions else None,
-        "average_supplement_rounds":sum(r.get("supplement_rounds",0) for r in decisions)/len(decisions) if decisions else None,
-        "information_request_types":dict(__import__("collections").Counter(t for r in decisions for t in r.get("information_request_types",[]))),
+        "information_request_rate":sum(any(r.get("information_request_count") for r in group) for group in grouped.values())/len(decisions) if decisions else None,
+        "average_supplement_rounds":sum(r.get("supplement_rounds",0) for r in attempts)/len(decisions) if decisions else None,
+        "information_request_types":dict(__import__("collections").Counter(t for r in attempts for t in r.get("information_request_types",[]))),
+        "information_attempts":len(attempts),"validated_blocked_decisions":sum(r.get("outcome")=="validated_blocked" for r in decisions),
         "decision_usage_measured_complete":len(full_decisions),"decision_usage_missing":sum(v["usage_missing"] for v in decision_usage.values()),
         "decision_input_tokens_p50":full_decisions[(len(full_decisions)-1)//2] if full_decisions else None,
         "decision_input_tokens_p90":full_decisions[max(0,__import__("math").ceil(.9*len(full_decisions))-1)] if full_decisions else None,
         **totals}
-    information.update({k:sum(r.get(k,0) for r in decisions) for k in
+    information.update({k:sum(r.get(k,0) for r in attempts) for k in
         ("information_request_count","retrieval_hit_count","retrieval_missing_count","duplicate_request_count",
          "image_reuse_count","new_image_count","information_request_latency","decision_total_latency")})
     return {"information_protocol":information,

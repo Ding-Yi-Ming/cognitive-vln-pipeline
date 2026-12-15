@@ -105,7 +105,7 @@ def test_bounded_failure_and_no_physical_side_effect(tmp_path,mode):
     first=batch(ask("related_rgb_history","current"))
     def final(context,attachments):
         if mode=="stale":
-            agent.store.program_update(budgets=dict(agent.store.state["budgets"]))
+            agent.store.program_update(budgets={**agent.store.state["budgets"],"agent_decisions":agent.store.state["budgets"]["agent_decisions"]+1})
             return stop()
         if mode=="invalid_action":
             return {**stop(),"navigation":{"operation":"EXECUTE_TASK_WAYPOINT","target_id":"invented","purpose":"test","reason":"test"}}

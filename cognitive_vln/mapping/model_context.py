@@ -321,6 +321,9 @@ def build_initial_decision_context(full_context,reference_index,task_progress=No
         if key in result:
             allowed=set(reference_index.get(group,{}))
             result[key]={k:v for k,v in result[key].items() if k in allowed}
+    room_index=(result.get("room_context") or {}).get("room_index")
+    if isinstance(room_index,dict):
+        result["room_context"]["room_index"]={k:v for k,v in room_index.items() if k in reference_index.get("rooms",{})}
     result.pop("known_semantic_ids",None)
     result.pop("knowledge_summary",None)
     result.pop("revisit_requests",None)
@@ -330,7 +333,8 @@ def build_supplement_context(requests,bundle):
     """Strip internal revisions/paths; preserve explicit missing and provenance."""
     return {"supplement_version":SUPPLEMENT_VERSION,
             "information_requests":[r.model_dump(mode="json",exclude_none=True) for r in requests],
-            "supplement_bundle":clean([{k:v for k,v in row.items() if k!="map_revision"} for row in bundle["results"]]),
+            "supplement_bundle":clean([{k:v for k,v in row.items() if k!="map_revision" and
+                                        (k!="content" or not row.get("duplicate_of"))} for row in bundle["results"]]),
             "missing_request_ids":[r["request_id"] for r in bundle["results"]
                                    if r["resolved_status"] not in {"resolved","already_available"}]}
 
@@ -338,6 +342,10 @@ def build_final_decision_context(initial,requests,bundle,refs,image_metadata):
     from .map_agent_models import final_decision_schema
     result=deepcopy(initial)
     result["information_round"]="final"
+    # The final call cannot request more data. Preserve stable semantic IDs
+    # and core evidence, but do not resend the entire discovery index.
+    index=result.get("information_reference_index",{})
+    result["information_reference_index"]={k:list(v) for k,v in index.items()}
     result["action_schema"]=compact_schema(final_decision_schema())
     result.update(build_supplement_context(requests,bundle))
     result["joint_evidence_refs"]=list(dict.fromkeys(refs))

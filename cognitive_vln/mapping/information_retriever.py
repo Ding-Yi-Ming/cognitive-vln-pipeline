@@ -69,6 +69,7 @@ class NativeInformation:
     floors:object
     graph:object
     registry_revision:str
+    config:object=None
 
     def target_floor(self,point,floor_id=None):
         from .coverage import pose_floor
@@ -142,6 +143,9 @@ class InformationRetriever:
         self.pose=(request.get("pose") or {}).get("position")
         self.initial_images=list(initial_images)
         self.max_distance=float(request.get("max_observation_detour_m",4))
+        self._files={}
+        self._depth_summaries={}
+        self._portal_checks={}
         self.groups=self._scope()
         self.index=self.reference_index()
 
@@ -182,6 +186,13 @@ class InformationRetriever:
                                bool(regions.intersection(row.get("candidate_region_ids",[]))) or
                                bool(_refs(row)&allowed))
                     if local:groups[group][ident]=row
+        # The room memory also owns validated candidate records that may
+        # not yet be expanded in the canonical top-level tables.
+        for row in groups["rooms"].values():
+            for group,field in (("landmarks","landmarks"),("landmarks","entity_candidates"),
+                                ("portals","portals"),("gaps","knowledge_gaps")):
+                for ident,value in (row.get(field) or {}).items():
+                    if isinstance(value,dict):groups[group].setdefault(ident,value)
         ids=set().union(*(set(g) for g in groups.values()))
         for ident,row in state.get("working_relations",{}).items():
             if row.get("subject_id") in ids and row.get("object_id") in ids:
@@ -237,11 +248,52 @@ class InformationRetriever:
     def _file(self,row,kind):
         name=row.get(kind+"_path");sha=row.get(kind+"_sha256")
         if not name or not sha:return None
+        key=(name,sha)
+        if key in self._files:return self._files[key]
+        result=None
         try:
             path=relpath(self.root,name)
-            if path.is_file() and file_digest(path)==sha:return path
+            if path.is_file() and file_digest(path)==sha:result=path
         except (OSError,ValueError):pass
-        return None
+        self._files[key]=result
+        return result
+
+    def _depth_summary(self,ref,row):
+        if ref not in self._depth_summaries:
+            result=None
+            path=self._file(row,"depth")
+            if path is not None and row.get("camera_pose_world"):
+                from .build import load_depth
+                try:
+                    depth=np.asarray(load_depth(path));valid=depth[np.isfinite(depth)&(depth>0)]
+                    if valid.size:
+                        result={"valid_fraction":float(valid.size/depth.size),"median_depth_m":float(np.median(valid)),
+                                "depth_p10_m":float(np.quantile(valid,.1)),"depth_p90_m":float(np.quantile(valid,.9)),
+                                "view":row.get("view"),"frame":row.get("frame_id"),
+                                "scope":"whole registered depth frame, not target-specific distance"}
+                except (OSError,ValueError,KeyError):pass
+            self._depth_summaries[ref]=result
+        return deepcopy(self._depth_summaries[ref])
+
+    def _portal_check(self,ident,target,refs):
+        """Reuse the existing read-only RGB-D threshold verifier.
+
+        It returns measured *candidate* points, never a traversal certificate.
+        A proposal without registered depth/fingerprints remains unavailable.
+        """
+        if ident not in self._portal_checks:
+            result=None
+            if ident in self.state.get("working_portals",{}) and target.get("threshold_pixels"):
+                from .online_spatial_verification import verify_online_spatial
+                eligible=[r for r in refs if r in target["threshold_pixels"]]
+                if eligible:
+                    eligible=sorted(eligible,key=lambda r:(r not in self.request.get("joint_evidence_refs",[]),r))[:8]
+                    out=verify_online_spatial(self.state,{"tool":"portal_verification","target_portal_ids":[ident],
+                                                      "frame_refs":eligible},self.root,
+                                             self.native.config or {} if self.native else {})
+                    result=out["spatial_checks"].get(ident)
+            self._portal_checks[ident]=result
+        return self._portal_checks[ident]
 
     def _rank_views(self,refs,req,selected):
         rows=self.groups["evidence"]
@@ -269,9 +321,10 @@ class InformationRetriever:
             return "missing",[],{"reason":reason,"physical_observation_may_be_needed":True}
         for req in requests:
             key=(req.type,req.target_ref,req.view_hint,tuple(sorted(set(req.fields))))
+            duplicate_of=None
             if key in memo:
                 duplicates+=1
-                status,refs,content=memo[key]
+                status,refs,content,duplicate_of=memo[key]
             else:
                 group,target=self._target(req)
                 if target is None:
@@ -286,17 +339,8 @@ class InformationRetriever:
                             if req.view_hint in {"front","left","right","back"} and row.get("view")!=req.view_hint:continue
                             if req.type=="related_rgb_history" and row.get("frame_id")==self.request.get("frame"):continue
                             if req.type=="depth_evidence":
-                                path=self._file(row,"depth")
-                                if path is None or not row.get("camera_pose_world"):continue
-                                from .build import load_depth
-                                try:
-                                    depth=np.asarray(load_depth(path));valid=depth[np.isfinite(depth)&(depth>0)]
-                                except (OSError,ValueError,KeyError):continue
-                                if not valid.size:continue
-                                content={"valid_fraction":float(valid.size/depth.size),"median_depth_m":float(np.median(valid)),
-                                         "depth_p10_m":float(np.quantile(valid,.1)),"depth_p90_m":float(np.quantile(valid,.9)),
-                                         "view":row.get("view"),"frame":row.get("frame_id"),
-                                         "scope":"whole registered depth frame, not target-specific distance"}
+                                content=self._depth_summary(ref,row)
+                                if content is None:continue
                                 status,refs="resolved",[ref];break
                             path=self._file(row,"rgb")
                             if path is None:continue
@@ -335,11 +379,25 @@ class InformationRetriever:
                             else:refs=[req.target_ref]
                         else:
                             point=_point(target) or (_pose_point(target) if group=="evidence" else None)
-                            content=self.native.geometry(point,target.get("floor_id"),req.type=="local_topology")
+                            portal_check=None
+                            if group=="portals" and point is None:
+                                portal_check=self._portal_check(req.target_ref,target,refs)
+                                if portal_check and portal_check.get("status")=="measured_candidate":
+                                    points=portal_check.get("threshold_candidates",[])
+                                    if points:point=np.median(np.asarray(points),axis=0).tolist()
+                            content=self.native.geometry(point,target.get("floor_id"),req.type=="local_topology" or "floor_continuity" in req.fields)
                             if content is None:status,refs,content=missing("target has no registered local geometric anchor")
                             else:
-                                content["anchor_kind"]="camera_pose" if group=="evidence" else "registered_target"
-                                refs=[req.target_ref,*refs[:4]]
+                                content["anchor_kind"]="camera_pose" if group=="evidence" else "measured_threshold_candidate" if portal_check else "registered_target"
+                                if group=="portals":
+                                    content["threshold_clearance"]=content["clearance_m"]
+                                    if "floor_continuity" in req.fields:
+                                        content["floor_continuity"]={"local_native_edge_count":content.get("local_edge_count"),
+                                             "reachable_local_nodes":content.get("reachable_local_nodes"),
+                                             "through_portal_verified":False}
+                                    if portal_check:
+                                        content["threshold_evidence"]={k:portal_check[k] for k in ("status","distinct_pose_count","evidence_refs") if k in portal_check}
+                                refs=[req.target_ref,*((portal_check or {}).get("evidence_refs") or refs[:4])]
                                 unsupported=[f for f in req.fields if f not in content]
                                 if unsupported:
                                     status="partial";content["unavailable_fields"]=unsupported
@@ -356,11 +414,16 @@ class InformationRetriever:
                             request=row.get("request") or {}
                             targets=set(request.get("target_entity_ids",[])+request.get("target_region_ids",[])+request.get("target_portal_ids",[]))
                             frames=set(request.get("frame_refs",[]))
+                            if row.get("status")=="stale":continue
                             if req.target_ref in targets or bool(frames&set(refs)) or req.target_ref in frames:
+                                checks=row.get("spatial_checks",{})
+                                checks={k:{x:v[x] for x in ("status","geometry_status","motion_status","distinct_pose_count","evidence_refs","threshold_candidates") if x in v}
+                                        for k,v in checks.items() if k==req.target_ref}
                                 matches.append({k:row[k] for k in ("status","tool","reason","result","category") if k in row and k!="result"}|
                                                {"frame_refs":sorted(frames&set(self.groups["evidence"])),
                                                 "tool":request.get("tool"),
                                                 "requested_categories":request.get("requested_categories",[]),
+                                                "spatial_checks":checks,
                                                 "views":[{k:v[k] for k in ("ref","status","categories","reason","mask_count") if k in v}
                                                          for v in row.get("views",[]) if v.get("ref") in self.groups["evidence"]]})
                         if not matches:status,refs,content=missing("no matching existing perception result")
@@ -377,10 +440,10 @@ class InformationRetriever:
                             status="partial";content["unavailable_fields"]=unsupported
                         if req.type not in {"related_rgb","related_rgb_history"}:
                             refs=list(dict.fromkeys([req.target_ref,*refs]))
-                memo[key]=(status,refs,content)
+                memo[key]=(status,refs,content,req.request_id)
             results.append({"request_id":req.request_id,"target_ref":req.target_ref,"type":req.type,
                             "resolved_status":status,"source_refs":refs,"map_revision":self.revision,
-                            "content":deepcopy(content)})
+                            "content":deepcopy(content),**({"duplicate_of":duplicate_of} if duplicate_of else {})})
         return {"results":results,"images":images,"duplicate_request_count":duplicates,
                 "map_revision":self.revision,"registry_revision":self.registry_revision}
 

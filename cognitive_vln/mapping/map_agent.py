@@ -304,6 +304,7 @@ class MapAgent:
             start=perf_counter()
             information_stats={"event":"information_decision","decision_id":replay_id,
                                "cognition_task_id":cognition_id,"task":request["task"],
+                               "decision_sequence":request["seq"],"correction":bool(request.get("validation_feedback")),
                                "information_request_count":0,"information_request_types":[],
                                "retrieval_hit_count":0,"retrieval_missing_count":0,"duplicate_request_count":0,
                                "supplement_rounds":0,"image_reuse_count":0,"new_image_count":0,
@@ -450,8 +451,8 @@ class MapAgent:
                 self.processing_ledger.record_stage("cognition",cognition_id,"failed",{**info,"error":str(error)[:500]})
                 self.audit({"event":"agent_action_rejected","response":raw,"reason":str(error)})
                 return None,{"_invalid_agent_action":raw,"_validation_error":str(error)[:1000]}
-            record_information("validated")
             self.commit_joint_proposals(joint,request,cognition_task_id=cognition_id,request_fingerprint=replay_id,validated_action=action)
+            record_information("validated" if action.operation!="BLOCKED" else "validated_blocked")
             receipt={**info,"decision_key":f"{request['task']}:{request['seq']}","joint":joint.model_dump(mode="json"),"action":action.model_dump(mode="json")}
             self.processing_ledger.record_stage("cognition",cognition_id,"validated",receipt)
             self.execute_joint_perception(joint,request)
