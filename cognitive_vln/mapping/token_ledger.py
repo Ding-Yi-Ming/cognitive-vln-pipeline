@@ -118,6 +118,11 @@ class TokenLedger:
                      "images":manifest,"aliases":aliases,
                      "context_json_chars":len(json.dumps(context,ensure_ascii=False,default=str,separators=(",",":"))),
                      "context_field_json_chars":{k:len(json.dumps(v,ensure_ascii=False,default=str,separators=(",",":"))) for k,v in context.items()},
+                     "model_context_version":context.get("model_context_version"),
+                     "frontier_count":len(context.get("frontier_catalog",[])),
+                     "operation_count":len(context.get("operation_catalog",[])),
+                     "correction":bool(context.get("validation_feedback")),
+                     "system_chars":len(system),
                      "trigger_reasons":context.get("cognition_event",{}).get("reasons",[]),
                      "exploration_registry_revision":context.get("exploration_registry_revision")})
         token=_CURRENT.set((self,request_id))

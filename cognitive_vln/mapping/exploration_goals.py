@@ -246,27 +246,7 @@ def select_scope(goals,scope,*,path_costs=None,budget_m=None):
         else:available.append(row)
     return available,deferred
 
-def project_prompt_context(context):
-    """Lossless removal of identical frontier aliases; retain runtime context."""
-    result=dict(context)
-    canonical=result.get("frontier_catalog")
-    if isinstance(canonical,list):
-        for key in ("local_frontier_candidates","current_connected_actionable_frontiers"):
-            value=result.get(key)
-            if isinstance(value,list) and value==canonical and all("id" in row for row in canonical):
-                result.pop(key)
-                result[key+"_ids"]=[row["id"] for row in canonical if "id" in row]
-            elif isinstance(value,list) and all("id" in row and row in canonical for row in value):
-                result.pop(key)
-                result[key+"_ids"]=[row["id"] for row in value if "id" in row]
-    invalid=result.get("previous_invalid_response")
-    if invalid is not None:
-        result["previous_invalid_response"]={"rejected":True,"reason":result.get("validation_feedback","invalid operation; choose from operation_catalog")}
-    audit=result.get("sensor_frontier_audit")
-    if isinstance(audit,dict):
-        result["sensor_frontier_audit"]={k:v for k,v in audit.items() if k not in {
-            "raw_frontier_candidates","observation_goals","alternate_viewpoints","suppression_audit","dispatch_frontiers"}}
-    return result
+from .model_context import project_prompt_context
 
 
 def goal_binding(request,choice,*,allow_semantic=False):

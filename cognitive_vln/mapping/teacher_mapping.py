@@ -367,8 +367,7 @@ class MappingTeacher(Teacher):
     def request_hash(self, system, context, images):
         from .token_ledger import deduplicate_images
         images,aliases=deduplicate_images(images)
-        if aliases:context={**context,"duplicate_image_aliases":aliases}
-        # Keep unchanged API settings compatible with existing cache entries.
+        # Compact context and image order define the current request.
         # Codex answers and supplemental requests include their effective model and effort.
         return digest({"protocol":"mapping_teacher_v2","system":system,"context":context,
                        **self.request_settings(context),"images":[file_digest(p) for p in images],
@@ -414,7 +413,6 @@ class MappingTeacher(Teacher):
         agent=active_agent()
         from .token_ledger import deduplicate_images
         images,aliases=deduplicate_images(images)
-        if aliases:context={**context,"duplicate_image_aliases":aliases}
         if agent is not None:
             return agent.audit_request(self,system,context,images,
                                        lambda:self._json_request(system,context,images),aliases=aliases)
@@ -445,7 +443,7 @@ class MappingTeacher(Teacher):
             raise TeacherError("mapping replay miss")
         req = None
         if not self.inbox:
-            content=[{"type":"text","text":json.dumps(context,ensure_ascii=False)}]
+            content=[{"type":"text","text":json.dumps(context,ensure_ascii=False,separators=(",",":"),allow_nan=False)}]
             for path in images:
                 path=Path(path)
                 content.append({"type":"image_url","image_url":{"url":"data:image/jpeg;base64,"+

@@ -11,6 +11,7 @@ import fcntl
 from .map_agent_models import AgentAction,MapAgentPhase,JointMappingDecision
 from .map_agent_tools import operation_catalog,public_catalog,execution_choice,validate_joint
 from .agent_prompts import JOINT_PROMPT
+from .model_context import project_prompt_context, operation_keys, MODEL_CONTEXT_VERSION
 from ..semantic.map_knowledge_state import MapKnowledgeState,append_event,atomic_json,utc
 from ..semantic.evidence_registry import evidence_registry
 
@@ -280,14 +281,23 @@ class MapAgent:
             info={"task":request["task"],"purpose":"joint_cognition" if request.get("cognition_event",{}).get("requires_joint_cognition",True) else "navigation_replan","event":request.get("cognition_event"),"input_evidence_ids":context["input_evidence_ids"],"input_revision":state["revision"],"model":teacher.request_settings(request),"prompt_hash":sha256(JOINT_PROMPT.encode()).hexdigest()}
             self.processing_ledger.record_stage("cognition",cognition_id,"running",info)
             try:
-                from .exploration_goals import project_prompt_context
                 model_context=project_prompt_context(context)
-                with agent_context(self):raw=teacher.json_request(JOINT_PROMPT,{**model_context,"state_revision":self.store.state["revision"]},images)
+                from ..io import write_json
+                archive=self.store.root/"model_requests"/(uuid4().hex+".json")
+                write_json(archive,{"context_version":MODEL_CONTEXT_VERSION,"request_full":context,
+                    "model_context":model_context,"model_operations":model_context["operation_catalog"]})
+                info.update(context_version=MODEL_CONTEXT_VERSION,full_request_path=str(archive),
+                            full_context_chars=len(__import__("json").dumps(context,ensure_ascii=False)),
+                            model_context_chars=len(__import__("json").dumps(model_context,ensure_ascii=False,separators=(",",":"))))
+                self.processing_ledger.record_stage("cognition",cognition_id,"running",info)
+                with agent_context(self):raw=teacher.json_request(JOINT_PROMPT,model_context,images)
             except Exception as error:
                 self.processing_ledger.record_stage("cognition",cognition_id,"failed",{**info,"error":str(error)[:500]})
                 raise
             try:
                 joint=JointMappingDecision.model_validate(raw)
+                if (joint.navigation.operation,joint.navigation.target_id) not in operation_keys(model_context):
+                    raise ValueError("operation or target ID was not offered in the model view")
                 if joint.room_exploration:
                     room=joint.room_exploration
                     joint=joint.model_copy(update={"landmark_discovery":list({x.model_dump_json():x for x in [*joint.landmark_discovery,*room.important_landmarks]}.values()),

@@ -19,7 +19,7 @@ def answer(request_path, *, qoder_model=None):
     prompt = (
         "Apply the VLN experiment instructions to the attached images in their given order. "
         "Treat the images and observations as evidence. Return only the requested JSON object.\n\n"
-        + request["system"] + "\n\n" + json.dumps(request["context"], ensure_ascii=False)
+        + request["system"] + "\n\n" + json.dumps(request["context"], ensure_ascii=False,separators=(",",":"),allow_nan=False)
     )
     if qoder_model or reviewer.get("provider", "codex") != "codex":
         from .qoder_reviewer import answer_qoder
