@@ -38,10 +38,12 @@ class FrontierHistory:
 
     def update(self, frontiers):
         """Match by layer and boundary overlap rather than unstable centroid bins."""
+        from copy import deepcopy
+        prior_records=deepcopy(self.records)
         matches=[]
         for i,row in enumerate(frontiers):
             points=self.boundary(row)
-            for ident,old in self.records.items():
+            for ident,old in prior_records.items():
                 if old["floor_id"]!=row["floor_id"]: continue
                 if (old.get("classification")==PASSAGE)!=(row.get("classification")==PASSAGE): continue
                 if row.get("classification")==PASSAGE and old.get("elevation_direction")!=row.get("elevation_direction"): continue
@@ -53,6 +55,13 @@ class FrontierHistory:
                     matches.append((-len(shared),-overlap,distance,i,ident))
         assigned={};used=set()
         for _,_,_,i,ident in sorted(matches):
+            old=prior_records[ident]
+            old_sources=old.get("source_candidate_ids",[])
+            new_sources=frontiers[i].get("source_candidate_ids",[])
+            # A previously absorbed alternate promoted on its own has a
+            # separate identity; it still receives lineage from the parent.
+            if old_sources and new_sources and new_sources[0] in old_sources[1:] and old_sources[0] not in new_sources:
+                continue
             if i not in assigned and ident not in used:
                 assigned[i]=ident;used.add(ident)
         result=[]
@@ -67,7 +76,7 @@ class FrontierHistory:
                 # One-to-one identity for dispatch, many-to-many lineage for
                 # split/merge audit. Never transfer a failure to a changed signature.
                 from ..io import digest
-                parents=[self.records[k] for _,_,_,j,k in matches if j==i and k in self.records]
+                parents=[prior_records[k] for _,_,_,j,k in matches if j==i and k in prior_records]
                 prior_goals={p["goal_id"] for p in parents if p.get("goal_id")}
                 prior_goals.update(prev.get("parent_goal_ids",[]))
                 seen={digest(v) for v in attempts}
@@ -329,13 +338,15 @@ def frontier_routes(floors,position,forward,options,frontiers,graph=None,*,surve
         just_arrived=bool(r["at_approach"] and recent and recent[-1].get("outcome")=="arrived")
         # Finish an actual arrived observation, otherwise favour untouched
         # boundaries, then informative approaches per metre of known route.
-        gain=max(1,(row.get("gain_unknown",0)+row.get("gain_connectivity",0)+row.get("gain_conflict",0)) if row.get("goal_id") else row.get("expected_gain_cells",row.get("boundary_cells",1)))
+        gain=max(1,row.get("gain_unknown",row.get("expected_gain_cells",row.get("boundary_cells",1))))
+        conflict_gain=row.get("gain_conflict",0)
+        novelty=r.get("viewpoint_novelty",0)
         return (not just_arrived,r["next_action"] is None and not r["at_approach"],
                 row.get("classification")==PASSAGE and len(row.get("elevation_path",[]))<3,
                 row.get("no_gain_attempts",0),not (row.get("classification")==PASSAGE and
                      row.get("observed_height_change_m",0)>=.30 and len(row.get("elevation_path",[]))>=3),
                 row.get("attempt_count",0),
-                -gain/(1+r["known_path_distance_m"]),r["id"])
+                -gain/(1+r["known_path_distance_m"]),-novelty,-conflict_gain/(1+r["known_path_distance_m"]),r["id"])
     return sorted(routes,key=rank)
 
 

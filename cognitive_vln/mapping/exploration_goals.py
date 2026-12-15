@@ -10,7 +10,7 @@ from copy import deepcopy
 from ..io import digest
 from .spatial_tiles import fingerprint
 
-POLICY_VERSION="unified-observation-goals-v3"
+POLICY_VERSION="unified-observation-goals-v4"
 DEFAULTS={"overlap_fraction":.7,"local_radius_m":.5,"max_duplicate_distance_m":1.5}
 
 def policy(mapping):
@@ -69,7 +69,7 @@ def safe_viewpoints(row,floor,p,blocked=None):
     # Existing approach generation and connected nav mask provide positions.
     for position in row.get("approach_positions") or [row["approach_position"]]:
         start=floor.index(position)
-        if not floor.contains(start) or blocked[start] or not floor.free[start]:
+        if not floor.contains(start) or blocked[start] or not floor.free[start] or not floor.nav[start]:
             continue
         potential=set()
         for target in targets:
@@ -100,7 +100,10 @@ def compatible(a,b,p,floor,blocked=None):
     # Distinct conflict questions may not be discarded by unknown overlap.
     # A mixed target may absorb a pure unknown target; two independent conflict
     # sets must retain their own review instead of being silently conflated.
-    if ca and cb and not overlaps(ca,cb):return False
+    if ca and cb and (ca-cb and cb-ca) and not overlaps(ca,cb):return False
+    independent_a=cells(a.get("admission_evidence",{}).get("independent_conflict_cells",[]))
+    independent_b=cells(b.get("admission_evidence",{}).get("independent_conflict_cells",[]))
+    if independent_a and independent_b and independent_a!=independent_b:return False
     if float(np.dot(va["direction_xz"],vb["direction_xz"]))<.5:
         return False
     if np.linalg.norm(np.subtract(va["position"],vb["position"]))>p["max_duplicate_distance_m"]:
@@ -108,6 +111,45 @@ def compatible(a,b,p,floor,blocked=None):
     blocked=floor.blocked if blocked is None else blocked
     return all(floor.contains(c,floor.free) and not blocked[c]
                for c in ray_cells(floor.index(va["position"]),floor.index(vb["position"])))
+
+def admission_evidence(row,views):
+    """Measured interface, predicted opportunity and independent conflict are separate.
+
+    No minimum boundary width here: a narrow opening can have real information.
+    A boundary marked at a raster edge alone, or a nearby unknown proxy, is
+    insufficient. A predicted ray must reach an actual unknown cell adjacent to
+    the measured interface. Native two-sided seams remain a separate review.
+    """
+    targets=cells(row.get("unknown_target_cells",[]))
+    interfaces=cells(row.get("unknown_interface_cells",[]))
+    direct={p for p in interfaces if any((p[0]+dx,p[1]+dz) in targets
+                                        for dx,dz in ((1,0),(-1,0),(0,1),(0,-1)))}
+    potential=set().union(*(cells(v["visibility_potential"]) for v in views)) if views else set()
+    direct_visible={p for p in direct if any((p[0]+dx,p[1]+dz) in potential
+                                            for dx,dz in ((1,0),(-1,0),(0,1),(0,-1)))}
+    conflict=cells(row.get("conflict_interface_cells",[]))
+    seams=cells(row.get("conflict_seam_cells",[]))
+    repair=cells(row.get("two_sided_conflict_cells",[]))
+    # A measured seam must be associated with this very interface, not just
+    # some unrelated disconnected region inside its enclosing rectangle.
+    independent={p for p in repair&seams if any(abs(p[0]-q[0])+abs(p[1]-q[1])<=1 for q in conflict)}
+    evidence={"boundary_count":len(cells(row.get("boundary_xz_cells",[]))),
+              "direct_unknown_interface_cells":serial(direct),
+              "direct_predicted_interface_cells":serial(direct_visible),
+              "nearby_unknown_count":len(targets),
+              "predicted_unknown_cells":serial(potential),
+              "blocked_or_occluded_prediction_cells":serial(targets-potential),
+              "conflict_interface_cells":serial(conflict),
+              "conflict_seam_cells":serial(seams),
+              "independent_conflict_cells":serial(independent),
+              "safe_viewpoint_count":len(views)}
+    if not views:return False,"no_safe_viewpoint",evidence
+    if row.get("elevation_direction"):return True,"elevation_native_review",evidence
+    if direct_visible:return True,"direct_unknown_boundary_with_safe_view",evidence
+    if independent:return True,"independent_conflict_review",evidence
+    if not direct:return False,"insufficient_direct_unknown_boundary",evidence
+    return False,"requires_sensor_validation",evidence
+
 
 def build_observation_goals(raw_candidates,floors,config,*,spatial_by_floor=None):
     """One deterministic, stage-independent registry. Retain all raw candidates."""
@@ -146,15 +188,9 @@ def build_observation_goals(raw_candidates,floors,config,*,spatial_by_floor=None
         else:
             views=safe_viewpoints(row,floor,p,blocked_by_floor[floor.id]) if floor is not None else []
         potential=set().union(*(cells(v["visibility_potential"]) for v in views)) if views else set()
-        # Preserve existing elevation and measured connectivity-review hypotheses;
-        # do not let a zero unknown count remove an independent native repair.
-        independent_review=bool(conflict and row.get("connectivity_review_gain",0)>0
-                                and row.get("conflict_resolution_gain",0)>0)
-        reason=("elevation_native_review" if is_elevation else
-                "potential_unknown_evidence" if unknown and potential else
-                "measured_connectivity_conflict" if independent_review else
-                "requires_sensor_validation" if unknown or conflict else "no_unknown_interface")
-        admit=bool(is_elevation or views and (unknown and potential or independent_review))
+        admit,reason,evidence=admission_evidence(row,views)
+        # Preserve elevation hypotheses in diagnostics if no safe pose is known.
+        row["admission_evidence"]=evidence
         goal={"goal_id":"goal:"+row["candidate_id"].split(":")[1],
               "goal_revision":row.get("local_evidence_signature"),"policy_version":POLICY_VERSION,
               "floor_id":row["floor_id"],"source_candidate_ids":[row["candidate_id"]],
@@ -166,7 +202,9 @@ def build_observation_goals(raw_candidates,floors,config,*,spatial_by_floor=None
               "conflict_evidence_cells":serial(conflict),
               "remaining_unobserved_target_refs":serial(cells(row.get("unknown_target_cells",[]))),
               "evidence_confidence":"predicted_2d_not_sensor_validated",
-              "status":"AVAILABLE" if admit else "DIAGNOSTIC_ONLY",
+              "status":"AVAILABLE",
+              "scheduling_role":"PRIMARY" if admit else "DIAGNOSTIC",
+              "admission_evidence":evidence,
               "admission_reason":reason,"source":row}
         (admitted if admit else diagnostic).append(goal)
     for fid,spatial in spatial_by_floor.items():spatial.retain("visibility_goals",view_keys[fid])
@@ -184,6 +222,10 @@ def build_observation_goals(raw_candidates,floors,config,*,spatial_by_floor=None
         if parent is None:
             if key is not None:nearby[key].append(len(primary))
             primary.append(goal);continue
+        # Unique prediction is computed against the parent's pre-merge
+        # predicted views, not all nearby unknown cells.
+        parent_potential=set().union(*(cells(v["visibility_potential"]) for v in parent["viewpoints"]))
+        unique_prediction=cells(goal["admission_evidence"]["predicted_unknown_cells"])-parent_potential
         parent["source_candidate_ids"]+=goal["source_candidate_ids"]
         parent["alternate_viewpoint_ids"] += [v["viewpoint_id"] for v in goal["viewpoints"]]
         parent["viewpoints"]+=goal["viewpoints"]
@@ -195,8 +237,10 @@ def build_observation_goals(raw_candidates,floors,config,*,spatial_by_floor=None
         remaining=cells(parent["remaining_unobserved_target_refs"])
         unique=cells(goal["remaining_unobserved_target_refs"])-remaining
         parent["remaining_unobserved_target_refs"]=serial(remaining|cells(goal["remaining_unobserved_target_refs"]))
-        aliases.append({**goal,"parent_goal_id":parent["goal_id"],"status":"ALTERNATE_VIEW",
+        aliases.append({**goal,"parent_goal_id":parent["goal_id"],"status":"AVAILABLE","scheduling_role":"ALTERNATE",
+                        "admission_reason":"overlaps_primary_view",
                         "suppression_reason":"overlapping_predicted_observation",
+                        "unique_predicted_unknown_cells":serial(unique_prediction),
                         "unique_unobserved_target_refs":serial(unique)})
     dispatch=[]
     signatures={r["candidate_id"]:r.get("local_evidence_signature") for r in raw}
@@ -205,7 +249,7 @@ def build_observation_goals(raw_candidates,floors,config,*,spatial_by_floor=None
         row=g["source"]
         views=g["viewpoints"]
         dispatch.append({**row,"goal_id":g["goal_id"],"goal_revision":g["goal_revision"],
-                         "kind_flags":g["kind_flags"],"gain_unknown":g["gain_unknown"],
+                         "kind_flags":g["kind_flags"],"scheduling_role":"PRIMARY","gain_unknown":g["gain_unknown"],
                          "gain_connectivity":g["gain_connectivity"],"gain_conflict":g["gain_conflict"],
                          "approach_position":views[0]["position"] if views else row["approach_position"],
                          "approach_positions":[v["position"] for v in views] if views else row["approach_positions"],
@@ -221,12 +265,17 @@ def build_observation_goals(raw_candidates,floors,config,*,spatial_by_floor=None
         row["goal_revision"]=row["local_evidence_signature"]
     for goal,row in zip(primary,dispatch):
         goal["goal_revision"]=row["goal_revision"]
+    roles={cid:(g["scheduling_role"],g["admission_reason"]) for g in primary+aliases+diagnostic
+           for cid in g["source_candidate_ids"]}
+    for row in raw:
+        row["scheduling_role"],row["admission_reason"]=roles[row["candidate_id"]]
     return {"exploration_policy_version":POLICY_VERSION,
             "exploration_registry_revision":digest([(x["candidate_id"],x.get("local_evidence_signature")) for x in raw]),
             "raw_frontier_candidates":raw,"observation_goals":primary,"alternate_viewpoints":aliases,
             "suppression_audit":diagnostic,"dispatch_frontiers":dispatch,
             "raw_frontier_count":len(raw),"primary_goal_count":len(primary),
             "schedulable_goal_count":len(primary),"alternate_viewpoint_count":len(aliases),
+            "diagnostic_goal_count":len(diagnostic),
             "unresolved_sensor_limited_count":len(diagnostic),
             "pending_high_value_geometry_count":len(primary),
             "coverage_claim":"partial_unresolved" if raw else "observed_boundary_convergence_candidate"}

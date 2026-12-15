@@ -201,6 +201,11 @@ def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_app
         unknown_targets=global_cells(neighbourhood&unknown[sl])
         connectivity_gain=int((neighbourhood&other[sl]).sum())
         conflict_gain=int((neighbourhood&seam[sl]).sum())
+        # Record actual local seam and both measured sides separately.
+        # A nearby disconnected cell alone is not a repair hypothesis.
+        seam_targets=global_cells(neighbourhood&seam[sl])
+        two_sided=seam[sl]&binary_dilation(nav[sl],iterations=2)&binary_dilation(other[sl],iterations=2)
+        repair_targets=global_cells(neighbourhood&two_sided)
         local_evidence=[(kind,(np.argwhere(mask[sl])+lo+source.origin).tolist())
                         for kind,mask in (("free",source.free),("occupied",source.occupied),
                                           ("hazard",source.hazard),("suspected",source.suspected_hazard),
@@ -217,7 +222,8 @@ def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_app
                          "expected_gain_cells":gain,
                          "unknown_interface_cells":unknown_interfaces,"conflict_interface_cells":conflict_interfaces,
                          "unknown_target_cells":unknown_targets,"unknown_observation_gain":len(unknown_targets),
-                         "connectivity_review_gain":connectivity_gain,"conflict_resolution_gain":conflict_gain})
+                         "connectivity_review_gain":connectivity_gain,"conflict_resolution_gain":conflict_gain,
+                         "conflict_seam_cells":seam_targets,"two_sided_conflict_cells":repair_targets})
         if spatial is not None:
             spatial.entries["frontier_rows"][key]=(row_sig,frontier[-1])
             spatial.stats["frontier_rows_rebuilds"]+=1

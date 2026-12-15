@@ -1,5 +1,5 @@
 {
-  "fixture_version": 2,
+  "fixture_version": 3,
   "date": "2026-12-15",
   "scope": "only this fixed online map snapshot; no runtime coordinate whitelist",
   "source_map_sha256": "f349e2620463aadaa3c88b929fb88099127d4a337a491627e1fdb39833bb2a77",
@@ -7,17 +7,20 @@
   "expected_primary_labels": [
     "P1",
     "P2",
-    "P3"
+    "P3",
+    "N9"
   ],
-  "expected_primary_count": 3,
+  "expected_primary_count": 4,
   "raw_candidate_count": 11,
   "retained_alternate_count": 1,
-  "not_primary_diagnostic_count": 7,
+  "not_primary_diagnostic_count": 6,
   "source_limitations": [
     "No full raw depth, range packets or Fusion checkpoint in original review archive.",
     "Fixture validates exported-mask diagnostics and candidate post-processing; it cannot prove full sensor replay or visibility.",
     "All three positive candidates address the same exterior-connected unknown component in the exported raster; do not deduplicate by global unknown component alone.",
-    "Local phases select an admissible subset; they need not expose all three goals simultaneously."
+    "Local phases select an admissible subset; they need not expose all three goals simultaneously.",
+    "Taskbook says 18 boundary cells for N9; exported boundary list and diagnostic both contain 2. Preserve exported geometry; 18 is nearby unknown proxy count.",
+    "No actual per-view predicted target sets or full raster in this fixture: annotation and evidence-stage tests are not end-to-end algorithm reproduction."
   ],
   "candidates": [
     {
@@ -512,7 +515,7 @@
           -1
         ]
       ],
-      "expected_snapshot_role": "not_primary_goal",
+      "expected_snapshot_role": "primary_observation_goal",
       "suggested_parent_goal_label": null,
       "annotation_source": "user-confirmed map observation-goal annotation; not unobserved-space ground truth",
       "raw_classification": "unconfirmed_open_boundary",
@@ -532,7 +535,7 @@
           1
         ]
       },
-      "reason_evidence": "18 proxy unknown cells exist; human annotation excludes primary goal; require local aperture/occlusion/viewpoint verification, not zero-gain shortcut"
+      "reason_evidence": "User revised annotation: independent observation value; two exported boundary cells directly touch unknown, 18 nearby proxy cells. Actual predicted visibility requires the missing raster."
     },
     {
       "label": "P3",
@@ -602,5 +605,6 @@
       },
       "reason_evidence": "human-confirmed observation frontier, keep safe viewpoint and validate actual acquisition"
     }
-  ]
+  ],
+  "algorithm_selection_tested": false
 }
