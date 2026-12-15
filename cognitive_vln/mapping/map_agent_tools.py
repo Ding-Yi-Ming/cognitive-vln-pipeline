@@ -13,7 +13,7 @@ def operation_catalog(request,phase):
     motion="EXECUTE_TASK_WAYPOINT" if task else "NAVIGATE_TO_VIEWPOINT"
     rows={}
     def offer(op,ident,choice,description):
-        if request.get("exploration_registry_active") and not (choice.get("geometry_repair") or choice.get("stop") or choice.get("end")):
+        if "exploration_registry_revision" in request and not (choice.get("geometry_repair") or choice.get("stop") or choice.get("end")):
             from .exploration_goals import goal_binding
             try:choice=goal_binding(request,choice)
             except ValueError:return

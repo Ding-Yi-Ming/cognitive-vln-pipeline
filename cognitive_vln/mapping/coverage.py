@@ -357,10 +357,10 @@ def geometry_safety_reasons(audit):
 def geometry_completion_reasons(audit):
     """Strict exploration completion, distinct from a safe exportable map."""
     reasons=geometry_safety_reasons(audit)
-    if audit.get("exploration_policy_active"):
-        if audit.get("pending_high_value_geometry_count"):reasons.append("unresolved observation goals")
+    if "pending_high_value_geometry_count" in audit:
+        if audit["pending_high_value_geometry_count"]:reasons.append("unresolved observation goals")
         if audit.get("unresolved_sensor_limited_count"):reasons.append("unresolved sensor-limited or diagnostic boundaries")
-    elif audit["actionable_frontier_groups"]: reasons.append("unresolved actionable frontiers")
+    elif audit["actionable_frontier_groups"]: reasons.append("unresolved actionable frontiers")  # standalone historical audit only
     if audit.get("multilevel",{}).get("remaining_elevation_passages"): reasons.append("unresolved elevation entrances")
     if audit.get("multilevel",{}).get("elevation_search_deferred"): reasons.append("elevation search deferred")
     return reasons
@@ -483,10 +483,9 @@ def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None,se
                          "passage_search_stats":(fusion._passage_index.last_stats.copy()
                              if search_elevation and fusion is not None and hasattr(fusion,"_passage_index") else {})},
            "observed_evidence_digest":digest(sorted(observed)),"cell_m":mapping.get("cell_m",floors[0].cell if floors else .1)}
-    from .exploration_goals import build_observation_goals,policy
-    if policy(mapping)["mode"]!="off":
-        with (timed("observation_goal_audit") if timed else nullcontext()):
-            audit.update(build_observation_goals(frontiers,results,mapping))
+    from .exploration_goals import build_observation_goals
+    with (timed("observation_goal_audit") if timed else nullcontext()):
+        audit.update(build_observation_goals(frontiers,results,mapping))
     if not search_elevation:
         audit["multilevel"]["all_connected_levels_observed_frontiers_resolved"]=False
     return results,audit,observed

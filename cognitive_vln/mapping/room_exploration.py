@@ -17,7 +17,7 @@ def room_context(state,request,refs):
 def safe_viewpoints(request):
     from .knowledge_acquisition import live_viewpoint_candidates
     admitted=({r["id"] for r in request.get("frontier_catalog",[]) if r.get("goal_id") and not r.get("exploration_suspended")}
-              if request.get("exploration_registry_active") else None)
+              if "exploration_registry_revision" in request else None)
     return live_viewpoint_candidates(request.get("navigation_targets",[]),
                                      request.get("max_observation_detour_m",4),admitted_goals=admitted)
 

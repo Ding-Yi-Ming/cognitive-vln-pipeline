@@ -6,24 +6,16 @@ visibility, free space, or traversability. The existing native guards remain aut
 import numpy as np
 from ..io import digest
 
-POLICY_VERSION="observation-goals-v2.0"
-DEFAULTS={"enabled":False,"mode":"off","use_visibility_checks":True,
-          "use_marginal_gain":True,"retain_raw_candidates":True,
-          "retain_alternate_viewpoints":True,"share_history_across_phases":True,
-          "require_execution_revalidation":True,"prompt_projection":True,
-          "overlap_fraction":.7,"local_radius_m":.5,"max_duplicate_distance_m":1.5}
-CARDINAL=((-1,0),(1,0),(0,-1),(0,1))
+POLICY_VERSION="unified-observation-goals-v3"
+DEFAULTS={"overlap_fraction":.7,"local_radius_m":.5,"max_duplicate_distance_m":1.5}
 
 def policy(mapping):
     result={**DEFAULTS,**mapping.get("exploration_goals",{})}
-    if result["mode"] not in {"off","shadow","active"}:
-        raise ValueError("invalid exploration goal mode")
+    if set(result)!=set(DEFAULTS):
+        raise ValueError("obsolete exploration strategy options: migrate config to the single formal goal policy")
     if not 0<result["overlap_fraction"]<=1 or result["local_radius_m"]<=0 or result["max_duplicate_distance_m"]<=0:
         raise ValueError("invalid observation goal parameters")
     return result
-
-def enabled(p):
-    return p["enabled"] and p["mode"]=="active"
 
 def cells(values):
     return {tuple(map(int,v)) for v in values}
@@ -78,7 +70,7 @@ def safe_viewpoints(row,floor,p):
         potential=set()
         for target in targets:
             local=(target[0]-origin[0],target[1]-origin[1])
-            if not p["use_visibility_checks"] or visible_potential(floor,start,local,blocked):
+            if visible_potential(floor,start,local,blocked):
                 potential.add(target)
         # Orient toward the boundary, not toward a global unknown component.
         direction=np.asarray(row["frontier_position"])[[0,2]]-np.asarray(position)[[0,2]]
@@ -93,13 +85,18 @@ def safe_viewpoints(row,floor,p):
 
 def compatible(a,b,p,floor):
     """Require overlap, compatible directions and a known unobstructed approach link."""
-    if a["floor_id"]!=b["floor_id"] or a["kind_flags"]!=b["kind_flags"]:
+    if a["floor_id"]!=b["floor_id"] or not a["viewpoints"] or not b["viewpoints"]:
         return False
-    if a["kind_flags"]!=["OPEN_UNKNOWN"]: return False
+    if "ELEVATION" in a["kind_flags"] or "ELEVATION" in b["kind_flags"]:return False
     va,vb=a["viewpoints"][0],b["viewpoints"][0]
     sa,sb=cells(va["visibility_potential"]),cells(vb["visibility_potential"])
-    if not sa or not sb or len(sa&sb)/min(len(sa),len(sb))<p["overlap_fraction"]:
-        return False
+    ca,cb=cells(a["conflict_evidence_cells"]),cells(b["conflict_evidence_cells"])
+    def overlaps(x,y):return bool(x and y and len(x&y)/min(len(x),len(y))>=p["overlap_fraction"])
+    if not (overlaps(sa,sb) or overlaps(ca,cb)):return False
+    # Distinct conflict questions may not be discarded by unknown overlap.
+    # A mixed target may absorb a pure unknown target; two independent conflict
+    # sets must retain their own review instead of being silently conflated.
+    if ca and cb and not overlaps(ca,cb):return False
     if float(np.dot(va["direction_xz"],vb["direction_xz"]))<.5:
         return False
     if np.linalg.norm(np.subtract(va["position"],vb["position"]))>p["max_duplicate_distance_m"]:
@@ -141,6 +138,7 @@ def build_observation_goals(raw_candidates,floors,config):
               "alternate_viewpoint_ids":[v["viewpoint_id"] for v in views[1:]],
               "gain_unknown":len(potential),"gain_connectivity":row.get("connectivity_review_gain",0),
               "gain_conflict":row.get("conflict_resolution_gain",0),
+              "conflict_evidence_cells":serial(conflict),
               "remaining_unobserved_target_refs":serial(cells(row.get("unknown_target_cells",[]))),
               "evidence_confidence":"predicted_2d_not_sensor_validated",
               "status":"AVAILABLE" if admit else "DIAGNOSTIC_ONLY",
@@ -148,13 +146,17 @@ def build_observation_goals(raw_candidates,floors,config):
         (admitted if admit else diagnostic).append(goal)
     primary=[]; aliases=[]
     for goal in sorted(admitted,key=lambda g:(-g["gain_unknown"],-g["gain_connectivity"],g["goal_id"])):
-        parent=next((g for g in primary if p["use_marginal_gain"] and
-                     compatible(goal,g,p,by_floor[goal["floor_id"]])),None)
+        parent=next((g for g in primary if compatible(goal,g,p,by_floor[goal["floor_id"]])),None)
         if parent is None:
             primary.append(goal);continue
         parent["source_candidate_ids"]+=goal["source_candidate_ids"]
         parent["alternate_viewpoint_ids"] += [v["viewpoint_id"] for v in goal["viewpoints"]]
         parent["viewpoints"]+=goal["viewpoints"]
+        parent["kind_flags"]=sorted(set(parent["kind_flags"])|set(goal["kind_flags"]))
+        parent["conflict_evidence_cells"]=serial(cells(parent["conflict_evidence_cells"])|cells(goal["conflict_evidence_cells"]))
+        parent["gain_unknown"]=len(set().union(*(cells(v["visibility_potential"]) for v in parent["viewpoints"])))
+        parent["gain_conflict"]=max(parent["gain_conflict"],goal["gain_conflict"])
+        parent["gain_connectivity"]=max(parent["gain_connectivity"],goal["gain_connectivity"])
         remaining=cells(parent["remaining_unobserved_target_refs"])
         unique=cells(goal["remaining_unobserved_target_refs"])-remaining
         parent["remaining_unobserved_target_refs"]=serial(remaining|cells(goal["remaining_unobserved_target_refs"]))
@@ -173,6 +175,8 @@ def build_observation_goals(raw_candidates,floors,config):
                          "approach_positions":[v["position"] for v in views] if views else row["approach_positions"],
                          "alternate_viewpoint_ids":g["alternate_viewpoint_ids"],
                          "source_candidate_ids":g["source_candidate_ids"],
+                         "conflict_interface_cells":g["conflict_evidence_cells"],
+                         "boundary_xz_cells":serial(set().union(*(cells(x["boundary_xz_cells"]) for x in raw if x["candidate_id"] in g["source_candidate_ids"]))),
                          "goal_viewpoints":[{k:v[k] for k in ("viewpoint_id","position","direction_xz","expected_novelty")} for v in views],
                          "unknown_target_cells":g["remaining_unobserved_target_refs"],
                          "local_evidence_signature":digest([[(cid,signatures[cid]) for cid in g["source_candidate_ids"]],
@@ -181,7 +185,7 @@ def build_observation_goals(raw_candidates,floors,config):
         row["goal_revision"]=row["local_evidence_signature"]
     for goal,row in zip(primary,dispatch):
         goal["goal_revision"]=row["goal_revision"]
-    return {"exploration_policy_version":POLICY_VERSION,"exploration_policy_active":enabled(p),
+    return {"exploration_policy_version":POLICY_VERSION,
             "exploration_registry_revision":digest([(x["candidate_id"],x.get("local_evidence_signature")) for x in raw]),
             "raw_frontier_candidates":raw,"observation_goals":primary,"alternate_viewpoints":aliases,
             "suppression_audit":diagnostic,"dispatch_frontiers":dispatch,
@@ -192,10 +196,8 @@ def build_observation_goals(raw_candidates,floors,config):
             "coverage_claim":"partial_unresolved" if raw else "observed_boundary_convergence_candidate"}
 
 def dispatch_rows(audit):
-    """Compatibility: actionable_frontiers remains the raw geometry contract."""
-    if audit.get("exploration_policy_active"):
-        return audit["dispatch_frontiers"]
-    return audit["actionable_frontiers"]
+    """Only the unified goal registry is executable; raw candidates are audit data."""
+    return audit["dispatch_frontiers"]
 
 def select_scope(goals,scope,*,path_costs=None,budget_m=None):
     """Local budget is not rejection; global selection preserves the same identity."""
@@ -237,7 +239,9 @@ def goal_binding(request,choice,*,allow_semantic=False):
     Called after the normal action validator. It adds program-owned metadata;
     does not authorize motion, alter geometry or trust a model-supplied purpose.
     """
-    if not request.get("exploration_registry_active"):
+    # Standalone native validation without a mapping registry is not a
+    # production mapping context. Recorder always supplies the revision.
+    if "exploration_registry_revision" not in request:
         return choice
     choice=dict(choice)
     if choice.get("stop") or choice.get("end") or choice.get("geometry_repair"):
@@ -315,10 +319,8 @@ def audit_history(audit,history,*,tracked=None):
     paused=[r["id"] for r in tracked if r.get("exploration_suspended")]
     audit.update(suspended_frontier_groups=len(paused),suspended_frontier_ids=paused,
                  remaining_exploration_frontier_groups=len(tracked)-len(paused))
-    if audit.get("exploration_policy_version"):
-        audit["observation_receipts_summary"]={"count":len(history.observation_receipts),
-             "camera_verified_count":sum(bool(r.get("camera_attribution_verified")) for r in history.observation_receipts.values())}
-        if audit.get("exploration_policy_active"):
-            audit["schedulable_goal_count"]=len(tracked)-len(paused)
-            audit["unresolved_sensor_limited_count"]=len(audit.get("suppression_audit",[]))+len(paused)
+    audit["observation_receipts_summary"]={"count":len(history.observation_receipts),
+         "camera_verified_count":sum(bool(r.get("camera_attribution_verified")) for r in history.observation_receipts.values())}
+    audit["schedulable_goal_count"]=len(tracked)-len(paused)
+    audit["unresolved_sensor_limited_count"]=len(audit.get("suppression_audit",[]))+len(paused)
     return audit

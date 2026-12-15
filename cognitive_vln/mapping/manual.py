@@ -22,7 +22,7 @@ from .agent_prompts import JOINT_PROMPT
 from .event_detector import EventDetector
 from .online_perception import OnlinePerception
 from ..pipeline.teacher import TeacherError
-from .exploration_goals import dispatch_rows,audit_history,policy as exploration_policy
+from .exploration_goals import dispatch_rows,audit_history,policy as exploration_policy,POLICY_VERSION
 from .coverage import TaskMapMonitor, validate_task_traces, assess, pose_floor, geometry_completion_reasons, candidate_floor
 from .task_selection import next_random_task
 from .build import load_depth, read_traces
@@ -294,7 +294,7 @@ class Recorder:
         views = {}
         live=panorama(obs)
         cameras={name:self.sim.camera(name) for name in live}
-        track_goals=exploration_policy(self.cfg["mapping"])["mode"]!="off" and bool(self.frontier_history.current_ids)
+        track_goals=bool(self.frontier_history.current_ids)
         for view, item in live.items():
             depth = folder / f"{view}.npz"
             with self.timed("depth_write"):
@@ -1135,6 +1135,7 @@ def collect(args, cfg):
         raise ValueError("global continuation requires --resume")
     with locked(root):
         mapping=cfg["mapping"]
+        exploration_policy(mapping)
         if mapping.get("geometry_mode")!="sensor_connected" or cfg.get("protocol")!="r2r_ce_official_v1-3":
             raise ValueError("only the official sensor-connected mapping protocol is supported")
         mapping={**mapping,"robot_clearance_m":cfg["sensors"]["radius_m"]+mapping["safety_margin_m"],
@@ -1143,6 +1144,8 @@ def collect(args, cfg):
         if args.resume:
             if not existing:
                 raise ValueError("resume requires an existing capture")
+            if read_json(root/"capture.json").get("exploration_policy_version")!=POLICY_VERSION:
+                raise ValueError("capture uses another observation policy; start a new run (historical evidence remains readable)")
             previous_cfg=read_json(root/"config.json")
             if continuing:
                 previous_mapping=previous_cfg["mapping"]
@@ -1269,7 +1272,7 @@ def collect(args, cfg):
                     "multilevel_exploration_complete":coverage[-1].get("multilevel_exploration_complete") if coverage else None,
                     "uses_reference_geometry":False,"true_coverage":None,
                     "task_mapping_protocol":"task_integrated_semantic_then_global_v3",
-                    "mapping_evidence_protocol":EVIDENCE_PROTOCOL,
+                    "mapping_evidence_protocol":EVIDENCE_PROTOCOL,"exploration_policy_version":POLICY_VERSION,
                     "pose_source":"habitat_exact_pose_not_slam",
                     "range_source":"simulated_metric_depth_sectors" if sensors.get("mapping_range",{}).get("enabled") else "rgbd_only",
                     "mapping_task_budget":cfg["mapping_tasks"]})
@@ -1417,7 +1420,7 @@ def collect(args, cfg):
                         waypoints=navigation_targets(current_layers,current,sim.forward(),catalog,routes,graph,
                             mapping.get("waypoint_navigation",{}).get("max_waypoints",18),
                             permitted=lambda a,b: rec.forward_guard(a,b) is None)
-                        if live_audit.get("exploration_policy_active") and phase=="POST_TASK":
+                        if phase=="POST_TASK":
                             waypoints=[w for w in waypoints if w.get("frontier_id")]
                         route_map={r["id"]:r for r in routes}
                         # Boundary coordinates are for matching and planning, not GPT
@@ -1425,7 +1428,7 @@ def collect(args, cfg):
                         catalog=[{**{k:v for k,v in f.items() if k not in {"boundary_xz_cells","local_evidence_signature","unknown_interface_cells","conflict_interface_cells","unknown_target_cells"}},
                                   "known_route_from_current":route_map.get(f["id"])} for f in catalog]
                         deferred_ids={f["id"] for f in task_deferred}
-                        if live_audit.get("exploration_policy_active") and phase=="TASK":
+                        if phase=="TASK":
                             detour=cfg.get("mapping_agent",{}).get("max_observation_detour_m",4)
                             for f in catalog:
                                 route=route_map.get(f["id"])
@@ -1459,8 +1462,6 @@ def collect(args, cfg):
                                  "global_geometry_blockers":(geometry_completion_reasons(live_audit) if live_audit else [])+
                                      (["unvisited supported elevation transitions"] if any(elevation_frontier(r) for r in rec.elevation_options.values()) else []),
                                  "frontier_catalog":catalog,"local_frontier_candidates":local_catalog,
-                                  "exploration_prompt_projection":exploration_policy(mapping)["prompt_projection"],
-                                 "exploration_registry_active":bool(live_audit.get("exploration_policy_active")),
                                  "exploration_registry_revision":live_audit.get("exploration_registry_revision"),
                                  "suspended_frontier_groups":len(suspended),
                                  "suspended_frontier_ids":[f["id"] for f in suspended],
@@ -1723,7 +1724,7 @@ def collect(args, cfg):
                             agent.record_execution(request,note["motion"],rec.frames[execution_frame_start:],root)
                             continue
                         if choice.get("survey"):
-                            focused=by_id.get(choice.get("frontier_id"),{}).get("frontier_position") if phase=="POST_TASK" and final_task or request.get("exploration_registry_active") else None
+                            focused=by_id.get(choice.get("frontier_id"),{}).get("frontier_position")
                             obs,pending_survey=(rec.survey(obs,ident,"teacher_requested",frontier_position=focused)
                                                 if focused is not None else rec.survey(obs,ident,"teacher_requested"))
                             note["motion"]={"moves":0,"survey":pending_survey}

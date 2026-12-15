@@ -446,8 +446,6 @@ def automatic_global_choice(request):
     frontiers={f["id"]:f for f in request.get("frontier_catalog",[])}
     if (request.get("suspended_frontier_groups",0) and not frontiers
             and not any(elevation_frontier(r) for r in request.get("observed_elevation_steps",{}).values())):
-        if request.get("survey_available") and not request.get("exploration_registry_active"):
-            return {"survey":True,"reason":"Acquire an untried view; suspended boundaries remain unknown."}
         return {"end":True,"blocked":True,"reason":"Remaining boundaries repeatedly yielded no local geometry evidence; retained as unknown."}
     for route in request.get("known_frontier_routes",[]):
         f=frontiers.get(route["id"])

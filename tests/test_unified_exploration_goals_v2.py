@@ -27,22 +27,22 @@ def test_ray_blocks_wall_and_only_first_unknown():
     f.occupied[5,4]=True
     assert not visible_potential(f,(4,4),(6,4))
 
-def test_mixed_boundary_and_separate_floors_and_shadow_compatibility():
+def test_mixed_boundary_and_separate_floors_single_dispatch():
     f=floor();other=floor(1)
     mixed=row(f,kind="contradictory_passage")
     mixed["conflict_interface_cells"]=mixed["boundary_xz_cells"]
     mixed["conflict_resolution_gain"]=1
     rows=[mixed,row(other)]
-    audit=build_observation_goals(rows,[f,other],{"exploration_goals":{"mode":"shadow"}})
+    audit=build_observation_goals(rows,[f,other],{})
     assert audit["raw_frontier_count"]==audit["primary_goal_count"]==2
     assert {"OPEN_UNKNOWN","CONNECTIVITY_REVIEW"}==set(next(g for g in audit["observation_goals"] if g["floor_id"]==0)["kind_flags"])
     audit["actionable_frontiers"]=rows
-    assert dispatch_rows(audit)==rows
-    assert not audit["exploration_policy_active"]
+    assert all(r.get("goal_id") for r in dispatch_rows(audit))
+    assert dispatch_rows(audit)!=rows
 
 def test_unknown_behind_wall_retained_as_diagnostic():
     f=floor();f.occupied[5,4]=True
-    result=build_observation_goals([row(f)], [f], {"exploration_goals":{"mode":"active","enabled":True}})
+    result=build_observation_goals([row(f)], [f], {})
     assert result["raw_frontier_count"]==1 and not result["dispatch_frontiers"]
     assert result["coverage_claim"]=="partial_unresolved"
     assert result["suppression_audit"][0]["admission_reason"]=="requires_sensor_validation"
@@ -78,7 +78,7 @@ def test_fused_changes_without_selected_id_and_resume_idempotence():
 def test_active_registry_rejects_unbound_global_and_stale_revision():
     import pytest
     from cognitive_vln.mapping.exploration_goals import goal_binding
-    req={"exploration_registry_active":True,"phase":"POST_TASK",
+    req={"exploration_registry_revision":"rev","phase":"POST_TASK",
          "frontier_catalog":[{"id":"f","goal_id":"g","goal_revision":"r1","kind_flags":["OPEN_UNKNOWN"]}],
          "known_frontier_routes":[{"id":"f","at_approach":False,"next_action":{"yaw":0,"steps":1}}],
          "navigation_targets":[{"id":"F1","frontier_id":"f"},{"id":"P1"}]}
@@ -95,7 +95,7 @@ def test_active_registry_rejects_unbound_global_and_stale_revision():
 
 def test_active_goal_arrival_is_not_inspection_failure():
     f=floor()
-    audit=build_observation_goals([row(f)],[f],{"exploration_goals":{"enabled":True,"mode":"active"}})
+    audit=build_observation_goals([row(f)],[f],{})
     history=FrontierHistory(max_no_gain_attempts=2)
     rows=history.update(audit["dispatch_frontiers"])
     ident=rows[0]["id"]
@@ -109,7 +109,7 @@ def test_active_goal_arrival_is_not_inspection_failure():
 def test_zero_schedulable_goals_is_not_complete():
     from cognitive_vln.mapping.coverage import geometry_completion_reasons
     a={"components":1,"active_cells":10,"observed_free_beyond_path_cells":5,
-       "unattached_visited_cells":0,"exploration_policy_active":True,"actionable_frontier_groups":1,
+       "unattached_visited_cells":0,"actionable_frontier_groups":1,
        "pending_high_value_geometry_count":0,"unresolved_sensor_limited_count":1}
     assert "unresolved sensor-limited or diagnostic boundaries" in geometry_completion_reasons(a)
 
@@ -117,7 +117,7 @@ def test_zero_schedulable_goals_is_not_complete():
 def test_operation_catalog_active_filters_global_motion_bypass():
     from cognitive_vln.mapping.map_agent_tools import operation_catalog,public_catalog
     from cognitive_vln.mapping.map_agent_models import MapAgentPhase
-    req={"phase":"POST_TASK","exploration_registry_active":True,
+    req={"phase":"POST_TASK","exploration_registry_revision":"rev",
          "frontier_catalog":[{"id":"f","goal_id":"g","goal_revision":"r1","kind_flags":["OPEN_UNKNOWN"]}],
          "known_frontier_routes":[{"id":"f","at_approach":False,"next_action":{"yaw":0,"steps":1},"viewpoint_id":"v1"}],
          "navigation_targets":[{"id":"F1","frontier_id":"f"},{"id":"P1"}],
@@ -132,7 +132,7 @@ def test_operation_catalog_active_filters_global_motion_bypass():
 def test_local_deferred_goal_not_offered_but_task_waypoint_survives():
     from cognitive_vln.mapping.map_agent_tools import operation_catalog
     from cognitive_vln.mapping.map_agent_models import MapAgentPhase
-    req={"phase":"TASK","exploration_registry_active":True,
+    req={"phase":"TASK","exploration_registry_revision":"rev",
          "frontier_catalog":[{"id":"f","goal_id":"g","goal_revision":"r1"}],"local_frontier_candidates":[],
          "known_frontier_routes":[{"id":"f","at_approach":False}],
          "navigation_targets":[{"id":"F1","frontier_id":"f"},{"id":"P1"}]}
@@ -157,3 +157,25 @@ def test_camera_receipt_requires_valid_native_return_not_arrival_or_ray():
     restored=FrontierHistory(h.state())
     assert not restored.record_camera_observation("f3","front",{},receipt,"POST_TASK")
     assert not restored.record_camera_observation("f4","front",{},dict(receipt,floor_id=99),"POST_TASK")
+
+
+def test_obsolete_dual_track_configuration_rejected():
+    import pytest
+    from cognitive_vln.mapping.exploration_goals import policy
+    with pytest.raises(ValueError,match="obsolete"):
+        policy({"exploration_goals":{"mode":"shadow"}})
+    with pytest.raises(KeyError):
+        dispatch_rows({"actionable_frontiers":[{"id":"raw"}]})
+
+def test_mixed_and_unknown_duplicate_keep_conflict_and_alias():
+    f=floor()
+    a=row(f,4);b=row(f,5,targets=[[6,4]])
+    b["conflict_interface_cells"]=[[5,5]];b["conflict_resolution_gain"]=1
+    # Use identical safe viewpoint and direction, but distinct boundary IDs.
+    b["approach_position"]=a["approach_position"];b["approach_positions"]=a["approach_positions"]
+    b["frontier_position"]=a["frontier_position"]
+    result=build_observation_goals([a,b],[f],{})
+    assert result["raw_frontier_count"]==2 and result["primary_goal_count"]==1
+    assert result["alternate_viewpoint_count"]==1
+    assert set(result["observation_goals"][0]["kind_flags"])=={"OPEN_UNKNOWN","CONNECTIVITY_REVIEW"}
+    assert result["dispatch_frontiers"][0]["conflict_interface_cells"]==[[5,5]]
