@@ -167,8 +167,10 @@ class Habitat:
     def camera(self, view="front"):
         state = self.agent.get_state().sensor_states[self.sensor_name("depth", view)]
         width, height = self.depth_width, self.depth_height
+        # Live evidence must use the same native scalars as a reloaded frame.
+        focal = float(self.depth_focal)
         return {"position": state.position.tolist(), "rotation_xyzw": self.to_coeffs(state.rotation).tolist(),
-                "fx": self.depth_focal, "fy": self.depth_focal, "cx": (width - 1) / 2, "cy": (height - 1) / 2,
+                "fx": focal, "fy": focal, "cx": (width - 1) / 2, "cy": (height - 1) / 2,
                 "width": width, "height": height,
                 "coordinate_system": "habitat_x_right_y_up_z_back", "depth_units": "m"}
 

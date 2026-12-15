@@ -2,6 +2,29 @@ import numpy as np
 from cognitive_vln.mapping.geometry import Floor
 from cognitive_vln.semantic.camera_region_binding import bind_camera_views
 
+def test_live_habitat_camera_retains_intrinsics_before_frame_reload(tmp_path):
+    import json
+    from types import SimpleNamespace
+    from cognitive_vln.habitat import Habitat
+    from cognitive_vln.mapping.room_exploration import room_context
+    from cognitive_vln.semantic.evidence_registry import evidence_registry
+
+    sim = Habitat.__new__(Habitat)
+    sim.depth_width = sim.depth_height = 256
+    sim.depth_focal = sim.depth_width / (2 * np.tan(np.radians(90) / 2))
+    sensor = SimpleNamespace(position=np.array([0., 1.25, 0.]), rotation=np.array([0., 0., 0., 1.]))
+    sim.to_coeffs = np.asarray
+    sim.agent = SimpleNamespace(get_state=lambda: SimpleNamespace(sensor_states={"depth": sensor}))
+    (tmp_path / "front.jpg").write_bytes(b"rgb")
+    (tmp_path / "front.npz").write_bytes(b"depth")
+    view = {"camera": sim.camera(), "rgb": "front.jpg", "depth": "front.npz"}
+    frames = {"f": {"views": {"front": view}}}
+    live = evidence_registry(frames, root=tmp_path)
+    assert live == evidence_registry(json.loads(json.dumps(frames)), root=tmp_path)
+    state = {"run_id": "test", "evidence_index": live, "knowledge_gaps": {}}
+    ctx = room_context(state, {"task": "t", "frame": "f"}, ["f:front"])
+    assert ctx["room_candidate_evidence"] == ["f:front"]
+
 def test_camera_origins_not_frame_anchor():
     nav=np.ones((4,2),dtype=bool)
     floor=Floor(0,0.,.5,(0,0),nav,~nav,nav.astype(float),nav)

@@ -29,7 +29,9 @@ A hazard record has category (swimming_pool/water/drop_off/void/glass), view and
 Historical photos can aid object/room recognition only, never certify geometry or movement.
 
 In observations record only visual facts on supplied views: room is an atomic functional category only when scene_understanding has the same category and perspective camera_inside_candidate; visible_only is not evidence that the camera is inside the region.
-room_features up to three distinguishing facts, cues maps current view names to short object nouns,
+For room_features, scene_understanding.features, region_updates[].features and each cue use short
+noun phrases of at most five words each, e.g. "blue armchair". Omit punctuation, directions and
+relative positions. Each feature list has at most three items. cues maps current view names to object nouns,
 survey_cues maps supplied survey labels to object nouns. No task-specific route memories, invented
 objects, geometry coordinates or inferred semantic confirmations. Deferred frontier entries must
 cite an offered id and actual view if supplied, with a reason; global coverage cannot defer.
@@ -194,3 +196,15 @@ At spatial cognition events assess the current room in room_exploration. Use an 
 JOINT_PROMPT+="""\nRespect room_exploration_policy: when landmark_discovery is false omit landmark proposals; when room_sufficiency is false omit room_exploration; when active_observation is false omit observation_request and candidate_viewpoint_id. If online_perception is false do not request perception. For spatial_understanding request registered target_region_ids; for portal_verification request registered target_portal_ids and measured frame_refs containing the threshold pixels. These tools produce evidence candidates, not permission to traverse. Continue the original task from the measured current position after reassessment.\n"""
 
 JOINT_PROMPT+="""\nReuse an offered landmark_id when you believe a new view depicts the same landmark. Do not merge different physical objects merely because their categories match. Include region_id, visual_attributes and candidate_entity_ids only when supported; entity candidates are hypotheses and never substitute for independent mask/geometry verification. Report conflicting identity evidence instead of overwriting prior observations.\n"""
+
+JOINT_PROMPT+="""
+In room_exploration use only existing IDs for these lists. Omit the field or use [] when none apply.
+- important_entities accepts IDs from known_semantic_ids.entities or known_semantic_ids.online_instances.
+- important_relations accepts keys of working_relations.
+- portal_assessments accepts keys of working_portals or IDs from known_semantic_ids.portals.
+Describe new observations in room_understanding and propose new portals in portal_proposals.
+Use room_context.room_candidate_evidence for current measured views. A resolved gap needs an
+offered observation_evidence_refs entry from that gap. Leave it pending if none is available.
+Keep the response concise. Report each landmark or perception request once across the top-level
+and room fields. A landmark with requested_detection=true already requests SAM for its views.
+"""

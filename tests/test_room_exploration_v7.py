@@ -50,6 +50,16 @@ def test_room_rejects_unreferenced_sufficiency(tmp_path):
     store,req=fixture(tmp_path)
     with pytest.raises(ValueError):validate_room(decision(store.state,req,"sufficient"),req,store.state)
 
+@pytest.mark.parametrize("field,registry", [
+    ("important_relations","working_relations"), ("portal_assessments","working_portals")
+])
+def test_room_references_require_registered_ids(tmp_path,field,registry):
+    store,req=fixture(tmp_path)
+    state={**store.state,registry:{"registered":{}}}
+    validate_room(decision(state,req,**{field:["registered"]}),req,state)
+    with pytest.raises(ValueError,match="unknown room"):
+        validate_room(decision(state,req,**{field:["door beside sofa"]}),req,state)
+
 def test_event_distinguishes_navigation_and_cognition():
     e=EventDetector()
     e.detect(task="t",position=(0,0,0),heading=0,now=0)
@@ -129,6 +139,9 @@ def test_agent_observation_round_trip_and_exact_replay(tmp_path):
         def request_settings(self,request):return {"model":"test"}
         def json_request(self,prompt,request,images):
             self.calls+=1;ctx=request["room_context"];ref=request["frame"]+":front"
+            assert request["working_relations"]=={}
+            assert "important_relations accepts keys of working_relations" in prompt
+            assert "portal_assessments accepts keys of working_portals" in prompt
             rid=ctx["active_room_id"] or ctx["room_candidate_id"]
             old=ctx["rooms"].get(rid,{})
             gid=(next(iter(old["knowledge_gaps"])) if old else ctx["new_room_gap_ids"][rid][0])

@@ -17,7 +17,7 @@ from cognitive_vln.sam31_detector import UNLABELED
 from cognitive_vln.semantic import object_experiment as exp
 from cognitive_vln.semantic import landmark_mapping as lm
 from cognitive_vln.semantic.object_experiment_eval import metrics, evaluate
-from cognitive_vln.io import write_json, read_json
+from cognitive_vln.io import write_json, read_json, file_metadata
 
 
 def camera(x=0.,z=0.):
@@ -209,12 +209,14 @@ class ExperimentTests(unittest.TestCase):
                 context=json.loads(request["prompt"].splitlines()[-1])
                 return {"text":json.dumps({"objects":{k:{"reason":"Vase visible but coverage unclear.","category":"vase","mask_correct":None,"instance_consistent":True,"suspect_refs":[]} for k in context}})}
         class Detector:
-            meta={"weights":"/test/sam3.1_multiplex.pt","imgsz":exp.IMAGE_SIZE,"directed_only":True}
+            def __init__(self,weights):
+                self.meta={"weights":str(weights),"weights_file":file_metadata(weights),
+                           "imgsz":exp.IMAGE_SIZE,"directed_only":True}
         @contextmanager
         def open_mock(*a,**kw):
             events.append("sam_open")
             try:
-                yield Detector()
+                yield Detector(weights)
             finally:
                 events.append("sam_close")
         def segment(detector,request,cache,stats):
@@ -257,7 +259,11 @@ class ExperimentTests(unittest.TestCase):
                 frames.append({"id":ref,"episode_id":"1","pose":{"position":c["position"],"rotation_xyzw":c["rotation_xyzw"]},
                                "views":{"front":{"rgb":rgb,"depth":dep,"camera":c}}})
             write_json(capture/"frames.json",frames)
-            args=["--capture",str(capture),"--output",str(out),"--archived-rgb"]
+            # Keep replay validation independent of any real local SAM installation.
+            weights=root/"sam3.1_multiplex.pt"
+            weights.write_bytes(b"mock SAM checkpoint")
+            args=["--capture",str(capture),"--output",str(out),"--archived-rgb",
+                  "--detector-weights",str(weights)]
             with patch("cognitive_vln.worker.ModelWorker",Qwen),patch.object(exp,"open_detector",open_mock),\
                  patch.object(exp,"cached_sam_detection",segment),patch.object(exp,"annotate",annotate):
                 exp.main(args)
