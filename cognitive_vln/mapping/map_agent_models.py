@@ -37,6 +37,7 @@ class AgentAction(BaseModel):
     target_id:Optional[str]=None
     purpose:str=Field(min_length=1,max_length=200)
     target_knowledge_gap:Optional[str]=None
+    target_new_gap_index:Optional[int]=Field(default=None,ge=0)
     expected_evidence:list[str]=Field(default_factory=list,max_length=8)
     reason:str=Field(min_length=1,max_length=1000)
     observations:ObservationNotes=Field(default_factory=ObservationNotes)

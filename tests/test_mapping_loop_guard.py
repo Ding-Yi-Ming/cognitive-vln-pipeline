@@ -208,11 +208,18 @@ class CollectorLoop(unittest.TestCase):
                     return {"end":True,"blocked":True,"reason":"synthetic incomplete scene"}
                 if request.get("mapping_loop_recovery"):
                     assert request["mapping_loop_recovery"]["event"]["stage"]=="gpt_review"
-                return {"yaw":0 if len(calls)==1 else 180,"steps":1}
+                yaw=0 if len(calls)==1 else 180
+                assert any(r["target_id"]==f"motion:{yaw:+d}:1" for r in request["operation_catalog"])
+                return {"yaw":yaw,"steps":1}
         tasks=[{"id":"loop","start":[.55,0,2.55],"rotation":[0,0,0,1],"instruction":"Go forward."}]
         with tempfile.TemporaryDirectory() as tmp:
             args=SimpleNamespace(output=tmp,resume=False,revisit=None,teacher="gpt",no_detector=True,teacher_max_calls=None,max_decisions=10)
-            with patch.object(manual,"Habitat",return_value=sim), patch.object(manual,"scene",return_value=SimpleNamespace(path="test",identity=lambda:{"scene":"test"})), patch.object(manual,"select",return_value={"mapping":tasks,"evaluation":[]}), patch.object(manual,"MappingTeacher",GPT):
+            # Exercise genuine local recovery with no available high-level
+            # route and only two safe one-step native directions.
+            native_options=manual.Recorder.options
+            def recovery_options(rec):
+                return {yaw:1 for yaw,count in native_options(rec).items() if yaw in {"+0","+180"} and count>=1}
+            with patch.object(manual,"Habitat",return_value=sim), patch.object(manual,"scene",return_value=SimpleNamespace(path="test",identity=lambda:{"scene":"test"})), patch.object(manual,"select",return_value={"mapping":tasks,"evaluation":[]}), patch.object(manual,"MappingTeacher",GPT), patch.object(manual,"navigation_targets",return_value=[]), patch.object(manual.Recorder,"options",recovery_options):
                 manual.collect(args,cfg)
             trace=manual.read_traces(Path(tmp)/"teacher_trajectories.jsonl")[0]
             self.assertEqual(trace["terminal"],"loop_blocked")

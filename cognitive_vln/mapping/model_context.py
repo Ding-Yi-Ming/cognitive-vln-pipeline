@@ -4,7 +4,7 @@ import json
 import math
 from collections import defaultdict
 
-MODEL_CONTEXT_VERSION="joint-context-v10"
+MODEL_CONTEXT_VERSION="joint-context-v10.1"
 # These fields identify runtime records, not model-selectable objects.
 _INTERNAL={"state_revision","agent_phase","cognition_task_id","input_evidence_ids",
            "exploration_registry_revision","exploration_policy_version","coverage_cache_stats",
@@ -87,19 +87,33 @@ def model_operations(rows,context):
     for c in (context.get("mapping_context") or {}).get("candidates",[]):
         if type(c.get("yaw")) is int and type(c.get("steps")) is int:
             scored["motion:%+d:%d"%(c["yaw"],c["steps"])]=c
+    def number(value,default=0):
+        return value if type(value) in (int,float) and math.isfinite(value) else default
     def rank(row):
         ident=row["target_id"]
         c=scored.get(ident,{})
-        try:_,yaw,count=ident.split(":");yaw,count=int(yaw),int(count)
-        except (ValueError,TypeError):yaw,count=0,0
-        return (-c.get("frontier_distance_reduction_cells",0),-c.get("frontier_gain_estimate",0),
-                c.get("visited_endpoint_count",0),abs(yaw),-count,ident)
-    chosen=sorted(local,key=rank)[:3] if recovery else []
-    # A bound native elevation step remains selectable even when a route exists.
-    for r in local:
-        if r.get("observation_purpose")=="ELEVATION" and r not in chosen:
-            chosen=(chosen[:2]+[r]) if len(chosen)>=3 else chosen+[r]
-            break
+        _,yaw,count=ident.split(":");yaw,count=int(yaw),int(count)
+        # Missing/unknown distance is not a positive information gain.
+        return (number(c.get("visited_endpoint_count"),0)>0,
+                -number(c.get("frontier_gain_estimate")),
+                -number(c.get("frontier_distance_reduction_cells")),
+                abs(yaw),count,ident)
+    # Keep a bounded native recovery action for a frontier which has no
+    # offered waypoint or survey. Otherwise a valid at-approach goal could
+    # disappear from the model view merely because another goal has a route.
+    represented={r.get("frontier_id") for r in rows
+                 if not str(r.get("target_id")).startswith("motion:")}
+    orphaned=[r for r in local if r.get("frontier_id") and r["frontier_id"] not in represented]
+    elevation=[r for r in local if r.get("observation_purpose")=="ELEVATION"]
+    chosen=[];directions=set()
+    # Preserve the best native step for each distinct direction; avoid
+    # spending all three slots on nearly identical strides.
+    for pool in (elevation,orphaned,local if recovery else []):
+        for r in sorted(pool,key=rank):
+            if len(chosen)>=3:break
+            direction=r["target_id"].split(":")[1]
+            if direction in directions:continue
+            chosen.append(r);directions.add(direction)
     chosen_ids={(r["operation"],r.get("target_id")) for r in chosen}
     return [r for r in rows if not str(r.get("target_id")).startswith("motion:")
             or (r["operation"],r.get("target_id")) in chosen_ids]

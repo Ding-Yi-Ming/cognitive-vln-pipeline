@@ -1,6 +1,6 @@
 from cognitive_vln.mapping.map_agent_models import JointMappingDecision
-from cognitive_vln.mapping.room_exploration import validate_room, apply_room, finish_room
-from cognitive_vln.mapping.room_knowledge_state import room_candidate_id
+from cognitive_vln.mapping.room_exploration import validate_room, apply_room, finish_room, bind_new_gap, proposed_gaps
+from cognitive_vln.mapping.room_knowledge_state import room_candidate_id, gap_id
 from cognitive_vln.mapping.event_detector import EventDetector
 from cognitive_vln.semantic.map_knowledge_state import MapKnowledgeState
 import pytest
@@ -79,26 +79,30 @@ def test_event_distinguishes_navigation_and_cognition():
     nav=e.detect(task="t",position=(0,0,0),heading=0,now=2,needs_navigation=True)
     assert nav.navigation_replan_required and not nav.spatial_cognition_required
 
-def test_new_gap_slot_and_guarded_viewpoint(tmp_path):
+def test_new_gap_program_binding_and_guarded_viewpoint(tmp_path):
     store,req=fixture(tmp_path)
     req.update(navigation_targets=[{"id":"P1","known_path_distance_m":1.0},
         {"id":"P2","known_path_distance_m":9.0}])
     rid=room_candidate_id(store.state,req)
-    gid=f"online:room:{rid}:slot:1"
-    joint=decision(store.state,req,unresolved_knowledge=[{"gap_id":gid,"kind":"landmark",
+    joint=decision(store.state,req,unresolved_knowledge=[{"kind":"landmark",
         "description":"identify landmark","evidence_refs":["f0:front"]}],
         candidate_viewpoint_id="P1",next_observation_goal="new view")
     raw=joint.model_dump(mode="json")
     raw["navigation"]={"operation":"NAVIGATE_TO_VIEWPOINT","target_id":"P1",
-        "target_knowledge_gap":gid,"purpose":"observe","reason":"gap"}
+        "target_new_gap_index":0,"purpose":"observe","reason":"gap"}
     raw["observation_request"]={"target_id":"P1","expected_knowledge":"new view"}
-    joint=JointMappingDecision.model_validate(raw)
+    joint=bind_new_gap(JointMappingDecision.model_validate(raw),store.state)
+    gid=gap_id(rid,joint.room_exploration.unresolved_knowledge[0])
+    assert joint.navigation.target_knowledge_gap==gid
+    assert joint.navigation.target_new_gap_index is None
     validate_room(joint,req,store.state)
     updates=apply_room(store.state,{},joint,req,"task:1")
     assert updates["knowledge_gaps"][gid]["status"]=="pending"
     assert updates["room_knowledge"][rid]["pending_observation"]["target_id"]=="P1"
     raw["room_exploration"]["candidate_viewpoint_id"]="P2"
-    with pytest.raises(ValueError):validate_room(JointMappingDecision.model_validate(raw),req,store.state)
+    with pytest.raises(ValueError):validate_room(bind_new_gap(JointMappingDecision.model_validate(raw),store.state),req,store.state)
+    raw["navigation"]["target_new_gap_index"]=1
+    with pytest.raises(ValueError,match="index"):bind_new_gap(JointMappingDecision.model_validate(raw),store.state)
 
 def test_historical_view_cannot_support_room_decision(tmp_path):
     store,req=fixture(tmp_path)
@@ -120,11 +124,13 @@ def test_missing_room_response_remains_observing(tmp_path):
 def test_room_gap_resolution_requires_new_observation(tmp_path):
     store,req=fixture(tmp_path)
     rid=room_candidate_id(store.state,req)
-    gid=f"online:room:{rid}:slot:1"
-    gap={"gap_id":gid,"kind":"landmark","description":"identify landmark","evidence_refs":["f0:front"]}
+    gap={"kind":"landmark","description":"identify landmark","evidence_refs":["f0:front"]}
     joint=decision(store.state,req,unresolved_knowledge=[gap])
+    gid=gap_id(rid,joint.room_exploration.unresolved_knowledge[0])
     store.program_update(**apply_room(store.state,{},joint,req,"task:1"))
-    with pytest.raises(ValueError):validate_room(decision(store.state,req,unresolved_knowledge=[{**gap,"status":"resolved"}]),req,store.state)
+    assert list(proposed_gaps(store.state,joint.room_exploration))==[gid]
+    with pytest.raises(ValueError):validate_room(decision(store.state,req,unresolved_knowledge=[{**gap,"gap_id":gid,"status":"resolved"}]),req,store.state)
+    with pytest.raises(ValueError,match="existing gap"):proposed_gaps(store.state,decision(store.state,req,unresolved_knowledge=[{**gap,"gap_id":"invented"}]).room_exploration)
 
 
 def test_agent_observation_round_trip_and_exact_replay(tmp_path):
@@ -155,7 +161,8 @@ def test_agent_observation_round_trip_and_exact_replay(tmp_path):
             assert "portal_assessments accepts keys of working_portals" in prompt
             rid=ctx["active_room_id"] or ctx["room_candidate_id"]
             old=ctx["rooms"].get(rid,{})
-            gid=(next(iter(old["knowledge_gaps"])) if old else ctx["new_room_gap_ids"][rid][0])
+            assert "new_room_gap_ids" not in ctx
+            gid=old["knowledge_gap_ids"][0] if old else None
             scene={"evidence_refs":[ref],"region_category":"living room","perspective":"camera_inside_candidate",
                 "region_action":"same_region" if old else "create_candidate","region_id":old.get("region_id")}
             gap={"gap_id":gid,"kind":"landmark","description":"identify landmark","evidence_refs":[ref]}
@@ -166,7 +173,7 @@ def test_agent_observation_round_trip_and_exact_replay(tmp_path):
                         traversable_space_assessment=dimension(ref))
             if not old:
                 room.update(unresolved_knowledge=[gap],candidate_viewpoint_id="survey",next_observation_goal="inspect landmark")
-                nav={"operation":"REQUEST_SURVEY","target_id":"survey","target_knowledge_gap":gid,"purpose":"observe","reason":"inspect"}
+                nav={"operation":"REQUEST_SURVEY","target_id":"survey","target_new_gap_index":0,"purpose":"observe","reason":"inspect"}
                 observation={"target_id":"survey","expected_knowledge":"identify landmark"}
             else:
                 room.update(unresolved_knowledge=[{**gap,"status":"resolved"}],resolved_knowledge_refs=[gid])

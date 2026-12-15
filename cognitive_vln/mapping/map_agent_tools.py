@@ -57,6 +57,7 @@ def execution_choice(action,request,phase,*,known_gaps=()):
     from copy import deepcopy
     from .teacher_mapping import validate_action
     if not isinstance(action,AgentAction):action=AgentAction.model_validate(action)
+    if action.target_new_gap_index is not None:raise ValueError("new gap index must be bound before execution")
     catalog=operation_catalog(request,phase)
     offered=catalog.get((action.operation,action.target_id))
     if offered is None:raise ValueError("operation or target ID was not offered")

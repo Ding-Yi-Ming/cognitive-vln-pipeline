@@ -75,7 +75,7 @@ class GPTDirectedExploration(unittest.TestCase):
                     assert request["last_action_feedback"]["motion"]["arrived"]
                     assert not request["survey_available"]
                     scans=[r for r in request["operation_catalog"] if r["operation"]=="REQUEST_SURVEY" and str(r["target_id"]).startswith("scan:")]
-                    assert scans and all(r.get("goal_id") for r in scans)
+                    assert scans and all(r.get("frontier_id") for r in scans)
                     angle=int(scans[0]["target_id"].split(":")[1])
                     return {"yaw":angle,"steps":0}
                 assert request["last_action_feedback"]["motion"]["moves"]==0
@@ -120,9 +120,15 @@ class GPTDirectedExploration(unittest.TestCase):
             def legacy_request(self,system,request,images):
                 requests.append(request)
                 if request["phase"]=="TASK":return {"stop":True}
-                motions=[r for r in request["operation_catalog"] if r.get("goal_id") and str(r["target_id"]).startswith("motion:") and r["target_id"].endswith(":1") and r["target_id"].split(":")[1]=="+0"]
-                if motions:return {"yaw":0,"steps":1}
-                scans=[r for r in request["operation_catalog"] if r.get("goal_id") and str(r["target_id"]).startswith("scan:") and abs(int(r["target_id"].split(":")[1]))==15]
+                ops=request["operation_catalog"]
+                moves=[r for r in ops if r.get("frontier_id") and r["operation"]=="NAVIGATE_TO_VIEWPOINT"]
+                if moves:
+                    target=moves[0]["target_id"]
+                    if target.startswith("motion:"):
+                        _,yaw,count=target.split(":")
+                        return {"yaw":int(yaw),"steps":int(count)}
+                    return {"navigate_to":target}
+                scans=[r for r in ops if r.get("frontier_id") and str(r["target_id"]).startswith("scan:")]
                 if scans:return {"yaw":int(scans[0]["target_id"].split(":")[1]),"steps":0}
                 return {"end":True,"blocked":True,"reason":"no goal-bound one-action continuation"}
         tasks=[{"id":"0","start":[.55,0,2.55],"rotation":[0,0,0,1],"instruction":"Inspect the room."}]

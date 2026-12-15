@@ -21,8 +21,7 @@ def room_context(state,request,refs):
     return {"room_candidate_id":candidate,"active_room_id":active,
             "room_candidate_evidence":visible,
             "rooms":{k:summarize(v) for k,v in selected.items()},
-            "room_index":{k:{"region_id":v.get("region_id"),"exploration_status":v.get("exploration_status")} for k,v in rooms.items() if k not in selected},
-            "new_room_gap_ids":{rid:[f"online:room:{rid}:slot:{i}" for i in range(1,13) if f"online:room:{rid}:slot:{i}" not in state["knowledge_gaps"]] for rid in [candidate,*selected]},
+            "room_index":{k:{"region_id":v.get("region_id"),"exploration_status":v.get("status")} for k,v in rooms.items() if k not in selected},
             "room_viewpoint_candidates":safe_viewpoints(request)}
 
 def safe_viewpoints(request):
@@ -38,10 +37,8 @@ def proposed_gaps(state,decision):
     for proposal in decision.unresolved_knowledge:
         ident=proposal.gap_id or gap_id(decision.room_id,proposal)
         old=result.get(ident,{})
-        slots={f"online:room:{decision.room_id}:slot:{i}" for i in range(1,13)}
-        if proposal.gap_id and ((old and old.get("room_id")!=decision.room_id) or
-                (not old and (ident not in slots or proposal.status!="pending"))):
-            raise ValueError("room gap ID is not owned by this room or offered as a new slot")
+        if proposal.gap_id and (not old or old.get("room_id")!=decision.room_id):
+            raise ValueError("room gap ID must name an existing gap owned by this room")
         if proposal.status=="resolved" and (not old or not set(proposal.evidence_refs)&set(old.get("observation_evidence_refs",[]))):
             raise ValueError("gap resolution requires newly acquired observation evidence")
         result[ident]={**old,"room_id":decision.room_id,"target_id":decision.room_id,
@@ -50,6 +47,26 @@ def proposed_gaps(state,decision):
             "evidence_refs":union(old.get("evidence_refs",[]),proposal.evidence_refs),
             "revision":state["revision"]+1}
     return result
+
+def bind_new_gap(joint,state):
+    """Resolve a request-local index into a deterministic program-owned ID."""
+    action=joint.navigation
+    index=action.target_new_gap_index
+    if index is None:return joint
+    d=joint.room_exploration
+    if action.target_knowledge_gap is not None or d is None or joint.observation_request is None:
+        raise ValueError("new gap index requires a dedicated room observation without an existing gap ID")
+    if index>=len(d.unresolved_knowledge):
+        raise ValueError("new gap index outside the current proposal list")
+    proposal=d.unresolved_knowledge[index]
+    if proposal.gap_id is not None or proposal.status!="pending":
+        raise ValueError("new gap index must select a pending proposal without an ID")
+    ident=gap_id(d.room_id,proposal)
+    # Validate ownership and resolution conditions before binding.
+    proposed_gaps(state,d)
+    return joint.model_copy(update={"navigation":action.model_copy(update={
+        "target_knowledge_gap":ident,"target_new_gap_index":None})})
+
 
 def validate_room(joint,request,state):
     d=joint.room_exploration

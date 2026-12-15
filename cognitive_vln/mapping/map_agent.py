@@ -264,6 +264,8 @@ class MapAgent:
                         # Validated semantic proposals and perception requests
                         # are already journaled; never run their tools twice.
                         action=AgentAction.model_validate(cached["action"])
+                        if (action.operation,action.target_id) not in operation_keys(project_prompt_context(context)):
+                            raise ValueError("cached action no longer in model view")
                         execution_choice(action,request,self.phase,known_gaps=gaps)
                         self.audit({"event":"cognition_reused","cognition_task_id":cognition_id,"decision_key":cached["decision_key"]})
                         return action,None
@@ -296,6 +298,8 @@ class MapAgent:
                 raise
             try:
                 joint=JointMappingDecision.model_validate(raw)
+                from .room_exploration import bind_new_gap
+                joint=bind_new_gap(joint,self.store.state)
                 if (joint.navigation.operation,joint.navigation.target_id) not in operation_keys(model_context):
                     raise ValueError("operation or target ID was not offered in the model view")
                 if joint.room_exploration:

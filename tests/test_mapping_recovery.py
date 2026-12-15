@@ -179,7 +179,13 @@ def test_resume_preserves_endpoint_and_task_after_teacher_failure(tmp_path, monk
             requests.append(request)
             if not available and request["phase"]==interrupted_phase:
                 if sum(r["phase"]==interrupted_phase for r in requests)==1:
-                    return {"yaw":0,"steps":1}
+                    ops=[r for r in request["operation_catalog"] if r["operation"] in {"EXECUTE_TASK_WAYPOINT","NAVIGATE_TO_VIEWPOINT"}]
+                    assert ops,"the model must be offered a safe moving target before timeout"
+                    target=ops[0]["target_id"]
+                    if target.startswith("motion:"):
+                        _,yaw,count=target.split(":")
+                        return {"yaw":int(yaw),"steps":int(count)}
+                    return {"navigate_to":target}
                 raise TeacherError("injected GPT timeout")
             if request["phase"]=="TASK":
                 return {"stop":True}
