@@ -38,8 +38,7 @@ class FrontierHistory:
 
     def update(self, frontiers):
         """Match by layer and boundary overlap rather than unstable centroid bins."""
-        from copy import deepcopy
-        prior_records=deepcopy(self.records)
+        prior_records=dict(self.records)
         matches=[]
         for i,row in enumerate(frontiers):
             points=self.boundary(row)
@@ -238,7 +237,7 @@ def frontier_routes(floors,position,forward,options,frontiers,graph=None,*,surve
         directed_survey=survey_yaws is not None and any(
             abs((y["yaw"]-turn+180)%360-180)<=60 for y in survey_yaws)
         directed_scan=[yaw for yaw in scan_yaws if abs((yaw-turn+180)%360-180)<=60]
-        advance= row.get("classification")!="contradictory_passage" and any(
+        advance= (row.get("classification")!="contradictory_passage" or "OPEN_UNKNOWN" in row.get("kind_flags",[])) and any(
             limit>0 and abs((int(yaw)-turn+180)%360-180)<=31
             for yaw,limit in options.items()) and dist(row["frontier_position"],position)>.18
         points=row.get("approach_positions") or [row["approach_position"]]
@@ -475,12 +474,10 @@ def automatic_global_choice(request):
         return {"end":True,"blocked":True,"reason":"Action budget exhausted with unresolved sensor evidence."}
     steps=request.get("max_forward_steps_by_yaw",{})
     frontiers={f["id"]:f for f in request.get("frontier_catalog",[])}
-    if (request.get("suspended_frontier_groups",0) and not frontiers
-            and not any(elevation_frontier(r) for r in request.get("observed_elevation_steps",{}).values())):
-        return {"end":True,"blocked":True,"reason":"Remaining boundaries repeatedly yielded no local geometry evidence; retained as unknown."}
+    # No executable primary is a cognition trigger, not evidence of completion.
     for route in request.get("known_frontier_routes",[]):
         f=frontiers.get(route["id"])
-        if f is None or f.get("exploration_suspended"):
+        if f is None or f.get("exploration_suspended") or f.get("scheduling_role","PRIMARY")!="PRIMARY":
             continue
         pose=request["pose"]["position"]
         recent=f.get("recent_attempts",[])
@@ -520,6 +517,9 @@ def automatic_global_choice(request):
                 if route.get("survey_available",request.get("survey_available")):
                     return {"frontier_id":route["id"],"survey":True,
                             "reason":"Inspect the suspected stair entrance from its known approach."}
+                if route.get("scan_yaws"):
+                    return {"frontier_id":route["id"],"yaw":route["scan_yaws"][0],"steps":0,
+                            "reason":"Inspect the native elevation target with an available directed scan."}
                 adjustment=route.get("approach_adjustment_yaw")
                 if (adjustment is not None and not stuck and
                         f"{adjustment:+d}" not in request.get("observed_elevation_steps",{})):
@@ -531,6 +531,9 @@ def automatic_global_choice(request):
             if route.get("survey_available",request.get("survey_available")):
                 return {"frontier_id":route["id"],"survey":True,
                         "reason":"Acquire a new view from a known safe frontier approach."}
+            if route.get("scan_yaws"):
+                return {"frontier_id":route["id"],"yaw":route["scan_yaws"][0],"steps":0,
+                        "reason":"Acquire a directed new observation from the selected native frontier approach."}
             rotation=request["pose"]["rotation_xyzw"]
             axis=np.asarray(rotation[:3]);w=rotation[3]
             forward=np.array([0.,0.,-1.])
@@ -538,7 +541,7 @@ def automatic_global_choice(request):
             turn=signed_turn(forward,np.subtract(f["frontier_position"],pose))
             options=request.get("max_forward_steps_by_yaw",{})
             candidates=[(abs((int(k)-turn+180)%360-180),int(k)) for k,v in options.items() if v>0]
-            if candidates and f.get("classification")!="contradictory_passage":
+            if candidates and (f.get("classification")!="contradictory_passage" or "OPEN_UNKNOWN" in f.get("kind_flags",[])):
                 error,yaw=min(candidates)
                 if error<=31 and dist(f["frontier_position"],pose)>.18:
                     return {"frontier_id":route["id"],"yaw":yaw,"steps":1,

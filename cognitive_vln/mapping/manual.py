@@ -657,16 +657,12 @@ class Recorder:
         return unknown
 
     def scan_options(self):
-        # Explicit GPT inspection is separate from the automatic unknown-ray
-        # survey. A panorama already sampled at this pose must not suppress
-        # a deliberate, bounded look at an ambiguous doorway or staircase.
-        guided=self.cfg["mapping"].get("gpt_exploration",{}).get("enabled",True)
-        if not guided and self.phase=="POST_TASK":
-            return [row["yaw"] for row in self.survey_plan()]
+        # Native directed inspection is available even when the unknown-ray
+        # survey has no additional target at the current pose.
         p=self.sim.pose()["position"]
         yaw=round(yaw_from_forward(self.sim.forward())/15)*15
         remaining=self.action_limit()-(len(self.sim.steps)-1)
-        angles=(15,-15,30,-30,45,-45,60,-60,90,-90,120,-120,150,-150,180) if guided else (15,-15,45,-45,90,-90)
+        angles=(15,-15,30,-30,45,-45,60,-60,90,-90,120,-120,150,-150,180)
         return [a for a in angles if abs(a)//15<=remaining
                 and not self.scans[(self.grid.key(p),(yaw+a)%360)]]
 
@@ -1308,7 +1304,6 @@ def collect(args, cfg):
                 decisions=[];terminal="decision_budget"
                 task_budget=args.max_decisions if args.max_decisions is not None else cfg["execution"]["max_actions"]
                 error=None; pending_survey=None; global_gpt_requests=0; loop_events=[]
-                guided=mapping.get("gpt_exploration",{}).get("enabled",True)
                 task_end=None; post_requested=False; post_terminal=None; local_review_required=False
                 if previous:
                     if ident!=previous["episode_id"]:
@@ -1388,12 +1383,17 @@ def collect(args, cfg):
                             receipts=rec.frontier_history.record_fused_changes(floors,frame,phase)
                             for receipt in receipts:
                                 append_jsonl(root/"exploration_goals.jsonl",{"event":"fused_cell_change",**receipt})
+                            # Keep the complete registry locally; the model sees only selected semantic candidates.
+                            write_json(root/"observation_goal_registry.json",{k:live_audit[k] for k in
+                                ("exploration_policy_version","exploration_registry_revision","raw_frontier_candidates",
+                                 "observation_goals","alternate_viewpoints","suppression_audit","dispatch_frontiers")})
                             append_jsonl(root/"exploration_goals.jsonl",{"event":"registry_assessed","task":ident,"phase":phase,
                                 "frame":frame,"policy_version":live_audit["exploration_policy_version"],
                                 "registry_revision":live_audit["exploration_registry_revision"],
                                 "raw_frontier_count":live_audit["raw_frontier_count"],"primary_goal_count":live_audit["primary_goal_count"],
+                                "alternate_count":live_audit["alternate_viewpoint_count"],"diagnostic_count":live_audit["diagnostic_goal_count"],
                                 "goals":[{"goal_id":g["goal_id"],"source_candidate_ids":g["source_candidate_ids"],
-                                    "admission_reason":g["admission_reason"],"status":g["status"]} for g in
+                                    "scheduling_role":g["scheduling_role"],"admission_reason":g["admission_reason"],"status":g["status"]} for g in
                                     live_audit["observation_goals"]+live_audit["alternate_viewpoints"]+live_audit["suppression_audit"]]})
                         current=sim.pose()["position"]
                         loop_event=loop_guard.observe(current,yaw_from_forward(sim.forward()),live_evidence)
@@ -1443,7 +1443,7 @@ def collect(args, cfg):
                         # tokens; the labelled raster and compact history are sufficient.
                         catalog=[{**{k:v for k,v in f.items() if k not in {"boundary_xz_cells","local_evidence_signature","unknown_interface_cells","conflict_interface_cells","unknown_target_cells"}},
                                   "known_route_from_current":route_map.get(f["id"])} for f in catalog]
-                        deferred_ids={f["id"] for f in task_deferred}
+                        deferred_ids=set()
                         if phase=="TASK":
                             detour=cfg.get("mapping_agent",{}).get("max_observation_detour_m",4)
                             for f in catalog:
@@ -1496,7 +1496,7 @@ def collect(args, cfg):
                                  "frame":frame,"mosaic":image.name,"observed_map":grid_image.name,"pose":sim.pose(),
                                  "views":list(panorama(obs)),"max_forward_steps_by_yaw":options,
                                  "scan_yaws":rec.scan_options(),"prior":[d["choice"] for d in decisions[-6:]],
-                                 "exploration_strategy":"gpt_directed" if guided else "geometry_first",
+                                 "exploration_strategy":"native_goal_registry",
                                  "local_review_required":force_local_review,
                                  "last_action_feedback":({"choice":decisions[-1]["choice"],
                                      "motion":{k:v for k,v in decisions[-1].get("motion",{}).items()
@@ -1580,37 +1580,29 @@ def collect(args, cfg):
                         print(f"Decision {serial} {phase} {ident}: {options}",flush=True)
                         command=root/f"action-{serial:03}.json"
                         try:
-                            auto_cfg=mapping.get("automatic_frontier",{})
                             global_phase=phase=="POST_TASK" and final_task
-                            automatic=(not guided and global_phase and auto_cfg.get("enabled")
-                                       and (bool(obs.get("mapping_clouds")) or
-                                            any(f.get("classification")==PASSAGE for f in tracked)))
-                            # The first loop overrides automatic frontier choice;
-                            # a repeated loop after a review terminates this phase.
-                            # Genuine global completion and the hard action cap
-                            # take precedence over another recovery API call.
                             review=bool(loop_event and loop_event["stage"]=="gpt_review") or final_repair_review
                             loop_stop=False; loop_review_called=False
-                            # In guided mode, GPT chooses every exploration target and
-                            # explicitly reviews completion. Only hard safety/budget
-                            # stops can bypass it; native motion is still autonomous.
-                            raw=(blocked_choice(request,"Action budget exhausted with unresolved sensor evidence.")
-                                 if guided and global_phase and exhausted and not global_geometry_ready else
-                                 automatic_global_choice(request) if not guided and global_phase and (exhausted or
-                                    global_geometry_ready and (automatic or loop_guard.recovering)) else None)
+                            # Ordinary geometry has exactly one scheduler. Only new
+                            # semantic evidence or a specific recovery problem calls GPT.
+                            semantic_reasons={"MAP_OBSERVATION_CONFLICT","APPROACH_PORTAL",
+                                "NEW_LANDMARK_CANDIDATE","ROOM_GAP_REASSESSMENT","ROOM_SELECTED_VIEW",
+                                "PERCEPTION_RESULT"}
+                            semantic_review=bool(semantic_reasons.intersection(event.reasons))
+                            raw=None
+                            if global_phase and (exhausted or global_geometry_ready):
+                                raw=automatic_global_choice(request)
                             if raw is None and loop_event and loop_event["stage"]=="stop" and not final_repair_review:
                                 raw=blocked_choice(request,"Mapping loop persisted after GPT recovery; keep unresolved geometry unknown.")
                                 loop_stop=True
-                            if raw is None and automatic and not review:
+                            if raw is None and global_phase and not (review or semantic_review):
                                 raw=automatic_global_choice(request)
-                            if raw is None:
+                            if raw is None and not global_phase:
                                 raw=agent.native_continuation(request)
                                 if raw is not None:agent.audit({"event":"gpt_decision_skipped","reason":"approved_native_continuation","task":ident,"target_id":raw.get("navigate_to")})
                             decision_source="geometry" if raw is not None else "gpt"
                             count_global=global_phase
-                            global_limit=(mapping.get("gpt_exploration",{}).get("max_global_requests",120)
-                                          if guided else auto_cfg.get("max_gpt_requests",8)
-                                          if automatic or loop_guard.recovering else None)
+                            global_limit=mapping.get("automatic_frontier",{}).get("max_gpt_requests",8)
                             if raw is None and count_global and global_limit is not None and global_gpt_requests>=global_limit:
                                 raw=blocked_choice(request,"Global GPT decision budget exhausted; keep unresolved geometry unknown.")
                                 decision_source="geometry"
@@ -1700,6 +1692,8 @@ def collect(args, cfg):
                         apply_marks(rec.fusion,{f["id"]:f for f in rec.frames},note,load_depth,root)
                         if choice.get("hazards"): rec.sync_grid()
                         by_id={f["id"]:f for f in catalog}
+                        # No model-directed geometry deferral. Scope exclusions
+                        # are recomputed by the program and retain goal identity.
                         for item in choice.get("deferred_frontiers",[]):
                             label=item.get("view","front")
                             surveyed=(current_survey or {}).get("frames",{}).get(label)

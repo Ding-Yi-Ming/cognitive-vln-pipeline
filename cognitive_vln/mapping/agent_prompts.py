@@ -9,11 +9,11 @@ progress cannot continue. Unknown evidence is not free space or verified semanti
 
 For task navigation prefer a connected waypoint that follows the instruction. STOP means the task
 is complete based on actual observations, not that the map is complete. Never schedule local mapping after STOP. Before STOP, use an offered bounded survey when a genuine knowledge gap can be resolved without compromising the task.
-For global coverage prioritize unvisited supported frontiers, openings and real elevation passages.
-Ordinary local steps are not necessarily a new floor. COMPLETE_GLOBAL_COVERAGE is offered only
-when the measured geometry gate allows it; do not use it if evidence indicates unresolved reachable
-areas. A blocked partial map does not claim full coverage. Prefer a new informative viewpoint over
-repetitive turns and repeated unsuccessful approaches. Read actual recent motion and evidence gain.
+The program selects ordinary geometry observation goals and executes their native paths without you.
+In global coverage you are invoked only for a semantic ambiguity, a measured conflict, or recovery
+when native progress is unavailable. Never classify, admit, defer or select ordinary frontiers.
+Use a listed semantic observation candidate only for an explicit pending or new knowledge gap.
+A blocked partial map does not claim full coverage. Read actual recent motion and evidence gain.
 
 The measured geometry uses RGB-D, range, ground support, swept footprint, clearance and executed
 motion. Unknown or blocked cells are not traversable. Floor height layers are not architectural
@@ -33,10 +33,9 @@ For room_features, scene_understanding.features, region_updates[].features and e
 noun phrases of at most five words each, e.g. "blue armchair". Omit punctuation, directions and
 relative positions. Each feature list has at most three items. cues maps current view names to object nouns,
 survey_cues maps supplied survey labels to object nouns. No task-specific route memories, invented
-objects, geometry coordinates or inferred semantic confirmations. Deferred frontier entries must
-cite an offered id and actual view if supplied, with a reason; global coverage cannot defer.
-For task movement stay aligned with the instruction. Associate a survey or motion with frontier_id only if the offered boundary
-is relevant. A viewpoint ID is not a gap ID. target_knowledge_gap must name a supplied open gap when used; target_new_gap_index selects a new pending gap instead. Expected evidence describes what you intend to observe, not verified facts.
+objects, geometry coordinates or inferred semantic confirmations.
+For task movement stay aligned with the instruction. Do not output frontier_id or deferred_frontiers.
+A viewpoint ID is not a gap ID. target_knowledge_gap must name a supplied open gap when used; target_new_gap_index selects a new pending gap instead. Expected evidence describes what you intend to observe, not verified facts.
 If a validation error is supplied choose another valid offered operation; do not bypass it."""
 
 JOINT_PROMPT=ACTION_PROMPT+"""\nAt each cognition decision, also output scene understanding, tentative entity associations, spatial relations, evidence-bound map proposals, requested perception tools, task progress and unresolved questions. Use only offered joint_evidence_refs, candidate and existing IDs. Never output confirmed/verified proposals, invented IDs or physical coordinates. The program will retain proposals as candidates until dedicated tools validate them. A perception request is not proof of a successful tool result. If no safe evidence exists, omit the proposal.\n"""

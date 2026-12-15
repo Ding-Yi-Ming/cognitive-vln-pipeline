@@ -287,7 +287,9 @@ class MapAgent:
                 from ..io import write_json
                 archive=self.store.root/"model_requests"/(uuid4().hex+".json")
                 write_json(archive,{"context_version":MODEL_CONTEXT_VERSION,"request_full":context,
-                    "model_context":model_context,"model_operations":model_context["operation_catalog"]})
+                    "model_context":model_context,"model_operations":model_context["operation_catalog"],
+                    "native_target_bindings":{r["target_id"]:{k:r[k] for k in ("frontier_id","goal_id","goal_revision","viewpoint_id") if k in r}
+                        for r in context["operation_catalog"] if r.get("target_id") is not None}})
                 info.update(context_version=MODEL_CONTEXT_VERSION,full_request_path=str(archive),
                             full_context_chars=len(__import__("json").dumps(context,ensure_ascii=False)),
                             model_context_chars=len(__import__("json").dumps(model_context,ensure_ascii=False,separators=(",",":"))))
@@ -306,6 +308,16 @@ class MapAgent:
                     room=joint.room_exploration
                     joint=joint.model_copy(update={"landmark_discovery":list({x.model_dump_json():x for x in [*joint.landmark_discovery,*room.important_landmarks]}.values()),
                         "perception_requests":list({x.model_dump_json():x for x in [*joint.perception_requests,*room.perception_requests]}.values())})
+                # A geometry alias shown for semantic inspection must be
+                # explicitly tied to a new/existing gap and a real observation.
+                semantic_ids={r["id"] for r in model_context.get("observation_candidates",[])}
+                if joint.navigation.target_id in semantic_ids and not (
+                        joint.observation_request and joint.navigation.target_knowledge_gap):
+                    raise ValueError("semantic observation target requires an evidence-bound knowledge gap")
+                visible_targets={r.get("target_id") for r in model_context["operation_catalog"]}
+                if any(r.requested_viewpoint is not None and r.requested_viewpoint not in visible_targets
+                       for r in joint.landmark_discovery):
+                    raise ValueError("landmark requested an unoffered model viewpoint")
                 validate_joint(joint,request,self.store.state,self.phase)
                 action=joint.navigation
                 # Preserve task-time semantic observations in the normal trace

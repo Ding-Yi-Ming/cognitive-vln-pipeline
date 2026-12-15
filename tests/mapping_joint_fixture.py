@@ -23,7 +23,7 @@ class JointTeacherFixture:
             angle,count=choice["yaw"],choice["steps"]
             operation,target=("REQUEST_SURVEY",f"scan:{angle:+d}") if count==0 else (motion,f"motion:{angle:+d}:{count}")
         else:return choice
-        notes={k:choice[k] for k in ("cues","survey_cues","hazards","deferred_frontiers","frontier_id","uncertainty") if k in choice}
+        notes={k:choice[k] for k in ("cues","survey_cues","hazards","uncertainty") if k in choice}
         if "geometry_repair" in choice and "verdict" in choice["geometry_repair"]:
             notes["repair_verdict"]=choice["geometry_repair"]["verdict"]
         return {"navigation":{"operation":operation,"target_id":target,"purpose":"scripted regression test",

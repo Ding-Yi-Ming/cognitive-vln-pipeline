@@ -4,7 +4,7 @@ import json
 import math
 from collections import defaultdict
 
-MODEL_CONTEXT_VERSION="joint-context-v10.1"
+MODEL_CONTEXT_VERSION="joint-context-v11"
 # These fields identify runtime records, not model-selectable objects.
 _INTERNAL={"state_revision","agent_phase","cognition_task_id","input_evidence_ids",
            "exploration_registry_revision","exploration_policy_version","coverage_cache_stats",
@@ -73,14 +73,50 @@ def restore_references(context):
     return out
 
 
+def semantic_observation_targets(context):
+    """Small, request-local, safe candidates for an actual semantic gap.
+    Generic geometry selection is never a model responsibility.
+    """
+    room=context.get("room_context") or {}
+    active=room.get("active_room_id") or room.get("room_candidate_id")
+    local=room.get("rooms",{}).get(active,{})
+    gaps=[g for g in (context.get("open_knowledge_gaps") or {}).values()
+          if g.get("status") not in {"resolved","rejected"} and
+             (g.get("room_id")==active or g.get("target_id")==active)]
+    gaps.extend(g for g in (local.get("knowledge_gaps") or {}).values()
+                if g.get("status") not in {"resolved","rejected"})
+    reasons=set((context.get("cognition_event") or {}).get("reasons",[]))
+    semantic=bool(gaps or reasons&{"ROOM_GAP_REASSESSMENT","APPROACH_PORTAL","ROOM_SELECTED_VIEW",
+                                  "NEW_LANDMARK_CANDIDATE","MAP_OBSERVATION_CONFLICT"})
+    if not semantic or context.get("remaining_observation_budget",1)<=0:return {}
+    scoped={r["id"] for r in context.get("local_frontier_candidates",[]) if "id" in r}
+    if context.get("phase")=="POST_TASK":
+        scoped={r["id"] for r in context.get("frontier_catalog",[]) if "id" in r}
+    targets={t["id"]:t for t in context.get("navigation_targets",[]) if "id" in t}
+    allowed=[targets[v["id"]] for v in room.get("room_viewpoint_candidates",[])
+             if v.get("id") in targets and targets[v["id"]].get("frontier_id") in scoped]
+    wanted={g.get("target_id") for g in gaps}|{node for g in gaps for node in g.get("candidate_nodes",[]) if isinstance(node,str)}
+    allowed.sort(key=lambda t:(t["id"] not in wanted,t.get("known_path_distance_m",float("inf")),
+                               - (t.get("viewpoint_novelty") or 0),t["id"]))
+    return {t["id"]:t for t in allowed[:3]}
+
+
 def model_operations(rows,context):
     """Filter offered actions only; never manufacture a native operation."""
-    targets={t["id"] for t in context.get("navigation_targets",[]) if "id" in t}
+    semantic=semantic_observation_targets(context)
+    targets={t["id"] for t in context.get("navigation_targets",[]) if "id" in t
+             and (not t.get("frontier_id") or t["id"] in semantic)}
+    recovery_context=bool(context.get("mapping_loop_recovery") or
+                         (context.get("last_action_feedback") or {}).get("motion",{}).get("failure"))
+    # In a genuine recovery only, expose a few legal low-level moves. For
+    # normal cognition do not offer ordinary frontier-associated actions.
+    if not recovery_context:
+        rows=[r for r in rows if not r.get("frontier_id") or r.get("target_id") in semantic]
     high=[r for r in rows if r.get("target_id") in targets]
     local=[r for r in rows if str(r.get("target_id")).startswith("motion:")]
     feedback=(context.get("last_action_feedback") or {}).get("motion") or {}
     event=context.get("cognition_event") or {}
-    recovery=bool(not high or feedback.get("failure") or context.get("mapping_loop_recovery")
+    recovery=bool((not high and context.get("phase")!="POST_TASK") or feedback.get("failure") or context.get("mapping_loop_recovery")
                   or any(any(word in str(reason) for word in ("ROUTE_FAILED","UNREACHABLE","RECOVERY","COLLISION"))
                          for reason in event.get("reasons",[])))
     scored={}
@@ -108,7 +144,7 @@ def model_operations(rows,context):
     chosen=[];directions=set()
     # Preserve the best native step for each distinct direction; avoid
     # spending all three slots on nearly identical strides.
-    for pool in (elevation,orphaned,local if recovery else []):
+    for pool in (elevation if recovery else [],orphaned if recovery else [],local if recovery else []):
         for r in sorted(pool,key=rank):
             if len(chosen)>=3:break
             direction=r["target_id"].split(":")[1]
@@ -174,78 +210,45 @@ def project_prompt_context(context):
     if "retrieved_history_images" in result:
         result["retrieved_history_images"]=[pick(r,("ref","evidence_ref","image_index_1based","reason","purpose"))
                                             for r in context["retrieved_history_images"]]
-    raw_frontiers=context.get("frontier_catalog",[])
-    canonical={r["id"]:r for r in raw_frontiers if "id" in r}
+    semantic=semantic_observation_targets(context)
+    rows=context.get("operation_catalog",[])
+    offered=model_operations(rows,context)
+    visible_ids={r.get("target_id") for r in offered}
+    raw_frontiers={r["id"]:r for r in context.get("frontier_catalog",[]) if "id" in r}
     routes={r["id"]:r for r in context.get("known_frontier_routes",[]) if "id" in r}
-    for fid,row in canonical.items():
-        if fid not in routes and isinstance(row.get("known_route_from_current"),dict):
-            route=row["known_route_from_current"]
-            if route:routes[fid]={**route,"id":fid}
-    approaches={r.get("id"):r for r in (context.get("mapping_context") or {}).get("known_path_frontier_approaches",[])}
-    for key in ("local_frontier_candidates","current_connected_actionable_frontiers"):
-        if key in context:
-            result.pop(key,None)
-            # Noncanonical rows are preserved rather than silently dropped.
-            result[key+"_ids"]=[r["id"] for r in context[key] if "id" in r]
-            for row in context[key]:
-                if "id" in row:canonical.setdefault(row["id"],row)
-    if "frontier_catalog" in context:
-        result["frontier_catalog"]=[]
-        for fid,row in canonical.items():
-            route=routes.get(fid,{})
-            view=next((v for v in row.get("goal_viewpoints",[]) if v.get("viewpoint_id")==route.get("viewpoint_id")),
-                      next(iter(row.get("goal_viewpoints",[])),{}))
-            item=pick(row,("id","map_label","kind_flags","classification","floor_id","frontier_position",
-                           "boundary_cells","expected_gain_cells","gain_unknown","gain_connectivity","gain_conflict",
-                           "distance_to_original_task_route_m","inspection_status","exploration_suspended",
-                           "elevation_direction","observed_height_change_m","elevation_evidence_kind"))
-            for k,old in (("gain_connectivity","connectivity_review_gain"),("gain_conflict","conflict_resolution_gain")):
-                if k not in item and old in row:item[k]=row[old]
-            if "gain_unknown" not in item and "unknown_observation_gain" in row:
-                item["unknown_observation_gain"]=row["unknown_observation_gain"]
-            if route:
-                item["route_id"]=fid
-                item["target_id"]=route.get("target_id",row.get("map_label"))
-            else:item["reachable"]=False
-            if fid in approaches and "estimated_known_path_distance_m" in approaches[fid]:
-                item["local_approach_distance_m"]=approaches[fid]["estimated_known_path_distance_m"]
-            if view:
-                item["view"]={"primary_novelty":view.get("expected_novelty"),
-                              "alternate_count":max(0,len(row.get("goal_viewpoints",[]))-1)}
-            failures=pick(row,("attempt_count","no_gain_attempts","route_failure_count","inspection_attempt_count"))
-            failures={k:v for k,v in failures.items() if v}
-            if row.get("recent_attempts"):
-                last=row["recent_attempts"][-1]
-                failures["last"]=pick(last,("status","reason","failure","outcome","new_evidence_cells","arrived"))
-            if failures:item["attempts"]=failures
-            result["frontier_catalog"].append(item)
-    if "known_frontier_routes" in context or routes:
-        result["known_frontier_routes"]=[pick(r,("id","target_id","floor_id","known_path_distance_m",
-                "crosses_height_layers","approach_position","at_approach","viewpoint_novelty",
-                "survey_available","scan_yaws","approach_adjustment_yaw")) for r in routes.values()]
-    if "navigation_targets" in result:
-        result["navigation_targets"]=[pick(t,("id","kind","frontier_id","position","floor_id","known_path_distance_m",
-                                              "viewpoint_novelty","crosses_height_layers","status")) for t in context["navigation_targets"]]
-    original_ops=context.get("operation_catalog",[])
+    # No model-facing frontier registry or duplicated route expansion.
+    for key in ("frontier_catalog","dispatch_frontiers","local_frontier_candidates",
+                "current_connected_actionable_frontiers","known_frontier_routes",
+                "previous_deferred_frontiers","suspended_frontier_ids",
+                "local_frontier_candidates_note","local_scope_policy"):
+        result.pop(key,None)
+    result["observation_candidates"]=[]
+    for alias,t in semantic.items():
+        if alias not in visible_ids:continue
+        f=raw_frontiers.get(t["frontier_id"],{})
+        route=routes.get(t["frontier_id"],{})
+        views=f.get("goal_viewpoints",[])
+        view=next((v for v in views if v.get("viewpoint_id")==route.get("viewpoint_id")),views[0] if views else {})
+        result["observation_candidates"].append({"id":alias,"kind":"semantic_observation",
+            "type":f.get("kind_flags",[]),"known_path_distance_m":t.get("known_path_distance_m"),
+            "position":t.get("position"),"direction_xz":view.get("direction_xz"),
+            "predicted_unknown_gain":f.get("gain_unknown"),"connectivity_gain":f.get("gain_connectivity"),
+            "conflict_gain":f.get("gain_conflict"),"alternate_count":max(0,len(views)-1),
+            "predicted_novelty":view.get("expected_novelty"),"status":f.get("inspection_status"),
+            "semantic_reason":"bounded local observation of a pending or newly detected semantic ambiguity"})
+    if "navigation_targets" in context:
+        result["navigation_targets"]=[pick(t,("id","kind","position","floor_id","known_path_distance_m",
+                                              "crosses_height_layers","status"))
+              for t in context["navigation_targets"] if t["id"] in visible_ids and t["id"] not in semantic]
     if "operation_catalog" in context:
-        offered=model_operations(original_ops,context)
-        # One compact catalogue grouped by operation on the wire; the small
-        # list shape keeps existing target references and schema easy to inspect.
-        result["operation_catalog"]=[pick(r,("operation","target_id","frontier_id","observation_purpose")) for r in offered]
+        result["operation_catalog"]=[pick(r,("operation","target_id","observation_purpose")) for r in offered]
         motions={r["target_id"] for r in offered if str(r.get("target_id")).startswith("motion:")}
-        result["max_forward_steps_by_yaw"]={}
-        for ident in motions:
-            _,yaw,n=ident.split(":")
-            result["max_forward_steps_by_yaw"][yaw]=max(int(n),result["max_forward_steps_by_yaw"].get(yaw,0))
-        # This summary is explanatory, not an authorization; catalog is sole authority.
-        if not motions:result.pop("max_forward_steps_by_yaw",None)
+        result.pop("max_forward_steps_by_yaw",None)
+        result.pop("scan_yaws",None)
+        # Scan and motion IDs in the single catalogue are the only authority.
     if isinstance(context.get("mapping_context"),dict):
-        m=pick(context["mapping_context"],("known_free_cells","occupied_cells",
-                                           "reachable_observed_frontier_cells","current_frontier_distance_cells"))
-        if not canonical:
-            m["known_path_frontier_approaches"]=[pick(r,("id","estimated_known_path_distance_m"))
-                                                  for r in approaches.values()]
-        result["mapping_context"]=m
+        result["mapping_context"]=pick(context["mapping_context"],("known_free_cells","occupied_cells",
+                                         "reachable_observed_frontier_cells","current_frontier_distance_cells"))
     # Canonical semantic entities: include room-owned records that fell outside
     # the top-level ranked list. Room summaries use references, never copies.
     tables={key:deepcopy(_records(context.get(key))) for key in
@@ -253,7 +256,7 @@ def project_prompt_context(context):
     room_context=deepcopy(context.get("room_context") or {})
     room_context.pop("new_room_gap_ids",None)
     if "room_viewpoint_candidates" in room_context:
-        room_context["room_viewpoint_candidate_ids"]=[v["id"] for v in room_context.pop("room_viewpoint_candidates") if "id" in v]
+        room_context["room_viewpoint_candidate_ids"]=[v["id"] for v in room_context.pop("room_viewpoint_candidates") if v.get("id") in visible_ids]
     for room in _records(room_context.get("rooms")).values():
         for key,table,dest in (("landmarks","working_landmarks","landmark_ids"),
                                ("portals","working_portals","portal_ids"),

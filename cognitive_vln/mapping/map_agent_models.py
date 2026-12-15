@@ -22,9 +22,6 @@ class ObservationNotes(BaseModel):
     cues:dict[str,list[str]]=Field(default_factory=dict)
     survey_cues:dict[str,list[str]]=Field(default_factory=dict)
     hazards:list[dict[str,Any]]=Field(default_factory=list)
-    deferred_frontiers:list[dict[str,Any]]=Field(default_factory=list)
-    frontier_id:Optional[str]=None
-    local_intent:Optional[Literal["fill_nearby_gap","inspect_ambiguous_boundary","return_to_local_gap"]]=None
     uncertainty:Optional[str]=None
     repair_verdict:Optional[Literal["confirmed","false_positive","uncertain"]]=None
 

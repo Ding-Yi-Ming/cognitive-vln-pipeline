@@ -350,7 +350,7 @@ def goal_binding(request,choice,*,allow_semantic=False):
                     forward+=2*np.cross(axis,np.cross(axis,forward)+w*forward)
                     for key,route in routes.items():
                         goal=goals[key]
-                        if not route.get("at_approach") or goal.get("classification")=="contradictory_passage":
+                        if not route.get("at_approach") or (goal.get("classification")=="contradictory_passage" and "OPEN_UNKNOWN" not in goal.get("kind_flags",[])):
                             continue
                         turn=signed_turn(forward,np.subtract(goal["frontier_position"],pose["position"]))
                         if type(yaw) is int and abs((yaw-turn+180)%360-180)<=31:
