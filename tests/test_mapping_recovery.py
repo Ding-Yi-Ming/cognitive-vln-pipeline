@@ -1,3 +1,4 @@
+import numpy as np
 from mapping_joint_fixture import JointTeacherFixture
 import io
 import json
@@ -212,6 +213,10 @@ def test_resume_preserves_endpoint_and_task_after_teacher_failure(tmp_path, monk
     trace,=manual.read_traces(trace_path)
     assert requests[0]["phase"]==interrupted_phase
     assert requests[0]["pose"]["position"]==original["steps"][-1]["position"]
+    # A quaternion and its negation encode the same physical rotation.
+    saved_rotation=np.asarray(original["steps"][-1]["rotation_xyzw"])
+    resumed_rotation=np.asarray(requests[0]["pose"]["rotation_xyzw"])
+    assert np.allclose(resumed_rotation,saved_rotation,atol=1e-5) or np.allclose(resumed_rotation,-saved_rotation,atol=1e-5)
     assert trace["steps"][:len(original["steps"])]==original["steps"]
     assert read_json(tmp_path/"capture.json")["interrupted_phase"] is None
     manual.validate_task_traces([trace],1)

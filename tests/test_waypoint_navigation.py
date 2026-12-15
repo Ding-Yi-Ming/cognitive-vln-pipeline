@@ -29,7 +29,15 @@ class Sim:
     def __enter__(self): return self
     def __exit__(self,*args): pass
     def reset(self,point,rotation):
-        self.p=np.asarray(point,dtype=float);self.yaw=0;self.steps=[self.pose()];return self.obs
+        # Match Habitat.reset: restore the supplied pose, including yaw.
+        # Copy the position so subsequent steps cannot mutate the saved pose.
+        self.p=np.array(point,dtype=float,copy=True)
+        x,y,z,w=np.asarray(rotation,dtype=float)
+        if abs(x)>1e-8 or abs(z)>1e-8:
+            raise ValueError("planar test simulator only supports yaw rotations")
+        self.yaw=float(np.degrees(2*np.arctan2(y,w)))
+        self.steps=[self.pose()]
+        return self.obs
 
     def pose(self):
         a=np.radians(self.yaw)/2
@@ -73,6 +81,22 @@ class WaypointNavigation(unittest.TestCase):
         rec.integrate(sim.obs)
         rec.save(sim.obs,"task","decision")
         return rec
+
+    def test_reset_restores_nonzero_yaw_and_quaternion_sign(self):
+        sim=Sim([.55,0,2.55])
+        for yaw in (-150,-45,30,135,270):
+            sim.yaw=yaw
+            saved=sim.pose()
+            forward=sim.forward().copy()
+            for sign in (1,-1):
+                sim.yaw=0
+                sim.reset(saved["position"],[sign*q for q in saved["rotation_xyzw"]])
+                np.testing.assert_allclose(sim.forward(),forward,atol=1e-12)
+                np.testing.assert_allclose(sim.pose()["position"],saved["position"],atol=1e-12)
+                self.assertTrue(np.allclose(sim.pose()["rotation_xyzw"],saved["rotation_xyzw"]) or
+                                np.allclose(sim.pose()["rotation_xyzw"],-np.asarray(saved["rotation_xyzw"])))
+                sim.step("move_forward")
+                np.testing.assert_allclose(sim.p,np.asarray(saved["position"])+forward*.25,atol=1e-12)
 
     def test_single_command_turns_corner_and_records_every_motion(self):
         ground=np.concatenate((points(0,10,0,30),points(0,30,0,10)))
