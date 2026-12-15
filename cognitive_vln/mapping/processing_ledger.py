@@ -264,6 +264,10 @@ class ProcessingLedger:
             if db.execute("PRAGMA integrity_check").fetchone()[0]!="ok":raise ValueError("processing ledger integrity check failed")
             broken=db.execute("SELECT COUNT(*) FROM detection d LEFT JOIN batches b ON d.batch=b.id WHERE d.status IN ('completed','completed_empty') AND (b.id IS NULL OR b.evidence!=d.evidence OR b.artifact!=d.artifact OR b.detector!=d.detector)").fetchone()[0]
             if broken:raise ValueError("completed detection has missing or inconsistent batch")
+            for row in db.execute("SELECT t.*,a.evidence AS artifact_evidence,e.id AS registered_evidence FROM online_photo_tasks t LEFT JOIN artifacts a ON a.id=t.artifact LEFT JOIN evidence e ON e.id=t.evidence"):
+                if (row["registered_evidence"]!=row["evidence"] or row["artifact_evidence"]!=row["evidence"]
+                        or row["id"]!=self._task_id(row["evidence"],row["artifact"],row["detector"],row["category"])):
+                    raise ValueError("online photo task provenance mismatch")
             orphan=db.execute("SELECT COUNT(*) FROM masks m LEFT JOIN batches b ON m.batch=b.id WHERE b.id IS NULL").fetchone()[0]
             if orphan:raise ValueError("orphan raw mask")
             for row in db.execute("SELECT m.id,m.batch,m.record,b.evidence,b.artifact,b.detector FROM masks m JOIN batches b ON m.batch=b.id"):

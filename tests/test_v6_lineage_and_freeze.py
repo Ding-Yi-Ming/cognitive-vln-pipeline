@@ -22,7 +22,7 @@ def test_merge_candidates_are_not_exact_identity():
 
 def test_ledger_verify_rejects_completed_orphan(tmp_path):
     ledger=ProcessingLedger(tmp_path)
-    assert set(ledger.verify())=={"evidence","artifacts","detection","batches","masks","reviews","cognition","fusion"}
+    assert set(ledger.verify())=={"evidence","artifacts","detection","batches","masks","online_photo_tasks","reviews","cognition","fusion"}
     with ledger.connect() as db:
         db.execute("INSERT INTO detection(id,evidence,artifact,detector,category,status,batch,updated) VALUES(?,?,?,?,?,?,?,?)",
                    ("x","e","a","d","chair","completed","missing",0))
