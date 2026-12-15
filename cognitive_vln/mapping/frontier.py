@@ -118,7 +118,9 @@ class FrontierHistory:
             if row.get("floor_id")!=receipt.get("floor_id"):continue
             target=self.boundary({"boundary_xz_cells":row.get("unknown_target_cells",[])})
             if not target:continue
-            evidence={k:sorted(target & set(receipt.get(k,()))) for k in
+            # Set intersection may retain Fusion's NumPy integer tuples. Normalize
+            # only the matched cells before computing the ID and persisting them.
+            evidence={k:sorted((int(x),int(z)) for x,z in target.intersection(receipt.get(k,()))) for k in
                       ("ground_returns","obstacle_returns","lower_returns","ray_cells")}
             endpoints=set().union(*(set(evidence[k]) for k in ("ground_returns","obstacle_returns","lower_returns")))
             if not endpoints and not evidence["ray_cells"]:continue

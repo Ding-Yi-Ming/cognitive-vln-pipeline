@@ -159,6 +159,23 @@ def test_camera_receipt_requires_valid_native_return_not_arrival_or_ray():
     assert not restored.record_camera_observation("f4","front",{},dict(receipt,floor_id=99),"POST_TASK")
 
 
+def test_camera_receipt_round_trips_native_fusion_cells():
+    import json
+    from cognitive_vln.mapping.geometry import Fusion
+    fusion=Fusion()
+    receipt=fusion.observe_points([[.65,0,.45],[.65,.6,.55],[.65,-.5,.65]],
+                                  [0,1,0],[0,0,0],source="rgbd",capture_receipt=True)
+    receipt["sampled_valid_depth_fraction"]=1.
+    h=FrontierHistory()
+    targets=[[6,4],[6,5],[6,6],[3,2]]
+    h.update([row(floor(),targets=targets)])
+    record=h.record_camera_observation("f1","front",{},receipt,"TASK")[0]
+    assert record["actual_covered_target_cells"]==targets[:3]
+    assert record["measured_return_cells"]["ray_cells"]==[[3,2]]
+    restored=FrontierHistory(json.loads(json.dumps(h.state(),allow_nan=False)))
+    assert not restored.record_camera_observation("f1","front",{},receipt,"TASK")
+
+
 def test_obsolete_dual_track_configuration_rejected():
     import pytest
     from cognitive_vln.mapping.exploration_goals import policy
