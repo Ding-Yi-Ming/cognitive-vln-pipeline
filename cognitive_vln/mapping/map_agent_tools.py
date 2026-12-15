@@ -108,15 +108,12 @@ def validate_joint(decision,request,state,phase):
         if row.region_action in {"same_region","update_existing"} and row.region_id not in state.get("working_regions",{}):
             raise ValueError("region update must name an existing working region")
         if row.region_action=="create_candidate" and (row.region_id is not None or not row.region_category):
-            raise ValueError("create_candidate requires region_category and region_id=null. "
-                             "Keep room_candidate_id in room_exploration.room_id only. "
-                             "Omit unassigned region IDs from landmarks, portal sides and perception targets.")
+            raise ValueError("new region needs a category and a program-assigned ID")
         if row.region_id is not None and row.region_id not in state.get("working_regions",{}):raise ValueError("unknown working region ID")
         if any(r not in regions for r in row.adjacent_region_ids):raise ValueError("unknown adjacent region")
     for row in decision.landmark_discovery:
         refs(row.evidence_refs)
-        if row.landmark_id is not None and row.landmark_id not in state.get("working_landmarks",{}):
-            raise ValueError(f"unknown landmark memory ID {row.landmark_id!r}. Copy a working_landmarks key exactly or omit this proposal.")
+        if row.landmark_id is not None and row.landmark_id not in state.get("working_landmarks",{}):raise ValueError("unknown landmark memory ID")
         if row.region_id is not None and row.region_id not in regions:raise ValueError("unknown landmark region")
         if not set(row.candidate_entity_ids)<=entity_ids:raise ValueError("unknown landmark entity candidate")
         if row.requested_viewpoint is not None and row.requested_viewpoint not in {t["id"] for t in request.get("navigation_targets",[])}:raise ValueError("unknown landmark observation viewpoint")
@@ -138,9 +135,7 @@ def validate_joint(decision,request,state,phase):
         if any(ref not in row.evidence_refs or len(uv)!=2 or any(not 0<=x<=1 for x in uv) for ref,uv in row.threshold_pixels.items()):raise ValueError("invalid normalized threshold pixels")
     for row in decision.map_updates:
         refs(row.evidence_refs)
-        if row.target_id not in known:
-            raise ValueError(f"unknown proposal target {row.target_id!r} in map_updates. Remove this entry. "
-                             "Geometry repair IDs are only available through the offered navigation operations.")
+        if row.target_id not in known:raise ValueError("unknown proposal target")
     for row in decision.perception_requests:
         refs(row.frame_refs,physical=row.tool in {"sam","spatial_understanding","portal_verification"})
         if row.tool not in request.get("available_perception_tools",[]):raise ValueError("perception tool is not currently available")

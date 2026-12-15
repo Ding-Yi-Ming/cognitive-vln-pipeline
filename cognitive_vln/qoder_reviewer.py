@@ -1,7 +1,6 @@
 """Run an isolated Qoder CLI request for a mapping inbox entry."""
 import json
 from pathlib import Path
-import re
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
@@ -43,46 +42,11 @@ def parse_result(stream, model):
                       "duration_ms": result.get("duration_ms"), "turns": result.get("num_turns")}
 
 
-def landmark_prompt(prompt, context):
-    """Give each offered landmark a short, lossless reference for this request."""
-    aliases = {}
-    for key in sorted(context.get("working_landmarks", {})):
-        if not re.fullmatch(r"landmark_[0-9a-f]{32}", key):
-            continue
-        for length in range(6, 33):
-            alias = "lm_" + key[9:9 + length]
-            if alias not in aliases and alias not in prompt:
-                aliases[alias] = key
-                # Match complete JSON keys and values, leaving prose and gap IDs intact.
-                prompt = prompt.replace(json.dumps(key), json.dumps(alias))
-                break
-    return prompt, aliases
-
-
-def restore_landmarks(response, aliases):
-    """Expand exact references only in fields allowed to name existing landmarks."""
-    room = response.get("room_exploration")
-    groups = [(response.get("landmark_discovery"), ("landmark_id",)),
-              (response.get("map_updates"), ("target_id",)),
-              (response.get("spatial_relations"), ("subject_id", "object_id"))]
-    if isinstance(room, dict):
-        groups.append((room.get("important_landmarks"), ("landmark_id",)))
-    for rows, fields in groups:
-        if isinstance(rows, list):
-            for row in rows:
-                if isinstance(row, dict):
-                    for field in fields:
-                        value = row.get(field)
-                        if isinstance(value, str) and value in aliases:
-                            row[field] = aliases[value]
-
-
 def answer_qoder(request_path, request, prompt, model):
     settings = request["codex_reviewer"]
     if not model or settings.get("provider") != "qoder" or settings["model"] != model:
         raise ValueError("Qoder requires a matching --qoder-model and request provider")
     effort = settings["reasoning_effort"]
-    prompt, aliases = landmark_prompt(prompt, request["context"])
     command = ["qodercli", "--print", "--model", model, "--reasoning-effort", effort,
                "--output-format", "stream-json", "--no-session-persistence", "--strict-mcp-config",
                "--tools", "", "--permission-mode", "dont_ask", "--max-model-request-retries", "1",
@@ -110,10 +74,7 @@ def answer_qoder(request_path, request, prompt, model):
         completed = subprocess.run(command, cwd=cwd, input=prompt, text=True, capture_output=True,
                                    timeout=840, check=True)
     response, stats = parse_result(completed.stdout, model)
-    if aliases:
-        write_json(request_path.with_name("qoder_response.json"), response)
-        restore_landmarks(response, aliases)
     write_json(request_path.with_name("usage.json"), {"call": request["call"], **settings, **stats,
-                                                     "attachments": labels, "landmark_aliases": aliases})
+                                                     "attachments": labels})
     write_json(request_path.with_name("response.json"), response)
     print(f"Answered {request['call']} with Qoder {model} {effort}", flush=True)

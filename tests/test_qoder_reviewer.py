@@ -88,34 +88,3 @@ def test_matching_failure_interrupts_wait(tmp_path, monkeypatch):
                         lambda _: write_json(path, {"call": 3, "detail": "model unavailable"}))
     with pytest.raises(TeacherError, match="model unavailable"):
         teacher.interactive_response(3, "job", "test", {}, [])
-
-
-def test_qoder_landmark_references_are_exact_and_auditable(tmp_path, monkeypatch):
-    a, b = ("landmark_" + "abcdef" + c * 26 for c in "01")
-    context = {"working_landmarks": {a: {}, b: {}}, "existing": "lm_abcdef",
-               "link": a, "gap": "online:" + a}
-    request = {"context": context, "call": 1, "images": [], "codex_reviewer": {
-        "provider": "qoder", "model": "Qwen4-Max", "reasoning_effort": "xhigh"}}
-    raw = {"navigation": {"target_id": "lm_abcdef0"},
-           "landmark_discovery": [{"landmark_id": "lm_abcdef0"}, {"landmark_id": "lm_abcde"}],
-           "room_exploration": {"important_landmarks": [{"landmark_id": "lm_abcdef1"}]},
-           "map_updates": [{"target_id": "lm_abcdef0"}],
-           "spatial_relations": [{"subject_id": "lm_abcdef1", "object_id": "lm_abcdef0"}]}
-
-    def run(command, **kwargs):
-        projected = json.loads(kwargs["input"])
-        assert set(projected["working_landmarks"]) == {"lm_abcdef0", "lm_abcdef1"}
-        assert projected["link"] == "lm_abcdef0" and projected["gap"] == context["gap"]
-        assert command[command.index("--reasoning-effort") + 1] == "xhigh"
-        return SimpleNamespace(stdout=stream(result=json.dumps(raw)))
-
-    monkeypatch.setattr(qoder_reviewer.subprocess, "run", run)
-    qoder_reviewer.answer_qoder(tmp_path / "request.json", request, json.dumps(context), "Qwen4-Max")
-    assert read_json(tmp_path / "qoder_response.json") == raw
-    assert read_json(tmp_path / "usage.json")["landmark_aliases"] == {"lm_abcdef0": a, "lm_abcdef1": b}
-    parsed = read_json(tmp_path / "response.json")
-    assert parsed["landmark_discovery"] == [{"landmark_id": a}, {"landmark_id": "lm_abcde"}]
-    assert parsed["navigation"] == raw["navigation"]
-    assert parsed["room_exploration"]["important_landmarks"][0]["landmark_id"] == b
-    assert parsed["map_updates"][0]["target_id"] == a
-    assert parsed["spatial_relations"] == [{"subject_id": b, "object_id": a}]
