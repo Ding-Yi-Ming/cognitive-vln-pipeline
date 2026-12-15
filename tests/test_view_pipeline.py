@@ -97,6 +97,19 @@ class ViewPipelineTests(unittest.TestCase):
             self.assertEqual({k:v for k,v in runs[0][3].items() if "second" not in k},
                              {k:v for k,v in runs[1][3].items() if "second" not in k})
 
+    def test_raw_mask_replay_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as root:
+            image=Path(root)/"rgb.jpg"
+            Image.new("RGB",(128,128),"white").save(image)
+            w=world()
+            row={**mask(30,75,ident="m"),"raw_mask_id":"stable-mask"}
+            args=(w,{"detections":[row]},"f0:front",np.full((128,128),2.),camera(0.),image)
+            admit_view(*args)
+            count=len(w.entities)
+            assert count>0
+            admit_view(*args)
+            self.assertEqual(len(w.entities),count)
+
     def test_parallel_evidence_matches_serial_bytes(self):
         from test_instance_labeler import row
         with tempfile.TemporaryDirectory() as root:

@@ -17,12 +17,12 @@ def test_category_completion_empty_retry_and_extended(tmp_path):
     assert l.status(e,a,d,"bed")["status"]=="completed_empty"
     l.detect(e,a,d,["sofa","bed","chair"],"offline",infer)
     l.detect(e,a,d,["sofa","bed","chair","lamp"],"online",infer)
-    assert calls==[["sofa","bed"],["chair"],["lamp"]]
+    assert calls==[["sofa","bed"],["chair","lamp"]]
     assert len(l.raw_masks())==1
     with pytest.raises(RuntimeError):
         l.detect(e,a,d,["table"],"online",lambda c:(_ for _ in ()).throw(RuntimeError("GPU")))
     assert l.status(e,a,d,"table")["status"]=="failed"
-    l.detect(e,a,d,["table"],"offline",infer)
+    l.detect(e,a,d,["table"],"online",infer)
     assert l.status(e,a,d,"table")["attempts"]==2
 
 def test_raw_survives_failed_fusion_and_reopen(tmp_path):

@@ -44,6 +44,7 @@ class ProcessingLedger:
             CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, evidence TEXT NOT NULL, artifact TEXT NOT NULL, detector TEXT NOT NULL, categories TEXT NOT NULL, source TEXT NOT NULL, response TEXT NOT NULL, seconds REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS online_photo_tasks(id TEXT PRIMARY KEY, evidence TEXT NOT NULL, artifact TEXT NOT NULL, detector TEXT NOT NULL, category TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS online_photo_evidence ON online_photo_tasks(evidence);
+            CREATE TABLE IF NOT EXISTS photo_task_migrations(event_seq INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS masks(id TEXT PRIMARY KEY, batch TEXT NOT NULL, record TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS reviews(id TEXT PRIMARY KEY, status TEXT NOT NULL, record TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS cognition(id TEXT PRIMARY KEY, status TEXT NOT NULL, record TEXT NOT NULL);
@@ -53,7 +54,7 @@ class ProcessingLedger:
             # Migrate historical online requests without inventing completion.
             # Old start events lack artifact/model IDs; only unambiguous matches
             # may be recovered. An ambiguous legacy run requires explicit repair.
-            for row in db.execute("SELECT record FROM events WHERE kind='detection_started'").fetchall():
+            for row in db.execute("SELECT seq,record FROM events WHERE kind='detection_started' AND seq NOT IN (SELECT event_seq FROM photo_task_migrations)").fetchall():
                 event=json.loads(row["record"])
                 if event.get("source")!="online" or event.get("photo_tasks_v1"):continue
                 for category in event["categories"]:
@@ -62,6 +63,7 @@ class ProcessingLedger:
                     if len(matches)!=1:
                         raise ValueError("ambiguous historical online detection; use a fresh capture ledger")
                     db.execute("INSERT OR IGNORE INTO online_photo_tasks VALUES(?,?,?,?,?)",tuple(matches[0]))
+                db.execute("INSERT OR IGNORE INTO photo_task_migrations VALUES(?)",(row["seq"],))
     @contextmanager
     def connect(self):
         db=sqlite3.connect(self.path,timeout=60)
@@ -161,6 +163,10 @@ class ProcessingLedger:
         """invoke(missing_classes) must return a successful native SAM response."""
         with self.lock():
             categories=list(dict.fromkeys(categories))
+            if source=="offline" and self.photo_requests(eid):
+                if self.photo_status(eid)=="online_completed":
+                    return [],self.responses(eid,aid,did)
+                raise ValueError("incomplete online photo requires explicit recovery")
             if source=="online":
                 with self.connect() as db:
                     for c in categories:
@@ -231,7 +237,7 @@ class ProcessingLedger:
                         or raw["evidence_id"]!=row["evidence"] or raw["artifact_id"]!=row["artifact"]
                         or raw["detector_fingerprint"]!=row["detector"]):
                     raise ValueError("raw mask provenance mismatch")
-            return {t:identity([tuple(row) for row in db.execute(f"SELECT * FROM {t} ORDER BY id")]) for t in ("evidence","artifacts","detection","batches","masks","reviews","cognition","fusion")}
+            return {t:identity([tuple(row) for row in db.execute(f"SELECT * FROM {t} ORDER BY id")]) for t in ("evidence","artifacts","detection","batches","masks","online_photo_tasks","reviews","cognition","fusion")}
     def summary(self):
         with self.connect() as db:
             counts={t:db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("evidence","artifacts","batches","masks","reviews","cognition","fusion")}

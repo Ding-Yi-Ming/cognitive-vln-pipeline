@@ -109,7 +109,7 @@ class OnlinePerception:
                 raise ValueError("stored raw mask RGB-D artifact changed")
             response=combine_responses(self.ledger.responses(eid,aid,did),eid=eid,aid=aid,did=did)
             accepted,_=sam31_mapping_detections(response,fixed_landmark_prompts(include_attribute_only=True))
-            admit_view(world,mark_fixed_proposals(accepted),ref,load_depth(depth),record["camera"],image,source="sam31_rgbd")
+            admit_view(world,mark_fixed_proposals(accepted),ref,load_depth(depth),record["camera"],image,source="sam31_rgbd",calibrated=True)
         self.world=world
 
     def _fuse(self):

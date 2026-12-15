@@ -43,3 +43,13 @@ def test_failed_and_unprocessed_are_not_complete(tmp_path):
         l.detect(e,a,d,["sofa"],"online",lambda _: (_ for _ in ()).throw(RuntimeError("worker")))
     assert l.photo_status(e)=="online_failed"
     assert l.offline_categories(e,a,d,full_offline_prompts())==["sofa"]
+
+def test_ledger_enforces_photo_skip_and_explicit_recovery(tmp_path):
+    l,e,a,d=setup(tmp_path)
+    l.detect(e,a,d,["sofa"],"online",empty)
+    assert l.detect(e,a,d,["chair"],"offline",lambda _:pytest.fail("must not invoke"))[0]==[]
+    with pytest.raises(RuntimeError):
+        l.detect(e,a,d,["chair"],"online",lambda _:(_ for _ in ()).throw(RuntimeError("failure")))
+    with pytest.raises(ValueError,match="explicit recovery"):
+        l.detect(e,a,d,["chair"],"offline",lambda _:pytest.fail("must not invoke"))
+    assert l.offline_categories(e,a,d,full_offline_prompts())==["chair"]

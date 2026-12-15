@@ -10,14 +10,36 @@ from time import perf_counter
 from PIL import Image
 
 
-def admit_view(world, response, ref, depth, camera, image, **kwargs):
+def admit_view(world, response, ref, depth, camera, image, *, calibrated=False, **kwargs):
     """Use the exact existing admission operation, not an approximate filter."""
     if callable(depth):
         depth = depth()
     before = len(world.entities)
     with Image.open(image) as rgb:
         rgb_size = rgb.size
-    result = world.detect(response, ref, depth, camera, None, rgb_size=rgb_size, **kwargs)
+    if calibrated:
+        import numpy as np
+        # Habitat RGB/depth share pinhole pose and FOV. Native RGB-D is
+        # registered at its original resolution. Reject incompatible geometry.
+        if np.asarray(depth).squeeze().shape!=(camera["height"],camera["width"]):
+            raise ValueError("depth shape differs from camera calibration")
+        if rgb_size[0]*camera["height"]!=rgb_size[1]*camera["width"]:
+            raise ValueError("RGB/depth aspect ratios differ; explicit registration required")
+        if not np.isfinite([camera[k] for k in ("fx","fy","cx","cy")]).all() or min(camera["fx"],camera["fy"])<=0:
+            raise ValueError("invalid RGB-D intrinsics")
+    seen=getattr(world,"_admitted_raw_masks",None)
+    if seen is None:
+        seen=world._admitted_raw_masks=set()
+    unique=[];keys=set()
+    for item in response["detections"]:
+        raw=item.get("raw_mask_id")
+        if raw:
+            key=(ref,raw)
+            if key in seen or key in keys:continue
+            keys.add(key)
+        unique.append(item)
+    result = world.detect({**response,"detections":unique}, ref, depth, camera, None, rgb_size=rgb_size, **kwargs)
+    seen.update(keys)
     return result, len(world.entities) - before
 
 

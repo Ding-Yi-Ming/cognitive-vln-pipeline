@@ -230,7 +230,7 @@ class MapAgent:
                  "recent_region_candidates":{k:_selected(v,("region_category","features","evidence_refs")) for k,v in list(state["joint_candidates"].items())[-24:] if v.get("kind")=="region_candidate"},
                  "working_regions":{k:_selected(v,("category","features","semantic_status","observation_status","representative_evidence_refs","adjacent_region_ids")) for k,v in list(state["working_regions"].items())[-40:]},
                  "working_portals":{k:_selected(v,("description","candidate_region_ids","semantic_status","evidence_refs")) for k,v in list(state["working_portals"].items())[-30:]},
-                 "working_landmarks":{k:_selected(v,("visual_description","proposed_category","detector_category","navigation_role","region_id","candidate_entity_ids","visual_attributes","semantic_status","evidence_refs")) for k,v in list(state.get("working_landmarks",{}).items())[-40:]},
+                 "working_landmarks":{k:_selected(v,("visual_description","proposed_category","detector_category","navigation_role","region_id","candidate_entity_ids","visual_attributes","importance","visibility","confidence","semantic_status","evidence_refs")) for k,v in list(state.get("working_landmarks",{}).items())[-40:]},
                  "available_perception_tools":available}
         def ask(context):
             # An exact replay of a journaled decision is not a fresh cognition
@@ -362,18 +362,15 @@ class MapAgent:
             if category and refs:
                 requests.append({"tool":"sam","frame_refs":refs,"vocabulary_tier":"core" if category in CORE_OBJECTS else "extended","requested_categories":[category],"target_entity_ids":[],"reason":landmark.reason})
                 covered.update((ref,category) for ref in refs)
-        # First semantic region on a task or newly observed region category:
-        # request core SAM by default, preserving the fixed vocabulary.
-        previous=[v for k,v in state["joint_decisions"].items() if k!=key and v["task"]==request["task"]]
-        current=joint.scene_understanding
-        earlier=next((v.get("scene_understanding") for v in reversed(previous) if v.get("scene_understanding")),None)
-        new_inside=bool(current and current.perspective=="camera_inside_candidate" and current.region_category and (
-            current.region_action=="create_candidate" or (current.region_id is not None and not any(
-                v.get("scene_understanding",{}).get("region_id")==current.region_id and v.get("scene_understanding",{}).get("perspective")=="camera_inside_candidate"
-                for v in previous if v.get("scene_understanding")))))
-        if not joint.room_exploration and not service.disabled and service.cfg.get("perception",{}).get("sam_core_on_new_region",False) and new_inside and not any(x["tool"]=="sam" for x in requests):
-            requests.insert(0,{"tool":"sam","frame_refs":current.evidence_refs[:2],"vocabulary_tier":"core",
-                         "requested_categories":[],"target_entity_ids":[],"reason":"new region semantic candidate"})
+        # Aggregate requested categories for each photo before applying the
+        # request budget, rather than consuming a separate budget per object.
+        sam_by_ref={}
+        for req in requests:
+            if req["tool"]!="sam":continue
+            for ref in req["frame_refs"]:
+                row=sam_by_ref.setdefault(ref,{**req,"frame_refs":[ref],"requested_categories":[],"vocabulary_tier":"full"})
+                row["requested_categories"]=list(dict.fromkeys([*row["requested_categories"],*req["requested_categories"]]))
+        requests=[*sam_by_ref.values(),*(req for req in requests if req["tool"]!="sam")]
         results=[]
         from .processing_ledger import identity
         for req in requests:

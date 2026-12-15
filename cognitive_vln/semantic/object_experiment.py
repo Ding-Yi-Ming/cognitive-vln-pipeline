@@ -170,8 +170,10 @@ def experiment_config(config, capture_cfg, args):
              "detector_imgsz":IMAGE_SIZE,"detector_expand_observed_cues":False}
     if args.archived_rgb or args.frozen_rgb:
         mapping["detector_rgb_resolution"]=None
+        mapping["experimental_detector_rerender"]=False
     elif getattr(args,"detector_rgb_resolution",None) is not None:
         mapping["detector_rgb_resolution"]=args.detector_rgb_resolution
+        mapping["experimental_detector_rerender"]=True
     if args.detector_python:
         mapping["detector_python"]=args.detector_python
     if args.detector_weights:

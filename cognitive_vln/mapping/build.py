@@ -308,6 +308,7 @@ def build(args,cfg):
                 write_json(root/"sam31-prefetch.json",{"status":"disabled","reason":"ledger_missing_categories_only"})
             consecutive_errors=0
             admitted_ledger_groups=set()
+            admitted_online_evidence=set()
             def admission_error(ctx, error):
                 nonlocal consecutive_errors
                 if isinstance(error, (TimeoutError, WorkerUnavailable)):
@@ -328,7 +329,9 @@ def build(args,cfg):
                 if range_result["rejected"]:
                     append_jsonl(root/"sam31_range_rejections.jsonl",
                                  {"view":ref,"detections":range_result["rejected"]})
-                if ctx.get("ledger_group"):admitted_ledger_groups.add(ctx["ledger_group"])
+                if ctx.get("ledger_group"):
+                    admitted_ledger_groups.add(ctx["ledger_group"])
+                    admitted_online_evidence.add(ctx["ledger_group"][0])
                 if ref not in detector_refs:detector_refs.append(ref)
                 sampling["original_selected_views" if ctx.get("reason")=="original_rgbd" else "simulator_selected_views"]+=1
                 accepted=range_result["accepted_categories"]
@@ -480,7 +483,7 @@ def build(args,cfg):
                     ctx.update(reason=reason,raw_proposals=response.get("raw_proposal_count"),
                                excluded=len(excluded))
                     pipeline.submit(ctx, lambda active=active,ref=ref,depth=depth,camera=camera,image=image:
-                                    admit_view(semantic,active,ref,depth,camera,image,source="sam31_rgbd"))
+                                    admit_view(semantic,active,ref,depth,camera,image,source="sam31_rgbd",calibrated=fixed_landmarks))
                 if index%50==0 or index==len(raw):
                     pipeline.drain()
                     print(f"SAM 3.1: {index}/{len(raw)} poses, {sampling['model_calls']} model calls, "
@@ -492,9 +495,16 @@ def build(args,cfg):
                 for entry in ledger.unreplayed_inputs(admitted_ledger_groups,"online"):
                     eid,aid,did=entry["evidence"],entry["artifact"],entry["detector"]
                     record=entry["record"];ref=record["ref"]
-                    image=Path(entry["path"]);depth_path=relpath(capture,record["depth_path"])
-                    if file_digest(image)!=entry["sha"] or file_digest(depth_path)!=record["depth_sha256"]:
-                        raise ValueError("online raw mask artifact changed: "+ref)
+                    if eid in admitted_online_evidence:
+                        raise ValueError("multiple artifact/model revisions for online observation: "+ref)
+                    fid,view=ref.split(":",1)
+                    original_record=frames[fid]["views"][view]
+                    image=relpath(capture,original_record["rgb"])
+                    depth_path=relpath(capture,original_record["depth"])
+                    if (file_digest(image)!=entry["sha"] or entry["sha"]!=record["rgb_sha256"]
+                            or file_digest(depth_path)!=record["depth_sha256"]
+                            or any(original_record["camera"].get(k)!=v for k,v in record["camera"].items())):
+                        raise ValueError("online raw mask RGB-D/calibration changed: "+ref)
                     response=combine_responses(ledger.responses(eid,aid,did),eid=eid,aid=aid,did=did)
                     active,excluded=sam31_mapping_detections(response,fixed_landmark_prompts(include_attribute_only=True))
                     active=mark_fixed_proposals(active)
@@ -507,7 +517,7 @@ def build(args,cfg):
                     if independent:label_images[ref]=str(image)
                     depth=load_depth(depth_path)
                     pipeline.submit(ctx,lambda active=active,ref=ref,depth=depth,camera=record["camera"],image=image:
-                                    admit_view(semantic,active,ref,depth,camera,image,source="sam31_rgbd"))
+                                    admit_view(semantic,active,ref,depth,camera,image,source="sam31_rgbd",calibrated=fixed_landmarks))
                     pipeline.drain()
                     sampling["online_raw_groups_replayed"]+=1
             if fixed_landmarks and errors:
