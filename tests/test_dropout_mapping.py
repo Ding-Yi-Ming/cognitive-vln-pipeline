@@ -127,6 +127,18 @@ def test_no_return_view_is_attempted_but_not_geometry():
 def test_suspended_targets_end_as_blocked_not_complete():
     request={"phase":"POST_TASK","exploration_scope":"global_completion",
              "frontier_catalog":[],"suspended_frontier_groups":3}
-    choice=automatic_global_choice(request)
-    assert choice["end"] and choice["blocked"]
-    assert automatic_global_choice({**request,"survey_available":True})["blocked"]  # unbound scan cannot revive suspended goals
+    # No executable goal triggers bounded cognition; it does not mean
+    # completion and cannot revive a suspended goal by an unbound scan.
+    assert automatic_global_choice(request) is None
+    assert automatic_global_choice({**request,"survey_available":True}) is None
+    from cognitive_vln.mapping.teacher_mapping import validate_action
+    from cognitive_vln.mapping.coverage import geometry_completion_reasons
+    import pytest
+    req={**request,"views":["front"],"global_geometry_ready":False}
+    with pytest.raises(ValueError,match="global gaps remain"):
+        validate_action({"end":True},req)
+    assert validate_action({"end":True,"blocked":True,"reason":"no safe goal"},req)["blocked"]
+    assert "unresolved sensor-limited or diagnostic boundaries" in geometry_completion_reasons({
+        "components":1,"active_cells":10,"observed_free_beyond_path_cells":4,
+        "unattached_visited_cells":0,"actionable_frontier_groups":3,
+        "pending_high_value_geometry_count":0,"unresolved_sensor_limited_count":3})

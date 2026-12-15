@@ -294,7 +294,9 @@ class MapAgent:
                             full_context_chars=len(__import__("json").dumps(context,ensure_ascii=False)),
                             model_context_chars=len(__import__("json").dumps(model_context,ensure_ascii=False,separators=(",",":"))))
                 self.processing_ledger.record_stage("cognition",cognition_id,"running",info)
-                with agent_context(self):raw=teacher.json_request(JOINT_PROMPT,model_context,images)
+                from .token_ledger import model_request_metrics,context_metrics
+                with agent_context(self),model_request_metrics(context_metrics(context,model_context)):
+                    raw=teacher.json_request(JOINT_PROMPT,model_context,images)
             except Exception as error:
                 self.processing_ledger.record_stage("cognition",cognition_id,"failed",{**info,"error":str(error)[:500]})
                 raise
@@ -580,8 +582,7 @@ class MapAgent:
              "model":teacher.request_settings(context)["model"],
              "input_evidence_refs":sorted(refs),"capture_phase":context.get("phase"),
              "image_manifest":[{"path":str(p),"sha256":file_digest(p)} for p in images],
-             "allowed_actions":{k:context[k] for k in ("navigation_targets","frontier_catalog","scan_yaws",
-                                 "max_forward_steps_by_yaw") if k in context}}
+             "allowed_actions":{k:context[k] for k in ("navigation_targets","observation_candidates","operation_catalog") if k in context}}
         self.audit(row)
         try:
             with self.token_ledger.track(request_id,teacher,system,context,images,list(aliases),self.store.state["revision"]):

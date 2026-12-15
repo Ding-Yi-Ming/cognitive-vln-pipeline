@@ -9,6 +9,39 @@ from time import monotonic
 import fcntl,json
 
 _CURRENT=ContextVar("mapping_token_request",default=None)
+_MODEL_METRICS=ContextVar("mapping_model_metrics",default=None)
+
+@contextmanager
+def model_request_metrics(metrics):
+    """Out-of-band audit counters. Never serialize into the model prompt."""
+    token=_MODEL_METRICS.set(metrics)
+    try:yield
+    finally:_MODEL_METRICS.reset(token)
+
+def text_estimate(text):
+    """Explicitly a UTF-8 byte heuristic, not a model tokenizer or billed usage."""
+    return (len(text.encode("utf-8"))+3)//4
+
+def context_metrics(full,projected):
+    audit=full.get("sensor_frontier_audit") or {}
+    fields=lambda c:{k:text_estimate(json.dumps(v,ensure_ascii=False,separators=(",",":"),allow_nan=False)) for k,v in c.items()}
+    return {"frontier_count_raw":audit.get("raw_frontier_count"),
+            "primary_count":audit.get("primary_goal_count"),
+            "alternate_count":audit.get("alternate_viewpoint_count"),
+            "diagnostic_count":audit.get("diagnostic_goal_count"),
+            "native_frontier_count":len(full.get("frontier_catalog",[])),
+            "model_frontier_count":len(projected.get("frontier_catalog",[])),
+            "model_observation_candidate_count":len(projected.get("observation_candidates",[])),
+            "native_operation_count":len(full.get("operation_catalog",[])),
+            "model_operation_count":len(projected.get("operation_catalog",[])),
+            "native_route_count":len(full.get("known_frontier_routes",[])),
+            "model_route_count":len(projected.get("known_frontier_routes",[])),
+            "native_viewpoint_count":sum(len(r.get("goal_viewpoints",[])) for r in full.get("frontier_catalog",[])),
+            "model_viewpoint_count":sum(r.get("direction_xz") is not None for r in projected.get("observation_candidates",[])),
+            "model_evidence_ref_count":len(set(projected.get("joint_evidence_refs",[]))),
+            "estimate_method":"utf8_bytes_divided_by_4_not_tokenizer",
+            "full_field_text_estimates":fields(full),"model_field_text_estimates":fields(projected)}
+
 
 def _hash(path):
     h=sha256()
@@ -119,6 +152,13 @@ class TokenLedger:
                      "context_json_chars":len(json.dumps(context,ensure_ascii=False,default=str,separators=(",",":"))),
                      "context_field_json_chars":{k:len(json.dumps(v,ensure_ascii=False,default=str,separators=(",",":"))) for k,v in context.items()},
                      "model_context_version":context.get("model_context_version"),
+                     "projection_metrics":_MODEL_METRICS.get(),
+                     "text_estimate_method":"utf8_bytes_divided_by_4_not_tokenizer",
+                     "system_text_estimate":text_estimate(system),
+                     "context_text_estimate":text_estimate(json.dumps(context,ensure_ascii=False,separators=(",",":"),allow_nan=False)),
+                     # Model-specific image tokens must come from a provider or
+                     # the matching official processor; never infer billing.
+                     "image_tokens_provider":None,
                      "frontier_count":len(context.get("frontier_catalog",[])),
                      "operation_count":len(context.get("operation_catalog",[])),
                      "correction":bool(context.get("validation_feedback")),
@@ -144,4 +184,6 @@ def record_transport(row):
     ledger,ident=active
     ledger.append({"event":"transport","request_id":ident,"event_type":row["event"],
                    "model":row.get("model"),"status":row.get("status"),"usage":row.get("usage"),
-                   "usage_source":row.get("usage_source"),"images":row.get("images")})
+                   "usage_source":row.get("usage_source"),"images":row.get("images"),
+                   "image_tokens_provider":((row.get("usage") or {}).get("input_tokens_details") or
+                       (row.get("usage") or {}).get("prompt_tokens_details") or {}).get("image_tokens")})

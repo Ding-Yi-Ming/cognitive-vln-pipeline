@@ -1489,9 +1489,9 @@ def collect(args, cfg):
                                  "observed_elevation_steps":rec.elevation_options,
                                  "observed_height_layers":[{"id":f.id,"y_m":f.y,"active_cells":int(f.nav.sum())} for f in connected],
                                  "blocked_cell_count":sum(int(f.blocked.sum()) for f in current_layers),
-                                 "local_frontier_candidates_note":"Unclassified sensor frontiers; GPT decides which are in the task region.",
+                                 "local_frontier_candidates_note":"Program-scoped native observation goals; not model-selected geometry.",
                                  "previous_deferred_frontiers":deferred+task_deferred,
-                                 "local_scope_policy":"GPT determines original task rooms/corridors from map and observations; no distance cutoff",
+                                 "local_scope_policy":"Native route scope and detour budget retain goal identity; GPT may assess semantic gaps.",
                                  "task_region_observations":[{"frame":d["frame"],"position":rec.frames[int(d["frame"][1:])]["pose"]["position"],
                                      "room":d["choice"].get("room"),"room_features":d["choice"].get("room_features",[]),"cues":d["choice"].get("cues",{}),
                                      "survey_cues":d["choice"].get("survey_cues",{}),"phase":d["phase"]}
@@ -1580,6 +1580,7 @@ def collect(args, cfg):
                             "navigation_replan_required":event.navigation_replan_required,
                             "event_fingerprint":event.event_fingerprint}
                         write_json(root/"request.json",{**request,"teacher_system":JOINT_PROMPT})
+                        write_json(root/"native_requests"/f"{serial:06d}.json",request)
                         print(f"Decision {serial} {phase} {ident}: {options}",flush=True)
                         command=root/f"action-{serial:03}.json"
                         try:

@@ -110,7 +110,9 @@ def model_operations(rows,context):
                          ((context.get("last_action_feedback") or {}).get("motion") or {}).get("failure"))
     # In a genuine recovery only, expose a few legal low-level moves. For
     # normal cognition do not offer ordinary frontier-associated actions.
-    rows=[r for r in rows if not r.get("frontier_id") or r.get("target_id") in semantic or
+    frontier_targets={t["id"] for t in context.get("navigation_targets",[]) if t.get("frontier_id")}
+    rows=[r for r in rows if (not r.get("frontier_id") and r.get("target_id") not in frontier_targets)
+          or r.get("target_id") in semantic or
           recovery_context and str(r.get("target_id")).startswith(("motion:","scan:"))]
     high=[r for r in rows if r.get("target_id") in targets]
     local=[r for r in rows if str(r.get("target_id")).startswith("motion:")]
@@ -224,6 +226,7 @@ def project_prompt_context(context):
     # No model-facing frontier registry or duplicated route expansion.
     for key in ("frontier_catalog","dispatch_frontiers","local_frontier_candidates",
                 "current_connected_actionable_frontiers","known_frontier_routes",
+                "local_frontier_candidates_ids","current_connected_actionable_frontiers_ids",
                 "previous_deferred_frontiers","suspended_frontier_ids",
                 "local_frontier_candidates_note","local_scope_policy"):
         result.pop(key,None)
