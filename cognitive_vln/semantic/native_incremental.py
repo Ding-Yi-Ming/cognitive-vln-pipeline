@@ -638,5 +638,17 @@ def apply_incremental(frozen, audit):
             raise ValueError("invalid native post-review dedup lineage")
         if observation_domain(result[eid])!="original":
             raise ValueError("post-review dedup target is not a native instance")
+        if d.get("identity_policy")=="single_confirmed_reference":
+            from .instance_lineage import observation_keys
+            ref=next(iter(refs))
+            native=result[eid]
+            # Preserve source evidence as metadata, never add native geometry
+            # to the simulator cluster or count it as a simulator camera view.
+            result[ref].setdefault("native_supplementary_evidence",[]).append({
+                "native_instance_id":eid,"source":"matterport3d_original_rgbd",
+                "category":native.get("category"),"raw_mask_ids":observation_keys(native),
+                "evidence_refs":sorted({o["frame"] for o in native.get("attributes",[]) if o.get("frame")}),
+                "coverage_fraction":d.get("coverage_fraction"),
+                "identity_policy":d["identity_policy"]})
         result.pop(eid)
     return result

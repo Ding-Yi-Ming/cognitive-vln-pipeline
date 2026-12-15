@@ -32,6 +32,27 @@ def detector_identity(meta,parameters):
     # compatibility; changing any of these creates a new detection namespace.
     return identity([PROTOCOL,meta,{k:v for k,v in parameters.items() if k not in {"image","classes"}}])
 
+def snapshot_processing_ledger(source_root,target_root):
+    """Copy a consistent SQLite snapshot, including WAL data, without editing capture."""
+    source=Path(source_root).resolve()/"processing.sqlite3"
+    target=Path(target_root).resolve()/"processing.sqlite3"
+    if source==target or not source.is_file() or target.exists():return False
+    target.parent.mkdir(parents=True,exist_ok=True)
+    temporary=target.with_suffix(".sqlite3.import")
+    if temporary.exists():temporary.unlink()
+    try:
+        src=sqlite3.connect(source.as_uri()+"?mode=ro",uri=True,timeout=60)
+        dst=sqlite3.connect(temporary,timeout=60)
+        try:src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        temporary.replace(target)
+    finally:
+        if temporary.exists():temporary.unlink()
+    return True
+
+
 class ProcessingLedger:
     def __init__(self,root):
         self.root=Path(root);self.root.mkdir(parents=True,exist_ok=True)
@@ -135,7 +156,9 @@ class ProcessingLedger:
         with self.connect() as db:
             sql="SELECT b.evidence,b.artifact,b.detector,e.record,a.path,a.sha,MIN(b.rowid) AS first FROM batches b JOIN evidence e ON b.evidence=e.id JOIN artifacts a ON b.artifact=a.id"
             args=()
-            if source is not None:sql+=" WHERE b.source=?";args=(source,)
+            if source=="online":
+                sql+=" WHERE b.source='online' OR EXISTS(SELECT 1 FROM online_photo_tasks t WHERE t.evidence=b.evidence AND t.artifact=b.artifact AND t.detector=b.detector)"
+            elif source is not None:sql+=" WHERE b.source=?";args=(source,)
             sql+=" GROUP BY b.evidence,b.artifact,b.detector ORDER BY first"
             return [{**dict(row),"record":json.loads(row["record"])} for row in db.execute(sql,args)]
     def unreplayed_inputs(self,admitted,source=None):
@@ -185,6 +208,18 @@ class ProcessingLedger:
                 response=invoke(missing)
                 if not isinstance(response,dict) or not isinstance(response.get("detections"),list) or response.get("error") or response.get("status") in {"failed","partial","error"}:
                     raise ValueError("incomplete detector response")
+                from math import isfinite
+                for field in ("detections","max_detections_excluded","same_mask_suppressed"):
+                    rows=response.get(field,[])
+                    if not isinstance(rows,list):raise ValueError("invalid detector mask collection")
+                    for row in rows:
+                        if not isinstance(row,dict) or not isinstance(row.get("proposal_hint",row.get("category")),str):
+                            raise ValueError("invalid detector category record")
+                        polygon=row.get("polygon")
+                        if not isinstance(polygon,list) or len(polygon)<3 or any(
+                                not isinstance(p,list) or len(p)!=2 or any(
+                                    not isinstance(v,(float,int)) or not isfinite(v) or not 0<=v<=1 for v in p) for p in polygon):
+                            raise ValueError("invalid normalized detector mask")
                 # Include suppressed candidates in coverage accounting; the
                 # raw detector result remains immutable even after rejection.
                 batch_id=identity([eid,aid,did,missing,response])

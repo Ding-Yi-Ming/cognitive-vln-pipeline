@@ -261,9 +261,11 @@ def build(args,cfg):
         independent=independent_labeling(mapping) and not args.no_detector
         fixed_landmarks=landmark_enabled(cfg)
         from .map_agent import active_agent,agent_dir
-        from .processing_ledger import ProcessingLedger,sensor_record,detector_identity,combine_responses,identity,evidence_id
+        from .processing_ledger import ProcessingLedger,sensor_record,detector_identity,combine_responses,identity,evidence_id,snapshot_processing_ledger
         agent=active_agent()
-        ledger=ProcessingLedger(agent.store.root if agent is not None else agent_dir(root))
+        ledger_root=agent.store.root if agent is not None else agent_dir(root)
+        snapshot_processing_ledger(agent_dir(capture),ledger_root)
+        ledger=ProcessingLedger(ledger_root)
         online_refs=ledger.online_evidence_refs()
         archived_refs={f"{fid}:{view}" for fid,frame in frames.items() for view,record in frame["views"].items() if record.get("rgb") and record.get("depth")}
         if online_refs-archived_refs:raise ValueError("online raw observations absent from committed capture: "+str(sorted(online_refs-archived_refs)))

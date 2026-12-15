@@ -53,3 +53,20 @@ def test_ledger_enforces_photo_skip_and_explicit_recovery(tmp_path):
     with pytest.raises(ValueError,match="explicit recovery"):
         l.detect(e,a,d,["chair"],"offline",lambda _:pytest.fail("must not invoke"))
     assert l.offline_categories(e,a,d,full_offline_prompts())==["chair"]
+
+def test_rebuild_snapshot_keeps_photo_lock(tmp_path):
+    from cognitive_vln.mapping.processing_ledger import snapshot_processing_ledger
+    l,e,a,d=setup(tmp_path/"source")
+    l.detect(e,a,d,["sofa"],"online",empty)
+    assert snapshot_processing_ledger(l.root,tmp_path/"rebuilt")
+    copy=ProcessingLedger(tmp_path/"rebuilt")
+    assert copy.photo_status(e)=="online_completed"
+    assert copy.offline_categories(e,a,d,full_offline_prompts())==[]
+    assert not snapshot_processing_ledger(l.root,copy.root)
+
+def test_malformed_mask_does_not_lock_photo(tmp_path):
+    l,e,a,d=setup(tmp_path)
+    with pytest.raises(ValueError,match="invalid normalized"):
+        l.detect(e,a,d,["sofa"],"online",lambda _:{"detections":[{"category":"sofa","polygon":[]}]})
+    assert l.photo_status(e)=="online_failed"
+    assert not l.raw_masks()

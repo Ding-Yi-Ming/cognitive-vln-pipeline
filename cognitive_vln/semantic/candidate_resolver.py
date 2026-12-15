@@ -102,16 +102,21 @@ def resolve_candidates(state,key,row):
         entities[ident]={**base(item),**{k:item[k] for k in ("category","candidate_entity_ids","hypothesis","requires_detection")}}
         if item["requires_detection"] or item["hypothesis"]=="ambiguous":
             gap(ident,"entity","instance_association_unresolved",item["evidence_refs"])
+    prior_landmarks=deepcopy(landmarks)
+    claimed_landmarks=set()
     for i,item in enumerate(row.get("landmark_discovery",[])):
-        from ..mapping.landmark_discovery import normalize_detection_category
+        from ..mapping.landmark_discovery import normalize_detection_category,is_background_category
+        if is_background_category(item["proposed_category"]):continue
         normalized=normalize_detection_category(item["proposed_category"])
         # Merge only evidence-overlapping descriptions; same category in a room is
         # not sufficient proof of object identity.
         description=" ".join(item["visual_description"].casefold().split())
-        ident=item.get("landmark_id") or next((k for k,v in landmarks.items() if
+        matches=[k for k,v in prior_landmarks.items() if k not in claimed_landmarks and
             " ".join(v.get("visual_description","").casefold().split())==description and
             v.get("detector_category")==normalized and
-            set(v.get("evidence_refs",[]))&set(item["evidence_refs"])),_id(state,key,"landmark",i))
+            set(v.get("evidence_refs",[]))&set(item["evidence_refs"])]
+        ident=item.get("landmark_id") or (matches[0] if len(matches)==1 else _id(state,key,"landmark",i))
+        claimed_landmarks.add(ident)
         old=landmarks.get(ident,{})
         fresh=base(item)
         conflict=bool(old and ((old.get("detector_category") and normalized and old["detector_category"]!=normalized) or

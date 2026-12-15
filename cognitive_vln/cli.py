@@ -184,6 +184,9 @@ def rebuild_map(argv):
         root.mkdir(parents=True,exist_ok=True)
         effective=root/"rebuild_config.json"
         write_json(effective,cfg)
+        from .mapping.map_agent import agent_dir
+        from .mapping.processing_ledger import snapshot_processing_ledger
+        snapshot_processing_ledger(agent_dir(capture),agent_dir(root))
         from .mapping.run import MappingRun
         with MappingRun(root,cfg,EVIDENCE_PROTOCOL) as run:
             run.agent.run_tool("REQUEST_SAM_DETECTION",lambda:build.main(["--config",str(effective),"--capture",str(capture),"--output",str(root/"geometry")]+
