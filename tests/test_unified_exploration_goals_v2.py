@@ -112,3 +112,30 @@ def test_zero_schedulable_goals_is_not_complete():
        "unattached_visited_cells":0,"exploration_policy_active":True,"actionable_frontier_groups":1,
        "pending_high_value_geometry_count":0,"unresolved_sensor_limited_count":1}
     assert "unresolved sensor-limited or diagnostic boundaries" in geometry_completion_reasons(a)
+
+
+def test_operation_catalog_active_filters_global_motion_bypass():
+    from cognitive_vln.mapping.map_agent_tools import operation_catalog,public_catalog
+    from cognitive_vln.mapping.map_agent_models import MapAgentPhase
+    req={"phase":"POST_TASK","exploration_registry_active":True,
+         "frontier_catalog":[{"id":"f","goal_id":"g","goal_revision":"r1","kind_flags":["OPEN_UNKNOWN"]}],
+         "known_frontier_routes":[{"id":"f","at_approach":False,"next_action":{"yaw":0,"steps":1},"viewpoint_id":"v1"}],
+         "navigation_targets":[{"id":"F1","frontier_id":"f"},{"id":"P1"}],
+         "max_forward_steps_by_yaw":{"+0":2,"+30":1},"survey_available":True,"scan_yaws":[30]}
+    rows=public_catalog(operation_catalog(req,MapAgentPhase.GLOBAL_COVERAGE))
+    ids={r["target_id"] for r in rows}
+    assert "F1" in ids and "motion:+0:1" in ids
+    assert "P1" not in ids and "motion:+0:2" not in ids and "motion:+30:1" not in ids
+    assert "survey" not in ids and "scan:+30" not in ids
+    assert next(r for r in rows if r["target_id"]=="F1")["viewpoint_id"]=="v1"
+
+def test_local_deferred_goal_not_offered_but_task_waypoint_survives():
+    from cognitive_vln.mapping.map_agent_tools import operation_catalog
+    from cognitive_vln.mapping.map_agent_models import MapAgentPhase
+    req={"phase":"TASK","exploration_registry_active":True,
+         "frontier_catalog":[{"id":"f","goal_id":"g","goal_revision":"r1"}],"local_frontier_candidates":[],
+         "known_frontier_routes":[{"id":"f","at_approach":False}],
+         "navigation_targets":[{"id":"F1","frontier_id":"f"},{"id":"P1"}]}
+    rows=operation_catalog(req,MapAgentPhase.EXPLORE_TASK)
+    assert ("EXECUTE_TASK_WAYPOINT","F1") not in rows
+    assert ("EXECUTE_TASK_WAYPOINT","P1") in rows

@@ -1413,6 +1413,14 @@ def collect(args, cfg):
                         catalog=[{**{k:v for k,v in f.items() if k not in {"boundary_xz_cells","local_evidence_signature","unknown_interface_cells","conflict_interface_cells","unknown_target_cells"}},
                                   "known_route_from_current":route_map.get(f["id"])} for f in catalog]
                         deferred_ids={f["id"] for f in task_deferred}
+                        if live_audit.get("exploration_policy_active") and phase=="TASK":
+                            detour=cfg.get("mapping_agent",{}).get("max_observation_detour_m",4)
+                            for f in catalog:
+                                route=route_map.get(f["id"])
+                                if route is None or route["known_path_distance_m"]>detour:
+                                    deferred_ids.add(f["id"])
+                            live_audit["scope_deferred_goal_ids"]=[f["goal_id"] for f in catalog if f["id"] in deferred_ids]
+                            waypoints=[w for w in waypoints if w.get("frontier_id") not in deferred_ids]
                         local_catalog=[f for f in catalog if f["id"] not in deferred_ids]
                         targets=local_catalog if phase=="TASK" else catalog
                         context=rec.exploration_context(options,targets)
@@ -1703,7 +1711,7 @@ def collect(args, cfg):
                             agent.record_execution(request,note["motion"],rec.frames[execution_frame_start:],root)
                             continue
                         if choice.get("survey"):
-                            focused=by_id.get(choice.get("frontier_id"),{}).get("frontier_position") if phase=="POST_TASK" and final_task else None
+                            focused=by_id.get(choice.get("frontier_id"),{}).get("frontier_position") if phase=="POST_TASK" and final_task or request.get("exploration_registry_active") else None
                             obs,pending_survey=(rec.survey(obs,ident,"teacher_requested",frontier_position=focused)
                                                 if focused is not None else rec.survey(obs,ident,"teacher_requested"))
                             note["motion"]={"moves":0,"survey":pending_survey}
@@ -1724,6 +1732,15 @@ def collect(args, cfg):
                         joint_row=agent.store.state["joint_decisions"].get(f"{ident}:{serial}",{})
                         if joint_row.get("observation_request") and (note["motion"].get("arrived") or (choice.get("survey") or choice.get("steps")==0) and not note["motion"].get("failure")):
                             rec.save(obs,ident,"decision")
+                        if choice.get("goal_id"):
+                            note["motion"].update({k:choice[k] for k in ("goal_id","goal_revision","viewpoint_id","observation_purpose","frontier_id") if k in choice})
+                            append_jsonl(root/"exploration_goals.jsonl",{"event":"observation_execution","task":ident,"phase":phase,
+                                "frame":frame,"policy_version":live_audit.get("exploration_policy_version"),
+                                "registry_revision":live_audit.get("exploration_registry_revision"),
+                                "goal_id":choice["goal_id"],"goal_revision":choice.get("goal_revision"),
+                                "viewpoint_id":choice.get("viewpoint_id"),"failure":note["motion"].get("failure"),
+                                "arrived":note["motion"].get("arrived"),"new_frame_ids":[f["id"] for f in rec.frames[execution_frame_start:]],
+                                "observation_verified":False})
                         agent.record_execution(request,note["motion"],rec.frames[execution_frame_start:],root)
                         if choice.get("frontier_id"):
                             motion=note["motion"]

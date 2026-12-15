@@ -211,6 +211,11 @@ def frontier_routes(floors,position,forward,options,frontiers,graph=None,*,surve
                 "crosses_height_layers":len({i for i,_ in path})>1,
                 "approach_position":points[-1],
                 "next_action":None}
+        if row.get("goal_viewpoints"):
+            view=min(row["goal_viewpoints"],key=lambda v:dist(v["position"],points[-1]))
+            if dist(view["position"],points[-1])<=.15:
+                result["viewpoint_id"]=view["viewpoint_id"]
+                result["viewpoint_novelty"]=view["expected_novelty"]
         # Arrived at the confirmed approach: inspect the opening using live
         # evidence, not an automatic move into the unknown boundary.
         arrived=(costs[target]<=.26 and np.linalg.norm((np.asarray(position)-np.asarray(points[-1]))[[0,2]])<=.22
@@ -320,6 +325,7 @@ def navigation_targets(floors,position,forward,frontiers,routes,graph,limit=18,p
         targets.append({"id":row["map_label"],"kind":"frontier_approach",
                         "frontier_id":row["id"],"position":point,"floor_id":f.id,
                         **{k:row[k] for k in ("goal_id","goal_revision","kind_flags") if k in row},
+                        **{k:route[k] for k in ("viewpoint_id","viewpoint_novelty") if k in route},
                         "known_path_distance_m":route["known_path_distance_m"]})
         route["target_id"]=row["map_label"]
     # Choose diverse reachable goals; farther waypoints are selected by path

@@ -102,7 +102,8 @@ class MapAgent:
         new_visual=sorted(k for k,v in refs.items() if k not in prior_refs and v.get("evidence_id",k) not in known_evidence_ids and v.get("frame_id") in independent_ids and v.get("rgb_sha256") and v.get("depth_sha256") and v.get("camera_pose_world"))
         self.store.register_evidence(refs)
         row={"seq":request.get("seq"),"task":request.get("task"),"phase":self.phase.value,
-             "result":deepcopy(result),"evidence_refs":sorted(refs)}
+             "result":deepcopy(result),"evidence_refs":sorted(refs),
+             "independent_measured_rgbd_refs":new_visual}
         # Motion is recorded as executed by the native guard, never a GPT assertion.
         self.store.apply_event(event_id=uuid4().hex,base_revision=self.store.state["revision"],
             source="capture_executor",operation="motion_result",evidence_refs=sorted(refs),

@@ -162,6 +162,7 @@ def build_observation_goals(raw_candidates,floors,config):
                         "suppression_reason":"overlapping_predicted_observation",
                         "unique_unobserved_target_refs":serial(unique)})
     dispatch=[]
+    signatures={r["candidate_id"]:r.get("local_evidence_signature") for r in raw}
     for g in primary:
         row=g["source"]
         views=g["viewpoints"]
@@ -172,8 +173,9 @@ def build_observation_goals(raw_candidates,floors,config):
                          "approach_positions":[v["position"] for v in views] if views else row["approach_positions"],
                          "alternate_viewpoint_ids":g["alternate_viewpoint_ids"],
                          "source_candidate_ids":g["source_candidate_ids"],
+                         "goal_viewpoints":[{k:v[k] for k in ("viewpoint_id","position","direction_xz","expected_novelty")} for v in views],
                          "unknown_target_cells":g["remaining_unobserved_target_refs"],
-                         "local_evidence_signature":digest([row.get("local_evidence_signature"),
+                         "local_evidence_signature":digest([[(cid,signatures[cid]) for cid in g["source_candidate_ids"]],
                               [(v["viewpoint_id"],v["visibility_potential"]) for v in views]])})
     for row in dispatch:
         row["goal_revision"]=row["local_evidence_signature"]
@@ -292,11 +294,16 @@ def goal_binding(request,choice,*,allow_semantic=False):
         if fid is None:
             choice["observation_purpose"]="ELEVATION" if native_elevation else "SAFETY_RECOVERY"
     if fid is not None:
+        if request.get("phase")=="TASK" and "local_frontier_candidates" in request and fid not in {g["id"] for g in request["local_frontier_candidates"]}:
+            raise ValueError("observation goal deferred outside local scope")
         goal=goals[fid]
         if choice.get("goal_revision") is not None and choice["goal_revision"]!=goal.get("goal_revision"):
             raise ValueError("observation goal revision no longer offered")
         if choice.get("goal_id") is not None and choice["goal_id"]!=goal["goal_id"]:
             raise ValueError("observation goal identity no longer offered")
+        if choice.get("viewpoint_id") and routes.get(fid,{}).get("viewpoint_id")!=choice["viewpoint_id"]:
+            raise ValueError("observation viewpoint no longer offered")
+        if routes.get(fid,{}).get("viewpoint_id"):choice["viewpoint_id"]=routes[fid]["viewpoint_id"]
         choice.update(frontier_id=fid,goal_id=goal["goal_id"],goal_revision=goal.get("goal_revision"),
                       observation_purpose="MAP_UNKNOWN_SPACE" if "OPEN_UNKNOWN" in goal.get("kind_flags",[]) else "VERIFY_CONNECTIVITY")
     return choice

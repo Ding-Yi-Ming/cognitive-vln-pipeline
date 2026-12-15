@@ -1,0 +1,213 @@
+{
+  "source_map_sha256": "f349e2620463aadaa3c88b929fb88099127d4a337a491627e1fdb39833bb2a77",
+  "raw_candidate_count": 11,
+  "annotated_primary_count": 3,
+  "algorithm_selection_tested": false,
+  "original_classification_counts": {
+    "contradictory_passage": 7,
+    "unconfirmed_open_boundary": 4
+  },
+  "diagnostic_radius_m": 0.5,
+  "candidates": [
+    {
+      "annotation": "N0",
+      "source_candidate_index": 0,
+      "xz_m": [
+        -10.65,
+        0.75
+      ],
+      "original_classification": "contradictory_passage",
+      "original_expected_gain_cells": 2,
+      "boundary_cells": 4,
+      "boundary_touching_unknown_cells": 0,
+      "unknown_cells_in_original_proxy": 0,
+      "unknown_component_ids": [],
+      "annotated_snapshot_role": "not_primary_goal"
+    },
+    {
+      "annotation": "N1",
+      "source_candidate_index": 1,
+      "xz_m": [
+        -8.65,
+        1.9500000000000002
+      ],
+      "original_classification": "contradictory_passage",
+      "original_expected_gain_cells": 10,
+      "boundary_cells": 3,
+      "boundary_touching_unknown_cells": 0,
+      "unknown_cells_in_original_proxy": 4,
+      "unknown_component_ids": [
+        1
+      ],
+      "annotated_snapshot_role": "not_primary_goal"
+    },
+    {
+      "annotation": "A1",
+      "source_candidate_index": 2,
+      "xz_m": [
+        -7.95,
+        0.75
+      ],
+      "original_classification": "unconfirmed_open_boundary",
+      "original_expected_gain_cells": 22,
+      "boundary_cells": 2,
+      "boundary_touching_unknown_cells": 2,
+      "unknown_cells_in_original_proxy": 22,
+      "unknown_component_ids": [
+        1
+      ],
+      "annotated_snapshot_role": "alternate_viewpoint_not_independent_goal"
+    },
+    {
+      "annotation": "P2",
+      "source_candidate_index": 3,
+      "xz_m": [
+        -7.45,
+        1.75
+      ],
+      "original_classification": "unconfirmed_open_boundary",
+      "original_expected_gain_cells": 104,
+      "boundary_cells": 15,
+      "boundary_touching_unknown_cells": 15,
+      "unknown_cells_in_original_proxy": 104,
+      "unknown_component_ids": [
+        1
+      ],
+      "annotated_snapshot_role": "primary_observation_goal"
+    },
+    {
+      "annotation": "P1",
+      "source_candidate_index": 4,
+      "xz_m": [
+        -6.65,
+        0.25
+      ],
+      "original_classification": "contradictory_passage",
+      "original_expected_gain_cells": 57,
+      "boundary_cells": 17,
+      "boundary_touching_unknown_cells": 15,
+      "unknown_cells_in_original_proxy": 56,
+      "unknown_component_ids": [
+        1
+      ],
+      "annotated_snapshot_role": "primary_observation_goal"
+    },
+    {
+      "annotation": "N5",
+      "source_candidate_index": 5,
+      "xz_m": [
+        -1.55,
+        -3.6500000000000004
+      ],
+      "original_classification": "contradictory_passage",
+      "original_expected_gain_cells": 1,
+      "boundary_cells": 3,
+      "boundary_touching_unknown_cells": 0,
+      "unknown_cells_in_original_proxy": 0,
+      "unknown_component_ids": [],
+      "annotated_snapshot_role": "not_primary_goal"
+    },
+    {
+      "annotation": "N6",
+      "source_candidate_index": 6,
+      "xz_m": [
+        -1.35,
+        -4.25
+      ],
+      "original_classification": "contradictory_passage",
+      "original_expected_gain_cells": 1,
+      "boundary_cells": 2,
+      "boundary_touching_unknown_cells": 0,
+      "unknown_cells_in_original_proxy": 0,
+      "unknown_component_ids": [],
+      "annotated_snapshot_role": "not_primary_goal"
+    },
+    {
+      "annotation": "N7",
+      "source_candidate_index": 7,
+      "xz_m": [
+        -1.05,
+        -4.3500000000000005
+      ],
+      "original_classification": "contradictory_passage",
+      "original_expected_gain_cells": 1,
+      "boundary_cells": 1,
+      "boundary_touching_unknown_cells": 0,
+      "unknown_cells_in_original_proxy": 0,
+      "unknown_component_ids": [],
+      "annotated_snapshot_role": "not_primary_goal"
+    },
+    {
+      "annotation": "N8",
+      "source_candidate_index": 8,
+      "xz_m": [
+        1.35,
+        -3.95
+      ],
+      "original_classification": "contradictory_passage",
+      "original_expected_gain_cells": 1,
+      "boundary_cells": 2,
+      "boundary_touching_unknown_cells": 0,
+      "unknown_cells_in_original_proxy": 0,
+      "unknown_component_ids": [],
+      "annotated_snapshot_role": "not_primary_goal"
+    },
+    {
+      "annotation": "N9",
+      "source_candidate_index": 9,
+      "xz_m": [
+        2.45,
+        -0.05
+      ],
+      "original_classification": "unconfirmed_open_boundary",
+      "original_expected_gain_cells": 18,
+      "boundary_cells": 2,
+      "boundary_touching_unknown_cells": 2,
+      "unknown_cells_in_original_proxy": 18,
+      "unknown_component_ids": [
+        1
+      ],
+      "annotated_snapshot_role": "not_primary_goal"
+    },
+    {
+      "annotation": "P3",
+      "source_candidate_index": 10,
+      "xz_m": [
+        3.6500000000000004,
+        1.1500000000000001
+      ],
+      "original_classification": "unconfirmed_open_boundary",
+      "original_expected_gain_cells": 63,
+      "boundary_cells": 9,
+      "boundary_touching_unknown_cells": 9,
+      "unknown_cells_in_original_proxy": 63,
+      "unknown_component_ids": [
+        1
+      ],
+      "annotated_snapshot_role": "primary_observation_goal"
+    }
+  ],
+  "A1_P2_overlap": {
+    "A1_unknown_count": 22,
+    "P2_unknown_count": 104,
+    "overlapping_proxy_cells": 16,
+    "A1_unique_proxy_cells": 6
+  },
+  "limitations": [
+    "Primary count comes from user-confirmed annotations, not a new algorithm.",
+    "Proxy dilation does not measure occlusion-aware visibility, actual information gain, or traversability.",
+    "The exported map lacks complete raw depth and Fusion evidence; no full sensor replay is performed."
+  ],
+  "request_archive": {
+    "requests": 60,
+    "triple_equal_frontier_requests": 60,
+    "image_references": 221,
+    "unique_image_paths": 189,
+    "reported_codex_usage": {
+      "input_tokens": 8777289,
+      "output_tokens": 254128,
+      "cached_input_tokens": 471552
+    },
+    "note": "Image references are not image-token counts; reported usage is not independently reconciled provider billing."
+  }
+}

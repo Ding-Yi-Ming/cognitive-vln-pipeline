@@ -70,6 +70,8 @@ def summarize(rows):
             "input_tokens":inp,"output_tokens":out,"cache_read_tokens":cached,
             "usage_missing_calls":missing,"cache_read_usage_missing_calls":cache_missing,"usage_complete":missing==0,
             "image_inputs":count,"unique_image_hashes":len(hashes),"repeated_image_inputs":repeats,
+            "context_json_chars_reported":sum(r.get("context_json_chars",0) for r in requests.values()),
+            "context_chars_missing_requests":sum("context_json_chars" not in r for r in requests.values()),
             "same_task_region_purpose_repeated_images":same_purpose,
             "in_request_duplicate_images_removed":sum(len(r.get("aliases",[])) for r in requests.values()),
             "tokens_by_phase":dict(phases),"tokens_by_task":dict(tasks),"tokens_by_region":dict(regions),
@@ -97,7 +99,9 @@ class TokenLedger:
                      "state_revision":revision,"phase":context.get("agent_phase") or context.get("phase") or "review",
                      "purpose":("joint_cognition" if context.get("cognition_event",{}).get("requires_joint_cognition") else "navigation_replan") if context.get("cognition_task_id") else context.get("phase") or "review","task":context.get("task"),"region_id":context.get("region_id"),
                      "cognition_task_id":context.get("cognition_task_id"),"input_evidence_ids":context.get("input_evidence_ids",[]),
-                     "images":manifest,"aliases":aliases})
+                     "images":manifest,"aliases":aliases,
+                     "context_json_chars":len(json.dumps(context,ensure_ascii=False,default=str,separators=(",",":"))),
+                     "exploration_registry_revision":context.get("exploration_registry_revision")})
         token=_CURRENT.set((self,request_id))
         try:yield
         finally:_CURRENT.reset(token)

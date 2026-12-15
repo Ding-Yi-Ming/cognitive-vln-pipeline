@@ -26,13 +26,19 @@ def summarize(room):
     values={k:deepcopy(v) for k,v in room.items() if k in RoomKnowledgeSummary.model_fields}
     values["evidence_refs"]=values.get("evidence_refs",[])[-12:]
     values["observed_view_sectors"]=values.get("observed_view_sectors",[])[-12:]
+    allowed={"landmark_id","entity_id","portal_id","relation_id","region_id","category","proposed_category",
+             "detector_category","visual_description","visual_attributes","navigation_role","importance","visibility",
+             "confidence","semantic_status","geometry_status","detection_status","identity_status","status","source",
+             "description","opening_description","candidate_region_ids","candidate_entity_ids","subject_id","object_id",
+             "relation","reason","evidence_refs","last_assessed_revision","revision","canonical_entity_id","motion_status"}
     for key in ("landmarks","entity_candidates","portals","spatial_relations"):
-        values[key]=dict(list(values.get(key,{}).items())[-16:])
-        # A single view may support many records. Keep the references and
-        # measured sectors in the prompt, and the full replay data in the store.
-        for record in values[key].values():
-            record.pop("evidence_fingerprints",None)
-            record.pop("mask_observation_keys",None)
+        values[key]={ident:{k:v for k,v in record.items() if k in allowed}
+                     for ident,record in list(values.get(key,{}).items())[-16:]}
+    # Keep retained relationship endpoints in the same room snapshot, if owned here.
+    endpoints={v[k] for v in values["spatial_relations"].values() for k in ("subject_id","object_id") if isinstance(v.get(k),str)}
+    for key in ("landmarks","entity_candidates","portals"):
+        for ident in endpoints & set(room.get(key,{})):
+            values[key][ident]={k:deepcopy(v) for k,v in room[key][ident].items() if k in allowed}
     return RoomKnowledgeSummary.model_validate(values).model_dump(mode="json")
 
 def gap_id(room_id, proposal):

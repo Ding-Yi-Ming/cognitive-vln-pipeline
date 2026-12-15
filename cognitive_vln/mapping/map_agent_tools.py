@@ -13,6 +13,10 @@ def operation_catalog(request,phase):
     motion="EXECUTE_TASK_WAYPOINT" if task else "NAVIGATE_TO_VIEWPOINT"
     rows={}
     def offer(op,ident,choice,description):
+        if request.get("exploration_registry_active") and not (choice.get("geometry_repair") or choice.get("stop") or choice.get("end")):
+            from .exploration_goals import goal_binding
+            try:choice=goal_binding(request,choice)
+            except ValueError:return
         key=(op,ident)
         if key in rows:raise ValueError("duplicate offered operation")
         rows[key]={"operation":op,"target_id":ident,"choice":choice,"description":description}
@@ -45,7 +49,9 @@ def operation_catalog(request,phase):
 
 def public_catalog(catalog):
     return [{"operation":row["operation"],"target_id":row["target_id"],
-             "description":row["description"]} for row in catalog.values()]
+             "description":row["description"],
+             **{k:row["choice"][k] for k in ("frontier_id","goal_id","goal_revision","viewpoint_id","observation_purpose") if k in row["choice"]}}
+            for row in catalog.values()]
 
 def execution_choice(action,request,phase,*,known_gaps=()):
     from copy import deepcopy
