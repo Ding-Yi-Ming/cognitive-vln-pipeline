@@ -214,6 +214,12 @@ Keep the response concise. Report each landmark or perception request once acros
 and room fields. A landmark with requested_detection=true already requests SAM for its views.
 For spatial_relations use registered endpoints only. A working_landmarks key may identify an
 endpoint of a tentative relation. Use entity IDs for candidate_entity_ids and target_entity_ids.
+Copy landmark_id exactly from working_landmarks or leave it null for a new landmark.
+map_updates is optional. Its target_id must name an existing semantic record. Never put a
+geometry_repair_candidates ID, frontier or waypoint in map_updates, even for request_review.
+To inspect a geometry conflict select its offered REQUEST_SURVEY operation with the exact
+repair: target in navigation. If moving instead, leave that repair for a future decision.
+Each deferred_frontiers entry must have id from frontier_catalog and a nonempty reason.
 For each threshold_pixels entry give one [u, v] point normalized to [0, 1] on that evidence view.
 For a sufficient dimension use unresolved_areas=[] and record minor caveats in reason.
 Set candidate_viewpoint_id only for a dedicated observation. It requires a pending gap owned by

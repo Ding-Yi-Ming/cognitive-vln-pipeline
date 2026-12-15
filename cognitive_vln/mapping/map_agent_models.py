@@ -22,7 +22,7 @@ class ObservationNotes(BaseModel):
     cues:dict[str,list[str]]=Field(default_factory=dict)
     survey_cues:dict[str,list[str]]=Field(default_factory=dict)
     hazards:list[dict[str,Any]]=Field(default_factory=list)
-    deferred_frontiers:list[dict[str,Any]]=Field(default_factory=list)
+    deferred_frontiers:list[dict[str,Any]]=Field(default_factory=list, description="Each entry needs id from frontier_catalog and reason. Use [] when none apply.")
     frontier_id:Optional[str]=None
     local_intent:Optional[Literal["fill_nearby_gap","inspect_ambiguous_boundary","return_to_local_gap"]]=None
     uncertainty:Optional[str]=None
@@ -73,12 +73,12 @@ class PortalProposal(Proposal):
     threshold_pixels:dict[str,list[float]]=Field(default_factory=dict)
 
 class MapUpdateProposal(Proposal):
-    target_id:str
+    target_id:str=Field(description="Registered semantic record only. Geometry repairs are separate navigation operations.")
     operation:Literal["add_semantic_evidence","request_review"]
     reason:str=Field(min_length=1,max_length=300)
 
 class LandmarkCandidate(Proposal):
-    landmark_id:Optional[str]=None
+    landmark_id:Optional[str]=Field(default=None, description="Exact working_landmarks key or null for a new landmark.")
     region_id:Optional[str]=Field(default=None, description="Registered region ID or null if not yet assigned. Never use a room ID.")
     candidate_entity_ids:list[str]=Field(default_factory=list,max_length=8)
     visual_attributes:list[str]=Field(default_factory=list,max_length=8)
