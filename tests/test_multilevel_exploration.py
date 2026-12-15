@@ -188,7 +188,7 @@ class MultiLevel(unittest.TestCase):
         self.assertFalse(a["multilevel"]["all_connected_levels_observed_frontiers_resolved"])
         self.assertEqual(a["multilevel"]["connected_floor_like_levels"][0]["status"],"observed_frontiers_resolved")
         self.assertEqual(a["multilevel"]["connected_floor_like_levels"][1]["status"],"unresolved")
-        self.assertIn("unresolved actionable frontiers",geometry_completion_reasons(a))
+        self.assertIn("unresolved observation goals",geometry_completion_reasons(a))
 
 
 if __name__=="__main__":

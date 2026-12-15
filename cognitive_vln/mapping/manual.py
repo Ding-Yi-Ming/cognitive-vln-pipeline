@@ -1432,7 +1432,8 @@ def collect(args, cfg):
                                 key not in graph[0] or abs(dest.xyz(key[1])[1]-endpoint[1])>.12))
                         plan=rec.survey_plan()
                         routes=frontier_routes(current_layers,current,sim.forward(),options,catalog,graph,
-                                               survey_yaws=plan if phase=="POST_TASK" and final_task else None)
+                                               survey_yaws=plan if phase=="POST_TASK" and final_task else None,
+                                               scan_yaws=rec.scan_options())
                         waypoints=navigation_targets(current_layers,current,sim.forward(),catalog,routes,graph,
                             mapping.get("waypoint_navigation",{}).get("max_waypoints",18),
                             permitted=lambda a,b: rec.forward_guard(a,b) is None)

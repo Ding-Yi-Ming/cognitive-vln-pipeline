@@ -129,4 +129,4 @@ def test_suspended_targets_end_as_blocked_not_complete():
              "frontier_catalog":[],"suspended_frontier_groups":3}
     choice=automatic_global_choice(request)
     assert choice["end"] and choice["blocked"]
-    assert automatic_global_choice({**request,"survey_available":True})["survey"]
+    assert automatic_global_choice({**request,"survey_available":True})["blocked"]  # unbound scan cannot revive suspended goals

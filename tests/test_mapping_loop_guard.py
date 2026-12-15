@@ -160,11 +160,20 @@ class CollectorLoop(unittest.TestCase):
                 return {"yaw":180,"steps":1}
         def automatic(request):
             auto_calls.append(request)
-            return {"yaw":0 if len(auto_calls)==1 else 180,"steps":1}
+            route=next(r for r in request["known_frontier_routes"] if r.get("next_action")=={"yaw":0 if len(auto_calls)==1 else 180,"steps":1})
+            return {"frontier_id":route["id"],**route["next_action"]}
+        original_routes=manual.frontier_routes
+        def cycle_routes(*args,**kwargs):
+            # Isolate a faulty native route planner that repeatedly offers a
+            # safe but cyclic leg of an admitted goal. Do not bypass binding.
+            routes=original_routes(*args,**kwargs)
+            if routes:
+                routes[0]["next_action"]={"yaw":0 if not auto_calls else 180,"steps":1}
+            return routes
         tasks=[{"id":"loop","start":[.55,0,2.55],"rotation":[0,0,0,1],"instruction":"Go forward."}]
         with tempfile.TemporaryDirectory() as tmp:
             args=SimpleNamespace(output=tmp,resume=False,revisit=None,teacher="gpt",no_detector=True,teacher_max_calls=None,max_decisions=6)
-            with patch.object(manual,"Habitat",return_value=sim), patch.object(manual,"scene",return_value=SimpleNamespace(path="test",identity=lambda:{"scene":"test"})), patch.object(manual,"select",return_value={"mapping":tasks,"evaluation":[]}), patch.object(manual,"MappingTeacher",GPT), patch.object(manual,"automatic_global_choice",side_effect=automatic):
+            with patch.object(manual,"Habitat",return_value=sim), patch.object(manual,"scene",return_value=SimpleNamespace(path="test",identity=lambda:{"scene":"test"})), patch.object(manual,"select",return_value={"mapping":tasks,"evaluation":[]}), patch.object(manual,"MappingTeacher",GPT), patch.object(manual,"automatic_global_choice",side_effect=automatic), patch.object(manual,"frontier_routes",side_effect=cycle_routes):
                 manual.collect(args,cfg)
             trace=manual.read_traces(Path(tmp)/"teacher_trajectories.jsonl")[0]
             global_calls=[r for r in calls if r["phase"]=="POST_TASK"]

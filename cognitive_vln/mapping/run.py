@@ -7,7 +7,7 @@ from .map_agent_models import MapAgentPhase
 class MappingRun:
     def __init__(self,root,config,sensor_protocol):
         from .exploration_goals import policy
-        policy(config["mapping"])
+        policy(config.get("mapping",{}))
         self.root=Path(root).resolve()
         self.agent=MapAgent(MapKnowledgeState(self.root/"agent",config["scene"],
             capture_config_identity(config),sensor_protocol),settings(config),room_policy(config))

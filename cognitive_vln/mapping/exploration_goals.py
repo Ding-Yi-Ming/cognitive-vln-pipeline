@@ -271,9 +271,10 @@ def goal_binding(request,choice,*,allow_semantic=False):
         if choice.get("survey") or count==0:
             candidates=[key for key,route in routes.items() if route.get("at_approach") and
                          (route.get("survey_available",request.get("survey_available")) if choice.get("survey") else
-                          type(yaw) is int and yaw in request.get("scan_yaws",[]))]
+                          type(yaw) is int and yaw in route.get("scan_yaws",request.get("scan_yaws",[])))]
         else:
-            candidates=[key for key,route in routes.items() if route.get("next_action")=={"yaw":yaw,"steps":count}]
+            candidates=[key for key,route in routes.items() if route.get("next_action")=={"yaw":yaw,"steps":count} or
+                        (count==1 and route.get("at_approach") and route.get("approach_adjustment_yaw")==yaw and "ELEVATION" in goals[key].get("kind_flags",[]))]
             if count==1:
                 from ..habitat import signed_turn
                 pose=request.get("pose",{})

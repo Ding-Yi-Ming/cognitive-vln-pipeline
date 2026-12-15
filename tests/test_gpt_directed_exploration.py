@@ -73,8 +73,11 @@ class GPTDirectedExploration(unittest.TestCase):
                     return {"navigate_to":target["id"]}
                 if len(calls)==2:
                     assert request["last_action_feedback"]["motion"]["arrived"]
-                    assert not request["survey_available"] and 30 in request["scan_yaws"]
-                    return {"yaw":30,"steps":0}
+                    assert not request["survey_available"]
+                    scans=[r for r in request["operation_catalog"] if r["operation"]=="REQUEST_SURVEY" and str(r["target_id"]).startswith("scan:")]
+                    assert scans and all(r.get("goal_id") for r in scans)
+                    angle=int(scans[0]["target_id"].split(":")[1])
+                    return {"yaw":angle,"steps":0}
                 assert request["last_action_feedback"]["motion"]["moves"]==0
                 return {"end":True,"blocked":True,"reason":"Synthetic remaining boundary"}
         tasks=[{"id":str(i),"start":[.55,0,2.55],"rotation":[0,0,0,1],
@@ -98,7 +101,8 @@ class GPTDirectedExploration(unittest.TestCase):
             self.assertEqual(global_trace["global_geometry_decisions"],0)
             post=[d for d in global_trace["decisions"] if d["phase"]=="POST_TASK"]
             self.assertTrue(post[0]["motion"]["arrived"])
-            self.assertEqual({k:post[1]["choice"][k] for k in ("yaw","steps")},{"yaw":30,"steps":0})
+            self.assertEqual(post[1]["choice"]["steps"],0)
+            self.assertTrue(post[1]["choice"]["goal_id"])
             self.assertEqual(post[1]["motion"]["start"],post[1]["motion"]["end"])
             self.assertEqual(global_trace["post_task"]["termination"],"global_blocked")
             manual.validate_task_traces(traces,2)
@@ -115,7 +119,12 @@ class GPTDirectedExploration(unittest.TestCase):
             def __init__(self,*args): pass
             def legacy_request(self,system,request,images):
                 requests.append(request)
-                return {"stop":True} if request["phase"]=="TASK" else {"yaw":0,"steps":1}
+                if request["phase"]=="TASK":return {"stop":True}
+                motions=[r for r in request["operation_catalog"] if r.get("goal_id") and str(r["target_id"]).startswith("motion:") and r["target_id"].endswith(":1") and r["target_id"].split(":")[1]=="+0"]
+                if motions:return {"yaw":0,"steps":1}
+                scans=[r for r in request["operation_catalog"] if r.get("goal_id") and str(r["target_id"]).startswith("scan:") and abs(int(r["target_id"].split(":")[1]))==15]
+                if scans:return {"yaw":int(scans[0]["target_id"].split(":")[1]),"steps":0}
+                return {"end":True,"blocked":True,"reason":"no goal-bound one-action continuation"}
         tasks=[{"id":"0","start":[.55,0,2.55],"rotation":[0,0,0,1],"instruction":"Inspect the room."}]
         with tempfile.TemporaryDirectory() as tmp, \
                 patch.object(manual,"Habitat",return_value=sim), \
@@ -142,7 +151,12 @@ class GPTDirectedExploration(unittest.TestCase):
             self.assertEqual(trace["task_end_step"],original["task_end_step"])
             self.assertEqual(trace["steps"][:len(original["steps"])],original["steps"])
             self.assertTrue(trace["decisions"][len(original["decisions"])-1]["continued_global_pass"])
-            self.assertEqual(trace["post_task"]["actions"],2)
+            self.assertGreaterEqual(trace["post_task"]["actions"],1)
+            self.assertLessEqual(trace["post_task"]["actions"],2)
+            # A remaining budget is not permission to move without a goal.
+            if trace["post_task"]["actions"]==1:
+                self.assertTrue(trace["decisions"][-1]["choice"]["blocked"])
+                self.assertFalse(any(r.get("goal_id") and (r.get("target_id")=="motion:+0:1" or str(r.get("target_id")).startswith("scan:") and abs(int(r["target_id"].split(":")[1]))==15) for r in requests[0]["operation_catalog"]))
             self.assertEqual(read_json(root/"config.json"),continued_cfg)
             manual.validate_task_traces(traces,1)
 

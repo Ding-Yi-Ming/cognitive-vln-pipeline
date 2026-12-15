@@ -210,7 +210,7 @@ def known_routes(floors,position,target=None):
     return costs,parents
 
 
-def frontier_routes(floors,position,forward,options,frontiers,graph=None,*,survey_yaws=None):
+def frontier_routes(floors,position,forward,options,frontiers,graph=None,*,survey_yaws=None,scan_yaws=()):
     """Route to known approach cells; expose at most one safe next macro per target.
 
     A route is not permission to blindly execute it. Each new macro is selected
@@ -226,6 +226,7 @@ def frontier_routes(floors,position,forward,options,frontiers,graph=None,*,surve
         turn=signed_turn(forward,np.subtract(row["frontier_position"],position))
         directed_survey=survey_yaws is not None and any(
             abs((y["yaw"]-turn+180)%360-180)<=60 for y in survey_yaws)
+        directed_scan=[yaw for yaw in scan_yaws if abs((yaw-turn+180)%360-180)<=60]
         advance= row.get("classification")!="contradictory_passage" and any(
             limit>0 and abs((int(yaw)-turn+180)%360-180)<=31
             for yaw,limit in options.items()) and dist(row["frontier_position"],position)>.18
@@ -245,7 +246,7 @@ def frontier_routes(floors,position,forward,options,frontiers,graph=None,*,surve
                               dist(recent[-1]["position"],actual)<=.25 and
                               dist(position,actual)<=.25)
             current_site=costs[key]<=.26 and dist(position,actual)<=.24
-            if survey_yaws is not None and current_site and not (directed_survey or advance):
+            if survey_yaws is not None and current_site and not (directed_survey or directed_scan or advance):
                 # Full current-pose panorama has already been captured.
                 # A different safe observation point is more useful here.
                 failures+=2
@@ -315,6 +316,7 @@ def frontier_routes(floors,position,forward,options,frontiers,graph=None,*,surve
                 result["approach_adjustment_yaw"]=min(adjustments)[1]
         if survey_yaws is not None and arrived:
             result["survey_available"]=bool(directed_survey)
+        if arrived:result["scan_yaws"]=directed_scan
         if result["next_action"] is None and not result["at_approach"]:
             result["next_action_unavailable"]="no current safe, non-repeated route step; inspect or choose another approach"
         routes.append(result)

@@ -393,7 +393,10 @@ class MappingQuality(unittest.TestCase):
                             validate_task_traces(traces,2)
                         continue
                     self.assertTrue(final["post_task"]["requested"])
-                    self.assertEqual(final["post_task"]["actions"],1)
+                    # The simulated sensor supplies no admitted goal: the correction
+                    # is an unbound step and must not be executed.
+                    self.assertEqual(final["post_task"]["actions"],0)
+                    self.assertTrue(final["decisions"][-1]["choice"]["blocked"])
                     self.assertEqual(final["post_task"]["termination"],"global_blocked")
                     self.assertNotIn("explore_after_stop",final["decisions"][0]["choice"])
                     self.assertTrue(any(r.get("validation_feedback") for r in calls))
