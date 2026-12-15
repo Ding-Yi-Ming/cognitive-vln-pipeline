@@ -38,7 +38,9 @@ class Fusion:
 
     def invalidate(self, ident):
         self._dirty_layers.add(ident)
-        self._coverage_cache.pop(ident,None)
+        # Keep world-aligned spatial dependencies across raster revisions.
+        # Coverage validates exact local content; never discard a whole layer's
+        # unaffected edge, approach, frontier and visibility computations.
 
     def invalidate_elevation(self, cells):
         """A new 3-D return can change support in overlapping height layers."""

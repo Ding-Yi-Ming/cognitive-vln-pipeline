@@ -5,6 +5,7 @@ visibility, free space, or traversability. The existing native guards remain aut
 """
 import numpy as np
 from ..io import digest
+from .spatial_tiles import fingerprint
 
 POLICY_VERSION="unified-observation-goals-v3"
 DEFAULTS={"overlap_fraction":.7,"local_radius_m":.5,"max_duplicate_distance_m":1.5}
@@ -105,10 +106,12 @@ def compatible(a,b,p,floor):
     return all(floor.contains(c,floor.free) and not blocked[c]
                for c in ray_cells(floor.index(va["position"]),floor.index(vb["position"])))
 
-def build_observation_goals(raw_candidates,floors,config):
+def build_observation_goals(raw_candidates,floors,config,*,spatial_by_floor=None):
     """One deterministic, stage-independent registry. Retain all raw candidates."""
     p=policy(config); by_floor={f.id:f for f in floors}
     raw=[]; admitted=[]; diagnostic=[]
+    spatial_by_floor=spatial_by_floor or {}
+    view_keys={fid:set() for fid in spatial_by_floor}
     for old in raw_candidates:
         row={**old,"candidate_id":candidate_id(old),"raw_classification":old.get("classification"),
              "legacy_local_gain_proxy":old.get("expected_gain_cells",0)}
@@ -119,7 +122,23 @@ def build_observation_goals(raw_candidates,floors,config):
         conflict=cells(row.get("conflict_interface_cells",[]))
         kinds=(["ELEVATION"] if is_elevation else
                (["OPEN_UNKNOWN"] if unknown else [])+(["CONNECTIVITY_REVIEW"] if conflict else []))
-        views=safe_viewpoints(row,floor,p) if floor is not None else []
+        spatial=spatial_by_floor.get(row["floor_id"])
+        if spatial is not None and floor is not None:
+            # A supercover ray lies entirely inside the bounding rectangle of
+            # its endpoints. Include every candidate pose and target, plus
+            # clearance and the actual safe/blocked masks, not just the frontier.
+            positions=row.get("approach_positions") or [row["approach_position"]]
+            endpoints=[floor.index(v) for v in positions]+[tuple(np.asarray(t)-floor.origin) for t in sorted(cells(row.get("unknown_target_cells",[])))]
+            endpoints=np.asarray(endpoints)
+            lo=np.maximum(0,endpoints.min(axis=0));hi=np.minimum(floor.nav.shape,endpoints.max(axis=0)+1)
+            key=row["candidate_id"];view_keys[row["floor_id"]].add(key)
+            sig=fingerprint(floor.origin,lo,hi,(floor.nav,floor.free,floor.blocked,floor.clearance),
+                (POLICY_VERSION,digest([positions,row["frontier_position"],row.get("unknown_target_cells",[]),p]),floor.cell))
+            # Goal merging extends lists: always copy the cached native views.
+            from copy import deepcopy
+            views=deepcopy(spatial.get("visibility_goals",key,sig,lambda:safe_viewpoints(row,floor,p)))
+        else:
+            views=safe_viewpoints(row,floor,p) if floor is not None else []
         potential=set().union(*(cells(v["visibility_potential"]) for v in views)) if views else set()
         # Preserve existing elevation and measured connectivity-review hypotheses;
         # do not let a zero unknown count remove an independent native repair.
@@ -144,6 +163,7 @@ def build_observation_goals(raw_candidates,floors,config):
               "status":"AVAILABLE" if admit else "DIAGNOSTIC_ONLY",
               "admission_reason":reason,"source":row}
         (admitted if admit else diagnostic).append(goal)
+    for fid,spatial in spatial_by_floor.items():spatial.retain("visibility_goals",view_keys[fid])
     primary=[]; aliases=[]
     for goal in sorted(admitted,key=lambda g:(-g["gain_unknown"],-g["gain_connectivity"],g["goal_id"])):
         parent=next((g for g in primary if compatible(goal,g,p,by_floor[goal["floor_id"]])),None)
@@ -165,6 +185,7 @@ def build_observation_goals(raw_candidates,floors,config):
                         "unique_unobserved_target_refs":serial(unique)})
     dispatch=[]
     signatures={r["candidate_id"]:r.get("local_evidence_signature") for r in raw}
+    raw_by_id={r["candidate_id"]:r for r in raw}
     for g in primary:
         row=g["source"]
         views=g["viewpoints"]
@@ -176,7 +197,7 @@ def build_observation_goals(raw_candidates,floors,config):
                          "alternate_viewpoint_ids":g["alternate_viewpoint_ids"],
                          "source_candidate_ids":g["source_candidate_ids"],
                          "conflict_interface_cells":g["conflict_evidence_cells"],
-                         "boundary_xz_cells":serial(set().union(*(cells(x["boundary_xz_cells"]) for x in raw if x["candidate_id"] in g["source_candidate_ids"]))),
+                         "boundary_xz_cells":serial(set().union(*(cells(raw_by_id[cid]["boundary_xz_cells"]) for cid in g["source_candidate_ids"]))),
                          "goal_viewpoints":[{k:v[k] for k in ("viewpoint_id","position","direction_xz","expected_novelty")} for v in views],
                          "unknown_target_cells":g["remaining_unobserved_target_refs"],
                          "local_evidence_signature":digest([[(cid,signatures[cid]) for cid in g["source_candidate_ids"]],

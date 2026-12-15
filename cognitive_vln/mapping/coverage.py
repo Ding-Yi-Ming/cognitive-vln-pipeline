@@ -12,11 +12,13 @@ from scipy.ndimage import binary_dilation, label
 from ..io import digest
 from .geometry import Floor, MAX_UNVERIFIED_STEP_M, component_sets, graph_distances
 from .multilevel import elevation_passages, multilevel_audit
+from .spatial_tiles import (SpatialTiles, TILE_CELLS, graph_links, graph_components,
+    approach_cells, frontier_components, bounded_frontier_window, fingerprint, window)
 
 CARDINAL=((-1,0),(1,0),(0,-1),(0,1))
 
 
-def candidate_floor(source,radius):
+def candidate_floor(source,radius,*,spatial=None):
     """Build evidence-constrained intra-layer links, before reachability filtering."""
     forbidden=source.blocked
     walk=getattr(source,"walk",np.zeros_like(source.nav)) & ~forbidden
@@ -39,24 +41,28 @@ def candidate_floor(source,radius):
     f.support_heights=source.support_heights
     f.walk=walk.copy()
     f.walk_links=set(traversed)
-    for x,z in np.argwhere(candidates):
-        a=(int(x),int(z))
+    def edge_at(a):
         for dx,dz in ((1,0),(0,1),(1,1),(1,-1)):
             b=(a[0]+dx,a[1]+dz)
             if not f.contains(b): continue
             edge=tuple(sorted((a,b)))
             if edge in traversed:
-                links.add(edge);continue
-            # Clearance alone does not prove a traversable height discontinuity.
+                yield b;continue
             if abs(heights[a]-heights[b])>MAX_UNVERIFIED_STEP_M:
                 continue
             if base[a] and base[b] and (not dx or not dz or base[a[0]+dx,a[1]] and base[a[0],a[1]+dz]):
-                links.add(edge);continue
+                yield b;continue
             if (walk[a] and base[b] or walk[b] and base[a]) and (not dx or not dz or
                     source.free[a[0]+dx,a[1]] and source.free[a[0],a[1]+dz]):
                 samples=[f.index(p) for p in np.linspace(f.xyz(a),f.xyz(b),5)]
                 if all(f.contains(q) and source.free[q] and not source.occupied[q] for q in samples):
-                    links.add(edge)
+                    yield b
+    if spatial is None or np.any(np.abs(offsets)>source.cell):
+        for x,z in np.argwhere(candidates):
+            a=(int(x),int(z))
+            links.update((a,b) for b in edge_at(a))
+    else:
+        f.links=graph_links(f,source,base,walk,traversed,spatial,edge_at)
     return f,walk,base
 
 
@@ -66,7 +72,7 @@ def pose_floor(floors,position):
     return min(candidates,key=lambda f:abs(f.xyz(f.index(position))[1]-position[1]),default=None)
 
 
-def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_approach_m=.5,local_radius_m=.5,parts=None):
+def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_approach_m=.5,local_radius_m=.5,parts=None,spatial=None):
     parts=component_sets(f) if parts is None else parts
     candidates=f.nav.copy()
     nav=np.zeros_like(candidates)
@@ -94,51 +100,76 @@ def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_app
     # retained as unknown evidence, but is not a reachable opening to navigate into.
     unknown_labels,unknown_count=label(unknown)
     exterior=set(unknown_labels[0,:])|set(unknown_labels[-1,:])|set(unknown_labels[:,0])|set(unknown_labels[:,-1])
-    small_holes=np.zeros_like(unknown)
     min_cells=max(1,int(np.ceil(frontier_min_width_m/source.cell-1e-8)))
-    for i in range(1,unknown_count+1):
-        if i not in exterior:
-            mask=unknown_labels==i
-            if int(mask.sum())<min_cells:
-                small_holes|=mask
+    sizes=np.bincount(unknown_labels.ravel(),minlength=unknown_count+1)
+    small=sizes<min_cells
+    small[0]=False
+    small[list(exterior)]=False
+    small_holes=small[unknown_labels]
     border=binary_dilation(unknown&~small_holes)&source.free
     border[0,:]|=source.free[0,:];border[-1,:]|=source.free[-1,:]
     border[:,0]|=source.free[:,0];border[:,-1]|=source.free[:,-1]
-    depth={tuple(p):0 for p in np.argwhere(nav)}
-    approach={p:p for p in depth}; queue=deque(depth)
-    max_steps=max(1,int(np.ceil(frontier_approach_m/source.cell)))
-    while queue:
-        p=queue.popleft()
-        if depth[p]>=max_steps: continue
-        for dx,dz in CARDINAL:
-            q=(p[0]+dx,p[1]+dz)
-            if q not in depth and f.contains(q,source.free) and abs(f.heights[p]-f.heights[q])<=MAX_UNVERIFIED_STEP_M:
-                depth[q]=depth[p]+1;approach[q]=approach[p];queue.append(q)
-    eligible=np.zeros_like(border)
-    for p in depth:
-        if border[p]: eligible[p]=True
-    # A true opening can disappear from an unknown-edge detector when old
-    # obstacle votes split two observed navigable components. Reinspect only a
-    # short, contradictory occupied seam with known candidate floor beyond it.
-    # Do not reopen ordinary walls, explicit hazards, or missing-ground limits.
-    recheck=np.zeros_like(border)
+    # A short, contradictory occupied seam may merit an independent review.
     conflict=getattr(source,"review_conflict",np.zeros_like(border)) & source.occupied
     other=candidates & ~nav
     far_clear=binary_dilation(other,iterations=max(1,int(np.ceil(.35/source.cell))))
     seam=conflict & far_clear & ~source.hazard & ~source.support_boundary & ~source.suspected_hazard
     adjacent=binary_dilation(seam)&source.free
+    max_steps=max(1,int(np.ceil(frontier_approach_m/source.cell)))
+    if spatial is not None:
+        depth,approach=approach_cells(f,source.free,border|adjacent,max_steps,spatial,MAX_UNVERIFIED_STEP_M)
+    else:
+        depth={tuple(p):0 for p in np.argwhere(nav)}
+        approach={p:p for p in depth};queue=deque(depth)
+        while queue:
+            p=queue.popleft()
+            if depth[p]>=max_steps: continue
+            for dx,dz in CARDINAL:
+                q=(p[0]+dx,p[1]+dz)
+                if q not in depth and f.contains(q,source.free) and abs(f.heights[p]-f.heights[q])<=MAX_UNVERIFIED_STEP_M:
+                    depth[q]=depth[p]+1;approach[q]=approach[p];queue.append(q)
+    eligible=np.zeros_like(border);recheck=np.zeros_like(border)
     for p in depth:
-        if adjacent[p]:
-            recheck[p]=True
-    groups,count=label(eligible|recheck,structure=np.ones((3,3),dtype=int))
+        if border[p]:eligible[p]=True
+        if adjacent[p]:recheck[p]=True
+    if spatial is None:
+        groups,count=label(eligible|recheck,structure=np.ones((3,3),dtype=int))
+        coords=np.argwhere(groups)
+        if len(coords):
+            ids=groups[tuple(coords.T)]
+            order=np.argsort(ids,kind="stable")
+            clusters=np.split(coords[order],np.flatnonzero(np.diff(ids[order]))+1)
+        else:clusters=[]
+    else:
+        clusters=frontier_components(eligible|recheck,source.origin,spatial)
     frontier=[];minor=0
     min_cells=max(1,int(np.ceil(frontier_min_width_m/source.cell-1e-8)))
-    for ident in range(1,count+1):
-        cells=np.argwhere(groups==ident)
+    row_keys=set()
+    for cells in clusters:
         # Preserve the legacy label and width filter; new decisions read both interfaces.
         review=bool((recheck&~eligible)[tuple(cells.T)].any())
         if len(cells)<min_cells and not review:
             minor+=len(cells);continue
+        pad=max(1,int(np.ceil(local_radius_m/source.cell)))
+        lo,hi=bounded_frontier_window(cells,source.nav.shape,pad)
+        sl=window(lo,hi)
+        # Exact row dependencies include every reachable approach, its offset
+        # candidates, and the measured local evidence used by the signature.
+        key=tuple(map(tuple,cells+source.origin))
+        row_keys.add(key)
+        app=tuple((tuple(np.asarray(approach[tuple(c)])+source.origin),depth[tuple(c)]) for c in cells)
+        app_cells=np.asarray([approach[tuple(c)] for c in cells])
+        low=np.maximum(0,np.minimum(lo,app_cells.min(axis=0)-3))
+        high=np.minimum(source.nav.shape,np.maximum(hi,app_cells.max(axis=0)+4))
+        row_sig=fingerprint(source.origin,low,high,
+            (source.free,source.occupied,source.hazard,source.suspected_hazard,source.support_boundary,
+             candidates,nav,conflict,unknown,other,seam,eligible,recheck,f.heights,f.offsets),
+            (app,source.cell,pad))
+        if spatial is not None:
+            old=spatial.entries["frontier_rows"].get(key)
+            if old is not None and old[0]==row_sig:
+                spatial.stats["frontier_rows_hits"]+=1
+                frontier.append(old[1]);continue
         center=cells.mean(axis=0)
         p=tuple(min(cells,key=lambda q:(float(np.linalg.norm(q-center)),tuple(q))))
         q=approach[p]
@@ -157,24 +188,17 @@ def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_app
             viewpoints.append(max(remaining,key=lambda r:(min(np.linalg.norm(np.subtract(r,v)) for v in viewpoints),r)))
         # Count neighbouring unknown cells (not an invented room size).
         # This is a cheap local expected information gain proxy.
-        target_mask=np.zeros_like(border);target_mask[tuple(cells.T)]=True
-        neighbourhood=binary_dilation(target_mask,iterations=max(1,int(np.ceil(local_radius_m/source.cell))))
-        gain=int((neighbourhood & (unknown|other)).sum())
-        # Use bounded local masks; retain raw classifications for compatibility.
+        target_mask=np.zeros(tuple(hi-lo),dtype=bool);target_mask[tuple((cells-lo).T)]=True
+        neighbourhood=binary_dilation(target_mask,iterations=pad)
+        gain=int((neighbourhood & (unknown[sl]|other[sl])).sum())
         def global_cells(mask):
-            return (np.argwhere(mask)+source.origin).astype(int).tolist()
-        unknown_interfaces=global_cells(target_mask&eligible)
-        conflict_interfaces=global_cells(target_mask&recheck)
-        unknown_targets=global_cells(neighbourhood&unknown)
-        connectivity_gain=int((neighbourhood&other).sum())
-        conflict_gain=int((neighbourhood&seam).sum())
-        # Track local evidence, not the global map digest or only the group size.
-        # A distant observation must not reopen a repeatedly unobservable boundary.
-        pad=max(1,int(np.ceil(local_radius_m/source.cell)))
-        lo=np.maximum(0,cells.min(axis=0)-pad)
-        hi=np.minimum(source.nav.shape,cells.max(axis=0)+pad+1)
-        window=tuple(slice(int(a),int(b)) for a,b in zip(lo,hi))
-        local_evidence=[(kind,(np.argwhere(mask[window])+lo+source.origin).tolist())
+            return (np.argwhere(mask)+lo+source.origin).astype(int).tolist()
+        unknown_interfaces=global_cells(target_mask&eligible[sl])
+        conflict_interfaces=global_cells(target_mask&recheck[sl])
+        unknown_targets=global_cells(neighbourhood&unknown[sl])
+        connectivity_gain=int((neighbourhood&other[sl]).sum())
+        conflict_gain=int((neighbourhood&seam[sl]).sum())
+        local_evidence=[(kind,(np.argwhere(mask[sl])+lo+source.origin).tolist())
                         for kind,mask in (("free",source.free),("occupied",source.occupied),
                                           ("hazard",source.hazard),("suspected",source.suspected_hazard),
                                           ("support_boundary",source.support_boundary),
@@ -191,6 +215,10 @@ def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_app
                          "unknown_interface_cells":unknown_interfaces,"conflict_interface_cells":conflict_interfaces,
                          "unknown_target_cells":unknown_targets,"unknown_observation_gain":len(unknown_targets),
                          "connectivity_review_gain":connectivity_gain,"conflict_resolution_gain":conflict_gain})
+        if spatial is not None:
+            spatial.entries["frontier_rows"][key]=(row_sig,frontier[-1])
+            spatial.stats["frontier_rows_rebuilds"]+=1
+    if spatial is not None:spatial.retain("frontier_rows",row_keys)
     # Keep per-state evidence separate so a newly measured occupied cell or changed classification
     # cannot be hidden by a net-area delta. Coordinates are globally aligned within this floor.
     observed={(int(x+source.origin[0]),int(z+source.origin[1]),kind,source.id)
@@ -424,14 +452,14 @@ def completion_status(audit,history,traces,mapping_task_budget=None):
 
 
 def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None,search_elevation=True,incremental=True):
-    """One coverage algorithm; reuse finalized, unchanged native layers only."""
+    """One coverage algorithm with world-aligned local dependencies."""
     from .exploration_goals import policy
     radius=mapping["robot_clearance_m"]
     config=mapping.get("frontier",{})
     params=(config.get("frontier_min_width_m",.2),config.get("frontier_approach_m",.5),policy(mapping)["local_radius_m"])
     by_id={source.id:source for source in floors}
     cache=getattr(fusion,"_coverage_cache",None) if incremental else None
-    stats={"candidate_hits":0,"candidate_rebuilds":0,"audit_hits":0,"audit_rebuilds":0}
+    stats={"candidate_hits":0,"candidate_rebuilds":0,"audit_hits":0,"audit_rebuilds":0,"tile_cells":TILE_CELLS}
     candidates={};owners={};parts_by_id={};entries={}
     if cache is not None:
         for fid in set(cache)-set(by_id):del cache[fid]
@@ -439,12 +467,14 @@ def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None,se
         eligible=(cache is not None and getattr(fusion,"_finalized_layers",{}).get(fid) is source
                   and fid not in getattr(fusion,"_dirty_layers",set()))
         entry=cache.get(fid) if eligible else None
+        spatial=entry["spatial"] if entry is not None and entry["radius"]==radius else SpatialTiles() if eligible else None
+        if spatial is not None:spatial.begin()
         if entry is not None and entry["source"] is source and entry["radius"]==radius:
             stats["candidate_hits"]+=1
         else:
-            candidate=candidate_floor(source,radius)
-            parts=component_sets(candidate[0])
-            entry={"source":source,"radius":radius,"candidate":candidate,"parts":parts,
+            candidate=candidate_floor(source,radius,spatial=spatial)
+            parts=graph_components(candidate[0],spatial) if spatial is not None else component_sets(candidate[0])
+            entry={"source":source,"radius":radius,"candidate":candidate,"parts":parts,"spatial":spatial,
                    "owners":{tuple(p):i for i,part in enumerate(parts) for p in part}}
             if eligible:cache[fid]=entry
             stats["candidate_rebuilds"]+=1
@@ -482,7 +512,7 @@ def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None,se
             # cached candidate unpruned and isolate the derived result.
             f=copy(f);f.walk=f.walk.copy()
             f,audit,evidence=audit_floor(by_id[fid],f,walk,base,active_parts,
-                frontier_min_width_m=params[0],frontier_approach_m=params[1],local_radius_m=params[2],parts=parts_by_id[fid])
+                frontier_min_width_m=params[0],frontier_approach_m=params[1],local_radius_m=params[2],parts=parts_by_id[fid],spatial=entry["spatial"])
             entry["audit_key"]=key;entry["audit_result"]=(f,audit,evidence)
             stats["audit_rebuilds"]+=1
         # Downstream filtering must not mutate the cached layer or its audit.
@@ -500,7 +530,7 @@ def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None,se
               "visited_cells_recovered_from_clearance","minor_frontier_cells","other_unconfirmed_boundary_cells",
               "enclosed_subwidth_unknown_cells")
     with (timed("elevation_passage_search") if timed and search_elevation else nullcontext()):
-        passages=elevation_passages(fusion,results,previous_passages) if search_elevation else []
+        passages=elevation_passages(fusion,results,previous_passages,incremental=incremental) if search_elevation else []
     frontiers=[row for a in audits for row in a["actionable_frontiers"]]+passages
     audit={**{k:sum(a[k] for a in audits) for k in additive},
            "geometry_mode":"sensor_connected","true_coverage":None,"reference_used":False,
@@ -517,7 +547,11 @@ def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None,se
            "observed_evidence_digest":digest(sorted(observed)),"cell_m":mapping.get("cell_m",floors[0].cell if floors else .1)}
     from .exploration_goals import build_observation_goals
     with (timed("observation_goal_audit") if timed else nullcontext()):
-        audit.update(build_observation_goals(frontiers,results,mapping))
+        audit.update(build_observation_goals(frontiers,results,mapping,
+            spatial_by_floor={fid:entry["spatial"] for fid,entry in entries.items() if entry["spatial"] is not None}))
+    for entry in entries.values():
+        if entry["spatial"] is not None:
+            for k,v in entry["spatial"].stats.items():stats[k]=stats.get(k,0)+v
     audit["coverage_cache_stats"]=stats
     if not search_elevation:
         audit["multilevel"]["all_connected_levels_observed_frontiers_resolved"]=False
