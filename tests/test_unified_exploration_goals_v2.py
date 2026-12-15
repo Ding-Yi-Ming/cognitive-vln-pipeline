@@ -202,3 +202,59 @@ def test_native_continuation_does_not_call_gpt(monkeypatch):
          "navigation_targets":[{"id":"p"}],"approved_navigation_target_id":"p",
          "cognition_event":{"requires_joint_cognition":False,"navigation_replan_required":False}}
     assert agent.decide(None,req,[],supplement_enabled=False)["navigate_to"]=="p"
+
+
+def test_incremental_coverage_matches_full_and_invalidates_changed_layer():
+    from cognitive_vln.mapping.geometry import Fusion
+    from cognitive_vln.mapping.coverage import assess
+    fusion=Fusion(radius=.1,margin=0)
+    start=[.25,0,.25]
+    for y in (0.,2.4):
+        fusion.observe_points(np.array([[x*.1+.05,y,z*.1+.05]
+                                        for x in range(8) for z in range(8)]),
+                              [.25,y+.6,.25],[.25,y,.25],raycast=False)
+        fusion.visit([.25,y,.25])
+    settings={"robot_clearance_m":.1,"cell_m":.1}
+    def run(incremental=True):
+        floors=fusion.finalize(incremental=True)
+        result,audit,observed=assess(floors,start,settings,fusion=fusion,
+                                    search_elevation=False,incremental=incremental)
+        return result,audit,observed
+    def compare(a,b):
+        assert a[2]==b[2]
+        assert {k:v for k,v in a[1].items() if k!="coverage_cache_stats"}=={k:v for k,v in b[1].items() if k!="coverage_cache_stats"}
+        for x,y in zip(a[0],b[0]):
+            assert np.array_equal(x.nav,y.nav)
+            assert x.links==y.links and x.cross_links==y.cross_links
+    initial=run();cached=run()
+    assert cached[1]["coverage_cache_stats"]["audit_hits"]==2
+    compare(initial,cached);compare(cached,run(False))
+    fusion.visit([.35,0,.25])
+    changed=run()
+    assert changed[1]["coverage_cache_stats"]["candidate_rebuilds"]==1
+    assert changed[1]["coverage_cache_stats"]["candidate_hits"]==1
+    compare(changed,run(False))
+
+
+def test_rank_records_prefers_current_evidence_over_recent_unrelated():
+    from cognitive_vln.mapping.evidence_retriever import rank_records
+    state={"active_room":"r","room_knowledge":{"r":{"region_id":"a"}},
+           "working_regions":{"a":{"adjacent_region_ids":["b"]}},
+           "working_landmarks":{"old":{"region_id":"a","evidence_refs":["f0:front"]},
+                                "adjacent":{"region_id":"b"},
+                                "recent":{"region_id":"z"}}}
+    assert [k for k,_ in rank_records(state,"working_landmarks",["f0:front"],2)]==["old","adjacent"]
+
+
+def test_token_ledger_reports_measured_percentiles_and_wait():
+    from cognitive_vln.mapping.token_ledger import summarize
+    rows=[{"event":"request","request_id":"a","images":[],"purpose":"joint_cognition",
+           "phase":"TASK","trigger_reasons":["NEW_TASK"]},
+          {"event":"transport","request_id":"a","status":"ok",
+           "usage":{"input_tokens":100,"output_tokens":20}},
+          {"event":"request_end","request_id":"a","elapsed_seconds":2.5}]
+    report=summarize(rows)
+    assert report["input_tokens_per_measured_request_p50"]==100
+    assert report["input_tokens_per_measured_request_p90"]==100
+    assert report["logical_wait_seconds"]==2.5
+    assert report["tokens_by_trigger_nonexclusive"]["NEW_TASK"]["input_tokens"]==100
