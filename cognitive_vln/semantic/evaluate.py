@@ -12,6 +12,7 @@ from ..habitat import Habitat
 from ..io import file_digest, read_json, write_json
 from ..metrics import navigation_metrics
 from ..pipeline.cli import annotation, immutable, locked, runtime, scene, task_from, write_jsonl
+from ..run_identity import require_current_revision
 from ..mapping.geometry import Floor
 from ..mapping.stair_graph import ELEVATION_CONNECTOR_PROTOCOL
 from ..mapping.coverage import assert_connected_graph
@@ -228,12 +229,8 @@ def summarize(out, rows):
     write_table(out/"metrics.csv",csv_rows)
 
 
-def validate_frozen_map(data, policy, allow_legacy=False, *, allow_coarse=False):
-    """Require the original reference-free gates for all runs.
-
-    Explicit legacy compatibility is confined to historical single-layer maps;
-    never waive the elevation connector requirement for multi-layer maps.
-    """
+def validate_frozen_map(data, policy, *, allow_coarse=False):
+    """Require the current reference-free geometry and elevation gates."""
     audit=data.get("exploration_audit") or {}
     source=data["source"]
     handoff=source.get("coarse_review_handoff") or {}
@@ -251,24 +248,15 @@ def validate_frozen_map(data, policy, allow_legacy=False, *, allow_coarse=False)
             or data["settings"].get("geometry_mode")!="sensor_connected"):
         raise ValueError("evaluation requires a GPT-reviewed reference-free sensor-connected map")
     geometry=data["geometry"]
-    floors=data["floor_maps"]
-    current=(data.get("schema_version")==7 and
-             source.get("elevation_connector_protocol")==ELEVATION_CONNECTOR_PROTOCOL)
-    legacy=(policy=="map_only" and allow_legacy and data.get("schema_version") in {3,7}
-            and source.get("elevation_connector_protocol") is None and len(floors)==1
-            and "verified_links" in floors[0] and not floors[0].get("cross_layer_links")
-            and not geometry.get("elevation_connectors")
-            and all(n.get("floor")==floors[0]["id"] and not n.get("elevation_connections")
-                    for n in geometry["nodes"].values()))
-    if not (current or (legacy and not coarse)):
-        raise ValueError("evaluation requires paired elevation anchors; historical single-layer maps "
-                         "require --navigation-policy map_only --allow-legacy-flat-map")
+    if (data.get("schema_version")!=7 or
+            source.get("elevation_connector_protocol")!=ELEVATION_CONNECTOR_PROTOCOL):
+        raise ValueError("evaluation requires the current frozen map schema and paired elevation anchors")
     assert_connected_graph(geometry["nodes"],geometry["edges"],data["decision_graph"])
     if coarse or source.get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL or source.get("region_refinement_protocol"):
         audit_region_connectivity(data)
     if coarse and source.get("whole_map_review_mode")!="gpt":
         return "coarse_experimental"
-    return "current" if current else "historical_single_layer"
+    return "current"
 
 
 def policy_protocol(policy):
@@ -301,7 +289,6 @@ def _evaluate(argv, supplement_stack):
     p.add_argument("--modes",nargs="+",choices=["full","compact"],default=["compact","full"])
     p.add_argument("--navigation-policy",choices=["map_only","extended"],default="map_only",
                    help="Default: frozen map + current RGB only; extended restores all experimental modules")
-    p.add_argument("--allow-legacy-flat-map",action="store_true",help="Explicitly allow historical single-layer frozen maps for map-only comparisons")
     p.add_argument("--allow-coarse-experimental-map",action="store_true",
                    help="Run map-only evaluation of a coarse experimental handoff with visually reviewed regions")
     candidates=p.add_mutually_exclusive_group()
@@ -325,6 +312,7 @@ def _evaluate(argv, supplement_stack):
     root=Path(args.output)
     root.mkdir(parents=True,exist_ok=True)
     data=read_json(args.map)
+    require_current_revision(data["source"])
     floors=[Floor.load(row) for row in data["floor_maps"]]
     assets=scene(cfg)
     split=read_json(Path(data["capture_root"])/"split.json")
@@ -343,7 +331,7 @@ def _evaluate(argv, supplement_stack):
         ids = {row["id"] for row in rows}
         split = {**split, "evaluation": rows, "selection": "explicit subset",
                  "mapping_episode_ids_in_evaluation": sorted(ids & {str(r["id"]) for r in split["mapping"]})}
-    map_compatibility=validate_frozen_map(data,args.navigation_policy,args.allow_legacy_flat_map,
+    map_compatibility=validate_frozen_map(data,args.navigation_policy,
                                          allow_coarse=args.allow_coarse_experimental_map)
     if args.weights:
         cfg["student"]["weights"]=args.weights

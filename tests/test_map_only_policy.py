@@ -74,23 +74,11 @@ class MapOnlyTests(unittest.TestCase):
         extended.entities["sink"]["views"][0]["node"]="other"
         self.assertEqual(entity["views"][0]["node"],"a")
 
-    def test_history_map_gate_is_explicit_and_reference_free(self):
+    def test_historical_map_schema_is_rejected_for_all_policies(self):
         data = minimal_map()
-        self.assertEqual(validate_frozen_map(data, "map_only", True), "historical_single_layer")
-        with self.assertRaises(ValueError):
-            validate_frozen_map(data, "map_only")
-        with self.assertRaises(ValueError):
-            validate_frozen_map(data, "extended", True)
-        for change in ("reference", "second_floor", "cross_link"):
-            unsafe = copy.deepcopy(data)
-            if change == "reference":
-                unsafe["source"]["uses_reference_geometry"] = True
-            elif change == "second_floor":
-                unsafe["floor_maps"].append({"id": 1, "verified_links": []})
-            else:
-                unsafe["floor_maps"][0]["cross_layer_links"] = [True]
-            with self.subTest(change=change), self.assertRaises(ValueError):
-                validate_frozen_map(unsafe, "map_only", True)
+        for policy in ("map_only", "extended"):
+            with self.subTest(policy=policy), self.assertRaises(ValueError):
+                validate_frozen_map(data, policy)
 
     def test_coarse_handoff_map_has_an_explicit_map_only_gate(self):
         data = minimal_map()
@@ -126,7 +114,7 @@ class MapOnlyTests(unittest.TestCase):
             else:
                 del invalid["source"]["elevation_connector_protocol"]
             with self.subTest(field=field), self.assertRaises(ValueError):
-                validate_frozen_map(invalid, "map_only", True, allow_coarse=True)
+                validate_frozen_map(invalid, "map_only", allow_coarse=True)
 
     def test_ordered_lexical_anchors_and_unmasked_rank(self):
         planner = SimpleNamespace(regions={}, entities={

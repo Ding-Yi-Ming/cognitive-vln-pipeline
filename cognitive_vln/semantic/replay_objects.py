@@ -257,7 +257,10 @@ def main(argv=None):
         raise FileExistsError("object replay requires a fresh output directory outside the capture")
     from ..performance import run_metrics
     with run_metrics(output, "replay-objects"):
+        from ..run_identity import require_current_revision
         data = read_json(baseline)
+        revision=require_current_revision(data["source"])
+        require_current_revision(read_json(capture/"capture.json"),revision)
         cfg = read_json(capture/"config.json")
         config = read_json(args.config)
         if cfg["scene"] != data["source"]["scene"]:

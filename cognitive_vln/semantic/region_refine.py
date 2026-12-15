@@ -421,7 +421,9 @@ def main(argv=None):
     parser.add_argument("--config",default="configs/main.json")
     parser.add_argument("--within-parent",action="store_true",help="Legacy within-parent subdivision ablation only")
     args=parser.parse_args(argv)
+    from ..run_identity import require_current_revision
     data=read_json(args.map)
+    require_current_revision(data["source"])
     if data.get("schema_version")!=7:
         raise ValueError("region-only refinement requires a schema 7 frozen map")
     validate_frozen_map(data,"map_only",True)

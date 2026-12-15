@@ -52,7 +52,9 @@ def main(argv=None):
     dest=args.output.resolve()
     if (dest/"map.json").exists() or args.map.resolve()==dest/"map.json":
         parser.error("Use a new output map path")
+    from ..run_identity import require_current_revision
     data=read_json(args.map)
+    require_current_revision(data["source"])
     cfg=read_json(args.config)
     if args.views_per_floor is not None:
         if args.views_per_floor<0:parser.error("--views-per-floor must be nonnegative")

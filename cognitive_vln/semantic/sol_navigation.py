@@ -207,7 +207,9 @@ def navigate(sim, task, data, floors, cfg, teacher, facts, *, rgb_dir=None):
 
 
 def setup(args):
+    from ..run_identity import require_current_revision
     cfg, data = read_json(args.config), read_json(args.map)
+    require_current_revision(data["source"])
     validate_frozen_map(data, "map_only")
     assets = scene(cfg)
     capture = Path(data["capture_root"])

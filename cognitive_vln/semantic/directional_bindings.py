@@ -266,7 +266,9 @@ def main(argv=None):
         parser.error("Supply --reviewed and --within together, or --views")
     if (args.output / "map.json").exists():
         parser.error("Choose a fresh output directory")
+    from ..run_identity import require_current_revision
     data = read_json(args.map)
+    require_current_revision(data["source"])
     validate_frozen_map(data, "map_only")
     views = read_json(args.views) if args.views else {}
     if args.reviewed:

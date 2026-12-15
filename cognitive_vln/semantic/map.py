@@ -896,8 +896,11 @@ def main(argv=None):
     p.add_argument("--config",default="configs/main.json")
     p.add_argument("--output",required=True)
     args=p.parse_args(argv)
+    from ..run_identity import require_current_revision
     old=read_json(args.map)
+    revision=require_current_revision(old["source"])
     capture=Path(old["capture_root"])
+    require_current_revision(read_json(capture/"capture.json"),revision)
     traces=read_traces(capture/"teacher_trajectories.jsonl")
     dest=Path(args.output)
     dest.mkdir(parents=True,exist_ok=True)
