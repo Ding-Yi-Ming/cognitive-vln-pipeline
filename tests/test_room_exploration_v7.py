@@ -179,7 +179,7 @@ def test_agent_observation_round_trip_and_exact_replay(tmp_path):
                 room.update(unresolved_knowledge=[{**gap,"status":"resolved"}],resolved_knowledge_refs=[gid])
                 nav={"operation":"STOP","purpose":"complete task","reason":"observed evidence"}
                 observation=None
-            return {"navigation":nav,"scene_understanding":scene,"room_exploration":room,
+            return {"information_status":"sufficient","navigation":nav,"scene_understanding":scene,"room_exploration":room,
                 "observation_request":observation,"task_progress":{},"decision_summary":"test"}
     teacher=Teacher()
     assert agent.decide(teacher,base,[tmp_path/"f0.png"],supplement_enabled=False)["survey"]

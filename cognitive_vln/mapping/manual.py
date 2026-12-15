@@ -1618,6 +1618,9 @@ def collect(args, cfg):
                                 decision_source="geometry"
                             if raw is None:
                                 if count_global: global_gpt_requests+=1
+                                from .information_retriever import NativeInformation
+                                information_native=NativeInformation(current_layers,graph,request.get("exploration_registry_revision"))
+                                request["information_supplement_budget"]=max(0,global_limit-global_gpt_requests) if count_global and global_limit is not None else 1
                                 loop_review_called=review
                                 try:
                                     with rec.timed("gpt"):
@@ -1629,7 +1632,8 @@ def collect(args, cfg):
                                             cfg.get("cognition",{}).get("max_images",3),cfg.get("cognition",{}).get("complex_max_images",4))
                                         request["retrieved_evidence_refs"]=refs
                                         request["retrieved_history_images"]=retrieved
-                                        raw=agent.decide(teacher,request,images,supplement_enabled=False)
+                                        raw=agent.decide(teacher,request,images,supplement_enabled=False,information_native=information_native)
+                                        if count_global:global_gpt_requests+=agent.last_information_rounds
                                 except TeacherError:
                                     if not review: raise
                                     raw=blocked_choice(request,"GPT loop recovery unavailable; stop without claiming completion.")
@@ -1654,8 +1658,11 @@ def collect(args, cfg):
                                 else:
                                     correction={**request,"validation_feedback":str(exc),"previous_invalid_response":raw}
                                     if count_global: global_gpt_requests+=1
+                                    # A validation correction is a bounded final
+                                    # attempt, not a new information retrieval cycle.
+                                    correction["information_supplement_budget"]=0
                                     with rec.timed("gpt"):
-                                        corrected=agent.decide(teacher,correction,images,supplement_enabled=False)
+                                        corrected=agent.decide(teacher,correction,images,supplement_enabled=False,information_native=information_native)
                                     try:
                                         choice=validate_action(corrected,request)
                                     except ValueError as exc:

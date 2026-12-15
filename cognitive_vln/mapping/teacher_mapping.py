@@ -408,6 +408,14 @@ class MappingTeacher(Teacher):
                 from .token_ledger import record_transport
                 record_transport(row)
 
+    def information_budget_available(self):
+        """Check persisted transport attempts, not process-local call counters."""
+        if self.mode=="replay":return True
+        with self.ledger.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock,fcntl.LOCK_SH)
+            attempts=sum(json.loads(line)["event"]=="attempt" for line in self.ledger.open()) if self.ledger.exists() else 0
+        return attempts<self.cfg["max_calls_total"]
+
     def json_request(self, system, context, images):
         from .map_agent import active_agent
         agent=active_agent()
