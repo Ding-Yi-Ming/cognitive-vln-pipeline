@@ -31,3 +31,26 @@ def test_knowledge_recovery_requires_current_revision_and_schema(tmp_path):
     journal.write_text("\n".join(lines)+"\n")
     with pytest.raises(ValueError,match="scene/config/protocol"):
         MapKnowledgeState(tmp_path,"test",config,"current")
+
+
+def test_map_entry_rejects_legacy_capture_before_model_or_agent(tmp_path):
+    from cognitive_vln import cli
+    capture=tmp_path/"capture"
+    capture.mkdir()
+    cli.write_json(capture/"capture.json",{"code_revision":"older"})
+    with patch.object(cli.manual,"main") as collect, patch.object(cli.build,"main") as build:
+        with pytest.raises(ValueError,match="code revision"):
+            cli.map_scene(["--output",str(tmp_path),"--resume"])
+        collect.assert_not_called()
+        build.assert_not_called()
+
+
+def test_rebuild_entry_rejects_legacy_capture_before_processing(tmp_path):
+    from cognitive_vln import cli
+    capture=tmp_path/"capture"
+    capture.mkdir()
+    cli.write_json(capture/"capture.json",{})
+    with patch.object(cli.build,"main") as build:
+        with pytest.raises(ValueError,match="code revision"):
+            cli.rebuild_map(["--capture",str(capture),"--output",str(tmp_path/"out")])
+        build.assert_not_called()

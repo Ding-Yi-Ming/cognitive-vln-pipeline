@@ -345,7 +345,7 @@ def refine_regions(data, review, selected=None, index=None):
     for e,row in result["geometry"]["edges"].items():
         assert {k:v for k,v in row.items() if k not in {"events","nearby_entity_ids"}} == {
             k:v for k,v in data["geometry"]["edges"][e].items() if k not in {"events","nearby_entity_ids"}}
-    validate_frozen_map(result,"map_only",True)
+    validate_frozen_map(result,"map_only")
     result["region_connectivity_audit"]=audit_region_connectivity(result)
     return result
 
@@ -426,7 +426,7 @@ def main(argv=None):
     require_current_revision(data["source"])
     if data.get("schema_version")!=7:
         raise ValueError("region-only refinement requires a schema 7 frozen map")
-    validate_frozen_map(data,"map_only",True)
+    validate_frozen_map(data,"map_only")
     dest=Path(args.output)
     if (dest/"map.json").exists():
         raise FileExistsError("refined map already exists; choose a fresh output directory")
@@ -446,7 +446,7 @@ def main(argv=None):
         else:
             from .global_regions import run_global_review
             result=run_global_review(data,capture,traces,dest,read_json(args.config)["review"])
-            validate_frozen_map(result,"map_only",True)
+            validate_frozen_map(result,"map_only")
         result["source"]["region_parent_map_sha256"]=file_digest(args.map)
         write_json(dest/"map.json",result)
         write_json(dest/"construction.json",summarize(result))

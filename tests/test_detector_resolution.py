@@ -86,6 +86,7 @@ class DetectorResolution(unittest.TestCase):
             old["targeted_object_review"] = {"max_calls":4,"batch_size":12}
             old["review"]["max_visual_review_views"]=24
             write_json(capture/"config.json", old)
+            cli.write_json(capture/"capture.json", {"code_revision":cli.code_revision(),"exploration_policy_version":cli.POLICY_VERSION})
             with patch.object(cli.build, "main"), patch.object(cli.review, "main"):
                 cli.main(["rebuild-map", "--capture", str(capture), "--output", str(output)])
             effective = read_json(output/"rebuild_config.json")

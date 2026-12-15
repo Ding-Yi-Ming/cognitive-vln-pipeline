@@ -176,7 +176,10 @@ def rebuild_map(argv):
     capture=Path(args.capture).resolve()
     if root==capture or capture in root.parents or (root.exists() and any(root.iterdir())):
         raise FileExistsError("rebuild requires a fresh output directory outside the capture")
-    require_current_revision(read_json(capture/"capture.json"))
+    saved=read_json(capture/"capture.json")
+    require_current_revision(saved)
+    if saved.get("exploration_policy_version")!=POLICY_VERSION:
+        raise ValueError("capture uses another observation policy; start a new run")
     with run_metrics(root, "rebuild-map"):
         cfg=read_json(capture/"config.json")
         current_cfg=read_json(args.config)

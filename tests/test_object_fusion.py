@@ -94,6 +94,7 @@ class VocabularyTests(unittest.TestCase):
             config = read_json("configs/main.json")
             config["mapping"]["cell_m"] = .17
             write_json(capture / "config.json",config)
+            cli.write_json(capture/"capture.json", {"code_revision":cli.code_revision(),"exploration_policy_version":cli.POLICY_VERSION})
             out = root / "core"
             with patch.object(cli.build,"main") as build, patch.object(cli.review,"main") as review:
                 cli.main(["rebuild-map","--capture",str(capture),"--output",str(out),"--vocabulary-tier","core"])

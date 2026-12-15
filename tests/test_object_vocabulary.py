@@ -180,6 +180,7 @@ def test_rebuild_uses_captured_geometry_settings_and_new_detector(tmp_path):
     config["mapping"]["cell_m"] = .15
     config["mapping_tasks"] = 3
     (capture/"config.json").write_text(json.dumps(config))
+    cli.write_json(capture/"capture.json", {"code_revision":cli.code_revision(),"exploration_policy_version":cli.POLICY_VERSION})
     output = tmp_path/"rebuild"
     with patch.object(cli.build, "main") as build, patch.object(cli.review, "main") as review:
         cli.main(["rebuild-map", "--capture", str(capture), "--output", str(output)])
