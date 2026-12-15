@@ -1,5 +1,6 @@
 """Retrieve related existing evidence, not a second keyframe selector."""
 from pathlib import Path
+from math import dist
 from .processing_ledger import file_hash,identity
 
 def retrieve(state,request,images,root,max_images=3,complex_max_images=4):
@@ -34,8 +35,24 @@ def retrieve(state,request,images,root,max_images=3,complex_max_images=4):
         rooms=[(rid,row) for rid,row in state.get("working_regions",{}).items() if any(ref.split(":")[0] in {current,last_frame} for ref in row.get("inside_evidence_refs",[]))]
         for rid,row in sorted(rooms,key=lambda item:(-item[1].get("last_assessed_revision",0),item[0])):
             related.extend((r,"related_region:"+rid) for r in row.get("representative_evidence_refs",[]))
+    # Keep task-critical images first; rank historical candidates by their
+    # purpose, availability of metric evidence, proximity and freshness.
+    reasons=" ".join(event.get("reasons",[]))
+    priorities={"pending_gap":0,"room_portal":1 if "PORTAL" in reasons else 3,
+                "room_observation":1,"room_representative":2,"room_entity":4}
+    pose=request.get("pose") or {}
+    xyz=pose.get("position") if isinstance(pose,dict) else pose
+    def rank(item):
+        ref,reason=item; row=evidence.get(ref,{})
+        camera=row.get("camera_pose_world") or {}
+        pos=camera.get("position") if isinstance(camera,dict) else None
+        try: distance=dist(xyz,pos)
+        except (TypeError,ValueError): distance=float("inf")
+        frame=str(row.get("frame_id","")).lstrip("f")
+        return (priorities.get(reason,5),not bool(row.get("depth_sha256")),
+                distance,-int(frame) if frame.isdecimal() else 0,ref)
     selected=[]
-    for ref,reason in related:
+    for ref,reason in sorted(related,key=rank):
         if len(images)>=budget:break
         row=evidence.get(ref,{})
         eid=row.get("evidence_id",ref)
@@ -45,6 +62,23 @@ def retrieve(state,request,images,root,max_images=3,complex_max_images=4):
         images.append(path);refs.append(ref);seen.add(eid);seen_hashes.add(row["rgb_sha256"])
         selected.append({"ref":ref,"evidence_id":eid,"image_index_1based":len(images),"reason":reason})
     return refs,images,selected
+
+def rank_records(state,section,refs,limit):
+    """Retain the existing bounded semantic context, with evidence-first ranking."""
+    active=state.get("active_room")
+    room=state.get("room_knowledge",{}).get(active,{})
+    region=room.get("region_id")
+    local={region} if region is not None else set()
+    local.update(state.get("working_regions",{}).get(region,{}).get("adjacent_region_ids",[]))
+    refs=set(refs)
+    rows=list(state.get(section,{}).items())
+    def rank(pair):
+        i,(ident,row)=pair
+        rowrefs=set(row.get("evidence_refs",[]))|set(row.get("representative_evidence_refs",[]))|set(row.get("region_evidence_refs",[]))
+        regional=ident in local or row.get("region_id") in local or bool(local.intersection(row.get("candidate_region_ids",[])))
+        return (not bool(refs&rowrefs),not regional,not (active is not None and row.get("room_id")==active),-i)
+    return [pair for _,pair in sorted(enumerate(rows),key=rank)[:limit]]
+
 
 def cognition_fingerprint(request,state,refs,images,model,prompt):
     # Exclude audit/budget-only revisions: they do not change semantic evidence.

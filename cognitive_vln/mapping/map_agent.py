@@ -224,17 +224,22 @@ class MapAgent:
                  "max_observation_detour_m":self.config["max_observation_detour_m"]}
         from .room_exploration import room_context
         request["room_context"]=room_context(state,request,refs) if self.room_policy["room_sufficiency"] else {}
+        # Prefer records from the observed room and evidence over arbitrary
+        # insertion order; identities and durable history remain in the store.
+        from .evidence_retriever import rank_records
+        def relevant_rows(section,limit):
+            return rank_records(state,section,refs,limit)
         context={**request,"cognition_task_id":cognition_id,"agent_phase":self.phase.value,"state_revision":state["revision"],
                  "input_evidence_ids":[state["evidence_index"][r].get("evidence_id",r) for r in refs],
-                 "knowledge_summary":self.summarize(),"open_knowledge_gaps":dict(list(gaps.items())[-12:]),
+                 "knowledge_summary":self.summarize(),"open_knowledge_gaps":dict((k,v) for k,v in relevant_rows("knowledge_gaps",len(gaps)+12) if k in gaps),
                  "operation_catalog":public_catalog(catalog),"action_schema":JointMappingDecision.model_json_schema(),
                  "known_semantic_ids":{k:list(state[k])[-40:] for k in ("regions","entities","portals","joint_candidates","online_instances")},
-                 "recent_online_instances":{k:_selected(v,("category","status","association_status","evidence_refs")) for k,v in list(state["online_instances"].items())[-24:]},
-                 "recent_region_candidates":{k:_selected(v,("region_category","features","evidence_refs")) for k,v in list(state["joint_candidates"].items())[-24:] if v.get("kind")=="region_candidate"},
-                 "working_regions":{k:_selected(v,("category","features","semantic_status","observation_status","representative_evidence_refs","adjacent_region_ids")) for k,v in list(state["working_regions"].items())[-40:]},
-                 "working_portals":{k:_selected(v,("description","candidate_region_ids","semantic_status","evidence_refs")) for k,v in list(state["working_portals"].items())[-30:]},
-                 "working_relations":{k:_selected(v,("subject_id","relation","object_id","evidence_refs")) for k,v in list(state["working_relations"].items())[-30:]},
-                 "working_landmarks":{k:_selected(v,("visual_description","proposed_category","detector_category","navigation_role","region_id","candidate_entity_ids","visual_attributes","importance","visibility","confidence","semantic_status","evidence_refs","detection_status","detection_tasks")) for k,v in list(state.get("working_landmarks",{}).items())[-40:]},
+                 "recent_online_instances":{k:_selected(v,("category","status","association_status","evidence_refs")) for k,v in relevant_rows("online_instances",24)},
+                 "recent_region_candidates":{k:_selected(v,("region_category","features","evidence_refs")) for k,v in relevant_rows("joint_candidates",24) if v.get("kind")=="region_candidate"},
+                 "working_regions":{k:_selected(v,("category","features","semantic_status","observation_status","representative_evidence_refs","adjacent_region_ids")) for k,v in relevant_rows("working_regions",40)},
+                 "working_portals":{k:_selected(v,("description","candidate_region_ids","semantic_status","evidence_refs")) for k,v in relevant_rows("working_portals",30)},
+                 "working_relations":{k:_selected(v,("subject_id","relation","object_id","evidence_refs")) for k,v in relevant_rows("working_relations",30)},
+                 "working_landmarks":{k:_selected(v,("visual_description","proposed_category","detector_category","navigation_role","region_id","candidate_entity_ids","visual_attributes","importance","visibility","confidence","semantic_status","evidence_refs","detection_status","detection_tasks")) for k,v in relevant_rows("working_landmarks",40)},
                  "available_perception_tools":available}
         def ask(context):
             # An exact replay of a journaled decision is not a fresh cognition

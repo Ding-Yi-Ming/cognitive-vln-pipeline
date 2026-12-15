@@ -5,6 +5,7 @@ from contextvars import ContextVar
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
+from time import monotonic
 import fcntl,json
 
 _CURRENT=ContextVar("mapping_token_request",default=None)
@@ -42,6 +43,11 @@ def summarize(rows):
     tasks=defaultdict(lambda:{"requests":0,"input_tokens":0,"output_tokens":0,"usage_missing":0})
     regions=defaultdict(lambda:{"requests":0,"input_tokens":0,"output_tokens":0,"usage_missing":0})
     inp=out=cached=missing=cache_missing=0
+    by_event=defaultdict(lambda:{"requests":0,"input_tokens":0,"output_tokens":0})
+    request_input=defaultdict(int)
+    incomplete=set()
+    for req in requests.values():
+        for reason in req.get("trigger_reasons") or ["unspecified"]:by_event[reason]["requests"]+=1
     for req in requests.values():
         for image in req["images"]:
             key=image["sha256"];count+=1
@@ -58,15 +64,25 @@ def summarize(rows):
         if req.get("region_id") is not None:buckets.append(regions[req["region_id"]])
         u=_usage(row)
         if not u or type(u["input_tokens"]) is not int or type(u["output_tokens"]) is not int:
-            missing+=1
+            missing+=1;incomplete.add(row["request_id"])
             for b in buckets:b["usage_missing"]+=1
             continue
         inp+=u["input_tokens"];out+=u["output_tokens"]
+        request_input[row["request_id"]]+=u["input_tokens"]
+        for reason in req.get("trigger_reasons") or ["unspecified"]:
+            by_event[reason]["input_tokens"]+=u["input_tokens"];by_event[reason]["output_tokens"]+=u["output_tokens"]
         if type(u["cache_read_tokens"]) is int:cached+=u["cache_read_tokens"]
         else:cache_missing+=1
         for b in buckets:
             b["input_tokens"]+=u["input_tokens"];b["output_tokens"]+=u["output_tokens"]
-    return {"logical_gpt_requests":len(requests),"gpt_calls":len(actual),"local_cache_hits":sum(r.get("event_type")=="cache_hit" for r in transport),
+    measured=sorted(v for k,v in request_input.items() if k not in incomplete)
+    def percentile(p):
+        return measured[max(0,min(len(measured)-1,int(__import__("math").ceil(p*len(measured)))-1))] if measured else None
+    waits=[r["elapsed_seconds"] for r in rows if r["event"]=="request_end"]
+    return {"input_tokens_per_measured_request_p50":percentile(.5),"input_tokens_per_measured_request_p90":percentile(.9),
+            "logical_wait_seconds":sum(waits),"logical_wait_measured_requests":len(waits),
+            "tokens_by_trigger_nonexclusive":dict(by_event),
+            "logical_gpt_requests":len(requests),"gpt_calls":len(actual),"local_cache_hits":sum(r.get("event_type")=="cache_hit" for r in transport),
             "input_tokens":inp,"output_tokens":out,"cache_read_tokens":cached,
             "usage_missing_calls":missing,"cache_read_usage_missing_calls":cache_missing,"usage_complete":missing==0,
             "image_inputs":count,"unique_image_hashes":len(hashes),"repeated_image_inputs":repeats,
@@ -101,10 +117,15 @@ class TokenLedger:
                      "cognition_task_id":context.get("cognition_task_id"),"input_evidence_ids":context.get("input_evidence_ids",[]),
                      "images":manifest,"aliases":aliases,
                      "context_json_chars":len(json.dumps(context,ensure_ascii=False,default=str,separators=(",",":"))),
+                     "context_field_json_chars":{k:len(json.dumps(v,ensure_ascii=False,default=str,separators=(",",":"))) for k,v in context.items()},
+                     "trigger_reasons":context.get("cognition_event",{}).get("reasons",[]),
                      "exploration_registry_revision":context.get("exploration_registry_revision")})
         token=_CURRENT.set((self,request_id))
+        start=monotonic()
         try:yield
-        finally:_CURRENT.reset(token)
+        finally:
+            _CURRENT.reset(token)
+            self.append({"event":"request_end","request_id":request_id,"elapsed_seconds":monotonic()-start})
     def summary(self):
         if not self.path.is_file():return summarize([])
         with self.path.with_suffix(".lock").open("a") as lock:

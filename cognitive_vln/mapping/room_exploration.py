@@ -8,10 +8,21 @@ def room_context(state,request,refs):
     candidate=room_candidate_id(state,request)
     visible=[r for r in refs if physical(state["evidence_index"].get(r,{})) and
              state["evidence_index"][r].get("frame_id")==request.get("frame")]
+    # Preserve identities in a compact index, but expand only the current
+    # room, adjacent rooms and rooms connected to the supplied evidence.
+    region=rooms.get(active,{}).get("region_id")
+    regions={region} if region is not None else set()
+    regions.update(state.get("working_regions",{}).get(region,{}).get("adjacent_region_ids",[]))
+    evidence=set(refs)
+    def relevant(rid,room):
+        return (rid==active or room.get("region_id") in regions or
+                bool(evidence.intersection(room.get("region_evidence_refs",[]))))
+    selected={rid:room for rid,room in rooms.items() if relevant(rid,room)}
     return {"room_candidate_id":candidate,"active_room_id":active,
             "room_candidate_evidence":visible,
-            "rooms":{k:summarize(v) for k,v in list(rooms.items())[-12:]},
-            "new_room_gap_ids":{rid:[f"online:room:{rid}:slot:{i}" for i in range(1,13) if f"online:room:{rid}:slot:{i}" not in state["knowledge_gaps"]] for rid in [candidate,*list(rooms)[-12:]]},
+            "rooms":{k:summarize(v) for k,v in selected.items()},
+            "room_index":{k:{"region_id":v.get("region_id"),"exploration_status":v.get("exploration_status")} for k,v in rooms.items() if k not in selected},
+            "new_room_gap_ids":{rid:[f"online:room:{rid}:slot:{i}" for i in range(1,13) if f"online:room:{rid}:slot:{i}" not in state["knowledge_gaps"]] for rid in [candidate,*selected]},
             "room_viewpoint_candidates":safe_viewpoints(request)}
 
 def safe_viewpoints(request):
