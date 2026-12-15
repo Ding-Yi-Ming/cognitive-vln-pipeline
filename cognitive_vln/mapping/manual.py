@@ -22,7 +22,7 @@ from .agent_prompts import JOINT_PROMPT
 from .event_detector import EventDetector
 from .online_perception import OnlinePerception
 from ..pipeline.teacher import TeacherError
-from .exploration_goals import dispatch_rows,policy as exploration_policy
+from .exploration_goals import dispatch_rows,audit_history,policy as exploration_policy
 from .coverage import TaskMapMonitor, validate_task_traces, assess, pose_floor, geometry_completion_reasons, candidate_floor
 from .task_selection import next_random_task
 from .build import load_depth, read_traces
@@ -578,7 +578,7 @@ class Recorder:
         with self.timed("global_coverage_audit"):
             audit=monitor.observe(self.fused_layers,start,traces,fusion=self.fusion,
                                   previous_passages=self.frontier_history.records.values(),timed=self.timed)
-        audit.update(self.frontier_history.summary(dispatch_rows(audit)))
+        audit_history(audit,self.frontier_history)
         return audit
 
     @staticmethod
@@ -1384,9 +1384,7 @@ def collect(args, cfg):
                                     old.get("classification")==PASSAGE and same_passage(r,old)
                                     for old in local_frontiers)]
                         tracked=rec.frontier_catalog(local_frontiers)
-                        if live_audit.get("exploration_policy_active"):
-                            live_audit["schedulable_goal_count"]=sum(not f.get("exploration_suspended") for f in tracked)
-                            live_audit["unresolved_sensor_limited_count"]+=sum(bool(f.get("exploration_suspended")) for f in tracked)
+                        audit_history(live_audit,rec.frontier_history,tracked=tracked)
                         suspended=[f for f in tracked if f.get("exploration_suspended")]
                         catalog=[f for f in tracked if not f.get("exploration_suspended")]
                         with rec.timed("route_catalog"):

@@ -271,7 +271,8 @@ def validate_action(choice, request):
         raise ValueError("room features require a room category")
     if "room" in choice and not isinstance(choice["room"], str):
         raise ValueError("room must be a string")
-    return choice
+    from .exploration_goals import goal_binding
+    return goal_binding(request,choice)
 
 
 def is_mapping_supplement(context):

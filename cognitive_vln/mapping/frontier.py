@@ -67,7 +67,12 @@ class FrontierHistory:
             signature=row.get("local_evidence_signature")
             matching=[a for a in attempts if a.get("local_evidence_signature")==signature] if signature else attempts
             no_gain=sum(a["outcome"] in NO_GAIN_OUTCOMES for a in matching) if signature else 0
-            suspended=no_gain>=self.max_no_gain_attempts
+            if row.get("goal_id") and signature:
+                no_gain=sum(a["outcome"]=="view_inspected" for a in matching)
+                route_failures=sum(a["outcome"] in NO_GAIN_OUTCOMES-{"arrived","advanced","view_inspected"} for a in matching)
+                suspended=max(no_gain,route_failures)>=self.max_no_gain_attempts
+            else:
+                suspended=no_gain>=self.max_no_gain_attempts
             if row.get("goal_id"):
                 row={**row,"goal_id":prev.get("goal_id",row["goal_id"])}
             result.append({**row,"id":ident,"attempt_count":len(attempts),
@@ -202,6 +207,7 @@ def frontier_routes(floors,position,forward,options,frontiers,graph=None,*,surve
         path.reverse()
         points=[by_id[i].xyz(p) for i,p in path]
         result={"id":row["id"],"floor_id":f.id,"known_path_distance_m":round(costs[target],2),
+                **{k:row[k] for k in ("goal_id","goal_revision","kind_flags") if k in row},
                 "crosses_height_layers":len({i for i,_ in path})>1,
                 "approach_position":points[-1],
                 "next_action":None}
@@ -263,7 +269,7 @@ def frontier_routes(floors,position,forward,options,frontiers,graph=None,*,surve
         just_arrived=bool(r["at_approach"] and recent and recent[-1].get("outcome")=="arrived")
         # Finish an actual arrived observation, otherwise favour untouched
         # boundaries, then informative approaches per metre of known route.
-        gain=max(1,row.get("expected_gain_cells",row.get("boundary_cells",1)))
+        gain=max(1,(row.get("gain_unknown",0)+row.get("gain_connectivity",0)+row.get("gain_conflict",0)) if row.get("goal_id") else row.get("expected_gain_cells",row.get("boundary_cells",1)))
         return (not just_arrived,r["next_action"] is None and not r["at_approach"],
                 row.get("classification")==PASSAGE and len(row.get("elevation_path",[]))<3,
                 row.get("no_gain_attempts",0),not (row.get("classification")==PASSAGE and
@@ -313,6 +319,7 @@ def navigation_targets(floors,position,forward,frontiers,routes,graph,limit=18,p
         point=f.xyz(key[1])
         targets.append({"id":row["map_label"],"kind":"frontier_approach",
                         "frontier_id":row["id"],"position":point,"floor_id":f.id,
+                        **{k:row[k] for k in ("goal_id","goal_revision","kind_flags") if k in row},
                         "known_path_distance_m":route["known_path_distance_m"]})
         route["target_id"]=row["map_label"]
     # Choose diverse reachable goals; farther waypoints are selected by path
@@ -398,7 +405,7 @@ def automatic_global_choice(request):
     frontiers={f["id"]:f for f in request.get("frontier_catalog",[])}
     if (request.get("suspended_frontier_groups",0) and not frontiers
             and not any(elevation_frontier(r) for r in request.get("observed_elevation_steps",{}).values())):
-        if request.get("survey_available"):
+        if request.get("survey_available") and not request.get("exploration_registry_active"):
             return {"survey":True,"reason":"Acquire an untried view; suspended boundaries remain unknown."}
         return {"end":True,"blocked":True,"reason":"Remaining boundaries repeatedly yielded no local geometry evidence; retained as unknown."}
     for route in request.get("known_frontier_routes",[]):

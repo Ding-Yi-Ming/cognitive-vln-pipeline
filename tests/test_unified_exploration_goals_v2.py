@@ -73,3 +73,42 @@ def test_fused_changes_without_selected_id_and_resume_idempotence():
     assert not receipts[0]["camera_attribution_verified"]
     restored=FrontierHistory(history.state())
     assert not restored.record_fused_changes([f],"f2","POST_TASK")
+
+
+def test_active_registry_rejects_unbound_global_and_stale_revision():
+    import pytest
+    from cognitive_vln.mapping.exploration_goals import goal_binding
+    req={"exploration_registry_active":True,"phase":"POST_TASK",
+         "frontier_catalog":[{"id":"f","goal_id":"g","goal_revision":"r1","kind_flags":["OPEN_UNKNOWN"]}],
+         "known_frontier_routes":[{"id":"f","at_approach":False,"next_action":{"yaw":0,"steps":1}}],
+         "navigation_targets":[{"id":"F1","frontier_id":"f"},{"id":"P1"}]}
+    assert goal_binding(req,{"navigate_to":"F1"})["goal_revision"]=="r1"
+    assert goal_binding(req,{"yaw":0,"steps":1})["goal_id"]=="g"
+    with pytest.raises(ValueError,match="revision"):
+        goal_binding(req,{"navigate_to":"F1","goal_revision":"old"})
+    with pytest.raises(ValueError,match="admitted goal"):
+        goal_binding(req,{"navigate_to":"P1"})
+    with pytest.raises(ValueError,match="requires an admitted"):
+        goal_binding(req,{"yaw":30,"steps":1})
+    assert goal_binding({**req,"phase":"TASK"},{"navigate_to":"P1"})=={"navigate_to":"P1"}
+    assert goal_binding({**req,"mapping_loop_recovery":{"stage":"review"}},{"yaw":30,"steps":1})["observation_purpose"]=="SAFETY_RECOVERY"
+
+def test_active_goal_arrival_is_not_inspection_failure():
+    f=floor()
+    audit=build_observation_goals([row(f)],[f],{"exploration_goals":{"enabled":True,"mode":"active"}})
+    history=FrontierHistory(max_no_gain_attempts=2)
+    rows=history.update(audit["dispatch_frontiers"])
+    ident=rows[0]["id"]
+    for i in range(3):
+        history.record(ident,"f"+str(i),f.xyz((4,4)),0,"arrived")
+    assert not history.update(audit["dispatch_frontiers"])[0]["exploration_suspended"]
+    for i in range(2):
+        history.record(ident,"obs"+str(i),f.xyz((4,4)),0,"view_inspected")
+    assert history.update(audit["dispatch_frontiers"])[0]["exploration_suspended"]
+
+def test_zero_schedulable_goals_is_not_complete():
+    from cognitive_vln.mapping.coverage import geometry_completion_reasons
+    a={"components":1,"active_cells":10,"observed_free_beyond_path_cells":5,
+       "unattached_visited_cells":0,"exploration_policy_active":True,"actionable_frontier_groups":1,
+       "pending_high_value_geometry_count":0,"unresolved_sensor_limited_count":1}
+    assert "unresolved sensor-limited or diagnostic boundaries" in geometry_completion_reasons(a)

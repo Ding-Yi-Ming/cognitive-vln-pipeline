@@ -170,7 +170,15 @@ def build_observation_goals(raw_candidates,floors,config):
                          "gain_connectivity":g["gain_connectivity"],"gain_conflict":g["gain_conflict"],
                          "approach_position":views[0]["position"] if views else row["approach_position"],
                          "approach_positions":[v["position"] for v in views] if views else row["approach_positions"],
-                         "alternate_viewpoint_ids":g["alternate_viewpoint_ids"]})
+                         "alternate_viewpoint_ids":g["alternate_viewpoint_ids"],
+                         "source_candidate_ids":g["source_candidate_ids"],
+                         "unknown_target_cells":g["remaining_unobserved_target_refs"],
+                         "local_evidence_signature":digest([row.get("local_evidence_signature"),
+                              [(v["viewpoint_id"],v["visibility_potential"]) for v in views]])})
+    for row in dispatch:
+        row["goal_revision"]=row["local_evidence_signature"]
+    for goal,row in zip(primary,dispatch):
+        goal["goal_revision"]=row["goal_revision"]
     return {"exploration_policy_version":POLICY_VERSION,"exploration_policy_active":enabled(p),
             "exploration_registry_revision":digest([(x["candidate_id"],x.get("local_evidence_signature")) for x in raw]),
             "raw_frontier_candidates":raw,"observation_goals":primary,"alternate_viewpoints":aliases,
@@ -219,3 +227,91 @@ def project_prompt_context(context):
         result["sensor_frontier_audit"]={k:v for k,v in audit.items() if k not in {
             "raw_frontier_candidates","observation_goals","alternate_viewpoints","suppression_audit","dispatch_frontiers"}}
     return result
+
+
+def goal_binding(request,choice,*,allow_semantic=False):
+    """Bind active-mode choices to the current native catalogue.
+
+    Called after the normal action validator. It adds program-owned metadata;
+    does not authorize motion, alter geometry or trust a model-supplied purpose.
+    """
+    if not request.get("exploration_registry_active"):
+        return choice
+    choice=dict(choice)
+    if choice.get("stop") or choice.get("end") or choice.get("geometry_repair"):
+        return choice
+    goals={row["id"]:row for row in request.get("frontier_catalog",[])
+           if row.get("goal_id") and not row.get("exploration_suspended")}
+    routes={row["id"]:row for row in request.get("known_frontier_routes",[]) if row["id"] in goals}
+    fid=choice.get("frontier_id")
+    if fid is not None and fid not in goals:
+        raise ValueError("observation goal is not currently admitted")
+    if choice.get("navigate_to"):
+        target=next((t for t in request.get("navigation_targets",[]) if t["id"]==choice["navigate_to"]),None)
+        if target is None:
+            raise ValueError("destination not offered")
+        fid=target.get("frontier_id")
+        if fid is not None and fid not in routes:
+            raise ValueError("observation destination lacks a current goal route")
+        if request.get("phase")=="POST_TASK" and fid is None:
+            raise ValueError("global observation waypoint must bind an admitted goal")
+    elif request.get("phase")=="POST_TASK" and not allow_semantic:
+        # A free-form global scan/step must not bypass the goal catalogue.
+        # Native elevation and explicit loop recovery remain separate purposes.
+        yaw=choice.get("yaw")
+        count=choice.get("steps")
+        elevation=request.get("observed_elevation_steps",{}).get(f"{yaw:+d}",{}) if type(yaw) is int else {}
+        native_elevation=count==1 and elevation.get("exploration_candidate",elevation.get("unvisited",False))
+        if choice.get("survey") or count==0:
+            candidates=[key for key,route in routes.items() if route.get("at_approach") and
+                         (route.get("survey_available",request.get("survey_available")) if choice.get("survey") else
+                          type(yaw) is int and yaw in request.get("scan_yaws",[]))]
+        else:
+            candidates=[key for key,route in routes.items() if route.get("next_action")=={"yaw":yaw,"steps":count}]
+            if count==1:
+                from ..habitat import signed_turn
+                pose=request.get("pose",{})
+                rotation=pose.get("rotation_xyzw")
+                if rotation and pose.get("position"):
+                    axis=np.asarray(rotation[:3]);w=rotation[3]
+                    forward=np.array([0.,0.,-1.])
+                    forward+=2*np.cross(axis,np.cross(axis,forward)+w*forward)
+                    for key,route in routes.items():
+                        goal=goals[key]
+                        if not route.get("at_approach") or goal.get("classification")=="contradictory_passage":
+                            continue
+                        turn=signed_turn(forward,np.subtract(goal["frontier_position"],pose["position"]))
+                        if type(yaw) is int and abs((yaw-turn+180)%360-180)<=31:
+                            candidates.append(key)
+        if fid is not None and fid not in candidates and not native_elevation:
+            raise ValueError("global observation action is not supported by its current goal route")
+        if fid is None and candidates:
+            fid=sorted(candidates)[0]
+        if fid is None and not native_elevation and not request.get("mapping_loop_recovery"):
+            raise ValueError("global mapping action requires an admitted observation goal or explicit native recovery")
+        if fid is None:
+            choice["observation_purpose"]="ELEVATION" if native_elevation else "SAFETY_RECOVERY"
+    if fid is not None:
+        goal=goals[fid]
+        if choice.get("goal_revision") is not None and choice["goal_revision"]!=goal.get("goal_revision"):
+            raise ValueError("observation goal revision no longer offered")
+        if choice.get("goal_id") is not None and choice["goal_id"]!=goal["goal_id"]:
+            raise ValueError("observation goal identity no longer offered")
+        choice.update(frontier_id=fid,goal_id=goal["goal_id"],goal_revision=goal.get("goal_revision"),
+                      observation_purpose="MAP_UNKNOWN_SPACE" if "OPEN_UNKNOWN" in goal.get("kind_flags",[]) else "VERIFY_CONNECTIVITY")
+    return choice
+
+def audit_history(audit,history,*,tracked=None):
+    """Add resume-safe counters; do not infer coverage from suspension."""
+    if tracked is None:
+        tracked=history.update(dispatch_rows(audit))
+    paused=[r["id"] for r in tracked if r.get("exploration_suspended")]
+    audit.update(suspended_frontier_groups=len(paused),suspended_frontier_ids=paused,
+                 remaining_exploration_frontier_groups=len(tracked)-len(paused))
+    if audit.get("exploration_policy_version"):
+        audit["observation_receipts_summary"]={"count":len(history.observation_receipts),
+             "camera_verified_count":sum(bool(r.get("camera_attribution_verified")) for r in history.observation_receipts.values())}
+        if audit.get("exploration_policy_active"):
+            audit["schedulable_goal_count"]=len(tracked)-len(paused)
+            audit["unresolved_sensor_limited_count"]=len(audit.get("suppression_audit",[]))+len(paused)
+    return audit
