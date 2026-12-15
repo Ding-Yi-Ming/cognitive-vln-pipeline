@@ -1,7 +1,7 @@
 """Formal mapping operations. Model responses never contain motion coordinates."""
 from enum import Enum
 from typing import Literal, Optional, Any
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 class MapAgentPhase(str,Enum):
     EXPLORE_TASK="explore_task"
@@ -174,8 +174,49 @@ class RoomKnowledgeSummary(BaseModel):
     traversable_space_assessment:Optional[SufficiencyDimension]=None
     last_assessed_revision:int=0
 
+InformationType=Literal["related_rgb","related_rgb_history","depth_evidence","local_geometry",
+    "local_topology","route_details","room_details","landmark_details","portal_details",
+    "relations","knowledge_gap_details","perception_result"]
+
+class InformationRequest(BaseModel):
+    """An exact reference to registered evidence, never a path or a command."""
+    model_config=ConfigDict(extra="forbid",strict=True)
+    request_id:str=Field(min_length=1,max_length=24,pattern=r"^[A-Za-z0-9_-]+$")
+    type:InformationType
+    target_ref:str=Field(min_length=1,max_length=200)
+    view_hint:Optional[Literal["front","left","right","back","opposite_side","complementary"]]=None
+    fields:list[str]=Field(default_factory=list,max_length=8)
+    question:str=Field(min_length=1,max_length=300)
+    why_needed:str=Field(min_length=1,max_length=200)
+
+    @model_validator(mode="after")
+    def check_fields(self):
+        if not self.question.strip() or not self.why_needed.strip() or not self.target_ref.strip():
+            raise ValueError("information request requires target, question and purpose")
+        if any(not f.strip() or len(f)>64 for f in self.fields):
+            raise ValueError("invalid requested field")
+        if self.view_hint is not None and self.type not in {"related_rgb","related_rgb_history","depth_evidence"}:
+            raise ValueError("view hint only applies to sensor evidence")
+        return self
+
+class InformationBatch(BaseModel):
+    """No navigation, perception or semantic proposals may be executed in this branch."""
+    model_config=ConfigDict(extra="forbid",strict=True)
+    information_status:Literal["need_more"]
+    information_requests:list[InformationRequest]=Field(min_length=1,max_length=8)
+
+    @model_validator(mode="after")
+    def unique_ids(self):
+        if len({r.request_id for r in self.information_requests})!=len(self.information_requests):
+            raise ValueError("duplicate information request ID")
+        return self
+
 class JointMappingDecision(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
+    # Default is for reading already persisted decision records only. The live
+    # protocol below explicitly requires a discriminator.
+    information_status:Literal["sufficient"]="sufficient"
+    information_requests:list[InformationRequest]=Field(default_factory=list,max_length=0)
     navigation:AgentAction
     scene_understanding:Optional[SceneUnderstanding]=None
     region_updates:list[SceneUnderstanding]=Field(default_factory=list,max_length=6)
@@ -190,3 +231,21 @@ class JointMappingDecision(BaseModel):
     task_progress:TaskProgressAssessment
     unresolved_questions:list[str]=Field(default_factory=list,max_length=8)
     decision_summary:str=Field(min_length=1,max_length=500)
+
+
+def initial_decision_schema():
+    schema=TypeAdapter(JointMappingDecision|InformationBatch).json_schema()
+    final=schema["$defs"]["JointMappingDecision"]
+    final["required"]=list(dict.fromkeys(["information_status",*final["required"]]))
+    return schema
+
+def final_decision_schema():
+    schema=JointMappingDecision.model_json_schema()
+    schema["required"]=list(dict.fromkeys(["information_status",*schema["required"]]))
+    return schema
+
+def parse_information_response(raw):
+    """Strict live wire discriminator; never execute an information-only reply."""
+    if not isinstance(raw,dict) or raw.get("information_status") not in {"sufficient","need_more"}:
+        raise ValueError("live response requires information_status sufficient or need_more")
+    return (InformationBatch if raw["information_status"]=="need_more" else JointMappingDecision).model_validate(raw)
