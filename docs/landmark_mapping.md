@@ -37,13 +37,13 @@ This does not change SAM, MaskClustering, review routing or online navigation.
 
 1. Select acquired RGB-D keyframes using the existing sampling and range
    policy. Render only acquired camera poses, not new evaluation frames.
-2. Render the same selected acquired views, then release the renderer. Do not
+2. Read the archived calibrated RGB-D views; default mapping does not re-render Habitat. Do not
    start Qwen for category discovery. The historical explicit discovery-only
    experiment remains available, separate from production.
 3. SAM 3.1 text segmentation tests **all 240 curated classes (45 core + 195
-   detail)**, core first, on each selected view. The landmark strategy always
+   detail)** plus established material aliases, on valid photos not completed online. Completed online photos replay raw masks without SAM or category backfill. Partial online requests recover only missing tasks. The landmark strategy always
    uses the full fixed vocabulary, overriding old core-only tier settings.
-   The existing batches of eight prompts need 30 batches per selected view.
+   The actual prompt count includes material aliases and is audited per view.
    No automatic-mask proposal pass is added. SAM text names are hypotheses;
    no independent Qwen inventory corroboration is synthesized. An old inventory
    or SAM archive restricted to fewer prompts cannot substitute for this run.

@@ -43,10 +43,9 @@ class OnlinePerception:
         from ..semantic.landmark_mapping import fixed_landmark_prompts
         from ..pipeline.material_risk import active_material_prompts
         from .landmark_discovery import normalize_detection_category
-        permitted={"core":CORE_OBJECTS,"extended":DETAIL_OBJECTS,"full":BASE_OBJECTS}[request["vocabulary_tier"]]
-        selected=request["requested_categories"] or list(permitted)
-        actual=set(fixed_landmark_prompts())
-        base=list(dict.fromkeys(c for label in selected if (c:=normalize_detection_category(label)) in permitted and c in actual))
+        selected=request["requested_categories"]
+        actual=set(fixed_landmark_prompts(include_attribute_only=True))
+        base=list(dict.fromkeys(c for label in selected if (c:=normalize_detection_category(label)) in actual))
         return list(dict.fromkeys([*base,*[c for c in active_material_prompts(base) if c in actual]]))
 
     def _one(self,ref,classes):
@@ -78,7 +77,7 @@ class OnlinePerception:
                 "detector_fingerprint":did,
                 "category_status":{c:self.ledger.status(eid,aid,did,c)["status"] for c in classes},
                 "classes":classes,"executed_categories":missing,"skipped_categories":len(classes)-len(missing),
-                "raw_batches":len(responses)}
+                "raw_batches":len(responses),"photo_status":self.ledger.photo_status(eid)}
 
     def restore(self):
         """Read durable native observations without running the detector."""
@@ -109,7 +108,7 @@ class OnlinePerception:
             if file_hash(image)!=entry["sha"] or file_hash(depth)!=record["depth_sha256"]:
                 raise ValueError("stored raw mask RGB-D artifact changed")
             response=combine_responses(self.ledger.responses(eid,aid,did),eid=eid,aid=aid,did=did)
-            accepted,_=sam31_mapping_detections(response,fixed_landmark_prompts())
+            accepted,_=sam31_mapping_detections(response,fixed_landmark_prompts(include_attribute_only=True))
             admit_view(world,mark_fixed_proposals(accepted),ref,load_depth(depth),record["camera"],image,source="sam31_rgbd")
         self.world=world
 
@@ -199,8 +198,8 @@ class OnlinePerception:
         classes=self._classes(request)
         from .landmark_discovery import normalize_detection_category
         from ..semantic.landmark_mapping import fixed_landmark_prompts
-        permitted=set({"core":CORE_OBJECTS,"extended":DETAIL_OBJECTS,"full":BASE_OBJECTS}[request["vocabulary_tier"]])
-        result["unsupported_categories"]=[label for label in request["requested_categories"] if normalize_detection_category(label) not in permitted or normalize_detection_category(label) not in set(fixed_landmark_prompts())]
+        permitted=set(fixed_landmark_prompts(include_attribute_only=True))
+        result["unsupported_categories"]=[label for label in request["requested_categories"] if normalize_detection_category(label) not in permitted]
         if not classes:return {**result,"status":"unsupported_open_vocab"},None
         before=dict(self.stats)
         for ref in request["frame_refs"]:

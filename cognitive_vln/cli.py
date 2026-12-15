@@ -166,7 +166,7 @@ def rebuild_map(argv):
         if args.label_model:
             instance_labeler.use_qwen_label_model(cfg, args.label_model)
         cfg["mapping"]["detector_weights"]=detector_cfg.get("detector_weights",f"models/{CHECKPOINT}")
-        for key in ("detector_python","detector_classes","detector_vocabulary_tier","detector_expand_observed_cues","detector_rgb_resolution","detector_imgsz","object_evidence","semantic_keyframes","sam31_mode"):
+        for key in ("detector_python","detector_classes","detector_vocabulary_tier","detector_expand_observed_cues","detector_rgb_resolution","experimental_detector_rerender","detector_imgsz","object_evidence","semantic_keyframes","sam31_mode"):
             if key in detector_cfg:
                 cfg["mapping"][key]=detector_cfg[key]
             else:

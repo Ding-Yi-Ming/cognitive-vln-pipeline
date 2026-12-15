@@ -1,7 +1,6 @@
 """Independent native RGB rendering for offline object detection only."""
 from contextlib import ExitStack
 from pathlib import Path
-import shutil
 
 import numpy as np
 from PIL import Image
@@ -24,7 +23,8 @@ class DetectorImages:
         self.cfg = cfg
         self.capture = Path(capture)
         self.output = Path(output)
-        self.resolution = cfg["mapping"].get("detector_rgb_resolution")
+        self.resolution = (cfg["mapping"].get("detector_rgb_resolution")
+                           if cfg["mapping"].get("experimental_detector_rerender", False) else None)
         self.imgsz = cfg["mapping"].get("detector_imgsz", IMAGE_SIZE)
         self.frames = frames
         self.scene_identity = scene_identity
@@ -65,17 +65,7 @@ class DetectorImages:
                                                      sensors=sensors))
 
     def path(self, frame, view, record):
-        if is_original(record):
-            original=relpath(self.capture,record["rgb"])
-            # Preserve the native photo and its own camera/depth; the
-            # detector image export is also used by frozen-instance replay.
-            if self.resolution is None:
-                return original
-            path=relpath(self.output,f"detector_rgb/{frame['id']}/{view}.jpg")
-            path.parent.mkdir(parents=True,exist_ok=True)
-            shutil.copyfile(original,path)
-            return path
-        if self.resolution is None:
+        if is_original(record) or self.resolution is None:
             return relpath(self.capture, record["rgb"])
         if self.sim is None:
             self._start()
@@ -99,12 +89,7 @@ class DetectorImages:
     def archived_fallback(self, frame, view, record):
         """Emergency semantic fallback: use the paired archived simulator RGB."""
         original=relpath(self.capture,record["rgb"])
-        if self.resolution is None:
-            return original
-        path=relpath(self.output,f"detector_rgb/{frame['id']}/{view}.jpg")
-        path.parent.mkdir(parents=True,exist_ok=True)
-        shutil.copyfile(original,path)
-        return path
+        return original
 
     def metadata(self):
         return {"rgb_resolution": self.resolution, "imgsz": self.imgsz,

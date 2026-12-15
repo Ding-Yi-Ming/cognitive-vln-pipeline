@@ -87,6 +87,8 @@ class LandmarkCandidate(Proposal):
     navigation_role:Literal["instruction_target","distinctive_region_cue","route_landmark","spatial_anchor","none"]
     importance:Literal["high","medium","low"]
     reason:str=Field(min_length=1,max_length=300)
+    visibility:Literal["clear","partial","occluded","uncertain"]="uncertain"
+    confidence:Optional[float]=Field(default=None,ge=0.,le=1.)
     requested_detection:bool=False
     requested_viewpoint:Optional[str]=None
 

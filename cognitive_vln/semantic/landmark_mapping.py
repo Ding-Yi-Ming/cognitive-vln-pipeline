@@ -416,11 +416,28 @@ def _prepare_detection_images(config, frames, images, capture, *, dense, depth_l
     return paths
 
 
-def prepare_fixed_detection(config, frames, images, capture, output, *, dense, depth_loader, forced_refs=()):
-    paths = _prepare_detection_images(config, frames, images, capture, dense=dense, depth_loader=depth_loader,forced_refs=forced_refs)
+def full_offline_prompts():
+    """All 240 fixed base classes, plus established material aliases."""
+    base=(*CORE_OBJECTS,*DETAIL_OBJECTS)
+    if len(base)!=240 or len(set(base))!=240:raise ValueError("invalid 240-class vocabulary")
+    return fixed_landmark_prompts(include_attribute_only=True)
+
+
+def prepare_fixed_detection(config, frames, images, capture, output, *, dense, depth_loader, forced_refs=(), all_valid=False):
+    if all_valid:
+        paths={}
+        for frame in frames.values():
+            if frame.get("geometry_reused_from"):continue
+            for view,record in frame["views"].items():
+                ref=f"{frame['id']}:{view}"
+                if not record.get("rgb") or not record.get("depth") or record.get("rgb_role")=="geometry_only":continue
+                paths[ref]=str(images.archived_fallback(frame,view,record) if ref in forced_refs else images.path(frame,view,record))
+        images.__exit__(None,None,None)
+    else:
+        paths = _prepare_detection_images(config, frames, images, capture, dense=dense, depth_loader=depth_loader,forced_refs=forced_refs)
     audit = {"protocol": LANDMARK_PROTOCOL, "detection_protocol": FIXED_DETECTION_PROTOCOL,
-             "status": "disabled", "reason": "core_missing_only",
-             "selected_views": len(paths), "prompt_classes": required_core_prompts(),"online_evidence_overrides":sorted(forced_refs),
+             "status": "disabled", "reason": "photo_level_full_detection",
+             "selected_views": len(paths), "prompt_classes": full_offline_prompts(),"online_evidence_overrides":sorted(forced_refs),
              "attribute_only_prompts": sorted(ATTRIBUTE_ONLY_PROMPTS),
              "qwen_discovery_calls": 0}
     write_json(output/"vlm_discovery.json", audit)

@@ -18,7 +18,7 @@ from ..pipeline.mask_graph_fusion import consolidate_mapping_instances, compact_
 from ..sam31_detector import cached_sam_detection, prefetch_fixed_sam, open_detector, segmentation_mode, independent_labeling, prompt_policy
 from ..semantic.instance_labeler import freeze_instances, label_world, use_qwen_label_model
 from ..semantic.landmark_mapping import (enabled as landmark_enabled, prepare_fixed_detection,
-    fixed_landmark_prompts, required_core_prompts, configure_fixed_landmark_mapping, mark_fixed_proposals, FIXED_DETECTION_PROTOCOL)
+    fixed_landmark_prompts, full_offline_prompts, configure_fixed_landmark_mapping, mark_fixed_proposals, FIXED_DETECTION_PROTOCOL)
 from ..semantic.semantic_keyframes import SemanticKeyframes, pose_signature, rgb_profile
 from ..semantic.coverage_acquisition import PROTOCOL as ACQUISITION_PROTOCOL, acquisition_decision
 from ..worker import WorkerUnavailable, ResidentLabelWorker
@@ -261,7 +261,7 @@ def build(args,cfg):
         independent=independent_labeling(mapping) and not args.no_detector
         fixed_landmarks=landmark_enabled(cfg)
         from .map_agent import active_agent,agent_dir
-        from .processing_ledger import ProcessingLedger,sensor_record,detector_identity,combine_responses,identity
+        from .processing_ledger import ProcessingLedger,sensor_record,detector_identity,combine_responses,identity,evidence_id
         agent=active_agent()
         ledger=ProcessingLedger(agent.store.root if agent is not None else agent_dir(root))
         online_refs=ledger.online_evidence_refs()
@@ -276,7 +276,7 @@ def build(args,cfg):
         else:write_json(manifest_path,manifest)
         if fixed_landmarks:
             configure_fixed_landmark_mapping(mapping)
-            classes=required_core_prompts()
+            classes=full_offline_prompts()
         else:
             classes=[] if segmentation_mode(mapping) == "automatic" else prompt_vocabulary(mapping,traces,frames)
         label_images={}
@@ -294,7 +294,7 @@ def build(args,cfg):
             successful_original=set()
             images=stack.enter_context(DetectorImages(cfg,frames,capture,root,meta["scene_identity"]))
             detection_paths = prepare_fixed_detection(cfg,frames,images,capture,root,dense=dense,
-                depth_loader=load_depth,forced_refs=online_refs) if fixed_landmarks else {}
+                depth_loader=load_depth,forced_refs=online_refs,all_valid=True) if fixed_landmarks else {}
             detector=stack.enter_context(open_detector(mapping,root/"detector.log", **({"directed_only": True} if fixed_landmarks else {})))
             detector_meta={**detector.meta,"input":images.metadata(),
                            **({"landmark_detection_protocol":FIXED_DETECTION_PROTOCOL} if fixed_landmarks else {})}
@@ -359,7 +359,17 @@ def build(args,cfg):
                     fallback=False
                     plan=acquisition_decision(frame,view,dense)
                     forced=ref in online_refs
-                    if forced:plan={"selected":True,"reason":"online_evidence_override"}
+                    if fixed_landmarks:
+                        # Only actual archived calibrated RGB-D, never geometry-only aliases.
+                        if ref not in detection_paths:continue
+                        plan={"selected":True,"reason":"photo_level_detection"}
+                        if not original:
+                            eid=evidence_id(ref,record.get("source") or "measured_capture")
+                            if ledger.photo_status(eid)=="online_completed":
+                                sampling["offline_online_completed_skips"]+=1
+                                append_jsonl(sampling_path,{"view":ref,"reason":"online_completed_replay_only"})
+                                continue
+                    elif forced:plan={"selected":True,"reason":"online_evidence_override"}
                     if plan is not None:
                         sampling["coverage_plan_selected" if plan["selected"] else "coverage_plan_skipped"]+=1
                         if not plan["selected"]:
@@ -367,7 +377,7 @@ def build(args,cfg):
                             sampling["rgb_not_acquired"]+=int(plan["reason"]=="rgb_not_acquired")
                             append_jsonl(sampling_path,{"view":ref,**plan})
                             continue
-                    if not dense and not forced and record.get("semantic_replaced_by"):
+                    if not fixed_landmarks and not dense and not forced and record.get("semantic_replaced_by"):
                         pipeline.drain()
                         replacement=f"{ident}:{record['semantic_replaced_by']}"
                         if replacement in successful_original:
@@ -382,7 +392,7 @@ def build(args,cfg):
                     # A failed pending view must not suppress a later duplicate.
                     if dense and pipeline.context is not None and pipeline.context["signature"]==signature:
                         pipeline.drain()
-                    if frame.get("geometry_reused_from") or (dense and signature in seen_views):
+                    if frame.get("geometry_reused_from") or (not fixed_landmarks and dense and signature in seen_views):
                         pipeline.drain()
                         sampling["duplicate_views"]+=1
                         append_jsonl(sampling_path,{"view":ref,"reason":"reused_geometry" if frame.get("geometry_reused_from") else "duplicate_pose"})
@@ -414,7 +424,7 @@ def build(args,cfg):
                         if fixed_landmarks:
                             sampling["landmark_selected_views"] += 1
                             sampling["landmark_text_prompts"] += len(view_classes)
-                            sampling["landmark_core_required_views"] += 1
+                            sampling["landmark_full_vocabulary_candidate_views"] += 1
                             extra = {"hybrid_auto_policy": "never"}
                         if fallback and fixed_landmarks:
                             image=images.archived_fallback(frame,view,record)
@@ -428,25 +438,28 @@ def build(args,cfg):
                             raw_rgb=relpath(capture,record["rgb"]);raw_depth=relpath(capture,record["depth"])
                             evidence=sensor_record(record.get("source"),record["rgb"],record["depth"],file_digest(raw_rgb),file_digest(raw_depth),camera)
                             eid,aid=ledger.register(ref,evidence,image)
-                            # Preserve every explicitly requested online category, even if an artifact/model revision requires rerunning it.
-                            view_classes=list(dict.fromkeys([*classes,*ledger.online_requested_categories(eid)]))
-                            request={**request,"classes":view_classes}
                             did=detector_identity(detector.meta,request)
-                            missing,responses=ledger.detect(eid,aid,did,view_classes,"offline",lambda categories:
+                            photo_status=ledger.photo_status(eid)
+                            view_classes=ledger.offline_categories(eid,aid,did,classes)
+                            request={**request,"classes":view_classes}
+                            # Interrupted/partial online photos recover only their original missing tasks.
+                            # Completed photos were skipped before reaching the detector.
+                            source="offline" if photo_status=="not_processed" else "online"
+                            missing,responses=ledger.detect(eid,aid,did,view_classes,source,lambda categories:
                                 cached_sam_detection(detector,{**request,"classes":categories},cache,sampling))
                             sampling["offline_missing_category_tasks"]+=len(missing)
                             sampling["offline_skipped_category_tasks"]+=len(view_classes)-len(missing)
                             if not set(missing).intersection(classes):sampling["offline_skipped_all_core_views"]+=1
                             response=combine_responses(responses,eid=eid,aid=aid,did=did)
                             ctx["ledger_group"]=(eid,aid,did)
-                            active,excluded=sam31_mapping_detections(response,fixed_landmark_prompts())
+                            active,excluded=sam31_mapping_detections(response,fixed_landmark_prompts(include_attribute_only=True))
                         else:
                             response=cached_sam_detection(detector,request,cache,sampling)
                             active,excluded=sam31_mapping_detections(response,view_classes)
                         if fixed_landmarks:
                             active=mark_fixed_proposals(active)
                             append_jsonl(root/"vlm_localization_audit.jsonl",{"view":ref,
-                                "detection_protocol":FIXED_DETECTION_PROTOCOL,"sam_prompt_count":len(missing),"required_core_count":len(classes),"required_total_count":len(view_classes),
+                                "detection_protocol":FIXED_DETECTION_PROTOCOL,"sam_prompt_count":len(missing),"photo_status_before":photo_status,"fixed_prompt_count":len(classes),"requested_prompt_count":len(view_classes),
                                 "discovery_status":"disabled"})
                         proposal_report.update(raw_proposals=response.get("raw_proposal_count",0),
                             invalid_masks=response.get("invalid_masks",0),
@@ -474,9 +487,8 @@ def build(args,cfg):
                           f"{sampling['cache_hits']} cached, {len(errors)} errors",flush=True)
             pipeline.drain()
             if fixed_landmarks:
-                # Online raw batches remain independent observations even when
-                # the offline detector artifact/model differs. Do not rerun SAM
-                # merely to reconstruct these previously committed native masks.
+                # Completed online photos are replayed into the same World without
+                # running SAM or reusing their provisional fused instances.
                 for entry in ledger.unreplayed_inputs(admitted_ledger_groups,"online"):
                     eid,aid,did=entry["evidence"],entry["artifact"],entry["detector"]
                     record=entry["record"];ref=record["ref"]
@@ -484,19 +496,22 @@ def build(args,cfg):
                     if file_digest(image)!=entry["sha"] or file_digest(depth_path)!=record["depth_sha256"]:
                         raise ValueError("online raw mask artifact changed: "+ref)
                     response=combine_responses(ledger.responses(eid,aid,did),eid=eid,aid=aid,did=did)
-                    active,excluded=sam31_mapping_detections(response,fixed_landmark_prompts())
+                    active,excluded=sam31_mapping_detections(response,fixed_landmark_prompts(include_attribute_only=True))
                     active=mark_fixed_proposals(active)
                     fid,view=ref.split(":",1)
                     ctx={"ident":fid,"view":view,"ref":ref,"signature":None,"reason":"online_raw_replay",
                          "ledger_group":(eid,aid,did),"raw_proposals":response.get("raw_proposal_count",0),"excluded":len(excluded)}
                     # The canonical geometry uses the original measured camera;
                     # review image paths remain the paired archived RGB.
-                    detection_paths.setdefault(ref,str(image))
+                    detection_paths[ref]=str(image)
+                    if independent:label_images[ref]=str(image)
                     depth=load_depth(depth_path)
                     pipeline.submit(ctx,lambda active=active,ref=ref,depth=depth,camera=record["camera"],image=image:
                                     admit_view(semantic,active,ref,depth,camera,image,source="sam31_rgbd"))
                     pipeline.drain()
                     sampling["online_raw_groups_replayed"]+=1
+            if fixed_landmarks and errors:
+                raise RuntimeError("Incomplete RGB-D detection/admission; resume the run instead of publishing a partial map")
             pipeline_report=pipeline.report()
             detector_seconds+=pipeline_report["cpu_admission_seconds"]+pipeline_report["ordered_commit_seconds"]
             write_json(root/"sam31-pipeline.json",pipeline_report)

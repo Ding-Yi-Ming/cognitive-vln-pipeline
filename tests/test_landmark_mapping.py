@@ -115,7 +115,8 @@ class LandmarkMappingTests(unittest.TestCase):
             audit=json.loads((root/"vlm_discovery.json").read_text())
             self.assertEqual(audit["qwen_discovery_calls"],0)
             self.assertEqual(audit["status"],"disabled")
-            self.assertEqual(audit["prompt_classes"],lm.required_core_prompts())
+            self.assertEqual(audit["prompt_classes"],lm.full_offline_prompts())
+            self.assertTrue(set(BASE_OBJECTS)<=set(audit["prompt_classes"]))
             raw={"detections":[{"proposal_hint":"sink"},{"proposal_hint":"pillow"}]}
             active=lm.mark_fixed_proposals(raw)
             self.assertTrue(all(v["landmark_proposal"] and "discovery_category" not in v for v in active["detections"]))

@@ -28,6 +28,7 @@ class DetectorResolution(unittest.TestCase):
         self.identity = {"scene_asset_sha256": "a", "navmesh_sha256": "b"}
 
     def test_native_rgb_replay_keeps_other_sensors(self):
+        self.cfg["mapping"].update(experimental_detector_rerender=True,detector_rgb_resolution=648)
         before = deepcopy(self.cfg)
         with TemporaryDirectory() as root, patch("cognitive_vln.mapping.detector_images.scene") as assets, \
                 patch("cognitive_vln.mapping.detector_images.Habitat") as habitat:
@@ -54,6 +55,7 @@ class DetectorResolution(unittest.TestCase):
             self.assertEqual(self.cfg["sensors"]["rgb_resolution"], 224)
 
     def test_calibration_mismatch_rejected(self):
+        self.cfg["mapping"].update(experimental_detector_rerender=True,detector_rgb_resolution=648)
         with TemporaryDirectory() as root, patch("cognitive_vln.mapping.detector_images.scene") as assets, \
                 patch("cognitive_vln.mapping.detector_images.Habitat") as habitat:
             assets.return_value = SimpleNamespace(path="scene.glb", identity=lambda: self.identity)
@@ -87,7 +89,8 @@ class DetectorResolution(unittest.TestCase):
             with patch.object(cli.build, "main"), patch.object(cli.review, "main"):
                 cli.main(["rebuild-map", "--capture", str(capture), "--output", str(output)])
             effective = read_json(output/"rebuild_config.json")
-            self.assertEqual(effective["mapping"]["detector_rgb_resolution"], 648)
+            self.assertIsNone(effective["mapping"]["detector_rgb_resolution"])
+            self.assertFalse(effective["mapping"]["experimental_detector_rerender"])
             self.assertEqual(effective["mapping"]["detector_imgsz"], IMAGE_SIZE)
             self.assertEqual(effective["mapping"]["cell_m"], .17)
             self.assertEqual(effective["mapping"]["semantic_keyframes"], {"probe_every":12,"max_probes":64,"near_only":False})

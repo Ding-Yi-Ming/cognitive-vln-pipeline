@@ -42,12 +42,26 @@ class ProcessingLedger:
             CREATE TABLE IF NOT EXISTS artifacts(id TEXT PRIMARY KEY, evidence TEXT NOT NULL, sha TEXT NOT NULL, path TEXT NOT NULL, record TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS detection(id TEXT PRIMARY KEY, evidence TEXT NOT NULL, artifact TEXT NOT NULL, detector TEXT NOT NULL, category TEXT NOT NULL, status TEXT NOT NULL, batch TEXT, attempts INTEGER NOT NULL DEFAULT 0, error TEXT, updated REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, evidence TEXT NOT NULL, artifact TEXT NOT NULL, detector TEXT NOT NULL, categories TEXT NOT NULL, source TEXT NOT NULL, response TEXT NOT NULL, seconds REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS online_photo_tasks(id TEXT PRIMARY KEY, evidence TEXT NOT NULL, artifact TEXT NOT NULL, detector TEXT NOT NULL, category TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS online_photo_evidence ON online_photo_tasks(evidence);
             CREATE TABLE IF NOT EXISTS masks(id TEXT PRIMARY KEY, batch TEXT NOT NULL, record TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS reviews(id TEXT PRIMARY KEY, status TEXT NOT NULL, record TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS cognition(id TEXT PRIMARY KEY, status TEXT NOT NULL, record TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS fusion(id TEXT PRIMARY KEY, status TEXT NOT NULL, record TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, record TEXT NOT NULL);
             """)
+            # Migrate historical online requests without inventing completion.
+            # Old start events lack artifact/model IDs; only unambiguous matches
+            # may be recovered. An ambiguous legacy run requires explicit repair.
+            for row in db.execute("SELECT record FROM events WHERE kind='detection_started'").fetchall():
+                event=json.loads(row["record"])
+                if event.get("source")!="online" or event.get("photo_tasks_v1"):continue
+                for category in event["categories"]:
+                    matches=db.execute("SELECT id,evidence,artifact,detector,category FROM detection WHERE evidence=? AND category=?",
+                                       (event["evidence"],category)).fetchall()
+                    if len(matches)!=1:
+                        raise ValueError("ambiguous historical online detection; use a fresh capture ledger")
+                    db.execute("INSERT OR IGNORE INTO online_photo_tasks VALUES(?,?,?,?,?)",tuple(matches[0]))
     @contextmanager
     def connect(self):
         db=sqlite3.connect(self.path,timeout=60)
@@ -89,6 +103,29 @@ class ProcessingLedger:
                 event=json.loads(row["record"])
                 if event.get("evidence")==eid and event.get("source")=="online":categories.update(event.get("categories",[]))
             return sorted(categories)
+    def photo_requests(self,eid):
+        """Durable actual online requests, including empty and failed tasks."""
+        with self.connect() as db:
+            return [dict(r) for r in db.execute(
+                "SELECT t.*,COALESCE(d.status,'pending') AS status FROM online_photo_tasks t LEFT JOIN detection d ON d.id=t.id WHERE t.evidence=? ORDER BY t.rowid",(eid,))]
+    def photo_status(self,eid):
+        # A transactional projection of persistent requested tasks. A completed
+        # photo becomes visible atomically with its final batch/masks commit.
+        rows=self.photo_requests(eid)
+        if not rows:return "not_processed"
+        statuses={r["status"] for r in rows}
+        if statuses<=DONE:return "online_completed"
+        if statuses & {"running","pending"}:return "online_processing"
+        if statuses & DONE:return "online_partial"
+        return "online_failed"
+    def offline_categories(self,eid,aid,did,full_categories):
+        """Photo lock precedes category scheduling; recover only original tasks."""
+        rows=self.photo_requests(eid)
+        if not rows:return list(dict.fromkeys(full_categories))
+        if all(r["status"] in DONE for r in rows):return []
+        if any((r["artifact"],r["detector"])!=(aid,did) for r in rows):
+            raise ValueError("incompatible online recovery artifact/model; refusing duplicate SAM")
+        return [r["category"] for r in rows if r["status"] not in DONE]
     def evidence_records(self):
         with self.connect() as db:return [json.loads(r["record"]) for r in db.execute("SELECT record FROM evidence ORDER BY rowid")]
     def replay_inputs(self,source=None):
@@ -123,6 +160,12 @@ class ProcessingLedger:
     def detect(self,eid,aid,did,categories,source,invoke):
         """invoke(missing_classes) must return a successful native SAM response."""
         with self.lock():
+            categories=list(dict.fromkeys(categories))
+            if source=="online":
+                with self.connect() as db:
+                    for c in categories:
+                        db.execute("INSERT OR IGNORE INTO online_photo_tasks VALUES(?,?,?,?,?)",
+                                   (self._task_id(eid,aid,did,c),eid,aid,did,c))
             missing=self.missing(eid,aid,did,categories)
             if not missing:return [],self.responses(eid,aid,did)
             now=time()
@@ -130,7 +173,7 @@ class ProcessingLedger:
                 for c in missing:
                     tid=self._task_id(eid,aid,did,c)
                     db.execute("INSERT INTO detection VALUES(?,?,?,?,?,'running',NULL,1,NULL,?) ON CONFLICT(id) DO UPDATE SET status='running',attempts=attempts+1,error=NULL,updated=excluded.updated",(tid,eid,aid,did,c,now))
-                self.event(db,"detection_started",{"evidence":eid,"categories":missing,"source":source})
+                self.event(db,"detection_started",{"evidence":eid,"categories":missing,"source":source,"photo_tasks_v1":True})
             started=perf_counter()
             try:
                 response=invoke(missing)
@@ -192,6 +235,11 @@ class ProcessingLedger:
     def summary(self):
         with self.connect() as db:
             counts={t:db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("evidence","artifacts","batches","masks","reviews","cognition","fusion")}
+            photos=[r[0] for r in db.execute("SELECT DISTINCT evidence FROM online_photo_tasks")]
+            counts["photo_status"]={}
+            for eid in photos:
+                status=self.photo_status(eid)
+                counts["photo_status"][status]=counts["photo_status"].get(status,0)+1
             counts["detection_status"]={r[0]:r[1] for r in db.execute("SELECT status,COUNT(*) FROM detection GROUP BY status")}
             counts["detection_seconds"]=db.execute("SELECT COALESCE(SUM(seconds),0) FROM batches").fetchone()[0]
             counts["by_source"]={r[0]:r[1] for r in db.execute("SELECT source,COUNT(*) FROM batches GROUP BY source")}
