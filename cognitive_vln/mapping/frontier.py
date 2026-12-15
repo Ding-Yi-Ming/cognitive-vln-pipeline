@@ -26,10 +26,11 @@ class FrontierHistory:
         self.records=state.get("records",{})
         self.serial=state.get("serial",0)
         self.observation_receipts=state.get("observation_receipts",{})
+        self.current_ids=set(state.get("current_ids",self.records))
         self.max_no_gain_attempts=max(1,int(max_no_gain_attempts))
 
     def state(self):
-        return {"records":self.records,"serial":self.serial,"observation_receipts":self.observation_receipts,"schema_version":2}
+        return {"records":self.records,"serial":self.serial,"observation_receipts":self.observation_receipts,"current_ids":sorted(self.current_ids),"schema_version":2}
 
     @staticmethod
     def boundary(row):
@@ -82,7 +83,40 @@ class FrontierHistory:
                            "inspection_attempt_count":sum(a.get("outcome")=="view_inspected" for a in attempts),
                            "inspection_status":"sensor_limited" if suspended else "attempted_unresolved" if attempts else "uninspected"})
             self.records[ident]={**row,"attempts":attempts}
+        self.current_ids={row["id"] for row in result}
         return result
+
+    def record_camera_observation(self,frame,view,camera,receipt,phase,*,min_valid_fraction=.15):
+        """Bind native valid depth returns to current goal cells; not final occupancy.
+
+        Only Fusion-produced ground/hit/lower returns qualify as directly observed
+        target cells. Traversed rays are kept separately; they do not prove ground
+        support. No-return, low-validity or duplicate captures cannot satisfy a goal.
+        """
+        from ..io import digest
+        if not receipt or receipt.get("sampled_valid_depth_fraction",0)<min_valid_fraction:
+            return []
+        out=[]
+        for ident in sorted(self.current_ids):
+            row=self.records.get(ident,{})
+            if row.get("floor_id")!=receipt.get("floor_id"):continue
+            target=self.boundary({"boundary_xz_cells":row.get("unknown_target_cells",[])})
+            if not target:continue
+            evidence={k:sorted(target & set(receipt.get(k,()))) for k in
+                      ("ground_returns","obstacle_returns","lower_returns","ray_cells")}
+            endpoints=set().union(*(set(evidence[k]) for k in ("ground_returns","obstacle_returns","lower_returns")))
+            if not endpoints and not evidence["ray_cells"]:continue
+            key=digest(["camera",frame,view,ident,receipt["floor_id"],evidence])
+            if key in self.observation_receipts:continue
+            record={"observation_id":key,"source":"native_rgbd_return","frame":frame,"view":view,"phase":phase,
+                    "floor_id":row["floor_id"],"frontier_id":ident,"goal_id":row.get("goal_id"),
+                    "goal_revision":row.get("goal_revision"),"actual_camera_pose":camera,
+                    "sampled_valid_depth_fraction":receipt["sampled_valid_depth_fraction"],
+                    "camera_attribution_verified":bool(endpoints),"actual_covered_target_cells":[list(v) for v in sorted(endpoints)],
+                    "measured_return_cells":{k:[list(v) for v in cells] for k,cells in evidence.items()},
+                    "geometry_resolution_verified":False}
+            self.observation_receipts[key]=record;out.append(record)
+        return out
 
     def record_fused_changes(self,floors,frame,phase):
         """Cumulative fusion audit, not a per-camera visibility receipt."""
@@ -90,7 +124,8 @@ class FrontierHistory:
         by_id={layer.id:layer for layer in floors}
         blocked={layer.id:layer.blocked for layer in floors}
         committed=[]
-        for ident,row in self.records.items():
+        for ident in sorted(self.current_ids):
+            row=self.records[ident]
             layer=by_id.get(row["floor_id"])
             if layer is None:continue
             origin=tuple(map(int,layer.origin))

@@ -139,3 +139,21 @@ def test_local_deferred_goal_not_offered_but_task_waypoint_survives():
     rows=operation_catalog(req,MapAgentPhase.EXPLORE_TASK)
     assert ("EXECUTE_TASK_WAYPOINT","F1") not in rows
     assert ("EXECUTE_TASK_WAYPOINT","P1") in rows
+
+
+def test_camera_receipt_requires_valid_native_return_not_arrival_or_ray():
+    f=floor()
+    h=FrontierHistory()
+    rows=h.update([row(f)])
+    receipt={"floor_id":f.id,"sampled_valid_depth_fraction":.05,"ground_returns":{(6,4)}}
+    assert not h.record_camera_observation("f1","front",{},receipt,"TASK")
+    receipt={"floor_id":f.id,"sampled_valid_depth_fraction":.9,"ray_cells":{(6,4)}}
+    result=h.record_camera_observation("f2","front",{},receipt,"TASK")[0]
+    assert not result["camera_attribution_verified"] and not result["actual_covered_target_cells"]
+    receipt={"floor_id":f.id,"sampled_valid_depth_fraction":.9,"ground_returns":{(6,4)}}
+    result=h.record_camera_observation("f3","front",{"position":[0,0,0]},receipt,"TASK")[0]
+    assert result["frontier_id"]==rows[0]["id"] and result["camera_attribution_verified"]
+    assert result["actual_covered_target_cells"]==[[6,4]] and not result["geometry_resolution_verified"]
+    restored=FrontierHistory(h.state())
+    assert not restored.record_camera_observation("f3","front",{},receipt,"POST_TASK")
+    assert not restored.record_camera_observation("f4","front",{},dict(receipt,floor_id=99),"POST_TASK")

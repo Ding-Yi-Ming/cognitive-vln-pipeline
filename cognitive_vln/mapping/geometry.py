@@ -75,7 +75,7 @@ class Fusion:
         packed=np.unique((cells[:,0]-lo[0])*span[1]+cells[:,1]-lo[1])
         return set(zip(packed//span[1]+lo[0],packed%span[1]+lo[1]))
 
-    def observe(self, depth, camera, foot):
+    def observe(self, depth, camera, foot, *, capture_receipt=False):
         floor = self.floor(foot[1])
         self.invalidate(floor["id"])
         depth = np.asarray(depth).squeeze()
@@ -92,9 +92,15 @@ class Fusion:
         if not valid.any():
             return
         points = camera_points(u[good][valid], v[good][valid], raw[valid], camera)
-        self.observe_points(points, camera["position"], foot, source="rgbd")
+        if not capture_receipt:
+            self.observe_points(points, camera["position"], foot, source="rgbd")
+            return None
+        receipt=self.observe_points(points, camera["position"], foot, source="rgbd",capture_receipt=True)
+        if receipt is not None:
+            receipt["sampled_valid_depth_fraction"]=float(valid.sum()/values.size)
+        return receipt
 
-    def observe_points(self, points, origin, foot, *, source="lidar", raycast=True):
+    def observe_points(self, points, origin, foot, *, source="lidar", raycast=True, capture_receipt=False):
         """Fuse measured metric XYZ returns in the shared Y-up world frame.
 
         LiDAR and RGB-D use the same floor/support rules. A traversed ray is
@@ -141,7 +147,8 @@ class Fusion:
         if source=="lidar":
             row["lidar_hit"].update(hit)
         if not raycast:
-            return
+            return {"floor_id":row["id"],"ground_returns":ground,"obstacle_returns":hit,
+                    "lower_returns":lower-ground,"ray_cells":set()} if capture_receipt else None
         # Bound cost of processing dense external scans; endpoints above are
         # never discarded. Sample distinct 3-D endpoint voxels for ray tracing.
         _,indices=np.unique(np.floor(points/(self.cell*.75)).astype(int),axis=0,return_index=True)
@@ -157,6 +164,9 @@ class Fusion:
                             (height>.10)&(height<self.agent_height))
         seen=self.cells(origin+relative[brow]*f[brow,col,None])
         row["ray"].update(seen-hit-lower)
+        if capture_receipt:
+            return {"floor_id":row["id"],"ground_returns":ground,"obstacle_returns":hit,
+                    "lower_returns":lower-ground,"ray_cells":seen-hit-lower}
 
     def collision_target(self,before):
         """Record the attempted robot centre, not an invented wall polygon."""

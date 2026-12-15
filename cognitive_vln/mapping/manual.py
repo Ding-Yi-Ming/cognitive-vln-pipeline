@@ -294,13 +294,22 @@ class Recorder:
         views = {}
         live=panorama(obs)
         cameras={name:self.sim.camera(name) for name in live}
+        track_goals=exploration_policy(self.cfg["mapping"])["mode"]!="off" and bool(self.frontier_history.current_ids)
         for view, item in live.items():
             depth = folder / f"{view}.npz"
             with self.timed("depth_write"):
                 np.savez_compressed(depth, depth=item["depth"])
             camera=cameras[view]
             with self.timed("rgbd_fusion"):
-                self.fusion.observe(item["depth"],camera,pose_record["position"])
+                if track_goals:
+                    receipt=self.fusion.observe(item["depth"],camera,pose_record["position"],capture_receipt=True)
+                else:
+                    self.fusion.observe(item["depth"],camera,pose_record["position"])
+                    receipt=None
+            if receipt is not None:
+                for record in self.frontier_history.record_camera_observation(ident,view,camera,receipt,self.phase,
+                        min_valid_fraction=self.cfg["mapping"].get("min_depth_fraction",.15)):
+                    append_jsonl(self.root/"exploration_goals.jsonl",{"event":"native_camera_observation",**record})
             views[view] = {"depth": str(depth.relative_to(self.root)), "camera": camera}
             if not self.sparse_rgb:
                 self._archive_rgb(views[view],folder,view,item["rgb"],"legacy_dense")
@@ -365,6 +374,9 @@ class Recorder:
                 frame["black_void_regions"]=black
                 replay_black_void(self.fusion,frame,load_depth,self.root)
         self.sync_grid()
+        if track_goals:
+            for record in self.frontier_history.record_fused_changes(self.fused_layers,ident,self.phase):
+                append_jsonl(self.root/"exploration_goals.jsonl",{"event":"fused_cell_change",**record})
         self._capture_by_pose[signature]=ident
         if self.sparse_rgb and self._flush_due(event):
             self.flush_semantic_photos()
