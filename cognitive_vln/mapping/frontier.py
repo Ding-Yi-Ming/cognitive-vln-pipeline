@@ -488,14 +488,19 @@ def automatic_global_choice(request):
                   a.get("outcome") in {"collision","depth_guard","hazard_guard","view_inspected","route_blocked","route_stalled","route_unreachable"}
                   for a in recent)
         if stuck and (not route.get("target_id") and
-                      not (route.get("at_approach") and request.get("survey_available"))):
+                      not (route.get("at_approach") and (route.get("survey_available",request.get("survey_available")) or route.get("scan_yaws")))):
             continue
         if route.get("target_id") and not route.get("at_approach"):
             return {"navigate_to":route["target_id"],"frontier_id":route["id"],
                     "reason":"Navigate directly to the known safe frontier approach."}
-        if "navigation_targets" not in request and route.get("next_action") and not route.get("at_approach"):
-            return {"frontier_id":route["id"],"follow_frontier_route":True,
-                    "reason":"Follow the precomputed safe route to a sensor frontier."}
+        if route.get("next_action") and not route.get("at_approach"):
+            action=route["next_action"]
+            if steps.get(f"{action['yaw']:+d}",0)>=action["steps"]:
+                return {"frontier_id":route["id"],**action,
+                        "reason":"Follow the precomputed safe native route to a sensor frontier."}
+            if "navigation_targets" not in request:
+                return {"frontier_id":route["id"],"follow_frontier_route":True,
+                        "reason":"Follow the precomputed safe route to a sensor frontier."}
         if route.get("at_approach"):
             if f.get("classification")==PASSAGE:
                 # Remote evidence is not permission to climb. Match one live

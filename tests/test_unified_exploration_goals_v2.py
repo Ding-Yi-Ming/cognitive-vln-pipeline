@@ -58,8 +58,10 @@ def test_scope_deferral_and_prompt_projection():
     rows=[{"id":"g1"},{"id":"g2"}]
     context={"frontier_catalog":rows,"local_frontier_candidates":rows[:1],"current_connected_actionable_frontiers":rows}
     projected=project_prompt_context(context)
-    assert projected["local_frontier_candidates_ids"]==["g1"]
-    assert projected["current_connected_actionable_frontiers_ids"]==["g1","g2"]
+    assert "frontier_catalog" not in projected
+    assert "local_frontier_candidates" not in projected
+    assert "current_connected_actionable_frontiers" not in projected
+    assert projected["observation_candidates"]==[]
     assert "local_frontier_candidates" in context
 
 def test_fused_changes_without_selected_id_and_resume_idempotence():
@@ -187,6 +189,8 @@ def test_obsolete_dual_track_configuration_rejected():
 def test_mixed_and_unknown_duplicate_keep_conflict_and_alias():
     f=floor()
     a=row(f,4);b=row(f,5,targets=[[6,4]])
+    b["boundary_xz_cells"]=[[5,4],[5,5]]
+    b["unknown_interface_cells"]=[[5,4]]
     b["conflict_interface_cells"]=[[5,5]];b["conflict_resolution_gain"]=1
     # Use identical safe viewpoint and direction, but distinct boundary IDs.
     b["approach_position"]=a["approach_position"];b["approach_positions"]=a["approach_positions"]

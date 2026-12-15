@@ -107,11 +107,11 @@ def model_operations(rows,context):
     targets={t["id"] for t in context.get("navigation_targets",[]) if "id" in t
              and (not t.get("frontier_id") or t["id"] in semantic)}
     recovery_context=bool(context.get("mapping_loop_recovery") or
-                         (context.get("last_action_feedback") or {}).get("motion",{}).get("failure"))
+                         ((context.get("last_action_feedback") or {}).get("motion") or {}).get("failure"))
     # In a genuine recovery only, expose a few legal low-level moves. For
     # normal cognition do not offer ordinary frontier-associated actions.
-    if not recovery_context:
-        rows=[r for r in rows if not r.get("frontier_id") or r.get("target_id") in semantic]
+    rows=[r for r in rows if not r.get("frontier_id") or r.get("target_id") in semantic or
+          recovery_context and str(r.get("target_id")).startswith(("motion:","scan:"))]
     high=[r for r in rows if r.get("target_id") in targets]
     local=[r for r in rows if str(r.get("target_id")).startswith("motion:")]
     feedback=(context.get("last_action_feedback") or {}).get("motion") or {}
@@ -151,7 +151,12 @@ def model_operations(rows,context):
             if direction in directions:continue
             chosen.append(r);directions.add(direction)
     chosen_ids={(r["operation"],r.get("target_id")) for r in chosen}
-    return [r for r in rows if not str(r.get("target_id")).startswith("motion:")
+    scans=[r for r in rows if str(r.get("target_id")).startswith("scan:")]
+    # A few directed scans remain available for newly discovered semantic
+    # questions even before the model creates a gap. Never expose a full yaw list.
+    scans=sorted(scans,key=lambda r:(abs(int(r["target_id"].split(":")[1])),r["target_id"]))[:3]
+    chosen_ids.update((r["operation"],r["target_id"]) for r in scans)
+    return [r for r in rows if not str(r.get("target_id")).startswith(("motion:","scan:"))
             or (r["operation"],r.get("target_id")) in chosen_ids]
 
 

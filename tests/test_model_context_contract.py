@@ -28,8 +28,10 @@ def test_missing_candidate_scores_and_hidden_motion():
     assert all(r in rows for r in moves)
 
 
-def test_at_approach_goal_not_hidden_by_another_route():
+def test_ordinary_frontier_is_native_not_model_owned():
     rows=[{"operation":"NAVIGATE_TO_VIEWPOINT","target_id":"F2","frontier_id":"f2"},
           {"operation":"NAVIGATE_TO_VIEWPOINT","target_id":"motion:+0:1","frontier_id":"f1"}]
-    req={"navigation_targets":[{"id":"F2"}],"mapping_context":{}}
-    assert model_operations(rows,req)==rows
+    req={"phase":"POST_TASK","navigation_targets":[{"id":"F2","frontier_id":"f2"}],"mapping_context":{}}
+    assert model_operations(rows,req)==[]
+    recovery={**req,"mapping_loop_recovery":{"stage":"gpt_review"}}
+    assert model_operations(rows,recovery)==[rows[1]]

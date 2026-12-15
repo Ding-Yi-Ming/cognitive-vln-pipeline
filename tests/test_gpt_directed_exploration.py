@@ -48,10 +48,10 @@ class GPTDirectedExploration(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_action(action,req)
 
-    def test_no_local_review_and_gpt_global_waypoint_then_look(self):
+    def test_no_local_review_and_native_global_waypoint_then_look(self):
         cfg=self.config()
         cfg["mapping_tasks"]=2
-        cfg["mapping"]["post_task_exploration"]["final_global_max_actions"]=100
+        cfg["mapping"]["post_task_exploration"]["final_global_max_actions"]=25
         cfg["mapping"]["automatic_frontier"]["enabled"]=True  # must not bypass GPT
         sim=Sim([.55,0,2.55])
         sim.obs["mapping_clouds"]=[{"source":"ground_depth","origin":[.55,.6,2.55],
@@ -61,24 +61,14 @@ class GPTDirectedExploration(unittest.TestCase):
             def __init__(self,*args): pass
             def legacy_request(self,system,request,images):
                 seen.append(request)
-                assert request["exploration_strategy"]=="gpt_directed"
+                assert request["exploration_strategy"]=="native_goal_registry"
                 if request["phase"]=="TASK":
                     assert not request.get("local_review_required",False)
                     return {"stop":True}
                 if request["exploration_scope"]=="local_region":
                     raise AssertionError("non-final task started forbidden local exploration")
-                calls=[r for r in seen if r["phase"]=="POST_TASK" and r["task"]=="1"]
-                if len(calls)==1:
-                    target=min(request["navigation_targets"],key=lambda t:t["known_path_distance_m"])
-                    return {"navigate_to":target["id"]}
-                if len(calls)==2:
-                    assert request["last_action_feedback"]["motion"]["arrived"]
-                    assert not request["survey_available"]
-                    scans=[r for r in request["operation_catalog"] if r["operation"]=="REQUEST_SURVEY" and str(r["target_id"]).startswith("scan:")]
-                    assert scans and all(r.get("frontier_id") for r in scans)
-                    angle=int(scans[0]["target_id"].split(":")[1])
-                    return {"yaw":angle,"steps":0}
-                assert request["last_action_feedback"]["motion"]["moves"]==0
+                assert "frontier_catalog" not in request
+                assert "known_frontier_routes" not in request
                 return {"end":True,"blocked":True,"reason":"Synthetic remaining boundary"}
         tasks=[{"id":str(i),"start":[.55,0,2.55],"rotation":[0,0,0,1],
                 "instruction":"Inspect the room."} for i in range(2)]
@@ -86,8 +76,7 @@ class GPTDirectedExploration(unittest.TestCase):
                 patch.object(manual,"Habitat",return_value=sim), \
                 patch.object(manual,"scene",return_value=SimpleNamespace(path="test",identity=lambda:{"scene":"test"})), \
                 patch.object(manual,"select",return_value={"mapping":tasks,"evaluation":[]}), \
-                patch.object(manual,"MappingTeacher",GPT), \
-                patch.object(manual,"automatic_global_choice",side_effect=AssertionError("GPT bypassed")):
+                patch.object(manual,"MappingTeacher",GPT):
             args=SimpleNamespace(output=tmp,resume=False,revisit=None,teacher="gpt",teacher_max_calls=None,max_decisions=5,no_detector=True)
             manual.collect(args,cfg)
             traces=manual.read_traces(Path(tmp)/"teacher_trajectories.jsonl")
@@ -97,13 +86,10 @@ class GPTDirectedExploration(unittest.TestCase):
             self.assertNotIn("explore_after_stop",traces[0]["decisions"][0]["choice"])
             self.assertEqual(traces[0]["task_end_step"],0)
             global_trace=traces[1]
-            self.assertEqual(global_trace["global_gpt_requests"],3)
-            self.assertEqual(global_trace["global_geometry_decisions"],0)
+            self.assertGreater(global_trace["global_geometry_decisions"],0)
             post=[d for d in global_trace["decisions"] if d["phase"]=="POST_TASK"]
-            self.assertTrue(post[0]["motion"]["arrived"])
-            self.assertEqual(post[1]["choice"]["steps"],0)
-            self.assertTrue(post[1]["choice"]["goal_id"])
-            self.assertEqual(post[1]["motion"]["start"],post[1]["motion"]["end"])
+            self.assertTrue(any(d["decision_source"]=="geometry" and d["choice"].get("goal_id") for d in post))
+            self.assertEqual(global_trace["global_gpt_requests"],sum(r["phase"]=="POST_TASK" for r in seen))
             self.assertEqual(global_trace["post_task"]["termination"],"global_blocked")
             manual.validate_task_traces(traces,2)
 
@@ -142,7 +128,7 @@ class GPTDirectedExploration(unittest.TestCase):
             manual.collect(args,cfg)
             root=Path(tmp)
             original=manual.read_traces(root/"teacher_trajectories.jsonl")[0]
-            self.assertEqual(original["post_task"]["actions"],1)
+            self.assertLessEqual(original["post_task"]["actions"],1)
             self.assertTrue(original["decisions"][-1]["choice"]["blocked"])
             continued_cfg=deepcopy(cfg)
             continued_cfg["mapping"]["post_task_exploration"]["final_global_max_actions"]=2

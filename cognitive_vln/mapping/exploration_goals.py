@@ -76,6 +76,13 @@ def safe_viewpoints(row,floor,p,blocked=None):
             local=(target[0]-origin[0],target[1]-origin[1])
             if visible_potential(floor,start,local,blocked):
                 potential.add(target)
+        seam_visible=set()
+        for target in cells(row.get("conflict_seam_cells",[])):
+            local=(target[0]-origin[0],target[1]-origin[1])
+            if local==start or not floor.contains(local) or not floor.occupied[local]:continue
+            ray=list(ray_cells(start,local))
+            if all(floor.contains(c,floor.free) and not blocked[c] for c in ray[:-1]):
+                seam_visible.add(target)
         # Orient toward the boundary, not toward a global unknown component.
         direction=np.asarray(row["frontier_position"])[[0,2]]-np.asarray(position)[[0,2]]
         norm=float(np.linalg.norm(direction))
@@ -83,7 +90,8 @@ def safe_viewpoints(row,floor,p,blocked=None):
         result.append({"viewpoint_id":"view:"+digest([row["floor_id"],position,row["candidate_id"]])[:24],
             "position":position,"floor_id":row["floor_id"],"direction_xz":direction.tolist(),
             "known_safe_cell":True,"visibility_confirmed":[],"visibility_potential":serial(potential),
-            "visibility_blocked":serial(targets-potential),"expected_novelty":len(potential),
+            "visibility_blocked":serial(targets-potential),"conflict_visibility_potential":serial(seam_visible),
+            "expected_novelty":len(potential),
             "clearance_m":float(floor.clearance[start]),"aperture_width_m":None})
     return sorted(result,key=lambda v:(-v["expected_novelty"],v["viewpoint_id"]))
 
@@ -93,7 +101,8 @@ def compatible(a,b,p,floor,blocked=None):
         return False
     if "ELEVATION" in a["kind_flags"] or "ELEVATION" in b["kind_flags"]:return False
     va,vb=a["viewpoints"][0],b["viewpoints"][0]
-    sa,sb=cells(va["visibility_potential"]),cells(vb["visibility_potential"])
+    sa=set().union(*(cells(v["visibility_potential"]) for v in a["viewpoints"]))
+    sb=set().union(*(cells(v["visibility_potential"]) for v in b["viewpoints"]))
     ca,cb=cells(a["conflict_evidence_cells"]),cells(b["conflict_evidence_cells"])
     def overlaps(x,y):return bool(x and y and len(x&y)/min(len(x),len(y))>=p["overlap_fraction"])
     if not (overlaps(sa,sb) or overlaps(ca,cb)):return False
@@ -104,13 +113,21 @@ def compatible(a,b,p,floor,blocked=None):
     independent_a=cells(a.get("admission_evidence",{}).get("independent_conflict_cells",[]))
     independent_b=cells(b.get("admission_evidence",{}).get("independent_conflict_cells",[]))
     if independent_a and independent_b and independent_a!=independent_b:return False
-    if float(np.dot(va["direction_xz"],vb["direction_xz"]))<.5:
-        return False
-    if np.linalg.norm(np.subtract(va["position"],vb["position"]))>p["max_duplicate_distance_m"]:
-        return False
     blocked=floor.blocked if blocked is None else blocked
-    return all(floor.contains(c,floor.free) and not blocked[c]
-               for c in ray_cells(floor.index(va["position"]),floor.index(vb["position"])))
+    # A shared predicted cell needs a compatible pair of viewing poses.
+    # Different unknown components are not required; distinct directions or
+    # inaccessible approach links can be informative independent views.
+    for va in a["viewpoints"]:
+        for vb in b["viewpoints"]:
+            if not (cells(va["visibility_potential"])&cells(vb["visibility_potential"]) or overlaps(ca,cb)):
+                continue
+            if float(np.dot(va["direction_xz"],vb["direction_xz"]))<.5:continue
+            if np.linalg.norm(np.subtract(va["position"],vb["position"]))>p["max_duplicate_distance_m"]:continue
+            if all(floor.contains(c,floor.nav) and not blocked[c] for c in
+                   ray_cells(floor.index(va["position"]),floor.index(vb["position"]))):
+                return True
+    return False
+
 
 def admission_evidence(row,views):
     """Measured interface, predicted opportunity and independent conflict are separate.
@@ -132,7 +149,8 @@ def admission_evidence(row,views):
     repair=cells(row.get("two_sided_conflict_cells",[]))
     # A measured seam must be associated with this very interface, not just
     # some unrelated disconnected region inside its enclosing rectangle.
-    independent={p for p in repair&seams if any(abs(p[0]-q[0])+abs(p[1]-q[1])<=1 for q in conflict)}
+    visible_seams=set().union(*(cells(v.get("conflict_visibility_potential",[])) for v in views)) if views else set()
+    independent={p for p in repair&seams&visible_seams if any(abs(p[0]-q[0])+abs(p[1]-q[1])<=1 for q in conflict)}
     evidence={"boundary_count":len(cells(row.get("boundary_xz_cells",[]))),
               "direct_unknown_interface_cells":serial(direct),
               "direct_predicted_interface_cells":serial(direct_visible),
@@ -174,14 +192,14 @@ def build_observation_goals(raw_candidates,floors,config,*,spatial_by_floor=None
             # its endpoints. Include every candidate pose and target, plus
             # clearance and the actual safe/blocked masks, not just the frontier.
             positions=row.get("approach_positions") or [row["approach_position"]]
-            endpoints=[floor.index(v) for v in positions]+[tuple(np.asarray(t)-floor.origin) for t in sorted(cells(row.get("unknown_target_cells",[])))]
+            endpoints=[floor.index(v) for v in positions]+[tuple(np.asarray(t)-floor.origin) for t in sorted(cells(row.get("unknown_target_cells",[]))|cells(row.get("conflict_seam_cells",[])))]
             endpoints=np.asarray(endpoints)
             lo=np.maximum(0,endpoints.min(axis=0));hi=np.minimum(floor.nav.shape,endpoints.max(axis=0)+1)
             key=row["candidate_id"];view_keys[row["floor_id"]].add(key)
             clearance=tuple(float(floor.clearance[ij]) if floor.contains(ij) else None
                             for ij in map(floor.index,positions))
-            sig=fingerprint(floor.origin,lo,hi,(floor.nav,floor.free,blocked_by_floor[floor.id]),
-                (POLICY_VERSION,digest([positions,row["frontier_position"],row.get("unknown_target_cells",[]),p]),floor.cell,clearance))
+            sig=fingerprint(floor.origin,lo,hi,(floor.nav,floor.free,floor.occupied,blocked_by_floor[floor.id]),
+                (POLICY_VERSION,digest([positions,row["frontier_position"],row.get("unknown_target_cells",[]),row.get("conflict_seam_cells",[]),p]),floor.cell,clearance))
             # Goal merging extends lists: always copy the cached native views.
             views=deepcopy(spatial.get("visibility_goals",key,sig,
                 lambda:safe_viewpoints(row,floor,p,blocked_by_floor[floor.id])))
@@ -270,7 +288,9 @@ def build_observation_goals(raw_candidates,floors,config,*,spatial_by_floor=None
     for row in raw:
         row["scheduling_role"],row["admission_reason"]=roles[row["candidate_id"]]
     return {"exploration_policy_version":POLICY_VERSION,
-            "exploration_registry_revision":digest([(x["candidate_id"],x.get("local_evidence_signature")) for x in raw]),
+            "exploration_registry_revision":digest([POLICY_VERSION,
+                [(x["candidate_id"],x.get("local_evidence_signature"),x["scheduling_role"],x["admission_evidence"]) for x in raw],
+                [(g["goal_id"],g["goal_revision"]) for g in primary]]),
             "raw_frontier_candidates":raw,"observation_goals":primary,"alternate_viewpoints":aliases,
             "suppression_audit":diagnostic,"dispatch_frontiers":dispatch,
             "raw_frontier_count":len(raw),"primary_goal_count":len(primary),

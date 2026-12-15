@@ -1384,9 +1384,12 @@ def collect(args, cfg):
                             for receipt in receipts:
                                 append_jsonl(root/"exploration_goals.jsonl",{"event":"fused_cell_change",**receipt})
                             # Keep the complete registry locally; the model sees only selected semantic candidates.
-                            write_json(root/"observation_goal_registry.json",{k:live_audit[k] for k in
+                            registry={k:live_audit[k] for k in
                                 ("exploration_policy_version","exploration_registry_revision","raw_frontier_candidates",
-                                 "observation_goals","alternate_viewpoints","suppression_audit","dispatch_frontiers")})
+                                 "observation_goals","alternate_viewpoints","suppression_audit","dispatch_frontiers")}
+                            registry_path=root/"goal_registry_revisions"/(registry["exploration_registry_revision"]+".json")
+                            if not registry_path.exists():write_json(registry_path,registry)
+                            write_json(root/"observation_goal_registry.json",registry)
                             append_jsonl(root/"exploration_goals.jsonl",{"event":"registry_assessed","task":ident,"phase":phase,
                                 "frame":frame,"policy_version":live_audit["exploration_policy_version"],
                                 "registry_revision":live_audit["exploration_registry_revision"],
