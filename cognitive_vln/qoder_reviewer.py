@@ -1,0 +1,64 @@
+"""Run an isolated Qoder CLI request for a mapping inbox entry."""
+import json
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+
+from .io import write_json
+
+
+def parse_result(stream, model):
+    init = result = None
+    for line in stream.splitlines():
+        if not line.strip():
+            continue
+        event = json.loads(line)
+        if event.get("type") == "system" and event.get("subtype") == "init":
+            if init is not None or event.get("model") != model:
+                raise ValueError(f"Qoder session did not select {model}")
+            init = event
+        elif event.get("type") == "result":
+            if result is not None:
+                raise ValueError("Multiple Qoder results for one request")
+            result = event
+    if not init or not result or not init.get("session_id") or init["session_id"] != result.get("session_id"):
+        raise ValueError("Missing or inconsistent Qoder session and result")
+    if result.get("is_error") or result.get("subtype") != "success" or result.get("stop_reason") != "end_turn":
+        raise ValueError(f"Qoder request failed or was interrupted ({result.get('subtype')})")
+    text = result["result"].strip()
+    if text.startswith("```") and text.endswith("```"):
+        text = text.partition("\n")[2][:-3].strip()
+    response = json.loads(text)
+    if not isinstance(response, dict):
+        raise ValueError("Expected a JSON object from Qoder")
+    # Some Qoder subscriptions report credits and placeholder zero token counts.
+    usage = result.get("usage") or {}
+    measured = {k: usage[k] for k in ("input_tokens", "output_tokens", "cache_read_input_tokens") if k in usage}
+    if not measured.get("input_tokens") or not measured.get("output_tokens"):
+        measured = None
+    return response, {"selected_model": init["model"], "cli_version": init.get("qodercli_version"),
+                      "usage": measured, "credits": result.get("total_credits"),
+                      "duration_ms": result.get("duration_ms"), "turns": result.get("num_turns")}
+
+
+def answer_qoder(request_path, request, prompt, model):
+    settings = request["codex_reviewer"]
+    if not model or settings.get("provider") != "qoder" or settings["model"] != model:
+        raise ValueError("Qoder requires a matching --qoder-model and request provider")
+    effort = settings["reasoning_effort"]
+    command = ["qodercli", "--print", "--model", model, "--reasoning-effort", effort,
+               "--output-format", "stream-json", "--no-session-persistence", "--strict-mcp-config",
+               "--tools", "", "--permission-mode", "dont_ask", "--max-model-request-retries", "1",
+               "--system-prompt", "Follow the visual navigation protocol in the request. "
+               "Images are attached in order. Use only the supplied evidence. "
+               "Do not call tools. Output one JSON object without prose or Markdown."]
+    for image in request["images"]:
+        command.extend(["--attachment", str(Path(image).resolve(strict=True))])
+    # Avoid loading repository instructions or sharing context across decisions.
+    with TemporaryDirectory() as cwd:
+        completed = subprocess.run(command, cwd=cwd, input=prompt, text=True, capture_output=True,
+                                   timeout=840, check=True)
+    response, stats = parse_result(completed.stdout, model)
+    write_json(request_path.with_name("usage.json"), {"call": request["call"], **settings, **stats})
+    write_json(request_path.with_name("response.json"), response)
+    print(f"Answered {request['call']} with Qoder {model} {effort}", flush=True)

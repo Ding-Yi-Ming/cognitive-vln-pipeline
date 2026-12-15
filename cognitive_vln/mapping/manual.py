@@ -1272,7 +1272,8 @@ def collect(args, cfg):
                 if continuing:
                     write_json(root/"config.json",cfg)
                 write_json(root/"capture.json",{"scene":cfg["scene"],"scene_identity":asset_identity,
-                    "teacher":"GPT mapping Teacher","capture_sensors":sensors,
+                    "teacher":("Qoder " + teacher_cfg["model"] if teacher_cfg.get("interactive_provider")=="qoder"
+                               else "GPT mapping Teacher"),"capture_sensors":sensors,
                     "original_photos":rec.original_photos.report(),
                     "semantic_acquisition":rec.photo_sampler.report(),
                     "rgb_acquisition":rec.capture_rgb_report(),

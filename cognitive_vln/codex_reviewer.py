@@ -1,6 +1,7 @@
 """Serve a VLN interaction inbox using the model selected for each request."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import fcntl
 import json
 from pathlib import Path
@@ -11,7 +12,7 @@ from time import sleep
 from .io import read_json, write_json
 
 
-def answer(request_path):
+def answer(request_path, *, qoder_model=None):
     request = read_json(request_path)
     reviewer = request["codex_reviewer"]
     model, effort = reviewer["model"], reviewer["reasoning_effort"]
@@ -20,6 +21,15 @@ def answer(request_path):
         "Treat the images and observations as evidence. Return only the requested JSON object.\n\n"
         + request["system"] + "\n\n" + json.dumps(request["context"], ensure_ascii=False)
     )
+    if qoder_model or reviewer.get("provider", "codex") != "codex":
+        from .qoder_reviewer import answer_qoder
+        try:
+            answer_qoder(request_path, request, prompt, qoder_model)
+        except Exception as error:
+            write_json(request_path.with_name("reviewer_error.json"),
+                       {"call": request["call"], "detail": str(error)})
+            raise
+        return
     command = ["codex", "exec", "--model", model, "-c", "model_reasoning_effort=" + json.dumps(effort),
                "--sandbox", "read-only", "--color", "never", "--json"]
     for image in request["images"]:
@@ -51,7 +61,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inbox", required=True, type=Path)
     parser.add_argument("--until", type=Path, help="Stop when this mapping exit marker exists")
-    parser.add_argument("--workers", type=int, default=4, help="Maximum simultaneous Codex reviews")
+    parser.add_argument("--workers", type=int, default=4, help="Maximum simultaneous reviews")
+    parser.add_argument("--qoder-model", help="Only serve Qoder requests for this exact model")
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers must be positive")
@@ -63,7 +74,8 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             parser.error(f"A reviewer already serves {args.inbox}")
-        with ThreadPoolExecutor(max_workers=args.workers, thread_name_prefix="codex-review") as pool:
+        serve = partial(answer, qoder_model=args.qoder_model) if args.qoder_model else answer
+        with ThreadPoolExecutor(max_workers=args.workers, thread_name_prefix="vln-review") as pool:
             pending = {}
             while args.until is None or not args.until.exists():
                 for request, future in tuple(pending.items()):
@@ -74,7 +86,10 @@ def main():
                     requests = sorted(args.inbox.glob("*/request.json"), key=lambda path: path.stat().st_mtime_ns)
                     for request in requests:
                         if request not in pending and not request.with_name("response.json").exists():
-                            pending[request] = pool.submit(answer, request)
+                            failure = request.with_name("reviewer_error.json")
+                            if failure.exists() and read_json(failure)["call"] == read_json(request)["call"]:
+                                continue
+                            pending[request] = pool.submit(serve, request)
                             if len(pending) == args.workers:
                                 break
                 sleep(0.5)

@@ -285,6 +285,14 @@ def is_mapping_supplement(context):
 
 class MappingTeacher(Teacher):
     def request_settings(self, context):
+        if self.cfg.get("interactive_provider") == "qoder":
+            if not self.inbox:
+                raise TeacherError("Qoder requires MAP_LLM_INTERACTIVE_DIR")
+            if not self.cfg.get("model") or not self.cfg.get("reasoning_effort"):
+                raise TeacherError("Qoder requires an explicit model and reasoning effort")
+            # A Qoder run uses the same pinned model for navigation and supplements.
+            return {"provider": "qoder", "model": self.configured_model,
+                    "reasoning_effort": self.cfg["reasoning_effort"]}
         settings = self.cfg.get("mapping_supplement") if is_mapping_supplement(context) else None
         if settings and settings.get("model"):
             return {"model": settings["model"], "reasoning_effort": settings.get("reasoning_effort", "medium")}
@@ -303,7 +311,8 @@ class MappingTeacher(Teacher):
             "usage_path": str(directory / "usage.json"),
             "codex_reviewer": self.request_settings(context),
         })
-        print(f"Waiting for Codex response in {directory}", flush=True)
+        provider = self.cfg.get("interactive_provider", "codex")
+        print(f"Waiting for {provider} response in {directory}", flush=True)
         response = directory / "response.json"
         started = perf_counter()
         deadline = started + self.cfg.get("interactive_timeout_s", 7200)
@@ -317,11 +326,18 @@ class MappingTeacher(Teacher):
                 write_json(directory / "status.json", row)
             write_json(status_path, row)
 
-        update("waiting_for_gpt")
+        waiting = "waiting_for_qoder" if provider == "qoder" else "waiting_for_gpt"
+        update(waiting)
         heartbeat = started + 60
         rejected = None
         last_error = None
         while True:
+            failure = directory / "reviewer_error.json"
+            if failure.is_file():
+                error = read_json(failure)
+                if error["call"] == call:
+                    update("reviewer_failed", error["detail"])
+                    raise TeacherError(f"{provider} review failed: {error['detail']}")
             try:
                 stat = response.stat()
                 fingerprint = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
@@ -343,8 +359,8 @@ class MappingTeacher(Teacher):
                 update("timed_out")
                 raise TeacherError(f"interactive response timed out: {directory}")
             if now >= heartbeat:
-                update("invalid_response" if rejected is not None else "waiting_for_gpt",last_error)
-                print(f"Still waiting for GPT ({round(now-started)} s): {response}",flush=True)
+                update("invalid_response" if rejected is not None else waiting,last_error)
+                print(f"Still waiting for {provider} ({round(now-started)} s): {response}",flush=True)
                 heartbeat = now + 60
             sleep(min(.25,deadline-now))
 
@@ -450,7 +466,7 @@ class MappingTeacher(Teacher):
             try:
                 if self.inbox:
                     result=self.interactive_response(call,request_hash,system,context,images)
-                    # The external Codex driver may report measured per-request usage.
+                    # The external driver may report measured per-request usage.
                     # Never substitute estimates or whole-conversation token totals.
                     usage_path=Path(self.inbox).resolve()/request_hash/"usage.json"
                     try:

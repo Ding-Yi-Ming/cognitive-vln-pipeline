@@ -262,6 +262,20 @@ RGB-D 真实测量表面预融合。默认使用 `instance_labeling.landmark_rev
 .sim/bin/python -m cognitive_vln.codex_reviewer --inbox "$MAP_LLM_INTERACTIVE_DIR"
 ```
 
+### 用 Qoder CLI 运行在线任务
+
+使用 `qodercli --list-models` 确认账号可选 `Qwen4-Max`。复制当前主配置，在副本的 `teacher` 中设置 `interactive_provider` 为 `qoder`、`model` 为 `Qwen4-Max`、`reasoning_effort` 为 `low`。导航和途中补充观测共用这个模型。下面两个窗口均在仓库根目录运行，每次实验使用独立的请求目录。
+
+```bash
+# 窗口一
+.sim/bin/python -m cognitive_vln.codex_reviewer --inbox artifacts/qoder/inbox --qoder-model Qwen4-Max --workers 1
+# 窗口二
+MAP_LLM_INTERACTIVE_DIR="$PWD/artifacts/qoder/inbox" .sim/bin/python -m cognitive_vln.cli map \
+  --config artifacts/qoder/config.json --output artifacts/qoder/run --tasks-only
+```
+
+审核进程按原顺序附加图像，检查 Qoder 会话所选的模型名称。模型不匹配时停止并记录错误。任务结束后可关闭窗口一。`--tasks-only` 保存在线采集结果，跳过全局补图、离线处理和地图冻结。每个请求目录的 `usage.json` 保留 CLI 报告的积分，缺失的 token 用量记为 `null`。
+
 ### Qwen + GPT 配置
 
 ```bash
