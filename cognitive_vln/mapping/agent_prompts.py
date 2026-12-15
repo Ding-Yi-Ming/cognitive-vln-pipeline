@@ -207,4 +207,12 @@ Use room_context.room_candidate_evidence for current measured views. A resolved 
 offered observation_evidence_refs entry from that gap. Leave it pending if none is available.
 Keep the response concise. Report each landmark or perception request once across the top-level
 and room fields. A landmark with requested_detection=true already requests SAM for its views.
+For spatial_relations use registered endpoints only. A working_landmarks key may identify an
+endpoint of a tentative relation. Use entity IDs for candidate_entity_ids and target_entity_ids.
+For each threshold_pixels entry give one [u, v] point normalized to [0, 1] on that evidence view.
+For a sufficient dimension use unresolved_areas=[] and record minor caveats in reason.
+Set candidate_viewpoint_id only for a dedicated observation. It requires a pending gap owned by
+the selected room_id. Copy the exact gap_id from that room's pending knowledge_gaps or from a
+new pending entry in that room's unresolved_knowledge into navigation.target_knowledge_gap.
+For ordinary task motion omit candidate_viewpoint_id and observation_request.
 """

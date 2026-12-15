@@ -28,6 +28,11 @@ def summarize(room):
     values["observed_view_sectors"]=values.get("observed_view_sectors",[])[-12:]
     for key in ("landmarks","entity_candidates","portals","spatial_relations"):
         values[key]=dict(list(values.get(key,{}).items())[-16:])
+        # A single view may support many records. Keep the references and
+        # measured sectors in the prompt, and the full replay data in the store.
+        for record in values[key].values():
+            record.pop("evidence_fingerprints",None)
+            record.pop("mask_observation_keys",None)
     return RoomKnowledgeSummary.model_validate(values).model_dump(mode="json")
 
 def gap_id(room_id, proposal):

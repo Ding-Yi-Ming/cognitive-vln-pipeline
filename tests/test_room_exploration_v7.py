@@ -60,6 +60,17 @@ def test_room_references_require_registered_ids(tmp_path,field,registry):
     with pytest.raises(ValueError,match="unknown room"):
         validate_room(decision(state,req,**{field:["door beside sofa"]}),req,state)
 
+def test_room_context_keeps_evidence_without_repeating_internal_records():
+    from cognitive_vln.mapping.room_knowledge_state import new_room,summarize
+    room=new_room("room",1)
+    room["landmarks"]["lamp"]={"evidence_refs":["f0:front"],"evidence_fingerprints":{"f0:front":{}}}
+    room["entity_candidates"]["chair"]={"evidence_refs":["f0:left"],"mask_observation_keys":["mask1"]}
+    summary=summarize(room)
+    assert summary["landmarks"]["lamp"]=={"evidence_refs":["f0:front"]}
+    assert summary["entity_candidates"]["chair"]=={"evidence_refs":["f0:left"]}
+    assert room["landmarks"]["lamp"]["evidence_fingerprints"]=={"f0:front":{}}
+    assert room["entity_candidates"]["chair"]["mask_observation_keys"]==["mask1"]
+
 def test_event_distinguishes_navigation_and_cognition():
     e=EventDetector()
     e.detect(task="t",position=(0,0,0),heading=0,now=0)

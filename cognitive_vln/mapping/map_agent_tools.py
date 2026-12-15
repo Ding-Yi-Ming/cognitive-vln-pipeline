@@ -115,6 +115,9 @@ def validate_joint(decision,request,state,phase):
         refs(row.evidence_refs)
         if not row.category.strip() or len(row.category)>100 or any(v not in entity_ids for v in row.candidate_entity_ids):
             raise ValueError("unknown entity category or ID")
+    # Both relations and map updates are recorded only as proposals. Keep
+    # working landmark IDs separate from the instance IDs in entity_ids.
+    known.update(state.get("working_landmarks",{}))
     for row in decision.spatial_relations:
         refs(row.evidence_refs)
         if row.subject_id not in known or row.object_id not in known:

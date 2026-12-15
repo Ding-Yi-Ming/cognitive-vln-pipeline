@@ -94,6 +94,35 @@ def test_discovery_without_detection_not_promoted_to_verified_instance(tmp_path)
     assert row["canonical_entity_id"] is None
     assert row["geometry_status"]=="pending"
 
+def test_registered_landmarks_can_form_only_tentative_relations(tmp_path):
+    from cognitive_vln.semantic.instance_lineage import resolve_online_relations
+    state=MapKnowledgeState(tmp_path,"scene",{},"test").snapshot()
+    ref="f0:front"
+    state["evidence_index"][ref]=evidence(ref)
+    proposed=decision([landmark("sofa",False),landmark("lamp",False)])
+    state.update(resolve_candidates(state,"t:1",proposed.model_dump(mode="json")))
+    a,b=state["working_landmarks"]
+    req={"task":"t","frame":"f0","phase":"TASK","views":["front"],"joint_evidence_refs":[ref]}
+    relation={"subject_id":a,"relation":"near","object_id":b,"evidence_refs":[ref]}
+    raw=decision().model_dump(mode="json")
+    raw["spatial_relations"]=[relation]
+    proposal=dict(target_id=a,operation="add_semantic_evidence",reason="visible",evidence_refs=[ref])
+    raw["map_updates"]=[proposal]
+    validate_joint(raw,req,state,MapAgentPhase.EXPLORE_TASK)
+    state.update(resolve_candidates(state,"t:2",JointMappingDecision.model_validate(raw).model_dump(mode="json")))
+    result=resolve_online_relations(state,{},{},{})
+    assert next(iter(result.values()))["status"]=="unresolved"
+    assert not state["entities"] and not state["geometry"]
+    with pytest.raises(ValueError,match="unregistered spatial relation"):
+        validate_joint({**raw,"spatial_relations":[{**relation,"subject_id":"invented"}]},
+                       req,state,MapAgentPhase.EXPLORE_TASK)
+    with pytest.raises(ValueError,match="unknown proposal target"):
+        validate_joint({**raw,"map_updates":[{**proposal,"target_id":"invented"}]},
+                       req,state,MapAgentPhase.EXPLORE_TASK)
+    with pytest.raises(ValueError,match="unknown landmark entity candidate"):
+        validate_joint({**raw,"landmark_discovery":[{**landmark("sofa",False),"candidate_entity_ids":[a]}]},
+                       req,state,MapAgentPhase.EXPLORE_TASK)
+
 def test_requested_candidate_requires_actual_offered_reference(tmp_path):
     store=MapKnowledgeState(tmp_path,"scene",{},"test")
     store.register_evidence({"f0:front":evidence("f0:front")})
