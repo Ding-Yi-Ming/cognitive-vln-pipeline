@@ -123,6 +123,14 @@ class KnowledgeGapProposal(BaseModel):
     status:Literal["pending","resolved","blocked"]="pending"
     evidence_refs:list[str]=Field(min_length=1,max_length=8)
 
+class SufficiencyDimension(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    status:Literal["sufficient","insufficient","uncertain"]
+    reason:str=Field(min_length=1,max_length=500)
+    observed_facts:list[str]=Field(default_factory=list,max_length=12)
+    unresolved_areas:list[str]=Field(default_factory=list,max_length=12)
+    evidence_refs:list[str]=Field(min_length=1,max_length=8)
+
 class RoomExplorationDecision(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
     room_id:str
@@ -134,6 +142,8 @@ class RoomExplorationDecision(BaseModel):
     important_relations:list[str]=Field(default_factory=list,max_length=16)
     portal_assessments:list[str]=Field(default_factory=list,max_length=8)
     unresolved_knowledge:list[KnowledgeGapProposal]=Field(default_factory=list,max_length=12)
+    object_visibility_assessment:SufficiencyDimension
+    traversable_space_assessment:SufficiencyDimension
     exploration_status:Literal["continue","sufficient","blocked"]
     sufficiency_reason:str=Field(min_length=1,max_length=500)
     resolved_knowledge_refs:list[str]=Field(default_factory=list,max_length=24)
@@ -162,6 +172,8 @@ class RoomKnowledgeSummary(BaseModel):
     spatial_relations:dict[str,Any]=Field(default_factory=dict)
     knowledge_gaps:dict[str,Any]=Field(default_factory=dict)
     observed_view_sectors:list[dict[str,Any]]=Field(default_factory=list)
+    object_visibility_assessment:Optional[SufficiencyDimension]=None
+    traversable_space_assessment:Optional[SufficiencyDimension]=None
     last_assessed_revision:int=0
 
 class JointMappingDecision(BaseModel):

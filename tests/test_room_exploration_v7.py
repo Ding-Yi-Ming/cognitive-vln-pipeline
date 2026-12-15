@@ -12,13 +12,20 @@ def fixture(tmp_path):
     req={"task":"task","frame":"f0","joint_evidence_refs":["f0:front"],"remaining_observation_budget":2}
     return store,req
 
+def dimension(ref="f0:front",status="sufficient",fact="main room landmarks and layout observed"):
+    return {"status":status,"reason":"visual assessment", "observed_facts":[fact],
+            "unresolved_areas":[] if status=="sufficient" else ["important unseen area"],
+            "evidence_refs":[ref]}
+
 def decision(state,req,status="continue",**extra):
     return JointMappingDecision.model_validate({"navigation":{"operation":"STOP","purpose":"test","reason":"test"},
         "task_progress":{},"decision_summary":"test","scene_understanding":{"evidence_refs":["f0:front"],
         "region_action":"create_candidate","region_category":"living room","perspective":"camera_inside_candidate"},
         "room_exploration":{"room_id":room_candidate_id(state,req),"room_understanding":"room candidate",
         "region_category":"living room","exploration_status":status,"sufficiency_reason":"test reason",
-        "evidence_refs":["f0:front"],**extra}})
+        "evidence_refs":["f0:front"],
+        "object_visibility_assessment":dimension(status="sufficient" if status=="sufficient" else "insufficient"),
+        "traversable_space_assessment":dimension(),**extra}})
 
 def test_room_sufficient_persists_and_exit(tmp_path):
     store,req=fixture(tmp_path)
@@ -131,6 +138,8 @@ def test_agent_observation_round_trip_and_exact_replay(tmp_path):
             room={"room_id":rid,"region_category":"living room","room_understanding":"navigation room",
                 "sufficiency_reason":"new evidence needed" if not old else "new evidence identifies landmark",
                 "evidence_refs":[ref],"exploration_status":"continue" if not old else "sufficient"}
+            room.update(object_visibility_assessment=dimension(ref, "sufficient" if old else "insufficient"),
+                        traversable_space_assessment=dimension(ref))
             if not old:
                 room.update(unresolved_knowledge=[gap],candidate_viewpoint_id="survey",next_observation_goal="inspect landmark")
                 nav={"operation":"REQUEST_SURVEY","target_id":"survey","target_knowledge_gap":gid,"purpose":"observe","reason":"inspect"}
@@ -156,3 +165,79 @@ def test_agent_observation_round_trip_and_exact_replay(tmp_path):
     assert resumed.store.state["room_knowledge"][rid]["status"]=="sufficient"
     assert resumed.store.state["knowledge_gaps"][gid]["status"]=="resolved"
     assert teacher.calls==2
+
+
+@pytest.mark.parametrize("a,b,ok",[
+    ("sufficient","sufficient",True),
+    ("sufficient","insufficient",False),
+    ("insufficient","sufficient",False),
+    ("insufficient","insufficient",False),
+    ("sufficient","uncertain",False),
+    ("uncertain","sufficient",False),
+    ("uncertain","uncertain",False),
+    ("insufficient","uncertain",False),
+    ("uncertain","insufficient",False),
+])
+def test_room_two_required_dimensions(tmp_path,a,b,ok):
+    store,req=fixture(tmp_path)
+    joint=decision(store.state,req,"sufficient",resolved_knowledge_refs=["f0:front"],
+                   object_visibility_assessment=dimension(status=a),
+                   traversable_space_assessment=dimension(status=b))
+    if ok:
+        validate_room(joint,req,store.state)
+        room=apply_room(store.state,{},joint,req,"task:1")["room_knowledge"][joint.room_exploration.room_id]
+        assert room["object_visibility_assessment"]["status"]=="sufficient"
+        assert room["traversable_space_assessment"]["status"]=="sufficient"
+    else:
+        with pytest.raises(ValueError,match="both object visibility"):
+            validate_room(joint,req,store.state)
+
+@pytest.mark.parametrize("field",["object_visibility_assessment","traversable_space_assessment"])
+def test_room_dimensions_required_strict_and_evidence_bound(tmp_path,field):
+    store,req=fixture(tmp_path)
+    joint=decision(store.state,req,"sufficient",resolved_knowledge_refs=["f0:front"])
+    from pydantic import ValidationError
+    raw=joint.model_dump(mode="json")
+    del raw["room_exploration"][field]
+    with pytest.raises(ValidationError):
+        JointMappingDecision.model_validate(raw)
+    for patch in ({"evidence_refs":["invented"]},{"reason":" "},{"observed_facts":[]},{"unresolved_areas":["unknown extent"]}):
+        raw=joint.model_dump(mode="json")
+        raw["room_exploration"][field].update(patch)
+        with pytest.raises(ValueError):
+            validate_room(JointMappingDecision.model_validate(raw),req,store.state)
+
+@pytest.mark.parametrize("unknown",["unobserved wall corner","hidden space behind furniture",
+    "partly visible corridor opening","doorway connection unknown","unknown floor depth",
+    "apparently open space not yet measured"])
+def test_room_boundary_unknown_requires_more_evidence(tmp_path,unknown):
+    store,req=fixture(tmp_path)
+    space=dimension(status="uncertain")
+    space["unresolved_areas"]=[unknown]
+    for status in ("continue","blocked"):
+        joint=decision(store.state,req,status,object_visibility_assessment=dimension(),
+                       traversable_space_assessment=space)
+        validate_room(joint,req,store.state)
+    joint=decision(store.state,req,"sufficient",resolved_knowledge_refs=["f0:front"],
+                   traversable_space_assessment=space)
+    with pytest.raises(ValueError):
+        validate_room(joint,req,store.state)
+
+def test_room_small_clutter_does_not_prevent_sufficiency(tmp_path):
+    store,req=fixture(tmp_path)
+    joint=decision(store.state,req,"sufficient",resolved_knowledge_refs=["f0:front"],
+                   object_visibility_assessment=dimension(fact="major furniture identified; tiny decorations omitted"),
+                   traversable_space_assessment=dimension(fact="main walkable extent and wall boundaries observed"))
+    validate_room(joint,req,store.state)
+
+def test_space_cannot_be_certified_by_historical_rgb_only(tmp_path):
+    store,req=fixture(tmp_path)
+    rows=dict(store.state["evidence_index"])
+    rows["original:front"]={"source":"matterport3d_original_rgbd","rgb_sha256":"old",
+        "depth_sha256":"old-depth","camera_pose_world":[0,0,0],"camera_intrinsics":[1,1,1]}
+    store.program_update(evidence_index=rows)
+    req["joint_evidence_refs"].append("original:front")
+    joint=decision(store.state,req,"sufficient",resolved_knowledge_refs=["f0:front"],
+                   traversable_space_assessment=dimension("original:front"))
+    with pytest.raises(ValueError,match="measured RGB-D"):
+        validate_room(joint,req,store.state)

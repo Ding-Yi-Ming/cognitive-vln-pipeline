@@ -230,7 +230,7 @@ class MapAgent:
                  "recent_region_candidates":{k:_selected(v,("region_category","features","evidence_refs")) for k,v in list(state["joint_candidates"].items())[-24:] if v.get("kind")=="region_candidate"},
                  "working_regions":{k:_selected(v,("category","features","semantic_status","observation_status","representative_evidence_refs","adjacent_region_ids")) for k,v in list(state["working_regions"].items())[-40:]},
                  "working_portals":{k:_selected(v,("description","candidate_region_ids","semantic_status","evidence_refs")) for k,v in list(state["working_portals"].items())[-30:]},
-                 "working_landmarks":{k:_selected(v,("visual_description","proposed_category","detector_category","navigation_role","region_id","candidate_entity_ids","visual_attributes","importance","visibility","confidence","semantic_status","evidence_refs")) for k,v in list(state.get("working_landmarks",{}).items())[-40:]},
+                 "working_landmarks":{k:_selected(v,("visual_description","proposed_category","detector_category","navigation_role","region_id","candidate_entity_ids","visual_attributes","importance","visibility","confidence","semantic_status","evidence_refs","detection_status","detection_tasks")) for k,v in list(state.get("working_landmarks",{}).items())[-40:]},
                  "available_perception_tools":available}
         def ask(context):
             # An exact replay of a journaled decision is not a fresh cognition
@@ -340,6 +340,8 @@ class MapAgent:
         if self.room_policy["room_sufficiency"]:working.update(apply_room(state,working,joint,request,key))
         if joint.room_exploration:
             refs.update(joint.room_exploration.evidence_refs)
+            refs.update(joint.room_exploration.object_visibility_assessment.evidence_refs)
+            refs.update(joint.room_exploration.traversable_space_assessment.evidence_refs)
             for gap in joint.room_exploration.unresolved_knowledge:refs.update(gap.evidence_refs)
         self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],
             source="joint_validator",operation="joint_proposals",evidence_refs=sorted(refs),

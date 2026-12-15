@@ -44,9 +44,152 @@ JOINT_PROMPT+="""\nFor each meaningful region identify whether it is a new regio
 
 JOINT_PROMPT+="""\nAn observation_request may use an offered connected waypoint when it targets a pending knowledge gap and the listed known path distance is within max_observation_detour_m. Otherwise use an offered survey/scan. Set navigation.target_knowledge_gap to the pending gap ID; reaching a waypoint is not proof of semantic resolution. Do not sacrifice current task progress for an irrelevant gap.\n"""
 
-JOINT_PROMPT+="""\nDiscover open-vocabulary navigation landmarks in landmark_discovery: visual description, proposed category, instruction/route/region role, your semantic importance and reason, actual evidence refs, and whether SAM is needed. Discover as completely as practical all clearly recognizable navigation-relevant objects, including furniture, appliances, doors, windows, stairs and railings. Do not restrict discovery to Core45 or any fixed vocabulary. Exclude ordinary wall, floor, ceiling and background surfaces, but not distinct navigation structures. Report partial, occluded and uncertain objects honestly, with visibility (clear/partial/occluded/uncertain), numeric confidence between 0 and 1, importance, description and evidence. Keep separate candidates for distinct same-category objects; reuse an existing identity only with supporting evidence. Explicitly request categories needing segmentation, not an entire vocabulary. Once all actual online requests for a photo succeed, offline SAM will skip the entire photo; it does not provide a category-completion safety net. Unknown open vocabulary is a legitimate visual hypothesis, not a detected 3D object. Ordinary navigation replans may omit semantic updates unless actual new information warrants them.\n"""
+JOINT_PROMPT+="""
+OBJECT DISCOVERY AND SAM SEGMENTATION POLICY
 
-JOINT_PROMPT+="""\nAt spatial cognition events assess the current room in room_exploration. Use an offered room ID or the room_candidate_id for a newly entered room; a visible room beyond a doorway is not camera ownership. Cite measured current evidence. Choose continue when important navigation knowledge is missing, sufficient only when the room function, important navigation objects and landmarks are sufficiently clearly observed, and important unobserved areas, entrances and connections do not prevent navigation understanding (cite resolved_knowledge_refs and a specific reason), or blocked when no safe observation is available. Never require exhaustive pixel coverage, count objects, or invent physical verification. An unresolved physical portal may remain unresolved even when semantic room knowledge is sufficient. Discover important open-vocabulary landmarks, not just Core45. Report important unknowns as structured gaps; use existing gap IDs for reassessment and cite the acquired evidence before resolving. For a newly proposed gap use an unused program-provided new_room_gap_ids slot; for active observation choose an offered safe room_viewpoint_candidates ID or offered scan/survey and match it to navigation, target_knowledge_gap and observation_request. Reassess after actual perception or acquired evidence; if current task must end before assessment, preserve partial knowledge instead of declaring sufficient. Never claim a gap resolved because motion succeeded. If budget is exhausted preserve partial knowledge. Reuse known room identities and baseline descriptions when tasks change; only reassess task-relevant facts. Room landmarks and perception requests use the same existing joint protocol.\n"""
+For every newly supplied RGB observation, first understand the visible scene before deciding whether SAM segmentation is needed.
+
+PART A — NAVIGATION-RELEVANT OBJECT DISCOVERY
+
+Identify the important physical objects that are clearly recognizable in the supplied image.
+
+Focus on objects that contribute to one or more of:
+- Room understanding.
+- Spatial localization.
+- Navigation and route understanding.
+- Recognition of distinctive places or regions.
+- Understanding the arrangement of the room.
+
+Prioritize:
+- Major furniture, such as sofas, beds, tables, chairs, cabinets and bookshelves.
+- Major appliances, such as televisions, refrigerators and other clearly recognizable appliances.
+- Distinctive objects that can serve as stable visual landmarks.
+- Navigation-related structures, such as doors, doorways, windows, stairs and railings.
+- Other clearly recognizable objects that materially help understand the room or its spatial arrangement.
+
+Do not attempt to inventory every small object.
+
+Normally omit:
+- Small decorative items.
+- Ordinary daily-use items with little spatial value.
+- Scattered clutter.
+- Tiny background details.
+- Objects that do not materially contribute to room understanding, localization or navigation.
+
+Do not report ordinary walls, floors, ceilings or generic background surfaces as ordinary object discoveries.
+However, do not exclude distinct navigation structures such as doorways, stairs, railings or meaningful openings.
+Do not invent objects. Every candidate must be supported by the supplied visual evidence.
+
+PART B — OBJECT VISIBILITY
+
+For each important candidate, assess:
+- clear: the object is sufficiently visible to identify its category and meaningful visual extent.
+- partial: only part of the object is visible, but its category may still be recognizable.
+- occluded: a substantial part is hidden by another object or structure.
+- uncertain: the object category or identity cannot be reliably determined.
+
+Provide a concise visual description, proposed category, importance, navigation role, confidence and actual evidence refs.
+Keep distinct physical objects separate even when they share the same category.
+Reuse an existing landmark identity only when the supplied evidence supports that it is the same physical object.
+
+PART C — WHEN TO REQUEST SAM
+
+Seeing a photograph does NOT automatically require a SAM request.
+After discovering the objects, decide which objects should receive SAM segmentation.
+
+Request SAM when:
+1. The object is clearly visible enough for meaningful segmentation, or its category is sufficiently recognizable despite limited partial visibility.
+2. The object is relevant to room understanding, localization, navigation or spatial mapping.
+3. A precise 2D mask and its corresponding RGB-D evidence would add useful object-level spatial knowledge.
+4. The object is not already adequately represented by existing verified segmentation evidence.
+
+For each candidate, explicitly set requested_detection to true or false.
+When requested_detection is true, provide evidence_refs that actually show the object.
+Do not request SAM merely because an object exists in the image.
+Do not request SAM for ordinary walls, floors, ceilings, generic background surfaces, insignificant small objects, or severely ambiguous objects that cannot support meaningful segmentation.
+Do not restrict object discovery to Core45 or any fixed vocabulary. Do not request the entire vocabulary.
+GPT discovery is a semantic hypothesis. A SAM request is only a request to attempt segmentation. A SAM mask is a 2D observation. None of these alone proves a verified 3D object.
+The program will validate category support, execute SAM, and use RGB-D geometry and global instance fusion to establish physical instances.
+
+PART D — AVOID REDUNDANT REQUESTS
+
+When the same physical object has already been adequately segmented and verified from existing observations, do not request another segmentation without a meaningful reason.
+A new viewpoint may justify another request when it provides a materially different view, resolves occlusion, improves object visibility or supplies useful independent evidence.
+Do not create duplicate landmark identities merely because the same object appears in a new photograph.
+
+Use the same policy for direct perception_requests and room important_landmarks. Explain a requested or declined detection in the candidate reason. For an important ambiguous or occluded object, retain the uncertainty as a knowledge gap if needed. Use working_landmarks detection_status, detection_tasks and offered existing evidence to avoid redundant requests.
+Once all actual online requests for a photo succeed, offline SAM will skip the entire photo; it does not provide a category-completion safety net. Ordinary navigation replans may omit semantic updates unless actual new information warrants them.
+"""
+
+JOINT_PROMPT+="""
+ROOM EXPLORATION SUFFICIENCY — TWO REQUIRED DIMENSIONS
+
+At each room cognition decision, assess whether the current room has been sufficiently explored for reliable spatial understanding and navigation.
+The assessment MUST evaluate TWO independent dimensions.
+Both dimensions MUST be sufficiently understood before choosing "sufficient".
+
+DIMENSION A — IMPORTANT NAVIGATION OBJECT VISIBILITY
+
+Assess whether the important navigation-relevant objects and landmarks in the room have been observed clearly enough.
+Focus on major furniture, major appliances, distinctive spatial landmarks and meaningful navigation-related structures.
+
+Consider:
+1. Have the important navigation-relevant objects been observed?
+2. Are their categories and visual identities sufficiently clear?
+3. Are their approximate locations and spatial roles sufficiently understood?
+4. Are any important objects still substantially occluded, only partially visible or ambiguous?
+5. Are there important objects whose identities or locations remain unresolved?
+
+Do not require every small decorative item, ordinary daily-use object or insignificant piece of clutter to be identified.
+The objective is to understand the important objects that contribute to room recognition, localization and navigation, not to create an exhaustive inventory of every visible item.
+
+DIMENSION B — TRAVERSABLE SPACE AND ROOM BOUNDARY COVERAGE
+
+Assess whether the room's spatial extent, traversable area and boundaries have been sufficiently observed and understood.
+
+Consider:
+1. Has the main traversable area of the room been observed?
+2. Is it sufficiently clear which parts of the room are traversable and which parts are occupied, blocked or otherwise not established as traversable?
+3. Do you understand where the traversable space extends and where it terminates?
+4. Have the room boundaries, wall corners, partitions, spatial turns and relevant structural limits been sufficiently observed?
+5. Is the overall spatial extent of the room understood: where the room extends, where its boundaries lie, and how its internal spatial layout is arranged?
+6. Are there regions hidden behind furniture, obstacles or other occlusions that may contain additional traversable space or change the estimated room extent?
+7. Are doorways, openings, corridor connections and stair transitions sufficiently observed to understand how this room connects to other spaces?
+8. Is any significant unobserved area still capable of changing the understanding of the room boundary, traversable extent or spatial connectivity?
+
+IMPORTANT DISTINCTION ABOUT STRUCTURAL BOUNDARIES
+
+Do NOT report ordinary walls, floors or ceilings as ordinary object discoveries or request SAM segmentation for them.
+However, the spatial boundaries formed by walls, floors, partitions and other structures MUST be understood as part of room exploration.
+Not detecting a wall as an object does NOT mean ignoring the boundary it creates.
+Do not assume that an unseen or occluded region has been fully observed.
+
+Distinguish:
+- Visually observed boundaries.
+- Boundaries inferred from multiple observations.
+- Boundaries that remain uncertain or unobserved.
+
+Do not claim that a region is physically traversable merely because it looks open in an RGB image. Actual traversability, occupancy, clearance and safety remain subject to the program's measured geometry and safety validation.
+
+FINAL ROOM SUFFICIENCY DECISION
+
+Choose CONTINUE when either Dimension A or Dimension B remains insufficient and a safe, useful observation opportunity is available.
+Choose SUFFICIENT ONLY when BOTH dimensions are sufficiently understood:
+A. Important navigation-relevant objects and landmarks have been observed clearly enough for room understanding and navigation.
+B. The room's traversable space, spatial extent, boundaries and important spatial connections have been sufficiently observed and understood.
+
+Do not declare the room sufficient merely because the important objects have been recognized.
+Do not declare the room sufficient merely because one entrance, one wall or one part of the room has been observed.
+Do not use a fixed object count, Core45 coverage or 240-class coverage as a room completion criterion.
+Do not require every insignificant object or every pixel to be observed.
+Choose BLOCKED when important uncertainty remains in either dimension but no safe and useful observation opportunity is available.
+Always ground the decision in the supplied current visual evidence, existing room knowledge and measured spatial evidence.
+Never claim that unseen boundaries, unknown regions or unverified free space have been confirmed.
+
+Populate object_visibility_assessment and traversable_space_assessment independently, each with status (sufficient/insufficient/uncertain), concrete reason, observed_facts, materially unresolved_areas and offered evidence_refs. Cite actual current RGB observations for objects and actual measured simulator RGB-D views for spatial coverage, not only object IDs, SAM masks or historical photographs. A sufficient dimension must describe concrete observed facts; list material unknowns in unresolved_areas rather than treating them as confirmed.
+
+At spatial cognition events assess the current room in room_exploration. Use an offered room ID or the room_candidate_id for a newly entered room; a visible room beyond a doorway is not camera ownership. Cite measured current inside-camera evidence. A sufficient decision also needs resolved_knowledge_refs and a specific reason. An unresolved physical portal may remain unresolved even when semantic room knowledge is sufficient. Report important unknowns as structured gaps; use existing gap IDs for reassessment and cite acquired evidence before resolving. For a newly proposed gap use an unused program-provided new_room_gap_ids slot; for active observation choose an offered safe room_viewpoint_candidates ID or offered scan/survey and match it to navigation, target_knowledge_gap and observation_request. Reassess after actual perception or acquired evidence; if current task must end before assessment, preserve partial knowledge instead of declaring sufficient. Never claim a gap resolved because motion succeeded. If budget is exhausted preserve partial knowledge. Reuse known room identities and baseline descriptions when tasks change; only reassess task-relevant facts. Room landmarks and perception requests use the same existing joint protocol.
+"""
 
 JOINT_PROMPT+="""\nRespect room_exploration_policy: when landmark_discovery is false omit landmark proposals; when room_sufficiency is false omit room_exploration; when active_observation is false omit observation_request and candidate_viewpoint_id. If online_perception is false do not request perception. For spatial_understanding request registered target_region_ids; for portal_verification request registered target_portal_ids and measured frame_refs containing the threshold pixels. These tools produce evidence candidates, not permission to traverse. Continue the original task from the measured current position after reassessment.\n"""
 

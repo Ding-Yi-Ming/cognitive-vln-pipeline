@@ -99,6 +99,35 @@ def validate_room(joint,request,state):
         if not target_gap or target_gap.get("room_id")!=d.room_id or target_gap.get("status")!="pending":
             raise ValueError("room observation must target an open gap in the selected room")
 
+    # Semantic sufficiency requires two independently grounded assessments.
+    # Only native measured geometry may establish traversability.
+    objects=d.object_visibility_assessment
+    space=d.traversable_space_assessment
+    index=state["evidence_index"]
+    for name,assessment in (("object visibility",objects),("traversable space",space)):
+        refs=set(assessment.evidence_refs)
+        if not assessment.reason.strip() or not refs or not refs<=allowed or not refs<=set(index):
+            raise ValueError(f"{name} assessment requires a reason and offered evidence")
+        if not all(index[r].get("rgb_sha256") for r in refs):
+            raise ValueError(f"{name} assessment requires actual visual evidence")
+        if assessment.status=="sufficient":
+            if not any(fact.strip() for fact in assessment.observed_facts):
+                raise ValueError(f"{name} sufficiency requires concrete observed facts")
+            if any(area.strip() for area in assessment.unresolved_areas):
+                raise ValueError(f"{name} sufficiency conflicts with material unresolved areas")
+    if not any(physical(index[r]) for r in space.evidence_refs):
+        raise ValueError("traversable space assessment requires measured RGB-D evidence")
+    if d.exploration_status=="sufficient":
+        if objects.status!="sufficient" or space.status!="sufficient":
+            raise ValueError("room sufficient requires both object visibility and traversable space sufficient")
+        current=set(ctx["room_candidate_evidence"])
+        if not set(objects.evidence_refs)&current&inside:
+            raise ValueError("object visibility sufficiency requires current inside-camera evidence")
+        if not set(space.evidence_refs)&current&inside:
+            raise ValueError("traversable space sufficiency requires current measured inside-camera evidence")
+    if d.exploration_status=="blocked" and objects.status==space.status=="sufficient":
+        raise ValueError("blocked requires important unresolved uncertainty")
+
 def observing_without_assessment(state,working,joint,request):
     """Preserve an unassessed room on missing/legacy GPT room output.
 
@@ -188,6 +217,8 @@ def apply_room(state,working,joint,request,key):
     row.update(status=status,phase=("OBSERVATION_PLANNING" if row.get("pending_observation") else "REASSESSMENT") if status=="needs_more_evidence" else status.upper(),
         last_assessed_revision=rev,revision=rev,source="gpt_room_exploration",
         completion_decision_id=key if status=="sufficient" else None)
+    row["object_visibility_assessment"]=d.object_visibility_assessment.model_dump(mode="json")
+    row["traversable_space_assessment"]=d.traversable_space_assessment.model_dump(mode="json")
     row["exploration_decisions"].append({**d.model_dump(mode="json"),"decision_id":key,"revision":rev,"source":"gpt",
                                          "status":status})
     rooms[d.room_id]=row
