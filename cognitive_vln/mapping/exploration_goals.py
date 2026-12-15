@@ -3,13 +3,11 @@
 Predictions are conservative 2-D opportunities, not sensor receipts or proof of
 visibility, free space, or traversability. The existing native guards remain authoritative.
 """
-from math import ceil
-from itertools import product
 import numpy as np
 from ..io import digest
 
 POLICY_VERSION="observation-goals-v2.0"
-DEFAULTS={"enabled":False,"mode":"shadow","use_visibility_checks":True,
+DEFAULTS={"enabled":False,"mode":"off","use_visibility_checks":True,
           "use_marginal_gain":True,"retain_raw_candidates":True,
           "retain_alternate_viewpoints":True,"share_history_across_phases":True,
           "require_execution_revalidation":True,"prompt_projection":True,
@@ -56,10 +54,12 @@ def ray_cells(a,b):
             z+=sz; iz+=1
         yield x,z
 
-def visible_potential(floor,start,target):
+def visible_potential(floor,start,target,blocked=None):
     """Only first unknown can be a direct predicted surface; no ray through a wall."""
+    blocked=floor.blocked if blocked is None else blocked
+    sx,sz=floor.free.shape
     for cell in ray_cells(start,target):
-        if not floor.contains(cell, np.ones_like(floor.free)) or floor.blocked[cell]:
+        if not (0<=cell[0]<sx and 0<=cell[1]<sz) or blocked[cell]:
             return False
         if not floor.free[cell]:
             return cell==target
@@ -67,18 +67,18 @@ def visible_potential(floor,start,target):
 
 def safe_viewpoints(row,floor,p):
     targets=cells(row.get("unknown_target_cells",[]))
-    interfaces=cells(row.get("unknown_interface_cells",[]))
     origin=tuple(map(int,floor.origin))
+    blocked=floor.blocked
     result=[]
     # Existing approach generation and connected nav mask provide positions.
     for position in row.get("approach_positions") or [row["approach_position"]]:
         start=floor.index(position)
-        if not floor.contains(start) or floor.blocked[start] or not floor.free[start]:
+        if not floor.contains(start) or blocked[start] or not floor.free[start]:
             continue
         potential=set()
         for target in targets:
             local=(target[0]-origin[0],target[1]-origin[1])
-            if not p["use_visibility_checks"] or visible_potential(floor,start,local):
+            if not p["use_visibility_checks"] or visible_potential(floor,start,local,blocked):
                 potential.add(target)
         # Orient toward the boundary, not toward a global unknown component.
         direction=np.asarray(row["frontier_position"])[[0,2]]-np.asarray(position)[[0,2]]
@@ -104,7 +104,8 @@ def compatible(a,b,p,floor):
         return False
     if np.linalg.norm(np.subtract(va["position"],vb["position"]))>p["max_duplicate_distance_m"]:
         return False
-    return all(floor.contains(c,floor.free) and not floor.blocked[c]
+    blocked=floor.blocked
+    return all(floor.contains(c,floor.free) and not blocked[c]
                for c in ray_cells(floor.index(va["position"]),floor.index(vb["position"])))
 
 def build_observation_goals(raw_candidates,floors,config):
@@ -171,6 +172,7 @@ def build_observation_goals(raw_candidates,floors,config):
                          "approach_positions":[v["position"] for v in views] if views else row["approach_positions"],
                          "alternate_viewpoint_ids":g["alternate_viewpoint_ids"]})
     return {"exploration_policy_version":POLICY_VERSION,"exploration_policy_active":enabled(p),
+            "exploration_registry_revision":digest([(x["candidate_id"],x.get("local_evidence_signature")) for x in raw]),
             "raw_frontier_candidates":raw,"observation_goals":primary,"alternate_viewpoints":aliases,
             "suppression_audit":diagnostic,"dispatch_frontiers":dispatch,
             "raw_frontier_count":len(raw),"primary_goal_count":len(primary),
@@ -203,12 +205,15 @@ def project_prompt_context(context):
     if isinstance(canonical,list):
         for key in ("local_frontier_candidates","current_connected_actionable_frontiers"):
             value=result.get(key)
-            if isinstance(value,list) and value==canonical:
+            if isinstance(value,list) and value==canonical and all("id" in row for row in canonical):
                 result.pop(key)
                 result[key+"_ids"]=[row["id"] for row in canonical if "id" in row]
-            elif isinstance(value,list) and all(row in canonical for row in value):
+            elif isinstance(value,list) and all("id" in row and row in canonical for row in value):
                 result.pop(key)
                 result[key+"_ids"]=[row["id"] for row in value if "id" in row]
+    invalid=result.get("previous_invalid_response")
+    if invalid is not None:
+        result["previous_invalid_response"]={"rejected":True,"reason":result.get("validation_feedback","invalid operation; choose from operation_catalog")}
     audit=result.get("sensor_frontier_audit")
     if isinstance(audit,dict):
         result["sensor_frontier_audit"]={k:v for k,v in audit.items() if k not in {

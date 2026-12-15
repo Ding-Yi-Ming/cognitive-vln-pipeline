@@ -190,6 +190,10 @@ def validate_action(choice, request):
     scope=request.get("exploration_scope")
     if request["phase"]=="POST_TASK" and scope!="global_completion":
         raise ValueError("the only after-task phase is final global coverage")
+    if request.get("exploration_registry_active") and choice.get("goal_revision") is not None:
+        row=next((r for r in request.get("frontier_catalog",[]) if r["id"]==choice.get("frontier_id")),None)
+        if row is None or row.get("goal_revision")!=choice["goal_revision"]:
+            raise ValueError("observation goal revision no longer offered")
     if "frontier_id" in choice:
         if not isinstance(choice["frontier_id"],str) or choice["frontier_id"] not in {
                 row["id"] for row in request.get("frontier_catalog",[])}:

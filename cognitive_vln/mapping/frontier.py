@@ -25,10 +25,11 @@ class FrontierHistory:
         state=state or {}
         self.records=state.get("records",{})
         self.serial=state.get("serial",0)
+        self.observation_receipts=state.get("observation_receipts",{})
         self.max_no_gain_attempts=max(1,int(max_no_gain_attempts))
 
     def state(self):
-        return {"records":self.records,"serial":self.serial}
+        return {"records":self.records,"serial":self.serial,"observation_receipts":self.observation_receipts,"schema_version":2}
 
     @staticmethod
     def boundary(row):
@@ -67,12 +68,42 @@ class FrontierHistory:
             matching=[a for a in attempts if a.get("local_evidence_signature")==signature] if signature else attempts
             no_gain=sum(a["outcome"] in NO_GAIN_OUTCOMES for a in matching) if signature else 0
             suspended=no_gain>=self.max_no_gain_attempts
+            if row.get("goal_id"):
+                row={**row,"goal_id":prev.get("goal_id",row["goal_id"])}
             result.append({**row,"id":ident,"attempt_count":len(attempts),
                            "no_gain_attempts":no_gain,"exploration_suspended":suspended,
                            "recent_attempts":matching[-4:],
+                           "route_failure_count":sum(a.get("outcome") in {"collision","depth_guard","hazard_guard","route_blocked","route_stalled","route_unreachable","route_replan_limit"} for a in attempts),
+                           "inspection_attempt_count":sum(a.get("outcome")=="view_inspected" for a in attempts),
                            "inspection_status":"sensor_limited" if suspended else "attempted_unresolved" if attempts else "uninspected"})
             self.records[ident]={**row,"attempts":attempts}
         return result
+
+    def record_fused_changes(self,floors,frame,phase):
+        """Cumulative fusion audit, not a per-camera visibility receipt."""
+        from ..io import digest
+        by_id={layer.id:layer for layer in floors}
+        blocked={layer.id:layer.blocked for layer in floors}
+        committed=[]
+        for ident,row in self.records.items():
+            layer=by_id.get(row["floor_id"])
+            if layer is None:continue
+            origin=tuple(map(int,layer.origin))
+            actual=[]
+            for cell in row.get("unknown_target_cells",[]):
+                local=tuple(int(v)-o for v,o in zip(cell,origin))
+                if not (0<=local[0]<layer.free.shape[0] and 0<=local[1]<layer.free.shape[1]):continue
+                state=("occupied" if layer.occupied[local] else
+                       "free" if layer.free[local] and not blocked[layer.id][local] else None)
+                if state is not None:actual.append([*cell,state])
+            if not actual:continue
+            key=digest([ident,sorted(actual)])
+            if key in self.observation_receipts:continue
+            receipt={"observation_id":key,"source":"fused_cell_change_audit","frame":frame,"phase":phase,
+                     "frontier_id":ident,"goal_id":row.get("goal_id"),"floor_id":row["floor_id"],
+                     "observed_cell_states":sorted(actual),"camera_attribution_verified":False}
+            self.observation_receipts[key]=receipt;committed.append(receipt)
+        return committed
 
     def summary(self,frontiers):
         tracked=self.update(frontiers)

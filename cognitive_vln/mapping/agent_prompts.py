@@ -216,3 +216,5 @@ the selected room_id. Copy the exact gap_id from that room's pending knowledge_g
 new pending entry in that room's unresolved_knowledge into navigation.target_knowledge_gap.
 For ordinary task motion omit candidate_viewpoint_id and observation_request.
 """
+
+JOINT_PROMPT+="""\nWhen local_frontier_candidates_ids or current_connected_actionable_frontiers_ids is present, these are subsets of frontier_catalog by stable frontier ID, not additional lists. Use only currently offered targets. Predicted gain is not an observed result. Diagnostic or suspended boundaries are unresolved, not confirmed walls. Ordinary task motion and semantic gap observations remain distinct from geometry exploration.\n"""

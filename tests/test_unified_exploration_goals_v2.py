@@ -1,0 +1,75 @@
+"""Synthetic V2 regression: no scene coordinate/count constants in production."""
+import numpy as np
+from cognitive_vln.mapping.geometry import Floor
+from cognitive_vln.mapping.exploration_goals import (
+    visible_potential,build_observation_goals,dispatch_rows,project_prompt_context,select_scope)
+from cognitive_vln.mapping.frontier import FrontierHistory
+
+def floor(ident=0,origin=(0,0)):
+    free=np.zeros((12,12),dtype=bool);free[1:6,1:11]=True
+    occupied=np.zeros_like(free)
+    return Floor(ident,0.,.1,origin,free,occupied,np.ones_like(free,dtype=float),free.copy())
+
+def row(f,z=4,kind="unconfirmed_open_boundary",targets=None):
+    x=5; origin=f.origin
+    point=lambda a,b:[int(a+origin[0]),int(b+origin[1])]
+    target=targets if targets is not None else [point(6,z)]
+    return {"floor_id":f.id,"frontier_position":f.xyz((x,z)),"approach_position":f.xyz((4,z)),
+            "approach_positions":[f.xyz((4,z))],"classification":kind,"boundary_xz_cells":[point(x,z)],
+            "boundary_cells":1,"local_evidence_signature":"signature","expected_gain_cells":len(target),
+            "unknown_interface_cells":[point(x,z)],"unknown_target_cells":target,
+            "conflict_interface_cells":[],"connectivity_review_gain":0,"conflict_resolution_gain":0}
+
+def test_ray_blocks_wall_and_only_first_unknown():
+    f=floor()
+    assert visible_potential(f,(4,4),(6,4))
+    assert not visible_potential(f,(4,4),(7,4))
+    f.occupied[5,4]=True
+    assert not visible_potential(f,(4,4),(6,4))
+
+def test_mixed_boundary_and_separate_floors_and_shadow_compatibility():
+    f=floor();other=floor(1)
+    mixed=row(f,kind="contradictory_passage")
+    mixed["conflict_interface_cells"]=mixed["boundary_xz_cells"]
+    mixed["conflict_resolution_gain"]=1
+    rows=[mixed,row(other)]
+    audit=build_observation_goals(rows,[f,other],{"exploration_goals":{"mode":"shadow"}})
+    assert audit["raw_frontier_count"]==audit["primary_goal_count"]==2
+    assert {"OPEN_UNKNOWN","CONNECTIVITY_REVIEW"}==set(next(g for g in audit["observation_goals"] if g["floor_id"]==0)["kind_flags"])
+    audit["actionable_frontiers"]=rows
+    assert dispatch_rows(audit)==rows
+    assert not audit["exploration_policy_active"]
+
+def test_unknown_behind_wall_retained_as_diagnostic():
+    f=floor();f.occupied[5,4]=True
+    result=build_observation_goals([row(f)], [f], {"exploration_goals":{"mode":"active","enabled":True}})
+    assert result["raw_frontier_count"]==1 and not result["dispatch_frontiers"]
+    assert result["coverage_claim"]=="partial_unresolved"
+    assert result["suppression_audit"][0]["admission_reason"]=="requires_sensor_validation"
+
+def test_scope_deferral_and_prompt_projection():
+    f=floor()
+    a=build_observation_goals([row(f,3),row(f,9)],[f],{})
+    assert a["primary_goal_count"]==2
+    goals=a["observation_goals"]
+    yes,no=select_scope(goals,"local",path_costs={goals[0]["goal_id"]:1,goals[1]["goal_id"]:5},budget_m=2)
+    assert len(yes)==len(no)==1
+    assert len(select_scope(goals,"global")[0])==2
+    rows=[{"id":"g1"},{"id":"g2"}]
+    context={"frontier_catalog":rows,"local_frontier_candidates":rows[:1],"current_connected_actionable_frontiers":rows}
+    projected=project_prompt_context(context)
+    assert projected["local_frontier_candidates_ids"]==["g1"]
+    assert projected["current_connected_actionable_frontiers_ids"]==["g1","g2"]
+    assert "local_frontier_candidates" in context
+
+def test_fused_changes_without_selected_id_and_resume_idempotence():
+    f=floor()
+    history=FrontierHistory()
+    rows=history.update([row(f)])
+    assert not history.record_fused_changes([f],"f0","TASK")
+    f.free[6,4]=True
+    receipts=history.record_fused_changes([f],"f1","TASK")
+    assert receipts[0]["frontier_id"]==rows[0]["id"]
+    assert not receipts[0]["camera_attribution_verified"]
+    restored=FrontierHistory(history.state())
+    assert not restored.record_fused_changes([f],"f2","POST_TASK")

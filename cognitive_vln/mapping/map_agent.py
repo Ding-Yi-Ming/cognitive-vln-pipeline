@@ -281,7 +281,7 @@ class MapAgent:
             self.processing_ledger.record_stage("cognition",cognition_id,"running",info)
             try:
                 from .exploration_goals import project_prompt_context
-                model_context=project_prompt_context(context) if request.get("exploration_prompt_projection",True) else context
+                model_context=project_prompt_context(context) if request.get("exploration_prompt_projection",False) else context
                 with agent_context(self):raw=teacher.json_request(JOINT_PROMPT,{**model_context,"state_revision":self.store.state["revision"]},images)
             except Exception as error:
                 self.processing_ledger.record_stage("cognition",cognition_id,"failed",{**info,"error":str(error)[:500]})

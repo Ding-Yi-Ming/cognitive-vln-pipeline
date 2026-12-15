@@ -134,7 +134,8 @@ def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_app
     min_cells=max(1,int(np.ceil(frontier_min_width_m/source.cell-1e-8)))
     for ident in range(1,count+1):
         cells=np.argwhere(groups==ident)
-        review=bool(recheck[tuple(cells.T)].any())
+        # Preserve the legacy label and width filter; new decisions read both interfaces.
+        review=bool((recheck&~eligible)[tuple(cells.T)].any())
         if len(cells)<min_cells and not review:
             minor+=len(cells);continue
         center=cells.mean(axis=0)

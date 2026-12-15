@@ -1354,6 +1354,17 @@ def collect(args, cfg):
                         with rec.timed("global_coverage_audit"):
                             connected,live_audit,live_evidence=assess(floors,initial,mapping,fusion=rec.fusion,
                                 previous_passages=rec.frontier_history.records.values(),timed=rec.timed)
+                        if live_audit.get("exploration_policy_version"):
+                            receipts=rec.frontier_history.record_fused_changes(floors,frame,phase)
+                            for receipt in receipts:
+                                append_jsonl(root/"exploration_goals.jsonl",{"event":"fused_cell_change",**receipt})
+                            append_jsonl(root/"exploration_goals.jsonl",{"event":"registry_assessed","task":ident,"phase":phase,
+                                "frame":frame,"policy_version":live_audit["exploration_policy_version"],
+                                "registry_revision":live_audit["exploration_registry_revision"],
+                                "raw_frontier_count":live_audit["raw_frontier_count"],"primary_goal_count":live_audit["primary_goal_count"],
+                                "goals":[{"goal_id":g["goal_id"],"source_candidate_ids":g["source_candidate_ids"],
+                                    "admission_reason":g["admission_reason"],"status":g["status"]} for g in
+                                    live_audit["observation_goals"]+live_audit["alternate_viewpoints"]+live_audit["suppression_audit"]]})
                         current=sim.pose()["position"]
                         loop_event=loop_guard.observe(current,yaw_from_forward(sim.forward()),live_evidence)
                         if loop_event is not None:
@@ -1396,6 +1407,8 @@ def collect(args, cfg):
                         waypoints=navigation_targets(current_layers,current,sim.forward(),catalog,routes,graph,
                             mapping.get("waypoint_navigation",{}).get("max_waypoints",18),
                             permitted=lambda a,b: rec.forward_guard(a,b) is None)
+                        if live_audit.get("exploration_policy_active") and phase=="POST_TASK":
+                            waypoints=[w for w in waypoints if w.get("frontier_id")]
                         route_map={r["id"]:r for r in routes}
                         # Boundary coordinates are for matching and planning, not GPT
                         # tokens; the labelled raster and compact history are sufficient.
@@ -1429,6 +1442,8 @@ def collect(args, cfg):
                                      (["unvisited supported elevation transitions"] if any(elevation_frontier(r) for r in rec.elevation_options.values()) else []),
                                  "frontier_catalog":catalog,"local_frontier_candidates":local_catalog,
                                   "exploration_prompt_projection":exploration_policy(mapping)["prompt_projection"],
+                                 "exploration_registry_active":bool(live_audit.get("exploration_policy_active")),
+                                 "exploration_registry_revision":live_audit.get("exploration_registry_revision"),
                                  "suspended_frontier_groups":len(suspended),
                                  "suspended_frontier_ids":[f["id"] for f in suspended],
                                  "known_frontier_routes":routes,"navigation_targets":waypoints,"current_attached_to_start":current_attached,
