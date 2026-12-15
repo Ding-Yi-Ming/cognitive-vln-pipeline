@@ -4,6 +4,7 @@ No map reference, simulator pathfinder, goal, or unobserved region is an input.
 Observed convergence is not a claim of complete real-world coverage.
 """
 from collections import deque
+from copy import copy,deepcopy
 from contextlib import nullcontext
 import numpy as np
 from scipy.ndimage import binary_dilation, label
@@ -65,8 +66,8 @@ def pose_floor(floors,position):
     return min(candidates,key=lambda f:abs(f.xyz(f.index(position))[1]-position[1]),default=None)
 
 
-def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_approach_m=.5):
-    parts=component_sets(f)
+def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_approach_m=.5,local_radius_m=.5,parts=None):
+    parts=component_sets(f) if parts is None else parts
     candidates=f.nav.copy()
     nav=np.zeros_like(candidates)
     for i,part in enumerate(parts):
@@ -157,7 +158,7 @@ def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_app
         # Count neighbouring unknown cells (not an invented room size).
         # This is a cheap local expected information gain proxy.
         target_mask=np.zeros_like(border);target_mask[tuple(cells.T)]=True
-        neighbourhood=binary_dilation(target_mask,iterations=max(1,int(np.ceil(.5/source.cell))))
+        neighbourhood=binary_dilation(target_mask,iterations=max(1,int(np.ceil(local_radius_m/source.cell))))
         gain=int((neighbourhood & (unknown|other)).sum())
         # Use bounded local masks; retain raw classifications for compatibility.
         def global_cells(mask):
@@ -169,7 +170,7 @@ def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_app
         conflict_gain=int((neighbourhood&seam).sum())
         # Track local evidence, not the global map digest or only the group size.
         # A distant observation must not reopen a repeatedly unobservable boundary.
-        pad=max(1,int(np.ceil(.5/source.cell)))
+        pad=max(1,int(np.ceil(local_radius_m/source.cell)))
         lo=np.maximum(0,cells.min(axis=0)-pad)
         hi=np.minimum(source.nav.shape,cells.max(axis=0)+pad+1)
         window=tuple(slice(int(a),int(b)) for a,b in zip(lo,hi))
@@ -422,15 +423,35 @@ def completion_status(audit,history,traces,mapping_task_budget=None):
             "completion_claim":"task_integrated_then_global_sensor_evidence_only"}
 
 
-def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None,search_elevation=True):
-    """Activate all layers connected to the original start through actual motion."""
-    candidates={source.id:candidate_floor(source,mapping["robot_clearance_m"]) for source in floors}
+def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None,search_elevation=True,incremental=True):
+    """One coverage algorithm; reuse finalized, unchanged native layers only."""
+    from .exploration_goals import policy
+    radius=mapping["robot_clearance_m"]
+    config=mapping.get("frontier",{})
+    params=(config.get("frontier_min_width_m",.2),config.get("frontier_approach_m",.5),policy(mapping)["local_radius_m"])
     by_id={source.id:source for source in floors}
-    # Each layer can contain multiple disconnected islands. Cross-layer links
-    # join only the components containing their two actual traversed endpoints.
-    owners={}
-    for fid,(f,_,_) in candidates.items():
-        owners[fid]={tuple(p):i for i,part in enumerate(component_sets(f)) for p in part}
+    cache=getattr(fusion,"_coverage_cache",None) if incremental else None
+    stats={"candidate_hits":0,"candidate_rebuilds":0,"audit_hits":0,"audit_rebuilds":0}
+    candidates={};owners={};parts_by_id={};entries={}
+    if cache is not None:
+        for fid in set(cache)-set(by_id):del cache[fid]
+    for fid,source in by_id.items():
+        eligible=(cache is not None and getattr(fusion,"_finalized_layers",{}).get(fid) is source
+                  and fid not in getattr(fusion,"_dirty_layers",set()))
+        entry=cache.get(fid) if eligible else None
+        if entry is not None and entry["source"] is source and entry["radius"]==radius:
+            stats["candidate_hits"]+=1
+        else:
+            candidate=candidate_floor(source,radius)
+            parts=component_sets(candidate[0])
+            entry={"source":source,"radius":radius,"candidate":candidate,"parts":parts,
+                   "owners":{tuple(p):i for i,part in enumerate(parts) for p in part}}
+            if eligible:cache[fid]=entry
+            stats["candidate_rebuilds"]+=1
+        candidates[fid]=entry["candidate"];owners[fid]=entry["owners"]
+        parts_by_id[fid]=entry["parts"];entries[fid]=entry
+    # Reachability is recomputed even on a cache hit: changes in cross-layer
+    # links or in the start component must propagate across unchanged layers.
     adjacency={}
     for fid,(f,_,_) in candidates.items():
         for a,other,b in f.cross_links:
@@ -451,10 +472,21 @@ def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None,se
                     active.add(q);pending.append(q)
     results=[];audits=[];observed=set()
     for fid,(f,walk,base) in sorted(candidates.items()):
-        f,audit,evidence=audit_floor(by_id[fid],f,walk,base,{i for layer,i in active if layer==fid},
-            frontier_min_width_m=mapping.get("frontier",{}).get("frontier_min_width_m",.2),
-            frontier_approach_m=mapping.get("frontier",{}).get("frontier_approach_m",.5))
-        results.append(f);audits.append(audit);observed.update(evidence)
+        active_parts={i for layer,i in active if layer==fid}
+        entry=entries[fid];key=(frozenset(active_parts),params)
+        if entry.get("audit_key")==key:
+            f,audit,evidence=entry["audit_result"]
+            stats["audit_hits"]+=1
+        else:
+            # audit_floor prunes the graph and edits walk in place. Keep the
+            # cached candidate unpruned and isolate the derived result.
+            f=copy(f);f.walk=f.walk.copy()
+            f,audit,evidence=audit_floor(by_id[fid],f,walk,base,active_parts,
+                frontier_min_width_m=params[0],frontier_approach_m=params[1],local_radius_m=params[2],parts=parts_by_id[fid])
+            entry["audit_key"]=key;entry["audit_result"]=(f,audit,evidence)
+            stats["audit_rebuilds"]+=1
+        # Downstream filtering must not mutate the cached layer or its audit.
+        results.append(copy(f));audits.append(deepcopy(audit));observed.update(evidence)
     # Omit cross-links with inactive endpoints, but retain all observed layers
     # as evidence. Unknown or disconnected observations cannot become graph nodes.
     active_floors={f.id:f for f in results}
@@ -486,6 +518,7 @@ def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None,se
     from .exploration_goals import build_observation_goals
     with (timed("observation_goal_audit") if timed else nullcontext()):
         audit.update(build_observation_goals(frontiers,results,mapping))
+    audit["coverage_cache_stats"]=stats
     if not search_elevation:
         audit["multilevel"]["all_connected_levels_observed_frontiers_resolved"]=False
     return results,audit,observed

@@ -231,7 +231,7 @@ class MapAgent:
             return rank_records(state,section,refs,limit)
         context={**request,"cognition_task_id":cognition_id,"agent_phase":self.phase.value,"state_revision":state["revision"],
                  "input_evidence_ids":[state["evidence_index"][r].get("evidence_id",r) for r in refs],
-                 "knowledge_summary":self.summarize(),"open_knowledge_gaps":dict((k,v) for k,v in relevant_rows("knowledge_gaps",len(gaps)+12) if k in gaps),
+                 "knowledge_summary":self.summarize(),"open_knowledge_gaps":dict([(k,v) for k,v in relevant_rows("knowledge_gaps",len(state["knowledge_gaps"])) if k in gaps][:12]),
                  "operation_catalog":public_catalog(catalog),"action_schema":JointMappingDecision.model_json_schema(),
                  "known_semantic_ids":{k:list(state[k])[-40:] for k in ("regions","entities","portals","joint_candidates","online_instances")},
                  "recent_online_instances":{k:_selected(v,("category","status","association_status","evidence_refs")) for k,v in relevant_rows("online_instances",24)},

@@ -34,9 +34,11 @@ class Fusion:
         self._median_cache={}
         self._dirty_layers=set()
         self._finalized_layers={}
+        self._coverage_cache={}
 
     def invalidate(self, ident):
         self._dirty_layers.add(ident)
+        self._coverage_cache.pop(ident,None)
 
     def invalidate_elevation(self, cells):
         """A new 3-D return can change support in overlapping height layers."""
