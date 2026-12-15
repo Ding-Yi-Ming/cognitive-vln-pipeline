@@ -26,7 +26,10 @@ def map_scene(argv):
     parser.add_argument("--config", default=CONFIG)
     parser.add_argument("--output", required=True)
     parser.add_argument("--resume", action="store_true", help="Continue an existing run within its original random task budget")
-    parser.add_argument("--continue-global", action="store_true",
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--tasks-only", action="store_true",
+                       help="Save the online task capture without global exploration, offline processing or freeze")
+    scope.add_argument("--continue-global", action="store_true",
                         help="With --resume, continue an incomplete global pass from its last recorded pose")
     parser.add_argument("--teacher-max-calls", type=int)
     parser.add_argument("--no-detector", action="store_true", help="Use GPT and RGB-D without SAM 3.1")
@@ -44,6 +47,13 @@ def map_scene(argv):
         raise FileExistsError("capture exists; use --resume or a new output directory")
     cfg = read_json(args.config)
     from .mapping.run import MappingRun
+    capture_args = ["--config", args.config, "--output", str(capture)]
+    if args.tasks_only:
+        capture_args.append("--tasks-only")
+    if args.teacher_max_calls is not None:
+        capture_args.extend(["--teacher-max-calls", str(args.teacher_max_calls)])
+    if args.no_detector:
+        capture_args.append("--no-detector")
     with run_metrics(root, "map"), MappingRun(root,cfg,EVIDENCE_PROTOCOL) as run:
         if args.resume and (capture/"capture.json").exists():
             capture_meta=read_json(capture/"capture.json")
@@ -57,18 +67,21 @@ def map_scene(argv):
                     traces=build.read_traces(capture/"teacher_trajectories.jsonl")
                     collect_more=bool(traces and manual.interrupted_phase(traces[-1]))
             if args.continue_global or collect_more:
-                manual.main(["--config",args.config,"--output",str(capture),"--resume"]+
-                            (["--continue-global"] if args.continue_global else [])+
-                            (["--teacher-max-calls",str(args.teacher_max_calls)] if args.teacher_max_calls is not None else [])+
-                            (["--no-detector"] if args.no_detector else []))
+                manual.main(capture_args + ["--resume"] + (["--continue-global"] if args.continue_global else []))
                 if args.continue_global and not read_json(capture/"capture.json")["mapping_coverage_ready"]:
                     raise ValueError("continued capture is not exportable; inspect coverage_progress.json")
         else:
             if args.continue_global:
                 raise ValueError("global continuation requires an existing capture")
-            manual.main(["--config",args.config,"--output",str(capture)]+
-                        (["--teacher-max-calls",str(args.teacher_max_calls)] if args.teacher_max_calls is not None else [])+
-                            (["--no-detector"] if args.no_detector else []))
+            manual.main(capture_args)
+        if args.tasks_only:
+            meta = read_json(capture/"capture.json")
+            traces = build.read_traces(capture/"teacher_trajectories.jsonl")
+            manual.validate_task_traces(traces,cfg["mapping_tasks"])
+            if (not traces or len(traces)!=meta["tasks"] or len(traces)!=cfg["mapping_tasks"]
+                    or meta.get("interrupted_phase") or traces[-1]["post_task"]["termination"]!="skipped_by_request"):
+                raise ValueError("expected a completed task-only capture without global exploration")
+            return
         def compatible(path):
             source=read_json(path).get("source",{})
             mapping = {**cfg["mapping"], "sam31_mode":args.sam31_mode or segmentation_mode(cfg["mapping"])}

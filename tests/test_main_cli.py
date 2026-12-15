@@ -2,6 +2,7 @@
 import io
 import tempfile
 import unittest
+from pathlib import Path
 from contextlib import redirect_stdout, redirect_stderr
 from unittest.mock import Mock, patch
 from cognitive_vln import cli
@@ -30,6 +31,34 @@ class MainCLI(unittest.TestCase):
                     self.assertIn(config or cli.CONFIG, stage.args[0])
                 self.assertNotIn("--teacher", stages.collect.call_args.args[0])
                 self.assertNotIn("--review-mode", stages.review.call_args.args[0])
+
+    def test_task_only_capture_skips_offline_stages_and_resumes(self):
+        with tempfile.TemporaryDirectory() as root:
+            capture=Path(root)/"capture"
+            capture.mkdir()
+            cli.write_json(capture/"config.json",read_json(cli.CONFIG))
+            def collect(args):
+                self.assertIn("--tasks-only",args)
+                cli.write_json(capture/"capture.json",{"tasks":5,"interrupted_phase":None})
+            traces=[{"post_task":{"termination":"skipped_by_request"}} for _ in range(5)]
+            with patch.object(cli.manual,"main",side_effect=collect) as collect_stage, \
+                 patch.object(cli.build,"read_traces",return_value=traces), \
+                 patch.object(cli.manual,"validate_task_traces"), \
+                 patch.object(cli.build,"main") as build, patch.object(cli.review,"main") as review:
+                args=["map","--output",root,"--tasks-only"]
+                cli.main(args)
+                cli.main(args+["--resume"])
+                self.assertEqual(collect_stage.call_count,1)
+                cli.write_json(capture/"capture.json",{"tasks":4})
+                cli.main(args+["--resume"])
+                self.assertIn("--resume",collect_stage.call_args.args[0])
+                traces[-1]["post_task"]["termination"]="global_complete"
+                with self.assertRaises(ValueError):
+                    cli.main(args+["--resume"])
+                build.assert_not_called()
+                review.assert_not_called()
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    cli.main(args+["--resume","--continue-global"])
 
     def test_legacy_entries_are_rejected(self):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):

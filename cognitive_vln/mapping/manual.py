@@ -1107,6 +1107,9 @@ def interrupted_phase(trace):
 def collect(args, cfg):
     root=Path(args.output).resolve()
     continuing=getattr(args,"continue_global",False)
+    tasks_only=getattr(args,"tasks_only",False)
+    if tasks_only and continuing:
+        raise ValueError("task-only capture cannot continue global exploration")
     if continuing and not args.resume:
         raise ValueError("global continuation requires --resume")
     with locked(root):
@@ -1189,6 +1192,8 @@ def collect(args, cfg):
                 next_random_task(split["mapping"],rec.traces)
                 if rec.traces:
                     interrupted=interrupted_phase(rec.traces[-1])
+                if tasks_only and interrupted=="POST_TASK":
+                    raise ValueError("global exploration has already started")
                 if continuing and (len(rec.traces)!=cfg["mapping_tasks"] or not rec.traces):
                     raise ValueError("global continuation requires all originally sampled mapping tasks")
                 if not continuing and not interrupted and len(rec.traces)>=cfg["mapping_tasks"]:
@@ -1196,7 +1201,7 @@ def collect(args, cfg):
 
             previous=rec.traces.pop() if continuing or interrupted else None
             if continuing and (interrupted=="TASK" or previous["post_task"]["termination"] not in {
-                    "global_blocked","action_budget","decision_budget","teacher_error"}):
+                    "global_blocked","action_budget","decision_budget","teacher_error","skipped_by_request"}):
                 raise ValueError("global continuation requires a previously incomplete global pass")
 
             def checkpoint(finalize=False):
@@ -1710,9 +1715,11 @@ def collect(args, cfg):
                         rec.save(obs,ident,"task_end")
                         # Do not start a local mapping pass after the task endpoint.
                         local_review_required=False
-                        # The final random task always schedules the global completion pass,
-                        # even after task budget exhaustion or a model-declared task failure.
-                        if final_task and error is None: post_requested=True
+                        if final_task and error is None:
+                            if tasks_only:
+                                post_terminal="skipped_by_request"
+                            else:
+                                post_requested=True
                         if error is not None: break
                     else:
                         post_terminal=phase_terminal
@@ -1740,7 +1747,9 @@ def collect(args, cfg):
                 previous=None
                 interrupted=None
                 print(f"Completed {ident}: {terminal} ({task_end} task actions; {len(sim.steps)-1-task_end} {rec.post_scope} mapping actions)",flush=True)
-            if not coverage[-1]["ready"]:
+            if tasks_only:
+                print("Task capture saved. Global exploration and map freeze skipped.",flush=True)
+            elif not coverage[-1]["ready"]:
                 print("Map is not exportable; inspect coverage_progress.json for safety/protocol blockers.",flush=True)
             elif coverage[-1]["coverage_status"]=="partial":
                 print("Exportable sensor-connected map with unresolved coverage; unknown cells remain non-navigable.",flush=True)
@@ -1756,7 +1765,9 @@ def main(argv=None):
     parser.add_argument("--max-decisions", type=int, help="mapping task decision cap; official profile defaults to action budget")
     parser.add_argument("--teacher-max-calls",type=int,help="explicit total GPT-call cap, including existing ledger when resuming")
     parser.add_argument("--resume",action="store_true",help="continue the next pre-sampled random task within the existing task budget")
-    parser.add_argument("--continue-global",action="store_true",
+    scope=parser.add_mutually_exclusive_group()
+    scope.add_argument("--tasks-only",action="store_true",help="stop after the last sampled task")
+    scope.add_argument("--continue-global",action="store_true",
                         help="resume incomplete global exploration from its last recorded pose")
     parser.add_argument("--no-detector",action="store_true",help="disable semantic detector during diagnostic capture")
     parser.add_argument("--revisit",help="whole-map review_status.json with known node revisits")

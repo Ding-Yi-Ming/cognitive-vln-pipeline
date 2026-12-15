@@ -281,8 +281,11 @@ def validate_task_traces(traces,mapping_task_budget=None):
                 raise ValueError("missing explicit local/global scope")
         if any(d["choice"].get("explore_after_stop") for d in task):
             raise ValueError("task stop must not schedule local exploration")
+        skipped=meta.get("termination")=="skipped_by_request"
+        if skipped and (not global_pass or task_index!=len(traces) or t["terminal"]=="teacher_error"):
+            raise ValueError("only the last completed task may skip global exploration")
         if global_pass:
-            request=t["terminal"]!="teacher_error"
+            request=t["terminal"]!="teacher_error" and not skipped
             if meta.get("termination")=="global_complete" and (not post or
                     not post[-1]["choice"].get("end") or post[-1]["choice"].get("blocked")):
                 raise ValueError("global completion requires an explicit final unblocked review decision")

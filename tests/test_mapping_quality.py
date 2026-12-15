@@ -343,8 +343,8 @@ class MappingQuality(unittest.TestCase):
         with self.assertRaises(ValueError):validate_task_traces([final],2)
 
     def test_collector_forbids_local_pass_and_runs_only_final_global_pass(self):
-        for explore in (False,True):
-            with self.subTest(explore=explore):
+        for tasks_only in (False,True):
+            with self.subTest(tasks_only=tasks_only):
                 cfg=read_json("configs/main.json");cfg["mapping_tasks"]=2
                 cfg["mapping"]["gpt_exploration"]["enabled"]=False  # legacy optional-local policy
                 cfg["mapping"]["route_survey"]["max_targets_per_station"]=1
@@ -368,7 +368,7 @@ class MappingQuality(unittest.TestCase):
                 tasks=[{"id":str(i),"start":[.25+2*i,0,.35],"rotation":[0,0,0,1],"instruction":"Go forward."} for i in range(2)]
                 # Safety and scope motion are isolated here; separate tests exercise the real guard.
                 with tempfile.TemporaryDirectory() as folder, patch.object(manual,"Habitat",return_value=sim), patch.object(manual,"scene",return_value=SimpleNamespace(path="test",identity=lambda:{"scene":"test"})), patch.object(manual,"select",return_value={"mapping":tasks,"evaluation":[]}), patch.object(manual,"MappingTeacher",GPT), patch.object(manual,"safe",return_value=True):
-                    args=SimpleNamespace(output=folder,resume=False,revisit=None,teacher="gpt",no_detector=True,teacher_max_calls=None,max_decisions=5)
+                    args=SimpleNamespace(output=folder,resume=False,revisit=None,teacher="gpt",no_detector=True,teacher_max_calls=None,max_decisions=5,tasks_only=tasks_only)
                     manual.collect(args,cfg)
                     traces=manual.read_traces(Path(folder)/"teacher_trajectories.jsonl")
                     self.assertEqual([t["episode_id"] for t in traces],["0","1"])
@@ -379,6 +379,19 @@ class MappingQuality(unittest.TestCase):
                     self.assertEqual(local["task_end_step"],local["decisions"][0]["step_index"])
                     self.assertEqual(local["task_end_step"],local["survey_turn_actions"])
                     self.assertEqual(final["post_task"]["scope"],"global_completion")
+                    if tasks_only:
+                        self.assertFalse(final["post_task"]["requested"])
+                        self.assertEqual(final["post_task"]["termination"],"skipped_by_request")
+                        self.assertEqual(final["post_task"]["actions"],0)
+                        self.assertTrue(all(q["phase"]=="TASK" for q in calls))
+                        audit=read_json(Path(folder)/"coverage_progress.json")[-1]
+                        self.assertFalse(audit["global_pass_finished"])
+                        self.assertFalse(audit["ready"])
+                        validate_task_traces(traces,2)
+                        local["post_task"]["termination"]="skipped_by_request"
+                        with self.assertRaises(ValueError):
+                            validate_task_traces(traces,2)
+                        continue
                     self.assertTrue(final["post_task"]["requested"])
                     self.assertEqual(final["post_task"]["actions"],1)
                     self.assertEqual(final["post_task"]["termination"],"global_blocked")
@@ -390,6 +403,9 @@ class MappingQuality(unittest.TestCase):
                     manual.restore(restored)
                     survey=local["route_surveys"][0];target=survey["targets"][0]
                     self.assertTrue(restored.already_observed(survey["pose"]["position"],target["yaw"]))
+                    final["post_task"].update(requested=False,termination="skipped_by_request")
+                    with self.assertRaises(ValueError):
+                        validate_task_traces(traces,2)
 
     def test_review_cannot_invent_evidence_or_nodes(self):
         data={"source":{"scene":"scene"},"frames":{"f1":{"views":{"front":{}}}},
