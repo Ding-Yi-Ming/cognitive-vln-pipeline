@@ -23,7 +23,7 @@ from .event_detector import EventDetector
 from .online_perception import OnlinePerception
 from ..pipeline.teacher import TeacherError
 from .exploration_goals import dispatch_rows,audit_history,policy as exploration_policy,POLICY_VERSION
-from .coverage import TaskMapMonitor, validate_task_traces, assess, pose_floor, geometry_completion_reasons, candidate_floor
+from .coverage import TaskMapMonitor, validate_task_traces, assess, pose_floor, geometry_completion_reasons, prepared_candidate
 from .task_selection import next_random_task
 from .build import load_depth, read_traces
 from .original_photos import OriginalPhotos, teacher_photo_evidence
@@ -927,7 +927,7 @@ class Recorder:
                         path=None;break
             if path is None or near_goal:
                 with self.timed("route_replan"):
-                    layers=[candidate_floor(f,self.fusion.safety)[0]
+                    layers=[prepared_candidate(f,self.fusion.safety,fusion=self.fusion)[0]["candidate"][0]
                             for f in self.fused_layers]
                     dest=next((f for f in layers if f.id==target["floor_id"]),None)
                     at=pose_floor(layers,current)

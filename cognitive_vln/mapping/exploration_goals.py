@@ -179,7 +179,7 @@ def build_observation_goals(raw_candidates,floors,config,*,spatial_by_floor=None
         parent=None;key=None
         if goal["viewpoints"] and "ELEVATION" not in goal["kind_flags"]:
             fid,x,z=key=bucket(goal)
-            local=sorted(i for dx in (-1,0,1) for dz in (-1,0,1) for i in nearby[(fid,x+dx,z+dz)])
+            local=sorted(i for dx in range(-2,3) for dz in range(-2,3) for i in nearby[(fid,x+dx,z+dz)])
             parent=next((primary[i] for i in local if compatible(goal,primary[i],p,by_floor[fid],blocked_by_floor[fid])),None)
         if parent is None:
             if key is not None:nearby[key].append(len(primary))

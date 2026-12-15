@@ -454,6 +454,23 @@ def completion_status(audit,history,traces,mapping_task_budget=None):
             "completion_claim":"task_integrated_then_global_sensor_evidence_only"}
 
 
+def prepared_candidate(source,radius,*,fusion=None,incremental=True,reset_stats=False):
+    """Shared native edge cache for route replans and coverage."""
+    cache=getattr(fusion,"_coverage_cache",None) if incremental else None
+    fid=source.id
+    eligible=(cache is not None and getattr(fusion,"_finalized_layers",{}).get(fid) is source
+              and fid not in getattr(fusion,"_dirty_layers",set()))
+    entry=cache.get(fid) if eligible else None
+    spatial=entry["spatial"] if entry is not None and entry.get("radius",radius)==radius else SpatialTiles() if eligible else None
+    if spatial is not None and reset_stats:spatial.begin()
+    if entry is not None and entry.get("source") is source and entry.get("radius")==radius:
+        return entry,True
+    candidate=candidate_floor(source,radius,spatial=spatial)
+    entry={"source":source,"radius":radius,"candidate":candidate,"spatial":spatial}
+    if eligible:cache[fid]=entry
+    return entry,False
+
+
 def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None,search_elevation=True,incremental=True):
     """One coverage algorithm with world-aligned local dependencies."""
     from .exploration_goals import policy
@@ -467,20 +484,14 @@ def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None,se
     if cache is not None:
         for fid in set(cache)-set(by_id):del cache[fid]
     for fid,source in by_id.items():
-        eligible=(cache is not None and getattr(fusion,"_finalized_layers",{}).get(fid) is source
-                  and fid not in getattr(fusion,"_dirty_layers",set()))
-        entry=cache.get(fid) if eligible else None
-        spatial=entry["spatial"] if entry is not None and entry.get("radius",radius)==radius else SpatialTiles() if eligible else None
-        if spatial is not None:spatial.begin()
-        if entry is not None and entry.get("source") is source and entry.get("radius")==radius:
-            stats["candidate_hits"]+=1
-        else:
-            candidate=candidate_floor(source,radius,spatial=spatial)
-            parts=graph_components(candidate[0],spatial) if spatial is not None and spatial.entries["edge_tiles"] else component_sets(candidate[0])
-            entry={"source":source,"radius":radius,"candidate":candidate,"parts":parts,"spatial":spatial,
-                   "owners":{tuple(p):i for i,part in enumerate(parts) for p in part}}
-            if eligible:cache[fid]=entry
-            stats["candidate_rebuilds"]+=1
+        with (timed("coverage_candidate_tiles") if timed else nullcontext()):
+            entry,hit=prepared_candidate(source,radius,fusion=fusion,incremental=incremental,reset_stats=True)
+            stats["candidate_hits" if hit else "candidate_rebuilds"]+=1
+            if "parts" not in entry:
+                f=entry["candidate"][0];spatial=entry["spatial"]
+                parts=graph_components(f,spatial) if spatial is not None and spatial.entries["edge_tiles"] else component_sets(f)
+                entry["parts"]=parts
+                entry["owners"]={tuple(p):i for i,part in enumerate(parts) for p in part}
         candidates[fid]=entry["candidate"];owners[fid]=entry["owners"]
         parts_by_id[fid]=entry["parts"];entries[fid]=entry
     # Reachability is recomputed even on a cache hit: changes in cross-layer
@@ -514,8 +525,9 @@ def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None,se
             # audit_floor prunes the graph and edits walk in place. Keep the
             # cached candidate unpruned and isolate the derived result.
             f=copy(f);f.walk=f.walk.copy()
-            f,audit,evidence=audit_floor(by_id[fid],f,walk,base,active_parts,
-                frontier_min_width_m=params[0],frontier_approach_m=params[1],local_radius_m=params[2],parts=parts_by_id[fid],spatial=entry["spatial"])
+            with (timed("coverage_frontier_tiles") if timed else nullcontext()):
+                f,audit,evidence=audit_floor(by_id[fid],f,walk,base,active_parts,
+                    frontier_min_width_m=params[0],frontier_approach_m=params[1],local_radius_m=params[2],parts=parts_by_id[fid],spatial=entry["spatial"])
             entry["audit_key"]=key;entry["audit_result"]=(f,audit,evidence)
             stats["audit_rebuilds"]+=1
         # Downstream filtering must not mutate the cached layer or its audit.
@@ -546,7 +558,7 @@ def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None,se
                          "passage_search_executed":search_elevation and fusion is not None,
                          "elevation_search_deferred":not search_elevation,
                          "passage_search_stats":(fusion._passage_index.last_stats.copy()
-                             if search_elevation and fusion is not None and hasattr(fusion,"_passage_index") else {})},
+                             if incremental and search_elevation and fusion is not None and hasattr(fusion,"_passage_index") else {})},
            "observed_evidence_digest":digest(sorted(observed)),"cell_m":mapping.get("cell_m",floors[0].cell if floors else .1)}
     from .exploration_goals import build_observation_goals
     with (timed("observation_goal_audit") if timed else nullcontext()):
@@ -557,6 +569,9 @@ def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None,se
             for k,v in entry["spatial"].stats.items():stats[k]=stats.get(k,0)+v
             for k,v in getattr(by_id[fid],"clearance_tile_stats",{}).items():
                 stats["last_finalize_"+k]=stats.get("last_finalize_"+k,0)+v
+    stats["changed_spatial_tiles"]=[{"floor_id":int(fid),"stage":stage,"tiles":[list(map(int,k)) for k in sorted(keys)]}
+        for fid,entry in sorted(entries.items()) if entry["spatial"] is not None
+        for stage,keys in sorted(entry["spatial"].changed.items()) if stage.endswith("_tiles") and keys]
     audit["coverage_cache_stats"]=stats
     if not search_elevation:
         audit["multilevel"]["all_connected_levels_observed_frontiers_resolved"]=False
