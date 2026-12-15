@@ -1213,6 +1213,7 @@ def collect(args, cfg):
                 admitted={v["ref"] for row in agent.store.state["perception_results"] for v in row.get("views",[]) if v["status"]=="admitted"}
                 if admitted-committed:raise ValueError("online evidence exceeds durable capture checkpoint; use a new run or restore the complete checkpoint")
                 perception.restore()
+                agent.drain_perception(committed_refs=committed)
                 rec.original_photos.restore(rec.frames)
                 rec.photo_sampler.restore(rec.frames,root,load_depth)
                 coverage=read_json(root/"coverage_progress.json") if (root/"coverage_progress.json").exists() else []
@@ -1241,6 +1242,8 @@ def collect(args, cfg):
                 raise ValueError("global continuation requires a previously incomplete global pass")
 
             def checkpoint(finalize=False):
+                if finalize:agent.drain_perception(wait=True)
+                else:agent.drain_perception()
                 rec.flush_semantic_photos()
                 # Invalidate a previous final semantic plan on continuation;
                 # never change the underlying online acquisition ledger.
@@ -1363,6 +1366,7 @@ def collect(args, cfg):
                         if exhausted and not (phase=="POST_TASK" and final_task):
                             phase_terminal="action_budget"
                             break
+                        agent.drain_perception()
                         current_survey=pending_survey;pending_survey=None
                         serial+=1
                         frame=rec.save(obs,ident,"decision")
@@ -1823,6 +1827,7 @@ def collect(args, cfg):
                 previous=None
                 interrupted=None
                 print(f"Completed {ident}: {terminal} ({task_end} task actions; {len(sim.steps)-1-task_end} {rec.post_scope} mapping actions)",flush=True)
+            agent.drain_perception(wait=True)
             if tasks_only:
                 print("Task capture saved. Global exploration and map freeze skipped.",flush=True)
             elif not coverage[-1]["ready"]:

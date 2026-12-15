@@ -32,6 +32,9 @@ class Service:
     cfg={}
     def __init__(self):
         self.calls=[]
+    def submit(self,request,task,key):
+        from concurrent.futures import Future
+        f=Future();f.set_result(self.execute(request,task,key));return f
     def execute(self, request, task, key):
         classes=OnlinePerception._classes(self,request)
         self.calls.append((request["frame_refs"][0], classes))
@@ -46,9 +49,11 @@ def execute(joint):
         state.update(kwargs["updates"])
         state["revision"]+=1
     store.apply_event=apply_event
-    agent=SimpleNamespace(online_perception=service,room_policy={"online_perception":True},
-                          store=store,run_tool=lambda operation,call:call())
-    MapAgent.execute_joint_perception(agent,joint,{"task":"t","seq":1})
+    agent=object.__new__(MapAgent)
+    agent.online_perception=service;agent.room_policy={"online_perception":True};agent.store=store
+    agent._perception_jobs={};agent._perception_queue_limit=8
+    agent.execute_joint_perception(joint,{"task":"t","seq":1})
+    agent.drain_perception(wait=True)
     return service.calls,state
 
 @pytest.mark.parametrize("category,requested,visibility,expected",[
@@ -161,3 +166,24 @@ def test_prompt_preserves_selectivity_and_native_geometry_boundary():
                      "Historical photos can aid object/room recognition only",
                      "operation_catalog"):
         assert fragment in JOINT_PROMPT
+
+def test_async_semantic_result_is_nonblocking_and_stale_is_not_committed():
+    from concurrent.futures import Future
+    service=Service();future=Future()
+    service.submit=lambda *args:future
+    state=dict(revision=0,evidence_index={"f0:front":evidence("f0:front")},
+               perception_results=[],joint_decisions={"t:1":{"task":"t"}},working_landmarks={},room_knowledge={})
+    store=SimpleNamespace(state=state)
+    def apply_event(**kw):
+        state.update(kw["updates"]);state["revision"]+=1
+    store.apply_event=apply_event
+    agent=object.__new__(MapAgent)
+    agent.online_perception=service;agent.store=store;agent.room_policy={"online_perception":True}
+    agent._perception_jobs={};agent._perception_queue_limit=1
+    agent.execute_joint_perception(decision([landmark("sofa",True)]),{"task":"t","seq":1})
+    assert not future.done() and state["joint_decisions"]["t:1"]["perception_status"]=="pending_queued"
+    state["evidence_index"]["f0:front"]["rgb_sha256"]="changed"
+    future.set_result(({"status":"observed","views":[]}, {"old":{"signature":"old"}}))
+    agent.drain_perception()
+    assert state["perception_results"][0]["status"]=="stale" and "online_instances" not in state
+    assert state["joint_decisions"]["t:1"]["perception_status"]=="partial_or_unresolved"

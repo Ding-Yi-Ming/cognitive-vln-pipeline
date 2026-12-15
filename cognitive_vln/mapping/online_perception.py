@@ -5,6 +5,7 @@ the existing MaskClustering expects one observation per raw row. Never use a
 previous fused cluster as a new raw input. Global rebuild remains authoritative.
 """
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 from time import perf_counter
@@ -23,12 +24,18 @@ class OnlinePerception:
         self.admitted={}
         self.fused={}
         self.stats=Counter()
+        self.executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix="online-perception")
         from .processing_ledger import ProcessingLedger
         self.ledger=ProcessingLedger(store.root)
 
     def __enter__(self):return self
     def __exit__(self,*exc):
+        # Never close a detector in use; only queued, unstarted work may cancel.
+        self.executor.shutdown(wait=True,cancel_futures=bool(exc[0]))
         if self.detector is not None:self.detector.close()
+
+    def submit(self,request,task,decision):
+        return self.executor.submit(self.execute,request,task,decision)
 
     def _start(self):
         from ..pipeline.world import World

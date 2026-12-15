@@ -68,6 +68,8 @@ class MapAgent:
         self.store=state_store;self.config=config
         self.room_policy=room_policy({"room_exploration":room_options or {}})
         self.online_perception=None
+        self._perception_jobs={}
+        self._perception_queue_limit=8
         from .token_ledger import TokenLedger
         self.token_ledger=TokenLedger(self.store.root)
         from .processing_ledger import ProcessingLedger
@@ -377,48 +379,123 @@ class MapAgent:
                 row=sam_by_ref.setdefault(ref,{**req,"frame_refs":[ref],"requested_categories":[],"vocabulary_tier":"full"})
                 row["requested_categories"]=list(dict.fromkeys([*row["requested_categories"],*req["requested_categories"]]))
         requests=[*sam_by_ref.values(),*(req for req in requests if req["tool"]!="sam")]
-        results=[]
+        if not requests:return
         from .processing_ledger import identity
-        for req in requests:
-            state=self.store.state
-            request_id=identity([key,req])
-            prior=next((x for x in state["perception_results"] if x.get("request_id")==request_id),None)
-            if prior is not None:
-                results.append(prior["status"]);continue
-            used=sum(x.get("task")==request["task"] and x.get("request",{}).get("tool")=="sam" for x in state["perception_results"])
-            limit=service.cfg.get("perception",{}).get("max_sam_requests_per_task",5)
-            review_used=sum(x.get("task")==request["task"] and x.get("request",{}).get("tool")=="entity_review" for x in state["perception_results"])
-            review_limit=service.cfg.get("perception",{}).get("max_review_requests_per_task",3)
-            if (req["tool"]=="sam" and used>=limit) or (req["tool"]=="entity_review" and review_used>=review_limit):
-                result={"task":request["task"],"decision":key,"request":req,"status":"budget_exhausted","views":[]}
-                rows=None
-            else:
-                try:
-                    with agent_context(self):result,rows=self.run_tool("online_"+req["tool"],lambda:service.execute(req,request["task"],key))
+        state=self.store.state
+        decision=state["joint_decisions"][key]
+        if not decision.get("perception_plan"):
+            plan=[]
+            for req in requests:
+                plan.append({"request_id":identity([key,req]),"request":req,
+                             "dependency":self.perception_dependency(req,state),
+                             "input_revision":state["revision"],
+                             "event_id":decision.get("cognition_task_id"),
+                             "goal_id":request.get("goal_id"),"goal_revision":request.get("exploration_registry_revision"),
+                             "prompt_hash":sha256(JOINT_PROMPT.encode()).hexdigest()})
+            decisions={**state["joint_decisions"],key:{**decision,"perception_plan":plan,"perception_status":"pending_queued"}}
+            self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],source="perception_executor",
+                operation="queue_perception",evidence_refs=[],reason="durable bounded semantic work plan",
+                updates={"joint_decisions":decisions})
+        self.drain_perception()
+
+    @staticmethod
+    def perception_dependency(req,state):
+        """Fingerprint only evidence and explicit semantic targets, not global revision."""
+        from .processing_ledger import identity
+        evidence=state["evidence_index"]
+        rows=[(ref,_selected(evidence.get(ref,{}),("evidence_id","rgb_sha256","depth_sha256","camera_pose_world","camera_intrinsics"))) for ref in req["frame_refs"]]
+        targets=[]
+        for field,section in (("target_entity_ids","online_instances"),("target_region_ids","working_regions"),("target_portal_ids","working_portals")):
+            for ident in req.get(field,[]):
+                value=state.get(section,{}).get(ident)
+                targets.append((section,ident,value))
+        return identity([rows,targets])
+
+    def _commit_perception_result(self,key,job,result,rows):
+        state=self.store.state
+        req=job["request"]
+        task=state["joint_decisions"][key].get("task") or key.rsplit(":",1)[0]
+        if any(x.get("request_id")==job["request_id"] for x in state["perception_results"]):return
+        if job["dependency"]!=self.perception_dependency(req,state):
+            result={**result,"status":"stale","reason":"evidence or requested target changed; raw artifacts retained","views":[]}
+            rows=None
+        result={**result,"task":task,"decision":key,"request":req,"request_id":job["request_id"],
+                "input_revision":job["input_revision"],"event_id":job.get("event_id"),
+                "goal_id":job.get("goal_id"),"goal_revision":job.get("goal_revision"),
+                "prompt_hash":job["prompt_hash"],"commit_revision":state["revision"]+1}
+        updates={"perception_results":state["perception_results"]+[result]}
+        if rows is not None:
+            # Jobs execute serially; never lose a confirmed label if the exact
+            # native instance signature survived the later fusion result.
+            for pid,row in rows.items():
+                old=state.get("online_instances",{}).get(pid,{})
+                if old.get("signature")==row.get("signature") and old.get("review_status")=="confirmed_by_review" and row.get("review_status")!="confirmed_by_review":
+                    row.update(category=old["category"],review_status=old["review_status"],requires_independent_review=False)
+            updates["online_instances"]=rows
+            history=dict(state.get("online_instance_history",{}))
+            for pid,row in rows.items():history[pid+":"+row["signature"]]=dict(row,provisional_id=pid)
+            updates["online_instance_history"]=history
+        if req["tool"]=="sam" and result["status"]!="stale":
+            from .room_exploration import update_landmark_detection
+            updates.update(update_landmark_detection(state,result))
+        self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],source="perception_executor",
+            operation="task_time_perception",evidence_refs=req["frame_refs"],reason="validated asynchronous tool result",
+            updates=updates)
+        state=self.store.state
+        decision=state["joint_decisions"][key]
+        by_id={x.get("request_id"):x["status"] for x in state["perception_results"]}
+        outcomes=[by_id[p["request_id"]] for p in decision["perception_plan"] if p["request_id"] in by_id]
+        if len(outcomes)==len(decision["perception_plan"]):
+            decisions={**state["joint_decisions"],key:{**decision,"perception_outcomes":outcomes,
+                "perception_status":"completed" if all(x in {"observed","reviewed"} for x in outcomes) else "partial_or_unresolved"}}
+            self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],source="perception_executor",
+                operation="joint_perception_outcome",evidence_refs=[],reason="all durable perception requests accounted for",
+                updates={"joint_decisions":decisions})
+
+    def drain_perception(self,*,wait=False,committed_refs=None):
+        """Poll on the capture thread; only explicit finalization may wait."""
+        from time import perf_counter
+        service=self.online_perception
+        if service is None or not self.room_policy["online_perception"]:return
+        while True:
+            # Preserve submission order, even if multiple results are already ready.
+            for ident,(key,job,future,started) in list(self._perception_jobs.items()):
+                if not future.done() and not wait:break
+                try:result,rows=future.result()
                 except Exception as error:
-                    result={"task":request["task"],"decision":key,"request":req,"status":"failed","views":[],"error":type(error).__name__,"reason":str(error)[:300]}
-                    rows=None
+                    result={"status":"failed","views":[],"error":type(error).__name__,"reason":str(error)[:300]};rows=None
+                self._commit_perception_result(key,job,{**result,"queue_to_commit_seconds":perf_counter()-started},rows)
+                del self._perception_jobs[ident]
             state=self.store.state
-            result={**result,"request_id":request_id}
-            updates={"perception_results":state["perception_results"]+[result]}
-            if rows is not None:
-                updates["online_instances"]=rows
-                history=dict(state["online_instance_history"])
-                for pid,row in rows.items():history[pid+":"+row["signature"]]=dict(row,provisional_id=pid)
-                updates["online_instance_history"]=history
-            if req["tool"]=="sam":
-                from .room_exploration import update_landmark_detection
-                updates.update(update_landmark_detection(state,result))
-            self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],source="perception_executor",
-                operation="task_time_perception",evidence_refs=req["frame_refs"],reason="actual tool result; provisional identity only",updates=updates)
-            results.append(result["status"])
-        if requests:
-            state=self.store.state
-            decisions=deepcopy(state["joint_decisions"])
-            decisions[key]["perception_status"]="completed" if all(x in {"observed","reviewed"} for x in results) else "partial_or_unresolved"
-            decisions[key]["perception_outcomes"]=results
-            self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],source="perception_executor",
-                operation="joint_perception_outcome",evidence_refs=[],reason="perception results recorded separately",updates={"joint_decisions":decisions})
+            done={x.get("request_id") for x in state["perception_results"]}
+            count={}
+            for row in state["perception_results"]:
+                k=(row.get("task"),row.get("request",{}).get("tool"))
+                count[k]=count.get(k,0)+1
+            for key,job,_,_ in self._perception_jobs.values():
+                k=(state["joint_decisions"][key].get("task") or key.rsplit(":",1)[0],job["request"]["tool"])
+                count[k]=count.get(k,0)+1
+            pending=False
+            for key,decision in list(state["joint_decisions"].items()):
+                task=decision.get("task") or key.rsplit(":",1)[0]
+                for job in decision.get("perception_plan",[]):
+                    ident=job["request_id"];req=job["request"]
+                    if ident in done or ident in self._perception_jobs:continue
+                    pending=True
+                    if committed_refs is not None and not set(req["frame_refs"])<=committed_refs:
+                        self._commit_perception_result(key,job,{"status":"stale","views":[],"reason":"frame not in durable capture"},None);continue
+                    if len(self._perception_jobs)>=self._perception_queue_limit:continue
+                    tool=req["tool"];used=count.get((task,tool),0)
+                    limit=service.cfg.get("perception",{}).get("max_sam_requests_per_task",5) if tool=="sam" else service.cfg.get("perception",{}).get("max_review_requests_per_task",3) if tool=="entity_review" else None
+                    if limit is not None and used>=limit:
+                        self._commit_perception_result(key,job,{"status":"budget_exhausted","views":[]},None);continue
+                    if job["dependency"]!=self.perception_dependency(req,self.store.state):
+                        self._commit_perception_result(key,job,{"status":"stale","views":[]},None);continue
+                    started=perf_counter()
+                    future=service.submit(req,task,key)
+                    self._perception_jobs[ident]=(key,job,future,started)
+                    count[(task,tool)]=used+1
+            if not wait or (not self._perception_jobs and not pending):return
 
     def native_continuation(self,request):
         """Reuse a still-offered approved destination; never pick a new high-level goal."""
@@ -434,6 +511,7 @@ class MapAgent:
 
     def decide(self,teacher,request,images,*,supplement_enabled):
         """Dispatch native continuation before allocating a GPT decision budget."""
+        self.drain_perception()
         native=self.native_continuation(request)
         if native is not None:
             self.audit({"event":"gpt_decision_skipped","reason":"approved_native_continuation","task":request.get("task"),"target_id":native.get("navigate_to")})
