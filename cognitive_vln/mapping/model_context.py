@@ -202,7 +202,7 @@ def project_prompt_context(context):
     if context.get("retrieved_evidence_refs")==context.get("joint_evidence_refs"):
         result.pop("retrieved_evidence_refs",None)
     if "retrieved_history_images" in result:
-        result["retrieved_history_images"]=[pick(r,("ref","evidence_ref","image_index_1based","reason","purpose"))
+        result["retrieved_history_images"]=[pick(r,("ref","evidence_ref","image_index_1based","reason","purpose","frame","view_direction","timestamp_or_sequence"))
                                             for r in context["retrieved_history_images"]]
     semantic=semantic_observation_targets(context)
     rows=context.get("operation_catalog",[])
@@ -305,7 +305,9 @@ def build_initial_decision_context(full_context,reference_index,task_progress=No
     from .map_agent_models import initial_decision_schema
     result=project_prompt_context(full_context)
     result["information_round"]="initial"
-    result["information_reference_index"]=reference_index
+    result["information_reference_index"]=deepcopy(reference_index)
+    result["information_reference_index"]["navigation"]=list(reference_index.get("navigation",{}))
+    result.pop("information_supplement_budget",None)
     result["task_progress"]=task_progress or {"completed":[],"remaining":[],"possible_goal":False}
     result["stop_condition"]="Finish only when the instruction is supported by actual observations; global coverage uses native gate."
     result["action_schema"]=compact_schema(initial_decision_schema())
@@ -328,7 +330,7 @@ def build_supplement_context(requests,bundle):
     """Strip internal revisions/paths; preserve explicit missing and provenance."""
     return {"supplement_version":SUPPLEMENT_VERSION,
             "information_requests":[r.model_dump(mode="json",exclude_none=True) for r in requests],
-            "supplement_bundle":clean(bundle["results"]),
+            "supplement_bundle":clean([{k:v for k,v in row.items() if k!="map_revision"} for row in bundle["results"]]),
             "missing_request_ids":[r["request_id"] for r in bundle["results"]
                                    if r["resolved_status"] not in {"resolved","already_available"}]}
 

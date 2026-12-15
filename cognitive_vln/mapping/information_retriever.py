@@ -9,7 +9,7 @@ from pathlib import Path
 from math import dist,isfinite
 from copy import deepcopy
 import numpy as np
-from ..io import relpath,file_digest,digest
+from ..io import relpath,file_digest
 
 _GROUPS={"rooms":("room_knowledge",),"regions":("working_regions","regions","joint_candidates"),
          "landmarks":("working_landmarks","online_instances","entities"),
@@ -109,7 +109,8 @@ class NativeInformation:
         x0,x1=max(0,x-radius),min(f.free.shape[0],x+radius+1)
         z0,z1=max(0,z-radius),min(f.free.shape[1],z+radius+1)
         sl=np.s_[x0:x1,z0:z1]
-        blocked=f.blocked[sl];free=f.free[sl];nav=f.nav[sl]
+        blocked=f.occupied[sl]|f.hazard[sl]|f.suspected_hazard[sl]|f.support_boundary[sl]
+        free=f.free[sl];nav=f.nav[sl]
         costs,parents=self.graph
         out={"floor_id":int(f.id),"cell_m":float(f.cell),"query_position":point,
              "window_radius_m":.75,"known_free_cells":int(free.sum()),
@@ -119,7 +120,7 @@ class NativeInformation:
              "suspected_hazard_cells":int(f.suspected_hazard[sl].sum()),
              "support_boundary_cells":int(f.support_boundary[sl].sum()),
              "native_traversable_cells":int(nav.sum()),
-             "query_cell_traversable":bool(f.nav[x,z] and not f.blocked[x,z]),
+             "query_cell_traversable":bool(f.nav[x,z] and not blocked[x-x0,z-z0]),
              "query_cell_connected":(f.id,(x,z)) in costs,"requires_live_guard":True}
         clearance=float(f.clearance[x,z])
         out["clearance_m"]=clearance if isfinite(clearance) and f.nav[x,z] else None
@@ -220,6 +221,13 @@ class InformationRetriever:
 
     def _evidence_for(self,group,target,ref):
         if group=="evidence":return [ref]
+        if group=="current":
+            refs=set(target.get("evidence_refs",[]))
+            for room in self.groups["rooms"].values():refs.update(_refs(room))
+            if self.pose is not None:
+                refs.update(r for r,v in self.groups["evidence"].items()
+                            if _pose_point(v) is not None and dist(self.pose,_pose_point(v))<=self.max_distance)
+            return sorted(refs&set(self.groups["evidence"]))
         refs=_refs(target)
         if group=="rooms":
             for section in ("landmarks","portals","entity_candidates"):
@@ -292,6 +300,16 @@ class InformationRetriever:
                                 status,refs="resolved",[ref];break
                             path=self._file(row,"rgb")
                             if path is None:continue
+                            if row.get("frame_id")==self.request.get("frame") and row.get("view") in self.request.get("views",[]) and self.initial_images:
+                                mosaic=Path(self.initial_images[0])
+                                sha=file_digest(mosaic)
+                                images[ref]={"path":mosaic,"sha":sha,"initial":True,
+                                             "frame":row.get("frame_id"),"view":row.get("view")}
+                                content={"image_ref":ref,"frame":row.get("frame_id"),"view_direction":row.get("view"),
+                                         "target_ref":req.target_ref,"attachment":"current RGB mosaic"}
+                                status,refs=("partial" if req.view_hint=="opposite_side" else "already_available"),[ref]
+                                if status=="partial":content["reason"]="opposite-side relation not verified"
+                                break
                             sha=row["rgb_sha256"]
                             existing=seen_hashes.get(sha)
                             if existing is None and (len({v["sha"] for v in images.values() if not v["initial"]})>=image_budget or
@@ -303,7 +321,11 @@ class InformationRetriever:
                             content={"image_ref":ref,"frame":row.get("frame_id"),"view_direction":row.get("view"),
                                      "target_ref":req.target_ref,"timestamp_or_sequence":row.get("timestamp") or row.get("frame_id"),
                                      "view_hint":req.view_hint,"viewpoint_relation":"registered view; opposite-side identity not independently verified"}
-                            status,refs=("already_available" if existing is not None else "resolved"),[ref];break
+                            status,refs=("already_available" if existing is not None else "resolved"),[ref]
+                            if req.view_hint=="opposite_side":
+                                status="partial"
+                                content["reason"]="complementary view supplied; opposite-side relationship not verified"
+                            break
                     elif req.type in {"local_geometry","local_topology","route_details"}:
                         if self.native is None or self.native.registry_revision!=self.registry_revision:
                             status,refs,content=missing("current native geometry snapshot unavailable or stale")
@@ -337,7 +359,9 @@ class InformationRetriever:
                             if req.target_ref in targets or bool(frames&set(refs)) or req.target_ref in frames:
                                 matches.append({k:row[k] for k in ("status","tool","reason","result","category") if k in row and k!="result"}|
                                                {"frame_refs":sorted(frames&set(self.groups["evidence"])),
-                                                "views":[{k:v[k] for k in ("ref","status","categories","reason") if k in v}
+                                                "tool":request.get("tool"),
+                                                "requested_categories":request.get("requested_categories",[]),
+                                                "views":[{k:v[k] for k in ("ref","status","categories","reason","mask_count") if k in v}
                                                          for v in row.get("views",[]) if v.get("ref") in self.groups["evidence"]]})
                         if not matches:status,refs,content=missing("no matching existing perception result")
                         else:content={"results":matches[-6:]}
@@ -347,8 +371,12 @@ class InformationRetriever:
                             unsupported=[f for f in req.fields if f not in content]
                             if unsupported:status="partial";content["unavailable_fields"]=unsupported
                         if not content:status,refs,content=missing("no registered detail")
-                    if status in {"resolved","partial","already_available"} and req.type not in {"related_rgb","related_rgb_history"}:
-                        refs=list(dict.fromkeys([req.target_ref,*refs]))
+                    if status in {"resolved","partial","already_available"}:
+                        unsupported=[f for f in req.fields if f not in content]
+                        if unsupported:
+                            status="partial";content["unavailable_fields"]=unsupported
+                        if req.type not in {"related_rgb","related_rgb_history"}:
+                            refs=list(dict.fromkeys([req.target_ref,*refs]))
                 memo[key]=(status,refs,content)
             results.append({"request_id":req.request_id,"target_ref":req.target_ref,"type":req.type,
                             "resolved_status":status,"source_refs":refs,"map_revision":self.revision,

@@ -182,7 +182,9 @@ def test_resume_preserves_endpoint_and_task_after_teacher_failure(tmp_path, monk
                 if interrupted_phase=="POST_TASK":
                     raise TeacherError("injected GPT timeout")
                 if sum(r["phase"]==interrupted_phase for r in requests)==1:
-                    ops=[r for r in request["operation_catalog"] if r["operation"] in {"EXECUTE_TASK_WAYPOINT","NAVIGATE_TO_VIEWPOINT"}]
+                    # Ordinary task movement, not a gap-bound observation alias.
+                    observation_ids={r["id"] for r in request.get("observation_candidates",[])}
+                    ops=[r for r in request["operation_catalog"] if r["operation"] in {"EXECUTE_TASK_WAYPOINT","NAVIGATE_TO_VIEWPOINT"} and r.get("target_id") not in observation_ids]
                     assert ops,"the model must be offered a safe moving target before timeout"
                     target=ops[0]["target_id"]
                     if target.startswith("motion:"):

@@ -1499,6 +1499,7 @@ def collect(args, cfg):
                                      "survey_cues":d["choice"].get("survey_cues",{}),"phase":d["phase"]}
                                      for d in decisions if d["choice"].get("room") or d["choice"].get("cues") or d["choice"].get("survey_cues")],
                                  "frame":frame,"mosaic":image.name,"observed_map":grid_image.name,"pose":sim.pose(),
+                                 "heading_deg":float(yaw_from_forward(sim.forward())),
                                  "views":list(panorama(obs)),"max_forward_steps_by_yaw":options,
                                  "scan_yaws":rec.scan_options(),"prior":[d["choice"] for d in decisions[-6:]],
                                  "exploration_strategy":"native_goal_registry",
