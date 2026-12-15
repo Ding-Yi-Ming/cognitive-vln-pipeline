@@ -56,19 +56,17 @@ def main():
     encode=None
     if args.tokenizer_dir:
         import tiktoken
-        from tiktoken.load import load_tiktoken_bpe
-        import ast
+        import ast,base64
         source=(args.tokenizer_dir/"tokenization_kimi.py").read_text()
-        # Reuse the archive's official tokenizer loader, not an approximate
-        # unrelated tokenizer. See README of supplied archive for exact files.
-        import tempfile,runpy
-        with zipfile.ZipFile(args.archive) as z, tempfile.TemporaryDirectory() as tmp:
-            path=Path(tmp)/"recount.py";path.write_bytes(z.read("recount.py"))
-            namespace=runpy.run_path(str(path),run_name="replay_loader")
-            loader=namespace.get("load_encoder") or namespace.get("encoder") or namespace.get("load_tokenizer")
-            if not callable(loader):raise ValueError("archive tokenizer loader not found; inspect recount.py")
-            enc=loader(args.tokenizer_dir)
-            encode=enc.encode_ordinary if hasattr(enc,"encode_ordinary") else enc.encode
+        # Same official literal pattern and BPE vocabulary as archive recount.py.
+        # Never execute code from the archive or downloaded repository.
+        pattern=next(n.value.args[0] for n in ast.walk(ast.parse(source))
+            if isinstance(n,ast.Assign) and isinstance(n.targets[0],ast.Name) and n.targets[0].id=="pat_str")
+        ranks={base64.b64decode(tok):int(i) for tok,i in
+            (row.split() for row in (args.tokenizer_dir/"tiktoken.model").read_bytes().splitlines() if row.strip())}
+        enc=tiktoken.Encoding(name="moonshot_k31pro",pat_str="|".join(ast.literal_eval(pattern)),
+            mergeable_ranks=ranks,special_tokens={})
+        encode=enc.encode_ordinary
     rows=compare(args.archive,encode)
     args.output.write_text(json.dumps(rows,ensure_ascii=False,indent=2)+"\n")
 

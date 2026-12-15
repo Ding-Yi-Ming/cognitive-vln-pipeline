@@ -58,6 +58,11 @@ def deduplicate_images(images):
         else:seen[key]=path;unique.append(path)
     return unique,aliases
 
+def provider_image_tokens(usage):
+    if not isinstance(usage,dict):return None
+    details=usage.get("input_tokens_details") or usage.get("prompt_tokens_details")
+    return details.get("image_tokens") if isinstance(details,dict) else None
+
 def _usage(row):
     u=row.get("usage")
     if not isinstance(u,dict):return None
@@ -185,5 +190,4 @@ def record_transport(row):
     ledger.append({"event":"transport","request_id":ident,"event_type":row["event"],
                    "model":row.get("model"),"status":row.get("status"),"usage":row.get("usage"),
                    "usage_source":row.get("usage_source"),"images":row.get("images"),
-                   "image_tokens_provider":((row.get("usage") or {}).get("input_tokens_details") or
-                       (row.get("usage") or {}).get("prompt_tokens_details") or {}).get("image_tokens")})
+                   "image_tokens_provider":provider_image_tokens(row.get("usage"))})

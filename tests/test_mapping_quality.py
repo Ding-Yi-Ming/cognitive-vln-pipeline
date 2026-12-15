@@ -346,7 +346,6 @@ class MappingQuality(unittest.TestCase):
         for tasks_only in (False,True):
             with self.subTest(tasks_only=tasks_only):
                 cfg=read_json("configs/main.json");cfg["mapping_tasks"]=2
-                cfg["mapping"]["gpt_exploration"]["enabled"]=False  # legacy optional-local policy
                 cfg["mapping"]["route_survey"]["max_targets_per_station"]=1
                 sim=self.fake_sim();calls=[]
                 class GPT(JointTeacherFixture):

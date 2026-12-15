@@ -155,12 +155,7 @@
       "position_tolerance_m": 0.2,
       "height_tolerance_m": 0.12
     },
-    "gpt_exploration": {
-      "enabled": true,
-      "max_global_requests": 120
-    },
     "automatic_frontier": {
-      "enabled": true,
       "max_gpt_requests": 8
     }
   },

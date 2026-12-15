@@ -162,7 +162,6 @@ class WaypointNavigation(unittest.TestCase):
         self.cfg.setdefault("event_triggers",{}).update(max_cognition_distance_m=100,max_cognition_interval_s=3600)
         self.cfg["mapping_tasks"]=1
         self.cfg["evaluation_tasks"]=0
-        self.cfg["mapping"]["automatic_frontier"]["enabled"]=False
         sim=Sim([.55,0,2.55])
         sim.obs["mapping_clouds"]=[{"source":"ground_depth","origin":[.55,.6,2.55],
                                    "points":points(0,11,0,30)}]

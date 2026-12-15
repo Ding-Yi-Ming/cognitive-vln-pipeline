@@ -138,8 +138,7 @@ class CollectorLoop(unittest.TestCase):
         cfg["mapping_tasks"]=1
         cfg["mapping"]["route_survey"]["enabled"]=False
         cfg["mapping"]["robot_clearance_m"]=.1
-        cfg["mapping"]["gpt_exploration"]["enabled"]=False
-        cfg["mapping"]["automatic_frontier"].update({"enabled":True,"max_gpt_requests":budget})
+        cfg["mapping"]["automatic_frontier"].update({"max_gpt_requests":budget})
         sim=Sim([.55,0,2.55])
         sim.obs["mapping_clouds"]=[{"source":"ground_depth","origin":[.55,.6,2.55],
                                    "points":points(0,11,0,30)}]
@@ -195,7 +194,6 @@ class CollectorLoop(unittest.TestCase):
         cfg["mapping_tasks"]=1
         cfg["mapping"]["route_survey"]["enabled"]=False
         cfg["mapping"]["robot_clearance_m"]=.1
-        cfg["mapping"]["automatic_frontier"]["enabled"]=False
         sim=Sim([.55,0,2.55])
         sim.obs["mapping_clouds"]=[{"source":"ground_depth","origin":[.55,.6,2.55],
                                    "points":points(0,11,0,30)}]

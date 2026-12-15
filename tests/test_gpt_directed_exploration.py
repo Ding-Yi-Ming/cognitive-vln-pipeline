@@ -17,7 +17,6 @@ class GPTDirectedExploration(unittest.TestCase):
     def config(self):
         cfg=read_json("configs/main.json")
         cfg["mapping"]["boundary_detector"]=False
-        cfg["mapping"]["gpt_exploration"]["enabled"]=True
         cfg["mapping"]["route_survey"]["enabled"]=False
         cfg["mapping"]["robot_clearance_m"]=.1
         return cfg
@@ -52,7 +51,6 @@ class GPTDirectedExploration(unittest.TestCase):
         cfg=self.config()
         cfg["mapping_tasks"]=2
         cfg["mapping"]["post_task_exploration"]["final_global_max_actions"]=25
-        cfg["mapping"]["automatic_frontier"]["enabled"]=True  # must not bypass GPT
         sim=Sim([.55,0,2.55])
         sim.obs["mapping_clouds"]=[{"source":"ground_depth","origin":[.55,.6,2.55],
                                     "points":points(0,11,0,30)}]

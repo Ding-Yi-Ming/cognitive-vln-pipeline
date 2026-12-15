@@ -1147,6 +1147,8 @@ def collect(args, cfg):
     with locked(root):
         mapping=cfg["mapping"]
         exploration_policy(mapping)
+        if "gpt_exploration" in mapping or set(mapping.get("automatic_frontier",{}))-{"max_gpt_requests"}:
+            raise ValueError("obsolete frontier strategy settings; use the current native goal configuration")
         if mapping.get("geometry_mode")!="sensor_connected" or cfg.get("protocol")!="r2r_ce_official_v1-3":
             raise ValueError("only the official sensor-connected mapping protocol is supported")
         mapping={**mapping,"robot_clearance_m":cfg["sensors"]["radius_m"]+mapping["safety_margin_m"],
