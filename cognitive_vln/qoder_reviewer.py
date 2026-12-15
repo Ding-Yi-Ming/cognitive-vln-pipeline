@@ -1,6 +1,7 @@
 """Run an isolated Qoder CLI request for a mapping inbox entry."""
 import json
 from pathlib import Path
+import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 
@@ -52,13 +53,28 @@ def answer_qoder(request_path, request, prompt, model):
                "--system-prompt", "Follow the visual navigation protocol in the request. "
                "Images are attached in order. Use only the supplied evidence. "
                "Do not call tools. Output one JSON object without prose or Markdown."]
-    for image in request["images"]:
-        command.extend(["--attachment", str(Path(image).resolve(strict=True))])
     # Avoid loading repository instructions or sharing context across decisions.
     with TemporaryDirectory() as cwd:
+        # Keep the names visible to the model in the same order as image_index_1based.
+        # Original files can share basenames or have numbers unrelated to this request.
+        labels = {}
+        width = len(str(len(request["images"])))
+        for index, image in enumerate(request["images"], 1):
+            original = Path(image).resolve(strict=True)
+            attachment = Path(cwd) / f"view_{index:0{width}d}{original.suffix}"
+            shutil.copyfile(original, attachment)
+            command.extend(["--attachment", str(attachment)])
+            label = {"image_index_1based": index}
+            for field in ("mosaic", "observed_map"):
+                if request["context"].get(field) == original.name:
+                    label[field] = original.name
+            labels[attachment.name] = label
+        if labels:
+            prompt = "Ordered image attachments: " + json.dumps(labels) + "\n\n" + prompt
         completed = subprocess.run(command, cwd=cwd, input=prompt, text=True, capture_output=True,
                                    timeout=840, check=True)
     response, stats = parse_result(completed.stdout, model)
-    write_json(request_path.with_name("usage.json"), {"call": request["call"], **settings, **stats})
+    write_json(request_path.with_name("usage.json"), {"call": request["call"], **settings, **stats,
+                                                     "attachments": labels})
     write_json(request_path.with_name("response.json"), response)
     print(f"Answered {request['call']} with Qoder {model} {effort}", flush=True)

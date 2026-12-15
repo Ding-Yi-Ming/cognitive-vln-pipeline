@@ -27,6 +27,18 @@ def decision(state,req,status="continue",**extra):
         "object_visibility_assessment":dimension(status="sufficient" if status=="sufficient" else "insufficient"),
         "traversable_space_assessment":dimension(),**extra}})
 
+def test_room_candidate_id_cannot_identify_a_new_region(tmp_path):
+    from cognitive_vln.mapping.map_agent_tools import validate_joint
+    store,req=fixture(tmp_path)
+    req.update(phase="TASK",views=["front"])
+    joint=decision(store.state,req)
+    joint.scene_understanding.region_id=joint.room_exploration.room_id
+    with pytest.raises(ValueError,match="region_id=null"):
+        validate_joint(joint,req,store.state,"explore_task")
+    joint.scene_understanding.region_id=None
+    assert validate_joint(joint,req,store.state,"explore_task")["stop"]
+    assert not store.state["working_regions"]
+
 def test_room_sufficient_persists_and_exit(tmp_path):
     store,req=fixture(tmp_path)
     joint=decision(store.state,req,"sufficient",resolved_knowledge_refs=["f0:front"])

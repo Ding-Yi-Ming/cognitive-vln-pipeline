@@ -48,7 +48,7 @@ class Proposal(BaseModel):
 
 class SceneUnderstanding(Proposal):
     region_action:Literal["create_candidate","update_existing","same_region","uncertain"]="uncertain"
-    region_id:Optional[str]=None
+    region_id:Optional[str]=Field(default=None, description="Null for create_candidate. For existing regions use a working_regions key. Never use a room ID.")
     region_category:Optional[str]=None
     perspective:Literal["camera_inside_candidate","visible_only"]="visible_only"
     features:list[str]=Field(default_factory=list,max_length=3)
@@ -69,7 +69,7 @@ class SpatialRelationProposal(Proposal):
 class PortalProposal(Proposal):
     portal_id:Optional[str]=None
     opening_description:str=Field(min_length=1,max_length=200)
-    candidate_region_ids:list[str]=Field(default_factory=list,max_length=2)
+    candidate_region_ids:list[str]=Field(default_factory=list,max_length=2, description="Registered region IDs only. Omit unassigned sides.")
     threshold_pixels:dict[str,list[float]]=Field(default_factory=dict)
 
 class MapUpdateProposal(Proposal):
@@ -79,7 +79,7 @@ class MapUpdateProposal(Proposal):
 
 class LandmarkCandidate(Proposal):
     landmark_id:Optional[str]=None
-    region_id:Optional[str]=None
+    region_id:Optional[str]=Field(default=None, description="Registered region ID or null if not yet assigned. Never use a room ID.")
     candidate_entity_ids:list[str]=Field(default_factory=list,max_length=8)
     visual_attributes:list[str]=Field(default_factory=list,max_length=8)
     visual_description:str=Field(min_length=1,max_length=250)
@@ -133,7 +133,7 @@ class SufficiencyDimension(BaseModel):
 
 class RoomExplorationDecision(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
-    room_id:str
+    room_id:str=Field(description="An existing room ID or room_context.room_candidate_id. Separate from region_id.")
     room_understanding:str=Field(min_length=1,max_length=500)
     region_category:Optional[str]=None
     distinguishing_features:list[str]=Field(default_factory=list,max_length=8)

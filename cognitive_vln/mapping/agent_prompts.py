@@ -203,6 +203,11 @@ In room_exploration use only existing IDs for these lists. Omit the field or use
 - important_relations accepts keys of working_relations.
 - portal_assessments accepts keys of working_portals or IDs from known_semantic_ids.portals.
 Describe new observations in room_understanding and propose new portals in portal_proposals.
+Room IDs and region IDs are separate. Use room_context.room_candidate_id only as
+room_exploration.room_id. For create_candidate supply region_category and set region_id to null.
+The program assigns a region ID after validation. Until it appears in working_regions, leave
+that region out of landmarks, adjacent regions, portal sides and perception targets. When no
+regions are registered, use null for region_id and [] for all lists of region IDs.
 Use room_context.room_candidate_evidence for current measured views. A resolved gap needs an
 offered observation_evidence_refs entry from that gap. Leave it pending if none is available.
 Keep the response concise. Report each landmark or perception request once across the top-level

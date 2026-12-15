@@ -108,7 +108,9 @@ def validate_joint(decision,request,state,phase):
         if row.region_action in {"same_region","update_existing"} and row.region_id not in state.get("working_regions",{}):
             raise ValueError("region update must name an existing working region")
         if row.region_action=="create_candidate" and (row.region_id is not None or not row.region_category):
-            raise ValueError("new region needs a category and a program-assigned ID")
+            raise ValueError("create_candidate requires region_category and region_id=null. "
+                             "Keep room_candidate_id in room_exploration.room_id only. "
+                             "Omit unassigned region IDs from landmarks, portal sides and perception targets.")
         if row.region_id is not None and row.region_id not in state.get("working_regions",{}):raise ValueError("unknown working region ID")
         if any(r not in regions for r in row.adjacent_region_ids):raise ValueError("unknown adjacent region")
     for row in decision.landmark_discovery:
