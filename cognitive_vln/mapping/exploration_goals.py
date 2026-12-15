@@ -316,6 +316,18 @@ def audit_history(audit,history,*,tracked=None):
     """Add resume-safe counters; do not infer coverage from suspension."""
     if tracked is None:
         tracked=history.update(dispatch_rows(audit))
+    # Project persistent goal identities onto the audit and offline export.
+    by_candidate={cid:r for r in tracked for cid in r.get("source_candidate_ids",[])}
+    for goal in audit.get("observation_goals",[]):
+        current=next((by_candidate[cid] for cid in goal["source_candidate_ids"] if cid in by_candidate),None)
+        if current:
+            goal["goal_id"]=current["goal_id"]
+            goal["goal_revision"]=current["goal_revision"]
+            goal["parent_goal_ids"]=current.get("parent_goal_ids",[])
+            goal["status"]="BLOCKED" if current.get("exploration_suspended") else "AVAILABLE"
+    for alias in audit.get("alternate_viewpoints",[]):
+        current=next((by_candidate[cid] for cid in alias["source_candidate_ids"] if cid in by_candidate),None)
+        if current:alias["parent_goal_id"]=current["goal_id"]
     paused=[r["id"] for r in tracked if r.get("exploration_suspended")]
     audit.update(suspended_frontier_groups=len(paused),suspended_frontier_ids=paused,
                  remaining_exploration_frontier_groups=len(tracked)-len(paused))

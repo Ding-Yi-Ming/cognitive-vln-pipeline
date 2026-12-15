@@ -420,8 +420,24 @@ class MapAgent:
             self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],source="perception_executor",
                 operation="joint_perception_outcome",evidence_refs=[],reason="perception results recorded separately",updates={"joint_decisions":decisions})
 
+    def native_continuation(self,request):
+        """Reuse a still-offered approved destination; never pick a new high-level goal."""
+        event=request.get("cognition_event",{})
+        target=request.get("approved_navigation_target_id")
+        if not target or event.get("requires_joint_cognition",True) or event.get("navigation_replan_required",True):return None
+        if request.get("action_budget_exhausted") or request.get("mapping_loop_recovery"):return None
+        op="EXECUTE_TASK_WAYPOINT" if self.phase==MapAgentPhase.EXPLORE_TASK else "NAVIGATE_TO_VIEWPOINT"
+        from .teacher_mapping import validate_action
+        offered=operation_catalog(request,self.phase).get((op,target))
+        if offered is None:return None
+        return validate_action({**offered["choice"],"reason":"continue previously approved guarded subgoal"},request)
+
     def decide(self,teacher,request,images,*,supplement_enabled):
-        """Dispatch only schema-validated actions to the existing guarded executor."""
+        """Dispatch native continuation before allocating a GPT decision budget."""
+        native=self.native_continuation(request)
+        if native is not None:
+            self.audit({"event":"gpt_decision_skipped","reason":"approved_native_continuation","task":request.get("task"),"target_id":native.get("navigate_to")})
+            return native
         action,error=self.joint_decide(teacher,request,images,supplement_enabled=supplement_enabled)
         if error:return error
         return execution_choice(action,request,self.phase,known_gaps=self.store.state["knowledge_gaps"])

@@ -27,12 +27,14 @@ class EventDetector:
         self.last=None
         self.signals=set()
 
-    def due(self,*,position,heading,now):
+    def due(self,*,position,heading,now,approved_route=False,signals=()):
+        if any(signal not in self.signals for signal in signals):return True
+        if approved_route:return False  # a clock or distance is not a new high-level problem
         if self.last is None:return True
         old=self.last
         return dist(position,old[1])>=self.distance or now-old[3]>=self.interval
 
-    def detect(self,*,task,position,heading,now,signals=(),needs_navigation=False):
+    def detect(self,*,task,position,heading,now,signals=(),needs_navigation=False,approved_route=False):
         signals=tuple(signals)
         key=(task,tuple(position),float(heading),float(now))
         causes=[]
@@ -41,7 +43,7 @@ class EventDetector:
             self.signals.clear()
         else:
             old=self.last
-            if dist(position,old[1])>=self.distance or now-old[3]>=self.interval:
+            if not approved_route and (dist(position,old[1])>=self.distance or now-old[3]>=self.interval):
                 causes.append("PERIODIC_COGNITION")
         for kind,identifier in signals:
             signal=(kind,identifier)

@@ -883,6 +883,14 @@ class Recorder:
                      "surveys":self.survey_history[survey_begin:]}
 
 
+    def route_cognition_signals(self,target):
+        """A measured new observation of the current goal can invalidate its plan."""
+        gid=target.get("goal_id")
+        if not gid:return ()
+        return tuple(("GOAL_MEASURED_CHANGE",r["observation_id"]) for r in self.frontier_history.observation_receipts.values()
+                     if r.get("goal_id")==gid and r.get("source")=="fused_cell_change_audit"
+                     and r.get("frame")==self.frames[-1]["id"])
+
     def navigate_to(self, target, task_id, obs):
         """Reuse a world-coordinate route; every native step has a live guard.
 
@@ -969,8 +977,12 @@ class Recorder:
             else:
                 failures=0
             after=np.asarray(self.sim.pose()["position"])
+            # Continue an approved destination across ordinary movement/time.
+            # Yield only for new high-level evidence or native failure; safety
+            # checks above still execute for every step.
             if self.phase=="TASK" and self.event_detector and moves and self.event_detector.due(
-                    position=after,heading=yaw_from_forward(self.sim.forward()),now=perf_counter()) and (
+                    position=after,heading=yaw_from_forward(self.sim.forward()),now=perf_counter(),
+                    approved_route=True,signals=self.route_cognition_signals(target)) and (
                     np.linalg.norm((after-goal)[[0,2]])>.22 or abs(after[1]-goal[1])>LAYER_HEIGHT_M/2+HEIGHT_QUANTUM_M/2):
                 failure="cognition_due";break
         return obs,{"moves":moves,"failure":failure,"start":start,"end":self.sim.pose()["position"],
@@ -1546,8 +1558,15 @@ def collect(args, cfg):
                         last_joint=agent.store.state["joint_decisions"].get(f"{ident}:{serial-1}",{})
                         if last_joint.get("perception_status") in {"completed","partial_or_unresolved"}:
                             signals.append(("PERCEPTION_RESULT",str(serial-1)))
+                        if active_target is not None:
+                            signals.extend(rec.route_cognition_signals(active_target))
+                        if previous_motion.get("failure") not in {None,"cognition_due"}:
+                            signals.append(("NATIVE_ROUTE_FAILURE",str(serial-1)))
                         event=event_detector.detect(task=(ident,phase),position=current,heading=yaw_from_forward(sim.forward()),
-                            now=perf_counter(),needs_navigation=active_target is None or bool(loop_event),signals=signals)
+                            now=perf_counter(),needs_navigation=active_target is None or bool(loop_event),signals=signals,
+                            approved_route=active_target is not None)
+                        if active_target is not None:
+                            request["approved_navigation_target_id"]=active_target["id"]
                         request["cognition_event"]={"type":event.event_type,"reasons":list(event.reasons),
                             "requires_joint_cognition":event.requires_joint_cognition,
                             "spatial_cognition_required":event.spatial_cognition_required,
@@ -1580,8 +1599,9 @@ def collect(args, cfg):
                                 loop_stop=True
                             if raw is None and automatic and not review:
                                 raw=automatic_global_choice(request)
-                            if raw is None and not event.navigation_replan_required and not event.spatial_cognition_required and active_target is not None:
-                                raw={"navigate_to":active_target["id"],"reason":"continue previously approved guarded subgoal"}
+                            if raw is None:
+                                raw=agent.native_continuation(request)
+                                if raw is not None:agent.audit({"event":"gpt_decision_skipped","reason":"approved_native_continuation","task":ident,"target_id":raw.get("navigate_to")})
                             decision_source="geometry" if raw is not None else "gpt"
                             count_global=global_phase
                             global_limit=(mapping.get("gpt_exploration",{}).get("max_global_requests",120)

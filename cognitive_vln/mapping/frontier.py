@@ -48,10 +48,11 @@ class FrontierHistory:
                 previous=self.boundary(old)
                 overlap=len(points&previous)
                 distance=dist(row["frontier_position"],old["frontier_position"])
-                if overlap or distance<=.30:
-                    matches.append((-overlap,distance,i,ident))
+                shared=set(row.get("source_candidate_ids",[]))&set(old.get("source_candidate_ids",[]))
+                if overlap or shared or (not row.get("goal_id") and distance<=.30):
+                    matches.append((-len(shared),-overlap,distance,i,ident))
         assigned={};used=set()
-        for _,_,i,ident in sorted(matches):
+        for _,_,_,i,ident in sorted(matches):
             if i not in assigned and ident not in used:
                 assigned[i]=ident;used.add(ident)
         result=[]
@@ -61,7 +62,21 @@ class FrontierHistory:
                 ident=f'frontier:{row["floor_id"]}:{self.serial}'
                 self.serial+=1
             prev=self.records.get(ident,{})
-            attempts=prev.get("attempts",[])
+            attempts=list(prev.get("attempts",[]))
+            if row.get("goal_id"):
+                # One-to-one identity for dispatch, many-to-many lineage for
+                # split/merge audit. Never transfer a failure to a changed signature.
+                from ..io import digest
+                parents=[self.records[k] for _,_,_,j,k in matches if j==i and k in self.records]
+                prior_goals={p["goal_id"] for p in parents if p.get("goal_id")}
+                prior_goals.update(prev.get("parent_goal_ids",[]))
+                seen={digest(v) for v in attempts}
+                for p in parents:
+                    for v in p.get("attempts",[]):
+                        sig=digest(v)
+                        if sig not in seen:attempts.append(v);seen.add(sig)
+                row={**row,"parent_goal_ids":sorted(prior_goals-{prev.get("goal_id",row["goal_id"])}),
+                     "created_goal_revision":prev.get("created_goal_revision",row.get("goal_revision"))}
             # Compare against evidence at the start of the attempt. Changes near
             # this boundary reactivate it; remote map growth does not. Legacy
             # attempts without signatures are retained but cannot suspend a target.
@@ -82,7 +97,8 @@ class FrontierHistory:
                            "route_failure_count":sum(a.get("outcome") in {"collision","depth_guard","hazard_guard","route_blocked","route_stalled","route_unreachable","route_replan_limit"} for a in attempts),
                            "inspection_attempt_count":sum(a.get("outcome")=="view_inspected" for a in attempts),
                            "inspection_status":"sensor_limited" if suspended else "attempted_unresolved" if attempts else "uninspected"})
-            self.records[ident]={**row,"attempts":attempts}
+            self.records[ident]={**row,"attempts":attempts,
+                                 "status":"BLOCKED" if suspended else "OBSERVED_PARTIAL" if any(a.get("outcome")=="view_inspected" for a in attempts) else "AVAILABLE"}
         self.current_ids={row["id"] for row in result}
         return result
 

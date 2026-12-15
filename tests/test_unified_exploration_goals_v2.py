@@ -179,3 +179,25 @@ def test_mixed_and_unknown_duplicate_keep_conflict_and_alias():
     assert result["alternate_viewpoint_count"]==1
     assert set(result["observation_goals"][0]["kind_flags"])=={"OPEN_UNKNOWN","CONNECTIVITY_REVIEW"}
     assert result["dispatch_frontiers"][0]["conflict_interface_cells"]==[[5,5]]
+
+def test_approved_route_is_not_interrupted_by_time_or_distance():
+    from cognitive_vln.mapping.event_detector import EventDetector
+    d=EventDetector()
+    assert d.detect(task="t",position=[0,0,0],heading=0,now=0).requires_joint_cognition
+    assert not d.due(position=[8,0,0],heading=0,now=60,approved_route=True)
+    assert not d.detect(task="t",position=[8,0,0],heading=0,now=60,approved_route=True).requires_joint_cognition
+    assert d.due(position=[8,0,0],heading=0,now=60,approved_route=True,signals=[("GOAL_MEASURED_CHANGE","r1")])
+    assert d.detect(task="t",position=[8,0,0],heading=0,now=60,approved_route=True,signals=[("GOAL_MEASURED_CHANGE","r1")]).requires_joint_cognition
+
+def test_native_continuation_does_not_call_gpt(monkeypatch):
+    from cognitive_vln.mapping.map_agent import MapAgent
+    from cognitive_vln.mapping.map_agent_models import MapAgentPhase
+    from types import SimpleNamespace
+    agent=object.__new__(MapAgent)
+    agent.store=SimpleNamespace(state={"phase":MapAgentPhase.EXPLORE_TASK.value})
+    agent.audit=lambda row:None
+    agent.joint_decide=lambda *args,**kwargs: (_ for _ in ()).throw(AssertionError("unexpected GPT call"))
+    req={"phase":"TASK","views":["front"],"exploration_registry_revision":"r1",
+         "navigation_targets":[{"id":"p"}],"approved_navigation_target_id":"p",
+         "cognition_event":{"requires_joint_cognition":False,"navigation_replan_required":False}}
+    assert agent.decide(None,req,[],supplement_enabled=False)["navigate_to"]=="p"
