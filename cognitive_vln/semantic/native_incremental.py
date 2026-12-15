@@ -24,8 +24,9 @@ from .pre_review_geometry import cells, safe, _link_evidence
 from ..mapping.object_vocabulary import normalize_label, known_object_category
 from ..mapping.official_object_terms import FINE_OBJECT_PARENTS, OFFICIAL_FAMILY_HINTS
 
-PROTOCOL = "confirmed_render_open_gpt_bidirectional_surface_dedup_v9"
-LEGACY_PROTOCOLS = ("confirmed_render_vocab_all_source_hard_surface_dedup_v8",
+PROTOCOL = "confirmed_render_source_conservative_identity_v10"
+LEGACY_PROTOCOLS = ("confirmed_render_open_gpt_bidirectional_surface_dedup_v9",
+                    "confirmed_render_vocab_all_source_hard_surface_dedup_v8",
                     "confirmed_render_vocab_all_source_post_review_dedup_v7",
                     "confirmed_render_vocab_point_position_surface_post_review_native_supplement_v6",
                     "confirmed_render_union_native_supplement_v1",
@@ -272,22 +273,10 @@ def _stage_distinct(audit):
 
 
 def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, post_review=False):
-    """Filter native duplicates by compatible-name XYZ proximity, then surface coverage.
-
-    Position matching requires only a reliable finite center and a matching
-    or compatible category; no overlap requirement. Any pair involving a
-    point landmark uses the smaller 15cm XYZ threshold. Native point
-    landmarks, including glass points, use only this semantic position route.
-    Broad non-point furniture protection applies before semantic review.
-    After review material-risk centers cannot alone trigger a 75cm removal.
-    Before review the existing category-independent union rule is unchanged.
-    After review compatible-label 10cm/80% coverage is a hard rule: optical
-    flags, historical distinct vetoes and extra observations do not block it.
-    Neither route
-    modifies the confirmed rendered geometry or sends duplicate images to GPT.
-    After semantic review, both sides use their confirmed labels and retained
-    measured surfaces. Only semantically compatible surfaces may cover a
-    confirmed native object; a different known object is not a duplicate.
+    """Retain uncertain native identities; suppress only independently reviewed
+    compatible carriers with sufficient measured surface support from one
+    simulator instance. Position proximity is a proposal, not identity.
+    Explicit distinct evidence vetoes suppression. Geometry stays source-pure.
     """
     veto={frozenset(p) for p in blocked if len(p)==2}
     def distinct(a,b):
@@ -352,22 +341,10 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
         if any(blocked_pair for _,_,blocked_pair,_,_,_ in matches):
             decisions[eid]={"reason":"explicit_distinct_evidence",
                             "position_distinct_ids":sorted(ref for _,ref,b,_,_,_ in matches if b)}
-            if not post_review or native_point:
-                continue
-            # A distinct position match does not veto the final hard
-            # compatible-label surface rule.
-            matches=[]
-        if matches:
-            distance,ref,_,rendered_label,threshold,reference_point=min(matches)
-            d={"reason":"covered_by_same_category_position",
-               "position_distance_m":distance,"position_distance_threshold_m":threshold,
-               "native_point_landmark":native_point,"reference_point_landmark":reference_point,
-               "matched_category":rendered_label,
-               "native_proposed_category":native_label,
-               "position_category_match":"exact" if native_label==rendered_label else "compatible",
-               "covering_rendered_ids":[ref],"position_matching_ids":sorted(r for _,r,_,_,_,_ in matches)}
-            filtered[eid]=d
-            decisions[eid]=d
+            continue
+        if not post_review:
+            decisions[eid]={"reason":"requires_independent_native_review",
+                            "position_candidate_ids":sorted(m[1] for m in matches)}
             continue
         # Point-only landmarks have no measured object extent. Do not let
         # the ordinary surface fallback or the 75cm threshold erase them.
@@ -395,7 +372,7 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
         reverse_matches={}
         native_tree=cKDTree(xyz) if post_review else None
         for ref,(tree,rlo,rhi,ref_raw,ref_label,ref_xyz) in refs.items():
-            if post_review and not _surface_category_match(label,ref_label):
+            if not _surface_category_match(label,ref_label):
                 continue
             if np.linalg.norm(np.maximum(0.,np.maximum(lo-rhi,rlo-hi)))>COVERAGE_DISTANCE_M+1e-8:
                 continue
@@ -405,8 +382,7 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
                 continue
             if distinct(raw,ref_raw):
                 distinct_near=True
-                if not post_review:
-                    continue
+                continue
             covered|=matched
             contributors[ref]=n
             if post_review:
@@ -424,19 +400,19 @@ def plan_native_coverage(native_rows, rendered_rows, proposals, blocked=(), *, p
         d={"surface_voxels":len(ps),"covered_voxels":n,"coverage_fraction":n/len(ps),
            "covering_rendered_ids":sorted(contributors),
            "per_reference_matched_voxels":contributors,"unsupported_refs":unsupported}
-        if reverse_matches and post_review and not contained(n,len(ps)):
-            ref=max(reverse_matches,key=lambda eid:(reverse_matches[eid],contributors[eid],eid))
-            d.update(reason="covered_by_confirmed_rendered_reverse_surface",
-                     covering_rendered_ids=[ref],reverse_coverage_fraction=reverse_matches[ref])
-            filtered[eid]=d
-        elif distinct_near and not post_review:
+        # Union coverage from multiple nearby carriers is not identity.
+        single=[ref for ref,count in contributors.items() if contained(count,len(ps))]
+        if distinct_near:
             d["reason"]="explicit_distinct_evidence"
-        elif not contained(n,len(ps)):
-            d["reason"]="explicit_distinct_evidence" if distinct_near else "uncovered_surface"
-        elif unsupported and not post_review:
+        elif len(single)!=1:
+            d["reason"]="ambiguous_or_uncovered_surface"
+        elif unsupported:
             d["reason"]="unsupported_observation"
         else:
             d["reason"]="covered_by_confirmed_rendered_union"
+            d["identity_policy"]="single_confirmed_reference"
+            d["covering_rendered_ids"]=single
+            d["coverage_fraction"]=contributors[single[0]]/len(ps)
             filtered[eid]=d
         decisions[eid]=d
     return {"protocol":PROTOCOL,"phase":"post_review" if post_review else "pre_review",

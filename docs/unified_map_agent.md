@@ -21,3 +21,5 @@ The frozen payload records ledger table hashes, lineage ambiguity, pending knowl
 - Raw image retention increases disk I/O and storage; measure net time and cost on a real run.
 
 See the source history and Actions logs for actual tests. 
+
+Matterport RGB-D is independently projected and clustered. Cross-source position proximity is an association candidate, not a deletion rule. Native candidates receive independent review; a confirmed compatible native instance can be suppressed only with sufficient measured surface coverage by a single confirmed Habitat carrier and without distinct or unsupported observation evidence. Point-only and other ambiguous candidates remain separate rather than overriding Habitat geometry.
