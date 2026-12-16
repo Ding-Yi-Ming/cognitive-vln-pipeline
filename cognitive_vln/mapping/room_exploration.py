@@ -444,8 +444,11 @@ def update_landmark_detection(state,result):
         tasks=dict(landmark.get("detection_tasks",{}))
         for view in result.get("views",[]):
             ref=view.get("ref")
-            if ref in landmark.get("evidence_refs",[]) and category in view.get("category_status",{}):
-                tasks[ref]={"status":view["category_status"][category],
+            from .landmark_measurement import canonical_ref
+            index=state.get("evidence_index",{})
+            matching=[r for r in landmark.get("evidence_refs",[]) if canonical_ref(r,index)==canonical_ref(ref,index)]
+            if matching and category in view.get("category_status",{}):
+                tasks[matching[0]]={"status":view["category_status"][category],
                     "evidence_id":view.get("evidence_id"),"artifact_id":view.get("artifact_id"),
                     "detector_fingerprint":view.get("detector_fingerprint"),"source":"sam_ledger",
                     "revision":state["revision"]+1}

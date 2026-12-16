@@ -82,7 +82,8 @@ def reconcile_online_identity(state):
             continue
         row=rows[ident]
         from ..mapping.landmark_measurement import distinct_view_refs
-        measured=distinct_view_refs(row.get("mask_evidence",{}),state.get("evidence_index",{}))
+        index=state.get("evidence_index",{})
+        measured=distinct_view_refs(row.get("mask_evidence",{}),index)
         landmark.update(measurement_view_count=len(measured),matched_entity_id=ident,matched_entity_signature=row.get("signature"),
             matched_entity_mask_keys=row.get("mask_observation_keys",[]),
             geometry_status="online_localized",instance_association_status=source)

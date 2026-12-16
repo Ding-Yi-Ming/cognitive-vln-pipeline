@@ -49,11 +49,12 @@ class OnlinePerception:
     def _classes(self,request):
         from ..semantic.landmark_mapping import fixed_landmark_prompts
         from ..pipeline.material_risk import active_material_prompts
-        from .landmark_discovery import normalize_detection_category
+        from .landmark_discovery import normalize_detection_category,online_detection_category
         selected=request["requested_categories"]
         actual=set(fixed_landmark_prompts(include_attribute_only=True))
         base=list(dict.fromkeys(c for label in selected if (c:=normalize_detection_category(label)) in actual))
-        return list(dict.fromkeys([*base,*[c for c in active_material_prompts(base) if c in actual]]))
+        directed=[c for label in request.get("directed_landmark_categories",[]) if (c:=online_detection_category(label)) in selected and c not in actual]
+        return list(dict.fromkeys([*base,*directed,*[c for c in active_material_prompts(base) if c in actual]]))
 
     def _one(self,ref,classes):
         from ..sam31_detector import cached_sam_detection,IMAGE_SIZE
@@ -115,7 +116,16 @@ class OnlinePerception:
             if file_hash(image)!=entry["sha"] or file_hash(depth)!=record["depth_sha256"]:
                 raise ValueError("stored raw mask RGB-D artifact changed")
             response=combine_responses(self.ledger.responses(eid,aid,did),eid=eid,aid=aid,did=did)
-            accepted,_=sam31_mapping_detections(response,fixed_landmark_prompts(include_attribute_only=True))
+            accepted,excluded=sam31_mapping_detections(response,fixed_landmark_prompts(include_attribute_only=True))
+            # Hybrid masks already retain arbitrary text hints as unlabeled
+            # geometry. In text-only mode retain the same explicit directed
+            # evidence; do not extend the fixed offline reference vocabulary.
+            from .landmark_discovery import online_detection_category
+            from ..sam31_detector import UNLABELED
+            directed={v["category"] for v in self.ledger.photo_requests(eid)
+                      if online_detection_category(v["category"])==v["category"]}
+            accepted["detections"].extend({**v,"category":UNLABELED,"proposal_hint":v["category"],"proposal_source":"text"}
+                for v in excluded if v.get("category") in directed)
             admit_view(world,mark_fixed_proposals(accepted),ref,load_depth(depth),record["camera"],image,source="sam31_rgbd",calibrated=True)
         self.world=world
 
@@ -209,7 +219,9 @@ class OnlinePerception:
         from .landmark_discovery import normalize_detection_category
         from ..semantic.landmark_mapping import fixed_landmark_prompts
         permitted=set(fixed_landmark_prompts(include_attribute_only=True))
-        result["unsupported_categories"]=[label for label in request["requested_categories"] if normalize_detection_category(label) not in permitted]
+        from .landmark_discovery import online_detection_category
+        directed=set(request.get("directed_landmark_categories",[]))
+        result["unsupported_categories"]=[label for label in request["requested_categories"] if normalize_detection_category(label) not in permitted and not (label in directed and online_detection_category(label) in classes)]
         if not classes:return {**result,"status":"unsupported_open_vocab"},None
         before=dict(self.stats)
         for ref in request["frame_refs"]:

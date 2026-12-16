@@ -74,13 +74,15 @@ def required_measurements(state,config=None):
         if not points:continue
         category=online_detection_category(row.get("proposed_category"))
         if not category:continue
-        if row.get("canonical_entity_id") in state.get("entities",{}):continue
+        if row.get("canonical_entity_id") and row["canonical_entity_id"] in state.get("entities",{}):continue
         if row.get("geometry_status")=="online_localized" and row.get("measurement_view_count",0)>=target:continue
         refs=[ref for ref in points if measured_view(ref,index)]
         covered=lambda ref:(canonical_ref(ref,index),category) in completed|pending
         used=distinct_view_refs([ref for ref in refs if covered(ref)],index)
         tried=distinct_view_refs([*used,*[ref for ref in refs if attempts[(canonical_ref(ref,index),category)]>0]],index)
-        desired=target if len(tried)<target else maximum
+        # Once a view has actually been tried, continue toward the larger
+        # cap if 3D is still incomplete. Pending batches are not confirmation.
+        desired=maximum if len(tried)>=target and not any((canonical_ref(ref,index),category) in pending for ref in refs) else target
         for ref in refs:
             pair=(canonical_ref(ref,index),category)
             if covered(ref) or attempts[pair]>=2:continue

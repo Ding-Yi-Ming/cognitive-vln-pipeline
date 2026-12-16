@@ -461,7 +461,9 @@ class MapAgent:
         from .object_vocabulary import CORE_OBJECTS
         covered={(ref,normalize_detection_category(c)) for req in requests if req["tool"]=="sam" for ref in req["frame_refs"] for c in req["requested_categories"]}
         for landmark in joint.landmark_discovery:
-            if not landmark.requested_detection:continue
+            # Point-bearing landmarks use the persistent multiview planner,
+            # never the optional duplicate request path.
+            if not landmark.requested_detection or landmark.image_points:continue
             category=normalize_detection_category(landmark.proposed_category)
             refs=[ref for ref in landmark.evidence_refs if all(state["evidence_index"][ref].get(k) for k in ("depth_sha256","camera_pose_world","camera_intrinsics")) and (ref,category) not in covered]
             if category and refs:
@@ -473,10 +475,12 @@ class MapAgent:
         # Aggregate requested categories for each photo before applying the
         # request budget, rather than consuming a separate budget per object.
         sam_by_ref={}
+        from .landmark_measurement import canonical_ref
         for req in requests:
             if req["tool"]!="sam":continue
             for ref in req["frame_refs"]:
-                row=sam_by_ref.setdefault(ref,{**req,"frame_refs":[ref],"requested_categories":[],"vocabulary_tier":"full"})
+                canonical=canonical_ref(ref,state["evidence_index"])
+                row=sam_by_ref.setdefault(canonical,{**req,"frame_refs":[ref],"requested_categories":[],"vocabulary_tier":"full"})
                 row["requested_categories"]=list(dict.fromkeys([*row["requested_categories"],*req["requested_categories"]]))
                 if req.get("required_landmark_measurement"):
                     row["required_landmark_measurement"]=True
