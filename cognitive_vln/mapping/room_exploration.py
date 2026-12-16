@@ -435,7 +435,7 @@ def record_observation(store,room_id,refs,result,gap_id=None,*,decision_key=None
     row.pop("resume_task_subgoal",None)
     store.program_update(room_knowledge=rooms,tasks=tasks)
 
-def update_landmark_detection(state,result):
+def update_landmark_detection(state,result,*,rebuild_rooms=True):
     """Track actual per-category detector completion; never infer identity."""
     landmarks=deepcopy(state.get("working_landmarks",{}))
     for landmark in landmarks.values():
@@ -457,5 +457,8 @@ def update_landmark_detection(state,result):
         statuses={v["status"] for v in tasks.values()}
         landmark["detection_status"]="detector_mask_available" if "completed" in statuses else (
             "detector_completed_empty" if statuses=={"completed_empty"} else "partial_or_failed")
-    from .decision_scope import rebuild_room_memberships
-    return {"working_landmarks":landmarks,"room_knowledge":rebuild_room_memberships({**state,"working_landmarks":landmarks})}
+    updates={"working_landmarks":landmarks}
+    if rebuild_rooms:
+        from .decision_scope import rebuild_room_memberships
+        updates["room_knowledge"]=rebuild_room_memberships({**state,**updates})
+    return updates

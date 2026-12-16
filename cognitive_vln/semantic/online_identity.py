@@ -23,24 +23,46 @@ def _contains(point,polygon):
         if (b>y)!=(d>y) and x<(c-a)*(y-b)/(d-b)+a:inside=not inside
     return inside
 
-def _lineage_match(landmark,rows):
+def _identity_indexes(rows):
+    """Inverted indexes over the exact same native masks and lineage keys."""
+    by_ref=defaultdict(dict)
+    by_key=defaultdict(set)
+    for ident,row in rows.items():
+        for ref,masks in row.get("mask_evidence",{}).items():
+            by_ref[ref][ident]=masks
+        for key in row.get("mask_observation_keys",[]):
+            by_key[key].add(ident)
+    return by_ref,by_key
+
+def _lineage_match(landmark,rows,by_key=None):
     ident=landmark.get("matched_entity_id");sig=landmark.get("matched_entity_signature")
     keys=set(landmark.get("matched_entity_mask_keys",[]))
     if ident in rows and sig and rows[ident].get("signature")==sig:return ident
     if keys:
-        matches=[i for i,r in rows.items() if keys<=set(r.get("mask_observation_keys",[]))]
-        return matches[0] if len(matches)==1 else None
+        if by_key is None:
+            matches={i for i,r in rows.items() if keys<=set(r.get("mask_observation_keys",[]))}
+        else:
+            groups=[by_key.get(key,set()) for key in keys]
+            # Start from the smallest posting list, without mutating it.
+            groups.sort(key=len)
+            matches=set(groups[0])
+            for group in groups[1:]:
+                matches.intersection_update(group)
+                if not matches:break
+        return next(iter(matches)) if len(matches)==1 else None
     if ident in rows and not sig:return ident
     return None
 
-def _point_matches(landmark,rows,index):
+def _point_matches(landmark,rows,index,by_ref=None):
     matched=[]
     for ref,point in landmark.get("image_points",{}).items():
         canonical=index.get(ref,{}).get("canonical_ref") or ref
         candidates={}
-        for ident,row in rows.items():
-            masks=row.get("mask_evidence",{})
-            hits=[m for m in masks.get(canonical,[]) if _contains(point,m["polygon"])]
+        masks_by_id=by_ref.get(canonical,{}) if by_ref is not None else (
+            (ident,row.get("mask_evidence",{}).get(canonical,[])) for ident,row in rows.items())
+        candidates_on_view=masks_by_id.items() if isinstance(masks_by_id,dict) else masks_by_id
+        for ident,masks in candidates_on_view:
+            hits=[m for m in masks if _contains(point,m["polygon"])]
             if hits:candidates[ident]=hits
         if not candidates:continue
         cat=landmark.get("detector_category")
@@ -58,14 +80,15 @@ def reconcile_online_identity(state):
             row["requires_independent_review"]=row.get("review_status")!="confirmed_by_review"
             for field in ("matched_landmark_id","region_id","region_binding_status","region_binding_source","semantic_status","semantic_identity_source"):
                 row.pop(field,None)
+    by_ref,by_key=_identity_indexes(rows)
     claims=defaultdict(list);choices={}
     for lid,landmark in landmarks.items():
         if landmark.get("semantic_status")!="gpt_assessed":continue
         if landmark.get("matched_entity_id") in state.get("entities",{}):continue
-        match=_lineage_match(landmark,rows)
+        match=_lineage_match(landmark,rows,by_key)
         source="gpt_identity" if match else None
         if not match:
-            candidates=_point_matches(landmark,rows,state.get("evidence_index",{}))
+            candidates=_point_matches(landmark,rows,state.get("evidence_index",{}),by_ref)
             if len(candidates)==1:match=next(iter(candidates));source="gpt_point_native_mask"
         if match:
             choices[lid]=(match,source);claims[match].append(lid)

@@ -268,7 +268,11 @@ def select_local_records(state,request,scope=None,*,view_priority=None):
 
 def rebuild_room_memberships(state, rooms=None):
     """Rebuild derived indexes from trusted bindings; never delete facts."""
-    rooms=deepcopy(state.get("room_knowledge",{}) if rooms is None else rooms)
+    source_rooms=state.get("room_knowledge",{}) if rooms is None else rooms
+    derived={"landmarks","entity_candidates","spatial_relations","portals","resume_task_subgoal"}
+    # Do not deep-copy potentially large derived tables just to clear them.
+    rooms={ident:deepcopy({k:v for k,v in row.items() if k not in derived})
+           for ident,row in source_rooms.items()}
     canonical={}
     active=state.get("active_room")
     for ident,row in sorted(rooms.items(),key=lambda x:(x[0]!=active,x[0])):
@@ -277,8 +281,9 @@ def rebuild_room_memberships(state, rooms=None):
         row.pop("resume_task_subgoal",None)
     for source,dest in (("working_landmarks","landmarks"),("entities","entity_candidates"),("online_instances","entity_candidates")):
         for ident,row in state.get(source,{}).items():
-            rid=canonical.get(established_owner_region(state,row))
-            if rid is not None:rooms[rid][dest][ident]={**deepcopy(row),"region_id":established_owner_region(state,row)}
+            owner=established_owner_region(state,row)
+            rid=canonical.get(owner)
+            if rid is not None:rooms[rid][dest][ident]={**deepcopy(row),"region_id":owner}
     for ident,row in {**state.get("working_portals",{}),**state.get("portals",{})}.items():
         sides=verified_portal_sides(row) or semantic_portal_sides(row)
         for side in sides:

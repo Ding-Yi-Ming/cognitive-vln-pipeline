@@ -140,7 +140,7 @@ class OnlinePerception:
         return {"status":"admitted" if missing else "already_admitted","ref":ref,
                 "canonical_ref":canonical,"evidence_id":eid,"artifact_id":aid,
                 "detector_fingerprint":did,
-                "category_status":{c:self.ledger.status(eid,aid,did,c)["status"] for c in classes},
+                "category_status":{c:row["status"] for c,row in self.ledger.statuses(eid,aid,did,classes).items()},
                 "classes":classes,"executed_categories":missing,"skipped_categories":len(classes)-len(missing),
                 "raw_batches":len(responses),"photo_status":self.ledger.photo_status(eid)}
 

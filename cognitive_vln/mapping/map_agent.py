@@ -551,7 +551,8 @@ class MapAgent:
             updates["online_instance_history"]=history
         if req["tool"]=="sam" and result["status"]!="stale":
             from .room_exploration import update_landmark_detection
-            updates.update(update_landmark_detection(state,result))
+            # Reconcile first, then rebuild derived room memberships once.
+            updates.update(update_landmark_detection(state,result,rebuild_rooms=False))
         if rows is not None or "working_landmarks" in updates:
             from ..semantic.online_identity import reconcile_online_identity
             updates["working_landmarks"],updates["online_instances"]=reconcile_online_identity({**state,**updates})

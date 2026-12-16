@@ -65,6 +65,7 @@ class ProcessingLedger:
             CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, evidence TEXT NOT NULL, artifact TEXT NOT NULL, detector TEXT NOT NULL, categories TEXT NOT NULL, source TEXT NOT NULL, response TEXT NOT NULL, seconds REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS online_photo_tasks(id TEXT PRIMARY KEY, evidence TEXT NOT NULL, artifact TEXT NOT NULL, detector TEXT NOT NULL, category TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS online_photo_evidence ON online_photo_tasks(evidence);
+            CREATE INDEX IF NOT EXISTS online_photo_replay_group ON online_photo_tasks(evidence,artifact,detector);
             CREATE TABLE IF NOT EXISTS photo_task_migrations(event_seq INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS masks(id TEXT PRIMARY KEY, batch TEXT NOT NULL, record TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS batches_replay_group ON batches(evidence,artifact,detector);
@@ -176,8 +177,22 @@ class ProcessingLedger:
         with self.connect() as db:
             row=db.execute("SELECT * FROM detection WHERE id=?",(self._task_id(eid,aid,did,category),)).fetchone()
             return dict(row) if row else {"status":"pending","attempts":0}
+    def statuses(self,eid,aid,did,categories):
+        """Read category statuses in one connection and bounded SQL batches."""
+        categories=list(dict.fromkeys(categories))
+        if not categories:return {}
+        ids={self._task_id(eid,aid,did,c):c for c in categories}
+        result={c:{"status":"pending","attempts":0} for c in categories}
+        keys=list(ids)
+        with self.connect() as db:
+            for offset in range(0,len(keys),900):
+                chunk=keys[offset:offset+900]
+                sql="SELECT * FROM detection WHERE id IN ("+",".join("?" for _ in chunk)+")"
+                for row in db.execute(sql,chunk):
+                    result[ids[row["id"]]]=dict(row)
+        return result
     def missing(self,eid,aid,did,categories):
-        return [c for c in dict.fromkeys(categories) if self.status(eid,aid,did,c)["status"] not in DONE]
+        return [c for c,row in self.statuses(eid,aid,did,categories).items() if row["status"] not in DONE]
     def responses(self,eid,aid,did):
         with self.connect() as db:
             return [json.loads(r["response"]) for r in db.execute("SELECT response FROM batches WHERE evidence=? AND artifact=? AND detector=? ORDER BY rowid",(eid,aid,did))]

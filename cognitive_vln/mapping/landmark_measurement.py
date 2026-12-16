@@ -67,6 +67,7 @@ def required_measurements(state,config=None):
     maximum=max(target,int(cfg.get("landmark_max_measurement_views",6)))
     index=state.get("evidence_index",{})
     completed,pending,attempts=_coverage(state,index)
+    covered_pairs=completed|pending
     batches={}
     for lid,row in sorted(state.get("working_landmarks",{}).items()):
         if row.get("semantic_status")!="gpt_assessed":continue
@@ -77,7 +78,7 @@ def required_measurements(state,config=None):
         if row.get("canonical_entity_id") and row["canonical_entity_id"] in state.get("entities",{}):continue
         if row.get("geometry_status")=="online_localized" and row.get("measurement_view_count",0)>=target:continue
         refs=[ref for ref in points if measured_view(ref,index)]
-        covered=lambda ref:(canonical_ref(ref,index),category) in completed|pending
+        covered=lambda ref:(canonical_ref(ref,index),category) in covered_pairs
         used=distinct_view_refs([ref for ref in refs if covered(ref)],index)
         tried=distinct_view_refs([*used,*[ref for ref in refs if attempts[(canonical_ref(ref,index),category)]>0]],index)
         # Once a view has actually been tried, continue toward the larger
