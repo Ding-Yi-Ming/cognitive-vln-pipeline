@@ -273,6 +273,7 @@ def rebuild_room_memberships(state, rooms=None, *, only=None):
     # Do not deep-copy potentially large derived tables just to clear them.
     rooms=dict(source_rooms)
     selected=set(rooms) if only is None else set(only)&rooms.keys()
+    if not selected:return rooms
     canonical={}
     active=state.get("active_room")
     for ident,row in sorted(source_rooms.items(),key=lambda x:(x[0]!=active,x[0])):

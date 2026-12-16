@@ -3,6 +3,37 @@ from pathlib import Path
 from math import dist
 from .processing_ledger import file_hash,identity
 
+def similar_rgbd_ref(a,b,evidence,root,cache):
+    """Conservatively suppress a redundant optional historical RGB panel.
+
+    Reuse the existing semantic RGB-D change test, not a pose-only rule.
+    No capture or raw SAM evidence is deleted; unavailable data keeps the view.
+    """
+    from .landmark_measurement import _close_view
+    if not _close_view(a,b,evidence):return False
+    from ..semantic.semantic_keyframes import rgb_profile,depth_profile,similar_observation
+    import numpy as np
+    def profile(ref):
+        if ref in cache:return cache[ref]
+        row=evidence.get(ref,{})
+        result=None
+        try:
+            if row.get("rgb_path") and row.get("depth_path"):
+                rgb=Path(root)/row["rgb_path"];depth=Path(root)/row["depth_path"]
+                if (row.get("rgb_sha256") and row.get("depth_sha256") and
+                        file_hash(rgb)==row["rgb_sha256"] and file_hash(depth)==row["depth_sha256"]):
+                    raw=np.load(depth,allow_pickle=False)
+                    if isinstance(raw,np.lib.npyio.NpzFile):
+                        with raw as data:d=depth_profile(data["depth"])
+                    else:d=depth_profile(raw)
+                    result=(d,rgb_profile(rgb))
+        except (OSError,ValueError,KeyError,TypeError):
+            pass
+        cache[ref]=result
+        return result
+    x,y=profile(a),profile(b)
+    return x is not None and y is not None and similar_observation(x,y)
+
 def retrieve(state,request,images,root,max_images=3,complex_max_images=4,*,selected_records=None):
     event=request.get("cognition_event",{})
     complex_event=bool(request.get("geometry_repair_candidates") or request.get("route_survey") or
@@ -46,7 +77,7 @@ def retrieve(state,request,images,root,max_images=3,complex_max_images=4,*,selec
         frame=str(row.get("frame_id","")).lstrip("f")
         return (priorities.get(reason,5),not bool(row.get("depth_sha256")),
                 distance,-int(frame) if frame.isdecimal() else 0,ref)
-    selected=[]
+    selected=[];profile_cache={}
     for ref,reason in sorted(related,key=rank):
         if len(images)>=budget:break
         row=evidence.get(ref,{})
@@ -54,6 +85,9 @@ def retrieve(state,request,images,root,max_images=3,complex_max_images=4,*,selec
         if eid in seen or row.get("rgb_sha256") in seen_hashes or not row.get("rgb_path") or row.get("source")=="matterport3d_original_rgbd":continue
         path=Path(root)/row["rgb_path"]
         if not path.is_file() or file_hash(path)!=row.get("rgb_sha256"):continue
+        # Explicit pending-gap evidence may show a small but critical change;
+        # preserve it, as well as all mandatory navigation/repair panels.
+        if reason!="pending_gap" and any(similar_rgbd_ref(ref,old,evidence,root,profile_cache) for old in refs):continue
         images.append(path);refs.append(ref);seen.add(eid);seen_hashes.add(row["rgb_sha256"])
         selected.append({"ref":ref,"evidence_id":eid,"image_index_1based":len(images),"reason":reason})
     return refs,images,selected

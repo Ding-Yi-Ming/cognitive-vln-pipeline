@@ -152,3 +152,21 @@ def test_current_decision_only_no_history_measurement_quota():
     jobs=decision_measurements(SimpleNamespace(landmark_discovery=[p]),s)
     assert len(jobs)==1 and jobs[0]["frame_refs"]==["f4"]
     assert not decision_measurements(SimpleNamespace(landmark_discovery=[]),s)
+
+def test_optional_history_similarity_requires_rgbd_and_pose(tmp_path):
+    from PIL import Image
+    from cognitive_vln.mapping.evidence_retriever import similar_rgbd_ref
+    from cognitive_vln.mapping.processing_ledger import file_hash
+    evidence={}
+    for i in range(3):
+        rgb=np.zeros((64,64,3),dtype=np.uint8)
+        if i==2:rgb[16:32,16:32]=255
+        image=tmp_path/f"{i}.png";Image.fromarray(rgb).save(image)
+        depth=tmp_path/f"{i}.npy";np.save(depth,np.ones((64,64)))
+        evidence[str(i)]={"rgb_path":image.name,"depth_path":depth.name,"rgb_sha256":file_hash(image),
+            "depth_sha256":file_hash(depth),"camera_pose_world":{"position":[i*.02,0,0],"rotation_xyzw":[0,0,0,1]}}
+    cache={}
+    assert similar_rgbd_ref("0","1",evidence,tmp_path,cache)
+    assert not similar_rgbd_ref("0","2",evidence,tmp_path,cache)
+    evidence["1"]["camera_pose_world"]["position"]=[2,0,0]
+    assert not similar_rgbd_ref("0","1",evidence,tmp_path,cache)
