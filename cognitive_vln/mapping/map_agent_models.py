@@ -131,7 +131,7 @@ class SufficiencyDimension(BaseModel):
 
 class RoomExplorationDecision(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
-    room_id:str
+    room_id:Optional[str]=None
     room_understanding:str=Field(min_length=1,max_length=500)
     region_category:Optional[str]=None
     distinguishing_features:list[str]=Field(default_factory=list,max_length=8)

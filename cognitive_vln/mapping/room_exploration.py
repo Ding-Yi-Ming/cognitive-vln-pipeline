@@ -10,6 +10,7 @@ def room_context(state,request,refs,scope=None,selected=None):
     visible=[r for r in refs if r in scope.current_refs and physical(state["evidence_index"].get(r,{}))]
     return {"room_candidate_id":room_candidate_id(state,request),"active_room_id":scope.current_room_id,
             "room_candidate_evidence":visible,
+            "identity_candidate_region_ids":sorted(scope.identity_candidate_region_ids),
             "rooms":{k:summarize(rooms[k],selected) for k in sorted(scope.room_ids)},
             "room_viewpoint_candidates":safe_viewpoints(request)}
 
@@ -82,6 +83,37 @@ def room_assessment_required(request):
 def validate_room_presence(joint,request):
     if room_assessment_required(request) and joint.room_exploration is None:
         raise ValueError("room_exploration required for this cognition event: submit current room object_visibility_assessment and traversable_space_assessment (uncertain or insufficient when evidence is incomplete)")
+
+def bind_room_identity(joint,request,state):
+    """Resolve redundant room/category fields from one GPT region decision.
+
+    Never infer room identity from proximity. Existing region IDs must first
+    have passed the model-view allowlist. New regions get a program-owned ID.
+    """
+    d=joint.room_exploration
+    scene=joint.scene_understanding
+    ctx=request.get("room_context") or {}
+    if d is not None and ctx:
+        rid=d.room_id
+        inside=scene is not None and scene.perspective=="camera_inside_candidate"
+        if inside and scene.region_id and scene.region_action in {"same_region","update_existing"}:
+            owners=[k for k,v in ctx.get("rooms",{}).items() if v.get("region_id")==scene.region_id]
+            rid=owners[0] if len(owners)==1 else ctx.get("room_candidate_id") if not owners else rid
+        elif inside and scene.region_action=="create_candidate":
+            active=ctx.get("active_room_id")
+            rid=active if active and not ctx.get("rooms",{}).get(active,{}).get("region_id") else ctx.get("room_candidate_id")
+        elif rid is None:
+            rid=ctx.get("active_room_id") or ctx.get("room_candidate_id")
+        changes={"room_id":rid}
+        if inside and scene.region_category:changes["region_category"]=scene.region_category
+        d=d.model_copy(update=changes)
+        joint=joint.model_copy(update={"room_exploration":d})
+    notes=joint.navigation.observations
+    if scene and scene.perspective=="camera_inside_candidate" and scene.region_category:
+        notes=notes.model_copy(update={"room":scene.region_category,"room_features":scene.features})
+    elif notes.room:
+        notes=notes.model_copy(update={"room":None,"room_features":[]})
+    return joint.model_copy(update={"navigation":joint.navigation.model_copy(update={"observations":notes})})
 
 def validate_room(joint,request,state):
     validate_room_presence(joint,request)

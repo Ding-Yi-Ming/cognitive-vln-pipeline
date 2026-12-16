@@ -343,7 +343,8 @@ class MapAgent:
                 joint=JointMappingDecision.model_validate(restore_response_aliases(raw,semantic_aliases))
                 from .decision_scope import validate_visible_decision
                 validate_visible_decision(joint,native_model_context)
-                from .room_exploration import bind_new_gap
+                from .room_exploration import bind_new_gap,bind_room_identity
+                joint=bind_room_identity(joint,request,self.store.state)
                 joint=bind_new_gap(joint,self.store.state)
                 if (joint.navigation.operation,joint.navigation.target_id) not in operation_keys(model_context):
                     raise ValueError("operation or target ID was not offered in the model view")

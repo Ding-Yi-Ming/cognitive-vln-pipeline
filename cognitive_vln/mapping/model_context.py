@@ -4,7 +4,7 @@ import json
 import math
 from collections import defaultdict
 
-MODEL_CONTEXT_VERSION="joint-context-v14-local"
+MODEL_CONTEXT_VERSION="joint-context-v15-semantic-authority"
 # These fields identify runtime records, not model-selectable objects.
 _INTERNAL={"state_revision","agent_phase","cognition_task_id","input_evidence_ids",
            "exploration_registry_revision","exploration_policy_version","coverage_cache_stats",
@@ -334,7 +334,7 @@ def project_prompt_context(context):
 
 
 # Request-local aliases only for semantic identities; never alias native operations.
-_ALIAS_FIELDS={"id","room_id","active_room_id","room_candidate_id","region_id","landmark_id","portal_id","relation_id","target_id","target_knowledge_gap","gap_id","subject_id","object_id","canonical_entity_id","candidate_entity_ids","adjacent_region_ids","candidate_region_ids","target_entity_ids","target_region_ids","target_portal_ids","important_entities","important_relations","portal_assessments","resolved_knowledge_refs","landmark_ids","portal_ids","relation_ids","entity_candidate_ids","knowledge_gap_ids","regions","entities","portals","joint_candidates","online_instances"}
+_ALIAS_FIELDS={"id","room_id","active_room_id","room_candidate_id","identity_candidate_region_ids","region_id","landmark_id","portal_id","relation_id","target_id","target_knowledge_gap","gap_id","subject_id","object_id","canonical_entity_id","candidate_entity_ids","adjacent_region_ids","candidate_region_ids","target_entity_ids","target_region_ids","target_portal_ids","important_entities","important_relations","portal_assessments","resolved_knowledge_refs","landmark_ids","portal_ids","relation_ids","entity_candidate_ids","knowledge_gap_ids","regions","entities","portals","joint_candidates","online_instances"}
 
 def alias_context(context):
     """Deterministic reversible semantic ID compression. Mapping is local, not sent."""
@@ -347,7 +347,10 @@ def alias_context(context):
             if len(ident)>20 and ident not in reserved and ident not in forward:forward[ident]=f"@{prefix}{i}"
     room=context.get("room_context") or {}
     room_ids=set(room.get("rooms",{}))|{x for x in (room.get("room_candidate_id"),room.get("active_room_id")) if x}
-    for i,ident in enumerate(sorted(room_ids),1):
+    active=room.get("active_room_id");candidate=room.get("room_candidate_id")
+    for ident,label in ((active,"@current_room"),(candidate,"@new_room")):
+        if ident and len(ident)>20 and ident not in reserved and ident not in forward:forward[ident]=label
+    for i,ident in enumerate(sorted(room_ids-{active,candidate}),1):
         if len(ident)>20 and ident not in reserved and ident not in forward:forward[ident]=f"@room{i}"
     def walk(value,field=None):
         if isinstance(value,dict):

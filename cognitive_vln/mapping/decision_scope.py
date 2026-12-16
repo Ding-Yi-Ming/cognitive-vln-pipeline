@@ -11,10 +11,13 @@ class DecisionScope:
     allowed_region_ids: frozenset
     room_ids: frozenset
     current_refs: frozenset
+    identity_candidate_region_ids: frozenset = frozenset()
 
 def established_owner_region(state, row):
     # Only program-established bindings, never a GPT candidate region or
     # the camera's position. The final map uses the legacy 'region' field.
+    if row.get("region_binding_source")=="gpt" and row.get("region_binding_status")=="established":
+        return row.get("region_id")
     canonical=row.get("canonical_entity_id")
     if canonical:
         entity=state.get("entities",{}).get(canonical)
@@ -43,6 +46,21 @@ def verified_portal_sides(row):
         return frozenset()
     return frozenset(sides) if len(set(sides))==2 else frozenset()
 
+def _position(row):
+    pose=row.get("camera_pose_world") or {}
+    value=pose.get("position") if isinstance(pose,dict) else pose
+    return value if isinstance(value,(list,tuple)) and len(value)==3 else None
+
+def _near_distance(points,position,*,height=0.65):
+    if not isinstance(position,(list,tuple)) or len(position)!=3:return float("inf")
+    try:return min((dist(p,position) for p in points if abs(p[1]-position[1])<=height),default=float("inf"))
+    except (TypeError,ValueError):return float("inf")
+
+def semantic_portal_sides(row):
+    # Semantic adjacency is independent of native passage authorization.
+    sides=row.get("candidate_region_ids",[])
+    return frozenset(sides) if row.get("semantic_status")=="gpt_assessed" and len(set(sides))==2 else frozenset()
+
 def build_decision_scope(state, request):
     rooms=state.get("room_knowledge",{})
     active=state.get("active_room")
@@ -60,11 +78,29 @@ def build_decision_scope(state, request):
     elif len(measured)>1:
         active=region=None
     allowed={region} if region is not None else set()
+    working=state.get("working_regions",{})
     if region is not None:
         for row in state.get("portals",{}).values():
             sides=verified_portal_sides(row)
-            if region in sides:
-                allowed.update(sides)
+            if region in sides:allowed.update(sides)
+        for row in state.get("working_portals",{}).values():
+            sides=semantic_portal_sides(row)
+            if region in sides:allowed.update(sides)
+        # Direct GPT semantic adjacency, never recursively expand it.
+        if working.get(region,{}).get("semantic_status")=="gpt_assessed":
+            allowed.update(r for r in working[region].get("adjacent_region_ids",[]) if r in working)
+        allowed.update(r for r,v in working.items() if v.get("semantic_status")=="gpt_assessed" and region in v.get("adjacent_region_ids",[]))
+    # Re-localization candidates: actual archived inside camera positions,
+    # not category similarity and not a claim of present room membership.
+    points=[p for r in current if (p:=_position(evidence[r])) is not None]
+    nearby=[]
+    if points:
+        for rid,row in working.items():
+            if rid in allowed or row.get("semantic_status")!="gpt_assessed":continue
+            distance=min((_near_distance(points,_position(evidence.get(ref,{}))) for ref in row.get("inside_evidence_refs",[])),default=float("inf"))
+            if distance<=2.0:nearby.append((distance,rid))
+    identity_candidates={rid for _,rid in sorted(nearby)[:4]}
+    allowed.update(identity_candidates)
     # Prefer the active identity, otherwise one deterministic canonical room
     # per region, without collapsing distinct region IDs by category.
     selected={active} if active in rooms else set()
@@ -73,7 +109,7 @@ def build_decision_scope(state, request):
         rid=row.get("region_id")
         if rid in allowed and rid not in claimed:
             selected.add(ident);claimed.add(rid)
-    return DecisionScope(active,region,frozenset(allowed),frozenset(selected),current)
+    return DecisionScope(active,region,frozenset(allowed),frozenset(selected),current,frozenset(identity_candidates))
 
 def _refs(row):
     return set(row.get("evidence_refs",[]))|set(row.get("representative_evidence_refs",[]))|set(row.get("observation_evidence_refs",[]))
@@ -91,6 +127,8 @@ def select_local_records(state,request,scope=None):
     position=pose.get("position") if isinstance(pose,dict) else pose
     previous=[v for v in state.get("joint_decisions",{}).values() if v.get("task")==request.get("task")]
     target_gap=(previous[-1].get("navigation") or {}).get("target_knowledge_gap") if previous else None
+    evidence=state.get("evidence_index",{})
+    points=[p for ref in scope.current_refs if (p:=_position(evidence.get(ref,{}))) is not None]
     gaps=state.get("knowledge_gaps",{})
     target=(gaps.get(target_gap) or {}).get("target_id")
     room_rows=state.get("room_knowledge",{})
@@ -117,15 +155,26 @@ def select_local_records(state,request,scope=None):
         for ident,row in state.get(section,{}).items():
             owner=established_owner_region(state,row)
             now=bool(_refs(row)&scope.current_refs)
-            if owner not in regions and not (owner is None and now):
-                audit.setdefault("excluded",{}).setdefault(section,{})[ident]="outside_scope_or_unbound_without_current_observation"
+            # Unbound candidates may be identity-matching evidence without
+            # being assigned to the camera's room. Use measured local positions
+            # or local historical observing stations, not global fallback.
+            nearby=False
+            if owner is None:
+                nearby=_near_distance(points,row.get("position"),height=2.0)<=3.0
+                if not nearby:
+                    nearby=any(_near_distance(points,_position(evidence.get(ref,{})))<=2.0 for ref in _refs(row))
+            if owner not in regions and not (owner is None and (now or nearby)):
+                audit.setdefault("excluded",{}).setdefault(section,{})[ident]="outside_scope_or_unbound_without_local_evidence"
                 continue
             reason=relevance(row,ident)
+            if not reason and owner in regions and row.get("semantic_status")=="gpt_assessed":
+                reason="local_identity_memory"
+            if not reason and nearby:reason="nearby_unbound_identity"
             if not reason:
                 audit.setdefault("excluded",{}).setdefault(section,{})[ident]="not_relevant"
                 continue
             rows.append((ident,row,reason))
-        priority={"current_observation":0,"active_gap_target":0,"unresolved_identity":1,"instruction_match":2,"local_metric_distance":3}
+        priority={"current_observation":0,"active_gap_target":0,"unresolved_identity":1,"instruction_match":2,"local_metric_distance":3,"local_identity_memory":4,"nearby_unbound_identity":4}
         ranked=sorted(rows,key=lambda x:(priority[x[2]],x[0]))
         for ident,_,_ in ranked[limit:]:audit.setdefault("excluded",{}).setdefault(section,{})[ident]="section_budget"
         for ident,row,reason in ranked[:limit]:
@@ -133,8 +182,11 @@ def select_local_records(state,request,scope=None):
             add(section,ident,{**row,"region_id":owner,"region_binding_status":"established" if owner is not None else "pending"},reason)
     for ident,row in {**state.get("portals",{}),**state.get("working_portals",{})}.items():
         measured=verified_portal_sides(state.get("portals",{}).get(ident,{}))
+        semantic=semantic_portal_sides(row)
+        local_side=bool(set(row.get("candidate_region_ids",[]))&regions) and row.get("semantic_status")=="gpt_assessed"
         current=bool(_refs(row)&scope.current_refs)
-        if (scope.current_region_id is not None and scope.current_region_id in measured and measured<=regions) or current:
+        nearby=any(_near_distance(points,_position(evidence.get(ref,{})))<=2.0 for ref in _refs(row))
+        if (scope.current_region_id is not None and scope.current_region_id in measured and measured<=regions) or current or local_side or nearby:
             actual=state.get("portals",{}).get(ident,{})
             sides=sorted(measured&regions) if measured else [r for r in row.get("candidate_region_ids",[]) if r in regions]
             add("working_portals",ident,{**row,"candidate_region_ids":sides,
@@ -174,8 +226,8 @@ def rebuild_room_memberships(state, rooms=None):
         for ident,row in state.get(source,{}).items():
             rid=canonical.get(established_owner_region(state,row))
             if rid is not None:rooms[rid][dest][ident]={**deepcopy(row),"region_id":established_owner_region(state,row)}
-    for ident,row in state.get("portals",{}).items():
-        sides=verified_portal_sides(row)
+    for ident,row in {**state.get("working_portals",{}),**state.get("portals",{})}.items():
+        sides=verified_portal_sides(row) or semantic_portal_sides(row)
         for side in sides:
             if side in canonical:rooms[canonical[side]]["portals"][ident]=deepcopy(state.get("working_portals",{}).get(ident,row))
     for room in rooms.values():
