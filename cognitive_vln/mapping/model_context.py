@@ -4,8 +4,7 @@ import json
 import math
 from collections import defaultdict
 
-MODEL_CONTEXT_VERSION="joint-context-v12"
-SUPPLEMENT_VERSION="information-batch-v1"
+MODEL_CONTEXT_VERSION="joint-context-v11"
 # These fields identify runtime records, not model-selectable objects.
 _INTERNAL={"state_revision","agent_phase","cognition_task_id","input_evidence_ids",
            "exploration_registry_revision","exploration_policy_version","coverage_cache_stats",
@@ -75,18 +74,32 @@ def restore_references(context):
 
 
 def semantic_observation_targets(context):
-    """Native-legal scoped observation targets, not a semantic ranking."""
+    """Small, request-local, safe candidates for an actual semantic gap.
+    Generic geometry selection is never a model responsibility.
+    """
     room=context.get("room_context") or {}
-    if context.get("remaining_observation_budget",1)<=0:return {}
+    active=room.get("active_room_id") or room.get("room_candidate_id")
+    local=room.get("rooms",{}).get(active,{})
+    gaps=[g for g in (context.get("open_knowledge_gaps") or {}).values()
+          if g.get("status") not in {"resolved","rejected"} and
+             (g.get("room_id")==active or g.get("target_id")==active)]
+    gaps.extend(g for g in (local.get("knowledge_gaps") or {}).values()
+                if g.get("status") not in {"resolved","rejected"})
+    reasons=set((context.get("cognition_event") or {}).get("reasons",[]))
+    semantic=bool(gaps or reasons&{"ROOM_GAP_REASSESSMENT","APPROACH_PORTAL","ROOM_SELECTED_VIEW",
+                                  "NEW_LANDMARK_CANDIDATE","MAP_OBSERVATION_CONFLICT"})
+    if not semantic or context.get("remaining_observation_budget",1)<=0:return {}
     scoped={r["id"] for r in context.get("local_frontier_candidates",[]) if "id" in r}
     if context.get("phase")=="POST_TASK":
         scoped={r["id"] for r in context.get("frontier_catalog",[]) if "id" in r}
     targets={t["id"]:t for t in context.get("navigation_targets",[]) if "id" in t}
-    # All native-admitted, bounded observation waypoints remain available.
-    # Do not substitute a programmatic semantic top-three guess for GPT.
     allowed=[targets[v["id"]] for v in room.get("room_viewpoint_candidates",[])
              if v.get("id") in targets and targets[v["id"]].get("frontier_id") in scoped]
-    return {t["id"]:t for t in sorted(allowed,key=lambda t:t["id"])}
+    wanted={g.get("target_id") for g in gaps}|{node for g in gaps for node in g.get("candidate_nodes",[]) if isinstance(node,str)}
+    allowed.sort(key=lambda t:(t["id"] not in wanted,t.get("known_path_distance_m",float("inf")),
+                               - (t.get("viewpoint_novelty") or 0),t["id"]))
+    return {t["id"]:t for t in allowed[:3]}
+
 
 def model_operations(rows,context):
     """Filter offered actions only; never manufacture a native operation."""
@@ -202,7 +215,7 @@ def project_prompt_context(context):
     if context.get("retrieved_evidence_refs")==context.get("joint_evidence_refs"):
         result.pop("retrieved_evidence_refs",None)
     if "retrieved_history_images" in result:
-        result["retrieved_history_images"]=[pick(r,("ref","evidence_ref","image_index_1based","reason","purpose","frame","view_direction","timestamp_or_sequence"))
+        result["retrieved_history_images"]=[pick(r,("ref","evidence_ref","image_index_1based","reason","purpose"))
                                             for r in context["retrieved_history_images"]]
     semantic=semantic_observation_targets(context)
     rows=context.get("operation_catalog",[])
@@ -230,7 +243,7 @@ def project_prompt_context(context):
             "predicted_unknown_gain":f.get("gain_unknown"),"connectivity_gain":f.get("gain_connectivity"),
             "conflict_gain":f.get("gain_conflict"),"alternate_count":max(0,len(views)-1),
             "predicted_novelty":view.get("expected_novelty"),"status":f.get("inspection_status"),
-            "semantic_reason":"available for an explicit evidence-bound knowledge gap, not ordinary frontier selection"})
+            "semantic_reason":"bounded local observation of a pending or newly detected semantic ambiguity"})
     if "navigation_targets" in context:
         result["navigation_targets"]=[pick(t,("id","kind","position","floor_id","known_path_distance_m",
                                               "crosses_height_layers","status"))
@@ -297,58 +310,4 @@ def project_prompt_context(context):
     if "action_schema" in context:result["action_schema"]=compact_schema(context["action_schema"])
     if context.get("previous_invalid_response") is not None:
         result["previous_invalid_response"]={"rejected":True,"reason":context.get("validation_feedback","invalid decision")}
-    return clean(result)
-
-
-def build_initial_decision_context(full_context,reference_index,task_progress=None):
-    """Keep core inputs, compact local memory and discoverable authorized IDs."""
-    from .map_agent_models import initial_decision_schema
-    result=project_prompt_context(full_context)
-    result["information_round"]="initial"
-    result["information_reference_index"]=deepcopy(reference_index)
-    result["information_reference_index"]["navigation"]=list(reference_index.get("navigation",{}))
-    result.pop("information_supplement_budget",None)
-    result["task_progress"]=task_progress or {"completed":[],"remaining":[],"possible_goal":False}
-    result["stop_condition"]="Finish only when the instruction is supported by actual observations; global coverage uses native gate."
-    result["action_schema"]=compact_schema(initial_decision_schema())
-    # Existing projection preserves canonical room references. Only expand
-    # local records; remaining authorized records are discoverable in the index.
-    groups={"working_landmarks":"landmarks","working_portals":"portals",
-            "working_regions":"regions","working_relations":"relations",
-            "recent_online_instances":"landmarks","recent_region_candidates":"regions",
-            "open_knowledge_gaps":"gaps"}
-    for key,group in groups.items():
-        if key in result:
-            allowed=set(reference_index.get(group,{}))
-            result[key]={k:v for k,v in result[key].items() if k in allowed}
-    room_index=(result.get("room_context") or {}).get("room_index")
-    if isinstance(room_index,dict):
-        result["room_context"]["room_index"]={k:v for k,v in room_index.items() if k in reference_index.get("rooms",{})}
-    result.pop("known_semantic_ids",None)
-    result.pop("knowledge_summary",None)
-    result.pop("revisit_requests",None)
-    return clean(result)
-
-def build_supplement_context(requests,bundle):
-    """Strip internal revisions/paths; preserve explicit missing and provenance."""
-    return {"supplement_version":SUPPLEMENT_VERSION,
-            "information_requests":[r.model_dump(mode="json",exclude_none=True) for r in requests],
-            "supplement_bundle":clean([{k:v for k,v in row.items() if k!="map_revision" and
-                                        (k!="content" or not row.get("duplicate_of"))} for row in bundle["results"]]),
-            "missing_request_ids":[r["request_id"] for r in bundle["results"]
-                                   if r["resolved_status"] not in {"resolved","already_available"}]}
-
-def build_final_decision_context(initial,requests,bundle,refs,image_metadata):
-    from .map_agent_models import final_decision_schema
-    result=deepcopy(initial)
-    result["information_round"]="final"
-    # The final call cannot request more data. Preserve stable semantic IDs
-    # and core evidence, but do not resend the entire discovery index.
-    index=result.get("information_reference_index",{})
-    result["information_reference_index"]={k:list(v) for k,v in index.items()}
-    result["action_schema"]=compact_schema(final_decision_schema())
-    result.update(build_supplement_context(requests,bundle))
-    result["joint_evidence_refs"]=list(dict.fromkeys(refs))
-    result["retrieved_history_images"]=image_metadata
-    result.pop("retrieved_evidence_refs",None)
     return clean(result)

@@ -8,12 +8,10 @@ from pathlib import Path
 from uuid import uuid4
 import fcntl
 
-from .map_agent_models import (AgentAction,MapAgentPhase,JointMappingDecision,InformationBatch,
-                               parse_information_response)
+from .map_agent_models import AgentAction,MapAgentPhase,JointMappingDecision
 from .map_agent_tools import operation_catalog,public_catalog,execution_choice,validate_joint
 from .agent_prompts import JOINT_PROMPT
-from .model_context import (project_prompt_context,operation_keys,MODEL_CONTEXT_VERSION,
-                            build_initial_decision_context,build_final_decision_context,SUPPLEMENT_VERSION)
+from .model_context import project_prompt_context, operation_keys, MODEL_CONTEXT_VERSION
 from ..semantic.map_knowledge_state import MapKnowledgeState,append_event,atomic_json,utc
 from ..semantic.evidence_registry import evidence_registry
 
@@ -195,7 +193,7 @@ class MapAgent:
         if budgets.get("agent_decisions",0)>=self.config["max_total_decisions"]:return False
         return (self.phase!=MapAgentPhase.EXPLORE_TASK or budgets.get("task_joint_decisions",{}).get(request["task"],0)<self.config["max_joint_decisions_per_task"])
 
-    def joint_decide(self,teacher,request,images,*,supplement_enabled=False,information_native=None):
+    def joint_decide(self,teacher,request,images,*,supplement_enabled=False):
         from ..pipeline.teacher import TeacherError
         from pydantic import ValidationError
         catalog=operation_catalog(request,self.phase)
@@ -236,16 +234,6 @@ class MapAgent:
                  "working_relations":{k:_selected(v,("subject_id","relation","object_id","evidence_refs")) for k,v in relevant_rows("working_relations",30)},
                  "working_landmarks":{k:_selected(v,("visual_description","proposed_category","detector_category","navigation_role","region_id","candidate_entity_ids","visual_attributes","importance","visibility","confidence","semantic_status","evidence_refs","detection_status","detection_tasks")) for k,v in relevant_rows("working_landmarks",40)},
                  "available_perception_tools":available}
-        from .information_retriever import InformationRetriever
-        # The capture directory is passed by the native collector. Standalone
-        # tests use the directory containing their registered input image.
-        capture_root=Path(images[0]).parent if images else self.store.root.parent/"capture"
-        retriever=InformationRetriever(state,request,capture_root,native=information_native,initial_images=images)
-        prior_progress=[v.get("task_progress") for v in state["joint_decisions"].values()
-                        if v.get("task")==request["task"] and v.get("task_progress") is not None]
-        def initial_context():
-            return build_initial_decision_context(context,retriever.index,prior_progress[-1] if prior_progress else None)
-        self.last_information_rounds=0
         def ask(context):
             # An exact replay of a journaled decision is not a fresh cognition
             # event merely because its own commit advanced semantic revision.
@@ -267,10 +255,6 @@ class MapAgent:
                      "request_fingerprint":replay_id,"recovered":True})
                 self.audit({"event":"cognition_reused","decision_key":decision_key,"cognition_task_id":previous["cognition_task_id"]})
                 return action,None
-            if cached and cached.get("status")=="completed" and cached.get("information_blocked") and cached.get("request_fingerprint")==replay_id:
-                action=AgentAction.model_validate(cached["action"])
-                execution_choice(action,request,self.phase,known_gaps=gaps)
-                return action,None
             if cached and cached.get("status")=="completed" and cached.get("decision_key") in self.store.state["joint_decisions"]:
                 # Reuse only a decision without side-effecting perception or
                 # observation requests; never repeat a physical subtask on cache hit.
@@ -280,7 +264,7 @@ class MapAgent:
                         # Validated semantic proposals and perception requests
                         # are already journaled; never run their tools twice.
                         action=AgentAction.model_validate(cached["action"])
-                        if (action.operation,action.target_id) not in operation_keys(initial_context()):
+                        if (action.operation,action.target_id) not in operation_keys(project_prompt_context(context)):
                             raise ValueError("cached action no longer in model view")
                         execution_choice(action,request,self.phase,known_gaps=gaps)
                         self.audit({"event":"cognition_reused","cognition_task_id":cognition_id,"decision_key":cached["decision_key"]})
@@ -298,125 +282,26 @@ class MapAgent:
             self.store.program_update(budgets=budgets)
             info={"task":request["task"],"purpose":"joint_cognition" if request.get("cognition_event",{}).get("requires_joint_cognition",True) else "navigation_replan","event":request.get("cognition_event"),"input_evidence_ids":context["input_evidence_ids"],"input_revision":state["revision"],"model":teacher.request_settings(request),"prompt_hash":sha256(JOINT_PROMPT.encode()).hexdigest()}
             self.processing_ledger.record_stage("cognition",cognition_id,"running",info)
-            from time import perf_counter
-            from ..io import write_json
-            from .token_ledger import model_request_metrics,context_metrics
-            start=perf_counter()
-            information_stats={"event":"information_decision","decision_id":replay_id,
-                               "cognition_task_id":cognition_id,"task":request["task"],
-                               "decision_sequence":request["seq"],"correction":bool(request.get("validation_feedback")),
-                               "information_request_count":0,"information_request_types":[],
-                               "retrieval_hit_count":0,"retrieval_missing_count":0,"duplicate_request_count":0,
-                               "supplement_rounds":0,"image_reuse_count":0,"new_image_count":0,
-                               "decision_sufficient_first_pass":False,"decision_sufficient_after_supplement":False}
-            initial=initial_context()
-            model_context=initial
-            raw=None
-            information_archive=self.store.root/"information_requests"/(replay_id+".json")
-            # The budget update itself advances store revision. Retrieval must
-            # bind to this post-budget snapshot; all subsequent work is read-only.
-            retriever.revision=self.store.state["revision"]
-            expected_revision=retriever.revision
-            def current_snapshot():
-                if self.store.state["revision"]!=expected_revision or (
-                        information_native is not None and information_native.registry_revision!=request.get("exploration_registry_revision")):
-                    raise ValueError("information snapshot changed; stale evidence cannot authorize a decision")
-            def send(model_context,attachments,round_name):
-                current_snapshot()
+            try:
+                model_context=project_prompt_context(context)
+                from ..io import write_json
                 archive=self.store.root/"model_requests"/(uuid4().hex+".json")
-                write_json(archive,{"context_version":MODEL_CONTEXT_VERSION,"information_round":round_name,
-                    "request_full":context,"model_context":model_context,"model_operations":model_context["operation_catalog"],
+                write_json(archive,{"context_version":MODEL_CONTEXT_VERSION,"request_full":context,
+                    "model_context":model_context,"model_operations":model_context["operation_catalog"],
                     "native_target_bindings":{r["target_id"]:{k:r[k] for k in ("frontier_id","goal_id","goal_revision","viewpoint_id") if k in r}
                         for r in context["operation_catalog"] if r.get("target_id") is not None}})
                 info.update(context_version=MODEL_CONTEXT_VERSION,full_request_path=str(archive),
-                             full_context_chars=len(__import__("json").dumps(context,ensure_ascii=False)),
-                             model_context_chars=len(__import__("json").dumps(model_context,ensure_ascii=False,separators=(",",":"))),
-                             information_round=round_name)
+                            full_context_chars=len(__import__("json").dumps(context,ensure_ascii=False)),
+                            model_context_chars=len(__import__("json").dumps(model_context,ensure_ascii=False,separators=(",",":"))))
                 self.processing_ledger.record_stage("cognition",cognition_id,"running",info)
-                with agent_context(self),model_request_metrics({**context_metrics(context,model_context),
-                        "decision_id":replay_id,"cognition_task_id":cognition_id,"information_round":round_name,
-                        "initial_context_version":MODEL_CONTEXT_VERSION,"supplement_version":SUPPLEMENT_VERSION if round_name=="final" else None}):
-                    response=teacher.json_request(JOINT_PROMPT,model_context,attachments)
-                current_snapshot()
-                return response
-            def record_information(outcome):
-                information_stats["outcome"]=outcome
-                information_stats["decision_total_latency"]=perf_counter()-start
-                self.token_ledger.append(information_stats)
-            def block_information(reason):
-                action=AgentAction(operation="BLOCKED",purpose="unresolved information",reason=reason)
-                execution_choice(action,request,self.phase,known_gaps=gaps)
-                self.processing_ledger.record_stage("cognition",cognition_id,"completed",
-                    {**info,"information_blocked":True,"request_fingerprint":replay_id,
-                     "action":action.model_dump(mode="json")})
-                record_information("blocked_information")
-                self.audit({"event":"information_decision_blocked","reason":reason,"decision_id":replay_id})
-                return action,None
-            try:
-                raw=send(initial,images,"initial")
-                parsed=parse_information_response(raw)
-                if isinstance(parsed,InformationBatch):
-                    requests=parsed.information_requests
-                    information_stats.update(information_request_count=len(requests),
-                        information_request_types=[r.type for r in requests])
-                    retrieve_started=perf_counter()
-                    bundle=retriever.resolve(requests)
-                    current_snapshot()
-                    # Persist only program-resolved references and full native
-                    # records, not arbitrary model file names. Path objects are
-                    # serialized locally only and never appear in the prompt.
-                    write_json(information_archive,{"decision_id":replay_id,
-                        "requests":[r.model_dump(mode="json") for r in requests],
-                        "bundle":{**bundle,"images":{k:{**v,"path":str(v["path"])} for k,v in bundle["images"].items()}}})
-                    information_stats.update(retrieval_hit_count=sum(r["resolved_status"] in {"resolved","already_available"} for r in bundle["results"]),
-                        retrieval_missing_count=sum(r["resolved_status"] not in {"resolved","already_available"} for r in bundle["results"]),
-                        duplicate_request_count=bundle["duplicate_request_count"],
-                        information_request_latency=perf_counter()-retrieve_started)
-                    # Provider reserve is still authoritative (including retry
-                    # attempts). The collector additionally supplies its
-                    # remaining global logical request allowance.
-                    if request.get("information_supplement_budget",1)<=0 or (
-                            callable(getattr(teacher,"information_budget_available",None)) and not teacher.information_budget_available()):
-                        return block_information("No information supplement budget remains; keep missing evidence unresolved.")
-                    final_images,final_refs,metadata=retriever.final_attachments(bundle,initial)
-                    from ..io import file_digest
-                    old_hashes={file_digest(p) for p in images};new_hashes={file_digest(p) for p in final_images}
-                    information_stats.update(supplement_rounds=1,image_reuse_count=len(old_hashes&new_hashes),
-                                             new_image_count=len(new_hashes-old_hashes))
-                    self.last_information_rounds=1
-                    model_context=build_final_decision_context(initial,requests,bundle,final_refs,metadata)
-                    raw=send(model_context,final_images,"final")
-                    parsed=parse_information_response(raw)
-                    if isinstance(parsed,InformationBatch):
-                        return block_information("Evidence remains insufficient after the one permitted information supplement.")
-                    # Only currently supplied physical evidence refs are
-                    # authorized for final proposals and perception requests.
-                    request["joint_evidence_refs"]=final_refs
-                    current_snapshot()
-                    information_stats["decision_sufficient_after_supplement"]=True
-                else:
-                    information_stats["decision_sufficient_first_pass"]=True
-            except (ValidationError,ValueError,TypeError,KeyError) as error:
-                # Invalid information-only messages cannot trigger a fresh
-                # series of supplements through the ordinary action retry.
-                if self.last_information_rounds or isinstance(raw,dict) and raw.get("information_status")=="need_more":
-                    return block_information("Invalid or stale information response: "+str(error)[:700])
-                record_information("invalid_initial")
-                self.processing_ledger.record_stage("cognition",cognition_id,"failed",{**info,"error":str(error)[:500]})
-                self.audit({"event":"agent_action_rejected","response":raw,"reason":str(error)})
-                return None,{"_invalid_agent_action":raw,"_validation_error":str(error)[:1000]}
-            except TeacherError as error:
-                if self.last_information_rounds and "budget exhausted" in str(error):
-                    return block_information("Provider call budget exhausted during information supplement.")
-                record_information("transport_error")
-                self.processing_ledger.record_stage("cognition",cognition_id,"failed",{**info,"error":str(error)[:500]})
-                raise
+                from .token_ledger import model_request_metrics,context_metrics
+                with agent_context(self),model_request_metrics(context_metrics(context,model_context)):
+                    raw=teacher.json_request(JOINT_PROMPT,model_context,images)
             except Exception as error:
-                record_information("error")
                 self.processing_ledger.record_stage("cognition",cognition_id,"failed",{**info,"error":str(error)[:500]})
                 raise
             try:
-                joint=parsed
+                joint=JointMappingDecision.model_validate(raw)
                 from .room_exploration import bind_new_gap
                 joint=bind_new_gap(joint,self.store.state)
                 if (joint.navigation.operation,joint.navigation.target_id) not in operation_keys(model_context):
@@ -445,14 +330,10 @@ class MapAgent:
                     from .room_exploration import proposed_gaps
                     execution_choice(action,request,self.phase,known_gaps=proposed_gaps(self.store.state,joint.room_exploration))
             except (ValidationError,ValueError,TypeError,KeyError) as error:
-                if self.last_information_rounds:
-                    return block_information("Final information decision failed native validation: "+str(error)[:700])
-                record_information("invalid_action")
                 self.processing_ledger.record_stage("cognition",cognition_id,"failed",{**info,"error":str(error)[:500]})
                 self.audit({"event":"agent_action_rejected","response":raw,"reason":str(error)})
                 return None,{"_invalid_agent_action":raw,"_validation_error":str(error)[:1000]}
             self.commit_joint_proposals(joint,request,cognition_task_id=cognition_id,request_fingerprint=replay_id,validated_action=action)
-            record_information("validated" if action.operation!="BLOCKED" else "validated_blocked")
             receipt={**info,"decision_key":f"{request['task']}:{request['seq']}","joint":joint.model_dump(mode="json"),"action":action.model_dump(mode="json")}
             self.processing_ledger.record_stage("cognition",cognition_id,"validated",receipt)
             self.execute_joint_perception(joint,request)
@@ -653,15 +534,14 @@ class MapAgent:
         if offered is None:return None
         return validate_action({**offered["choice"],"reason":"continue previously approved guarded subgoal"},request)
 
-    def decide(self,teacher,request,images,*,supplement_enabled,information_native=None):
+    def decide(self,teacher,request,images,*,supplement_enabled):
         """Dispatch native continuation before allocating a GPT decision budget."""
-        self.last_information_rounds=0
         self.drain_perception()
         native=self.native_continuation(request)
         if native is not None:
             self.audit({"event":"gpt_decision_skipped","reason":"approved_native_continuation","task":request.get("task"),"target_id":native.get("navigate_to")})
             return native
-        action,error=self.joint_decide(teacher,request,images,supplement_enabled=supplement_enabled,information_native=information_native)
+        action,error=self.joint_decide(teacher,request,images,supplement_enabled=supplement_enabled)
         if error:return error
         return execution_choice(action,request,self.phase,known_gaps=self.store.state["knowledge_gaps"])
 

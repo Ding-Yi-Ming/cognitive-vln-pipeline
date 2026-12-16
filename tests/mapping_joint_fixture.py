@@ -26,7 +26,7 @@ class JointTeacherFixture:
         notes={k:choice[k] for k in ("cues","survey_cues","hazards","uncertainty") if k in choice}
         if "geometry_repair" in choice and "verdict" in choice["geometry_repair"]:
             notes["repair_verdict"]=choice["geometry_repair"]["verdict"]
-        return {"information_status":"sufficient","navigation":{"operation":operation,"target_id":target,"purpose":"scripted regression test",
+        return {"navigation":{"operation":operation,"target_id":target,"purpose":"scripted regression test",
                               "reason":choice.get("reason") or choice.get("geometry_repair",{}).get("reason") or "scripted regression action",
                               "observations":notes},
                 "task_progress":{"possible_goal":bool(choice.get("stop"))},

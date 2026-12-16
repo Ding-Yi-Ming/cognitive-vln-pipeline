@@ -21,11 +21,11 @@ def test_frozen_replay_counts_and_model_alias_filter(tmp_path):
     old=deepcopy(req)
     projected=project_prompt_context(req)
     assert req==old
-    assert ("EXECUTE_TASK_WAYPOINT","F1") in operation_keys(projected)
+    assert ("EXECUTE_TASK_WAYPOINT","F1") not in operation_keys(projected)
     assert ("EXECUTE_TASK_WAYPOINT","P1") in operation_keys(projected)
     m=context_metrics(req,projected)
     assert m["frontier_count_raw"]==5 and m["model_frontier_count"]==0
-    assert m["model_observation_candidate_count"]==1
+    assert m["model_observation_candidate_count"]==0
     req["cognition_event"]={"reasons":["ROOM_GAP_REASSESSMENT"]}
     visible=project_prompt_context(req)
     assert ("EXECUTE_TASK_WAYPOINT","F1") in operation_keys(visible)

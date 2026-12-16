@@ -52,23 +52,15 @@ def retrieve(state,request,images,root,max_images=3,complex_max_images=4):
         return (priorities.get(reason,5),not bool(row.get("depth_sha256")),
                 distance,-int(frame) if frame.isdecimal() else 0,ref)
     selected=[]
-    from .information_retriever import _near_duplicate
-    selected_rows=[evidence[ref] for ref in refs]
     for ref,reason in sorted(related,key=rank):
         if len(images)>=budget:break
         row=evidence.get(ref,{})
         eid=row.get("evidence_id",ref)
         if eid in seen or row.get("rgb_sha256") in seen_hashes or not row.get("rgb_path") or row.get("source")=="matterport3d_original_rgbd":continue
-        if any(_near_duplicate(row,old) for old in selected_rows):continue
-        from ..io import relpath
-        try:path=relpath(root,row["rgb_path"])
-        except ValueError:continue
+        path=Path(root)/row["rgb_path"]
         if not path.is_file() or file_hash(path)!=row.get("rgb_sha256"):continue
         images.append(path);refs.append(ref);seen.add(eid);seen_hashes.add(row["rgb_sha256"])
-        selected_rows.append(row)
-        selected.append({"ref":ref,"evidence_id":eid,"image_index_1based":len(images),"reason":reason,
-                         "frame":row.get("frame_id"),"view_direction":row.get("view"),
-                         "timestamp_or_sequence":row.get("timestamp") or row.get("frame_id")})
+        selected.append({"ref":ref,"evidence_id":eid,"image_index_1based":len(images),"reason":reason})
     return refs,images,selected
 
 def rank_records(state,section,refs,limit):

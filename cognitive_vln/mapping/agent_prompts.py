@@ -215,30 +215,3 @@ For ordinary task motion omit candidate_viewpoint_id and observation_request.
 """
 
 JOINT_PROMPT+="""\nWhen local_frontier_candidates_ids or current_connected_actionable_frontiers_ids is present, these are subsets of frontier_catalog by stable frontier ID, not additional lists. Use only currently offered targets. Predicted gain is not an observed result. Diagnostic or suspended boundaries are unresolved, not confirmed walls. Ordinary task motion and semantic gap observations remain distinct from geometry exploration.\n"""
-
-
-JOINT_PROMPT+="""
-INFORMATION SUFFICIENCY PROTOCOL
-You receive the instruction, current RGB and occupancy view, pose, recent action
-feedback, task progress, legal native operations and compact local semantic
-memory. Decide whether these are enough for THIS decision, not whether the
-entire building is mapped. If enough, return information_status="sufficient",
-information_requests=[] and a complete JointMappingDecision.
-If an important missing fact could change the current action or semantic
-conclusion, return ONLY information_status="need_more" and one batch of all
-currently foreseeable information_requests (1 to 8). Each request names a type,
-an exact offered reference, a question and a short why_needed; optional view_hint
-and fields refine the request. No navigation, proposals or perception tasks in
-this branch. Use the information_reference_index and supported types. Ask for
-existing evidence first, not an arbitrary file, invented ID, coordinate or
-new physical action. A long-term unresolved question alone does not justify a
-supplement. Do not ask for information already provided merely to be cautious.
-Native geometry and safety remain authoritative.
-On information_round="final", the batch has already been processed. Return
-a complete sufficient decision or explicitly BLOCKED with specific remaining
-uncertainty. A guarded observation_request for a real open knowledge gap can
-be the final decision when local evidence is missing; it is not a second
-retrieval round. Do not guess or claim unavailable evidence is confirmed.
-Only cite supplied evidence references. The initial image attachments not
-resent in the final round are not current visual evidence.
-"""
