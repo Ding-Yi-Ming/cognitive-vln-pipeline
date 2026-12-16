@@ -149,6 +149,19 @@ class WaypointNavigation(unittest.TestCase):
         self.assertIsNotNone(motion["failure"])
         self.assertEqual(motion["moves"],1)
 
+    def test_locked_exploration_still_stops_at_new_obstacle(self):
+        rec=self.recorder([.55,0,2.55],points(0,11,0,30))
+        def wall(sim):
+            if sum(s.get("action")=="move_forward" for s in sim.steps)==1:
+                rec.fusion.observe_points(points(0,11,17,19,.5),[.55,.5,2.3],
+                                          sim.p,raycast=False,source="lidar")
+        rec.sim.after_forward=wall
+        _,motion=rec.navigate_to({"id":"P1","position":[.55,0,.55],"floor_id":0},
+                                 "task",rec.sim.obs,exploration_locked=True)
+        self.assertFalse(motion["arrived"],motion)
+        self.assertIsNotNone(motion["failure"])
+        self.assertEqual(motion["moves"],1)
+
     def test_never_routes_to_disconnected_or_different_height_destination(self):
         ground=np.concatenate((points(0,11,0,30),points(20,30,0,30),points(0,11,0,30,2.)))
         rec=self.recorder([.55,0,2.55],ground)

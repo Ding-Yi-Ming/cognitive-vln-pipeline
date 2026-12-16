@@ -112,7 +112,8 @@ def attachment_manifest(state,request,refs,images):
     for i,path in enumerate(images,1):
         name=Path(path).name
         if i in history:
-            role="history_rgb";panel_refs=[history[i]["ref"]]
+            role="exploration_route_rgb" if history[i].get("reason")=="exploration_route" else "history_rgb"
+            panel_refs=[history[i]["ref"]]
         elif name==request.get("geometry_repair_image"):
             role="geometry_repair";panel_refs=[r for row in request.get("geometry_repair_candidates",[]) for r in row.get("evidence_refs",[]) if evidence.get(r,{}).get("rgb_sha256")]
         elif name==request.get("survey_image"):

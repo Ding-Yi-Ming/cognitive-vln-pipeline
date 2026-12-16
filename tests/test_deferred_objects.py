@@ -170,3 +170,33 @@ def test_optional_history_similarity_requires_rgbd_and_pose(tmp_path):
     assert not similar_rgbd_ref("0","2",evidence,tmp_path,cache)
     evidence["1"]["camera_pose_world"]["position"]=[2,0,0]
     assert not similar_rgbd_ref("0","1",evidence,tmp_path,cache)
+
+def test_exploration_arrival_attaches_route_photos_with_exact_refs(tmp_path):
+    from PIL import Image
+    from cognitive_vln.mapping.evidence_retriever import retrieve,attachment_manifest
+    from cognitive_vln.mapping.processing_ledger import file_hash
+    from types import SimpleNamespace
+    evidence={}
+    for i in range(4):
+        img=tmp_path/f"rgb{i}.png"
+        Image.fromarray(np.full((32,32,3),i*60,dtype=np.uint8)).save(img)
+        depth=tmp_path/f"d{i}.npy";np.save(depth,np.ones((32,32)))
+        ref=f"f{i}:front"
+        evidence[ref]={"frame_id":f"f{i}","view":"front","source":"measured_capture",
+            "rgb_path":img.name,"depth_path":depth.name,"rgb_sha256":file_hash(img),
+            "depth_sha256":file_hash(depth),"evidence_id":ref,
+            "camera_pose_world":{"position":[i*.5,0,0],"rotation_xyzw":[0,0,0,1]}}
+    grid=tmp_path/"grid.png";Image.fromarray(np.full((32,32,3),255,dtype=np.uint8)).save(grid)
+    state={"evidence_index":evidence,"observation_history":[{"task":"t","seq":1,
+        "result":{"exploration_locked":True,"arrived":True},
+        "evidence_refs":["f0:front","f1:front","f2:front"]}]}
+    request={"task":"t","seq":2,"frame":"f3","pose":{"position":[1.5,0,0]},
+        "cognition_event":{"reasons":["EXPLORATION_ARRIVAL"],"requires_joint_cognition":False}}
+    refs,images,selected=retrieve(state,request,[tmp_path/"rgb3.png",grid],tmp_path)
+    assert len(images)==4 and len(selected)==2
+    assert all(r["reason"]=="exploration_route" for r in selected)
+    refs,images,manifest,_=attachment_manifest(state,{**request,"retrieved_history_images":selected},refs,images)
+    assert {"f0:front","f1:front","f3:front"}==set(refs)
+    assert all("exploration_route_rgb" in r["roles"] for r in manifest[2:])
+    # Route pictures from an earlier decision are not resent automatically.
+    assert not retrieve(state,{**request,"seq":3},[tmp_path/"rgb3.png",grid],tmp_path)[2]
