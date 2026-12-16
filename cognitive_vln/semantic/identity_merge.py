@@ -22,6 +22,13 @@ def _canonical(ident,redirect):
     while ident in redirect:ident=redirect[ident]
     return ident
 
+def canonical_identity(state,section,ident):
+    """Resolve a historical semantic ID without altering historical receipts."""
+    table=state.get(section,{})
+    if ident is None or ident in table:return ident
+    key="merged_room_ids" if section=="room_knowledge" else "merged_identity_ids"
+    return next((k for k,v in table.items() if ident in v.get(key,[])),ident)
+
 def merge_plan(state,proposals):
     redirects={}
     for p in proposals:
@@ -68,7 +75,7 @@ def _combine(keep,removed,kind,proposal,revision,decision_key):
     history.append({"decision_key":decision_key,"revision":revision,**deepcopy(proposal),
                     "previous_identity":{k:deepcopy(v) for k,v in removed.items() if k!="identity_merge_history"}})
     result["identity_merge_history"]=history
-    result["semantic_status"]="gpt_assessed"
+    result["semantic_status"]=keep.get("semantic_status",removed.get("semantic_status","gpt_assessed"))
     result["last_assessed_revision"]=revision
     if kind=="region":
         result["observation_status"]="inside_observed" if result.get("inside_evidence_refs") else "visible_candidate"
@@ -101,11 +108,15 @@ def apply_identity_merges(state,proposals,decision_key):
     live={key:deepcopy(state.get(key,{})) for key in (*TABLES.values(),"working_relations",
         "working_entity_assessments","knowledge_gaps","online_instances","room_knowledge")}
     # Flatten chains first; merge directly to their chosen surviving root.
-    for p in proposals:
+    from .candidate_resolver import evidence_fingerprint
+    # Region equivalence precedes portal/landmark union so their owner IDs
+    # and endpoint sets refer to the same physical region.
+    for p in sorted(proposals,key=lambda x:{"region":0,"landmark":1,"portal":2}[x["kind"]]):
         table=live[TABLES[p["kind"]]];src=p["merge_id"];dst=redirect[src]
         if src not in table:continue
         removed=table.pop(src)
-        table[dst]=_combine(table[dst],removed,p["kind"],{**p,"keep_id":dst},revision,decision_key)
+        table[dst]=_combine(_remap(table[dst],redirect),_remap(removed,redirect),p["kind"],{**p,"keep_id":dst},revision,decision_key)
+        table[dst].setdefault("evidence_fingerprints",{}).update({ref:evidence_fingerprint(state["evidence_index"][ref]) for ref in p["evidence_refs"]})
     # Collapse room summaries belonging to the same canonical region.
     rooms=live["room_knowledge"];active=state.get("active_room")
     groups={}
@@ -147,6 +158,9 @@ def apply_identity_merges(state,proposals,decision_key):
     for ident,row in relations.items():
         if row.get("semantic_status")=="superseded":continue
         key=(row.get("subject_id"),row.get("relation"),row.get("object_id"))
+        owner=live["working_landmarks"].get(key[0],{})
+        if key[1]=="object_region" and owner.get("region_binding_status")=="established" and owner.get("region_id")!=key[2]:
+            row["semantic_status"]="superseded";continue
         if key[0]==key[2]:
             row["semantic_status"]="superseded";continue
         if key in seen:
@@ -155,12 +169,9 @@ def apply_identity_merges(state,proposals,decision_key):
             prior["evidence_fingerprints"]={**row.get("evidence_fingerprints",{}),**prior.get("evidence_fingerprints",{})}
             row["semantic_status"]="superseded"
         else:seen[key]=ident
-    # An identity merge settles the corresponding identity uncertainty but
-    # not other semantic gaps and never a geometry/safety diagnostic.
-    for gap in live["knowledge_gaps"].values():
-        if gap.get("target_id") in redirect.values() and gap.get("reason") in {
-                "landmark_identity_conflict","region_identity_unresolved","conflicting_inside_evidence"}:
-            gap.update(status="resolved",resolved_revision=revision,resolution="GPT explicitly merged semantic identity")
+    # A merge settles equivalence, not every uncertainty associated with
+    # that object. Existing gap IDs and dispositions remain unless GPT
+    # explicitly updates them in the same joint decision.
     for rid,room in live["room_knowledge"].items():
         canonical=live["working_regions"].get(room.get("region_id"),{})
         if canonical.get("category"):room["region_category"]=canonical["category"]

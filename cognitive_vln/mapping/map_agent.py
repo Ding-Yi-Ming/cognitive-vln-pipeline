@@ -444,7 +444,11 @@ class MapAgent:
         if service is None or not self.room_policy["online_perception"]:return
         state=self.store.state
         key=f"{request['task']}:{request['seq']}"
+        from ..semantic.identity_merge import canonical_identity
         requests=[x.model_dump(mode="json") for x in joint.perception_requests]
+        for req in requests:
+            for field,section in (("target_region_ids","working_regions"),("target_portal_ids","working_portals")):
+                req[field]=list(dict.fromkeys(canonical_identity(state,section,k) for k in req.get(field,[])))
         from .landmark_discovery import normalize_detection_category
         from .object_vocabulary import CORE_OBJECTS
         covered={(ref,normalize_detection_category(c)) for req in requests if req["tool"]=="sam" for ref in req["frame_refs"] for c in req["requested_categories"]}

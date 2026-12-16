@@ -134,18 +134,21 @@ def resolve_candidates(state,key,row):
         # Merge only evidence-overlapping descriptions; same category in a room is
         # not sufficient proof of object identity.
         description=" ".join(item["visual_description"].casefold().split())
-        matches=[k for k,v in prior_landmarks.items() if k not in claimed_landmarks and
+        def point_conflict(v):
+            # Two different points in the same image can be two adjacent
+            # chairs. Never erase that distinction based on identical text.
+            return any(point!=v["image_points"][ref] for ref,point in item.get("image_points",{}).items()
+                       if ref in v.get("image_points",{}))
+        matches=[k for k,v in prior_landmarks.items() if k not in claimed_landmarks and not point_conflict(v) and
             " ".join(v.get("visual_description","").casefold().split())==description and
             v.get("detector_category")==normalized and
             set(v.get("evidence_refs",[]))&set(item["evidence_refs"])]
         explicit_match=item.get("matched_entity_id")
         by_instance=[k for k,v in prior_landmarks.items() if k not in claimed_landmarks and explicit_match and v.get("matched_entity_id")==explicit_match]
-        # A nearly identical point in the same measured image, with the same
-        # standard category, is a strong duplicate cue, not a distance-only
-        # match across viewpoints. Ambiguity always remains for GPT.
-        from math import dist
-        by_point=[k for k,v in landmarks.items() if normalized and v.get("detector_category")==normalized
-            and any(ref in v.get("image_points",{}) and dist(point,v["image_points"][ref])<=0.005
+        # Exact same-image point and standard category are strong identity
+        # evidence. Near-but-distinct points are left to GPT, not thresholded.
+        by_point=[k for k,v in landmarks.items() if normalized and v.get("detector_category")==normalized and not point_conflict(v)
+            and any(ref in v.get("image_points",{}) and point==v["image_points"][ref]
                     for ref,point in item.get("image_points",{}).items())]
         ident=item.get("landmark_id") or (by_instance[0] if len(by_instance)==1 else by_point[0] if len(by_point)==1 else matches[0] if len(matches)==1 else _id(state,key,"landmark",i))
         claimed_landmarks.add(ident)

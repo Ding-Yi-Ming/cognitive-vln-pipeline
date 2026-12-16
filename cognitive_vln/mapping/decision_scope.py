@@ -207,22 +207,33 @@ def select_local_records(state,request,scope=None):
             add("working_portals",ident,{**row,"candidate_region_ids":sides,
                 **({"motion_status":actual["motion"]} if "motion" in actual else {})},"direct_connection" if measured else "current_portal_candidate")
     known=set(regions)|set(scope.room_ids)|set().union(*(set(v) for v in selected.values()))
+    useful_relations=[]
     for ident,row in state.get("working_relations",{}).items():
         if row.get("semantic_status")=="superseded":continue
         ends={row.get("subject_id"),row.get("object_id")}
-        if None not in ends and ends<=known and (relevance(row,ident) or _refs(row)&scope.current_refs):
-            add("working_relations",ident,row,"local_relation")
+        # Object ownership is already in landmark.region_id. Do not send
+        # redundant object_region rows, but expose actual local spatial facts.
+        lm=selected["working_landmarks"].get(row.get("subject_id"),{})
+        if row.get("relation")=="object_region" and lm.get("region_id")==row.get("object_id"):continue
+        if None not in ends and ends<=known:
+            useful_relations.append((0 if _refs(row)&scope.current_refs else 1,ident,row))
+    for _,ident,row in sorted(useful_relations,key=lambda x:(x[0],x[1]))[:24]:
+        add("working_relations",ident,row,"local_relation")
     known.update(selected["working_relations"])
     globally_known=set().union(*(set(state.get(k,{})) for k in ("working_landmarks","entities","working_regions","regions","working_portals","portals","online_instances","room_knowledge")))
     for ident,row in gaps.items():
         if row.get("status") in {"resolved","rejected"}:continue
         current_room=row.get("room_id")==scope.current_room_id and scope.current_room_id is not None
         # Explicit remote room/target associations cannot be overridden by shared images.
-        if row.get("room_id") in room_rows and row.get("room_id") not in scope.room_ids:continue
         target_id=row.get("target_id")
-        if target_id in globally_known and target_id not in known:continue
-        in_scope=row.get("room_id") in scope.room_ids or target_id in known or bool(_refs(row)&scope.current_refs)
-        if in_scope and (ident==target_gap or row.get("target_id") in known or relevance(row,ident) or (current_room and row.get("importance")=="high")):
+        # Task-relevant gaps and gaps of offered objects/portals may be
+        # resolved from another room; shared RGB alone is not scope.
+        task_relevant=row.get("kind")=="task" and bool(_words(row.get("reason",""))&instruction)
+        cross_target=target_id in known
+        if row.get("room_id") in room_rows and row.get("room_id") not in scope.room_ids and not (task_relevant or cross_target or ident==target_gap):continue
+        if target_id in globally_known and target_id not in known and not (task_relevant or ident==target_gap):continue
+        in_scope=row.get("room_id") in scope.room_ids or cross_target or task_relevant or ident==target_gap or bool(_refs(row)&scope.current_refs)
+        if in_scope and (ident==target_gap or cross_target or task_relevant or relevance(row,ident) or (current_room and row.get("importance")=="high")):
             add("knowledge_gaps",ident,row,"room_completion_blocker" if current_room and row.get("importance")=="high" else "local_gap")
     for ident,row in state.get("joint_candidates",{}).items():
         if row.get("kind")=="region_candidate" and _refs(row)&scope.current_refs:

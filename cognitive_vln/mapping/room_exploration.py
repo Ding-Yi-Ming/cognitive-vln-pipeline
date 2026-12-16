@@ -380,6 +380,8 @@ def begin_observation(store,request):
     decision=state["joint_decisions"].get(key,{})
     if not decision.get("observation_request"):return
     room_id=(decision.get("room_exploration") or {}).get("room_id")
+    from ..semantic.identity_merge import canonical_identity
+    room_id=canonical_identity(state,"room_knowledge",room_id)
     if room_id not in state.get("room_knowledge",{}):return
     rooms=deepcopy(state["room_knowledge"]);row=rooms[room_id]
     if not row.get("pending_observation"):return
@@ -406,6 +408,8 @@ def clear_stale_task_observation(store,task):
 
 def record_observation(store,room_id,refs,result,gap_id=None,*,decision_key=None):
     state=store.state
+    from ..semantic.identity_merge import canonical_identity
+    room_id=canonical_identity(state,"room_knowledge",room_id)
     if room_id not in state.get("room_knowledge",{}):return
     rooms=deepcopy(state["room_knowledge"]);row=rooms[room_id]
     row["evidence_refs"]=union(row["evidence_refs"],refs)
