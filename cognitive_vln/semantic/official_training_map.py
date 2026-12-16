@@ -23,6 +23,7 @@ from ..mapping.landmark_tiers import is_core_review_category
 from ..mapping.semantic import refresh_dimensions, LANDMARK_HIERARCHY_PROTOCOL, CORE_LANDMARK_POLICY
 from .map import rebuild_route_graph, summarize
 from .portal_review import crossing_candidates, _binding
+from .compact_map import compact_navigation_map, PROTOCOL as NAVIGATION_PROTOCOL
 
 PROTOCOL = "official_mp3d_training_map_v1"
 ROOMS = dict(zip("abcdefghijklmnoprstuvwxyz", (
@@ -446,9 +447,30 @@ def convert(house, pf, scene, *, cell=.1, radius=.1, island=None, episodes=()):
         official_portals=len(house["portals"]), unmatched_portal_ids=unmatched,
         training_episodes=len(episodes), endpoints_without_near_graph_node=missing,
         visual_visibility_verified=False, **summarize(data))
-    data["official_conversion_audit"] = audit
-    data["official_levels"] = {str(k):v for k,v in house["levels"].items()}
-    return data, audit
+    # The official OBB extent is a geometric approximation, not an observed mask.
+    # Normalize it to the same exported field used by captured navigation maps.
+    for obj in entities.values():
+        extent = obj["extent"]
+        lo, hi = extent["bounds_xyz"]
+        obj["landmark_extent"] = {"bounds_xyz": [lo, hi], "size_xyz_m": extent["size_xyz_m"],
+                                  "footprint_xz": [[lo[0], lo[2]], [hi[0], hi[2]]]}
+    audit["official_levels"] = {str(k): v for k, v in house["levels"].items()}
+    audit["navigation_map_protocol"] = NAVIGATION_PROTOCOL
+    # Build and audit the complete native graph first; only then drop provenance.
+    # In particular, never mark official OBB proximity as RGB-D verified visibility.
+    compact = compact_navigation_map(data)
+    for key in ("capture_root", "exploration_audit", "hazard_observations", "geometry_repair_audit"):
+        compact.pop(key, None)
+    for table in (compact["geometry"]["edges"], compact["decision_graph"]["edges"]):
+        for edge in table.values():
+            edge.pop("evidence", None)
+    for portal in compact["semantic"]["portals"].values():
+        portal.pop("official_portal_id", None)
+        portal.pop("position_source", None)
+    if compact["source"].get("navigation_map_protocol") != NAVIGATION_PROTOCOL:
+        raise ValueError("official conversion did not produce a compact navigation map")
+    assert_connected_graph(compact["geometry"]["nodes"], compact["geometry"]["edges"], compact["decision_graph"])
+    return compact, audit
 
 
 def training_scenes(train_annotation):
@@ -490,7 +512,8 @@ def main(argv=None):
             if not path.is_file():
                 raise FileNotFoundError(path)
     a.output.mkdir(parents=True, exist_ok=True)
-    manifest = dict(protocol=PROTOCOL, split="train", annotation=str(a.train_annotation.resolve()), scenes={})
+    manifest = dict(protocol=PROTOCOL, navigation_map_protocol=NAVIGATION_PROTOCOL,
+                    split="train", annotation=str(a.train_annotation.resolve()), scenes={})
     for scene in selected:
         base = a.scene_root/scene
         house = read_house(base.with_suffix(".house"))

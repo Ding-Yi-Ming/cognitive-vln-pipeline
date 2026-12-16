@@ -5,7 +5,7 @@ PROTOCOL="navigation_only_geometry_semantics_v1"
 ENTITY_FIELDS=("name","category","aliases","position","region","attributes","landmark_extent",
                "anchor","decision_anchor","coarse_anchor","navigation_role","threshold","connections",
                "localization_mode","localization_quality")
-TARGET_FIELDS=("node","kind","approach_range_m","approach_side","approach_role")
+TARGET_FIELDS=("node","kind","approach_range_m","object_range_m","approach_side","approach_role")
 REGION_FIELDS=("category","label","features","floor","nodes","cells","anchors","entities","portals",
                "parent_region","children","leaf_regions","area_m2")
 # These are provenance, not actual semantic/spatial facts.

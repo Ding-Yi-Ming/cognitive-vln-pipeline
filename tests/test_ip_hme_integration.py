@@ -81,3 +81,51 @@ def test_navigation_features_ignore_mapping_metadata(data):
     with pytest.raises(ValueError,match='feature version'):
         check_checkpoint_features({})
     check_checkpoint_features({'feature_version':FEATURE_VERSION})
+
+
+def test_official_converter_to_navigation_encoder(tmp_path):
+    """Run the real conversion code on an analytical NavMesh test double."""
+    from test_official_training_map import FlatPathfinder, HOUSE
+    from cognitive_vln.semantic.official_training_map import convert, read_house
+    from cognitive_vln.ip_hme.schema7 import NODE_DIM, collate_maps
+    from cognitive_vln.ip_hme.query import node_text
+    from cognitive_vln.ip_hme.dataset import generate_samples, collate_samples
+    from cognitive_vln.ip_hme import IPHME
+    house = tmp_path / 'fixture.house'
+    house.write_text(HOUSE)
+    payload, audit = convert(read_house(house), FlatPathfinder(), 'mp3d/fixture/fixture.glb')
+    path = tmp_path / 'map.json'
+    path.write_text(json.dumps(payload))
+    conversion = tmp_path / 'conversion.json'
+    conversion.write_text(json.dumps({'protocol':'official_mp3d_training_map_v1', 'split':'train',
+                                     'scenes':{'fixture':{'map':'map.json'}}}))
+    manifest = tmp_path / 'manifest.json'
+    manifest.write_text(json.dumps({'train':[{'scene':'fixture','map':'map.json'}]}))
+    buildings = load_manifest(manifest)
+    g = buildings['train']['fixture']['graph']
+    chair = g.lookup['object','s00000']
+    assert g.features.shape == (len(g.records), NODE_DIM)
+    assert g.features[chair, 27:30].tolist() == [1.,1.,1.]
+    assert g.geometry_bindings[chair]
+    assert all(r['kind'] != 'view' for r in g.records)
+    assert all('confidence' not in r and 'evidence_refs' not in r for r in g.records)
+    assert node_text(g.records[chair]).startswith('object chair')
+    start = min(g.adjacency)
+    end = next(i for i,_ in g.adjacency[start])
+    a,b = [list(g.records[i]['position']) for i in (start,end)]
+    ann, refs = tmp_path/'train.json', tmp_path/'refs.json'
+    ann.write_text(json.dumps({'episodes':[{'scene_id':'mp3d/fixture/fixture.glb','episode_id':1,
+        'start_position':a,'start_rotation':[0,0,0,1],'instruction':{'instruction_text':'go to chair'}}]}))
+    refs.write_text(json.dumps({'1':{'locations':[a,b]}}))
+    rows,_ = generate_samples(buildings['train'],ann,refs,stride=1)
+    assert rows and rows[0]['goal_node'] == end
+    targets = target_sets(rows[0], vocabulary([g]))
+    assert chair in targets['global']['ids']
+    batch,_,_,_,_ = collate_samples(rows[:1])
+    batch['instruction_tokens'] = torch.zeros(1,4,384)
+    batch['instruction_mask'] = torch.zeros(1,4,dtype=torch.bool)
+    model = IPHME(dim=32, dropout=0).eval()
+    with torch.no_grad():
+        tokens = model(**batch)['map_tokens']
+    assert tokens.shape == (1,48,32) and torch.isfinite(tokens).all()
+    assert audit['visual_visibility_verified'] is False

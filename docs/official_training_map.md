@@ -29,8 +29,14 @@ episode endpoints are used only in a final coverage audit. Keep the test split
 and its maps outside the training input directory. The filename check is a guard,
 not authentication of the annotation contents; use the original official train file.
 
-Each scene exports `map.json` in the existing schema, plus
-`conversion-audit.json` and a top-level manifest. The converter:
+Each scene exports `map.json` in the same schema-7 compact navigation protocol
+as the captured maps, plus a separate `conversion-audit.json` and top-level manifest.
+The map retains the training-only provenance gate, native topology, region membership,
+landmark geometry (`landmark_extent`) and geometric approach candidates. It does not
+carry historical views, review/confidence fields or raw observation evidence. The
+conversion audit (including official levels and coverage) is stored separately, not
+as model input. Old full schema-7 conversions remain readable by IP-HME; regenerate
+into a fresh directory to obtain the compact export. The converter:
 
 - Reads .house room labels, horizontal polygons, object OBBs, categories, room
   memberships, official levels and portals; rotates MP3D Z-up into Habitat Y-up.
@@ -50,7 +56,7 @@ Each scene exports `map.json` in the existing schema, plus
 Limitations: official OBBs are not reconstructed instance surfaces; visual
 attributes, ray/semantic-render visibility, captured frames, photo-confirmed
 portal evidence and trace-backed full stair-flight records are not generated.
-Approach visibility is explicitly unverified. Floor bands and OBB-derived
+Approach visibility is not asserted; the audit records that it was not verified. Floor bands and OBB-derived
 approaches are approximations; compare audit coverage to the real captured maps
 before generating training labels. The stock reference-free evaluator continues
 to reject these privileged maps. No policy training is performed by this tool.

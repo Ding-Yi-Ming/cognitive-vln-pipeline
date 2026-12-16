@@ -69,7 +69,10 @@ class OfficialTrainingMap(unittest.TestCase):
                 main(args)
             files = json.loads((output / "manifest.json").read_text())["scenes"]["fixture"]
             data = json.loads((output / files["map"]).read_text())
-            self.assertEqual(data["official_conversion_audit"], json.loads((output / files["audit"]).read_text()))
+            audit = json.loads((output / files["audit"]).read_text())
+            self.assertEqual(audit["navigation_map_protocol"], data["source"]["navigation_map_protocol"])
+            self.assertNotIn("official_conversion_audit", data)
+            self.assertEqual(audit["official_objects"], 1)
             floor = Floor.load(data["floor_maps"][0])
             self.assertEqual(len(floor.links), 2 * 20 * 19 + 2 * 19 * 19)
             self.assertTrue(data["source"]["official_training_only"])
@@ -125,13 +128,24 @@ class OfficialTrainingMap(unittest.TestCase):
         self.assertTrue(data["decision_graph"]["nodes"])
         self.assertEqual(data["semantic"]["entities"]["s00000"]["category"], "chair")
         self.assertFalse(audit["visual_visibility_verified"])
-        self.assertFalse(data["frames"])
+        self.assertNotIn("frames", data)
+        self.assertEqual(data["source"]["navigation_map_protocol"], "navigation_only_geometry_semantics_v1")
         self.assertEqual(audit["official_objects"], 1)
-        self.assertTrue(data["semantic"]["entities"]["s00000"]["targets"])
+        obj = data["semantic"]["entities"]["s00000"]
+        self.assertTrue(obj["targets"])
+        self.assertEqual(set(obj["landmark_extent"]), {"bounds_xyz", "size_xyz_m", "footprint_xz"})
+        np.testing.assert_allclose(obj["landmark_extent"]["size_xyz_m"], [.4, 1., .4])
+        self.assertFalse(set(obj) & {"views", "evidence_refs", "confidence", "status", "official_obb"})
+        for target in obj["targets"]:
+            self.assertIn("object_range_m", target)
+            self.assertNotIn("visibility_method", target)
+            self.assertFalse(target.get("geometry_verified", False))
         for edge in data["geometry"]["edges"].values():
+            self.assertEqual(edge["status"], "geometry_verified")
+            self.assertNotIn("evidence", edge)
             for event in edge.get("events", []):
-                if event.get("entity"):
-                    self.assertEqual(event["confidence"], "official_geometry_proximity")
+                self.assertNotIn("confidence", event)
+                self.assertNotEqual(event["type"], "visible_landmark")
 
     def test_no_validation_split(self):
         with self.assertRaises(ValueError):
