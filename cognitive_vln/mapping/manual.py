@@ -1758,8 +1758,8 @@ def collect(args, cfg):
                             target=next(t for t in waypoints if t["id"]==choice["navigate_to"])
                             route_start=perf_counter()
                             joint_row=agent.store.state["joint_decisions"].get(f"{ident}:{serial}",{})
-                            locked=bool(phase=="TASK" and joint_row.get("observation_request"))
-                            obs,motion=rec.navigate_to(target,ident,obs,exploration_locked=locked)
+                            exploration_route_locked=bool(phase=="TASK" and joint_row.get("observation_request"))
+                            obs,motion=rec.navigate_to(target,ident,obs,exploration_locked=exploration_route_locked)
                             motion["seconds"]=round(perf_counter()-route_start,3)
                             print(f"Waypoint {target['id']}: {motion['moves']} moves, {motion['actions']} actions, "
                                   f"{motion['replans']} replans, {motion['seconds']:.2f}s",flush=True)
