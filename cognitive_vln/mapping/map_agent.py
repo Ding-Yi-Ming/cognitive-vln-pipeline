@@ -439,12 +439,15 @@ class MapAgent:
             from ..semantic.identity_merge import apply_identity_merges
             working.update(apply_identity_merges({**state,**working},row["identity_merges"],key))
             working["working_landmarks"],working["online_instances"]=reconcile_online_identity({**state,**working})
-            from .decision_scope import rebuild_room_memberships
-            working["room_knowledge"]=rebuild_room_memberships({**state,**working})
+            from .decision_scope import refresh_semantic_room_memberships
+            working["room_knowledge"]=refresh_semantic_room_memberships(state,{**state,**working})
         # Persist the measurement obligation before committing semantic state.
         if self.room_policy["online_perception"] and getattr(self,"online_perception",None) is not None:
-            from .landmark_measurement import required_measurements
-            if required_measurements({**state,**working},getattr(self.online_perception,"cfg",{}).get("perception",{})):
+            from .landmark_measurement import required_measurements,decision_measurements
+            cfg=getattr(self.online_perception,"cfg",{}).get("perception",{})
+            measurements=(decision_measurements(joint,{**state,**working}) if cfg.get("defer_instance_fusion",False)
+                          else required_measurements({**state,**working},cfg))
+            if measurements:
                 row["perception_status"]="pending_not_executed"
         if joint.room_exploration:
             refs.update(joint.room_exploration.evidence_refs)
@@ -478,9 +481,21 @@ class MapAgent:
             if category and refs:
                 requests.append({"tool":"sam","frame_refs":refs,"vocabulary_tier":"core" if category in CORE_OBJECTS else "extended","requested_categories":[category],"target_entity_ids":[],"reason":landmark.reason})
                 covered.update((ref,category) for ref in refs)
-        from .landmark_measurement import required_measurements
-        # Native guarantees acquisition even if GPT omitted its optional flag.
-        requests.extend(required_measurements(state,getattr(service,"cfg",{}).get("perception",{})))
+        from .landmark_measurement import required_measurements,decision_measurements
+        cfg=getattr(service,"cfg",{}).get("perception",{})
+        if cfg.get("defer_instance_fusion",False):
+            # GPT chooses the photo and labels; never backfill a per-object
+            # view quota from historical landmarks.
+            requests.extend(decision_measurements(joint,state))
+            from .landmark_discovery import online_detection_category
+            for req in requests:
+                if req["tool"]!="sam":continue
+                req["requested_categories"]=list(dict.fromkeys(c for label in req["requested_categories"]
+                                                              if (c:=online_detection_category(label))))
+                req["directed_landmark_categories"]=list(req["requested_categories"])
+                req["required_landmark_measurement"]=True
+        else:
+            requests.extend(required_measurements(state,cfg))
         # Aggregate requested categories for each photo before applying the
         # request budget, rather than consuming a separate budget per object.
         sam_by_ref={}

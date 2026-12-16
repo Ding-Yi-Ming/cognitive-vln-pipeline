@@ -123,3 +123,32 @@ def test_incremental_detection_room_update_matches_full():
     actual=refresh_detection_room_memberships(s,changed,changed)
     assert actual==rebuild_room_memberships({**s,"working_landmarks":changed})
     assert actual["other"] is s["room_knowledge"]["other"]
+
+def test_semantic_room_delta_matches_full_on_move_add_and_relation():
+    from cognitive_vln.mapping.decision_scope import rebuild_room_memberships,refresh_semantic_room_memberships
+    a=row("f",[.5,.5]);b={**row("f",[.6,.6]),"region_id":"r2"}
+    s={"working_landmarks":{"a":a,"b":b},"room_knowledge":{"one":{"region_id":"r"},"two":{"region_id":"r2"},"three":{"region_id":"r3"}},
+       "working_relations":{"old":{"subject_id":"a","object_id":"r","relation":"object_region"}}}
+    s["room_knowledge"]=rebuild_room_memberships(s)
+    n={**s,"working_landmarks":{"a":{**a,"region_id":"r2"},"b":b,"new":row("f",[.7,.7])},
+       "working_relations":{"new":{"subject_id":"a","object_id":"b","relation":"near"}}}
+    result=refresh_semantic_room_memberships(s,n)
+    assert result==rebuild_room_memberships(n)
+    assert result["three"] is s["room_knowledge"]["three"]
+    assert "a" not in result["one"]["landmarks"] and "a" in result["two"]["landmarks"]
+
+def test_current_decision_only_no_history_measurement_quota():
+    from cognitive_vln.mapping.landmark_measurement import decision_measurements
+    from cognitive_vln.mapping.map_agent_models import LandmarkCandidate
+    from types import SimpleNamespace
+    index={}
+    for i in range(5):
+        index[f"f{i}"]={"source":"measured_capture","rgb_sha256":"r","depth_sha256":"d",
+            "camera_pose_world":{"position":[i,0,0],"rotation_xyzw":[0,0,0,1]},"camera_intrinsics":{"fx":1}}
+    historical=row("f0",[.5,.5])
+    historical["image_points"].update({f"f{i}":[.5,.5] for i in range(4)})
+    s={"evidence_index":index,"working_landmarks":{"old":historical},"joint_decisions":{},"perception_results":[]}
+    p=LandmarkCandidate.model_validate({"proposed_category":"chair","evidence_refs":["f4"],"image_points":{"f4":[.5,.5]}})
+    jobs=decision_measurements(SimpleNamespace(landmark_discovery=[p]),s)
+    assert len(jobs)==1 and jobs[0]["frame_refs"]==["f4"]
+    assert not decision_measurements(SimpleNamespace(landmark_discovery=[]),s)

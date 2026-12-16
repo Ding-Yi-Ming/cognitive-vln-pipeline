@@ -267,7 +267,7 @@ def observing_without_assessment(state,working,joint,request):
     refs=[r for r in request.get("joint_evidence_refs",[]) if
           physical(state["evidence_index"].get(r,{})) and state["evidence_index"][r].get("frame_id")==request.get("frame")]
     if not refs:return {}
-    rooms=deepcopy(state.get("room_knowledge",{}));prior=state.get("active_room")
+    rooms=dict(state.get("room_knowledge",{}));prior=state.get("active_room")
     scene=joint.scene_understanding;region_id=None
     if scene and scene.perspective=="camera_inside_candidate":
         from ..semantic.candidate_resolver import region_identity
@@ -280,9 +280,9 @@ def observing_without_assessment(state,working,joint,request):
     else:rid=prior or room_candidate_id(state,request)
     rev=state["revision"]+1
     if prior and prior!=rid and prior in rooms:
-        old=rooms[prior];old.update(left=True,phase="LEFT",revision=rev)
+        old=rooms[prior]=deepcopy(rooms[prior]);old.update(left=True,phase="LEFT",revision=rev)
         if old["status"] not in {"sufficient","blocked"}:old["status"]="partial"
-    row=rooms.get(rid,new_room(rid,rev))
+    row=deepcopy(rooms[rid]) if rid in rooms else new_room(rid,rev)
     row["task_ids"]=union(row["task_ids"],[request["task"]])
     row["evidence_refs"]=union(row["evidence_refs"],refs)
     if region_id:
@@ -294,20 +294,20 @@ def observing_without_assessment(state,working,joint,request):
     if row["status"] not in {"sufficient","blocked"}:
         row.update(status="observing",phase="INITIAL_OBSERVATION",source="measured_candidate")
     rooms[rid]=row
-    from .decision_scope import rebuild_room_memberships
-    return {"room_knowledge":rebuild_room_memberships({**state,**working,"active_room":rid},rooms),"active_room":rid}
+    from .decision_scope import refresh_semantic_room_memberships
+    return {"room_knowledge":refresh_semantic_room_memberships(state,{**state,**working,"active_room":rid},rooms),"active_room":rid}
 
 def apply_room(state,working,joint,request,key):
     d=joint.room_exploration
     if d is None:return observing_without_assessment(state,working,joint,request)
-    rooms=deepcopy(state.get("room_knowledge",{}))
+    rooms=dict(state.get("room_knowledge",{}))
     prior=state.get("active_room")
     rev=state["revision"]+1
     if prior and prior!=d.room_id and prior in rooms:
-        previous=rooms[prior]
+        previous=rooms[prior]=deepcopy(rooms[prior])
         previous.update(left=True,phase="LEFT",revision=rev)
         if previous["status"] not in {"sufficient","blocked"}:previous["status"]="partial"
-    row=rooms.get(d.room_id,new_room(d.room_id,rev))
+    row=deepcopy(rooms[d.room_id]) if d.room_id in rooms else new_room(d.room_id,rev)
     row["task_ids"]=union(row["task_ids"],[request["task"]])
     row["left"]=False
     row["evidence_refs"]=union(row["evidence_refs"],d.evidence_refs)
@@ -353,14 +353,18 @@ def apply_room(state,working,joint,request,key):
     rooms[d.room_id]=row
     # Cross-room updates must immediately refresh the original room's derived
     # gap index without changing its camera/visit state or semantic assessment.
-    for owner_id,owner in rooms.items():
-        owner_gaps={k:deepcopy(v) for k,v in gaps.items() if v.get("room_id")==owner_id}
+    from collections import defaultdict
+    gaps_by_room=defaultdict(dict)
+    for k,v in gaps.items():gaps_by_room[v.get("room_id")][k]=v
+    for owner_id,owner in list(rooms.items()):
+        owner_gaps=gaps_by_room.get(owner_id,{})
         if owner_gaps!=owner.get("knowledge_gaps",{}):
-            owner["knowledge_gaps"]=owner_gaps
+            owner=rooms[owner_id]=deepcopy(owner)
+            owner["knowledge_gaps"]=deepcopy(owner_gaps)
             owner["unexplored_hypotheses"]=[v["reason"] for v in owner_gaps.values() if v["status"] not in {"resolved","rejected"}]
             owner["revision"]=rev
-    from .decision_scope import rebuild_room_memberships
-    return {"room_knowledge":rebuild_room_memberships({**state,**working,"active_room":d.room_id,"knowledge_gaps":gaps},rooms),"active_room":d.room_id,"knowledge_gaps":gaps}
+    from .decision_scope import refresh_semantic_room_memberships
+    return {"room_knowledge":refresh_semantic_room_memberships(state,{**state,**working,"active_room":d.room_id,"knowledge_gaps":gaps},rooms),"active_room":d.room_id,"knowledge_gaps":gaps}
 
 def finish_room(store,reason):
     state=store.state

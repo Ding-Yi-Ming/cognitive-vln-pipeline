@@ -109,6 +109,30 @@ def required_measurements(state,config=None):
     return list(batches.values())
 
 
+def decision_measurements(joint,state):
+    """Only the current GPT response selects photos; no history view quota.
+
+    A clear point-backed discovery is an implicit request on that specific
+    photo, so ordinary compact object output still reaches SAM. Explicit SAM
+    requests are handled by the caller; raw ledger deduplication remains.
+    """
+    index=state.get("evidence_index",{})
+    batches={}
+    for row in joint.landmark_discovery:
+        if row.status=="uncertain":continue
+        category=online_detection_category(row.proposed_category)
+        if not category:continue
+        for ref in row.image_points:
+            if not measured_view(ref,index):continue
+            key=canonical_ref(ref,index)
+            batch=batches.setdefault(key,{"tool":"sam","frame_refs":[ref],"vocabulary_tier":"full",
+                "requested_categories":[],"directed_landmark_categories":[],"target_entity_ids":[],
+                "reason":"GPT-selected object on this acquired photo","required_landmark_measurement":True})
+            if category not in batch["requested_categories"]:
+                batch["requested_categories"].append(category)
+                batch["directed_landmark_categories"].append(category)
+    return list(batches.values())
+
 def directed_points_index(state):
     """Index point-backed semantics once per fusion, rather than once per photo."""
     result=defaultdict(lambda:defaultdict(list))

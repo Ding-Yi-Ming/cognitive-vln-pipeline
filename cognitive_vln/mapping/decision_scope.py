@@ -266,35 +266,88 @@ def select_local_records(state,request,scope=None,*,view_priority=None):
             add("joint_candidates",ident,row,"current_region_proposal")
     return selected,audit
 
-def rebuild_room_memberships(state, rooms=None):
+def rebuild_room_memberships(state, rooms=None, *, only=None):
     """Rebuild derived indexes from trusted bindings; never delete facts."""
     source_rooms=state.get("room_knowledge",{}) if rooms is None else rooms
     derived={"landmarks","entity_candidates","spatial_relations","portals","resume_task_subgoal"}
     # Do not deep-copy potentially large derived tables just to clear them.
-    rooms={ident:deepcopy({k:v for k,v in row.items() if k not in derived})
-           for ident,row in source_rooms.items()}
+    rooms=dict(source_rooms)
+    selected=set(rooms) if only is None else set(only)&rooms.keys()
     canonical={}
     active=state.get("active_room")
-    for ident,row in sorted(rooms.items(),key=lambda x:(x[0]!=active,x[0])):
+    for ident,row in sorted(source_rooms.items(),key=lambda x:(x[0]!=active,x[0])):
         if row.get("region_id") is not None:canonical.setdefault(row["region_id"],ident)
+        if ident not in selected:continue
+        rooms[ident]=row=deepcopy({k:v for k,v in row.items() if k not in derived})
         for key in ("landmarks","entity_candidates","spatial_relations","portals"):row[key]={}
-        row.pop("resume_task_subgoal",None)
     for source,dest in (("working_landmarks","landmarks"),("entities","entity_candidates"),("online_instances","entity_candidates")):
         for ident,row in state.get(source,{}).items():
             owner=established_owner_region(state,row)
             rid=canonical.get(owner)
-            if rid is not None:rooms[rid][dest][ident]={**deepcopy(row),"region_id":owner}
+            if rid in selected:rooms[rid][dest][ident]={**deepcopy(row),"region_id":owner}
     for ident,row in {**state.get("working_portals",{}),**state.get("portals",{})}.items():
         sides=verified_portal_sides(row) or semantic_portal_sides(row)
         for side in sides:
-            if side in canonical:rooms[canonical[side]]["portals"][ident]=deepcopy(state.get("working_portals",{}).get(ident,row))
-    for room in rooms.values():
+            if canonical.get(side) in selected:rooms[canonical[side]]["portals"][ident]=deepcopy(state.get("working_portals",{}).get(ident,row))
+    for rid in selected:
+        room=rooms[rid]
         owned=set(room["landmarks"])|set(room["entity_candidates"])|set(room["portals"])
         if room.get("region_id"):owned.add(room["region_id"])
         for ident,row in state.get("working_relations",{}).items():
             if row.get("semantic_status")!="superseded" and {row.get("subject_id"),row.get("object_id")}<=owned:
                 room["spatial_relations"][ident]=deepcopy(row)
     return rooms
+
+def refresh_semantic_room_memberships(previous,current,rooms=None):
+    """Exactly rebuild affected room indexes, retaining unaffected room rows.
+
+    Ownership corrections affect both rooms. Region alias/canonical changes,
+    portal sides, relation edits and native entity binding changes are included.
+    Full table comparison is retained for correctness; no unrelated room's
+    member payloads or relation indexes are reconstructed.
+    """
+    old_rooms=previous.get("room_knowledge",{})
+    source=current.get("room_knowledge",{}) if rooms is None else rooms
+    fields=("landmarks","entity_candidates","spatial_relations","portals")
+    def canonical(state,rows):
+        out={}
+        for rid,row in sorted(rows.items(),key=lambda x:(x[0]!=state.get("active_room"),x[0])):
+            if row.get("region_id") is not None:out.setdefault(row["region_id"],rid)
+        return out
+    before=canonical(previous,old_rooms);after=canonical(current,source)
+    dirty={rid for rid,row in source.items() if rid not in old_rooms
+           or row.get("region_id")!=old_rooms[rid].get("region_id")
+           or any(field not in row for field in fields) or "resume_task_subgoal" in row}
+    for region in before.keys()|after.keys():
+        if before.get(region)!=after.get(region):dirty.update((before.get(region),after.get(region)))
+    for section in ("working_landmarks","entities","online_instances"):
+        old=previous.get(section,{});new=current.get(section,{})
+        for ident in old.keys()|new.keys():
+            a=old.get(ident);b=new.get(ident)
+            ar=before.get(established_owner_region(previous,a)) if a is not None else None
+            br=after.get(established_owner_region(current,b)) if b is not None else None
+            if ar!=br or a!=b:dirty.update((ar,br))
+    old_portals={**previous.get("working_portals",{}),**previous.get("portals",{})}
+    new_portals={**current.get("working_portals",{}),**current.get("portals",{})}
+    for ident in old_portals.keys()|new_portals.keys():
+        a=old_portals.get(ident,{});b=new_portals.get(ident,{})
+        ar={before.get(side) for side in (verified_portal_sides(a) or semantic_portal_sides(a))}
+        br={after.get(side) for side in (verified_portal_sides(b) or semantic_portal_sides(b))}
+        if ar!=br or a!=b or previous.get("working_portals",{}).get(ident)!=current.get("working_portals",{}).get(ident):
+            dirty.update(ar|br)
+    old_rel=previous.get("working_relations",{});new_rel=current.get("working_relations",{})
+    changed=[(ident,old_rel.get(ident),new_rel.get(ident)) for ident in old_rel.keys()|new_rel.keys()
+             if old_rel.get(ident)!=new_rel.get(ident)]
+    if changed:
+        for rid,room in source.items():
+            if rid in dirty:continue
+            owned=set(room.get("landmarks",{}))|set(room.get("entity_candidates",{}))|set(room.get("portals",{}))
+            if room.get("region_id"):owned.add(room["region_id"])
+            if any(ident in room.get("spatial_relations",{}) or any(
+                    row and {row.get("subject_id"),row.get("object_id")}<=owned for row in (a,b))
+                    for ident,a,b in changed):dirty.add(rid)
+    dirty.discard(None)
+    return rebuild_room_memberships(current,source,only=dirty)
 
 def refresh_detection_room_memberships(state,landmarks,changed):
     """SAM changes detection evidence, not ownership or relation endpoints.
