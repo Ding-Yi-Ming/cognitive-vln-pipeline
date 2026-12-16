@@ -150,12 +150,15 @@ def test_agent_observation_round_trip_and_exact_replay(tmp_path):
     agent.observe(f0,root=tmp_path)
     base={"task":"t","seq":1,"frame":"f0","phase":"TASK","exploration_scope":"task_integrated",
         "instruction":"Find a useful landmark","views":["front"],"navigation_targets":[],
-        "scan_yaws":[15],"max_forward_steps_by_yaw":{},"survey_available":True}
+        "scan_yaws":[15],"max_forward_steps_by_yaw":{},"survey_available":True,
+        "cognition_event":{"requires_joint_cognition":True,"reasons":["TASK_START"]}}
     class Teacher:
         calls=0
         def request_settings(self,request):return {"model":"test"}
         def json_request(self,prompt,request,images):
             self.calls+=1;ctx=request["room_context"];ref=request["frame"]+":front"
+            assert request["room_assessment_required"] is True
+            assert "room_exploration" in request["action_schema"]["required"]
             assert request["working_relations"]=={}
             assert "important_relations accepts keys of working_relations" in prompt
             assert "portal_assessments accepts keys of working_portals" in prompt
@@ -272,3 +275,36 @@ def test_space_cannot_be_certified_by_historical_rgb_only(tmp_path):
                    traversable_space_assessment=dimension("original:front"))
     with pytest.raises(ValueError,match="measured RGB-D"):
         validate_room(joint,req,store.state)
+
+
+@pytest.mark.parametrize("reasons,cognition,required",[
+    (["TASK_START"],True,True),
+    (["PERIODIC_COGNITION"],True,True),
+    (["NEW_LANDMARK_CANDIDATE"],True,True),
+    (["APPROACH_PORTAL"],True,True),
+    (["ROOM_ENTERED"],False,True),
+    (["OBSERVATION_COMPLETED"],True,True),
+    (["KNOWLEDGE_GAP"],False,True),
+    (["NAVIGATION_REPLAN"],False,False),
+    (["GEOMETRY_CONFLICT"],True,False),
+    (["MAPPING_LOOP_RECOVERY"],True,False),
+    (["GEOMETRY_CONFLICT","ROOM_ENTERED"],True,True),
+])
+def test_room_assessment_required_by_native_event(tmp_path,reasons,cognition,required):
+    from cognitive_vln.mapping.room_exploration import room_assessment_required
+    from cognitive_vln.mapping.agent_prompts import build_joint_prompt
+    store,req=fixture(tmp_path)
+    req["cognition_event"]={"reasons":reasons,"requires_joint_cognition":cognition}
+    assert room_assessment_required(req) is required
+    joint=decision(store.state,req)
+    missing=joint.model_copy(update={"room_exploration":None})
+    if required:
+        with pytest.raises(ValueError,match="room_exploration required"):
+            validate_room(missing,req,store.state)
+        validate_room(joint,req,store.state)
+        assert "both assessments are mandatory" in build_joint_prompt(req)
+    else:
+        validate_room(missing,req,store.state)
+    disabled={**req,"room_exploration_policy":{"room_sufficiency":False}}
+    assert not room_assessment_required(disabled)
+    validate_room(missing,disabled,store.state)

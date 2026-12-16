@@ -57,7 +57,32 @@ def bind_new_gap(joint,state):
         "target_knowledge_gap":ident,"target_new_gap_index":None})})
 
 
+def room_assessment_required(request):
+    """Derive the obligation from native event metadata, not model output.
+
+    Legacy callers without event metadata keep the optional contract.
+    Explicit room/gap events require an assessment even if navigation also
+    needs replanning. Geometry-only repair/recovery is not room cognition.
+    """
+    if not (request.get("room_exploration_policy") or {}).get("room_sufficiency",True):
+        return False
+    event=request.get("cognition_event") or {}
+    reasons={str(x).upper() for x in event.get("reasons",[])}
+    if event.get("event_type"):reasons.add(str(event["event_type"]).upper())
+    if any(any(tag in reason for tag in ("ROOM","REGION","GAP","PORTAL","LANDMARK","OBSERVATION")) for reason in reasons):
+        return True
+    if event.get("requires_joint_cognition") is not True:
+        return False
+    semantic_reasons={reason for reason in reasons if not any(tag in reason for tag in
+        ("GEOMETRY","CONFLICT","RECOVERY","REPAIR","NAVIGATION_REPLAN"))}
+    return bool(semantic_reasons) or not reasons
+
+def validate_room_presence(joint,request):
+    if room_assessment_required(request) and joint.room_exploration is None:
+        raise ValueError("room_exploration required for this cognition event: submit current room object_visibility_assessment and traversable_space_assessment (uncertain or insufficient when evidence is incomplete)")
+
 def validate_room(joint,request,state):
+    validate_room_presence(joint,request)
     d=joint.room_exploration
     if d is None:return
     ctx=request.get("room_context") or room_context(state,request,request.get("joint_evidence_refs",[]))

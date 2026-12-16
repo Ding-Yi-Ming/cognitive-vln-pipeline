@@ -41,7 +41,7 @@ If a validation error is supplied choose another valid offered operation; do not
 JOINT_PROMPT="""You are the navigation and mapping Agent. Follow the full current instruction using RGB, local map memory, pose and actual execution feedback. Build reusable semantic knowledge.
 Choose one operation and offered target from operation_catalog. Do not invent IDs, coordinates or actions. STOP means actual task completion, BLOCKED means no safe useful progress. Native owns ordinary frontier selection, geometry, motion and safety; unknown is not traversable. Historical RGB aids recognition, not physical clearance. Never use official maps or reference goals.
 room_context contains the current and directly adjacent rooms only. region_id denotes established object ownership, not camera visibility; omit it for an unbound candidate. Reuse offered identities only with evidence; keep distinct physical objects separate even if their categories match. Report only new, changed or conflicting facts and cite offered joint_evidence_refs. Proposals are not verified facts.
-Choose available perception tools only when they add useful knowledge. Respect room_exploration_policy. For ordinary movement omit observation_request and candidate_viewpoint_id. Continue the original task; a sufficient room is not task STOP.
+Choose available perception tools only when they add useful knowledge. Respect room_exploration_policy. For ordinary movement omit observation_request and candidate_viewpoint_id. Continue the original task; a sufficient room is not task STOP. If room_assessment_required is true, room_exploration and both assessments are mandatory; use uncertain or insufficient for incomplete evidence, never omit the assessment.
 Return a single JointMappingDecision JSON matching action_schema (navigation, task_progress, decision_summary required); omit unchanged optional updates. Keep features and cues short noun phrases. Room is an atomic functional category; camera_inside_candidate must match scene_understanding and measured current evidence. Use visible_only for distant regions. If validation failed, choose a valid offered operation."""
 ROOM_EVENT="""Room cognition: assess important object visibility and traversable-space extent/boundaries independently. Sufficient requires both, current measured inside-camera evidence, concrete facts, resolved_knowledge_refs and a reason. Material occlusions, unknown boundaries and high-priority gaps remain unresolved. New gap: omit gap_id. Resolve a known gap only with acquired observation evidence. For a dedicated observation match the offered target, observation_request, candidate_viewpoint_id and pending gap (target_knowledge_gap or target_new_gap_index). important_relations accepts keys of working_relations; portal_assessments accepts keys of working_portals. Honor budget; preserve partial knowledge if blocked."""
 PERCEPTION_EVENT="""Discover meaningful furniture, appliances, distinctive landmarks, doors, stairs and openings, not small clutter or ordinary walls/floors/ceilings. Request SAM only for sufficiently visible objects where segmentation adds useful evidence; reuse adequate prior masks. Do not request the entire vocabulary. A SAM mask alone is not a verified 3D object. Distinct objects require distinct identities. A tool request is not a completed result. Use offered target IDs and actual measured frame_refs for spatial/portal tools."""
@@ -53,9 +53,10 @@ def build_joint_prompt(request):
     reasons=" ".join(str(x) for x in event.get("reasons",[]))
     parts=[JOINT_PROMPT]
     cognition=event.get("requires_joint_cognition",True)
+    from .room_exploration import room_assessment_required
     if cognition:
         parts.extend([ROOM_EVENT,PERCEPTION_EVENT,PORTAL_EVENT])
-    elif any(x in reasons for x in ("GAP","ROOM")):
+    elif room_assessment_required(request):
         parts.append(ROOM_EVENT)
     if not cognition and "PORTAL" in reasons:parts.append(PORTAL_EVENT)
     if request.get("geometry_repair_candidates") or request.get("mapping_loop_recovery") or "CONFLICT" in reasons:
