@@ -224,7 +224,13 @@ class MapAgent:
         cognition_id=cognition_fingerprint(request,state,refs,images,teacher.request_settings(request),prompt)
         cached=self.processing_ledger.stage("cognition",cognition_id)
         obs_used=sum(v.get("task")==request["task"] and v.get("observation_request") is not None for v in state["joint_decisions"].values())
-        available=["sam","entity_review","spatial_understanding","portal_verification"] if self.room_policy["online_perception"] and self.online_perception is not None and not self.online_perception.disabled else []
+        available=[]
+        if self.room_policy["online_perception"] and self.online_perception is not None and not self.online_perception.disabled:
+            available=["sam"]
+            if selected["working_regions"]:available.append("spatial_understanding")
+            if selected["working_portals"]:available.append("portal_verification")
+            # No routine second semantic classifier after GPT's clear decision.
+            # Legacy entity_review remains available to explicit offline tools.
         request={**request,"joint_evidence_refs":refs,"available_perception_tools":available,
                  "remaining_observation_budget":max(0,self.config["max_observation_subtasks_per_task"]-obs_used) if self.room_policy["active_observation"] else 0,
                  "room_exploration_policy":dict(self.room_policy),
@@ -247,12 +253,12 @@ class MapAgent:
                  "known_semantic_ids":{"regions":list(selected["working_regions"]),"entities":list(selected["entities"]),
                     "portals":list(selected["working_portals"]),"joint_candidates":list(selected["joint_candidates"]),
                     "online_instances":list(selected["online_instances"])},
-                 "recent_online_instances":{k:_selected(v,("category","status","association_status","region_id","region_binding_status","evidence_refs")) for k,v in {**selected["entities"],**selected["online_instances"]}.items()},
+                 "recent_online_instances":{k:_selected(v,("category","status","association_status","region_id","region_binding_status","region_binding_source","semantic_status","detector_hints","position","matched_landmark_id","evidence_refs")) for k,v in {**selected["entities"],**selected["online_instances"]}.items()},
                  "recent_region_candidates":{k:_selected(v,("region_category","features","evidence_refs")) for k,v in relevant_rows("joint_candidates",24) if v.get("kind")=="region_candidate"},
                  "working_regions":{k:_selected(v,("category","features","semantic_status","observation_status","representative_evidence_refs","adjacent_region_ids")) for k,v in relevant_rows("working_regions",40)},
                  "working_portals":{k:_selected(v,("description","candidate_region_ids","semantic_status","geometry_status","motion_status","evidence_refs")) for k,v in relevant_rows("working_portals",30)},
                  "working_relations":{k:_selected(v,("subject_id","relation","object_id","evidence_refs")) for k,v in relevant_rows("working_relations",30)},
-                 "working_landmarks":{k:_selected(v,("visual_description","proposed_category","detector_category","navigation_role","region_id","region_binding_status","candidate_entity_ids","visual_attributes","importance","visibility","confidence","semantic_status","geometry_status","evidence_refs","detection_status","detection_tasks")) for k,v in relevant_rows("working_landmarks",40)},
+                 "working_landmarks":{k:_selected(v,("visual_description","proposed_category","detector_category","navigation_role","region_id","region_binding_status","region_binding_source","matched_entity_id","canonical_entity_id","candidate_entity_ids","visual_attributes","importance","visibility","confidence","semantic_status","geometry_status","evidence_refs","detection_status","detection_tasks")) for k,v in relevant_rows("working_landmarks",40)},
                  "available_perception_tools":available}
         # Progress belongs to the current task only, not to a remembered room.
         previous_task=next((v for k,v in reversed(list(state["joint_decisions"].items())) if k!=decision_key and v.get("task")==request["task"]),{})
@@ -345,7 +351,7 @@ class MapAgent:
                 validate_visible_decision(joint,native_model_context)
                 from .room_exploration import bind_new_gap,bind_room_identity
                 joint=bind_room_identity(joint,request,self.store.state)
-                joint=bind_new_gap(joint,self.store.state)
+                joint=bind_new_gap(joint,self.store.state,request)
                 if (joint.navigation.operation,joint.navigation.target_id) not in operation_keys(model_context):
                     raise ValueError("operation or target ID was not offered in the model view")
                 if joint.room_exploration:
@@ -370,7 +376,7 @@ class MapAgent:
                 if scene and scene.region_category and scene.perspective=="camera_inside_candidate" and not action.observations.room:
                     action=action.model_copy(update={"observations":action.observations.model_copy(update={"room":scene.region_category,"room_features":scene.features})})
                     from .room_exploration import proposed_gaps
-                    execution_choice(action,request,self.phase,known_gaps=proposed_gaps(self.store.state,joint.room_exploration))
+                    execution_choice(action,request,self.phase,known_gaps=proposed_gaps(self.store.state,joint.room_exploration,request))
             except (ValidationError,ValueError,TypeError,KeyError) as error:
                 self.processing_ledger.record_stage("cognition",cognition_id,"failed",{**info,"error":str(error)[:500]})
                 self.audit({"event":"agent_action_rejected","response":raw,"reason":str(error)})

@@ -86,7 +86,7 @@ def validate_joint(decision,request,state,phase):
     if not policy.get("active_observation",True) and decision.observation_request:raise ValueError("active observation disabled by experiment policy")
     from .room_exploration import validate_room, proposed_gaps
     validate_room(decision,request,state)
-    room_gaps=proposed_gaps(state,decision.room_exploration)
+    room_gaps=proposed_gaps(state,decision.room_exploration,request)
     choice=execution_choice(decision.navigation,request,phase,known_gaps=room_gaps)
     evidence=state["evidence_index"]
     allowed=set(request.get("joint_evidence_refs",[]))

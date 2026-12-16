@@ -21,7 +21,7 @@ def safe_viewpoints(request):
     return live_viewpoint_candidates(request.get("navigation_targets",[]),
                                      request.get("max_observation_detour_m",4),admitted_goals=admitted)
 
-def proposed_gaps(state,decision):
+def proposed_gaps(state,decision,request=None):
     result=deepcopy(state["knowledge_gaps"])
     if decision is None:return result
     for proposal in decision.unresolved_knowledge:
@@ -29,8 +29,16 @@ def proposed_gaps(state,decision):
         old=result.get(ident,{})
         if proposal.gap_id and (not old or old.get("room_id")!=decision.room_id):
             raise ValueError("room gap ID must name an existing gap owned by this room")
-        if proposal.status=="resolved" and (not old or not set(proposal.evidence_refs)&set(old.get("observation_evidence_refs",[]))):
-            raise ValueError("gap resolution requires newly acquired observation evidence")
+        if proposal.status=="resolved":
+            index=state.get("evidence_index",{})
+            previous={index.get(r,{}).get("evidence_id",r) for r in old.get("evidence_refs",[])}
+            normal_observation={r for r in proposal.evidence_refs if request and r in request.get("joint_evidence_refs",[])
+                and index.get(r,{}).get("frame_id")==request.get("frame") and physical(index.get(r,{}))
+                and index.get(r,{}).get("evidence_id",r) not in previous}
+            acquired=set(proposal.evidence_refs)&set(old.get("observation_evidence_refs",[]))
+            if not old or not (acquired or normal_observation):
+                raise ValueError("gap resolution requires newly acquired observation evidence")
+            old={**old,"observation_evidence_refs":union(old.get("observation_evidence_refs",[]),list(normal_observation))}
         result[ident]={**old,"room_id":decision.room_id,"target_id":decision.room_id,
             "kind":proposal.kind,"reason":proposal.description,"importance":proposal.importance,
             "status":proposal.status,"source":"gpt_room_exploration","candidate_nodes":old.get("candidate_nodes",[]),
@@ -38,7 +46,7 @@ def proposed_gaps(state,decision):
             "revision":state["revision"]+1}
     return result
 
-def bind_new_gap(joint,state):
+def bind_new_gap(joint,state,request=None):
     """Resolve a request-local index into a deterministic program-owned ID."""
     action=joint.navigation
     index=action.target_new_gap_index
@@ -53,7 +61,7 @@ def bind_new_gap(joint,state):
         raise ValueError("new gap index must select a pending proposal without an ID")
     ident=gap_id(d.room_id,proposal)
     # Validate ownership and resolution conditions before binding.
-    proposed_gaps(state,d)
+    proposed_gaps(state,d,request)
     return joint.model_copy(update={"navigation":action.model_copy(update={
         "target_knowledge_gap":ident,"target_new_gap_index":None})})
 
@@ -153,7 +161,7 @@ def validate_room(joint,request,state):
         raise ValueError("unknown room relation")
     if not set(d.portal_assessments)<=set(state.get("working_portals",{}))|set(state.get("portals",{})):
         raise ValueError("unknown room portal")
-    gaps=proposed_gaps(state,d)
+    gaps=proposed_gaps(state,d,request)
     if not set(d.resolved_knowledge_refs)<=known|allowed:raise ValueError("unknown sufficiency reference")
     if any(r in gaps and gaps[r].get("status")!="resolved" for r in d.resolved_knowledge_refs):
         raise ValueError("unresolved gap cannot be cited as resolved knowledge")
@@ -273,7 +281,7 @@ def apply_room(state,working,joint,request,key):
             row["observed_view_sectors"].append(dict(evidence_ref=ref,evidence_refs=[ref],
                 camera_pose_world=evidence["camera_pose_world"],source="measured",status="observed",revision=rev))
     # Model importance and shared images are not ownership evidence.
-    gaps=proposed_gaps({**state,"knowledge_gaps":working.get("knowledge_gaps",state["knowledge_gaps"])},d)
+    gaps=proposed_gaps({**state,"knowledge_gaps":working.get("knowledge_gaps",state["knowledge_gaps"])},d,request)
     row["knowledge_gaps"]={k:v for k,v in gaps.items() if v.get("room_id")==d.room_id}
     row["unexplored_hypotheses"]=[v["reason"] for v in row["knowledge_gaps"].values() if v["status"]!="resolved"]
     status={"continue":"needs_more_evidence","sufficient":"sufficient","blocked":"blocked"}[d.exploration_status]

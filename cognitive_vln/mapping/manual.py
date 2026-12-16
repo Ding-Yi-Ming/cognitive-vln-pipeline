@@ -1652,7 +1652,9 @@ def collect(args, cfg):
                                     correction={**request,"validation_feedback":str(exc),"previous_invalid_response":raw}
                                     if count_global: global_gpt_requests+=1
                                     with rec.timed("gpt"):
-                                        corrected=agent.decide(teacher,correction,images,supplement_enabled=False)
+                                        corrected=agent.decide(teacher,correction,images,supplement_enabled=False,
+                                            evidence_root=root,evidence_budgets=(cfg.get("cognition",{}).get("max_images",3),
+                                            cfg.get("cognition",{}).get("complex_max_images",4)))
                                     try:
                                         choice=validate_action(corrected,request)
                                     except ValueError as exc:

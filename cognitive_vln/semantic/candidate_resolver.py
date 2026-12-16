@@ -35,7 +35,7 @@ def resolve_candidates(state,key,row):
                  "evidence_refs":_union(old.get("evidence_refs",[]),refs),"candidate_nodes":[]}
     def resolve_semantic_gap(ident,reason,refs):
         k="online:"+ident+":"+reason
-        if k in gaps and set(refs)&set(gaps[k].get("observation_evidence_refs",[])):
+        if k in gaps and (set(refs)&set(gaps[k].get("observation_evidence_refs",[])) or set(refs)-set(gaps[k].get("evidence_refs",[]))):
             gaps[k].update(status="resolved",resolved_revision=revision,resolution="GPT semantic reassessment using acquired observation; geometry still separate")
     def base(proposal):
         return {"semantic_status":"unresolved" if proposal.get("status")=="uncertain" else "gpt_assessed",
@@ -75,7 +75,7 @@ def resolve_candidates(state,key,row):
         if action=="uncertain" or (old.get("category") and new["category"]!=old["category"] and action!="update_existing"):
             new["category"]=old.get("category") or new["category"]
             new["semantic_status"]="unresolved"
-        if new["semantic_status"]=="unresolved" or not new["inside_evidence_refs"]:
+        if new["semantic_status"]=="unresolved":
             gap(ident,"region","region_inside_or_semantics_unresolved",new["evidence_refs"])
         else:resolve_semantic_gap(ident,"region_inside_or_semantics_unresolved",refs)
         regions[ident]=new
@@ -99,19 +99,19 @@ def resolve_candidates(state,key,row):
         ident=ident or _id(state,key,"portal",i)
         old=portals.get(ident,{})
         new=base(item)
+        previous_sides=old.get("candidate_region_ids",[])
+        if len(sides)<2 and len(set(sides)|set(previous_sides))<=2:sides=list(dict.fromkeys([*previous_sides,*sides]))
         new.update(portal_id=ident,description=item["opening_description"],
-                   candidate_region_ids=sides or old.get("candidate_region_ids",[]),
+                   candidate_region_ids=sides or previous_sides,
                    evidence_refs=_union(old.get("evidence_refs",[]),item["evidence_refs"]),
                    threshold_pixels={**old.get("threshold_pixels",{}),**item.get("threshold_pixels",{})},
                    motion_status="unknown",
                    evidence_fingerprints={**old.get("evidence_fingerprints",{}),**new["evidence_fingerprints"]})
-        if len(new["candidate_region_ids"])<2 or not new["threshold_pixels"] or new["semantic_status"]=="unresolved":
+        if len(new["candidate_region_ids"])<2 or new["semantic_status"]=="unresolved":
             gap(ident,"portal","portal_evidence_unresolved",new["evidence_refs"])
-        if new["semantic_status"]=="gpt_assessed" and len(new["candidate_region_ids"])==2:
-            # A semantic connection does not create physical traversability.
-            for a,b in (new["candidate_region_ids"],list(reversed(new["candidate_region_ids"]))):
-                if a in regions and b in regions:
-                    regions[a]["adjacent_region_ids"]=_union(regions[a].get("adjacent_region_ids",[]),[b])
+        else:resolve_semantic_gap(ident,"portal_evidence_unresolved",item["evidence_refs"])
+        # Portal adjacency is derived from this authoritative semantic pair
+        # in decision_scope, not copied into region adjacency or motion edges.
         portals[ident]=new
     for i,item in enumerate(row.get("spatial_relations",[])):
         fields=("subject_id","relation","object_id")
@@ -123,7 +123,7 @@ def resolve_candidates(state,key,row):
     for i,item in enumerate(row.get("entity_associations",[])):
         ident=_id(state,key,"assessment",i)
         entities[ident]={**base(item),**{k:item[k] for k in ("category","candidate_entity_ids","hypothesis","requires_detection")}}
-        if item["requires_detection"] or item["hypothesis"]=="ambiguous":
+        if item["hypothesis"]=="ambiguous":
             gap(ident,"entity","instance_association_unresolved",item["evidence_refs"])
     prior_landmarks=deepcopy(landmarks)
     claimed_landmarks=set()
@@ -138,7 +138,9 @@ def resolve_candidates(state,key,row):
             " ".join(v.get("visual_description","").casefold().split())==description and
             v.get("detector_category")==normalized and
             set(v.get("evidence_refs",[]))&set(item["evidence_refs"])]
-        ident=item.get("landmark_id") or (matches[0] if len(matches)==1 else _id(state,key,"landmark",i))
+        explicit_match=item.get("matched_entity_id")
+        by_instance=[k for k,v in prior_landmarks.items() if k not in claimed_landmarks and explicit_match and v.get("matched_entity_id")==explicit_match]
+        ident=item.get("landmark_id") or (by_instance[0] if len(by_instance)==1 else matches[0] if len(matches)==1 else _id(state,key,"landmark",i))
         claimed_landmarks.add(ident)
         old=landmarks.get(ident,{})
         fresh=base(item)
@@ -151,6 +153,7 @@ def resolve_candidates(state,key,row):
         if item.get("status")!="uncertain" and (not conflict or item.get("correct_existing")):
             owner=asserted_owner or owner
         if item.get("status")=="uncertain":matched=old.get("matched_entity_id")
+        match_row=state.get("online_instances",{}).get(matched,{}) if matched else {}
         if conflict:
             # Preserve the identity hypothesis, but do not silently replace
             # its category/region when a new view contradicts it.
@@ -162,6 +165,8 @@ def resolve_candidates(state,key,row):
             "region_id":owner,"region_binding_status":"established" if owner is not None else "pending",
             "region_binding_source":"gpt" if owner is not None and asserted_owner and item.get("status")!="uncertain" else old.get("region_binding_source"),
             "matched_entity_id":matched,
+            "matched_entity_signature":match_row.get("signature") or old.get("matched_entity_signature"),
+            "matched_entity_mask_keys":match_row.get("mask_observation_keys") or old.get("matched_entity_mask_keys",[]),
             "candidate_entity_ids":_union(old.get("candidate_entity_ids",[]),item.get("candidate_entity_ids",[])),
             "visual_attributes":_union(old.get("visual_attributes",[]),item.get("visual_attributes",[])),
             "canonical_entity_id":matched if matched in state.get("entities",{}) else old.get("canonical_entity_id"),
