@@ -4,7 +4,7 @@ import json
 import math
 from collections import defaultdict
 
-MODEL_CONTEXT_VERSION="joint-context-v13-local"
+MODEL_CONTEXT_VERSION="joint-context-v14-local"
 # These fields identify runtime records, not model-selectable objects.
 _INTERNAL={"state_revision","agent_phase","cognition_task_id","input_evidence_ids",
            "exploration_registry_revision","exploration_policy_version","coverage_cache_stats",
@@ -331,3 +331,38 @@ def project_prompt_context(context):
     for row in result.get("working_landmarks",{}).values():
         if "candidate_entity_ids" in row:row["candidate_entity_ids"]=[r for r in row["candidate_entity_ids"] if r in entities]
     return clean(result)
+
+
+# Request-local aliases only for semantic identities; never alias native operations.
+_ALIAS_FIELDS={"id","room_id","active_room_id","room_candidate_id","region_id","landmark_id","portal_id","relation_id","target_id","target_knowledge_gap","gap_id","subject_id","object_id","canonical_entity_id","candidate_entity_ids","adjacent_region_ids","candidate_region_ids","target_entity_ids","target_region_ids","target_portal_ids","important_entities","important_relations","portal_assessments","resolved_knowledge_refs","landmark_ids","portal_ids","relation_ids","entity_candidate_ids","knowledge_gap_ids","regions","entities","portals","joint_candidates","online_instances"}
+
+def alias_context(context):
+    """Deterministic reversible semantic ID compression. Mapping is local, not sent."""
+    tables={"working_regions":"r","working_landmarks":"l","recent_online_instances":"e","working_portals":"p","working_relations":"x","open_knowledge_gaps":"g","recent_region_candidates":"c"}
+    reserved={r.get("target_id") for r in context.get("operation_catalog",[])}
+    reserved.update(context.get("joint_evidence_refs",[]))
+    forward={}
+    for key,prefix in tables.items():
+        for i,ident in enumerate(sorted(context.get(key,{})),1):
+            if len(ident)>20 and ident not in reserved and ident not in forward:forward[ident]=f"@{prefix}{i}"
+    room=context.get("room_context") or {}
+    room_ids=set(room.get("rooms",{}))|{x for x in (room.get("room_candidate_id"),room.get("active_room_id")) if x}
+    for i,ident in enumerate(sorted(room_ids),1):
+        if len(ident)>20 and ident not in reserved and ident not in forward:forward[ident]=f"@room{i}"
+    def walk(value,field=None):
+        if isinstance(value,dict):
+            return {forward.get(k,k) if field in {*tables,"rooms"} else k:deepcopy(v) if k=="action_schema" else walk(v,k) for k,v in value.items()}
+        if isinstance(value,list):return [walk(x,field) for x in value]
+        return forward.get(value,value) if isinstance(value,str) and field in _ALIAS_FIELDS else value
+    return walk(context),{v:k for k,v in forward.items()}
+
+def restore_response_aliases(response,aliases):
+    """Resolve only schema identity fields before validation; reject unknown aliases."""
+    def walk(value,field=None):
+        if isinstance(value,dict):return {k:walk(v,k) for k,v in value.items()}
+        if isinstance(value,list):return [walk(x,field) for x in value]
+        if isinstance(value,str) and field in _ALIAS_FIELDS and value.startswith("@"):
+            if value not in aliases:raise ValueError("semantic alias was not offered in this request")
+            return aliases[value]
+        return value
+    return walk(response)

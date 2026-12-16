@@ -67,3 +67,26 @@ def test_visible_semantic_allowlist_rejects_hidden_known_identity():
         "task_progress":{},"decision_summary":"done","map_updates":[{"target_id":"hidden","operation":"request_review","reason":"review","evidence_refs":["f:front"]}]})
     with pytest.raises(ValueError,match="not offered"):
         validate_visible_decision(joint,{"joint_evidence_refs":["f:front"]})
+
+
+def test_request_local_alias_roundtrip_and_unknown_rejection():
+    import pytest
+    from cognitive_vln.mapping.model_context import alias_context,restore_response_aliases
+    ident="landmark_"+"x"*32
+    context={"instruction":ident,"working_landmarks":{ident:{"category":"chair"}},"operation_catalog":[{"operation":"navigate","target_id":"native"}],"room_context":{"rooms":{"a":{"landmark_ids":[ident]}}}}
+    view,reverse=alias_context(context)
+    assert list(view["working_landmarks"])==["@l1"]
+    assert view["room_context"]["rooms"]["a"]["landmark_ids"]==["@l1"]
+    assert view["instruction"]==ident and view["operation_catalog"]==context["operation_catalog"]
+    assert restore_response_aliases({"landmark_id":"@l1"},reverse)=={"landmark_id":ident}
+    with pytest.raises(ValueError,match="not offered"):
+        restore_response_aliases({"landmark_id":"@l2"},reverse)
+
+def test_remote_rooms_do_not_expand_local_projection():
+    s=state();req={"frame":"f","instruction":"find sofa"}
+    baseline,_=select_local_records(s,req)
+    for i in range(10000):
+        s["room_knowledge"][f"remote{i}"]={"region_id":f"R{i}"}
+        s["working_regions"][f"R{i}"]={}
+    actual,_=select_local_records(s,req)
+    assert baseline==actual

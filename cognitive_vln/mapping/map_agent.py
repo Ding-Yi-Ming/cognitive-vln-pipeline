@@ -297,12 +297,15 @@ class MapAgent:
             info={"task":request["task"],"purpose":"joint_cognition" if request.get("cognition_event",{}).get("requires_joint_cognition",True) else "navigation_replan","event":request.get("cognition_event"),"input_evidence_ids":context["input_evidence_ids"],"input_revision":state["revision"],"model":teacher.request_settings(request),"prompt_hash":sha256(prompt.encode()).hexdigest()}
             self.processing_ledger.record_stage("cognition",cognition_id,"running",info)
             try:
-                model_context=project_prompt_context(context)
+                from .model_context import alias_context,restore_response_aliases
+                native_model_context=project_prompt_context(context)
+                model_context,semantic_aliases=alias_context(native_model_context)
                 from ..io import write_json
                 archive=self.store.root/"model_requests"/(uuid4().hex+".json")
                 write_json(archive,{"context_version":MODEL_CONTEXT_VERSION,"request_full":context,
                     "model_context":model_context,"model_operations":model_context["operation_catalog"],
-                    "selection_audit":selection_audit,"image_aliases":image_aliases,
+                    "selection_audit":selection_audit,"image_aliases":image_aliases,"semantic_aliases":semantic_aliases,
+                    "request_fingerprint":replay_id,
                     "native_target_bindings":{r["target_id"]:{k:r[k] for k in ("frontier_id","goal_id","goal_revision","viewpoint_id") if k in r}
                         for r in context["operation_catalog"] if r.get("target_id") is not None}})
                 info.update(context_version=MODEL_CONTEXT_VERSION,full_request_path=str(archive),
@@ -316,9 +319,9 @@ class MapAgent:
                 self.processing_ledger.record_stage("cognition",cognition_id,"failed",{**info,"error":str(error)[:500]})
                 raise
             try:
-                joint=JointMappingDecision.model_validate(raw)
+                joint=JointMappingDecision.model_validate(restore_response_aliases(raw,semantic_aliases))
                 from .decision_scope import validate_visible_decision
-                validate_visible_decision(joint,model_context)
+                validate_visible_decision(joint,native_model_context)
                 from .room_exploration import bind_new_gap
                 joint=bind_new_gap(joint,self.store.state)
                 if (joint.navigation.operation,joint.navigation.target_id) not in operation_keys(model_context):

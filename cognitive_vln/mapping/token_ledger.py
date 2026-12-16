@@ -168,6 +168,9 @@ class TokenLedger:
                      "operation_count":len(context.get("operation_catalog",[])),
                      "correction":bool(context.get("validation_feedback")),
                      "system_chars":len(system),
+                     "system_utf8_bytes":len(system.encode("utf-8")),
+                     "context_utf8_bytes":len(json.dumps(context,ensure_ascii=False,separators=(",",":"),allow_nan=False).encode("utf-8")),
+                     "attachment_file_bytes":sum(Path(p).stat().st_size for p in images),
                      "trigger_reasons":context.get("cognition_event",{}).get("reasons",[]),
                      "exploration_registry_revision":context.get("exploration_registry_revision")})
         token=_CURRENT.set((self,request_id))
