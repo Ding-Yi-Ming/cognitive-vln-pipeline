@@ -90,3 +90,18 @@ def test_remote_rooms_do_not_expand_local_projection():
         s["working_regions"][f"R{i}"]={}
     actual,_=select_local_records(s,req)
     assert baseline==actual
+
+
+def test_owner_change_rebuilds_both_room_indexes():
+    s=state();s["room_knowledge"]=rebuild_room_memberships(s)
+    s["working_landmarks"]["sofa"]["region_id"]="A"
+    rooms=rebuild_room_memberships(s)
+    assert "sofa" in rooms["a"]["landmarks"] and "sofa" not in rooms["b"]["landmarks"]
+    assert s["working_landmarks"]["sofa"]["evidence_refs"]==["f:front"]
+
+def test_history_reference_bound_and_distinct_identity():
+    req={"joint_evidence_refs":["f:front","h:front"],"working_landmarks":{k:{"category":"chair","evidence_refs":["f:front","h:front"]+[f"old{i}:front" for i in range(49)]} for k in ("chair1","chair2")}}
+    result=project_prompt_context(req)
+    assert set(result["working_landmarks"])=={"chair1","chair2"}
+    assert all(v["evidence_refs"]==["f:front","h:front"] for v in result["working_landmarks"].values())
+    assert len(req["working_landmarks"]["chair1"]["evidence_refs"])==51

@@ -245,7 +245,7 @@ class MapAgent:
                  "working_landmarks":{k:_selected(v,("visual_description","proposed_category","detector_category","navigation_role","region_id","region_binding_status","candidate_entity_ids","visual_attributes","importance","visibility","confidence","semantic_status","geometry_status","evidence_refs","detection_status","detection_tasks")) for k,v in relevant_rows("working_landmarks",40)},
                  "available_perception_tools":available}
         # Progress belongs to the current task only, not to a remembered room.
-        previous_task=next((v for v in reversed(list(state["joint_decisions"].values())) if v.get("task")==request["task"]),{})
+        previous_task=next((v for k,v in reversed(list(state["joint_decisions"].items())) if k!=decision_key and v.get("task")==request["task"]),{})
         context["task_progress"]=previous_task.get("task_progress",{})
         context["evidence_manifest"]=manifest
         def ask(context):

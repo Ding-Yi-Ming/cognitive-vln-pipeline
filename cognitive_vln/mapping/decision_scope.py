@@ -117,12 +117,18 @@ def select_local_records(state,request,scope=None):
         for ident,row in state.get(section,{}).items():
             owner=established_owner_region(state,row)
             now=bool(_refs(row)&scope.current_refs)
-            if owner not in regions and not (owner is None and now):continue
+            if owner not in regions and not (owner is None and now):
+                audit.setdefault("excluded",{}).setdefault(section,{})[ident]="outside_scope_or_unbound_without_current_observation"
+                continue
             reason=relevance(row,ident)
-            if not reason:continue
+            if not reason:
+                audit.setdefault("excluded",{}).setdefault(section,{})[ident]="not_relevant"
+                continue
             rows.append((ident,row,reason))
         priority={"current_observation":0,"active_gap_target":0,"unresolved_identity":1,"instruction_match":2,"local_metric_distance":3}
-        for ident,row,reason in sorted(rows,key=lambda x:(priority[x[2]],x[0]))[:limit]:
+        ranked=sorted(rows,key=lambda x:(priority[x[2]],x[0]))
+        for ident,_,_ in ranked[limit:]:audit.setdefault("excluded",{}).setdefault(section,{})[ident]="section_budget"
+        for ident,row,reason in ranked[:limit]:
             owner=established_owner_region(state,row)
             add(section,ident,{**row,"region_id":owner,"region_binding_status":"established" if owner is not None else "pending"},reason)
     for ident,row in {**state.get("portals",{}),**state.get("working_portals",{})}.items():
