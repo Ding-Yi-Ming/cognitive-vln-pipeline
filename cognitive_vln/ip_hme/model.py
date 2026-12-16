@@ -7,6 +7,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 import torch.nn.functional as F
+from .schema7 import NODE_DIM, NODE_TYPES, EDGE_TYPES
 
 MODES = ('static', 'instruction', 'position', 'joint', 'joint-no-global', 'joint-no-local')
 
@@ -77,9 +78,10 @@ class QueryReader(nn.Module):
 
 
 class IPHME(nn.Module):
-    def __init__(self, node_dim=64,text_dim=384,position_dim=16,dim=256,edge_types=16,heads=4,
+    def __init__(self, node_dim=NODE_DIM,text_dim=384,position_dim=16,dim=256,edge_types=len(EDGE_TYPES),heads=4,
                  dropout=.1,global_queries=8,task_queries=16,local_queries=24,mode='joint',learned_candidates=0,relative_geometry=False):
         super().__init__()
+        if node_dim != NODE_DIM or edge_types != len(EDGE_TYPES): raise ValueError('incompatible navigation graph dimensions')
         if mode not in MODES: raise ValueError(mode)
         if min(global_queries,task_queries,local_queries) <= 0: raise ValueError('all base reader budgets must be positive')
         self.mode, self.dim, self.text_dim = mode, dim, text_dim
@@ -90,7 +92,7 @@ class IPHME(nn.Module):
         self.total_queries = global_queries+task_queries+local_queries
         self.node_proj = nn.Sequential(nn.Linear(node_dim,dim),nn.LayerNorm(dim),nn.GELU())
         self.node_text_proj = nn.Linear(text_dim,dim,bias=False)
-        self.type_embedding = nn.Embedding(16,dim)
+        self.type_embedding = nn.Embedding(len(NODE_TYPES),dim)
         self.graph_layers = nn.ModuleList([SparseRelationalLayer(dim,edge_types,heads,dropout) for _ in range(3)])
         self.text_proj = nn.Linear(text_dim,dim); self.text_norm = nn.LayerNorm(dim)
         self.position_encoder = nn.Sequential(nn.Linear(position_dim,dim),nn.GELU(),nn.Linear(dim,dim),nn.LayerNorm(dim))

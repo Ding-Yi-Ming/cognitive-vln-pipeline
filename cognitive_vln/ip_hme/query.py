@@ -15,7 +15,7 @@ def node_text(record):
     # Never use building-specific IDs, reference path, or raw evidence filenames.
     items=[record['kind'],record['category'],record['label'],record['name'],*record['aliases']]
     if record['kind']=='portal': items.append(raw.get('description'))
-    # Region/object semantic attributes are text evidence, never ID features.
+    # Region/object semantic attributes are map facts, never provenance or ID features.
     features=raw.get('features') or []
     if isinstance(features,list): items.extend(x for x in features if isinstance(x,str))
     attrs=raw.get('attributes') or {}
@@ -81,7 +81,7 @@ def prepare_query(graph,instruction,position,heading,*,floor=None,local_radius=5
     selected=seeds+sorted(task-set(seeds)); selected=selected[:task_budget]
     task_mask=torch.zeros(n,dtype=torch.bool); task_mask[selected]=True
     # Local candidates use only verified route distance and explicit bindings.
-    # A view/approach binding gives proximity, not a claim of visibility.
+    # An approach binding gives proximity, not a claim of visibility.
     near=[]
     for i,bound in graph.geometry_bindings.items():
         distance=min((d[g] for g in bound if g in d),default=float('inf'))

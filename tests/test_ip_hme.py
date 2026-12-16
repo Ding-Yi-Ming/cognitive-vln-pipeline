@@ -38,9 +38,10 @@ def inputs(graph):
 def test_schema_and_topology(data):
     g=tensorize(data); a=g.lookup['geometry','a']; other=g.lookup['geometry','isolated']; assert other not in distances(g,a)
     assert ('object','bad') not in g.lookup
-    assert g.audit['approach_records_without_verified_visibility']==1
-    v=g.records[g.lookup['view','chair:0']]; assert v['evidence_refs']==['frame:01']
-    assert g.features.shape==(len(g.records),64); assert g.features[g.lookup['geometry','b'],35]==0
+    assert ('view','chair:0') not in g.lookup
+    assert ('approach','chair:0') in g.lookup
+    assert g.audit['unverified_geometry_edges']==1
+    assert g.features.shape==(len(g.records),32); assert g.features[g.lookup['geometry','b'],19]==0
     q=prepare_query(g,'chair',[0,0,0],0.,local_radius=1.)
     assert not q['local_node_mask'][other]; assert q['task_node_mask'][g.lookup['object','chair']]
     assert q['position_features'].shape==(16,)

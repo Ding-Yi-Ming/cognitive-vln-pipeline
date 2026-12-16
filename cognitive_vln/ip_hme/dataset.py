@@ -83,7 +83,7 @@ def generate_samples(buildings,annotation_path,reference_path,*,split='train',st
             query=prepare_query(graph,instruction,p,angle)
             # No inference input below is modified using the reference trajectory.
             # Positives: explicit route-region proxy from valid, verified-reachable
-            # remaining route samples. Off-route confirmed regions are negatives for
+            # remaining route samples. Off-route retained regions are negatives for
             # this narrow proxy, not assertions about task-language relevance.
             suffix=snapped[offset:]; reachable=query['graph_distances']; linked=[]
             prev=g
@@ -144,7 +144,7 @@ def collate_samples(rows):
     # are not trained as true. The graph head uses a subset masked from messages.
     e=batch['edge_type']; index=batch['edge_index']
     verified=(e==EDGE_TYPES['geometry'])
-    # Use only memberships of explicitly confirmed regions and portal crossings
+    # Use only memberships of retained regions and portal crossings
     # with verified bindings. Other relationship targets remain unknown.
     for j,(a,c) in enumerate(index.T.tolist()):
         g=graphs[a//n]; ra,rc=g.records[a%n],g.records[c%n]

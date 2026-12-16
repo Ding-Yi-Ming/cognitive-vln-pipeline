@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import torch
 from .cache import cached_encode,file_identity
-from .schema7 import load_schema7,tensorize,collate_maps
+from .schema7 import load_schema7,tensorize,collate_maps,check_checkpoint_features
 from .query import prepare_query,node_text,trace
 from .model import IPHME
 from .language import LanguageBackbone
@@ -50,6 +50,7 @@ def main():
     p.add_argument('--weights',required=True); p.add_argument('--instruction',required=True); p.add_argument('--position',type=float,nargs=3,required=True); p.add_argument('--heading-rad',type=float,required=True)
     p.add_argument('--device',default='cpu'); p.add_argument('--output',required=True); args=p.parse_args()
     device=torch.device(args.device); state=torch.load(args.checkpoint,map_location=device,weights_only=True)
+    check_checkpoint_features(state)
     backbone=LanguageBackbone(args.weights,unfreeze_top=0).to(device).eval(); backbone.load_state_dict(state['backbone'])
     model=IPHME(text_dim=backbone.dim,**state['config']['model']).to(device).eval(); model.load_state_dict(state['model'])
     tokens,report=infer(model,backbone,args.map,args.cache,file_identity(args.checkpoint),args.instruction,args.position,args.heading_rad,device)

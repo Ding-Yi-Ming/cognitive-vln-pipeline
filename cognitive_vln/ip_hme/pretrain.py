@@ -11,6 +11,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 from .model import IPHME
+from .schema7 import FEATURE_VERSION, check_checkpoint_features
 from .language import LanguageBackbone
 from .dataset import load_manifest,generate_samples
 from .train import encode_batch
@@ -146,6 +147,7 @@ def decoder_from(cfg,vocab): return SetDecoder(cfg['model']['dim'],len(vocab),cf
 
 def load_checkpoint(path,device):
     state=torch.load(path,map_location=device,weights_only=True)
+    check_checkpoint_features(state)
     if state.get('protocol')!='ip-hme-compression-v2': raise ValueError('wrong pretraining checkpoint')
     return state
 
@@ -192,7 +194,7 @@ def run(args):
             for rows in grouped_batches(val,cfg['batch_size'],seed,shuffle=False):
                 _,m=execute(model,decoder,backbone,rows,vocab,device,cfg,args.baseline,seed=seed); vr.append(m)
         epoch_report={'epoch':epoch+1,'train':aggregate(records),'validation':aggregate(vr)}; hist.append(epoch_report)
-        state={'protocol':'ip-hme-compression-v2','model':model.state_dict(),'decoder':decoder.state_dict(),'backbone':base.state_dict(),'config':cfg,'vocabulary':vocab,'baseline':args.baseline,'epoch':epoch+1,'probe':bool(args.probe),'buildings':buildings,'official_proxy_holdout':args.official_proxy_holdout}
+        state={'protocol':'ip-hme-compression-v2','feature_version':FEATURE_VERSION,'model':model.state_dict(),'decoder':decoder.state_dict(),'backbone':base.state_dict(),'config':cfg,'vocabulary':vocab,'baseline':args.baseline,'epoch':epoch+1,'probe':bool(args.probe),'buildings':buildings,'official_proxy_holdout':args.official_proxy_holdout}
         torch.save(state,root/'last.pt')
         score=epoch_report['validation']['decode_loss']
         if score<best: best=score; torch.save(state,root/'best.pt')

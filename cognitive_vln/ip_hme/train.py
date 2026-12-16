@@ -12,6 +12,7 @@ import random
 from pathlib import Path
 import torch
 from .model import IPHME
+from .schema7 import FEATURE_VERSION, check_checkpoint_features
 from .dataset import load_manifest,generate_samples,collate_samples
 from .language import LanguageBackbone
 from .query import node_text,prepare_query
@@ -111,6 +112,7 @@ def run(args):
     model=IPHME(text_dim=backbone.dim,**cfg['model']).to(device)
     if args.resume_weights:
         state=torch.load(args.resume_weights,map_location=device,weights_only=True)
+        check_checkpoint_features(state)
         model.load_state_dict(state['model']); backbone.load_state_dict(state['backbone'])
     optim=torch.optim.AdamW([{'params':model.parameters(),'lr':cfg['learning_rate']},
                              {'params':[p for p in backbone.parameters() if p.requires_grad],'lr':cfg['backbone_learning_rate']}])
@@ -139,7 +141,7 @@ def run(args):
                 record['pose_perturbation'].append({**noise,'total':len(validation),'unsupported':unsupported,'supported_metrics':summarize(metrics)})
         history.append(record)
         print(json.dumps(record),flush=True)
-        torch.save({'model':model.state_dict(),'backbone':backbone.state_dict(),'config':cfg,'epoch':epoch+1},outdir/'weights.pt')
+        torch.save({'feature_version':FEATURE_VERSION,'model':model.state_dict(),'backbone':backbone.state_dict(),'config':cfg,'epoch':epoch+1},outdir/'weights.pt')
         (outdir/'report.json').write_text(json.dumps({'config':cfg,'parameters':{'map':model.num_parameters(),'backbone':sum(p.numel() for p in backbone.parameters())},'train_audit':audit,'val_audit':val_audit,'history':history},indent=2))
 
 

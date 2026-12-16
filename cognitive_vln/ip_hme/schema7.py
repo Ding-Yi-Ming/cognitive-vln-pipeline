@@ -11,20 +11,43 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 import torch
 
-FEATURE_VERSION = 'ip-hme-schema7-compact-2'
+FEATURE_VERSION = 'ip-hme-schema7-navigation-3'
+SCALAR_COUNT = 16
+NODE_DIM = 2 * SCALAR_COUNT
 COMPACT_PROTOCOL = 'navigation_only_geometry_semantics_v1'
 
 
 def recorded_semantic_fact(record):
-    # Compact export deliberately omits review status; retained facts are map
-    # annotations, not a claim of visual confirmation or physical ground truth.
-    raw = record['raw_record']
-    return (record.get('retained_navigation_fact', False) or record['status'] in ('confirmed','corrected','gpt_observed')) and not any(raw.get(s) for s in ('requires_instance_review','requires_gpt_confirmation','requires_external_review')) and not (raw.get('vlm_annotation') or {}).get('requires_external_review')
-NODE_TYPES = {'geometry': 0, 'object': 1, 'region': 2, 'portal': 3, 'approach': 4, 'view': 5}
-EDGE_TYPES = {'geometry': 0, 'membership': 1, 'object_approach': 2, 'approach_geometry': 3,
-              'portal_region': 4, 'portal_geometry': 5, 'semantic': 6, 'view_object': 7,
-              'view_geometry': 8, 'region_parent': 9, 'unverified_geometry': 10}
+    """A retained map annotation, independent of historical review metadata."""
+    return record['kind'] in ('region', 'object')
 
+
+NODE_TYPES = {'geometry': 0, 'object': 1, 'region': 2, 'portal': 3, 'approach': 4}
+EDGE_TYPES = {'geometry': 0, 'membership': 1, 'object_approach': 2, 'approach_geometry': 3,
+              'portal_region': 4, 'portal_geometry': 5, 'semantic': 6, 'region_parent': 7}
+
+
+def check_checkpoint_features(state):
+    if state.get('feature_version') != FEATURE_VERSION:
+        raise ValueError('incompatible navigation feature version; retrain with current IP-HME')
+
+
+def semantic_attributes(row):
+    """Keep semantic scalar facts, not audit/provenance attributes."""
+    excluded = ('evidence', 'confidence', 'review', 'audit', 'observation', 'visibility',
+                'source', 'status', 'verified', 'frame', 'image', 'mask', 'detection')
+    def allowed(k):
+        return isinstance(k, str) and not any(part in k.lower() for part in excluded)
+    attrs = row.get('attributes') or {}
+    result = {k: v for k, v in attrs.items()
+              if allowed(k) and isinstance(v, (str, bool, int, float))} if isinstance(attrs, dict) else {}
+    # Match the final-map exporter: retain resolved visual attributes, not their wrappers.
+    visual = {**((row.get('vlm_annotation') or {}).get('visual_attributes') or {}),
+              **(row.get('visual_attributes') or {})}
+    for k, v in visual.items():
+        if allowed(k) and isinstance(v, dict) and isinstance(v.get('value'), str):
+            result.setdefault(k, v['value'])
+    return result
 
 def load_schema7(path):
     data = json.loads(Path(path).read_text(encoding='utf-8'))
@@ -65,27 +88,30 @@ def tensorize(data):
     if data.get('schema_version') != 7:
         raise ValueError('expected schema 7')
     geo, sem = data['geometry'], data['semantic']
-    compact = data.get('source', {}).get('navigation_map_protocol') == COMPACT_PROTOCOL
     regions = dict(sem.get('regions', {}))
     for rid, row in sem.get('region_groups', {}).items():
         if rid in regions: raise ValueError(f'duplicate region/group: {rid}')
         regions[rid] = row
     records, lookup, rows, types, edges, kinds = [], {}, [], [], [], []
     adjacency, memberships, bindings = {}, {}, {}
-    audit = {'dangling_references': [], 'unverified_geometry_edges': 0, 'approach_records_without_verified_visibility': 0}
+    audit = {'dangling_references': [], 'unverified_geometry_edges': 0}
 
     def add(kind, ident, row):
         key = (kind, str(ident))
         if key in lookup:
             raise ValueError(f'duplicate node {key}')
         i = len(records); lookup[key] = i; types.append(NODE_TYPES[kind]); rows.append(row)
-        refs = row.get('evidence_refs') or ([row['evidence_ref']] if row.get('evidence_ref') else [])
+        # Only fields consumed by the navigation encoder/query/decoder.
+        raw = {k: row[k] for k in ('clearance_m', 'binding_status') if k in row}
+        if kind == 'portal' and isinstance(row.get('description'), str):
+            raw['description'] = row['description']
+        if kind == 'region':
+            raw['features'] = [x for x in (row.get('features') or []) if isinstance(x, str)]
+        if kind in ('object', 'region'):
+            raw['attributes'] = semantic_attributes(row)
         records.append({'kind': kind, 'id': str(ident), 'position': xyz(row), 'floor': row.get('floor'),
                         'category': row.get('category'), 'label': row.get('label'), 'name': row.get('name'),
-                        'aliases': row.get('aliases') or [], 'status': row.get('status'), 'source': row.get('source'),
-                        'confidence': row.get('confidence'), 'evidence_refs': list(refs),
-                        'retained_navigation_fact': compact and kind in ('region','object') and row.get('status') is None,
-                        'raw_record': row})
+                        'aliases': row.get('aliases') or [], 'raw_record': raw})
         memberships[i] = set(); bindings[i] = set()
         if kind == 'geometry':
             bindings[i].add(i)
@@ -116,8 +142,8 @@ def tensorize(data):
         a, b = ref('geometry', row.get('from')), ref('geometry', row.get('to'))
         length = number(row.get('length_m'))
         verified = row.get('status') == 'geometry_verified' and length is not None and length > 0 and a in adjacency and b in adjacency
-        connect(a, b, 'geometry' if verified else 'unverified_geometry', reverse=False)
         if verified and a is not None and b is not None:
+            connect(a, b, 'geometry', reverse=False)
             adjacency[a].append((b, length))  # preserve directed export edges
         else:
             audit['unverified_geometry_edges'] += 1
@@ -144,22 +170,18 @@ def tensorize(data):
             connect(o, r, 'membership'); memberships[o].add(r)
         for idx, target in enumerate(row.get('targets', [])):
             g = ref('geometry', target.get('node'))
+            if g not in adjacency or (geo['nodes'][str(target['node'])].get('navigation_attributes') or {}).get('can_stop') is False:
+                continue
+            if target.get('kind', 'near_landmark') not in ('near_landmark', 'threshold'):
+                continue
+            if target.get('kind', 'near_landmark') == 'near_landmark' and target.get('approach_quality') not in (None, 'near'):
+                continue
             a = add('approach', f'{ident}:{idx}', target)
             connect(o, a, 'object_approach'); connect(a, g, 'approach_geometry')
             memberships[a].update(memberships[o])
             if g is not None:
                 bindings[a].add(g); bindings[o].add(g)
                 records[a]['position'] = records[g]['position']; records[a]['floor'] = records[g]['floor']
-            # A binding is a candidate only, never a visibility label.
-            # Only the explicit source flag is recorded; no new visual label.
-            if target.get('visibility_method') in (None, 'not_verified') or target.get('requires_visual_confirmation'):
-                audit['approach_records_without_verified_visibility'] += 1
-        for idx, view in enumerate(row.get('views', [])):
-            v = add('view', f'{ident}:{idx}', view)
-            connect(v, o, 'view_object'); g = ref('geometry', view.get('node'))
-            if g is not None:
-                connect(v, g, 'view_geometry'); bindings[v].add(g)
-            memberships[v].update(memberships[o])
     for ident, row in sem.get('portals', {}).items():
         p = ref('portal', ident)
         for rid in row.get('connections', []):
@@ -169,17 +191,15 @@ def tensorize(data):
             g = ref('geometry', n); connect(p, g, 'portal_geometry')
             if g is not None: bindings[p].add(g)
     for ident, row in sem.get('relations', {}).items():
+        if row.get('type') == 'visible_from': continue
         def resolve(key):
             candidates = [ref(k, key) for k in ('object', 'region', 'portal', 'geometry')]
             found = [i for i in candidates if i is not None]
             return found[0] if len(found) == 1 else None
         a, b = resolve(row.get('subject')), resolve(row.get('object'))
         connect(a, b, 'semantic', reverse=False)
-        # Preserve relation type, status and source independently of message type.
-    audit['semantic_relations'] = sem.get('relations', {})
-    audit['geometry_edges'] = geo.get('edges', {})
-    # Features: 32 normalized scalar values + 32 validity flags. No ID features.
-    features = torch.zeros(len(records), 64)
+    # 16 navigation scalars + 16 validity flags. No observation or review channels.
+    features = torch.zeros(len(records), NODE_DIM)
     for i, (record, row) in enumerate(zip(records, rows)):
         p = record['position']
         if record['kind'] == 'region' and p is None:
@@ -187,25 +207,24 @@ def tensorize(data):
             if points:
                 p = tuple(sum(q[j] for q in points)/len(points) for j in range(3))
                 record['position'] = p; record['position_source'] = 'derived_region_node_centroid'
-        vals = [None]*32
+        vals = [None]*SCALAR_COUNT
         if p is not None: vals[:3] = [math.tanh(v/20) for v in p]
-        for j, (key, scale) in enumerate([('clearance_m', 2), ('area_m2', 100), ('confidence', 1),
+        for j, (key, scale) in enumerate([('clearance_m', 2), ('area_m2', 100),
                                           ('approach_range_m', 5), ('object_range_m', 10)], start=3):
             v = number(row.get(key)); vals[j] = math.tanh(v/scale) if v is not None else None
-        vals[8:12] = [math.log1p(len(memberships[i]))/4, math.log1p(len(bindings[i]))/8,
-                      math.log1p(len(record['evidence_refs']))/8, math.log1p(len(adjacency.get(i, [])))/4]
-        # Floor IDs may be strings; never encode identifier values as features.
-        vals[12] = float(record['floor'] is not None)
-        if 'status' in row: vals[13] = float(row['status'] == 'confirmed')
-        if 'binding_status' in row: vals[14] = float(row['binding_status'] == 'verified_crossing')
-        if 'requires_visual_confirmation' in row: vals[15] = float(bool(row['requires_visual_confirmation']))
+        vals[7:10] = [math.log1p(len(memberships[i]))/4, math.log1p(len(bindings[i]))/8,
+                      math.log1p(len(adjacency.get(i, [])))/4]
+        vals[10] = float(record['floor'] is not None)
         extent = row.get('landmark_extent') or row.get('extent') or {}
         size = extent.get('size_xyz_m')
         if isinstance(size, (list, tuple)) and len(size) == 3:
             for j,v in enumerate(size):
-                if number(v) is not None: vals[16+j] = math.tanh(float(v)/5)
+                if number(v) is not None: vals[11+j] = math.tanh(float(v)/5)
+        if record['kind'] == 'geometry':
+            nav = row.get('navigation_attributes') or {}
+            vals[14:16] = [float(nav.get('can_traverse') is not False), float(nav.get('can_stop') is not False)]
         for j,v in enumerate(vals):
-            if v is not None: features[i,j] = v; features[i,32+j] = 1
+            if v is not None: features[i,j] = v; features[i,SCALAR_COUNT+j] = 1
     # Coalesce duplicate typed edges, not parallel relation types.
     triples = sorted(set((a,b,k) for (a,b),k in zip(edges,kinds)))
     edge_index = torch.tensor([(a,b) for a,b,k in triples], dtype=torch.long).reshape(-1,2).T.contiguous()
@@ -217,7 +236,7 @@ def tensorize(data):
 def collate_maps(graphs):
     if not graphs: raise ValueError('empty batch')
     b, n = len(graphs), max(len(g.records) for g in graphs)
-    features = torch.zeros(b,n,64); types = torch.zeros(b,n,dtype=torch.long)
+    features = torch.zeros(b,n,NODE_DIM); types = torch.zeros(b,n,dtype=torch.long)
     pad = torch.ones(b,n,dtype=torch.bool); edges=[]; kinds=[]
     for i,g in enumerate(graphs):
         m = len(g.records); features[i,:m] = g.features; types[i,:m] = g.types; pad[i,:m] = False
