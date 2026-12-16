@@ -132,9 +132,9 @@ def resolve_candidates(state,key,row):
     prior_landmarks=deepcopy(landmarks)
     claimed_landmarks=set()
     for i,item in enumerate(row.get("landmark_discovery",[])):
-        from ..mapping.landmark_discovery import normalize_detection_category,is_background_category
+        from ..mapping.landmark_discovery import normalize_detection_category,online_detection_category,is_background_category
         if is_background_category(item["proposed_category"]):continue
-        normalized=normalize_detection_category(item["proposed_category"])
+        normalized=(online_detection_category(item["proposed_category"]) if item.get("image_points") and item.get("status")!="uncertain" else normalize_detection_category(item["proposed_category"]))
         # Merge only evidence-overlapping descriptions; same category in a room is
         # not sufficient proof of object identity.
         description=" ".join(item["visual_description"].casefold().split())
@@ -194,7 +194,7 @@ def resolve_candidates(state,key,row):
             "semantic_correction_history":[*old.get("semantic_correction_history",[]),*([{"revision":revision,"category":old.get("proposed_category"),"region_id":old.get("region_id")} ] if changed and correction else [])],
             "evidence_refs":_union(old.get("evidence_refs",[]),item["evidence_refs"]),
             "evidence_fingerprints":{**old.get("evidence_fingerprints",{}),**fresh["evidence_fingerprints"]},
-            "detection_status":"pending" if normalized and item["requested_detection"] and not set(item["evidence_refs"])<=set(old.get("detection_tasks",{})) else "unsupported_open_vocab" if normalized is None else old.get("detection_status","not_requested")}
+            "detection_status":"pending" if normalized and (item["requested_detection"] or (item.get("image_points") and item.get("status")!="uncertain")) and not set(item["evidence_refs"])<=set(old.get("detection_tasks",{})) else "unsupported_open_vocab" if normalized is None else old.get("detection_status","not_requested")}
         if owner is not None and item.get("status")!="uncertain":
             fields={"subject_id":ident,"relation":"object_region","object_id":owner}
             relation_id=next((k for k,v in relations.items() if all(v.get(x)==y for x,y in fields.items())),_id(state,key,"landmark_owner",i))

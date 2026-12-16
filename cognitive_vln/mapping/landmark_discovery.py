@@ -19,3 +19,20 @@ def normalize_detection_category(label):
     for candidate in (known_object_category(name),object_category(name),FINE_OBJECT_PARENTS.get(name),OFFICIAL_FAMILY_HINTS.get(name),descriptive.get(name)):
         if candidate in BASE_OBJECTS:return candidate
     return None
+
+# The online GPT-directed prompts supplement, not replace, the fixed offline vocabulary.
+def online_detection_category(label):
+    standard=normalize_detection_category(label)
+    if standard:return standard
+    if not isinstance(label,str) or is_background_category(label):return None
+    from .object_vocabulary import normalize_label,object_category
+    import re
+    name=normalize_label(label)
+    special={"entrance door":"door","entry door":"door","area rug":"area rug",
+             "decorative screen":"decorative screen","towel rail":"towel rail",
+             "door":"door","doorway":"doorway","glass partition":"glass partition",
+             "frosted glass partition":"frosted glass partition","glass door":"glass door"}
+    if name in special:return special[name]
+    if re.fullmatch(r"[a-z0-9]+(?:[ '’-][a-z0-9]+){0,4}",name) and object_category(name):
+        return name
+    return None

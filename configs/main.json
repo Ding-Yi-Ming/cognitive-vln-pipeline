@@ -325,6 +325,8 @@
     "sam_extended_on_demand": true,
     "reuse_cache": true,
     "max_sam_requests_per_task": 5,
+    "landmark_target_views": 3,
+    "landmark_max_measurement_views": 6,
     "max_review_requests_per_task": 3
   }
 }

@@ -265,7 +265,7 @@ class MapAgent:
                      for k in sorted(scope.region_index_ids)},
                  "working_portals":{k:_selected(v,("description","candidate_region_ids","semantic_status","geometry_status","motion_status","current_view_hint","evidence_refs")) for k,v in relevant_rows("working_portals",30)},
                  "working_relations":{k:_selected(v,("subject_id","relation","object_id","evidence_refs")) for k,v in relevant_rows("working_relations",30)},
-                 "working_landmarks":{k:_selected(v,("visual_description","proposed_category","detector_category","navigation_role","region_id","region_binding_status","region_binding_source","matched_entity_id","canonical_entity_id","candidate_entity_ids","visual_attributes","importance","visibility","confidence","semantic_status","geometry_status","current_view_hint","evidence_refs","detection_status","detection_tasks")) for k,v in relevant_rows("working_landmarks",40)},
+                 "working_landmarks":{k:_selected(v,("visual_description","proposed_category","detector_category","navigation_role","region_id","region_binding_status","region_binding_source","matched_entity_id","canonical_entity_id","candidate_entity_ids","visual_attributes","importance","visibility","confidence","semantic_status","geometry_status","current_view_hint","evidence_refs","detection_status","measurement_view_count","detection_tasks")) for k,v in relevant_rows("working_landmarks",40)},
                  "available_perception_tools":available}
         # Progress belongs to the current task only, not to a remembered room.
         previous_task=next((v for k,v in reversed(list(state["joint_decisions"].items())) if k!=decision_key and v.get("task")==request["task"]),{})
@@ -432,6 +432,11 @@ class MapAgent:
             working["working_landmarks"],working["online_instances"]=reconcile_online_identity({**state,**working})
             from .decision_scope import rebuild_room_memberships
             working["room_knowledge"]=rebuild_room_memberships({**state,**working})
+        # Persist the measurement obligation before committing semantic state.
+        if self.room_policy["online_perception"] and getattr(self,"online_perception",None) is not None:
+            from .landmark_measurement import required_measurements
+            if required_measurements({**state,**working},self.config.get("perception",{})):
+                row["perception_status"]="pending_not_executed"
         if joint.room_exploration:
             refs.update(joint.room_exploration.evidence_refs)
             refs.update(joint.room_exploration.object_visibility_assessment.evidence_refs)
@@ -462,6 +467,9 @@ class MapAgent:
             if category and refs:
                 requests.append({"tool":"sam","frame_refs":refs,"vocabulary_tier":"core" if category in CORE_OBJECTS else "extended","requested_categories":[category],"target_entity_ids":[],"reason":landmark.reason})
                 covered.update((ref,category) for ref in refs)
+        from .landmark_measurement import required_measurements
+        # Native guarantees acquisition even if GPT omitted its optional flag.
+        requests.extend(required_measurements(state,self.config.get("perception",{})))
         # Aggregate requested categories for each photo before applying the
         # request budget, rather than consuming a separate budget per object.
         sam_by_ref={}
@@ -470,8 +478,17 @@ class MapAgent:
             for ref in req["frame_refs"]:
                 row=sam_by_ref.setdefault(ref,{**req,"frame_refs":[ref],"requested_categories":[],"vocabulary_tier":"full"})
                 row["requested_categories"]=list(dict.fromkeys([*row["requested_categories"],*req["requested_categories"]]))
-        requests=[*sam_by_ref.values(),*(req for req in requests if req["tool"]!="sam")]
-        if not requests:return
+                if req.get("required_landmark_measurement"):
+                    row["required_landmark_measurement"]=True
+                    row["directed_landmark_categories"]=list(dict.fromkeys([*row.get("directed_landmark_categories",[]),*req.get("directed_landmark_categories",[])]))
+        requests=[*sorted(sam_by_ref.values(),key=lambda x:not x.get("required_landmark_measurement")),*(req for req in requests if req["tool"]!="sam")]
+        if not requests:
+            decision=state["joint_decisions"][key]
+            if decision.get("perception_status")=="pending_not_executed":
+                self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],source="perception_executor",
+                    operation="no_pending_landmark_measurement",evidence_refs=[],reason="no new eligible physical evidence",
+                    updates={"joint_decisions":{**state["joint_decisions"],key:{**decision,"perception_status":"not_requested"}}})
+            return
         from .processing_ledger import identity
         state=self.store.state
         decision=state["joint_decisions"][key]
@@ -567,9 +584,11 @@ class MapAgent:
             done={x.get("request_id") for x in state["perception_results"]}
             count={}
             for row in state["perception_results"]:
+                if row.get("request",{}).get("required_landmark_measurement"):continue
                 k=(row.get("task"),row.get("request",{}).get("tool"))
                 count[k]=count.get(k,0)+1
             for key,job,_,_ in self._perception_jobs.values():
+                if job["request"].get("required_landmark_measurement"):continue
                 k=(state["joint_decisions"][key].get("task") or key.rsplit(":",1)[0],job["request"]["tool"])
                 count[k]=count.get(k,0)+1
             pending=False
@@ -584,14 +603,15 @@ class MapAgent:
                     if len(self._perception_jobs)>=self._perception_queue_limit:continue
                     tool=req["tool"];used=count.get((task,tool),0)
                     limit=service.cfg.get("perception",{}).get("max_sam_requests_per_task",5) if tool=="sam" else service.cfg.get("perception",{}).get("max_review_requests_per_task",3) if tool=="entity_review" else None
-                    if limit is not None and used>=limit:
+                    # Optional tool budget must not suppress required landmark geometry.
+                    if limit is not None and used>=limit and not req.get("required_landmark_measurement"):
                         self._commit_perception_result(key,job,{"status":"budget_exhausted","views":[]},None);continue
                     if job["dependency"]!=self.perception_dependency(req,self.store.state):
                         self._commit_perception_result(key,job,{"status":"stale","views":[]},None);continue
                     started=perf_counter()
                     future=service.submit(req,task,key)
                     self._perception_jobs[ident]=(key,job,future,started)
-                    count[(task,tool)]=used+1
+                    if not req.get("required_landmark_measurement"):count[(task,tool)]=used+1
             if not wait or (not self._perception_jobs and not pending):return
 
     def native_continuation(self,request):

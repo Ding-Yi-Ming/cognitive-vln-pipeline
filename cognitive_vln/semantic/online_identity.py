@@ -71,15 +71,19 @@ def reconcile_online_identity(state):
             choices[lid]=(match,source);claims[match].append(lid)
         elif landmark.get("matched_entity_id"):
             landmark["geometry_status"]="pending"
+            landmark["measurement_view_count"]=0
             landmark["instance_association_status"]="lineage_unresolved"
     for lid,(ident,source) in choices.items():
         landmark=landmarks[lid]
         if len(claims[ident])!=1:
             landmark["geometry_status"]="pending"
+            landmark["measurement_view_count"]=0
             landmark["instance_association_status"]="ambiguous_mask_identity"
             continue
         row=rows[ident]
-        landmark.update(matched_entity_id=ident,matched_entity_signature=row.get("signature"),
+        from ..mapping.landmark_measurement import distinct_view_refs
+        measured=distinct_view_refs(row.get("mask_evidence",{}),state.get("evidence_index",{}))
+        landmark.update(measurement_view_count=len(measured),matched_entity_id=ident,matched_entity_signature=row.get("signature"),
             matched_entity_mask_keys=row.get("mask_observation_keys",[]),
             geometry_status="online_localized",instance_association_status=source)
         row.update(raw_instance_category=row.get("category"),category=landmark.get("proposed_category"),
