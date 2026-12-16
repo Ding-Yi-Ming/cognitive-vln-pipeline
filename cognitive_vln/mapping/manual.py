@@ -1266,6 +1266,7 @@ def collect(args, cfg):
                     agent.sync_capture(rec.frames,coverage[-1] if coverage else {},
                                        [t["id"] for t in split["mapping"]],root=root)
                     if finalize:agent.transition(MapAgentPhase.SPATIAL_UNDERSTANDING)
+                    agent.store.checkpoint()
                 write_json(root/"capture.json",{"scene":cfg["scene"],"scene_identity":asset_identity,
                     "code_revision":revision,"acquisition_options":acquisition_options,
                     "teacher":("Qoder " + teacher_cfg["model"] if teacher_cfg.get("interactive_provider")=="qoder"

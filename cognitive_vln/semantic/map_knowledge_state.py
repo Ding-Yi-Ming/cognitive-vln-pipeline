@@ -11,6 +11,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from time import perf_counter
 from uuid import uuid4
 from ..run_identity import code_revision
 
@@ -76,34 +77,85 @@ class MapKnowledgeState:
                          "frozen_map":None,"joint_candidates":{},"joint_decisions":{},"online_instances":{},"perception_results":[],"working_regions":{},"working_portals":{},"working_relations":{},"working_entity_assessments":{},"online_instance_history":{},"working_landmarks":{},"processing_manifest":{},"room_knowledge":{},"active_room":None}
                 append_event(self.events,{"kind":"genesis","state":initial})
             self.state,self.ids=self._replay()
+            self._remember_journal()
+            self._checkpoint_revision=self.state["revision"]
+            self._checkpoint_time=perf_counter()
+            self.performance={"full_replays":1,"tail_replays":0,"tail_events":0,"journal_bytes_written":0,
+                              "journal_seconds":0.,"refresh_seconds":0.,"checkpoint_seconds":0.,"checkpoints":0}
             atomic_json(self.path,self.state)
 
+    @staticmethod
+    def _delta(state,updates):
+        """Encode changed top-level rows only; keep exact replacement semantics."""
+        replacements={};delta={}
+        for section,value in updates.items():
+            old=state[section]
+            if isinstance(old,dict) and isinstance(value,dict):
+                changed={k:v for k,v in value.items() if k not in old or old[k]!=v}
+                removed=sorted(set(old)-set(value))
+                delta[section]={"kind":"mapping","set":changed,"remove":removed}
+            elif isinstance(old,list) and isinstance(value,list) and len(value)>=len(old) and all(a==b for a,b in zip(old,value)):
+                delta[section]={"kind":"append","base_length":len(old),"items":value[len(old):]}
+            else:replacements[section]=value
+        return replacements,delta
+
+    @staticmethod
+    def _apply_row(state,ids,event):
+        updates=event.get("updates",{});delta=event.get("delta",{})
+        if (event.get("kind")!="update" or event["base_revision"]!=state["revision"]
+                or event["revision"]!=state["revision"]+1 or event["patch_id"] in ids
+                or not isinstance(updates,dict) or not isinstance(delta,dict)
+                or (set(updates)|set(delta))-SECTIONS or set(updates)&set(delta)):
+            raise ValueError("invalid knowledge journal revision")
+        # Validate all patches before changing any section. Copy only the
+        # changed table container, never historical row payloads.
+        changes=dict(updates)
+        for section,patch in delta.items():
+            old=state[section]
+            if patch.get("kind")=="mapping" and isinstance(old,dict):
+                added=patch.get("set");removed=patch.get("remove")
+                if not isinstance(added,dict) or not isinstance(removed,list) or len(set(removed))!=len(removed) or not set(removed)<=old.keys() or set(removed)&added.keys():
+                    raise ValueError("invalid knowledge mapping delta")
+                current=dict(old)
+                for key in removed:del current[key]
+                current.update(added);changes[section]=current
+            elif patch.get("kind")=="append" and isinstance(old,list) and patch.get("base_length")==len(old) and isinstance(patch.get("items"),list):
+                changes[section]=old+patch["items"]
+            else:raise ValueError("invalid knowledge delta")
+        state.update(changes);state["revision"]=event["revision"]
+        ids[event["patch_id"]]=event["fingerprint"]
+
+    def _journal_stat(self):
+        s=self.events.stat()
+        return s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns
+
+    def _remember_journal(self):
+        self._journal_signature=self._journal_stat()
+        self._journal_offset=self._journal_signature[2]
+
+    def _consume(self,stream,state,ids):
+        """Stream complete durable records; repair only a torn final line."""
+        while True:
+            offset=stream.tell();line=stream.readline()
+            if not line:break
+            if not line.endswith(b"\\n"):
+                stream.seek(offset);stream.truncate();stream.flush();os.fsync(stream.fileno())
+                break
+            self._apply_row(state,ids,json.loads(line))
+
     def _replay(self):
-        # A crash can leave an incomplete final line. The snapshot is only
-        # published after a durable journal append; never discard a committed event.
-        raw=self.events.read_bytes()
-        if not raw.endswith(b"\n"):
-            end=raw.rfind(b"\n")+1
-            if not end:raise ValueError("incomplete knowledge genesis")
-            with self.events.open("r+b") as stream:
-                stream.truncate(end);stream.flush();os.fsync(stream.fileno())
-            raw=raw[:end]
-        lines=raw.splitlines()
-        if not lines:raise ValueError("empty knowledge journal")
-        first=json.loads(lines[0])
-        if first.get("kind")!="genesis":raise ValueError("invalid knowledge genesis")
-        state=first["state"]
-        if any(state.get(k)!=v for k,v in self.identity.items()) or not SECTIONS<=state.keys():
-            raise ValueError("knowledge state scene/config/protocol changed or code revision differs; start a new run")
-        ids={}
-        for line in lines[1:]:
-            event=json.loads(line)
-            if (event.get("kind")!="update" or event["base_revision"]!=state["revision"]
-                    or event["revision"]!=state["revision"]+1 or event["patch_id"] in ids
-                    or set(event["updates"])-SECTIONS):
-                raise ValueError("invalid knowledge journal revision")
-            state.update(event["updates"]);state["revision"]=event["revision"]
-            ids[event["patch_id"]]=event["fingerprint"]
+        # Full verification at startup/replacement; legacy complete-section
+        # journals and new row-delta journals are both supported.
+        with self.events.open("r+b") as stream:
+            line=stream.readline()
+            if not line or not line.endswith(b"\\n"):raise ValueError("incomplete knowledge genesis")
+            first=json.loads(line)
+            if first.get("kind")!="genesis":raise ValueError("invalid knowledge genesis")
+            state=first["state"]
+            if any(state.get(k)!=v for k,v in self.identity.items()) or not SECTIONS<=state.keys():
+                raise ValueError("knowledge state scene/config/protocol changed or code revision differs; start a new run")
+            ids={}
+            self._consume(stream,state,ids)
         if self.path.exists():
             snapshot=json.loads(self.path.read_text(encoding="utf-8"))
             if (snapshot.get("run_id")!=state["run_id"] or snapshot.get("revision",-1)>state["revision"]
@@ -111,19 +163,70 @@ class MapKnowledgeState:
                 raise ValueError("knowledge snapshot/journal mismatch")
         return state,ids
 
+    def _refresh_locked(self):
+        """Caller holds the writer flock. Normal single-writer updates are O(1)
+        with respect to journal length; another writer requires only its tail.
+        """
+        started=perf_counter()
+        try:
+            current=self._journal_stat()
+            if current==self._journal_signature:return
+            old=self._journal_signature
+            if current[:2]==old[:2] and current[2]>self._journal_offset:
+                # Work on shallow containers; _apply_row replaces changed
+                # sections. A malformed tail cannot partially publish state.
+                state=dict(self.state);ids=dict(self.ids)
+                with self.events.open("r+b") as stream:
+                    stream.seek(self._journal_offset)
+                    self._consume(stream,state,ids)
+                self.performance["tail_replays"]+=1
+                self.performance["tail_events"]+=state["revision"]-self.state["revision"]
+                self.state,self.ids=state,ids
+            else:
+                self.state,self.ids=self._replay()
+                self.performance["full_replays"]+=1
+            self._remember_journal()
+        finally:self.performance["refresh_seconds"]+=perf_counter()-started
+
+    def _checkpoint_locked(self,force=False):
+        # Journal is the durable source of truth. Bound redundant full JSON
+        # writes; explicit task/final checkpoints always publish latest state.
+        revision=self.state["revision"]
+        if not force and self.state["phase"]!="done" and revision-self._checkpoint_revision<16 and perf_counter()-self._checkpoint_time<30:return
+        started=perf_counter()
+        atomic_json(self.path,self.state)
+        self._checkpoint_revision=revision;self._checkpoint_time=perf_counter()
+        self.performance["checkpoints"]+=1
+        self.performance["checkpoint_seconds"]+=perf_counter()-started
+
+    def checkpoint(self):
+        with self.lock.open("a") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            self._refresh_locked()
+            self._checkpoint_locked(force=True)
+            atomic_json(self.root/"knowledge_state_performance.json",self.performance)
+            return self.state["revision"]
+
     def _commit(self,patch_id,fingerprint,updates,source,operation,metadata=None):
         revision=self.state["revision"]+1
+        replacements,delta=self._delta(self.state,updates)
         row={"kind":"update","patch_id":patch_id,"fingerprint":fingerprint,
              "source":source,"operation":operation,"base_revision":revision-1,
-             "revision":revision,"updates":updates,"created_at":utc()}
+             "revision":revision,"updates":replacements,"created_at":utc()}
+        if delta:row["delta"]=delta
         if metadata is not None:row["metadata"]=metadata
         old_phase=self.state["phase"]
-        # Validate JSON before making any durable mutation.
-        encoded(row)
-        append_event(self.events,row)
-        self.state.update(deepcopy(updates));self.state["revision"]=revision
-        self.ids[patch_id]=fingerprint
-        atomic_json(self.path,self.state)
+        # Serialize once, before durable append. Keep only the changed rows
+        # detached from caller-owned containers. Journal fsync precedes publish.
+        payload=encoded(row)+"\n"
+        started=perf_counter()
+        with self.events.open("ab") as stream:
+            data=payload.encode("utf-8");stream.write(data);stream.flush();os.fsync(stream.fileno())
+        self.performance["journal_bytes_written"]+=len(data)
+        self.performance["journal_seconds"]+=perf_counter()-started
+        self._apply_row(self.state,self.ids,deepcopy(row))
+        self._remember_journal()
+        self._checkpoint_locked()
         append_event(self.root/"patches.jsonl",{"patch_id":patch_id,"revision":revision,
                      "source":source,"operation":operation,"status":"accepted",
                      "sections":sorted(updates)})
@@ -138,7 +241,7 @@ class MapKnowledgeState:
             raise ValueError("invalid knowledge section or phase")
         with self.lock.open("a") as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
-            self.state,self.ids=self._replay()
+            self._refresh_locked()
             changes={k:v for k,v in updates.items() if self.state[k]!=v}
             if self.state["phase"]=="done" and changes:raise ValueError("frozen run cannot change")
             if not changes:return self.state["revision"]
@@ -159,7 +262,7 @@ class MapKnowledgeState:
                   "operation":operation,"evidence_refs":evidence_refs,"reason":reason,"updates":updates}
         with self.lock.open("a") as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
-            self.state,self.ids=self._replay()
+            self._refresh_locked()
             try:
                 if not isinstance(event_id,str) or not event_id:raise ValueError("invalid event ID")
                 fingerprint=digest(envelope)
@@ -201,7 +304,7 @@ class MapKnowledgeState:
         """Reject stale or fabricated GPT updates, with durable rejection audit."""
         with self.lock.open("a") as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
-            self.state,self.ids=self._replay()
+            self._refresh_locked()
             try:
                 required={"patch_id","base_revision","source","operation","target_id",
                           "evidence_refs","payload","reason","created_at"}
