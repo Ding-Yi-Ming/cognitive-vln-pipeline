@@ -13,7 +13,7 @@ def coarse_observations(state,ref,response,depth,camera):
     if depth.ndim!=2:return {}
     h,w=depth.shape
     if (w,h)!=(camera["width"],camera["height"]):return {}
-    masks=[]
+    masks=defaultdict(list)
     for mask in response.get("detections",[]):
         polygon=mask.get("polygon",[])
         key=mask.get("raw_mask_id")
@@ -21,7 +21,8 @@ def coarse_observations(state,ref,response,depth,camera):
         labels=[mask.get(k) for k in ("proposal_hint","category","discovery_category")]
         labels.extend(x.get("category") for k in ("proposal_alternatives","alternative_categories")
                       for x in mask.get(k,[]) if isinstance(x,dict))
-        masks.append((key,polygon,{online_detection_category(x) for x in labels}-{None}))
+        for label in {online_detection_category(x) for x in labels}-{None}:
+            masks[label].append((key,polygon))
     candidates={};claims=defaultdict(set)
     for lid,row in state.get("working_landmarks",{}).items():
         if row.get("semantic_status")!="gpt_assessed":continue
@@ -29,7 +30,7 @@ def coarse_observations(state,ref,response,depth,camera):
         if not cat:continue
         for source,point in row.get("image_points",{}).items():
             if canonical_ref(source,index)!=ref:continue
-            hits=[(key,poly) for key,poly,labels in masks if cat in labels and _contains(point,poly)]
+            hits=[(key,poly) for key,poly in masks.get(cat,[]) if _contains(point,poly)]
             if len(hits)!=1:continue
             key,poly=hits[0]
             candidates.setdefault(lid,[]).append((source,point,cat,key,poly))
@@ -122,7 +123,7 @@ def final_landmark_lineage(state,canonical):
     for eid,row in canonical.items():
         if row.get("status")=="rejected":continue
         for key in observation_keys(row):postings[key].add(eid)
-    output={};claims=defaultdict(list)
+    output={}
     index=state.get("evidence_index",{})
     for lid,row in state.get("working_landmarks",{}).items():
         if row.get("semantic_status")!="gpt_assessed":continue
@@ -130,11 +131,8 @@ def final_landmark_lineage(state,canonical):
         if not keys:continue
         groups=[postings.get(k,set()) for k in keys]
         matches=set().union(*groups)
-        target=next(iter(matches)) if len(matches)==1 and all(g==matches for g in groups) else None
+        target=next(iter(matches)) if len(matches)==1 else None
         output[lid]={"canonical_id":target,"candidate_canonical_ids":sorted(matches),
-                     "raw_mask_count":len(keys),"status":"unique_raw_mask_lineage" if target else "unresolved"}
-        if target:claims[target].append(lid)
-    for target,lids in claims.items():
-        if len(lids)>1:
-            for lid in lids:output[lid].update(canonical_id=None,status="ambiguous_semantic_claims")
+                     "raw_mask_count":len(keys),"status":("unique_raw_mask_lineage" if all(g==matches for g in groups) else "unique_surviving_raw_mask_lineage") if target else "unresolved"}
+    # Native fusion is authoritative; multiple semantic aliases may resolve to one instance.
     return output

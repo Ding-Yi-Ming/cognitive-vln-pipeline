@@ -76,17 +76,22 @@ def required_measurements(state,config=None):
         category=online_detection_category(row.get("proposed_category"))
         if not category:continue
         if row.get("canonical_entity_id") and row["canonical_entity_id"] in state.get("entities",{}):continue
-        if row.get("geometry_status")=="online_localized" and row.get("measurement_view_count",0)>=target:continue
+        ordinary=cfg.get("defer_instance_fusion",False) and row.get("navigation_role")=="none" and row.get("importance")=="low"
+        # Preserve initial measurement for every object, but do not seek extra
+        # online views for ordinary objects merely for the deferred fusion.
+        row_target=1 if ordinary else target
+        row_maximum=1 if ordinary else maximum
+        if row.get("geometry_status")=="online_localized" and row.get("measurement_view_count",0)>=row_target:continue
         if cfg.get("defer_instance_fusion",False):
             from .deferred_objects import valid_observations
-            if len(distinct_view_refs(valid_observations(row,index),index))>=target:continue
+            if len(distinct_view_refs(valid_observations(row,index),index))>=row_target:continue
         refs=[ref for ref in points if measured_view(ref,index)]
         covered=lambda ref:(canonical_ref(ref,index),category) in covered_pairs
         used=distinct_view_refs([ref for ref in refs if covered(ref)],index)
         tried=distinct_view_refs([*used,*[ref for ref in refs if attempts[(canonical_ref(ref,index),category)]>0]],index)
         # Once a view has actually been tried, continue toward the larger
         # cap if 3D is still incomplete. Pending batches are not confirmation.
-        desired=maximum if len(tried)>=target and not any((canonical_ref(ref,index),category) in pending for ref in refs) else target
+        desired=row_maximum if len(tried)>=row_target and not any((canonical_ref(ref,index),category) in pending for ref in refs) else row_target
         for ref in refs:
             pair=(canonical_ref(ref,index),category)
             if covered(ref) or attempts[pair]>=2:continue

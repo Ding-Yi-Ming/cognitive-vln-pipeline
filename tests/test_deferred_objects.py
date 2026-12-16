@@ -53,3 +53,39 @@ def test_coarse_evidence_stops_repeated_measurement():
         r["coarse_observations"][ref]={"point":[.5,.5],"category":"chair","raw_mask_id":str(i),"position":[0,0,0]}
     state={"evidence_index":index,"working_landmarks":{"a":r},"perception_results":[],"joint_decisions":{}}
     assert required_measurements(state,{"defer_instance_fusion":True,"landmark_target_views":3})==[]
+
+def test_final_fusion_is_authority_for_many_temporary_ids():
+    from cognitive_vln.semantic.instance_lineage import resolve_online_relations
+    state={"working_landmarks":{},"evidence_index":{},"working_relations":{}}
+    observations=[]
+    for i in range(3):
+        ref=f"f{i}";key=f"mask{i}";lid=f"temp{i}"
+        state["evidence_index"][ref]={}
+        r=row(ref,[.5,.5]);r["coarse_observations"]={ref:{"point":[.5,.5],"category":"chair","raw_mask_id":key}}
+        state["working_landmarks"][lid]=r
+        observations.append({"frame":ref,"values":{"polygon":[[0,0],[1,0],[1,1]],"raw_mask_id":key}})
+        state["working_relations"][lid]={"subject_id":lid,"relation":"object_region","object_id":"room"}
+    canonical={"native":{"detections":observations}}
+    lineage=final_landmark_lineage(state,canonical)
+    assert {v["canonical_id"] for v in lineage.values()}=={"native"}
+    assert all(v["resolved_references"]["subject_id"]=="native" for v in resolve_online_relations(state,{},canonical,{"room":{}}).values())
+    assert set(canonical)=={"native"}
+
+def test_ordinary_object_uses_one_view_but_important_retains_multiview():
+    s={"evidence_index":{},"working_landmarks":{},"perception_results":[],"joint_decisions":{}}
+    r=row("f0",[.5,.5])
+    for i in range(4):
+        ref=f"f{i}"
+        s["evidence_index"][ref]={"source":"measured_capture","rgb_sha256":"r","depth_sha256":"d",
+            "camera_pose_world":{"position":[i,0,0],"rotation_xyzw":[0,0,0,1]},"camera_intrinsics":{"fx":1}}
+        r["image_points"][ref]=[.5,.5]
+    r.update(navigation_role="none",importance="low")
+    s["working_landmarks"]["a"]=r
+    assert len(required_measurements(s,{"defer_instance_fusion":True}))==1
+    r.update(navigation_role="instruction_target",importance="high")
+    assert len(required_measurements(s,{"defer_instance_fusion":True}))==3
+
+def test_compact_object_defaults():
+    from cognitive_vln.mapping.map_agent_models import LandmarkCandidate
+    p=LandmarkCandidate.model_validate({"proposed_category":"chair","evidence_refs":["f"],"image_points":{"f":[.5,.5]}})
+    assert p.visual_description=="chair" and p.importance=="low" and p.navigation_role=="none"

@@ -58,8 +58,8 @@ def test_directed_out_of_vocabulary_labels_and_background():
     assert "wall" not in worker._classes({"requested_categories":["wall"],"directed_landmark_categories":["wall"]})
 
 def test_prompt_distinguishes_navigation_value_from_size():
-    assert "irrespective of size" in JOINT_PROMPT
-    assert "regardless of physical size" in PERCEPTION_EVENT
+    assert "irrespective of navigation importance or size" in JOINT_PROMPT
+    assert "ALL clearly recognizable independent objects" in PERCEPTION_EVENT
     assert "three distinct views" in PERCEPTION_EVENT
 
 

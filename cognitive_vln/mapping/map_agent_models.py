@@ -1,7 +1,7 @@
 """Formal mapping operations. Model responses never contain motion coordinates."""
 from enum import Enum
 from typing import Literal, Optional, Any
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 class MapAgentPhase(str,Enum):
     EXPLORE_TASK="explore_task"
@@ -85,15 +85,20 @@ class LandmarkCandidate(Proposal):
     correct_existing:bool=False
     candidate_entity_ids:list[str]=Field(default_factory=list,max_length=8)
     visual_attributes:list[str]=Field(default_factory=list,max_length=8)
-    visual_description:str=Field(min_length=1,max_length=250)
+    visual_description:str=Field(default="observed object",min_length=1,max_length=250)
     proposed_category:str=Field(min_length=1,max_length=100)
-    navigation_role:Literal["instruction_target","distinctive_region_cue","route_landmark","spatial_anchor","none"]
-    importance:Literal["high","medium","low"]
-    reason:str=Field(min_length=1,max_length=300)
+    navigation_role:Literal["instruction_target","distinctive_region_cue","route_landmark","spatial_anchor","none"]="none"
+    importance:Literal["high","medium","low"]="low"
+    reason:str=Field(default="visually observed object",min_length=1,max_length=300)
     visibility:Literal["clear","partial","occluded","uncertain"]="uncertain"
     confidence:Optional[float]=Field(default=None,ge=0.,le=1.)
     requested_detection:bool=False
     requested_viewpoint:Optional[str]=None
+
+    @model_validator(mode="after")
+    def fill_short_object(self):
+        if "visual_description" not in self.model_fields_set:self.visual_description=self.proposed_category
+        return self
 
 class PerceptionRequest(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)

@@ -129,7 +129,15 @@ def resolve_candidates(state,key,row):
         entities[ident]={**base(item),**{k:item[k] for k in ("category","candidate_entity_ids","hypothesis","requires_detection")}}
         if item["hypothesis"]=="ambiguous":
             gap(ident,"entity","instance_association_unresolved",item["evidence_refs"])
-    prior_landmarks=deepcopy(landmarks)
+    from collections import defaultdict
+    prior_landmarks=dict(landmarks)
+    descriptions=defaultdict(set);instances=defaultdict(set);points=defaultdict(set)
+    def point_keys(v):
+        return [(v.get("detector_category"),ref,tuple(p)) for ref,p in v.get("image_points",{}).items()]
+    for k,v in prior_landmarks.items():
+        descriptions[(v.get("detector_category")," ".join(v.get("visual_description","").casefold().split()))].add(k)
+        if v.get("matched_entity_id"):instances[v["matched_entity_id"]].add(k)
+        for p in point_keys(v):points[p].add(k)
     claimed_landmarks=set()
     for i,item in enumerate(row.get("landmark_discovery",[])):
         from ..mapping.landmark_discovery import normalize_detection_category,online_detection_category,is_background_category
@@ -143,17 +151,17 @@ def resolve_candidates(state,key,row):
             # chairs. Never erase that distinction based on identical text.
             return any(point!=v["image_points"][ref] for ref,point in item.get("image_points",{}).items()
                        if ref in v.get("image_points",{}))
-        matches=[k for k,v in prior_landmarks.items() if k not in claimed_landmarks and not point_conflict(v) and
-            " ".join(v.get("visual_description","").casefold().split())==description and
-            v.get("detector_category")==normalized and
-            set(v.get("evidence_refs",[]))&set(item["evidence_refs"])]
+        matches=[k for k in descriptions.get((normalized,description),()) if k not in claimed_landmarks and not point_conflict(prior_landmarks[k]) and
+            set(prior_landmarks[k].get("evidence_refs",[]))&set(item["evidence_refs"])]
         explicit_match=item.get("matched_entity_id")
-        by_instance=[k for k,v in prior_landmarks.items() if k not in claimed_landmarks and explicit_match and v.get("matched_entity_id")==explicit_match]
+        by_instance=[k for k in instances.get(explicit_match,()) if k not in claimed_landmarks]
         # Exact same-image point and standard category are strong identity
         # evidence. Near-but-distinct points are left to GPT, not thresholded.
-        by_point=[k for k,v in landmarks.items() if normalized and v.get("detector_category")==normalized and not point_conflict(v)
-            and any(ref in v.get("image_points",{}) and point==v["image_points"][ref]
-                    for ref,point in item.get("image_points",{}).items())]
+        point_candidates=set()
+        if normalized:
+            for ref,point in item.get("image_points",{}).items():
+                point_candidates.update(points.get((normalized,ref,tuple(point)),()))
+        by_point=[k for k in point_candidates if not point_conflict(landmarks[k])]
         ident=item.get("landmark_id") or (by_instance[0] if len(by_instance)==1 else by_point[0] if len(by_point)==1 else matches[0] if len(matches)==1 else _id(state,key,"landmark",i))
         claimed_landmarks.add(ident)
         old=landmarks.get(ident,{})
@@ -195,6 +203,8 @@ def resolve_candidates(state,key,row):
             "evidence_refs":_union(old.get("evidence_refs",[]),item["evidence_refs"]),
             "evidence_fingerprints":{**old.get("evidence_fingerprints",{}),**fresh["evidence_fingerprints"]},
             "detection_status":"pending" if normalized and (item["requested_detection"] or (item.get("image_points") and item.get("status")!="uncertain")) and not set(item["evidence_refs"])<=set(old.get("detection_tasks",{})) else "unsupported_open_vocab" if normalized is None else old.get("detection_status","not_requested")}
+        for p in point_keys(old):points[p].discard(ident)
+        for p in point_keys(landmarks[ident]):points[p].add(ident)
         if owner is not None and item.get("status")!="uncertain":
             fields={"subject_id":ident,"relation":"object_region","object_id":owner}
             relation_id=next((k for k,v in relations.items() if all(v.get(x)==y for x,y in fields.items())),_id(state,key,"landmark_owner",i))
