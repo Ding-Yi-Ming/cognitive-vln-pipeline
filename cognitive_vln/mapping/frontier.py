@@ -472,6 +472,9 @@ def automatic_global_choice(request):
         return {"end":True,"reason":"All observed planar and elevation frontiers are resolved."}
     if request.get("action_budget_exhausted"):
         return {"end":True,"blocked":True,"reason":"Action budget exhausted with unresolved sensor evidence."}
+    if request.get("no_navigation_exploration_goals"):
+        return {"end":True,"blocked":True,
+                "reason":"No navigation-relevant exploration goal remains; retain unresolved sensor diagnostics without claiming complete coverage."}
     steps=request.get("max_forward_steps_by_yaw",{})
     frontiers={f["id"]:f for f in request.get("frontier_catalog",[])}
     # No executable primary is a cognition trigger, not evidence of completion.
@@ -555,7 +558,11 @@ def automatic_global_choice(request):
     # other reachable entrances merely because the robot has never walked
     # on every already-mapped paving stone.
     for yaw,row in sorted(request.get("observed_elevation_steps",{}).items(),key=lambda item:abs(int(item[0]))):
-        if elevation_frontier(row) and steps.get(yaw,0)>0:
+        if elevation_frontier(row) and steps.get(yaw,0)>0 and (
+                "exploration_registry_revision" not in request or
+                any(f.get("classification")==PASSAGE and
+                    dist(f["frontier_position"],row["position"])<=.35
+                    for f in frontiers.values())):
             return {"yaw":int(yaw),"steps":1,
                     "reason":"Observe a new supported stair or ramp tread using the native forward action."}
     return None

@@ -226,7 +226,11 @@ class ElevationPassageIndex:
     """
     def __init__(self, fusion):
         self.tile_cells=max(1,ceil(1./fusion.cell))
-        reach=max(2*STEP_DISTANCE,STEP_DISTANCE+landing_run_m(fusion.elevation))+.85+fusion.elevation.radius+2*fusion.cell
+        # Cover third tread and landing after the second step as well as the
+        # original ConnectedTreads lateral search. Keep the previous
+        # conservative dependency bound where it is already larger.
+        reach=max(max(2*STEP_DISTANCE,STEP_DISTANCE+landing_run_m(fusion.elevation))+.85,
+                  3*STEP_DISTANCE,2*STEP_DISTANCE+landing_run_m(fusion.elevation))+fusion.elevation.radius+2*fusion.cell
         self.halo=ceil(reach/(self.tile_cells*fusion.cell))
         self.snapshot={}
         self.changes=PassageChanges(self.tile_cells)

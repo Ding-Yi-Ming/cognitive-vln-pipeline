@@ -1435,6 +1435,15 @@ def collect(args, cfg):
                             row["exploration_candidate"]=bool(row["unvisited"] and not
                                 connected_local_step(current_layers,[origin,endpoint]) and (
                                 key not in graph[0] or abs(dest.xyz(key[1])[1]-endpoint[1])>.12))
+                            # During global completion, a native local step is
+                            # motion evidence, not an independent exploration goal.
+                            # Only the admitted remote passage may trigger it.
+                            if phase=="POST_TASK":
+                                row["exploration_candidate"] &= any(
+                                    f.get("classification")==PASSAGE and
+                                    dist(f["frontier_position"],endpoint)<=.35 and
+                                    ((f.get("elevation_direction")=="up")==(row["rise_m"]>0))
+                                    for f in catalog)
                         plan=rec.survey_plan()
                         routes=frontier_routes(current_layers,current,sim.forward(),options,catalog,graph,
                                                survey_yaws=plan if phase=="POST_TASK" and final_task else None,
@@ -1467,6 +1476,8 @@ def collect(args, cfg):
                         can_continue=False  # Task STOP never schedules a local mapping pass.
                         global_geometry_ready=bool(live_audit is not None and not geometry_completion_reasons(live_audit)
                             and not any(elevation_frontier(r) for r in rec.elevation_options.values()))
+                        no_navigation_exploration_goals=bool(phase=="POST_TASK" and not catalog and
+                            not any(elevation_frontier(r) for r in rec.elevation_options.values()))
                         image=root/f"view-{serial:03}.jpg"; grid_image=root/f"grid-{serial:03}.jpg"
                         instruction=task["instruction"] if phase=="TASK" else (
                             "FINAL GLOBAL MAPPING: resolve remaining reachable gaps.")
@@ -1481,6 +1492,7 @@ def collect(args, cfg):
                                  "mapping_task_index":len(rec.traces)+1,"mapping_task_count":cfg["mapping_tasks"],
                                  "is_final_mapping_task":final_task,"exploration_scope":rec.post_scope,
                                  "global_geometry_ready":global_geometry_ready,
+                                 "no_navigation_exploration_goals":no_navigation_exploration_goals,
                                  "global_geometry_blockers":(geometry_completion_reasons(live_audit) if live_audit else [])+
                                      (["unvisited supported elevation transitions"] if any(elevation_frontier(r) for r in rec.elevation_options.values()) else []),
                                  "frontier_catalog":catalog,"local_frontier_candidates":local_catalog,
@@ -1599,7 +1611,8 @@ def collect(args, cfg):
                                 "PERCEPTION_RESULT"}
                             semantic_review=bool(semantic_reasons.intersection(event.reasons))
                             raw=None
-                            if global_phase and (exhausted or global_geometry_ready):
+                            if global_phase and (exhausted or global_geometry_ready or
+                                                  (no_navigation_exploration_goals and not final_repair_review)):
                                 raw=automatic_global_choice(request)
                             if raw is None and loop_event and loop_event["stage"]=="stop" and not final_repair_review:
                                 raw=blocked_choice(request,"Mapping loop persisted after GPT recovery; keep unresolved geometry unknown.")
