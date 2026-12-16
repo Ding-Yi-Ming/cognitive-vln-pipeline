@@ -256,6 +256,10 @@ class MapAgent:
                  "recent_online_instances":{k:_selected(v,("category","status","association_status","region_id","region_binding_status","region_binding_source","semantic_status","detector_hints","position","matched_landmark_id","evidence_refs")) for k,v in {**selected["entities"],**selected["online_instances"]}.items()},
                  "recent_region_candidates":{k:_selected(v,("region_category","features","evidence_refs")) for k,v in relevant_rows("joint_candidates",24) if v.get("kind")=="region_candidate"},
                  "working_regions":{k:_selected(v,("category","features","semantic_status","observation_status","representative_evidence_refs","adjacent_region_ids")) for k,v in relevant_rows("working_regions",40)},
+                 "region_identity_index":{k:{"category":state["working_regions"][k]["category"],
+                     "features":[str(v)[:64] for v in state["working_regions"][k].get("features",[])[:3]],
+                     "observation_status":state["working_regions"][k].get("observation_status")}
+                     for k in sorted(scope.region_index_ids)},
                  "working_portals":{k:_selected(v,("description","candidate_region_ids","semantic_status","geometry_status","motion_status","evidence_refs")) for k,v in relevant_rows("working_portals",30)},
                  "working_relations":{k:_selected(v,("subject_id","relation","object_id","evidence_refs")) for k,v in relevant_rows("working_relations",30)},
                  "working_landmarks":{k:_selected(v,("visual_description","proposed_category","detector_category","navigation_role","region_id","region_binding_status","region_binding_source","matched_entity_id","canonical_entity_id","candidate_entity_ids","visual_attributes","importance","visibility","confidence","semantic_status","geometry_status","evidence_refs","detection_status","detection_tasks")) for k,v in relevant_rows("working_landmarks",40)},

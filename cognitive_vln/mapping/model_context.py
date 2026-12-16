@@ -4,7 +4,7 @@ import json
 import math
 from collections import defaultdict
 
-MODEL_CONTEXT_VERSION="joint-context-v15-semantic-authority"
+MODEL_CONTEXT_VERSION="joint-context-v16-identity-memory"
 # These fields identify runtime records, not model-selectable objects.
 _INTERNAL={"state_revision","agent_phase","cognition_task_id","input_evidence_ids",
            "exploration_registry_revision","exploration_policy_version","coverage_cache_stats",
@@ -322,7 +322,7 @@ def project_prompt_context(context):
             "online_instances":[i for i in result.get("recent_online_instances",{}) if i in old.get("online_instances",[])],
             "portals":list(result.get("working_portals",{})),"joint_candidates":list(result.get("recent_region_candidates",{}))}
     # Trim dangling cross-scope IDs; physical target catalog is independent.
-    known=set(result.get("working_regions",{}))|set((result.get("known_semantic_ids") or {}).get("regions",[]))
+    known=set(result.get("working_regions",{}))|set(result.get("region_identity_index",{}))|set((result.get("known_semantic_ids") or {}).get("regions",[]))
     entities=set(result.get("recent_online_instances",{}))|set((result.get("known_semantic_ids") or {}).get("entities",[]))
     for row in result.get("working_regions",{}).values():
         if "adjacent_region_ids" in row:row["adjacent_region_ids"]=[r for r in row["adjacent_region_ids"] if r in known]
@@ -342,7 +342,7 @@ _ALIAS_FIELDS={"id","room_id","active_room_id","room_candidate_id","identity_can
 
 def alias_context(context):
     """Deterministic reversible semantic ID compression. Mapping is local, not sent."""
-    tables={"working_regions":"r","working_landmarks":"l","recent_online_instances":"e","working_portals":"p","working_relations":"x","open_knowledge_gaps":"g","recent_region_candidates":"c"}
+    tables={"working_regions":"r","region_identity_index":"ri","working_landmarks":"l","recent_online_instances":"e","working_portals":"p","working_relations":"x","open_knowledge_gaps":"g","recent_region_candidates":"c"}
     reserved={r.get("target_id") for r in context.get("operation_catalog",[])}
     reserved.update(context.get("joint_evidence_refs",[]))
     forward={}

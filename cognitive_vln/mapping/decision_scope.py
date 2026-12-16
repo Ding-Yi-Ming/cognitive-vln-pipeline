@@ -12,6 +12,7 @@ class DecisionScope:
     room_ids: frozenset
     current_refs: frozenset
     identity_candidate_region_ids: frozenset = frozenset()
+    region_index_ids: frozenset = frozenset()
 
 def established_owner_region(state, row):
     # Only program-established bindings, never a GPT candidate region or
@@ -93,14 +94,27 @@ def build_decision_scope(state, request):
     # Re-localization candidates: actual archived inside camera positions,
     # not category similarity and not a claim of present room membership.
     points=[p for r in current if (p:=_position(evidence[r])) is not None]
-    nearby=[]
-    if points:
-        for rid,row in working.items():
-            if rid in allowed or row.get("semantic_status")!="gpt_assessed":continue
-            distance=min((_near_distance(points,_position(evidence.get(ref,{}))) for ref in row.get("inside_evidence_refs",[])),default=float("inf"))
-            if distance<=2.0:nearby.append((distance,rid))
-    identity_candidates={rid for _,rid in sorted(nearby)[:4]}
+    # Nearby observation stations are retrieval hints, not proof of room
+    # membership. Include rooms seen from outside as well as visited rooms.
+    # Even at a fresh task start retain a compact identity index independent
+    # of distance; full details remain bounded and local.
+    start=active is None or "TASK_START" in (request.get("cognition_event") or {}).get("reasons",[])
+    eligible={rid:row for rid,row in working.items()
+              if row.get("category") and row.get("semantic_status") in {"gpt_assessed","unresolved"}}
+    ranked=[]
+    for rid,row in eligible.items():
+        inside=min((_near_distance(points,_position(evidence.get(ref,{}))) for ref in row.get("inside_evidence_refs",[])),default=float("inf"))
+        visible=min((_near_distance(points,_position(evidence.get(ref,{}))) for ref in row.get("visible_evidence_refs",[])),default=float("inf"))
+        distance=min(inside,visible+0.25)
+        ranked.append((distance,rid))
+    ranked.sort()
+    identity_candidates={rid for distance,rid in ranked if rid not in allowed and distance<=(6.0 if start else 4.0)}
+    identity_candidates=set([rid for _,rid in ranked if rid in identity_candidates][:4])
     allowed.update(identity_candidates)
+    # Small scenes receive all concise region identities; large scenes have
+    # a fixed 40-row extra index, prioritized by actual local evidence.
+    # No historical RGB or full room details are fetched from this index.
+    index_ids={rid for rid in [r for _,r in ranked if r not in allowed][:40]}
     # Prefer the active identity, otherwise one deterministic canonical room
     # per region, without collapsing distinct region IDs by category.
     selected={active} if active in rooms else set()
@@ -109,7 +123,7 @@ def build_decision_scope(state, request):
         rid=row.get("region_id")
         if rid in allowed and rid not in claimed:
             selected.add(ident);claimed.add(rid)
-    return DecisionScope(active,region,frozenset(allowed),frozenset(selected),current,frozenset(identity_candidates))
+    return DecisionScope(active,region,frozenset(allowed),frozenset(selected),current,frozenset(identity_candidates),frozenset(index_ids))
 
 def _refs(row):
     return set(row.get("evidence_refs",[]))|set(row.get("representative_evidence_refs",[]))|set(row.get("observation_evidence_refs",[]))
@@ -158,26 +172,27 @@ def select_local_records(state,request,scope=None):
             # Unbound candidates may be identity-matching evidence without
             # being assigned to the camera's room. Use measured local positions
             # or local historical observing stations, not global fallback.
-            nearby=False
-            if owner is None:
-                nearby=_near_distance(points,row.get("position"),height=2.0)<=3.0
-                if not nearby:
-                    nearby=any(_near_distance(points,_position(evidence.get(ref,{})))<=2.0 for ref in _refs(row))
-            if owner not in regions and not (owner is None and (now or nearby)):
+            # Search spatially nearby identity records even if GPT previously
+            # assigned a different owner. Retrieval does not change ownership.
+            # Uncertain objects remain matchable, including transparent objects.
+            metric=_near_distance(points,row.get("position"),height=2.0)
+            station=min((_near_distance(points,_position(evidence.get(ref,{}))) for ref in _refs(row)),default=float("inf"))
+            nearby=(metric<=3.0 or station<=4.0)
+            if owner not in regions and not (nearby or (owner is None and now)):
                 audit.setdefault("excluded",{}).setdefault(section,{})[ident]="outside_scope_or_unbound_without_local_evidence"
                 continue
             reason=relevance(row,ident)
-            if not reason and owner in regions and row.get("semantic_status")=="gpt_assessed":
+            if not reason and owner in regions and row.get("semantic_status") in {"gpt_assessed","unresolved"}:
                 reason="local_identity_memory"
             if not reason and nearby:reason="nearby_unbound_identity"
             if not reason:
                 audit.setdefault("excluded",{}).setdefault(section,{})[ident]="not_relevant"
                 continue
-            rows.append((ident,row,reason))
+            rows.append((ident,row,reason,min(metric,station)))
         priority={"current_observation":0,"active_gap_target":0,"unresolved_identity":1,"instruction_match":2,"local_metric_distance":3,"local_identity_memory":4,"nearby_unbound_identity":4}
-        ranked=sorted(rows,key=lambda x:(priority[x[2]],x[0]))
-        for ident,_,_ in ranked[limit:]:audit.setdefault("excluded",{}).setdefault(section,{})[ident]="section_budget"
-        for ident,row,reason in ranked[:limit]:
+        ranked=sorted(rows,key=lambda x:(priority[x[2]],x[3],x[0]))
+        for ident,_,_,_ in ranked[limit:]:audit.setdefault("excluded",{}).setdefault(section,{})[ident]="section_budget"
+        for ident,row,reason,_ in ranked[:limit]:
             owner=established_owner_region(state,row)
             add(section,ident,{**row,"region_id":owner,"region_binding_status":"established" if owner is not None else "pending"},reason)
     for ident,row in {**state.get("portals",{}),**state.get("working_portals",{})}.items():
@@ -242,7 +257,7 @@ def rebuild_room_memberships(state, rooms=None):
 def validate_visible_decision(joint, context):
     """Additional model-view allowlist, before binding new IDs or native validation."""
     semantic=context.get("known_semantic_ids",{})
-    regions=set(context.get("working_regions",{}))
+    regions=set(context.get("working_regions",{}))|set(context.get("region_identity_index",{}))
     entities=set(semantic.get("entities",[]))|set(semantic.get("online_instances",[]))
     landmarks=set(context.get("working_landmarks",{}))
     portals=set(context.get("working_portals",{}))

@@ -144,7 +144,8 @@ def bind_room_identity(joint,request,state):
         rid=d.room_id
         inside=scene is not None and scene.perspective=="camera_inside_candidate"
         if inside and scene.region_id and scene.region_action in {"same_region","update_existing"}:
-            owners=[k for k,v in ctx.get("rooms",{}).items() if v.get("region_id")==scene.region_id]
+            owners=[k for k,v in state.get("room_knowledge",{}).items() if v.get("region_id")==scene.region_id]
+            if not owners:owners=[k for k,v in ctx.get("rooms",{}).items() if v.get("region_id")==scene.region_id]
             rid=owners[0] if len(owners)==1 else ctx.get("room_candidate_id") if not owners else rid
         elif inside and scene.region_action=="create_candidate":
             active=ctx.get("active_room_id")
@@ -167,7 +168,11 @@ def validate_room(joint,request,state):
     d=joint.room_exploration
     if d is None:return
     ctx=request.get("room_context") or room_context(state,request,request.get("joint_evidence_refs",[]))
-    if d.room_id not in {ctx["room_candidate_id"],*ctx["rooms"]}:
+    scene=joint.scene_understanding
+    # The region identity may have been supplied as a concise index row.
+    # After model-view validation, Native may derive its known room ID.
+    derived={k for k,v in state.get("room_knowledge",{}).items() if scene and scene.region_id and scene.perspective=="camera_inside_candidate" and v.get("region_id")==scene.region_id}
+    if d.room_id not in {ctx["room_candidate_id"],*ctx["rooms"],*derived}:
         raise ValueError("unknown room ID")
     allowed=set(request.get("joint_evidence_refs",[]))
     if not set(d.evidence_refs)<=allowed or not all(r in state["evidence_index"] for r in d.evidence_refs):
