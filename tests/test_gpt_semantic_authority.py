@@ -91,7 +91,7 @@ def test_same_image_threshold_is_same_portal_not_two_ids():
     assert len(s["working_portals"])==1
 
 def test_direct_correction_preserves_identity_and_updates_owner():
-    s=state();s["working_regions"]={"r1":{},"r2":{}}
+    s=state();s["working_regions"]={"r1":{"inside_evidence_refs":[]},"r2":{"inside_evidence_refs":[]}}
     s.update(resolve_candidates(s,"task:1",{"landmark_discovery":[landmark("old:front",region_id="r1")]}))
     lid=next(iter(s["working_landmarks"]))
     s.update(resolve_candidates(s,"task:2",{"landmark_discovery":[landmark("new:front",landmark_id=lid,region_id="r2",correct_existing=True,proposed_category="chair")]}))
