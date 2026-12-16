@@ -35,3 +35,52 @@ def test_ordinary_frontier_is_native_not_model_owned():
     assert model_operations(rows,req)==[]
     recovery={**req,"mapping_loop_recovery":{"stage":"gpt_review"}}
     assert model_operations(rows,recovery)==[rows[1]]
+
+
+def test_repair_verdict_depends_on_selected_operation_and_kind():
+    import pytest
+    from cognitive_vln.mapping.agent_prompts import build_joint_prompt
+    from cognitive_vln.mapping.geometry_repair import WATER_REVIEW
+    from cognitive_vln.mapping.map_agent_tools import execution_choice
+
+    req={"phase":"TASK","views":["front"],"navigation_targets":[{"id":"P1"}],
+         "geometry_repair_candidates":[
+            {"id":"wall","kind":"contradicted_rgbd_wall","evidence_refs":["f:front"]},
+            {"id":"pool","kind":WATER_REVIEW,"evidence_refs":["f:front"]}]}
+    prompt=build_joint_prompt(req)
+    assert "REQUEST_SURVEY" in prompt and f"{WATER_REVIEW} requires observations.repair_verdict" in prompt
+    phase=MapAgentPhase.EXPLORE_TASK
+    waypoint={"operation":"EXECUTE_TASK_WAYPOINT","target_id":"P1",
+              "purpose":"follow aisle","reason":"opening in front"}
+    survey=dict(waypoint,operation="REQUEST_SURVEY")
+    wall=dict(survey,target_id="repair:wall")
+    water=dict(survey,target_id="repair:pool")
+    verdict={"repair_verdict":"uncertain"}
+    assert execution_choice(waypoint,req,phase)["navigate_to"]=="P1"
+    assert "verdict" not in execution_choice(wall,req,phase)["geometry_repair"]
+    for action in (waypoint,wall):
+        with pytest.raises(ValueError,match="verdict"):
+            execution_choice(dict(action,observations=verdict),req,phase)
+    with pytest.raises(ValueError,match="verdict"):
+        execution_choice(water,req,phase)
+    assert execution_choice(dict(water,observations=verdict),req,phase)["geometry_repair"]["verdict"]=="uncertain"
+
+
+def test_portal_sides_require_region_keys_even_when_room_candidate_exists():
+    import pytest
+    from cognitive_vln.mapping.agent_prompts import build_joint_prompt
+    from cognitive_vln.mapping.decision_scope import validate_visible_decision
+    from cognitive_vln.mapping.map_agent_models import JointMappingDecision
+
+    ctx={"room_context":{"room_candidate_id":"@room1"},"working_regions":{"@r1":{}}}
+    assert "only working_regions keys for candidate_region_ids" in build_joint_prompt(ctx)
+    def proposal(sides):
+        return JointMappingDecision.model_validate({
+            "navigation":{"operation":"STOP","reason":"at table","purpose":"finish"},
+            "task_progress":{},"decision_summary":"at table",
+            "portal_proposals":[{"opening_description":"doorway","candidate_region_ids":sides,
+                                 "evidence_refs":["f:front"]}]})
+    validate_visible_decision(proposal([]),ctx)
+    validate_visible_decision(proposal(["@r1"]),ctx)
+    with pytest.raises(ValueError,match="not offered"):
+        validate_visible_decision(proposal(["@room1"]),ctx)
