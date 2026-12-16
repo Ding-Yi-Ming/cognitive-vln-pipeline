@@ -134,3 +134,54 @@ def test_normal_navigation_can_resolve_room_gap_without_second_observation():
     result=proposed_gaps(s,d,{"frame":"new","joint_evidence_refs":["new:front"]})
     assert result["g"]["status"]=="resolved" and result["g"]["observation_evidence_refs"]==["new:front"]
     with pytest.raises(ValueError,match="newly acquired"):proposed_gaps(s,d,{"frame":"old","joint_evidence_refs":["new:front"]})
+
+
+def _cross_room_gap_decision(updates, resolved=()):
+    from cognitive_vln.mapping.map_agent_models import RoomExplorationDecision
+    dim={"status":"uncertain","reason":"partial","evidence_refs":["new:front"]}
+    return RoomExplorationDecision.model_validate({"room_id":"bathroom","room_understanding":"bathroom interior",
+        "exploration_status":"continue","object_visibility_assessment":dim,"traversable_space_assessment":dim,
+        "sufficiency_reason":"The shower and entrance are now visible","evidence_refs":["new:front"],
+        "unresolved_knowledge":updates,"resolved_knowledge_refs":list(resolved)})
+
+def test_cross_room_and_portal_gaps_resolve_without_reparenting():
+    s=state()
+    s["knowledge_gaps"]={
+        "g1":{"room_id":"living","target_id":"living","kind":"task","reason":"find shower","status":"pending","evidence_refs":["old:front"]},
+        "g2":{"target_id":"portal1","kind":"portal","reason":"portal_evidence_unresolved","status":"pending","evidence_refs":["old:front"]}}
+    d=_cross_room_gap_decision([
+        {"gap_id":"g1","kind":"task","description":"shower identified","status":"resolved","evidence_refs":["new:front"]},
+        {"gap_id":"g2","kind":"portal","description":"doorway identified","status":"resolved","evidence_refs":["new:front"]}])
+    req={"frame":"new","joint_evidence_refs":["new:front"],"open_knowledge_gaps":s["knowledge_gaps"]}
+    result=proposed_gaps(s,d,req)
+    assert result["g1"]["room_id"]=="living" and result["g1"]["target_id"]=="living"
+    assert "room_id" not in result["g2"] and result["g2"]["target_id"]=="portal1"
+    assert all(v["status"]=="resolved" and v["last_assessed_room_id"]=="bathroom" for v in result.values())
+    assert result["g1"]["reason"]=="find shower" and result["g1"]["resolution"]=="shower identified"
+    assert s["knowledge_gaps"]["g1"]["status"]=="pending"
+    with pytest.raises(ValueError,match="offered"):proposed_gaps(s,d,{**req,"open_knowledge_gaps":{"g1":{}}})
+
+def test_resolved_reference_does_not_require_duplicate_gap_update():
+    s=state();s["knowledge_gaps"]["g1"]={"room_id":"living","target_id":"living","kind":"task",
+        "reason":"find shower","status":"pending","evidence_refs":["old:front"]}
+    req={"frame":"new","joint_evidence_refs":["new:front"],"open_knowledge_gaps":s["knowledge_gaps"]}
+    result=proposed_gaps(s,_cross_room_gap_decision([],["g1"]),req)
+    assert result["g1"]["status"]=="resolved" and result["g1"]["room_id"]=="living"
+    assert result["g1"]["resolution_evidence_refs"]==["new:front"]
+    with pytest.raises(ValueError,match="newly acquired"):
+        proposed_gaps(s,_cross_room_gap_decision([],["g1"]),{**req,"frame":"old"})
+
+def test_cross_room_gap_updates_original_room_summary():
+    from cognitive_vln.mapping.room_exploration import apply_room
+    from cognitive_vln.mapping.room_knowledge_state import new_room
+    s=state();s["active_room"]="living";s["room_knowledge"]={"living":new_room("living",0)}
+    s["knowledge_gaps"]["g1"]={"room_id":"living","target_id":"living","kind":"task",
+        "reason":"find shower","status":"pending","evidence_refs":["old:front"]}
+    s["room_knowledge"]["living"]["knowledge_gaps"]={"g1":s["knowledge_gaps"]["g1"]}
+    d=_cross_room_gap_decision([],["g1"])
+    joint=JointMappingDecision.model_validate({"navigation":{"operation":"STOP","purpose":"task","reason":"arrived"},
+        "room_exploration":d.model_dump(),"task_progress":{},"decision_summary":"shower identified"})
+    updates=apply_room(s,{},joint,{"task":"t","frame":"new","joint_evidence_refs":["new:front"]},"t:1")
+    assert updates["room_knowledge"]["living"]["knowledge_gaps"]["g1"]["status"]=="resolved"
+    assert not updates["room_knowledge"]["bathroom"]["knowledge_gaps"]
+    assert updates["active_room"]=="bathroom"

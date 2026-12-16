@@ -21,29 +21,68 @@ def safe_viewpoints(request):
     return live_viewpoint_candidates(request.get("navigation_targets",[]),
                                      request.get("max_observation_detour_m",4),admitted_goals=admitted)
 
+def _gap_resolution_evidence(state,old,refs,request):
+    """Accept acquired evidence, regardless of which room the camera is in."""
+    index=state.get("evidence_index",{})
+    previous={index.get(r,{}).get("evidence_id",r) for r in old.get("evidence_refs",[])}
+    normal={r for r in refs if request and r in request.get("joint_evidence_refs",[])
+        and index.get(r,{}).get("frame_id")==request.get("frame") and physical(index.get(r,{}))
+        and index.get(r,{}).get("evidence_id",r) not in previous}
+    acquired=set(refs)&set(old.get("observation_evidence_refs",[]))
+    if not old or not (acquired or normal or old.get("status")=="resolved"):
+        raise ValueError("gap resolution requires newly acquired observation evidence")
+    return sorted(acquired|normal)
+
 def proposed_gaps(state,decision,request=None):
+    """GPT may update any offered existing gap, including object/portal gaps.
+
+    The model-view allowlist checks offered IDs before this function. Preserve
+    existing ownership and target identity; camera location is provenance only.
+    No semantic disposition creates a native traversability or motion edge.
+    """
     result=deepcopy(state["knowledge_gaps"])
     if decision is None:return result
+    explicit=set()
     for proposal in decision.unresolved_knowledge:
         ident=proposal.gap_id or gap_id(decision.room_id,proposal)
         old=result.get(ident,{})
-        if proposal.gap_id and (not old or old.get("room_id")!=decision.room_id):
-            raise ValueError("room gap ID must name an existing gap owned by this room")
-        if proposal.status=="resolved":
-            index=state.get("evidence_index",{})
-            previous={index.get(r,{}).get("evidence_id",r) for r in old.get("evidence_refs",[])}
-            normal_observation={r for r in proposal.evidence_refs if request and r in request.get("joint_evidence_refs",[])
-                and index.get(r,{}).get("frame_id")==request.get("frame") and physical(index.get(r,{}))
-                and index.get(r,{}).get("evidence_id",r) not in previous}
-            acquired=set(proposal.evidence_refs)&set(old.get("observation_evidence_refs",[]))
-            if not old or not (acquired or normal_observation):
-                raise ValueError("gap resolution requires newly acquired observation evidence")
-            old={**old,"observation_evidence_refs":union(old.get("observation_evidence_refs",[]),list(normal_observation))}
-        result[ident]={**old,"room_id":decision.room_id,"target_id":decision.room_id,
-            "kind":proposal.kind,"reason":proposal.description,"importance":proposal.importance,
-            "status":proposal.status,"source":"gpt_room_exploration","candidate_nodes":old.get("candidate_nodes",[]),
+        if proposal.gap_id and not old:
+            raise ValueError("room gap ID must name an existing gap")
+        if proposal.gap_id and request and "open_knowledge_gaps" in request and ident not in request["open_knowledge_gaps"]:
+            raise ValueError("gap ID must be offered in this request")
+        explicit.add(ident)
+        # Only genuinely new room gaps belong to the currently assessed room.
+        identity={} if old else {"room_id":decision.room_id,"target_id":decision.room_id}
+        update={**old,**identity,
+            "kind":old.get("kind",proposal.kind),
+            "reason":old.get("reason",proposal.description) if proposal.status=="resolved" else proposal.description,
+            "importance":proposal.importance,
+            "status":proposal.status,"source":"gpt_room_exploration",
+            "candidate_nodes":old.get("candidate_nodes",[]),
             "evidence_refs":union(old.get("evidence_refs",[]),proposal.evidence_refs),
-            "revision":state["revision"]+1}
+            "last_assessed_room_id":decision.room_id,"revision":state["revision"]+1}
+        if proposal.status=="resolved":
+            acquired=_gap_resolution_evidence(state,old,proposal.evidence_refs,request)
+            update.update(observation_evidence_refs=union(old.get("observation_evidence_refs",[]),acquired),
+                resolution_evidence_refs=union(old.get("resolution_evidence_refs",[]),proposal.evidence_refs),
+                resolution=proposal.description,resolved_revision=state["revision"]+1)
+        result[ident]=update
+    # resolved_knowledge_refs is itself an explicit semantic assertion. Do not
+    # force GPT to duplicate it in another field when current evidence suffices.
+    # An explicit contradictory pending/blocked proposal is still invalid.
+    for ident in decision.resolved_knowledge_refs:
+        old=result.get(ident)
+        if not old or ident in explicit or old.get("status") in {"resolved","rejected"}:continue
+        if request and "open_knowledge_gaps" in request and ident not in request["open_knowledge_gaps"]:
+            raise ValueError("gap ID must be offered in this request")
+        acquired=_gap_resolution_evidence(state,old,decision.evidence_refs,request)
+        result[ident]={**old,"status":"resolved","source":"gpt_room_exploration",
+            "last_assessed_room_id":decision.room_id,"revision":state["revision"]+1,
+            "resolved_revision":state["revision"]+1,
+            "resolution":decision.sufficiency_reason,
+            "evidence_refs":union(old.get("evidence_refs",[]),decision.evidence_refs),
+            "observation_evidence_refs":union(old.get("observation_evidence_refs",[]),acquired),
+            "resolution_evidence_refs":union(old.get("resolution_evidence_refs",[]),decision.evidence_refs)}
     return result
 
 def bind_new_gap(joint,state,request=None):
@@ -182,8 +221,8 @@ def validate_room(joint,request,state):
         if not joint.observation_request or joint.observation_request.target_id!=d.candidate_viewpoint_id:
             raise ValueError("room observation must match the guarded native observation request")
         target_gap=gaps.get(joint.navigation.target_knowledge_gap)
-        if not target_gap or target_gap.get("room_id")!=d.room_id or target_gap.get("status")!="pending":
-            raise ValueError("room observation must target an open gap in the selected room")
+        if not target_gap or target_gap.get("status")!="pending":
+            raise ValueError("room observation must target an offered open gap")
 
     # Semantic sufficiency requires two independently grounded assessments.
     # Only native measured geometry may establish traversability.
@@ -281,7 +320,13 @@ def apply_room(state,working,joint,request,key):
             row["observed_view_sectors"].append(dict(evidence_ref=ref,evidence_refs=[ref],
                 camera_pose_world=evidence["camera_pose_world"],source="measured",status="observed",revision=rev))
     # Model importance and shared images are not ownership evidence.
-    gaps=proposed_gaps({**state,"knowledge_gaps":working.get("knowledge_gaps",state["knowledge_gaps"])},d,request)
+    # Validate against the pre-decision evidence; candidate resolution may
+    # already have appended the same frame to a portal gap in this transaction.
+    assessed=proposed_gaps(state,d,request)
+    gaps=deepcopy(working.get("knowledge_gaps",state["knowledge_gaps"]))
+    for gid,value in assessed.items():
+        if value!=state["knowledge_gaps"].get(gid):
+            gaps[gid]=value
     row["knowledge_gaps"]={k:v for k,v in gaps.items() if v.get("room_id")==d.room_id}
     row["unexplored_hypotheses"]=[v["reason"] for v in row["knowledge_gaps"].values() if v["status"]!="resolved"]
     status={"continue":"needs_more_evidence","sufficient":"sufficient","blocked":"blocked"}[d.exploration_status]
@@ -301,8 +346,16 @@ def apply_room(state,working,joint,request,key):
     row["exploration_decisions"].append({**d.model_dump(mode="json"),"decision_id":key,"revision":rev,"source":"gpt",
                                          "status":status})
     rooms[d.room_id]=row
+    # Cross-room updates must immediately refresh the original room's derived
+    # gap index without changing its camera/visit state or semantic assessment.
+    for owner_id,owner in rooms.items():
+        owner_gaps={k:deepcopy(v) for k,v in gaps.items() if v.get("room_id")==owner_id}
+        if owner_gaps!=owner.get("knowledge_gaps",{}):
+            owner["knowledge_gaps"]=owner_gaps
+            owner["unexplored_hypotheses"]=[v["reason"] for v in owner_gaps.values() if v["status"] not in {"resolved","rejected"}]
+            owner["revision"]=rev
     from .decision_scope import rebuild_room_memberships
-    return {"room_knowledge":rebuild_room_memberships({**state,**working,"active_room":d.room_id},rooms),"active_room":d.room_id,"knowledge_gaps":gaps}
+    return {"room_knowledge":rebuild_room_memberships({**state,**working,"active_room":d.room_id,"knowledge_gaps":gaps},rooms),"active_room":d.room_id,"knowledge_gaps":gaps}
 
 def finish_room(store,reason):
     state=store.state
