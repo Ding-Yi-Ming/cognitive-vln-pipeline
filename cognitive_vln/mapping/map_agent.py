@@ -19,7 +19,8 @@ _ACTIVE=ContextVar("mapping_agent",default=None)
 PROTOCOL="task_integrated_joint_mapping_v4"
 DEFAULTS={"max_total_decisions":550,"max_additional_observations":40,"max_review_calls":12,
           "max_joint_decisions_per_task":12,"max_observation_subtasks_per_task":3,
-          "max_global_observations":40,"max_retries_per_decision":1,"max_observation_detour_m":4}
+          "max_global_observations":40,"max_retries_per_decision":1,"max_observation_detour_m":4,
+          "max_joint_request_bytes":0}
 
 def settings(config):
     result={**DEFAULTS,**config.get("mapping_agent",{})}
@@ -310,6 +311,15 @@ class MapAgent:
                     "request_fingerprint":replay_id,
                     "native_target_bindings":{r["target_id"]:{k:r[k] for k in ("frontier_id","goal_id","goal_revision","viewpoint_id") if k in r}
                         for r in context["operation_catalog"] if r.get("target_id") is not None}})
+                # No arbitrary default byte limit until the historical replay calibrates it.
+                limit=self.config.get("max_joint_request_bytes",0)
+                if hasattr(teacher,"request_payload_size"):
+                    actual_bytes=teacher.request_payload_size(prompt,model_context,images)
+                    info.update(final_request_bytes=actual_bytes,max_joint_request_bytes=limit)
+                    if limit and actual_bytes>limit:
+                        raise TeacherError(f"input_budget_exceeded: {actual_bytes} bytes > {limit}; essential evidence preserved")
+                elif limit:
+                    raise TeacherError("input_budget_unavailable: teacher does not expose serialized request size")
                 info.update(context_version=MODEL_CONTEXT_VERSION,full_request_path=str(archive),
                             full_context_chars=len(__import__("json").dumps(context,ensure_ascii=False)),
                             model_context_chars=len(__import__("json").dumps(model_context,ensure_ascii=False,separators=(",",":"))))

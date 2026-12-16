@@ -418,6 +418,29 @@ class MappingTeacher(Teacher):
                                        lambda:self._json_request(system,context,images),aliases=aliases)
         return self._json_request(system,context,images)
 
+    def _serialized_http_body(self,system,context,images):
+        settings=self.request_settings(context)
+        content=[{"type":"text","text":json.dumps(context,ensure_ascii=False,separators=(",",":"),allow_nan=False)}]
+        for path in images:
+            path=Path(path)
+            content.append({"type":"image_url","image_url":{"url":"data:image/jpeg;base64,"+
+                            base64.b64encode(path.read_bytes()).decode(),
+                            **({"detail":self.cfg["image_detail"]} if self.cfg.get("image_detail") else {})}})
+        body={**settings,"max_completion_tokens":self.cfg["max_output_tokens"],
+              "response_format":{"type":"json_object"},"messages":[{"role":"system","content":system},
+                {"role":"user","content":content}]}
+        return json.dumps(body).encode()
+
+    def request_payload_size(self,system,context,images):
+        # HTTP envelope uses the exact serializer used for transport. For an
+        # interactive provider count the request description and attachment files;
+        # the downstream provider's hidden envelope is not accessible.
+        if self.inbox:
+            payload={"system":system,"context":context,"images":[str(Path(p).resolve()) for p in images],
+                     "settings":self.request_settings(context)}
+            return len(json.dumps(payload,ensure_ascii=False,separators=(",",":")).encode())+sum(Path(p).stat().st_size for p in images)
+        return len(self._serialized_http_body(system,context,images))
+
     def _json_request(self, system, context, images):
         started=perf_counter()
         phase=context.get("phase") or self.root.name
@@ -443,16 +466,7 @@ class MappingTeacher(Teacher):
             raise TeacherError("mapping replay miss")
         req = None
         if not self.inbox:
-            content=[{"type":"text","text":json.dumps(context,ensure_ascii=False,separators=(",",":"),allow_nan=False)}]
-            for path in images:
-                path=Path(path)
-                content.append({"type":"image_url","image_url":{"url":"data:image/jpeg;base64,"+
-                                base64.b64encode(path.read_bytes()).decode(),
-                                **({"detail":self.cfg["image_detail"]} if self.cfg.get("image_detail") else {})}})
-            body={**settings,"max_completion_tokens":self.cfg["max_output_tokens"],
-                  "response_format":{"type":"json_object"},"messages":[{"role":"system","content":system},
-                    {"role":"user","content":content}]}
-            req=urllib.request.Request(self.base.rstrip("/")+"/chat/completions",data=json.dumps(body).encode(),
+            req=urllib.request.Request(self.base.rstrip("/")+"/chat/completions",data=self._serialized_http_body(system,context,images),
                   headers={"Content-Type":"application/json","Authorization":f"Bearer {self.key}"})
         retries=0 if self.inbox else self.cfg.get("retries",0)
         for attempt in range(retries+1):
