@@ -23,7 +23,7 @@ def region(ref,category="living room",**kw):
 
 def landmark(ref,**kw):
     return {"proposed_category":"sofa","visual_description":"curved gray sofa","navigation_role":"route_landmark",
-            "importance":"high","reason":"distinctive furniture","evidence_refs":[ref],"status":"candidate",**kw}
+            "importance":"high","reason":"distinctive furniture","evidence_refs":[ref],"status":"candidate","requested_detection":False,**kw}
 
 def test_new_room_owner_and_semantic_portal_committed_without_geometry():
     s=state()
