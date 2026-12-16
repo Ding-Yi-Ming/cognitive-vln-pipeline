@@ -195,6 +195,7 @@ def select_local_records(state,request,scope=None):
         for ident,row,reason,_ in ranked[:limit]:
             owner=established_owner_region(state,row)
             add(section,ident,{**row,"region_id":owner,"region_binding_status":"established" if owner is not None else "pending"},reason)
+    portal_details=[]
     for ident,row in {**state.get("portals",{}),**state.get("working_portals",{})}.items():
         measured=verified_portal_sides(state.get("portals",{}).get(ident,{}))
         semantic=semantic_portal_sides(row)
@@ -204,8 +205,14 @@ def select_local_records(state,request,scope=None):
         if (scope.current_region_id is not None and scope.current_region_id in measured and measured<=regions) or current or local_side or nearby:
             actual=state.get("portals",{}).get(ident,{})
             sides=sorted(measured&regions) if measured else [r for r in row.get("candidate_region_ids",[]) if r in regions]
-            add("working_portals",ident,{**row,"candidate_region_ids":sides,
-                **({"motion_status":actual["motion"]} if "motion" in actual else {})},"direct_connection" if measured else "current_portal_candidate")
+            direct=scope.current_region_id is not None and scope.current_region_id in (measured or semantic)
+            portal_details.append((0 if current or direct else 1,ident,{**row,"candidate_region_ids":sides,
+                **({"motion_status":actual["motion"]} if "motion" in actual else {})},"direct_connection" if measured else "current_portal_candidate"))
+    # Never trim directly connected/current portals; bound optional nearby
+    # portal history before building the visible-ID allowlist.
+    mandatory=[x for x in portal_details if x[0]==0]
+    optional=sorted((x for x in portal_details if x[0]!=0),key=lambda x:x[1])[:max(0,30-len(mandatory))]
+    for _,ident,row,reason in mandatory+optional:add("working_portals",ident,row,reason)
     known=set(regions)|set(scope.room_ids)|set().union(*(set(v) for v in selected.values()))
     useful_relations=[]
     for ident,row in state.get("working_relations",{}).items():
@@ -235,6 +242,16 @@ def select_local_records(state,request,scope=None):
         in_scope=row.get("room_id") in scope.room_ids or cross_target or task_relevant or ident==target_gap or bool(_refs(row)&scope.current_refs)
         if in_scope and (ident==target_gap or cross_target or task_relevant or relevance(row,ident) or (current_room and row.get("importance")=="high")):
             add("knowledge_gaps",ident,row,"room_completion_blocker" if current_room and row.get("importance")=="high" else "local_gap")
+    # Retain current high-priority gaps and the active observation target.
+    # Cap the optional history; resolved gaps never enter the input.
+    mandatory={k for k,v in selected["knowledge_gaps"].items() if k==target_gap or
+        (v.get("room_id")==scope.current_room_id and scope.current_room_id is not None and v.get("importance")=="high")}
+    optional=sorted((k for k in selected["knowledge_gaps"] if k not in mandatory),key=lambda k:(
+        selected["knowledge_gaps"][k].get("importance")!="high",
+        not bool(_words(selected["knowledge_gaps"][k].get("reason",""))&instruction),k))
+    for ident in optional[max(0,24-len(mandatory)):]:
+        selected["knowledge_gaps"].pop(ident);audit.get("knowledge_gaps",{}).pop(ident,None)
+        audit.setdefault("excluded",{}).setdefault("knowledge_gaps",{})[ident]="optional_gap_budget"
     for ident,row in state.get("joint_candidates",{}).items():
         if row.get("kind")=="region_candidate" and _refs(row)&scope.current_refs:
             add("joint_candidates",ident,row,"current_region_proposal")

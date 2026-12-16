@@ -52,7 +52,7 @@ def resolve_candidates(state,key,row):
             continue
         ident=region_ids[i]
         old=regions.get(ident,{})
-        new=base(item)
+        new={**old,**base(item),"geometry_status":old.get("geometry_status","pending")}
         inside=item["perspective"]=="camera_inside_candidate"
         refs=item["evidence_refs"]
         # Historical identity evidence must never become a new partition seed.
@@ -102,14 +102,14 @@ def resolve_candidates(state,key,row):
             if len(matches)==1:ident=matches[0]
         ident=ident or _id(state,key,"portal",i)
         old=portals.get(ident,{})
-        new=base(item)
+        new={**old,**base(item),"geometry_status":old.get("geometry_status","pending")}
         previous_sides=old.get("candidate_region_ids",[])
         if len(sides)<2 and len(set(sides)|set(previous_sides))<=2:sides=list(dict.fromkeys([*previous_sides,*sides]))
         new.update(portal_id=ident,description=item["opening_description"],
                    candidate_region_ids=sides or previous_sides,
                    evidence_refs=_union(old.get("evidence_refs",[]),item["evidence_refs"]),
                    threshold_pixels={**old.get("threshold_pixels",{}),**item.get("threshold_pixels",{})},
-                   motion_status="unknown",
+                   motion_status=old.get("motion_status","unknown"),
                    evidence_fingerprints={**old.get("evidence_fingerprints",{}),**new["evidence_fingerprints"]})
         if len(new["candidate_region_ids"])<2 or new["semantic_status"]=="unresolved":
             gap(ident,"portal","portal_evidence_unresolved",new["evidence_refs"])

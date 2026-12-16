@@ -298,3 +298,23 @@ def test_geometry_review_id_is_audit_only():
     raw["map_updates"][0]["operation"]="add_semantic_evidence"
     with pytest.raises(ValueError,match="not offered"):
         validate_visible_decision(JointMappingDecision.model_validate(raw),ctx)
+
+
+def test_region_and_portal_merge_aliases_survive_later_updates():
+    from cognitive_vln.semantic.identity_merge import apply_identity_merges,canonical_identity
+    s=state()
+    s.update(resolve_candidates(s,"t:1",{"scene_understanding":region("old:front","living room"),
+        "portal_proposals":[{"opening_description":"doorway","candidate_region_ids":[],"threshold_pixels":{},
+            "evidence_refs":["old:front"],"status":"candidate"}]}))
+    r1=next(iter(s["working_regions"]));p1=next(iter(s["working_portals"]))
+    s.update(resolve_candidates(s,"t:2",{"scene_understanding":region("new:front","sitting area"),
+        "portal_proposals":[{"opening_description":"same doorway","candidate_region_ids":[],"threshold_pixels":{},
+            "evidence_refs":["new:front"],"status":"candidate"}]}))
+    r2=next(k for k in s["working_regions"] if k!=r1);p2=next(k for k in s["working_portals"] if k!=p1)
+    s.update(apply_identity_merges(s,[{"kind":"region","keep_id":r1,"merge_id":r2,"reason":"same room","evidence_refs":["new:front"]},
+        {"kind":"portal","keep_id":p1,"merge_id":p2,"reason":"same doorway","evidence_refs":["new:front"]}],"t:3"))
+    s.update(resolve_candidates(s,"t:4",{"scene_understanding":region("new:front","living room",region_id=r1,region_action="same_region"),
+        "portal_proposals":[{"portal_id":p1,"opening_description":"doorway","candidate_region_ids":[],"threshold_pixels":{},
+            "evidence_refs":["new:front"],"status":"candidate"}]}))
+    assert canonical_identity(s,"working_regions",r2)==r1 and canonical_identity(s,"working_portals",p2)==p1
+    assert s["working_regions"][r1]["identity_merge_history"] and s["working_portals"][p1]["identity_merge_history"]
