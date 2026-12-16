@@ -129,9 +129,12 @@ def set_loss(pred, target, *, radius=.75, teacher=None):
         with torch.no_grad():
             predicted=logits.argmax(-1); valid=predicted!=0
             good=(predicted[:,None]==c[None,:]) & (c[None,:]>1) & (torch.cdist(xyz.float(),p)<=radius) & valid[:,None]
-            ga,gb=linear_sum_assignment(-good.cpu().numpy().astype('int32'))
-            m['matched_correct']=int(good[ga,gb].sum())
-            hit_mapping={int(x):target['ids'][int(y)] for x,y in zip(ga,gb) if bool(good[x,y])}
+            # SciPy already needs this matrix on CPU. Avoid a separate device
+            # synchronization for every assigned slot in large buildings.
+            hits_cpu=good.cpu().numpy()
+            ga,gb=linear_sum_assignment(-hits_cpu.astype('int32'))
+            m['matched_correct']=int(hits_cpu[ga,gb].sum())
+            hit_mapping={int(x):target['ids'][int(y)] for x,y in zip(ga,gb) if hits_cpu[x,y]}
     if 'links' in pred and len(a):
         r=target['regions'].to(xyz.device)[b]; ra=a[r]; rb=b[r]
         if len(ra)>1:
@@ -150,13 +153,13 @@ def set_loss(pred, target, *, radius=.75, teacher=None):
         actual={target['ids'][i] for i,r in enumerate(target['regions']) if bool(r)}
         actual_edges={(x,y) for x,y in target['links'] if x in actual and y in actual}
         hits=set(); fp=0
-        predicted_links=(pred['links'].detach()>0).cpu()
-        for x in rr:
-            for y in rr:
-                if x==y or not predicted_links[x,y]: continue
-                pair=(hit_mapping.get(x),hit_mapping.get(y))
-                if pair in actual_edges and pair not in hits: hits.add(pair)
-                else: fp+=1
+        predicted_links=(pred['links'].detach()>0).cpu().numpy()
+        for a_idx,b_idx in zip(*predicted_links[rr][:,rr].nonzero()):
+            x,y=rr[a_idx],rr[b_idx]
+            if x==y: continue
+            pair=(hit_mapping.get(x),hit_mapping.get(y))
+            if pair in actual_edges and pair not in hits: hits.add(pair)
+            else: fp+=1
         m.update(e2e_link_tp=len(hits),e2e_link_fp=fp,e2e_link_fn=len(actual_edges)-len(hits))
     if teacher is not None and len(a):
         # Match teacher/student via the same reference entities, not arbitrary slot order.

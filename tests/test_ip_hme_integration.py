@@ -8,7 +8,21 @@ from cognitive_vln.ip_hme.schema7 import tensorize, recorded_semantic_fact
 from cognitive_vln.ip_hme.compression import target_sets, vocabulary
 from cognitive_vln.ip_hme.query import prepare_query
 from cognitive_vln.ip_hme.dataset import load_manifest
-from cognitive_vln.ip_hme.prepare_manifest import prepare
+from cognitive_vln.ip_hme.prepare_manifest import prepare, partition
+
+
+def test_holdout_across_area_bins():
+    areas={f's{i}':float(i+1) for i in range(13)}
+    data={'scenes':dict.fromkeys(areas),'sampling':{'selected':list(areas),
+          'method':'largest_island_area_rank_bins','areas_m2':areas}}
+    order=partition(data,(10,3,0),173)
+    assert set(order)==set(areas) and len(order)==13
+    assert order==partition(data,(10,3,0),173)
+    for i,s in enumerate(order[10:]):
+        assert int(s[1:]) in range(i*13//3,(i+1)*13//3)
+    del data['scenes']['s0']
+    with pytest.raises(ValueError,match='exactly'):
+        partition(data,(9,3,0),173)
 
 
 def test_compact_navigation_contract(data):
@@ -121,7 +135,11 @@ def test_official_converter_to_navigation_encoder(tmp_path):
     assert rows and rows[0]['goal_node'] == end
     targets = target_sets(rows[0], vocabulary([g]))
     assert chair in targets['global']['ids']
-    batch,_,_,_,_ = collate_samples(rows[:1])
+    batch,pos,known,_,_ = collate_samples(rows[:1])
+    fast,fast_pos,fast_known,pairs,labels = collate_samples(rows[:1],graph_targets=False)
+    assert not pairs.numel() and not labels.numel()
+    assert torch.equal(pos,fast_pos) and torch.equal(known,fast_known)
+    assert all(torch.equal(v,fast[k]) for k,v in batch.items())
     batch['instruction_tokens'] = torch.zeros(1,4,384)
     batch['instruction_mask'] = torch.zeros(1,4,dtype=torch.bool)
     model = IPHME(dim=32, dropout=0).eval()

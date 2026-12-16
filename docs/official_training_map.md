@@ -19,8 +19,16 @@ python -m cognitive_vln.semantic.official_training_map \
   --output artifacts/official-training-maps
 ```
 
-Add repeatable `--scene <training-scene-id>` for a pilot. Omit to convert
-every scene present in the training annotation. The output must be new/empty.
+For the 10/3 experiment add `--sample-scenes 13 --seed 173`. This orders the
+training buildings by largest connected NavMesh island area, divides the list
+into 13 equal-rank bins, and draws one building per bin using a local RNG.
+`sampling.json` records all areas and the selected IDs before conversion. The
+IP-HME manifest builder samples one validation building from each of three
+area bands and checks that the sampled conversion is complete. No goals,
+instructions, object counts or coverage scores participate in the draw.
+
+Alternatively, repeat `--scene <training-scene-id>` to specify buildings.
+Omit both options to convert every scene present in the training annotation. The output must be new/empty.
 Some Habitat archives use `H - -` for an unnamed house. In that case the
 converter takes the scan ID from the matching `<scan>/<scan>.house` path.
 An explicit house name that differs from the training scene still fails.
@@ -35,8 +43,7 @@ The map retains the training-only provenance gate, native topology, region membe
 landmark geometry (`landmark_extent`) and geometric approach candidates. It does not
 carry historical views, review/confidence fields or raw observation evidence. The
 conversion audit (including official levels and coverage) is stored separately, not
-as model input. Old full schema-7 conversions remain readable by IP-HME; regenerate
-into a fresh directory to obtain the compact export. The converter:
+as model input. Generate fresh maps for each new experiment. The converter:
 
 - Reads .house room labels, horizontal polygons, object OBBs, categories, room
   memberships, official levels and portals; rotates MP3D Z-up into Habitat Y-up.
@@ -47,13 +54,19 @@ into a fresh directory to obtain the compact export. The converter:
   geometry, refresh_dimensions and rebuild_route_graph. No duplicate radius
   erosion. Retains the largest verified component of the largest NavMesh island;
   dropped components and unmatched training endpoints are reported.
-- Normalizes labels with the existing vocabulary; reports excluded raw labels.
+- Applies final-map noun validation and the [MP3D label mapping](https://github.com/niessner/Matterport/blob/master/metadata/category_mapping.tsv).
+  Retains known fine classes beyond the detector prompts, matching family names
+  such as bath cabinet, and lights explicitly annotated in the lighting group.
+  Excludes junk regions and structural or ambiguous annotations. Records original
+  synonyms and only unambiguous appearance modifiers present in the label. Room
+  features list up to three categories from assigned instances, ordered by core
+  status, frequency and name. Audits excluded labels and additional admissions.
   Retains known objects even without a nearby node. Same-room approach candidates
   use geometric proximity, not a fabricated RGB-D or visual proof.
 - Binds official portals only to already verified crossing edges and exports
   semantic relations and high-level route evidence.
 
-Limitations: official OBBs are not reconstructed instance surfaces; visual
+Limitations: official OBBs are not reconstructed instance surfaces; image-derived
 attributes, ray/semantic-render visibility, captured frames, photo-confirmed
 portal evidence and trace-backed full stair-flight records are not generated.
 Approach visibility is not asserted; the audit records that it was not verified. Floor bands and OBB-derived

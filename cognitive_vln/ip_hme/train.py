@@ -19,8 +19,8 @@ from .query import node_text,prepare_query
 from .losses import retrieval_loss,graph_loss,navigation_loss
 
 
-def encode_batch(rows,backbone,device,*,node_chunk=128):
-    batch,pos,known,pairs,labels=collate_samples(rows)
+def encode_batch(rows,backbone,device,*,node_chunk=128,graph_targets=True):
+    batch,pos,known,pairs,labels=collate_samples(rows,graph_targets=graph_targets)
     text,pad=backbone([r['instruction'] for r in rows]); b,n=batch['node_mask'].shape
     # Cache at call level when the same graph occurs more than once in this batch.
     encoded={}; node=[]

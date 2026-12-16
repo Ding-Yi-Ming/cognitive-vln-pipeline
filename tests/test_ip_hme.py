@@ -107,7 +107,8 @@ def test_data_split_and_sample(tmp_path,data):
     ann.write_text(json.dumps({'episodes':[{'episode_id':1,'scene_id':'mp3d/s/s.glb','start_position':[0,0,0],'start_rotation':[0,0,0,1],'instruction':{'instruction_text':'go to chair'}}]}))
     ref.write_text(json.dumps({'1':{'locations':[[0,0,0],[2,0,0],[3,0,0]]}}))
     rows,audit=generate_samples(b['train'],ann,ref,stride=1)
-    assert len(rows)==3 and audit['samples']==3
+    assert len(rows)==2 and audit['samples']==2
+    assert [(r['offset'],r['position']) for r in rows]==[(0,[0,0,0]),(1,[2,0,0])]
     assert rows[0]['positive'] and rows[0]['known']-rows[0]['positive']
     assert rows[0]['graph'].lookup['object','chair'] not in rows[0]['known']
     # A deterministic fake backbone is a test double, not pretrained or trained MiniLM.

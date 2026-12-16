@@ -81,7 +81,7 @@ def grouped_batches(rows,batch_size,seed,*,paired=True,shuffle=True):
 
 
 def execute(model,decoder,backbone,rows,vocab,device,cfg,baseline,*,teacher=None,training=False,seed=0):
-    batch,positive,known,_,_=encode_batch(rows,backbone,device)
+    batch,positive,known,_,_=encode_batch(rows,backbone,device,graph_targets=False)
     out=model(**batch); mem,pad=memory_for(model,out,batch,baseline,seed=seed)
     targets=[target_sets(r,vocab,radius=cfg['local_radius_m']) for r in rows]
     pred=decoder(mem,pad); teacher_pred=None
@@ -156,7 +156,14 @@ def run(args):
     cfg=json.loads(Path(args.config).read_text()); seed=cfg['seed']; random.seed(seed); torch.manual_seed(seed)
     device=torch.device(args.device); manifest=load_manifest(args.manifest,official_proxy_holdout=args.official_proxy_holdout)
     def rows_for(split,ann,ref,labels=None):
-        return generate_samples(manifest[split],ann,ref,split=split,stride=cfg['stride'],labels_path=labels)
+        rows,audit=generate_samples(manifest[split],ann,ref,split=split,stride=cfg['stride'],labels_path=labels)
+        counts={scene:0 for scene in manifest[split]}
+        for row in rows: counts[row['scene']]+=1
+        audit['samples_by_scene']=counts
+        print(json.dumps({split:audit}),flush=True)
+        if 0 in counts.values():
+            raise ValueError(f'no supported examples for some {split} buildings: {counts}')
+        return rows,audit
     train,ta=rows_for('train',args.train_annotation,args.train_reference,args.train_labels)
     val,va=rows_for('val',args.val_annotation,args.val_reference,args.val_labels)
     if not train or not val: raise ValueError('nonempty building-disjoint train and validation required')
@@ -189,6 +196,8 @@ def run(args):
             loss,metrics=execute(model,decoder,backbone,rows,vocab,device,cfg,args.baseline,teacher=teacher,training=True,seed=seed)
             if not torch.isfinite(loss): raise RuntimeError('nonfinite loss')
             loss.backward(); torch.nn.utils.clip_grad_norm_(params,1.); opt.step(); records.append(metrics)
+            if len(records)==1 or len(records)%100==0:
+                print(json.dumps({'epoch':epoch+1,'batch':len(records),'batch_loss':metrics['loss']}),flush=True)
         model.eval(); decoder.eval(); vr=[]
         with torch.no_grad():
             for rows in grouped_batches(val,cfg['batch_size'],seed,shuffle=False):

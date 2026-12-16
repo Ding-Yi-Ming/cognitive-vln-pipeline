@@ -5,6 +5,7 @@ Official format: https://github.com/niessner/Matterport/blob/master/data_organiz
 Navigation API: https://aihabitat.org/docs/habitat-sim/habitat_sim.nav.PathFinder.html
 """
 import argparse
+import random
 from collections import Counter, defaultdict
 from itertools import product
 from math import dist
@@ -18,14 +19,17 @@ from ..pipeline.cli import annotation
 from ..mapping.geometry import Floor, geometry, LAYER_HEIGHT_M
 from ..mapping.coverage import assert_connected_graph
 from ..mapping.reference_audit import open_pathfinder
-from ..mapping.object_vocabulary import object_category, OFFICIAL_OBJECTS
+from ..mapping.object_vocabulary import known_object_category, normalize_label, object_category, OFFICIAL_OBJECTS
 from ..mapping.landmark_tiers import is_core_review_category
 from ..mapping.semantic import refresh_dimensions, LANDMARK_HIERARCHY_PROTOCOL, CORE_LANDMARK_POLICY
 from .map import rebuild_route_graph, summarize
 from .portal_review import crossing_candidates, _binding
 from .compact_map import compact_navigation_map, PROTOCOL as NAVIGATION_PROTOCOL
+from .online_semantic_transfer import _attribute
+from .verified_instance_labeling import _category as physical_category
 
 PROTOCOL = "official_mp3d_training_map_v1"
+SEMANTIC_POLICY = "mp3d_named_landmarks_v2"
 ROOMS = dict(zip("abcdefghijklmnoprstuvwxyz", (
     "bathroom", "bedroom", "closet", "dining room", "entryway", "family room",
     "garage", "hallway", "library", "laundry room", "kitchen", "living room",
@@ -316,6 +320,42 @@ def object_targets(obj, candidates, nodes, *, max_targets=4):
     return chosen
 
 
+def landmark_facts(raw, coarse):
+    """Apply final-map noun rules, independently of the detector prompt list."""
+    name, group = normalize_label(raw), normalize_label(coarse)
+    if group in {"void", "unlabeled", "wall", "ceiling", "window", "door",
+                 "column", "beam", "railing"} or name in {"remove", "delete", "void", "unknown"}:
+        return None
+    if group == "stairs" and name != "ladder":
+        return None
+    # MP3D category 12 is a physical light, not an appearance adjective.
+    if name in {"light", "lights"} and group == "lighting":
+        return "light fixture", [name], {}
+    category = physical_category(name)
+    if not category:
+        return None
+    # A detector prompt can cover several fixtures. Preserve the annotated
+    # fixture when the prompt would change its function.
+    if name in {"toilet paper dispenser", "toilet paper holder", "shower curtain rod"}:
+        category = name
+    # Keep known fine classes such as rug and TV stand. For novel nouns require
+    # a matching MP3D object family, never infer an object just from "misc".
+    if not known_object_category(name) and category not in OFFICIAL_OBJECTS:
+        if group not in {"chair", "table", "cabinet", "sofa", "bed", "cushion",
+                         "stool", "sink", "towel", "mirror", "counter", "plant",
+                         "bathtub", "fireplace", "curtain", "shower"}:
+            return None
+        if not (name == group or name.endswith(" " + group)):
+            return None
+    attrs = {}
+    words = name.split()
+    while len(words) > 1 and known_object_category(" ".join(words[1:])) == category:
+        fact = _attribute(words.pop(0))
+        if fact and fact[0] in {"color", "material", "shape"}:
+            attrs.setdefault(*fact)
+    return category, [name] if name != category else [], attrs
+
+
 def build_entities(house, regions, nodes):
     entities, excluded = {}, Counter()
     by_room = defaultdict(list)
@@ -323,11 +363,12 @@ def build_entities(house, regions, nodes):
         by_room[row["official_room_id"]].append(rid)
     for i, obj in sorted(house["objects"].items()):
         raw, coarse = house["categories"].get(obj["category"], ("", ""))
-        category = object_category(raw)
-        if category not in OFFICIAL_OBJECTS:
-            # Never replace a known but unsupported fine label by a guessed object.
+        facts = landmark_facts(raw, coarse)
+        room = house["rooms"].get(obj["region"])
+        if not facts or (room and room["label"] == "Z"):
             excluded[raw or "<unlabelled>"] += 1
             continue
+        category, aliases, attributes = facts
         room_ids = by_room.get(obj["region"], [])
         candidates = [n for rid in room_ids for n in regions[rid]["nodes"]]
         targets = object_targets(obj, candidates, nodes)
@@ -336,9 +377,9 @@ def build_entities(house, regions, nodes):
             key=lambda rid: min((abs(nodes[n]["position"][1]-obj["lo"][1])
                                   for n in regions[rid]["nodes"]), default=float("inf")), default=None)
         eid = f"s{i:05d}"
-        row = dict(name=category, category=category, aliases=[], region=rid, position=obj["center"].tolist(),
+        row = dict(name=category, category=category, aliases=aliases, region=rid, position=obj["center"].tolist(),
             anchor=anchor, views=[], targets=targets, evidence_refs=[], threshold=None, connections=[],
-            source=PROTOCOL, status="confirmed", confidence=None, attributes={},
+            source=PROTOCOL, status="confirmed", confidence=None, attributes=attributes,
             official_object_id=i, official_room_id=obj["region"], official_raw_category=raw,
             official_mpcat40=coarse, bounds_xyz=[obj["lo"].tolist(), obj["hi"].tolist()],
             extent={"bounds_xyz":[obj["lo"].tolist(), obj["hi"].tolist()],
@@ -350,6 +391,9 @@ def build_entities(house, regions, nodes):
             regions[rid]["entities"].append(eid)
         for t in targets:
             nodes[t["node"]]["entities"].append(eid)
+    for region in regions.values():
+        counts = Counter(entities[e]["category"] for e in region["entities"])
+        region["features"] = sorted(counts, key=lambda c: (not is_core_review_category(c), -counts[c], c))[:3]
     return entities, dict(excluded)
 
 
@@ -418,6 +462,7 @@ def convert(house, pf, scene, *, cell=.1, radius=.1, island=None, episodes=()):
             row["edges"].append(eid)
     data = dict(schema_version=7, source=dict(scene=scene, uses_reference_geometry=True,
         official_training_only=True, training_map_protocol=PROTOCOL, dataset_split="train",
+        training_semantic_policy=SEMANTIC_POLICY,
         object_label_source="official_mp3d", whole_map_review_mode="official_annotations",
         landmark_hierarchy_protocol=LANDMARK_HIERARCHY_PROTOCOL, core_landmark_policy=CORE_LANDMARK_POLICY,
         region_partition_protocol="official_mp3d_room_polygons", mapping_start_xyz=next(iter(nodes.values()))["position"]),
@@ -455,6 +500,11 @@ def convert(house, pf, scene, *, cell=.1, radius=.1, island=None, episodes=()):
         obj["landmark_extent"] = {"bounds_xyz": [lo, hi], "size_xyz_m": extent["size_xyz_m"],
                                   "footprint_xz": [[lo[0], lo[2]], [hi[0], hi[2]]]}
     audit["official_levels"] = {str(k): v for k, v in house["levels"].items()}
+    audit["training_semantic_policy"] = SEMANTIC_POLICY
+    audit["retained_outside_detector_vocabulary"] = dict(Counter(
+        o["official_raw_category"] for o in entities.values()
+        if object_category(o["official_raw_category"]) not in OFFICIAL_OBJECTS))
+    audit["entities_with_explicit_attributes"] = sum(bool(o["attributes"]) for o in entities.values())
     audit["navigation_map_protocol"] = NAVIGATION_PROTOCOL
     # Build and audit the complete native graph first; only then drop provenance.
     # In particular, never mark official OBB proximity as RGB-D verified visibility.
@@ -489,12 +539,25 @@ def training_scenes(train_annotation):
     return grouped
 
 
+def sample_by_area(areas, count, seed):
+    """Draw one building per equal-rank bin of the largest NavMesh island."""
+    if not 1 <= count <= len(areas) or any(not np.isfinite(a) or a <= 0 for a in areas.values()):
+        raise ValueError("invalid scene count or NavMesh area")
+    ordered = sorted(areas, key=lambda s: (areas[s], s))
+    rng = random.Random(seed)
+    n = len(ordered)
+    return [rng.choice(ordered[i*n//count:(i+1)*n//count]) for i in range(count)]
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--scene-root", required=True, type=Path)
     p.add_argument("--train-annotation", required=True, type=Path)
     p.add_argument("--output", required=True, type=Path)
-    p.add_argument("--scene", action="append", help="Training scene ID; repeatable; default all")
+    selection = p.add_mutually_exclusive_group()
+    selection.add_argument("--scene", action="append", help="Training scene ID; repeatable; default all")
+    selection.add_argument("--sample-scenes", type=int, help="Stratified random sample by navigable area")
+    p.add_argument("--seed", type=int, default=173)
     p.add_argument("--cell-m", type=float, default=.1)
     p.add_argument("--robot-radius-m", type=float, default=.1)
     a = p.parse_args(argv)
@@ -511,9 +574,23 @@ def main(argv=None):
         for path in (base.with_suffix(".house"), base.with_suffix(".navmesh")):
             if not path.is_file():
                 raise FileNotFoundError(path)
+    sampling = None
+    if a.sample_scenes is not None:
+        areas = {}
+        for scene in selected:
+            pf = open_pathfinder((a.scene_root/scene).with_suffix(".navmesh"))
+            areas[scene] = max(float(pf.island_area(i)) for i in range(pf.num_islands))
+        selected = sample_by_area(areas, a.sample_scenes, a.seed)
+        sampling = dict(method="largest_island_area_rank_bins", seed=a.seed,
+                        areas_m2={Path(k).stem: v for k,v in areas.items()},
+                        selected=[Path(k).stem for k in selected])
     a.output.mkdir(parents=True, exist_ok=True)
     manifest = dict(protocol=PROTOCOL, navigation_map_protocol=NAVIGATION_PROTOCOL,
                     split="train", annotation=str(a.train_annotation.resolve()), scenes={})
+    if sampling:
+        manifest["sampling"] = sampling
+        write_json(a.output/"sampling.json", sampling)
+        print("Selected by NavMesh area:", sampling["selected"], flush=True)
     for scene in selected:
         base = a.scene_root/scene
         house = read_house(base.with_suffix(".house"))
@@ -527,6 +604,7 @@ def main(argv=None):
         manifest["scenes"][base.stem] = {"map":f"{base.stem}/map.json", "audit":f"{base.stem}/conversion-audit.json"}
         print(f"{base.stem}: {len(data['geometry']['nodes'])} nodes, {len(data['semantic']['entities'])} objects", flush=True)
         write_json(a.output/"manifest.json", manifest)
+        del data, house, pf
 
 
 if __name__ == "__main__":

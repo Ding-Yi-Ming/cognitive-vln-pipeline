@@ -68,7 +68,9 @@ def generate_samples(buildings,annotation_path,reference_path,*,split='train',st
         if not instruction.strip(): continue
         # Include the real start pose, then sampled genuine reference locations.
         start=episode['start_position']; heading=heading_from_xyzw(episode['start_rotation'])
-        route=[start,*points]
+        # Official train_gt already includes the start. Keep reference offsets
+        # aligned, including subsequent revisits, and exclude the terminal pose.
+        route=points if math.dist(start,points[0]) < 1e-6 else [start,*points]
         snapped=[]; path_costs={}
         for p in route:
             try: snapped.append(snap(graph,p)[0])
@@ -127,7 +129,7 @@ def generate_samples(buildings,annotation_path,reference_path,*,split='train',st
     return out,audit
 
 
-def collate_samples(rows):
+def collate_samples(rows, *, graph_targets=True):
     graphs=[r['graph'] for r in rows]; batch=collate_maps(graphs); b,n=batch['node_mask'].shape
     for name in ('global_node_mask','task_node_mask','local_node_mask'):
         mask=torch.zeros(b,n,dtype=torch.bool)
@@ -143,6 +145,9 @@ def collate_samples(rows):
     # Supervise only geometry and explicit membership; unknown/semantic relations
     # are not trained as true. The graph head uses a subset masked from messages.
     e=batch['edge_type']; index=batch['edge_index']
+    if not graph_targets:
+        # Compression keeps the full message graph and has no held-edge loss.
+        return batch,positive,known,index[:,:0],e[:0]
     verified=(e==EDGE_TYPES['geometry'])
     # Use only memberships of retained regions and portal crossings
     # with verified bindings. Other relationship targets remain unknown.

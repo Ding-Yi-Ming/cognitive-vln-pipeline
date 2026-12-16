@@ -54,19 +54,25 @@ Practical limitation: global set matching is CPU Hungarian assignment, graph dis
 The compact navigation export removes review status and raw views. Retained objects and regions are map facts, not visual ground truth. The adapter preserves region groups, rejects traversal through explicitly vetoed nodes, and never reconstructs deleted observations. Official conversion maps remain privileged train-only data; held-out training buildings are an offline proxy, not official navigation validation.
 
 ```bash
+# Simulation environment
+python -m cognitive_vln.semantic.official_training_map \
+  --scene-root data/scene_datasets --sample-scenes 13 --seed 173 \
+  --train-annotation data/r2r/R2R_VLNCE_v1-3/train/train.json.gz \
+  --output artifacts/official-training-maps
+# IP-HME training environment
 python -m cognitive_vln.ip_hme.prepare_manifest \
   --conversion artifacts/official-training-maps/manifest.json \
   --output artifacts/ip-hme-split.json --train-scenes 10 --val-scenes 3 --seed 173
 python -m cognitive_vln.ip_hme.pretrain \
   --config configs/ip_hme/D_compression.json --manifest artifacts/ip-hme-split.json \
   --train-annotation data/r2r/R2R_VLNCE_v1-3/train/train.json.gz \
-  --train-reference /path/train_gt.json.gz \
+  --train-reference data/r2r/R2R_VLNCE_v1-3_preprocessed/train/train_gt.json.gz \
   --val-annotation data/r2r/R2R_VLNCE_v1-3/train/train.json.gz \
-  --val-reference /path/train_gt.json.gz --official-proxy-holdout \
+  --val-reference data/r2r/R2R_VLNCE_v1-3_preprocessed/train/train_gt.json.gz --official-proxy-holdout \
   --weights models/all-MiniLM-L6-v2 --device cuda --output artifacts/ip-hme-first
 ```
 
-Run the converter in `docs/official_training_map.md` before preparing the split. Use genuine official training annotations/references, and fresh output directories. `stride` is reference-record stride, not a metric sampling interval. Slot overflow and unsupported suffixes are audited. Training is not a closed-loop navigation result.
+The sampled manifest splits whole buildings across area bands. The start pose already present in official reference locations is counted once. Terminal poses are excluded except for single-location routes. The report includes supported samples per scene. Use genuine official training annotations/references, and fresh output directories. `stride` is reference-record stride, not a metric sampling interval. Slot overflow and unsupported suffixes are audited. Training is not a closed-loop navigation result.
 
 ### Navigation-only input contract (feature version 3)
 

@@ -10,6 +10,7 @@ from cognitive_vln.mapping.geometry import Floor
 from cognitive_vln.semantic.official_training_map import (
     habitat_xyz, read_house, room_at, raster_navmesh, verified_cell_links,
     connected_parts, make_floors, object_targets, training_scenes, convert, main,
+    landmark_facts, sample_by_area,
 )
 
 
@@ -49,6 +50,40 @@ P abc 0 0 0 1 -1 1 0 0 0 0 0
 
 
 class OfficialTrainingMap(unittest.TestCase):
+    def test_rank_strata_reproducible(self):
+        areas = {str(i): i+1 for i in range(61)}
+        selected = sample_by_area(areas, 13, 173)
+        self.assertEqual(selected, sample_by_area(dict(reversed(list(areas.items()))), 13, 173))
+        for i, scene in enumerate(selected):
+            self.assertIn(int(scene), range(i*61//13, (i+1)*61//13))
+        with self.assertRaises(ValueError):
+            sample_by_area(areas, 62, 173)
+
+    def test_named_landmarks_only(self):
+        for name, group in (("doorframe","door"), ("remove","void"), ("bedpost","bed"),
+                            ("wall","wall"), ("unknown","chair"), ("unfamiliar","misc"),
+                            ("chair","unlabeled"), ("light","misc")):
+            self.assertIsNone(landmark_facts(name, group))
+        for name, group in (("rug","floor"), ("tv stand","furniture"), ("bath cabinet","cabinet"),
+                            ("dining chair","chair")):
+            self.assertEqual(landmark_facts(name, group)[0], name)
+        self.assertEqual(landmark_facts("light","lighting"), ("light fixture",["light"],{}))
+        self.assertEqual(landmark_facts("toilet paper dispenser","misc")[0], "toilet paper dispenser")
+        self.assertEqual(landmark_facts("ladder","stairs")[0], "ladder")
+        self.assertEqual(landmark_facts("white wooden chair","chair"),
+                         ("chair", ["white wooden chair"], {"color":"white", "material":"wood"}))
+
+    def test_compact_named_landmark(self):
+        with tempfile.TemporaryDirectory() as root:
+            p = Path(root)/"fixture.house"
+            p.write_text(HOUSE.replace("3 chair 3 chair", "3 tv#stand 36 furniture"))
+            data, audit = convert(read_house(p), FlatPathfinder(), "mp3d/fixture/fixture.glb")
+        self.assertEqual(audit["retained_outside_detector_vocabulary"], {"tv stand":1})
+        sem = data["semantic"]
+        self.assertEqual(sem["regions"]["mp3d_r0_f0"]["features"], ["tv stand"])
+        self.assertFalse(sem["entities"]["s00000"]["attributes"])
+        self.assertFalse(audit["visual_visibility_verified"])
+
     def test_unnamed_house_cli_round_trip(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
