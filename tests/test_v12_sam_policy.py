@@ -159,9 +159,9 @@ def test_existing_mask_reused_new_view_can_supply_independent_mask(tmp_path):
 def test_prompt_preserves_selectivity_and_native_geometry_boundary():
     from cognitive_vln.mapping.agent_prompts import build_joint_prompt
     prompt=build_joint_prompt({"cognition_event":{"requires_joint_cognition":True}})
-    for fragment in ("Request SAM only for sufficiently visible objects",
-                     "not small clutter",
-                     "Do not request the entire vocabulary",
+    for fragment in ("regardless of physical size",
+                     "omit incidental clutter and ordinary background",
+                     "never request the whole vocabulary",
                      "A SAM mask alone is not a verified 3D object",
                      "Sufficient requires both",
                      "unknown is not traversable",

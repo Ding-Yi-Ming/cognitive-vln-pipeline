@@ -435,7 +435,7 @@ class MapAgent:
         # Persist the measurement obligation before committing semantic state.
         if self.room_policy["online_perception"] and getattr(self,"online_perception",None) is not None:
             from .landmark_measurement import required_measurements
-            if required_measurements({**state,**working},self.config.get("perception",{})):
+            if required_measurements({**state,**working},getattr(self.online_perception,"cfg",{}).get("perception",{})):
                 row["perception_status"]="pending_not_executed"
         if joint.room_exploration:
             refs.update(joint.room_exploration.evidence_refs)
@@ -471,7 +471,7 @@ class MapAgent:
                 covered.update((ref,category) for ref in refs)
         from .landmark_measurement import required_measurements
         # Native guarantees acquisition even if GPT omitted its optional flag.
-        requests.extend(required_measurements(state,self.config.get("perception",{})))
+        requests.extend(required_measurements(state,getattr(service,"cfg",{}).get("perception",{})))
         # Aggregate requested categories for each photo before applying the
         # request budget, rather than consuming a separate budget per object.
         sam_by_ref={}
