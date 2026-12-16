@@ -48,10 +48,14 @@ def resolve_online_relations(state,lineage,canonical,regions):
     for pid,row in state.get("online_instances",{}).items():
         entry=lineage.get(pid+":"+row["signature"],{})
         if entry.get("canonical_id") in canonical:exact[pid]=entry["canonical_id"]
+    for lid,landmark in state.get("working_landmarks",{}).items():
+        target=landmark.get("canonical_entity_id") or exact.get(landmark.get("matched_entity_id"))
+        if target in canonical:exact[lid]=target
     result={}
     for rid,row in state.get("working_relations",{}).items():
         # Do not reinterpret arbitrary relation schemas or turn them into graph edges.
         refs={k:row[k] for k in ("subject_id","object_id","entity_id","region_id") if isinstance(row.get(k),str)}
         resolved={k:exact.get(v,v if v in canonical or v in regions else None) for k,v in refs.items()}
-        result[rid]={"original":row,"resolved_references":resolved,"status":"resolved_references" if refs and all(resolved.values()) else "unresolved"}
+        status="superseded" if row.get("semantic_status")=="superseded" else "resolved_references" if refs and all(resolved.values()) else "unresolved"
+        result[rid]={"original":row,"resolved_references":resolved,"status":status}
     return result

@@ -328,6 +328,8 @@ def project_prompt_context(context):
         if "adjacent_region_ids" in row:row["adjacent_region_ids"]=[r for r in row["adjacent_region_ids"] if r in known]
     for row in result.get("working_portals",{}).values():
         if "candidate_region_ids" in row:row["candidate_region_ids"]=[r for r in row["candidate_region_ids"] if r in known]
+    for row in result.get("recent_online_instances",{}).values():
+        if row.get("matched_landmark_id") not in result.get("working_landmarks",{}):row.pop("matched_landmark_id",None)
     for row in result.get("working_landmarks",{}).values():
         if "candidate_entity_ids" in row:row["candidate_entity_ids"]=[r for r in row["candidate_entity_ids"] if r in entities]
         if row.get("matched_entity_id") not in entities:row.pop("matched_entity_id",None)

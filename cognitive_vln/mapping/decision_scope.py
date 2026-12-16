@@ -193,6 +193,7 @@ def select_local_records(state,request,scope=None):
                 **({"motion_status":actual["motion"]} if "motion" in actual else {})},"direct_connection" if measured else "current_portal_candidate")
     known=set(regions)|set(scope.room_ids)|set().union(*(set(v) for v in selected.values()))
     for ident,row in state.get("working_relations",{}).items():
+        if row.get("semantic_status")=="superseded":continue
         ends={row.get("subject_id"),row.get("object_id")}
         if None not in ends and ends<=known and (relevance(row,ident) or _refs(row)&scope.current_refs):
             add("working_relations",ident,row,"local_relation")
@@ -234,7 +235,7 @@ def rebuild_room_memberships(state, rooms=None):
         owned=set(room["landmarks"])|set(room["entity_candidates"])|set(room["portals"])
         if room.get("region_id"):owned.add(room["region_id"])
         for ident,row in state.get("working_relations",{}).items():
-            if {row.get("subject_id"),row.get("object_id")}<=owned:
+            if row.get("semantic_status")!="superseded" and {row.get("subject_id"),row.get("object_id")}<=owned:
                 room["spatial_relations"][ident]=deepcopy(row)
     return rooms
 

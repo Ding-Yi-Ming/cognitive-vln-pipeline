@@ -154,6 +154,9 @@ def resolve_candidates(state,key,row):
             owner=asserted_owner or owner
         if item.get("status")=="uncertain":matched=old.get("matched_entity_id")
         match_row=state.get("online_instances",{}).get(matched,{}) if matched else {}
+        if old and item.get("status")=="uncertain":
+            landmarks[ident]={**old,"uncertain_observations":[*old.get("uncertain_observations",[]),{**fresh,**item}]}
+            continue
         if conflict:
             # Preserve the identity hypothesis, but do not silently replace
             # its category/region when a new view contradicts it.
