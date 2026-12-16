@@ -204,8 +204,11 @@ class MapAgent:
         clear_stale_task_observation(self.store,request.get("task"))
         state=self.store.state
         from .decision_scope import build_decision_scope,select_local_records
-        scope=build_decision_scope(state,request)
-        selected,selection_audit=select_local_records(state,request,scope)
+        from .view_identity_priority import ViewPriority
+        current_refs=[r for r,v in state.get("evidence_index",{}).items() if v.get("frame_id")==request.get("frame") and v.get("rgb_sha256")]
+        view_priority=ViewPriority(state,current_refs,evidence_root)
+        scope=build_decision_scope(state,request,view_priority=view_priority)
+        selected,selection_audit=select_local_records(state,request,scope,view_priority=view_priority)
         if evidence_root is not None:
             from .evidence_retriever import retrieve
             retrieved_refs,images,retrieved=retrieve(state,request,images,evidence_root,*evidence_budgets,selected_records=selected)
@@ -253,7 +256,7 @@ class MapAgent:
                  "known_semantic_ids":{"regions":list(selected["working_regions"]),"entities":list(selected["entities"]),
                     "portals":list(selected["working_portals"]),"joint_candidates":list(selected["joint_candidates"]),
                     "online_instances":list(selected["online_instances"])},
-                 "recent_online_instances":{k:_selected(v,("category","status","association_status","region_id","region_binding_status","region_binding_source","semantic_status","detector_hints","position","matched_landmark_id","evidence_refs")) for k,v in {**selected["entities"],**selected["online_instances"]}.items()},
+                 "recent_online_instances":{k:_selected(v,("category","status","association_status","region_id","region_binding_status","region_binding_source","semantic_status","detector_hints","position","matched_landmark_id","current_view_hint","evidence_refs")) for k,v in {**selected["entities"],**selected["online_instances"]}.items()},
                  "recent_region_candidates":{k:_selected(v,("region_category","features","evidence_refs")) for k,v in relevant_rows("joint_candidates",24) if v.get("kind")=="region_candidate"},
                  "working_regions":{k:_selected(v,("category","features","semantic_status","observation_status","representative_evidence_refs","adjacent_region_ids")) for k,v in relevant_rows("working_regions",40)},
                  "region_identity_index":{k:{"category":state["working_regions"][k]["category"],
@@ -262,7 +265,7 @@ class MapAgent:
                      for k in sorted(scope.region_index_ids)},
                  "working_portals":{k:_selected(v,("description","candidate_region_ids","semantic_status","geometry_status","motion_status","evidence_refs")) for k,v in relevant_rows("working_portals",30)},
                  "working_relations":{k:_selected(v,("subject_id","relation","object_id","evidence_refs")) for k,v in relevant_rows("working_relations",30)},
-                 "working_landmarks":{k:_selected(v,("visual_description","proposed_category","detector_category","navigation_role","region_id","region_binding_status","region_binding_source","matched_entity_id","canonical_entity_id","candidate_entity_ids","visual_attributes","importance","visibility","confidence","semantic_status","geometry_status","evidence_refs","detection_status","detection_tasks")) for k,v in relevant_rows("working_landmarks",40)},
+                 "working_landmarks":{k:_selected(v,("visual_description","proposed_category","detector_category","navigation_role","region_id","region_binding_status","region_binding_source","matched_entity_id","canonical_entity_id","candidate_entity_ids","visual_attributes","importance","visibility","confidence","semantic_status","geometry_status","current_view_hint","evidence_refs","detection_status","detection_tasks")) for k,v in relevant_rows("working_landmarks",40)},
                  "available_perception_tools":available}
         # Progress belongs to the current task only, not to a remembered room.
         previous_task=next((v for k,v in reversed(list(state["joint_decisions"].items())) if k!=decision_key and v.get("task")==request["task"]),{})

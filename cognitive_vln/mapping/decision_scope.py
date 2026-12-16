@@ -62,7 +62,7 @@ def semantic_portal_sides(row):
     sides=row.get("candidate_region_ids",[])
     return frozenset(sides) if row.get("semantic_status")=="gpt_assessed" and len(set(sides))==2 else frozenset()
 
-def build_decision_scope(state, request):
+def build_decision_scope(state, request, *, view_priority=None):
     rooms=state.get("room_knowledge",{})
     active=state.get("active_room")
     evidence=state.get("evidence_index",{})
@@ -101,20 +101,24 @@ def build_decision_scope(state, request):
     start=active is None or "TASK_START" in (request.get("cognition_event") or {}).get("reasons",[])
     eligible={rid:row for rid,row in working.items()
               if row.get("category") and row.get("semantic_status") in {"gpt_assessed","unresolved"}}
+    # Known objects visible from the current cameras identify relevant regions
+    # even when their historic camera stations are far away.
+    region_view=view_priority.region_priorities(established_owner_region) if view_priority else {}
     ranked=[]
     for rid,row in eligible.items():
         inside=min((_near_distance(points,_position(evidence.get(ref,{}))) for ref in row.get("inside_evidence_refs",[])),default=float("inf"))
         visible=min((_near_distance(points,_position(evidence.get(ref,{}))) for ref in row.get("visible_evidence_refs",[])),default=float("inf"))
         distance=min(inside,visible+0.25)
-        ranked.append((distance,rid))
+        score=min(region_view.get(rid,4),view_priority.observation_priority(_refs(row)) if view_priority else 4)
+        ranked.append((score,distance,rid))
     ranked.sort()
-    identity_candidates={rid for distance,rid in ranked if rid not in allowed and distance<=(6.0 if start else 4.0)}
-    identity_candidates=set([rid for _,rid in ranked if rid in identity_candidates][:4])
+    identity_candidates={rid for score,distance,rid in ranked if rid not in allowed and (score<=2 or distance<=(6.0 if start else 4.0))}
+    identity_candidates=set([rid for _,_,rid in ranked if rid in identity_candidates][:4])
     allowed.update(identity_candidates)
     # Small scenes receive all concise region identities; large scenes have
     # a fixed 40-row extra index, prioritized by actual local evidence.
     # No historical RGB or full room details are fetched from this index.
-    index_ids={rid for rid in [r for _,r in ranked if r not in allowed][:40]}
+    index_ids={rid for rid in [r for _,_,r in ranked if r not in allowed][:40]}
     # Prefer the active identity, otherwise one deterministic canonical room
     # per region, without collapsing distinct region IDs by category.
     selected={active} if active in rooms else set()
@@ -131,10 +135,10 @@ def _refs(row):
 def _words(text):
     return set(re.findall(r"[^\W_]+",str(text).casefold()))-{"the","a","an","to","in","of","and","at","on","by","with","from","go","walk","turn","room","then","stop"}
 
-def select_local_records(state,request,scope=None):
+def select_local_records(state,request,scope=None,*,view_priority=None):
     """Filter once, then rank and bound details. Historical pictures do not
     grant scope. Ordinary operations are not subject to memory limits."""
-    scope=scope or build_decision_scope(state,request)
+    scope=scope or build_decision_scope(state,request,view_priority=view_priority)
     regions=scope.allowed_region_ids
     instruction=_words(request.get("instruction",""))
     pose=request.get("pose") or {}
@@ -169,6 +173,8 @@ def select_local_records(state,request,scope=None):
         for ident,row in state.get(section,{}).items():
             owner=established_owner_region(state,row)
             now=bool(_refs(row)&scope.current_refs)
+            visibility=view_priority.row_priority(row,_refs(row)) if view_priority else 4
+            in_view=visibility<=2
             # Unbound candidates may be identity-matching evidence without
             # being assigned to the camera's room. Use measured local positions
             # or local historical observing stations, not global fallback.
@@ -178,23 +184,23 @@ def select_local_records(state,request,scope=None):
             metric=_near_distance(points,row.get("position"),height=2.0)
             station=min((_near_distance(points,_position(evidence.get(ref,{}))) for ref in _refs(row)),default=float("inf"))
             nearby=(metric<=3.0 or station<=4.0)
-            if owner not in regions and not (nearby or (owner is None and now)):
+            if owner not in regions and not (in_view or nearby or (owner is None and now)):
                 audit.setdefault("excluded",{}).setdefault(section,{})[ident]="outside_scope_or_unbound_without_local_evidence"
                 continue
-            reason=relevance(row,ident)
+            reason=("current_observation" if visibility==0 else "view_identity_candidate" if in_view else relevance(row,ident))
             if not reason and owner in regions and row.get("semantic_status") in {"gpt_assessed","unresolved"}:
                 reason="local_identity_memory"
             if not reason and nearby:reason="nearby_unbound_identity"
             if not reason:
                 audit.setdefault("excluded",{}).setdefault(section,{})[ident]="not_relevant"
                 continue
-            rows.append((ident,row,reason,min(metric,station)))
-        priority={"current_observation":0,"active_gap_target":0,"unresolved_identity":1,"instruction_match":2,"local_metric_distance":3,"local_identity_memory":4,"nearby_unbound_identity":4}
-        ranked=sorted(rows,key=lambda x:(priority[x[2]],x[3],x[0]))
-        for ident,_,_,_ in ranked[limit:]:audit.setdefault("excluded",{}).setdefault(section,{})[ident]="section_budget"
-        for ident,row,reason,_ in ranked[:limit]:
+            rows.append((ident,row,reason,min(metric,station),visibility))
+        priority={"current_observation":0,"view_identity_candidate":1,"active_gap_target":2,"unresolved_identity":3,"instruction_match":4,"local_metric_distance":5,"local_identity_memory":6,"nearby_unbound_identity":6}
+        ranked=sorted(rows,key=lambda x:(priority[x[2]],x[4],x[3],x[0]))
+        for ident,_,_,_,_ in ranked[limit:]:audit.setdefault("excluded",{}).setdefault(section,{})[ident]="section_budget"
+        for ident,row,reason,_,visibility in ranked[:limit]:
             owner=established_owner_region(state,row)
-            add(section,ident,{**row,"region_id":owner,"region_binding_status":"established" if owner is not None else "pending"},reason)
+            add(section,ident,{**row,"region_id":owner,"region_binding_status":"established" if owner is not None else "pending",**({"current_view_hint":("observed","depth_compatible","in_frustum")[visibility]} if visibility<=2 else {})},reason)
     portal_details=[]
     for ident,row in {**state.get("portals",{}),**state.get("working_portals",{})}.items():
         measured=verified_portal_sides(state.get("portals",{}).get(ident,{}))
@@ -202,16 +208,18 @@ def select_local_records(state,request,scope=None):
         local_side=bool(set(row.get("candidate_region_ids",[]))&regions) and row.get("semantic_status")=="gpt_assessed"
         current=bool(_refs(row)&scope.current_refs)
         nearby=any(_near_distance(points,_position(evidence.get(ref,{})))<=2.0 for ref in _refs(row))
-        if (scope.current_region_id is not None and scope.current_region_id in measured and measured<=regions) or current or local_side or nearby:
+        visibility=view_priority.row_priority(row,_refs(row)) if view_priority else 4
+        if (scope.current_region_id is not None and scope.current_region_id in measured and measured<=regions) or current or visibility<=2 or local_side or nearby:
             actual=state.get("portals",{}).get(ident,{})
-            sides=sorted(measured&regions) if measured else [r for r in row.get("candidate_region_ids",[]) if r in regions]
+            offered_regions=regions|scope.region_index_ids
+            sides=sorted(measured&offered_regions) if measured else [r for r in row.get("candidate_region_ids",[]) if r in offered_regions]
             direct=scope.current_region_id is not None and scope.current_region_id in (measured or semantic)
-            portal_details.append((0 if current or direct else 1,ident,{**row,"candidate_region_ids":sides,
+            portal_details.append((0 if current or direct else 1 if visibility<=2 else 2,ident,{**row,"candidate_region_ids":sides,
                 **({"motion_status":actual["motion"]} if "motion" in actual else {})},"direct_connection" if measured else "current_portal_candidate"))
     # Never trim directly connected/current portals; bound optional nearby
     # portal history before building the visible-ID allowlist.
     mandatory=[x for x in portal_details if x[0]==0]
-    optional=sorted((x for x in portal_details if x[0]!=0),key=lambda x:x[1])[:max(0,30-len(mandatory))]
+    optional=sorted((x for x in portal_details if x[0]!=0),key=lambda x:(x[0],x[1]))[:max(0,30-len(mandatory))]
     for _,ident,row,reason in mandatory+optional:add("working_portals",ident,row,reason)
     known=set(regions)|set(scope.room_ids)|set().union(*(set(v) for v in selected.values()))
     useful_relations=[]

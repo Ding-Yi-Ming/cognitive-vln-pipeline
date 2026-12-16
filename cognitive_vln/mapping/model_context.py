@@ -4,7 +4,7 @@ import json
 import math
 from collections import defaultdict
 
-MODEL_CONTEXT_VERSION="joint-context-v16-identity-memory"
+MODEL_CONTEXT_VERSION="joint-context-v17-view-priority"
 # These fields identify runtime records, not model-selectable objects.
 _INTERNAL={"state_revision","agent_phase","cognition_task_id","input_evidence_ids",
            "exploration_registry_revision","exploration_policy_version","coverage_cache_stats",
@@ -174,7 +174,7 @@ def _entity(row,refs):
     fields=("category","proposed_category","detector_category","visual_description","visual_attributes",
             "navigation_role","region_id","candidate_entity_ids","canonical_entity_id","matched_entity_id","matched_landmark_id","detector_hints","position","region_binding_source","importance","visibility",
             "confidence","semantic_status","geometry_status","motion_status","detection_status","identity_status","region_binding_status",
-            "status","description","opening_description","candidate_region_ids","subject_id","object_id","relation",
+            "status","current_view_hint","description","opening_description","candidate_region_ids","subject_id","object_id","relation",
             "features","representative_evidence_refs","adjacent_region_ids","observation_status","evidence_refs")
     out=pick(row,fields)
     for key in ("evidence_refs","representative_evidence_refs"):
