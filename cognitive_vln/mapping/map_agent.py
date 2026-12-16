@@ -416,6 +416,8 @@ class MapAgent:
         from ..semantic.candidate_resolver import resolve_candidates
         working=resolve_candidates(state,key,row)
         from .room_exploration import apply_room
+        from ..semantic.online_identity import reconcile_online_identity
+        working["working_landmarks"],working["online_instances"]=reconcile_online_identity({**state,**working})
         if self.room_policy["room_sufficiency"]:working.update(apply_room(state,working,joint,request,key))
         if joint.room_exploration:
             refs.update(joint.room_exploration.evidence_refs)
@@ -512,6 +514,8 @@ class MapAgent:
             from .room_exploration import update_landmark_detection
             updates.update(update_landmark_detection(state,result))
         if rows is not None or "working_landmarks" in updates:
+            from ..semantic.online_identity import reconcile_online_identity
+            updates["working_landmarks"],updates["online_instances"]=reconcile_online_identity({**state,**updates})
             from .decision_scope import rebuild_room_memberships
             updates["room_knowledge"]=rebuild_room_memberships({**state,**updates})
         self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],source="perception_executor",

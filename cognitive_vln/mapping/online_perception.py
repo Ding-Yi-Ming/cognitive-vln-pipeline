@@ -147,7 +147,10 @@ class OnlinePerception:
             signature=digest({"lineage":lineage,"evidence":refs,"mask_observation_keys":mask_keys})
             key="online:"+eid
             prior=self.store.state["online_instances"].get(key,{})
+            from ..semantic.online_identity import mask_evidence
+            masks=mask_evidence(row)
             current={"status":"candidate","source":"sam31_maskclustering_online","category":row["category"],
+                "mask_evidence":masks,"detector_hints":sorted({label for values in masks.values() for m in values for label in m["hints"]}),
                 "position":row["position"],"evidence_refs":refs,"raw_entity_ids":lineage,"signature":signature,"mask_observation_keys":mask_keys,
                 "requires_independent_review":True,"association_status":"ambiguous" if row.get("fusion_geometry_review_required") else "provisional"}
             if prior.get("signature")==signature and prior.get("review_status")=="confirmed_by_review":

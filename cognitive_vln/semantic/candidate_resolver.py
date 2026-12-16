@@ -165,6 +165,7 @@ def resolve_candidates(state,key,row):
             "region_id":owner,"region_binding_status":"established" if owner is not None else "pending",
             "region_binding_source":"gpt" if owner is not None and asserted_owner and item.get("status")!="uncertain" else old.get("region_binding_source"),
             "matched_entity_id":matched,
+            "image_points":{**old.get("image_points",{}),**item.get("image_points",{})},
             "matched_entity_signature":match_row.get("signature") or old.get("matched_entity_signature"),
             "matched_entity_mask_keys":match_row.get("mask_observation_keys") or old.get("matched_entity_mask_keys",[]),
             "candidate_entity_ids":_union(old.get("candidate_entity_ids",[]),item.get("candidate_entity_ids",[])),

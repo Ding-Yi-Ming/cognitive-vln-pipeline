@@ -127,6 +127,7 @@ def validate_joint(decision,request,state,phase):
             if row.region_id is not None:raise ValueError("choose either existing owner region or one region proposal")
             region_index(row.region_proposal_index)
         if row.matched_entity_id is not None and row.matched_entity_id not in entity_ids:raise ValueError("unknown matched entity ID")
+        if any(ref not in row.evidence_refs or len(uv)!=2 or any(not 0<=x<=1 for x in uv) for ref,uv in row.image_points.items()):raise ValueError("invalid landmark image point")
         if row.landmark_id is not None and row.landmark_id not in state.get("working_landmarks",{}):raise ValueError("unknown landmark memory ID")
         if row.region_id is not None and row.region_id not in regions:raise ValueError("unknown landmark region")
         if not set(row.candidate_entity_ids)<=entity_ids:raise ValueError("unknown landmark entity candidate")

@@ -81,6 +81,7 @@ class LandmarkCandidate(Proposal):
     region_id:Optional[str]=None
     region_proposal_index:Optional[int]=Field(default=None,ge=0,le=6)
     matched_entity_id:Optional[str]=None
+    image_points:dict[str,list[float]]=Field(default_factory=dict)
     correct_existing:bool=False
     candidate_entity_ids:list[str]=Field(default_factory=list,max_length=8)
     visual_attributes:list[str]=Field(default_factory=list,max_length=8)
