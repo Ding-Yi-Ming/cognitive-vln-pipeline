@@ -64,6 +64,7 @@ class MapAgent:
         self.online_perception=None
         self._perception_jobs={}
         self._perception_queue_limit=8
+        self._evidence_hashes={}
         from .token_ledger import TokenLedger
         self.token_ledger=TokenLedger(self.store.root)
         from .processing_ledger import ProcessingLedger
@@ -87,11 +88,11 @@ class MapAgent:
         return self.phase
 
     def observe(self,frame,root=None):
-        refs=evidence_registry({frame["id"]:frame},root=root)
+        refs=evidence_registry({frame["id"]:frame},root=root,verified_hashes=self._evidence_hashes)
         self.store.register_evidence(refs)
 
     def record_execution(self,request,result,frames,root):
-        refs=evidence_registry({f["id"]:f for f in frames},root=root)
+        refs=evidence_registry({f["id"]:f for f in frames},root=root,verified_hashes=self._evidence_hashes)
         prior_refs=set(self.store.state["evidence_index"])
         independent_ids={f["id"] for f in frames if not f.get("geometry_reused_from")}
         known_evidence_ids={v.get("evidence_id",k) for k,v in self.store.state["evidence_index"].items()}
@@ -136,7 +137,7 @@ class MapAgent:
         return result
 
     def sync_capture(self,frames,coverage,task_ids,root=None):
-        refs=evidence_registry({f["id"]:f for f in frames},root=root)
+        refs=evidence_registry({f["id"]:f for f in frames},root=root,verified_hashes=self._evidence_hashes)
         self.store.register_evidence(refs)
         self.store.program_update(coverage=_selected(coverage,("ready","coverage_status","actionable_frontier_groups","new_observed_cells")),
             tasks={**self.store.state["tasks"],"fixed_task_ids":list(task_ids),"executed_task_ids":list(coverage.get("task_ids",[]))},

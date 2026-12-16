@@ -67,6 +67,8 @@ class ProcessingLedger:
             CREATE INDEX IF NOT EXISTS online_photo_evidence ON online_photo_tasks(evidence);
             CREATE TABLE IF NOT EXISTS photo_task_migrations(event_seq INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS masks(id TEXT PRIMARY KEY, batch TEXT NOT NULL, record TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS batches_replay_group ON batches(evidence,artifact,detector);
+            CREATE INDEX IF NOT EXISTS masks_by_batch ON masks(batch);
             CREATE TABLE IF NOT EXISTS reviews(id TEXT PRIMARY KEY, status TEXT NOT NULL, record TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS cognition(id TEXT PRIMARY KEY, status TEXT NOT NULL, record TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS fusion(id TEXT PRIMARY KEY, status TEXT NOT NULL, record TEXT NOT NULL);
@@ -154,7 +156,7 @@ class ProcessingLedger:
     def replay_inputs(self,source=None):
         """Each committed observation/artifact/model group, ordered by first detection."""
         with self.connect() as db:
-            sql="SELECT b.evidence,b.artifact,b.detector,e.record,a.path,a.sha,MIN(b.rowid) AS first FROM batches b JOIN evidence e ON b.evidence=e.id JOIN artifacts a ON b.artifact=a.id"
+            sql="SELECT b.evidence,b.artifact,b.detector,e.record,a.path,a.sha,MIN(b.rowid) AS first,MAX(b.rowid) AS last,COUNT(*) AS batch_count,GROUP_CONCAT(b.id) AS batch_ids FROM batches b JOIN evidence e ON b.evidence=e.id JOIN artifacts a ON b.artifact=a.id"
             args=()
             if source=="online":
                 sql+=" WHERE b.source='online' OR EXISTS(SELECT 1 FROM online_photo_tasks t WHERE t.evidence=b.evidence AND t.artifact=b.artifact AND t.detector=b.detector)"
@@ -277,6 +279,17 @@ class ProcessingLedger:
                         or raw["detector_fingerprint"]!=row["detector"]):
                     raise ValueError("raw mask provenance mismatch")
             return {t:identity([tuple(row) for row in db.execute(f"SELECT * FROM {t} ORDER BY id")]) for t in ("evidence","artifacts","detection","batches","masks","online_photo_tasks","reviews","cognition","fusion")}
+    def detection_manifest(self):
+        with self.connect() as db:
+            return identity([tuple(r) for r in db.execute("SELECT id,status,batch FROM detection ORDER BY id")])
+
+    def online_categories_by_evidence(self):
+        result={}
+        with self.connect() as db:
+            for row in db.execute("SELECT evidence,category FROM online_photo_tasks ORDER BY rowid"):
+                result.setdefault(row["evidence"],[]).append(row["category"])
+        return result
+
     def summary(self):
         with self.connect() as db:
             counts={t:db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("evidence","artifacts","batches","masks","reviews","cognition","fusion")}

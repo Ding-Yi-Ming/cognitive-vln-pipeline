@@ -14,14 +14,19 @@ def valid_pose(value):
         return None
     return {"position":list(p),"rotation_xyzw":list(q)}
 
-def evidence_registry(frames, *, root=None):
+def evidence_registry(frames, *, root=None, verified_hashes=None):
     """Register immutable per-view provenance; optional root verifies file bytes."""
     rows={}; hashes={}
     def checksum(name):
         if root is None or not isinstance(name,str) or not name:
             return None
         if name not in hashes:
-            try:hashes[name]=file_digest(relpath(root,name))
+            try:
+                path=relpath(root,name)
+                if verified_hashes is None:hashes[name]=file_digest(path)
+                else:
+                    from .verified_artifacts import verified_digest
+                    hashes[name]=verified_digest(path,verified_hashes)
             except (OSError,ValueError):hashes[name]=None
         return hashes[name]
     for fid,frame in sorted(frames.items()):

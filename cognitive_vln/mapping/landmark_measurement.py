@@ -100,7 +100,20 @@ def required_measurements(state,config=None):
     return list(batches.values())
 
 
-def directed_mapping_proposals(response,permitted,directed_categories,state,ref):
+def directed_points_index(state):
+    """Index point-backed semantics once per fusion, rather than once per photo."""
+    result=defaultdict(lambda:defaultdict(list))
+    index=state.get("evidence_index",{})
+    for row in state.get("working_landmarks",{}).values():
+        if row.get("semantic_status")!="gpt_assessed":continue
+        category=online_detection_category(row.get("proposed_category"))
+        if not category:continue
+        for source,point in row.get("image_points",{}).items():
+            if measured_view(source,index):result[canonical_ref(source,index)][category].append(point)
+    return result
+
+
+def directed_mapping_proposals(response,permitted,directed_categories,state,ref,*,point_index=None):
     """Reuse fixed admission, with explicit GPT point-backed navigation masks.
 
     A small mask can be valuable. The exception requires a matching category
@@ -118,14 +131,8 @@ def directed_mapping_proposals(response,permitted,directed_categories,state,ref)
     active=mark_fixed_proposals(active)
     index=state.get("evidence_index",{})
     canonical=canonical_ref(ref,index)
-    points=defaultdict(list)
-    for row in state.get("working_landmarks",{}).values():
-        if row.get("semantic_status")!="gpt_assessed":continue
-        cat=online_detection_category(row.get("proposed_category"))
-        if cat not in directed:continue
-        for source,point in row.get("image_points",{}).items():
-            if canonical_ref(source,index)==canonical and measured_view(source,index):
-                points[cat].append(point)
+    points=(directed_points_index(state) if point_index is None else point_index).get(canonical,{})
+    points={c:p for c,p in points.items() if c in directed}
     for mask in active["detections"]:
         polygon=mask.get("polygon",[])
         if len(polygon)<3:continue

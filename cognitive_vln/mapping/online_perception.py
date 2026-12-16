@@ -24,6 +24,11 @@ class OnlinePerception:
         self.admitted={}
         self.fused={}
         self.stats=Counter()
+        self._verified_files={}
+        self._projection_cache={}
+        self._world_keys=[]
+        self._fusion_report=None
+        self._fusion_key=None
         self.executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix="online-perception")
         from .processing_ledger import ProcessingLedger
         self.ledger=ProcessingLedger(store.root)
@@ -59,7 +64,7 @@ class OnlinePerception:
     def _one(self,ref,classes):
         from ..sam31_detector import cached_sam_detection,IMAGE_SIZE
         from .processing_ledger import sensor_record,detector_identity
-        from ..io import file_digest
+        from ..semantic.verified_artifacts import verified_digest
         evidence=self.store.state["evidence_index"][ref]
         if evidence.get("source")=="matterport3d_original_rgbd":
             raise ValueError("historical photographs are not online robot evidence")
@@ -68,7 +73,7 @@ class OnlinePerception:
         canonical=evidence.get("canonical_ref") or ref
         image=relpath(self.root,evidence["rgb_path"])
         depth=relpath(self.root,evidence["depth_path"])
-        if file_digest(image)!=evidence["rgb_sha256"] or file_digest(depth)!=evidence["depth_sha256"]:
+        if verified_digest(image,self._verified_files)!=evidence["rgb_sha256"] or verified_digest(depth,self._verified_files)!=evidence["depth_sha256"]:
             raise ValueError("online RGB-D evidence changed")
         camera={**evidence["camera_pose_world"],**evidence["camera_intrinsics"]}
         record=sensor_record(evidence["source"],evidence["rgb_path"],evidence["depth_path"],
@@ -99,47 +104,113 @@ class OnlinePerception:
         return {"status":"restored"}
 
     def _replay_world(self):
+        """Reuse exact per-view admission results, and append unchanged prefixes.
+
+        A new category or GPT point can change same-view suppression/area
+        admission. Invalidate that complete view, not only its newest mask.
+        Reconstruct the original raw entity order if any earlier view changes.
+        """
         from ..pipeline.world import World
-        from ..semantic.landmark_mapping import configure_fixed_landmark_mapping,mark_fixed_proposals,fixed_landmark_prompts
+        from ..semantic.landmark_mapping import configure_fixed_landmark_mapping,fixed_landmark_prompts
         from ..pipeline.view_pipeline import admit_view
         from .build import load_depth
-        from .processing_ledger import combine_responses,file_hash
+        from .processing_ledger import combine_responses
+        from .landmark_measurement import directed_mapping_proposals,directed_points_index
+        from ..semantic.verified_artifacts import verified_digest
+        from .landmark_measurement import canonical_ref
         mapping=deepcopy(self.cfg["mapping"]);configure_fixed_landmark_mapping(mapping)
-        world=World(self.cfg["scene"],mapping,self.cfg["sensors"])
-        seen=set()
-        for entry in self.ledger.replay_inputs("online"):
+        state=self.store.state
+        point_index=directed_points_index(state)
+        categories=self.ledger.online_categories_by_evidence()
+        entries=self.ledger.replay_inputs("online")
+        seen=set();keys=[];prepared=[]
+        for entry in entries:
             eid,aid,did=entry["evidence"],entry["artifact"],entry["detector"]
             if eid in seen:raise ValueError("online evidence has incompatible artifact/model revisions")
             seen.add(eid)
             record=entry["record"];ref=record["ref"]
             image=Path(entry["path"]);depth=relpath(self.root,record["depth_path"])
-            if file_hash(image)!=entry["sha"] or file_hash(depth)!=record["depth_sha256"]:
+            if verified_digest(image,self._verified_files)!=entry["sha"] or verified_digest(depth,self._verified_files)!=record["depth_sha256"]:
                 raise ValueError("stored raw mask RGB-D artifact changed")
-            response=combine_responses(self.ledger.responses(eid,aid,did),eid=eid,aid=aid,did=did)
-            from .landmark_measurement import directed_mapping_proposals
-            directed=[v["category"] for v in self.ledger.photo_requests(eid)]
-            accepted,_=directed_mapping_proposals(response,fixed_landmark_prompts(include_attribute_only=True),
-                                                 directed,self.store.state,ref)
-            admit_view(world,accepted,ref,load_depth(depth),record["camera"],image,source="sam31_rgbd",calibrated=True)
-        self.world=world
+            directed=categories.get(eid,[])
+            relevant={c:p for c,p in point_index.get(canonical_ref(ref,state.get("evidence_index",{})),{}).items() if c in directed}
+            key=digest([eid,aid,did,entry["batch_ids"],entry["batch_count"],record,sorted(directed),relevant])
+            keys.append(key);prepared.append((key,entry,image,depth,directed))
+        if self.world is not None and keys==self._world_keys:return False
+        append=self.world is not None and keys[:len(self._world_keys)]==self._world_keys
+        world=self.world if append else World(self.cfg["scene"],mapping,self.cfg["sensors"])
+        offset=len(self._world_keys) if append else 0
+        class ProjectionWorld(World):
+            # World.detect performs the exact original geometry math. Record
+            # its entity calls so reconstruction preserves global ordering,
+            # including non-landmark association and same-view distinctions.
+            def __init__(self,*args):
+                super().__init__(*args);self.calls=[]
+            def entity(self,*args,**kwargs):
+                self.calls.append((args,kwargs))
+                return super().entity(*args,**kwargs)
+        try:
+            for key,entry,image,depth,directed in prepared[offset:]:
+                eid,aid,did=entry["evidence"],entry["artifact"],entry["detector"]
+                cached=self._projection_cache.get(eid)
+                if cached is not None and cached[0]==key:
+                    calls,counts,raw_keys=cached[1:]
+                    self.stats["projection_cache_hits"]+=1
+                else:
+                    started=perf_counter()
+                    record=entry["record"];ref=record["ref"]
+                    response=combine_responses(self.ledger.responses(eid,aid,did),eid=eid,aid=aid,did=did)
+                    accepted,_=directed_mapping_proposals(response,fixed_landmark_prompts(include_attribute_only=True),
+                        directed,state,ref,point_index=point_index)
+                    projection=ProjectionWorld(self.cfg["scene"],mapping,self.cfg["sensors"])
+                    admit_view(projection,accepted,ref,load_depth(depth),record["camera"],image,source="sam31_rgbd",calibrated=True)
+                    calls=projection.calls;counts=projection.sam31_range_counts
+                    raw_keys=getattr(projection,"_admitted_raw_masks",set())
+                    self._projection_cache[eid]=(key,calls,counts,raw_keys)
+                    self.stats["projected_views"]+=1
+                    self.stats["projection_seconds"]+=perf_counter()-started
+                for args,kwargs in calls:
+                    ident=world.entity(*args,**kwargs)
+                    attributes=kwargs.get("attributes") or {}
+                    if attributes.get("localization_mode"):world.entities[ident]["localization_mode"]=attributes["localization_mode"]
+                world.sam31_range_counts.update(counts)
+                if not hasattr(world,"_admitted_raw_masks"):world._admitted_raw_masks=set()
+                world._admitted_raw_masks.update(raw_keys)
+        except BaseException:
+            # A partially appended in-memory world must never be reused.
+            self.world=None;self._world_keys=[];raise
+        self.world=world;self._world_keys=keys
+        self._projection_cache={eid:v for eid,v in self._projection_cache.items() if eid in seen}
+        self.stats["raw_world_appends" if append else "raw_world_rebuilds"]+=1
+        return True
 
     def _fuse(self):
         from ..pipeline.mask_graph_fusion import consolidate_mask_graph
         from .processing_ledger import identity
-        manifest=self.ledger.summary()["manifest_sha256"]
-        key=identity(["online",manifest])
-        self.ledger.record_stage("fusion",key,"running",{"source":"online","manifest":manifest})
+        manifest=self.ledger.detection_manifest()
         started=perf_counter()
         try:
-            self._replay_world()
+            changed=self._replay_world()
+            # Include semantic admission in cache identity; detector manifest
+            # alone cannot distinguish a newly point-backed small mask.
+            key=identity(["online",manifest,self._world_keys])
+            if not changed and self._fusion_key==key and self._fusion_report is not None:
+                self.stats["fusion_cache_hits"]+=1
+                return self._fusion_report
+            self.ledger.record_stage("fusion",key,"running",{"source":"online","manifest":manifest})
+            graph_start=perf_counter()
             entities=deepcopy(self.world.entities)
             report=consolidate_mask_graph(entities,self.world.object_policy)
+            graph_seconds=perf_counter()-graph_start
+            self.stats["graph_fusion_seconds"]+=graph_seconds
         except Exception as error:
-            self.fused={}
+            self.fused={};self._fusion_key=None;self._fusion_report=None
+            key=identity(["online",manifest,self._world_keys])
             self.ledger.record_stage("fusion",key,"failed_retryable",{"source":"online","manifest":manifest,"error":str(error)[:500],"seconds":perf_counter()-started})
             raise
-        self.fused=entities
-        self.ledger.record_stage("fusion",key,"succeeded",{"source":"online","manifest":manifest,"count":len(entities),"seconds":perf_counter()-started})
+        self.fused=entities;self._fusion_key=key;self._fusion_report=report
+        self.ledger.record_stage("fusion",key,"succeeded",{"source":"online","manifest":manifest,"count":len(entities),
+            "seconds":perf_counter()-started,"graph_seconds":graph_seconds,"performance":dict(self.stats)})
         return report
 
     def _rows(self):
@@ -226,8 +297,8 @@ class OnlinePerception:
         result.update(status="observed" if successes and successes==len(result["views"]) and not result["unsupported_categories"] else "partial" if successes else "unresolved",
                       seconds=round(perf_counter()-started,3),
                       cache_counts={k:v-before.get(k,0) for k,v in self.stats.items()})
-        if not any(v["status"]=="admitted" for v in result["views"]) and self.fused:return result,None
         if not self.ledger.replay_inputs("online"):return result,None
+        prior_fusion_key=self._fusion_key
         # Existing MaskClustering/point fusion on a copy. Raw inputs remain
         # stable for later viewpoints and exact replay. Global geometry binding
         # and independent category review are deliberately not claimed here.
@@ -236,6 +307,9 @@ class OnlinePerception:
             return {**result,"status":"partial" if successes else "unresolved","fusion_status":"failed_retryable",
                     "fusion_error":type(error).__name__,"raw_mask_count":len(self.ledger.raw_masks())},None
         result["fusion_status"]="provisional"
+        result["fusion_seconds"]=round(perf_counter()-started-result["seconds"],3)
+        result["fusion_performance"]={k:v-before.get(k,0) for k,v in self.stats.items() if v!=before.get(k,0)}
+        if prior_fusion_key==self._fusion_key:return result,None
         result["fusion_counts"]={k:report.get(k) for k in ("before","after","merged_clusters","blocked_distinct_count")}
         rows=self._rows()
         return result,rows
