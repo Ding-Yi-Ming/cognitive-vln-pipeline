@@ -85,3 +85,23 @@ def test_portal_sides_require_region_keys_even_when_room_candidate_exists():
     validate_visible_decision(proposal(["@ri1"]),ctx)
     with pytest.raises(ValueError,match="not offered"):
         validate_visible_decision(proposal(["@room1"]),ctx)
+
+
+def test_task_active_mapping_offers_bounded_unseen_targets_without_existing_gap():
+    from cognitive_vln.mapping.model_context import semantic_observation_targets,model_operations
+    from cognitive_vln.mapping.agent_prompts import build_joint_prompt
+    targets=[{"id":f"v{i}","frontier_id":f"f{i}","known_path_distance_m":1.+i*.1} for i in range(6)]
+    frontiers=[{"id":f"f{i}","gain_unknown":i+1} for i in range(6)]
+    rows=[{"operation":"EXECUTE_TASK_WAYPOINT","target_id":t["id"],"frontier_id":t["frontier_id"]} for t in targets]
+    req={"phase":"TASK","remaining_observation_budget":3,"cognition_event":{"requires_joint_cognition":True,"reasons":["TASK_START"]},
+         "room_context":{"room_viewpoint_candidates":[{"id":t["id"]} for t in targets]},
+         "navigation_targets":targets,"local_frontier_candidates":frontiers,"frontier_catalog":frontiers,
+         "operation_catalog":rows,"open_knowledge_gaps":{}}
+    selected=semantic_observation_targets(req)
+    assert len(selected)==4 and "v5" in selected and "v0" not in selected
+    assert {r["target_id"] for r in model_operations(rows,req)}==set(selected)
+    prompt=build_joint_prompt(req)
+    assert "Unseen space itself is a valid new gap" in prompt and "resume the original task" in prompt
+    assert semantic_observation_targets({**req,"remaining_observation_budget":0})=={}
+    assert semantic_observation_targets({**req,"phase":"POST_TASK"})=={}
+    assert semantic_observation_targets({**req,"room_exploration_policy":{"active_observation":False}})=={}

@@ -74,8 +74,8 @@ def restore_references(context):
 
 
 def semantic_observation_targets(context):
-    """Small, request-local, safe candidates for an actual semantic gap.
-    Generic geometry selection is never a model responsibility.
+    """Small safe local candidates for semantic gaps or active task mapping.
+    Native still admits all targets and owns global geometry exploration.
     """
     room=context.get("room_context") or {}
     active=room.get("active_room_id") or room.get("room_candidate_id")
@@ -88,7 +88,13 @@ def semantic_observation_targets(context):
     reasons=set((context.get("cognition_event") or {}).get("reasons",[]))
     semantic=bool(gaps or reasons&{"ROOM_GAP_REASSESSMENT","APPROACH_PORTAL","ROOM_SELECTED_VIEW",
                                   "NEW_LANDMARK_CANDIDATE","MAP_OBSERVATION_CONFLICT"})
-    if not semantic or context.get("remaining_observation_budget",1)<=0:return {}
+    # A task-time unexplored branch is a valid opportunity even before GPT
+    # has registered a gap. GPT may bind a new gap in the same decision.
+    policy=context.get("room_exploration_policy") or {}
+    proactive=(context.get("phase")=="TASK" and
+               (context.get("cognition_event") or {}).get("requires_joint_cognition",True)
+               and policy.get("active_observation",True) and policy.get("room_sufficiency",True))
+    if not (semantic or proactive) or context.get("remaining_observation_budget",1)<=0 or not policy.get("active_observation",True):return {}
     scoped={r["id"] for r in context.get("local_frontier_candidates",[]) if "id" in r}
     if context.get("phase")=="POST_TASK":
         scoped={r["id"] for r in context.get("frontier_catalog",[]) if "id" in r}
@@ -96,8 +102,17 @@ def semantic_observation_targets(context):
     allowed=[targets[v["id"]] for v in room.get("room_viewpoint_candidates",[])
              if v.get("id") in targets and targets[v["id"]].get("frontier_id") in scoped]
     wanted={g.get("target_id") for g in gaps}|{node for g in gaps for node in g.get("candidate_nodes",[]) if isinstance(node,str)}
-    allowed.sort(key=lambda t:(t["id"] not in wanted,t.get("known_path_distance_m",float("inf")),
-                               - (t.get("viewpoint_novelty") or 0),t["id"]))
+    frontiers={r["id"]:r for r in context.get("frontier_catalog",[]) if "id" in r}
+    def score(t):
+        f=frontiers.get(t.get("frontier_id"),{})
+        def n(x):return x if type(x) in (int,float) and math.isfinite(x) else 0
+        gain=max(0,n(f.get("gain_unknown")))+max(0,n(f.get("gain_connectivity")))
+        distance=t.get("known_path_distance_m",float("inf"))
+        return (t["id"] not in wanted, -gain/max(1.,distance) if proactive else 0,
+                distance,-n(t.get("viewpoint_novelty")),t["id"])
+    allowed.sort(key=score)
+    # Limit only proactive task-time options; preserve global semantic recovery.
+    if proactive:allowed=allowed[:4]
     return {t["id"]:t for t in allowed}
 
 
@@ -250,7 +265,7 @@ def project_prompt_context(context):
             "predicted_unknown_gain":f.get("gain_unknown"),"connectivity_gain":f.get("gain_connectivity"),
             "conflict_gain":f.get("gain_conflict"),"alternate_count":max(0,len(views)-1),
             "predicted_novelty":view.get("expected_novelty"),"status":f.get("inspection_status"),
-            "semantic_reason":"bounded local observation of a pending or newly detected semantic ambiguity"})
+            "semantic_reason":"bounded local inspection of an existing gap or unseen navigation-relevant space"})
     if "navigation_targets" in context:
         result["navigation_targets"]=[pick(t,("id","kind","position","floor_id","known_path_distance_m",
                                               "crosses_height_layers","status"))
