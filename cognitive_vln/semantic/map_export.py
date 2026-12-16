@@ -15,6 +15,10 @@ def freeze_and_export(store,data,output):
     processing={"protocol":"processing_ledger_v6","summary":ledger.summary(),"table_hashes":ledger.verify()}
     store.apply_event(event_id=uuid4().hex,base_revision=store.state["revision"],source="mapping_controller",operation="record_processing_manifest",evidence_refs=[],reason="validated immutable processing ledger",updates={"processing_manifest":processing})
     payload=deepcopy(data)
+    from .online_semantic_transfer import transfer_online_semantics
+    # Apply before compacting or freezing, while final raw mask provenance
+    # and the online landmark identities are both available.
+    transfer_online_semantics(payload,store.state)
     gaps=sorted(k for k,v in store.state["knowledge_gaps"].items() if v.get("status") not in {"resolved","rejected"})
     lineage=payload.get("source",{}).get("instance_lineage_summary",{})
     unresolved_portals=payload.get("semantic",{}).get("unresolved_online_portals",{})

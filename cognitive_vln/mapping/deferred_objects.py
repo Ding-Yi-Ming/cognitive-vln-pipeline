@@ -115,22 +115,49 @@ def provisional_context(state,room_ids,selected):
     return categories,hints
 
 def final_landmark_lineage(state,canonical):
-    """Join only uniquely surviving raw-mask evidence after canonical fusion."""
-    from ..semantic.instance_lineage import observation_keys
+    """Native final masks determine identity; never merge final instances.
+
+    Exact surviving mask keys take priority. For missing coarse observations
+    match the original GPT pixel against final masks in the *same* photo.
+    A unique compatible instance is required; any conflicting/ambiguous
+    observed identity remains unresolved instead of borrowing a nearby object.
+    """
+    from ..semantic.instance_lineage import observation_keys,mask_observations
     postings=defaultdict(set)
+    by_view=defaultdict(list)
+    index=state.get("evidence_index",{})
     for eid,row in canonical.items():
         if row.get("status")=="rejected":continue
         for key in observation_keys(row):postings[key].add(eid)
+        categories={online_detection_category(c) for c in
+                    [row.get("category"),row.get("name"),*row.get("aliases",[])]}-{None}
+        for obs in mask_observations(row):
+            ref=canonical_ref(obs["frame"],index)
+            polygon=obs["values"]["polygon"]
+            if len(polygon)>=3:
+                by_view[ref].append((eid,categories,polygon))
     output={}
-    index=state.get("evidence_index",{})
     for lid,row in state.get("working_landmarks",{}).items():
         if row.get("semantic_status")!="gpt_assessed":continue
         keys={v["raw_mask_id"] for v in valid_observations(row,index).values()}
-        if not keys:continue
         groups=[postings.get(k,set()) for k in keys]
-        matches=set().union(*groups)
+        matches=set().union(*groups) if groups else set()
         target=next(iter(matches)) if len(matches)==1 else None
+        status=("unique_raw_mask_lineage" if all(g==matches for g in groups)
+                else "unique_surviving_raw_mask_lineage") if target else "unresolved"
+        # A split/multiple mask match must never be overridden by a pixel.
+        if not matches:
+            cat=online_detection_category(row.get("detector_category") or row.get("proposed_category"))
+            point_groups=[]
+            for ref,point in row.get("image_points",{}).items():
+                if ref not in index or not cat:continue
+                hits={eid for eid,categories,poly in by_view.get(canonical_ref(ref,index),[])
+                      if cat in categories and _contains(point,poly)}
+                if hits:point_groups.append(hits)
+            if point_groups:
+                matches=set().union(*point_groups)
+                if len(matches)==1:
+                    target=next(iter(matches));status="unique_final_mask_pixel_lineage"
         output[lid]={"canonical_id":target,"candidate_canonical_ids":sorted(matches),
-                     "raw_mask_count":len(keys),"status":("unique_raw_mask_lineage" if all(g==matches for g in groups) else "unique_surviving_raw_mask_lineage") if target else "unresolved"}
-    # Native fusion is authoritative; multiple semantic aliases may resolve to one instance.
+                     "raw_mask_count":len(keys),"status":status}
     return output

@@ -2,11 +2,19 @@
 from hashlib import sha256
 import json
 
+def mask_observations(row):
+    """World instances have an observation list; exported objects have a
+    semantic attributes dictionary plus the original detections."""
+    observations=row.get("attributes")
+    if not isinstance(observations,list) or not observations:
+        observations=row.get("detections",[])
+    return [o for o in observations if isinstance(o,dict) and o.get("frame")
+            and isinstance(o.get("values"),dict) and o["values"].get("polygon")]
+
 def observation_keys(row):
     return sorted({o["values"].get("raw_mask_id") or sha256(json.dumps([o["frame"],o["values"]["polygon"]],sort_keys=True,
                                       separators=(",",":"),allow_nan=False).encode()).hexdigest()
-                   for o in row.get("attributes",row.get("detections",[]))
-                   if o.get("frame") and o.get("values",{}).get("polygon")})
+                   for o in mask_observations(row)})
 
 def instance_lineage(history,current,canonical):
     by_id={eid:set(observation_keys(row)) for eid,row in canonical.items() if row.get("status")!="rejected"}
@@ -42,7 +50,7 @@ def instance_lineage(history,current,canonical):
                 output[v]["merge_status"]="many_to_one_candidate_unverified"
     return output
 
-def resolve_online_relations(state,lineage,canonical,regions):
+def resolve_online_relations(state,lineage,canonical,regions,portals=None,*,landmark_lineage=None):
     """Preserve historical references; only exact unique identities are executable candidates."""
     exact={}
     for pid,row in state.get("online_instances",{}).items():
@@ -52,14 +60,15 @@ def resolve_online_relations(state,lineage,canonical,regions):
         target=landmark.get("canonical_entity_id") or exact.get(landmark.get("matched_entity_id"))
         if target in canonical:exact[lid]=target
     from ..mapping.deferred_objects import final_landmark_lineage
-    for lid,entry in final_landmark_lineage(state,canonical).items():
+    for lid,entry in (final_landmark_lineage(state,canonical) if landmark_lineage is None else landmark_lineage).items():
         if entry.get("canonical_id") is not None and lid not in exact:
             exact[lid]=entry["canonical_id"]
+    known=set(canonical)|set(regions)|set(portals or {})
     result={}
     for rid,row in state.get("working_relations",{}).items():
         # Do not reinterpret arbitrary relation schemas or turn them into graph edges.
         refs={k:row[k] for k in ("subject_id","object_id","entity_id","region_id") if isinstance(row.get(k),str)}
-        resolved={k:exact.get(v,v if v in canonical or v in regions else None) for k,v in refs.items()}
-        status="superseded" if row.get("semantic_status")=="superseded" else "resolved_references" if refs and all(resolved.values()) else "unresolved"
+        resolved={k:exact.get(v,v if v in known else None) for k,v in refs.items()}
+        status="superseded" if row.get("semantic_status")=="superseded" else "resolved_references" if refs and all(resolved.values()) and row.get("semantic_status")!="unresolved" else "unresolved"
         result[rid]={"original":row,"resolved_references":resolved,"status":status}
     return result
