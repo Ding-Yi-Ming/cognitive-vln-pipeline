@@ -157,15 +157,21 @@ def test_existing_mask_reused_new_view_can_supply_independent_mask(tmp_path):
     assert len(ledger.raw_masks())==2
 
 def test_prompt_preserves_selectivity_and_native_geometry_boundary():
-    for fragment in ("Seeing a photograph does NOT automatically require a SAM request",
-                     "Do not attempt to inventory every small object",
+    from cognitive_vln.mapping.agent_prompts import build_joint_prompt
+    prompt=build_joint_prompt({"cognition_event":{"requires_joint_cognition":True}})
+    for fragment in ("Request SAM only for sufficiently visible objects",
+                     "not small clutter",
                      "Do not request the entire vocabulary",
-                     "None of these alone proves a verified 3D object",
-                     "Both dimensions MUST be sufficiently understood",
-                     "Do not claim that a region is physically traversable merely",
-                     "Historical photos can aid object/room recognition only",
+                     "A SAM mask alone is not a verified 3D object",
+                     "Sufficient requires both",
+                     "unknown is not traversable",
+                     "Historical RGB aids recognition, not physical clearance",
                      "operation_catalog"):
-        assert fragment in JOINT_PROMPT
+        assert fragment in prompt
+    ordinary=build_joint_prompt({"cognition_event":{"requires_joint_cognition":False}})
+    assert "Request SAM only" not in ordinary
+    assert "Native owns ordinary frontier selection" in ordinary
+
 
 def test_async_semantic_result_is_nonblocking_and_stale_is_not_committed():
     from concurrent.futures import Future
