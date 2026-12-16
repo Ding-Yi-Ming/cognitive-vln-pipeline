@@ -1,6 +1,6 @@
 """Formal mapping operations. Model responses never contain motion coordinates."""
 from enum import Enum
-from typing import Literal, Optional, Any
+from typing import Literal, Optional, Any, Union
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 class MapAgentPhase(str,Enum):
@@ -234,7 +234,7 @@ class JointMappingDecision(BaseModel):
 
 
 def initial_decision_schema():
-    schema=TypeAdapter(JointMappingDecision|InformationBatch).json_schema()
+    schema=TypeAdapter(Union[JointMappingDecision,InformationBatch]).json_schema()
     final=schema["$defs"]["JointMappingDecision"]
     final["required"]=list(dict.fromkeys(["information_status",*final["required"]]))
     return schema
