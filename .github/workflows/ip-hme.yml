@@ -1,0 +1,25 @@
+name: IP-HME regression
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'cognitive_vln/ip_hme/**'
+      - 'configs/ip_hme/**'
+      - 'tests/test_ip_hme*.py'
+      - 'requirements-ip-hme.txt'
+      - '.github/workflows/ip-hme.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cpu-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install 'torch>=2.2,<3' --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install -e '.[test]' -r requirements-ip-hme.txt
+      - run: python -m pytest -q tests/test_ip_hme.py tests/test_ip_hme_compression.py tests/test_ip_hme_integration.py

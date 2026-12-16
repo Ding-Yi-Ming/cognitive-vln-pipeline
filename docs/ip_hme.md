@@ -1,0 +1,69 @@
+# IP-HME independent spatial knowledge compression (review candidate)
+
+Integrated with main baseline `5721570639f2adf5a74350e0965201b9117316ef`, including compact navigation maps and official training-map manifest partitioning. The new recommended entry point is `cognitive_vln.ip_hme.pretrain`, not the old retrieval-only `train` entry. The original map construction and navigation pipeline is untouched. All work is an experimental implementation, not a proven performance improvement or claim of novelty.
+
+## Hypotheses and mechanism
+
+1. Cache static typed graph features; use the same 3-layer sparse graph encoder, frozen MiniLM, and 8/16/24 global/task/local readers. Add 10-D per-node robot-frame features and verified directed graph distance at query time; no pose-dependent information in the static cache. Position-disabled modes ignore these features. A learned retrieval complement adds up to 64 distinct semantic candidates to the original up-to-128 lexical candidates; it is absent when instruction is disabled. The ranking uses the learned retrieval objective, not oracle labels.
+2. Train the actual 48x256 token bottleneck. The set decoder has shared cross-attention, learned output queries, categorical and metric coordinate heads, and a directed region-edge head. No raw node embeddings, node IDs, original graph, instruction or pose enter the set decoder. Hungarian assignment supports unordered instances. Empty slots have an explicit class. Vocabulary comes only from training maps; OOV counts as a miss in exact reconstruction. Overflow is reported, not silently dropped from the denominator. The coordinates are in the native map frame; the reconstruction tolerance is 0.75 m, not a navigation success metric. The region positions can be derived geometric centroids, not necessarily navigable points.
+3. Supervise four sets: global confirmed semantic entities and verified crossing portals; task remaining confirmed regions when the entire route suffix is supported; local recorded geometry and eligible semantic entities bound within 5m of the current verified graph; snapped final reference position if its suffix is valid. Global/local sets mean recorded facts, not the complete physical world. Local bound entities do not imply visibility. Task regions are a geometric proxy, not proof that every region is named in the instruction. Unknown labels are masked. An optional separate relevance probe uses a *question* (specified object/portal class and XYZ) plus only the compressed tokens to predict verified task relevance; only explicitly reviewed labels are used. This probe is not a test of blind identity/coordinate recovery.
+4. Same-map same-instruction paired positions with different known remaining regions: margin loss requires the correct token set to reconstruct its own task labels better than a swapped token set. Pairs closer than 0.25 m are skipped; task labels must differ. Swapped-token evaluation compares exactly the eligible paired subset, not the full dataset. This release does not explicitly train cross-instruction counterfactual pairs or solve repeated-position/loop progress ambiguity.
+5. Train a separate full-map reference teacher, then optionally distill matched, correct teacher slot class distributions and coordinates. A teacher must share building split, vocabulary, frozen language backbone and condition mode. Teacher predictions never replace reference targets. Teacher confidence is based on matching ground truth within tolerance; this is training-only. Student evaluation excludes distillation. Teacher is a learned reference, not a mathematical upper bound.
+
+References (motivations, **not** verbatim source-code ports): [PCC, ACL 2025](https://aclanthology.org/2025.acl-long.1394/), [Compress & Cache, NeurIPS 2025](https://proceedings.nips.cc/paper_files/paper/2025/hash/2e01083b381b4865919b4915ef32e3d2-Abstract-Conference.html), [MetaCompress, CVPR 2026](https://github.com/MArSha1147/MetaCompress), [CMC, Findings EMNLP 2026](https://aclanthology.org/2026.findings-emnlp.1590/). The source implementations are modality-specific; the present set decoder, graph-distance adaptation, paired supervision and matching are original project-specific code. No external implementation is claimed to have been fully ported or reproduced.
+
+## Data and launch
+
+Install in an independent Python environment (`pip install -r requirements-ip-hme.txt`). Supply existing local `all-MiniLM-L6-v2` weights, the frozen Schema-7 maps, R2R-CE annotation files and references keyed by episode ID with `locations`. Manifest paths are relative to the manifest file. Use mutually exclusive buildings:
+
+```json
+{"train":[{"scene":"TRAIN_SCAN_ID","map":"train-map.json"}],"val":[{"scene":"VAL_SCAN_ID","map":"val-map.json"}],"test":[{"scene":"TEST_SCAN_ID","map":"test-map.json"}]}
+```
+
+Ordinary validation/test requires independently captured frozen maps. For an initial offline representation study using only official **training** maps, use `--official-proxy-holdout` and partition the official train buildings into train/validation/test; such maps must be flagged `official_training_only: true` and `dataset_split: train`. Supply train annotation/reference files to the separate split flags in that case; samples are filtered by building. This is a train-domain proxy experiment, never official val_unseen evaluation. Do not use privileged val_unseen maps. Use true captured-map validation later.
+
+```bash
+COMMON=(--manifest manifest.json --train-annotation train.json.gz --train-reference train_gt.json.gz \
+        --val-annotation val.json.gz --val-reference val_gt.json.gz \
+        --weights models/all-MiniLM-L6-v2 --device cuda)
+CFG=configs/ip_hme/D_compression.json
+python -m cognitive_vln.ip_hme.pretrain "${COMMON[@]}" --config "$CFG" --baseline full --output artifacts/ip-hme-teacher
+python -m cognitive_vln.ip_hme.pretrain "${COMMON[@]}" --config "$CFG" --output artifacts/ip-hme-student \
+  --teacher artifacts/ip-hme-teacher/best.pt
+python -m cognitive_vln.ip_hme.pretrain "${COMMON[@]}" --config "$CFG" --output artifacts/ip-hme-probe \
+  --probe artifacts/ip-hme-student/best.pt
+```
+
+No test set is needed for development. Once selection is frozen, optionally specify both `--test-annotation` and `--test-reference`; evaluate only on the best validation checkpoint. Use distinct output directories. `--train-labels`, `--val-labels`, `--test-labels` use prior documented per-pose reviewed label JSON format. The explicit review probe sees class and position as its question and uses no hidden original-node representation. Without these labels its metrics are null, not zero.
+
+## Controlled experiments
+
+- A–F configurations: `A_compression.json` through `F_compression.json`. Train independently on identical splits. `D_compression_no_counterfactual.json`, `D_compression_no_relative.json`, `D_compression_lexical_only.json` isolate new additions. Distillation is a separate `--teacher` switch; compare with and without. `D_compression_{32,64,96,128}.json` are budget sweeps. Repeat 3–5 seeds (modify `seed` in copies of config), report building-level variability.
+- Fixed decoder capacity and vocabulary across compared groups. `--baseline ip_hme` vs `topk` (learned full-node retrieval), `pool` (uniform ordered chunks), `random` (fixed-seed uniform sample), `null` (zeros), `full` (all encoded nodes, uncompressed learned reference). All except null condition the representation on the allowed instruction and pose. Controls are trained with the same decoder; full teacher separate. Top-K is not a MiniLM lexical baseline. `--probe` freezes the entire encoder and creates a freshly initialized decoder; not a held-out transfer task by itself.
+- F1 is one-to-one exact category and Euclidean distance <= 0.75m. Report all targets, predicted slots, OOV, overflow, coordinate MAE on forced matches, observed topology F1 with oracle-matched slots and stricter end-to-end topology F1 including missed nodes and spurious edges. No graph edge prediction is accepted as a physical safety guarantee. `matched` vs `swapped` are exactly the paired-subset intervention. Report task/goal metrics separately. Decoder has finite output slots (256 global, 32 task, 128 local, 1 goal); overflow can cap recall. These budgets are experimental, not validated choices.
+- Null/control probes are essential: even a strong decoder can learn common map priors. A high reconstruction score does not prove navigation success. Need real scene-held-out tests, A–F comparisons, controlled frozen probe results, complete latency/memory measures, and ultimately fixed-policy navigation to establish the original H1–H5 hypotheses. Do not call current implementation a SOTA solution.
+
+## Current validation / limitations
+
+`python -m pytest tests/test_ip_hme.py tests/test_ip_hme_compression.py -q`: 31 passed (19 prior + 12 additional). Tests include gradient flow into all readers/gate, pose-isolation, verified-only label handling, OOV/overflow, matched topology, six baselines, frozen teacher, same-map swap, reviewed-label masking, CLI checkpoint/teacher/probe integration, and tiny overfit. `reports/synthetic_overfit.json` records a two-pose toy task with a deterministic fake language backbone and dim=32 (not production 256); all four set F1 reach 1.0 on training examples after 301 steps. No genuine pretrained language model, real data, hardware latency or cross-building generalization experiment was run. The v1 benchmark report is historical, not a v2 performance measurement. The historical synthetic reports are not real-data or current CI results. The cache uses map/checkpoint file metadata, plus in-memory tensor fingerprints; no full-file checksum.
+
+Practical limitation: global set matching is CPU Hungarian assignment, graph distances and labels are currently constructed per pose, and training duplicates graph encoding across rows. Real full-size GPU memory/throughput must be measured before choosing batch size. Checkpoint/probe paths and frozen model identity verified; no optimizer resume interface in this independent pretraining entry. Real labels for object/portal task relevance are still required; route geometry alone cannot establish them. Full upstream source transplantation not done; project-specific adaptation only.
+
+## Current map contract and first official-map experiment
+
+The compact navigation export removes review status and raw views. Retained objects and regions are map facts, not visual ground truth. The adapter preserves region groups, rejects traversal through explicitly vetoed nodes, and never reconstructs deleted observations. Official conversion maps remain privileged train-only data; held-out training buildings are an offline proxy, not official navigation validation.
+
+```bash
+python -m cognitive_vln.ip_hme.prepare_manifest \
+  --conversion artifacts/official-training-maps/manifest.json \
+  --output artifacts/ip-hme-split.json --train-scenes 10 --val-scenes 3 --seed 173
+python -m cognitive_vln.ip_hme.pretrain \
+  --config configs/ip_hme/D_compression.json --manifest artifacts/ip-hme-split.json \
+  --train-annotation data/r2r/R2R_VLNCE_v1-3/train/train.json.gz \
+  --train-reference /path/train_gt.json.gz \
+  --val-annotation data/r2r/R2R_VLNCE_v1-3/train/train.json.gz \
+  --val-reference /path/train_gt.json.gz --official-proxy-holdout \
+  --weights models/all-MiniLM-L6-v2 --device cuda --output artifacts/ip-hme-first
+```
+
+Run the converter in `docs/official_training_map.md` before preparing the split. Use genuine official training annotations/references, and fresh output directories. `stride` is reference-record stride, not a metric sampling interval. Slot overflow and unsupported suffixes are audited. Training is not a closed-loop navigation result.

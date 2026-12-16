@@ -1,0 +1,40 @@
+{
+  "seed": 173,
+  "stride": 5,
+  "batch_size": 4,
+  "epochs": 20,
+  "learning_rate": 0.0003,
+  "backbone_learning_rate": 1e-05,
+  "unfreeze_top": 0,
+  "graph_weight": 0.1,
+  "model": {
+    "mode": "joint",
+    "dim": 256,
+    "heads": 4,
+    "global_queries": 6,
+    "task_queries": 10,
+    "local_queries": 16,
+    "learned_candidates": 64,
+    "relative_geometry": true
+  },
+  "pose_noise": [
+    {
+      "radius_m": 0.25,
+      "heading_deg": 15
+    },
+    {
+      "radius_m": 0.5,
+      "heading_deg": 30
+    }
+  ],
+  "local_radius_m": 5.0,
+  "margin": 0.2,
+  "counterfactual_weight": 0.2,
+  "retrieval_weight": 0.2,
+  "slots": {
+    "global": 256,
+    "task": 32,
+    "local": 128,
+    "goal": 1
+  }
+}

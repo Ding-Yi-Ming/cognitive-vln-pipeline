@@ -1,0 +1,118 @@
+{
+  "device": "cpu",
+  "torch": "2.10.0+cpu",
+  "threads": 1,
+  "repeats": 20,
+  "rows": [
+    {
+      "nodes": 100,
+      "edges": 338,
+      "synthetic": true,
+      "parameters": 5335827,
+      "tokens": [
+        1,
+        48,
+        256
+      ],
+      "tensorize_ms": 5.731,
+      "static_ms": 8.727,
+      "prep_p50_ms": 0.285,
+      "read_p50_ms": 4.608,
+      "dynamic_p50_ms": 4.964,
+      "dynamic_p95_ms": 5.434,
+      "candidate_counts": {
+        "global_candidates": 20,
+        "task_candidates": 95,
+        "local_candidates": 24
+      },
+      "cache_bytes": 104389,
+      "cache_hit": true,
+      "peak_rss_mib_cumulative": 313.06,
+      "cuda_peak_mib": null
+    },
+    {
+      "nodes": 500,
+      "edges": 1698,
+      "synthetic": true,
+      "parameters": 5335827,
+      "tokens": [
+        1,
+        48,
+        256
+      ],
+      "tensorize_ms": 149.335,
+      "static_ms": 40.773,
+      "prep_p50_ms": 0.88,
+      "read_p50_ms": 5.541,
+      "dynamic_p50_ms": 6.418,
+      "dynamic_p95_ms": 6.704,
+      "candidate_counts": {
+        "global_candidates": 100,
+        "task_candidates": 128,
+        "local_candidates": 24
+      },
+      "cache_bytes": 513989,
+      "cache_hit": true,
+      "peak_rss_mib_cumulative": 329.31,
+      "cuda_peak_mib": null
+    },
+    {
+      "nodes": 2000,
+      "edges": 6798,
+      "synthetic": true,
+      "parameters": 5335827,
+      "tokens": [
+        1,
+        48,
+        256
+      ],
+      "tensorize_ms": 103.295,
+      "static_ms": 134.904,
+      "prep_p50_ms": 3.021,
+      "read_p50_ms": 9.318,
+      "dynamic_p50_ms": 12.344,
+      "dynamic_p95_ms": 13.083,
+      "candidate_counts": {
+        "global_candidates": 400,
+        "task_candidates": 128,
+        "local_candidates": 24
+      },
+      "cache_bytes": 2049989,
+      "cache_hit": true,
+      "peak_rss_mib_cumulative": 378.29,
+      "cuda_peak_mib": null
+    },
+    {
+      "nodes": 10000,
+      "edges": 33998,
+      "synthetic": true,
+      "parameters": 5335827,
+      "tokens": [
+        1,
+        48,
+        256
+      ],
+      "tensorize_ms": 675.038,
+      "static_ms": 749.169,
+      "prep_p50_ms": 15.036,
+      "read_p50_ms": 29.655,
+      "dynamic_p50_ms": 44.835,
+      "dynamic_p95_ms": 48.391,
+      "candidate_counts": {
+        "global_candidates": 2000,
+        "task_candidates": 128,
+        "local_candidates": 24
+      },
+      "cache_bytes": 10241989,
+      "cache_hit": true,
+      "peak_rss_mib_cumulative": 627.68,
+      "cuda_peak_mib": null
+    }
+  ],
+  "limitations": [
+    "synthetic map and language features",
+    "RSS includes process and earlier buckets; not incremental memory",
+    "no retrieval labels or downstream navigation metrics",
+    "static cache-key hashing excluded from dynamic read latency"
+  ]
+}

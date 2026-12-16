@@ -1,0 +1,118 @@
+import copy
+import json
+import pytest
+torch = pytest.importorskip("torch")
+from cognitive_vln.ip_hme import IPHME,tensorize
+from cognitive_vln.ip_hme.query import prepare_query
+from cognitive_vln.ip_hme.compression import SetDecoder,target_sets,vocabulary,objective,counterfactual_loss,set_loss
+from cognitive_vln.ip_hme.pretrain import execute,aggregate,memory_for,grouped_batches
+from test_ip_hme import data,threads,inputs
+
+class Stub(torch.nn.Module):
+    """Deterministic test double, NOT pretrained MiniLM."""
+    dim=384
+    def forward(self,texts):
+        a=[]
+        for t in texts:
+            gen=torch.Generator().manual_seed(sum((i+1)*ord(c) for i,c in enumerate(t)))
+            a.append(torch.randn(4,self.dim,generator=gen))
+        return torch.stack(a),torch.zeros(len(a),4,dtype=torch.bool)
+    def node_embeddings(self,texts): return self(texts)[0].mean(1)
+
+def rows_for(data):
+    g=tensorize(data); r1=g.lookup['region','r1']; r2=g.lookup['region','r2']; r3=g.lookup['region','r3']; goal=g.lookup['geometry','c']
+    rows=[]
+    for off,pos,positives in [(0,[0,0,0],{r1,r2}),(1,[2,0,0],{r2})]:
+        rows.append(dict(scene='s',episode_id='1',offset=off,instruction='go to chair',position=pos,heading=0.,graph=g,
+                         query=prepare_query(g,'go to chair',pos,0.),positive=positives,known={r1,r2,r3},goal_node=goal))
+    return rows,vocabulary([g])
+
+CFG=dict(local_radius_m=5.,margin=.2,counterfactual_weight=.2,retrieval_weight=.2)
+SLOTS=dict(global_=8,task=4,local=8,goal=1); SLOTS['global']=SLOTS.pop('global_')
+
+def test_direct_gradient_through_all_readers(data):
+    rows,vocab=rows_for(data); model=IPHME(dim=32,dropout=0,relative_geometry=True,learned_candidates=2); dec=SetDecoder(32,len(vocab),SLOTS)
+    cfg={**CFG,'retrieval_weight':0.,'counterfactual_weight':0.}
+    loss,m=execute(model,dec,Stub(),rows,vocab,'cpu',cfg,'ip_hme',training=True)
+    loss.backward()
+    for name,r in model.readers.items(): assert r.map_attn.in_proj_weight.grad.abs().sum()>0,name
+    assert model.branch_gate[-1].weight.grad.abs().sum()>0
+    assert model.relative_proj[0].weight.grad.abs().sum()>0
+    assert m['counterfactual_pairs']==2
+
+@pytest.mark.parametrize('mode,ignored',[('static',True),('instruction',True),('position',False),('joint',False)])
+def test_relative_isolation(data,mode,ignored):
+    x=inputs(tensorize(data)); model=IPHME(dim=32,mode=mode,relative_geometry=True,learned_candidates=2,dropout=0).eval()
+    with torch.no_grad():
+        y=model(**x)['map_tokens']; x['relative_node_features']+=torch.randn_like(x['relative_node_features']); z=model(**x)['map_tokens']
+    assert torch.allclose(y,z)==ignored
+
+def test_labels_and_oov(data):
+    rows,vocab=rows_for(data); t=target_sets(rows[0],vocab)
+    assert t['task']['valid'] and len(t['task']['ids'])==2
+    assert t['goal']['valid']; assert len(t['local']['ids'])>0
+    row={**rows[0],'known':set()}; assert not target_sets(row,vocab)['task']['valid']
+    t2=target_sets(rows[0],['<empty>','<unknown>']); assert (t2['global']['class']==1).all()
+    p={'logits':torch.tensor([[0.,9.]]),'xyz':t2['global']['xyz'][:1]}
+    _,m=set_loss(p,t2['global']); assert m['matched_correct']==0 and m['overflow']>0
+
+def test_teacher_and_baselines(data):
+    rows,vocab=rows_for(data); model=IPHME(dim=32,dropout=0,relative_geometry=True); dec=SetDecoder(32,len(vocab),SLOTS)
+    teacher=copy.deepcopy(model).eval().requires_grad_(False); td=copy.deepcopy(dec).eval().requires_grad_(False)
+    for mode in ('ip_hme','full','topk','pool','random','null'):
+        loss,metrics=execute(model,dec,Stub(),rows,vocab,'cpu',CFG,mode,training=True,teacher=(teacher,td) if mode=='ip_hme' else None)
+        assert torch.isfinite(loss); loss.backward(); model.zero_grad(); dec.zero_grad()
+    assert all(p.grad is None for p in teacher.parameters())
+    with torch.no_grad(): _,m=execute(model.eval(),dec.eval(),Stub(),rows,vocab,'cpu',CFG,'ip_hme')
+    assert m['swapped'] is not None and m['matched'] is not None
+    assert aggregate([m])['sets']['task']['targets']==3
+
+def test_perfect_set_and_topology():
+    target={'ids':[4,7],'class':torch.tensor([2,3]),'xyz':torch.tensor([[0.,0,0],[2.,0,0]]),'regions':torch.tensor([True,True]),'links':{(4,7)},'valid':True}
+    p={'logits':torch.tensor([[0.,0.,0.,10.],[0.,0.,10.,0.],[10.,0.,0.,0.]]),'xyz':torch.tensor([[2.,0,0],[0.,0,0],[8.,8,8.]]),'links':torch.tensor([[0.,-10.,0.],[10.,0.,0.],[0.,0.,0.]])}
+    _,m=set_loss(p,target); assert m['matched_correct']==2 and m['link_tp']==1 and m['link_fp']==0
+
+def test_grouped_pairs(data):
+    rows,v=rows_for(data); b=list(grouped_batches(rows,2,173)); assert len(b)==1 and len(b[0])==2
+
+def test_tiny_overfit(data):
+    rows,vocab=rows_for(data); model=IPHME(dim=32,dropout=0,relative_geometry=True,learned_candidates=2); dec=SetDecoder(32,len(vocab),SLOTS)
+    opt=torch.optim.AdamW(list(model.parameters())+list(dec.parameters()),lr=.003)
+    model.train(); dec.train(); before=None
+    for i in range(40):
+        opt.zero_grad(); loss,m=execute(model,dec,Stub(),rows,vocab,'cpu',CFG,'ip_hme',training=True)
+        if i==0: before=float(loss.detach())
+        loss.backward(); opt.step()
+    assert float(loss.detach())<before*.65
+    print(json.dumps({'synthetic_overfit_initial':before,'synthetic_overfit_final':float(loss.detach()),'iterations':40,'metrics':aggregate([m])}))
+
+def test_reviewed_relevance_only(data):
+    from cognitive_vln.ip_hme.compression import reviewed_relevance
+    rows,vocab=rows_for(data); o=rows[0]['graph'].lookup['object','chair']; rows[0]['known'].add(o); rows[0]['positive'].add(o); rows[0]['reviewed']={o}
+    decoder=SetDecoder(32,len(vocab),SLOTS); tokens=torch.randn(2,48,32,requires_grad=True)
+    l,m=reviewed_relevance(decoder,tokens,None,rows,vocab); l.backward()
+    assert m['known']==1 and m['positives']==1 and tokens.grad[0].abs().sum()>0 and tokens.grad[1].abs().sum()==0
+
+def test_end_to_end_cli_checkpoint_probe_teacher(tmp_path,data,monkeypatch):
+    from argparse import Namespace
+    from cognitive_vln.ip_hme import pretrain
+    class Language(Stub):
+        def __init__(self,*a,**k): super().__init__(); self.dummy=torch.nn.Parameter(torch.zeros(1),requires_grad=False)
+    monkeypatch.setattr(pretrain,'LanguageBackbone',Language)
+    manifest={}
+    for split,scene in [('train','a'),('val','b'),('test','c')]:
+        payload=copy.deepcopy(data); payload['source']['scene']=f'mp3d/{scene}/{scene}.glb'
+        path=tmp_path/f'{scene}.json'; path.write_text(json.dumps(payload)); manifest[split]=[{'scene':scene,'map':path.name}]
+        (tmp_path/f'{split}-ann.json').write_text(json.dumps({'episodes':[{'episode_id':1,'scene_id':f'mp3d/{scene}/{scene}.glb','start_position':[0,0,0],'start_rotation':[0,0,0,1],'instruction':{'instruction_text':'go to chair'}}]}))
+        (tmp_path/f'{split}-ref.json').write_text(json.dumps({'1':{'locations':[[0,0,0],[2,0,0],[3,0,0]]}}))
+    (tmp_path/'manifest.json').write_text(json.dumps(manifest)); cfg={**CFG,'seed':173,'stride':1,'epochs':1,'batch_size':3,'learning_rate':.001,'slots':SLOTS,'model':{'dim':32,'heads':4,'mode':'joint','relative_geometry':True,'learned_candidates':2}}
+    (tmp_path/'cfg.json').write_text(json.dumps(cfg))
+    args=dict(config=str(tmp_path/'cfg.json'),manifest=str(tmp_path/'manifest.json'),weights='stub',device='cpu',official_proxy_holdout=False,probe=None,teacher=None)
+    for split in ('train','val','test'):
+        args[f'{split}_annotation']=str(tmp_path/f'{split}-ann.json'); args[f'{split}_reference']=str(tmp_path/f'{split}-ref.json'); args[f'{split}_labels']=None
+    pretrain.run(Namespace(**args,baseline='full',output=str(tmp_path/'teacher')))
+    args['teacher']=str(tmp_path/'teacher'/'best.pt'); pretrain.run(Namespace(**args,baseline='ip_hme',output=str(tmp_path/'student')))
+    args['teacher']=None; args['probe']=str(tmp_path/'student'/'best.pt'); pretrain.run(Namespace(**args,baseline='ip_hme',output=str(tmp_path/'probe')))
+    a=pretrain.load_checkpoint(tmp_path/'student'/'best.pt','cpu'); b=pretrain.load_checkpoint(tmp_path/'probe'/'best.pt','cpu')
+    assert all(torch.equal(x,b['model'][k]) for k,x in a['model'].items())
+    assert json.loads((tmp_path/'probe'/'report.json').read_text())['test']['samples']>0
