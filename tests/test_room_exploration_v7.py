@@ -287,6 +287,12 @@ def test_space_cannot_be_certified_by_historical_rgb_only(tmp_path):
     (["KNOWLEDGE_GAP"],False,True),
     (["NAVIGATION_REPLAN"],False,False),
     (["GEOMETRY_CONFLICT"],True,False),
+    (["MAP_OBSERVATION_CONFLICT"],True,False),
+    (["NATIVE_ROUTE_FAILURE"],True,False),
+    (["GOAL_MEASURED_CHANGE"],True,False),
+    (["PERCEPTION_RESULT"],True,True),
+    (["ROOM_SELECTED_VIEW"],True,True),
+    (["ROOM_GAP_REASSESSMENT"],True,True),
     (["MAPPING_LOOP_RECOVERY"],True,False),
     (["GEOMETRY_CONFLICT","ROOM_ENTERED"],True,True),
 ])
@@ -308,3 +314,16 @@ def test_room_assessment_required_by_native_event(tmp_path,reasons,cognition,req
     disabled={**req,"room_exploration_policy":{"room_sufficiency":False}}
     assert not room_assessment_required(disabled)
     validate_room(missing,disabled,store.state)
+
+
+@pytest.mark.parametrize("phase,reasons,final_recovery,required",[
+    ("TASK",["TASK_START"],False,True),
+    ("POST_TASK",["TASK_START","MAP_OBSERVATION_CONFLICT"],False,False),
+    ("POST_TASK",["TASK_START","ROOM_GAP_REASSESSMENT"],False,True),
+    ("POST_TASK",["ROOM_GAP_REASSESSMENT"],True,False),
+])
+def test_room_assessment_uses_actual_collector_phase_and_event_type(phase,reasons,final_recovery,required):
+    from cognitive_vln.mapping.room_exploration import room_assessment_required
+    req={"phase":phase,"geometry_repair_only_on_final_recovery":final_recovery,
+         "cognition_event":{"type":reasons[0],"reasons":reasons,"requires_joint_cognition":True}}
+    assert room_assessment_required(req) is required

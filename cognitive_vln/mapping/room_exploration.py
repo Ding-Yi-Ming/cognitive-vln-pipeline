@@ -58,24 +58,26 @@ def bind_new_gap(joint,state):
 
 
 def room_assessment_required(request):
-    """Derive the obligation from native event metadata, not model output.
-
-    Legacy callers without event metadata keep the optional contract.
-    Explicit room/gap events require an assessment even if navigation also
-    needs replanning. Geometry-only repair/recovery is not room cognition.
-    """
+    """Use the collector's semantic events, not generic replanning signals."""
     if not (request.get("room_exploration_policy") or {}).get("room_sufficiency",True):
+        return False
+    if request.get("geometry_repair_only_on_final_recovery"):
         return False
     event=request.get("cognition_event") or {}
     reasons={str(x).upper() for x in event.get("reasons",[])}
-    if event.get("event_type"):reasons.add(str(event["event_type"]).upper())
-    if any(any(tag in reason for tag in ("ROOM","REGION","GAP","PORTAL","LANDMARK","OBSERVATION")) for reason in reasons):
+    kind=event.get("type") or event.get("event_type")
+    if kind:reasons.add(str(kind).upper())
+    # These signals reflect new semantic evidence or a room knowledge gap.
+    if any(reason.startswith(("ROOM_","REGION_","KNOWLEDGE_GAP","OBSERVATION_"))
+           or reason in {"APPROACH_PORTAL","NEW_LANDMARK_CANDIDATE","PERCEPTION_RESULT"}
+           for reason in reasons):
         return True
-    if event.get("requires_joint_cognition") is not True:
+    # A POST_TASK phase start is the native geometry scheduler's start,
+    # not a new language-navigation task or a new room.
+    if request.get("phase")=="POST_TASK" or request.get("exploration_scope")=="global_completion":
         return False
-    semantic_reasons={reason for reason in reasons if not any(tag in reason for tag in
-        ("GEOMETRY","CONFLICT","RECOVERY","REPAIR","NAVIGATION_REPLAN"))}
-    return bool(semantic_reasons) or not reasons
+    return event.get("requires_joint_cognition") is True and bool(
+        reasons & {"TASK_START","PERIODIC_COGNITION"})
 
 def validate_room_presence(joint,request):
     if room_assessment_required(request) and joint.room_exploration is None:

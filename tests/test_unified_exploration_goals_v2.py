@@ -217,6 +217,8 @@ def test_native_continuation_does_not_call_gpt(monkeypatch):
     agent=object.__new__(MapAgent)
     agent.store=SimpleNamespace(state={"phase":MapAgentPhase.EXPLORE_TASK.value})
     agent.online_perception=None
+    from cognitive_vln.mapping.map_agent import room_policy
+    agent.room_policy=room_policy({})
     agent.audit=lambda row:None
     agent.joint_decide=lambda *args,**kwargs: (_ for _ in ()).throw(AssertionError("unexpected GPT call"))
     req={"phase":"TASK","views":["front"],"exploration_registry_revision":"r1",

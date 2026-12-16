@@ -26,8 +26,25 @@ class JointTeacherFixture:
         notes={k:choice[k] for k in ("cues","survey_cues","hazards","uncertainty") if k in choice}
         if "geometry_repair" in choice and "verdict" in choice["geometry_repair"]:
             notes["repair_verdict"]=choice["geometry_repair"]["verdict"]
-        return {"navigation":{"operation":operation,"target_id":target,"purpose":"scripted regression test",
+        result={"navigation":{"operation":operation,"target_id":target,"purpose":"scripted regression test",
                               "reason":choice.get("reason") or choice.get("geometry_repair",{}).get("reason") or "scripted regression action",
                               "observations":notes},
                 "task_progress":{"possible_goal":bool(choice.get("stop"))},
                 "decision_summary":"scripted regression action"}
+        # These tests script only motion; a mandatory room assessment still
+        # needs current offered measured evidence. Never claim room sufficiency
+        # or invent semantic facts on the synthetic camera images.
+        if request.get("room_assessment_required"):
+            context=request["room_context"]
+            refs=context["room_candidate_evidence"]
+            assert refs, "mandatory room assessment has no current measured evidence"
+            dimension={"status":"uncertain","reason":"synthetic motion fixture has no room labels",
+                       "observed_facts":[],"unresolved_areas":["room contents and extent"],"evidence_refs":refs[:1]}
+            result["room_exploration"]={
+                "room_id":context.get("active_room_id") or context["room_candidate_id"],
+                "room_understanding":"room identity not established by this synthetic motion fixture",
+                "object_visibility_assessment":dict(dimension),
+                "traversable_space_assessment":dict(dimension),
+                "exploration_status":"continue","sufficiency_reason":"insufficient semantic evidence",
+                "evidence_refs":refs[:1]}
+        return result
