@@ -4,7 +4,6 @@ Native final instance identity, category, position and safe navigation
 geometry remain authoritative. Online records are not new objects.
 """
 from collections import defaultdict
-import re
 from .instance_lineage import instance_lineage,resolve_online_relations
 from .semantic_atoms import atom
 
@@ -50,7 +49,13 @@ def transfer_online_semantics(data,state):
         entry=lineage.get(pid+":"+row["signature"],{})
         if entry.get("canonical_id") in retained:native[pid]=entry["canonical_id"]
     grouped=defaultdict(list)
+    authoritative={}
     unresolved=0
+    from ..mapping.landmark_discovery import online_detection_category
+    def compatible(row,obj):
+        categories={online_detection_category(c) for c in
+                    [obj.get("category"),obj.get("name"),*obj.get("aliases",[])]}-{None}
+        return online_detection_category(row.get("detector_category") or row.get("proposed_category")) in categories
     for lid,row in state.get("working_landmarks",{}).items():
         if row.get("semantic_status")!="gpt_assessed":continue
         direct=row.get("canonical_entity_id") or native.get(row.get("matched_entity_id"))
@@ -60,19 +65,15 @@ def transfer_online_semantics(data,state):
         if len(candidates)>1 or (direct in retained and mapped in retained and direct!=mapped):
             unresolved+=1;continue
         eid=mapped if mapped in retained else direct if direct in retained else None
-        if eid is None:unresolved+=1;continue
+        if eid is None or not compatible(row,retained[eid]):
+            unresolved+=1;continue
         grouped[eid].append(row)
+        authoritative[lid]={"canonical_id":eid}
     assigned=attributes_added=region_added=attribute_conflicts=region_conflicts=0
     for eid,rows in grouped.items():
         obj=retained[eid]
         # The final category can have been corrected during review. Only
         # same-category observations may supply appearance/owner facts.
-        from ..mapping.landmark_discovery import online_detection_category
-        categories={online_detection_category(c) for c in
-                    [obj.get("category"),obj.get("name"),*obj.get("aliases",[])]}-{None}
-        rows=[row for row in rows if online_detection_category(
-              row.get("detector_category") or row.get("proposed_category")) in categories]
-        if not rows:continue
         assigned+=len(rows)
         attrs=obj.setdefault("attributes",{})
         if not isinstance(attrs,dict):continue
@@ -106,7 +107,7 @@ def transfer_online_semantics(data,state):
             # unbound instance may use a unique GPT owner only if native
             # region candidates (when supplied) do not exclude that room.
             audit=obj.get("region_binding") or obj.get("region_binding_audit") or {}
-            candidates={c.get("region") for c in audit.get("candidates",[]) if isinstance(c,dict)}
+            candidates={c["region"] for c in audit.get("candidates",[]) if isinstance(c,dict) and c.get("region") in regions}
             if not candidates or rid in candidates:
                 obj["region"]=rid
                 members=regions[rid].setdefault("entities",[])
@@ -115,16 +116,6 @@ def transfer_online_semantics(data,state):
             else:region_conflicts+=1
     # Resolve aliases before rewriting relations. Explicitly conflicting
     # provisional identities are not used by either the attributes or relations.
-    authoritative={}
-    for eid,rows in grouped.items():
-        for row in rows:
-            lid=row.get("landmark_id")
-            if lid:authoritative[lid]={"canonical_id":eid}
-    # Also use the actual table key; older states need not store landmark_id.
-    for lid,entry in links.items():
-        if entry.get("canonical_id") in grouped and len(entry.get("candidate_canonical_ids",[]))==1:
-            row=state["working_landmarks"][lid]
-            if any(row is x for x in grouped[entry["canonical_id"]]):authoritative[lid]=entry
     relation_audit=resolve_online_relations(state,lineage,retained,
                   {**regions,**{k:regions[v] for k,v in region_ids.items()}},portals,
                   landmark_lineage=authoritative)

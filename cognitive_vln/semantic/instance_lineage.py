@@ -56,13 +56,21 @@ def resolve_online_relations(state,lineage,canonical,regions,portals=None,*,land
     for pid,row in state.get("online_instances",{}).items():
         entry=lineage.get(pid+":"+row["signature"],{})
         if entry.get("canonical_id") in canonical:exact[pid]=entry["canonical_id"]
-    for lid,landmark in state.get("working_landmarks",{}).items():
-        target=landmark.get("canonical_entity_id") or exact.get(landmark.get("matched_entity_id"))
-        if target in canonical:exact[lid]=target
-    from ..mapping.deferred_objects import final_landmark_lineage
-    for lid,entry in (final_landmark_lineage(state,canonical) if landmark_lineage is None else landmark_lineage).items():
-        if entry.get("canonical_id") is not None and lid not in exact:
-            exact[lid]=entry["canonical_id"]
+    if landmark_lineage is None:
+        for lid,landmark in state.get("working_landmarks",{}).items():
+            target=landmark.get("canonical_entity_id") or exact.get(landmark.get("matched_entity_id"))
+            if target in canonical:exact[lid]=target
+        from ..mapping.deferred_objects import final_landmark_lineage
+        landmark_lineage=final_landmark_lineage(state,canonical)
+        for lid,entry in landmark_lineage.items():
+            if entry.get("canonical_id") is not None and lid not in exact:
+                exact[lid]=entry["canonical_id"]
+    else:
+        # The transfer validator supplied an authoritative subset. Do not
+        # recover any deliberately excluded ambiguous landmark by its old ID.
+        for lid in state.get("working_landmarks",{}):exact.pop(lid,None)
+        exact.update({lid:entry["canonical_id"] for lid,entry in landmark_lineage.items()
+                      if entry.get("canonical_id") in canonical})
     known=set(canonical)|set(regions)|set(portals or {})
     result={}
     for rid,row in state.get("working_relations",{}).items():

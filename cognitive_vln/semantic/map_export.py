@@ -18,7 +18,10 @@ def freeze_and_export(store,data,output):
     from .online_semantic_transfer import transfer_online_semantics
     # Apply before compacting or freezing, while final raw mask provenance
     # and the online landmark identities are both available.
-    transfer_online_semantics(payload,store.state)
+    transfer_summary=transfer_online_semantics(payload,store.state)
+    # Counts alone support experimental verification; the navigation map
+    # never stores the intermediate landmark records or evidence list.
+    payload.setdefault("source",{})["online_semantic_transfer_summary"]=transfer_summary
     gaps=sorted(k for k,v in store.state["knowledge_gaps"].items() if v.get("status") not in {"resolved","rejected"})
     lineage=payload.get("source",{}).get("instance_lineage_summary",{})
     unresolved_portals=payload.get("semantic",{}).get("unresolved_online_portals",{})
