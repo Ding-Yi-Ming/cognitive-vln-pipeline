@@ -2,26 +2,14 @@
 from copy import deepcopy
 from .room_knowledge_state import room_candidate_id,new_room,physical,union,summarize,gap_id
 
-def room_context(state,request,refs):
+def room_context(state,request,refs,scope=None):
+    from .decision_scope import build_decision_scope
+    scope=scope or build_decision_scope(state,request)
     rooms=state.get("room_knowledge",{})
-    active=state.get("active_room")
-    candidate=room_candidate_id(state,request)
-    visible=[r for r in refs if physical(state["evidence_index"].get(r,{})) and
-             state["evidence_index"][r].get("frame_id")==request.get("frame")]
-    # Preserve identities in a compact index, but expand only the current
-    # room, adjacent rooms and rooms connected to the supplied evidence.
-    region=rooms.get(active,{}).get("region_id")
-    regions={region} if region is not None else set()
-    regions.update(state.get("working_regions",{}).get(region,{}).get("adjacent_region_ids",[]))
-    evidence=set(refs)
-    def relevant(rid,room):
-        return (rid==active or room.get("region_id") in regions or
-                bool(evidence.intersection(room.get("region_evidence_refs",[]))))
-    selected={rid:room for rid,room in rooms.items() if relevant(rid,room)}
-    return {"room_candidate_id":candidate,"active_room_id":active,
+    visible=[r for r in refs if r in scope.current_refs and physical(state["evidence_index"].get(r,{}))]
+    return {"room_candidate_id":room_candidate_id(state,request),"active_room_id":scope.current_room_id,
             "room_candidate_evidence":visible,
-            "rooms":{k:summarize(v) for k,v in selected.items()},
-            "room_index":{k:{"region_id":v.get("region_id"),"exploration_status":v.get("status")} for k,v in rooms.items() if k not in selected},
+            "rooms":{k:summarize(v) for k,v in rooms.items() if k in scope.room_ids},
             "room_viewpoint_candidates":safe_viewpoints(request)}
 
 def safe_viewpoints(request):
@@ -72,7 +60,7 @@ def validate_room(joint,request,state):
     d=joint.room_exploration
     if d is None:return
     ctx=room_context(state,request,request.get("joint_evidence_refs",[]))
-    if d.room_id not in {ctx["room_candidate_id"],*state.get("room_knowledge",{})}:
+    if d.room_id not in {ctx["room_candidate_id"],*ctx["rooms"]}:
         raise ValueError("unknown room ID")
     allowed=set(request.get("joint_evidence_refs",[]))
     if not set(d.evidence_refs)<=allowed or not all(r in state["evidence_index"] for r in d.evidence_refs):
@@ -194,7 +182,8 @@ def observing_without_assessment(state,working,joint,request):
     if row["status"] not in {"sufficient","blocked"}:
         row.update(status="observing",phase="INITIAL_OBSERVATION",source="measured_candidate")
     rooms[rid]=row
-    return {"room_knowledge":rooms,"active_room":rid}
+    from .decision_scope import rebuild_room_memberships
+    return {"room_knowledge":rebuild_room_memberships({**state,**working,"active_room":rid},rooms),"active_room":rid}
 
 def apply_room(state,working,joint,request,key):
     d=joint.room_exploration
@@ -223,14 +212,7 @@ def apply_room(state,working,joint,request,key):
         if physical(evidence) and not any(v["evidence_ref"]==ref for v in row["observed_view_sectors"]):
             row["observed_view_sectors"].append(dict(evidence_ref=ref,evidence_refs=[ref],
                 camera_pose_world=evidence["camera_pose_world"],source="measured",status="observed",revision=rev))
-    for ident,landmark in working.get("working_landmarks",{}).items():
-        if set(landmark.get("evidence_refs",[]))&set(d.evidence_refs):row["landmarks"][ident]=landmark
-    for ident in d.important_entities:
-        row["entity_candidates"][ident]={**deepcopy(state.get("online_instances",{}).get(ident,state["entities"].get(ident,{}))),"revision":rev}
-    for ident in d.important_relations:
-        row["spatial_relations"][ident]=deepcopy(state["working_relations"][ident])
-    for ident in d.portal_assessments:
-        row["portals"][ident]=deepcopy(state.get("working_portals",{}).get(ident,state.get("portals",{}).get(ident,{})))
+    # Model importance and shared images are not ownership evidence.
     gaps=proposed_gaps({**state,"knowledge_gaps":working.get("knowledge_gaps",state["knowledge_gaps"])},d)
     row["knowledge_gaps"]={k:v for k,v in gaps.items() if v.get("room_id")==d.room_id}
     row["unexplored_hypotheses"]=[v["reason"] for v in row["knowledge_gaps"].values() if v["status"]!="resolved"]
@@ -252,7 +234,8 @@ def apply_room(state,working,joint,request,key):
     row["exploration_decisions"].append({**d.model_dump(mode="json"),"decision_id":key,"revision":rev,"source":"gpt",
                                          "status":status})
     rooms[d.room_id]=row
-    return {"room_knowledge":rooms,"active_room":d.room_id,"knowledge_gaps":gaps}
+    from .decision_scope import rebuild_room_memberships
+    return {"room_knowledge":rebuild_room_memberships({**state,**working,"active_room":d.room_id},rooms),"active_room":d.room_id,"knowledge_gaps":gaps}
 
 def finish_room(store,reason):
     state=store.state
@@ -262,7 +245,10 @@ def finish_room(store,reason):
     row=rooms[room_id]
     if row["status"] not in {"sufficient","blocked"}:row["status"]="partial"
     row.update(left=True,phase="LEFT",revision=state["revision"]+1,exit_reason=reason)
-    store.program_update(room_knowledge=rooms,active_room=None)
+    row.pop("pending_observation",None)
+    row.pop("resume_task_subgoal",None)
+    tasks=deepcopy(state["tasks"]);tasks.pop("active_observation",None)
+    store.program_update(room_knowledge=rooms,active_room=None,tasks=tasks)
 
 def begin_observation(store,request):
     state=store.state;key=f"{request.get('task')}:{request.get('seq')}"
@@ -274,9 +260,11 @@ def begin_observation(store,request):
     if not row.get("pending_observation"):return
     row["pending_observation"]["status"]="executing"
     row["phase"]="OBSERVATION_EXECUTING"
-    row["resume_task_subgoal"]={"task":request.get("task"),"instruction":request.get("instruction"),"last_action_feedback":deepcopy(request.get("last_action_feedback"))}
+    row.pop("resume_task_subgoal",None)
+    tasks=deepcopy(state["tasks"])
+    tasks["active_observation"]={"task":request.get("task"),"room_id":room_id,"decision_key":key}
     row["revision"]=state["revision"]+1
-    store.program_update(room_knowledge=rooms)
+    store.program_update(room_knowledge=rooms,tasks=tasks)
 
 def record_observation(store,room_id,refs,result,gap_id=None):
     state=store.state
@@ -294,7 +282,11 @@ def record_observation(store,room_id,refs,result,gap_id=None):
         if physical(evidence) and not any(v["evidence_ref"]==ref for v in row["observed_view_sectors"]):
             row["observed_view_sectors"].append(dict(evidence_ref=ref,evidence_refs=[ref],
                 camera_pose_world=evidence["camera_pose_world"],source="measured",status="observed",revision=row["revision"]))
-    store.program_update(room_knowledge=rooms)
+    tasks=deepcopy(state["tasks"])
+    if (tasks.get("active_observation") or {}).get("room_id")==room_id:
+        tasks.pop("active_observation",None)
+    row.pop("resume_task_subgoal",None)
+    store.program_update(room_knowledge=rooms,tasks=tasks)
 
 def update_landmark_detection(state,result):
     """Track actual per-category detector completion; never infer identity."""
@@ -315,7 +307,5 @@ def update_landmark_detection(state,result):
         statuses={v["status"] for v in tasks.values()}
         landmark["detection_status"]="detector_mask_available" if "completed" in statuses else (
             "detector_completed_empty" if statuses=={"completed_empty"} else "partial_or_failed")
-    rooms=deepcopy(state.get("room_knowledge",{}))
-    for room in rooms.values():
-        room["landmarks"]={k:deepcopy(landmarks.get(k,v)) for k,v in room.get("landmarks",{}).items()}
-    return {"working_landmarks":landmarks,"room_knowledge":rooms}
+    from .decision_scope import rebuild_room_memberships
+    return {"working_landmarks":landmarks,"room_knowledge":rebuild_room_memberships({**state,"working_landmarks":landmarks})}

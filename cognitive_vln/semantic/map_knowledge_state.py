@@ -149,7 +149,7 @@ class MapKnowledgeState:
         allowed={
             "capture_executor":{"tasks","coverage","observation_history","evidence_index"},
             "evidence_registry":{"evidence_index"},
-            "semantic_validator":{"regions","entities","portals","approaches","geometry","knowledge_gaps","pending_reviews","evidence_index","phase"},
+            "semantic_validator":{"regions","entities","portals","approaches","geometry","knowledge_gaps","pending_reviews","evidence_index","phase","room_knowledge"},
             "mapping_controller":{"tool_history","budgets","phase","processing_manifest"},
             "joint_validator":{"joint_candidates","joint_decisions","working_regions","working_portals","working_relations","working_entity_assessments","knowledge_gaps","working_landmarks","room_knowledge","active_room"},
             "perception_executor":{"online_instances","perception_results","joint_decisions","online_instance_history","knowledge_gaps","working_landmarks","room_knowledge"},

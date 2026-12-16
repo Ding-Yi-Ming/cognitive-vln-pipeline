@@ -34,11 +34,7 @@ def summarize(room):
     for key in ("landmarks","entity_candidates","portals","spatial_relations"):
         values[key]={ident:{k:v for k,v in record.items() if k in allowed}
                      for ident,record in list(values.get(key,{}).items())[-16:]}
-    # Keep retained relationship endpoints in the same room snapshot, if owned here.
-    endpoints={v[k] for v in values["spatial_relations"].values() for k in ("subject_id","object_id") if isinstance(v.get(k),str)}
-    for key in ("landmarks","entity_candidates","portals"):
-        for ident in endpoints & set(room.get(key,{})):
-            values[key][ident]={k:deepcopy(v) for k,v in room[key][ident].items() if k in allowed}
+    # No relationship endpoint may silently expand the selected record set.
     return RoomKnowledgeSummary.model_validate(values).model_dump(mode="json")
 
 def gap_id(room_id, proposal):

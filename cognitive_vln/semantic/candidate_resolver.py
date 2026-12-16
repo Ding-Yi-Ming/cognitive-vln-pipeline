@@ -57,7 +57,9 @@ def resolve_candidates(state,key,row):
         new["category"]=item.get("region_category") or old.get("category")
         new["features"]=item.get("features") or old.get("features",[])
         new["observation_status"]="inside_observed" if new["inside_evidence_refs"] else "visible_candidate"
+        # Model adjacency is a proposal, not verified graph membership.
         new["adjacent_region_ids"]=_union(old.get("adjacent_region_ids",[]),item.get("adjacent_region_ids",[]))
+        new["adjacency_status"]="proposed"
         new["boundary_hypotheses"]=item.get("boundary_hypotheses",[]) or old.get("boundary_hypotheses",[])
         new["representative_evidence_refs"]=(new["inside_evidence_refs"] or new["visible_evidence_refs"])[:3]
         new["region_id"]=ident
@@ -119,8 +121,10 @@ def resolve_candidates(state,key,row):
         claimed_landmarks.add(ident)
         old=landmarks.get(ident,{})
         fresh=base(item)
+        from ..mapping.decision_scope import established_owner_region
+        owner=established_owner_region(state,old)
         conflict=bool(old and ((old.get("detector_category") and normalized and old["detector_category"]!=normalized) or
-            (old.get("region_id") and item.get("region_id") and old["region_id"]!=item["region_id"])))
+            (owner and item.get("region_id") and owner!=item["region_id"])))
         if conflict:
             # Preserve the identity hypothesis, but do not silently replace
             # its category/region when a new view contradicts it.
@@ -129,7 +133,7 @@ def resolve_candidates(state,key,row):
                 "conflicting_proposals":[*old.get("conflicting_proposals",[]),{**fresh,**item}]}
             continue
         landmarks[ident]={**old,**fresh,**item,"landmark_id":ident,"detector_category":normalized,
-            "region_id":item.get("region_id") or old.get("region_id"),
+            "region_id":owner,"region_binding_status":"established" if owner is not None else "pending",
             "candidate_entity_ids":_union(old.get("candidate_entity_ids",[]),item.get("candidate_entity_ids",[])),
             "visual_attributes":_union(old.get("visual_attributes",[]),item.get("visual_attributes",[])),
             "canonical_entity_id":old.get("canonical_entity_id"),

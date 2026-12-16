@@ -1,0 +1,170 @@
+"""One-hop model scope and canonical ownership. Native state remains complete."""
+from copy import deepcopy
+from dataclasses import dataclass
+from math import dist
+import re
+
+@dataclass(frozen=True)
+class DecisionScope:
+    current_room_id: object
+    current_region_id: object
+    allowed_region_ids: frozenset
+    room_ids: frozenset
+    current_refs: frozenset
+
+def established_owner_region(state, row):
+    # Only program-established bindings, never a GPT candidate region or
+    # the camera's position. The final map uses the legacy 'region' field.
+    canonical=row.get("canonical_entity_id")
+    if canonical:
+        entity=state.get("entities",{}).get(canonical)
+        if entity is not None:
+            return established_owner_region(state, {k:v for k,v in entity.items() if k!="canonical_entity_id"})
+    binding=row.get("region_binding") or {}
+    method=binding.get("method")
+    if method in {"physical_region_cell","position_cell","nearby_region_cell","gpt_object_region_fallback","point_observation_region_proxy"} and not binding.get("requires_gpt_region_review"):
+        return row.get("region") or row.get("region_id")
+    if row.get("region_binding_status")=="established":
+        return row.get("region_id")
+    return None
+
+def verified_portal_sides(row):
+    # The final spatial validator publishes the measured side association
+    # independently of motion verification. A blocked connection is still
+    # an adjacency. Online threshold candidates alone are not side bindings.
+    check=row.get("portal_consistency") or {}
+    if check.get("binding_status")=="candidate" and row.get("photo_confirmation")=="confirmed":
+        sides=row.get("connections",[])
+    elif row.get("binding_status") in {"bound","verified","geometry_supported"}:
+        sides=row.get("connections",[])
+    else:
+        return frozenset()
+    return frozenset(sides) if len(set(sides))==2 else frozenset()
+
+def build_decision_scope(state, request):
+    rooms=state.get("room_knowledge",{})
+    active=state.get("active_room")
+    evidence=state.get("evidence_index",{})
+    current=frozenset(r for r,v in evidence.items() if v.get("frame_id")==request.get("frame") and v.get("rgb_sha256"))
+    region=rooms.get(active,{}).get("region_id")
+    # A unique current measured camera binding supersedes stale active-room
+    # memory; absence of binding does not mean all rooms are visible.
+    measured={evidence[r].get("camera_region") for r in current
+              if evidence[r].get("binding_status") in {"bound","no_safe_anchor"} and evidence[r].get("camera_region")}
+    if len(measured)==1:
+        region=next(iter(measured))
+        if rooms.get(active,{}).get("region_id")!=region:
+            active=next((k for k,v in sorted(rooms.items()) if v.get("region_id")==region),None)
+    elif len(measured)>1:
+        active=region=None
+    allowed={region} if region is not None else set()
+    if region is not None:
+        for row in state.get("portals",{}).values():
+            sides=verified_portal_sides(row)
+            if region in sides:
+                allowed.update(sides)
+    # Prefer the active identity, otherwise one deterministic canonical room
+    # per region, without collapsing distinct region IDs by category.
+    selected={active} if active in rooms else set()
+    claimed={rooms[active].get("region_id")} if active in rooms else set()
+    for ident,row in sorted(rooms.items()):
+        rid=row.get("region_id")
+        if rid in allowed and rid not in claimed:
+            selected.add(ident);claimed.add(rid)
+    return DecisionScope(active,region,frozenset(allowed),frozenset(selected),current)
+
+def _refs(row):
+    return set(row.get("evidence_refs",[]))|set(row.get("representative_evidence_refs",[]))|set(row.get("observation_evidence_refs",[]))
+
+def _words(text):
+    return set(re.findall(r"[^\W_]+",str(text).casefold()))-{"the","a","an","to","in","of","and","at","on","by","with","from","go","walk","turn","room","then","stop"}
+
+def select_local_records(state,request,scope=None):
+    """Filter once, then rank and bound details. Historical pictures do not
+    grant scope. Ordinary operations are not subject to memory limits."""
+    scope=scope or build_decision_scope(state,request)
+    regions=scope.allowed_region_ids
+    instruction=_words(request.get("instruction",""))
+    pose=request.get("pose") or {}
+    position=pose.get("position") if isinstance(pose,dict) else pose
+    previous=[v for v in state.get("joint_decisions",{}).values() if v.get("task")==request.get("task")]
+    target_gap=(previous[-1].get("navigation") or {}).get("target_knowledge_gap") if previous else None
+    gaps=state.get("knowledge_gaps",{})
+    target=(gaps.get(target_gap) or {}).get("target_id")
+    room_rows=state.get("room_knowledge",{})
+    selected={k:{} for k in ("working_regions","working_landmarks","online_instances","entities","working_portals","working_relations","knowledge_gaps","joint_candidates")}
+    audit={}
+    def add(section, ident, row, reason):
+        selected[section][ident]=row
+        audit.setdefault(section,{})[ident]=reason
+    def relevance(row,ident):
+        if _refs(row)&scope.current_refs:return "current_observation"
+        if ident==target:return "active_gap_target"
+        words=_words(" ".join(str(row.get(k,"")) for k in ("category","proposed_category","visual_description","visual_attributes","description","reason","features")))
+        if words&instruction:return "instruction_match"
+        try:
+            if position is not None and dist(position,row.get("position"))<=3.0:return "local_metric_distance"
+        except (ValueError,TypeError):pass
+        if row.get("semantic_status")=="unresolved" or row.get("region_binding_status")=="conflict":
+            return "unresolved_identity"
+        return None
+    for ident,row in state.get("working_regions",{}).items():
+        if ident in regions:add("working_regions",ident,row,"one_hop_region")
+    for section,limit in (("working_landmarks",40),("online_instances",24),("entities",40)):
+        rows=[]
+        for ident,row in state.get(section,{}).items():
+            owner=established_owner_region(state,row)
+            now=bool(_refs(row)&scope.current_refs)
+            if owner not in regions and not (owner is None and now):continue
+            reason=relevance(row,ident)
+            if not reason:continue
+            rows.append((ident,row,reason))
+        priority={"current_observation":0,"active_gap_target":0,"unresolved_identity":1,"instruction_match":2,"local_metric_distance":3}
+        for ident,row,reason in sorted(rows,key=lambda x:(priority[x[2]],x[0]))[:limit]:
+            add(section,ident,row,reason)
+    for ident,row in state.get("working_portals",{}).items():
+        measured=verified_portal_sides(state.get("portals",{}).get(ident,{}))
+        current=bool(_refs(row)&scope.current_refs)
+        if (scope.current_region_id is not None and scope.current_region_id in measured and measured<=regions) or current:
+            add("working_portals",ident,row,"direct_connection" if measured else "current_portal_candidate")
+    known=set(regions)|set(scope.room_ids)|set().union(*(set(v) for v in selected.values()))
+    for ident,row in state.get("working_relations",{}).items():
+        ends={row.get("subject_id"),row.get("object_id")}
+        if None not in ends and ends<=known and (relevance(row,ident) or _refs(row)&scope.current_refs):
+            add("working_relations",ident,row,"local_relation")
+    known.update(selected["working_relations"])
+    for ident,row in gaps.items():
+        if row.get("status") in {"resolved","rejected"}:continue
+        current_room=row.get("room_id")==scope.current_room_id and scope.current_room_id is not None
+        in_scope=row.get("room_id") in scope.room_ids or row.get("target_id") in known or bool(_refs(row)&scope.current_refs)
+        if in_scope and (ident==target_gap or row.get("target_id") in known or relevance(row,ident) or (current_room and row.get("importance")=="high")):
+            add("knowledge_gaps",ident,row,"room_completion_blocker" if current_room and row.get("importance")=="high" else "local_gap")
+    for ident,row in state.get("joint_candidates",{}).items():
+        if row.get("kind")=="region_candidate" and _refs(row)&scope.current_refs:
+            add("joint_candidates",ident,row,"current_region_proposal")
+    return selected,audit
+
+def rebuild_room_memberships(state, rooms=None):
+    """Rebuild derived indexes from trusted bindings; never delete facts."""
+    rooms=deepcopy(state.get("room_knowledge",{}) if rooms is None else rooms)
+    canonical={}
+    active=state.get("active_room")
+    for ident,row in sorted(rooms.items(),key=lambda x:(x[0]!=active,x[0])):
+        if row.get("region_id") is not None:canonical.setdefault(row["region_id"],ident)
+        for key in ("landmarks","entity_candidates","spatial_relations","portals"):row[key]={}
+        row.pop("resume_task_subgoal",None)
+    for source,dest in (("working_landmarks","landmarks"),("entities","entity_candidates"),("online_instances","entity_candidates")):
+        for ident,row in state.get(source,{}).items():
+            rid=canonical.get(established_owner_region(state,row))
+            if rid is not None:rooms[rid][dest][ident]=deepcopy(row)
+    for ident,row in state.get("portals",{}).items():
+        sides=verified_portal_sides(row)
+        for side in sides:
+            if side in canonical:rooms[canonical[side]]["portals"][ident]=deepcopy(state.get("working_portals",{}).get(ident,row))
+    for room in rooms.values():
+        owned=set(room["landmarks"])|set(room["entity_candidates"])|set(room["portals"])
+        if room.get("region_id"):owned.add(room["region_id"])
+        for ident,row in state.get("working_relations",{}).items():
+            if {row.get("subject_id"),row.get("object_id")}<=owned:
+                room["spatial_relations"][ident]=deepcopy(row)
+    return rooms

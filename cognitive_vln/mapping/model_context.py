@@ -4,7 +4,7 @@ import json
 import math
 from collections import defaultdict
 
-MODEL_CONTEXT_VERSION="joint-context-v11"
+MODEL_CONTEXT_VERSION="joint-context-v12-local"
 # These fields identify runtime records, not model-selectable objects.
 _INTERNAL={"state_revision","agent_phase","cognition_task_id","input_evidence_ids",
            "exploration_registry_revision","exploration_policy_version","coverage_cache_stats",
@@ -173,16 +173,23 @@ def _records(value):
 def _entity(row,refs):
     fields=("category","proposed_category","detector_category","visual_description","visual_attributes",
             "navigation_role","region_id","candidate_entity_ids","canonical_entity_id","importance","visibility",
-            "confidence","semantic_status","geometry_status","motion_status","detection_status","identity_status",
+            "confidence","semantic_status","geometry_status","motion_status","detection_status","identity_status","region_binding_status",
             "status","description","opening_description","candidate_region_ids","subject_id","object_id","relation",
             "features","representative_evidence_refs","adjacent_region_ids","observation_status","evidence_refs")
-    # All evidence links are retained; only detector artifact/task bookkeeping is omitted.
-    return pick(row,fields)
+    out=pick(row,fields)
+    for key in ("evidence_refs","representative_evidence_refs"):
+        if key in out:out[key]=[r for r in out[key] if r in refs]
+    if out.get("region_binding_status")!="established" and "region_binding_status" in out:
+        out.pop("region_id",None)
+    return out
 
 
-def _gap(row):
-    return pick(row,("room_id","target_id","kind","reason","description","importance","status",
-                     "evidence_refs","observation_evidence_refs","candidate_nodes"))
+def _gap(row,refs):
+    out=pick(row,("room_id","target_id","kind","reason","description","importance","status",
+                  "evidence_refs","observation_evidence_refs","candidate_nodes"))
+    for key in ("evidence_refs","observation_evidence_refs"):
+        if key in out:out[key]=[r for r in out[key] if r in refs]
+    return out
 
 
 def _sector_summary(sectors):
@@ -257,42 +264,39 @@ def project_prompt_context(context):
     if isinstance(context.get("mapping_context"),dict):
         result["mapping_context"]=pick(context["mapping_context"],("known_free_cells","occupied_cells",
                                          "reachable_observed_frontier_cells","current_frontier_distance_cells"))
-    # Canonical semantic entities: include room-owned records that fell outside
-    # the top-level ranked list. Room summaries use references, never copies.
+    # Room summaries may reference selected records, never add records after selection.
     tables={key:deepcopy(_records(context.get(key))) for key in
             ("working_landmarks","working_portals","working_relations","open_knowledge_gaps","recent_online_instances")}
     room_context=deepcopy(context.get("room_context") or {})
     room_context.pop("new_room_gap_ids",None)
+    room_context.pop("room_index",None)
     if "room_viewpoint_candidates" in room_context:
         room_context["room_viewpoint_candidate_ids"]=[v["id"] for v in room_context.pop("room_viewpoint_candidates") if v.get("id") in visible_ids]
-    for room in _records(room_context.get("rooms")).values():
+    for ident,room in list(_records(room_context.get("rooms")).items()):
+        view=pick(room,("region_id","status","phase","region_category","region_features"))
         for key,table,dest in (("landmarks","working_landmarks","landmark_ids"),
                                ("portals","working_portals","portal_ids"),
                                ("spatial_relations","working_relations","relation_ids"),
                                ("entity_candidates","recent_online_instances","entity_candidate_ids"),
                                ("knowledge_gaps","open_knowledge_gaps","knowledge_gap_ids")):
-            rows=_records(room.pop(key,{}))
-            room[dest]=list(rows)
-            for ident,row in rows.items():
-                tables[table][ident]={**row,**tables[table].get(ident,{})}
-        room["observed_view_sectors"]=_sector_summary(room.get("observed_view_sectors",[]))
-        if room.get("region_features"):
-            room["region_features"]=list(dict.fromkeys(room["region_features"]))
-        room.pop("completion_decision_id",None)
+            view[dest]=[r for r in tables[table] if r in _records(room.get(key))]
+            if table=="open_knowledge_gaps":
+                view[dest]=[r for r,gap in tables[table].items() if gap.get("room_id")==ident]
+        if ident==room_context.get("active_room_id"):
+            for key in ("object_visibility_assessment","traversable_space_assessment"):
+                if room.get(key):view[key]=pick(room[key],("status","unresolved_areas"))
+        room_context["rooms"][ident]=view
     if "room_context" in context:result["room_context"]=clean(room_context)
     for key,table in tables.items():
         if key in context or table:
-            result[key]={ident:(_gap(row) if key=="open_knowledge_gaps" else _entity(row,refs))
+            result[key]={ident:(_gap(row,refs) if key=="open_knowledge_gaps" else _entity(row,refs))
                          for ident,row in table.items()}
     for key in ("working_regions","recent_region_candidates"):
         if key in context:result[key]={ident:_entity(row,refs)|pick(row,("region_category",)) for ident,row in context[key].items()}
-    if "task_region_observations" in context:
-        result["task_region_observations"]=[pick(r,("frame","room","room_features","cues","survey_cues","phase"))
-                                             for r in context["task_region_observations"]]
-    if "prior" in context:
-        feedback=(context.get("last_action_feedback") or {}).get("choice")
-        result["prior"]=[pick(r,("navigate_to","yaw","steps","room","room_features","cues","survey_cues","stop","end"))
-                         for r in context["prior"][-2:] if r!=feedback]
+    result.pop("task_region_observations",None)
+    result.pop("prior",None)
+    result.pop("knowledge_summary",None)
+    result.pop("retrieved_evidence_refs",None)
     if "last_action_feedback" in context and isinstance(context["last_action_feedback"],dict):
         feedback=context["last_action_feedback"]
         result["last_action_feedback"]={**pick(feedback,("new_evidence_cells","failure","arrived")),
@@ -310,4 +314,13 @@ def project_prompt_context(context):
     if "action_schema" in context:result["action_schema"]=compact_schema(context["action_schema"])
     if context.get("previous_invalid_response") is not None:
         result["previous_invalid_response"]={"rejected":True,"reason":context.get("validation_feedback","invalid decision")}
+    # Trim dangling cross-scope IDs; physical target catalog is independent.
+    known=set(result.get("working_regions",{}))|set((result.get("known_semantic_ids") or {}).get("regions",[]))
+    entities=set(result.get("recent_online_instances",{}))|set((result.get("known_semantic_ids") or {}).get("entities",[]))
+    for row in result.get("working_regions",{}).values():
+        if "adjacent_region_ids" in row:row["adjacent_region_ids"]=[r for r in row["adjacent_region_ids"] if r in known]
+    for row in result.get("working_portals",{}).values():
+        if "candidate_region_ids" in row:row["candidate_region_ids"]=[r for r in row["candidate_region_ids"] if r in known]
+    for row in result.get("working_landmarks",{}).values():
+        if "candidate_entity_ids" in row:row["candidate_entity_ids"]=[r for r in row["candidate_entity_ids"] if r in entities]
     return clean(result)

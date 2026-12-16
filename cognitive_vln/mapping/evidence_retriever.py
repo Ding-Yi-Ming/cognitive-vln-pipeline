@@ -22,19 +22,14 @@ def retrieve(state,request,images,root,max_images=3,complex_max_images=4):
     seen_hashes={evidence[ref]["rgb_sha256"] for ref in refs}
     related=[]
     if event.get("requires_joint_cognition",True):
-        previous=[v for v in state["joint_decisions"].values() if v.get("task")==request["task"]]
-        last=previous[-1] if previous else {}
-        gap=state["knowledge_gaps"].get(last.get("navigation",{}).get("target_knowledge_gap"),{})
-        related.extend((r,"pending_gap") for r in [*gap.get("observation_evidence_refs",[]),*gap.get("evidence_refs",[])])
-        room=state.get("room_knowledge",{}).get(state.get("active_room"),{})
-        related.extend((r,"room_observation") for r in room.get("last_observation",{}).get("evidence_refs",[]))
-        related.extend((r,"room_representative") for r in reversed(room.get("region_evidence_refs",[])))
-        for portal in room.get("portals",{}).values():related.extend((r,"room_portal") for r in portal.get("evidence_refs",[]))
-        for entity in room.get("entity_candidates",{}).values():related.extend((r,"room_entity") for r in entity.get("evidence_refs",[]))
-        last_frame=last.get("frame")
-        rooms=[(rid,row) for rid,row in state.get("working_regions",{}).items() if any(ref.split(":")[0] in {current,last_frame} for ref in row.get("inside_evidence_refs",[]))]
-        for rid,row in sorted(rooms,key=lambda item:(-item[1].get("last_assessed_revision",0),item[0])):
-            related.extend((r,"related_region:"+rid) for r in row.get("representative_evidence_refs",[]))
+        from .decision_scope import select_local_records
+        selected,_=select_local_records(state,request)
+        for section,reason in (("knowledge_gaps","pending_gap"),("working_portals","room_portal"),
+                               ("working_regions","room_representative"),("working_landmarks","room_entity"),
+                               ("online_instances","room_entity"),("entities","room_entity")):
+            for row in selected[section].values():
+                related.extend((r,reason) for r in [*row.get("observation_evidence_refs",[]),
+                    *row.get("representative_evidence_refs",[]),*row.get("evidence_refs",[])])
     # Keep task-critical images first; rank historical candidates by their
     # purpose, availability of metric evidence, proximity and freshness.
     reasons=" ".join(event.get("reasons",[]))
@@ -63,21 +58,11 @@ def retrieve(state,request,images,root,max_images=3,complex_max_images=4):
         selected.append({"ref":ref,"evidence_id":eid,"image_index_1based":len(images),"reason":reason})
     return refs,images,selected
 
-def rank_records(state,section,refs,limit):
-    """Retain the existing bounded semantic context, with evidence-first ranking."""
-    active=state.get("active_room")
-    room=state.get("room_knowledge",{}).get(active,{})
-    region=room.get("region_id")
-    local={region} if region is not None else set()
-    local.update(state.get("working_regions",{}).get(region,{}).get("adjacent_region_ids",[]))
-    refs=set(refs)
-    rows=list(state.get(section,{}).items())
-    def rank(pair):
-        i,(ident,row)=pair
-        rowrefs=set(row.get("evidence_refs",[]))|set(row.get("representative_evidence_refs",[]))|set(row.get("region_evidence_refs",[]))
-        regional=ident in local or row.get("region_id") in local or bool(local.intersection(row.get("candidate_region_ids",[])))
-        return (not bool(refs&rowrefs),not regional,not (active is not None and row.get("room_id")==active),-i)
-    return [pair for _,pair in sorted(enumerate(rows),key=rank)[:limit]]
+def rank_records(state,section,refs,limit,request=None):
+    """Compatibility for offline callers; never refill a sparse eligible set."""
+    from .decision_scope import select_local_records
+    selected,_=select_local_records(state,request or {})
+    return list(selected.get(section,{}).items())[:limit]
 
 
 def cognition_fingerprint(request,state,refs,images,model,prompt):

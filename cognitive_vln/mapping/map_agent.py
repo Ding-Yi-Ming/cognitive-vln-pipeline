@@ -144,7 +144,7 @@ class MapAgent:
     def sync_map(self,data,phase=None):
         semantic=data["semantic"]
         entities={k:_selected(v,("category","status","semantic_status","region","evidence_refs",
-                                 "review_evidence","gpt_object_review","source")) for k,v in semantic.get("entities",{}).items()}
+                                 "review_evidence","gpt_object_review","source","region_binding","position")) for k,v in semantic.get("entities",{}).items()}
         regions={k:_selected(v,("category","status","floor","features","label_evidence","evidence_refs","scope"))
                  for k,v in semantic.get("regions",{}).items()}
         portals={k:_selected(v,("connections","description","photo_confirmation","binding_status","motion",
@@ -165,6 +165,8 @@ class MapAgent:
                  "knowledge_gaps":gaps,"evidence_index":evidence,
                  "pending_reviews":[k for k,v in entities.items() if v.get("status") not in
                                     {"confirmed","corrected","gpt_observed","rejected"}]}
+        from .decision_scope import rebuild_room_memberships
+        updates["room_knowledge"]=rebuild_room_memberships({**self.store.state,**updates})
         if phase is not None:updates["phase"]=MapAgentPhase(phase).value
         self.store.apply_event(event_id=uuid4().hex,base_revision=self.store.state["revision"],
             source="semantic_validator",operation="sync_validated_map",evidence_refs=[],
@@ -216,23 +218,25 @@ class MapAgent:
                  "room_exploration_policy":dict(self.room_policy),
                  "max_observation_detour_m":self.config["max_observation_detour_m"]}
         from .room_exploration import room_context
-        request["room_context"]=room_context(state,request,refs) if self.room_policy["room_sufficiency"] else {}
-        # Prefer records from the observed room and evidence over arbitrary
-        # insertion order; identities and durable history remain in the store.
-        from .evidence_retriever import rank_records
+        from .decision_scope import build_decision_scope,select_local_records
+        scope=build_decision_scope(state,request)
+        selected,selection_audit=select_local_records(state,request,scope)
+        request["room_context"]=room_context(state,request,refs,scope) if self.room_policy["room_sufficiency"] else {}
         def relevant_rows(section,limit):
-            return rank_records(state,section,refs,limit)
+            return list(selected[section].items())
         context={**request,"cognition_task_id":cognition_id,"agent_phase":self.phase.value,"state_revision":state["revision"],
                  "input_evidence_ids":[state["evidence_index"][r].get("evidence_id",r) for r in refs],
-                 "knowledge_summary":self.summarize(),"open_knowledge_gaps":dict([(k,v) for k,v in relevant_rows("knowledge_gaps",len(state["knowledge_gaps"])) if k in gaps][:12]),
+                 "knowledge_summary":self.summarize(),"open_knowledge_gaps":dict((k,v) for k,v in relevant_rows("knowledge_gaps",len(state["knowledge_gaps"])) if k in gaps),
                  "operation_catalog":public_catalog(catalog),"action_schema":JointMappingDecision.model_json_schema(),
-                 "known_semantic_ids":{k:list(state[k])[-40:] for k in ("regions","entities","portals","joint_candidates","online_instances")},
+                 "known_semantic_ids":{"regions":list(selected["working_regions"]),"entities":list(selected["entities"]),
+                    "portals":list(selected["working_portals"]),"joint_candidates":list(selected["joint_candidates"]),
+                    "online_instances":list(selected["online_instances"])},
                  "recent_online_instances":{k:_selected(v,("category","status","association_status","evidence_refs")) for k,v in relevant_rows("online_instances",24)},
                  "recent_region_candidates":{k:_selected(v,("region_category","features","evidence_refs")) for k,v in relevant_rows("joint_candidates",24) if v.get("kind")=="region_candidate"},
                  "working_regions":{k:_selected(v,("category","features","semantic_status","observation_status","representative_evidence_refs","adjacent_region_ids")) for k,v in relevant_rows("working_regions",40)},
-                 "working_portals":{k:_selected(v,("description","candidate_region_ids","semantic_status","evidence_refs")) for k,v in relevant_rows("working_portals",30)},
+                 "working_portals":{k:_selected(v,("description","candidate_region_ids","semantic_status","geometry_status","motion_status","evidence_refs")) for k,v in relevant_rows("working_portals",30)},
                  "working_relations":{k:_selected(v,("subject_id","relation","object_id","evidence_refs")) for k,v in relevant_rows("working_relations",30)},
-                 "working_landmarks":{k:_selected(v,("visual_description","proposed_category","detector_category","navigation_role","region_id","candidate_entity_ids","visual_attributes","importance","visibility","confidence","semantic_status","evidence_refs","detection_status","detection_tasks")) for k,v in relevant_rows("working_landmarks",40)},
+                 "working_landmarks":{k:_selected(v,("visual_description","proposed_category","detector_category","navigation_role","region_id","region_binding_status","candidate_entity_ids","visual_attributes","importance","visibility","confidence","semantic_status","geometry_status","evidence_refs","detection_status","detection_tasks")) for k,v in relevant_rows("working_landmarks",40)},
                  "available_perception_tools":available}
         def ask(context):
             # An exact replay of a journaled decision is not a fresh cognition
@@ -288,6 +292,7 @@ class MapAgent:
                 archive=self.store.root/"model_requests"/(uuid4().hex+".json")
                 write_json(archive,{"context_version":MODEL_CONTEXT_VERSION,"request_full":context,
                     "model_context":model_context,"model_operations":model_context["operation_catalog"],
+                    "selection_audit":selection_audit,
                     "native_target_bindings":{r["target_id"]:{k:r[k] for k in ("frontier_id","goal_id","goal_revision","viewpoint_id") if k in r}
                         for r in context["operation_catalog"] if r.get("target_id") is not None}})
                 info.update(context_version=MODEL_CONTEXT_VERSION,full_request_path=str(archive),
@@ -463,6 +468,9 @@ class MapAgent:
         if req["tool"]=="sam" and result["status"]!="stale":
             from .room_exploration import update_landmark_detection
             updates.update(update_landmark_detection(state,result))
+        if rows is not None or "working_landmarks" in updates:
+            from .decision_scope import rebuild_room_memberships
+            updates["room_knowledge"]=rebuild_room_memberships({**state,**updates})
         self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],source="perception_executor",
             operation="task_time_perception",evidence_refs=req["frame_refs"],reason="validated asynchronous tool result",
             updates=updates)
