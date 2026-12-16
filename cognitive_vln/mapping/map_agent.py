@@ -10,7 +10,7 @@ import fcntl
 
 from .map_agent_models import AgentAction,MapAgentPhase,JointMappingDecision
 from .map_agent_tools import operation_catalog,public_catalog,execution_choice,validate_joint
-from .agent_prompts import JOINT_PROMPT
+from .agent_prompts import JOINT_PROMPT,build_joint_prompt
 from .model_context import project_prompt_context, operation_keys, MODEL_CONTEXT_VERSION
 from ..semantic.map_knowledge_state import MapKnowledgeState,append_event,atomic_json,utc
 from ..semantic.evidence_registry import evidence_registry
@@ -138,7 +138,7 @@ class MapAgent:
         refs=evidence_registry({f["id"]:f for f in frames},root=root)
         self.store.register_evidence(refs)
         self.store.program_update(coverage=_selected(coverage,("ready","coverage_status","actionable_frontier_groups","new_observed_cells")),
-            tasks={"fixed_task_ids":list(task_ids),"executed_task_ids":list(coverage.get("task_ids",[]))},
+            tasks={**self.store.state["tasks"],"fixed_task_ids":list(task_ids),"executed_task_ids":list(coverage.get("task_ids",[]))},
             budgets={**self.store.state["budgets"],"fixed_task_ids":list(task_ids),"policy":"guarded_executor"})
 
     def sync_map(self,data,phase=None):
@@ -206,10 +206,11 @@ class MapAgent:
         if "retrieved_evidence_refs" in request:
             refs=[ref for ref in request["retrieved_evidence_refs"] if ref in state["evidence_index"] and state["evidence_index"][ref].get("rgb_sha256")]
         from .evidence_retriever import cognition_fingerprint,request_fingerprint
-        replay_id=request_fingerprint(request,state,refs,images,teacher.request_settings(request),JOINT_PROMPT)
+        prompt=build_joint_prompt(request)
+        replay_id=request_fingerprint(request,state,refs,images,teacher.request_settings(request),prompt)
         decision_key=f"{request['task']}:{request['seq']}"
         previous=state["joint_decisions"].get(decision_key,{})
-        cognition_id=cognition_fingerprint(request,state,refs,images,teacher.request_settings(request),JOINT_PROMPT)
+        cognition_id=cognition_fingerprint(request,state,refs,images,teacher.request_settings(request),prompt)
         cached=self.processing_ledger.stage("cognition",cognition_id)
         obs_used=sum(v.get("task")==request["task"] and v.get("observation_request") is not None for v in state["joint_decisions"].values())
         available=["sam","entity_review","spatial_understanding","portal_verification"] if self.room_policy["online_perception"] and self.online_perception is not None and not self.online_perception.disabled else []
@@ -221,7 +222,7 @@ class MapAgent:
         from .decision_scope import build_decision_scope,select_local_records
         scope=build_decision_scope(state,request)
         selected,selection_audit=select_local_records(state,request,scope)
-        request["room_context"]=room_context(state,request,refs,scope) if self.room_policy["room_sufficiency"] else {}
+        request["room_context"]=room_context(state,request,refs,scope,selected) if self.room_policy["room_sufficiency"] else {}
         def relevant_rows(section,limit):
             return list(selected[section].items())
         context={**request,"cognition_task_id":cognition_id,"agent_phase":self.phase.value,"state_revision":state["revision"],
@@ -231,13 +232,23 @@ class MapAgent:
                  "known_semantic_ids":{"regions":list(selected["working_regions"]),"entities":list(selected["entities"]),
                     "portals":list(selected["working_portals"]),"joint_candidates":list(selected["joint_candidates"]),
                     "online_instances":list(selected["online_instances"])},
-                 "recent_online_instances":{k:_selected(v,("category","status","association_status","evidence_refs")) for k,v in relevant_rows("online_instances",24)},
+                 "recent_online_instances":{k:_selected(v,("category","status","association_status","region_id","region_binding_status","evidence_refs")) for k,v in {**selected["entities"],**selected["online_instances"]}.items()},
                  "recent_region_candidates":{k:_selected(v,("region_category","features","evidence_refs")) for k,v in relevant_rows("joint_candidates",24) if v.get("kind")=="region_candidate"},
                  "working_regions":{k:_selected(v,("category","features","semantic_status","observation_status","representative_evidence_refs","adjacent_region_ids")) for k,v in relevant_rows("working_regions",40)},
                  "working_portals":{k:_selected(v,("description","candidate_region_ids","semantic_status","geometry_status","motion_status","evidence_refs")) for k,v in relevant_rows("working_portals",30)},
                  "working_relations":{k:_selected(v,("subject_id","relation","object_id","evidence_refs")) for k,v in relevant_rows("working_relations",30)},
                  "working_landmarks":{k:_selected(v,("visual_description","proposed_category","detector_category","navigation_role","region_id","region_binding_status","candidate_entity_ids","visual_attributes","importance","visibility","confidence","semantic_status","geometry_status","evidence_refs","detection_status","detection_tasks")) for k,v in relevant_rows("working_landmarks",40)},
                  "available_perception_tools":available}
+        # Progress belongs to the current task only, not to a remembered room.
+        previous_task=next((v for v in reversed(list(state["joint_decisions"].values())) if v.get("task")==request["task"]),{})
+        context["task_progress"]=previous_task.get("task_progress",{})
+        history={v.get("ref"):v for v in request.get("retrieved_history_images",[])}
+        survey=set((request.get("route_survey") or {}).get("frames",{}).values())
+        survey_index=3+int(bool(request.get("geometry_repair_candidates")))
+        context["evidence_manifest"]=[{"ref":r,"view":state["evidence_index"][r].get("view"),
+            "source":"historical" if r in history else "survey" if state["evidence_index"][r].get("frame_id") in survey and r not in scope.current_refs else "current",
+            "image_index_1based":history[r].get("image_index_1based") if r in history else survey_index if state["evidence_index"][r].get("frame_id") in survey and r not in scope.current_refs else 1}
+            for r in refs]
         def ask(context):
             # An exact replay of a journaled decision is not a fresh cognition
             # event merely because its own commit advanced semantic revision.
@@ -284,7 +295,7 @@ class MapAgent:
                 counts=dict(budgets.get("task_joint_decisions",{}));counts[request["task"]]=counts.get(request["task"],0)+1
                 budgets["task_joint_decisions"]=counts
             self.store.program_update(budgets=budgets)
-            info={"task":request["task"],"purpose":"joint_cognition" if request.get("cognition_event",{}).get("requires_joint_cognition",True) else "navigation_replan","event":request.get("cognition_event"),"input_evidence_ids":context["input_evidence_ids"],"input_revision":state["revision"],"model":teacher.request_settings(request),"prompt_hash":sha256(JOINT_PROMPT.encode()).hexdigest()}
+            info={"task":request["task"],"purpose":"joint_cognition" if request.get("cognition_event",{}).get("requires_joint_cognition",True) else "navigation_replan","event":request.get("cognition_event"),"input_evidence_ids":context["input_evidence_ids"],"input_revision":state["revision"],"model":teacher.request_settings(request),"prompt_hash":sha256(prompt.encode()).hexdigest()}
             self.processing_ledger.record_stage("cognition",cognition_id,"running",info)
             try:
                 model_context=project_prompt_context(context)
@@ -301,12 +312,14 @@ class MapAgent:
                 self.processing_ledger.record_stage("cognition",cognition_id,"running",info)
                 from .token_ledger import model_request_metrics,context_metrics
                 with agent_context(self),model_request_metrics(context_metrics(context,model_context)):
-                    raw=teacher.json_request(JOINT_PROMPT,model_context,images)
+                    raw=teacher.json_request(prompt,model_context,images)
             except Exception as error:
                 self.processing_ledger.record_stage("cognition",cognition_id,"failed",{**info,"error":str(error)[:500]})
                 raise
             try:
                 joint=JointMappingDecision.model_validate(raw)
+                from .decision_scope import validate_visible_decision
+                validate_visible_decision(joint,model_context)
                 from .room_exploration import bind_new_gap
                 joint=bind_new_gap(joint,self.store.state)
                 if (joint.navigation.operation,joint.navigation.target_id) not in operation_keys(model_context):

@@ -2,14 +2,15 @@
 from copy import deepcopy
 from .room_knowledge_state import room_candidate_id,new_room,physical,union,summarize,gap_id
 
-def room_context(state,request,refs,scope=None):
-    from .decision_scope import build_decision_scope
+def room_context(state,request,refs,scope=None,selected=None):
+    from .decision_scope import build_decision_scope,select_local_records
     scope=scope or build_decision_scope(state,request)
+    if selected is None:selected,_=select_local_records(state,request,scope)
     rooms=state.get("room_knowledge",{})
     visible=[r for r in refs if r in scope.current_refs and physical(state["evidence_index"].get(r,{}))]
     return {"room_candidate_id":room_candidate_id(state,request),"active_room_id":scope.current_room_id,
             "room_candidate_evidence":visible,
-            "rooms":{k:summarize(v) for k,v in rooms.items() if k in scope.room_ids},
+            "rooms":{k:summarize(rooms[k],selected) for k in sorted(scope.room_ids)},
             "room_viewpoint_candidates":safe_viewpoints(request)}
 
 def safe_viewpoints(request):
@@ -59,7 +60,7 @@ def bind_new_gap(joint,state):
 def validate_room(joint,request,state):
     d=joint.room_exploration
     if d is None:return
-    ctx=room_context(state,request,request.get("joint_evidence_refs",[]))
+    ctx=request.get("room_context") or room_context(state,request,request.get("joint_evidence_refs",[]))
     if d.room_id not in {ctx["room_candidate_id"],*ctx["rooms"]}:
         raise ValueError("unknown room ID")
     allowed=set(request.get("joint_evidence_refs",[]))

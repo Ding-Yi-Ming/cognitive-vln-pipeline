@@ -4,7 +4,7 @@ import json
 import math
 from collections import defaultdict
 
-MODEL_CONTEXT_VERSION="joint-context-v12-local"
+MODEL_CONTEXT_VERSION="joint-context-v13-local"
 # These fields identify runtime records, not model-selectable objects.
 _INTERNAL={"state_revision","agent_phase","cognition_task_id","input_evidence_ids",
            "exploration_registry_revision","exploration_policy_version","coverage_cache_stats",
@@ -98,7 +98,7 @@ def semantic_observation_targets(context):
     wanted={g.get("target_id") for g in gaps}|{node for g in gaps for node in g.get("candidate_nodes",[]) if isinstance(node,str)}
     allowed.sort(key=lambda t:(t["id"] not in wanted,t.get("known_path_distance_m",float("inf")),
                                - (t.get("viewpoint_novelty") or 0),t["id"]))
-    return {t["id"]:t for t in allowed[:3]}
+    return {t["id"]:t for t in allowed}
 
 
 def model_operations(rows,context):
@@ -221,9 +221,9 @@ def project_prompt_context(context):
     # meaningful. Only the duplicate retrieved list and long audit IDs disappear.
     if context.get("retrieved_evidence_refs")==context.get("joint_evidence_refs"):
         result.pop("retrieved_evidence_refs",None)
-    if "retrieved_history_images" in result:
-        result["retrieved_history_images"]=[pick(r,("ref","evidence_ref","image_index_1based","reason","purpose"))
-                                            for r in context["retrieved_history_images"]]
+    if "evidence_manifest" in context:
+        result.pop("retrieved_history_images",None)
+        result["evidence_manifest"]=[pick(r,("ref","view","source","image_index_1based")) for r in context["evidence_manifest"]]
     semantic=semantic_observation_targets(context)
     rows=context.get("operation_catalog",[])
     offered=model_operations(rows,context)

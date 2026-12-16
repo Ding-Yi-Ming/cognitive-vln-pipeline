@@ -21,7 +21,18 @@ def physical(row):
 def union(a,b):
     return sorted(set(a)|set(b))
 
-def summarize(room):
+def summarize(room,selected=None):
+    if selected is not None:
+        # Production room views carry only metadata and selected IDs.
+        view={k:deepcopy(room[k]) for k in ("region_id","status","phase","region_category","region_features") if k in room}
+        for field,sections in (("landmarks",("working_landmarks",)),("entity_candidates",("entities","online_instances")),
+                               ("portals",("working_portals",)),("spatial_relations",("working_relations",)),
+                               ("knowledge_gaps",("knowledge_gaps",))):
+            ids=set().union(*(set(selected.get(s,{})) for s in sections))
+            view[field]={k:{} for k in room.get(field,{}) if k in ids}
+        for key in ("object_visibility_assessment","traversable_space_assessment"):
+            if room.get(key):view[key]={k:deepcopy(room[key][k]) for k in ("status","unresolved_areas") if k in room[key]}
+        return view
     from .map_agent_models import RoomKnowledgeSummary
     values={k:deepcopy(v) for k,v in room.items() if k in RoomKnowledgeSummary.model_fields}
     values["evidence_refs"]=values.get("evidence_refs",[])[-12:]

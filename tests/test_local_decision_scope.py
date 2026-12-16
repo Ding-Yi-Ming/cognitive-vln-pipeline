@@ -42,3 +42,28 @@ def test_unknown_room_no_global_fallback():
     selected,_=select_local_records(s,{"frame":"f"})
     assert selected["working_regions"]=={}
     assert set(selected["working_landmarks"])=={"unknown"}
+
+def test_real_verified_crossing_and_point_proxy_not_owner():
+    from cognitive_vln.mapping.decision_scope import verified_portal_sides,established_owner_region
+    assert verified_portal_sides({"binding_status":"verified_crossing","connections":["A","B"],"motion":"blocked"})=={"A","B"}
+    assert established_owner_region({},{"region":"A","region_binding":{"method":"point_observation_region_proxy"}}) is None
+
+def test_unbound_region_proposal_is_not_model_ownership():
+    s=state()
+    selected,_=select_local_records(s,{"frame":"f"})
+    assert selected["working_landmarks"]["unknown"]["region_id"] is None
+
+def test_remote_gap_shared_evidence_does_not_leak():
+    s=state()
+    s["knowledge_gaps"]["remote"]={"room_id":"c","target_id":"C","status":"pending","evidence_refs":["f:front"]}
+    selected,_=select_local_records(s,{"frame":"f"})
+    assert not selected["knowledge_gaps"]
+
+def test_visible_semantic_allowlist_rejects_hidden_known_identity():
+    import pytest
+    from cognitive_vln.mapping.decision_scope import validate_visible_decision
+    from cognitive_vln.mapping.map_agent_models import JointMappingDecision
+    joint=JointMappingDecision.model_validate({"navigation":{"operation":"STOP","purpose":"task","reason":"done"},
+        "task_progress":{},"decision_summary":"done","map_updates":[{"target_id":"hidden","operation":"request_review","reason":"review","evidence_refs":["f:front"]}]})
+    with pytest.raises(ValueError,match="not offered"):
+        validate_visible_decision(joint,{"joint_evidence_refs":["f:front"]})
