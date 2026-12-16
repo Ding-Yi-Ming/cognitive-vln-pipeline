@@ -222,7 +222,7 @@ def map_facts(data):
     directional = policy_for(data) == DIRECTIONAL_POLICY
     objects, bindings = {}, defaultdict(lambda: defaultdict(list))
     for eid, obj in sem["entities"].items():
-        if obj["status"] == "rejected":
+        if obj.get("status") == "rejected":
             continue
         info = {"name": obj["name"], "position": xyz(obj["position"]), "region": obj["region"]}
         if directional:
@@ -230,7 +230,7 @@ def map_facts(data):
         for key in ("aliases", "attributes", "localization_quality"):
             if obj.get(key):
                 info[key] = obj[key]
-        if obj["status"] != "confirmed":
+        if obj.get("status") not in {None,"confirmed","mapped"}:
             info["status"] = obj["status"]
         info.update(_observed_dimensions(obj))
         objects[eid] = info

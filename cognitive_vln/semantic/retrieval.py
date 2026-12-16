@@ -107,7 +107,7 @@ def environment(planner,anchor,point,forward,compact):
                 close.append(dict(item,relation="near_point_estimate",requires_visual_confirmation=True))
             else:
                 close.append(dict(item,relation="near_verified_approach"))
-        views=any(x["node"]==anchor for x in obj["views"])
+        views=any(x["node"]==anchor for x in obj.get("views",[]))
         if eid in associated and views:
             visible.append(dict(item,relation="seen_from_map_viewpoint"))
         if obj["threshold"] and dist(point,planner.nodes[obj["threshold"]]["position"])<=3.:
@@ -128,7 +128,7 @@ def environment(planner,anchor,point,forward,compact):
                 bracket["towards"]=names(rel["towards"])
             relations.append(bracket)
     result={"node":anchor,"region":[planner.regions[r]["label"] for r in current["regions"]] or ["unknown"],
-            "nearby":close,"map_visibility":visible,"doors":doors,"relations":relations[:4] if compact else relations}
+            "nearby":close,**({} if getattr(planner,"compact_map",False) else {"map_visibility":visible}),"doors":doors,"relations":relations[:4] if compact else relations}
     connections=planner.flight_connections.get(anchor,[])
     if connections:
         result["elevation_connections"]=[{k:c[k] for k in ("to","direction","height_change_m","kind")} for c in connections]
@@ -274,7 +274,7 @@ def decision_input(planner,anchor,point,forward,candidates,history,instruction,m
     if selected_queries:
         now["task_landmarks"]=retrieve(planner,selected_queries)
     for key in ("nearby","map_visibility","doors"):
-        now[key]=[qualify_target(t) for t in now[key]]
+        if key in now:now[key]=[qualify_target(t) for t in now[key]]
     if anchor:
         details={rid:relevant_features(planner.regions[rid],query_terms) for rid in planner.nodes[anchor]["regions"]}
         if any(details.values()):

@@ -29,6 +29,9 @@ def freeze_and_export(store,data,output):
     payload["source"]["unresolved_knowledge_gaps"]=gaps
     if payload.get("schema_version")!=7:raise ValueError("formal export requires schema 7")
     validate_frozen_map(payload,"map_only")
+    from .compact_map import compact_navigation_map
+    payload=compact_navigation_map(payload)
+    validate_frozen_map(payload,"map_only")
     if store.state["phase"]!="freeze":raise ValueError("run not in freeze phase")
     map_hash=digest(payload)
     store.apply_event(event_id=uuid4().hex,base_revision=store.state["revision"],

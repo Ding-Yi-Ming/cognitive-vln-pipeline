@@ -284,6 +284,10 @@ class Planner:
         entities=data["semantic"]["entities"]
         self.entities=({eid:dict(row) for eid,row in entities.items()} if policy=="map_only"
                        else deepcopy(entities))
+        from .compact_map import PROTOCOL as COMPACT_MAP
+        self.compact_map=data.get("source",{}).get("navigation_map_protocol")==COMPACT_MAP
+        if self.compact_map:
+            for obj in self.entities.values():obj["status"]="mapped"
         self.data["semantic"]={**data["semantic"],"entities":self.entities}
         self.search_state=None
         self.task_queries=None
@@ -299,7 +303,8 @@ class Planner:
             data.get("source",{}).get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL)
         # Change only the primary of trusted, observation-supported landings.
         # Keep all historical semantic clues and the frozen graph intact.
-        if policy == "map_only":
+        if policy == "map_only" and self.compact_map:self.entity_proximity_audit={}
+        if policy == "map_only" and not self.compact_map:
             self.entity_proximity_audit=prefer_closer_verified_bindings(
                 self.nodes,self.edges,self.entities,self.high)
         self.targets={}

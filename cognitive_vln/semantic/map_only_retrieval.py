@@ -91,7 +91,7 @@ def environment(planner,anchor,point,forward,compact):
                     close.append({"id":eid,"label":obj["name"],"side":"unknown",
                         "m":round(gap,2),"distance_is_approach_node":True,
                         "relation":"near_point_approach",**semantic_hint(obj)})
-            if eid in associated and any(v["node"]==anchor for v in obj["views"]):
+            if eid in associated and any(v["node"]==anchor for v in obj.get("views",[])):
                 visible.append({"id":eid,"label":obj["name"],"side":"unknown",
                     "m":round(dist(point,current["position"]),2),"distance_is_viewpoint":True,
                     "relation":"seen_from_map_viewpoint",**semantic_hint(obj)})
@@ -111,7 +111,7 @@ def environment(planner,anchor,point,forward,compact):
                           any(e==eid for e,_ in planner.decision_targets.get(t["node"],[]))) for t in targets)
         if approachable:
             close.append(dict(item,relation="near_verified_approach"))
-        views=any(x["node"]==anchor for x in obj["views"])
+        views=any(x["node"]==anchor for x in obj.get("views",[]))
         if eid in associated and views and (not getattr(planner,"layered_landmarks",False) or
                 eid in planner.active_entity_ids or distance<=planner.local_object_activation_m and not targets):
             visible.append(dict(item,relation="seen_from_map_viewpoint"))
@@ -140,7 +140,7 @@ def environment(planner,anchor,point,forward,compact):
                 bracket["towards"]=names(rel["towards"])
             relations.append(bracket)
     return {"node":anchor,"region":[planner.regions[r]["label"] for r in current["regions"]] or ["unknown"],
-            "nearby":close,"map_visibility":visible,"doors":doors,"relations":relations[:4] if compact else relations}
+            "nearby":close,**({} if getattr(planner,"compact_map",False) else {"map_visibility":visible}),"doors":doors,"relations":relations[:4] if compact else relations}
 
 
 def local_offset(point,forward,other):

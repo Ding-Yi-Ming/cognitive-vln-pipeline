@@ -478,7 +478,7 @@ def route_entity_ids(data,path,node_ids,geometry_edges=()):
         return (lo[0]-1.1<=p[0]<=hi[0]+1.1 and lo[2]-1.1<=p[2]<=hi[2]+1.1 and lo[1]-1.62<=p[1]<=hi[1]+1.62)
     return [eid for eid,obj in entities.items() if (obj.get("threshold") in nodes and near(nodes[obj["threshold"]]["position"])) or
             (obj["position"] is not None and near(obj["position"])) or
-            ((obj["position"] is None or point_only(obj)) and any(v["node"] in via for v in obj["views"])) or
+            ((obj["position"] is None or point_only(obj)) and any(v["node"] in via for v in obj.get("views",[]))) or
             (point_only(obj) and any(t["node"] in via for t in obj.get("targets",[])))]
 
 
@@ -490,6 +490,8 @@ def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None,prep
     entities=data["semantic"]["entities"]
     result=[]
     via_nodes=set(node_ids)
+    from .compact_map import PROTOCOL as COMPACT_MAP
+    compact=data.get("source",{}).get("navigation_map_protocol")==COMPACT_MAP
     project=(_prepared_projection(path) if prepare_projection else
              lambda point, **kwargs: project_on_path(path,point,**kwargs))
     total=length(path)
@@ -517,12 +519,12 @@ def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None,prep
     result.extend(portal_events)
     for eid in route_entity_ids(data,path,node_ids,geometry_edges):
         obj=entities[eid]
-        if (obj.get("requires_instance_review") or obj.get("status") in {"rejected","uncertain"}
+        if not compact and (obj.get("requires_instance_review") or obj.get("status") in {"rejected","uncertain"}
                 or core_risk_needs_visual_review(obj,sam31=data.get("source",{}).get("object_label_source")=="sam31_fixed")):
             continue
         # Candidates remain searchable; do not advertise them as ordinary verified
         # route landmarks before semantic support. GPT-reviewed objects retain their role.
-        if ((obj.get("detector_evidence",{}).get("tier")=="candidate"
+        if not compact and ((obj.get("detector_evidence",{}).get("tier")=="candidate"
                 or obj.get("requires_gpt_confirmation",False))
                 and obj.get("status") not in {"confirmed","corrected","gpt_observed"}):
             continue
@@ -545,7 +547,7 @@ def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None,prep
                                    "confidence":"approximate_point_approach","requires_visual_confirmation":True})
                     continue
         if obj["position"] is None or point_only(obj):
-            viewpoints=[x for x in obj["views"] if x["node"] in node_ids]
+            viewpoints=[x for x in obj.get("views",[]) if x["node"] in node_ids]
             if viewpoints:
                 where=project(nodes[viewpoints[0]["node"]]["position"],height_aware=True)
                 if where and where[0]<.4:

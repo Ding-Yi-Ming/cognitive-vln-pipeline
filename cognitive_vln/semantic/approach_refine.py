@@ -125,6 +125,8 @@ def _attachment_order(entities, attachments):
 
 def verified_near_target(target):
     gap = target.get("approach_range_m")
+    if target.get("geometry_verified") is True:
+        return target.get("kind")=="near_landmark" and isinstance(gap,(int,float)) and 0<=gap<=NEAR_M
     return (target.get("kind") == "near_landmark" and target.get("approach_quality") == "near"
             and isinstance(gap, (int, float)) and 0 <= gap <= NEAR_M
             and target.get("status") in {"observation_supported_landing", "verified_landing_near_observed_object"}

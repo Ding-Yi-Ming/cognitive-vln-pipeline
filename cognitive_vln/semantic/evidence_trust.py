@@ -5,6 +5,7 @@ VERIFIED = {"confirmed", "corrected", "gpt_observed"}
 
 def object_trust(obj, *, apply_core_policy=True):
     status = obj.get("status")
+    if status == "mapped":return "verified"  # compatibility for final-map rows, not a confidence estimate
     if status == "rejected":
         return "rejected"
     if obj.get("requires_instance_review") or (apply_core_policy and core_risk_needs_visual_review(obj)):
@@ -32,6 +33,9 @@ def usable_object(obj, possible_ids=(), eid=None):
     return trust != "rejected" and (trust != "possible" or eid in possible_ids)
 
 def semantic_hint(obj):
+    if obj.get("status")=="mapped":
+        return ({"localization_quality":obj.get("localization_quality","approximate"),"requires_visual_confirmation":True}
+                if obj.get("localization_mode")=="semantic_point_only_v1" else {})
     trust = object_trust(obj)
     return {"semantic_confidence": trust,
             **({"localization_quality":obj.get("localization_quality","approximate"),
