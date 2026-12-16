@@ -10,7 +10,7 @@ from copy import deepcopy
 from ..io import digest
 from .spatial_tiles import fingerprint
 
-POLICY_VERSION="unified-observation-goals-v4"
+POLICY_VERSION="unified-observation-goals-v5"
 DEFAULTS={"overlap_fraction":.7,"local_radius_m":.5,"max_duplicate_distance_m":1.5}
 
 def policy(mapping):
@@ -162,11 +162,63 @@ def admission_evidence(row,views):
               "independent_conflict_cells":serial(independent),
               "safe_viewpoint_count":len(views)}
     if not views:return False,"no_safe_viewpoint",evidence
-    if row.get("elevation_direction"):return True,"elevation_native_review",evidence
+    if row.get("elevation_direction"):
+        if not row.get("continuation_supported",False):
+            return False,"elevation_continuation_unconfirmed",evidence
+        return True,"elevation_native_review",evidence
     if direct_visible:return True,"direct_unknown_boundary_with_safe_view",evidence
     if independent:return True,"independent_conflict_review",evidence
     if not direct:return False,"insufficient_direct_unknown_boundary",evidence
     return False,"requires_sensor_validation",evidence
+
+
+def local_height_patch(floor,by_floor):
+    """A tiny connected height band is a tread/threshold, not a new storey.
+
+    Keep its native graph and cross links. Do not send an ordinary planar
+    exploration mission to that patch merely because its band differs.
+    """
+    area=float(floor.nav.sum())*floor.cell**2
+    if area>=.20 or not floor.cross_links:return False
+    from .multilevel import MIN_STOREY_SEPARATION
+    return any(other in by_floor and
+               abs(floor.y-by_floor[other].y)<MIN_STOREY_SEPARATION and
+               by_floor[other].nav.sum()*by_floor[other].cell**2>=.20
+               for _,other,_ in floor.cross_links)
+
+
+def useful_unknown_space(floor,row,views,blocked):
+    """Conservative local reachable opportunity, not confirmed free ground.
+
+    Flood only from directly predicted unknown cells, inside a 1m window.
+    Measure the wider portion behind the opening; a small entrance can still
+    be retained if it opens onto a larger patch. Do not use reference maps.
+    """
+    from scipy.ndimage import label,distance_transform_edt
+    center=np.asarray(floor.index(row["frontier_position"]))
+    radius=max(1,int(np.ceil(1./floor.cell)))
+    lo=np.maximum(0,center-radius);hi=np.minimum(floor.nav.shape,center+radius+1)
+    sl=tuple(slice(int(a),int(b)) for a,b in zip(lo,hi))
+    if any(hi<=lo):return 0.
+    x,z=np.ogrid[lo[0]:hi[0],lo[1]:hi[1]]
+    disk=((x-center[0])**2+(z-center[1])**2)<=radius**2
+    candidate=disk&~blocked[sl]&~floor.nav[sl]
+    groups,_=label(candidate)
+    seeds=set().union(*(cells(v["visibility_potential"]) for v in views)) if views else set()
+    ids=set()
+    for seed in seeds:
+        p=np.asarray(seed)-floor.origin-lo
+        if all(p>=0) and all(p<hi-lo) and groups[tuple(p)]:
+            ids.add(int(groups[tuple(p)]))
+    if not ids:return 0.
+    # Compute EDT on a slightly padded actual obstacle mask, not on the
+    # candidate mask (known navigable cells are not obstacles).
+    pad=max(1,int(np.ceil(.20/floor.cell)))
+    a=np.maximum(0,lo-pad);b=np.minimum(floor.nav.shape,hi+pad)
+    wider=tuple(slice(int(i),int(j)) for i,j in zip(a,b))
+    crop=tuple(slice(int(i),int(j)) for i,j in zip(lo-a,hi-a))
+    clear=distance_transform_edt(~blocked[wider])[crop]*floor.cell
+    return float((np.isin(groups,list(ids))&(clear>=.20-1e-8)).sum())*floor.cell**2
 
 
 def build_observation_goals(raw_candidates,floors,config,*,spatial_by_floor=None):
@@ -207,6 +259,17 @@ def build_observation_goals(raw_candidates,floors,config,*,spatial_by_floor=None
             views=safe_viewpoints(row,floor,p,blocked_by_floor[floor.id]) if floor is not None else []
         potential=set().union(*(cells(v["visibility_potential"]) for v in views)) if views else set()
         admit,reason,evidence=admission_evidence(row,views)
+        if admit and not is_elevation and floor is not None:
+            if local_height_patch(floor,by_floor):
+                admit,reason=False,"local_height_patch_not_storey"
+            elif reason=="direct_unknown_boundary_with_safe_view":
+                area=useful_unknown_space(floor,row,views,blocked_by_floor[floor.id])
+                evidence["potential_wide_area_m2"]=round(area,4)
+                # A 0.2m² cut would wrongly exclude narrow real entrances.
+                # At least five 10cm cells of potential interior are enough
+                # for a first inspection; leave genuinely unknown data intact.
+                if area<.05-1e-8:
+                    admit,reason=False,"insufficient_potential_space"
         # Preserve elevation hypotheses in diagnostics if no safe pose is known.
         row["admission_evidence"]=evidence
         goal={"goal_id":"goal:"+row["candidate_id"].split(":")[1],

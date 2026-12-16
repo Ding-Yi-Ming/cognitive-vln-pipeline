@@ -23,6 +23,7 @@ class ElevationEvidence:
     def __init__(self, cell, radius, agent_height):
         self.cell, self.radius, self.agent_height = cell, radius, agent_height
         self._support_cache = {}
+        self._surface_cache = {}
         self._changed_columns = set()
         self.columns = {}
 
@@ -36,12 +37,14 @@ class ElevationEvidence:
         self._columns = HeightColumns(self._mark_columns, values)
         self._changed_columns.clear()
         self._support_cache.clear()
+        self._surface_cache.clear()
 
     def _mark_columns(self, dirty):
         self._changed_columns.update(dirty)
         for x,z in dirty:
             for q in ((x,z),(x-1,z),(x+1,z),(x,z-1),(x,z+1)):
                 self._support_cache.pop(q,None)
+                self._surface_cache.pop(q,None)
 
     def key(self, p):
         return tuple(np.floor(np.asarray(p)[[0, 2]] / self.cell).astype(int))
@@ -65,29 +68,39 @@ class ElevationEvidence:
         return any(ground + tolerance < h * HEIGHT_QUANTUM_M <= ground + self.agent_height
                    for h in self.columns.get(self.key(p), ()))
 
+    def supported_surfaces(self, key):
+        """Cache reference-independent support; dirty columns invalidate 5 cells.
+
+        A reference height only filters and orders surfaces. Repeating all
+        obstacle/neighbour queries for every origin height was redundant.
+        """
+        x,z=key=tuple(key)
+        if key in self._surface_cache:return self._surface_cache[key]
+        column=sorted(self.columns.get(key,()))
+        heights=[float(h*HEIGHT_QUANTUM_M) for h in column]
+        from bisect import bisect_right
+        slope=self.cell*tan(radians(MAX_SLOPE_DEG))+.025
+        x_neighbors=set(self.columns.get((x-1,z),()))|set(self.columns.get((x+1,z),()))
+        z_neighbors=set(self.columns.get((x,z-1),()))|set(self.columns.get((x,z+1),()))
+        supported=[]
+        for h,y in zip(column,heights):
+            i=bisect_right(heights,y+GROUND_TOLERANCE_M)
+            if i<len(heights) and heights[i]<=y+self.agent_height:continue
+            if any(abs(k-h)*HEIGHT_QUANTUM_M<=slope for k in x_neighbors) and any(
+                    abs(k-h)*HEIGHT_QUANTUM_M<=slope for k in z_neighbors):
+                supported.append(y)
+        self._surface_cache[key]=tuple(supported)
+        return self._surface_cache[key]
+
     def supports(self, p, reference):
         """Require a local horizontal patch, not a lone wall or ray endpoint."""
-        x, z = self.key(p)
-        cache=self._support_cache.setdefault((x,z),{})
+        key=self.key(p)
+        cache=self._support_cache.setdefault(key,{})
         reference=float(reference)
-        if reference in cache:
-            return cache[reference]
-        candidates = []
-        for h in self.columns.get((x, z), ()):
-            y = float(h * HEIGHT_QUANTUM_M)
-            if abs(y - reference) > MAX_STEP_M + HEIGHT_QUANTUM_M / 2 + 1e-8:
-                continue
-            if self.obstructed(p, y):
-                continue
-            # Require neighboring returns along both map axes. A riser or
-            # vertical wall alone is not a floor. One-sided neighborhoods admit
-            # the edge of a tread; the swept footprint is checked separately.
-            def near(key):
-                return any(abs(k-h)*HEIGHT_QUANTUM_M <= self.cell*tan(radians(MAX_SLOPE_DEG))+.025
-                           for k in self.columns.get(key, ()))
-            if (near((x-1,z)) or near((x+1,z))) and (near((x,z-1)) or near((x,z+1))):
-                candidates.append(y)
-        result=sorted(candidates, key=lambda y: (abs(y-reference), -y))
+        if reference in cache:return cache[reference]
+        result=sorted((y for y in self.supported_surfaces(key)
+                       if abs(y-reference)<=MAX_STEP_M+HEIGHT_QUANTUM_M/2+1e-8),
+                      key=lambda y:(abs(y-reference),-y))
         # Bound memory for noisy unquantized references; cached lists are read
         # only by callers.
         if len(cache)>=16: cache.clear()

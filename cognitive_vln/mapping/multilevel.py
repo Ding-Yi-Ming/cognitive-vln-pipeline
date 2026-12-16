@@ -18,7 +18,7 @@ from .elevation import HEIGHT_QUANTUM_M, GROUND_TOLERANCE_M, GROUND_RETURN_TOLER
 STEP_DISTANCE = .25
 MIN_FLIGHT_RISE = .25
 MIN_LANDING_RUN_M = 2 * STEP_DISTANCE
-MIN_STOREY_SEPARATION = 1.5
+MIN_STOREY_SEPARATION = 2.0
 DIRECTIONS = tuple(np.array([cos(a*pi/6), 0., sin(a*pi/6)]) for a in range(12))
 PASSAGE = "elevation_passage"
 
@@ -344,11 +344,7 @@ def elevation_passages(fusion, floors, previous=(), *, incremental=True):
             return True
         k=tuple(key)
         if k not in endpoint_support_cache:
-            x,z=(np.asarray(k)+.5)*fusion.cell
-            endpoint_support_cache[k]=[h*HEIGHT_QUANTUM_M
-                for h in evidence.columns.get(k,())
-                if any(abs(v-h*HEIGHT_QUANTUM_M)<1e-8 for v in
-                       evidence.supports((x,h*HEIGHT_QUANTUM_M,z),h*HEIGHT_QUANTUM_M))]
+            endpoint_support_cache[k]=evidence.supported_surfaces(k)
         return any(sign*(h-y)>=.074-1e-8 for h in endpoint_support_cache[k])
 
     def possible_cells(y, low, high):
@@ -414,7 +410,21 @@ def elevation_passages(fusion, floors, previous=(), *, incremental=True):
                         # lacks sufficient support.
                         if len(path)==2 and not supported_landing(evidence,a,mid,veto):
                             continue
-                        local_rows.append(_row(fusion,f,path))
+                        candidate=_row(fusion,f,path)
+                        # Two rising returns may be furniture or a short ledge.
+                        # A remote flight becomes a dispatchable target only
+                        # with a third coherent tread or a full supported landing.
+                        continuation=len(path)==2
+                        if not continuation:
+                            end=np.asarray(path[-1])
+                            third_key=evidence.key(end+STEP_DISTANCE*direction)
+                            if endpoint_can_change(third_key,end[1],sign):
+                                third=evidence.step(end,end+STEP_DISTANCE*direction,veto)
+                                continuation=bool(third is not None and sign*(third[-1][1]-end[1])>=.074)
+                            if not continuation:
+                                continuation=supported_landing(evidence,path[-2],end,veto)
+                        candidate["continuation_supported"]=bool(continuation)
+                        local_rows.append(candidate)
         tracker.candidates[tile_key]=local_rows
     rows=[row for group in tracker.candidates.values() for row in group]
     # Collapse nearby approaches in the same direction (not opposite sides or
@@ -431,7 +441,7 @@ def elevation_passages(fusion, floors, previous=(), *, incremental=True):
     def add(row):
         selected.append(row)
         bins[bucket(row)].append(row)
-    for row in sorted(rows,key=lambda r:(-r["observed_height_change_m"],r["floor_id"],
+    for row in sorted(rows,key=lambda r:(not r.get("continuation_supported",False),-r["observed_height_change_m"],r["floor_id"],
                                           r["approach_position"],r["frontier_position"])):
         if not overlaps(row):
             add(row.copy())
@@ -464,6 +474,11 @@ def elevation_passages(fusion, floors, previous=(), *, incremental=True):
                     "expected_gain_cells","elevation_path","elevation_direction","observed_height_change_m",
                     "local_evidence_signature")}
         row.setdefault("elevation_evidence_kind","multi_tread" if len(row["elevation_path"])>=3 else "isolated_local_step")
+        # A historical hypothesis cannot inherit a stale continuation proof
+        # after the supporting local evidence changed. Newly detected rows
+        # above will be preferred, including a newly confirmed continuation.
+        row["continuation_supported"]=bool(old.get("continuation_supported",False) and
+            bounded and key in tracker.resolved and tracker.resolved[key] is False)
         add(row)
     tracker.resolved=retained_cache
     tracker.last_stats.update(raw_candidates=len(rows),selected_passages=len(selected))

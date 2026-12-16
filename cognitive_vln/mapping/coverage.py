@@ -118,6 +118,9 @@ def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_app
         far_clear=binary_dilation(other,iterations=max(1,int(np.ceil(.35/source.cell))))
         seam=conflict & far_clear & ~source.hazard & ~source.support_boundary & ~source.suspected_hazard
         adjacent=binary_dilation(seam)&source.free
+    # A raster edge or a free/blocked conflict is not a measured open
+    # interface. Keep connectivity seams separate from genuine unknown cells.
+    border &= binary_dilation(unknown&~small_holes)&source.free&~source.blocked
     max_steps=max(1,int(np.ceil(frontier_approach_m/source.cell)))
     if spatial is not None:
         depth,approach=approach_cells(f,source.free,border|adjacent,max_steps,spatial,MAX_UNVERIFIED_STEP_M)
@@ -150,7 +153,7 @@ def audit_floor(source,f,walk,base,active,*,frontier_min_width_m=.2,frontier_app
     row_keys=set()
     for cells in clusters:
         # Preserve the legacy label and width filter; new decisions read both interfaces.
-        review=bool((recheck&~eligible)[tuple(cells.T)].any())
+        review=not bool(eligible[tuple(cells.T)].any()) and bool(recheck[tuple(cells.T)].any())
         if len(cells)<min_cells and not review:
             minor+=len(cells);continue
         pad=max(1,int(np.ceil(local_radius_m/source.cell)))
