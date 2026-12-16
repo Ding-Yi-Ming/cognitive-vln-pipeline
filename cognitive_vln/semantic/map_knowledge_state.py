@@ -207,9 +207,9 @@ class MapKnowledgeState:
             atomic_json(self.root/"knowledge_state_performance.json",self.performance)
             return self.state["revision"]
 
-    def _commit(self,patch_id,fingerprint,updates,source,operation,metadata=None):
+    def _commit(self,patch_id,fingerprint,updates,source,operation,metadata=None,*,prepared=None):
         revision=self.state["revision"]+1
-        replacements,delta=self._delta(self.state,updates)
+        replacements,delta=self._delta(self.state,updates) if prepared is None else prepared
         row={"kind":"update","patch_id":patch_id,"fingerprint":fingerprint,
              "source":source,"operation":operation,"base_revision":revision-1,
              "revision":revision,"updates":replacements,"created_at":utc()}
@@ -291,6 +291,33 @@ class MapKnowledgeState:
                 append_event(self.root/"patches.jsonl",{"patch_id":event_id if isinstance(event_id,str) else None,
                              "revision":self.state["revision"],"status":"rejected","reason":str(error)})
                 raise
+
+    def apply_perception_delta(self,*,event_id,base_revision,operation,evidence_refs,reason,row_updates,results):
+        """Executor-only row upserts and result appends; no full-table hash."""
+        if not isinstance(row_updates,dict) or set(row_updates)-{"working_landmarks","room_knowledge","joint_decisions"}:
+            raise ValueError("invalid perception delta authority")
+        if not all(isinstance(v,dict) and all(isinstance(k,str) for k in v) for v in row_updates.values()) or not isinstance(results,list):
+            raise ValueError("invalid perception delta payload")
+        if not isinstance(event_id,str) or not event_id or not isinstance(operation,str) or not operation or not isinstance(reason,str) or not reason.strip():
+            raise ValueError("invalid perception delta metadata")
+        fingerprint=digest({"protocol":"perception_delta_v1","event_id":event_id,"base_revision":base_revision,
+                            "operation":operation,"reason":reason,"evidence_refs":evidence_refs,
+                            "row_updates":row_updates,"results":results})
+        with self.lock.open("a") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            self._refresh_locked()
+            if event_id in self.ids:
+                if self.ids[event_id]!=fingerprint:raise ValueError("event ID conflict")
+                return self.state["revision"]
+            if type(base_revision) is not int or base_revision!=self.state["revision"]:raise ValueError("stale tool event")
+            if self.state["phase"]=="done":raise ValueError("frozen run cannot change")
+            if not isinstance(evidence_refs,list) or any(not isinstance(r,str) or r not in self.state["evidence_index"] for r in evidence_refs):
+                raise ValueError("unknown tool evidence")
+            delta={k:{"kind":"mapping","set":{i:v for i,v in rows.items() if self.state[k].get(i)!=v},"remove":[]}
+                   for k,rows in row_updates.items()}
+            if results:delta["perception_results"]={"kind":"append","base_length":len(self.state["perception_results"]),"items":results}
+            return self._commit(event_id,fingerprint,delta,"perception_executor",operation,
+                                {"evidence_refs":evidence_refs,"reason":reason},prepared=({},delta))
 
     def snapshot(self):
         return deepcopy(self.state)

@@ -80,7 +80,7 @@ def required_measurements(state,config=None):
         # Preserve initial measurement for every object, but do not seek extra
         # online views for ordinary objects merely for the deferred fusion.
         row_target=1 if ordinary else target
-        row_maximum=1 if ordinary else maximum
+        row_maximum=min(3,maximum) if ordinary else maximum
         if row.get("geometry_status")=="online_localized" and row.get("measurement_view_count",0)>=row_target:continue
         if cfg.get("defer_instance_fusion",False):
             from .deferred_objects import valid_observations

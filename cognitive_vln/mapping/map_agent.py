@@ -533,11 +533,19 @@ class MapAgent:
                 targets.append((section,ident,value))
         return identity([rows,targets])
 
+    def _history_index(self,state):
+        from .observation_index import PerceptionHistory
+        # Only cache immutable revisions published by the real store.
+        if not isinstance(self.store,MapKnowledgeState):return PerceptionHistory().sync(state)
+        if not hasattr(self,"_perception_history"):self._perception_history=PerceptionHistory()
+        return self._perception_history.sync(state)
+
     def _commit_perception_result(self,key,job,result,rows):
         state=self.store.state
         req=job["request"]
         task=state["joint_decisions"][key].get("task") or key.rsplit(":",1)[0]
-        if any(x.get("request_id")==job["request_id"] for x in state["perception_results"]):return
+        history_index=self._history_index(state)
+        if job["request_id"] in history_index.by_id:return
         if job["dependency"]!=self.perception_dependency(req,state):
             result={**result,"status":"stale","reason":"evidence or requested target changed; raw artifacts retained","views":[]}
             rows=None
@@ -545,6 +553,34 @@ class MapAgent:
                 "input_revision":job["input_revision"],"event_id":job.get("event_id"),
                 "goal_id":job.get("goal_id"),"goal_revision":job.get("goal_revision"),
                 "prompt_hash":job["prompt_hash"],"commit_revision":state["revision"]+1}
+        if (rows is None and getattr(self.online_perception,"defer_instance_fusion",False)
+                and not state.get("online_instances") and hasattr(self.store,"apply_perception_delta")):
+            from .observation_index import ObservationIndex
+            from .room_exploration import update_landmark_detection
+            from .decision_scope import refresh_detection_room_memberships
+            row_updates={}
+            if req["tool"]=="sam" and result["status"]!="stale":
+                if not hasattr(self,"_detection_index"):self._detection_index=ObservationIndex()
+                candidates=self._detection_index.sync(state).candidates(result,state)
+                landmarks=update_landmark_detection(state,result,rebuild_rooms=False,candidate_ids=candidates)["working_landmarks"]
+                changed={k:landmarks[k] for k in candidates if k in landmarks and landmarks[k] is not state["working_landmarks"].get(k)}
+                if changed:
+                    row_updates["working_landmarks"]=changed
+                    rooms=refresh_detection_room_memberships(state,landmarks,changed)
+                    row_updates["room_knowledge"]={k:v for k,v in rooms.items() if v is not state["room_knowledge"].get(k)}
+            decision=state["joint_decisions"][key]
+            outcomes=[]
+            for p in decision["perception_plan"]:
+                ident=p["request_id"]
+                if ident==job["request_id"]:outcomes.append(result["status"])
+                elif ident in history_index.by_id:outcomes.append(history_index.by_id[ident]["status"])
+            if len(outcomes)==len(decision["perception_plan"]):
+                row_updates["joint_decisions"]={key:{**decision,"perception_outcomes":outcomes,
+                    "perception_status":"completed" if all(x in {"observed","reviewed"} for x in outcomes) else "partial_or_unresolved"}}
+            self.store.apply_perception_delta(event_id=uuid4().hex,base_revision=state["revision"],
+                operation="task_time_perception",evidence_refs=req["frame_refs"],reason="validated asynchronous tool result",
+                row_updates=row_updates,results=[result])
+            return
         updates={"perception_results":state["perception_results"]+[result]}
         if rows is not None:
             # Jobs execute serially; never lose a confirmed label if the exact
@@ -595,35 +631,32 @@ class MapAgent:
                 self._commit_perception_result(key,job,{**result,"queue_to_commit_seconds":perf_counter()-started},rows)
                 del self._perception_jobs[ident]
             state=self.store.state
-            done={x.get("request_id") for x in state["perception_results"]}
-            count={}
-            for row in state["perception_results"]:
-                if row.get("request",{}).get("required_landmark_measurement"):continue
-                k=(row.get("task"),row.get("request",{}).get("tool"))
-                count[k]=count.get(k,0)+1
+            history_index=self._history_index(state)
+            done=history_index.by_id
+            count=dict(history_index.counts)
             for key,job,_,_ in self._perception_jobs.values():
                 if job["request"].get("required_landmark_measurement"):continue
                 k=(state["joint_decisions"][key].get("task") or key.rsplit(":",1)[0],job["request"]["tool"])
                 count[k]=count.get(k,0)+1
             pending=False;ready=[]
-            for key,decision in list(state["joint_decisions"].items()):
+            for key,job in list(history_index.pending()):
+                decision=state["joint_decisions"][key]
                 task=decision.get("task") or key.rsplit(":",1)[0]
-                for job in decision.get("perception_plan",[]):
-                    ident=job["request_id"];req=job["request"]
-                    if ident in done or ident in self._perception_jobs:continue
-                    pending=True
-                    if committed_refs is not None and not set(req["frame_refs"])<=committed_refs:
-                        self._commit_perception_result(key,job,{"status":"stale","views":[],"reason":"frame not in durable capture"},None);continue
-                    if len(self._perception_jobs)+len(ready)>=self._perception_queue_limit:continue
-                    tool=req["tool"];used=count.get((task,tool),0)
-                    limit=service.cfg.get("perception",{}).get("max_sam_requests_per_task",5) if tool=="sam" else service.cfg.get("perception",{}).get("max_review_requests_per_task",3) if tool=="entity_review" else None
-                    # Optional tool budget must not suppress required landmark geometry.
-                    if limit is not None and used>=limit and not req.get("required_landmark_measurement"):
-                        self._commit_perception_result(key,job,{"status":"budget_exhausted","views":[]},None);continue
-                    if job["dependency"]!=self.perception_dependency(req,self.store.state):
-                        self._commit_perception_result(key,job,{"status":"stale","views":[]},None);continue
-                    ready.append((key,job,task))
-                    if not req.get("required_landmark_measurement"):count[(task,tool)]=used+1
+                ident=job["request_id"];req=job["request"]
+                if ident in done or ident in self._perception_jobs:continue
+                pending=True
+                if committed_refs is not None and not set(req["frame_refs"])<=committed_refs:
+                    self._commit_perception_result(key,job,{"status":"stale","views":[],"reason":"frame not in durable capture"},None);continue
+                if len(self._perception_jobs)+len(ready)>=self._perception_queue_limit:continue
+                tool=req["tool"];used=count.get((task,tool),0)
+                limit=service.cfg.get("perception",{}).get("max_sam_requests_per_task",5) if tool=="sam" else service.cfg.get("perception",{}).get("max_review_requests_per_task",3) if tool=="entity_review" else None
+                # Optional tool budget must not suppress required landmark geometry.
+                if limit is not None and used>=limit and not req.get("required_landmark_measurement"):
+                    self._commit_perception_result(key,job,{"status":"budget_exhausted","views":[]},None);continue
+                if job["dependency"]!=self.perception_dependency(req,self.store.state):
+                    self._commit_perception_result(key,job,{"status":"stale","views":[]},None);continue
+                ready.append((key,job,task))
+                if not req.get("required_landmark_measurement"):count[(task,tool)]=used+1
             # Adjacent SAM jobs from one joint decision are independent image
             # measurements. Preserve original queue order and every durable
             # request, but run the expensive graph once per wave.

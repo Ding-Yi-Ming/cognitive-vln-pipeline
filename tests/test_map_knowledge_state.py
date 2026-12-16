@@ -72,3 +72,16 @@ def test_noop_idempotence_and_stale_event_after_concurrent_update(tmp_path):
     assert b.apply_event(**event)==1
     with pytest.raises(ValueError,match="stale"):b.apply_event(**{**event,"event_id":"capture:2"})
     assert b.state==a.state
+
+def test_perception_row_delta_replay_and_revision_isolation(tmp_path):
+    s=MapKnowledgeState(tmp_path,"scene",{},"sensor")
+    s.program_update(working_landmarks={"old":{"category":"sofa"}},evidence_index={"f":{}})
+    old=s.state
+    event=dict(event_id="p",base_revision=1,operation="task_time_perception",reason="observed",evidence_refs=["f"],
+               row_updates={"working_landmarks":{"new":{"category":"chair"}}},results=[{"request_id":"r"}])
+    assert s.apply_perception_delta(**event)==2
+    assert s.apply_perception_delta(**event)==2
+    assert old["working_landmarks"]=={"old":{"category":"sofa"}}
+    assert old["perception_results"]==[]
+    assert MapKnowledgeState(tmp_path,"scene",{},"sensor").snapshot()==s.snapshot()
+    with pytest.raises(ValueError):s.apply_perception_delta(**{**event,"event_id":"bad","base_revision":2,"row_updates":{"geometry":{"x":{}}}})

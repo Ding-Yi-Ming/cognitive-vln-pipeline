@@ -154,8 +154,12 @@ class OnlinePerception:
                 from .build import load_depth
                 from .deferred_objects import coarse_observations
                 t=perf_counter()
+                from .observation_index import ObservationIndex
+                if not hasattr(self,"_observation_index"):self._observation_index=ObservationIndex()
+                state=self.store.state
+                points=self._observation_index.sync(state)
                 result["coarse_observations"]=coarse_observations(
-                    self.store.state,canonical,combine_responses(responses,eid=eid,aid=aid,did=did),load_depth(depth),camera)
+                    state,canonical,combine_responses(responses,eid=eid,aid=aid,did=did),load_depth(depth),camera,point_index=points)
                 self.stats["coarse_localization_seconds"]+=perf_counter()-t
             except Exception as error:
                 result["coarse_localization_error"]=type(error).__name__

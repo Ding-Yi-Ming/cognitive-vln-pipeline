@@ -89,3 +89,37 @@ def test_compact_object_defaults():
     from cognitive_vln.mapping.map_agent_models import LandmarkCandidate
     p=LandmarkCandidate.model_validate({"proposed_category":"chair","evidence_refs":["f"],"image_points":{"f":[.5,.5]}})
     assert p.visual_description=="chair" and p.importance=="low" and p.navigation_role=="none"
+
+def test_observation_index_updates_and_removal():
+    from cognitive_vln.mapping.observation_index import ObservationIndex
+    r=row("f",[.5,.5]);r["evidence_refs"]=["f"]
+    s={"working_landmarks":{"a":r},"evidence_index":{"f":{}}}
+    idx=ObservationIndex().sync(s)
+    assert idx.candidates({"views":[{"ref":"f"}]},s)=={"a"}
+    assert len(idx.points["f"])==1
+    s={**s,"working_landmarks":{}}
+    idx.sync(s)
+    assert not idx.points["f"] and not idx.refs["f"]
+
+def test_pending_history_index_tracks_receipts():
+    from cognitive_vln.mapping.observation_index import PerceptionHistory
+    a={"request_id":"a","request":{"tool":"sam"}}
+    b={"request_id":"b","request":{"tool":"sam"}}
+    s={"joint_decisions":{"t:1":{"perception_plan":[a,b]}},"perception_results":[]}
+    idx=PerceptionHistory().sync(s)
+    assert list(idx.pending())==[("t:1",a),("t:1",b)]
+    idx.sync({**s,"perception_results":[{"request_id":"a","request":{"tool":"sam"},"task":"t"}]})
+    assert list(idx.pending())==[("t:1",b)]
+    assert idx.counts=={("t","sam"):1}
+    idx.sync(s)
+    assert list(idx.pending())==[("t:1",a),("t:1",b)]
+
+def test_incremental_detection_room_update_matches_full():
+    from cognitive_vln.mapping.decision_scope import rebuild_room_memberships,refresh_detection_room_memberships
+    a=row("f",[.5,.5])
+    s={"working_landmarks":{"a":a},"room_knowledge":{"room":{"region_id":"r"},"other":{"region_id":"r2"}}}
+    s["room_knowledge"]=rebuild_room_memberships(s)
+    changed={"a":{**a,"detection_status":"detector_mask_available"}}
+    actual=refresh_detection_room_memberships(s,changed,changed)
+    assert actual==rebuild_room_memberships({**s,"working_landmarks":changed})
+    assert actual["other"] is s["room_knowledge"]["other"]

@@ -435,11 +435,13 @@ def record_observation(store,room_id,refs,result,gap_id=None,*,decision_key=None
     row.pop("resume_task_subgoal",None)
     store.program_update(room_knowledge=rooms,tasks=tasks)
 
-def update_landmark_detection(state,result,*,rebuild_rooms=True):
+def update_landmark_detection(state,result,*,rebuild_rooms=True,candidate_ids=None):
     """Track actual per-category detector completion; never infer identity."""
     old_rows=state.get("working_landmarks",{})
     landmarks=dict(old_rows)
-    for lid,original in old_rows.items():
+    for lid in (old_rows if candidate_ids is None else candidate_ids):
+        if lid not in old_rows:continue
+        original=old_rows[lid]
         landmark=deepcopy(original)
         category=landmark.get("detector_category")
         if not category:continue

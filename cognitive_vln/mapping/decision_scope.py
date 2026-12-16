@@ -296,6 +296,32 @@ def rebuild_room_memberships(state, rooms=None):
                 room["spatial_relations"][ident]=deepcopy(row)
     return rooms
 
+def refresh_detection_room_memberships(state,landmarks,changed):
+    """SAM changes detection evidence, not ownership or relation endpoints.
+    Copy only touched room/member tables; fall back on ownership mismatch.
+    """
+    rooms=state.get("room_knowledge",{})
+    canonical={}
+    for rid,row in sorted(rooms.items(),key=lambda x:(x[0]!=state.get("active_room"),x[0])):
+        if row.get("region_id") is not None:canonical.setdefault(row["region_id"],rid)
+    out=dict(rooms);touched=set()
+    for lid in changed:
+        old=state.get("working_landmarks",{}).get(lid,{})
+        row=landmarks[lid]
+        owner=established_owner_region(state,row)
+        rid=canonical.get(owner)
+        if owner!=established_owner_region(state,old):
+            return rebuild_room_memberships({**state,"working_landmarks":landmarks})
+        if rid is None:continue
+        if lid not in rooms[rid].get("landmarks",{}):
+            return rebuild_room_memberships({**state,"working_landmarks":landmarks})
+        if rid not in touched:
+            out[rid]={**rooms[rid],"landmarks":dict(rooms[rid]["landmarks"])}
+            out[rid].pop("resume_task_subgoal",None)
+            touched.add(rid)
+        out[rid]["landmarks"][lid]={**deepcopy(row),"region_id":owner}
+    return out
+
 def validate_visible_decision(joint, context):
     """Additional model-view allowlist, before binding new IDs or native validation."""
     semantic=context.get("known_semantic_ids",{})

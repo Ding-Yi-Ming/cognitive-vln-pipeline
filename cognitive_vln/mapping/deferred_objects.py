@@ -6,7 +6,7 @@ from .landmark_measurement import canonical_ref,distinct_view_refs
 from .landmark_discovery import online_detection_category
 from ..semantic.online_identity import _contains
 
-def coarse_observations(state,ref,response,depth,camera):
+def coarse_observations(state,ref,response,depth,camera,*,point_index=None):
     index=state.get("evidence_index",{})
     ref=canonical_ref(ref,index)
     depth=np.asarray(depth).squeeze()
@@ -24,17 +24,15 @@ def coarse_observations(state,ref,response,depth,camera):
         for label in {online_detection_category(x) for x in labels}-{None}:
             masks[label].append((key,polygon))
     candidates={};claims=defaultdict(set)
-    for lid,row in state.get("working_landmarks",{}).items():
-        if row.get("semantic_status")!="gpt_assessed":continue
-        cat=row.get("detector_category")
-        if not cat:continue
-        for source,point in row.get("image_points",{}).items():
-            if canonical_ref(source,index)!=ref:continue
-            hits=[(key,poly) for key,poly in masks.get(cat,[]) if _contains(point,poly)]
-            if len(hits)!=1:continue
-            key,poly=hits[0]
-            candidates.setdefault(lid,[]).append((source,point,cat,key,poly))
-            claims[key].add(lid)
+    if point_index is None:
+        from .observation_index import ObservationIndex
+        point_index=ObservationIndex().sync(state)
+    for lid,source,point,cat in point_index.points.get(ref,{}).values():
+        hits=[(key,poly) for key,poly in masks.get(cat,[]) if _contains(point,poly)]
+        if len(hits)!=1:continue
+        key,poly=hits[0]
+        candidates.setdefault(lid,[]).append((source,point,cat,key,poly))
+        claims[key].add(lid)
     output={}
     from ..habitat import camera_points
     for lid,items in candidates.items():
