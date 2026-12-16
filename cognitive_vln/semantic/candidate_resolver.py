@@ -72,9 +72,13 @@ def resolve_candidates(state,key,row):
         new["boundary_hypotheses"]=item.get("boundary_hypotheses",[]) or old.get("boundary_hypotheses",[])
         new["representative_evidence_refs"]=(new["inside_evidence_refs"] or new["visible_evidence_refs"])[:3]
         new["region_id"]=ident
-        if action=="uncertain" or (old.get("category") and new["category"]!=old["category"] and action!="update_existing"):
+        if action=="uncertain" or item.get("status")=="uncertain":
             new["category"]=old.get("category") or new["category"]
             new["semantic_status"]="unresolved"
+        elif old.get("category") and new["category"]!=old["category"]:
+            # Explicit reuse is an identity decision. A category correction
+            # does not create another physical region or demand a review.
+            new["category_history"]=[*old.get("category_history",[]),{"category":old["category"],"revision":revision}]
         if new["semantic_status"]=="unresolved":
             gap(ident,"region","region_inside_or_semantics_unresolved",new["evidence_refs"])
         else:resolve_semantic_gap(ident,"region_inside_or_semantics_unresolved",refs)
@@ -158,9 +162,12 @@ def resolve_candidates(state,key,row):
         owner=established_owner_region(state,old)
         asserted_owner=item.get("region_id") or region_ids.get(item.get("region_proposal_index"))
         matched=item.get("matched_entity_id") or old.get("matched_entity_id")
-        conflict=bool(old and not item.get("correct_existing") and ((old.get("detector_category") and normalized and old["detector_category"]!=normalized) or
+        changed=bool(old and ((old.get("proposed_category") and old["proposed_category"]!=item["proposed_category"]) or
             (owner and asserted_owner and owner!=asserted_owner)))
-        if item.get("status")!="uncertain" and (not conflict or item.get("correct_existing")):
+        correction=bool(item.get("correct_existing") or item.get("landmark_id") or (explicit_match and len(by_instance)==1))
+        conflict=bool(changed and not correction and ((old.get("detector_category") and normalized and old["detector_category"]!=normalized) or
+            (owner and asserted_owner and owner!=asserted_owner)))
+        if item.get("status")!="uncertain" and not conflict:
             owner=asserted_owner or owner
         if item.get("status")=="uncertain":matched=old.get("matched_entity_id")
         match_row=state.get("online_instances",{}).get(matched,{}) if matched else {}
@@ -184,7 +191,7 @@ def resolve_candidates(state,key,row):
             "candidate_entity_ids":_union(old.get("candidate_entity_ids",[]),item.get("candidate_entity_ids",[])),
             "visual_attributes":_union(old.get("visual_attributes",[]),item.get("visual_attributes",[])),
             "canonical_entity_id":matched if matched in state.get("entities",{}) else old.get("canonical_entity_id"),
-            "semantic_correction_history":[*old.get("semantic_correction_history",[]),*([{"revision":revision,"category":old.get("proposed_category"),"region_id":old.get("region_id")} ] if old and item.get("correct_existing") else [])],
+            "semantic_correction_history":[*old.get("semantic_correction_history",[]),*([{"revision":revision,"category":old.get("proposed_category"),"region_id":old.get("region_id")} ] if changed and correction else [])],
             "evidence_refs":_union(old.get("evidence_refs",[]),item["evidence_refs"]),
             "evidence_fingerprints":{**old.get("evidence_fingerprints",{}),**fresh["evidence_fingerprints"]},
             "detection_status":"pending" if normalized and item["requested_detection"] and not set(item["evidence_refs"])<=set(old.get("detection_tasks",{})) else "unsupported_open_vocab" if normalized is None else old.get("detection_status","not_requested")}

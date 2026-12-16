@@ -329,7 +329,13 @@ def project_prompt_context(context):
     for row in result.get("working_portals",{}).values():
         if "candidate_region_ids" in row:row["candidate_region_ids"]=[r for r in row["candidate_region_ids"] if r in known]
     for row in result.get("recent_online_instances",{}).values():
-        if row.get("matched_landmark_id") not in result.get("working_landmarks",{}):row.pop("matched_landmark_id",None)
+        if row.get("matched_landmark_id") not in result.get("working_landmarks",{}):
+            row.pop("matched_landmark_id",None)
+        else:
+            # The linked landmark is the semantic authority. The physical
+            # instance contributes identity/position/measurement only.
+            for field in ("category","region_id","region_binding_status","region_binding_source","semantic_status","detector_hints"):
+                row.pop(field,None)
     for row in result.get("working_landmarks",{}).values():
         if "candidate_entity_ids" in row:row["candidate_entity_ids"]=[r for r in row["candidate_entity_ids"] if r in entities]
         if row.get("matched_entity_id") not in entities:row.pop("matched_entity_id",None)

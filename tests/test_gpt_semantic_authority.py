@@ -185,3 +185,116 @@ def test_cross_room_gap_updates_original_room_summary():
     assert updates["room_knowledge"]["living"]["knowledge_gaps"]["g1"]["status"]=="resolved"
     assert not updates["room_knowledge"]["bathroom"]["knowledge_gaps"]
     assert updates["active_room"]=="bathroom"
+
+
+def test_visible_only_region_and_distant_task_start_are_retrieved():
+    s=state()
+    s["evidence_index"]["start:front"]=evidence("start",4.73)
+    s.update(resolve_candidates(s,"t:1",{"frame":"old","scene_understanding":region("old:front","bathroom",perspective="visible_only"),
+        "landmark_discovery":[landmark("old:front",region_proposal_index=0)]}))
+    rid=next(iter(s["working_regions"]))
+    scope=build_decision_scope(s,{"frame":"start","cognition_event":{"reasons":["TASK_START"]}})
+    assert rid in scope.identity_candidate_region_ids
+    selected,_=select_local_records(s,{"frame":"start"},scope)
+    assert rid in selected["working_regions"] and len(selected["working_landmarks"])==1
+    assert not s["working_regions"][rid]["inside_evidence_refs"]
+
+def test_identity_index_is_bounded_and_not_a_full_map_retrieval():
+    from cognitive_vln.mapping.model_context import project_prompt_context
+    s=state()
+    for n in range(100):
+        s["working_regions"][f"region{n}"]={"category":"bedroom","features":["bed"],
+            "semantic_status":"gpt_assessed","visible_evidence_refs":["far:front"],"inside_evidence_refs":[]}
+    scope=build_decision_scope(s,{"frame":"new"})
+    assert len(scope.region_index_ids)==40 and not scope.allowed_region_ids
+    selected,_=select_local_records(s,{"frame":"new"},scope)
+    assert not selected["working_regions"] and not selected["working_landmarks"]
+    index={k:{"category":"bedroom","features":["bed"]} for k in scope.region_index_ids}
+    view=project_prompt_context({"region_identity_index":index,"working_regions":{}})
+    assert len(view["region_identity_index"])==40 and not view["working_regions"]
+
+def test_identical_image_point_reuses_identity_distinct_points_do_not():
+    s=state()
+    a=landmark("old:front",image_points={"old:front":[.2,.2]})
+    s.update(resolve_candidates(s,"t:1",{"landmark_discovery":[a]}))
+    s.update(resolve_candidates(s,"t:2",{"landmark_discovery":[{**a,"visual_description":"gray seat"}]}))
+    assert len(s["working_landmarks"])==1
+    b={**a,"image_points":{"old:front":[.201,.2]},"visual_description":"gray seat"}
+    s.update(resolve_candidates(s,"t:3",{"landmark_discovery":[b]}))
+    assert len(s["working_landmarks"])==2
+
+def test_category_change_reuses_explicit_identity():
+    s=state()
+    s.update(resolve_candidates(s,"t:1",{"scene_understanding":region("old:front","living room"),
+        "landmark_discovery":[landmark("old:front",region_proposal_index=0)]}))
+    rid=next(iter(s["working_regions"]));lid=next(iter(s["working_landmarks"]))
+    s.update(resolve_candidates(s,"t:2",{"scene_understanding":region("new:front","sitting area",region_id=rid,region_action="same_region"),
+        "landmark_discovery":[landmark("new:front",landmark_id=lid,region_id=rid,proposed_category="armchair")]}))
+    assert len(s["working_regions"])==len(s["working_landmarks"])==1
+    assert s["working_regions"][rid]["category"]=="sitting area"
+    assert s["working_landmarks"][lid]["proposed_category"]=="armchair"
+    assert s["working_landmarks"][lid]["semantic_status"]=="gpt_assessed"
+
+def test_explicit_merge_rewrites_live_references_preserves_native_geometry():
+    from cognitive_vln.semantic.identity_merge import apply_identity_merges,canonical_identity
+    from cognitive_vln.mapping.room_knowledge_state import new_room
+    s=state()
+    s.update(resolve_candidates(s,"t:1",{"scene_understanding":region("old:front","living room"),
+        "landmark_discovery":[landmark("old:front",region_proposal_index=0)]}))
+    r1=next(iter(s["working_regions"]));l1=next(iter(s["working_landmarks"]))
+    s.update(resolve_candidates(s,"t:2",{"scene_understanding":region("new:front","sitting area"),
+        "landmark_discovery":[landmark("new:front",region_proposal_index=0)]}))
+    r2=next(k for k in s["working_regions"] if k!=r1)
+    l2=next(k for k in s["working_landmarks"] if k!=l1)
+    s["room_knowledge"]={"room1":{**new_room("room1",0),"region_id":r1,"task_ids":["a"]},
+        "room2":{**new_room("room2",1),"region_id":r2,"task_ids":["b"]}}
+    s["active_room"]="room2"
+    s["knowledge_gaps"]={"gap":{"room_id":"room2","target_id":l2,"status":"pending","reason":"locate armrest"}}
+    s["working_portals"]={"p":{"candidate_region_ids":[r2,"other"],"motion_status":"unknown"}}
+    s["online_instances"]={"m1":{"category":"__sam_instance__","position":[1,0,0]},"m2":{"category":"__sam_instance__","position":[2,0,0]}}
+    s["working_landmarks"][l1]["matched_entity_id"]="m1";s["working_landmarks"][l2]["matched_entity_id"]="m2"
+    s["geometry"]={"nodes":{"node":{"position":[0,0,0]}}}
+    merges=[{"kind":"region","keep_id":r1,"merge_id":r2,"reason":"same room","evidence_refs":["new:front"]},
+            {"kind":"landmark","keep_id":l1,"merge_id":l2,"reason":"same physical sofa","evidence_refs":["new:front"]}]
+    out=apply_identity_merges(s,merges,"t:3")
+    assert set(out["working_regions"])=={r1} and set(out["working_landmarks"])=={l1}
+    assert out["working_landmarks"][l1]["region_id"]==r1
+    assert out["working_landmarks"][l1]["matched_entity_id"] is None
+    assert set(out["working_landmarks"][l1]["candidate_entity_ids"])=={"m1","m2"}
+    assert set(out["online_instances"])=={"m1","m2"} and "geometry" not in out
+    assert out["working_portals"]["p"]["candidate_region_ids"]==[r1,"other"]
+    assert out["knowledge_gaps"]["gap"]["room_id"]=="room1" and out["knowledge_gaps"]["gap"]["target_id"]==l1
+    assert out["knowledge_gaps"]["gap"]["status"]=="pending"
+    assert out["active_room"]=="room1" and set(out["room_knowledge"]["room1"]["task_ids"])=={"a","b"}
+    assert sum(v.get("semantic_status")!="superseded" for v in out["working_relations"].values())==1
+    assert canonical_identity(out,"room_knowledge","room2")=="room1"
+    assert canonical_identity(out,"working_landmarks",l2)==l1
+    assert len(s["working_landmarks"])==2 and len(s["working_regions"])==2
+
+def test_merge_aliases_and_invalid_cycles():
+    from cognitive_vln.semantic.identity_merge import merge_plan
+    from cognitive_vln.mapping.decision_scope import validate_visible_decision
+    a="region_"+"1"*32;b="region_"+"2"*32
+    ctx={"working_regions":{a:{}},"region_identity_index":{b:{}}}
+    _,aliases=alias_context(ctx)
+    raw={"navigation":{"operation":"STOP","purpose":"task","reason":"arrived"},"task_progress":{},"decision_summary":"same region",
+         "identity_merges":[{"kind":"region","keep_id":"@r1","merge_id":"@ri1","reason":"same room","evidence_refs":["new:front"]}]}
+    joint=JointMappingDecision.model_validate(restore_response_aliases(raw,aliases))
+    validate_visible_decision(joint,ctx)
+    s=state();s["working_regions"]={a:{},b:{}}
+    p=joint.identity_merges[0].model_dump()
+    assert merge_plan(s,[p])=={b:a}
+    with pytest.raises(ValueError,match="cyclic"):
+        merge_plan(s,[p,{**p,"keep_id":b,"merge_id":a}])
+    with pytest.raises(ValueError,match="not offered"):
+        validate_visible_decision(joint,{"working_regions":{a:{}}})
+
+def test_geometry_review_id_is_audit_only():
+    from cognitive_vln.mapping.decision_scope import validate_visible_decision
+    raw={"navigation":{"operation":"STOP","purpose":"task","reason":"arrived"},"task_progress":{},"decision_summary":"review conflict",
+        "map_updates":[{"target_id":"R1","operation":"request_review","reason":"geometry conflict","evidence_refs":["new:front"]}]}
+    ctx={"geometry_repair_candidates":[{"id":"R1"}]}
+    validate_visible_decision(JointMappingDecision.model_validate(raw),ctx)
+    raw["map_updates"][0]["operation"]="add_semantic_evidence"
+    with pytest.raises(ValueError,match="not offered"):
+        validate_visible_decision(JointMappingDecision.model_validate(raw),ctx)

@@ -84,10 +84,13 @@ def _combine(keep,removed,kind,proposal,revision,decision_key):
         if not result.get("region_id") and removed.get("region_binding_status")=="established":
             for field in ("region_id","region_binding_status","region_binding_source"):result[field]=removed.get(field)
         a=keep.get("matched_entity_id");b=removed.get("matched_entity_id")
-        if a and b and a!=b:
+        physical_claims=_unique([*keep.get("merged_physical_candidates",[]),*removed.get("merged_physical_candidates",[]),
+                                 *[x for x in (a,b) if x]])
+        if len(physical_claims)>1:
             # Semantic equivalence alone is not a license to join two measured
             # surfaces. Keep both physical candidates, defer metric association.
-            result["candidate_entity_ids"]=_unique([*result.get("candidate_entity_ids",[]),a,b])
+            result["candidate_entity_ids"]=_unique([*result.get("candidate_entity_ids",[]),*physical_claims])
+            result["merged_physical_candidates"]=physical_claims
             result["matched_entity_id"]=None;result["matched_entity_signature"]=None
             result["matched_entity_mask_keys"]=[];result["canonical_entity_id"]=None
             result["geometry_status"]="pending";result["instance_association_status"]="merged_semantics_multiple_masks"

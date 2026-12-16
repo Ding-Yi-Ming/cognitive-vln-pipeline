@@ -72,8 +72,8 @@ def test_portal_sides_require_region_keys_even_when_room_candidate_exists():
     from cognitive_vln.mapping.decision_scope import validate_visible_decision
     from cognitive_vln.mapping.map_agent_models import JointMappingDecision
 
-    ctx={"room_context":{"room_candidate_id":"@room1"},"working_regions":{"@r1":{}}}
-    assert "only working_regions keys for candidate_region_ids" in build_joint_prompt(ctx)
+    ctx={"room_context":{"room_candidate_id":"@room1"},"working_regions":{"@r1":{}},"region_identity_index":{"@ri1":{}}}
+    assert "offered region IDs for candidate_region_ids" in build_joint_prompt(ctx)
     def proposal(sides):
         return JointMappingDecision.model_validate({
             "navigation":{"operation":"STOP","reason":"at table","purpose":"finish"},
@@ -82,5 +82,6 @@ def test_portal_sides_require_region_keys_even_when_room_candidate_exists():
                                  "evidence_refs":["f:front"]}]})
     validate_visible_decision(proposal([]),ctx)
     validate_visible_decision(proposal(["@r1"]),ctx)
+    validate_visible_decision(proposal(["@ri1"]),ctx)
     with pytest.raises(ValueError,match="not offered"):
         validate_visible_decision(proposal(["@room1"]),ctx)
