@@ -184,7 +184,7 @@ def select_local_records(state,request,scope=None,*,view_priority=None):
             metric=_near_distance(points,row.get("position"),height=2.0)
             station=min((_near_distance(points,_position(evidence.get(ref,{}))) for ref in _refs(row)),default=float("inf"))
             nearby=(metric<=3.0 or station<=4.0)
-            if owner not in regions and not (in_view or nearby or (owner is None and now)):
+            if owner not in regions and not (in_view or nearby or ident==target or (owner is None and now)):
                 audit.setdefault("excluded",{}).setdefault(section,{})[ident]="outside_scope_or_unbound_without_local_evidence"
                 continue
             reason=("current_observation" if visibility==0 else "view_identity_candidate" if in_view else relevance(row,ident))
@@ -195,7 +195,7 @@ def select_local_records(state,request,scope=None,*,view_priority=None):
                 audit.setdefault("excluded",{}).setdefault(section,{})[ident]="not_relevant"
                 continue
             rows.append((ident,row,reason,min(metric,station),visibility))
-        priority={"current_observation":0,"view_identity_candidate":1,"active_gap_target":2,"unresolved_identity":3,"instruction_match":4,"local_metric_distance":5,"local_identity_memory":6,"nearby_unbound_identity":6}
+        priority={"current_observation":0,"view_identity_candidate":1,"active_gap_target":0,"unresolved_identity":3,"instruction_match":4,"local_metric_distance":5,"local_identity_memory":6,"nearby_unbound_identity":6}
         ranked=sorted(rows,key=lambda x:(priority[x[2]],x[4],x[3],x[0]))
         for ident,_,_,_,_ in ranked[limit:]:audit.setdefault("excluded",{}).setdefault(section,{})[ident]="section_budget"
         for ident,row,reason,_,visibility in ranked[:limit]:
@@ -215,6 +215,7 @@ def select_local_records(state,request,scope=None,*,view_priority=None):
             sides=sorted(measured&offered_regions) if measured else [r for r in row.get("candidate_region_ids",[]) if r in offered_regions]
             direct=scope.current_region_id is not None and scope.current_region_id in (measured or semantic)
             portal_details.append((0 if current or direct else 1 if visibility<=2 else 2,ident,{**row,"candidate_region_ids":sides,
+                **({"current_view_hint":("observed","depth_compatible","in_frustum")[visibility]} if visibility<=2 else {}),
                 **({"motion_status":actual["motion"]} if "motion" in actual else {})},"direct_connection" if measured else "current_portal_candidate"))
     # Never trim directly connected/current portals; bound optional nearby
     # portal history before building the visible-ID allowlist.

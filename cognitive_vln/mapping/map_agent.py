@@ -205,7 +205,7 @@ class MapAgent:
         state=self.store.state
         from .decision_scope import build_decision_scope,select_local_records
         from .view_identity_priority import ViewPriority
-        current_refs=[r for r,v in state.get("evidence_index",{}).items() if v.get("frame_id")==request.get("frame") and v.get("rgb_sha256")]
+        current_refs=[r for r,v in state.get("evidence_index",{}).items() if request.get("frame") is not None and v.get("frame_id")==request.get("frame") and v.get("rgb_sha256")]
         view_priority=ViewPriority(state,current_refs,evidence_root)
         scope=build_decision_scope(state,request,view_priority=view_priority)
         selected,selection_audit=select_local_records(state,request,scope,view_priority=view_priority)
@@ -263,7 +263,7 @@ class MapAgent:
                      "features":[str(v)[:64] for v in state["working_regions"][k].get("features",[])[:3]],
                      "observation_status":state["working_regions"][k].get("observation_status")}
                      for k in sorted(scope.region_index_ids)},
-                 "working_portals":{k:_selected(v,("description","candidate_region_ids","semantic_status","geometry_status","motion_status","evidence_refs")) for k,v in relevant_rows("working_portals",30)},
+                 "working_portals":{k:_selected(v,("description","candidate_region_ids","semantic_status","geometry_status","motion_status","current_view_hint","evidence_refs")) for k,v in relevant_rows("working_portals",30)},
                  "working_relations":{k:_selected(v,("subject_id","relation","object_id","evidence_refs")) for k,v in relevant_rows("working_relations",30)},
                  "working_landmarks":{k:_selected(v,("visual_description","proposed_category","detector_category","navigation_role","region_id","region_binding_status","region_binding_source","matched_entity_id","canonical_entity_id","candidate_entity_ids","visual_attributes","importance","visibility","confidence","semantic_status","geometry_status","current_view_hint","evidence_refs","detection_status","detection_tasks")) for k,v in relevant_rows("working_landmarks",40)},
                  "available_perception_tools":available}

@@ -318,3 +318,60 @@ def test_region_and_portal_merge_aliases_survive_later_updates():
             "evidence_refs":["new:front"],"status":"candidate"}]}))
     assert canonical_identity(s,"working_regions",r2)==r1 and canonical_identity(s,"working_portals",p2)==p1
     assert s["working_regions"][r1]["identity_merge_history"] and s["working_portals"][p1]["identity_merge_history"]
+
+
+def _calibrated_view(frame,position=(0,1.25,0),rotation=(0,0,0,1)):
+    return {**evidence(frame),"camera_pose_world":{"position":list(position),"rotation_xyzw":list(rotation)},
+            "camera_intrinsics":{"fx":50,"fy":50,"cx":50,"cy":50,"width":100,"height":100}}
+
+def test_view_priority_selects_far_visible_region_and_landmark_before_nearby_hidden(tmp_path):
+    import numpy as np
+    from cognitive_vln.io import file_digest
+    from cognitive_vln.mapping.view_identity_priority import ViewPriority
+    s=state()
+    depth=tmp_path/"depth.npy"
+    np.save(depth,np.full((100,100),8.,dtype=np.float32))
+    s["evidence_index"]["new:front"]={**_calibrated_view("new"),"depth_path":"depth.npy","depth_sha256":file_digest(depth)}
+    s["evidence_index"]["far:front"]=_calibrated_view("far",(20,1.25,0))
+    for n in range(70):
+        rid=f"r{n:02d}"
+        s["working_regions"][rid]={"category":"bedroom","semantic_status":"gpt_assessed","inside_evidence_refs":["old:front"]}
+        s["working_landmarks"][f"l{n:02d}"]={"proposed_category":"chair","semantic_status":"gpt_assessed",
+            "region_id":rid,"region_binding_status":"established","region_binding_source":"gpt",
+            "position":[0,1.25,1+n*.01],"evidence_refs":["old:front"]}
+    s["working_regions"]["visible"]={"category":"dining room","semantic_status":"gpt_assessed","visible_evidence_refs":["far:front"]}
+    s["working_landmarks"]["visible_table"]={"proposed_category":"dining table","semantic_status":"gpt_assessed",
+        "region_id":"visible","region_binding_status":"established","region_binding_source":"gpt",
+        "position":[0,1.25,-8],"evidence_refs":["far:front"]}
+    view=ViewPriority(s,["new:front"],tmp_path)
+    scope=build_decision_scope(s,{"frame":"new"},view_priority=view)
+    assert "visible" in scope.identity_candidate_region_ids and len(scope.identity_candidate_region_ids)<=4
+    assert len(scope.region_index_ids)<=40
+    selected,audit=select_local_records(s,{"frame":"new"},scope,view_priority=view)
+    assert len(selected["working_landmarks"])==40
+    assert list(selected["working_landmarks"])[0]=="visible_table"
+    assert selected["working_landmarks"]["visible_table"]["current_view_hint"]=="depth_compatible"
+    assert audit["working_landmarks"]["visible_table"]=="view_identity_candidate"
+
+def test_view_priority_distinguishes_occlusion_missing_depth_and_direction(tmp_path):
+    import numpy as np
+    from cognitive_vln.io import file_digest
+    from cognitive_vln.mapping.view_identity_priority import ViewPriority
+    s=state();depth=tmp_path/"depth.npy"
+    np.save(depth,np.full((100,100),2.,dtype=np.float32))
+    s["evidence_index"]["new:front"]={**_calibrated_view("new"),"depth_path":"depth.npy","depth_sha256":file_digest(depth)}
+    view=ViewPriority(s,["new:front"],tmp_path)
+    assert view.position_priority([0,1.25,-2])==1
+    assert view.position_priority([0,1.25,-5])==4
+    assert view.position_priority([0,1.25,2])==4
+    assert view.position_priority([20,1.25,-2])==4
+    assert ViewPriority(s,["new:front"]).position_priority([0,1.25,-5])==2
+    assert view.row_priority({"position":[0,1.25,-5]},["new:front"])==0
+
+def test_semantic_landmark_uses_linked_instance_geometry_for_visibility():
+    from cognitive_vln.mapping.view_identity_priority import ViewPriority
+    s=state();s["evidence_index"]["new:front"]=_calibrated_view("new")
+    s["online_instances"]={"m":{"position":[0,1.25,-3]}}
+    view=ViewPriority(s,["new:front"])
+    assert view.row_priority({"matched_entity_id":"m"},["far:front"])==2
+    assert view.row_priority({"position":[0,1.25,3]},["far:front"])==4

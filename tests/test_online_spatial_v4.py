@@ -78,8 +78,10 @@ def test_landmark_memory_reuses_explicit_identity_across_new_views():
     assert s["working_landmarks"][ident]["evidence_refs"]==["f1:front","f2:front"]
     assert s["working_landmarks"][ident]["canonical_entity_id"] is None
     s.update(resolve_candidates(s,"new_task:2",{"landmark_discovery":[{**a,"landmark_id":ident,"proposed_category":"bed","evidence_refs":["f3:front"]}]}))
-    assert s["working_landmarks"][ident]["semantic_status"]=="unresolved"
-    assert s["working_landmarks"][ident]["proposed_category"]=="sofa"
+    # An explicit GPT identity update is a committed semantic correction.
+    assert s["working_landmarks"][ident]["semantic_status"]=="gpt_assessed"
+    assert s["working_landmarks"][ident]["proposed_category"]=="bed"
+    assert s["working_landmarks"][ident]["semantic_correction_history"][-1]["category"]=="sofa"
 
 def test_exact_relation_reuses_record_across_tasks():
     s=state()
