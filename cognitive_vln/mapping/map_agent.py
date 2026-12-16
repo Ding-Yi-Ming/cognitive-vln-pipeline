@@ -117,7 +117,7 @@ class MapAgent:
                 operation="observation_result",evidence_refs=sorted(refs),reason="guarded observation executed; semantic verification remains separate",updates={"joint_decisions":decisions,"knowledge_gaps":gaps})
             room=(decisions[key].get("room_exploration") or {}).get("room_id") or self.store.state.get("active_room")
             from .room_exploration import record_observation
-            record_observation(self.store,room,new_visual,result,target)
+            record_observation(self.store,room,new_visual,result,target,decision_key=key)
 
     def run_tool(self,operation,call):
         ident=uuid4().hex
@@ -199,6 +199,8 @@ class MapAgent:
         from ..pipeline.teacher import TeacherError
         from pydantic import ValidationError
         catalog=operation_catalog(request,self.phase)
+        from .room_exploration import clear_stale_task_observation
+        clear_stale_task_observation(self.store,request.get("task"))
         state=self.store.state
         from .decision_scope import build_decision_scope,select_local_records
         scope=build_decision_scope(state,request)

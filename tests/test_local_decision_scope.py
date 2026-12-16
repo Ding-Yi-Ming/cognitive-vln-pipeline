@@ -105,3 +105,28 @@ def test_history_reference_bound_and_distinct_identity():
     assert set(result["working_landmarks"])=={"chair1","chair2"}
     assert all(v["evidence_refs"]==["f:front","h:front"] for v in result["working_landmarks"].values())
     assert len(req["working_landmarks"]["chair1"]["evidence_refs"])==51
+
+
+def test_previous_task_observation_cleared_without_losing_knowledge():
+    from types import SimpleNamespace
+    from cognitive_vln.mapping.room_exploration import clear_stale_task_observation
+    s={"revision":2,"tasks":{"active_observation":{"task":"A","room_id":"r","decision_key":"A:1"}},
+       "room_knowledge":{"r":{"pending_observation":{"target_id":"p"},"resume_task_subgoal":{"instruction":"old"},"evidence_refs":["f:front"]}}}
+    store=SimpleNamespace(state=s,program_update=lambda **kw:s.update(kw))
+    clear_stale_task_observation(store,"B")
+    assert "active_observation" not in s["tasks"]
+    assert "pending_observation" not in s["room_knowledge"]["r"]
+    assert s["room_knowledge"]["r"]["evidence_refs"]==["f:front"]
+
+
+def test_two_repairs_share_one_source_panel(tmp_path):
+    from PIL import Image
+    from cognitive_vln.mapping.geometry_repair import review_image
+    rgb=tmp_path/"f.png";Image.new("RGB",(100,100),"black").save(rgb)
+    frames={"f":{"views":{"front":{"rgb":"f.png"}}}}
+    rows=[{"id":"R"+str(i),"kind":"contradicted_rgbd_wall","evidence_refs":["f:front"],
+           "markers":{"f:front":{"points":[[.25+i*.5,.5]]}}} for i in range(2)]
+    out=review_image(rows,frames,tmp_path,tmp_path/"review.jpg")
+    with Image.open(out) as image:
+        assert image.size==(540,306)
+    assert [row["id"] for row in rows]==["R0","R1"]

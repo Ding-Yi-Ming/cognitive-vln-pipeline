@@ -174,26 +174,40 @@ def catalog(fusion,floors,frames,current,survey,position,root,load_depth,limit=4
 
 
 def review_image(rows,frames,root,path,*,tile=None):
-    if not rows: return None
-    width,height,stride=(540,250,290) if tile is None or tile<=224 else (tile,tile,tile+40)
-    panels=[(row,ref) for row in rows for ref in row["evidence_refs"]]
-    columns=2 if len(panels)>len(rows) else 1
-    canvas=Image.new("RGB",(width*columns,stride*((len(panels)+columns-1)//columns)),"white")
+    if not rows:return None
+    # One actual image per ref, even when several repair hypotheses share it.
+    # Each target retains its original ID and distinct labelled overlay.
+    groups={}
+    for row in rows:
+        for ref in row["evidence_refs"]:
+            groups.setdefault(ref,[]).append(row)
+    width,height=(540,250) if tile is None or tile<=224 else (tile,tile)
+    colors=("#ff4234","#00cfff","#ffcf33","#8aff45")
+    stride=height+24+16*max(map(len,groups.values()))
+    columns=2 if len(groups)>1 else 1
+    canvas=Image.new("RGB",(width*columns,stride*((len(groups)+columns-1)//columns)),"white")
     draw=ImageDraw.Draw(canvas)
-    for i,(row,ref) in enumerate(panels):
+    for i,(ref,targets) in enumerate(groups.items()):
         item=_ref(frames,ref)
         with Image.open(relpath(root,item["rgb"])) as source:
-            im=source.convert("RGB"); im.thumbnail((width,height))
-        painter=ImageDraw.Draw(im); w,h=im.size
-        marks=row["markers"][ref]
-        for polygon in marks.get("polygons",[]):
-            p=[(x*w,y*h) for x,y in polygon]
-            painter.line(p+[p[0]],fill="#ff4234",width=3)
-        for x,y in marks.get("points",[]):
-            p=(x*w,y*h);painter.ellipse((p[0]-3,p[1]-3,p[0]+3,p[1]+3),fill="#ff4234")
-        x=(i%columns)*width; y=(i//columns)*stride
+            im=source.convert("RGB");im.thumbnail((width,height))
+        painter=ImageDraw.Draw(im);w,h=im.size
+        x=(i%columns)*width;y=(i//columns)*stride
+        draw.text((x+7,y+4),ref,fill="black")
+        for j,row in enumerate(targets):
+            color=colors[j%len(colors)];marks=row["markers"][ref];anchor=None
+            for polygon in marks.get("polygons",[]):
+                p=[(u*w,v*h) for u,v in polygon]
+                if p:
+                    painter.line(p+[p[0]],fill=color,width=3);anchor=p[0]
+            for u,v in marks.get("points",[]):
+                p=(u*w,v*h);painter.ellipse((p[0]-3,p[1]-3,p[0]+3,p[1]+3),fill=color);anchor=p
+            if anchor is not None:
+                painter.text((min(max(0,anchor[0]+4),max(0,w-45)),max(0,anchor[1]-13)),str(j+1),fill=color,stroke_width=1,stroke_fill="black")
+            legend_y=y+height+24+16*j
+            draw.rectangle((x+7,legend_y+2,x+17,legend_y+12),fill=color)
+            draw.text((x+22,legend_y),f'{j+1}: {row["id"]} {row["kind"]}',fill="black")
         canvas.paste(im,(x+(width-w)//2,y+24))
-        draw.text((x+7,y+4),f'{row["id"]} {row["kind"]} {ref}',fill="black")
     canvas.save(path,quality=92)
     return path
 

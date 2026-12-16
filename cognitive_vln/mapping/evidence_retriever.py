@@ -69,7 +69,7 @@ def attachment_manifest(state,request,refs,images):
         if i in history:
             role="history_rgb";panel_refs=[history[i]["ref"]]
         elif name==request.get("geometry_repair_image"):
-            role="geometry_repair";panel_refs=[]
+            role="geometry_repair";panel_refs=[r for row in request.get("geometry_repair_candidates",[]) for r in row.get("evidence_refs",[]) if evidence.get(r,{}).get("rgb_sha256")]
         elif name==request.get("survey_image"):
             role="survey_rgb";panel_refs=[r for r in refs if evidence.get(r,{}).get("frame_id") in survey and evidence[r].get("view")=="front"]
         elif i==1:
@@ -78,6 +78,8 @@ def attachment_manifest(state,request,refs,images):
             role="local_grid";panel_refs=[]
         else:
             role="other_panel";panel_refs=[]
+        if role=="geometry_repair":
+            refs=list(dict.fromkeys([*refs,*panel_refs]))
         panel_refs=[r for r in panel_refs if r in refs]
         key=file_hash(path)
         if key in hashes:

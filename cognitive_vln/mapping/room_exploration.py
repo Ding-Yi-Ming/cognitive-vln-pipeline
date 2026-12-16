@@ -267,11 +267,29 @@ def begin_observation(store,request):
     row["revision"]=state["revision"]+1
     store.program_update(room_knowledge=rooms,tasks=tasks)
 
-def record_observation(store,room_id,refs,result,gap_id=None):
+def clear_stale_task_observation(store,task):
+    """Cancel only the old task subgoal; observed facts remain intact."""
+    state=store.state;tasks=deepcopy(state.get("tasks",{}))
+    active=tasks.get("active_observation") or {}
+    if not active or active.get("task")==task:return
+    rooms=deepcopy(state.get("room_knowledge",{}))
+    row=rooms.get(active.get("room_id"))
+    if row is not None:
+        row.pop("pending_observation",None);row.pop("resume_task_subgoal",None)
+        row["phase"]="REASSESSMENT";row["revision"]=state["revision"]+1
+    tasks.pop("active_observation",None)
+    store.program_update(room_knowledge=rooms,tasks=tasks)
+
+def record_observation(store,room_id,refs,result,gap_id=None,*,decision_key=None):
     state=store.state
     if room_id not in state.get("room_knowledge",{}):return
     rooms=deepcopy(state["room_knowledge"]);row=rooms[room_id]
     row["evidence_refs"]=union(row["evidence_refs"],refs)
+    active=(state.get("tasks",{}).get("active_observation") or {})
+    if decision_key is not None and active and active.get("decision_key")!=decision_key:
+        # The execution ledger preserves the late receipt. Do not overwrite a newer plan.
+        store.program_update(room_knowledge=rooms)
+        return
     row["phase"]="REASSESSMENT"
     row.pop("pending_observation",None)
     row["revision"]=state["revision"]+1
