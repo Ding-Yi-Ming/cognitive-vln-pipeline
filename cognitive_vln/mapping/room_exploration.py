@@ -218,9 +218,9 @@ def observing_without_assessment(state,working,joint,request):
     rooms=deepcopy(state.get("room_knowledge",{}));prior=state.get("active_room")
     scene=joint.scene_understanding;region_id=None
     if scene and scene.perspective=="camera_inside_candidate":
-        matches=[rid for rid,v in working.get("working_regions",{}).items()
-                 if set(scene.evidence_refs)<=set(v.get("inside_evidence_refs",[]))]
-        if len(matches)==1:region_id=matches[0]
+        from ..semantic.candidate_resolver import region_identity
+        rid=region_identity(state,f"{request['task']}:{request.get('seq')}",scene.model_dump(mode="json"))
+        if rid in working.get("working_regions",{}):region_id=rid
     if region_id:
         rid=next((rid for rid,row in rooms.items() if row.get("region_id")==region_id),None)
         if rid is None and prior and not rooms.get(prior,{}).get("region_id"):rid=prior
@@ -259,17 +259,17 @@ def apply_room(state,working,joint,request,key):
     row["task_ids"]=union(row["task_ids"],[request["task"]])
     row["left"]=False
     row["evidence_refs"]=union(row["evidence_refs"],d.evidence_refs)
-    row["region_evidence_refs"]=union(row["region_evidence_refs"],d.evidence_refs)
+    row["region_evidence_refs"]=union(row["region_evidence_refs"],[r for r in d.evidence_refs if state["evidence_index"][r].get("frame_id")==request.get("frame")])
     scene=joint.scene_understanding
     if scene and scene.perspective=="camera_inside_candidate":
-        matches=[rid for rid,v in working.get("working_regions",{}).items()
-                 if set(scene.evidence_refs)<=set(v.get("inside_evidence_refs",[]))]
-        if len(matches)==1:row["region_id"]=matches[0]
+        from ..semantic.candidate_resolver import region_identity
+        rid=region_identity(state,key,scene.model_dump(mode="json"))
+        if rid in working.get("working_regions",{}):row["region_id"]=rid
     row["region_category"]=d.region_category or (scene.region_category if scene and scene.perspective=="camera_inside_candidate" else None) or row["region_category"]
     row["region_features"]=union(row["region_features"],d.distinguishing_features)
     for ref in d.evidence_refs:
         evidence=state["evidence_index"][ref]
-        if physical(evidence) and not any(v["evidence_ref"]==ref for v in row["observed_view_sectors"]):
+        if physical(evidence) and evidence.get("frame_id")==request.get("frame") and not any(v["evidence_ref"]==ref for v in row["observed_view_sectors"]):
             row["observed_view_sectors"].append(dict(evidence_ref=ref,evidence_refs=[ref],
                 camera_pose_world=evidence["camera_pose_world"],source="measured",status="observed",revision=rev))
     # Model importance and shared images are not ownership evidence.
@@ -284,8 +284,7 @@ def apply_room(state,working,joint,request,key):
             "gap_id":joint.navigation.target_knowledge_gap,"expected_evidence":d.expected_evidence,
             "evidence_refs":d.evidence_refs,"source":"gpt","status":"planned","revision":rev}
     else:row.pop("pending_observation",None)
-    if status=="sufficient" and (joint.perception_requests or any(l.requested_detection for l in joint.landmark_discovery)):
-        status="needs_more_evidence"
+    # Semantic sufficiency is the GPT decision; optional metric SAM or portal checks do not revoke it.
     row.update(status=status,phase=("OBSERVATION_PLANNING" if row.get("pending_observation") else "REASSESSMENT") if status=="needs_more_evidence" else status.upper(),
         last_assessed_revision=rev,revision=rev,source="gpt_room_exploration",
         completion_decision_id=key if status=="sufficient" else None)

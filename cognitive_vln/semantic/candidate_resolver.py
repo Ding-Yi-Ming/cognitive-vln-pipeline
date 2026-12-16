@@ -7,6 +7,10 @@ def _id(state,key,kind,index):
 
 def _union(a,b):return sorted(set(a)|set(b))
 
+def region_identity(state,key,proposal,index=0):
+    if not proposal or (proposal.get("region_action","uncertain")=="uncertain" and not proposal.get("region_id")):return None
+    return proposal.get("region_id") or _id(state,key,"region",index)
+
 EVIDENCE_FIELDS=("rgb_sha256","depth_sha256","camera_pose_world","camera_intrinsics")
 
 def evidence_fingerprint(row):
@@ -38,19 +42,24 @@ def resolve_candidates(state,key,row):
                 "geometry_status":"pending","evidence_refs":list(proposal["evidence_refs"]),
                 "last_assessed_revision":revision,"source":"gpt_task_semantics",
                 "evidence_fingerprints":{ref:evidence_fingerprint(state["evidence_index"][ref]) for ref in proposal["evidence_refs"]}}
-    items=([row["scene_understanding"]] if row.get("scene_understanding") else [])+row.get("region_updates",[])
-    for i,item in enumerate(items):
+    items=([(0,row["scene_understanding"])] if row.get("scene_understanding") else [])+[(i+1,v) for i,v in enumerate(row.get("region_updates",[]))]
+    region_ids={i:region_identity(state,key,item,i) for i,item in items}
+    for i,item in items:
         action=item.get("region_action","uncertain")
         ident=item.get("region_id")
         if action=="uncertain" and not ident:
             gap(_id(state,key,"region_gap",i),"region","region_identity_unresolved",item["evidence_refs"])
             continue
-        ident=ident or _id(state,key,"region",i)
+        ident=region_ids[i]
         old=regions.get(ident,{})
         new=base(item)
         inside=item["perspective"]=="camera_inside_candidate"
         refs=item["evidence_refs"]
-        new["inside_evidence_refs"]=_union(old.get("inside_evidence_refs",[]),refs if inside else [])
+        # Historical identity evidence must never become a new partition seed.
+        current=[r for r in refs if state["evidence_index"][r].get("frame_id")==row["frame"]] if row.get("frame") is not None else refs
+        inside_refs=current if inside else []
+        new["inside_evidence_refs"]=_union(old.get("inside_evidence_refs",[]),inside_refs)
+        new["identity_evidence_refs"]=_union(old.get("identity_evidence_refs",[]),[r for r in refs if inside and r not in inside_refs])
         new["visible_evidence_refs"]=_union(old.get("visible_evidence_refs",[]),[] if inside else refs)
         new["evidence_refs"]=_union(old.get("evidence_refs",[]),refs)
         new["evidence_fingerprints"]={**old.get("evidence_fingerprints",{}),**new["evidence_fingerprints"]}
@@ -80,17 +89,29 @@ def resolve_candidates(state,key,row):
                 regions[ident]["semantic_status"]="unresolved"
                 gap(ident,"region","conflicting_inside_evidence",[ref])
     for i,item in enumerate(row.get("portal_proposals",[])):
-        ident=item.get("portal_id") or _id(state,key,"portal",i)
+        sides=list(dict.fromkeys([*item["candidate_region_ids"],*(region_ids[j] for j in item.get("region_proposal_indices",[]))]))
+        ident=item.get("portal_id")
+        if ident is None:
+            from math import dist
+            matches=[pid for pid,p in portals.items() if not (sides and p.get("candidate_region_ids") and len(set(sides)|set(p["candidate_region_ids"]))>2)
+                and any(ref in p.get("threshold_pixels",{}) and dist(uv,p["threshold_pixels"][ref])<=0.01 for ref,uv in item.get("threshold_pixels",{}).items())]
+            if len(matches)==1:ident=matches[0]
+        ident=ident or _id(state,key,"portal",i)
         old=portals.get(ident,{})
         new=base(item)
         new.update(portal_id=ident,description=item["opening_description"],
-                   candidate_region_ids=item["candidate_region_ids"] or old.get("candidate_region_ids",[]),
+                   candidate_region_ids=sides or old.get("candidate_region_ids",[]),
                    evidence_refs=_union(old.get("evidence_refs",[]),item["evidence_refs"]),
                    threshold_pixels={**old.get("threshold_pixels",{}),**item.get("threshold_pixels",{})},
                    motion_status="unknown",
                    evidence_fingerprints={**old.get("evidence_fingerprints",{}),**new["evidence_fingerprints"]})
-        if not new["candidate_region_ids"] or not new["threshold_pixels"] or new["semantic_status"]=="unresolved":
+        if len(new["candidate_region_ids"])<2 or not new["threshold_pixels"] or new["semantic_status"]=="unresolved":
             gap(ident,"portal","portal_evidence_unresolved",new["evidence_refs"])
+        if new["semantic_status"]=="gpt_assessed" and len(new["candidate_region_ids"])==2:
+            # A semantic connection does not create physical traversability.
+            for a,b in (new["candidate_region_ids"],list(reversed(new["candidate_region_ids"]))):
+                if a in regions and b in regions:
+                    regions[a]["adjacent_region_ids"]=_union(regions[a].get("adjacent_region_ids",[]),[b])
         portals[ident]=new
     for i,item in enumerate(row.get("spatial_relations",[])):
         fields=("subject_id","relation","object_id")
@@ -123,8 +144,13 @@ def resolve_candidates(state,key,row):
         fresh=base(item)
         from ..mapping.decision_scope import established_owner_region
         owner=established_owner_region(state,old)
-        conflict=bool(old and ((old.get("detector_category") and normalized and old["detector_category"]!=normalized) or
-            (owner and item.get("region_id") and owner!=item["region_id"])))
+        asserted_owner=item.get("region_id") or region_ids.get(item.get("region_proposal_index"))
+        matched=item.get("matched_entity_id") or old.get("matched_entity_id")
+        conflict=bool(old and not item.get("correct_existing") and ((old.get("detector_category") and normalized and old["detector_category"]!=normalized) or
+            (owner and asserted_owner and owner!=asserted_owner)))
+        if item.get("status")!="uncertain" and (not conflict or item.get("correct_existing")):
+            owner=asserted_owner or owner
+        if item.get("status")=="uncertain":matched=old.get("matched_entity_id")
         if conflict:
             # Preserve the identity hypothesis, but do not silently replace
             # its category/region when a new view contradicts it.
@@ -134,11 +160,21 @@ def resolve_candidates(state,key,row):
             continue
         landmarks[ident]={**old,**fresh,**item,"landmark_id":ident,"detector_category":normalized,
             "region_id":owner,"region_binding_status":"established" if owner is not None else "pending",
+            "region_binding_source":"gpt" if owner is not None and asserted_owner and item.get("status")!="uncertain" else old.get("region_binding_source"),
+            "matched_entity_id":matched,
             "candidate_entity_ids":_union(old.get("candidate_entity_ids",[]),item.get("candidate_entity_ids",[])),
             "visual_attributes":_union(old.get("visual_attributes",[]),item.get("visual_attributes",[])),
-            "canonical_entity_id":old.get("canonical_entity_id"),
+            "canonical_entity_id":matched if matched in state.get("entities",{}) else old.get("canonical_entity_id"),
+            "semantic_correction_history":[*old.get("semantic_correction_history",[]),*([{"revision":revision,"category":old.get("proposed_category"),"region_id":old.get("region_id")} ] if old and item.get("correct_existing") else [])],
             "evidence_refs":_union(old.get("evidence_refs",[]),item["evidence_refs"]),
             "evidence_fingerprints":{**old.get("evidence_fingerprints",{}),**fresh["evidence_fingerprints"]},
             "detection_status":"pending" if normalized and item["requested_detection"] and not set(item["evidence_refs"])<=set(old.get("detection_tasks",{})) else "unsupported_open_vocab" if normalized is None else old.get("detection_status","not_requested")}
+        if owner is not None and item.get("status")!="uncertain":
+            fields={"subject_id":ident,"relation":"object_region","object_id":owner}
+            relation_id=next((k for k,v in relations.items() if all(v.get(x)==y for x,y in fields.items())),_id(state,key,"landmark_owner",i))
+            for k,v in list(relations.items()):
+                if v.get("subject_id")==ident and v.get("relation")=="object_region" and v.get("object_id")!=owner:
+                    relations[k]={**v,"semantic_status":"superseded"}
+            relations[relation_id]={**base(item),**fields}
     return {"working_regions":regions,"working_portals":portals,"working_relations":relations,"working_landmarks":landmarks,
             "working_entity_assessments":entities,"knowledge_gaps":gaps}

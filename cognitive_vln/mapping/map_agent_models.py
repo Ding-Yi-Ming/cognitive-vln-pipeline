@@ -68,6 +68,7 @@ class PortalProposal(Proposal):
     portal_id:Optional[str]=None
     opening_description:str=Field(min_length=1,max_length=200)
     candidate_region_ids:list[str]=Field(default_factory=list,max_length=2)
+    region_proposal_indices:list[int]=Field(default_factory=list,max_length=2)
     threshold_pixels:dict[str,list[float]]=Field(default_factory=dict)
 
 class MapUpdateProposal(Proposal):
@@ -78,6 +79,9 @@ class MapUpdateProposal(Proposal):
 class LandmarkCandidate(Proposal):
     landmark_id:Optional[str]=None
     region_id:Optional[str]=None
+    region_proposal_index:Optional[int]=Field(default=None,ge=0,le=6)
+    matched_entity_id:Optional[str]=None
+    correct_existing:bool=False
     candidate_entity_ids:list[str]=Field(default_factory=list,max_length=8)
     visual_attributes:list[str]=Field(default_factory=list,max_length=8)
     visual_description:str=Field(min_length=1,max_length=250)

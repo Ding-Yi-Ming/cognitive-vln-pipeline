@@ -418,7 +418,7 @@ class MapAgent:
             for gap in joint.room_exploration.unresolved_knowledge:refs.update(gap.evidence_refs)
         self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],
             source="joint_validator",operation="joint_proposals",evidence_refs=sorted(refs),
-            reason="validated proposals; semantic/geometry verification still required",
+            reason="evidence-bound GPT semantic decisions committed; native physical verification independent",
             updates={**working,"joint_candidates":candidates,"joint_decisions":{**state["joint_decisions"],key:row}})
 
     def execute_joint_perception(self,joint,request):

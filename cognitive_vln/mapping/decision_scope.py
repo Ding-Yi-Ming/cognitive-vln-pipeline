@@ -257,7 +257,7 @@ def validate_visible_decision(joint, context):
         check([row.region_id,*row.adjacent_region_ids],regions)
     d=joint.room_exploration
     for row in [*joint.landmark_discovery,*(d.important_landmarks if d else [])]:
-        check([row.landmark_id],landmarks);check([row.region_id],regions);check(row.candidate_entity_ids,entities)
+        check([row.landmark_id],landmarks);check([row.region_id],regions);check([row.matched_entity_id,*row.candidate_entity_ids],entities)
     for row in joint.entity_associations:check(row.candidate_entity_ids,entities)
     for row in joint.portal_proposals:check([row.portal_id],portals);check(row.candidate_region_ids,regions)
     for row in joint.spatial_relations:check([row.subject_id,row.object_id],all_ids)

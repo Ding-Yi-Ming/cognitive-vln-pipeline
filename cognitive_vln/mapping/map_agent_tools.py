@@ -103,8 +103,17 @@ def validate_joint(decision,request,state,phase):
     notes=decision.navigation.observations
     if notes.room and (not decision.scene_understanding or decision.scene_understanding.perspective!="camera_inside_candidate" or notes.room!=decision.scene_understanding.region_category):
         raise ValueError("room observation requires matching inside-camera candidate")
+    proposed_regions={0:decision.scene_understanding,**{i+1:r for i,r in enumerate(decision.region_updates)}}
+    def region_index(i):
+        proposal=proposed_regions.get(i)
+        if proposal is None or proposal.status=="uncertain" or proposal.region_action=="uncertain" or (not proposal.region_id and not proposal.region_category):
+            raise ValueError("region proposal index must name a decided region in this response")
+        return proposal.region_id or ("new",i)
     for row in ([decision.scene_understanding] if decision.scene_understanding else [])+decision.region_updates:
-        refs(row.evidence_refs,physical=row.perspective=="camera_inside_candidate")
+        refs(row.evidence_refs)
+        if row.perspective=="camera_inside_candidate":
+            current=[r for r in row.evidence_refs if evidence[r].get("frame_id")==request.get("frame")] if request.get("frame") is not None else row.evidence_refs
+            refs(current,physical=True)
         if row.region_category:region_fields(row.region_category,row.features)
         if row.region_action in {"same_region","update_existing"} and row.region_id not in state.get("working_regions",{}):
             raise ValueError("region update must name an existing working region")
@@ -112,8 +121,12 @@ def validate_joint(decision,request,state,phase):
             raise ValueError("new region needs a category and a program-assigned ID")
         if row.region_id is not None and row.region_id not in state.get("working_regions",{}):raise ValueError("unknown working region ID")
         if any(r not in regions for r in row.adjacent_region_ids):raise ValueError("unknown adjacent region")
-    for row in decision.landmark_discovery:
+    for row in [*decision.landmark_discovery,*(decision.room_exploration.important_landmarks if decision.room_exploration else [])]:
         refs(row.evidence_refs)
+        if row.region_proposal_index is not None:
+            if row.region_id is not None:raise ValueError("choose either existing owner region or one region proposal")
+            region_index(row.region_proposal_index)
+        if row.matched_entity_id is not None and row.matched_entity_id not in entity_ids:raise ValueError("unknown matched entity ID")
         if row.landmark_id is not None and row.landmark_id not in state.get("working_landmarks",{}):raise ValueError("unknown landmark memory ID")
         if row.region_id is not None and row.region_id not in regions:raise ValueError("unknown landmark region")
         if not set(row.candidate_entity_ids)<=entity_ids:raise ValueError("unknown landmark entity candidate")
@@ -131,7 +144,8 @@ def validate_joint(decision,request,state,phase):
             raise ValueError("unregistered spatial relation ID")
     for row in decision.portal_proposals:
         refs(row.evidence_refs)
-        if any(v not in regions for v in row.candidate_region_ids) or len(set(row.candidate_region_ids))!=len(row.candidate_region_ids):raise ValueError("unregistered or duplicated portal side")
+        sides=[*row.candidate_region_ids,*(region_index(i) for i in row.region_proposal_indices)]
+        if any(v not in regions for v in row.candidate_region_ids) or len(sides)>2 or len(set(sides))!=len(sides):raise ValueError("unregistered or duplicated portal side")
         if row.portal_id is not None and row.portal_id not in state.get("working_portals",{}):raise ValueError("unknown portal ID")
         if any(ref not in row.evidence_refs or len(uv)!=2 or any(not 0<=x<=1 for x in uv) for ref,uv in row.threshold_pixels.items()):raise ValueError("invalid normalized threshold pixels")
     for row in decision.map_updates:
