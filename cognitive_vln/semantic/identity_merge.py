@@ -48,7 +48,7 @@ def merge_plan(state,proposals):
 def _remap(value,redirect,field=None):
     # Do not rewrite text, raw evidence IDs, historical proposals or native IDs.
     if field in {"identity_merge_history","exploration_decisions","conflicting_proposals","uncertain_observations",
-                 "semantic_correction_history","evidence_fingerprints","image_points","threshold_pixels","detection_tasks"}:
+                 "semantic_correction_history","evidence_fingerprints","image_points","threshold_pixels","detection_tasks","coarse_observations"}:
         return deepcopy(value)
     if isinstance(value,dict):return {k:_remap(v,redirect,k) for k,v in value.items()}
     if isinstance(value,list):
@@ -67,7 +67,7 @@ def _combine(keep,removed,kind,proposal,revision,decision_key):
         "conflicting_proposals","merged_identity_ids")
     for field in list_fields:
         if field in keep or field in removed:result[field]=_unique([*keep.get(field,[]),*removed.get(field,[])])
-    for field in ("evidence_fingerprints","image_points","threshold_pixels","detection_tasks"):
+    for field in ("evidence_fingerprints","image_points","threshold_pixels","detection_tasks","coarse_observations"):
         if field in keep or field in removed:result[field]={**removed.get(field,{}),**keep.get(field,{})}
     result["evidence_refs"]=_unique([*result.get("evidence_refs",[]),*proposal["evidence_refs"]])
     result["merged_identity_ids"]=_unique([*result.get("merged_identity_ids",[]),proposal["merge_id"]])

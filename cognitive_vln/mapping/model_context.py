@@ -189,7 +189,7 @@ def _entity(row,refs):
     fields=("category","proposed_category","detector_category","visual_description","visual_attributes",
             "navigation_role","region_id","candidate_entity_ids","canonical_entity_id","matched_entity_id","matched_landmark_id","detector_hints","position","region_binding_source","importance","visibility",
             "confidence","semantic_status","geometry_status","motion_status","detection_status","measurement_view_count","identity_status","region_binding_status",
-            "status","current_view_hint","description","opening_description","candidate_region_ids","subject_id","object_id","relation",
+            "status","current_view_hint","coarse_position","coarse_measurement_view_count","possible_same_as","description","opening_description","candidate_region_ids","subject_id","object_id","relation",
             "features","representative_evidence_refs","adjacent_region_ids","observation_status","evidence_refs")
     out=pick(row,fields)
     for key in ("evidence_refs","representative_evidence_refs"):
@@ -288,7 +288,7 @@ def project_prompt_context(context):
     if "room_viewpoint_candidates" in room_context:
         room_context["room_viewpoint_candidate_ids"]=[v["id"] for v in room_context.pop("room_viewpoint_candidates") if v.get("id") in visible_ids]
     for ident,room in list(_records(room_context.get("rooms")).items()):
-        view=pick(room,("region_id","status","phase","region_category","region_features"))
+        view=pick(room,("region_id","status","phase","region_category","region_features","object_categories"))
         for key,table,dest in (("landmarks","working_landmarks","landmark_ids"),
                                ("portals","working_portals","portal_ids"),
                                ("spatial_relations","working_relations","relation_ids"),
@@ -352,6 +352,7 @@ def project_prompt_context(context):
             for field in ("category","region_id","region_binding_status","region_binding_source","semantic_status","detector_hints"):
                 row.pop(field,None)
     for row in result.get("working_landmarks",{}).values():
+        if "possible_same_as" in row:row["possible_same_as"]=[r for r in row["possible_same_as"] if r in result.get("working_landmarks",{})]
         if "candidate_entity_ids" in row:row["candidate_entity_ids"]=[r for r in row["candidate_entity_ids"] if r in entities]
         if row.get("matched_entity_id") not in entities:row.pop("matched_entity_id",None)
         if row.get("canonical_entity_id") not in entities:row.pop("canonical_entity_id",None)
@@ -359,7 +360,7 @@ def project_prompt_context(context):
 
 
 # Request-local aliases only for semantic identities; never alias native operations.
-_ALIAS_FIELDS={"keep_id","merge_id","id","room_id","active_room_id","room_candidate_id","identity_candidate_region_ids","region_id","landmark_id","portal_id","relation_id","target_id","target_knowledge_gap","gap_id","subject_id","object_id","canonical_entity_id","matched_entity_id","matched_landmark_id","candidate_entity_ids","adjacent_region_ids","candidate_region_ids","target_entity_ids","target_region_ids","target_portal_ids","important_entities","important_relations","portal_assessments","resolved_knowledge_refs","landmark_ids","portal_ids","relation_ids","entity_candidate_ids","knowledge_gap_ids","regions","entities","portals","joint_candidates","online_instances"}
+_ALIAS_FIELDS={"keep_id","merge_id","id","room_id","active_room_id","room_candidate_id","identity_candidate_region_ids","region_id","landmark_id","portal_id","relation_id","target_id","target_knowledge_gap","gap_id","subject_id","object_id","canonical_entity_id","matched_entity_id","matched_landmark_id","candidate_entity_ids","adjacent_region_ids","candidate_region_ids","target_entity_ids","target_region_ids","target_portal_ids","important_entities","important_relations","portal_assessments","resolved_knowledge_refs","landmark_ids","possible_same_as","portal_ids","relation_ids","entity_candidate_ids","knowledge_gap_ids","regions","entities","portals","joint_candidates","online_instances"}
 
 def alias_context(context):
     """Deterministic reversible semantic ID compression. Mapping is local, not sent."""

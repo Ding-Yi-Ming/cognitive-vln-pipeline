@@ -19,6 +19,7 @@ class OnlinePerception:
         self.root=Path(root)
         self.store=store
         self.disabled=disabled
+        self.defer_instance_fusion=bool(cfg.get("perception",{}).get("defer_instance_fusion",False))
         self.detector=None
         self.world=None
         self.admitted={}
@@ -75,6 +76,8 @@ class OnlinePerception:
         # Commit a single fused snapshot after the whole measurement wave.
         eligible=[i for i,result in enumerate(results) if any(v.get("status") in {"admitted","already_admitted"} for v in result.get("views",[]))]
         rows=None
+        if getattr(self,"defer_instance_fusion",False):
+            return [(result,None) for result in results]
         if eligible and self.ledger.replay_inputs("online"):
             last=eligible[-1]
             before=dict(self.stats);prior=self._fusion_key
@@ -137,16 +140,31 @@ class OnlinePerception:
         did=detector_identity(self.detector.meta,req)
         missing,responses=self.ledger.detect(eid,aid,did,classes,"online",lambda categories:
             cached_sam_detection(self.detector,{**req,"classes":categories},self.root.parent/"sam31-view-cache",self.stats))
-        return {"status":"admitted" if missing else "already_admitted","ref":ref,
+        result={"status":"admitted" if missing else "already_admitted","ref":ref,
                 "canonical_ref":canonical,"evidence_id":eid,"artifact_id":aid,
                 "detector_fingerprint":did,
                 "category_status":{c:row["status"] for c,row in self.ledger.statuses(eid,aid,did,classes).items()},
                 "classes":classes,"executed_categories":missing,"skipped_categories":len(classes)-len(missing),
                 "raw_batches":len(responses),"photo_status":self.ledger.photo_status(eid)}
+        if self.defer_instance_fusion:
+            # Detection is already durable; optional coarse localization must
+            # not mark a successful native detection as failed.
+            try:
+                from .processing_ledger import combine_responses
+                from .build import load_depth
+                from .deferred_objects import coarse_observations
+                t=perf_counter()
+                result["coarse_observations"]=coarse_observations(
+                    self.store.state,canonical,combine_responses(responses,eid=eid,aid=aid,did=did),load_depth(depth),camera)
+                self.stats["coarse_localization_seconds"]+=perf_counter()-t
+            except Exception as error:
+                result["coarse_localization_error"]=type(error).__name__
+        return result
 
     def restore(self):
         """Read durable native observations without running the detector."""
         if self.disabled:return
+        if self.defer_instance_fusion:return {"status":"raw_observations_retained"}
         if self.ledger.replay_inputs("online"):
             try:self._fuse()
             except Exception:
@@ -289,6 +307,8 @@ class OnlinePerception:
         from types import SimpleNamespace
         from ..semantic.instance_labeler import freeze_instances,label_world
         result={"task":task,"decision":decision,"request":request,"views":[]}
+        if self.defer_instance_fusion:
+            return {**result,"status":"deferred_until_final_fusion"},None
         keys=[x.removeprefix("online:") for x in request["target_entity_ids"] if x.startswith("online:")]
         ids=[eid for eid in keys if eid in self.fused]
         if not ids:return {**result,"status":"no_reviewable_online_entities"},None
@@ -349,6 +369,9 @@ class OnlinePerception:
         result.update(status="observed" if successes and successes==len(result["views"]) and not result["unsupported_categories"] else "partial" if successes else "unresolved",
                       seconds=round(perf_counter()-started,3),
                       cache_counts={k:v-before.get(k,0) for k,v in self.stats.items()})
+        if getattr(self,"defer_instance_fusion",False):
+            result["fusion_status"]="deferred_until_final_build"
+            return result,None
         if defer_fusion:return result,None
         if not self.ledger.replay_inputs("online"):return result,None
         prior_fusion_key=self._fusion_key

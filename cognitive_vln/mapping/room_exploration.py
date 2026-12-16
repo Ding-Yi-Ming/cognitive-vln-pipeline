@@ -438,7 +438,7 @@ def record_observation(store,room_id,refs,result,gap_id=None,*,decision_key=None
 def update_landmark_detection(state,result,*,rebuild_rooms=True):
     """Track actual per-category detector completion; never infer identity."""
     landmarks=deepcopy(state.get("working_landmarks",{}))
-    for landmark in landmarks.values():
+    for lid,landmark in landmarks.items():
         category=landmark.get("detector_category")
         if not category:continue
         tasks=dict(landmark.get("detection_tasks",{}))
@@ -452,6 +452,8 @@ def update_landmark_detection(state,result,*,rebuild_rooms=True):
                     "evidence_id":view.get("evidence_id"),"artifact_id":view.get("artifact_id"),
                     "detector_fingerprint":view.get("detector_fingerprint"),"source":"sam_ledger",
                     "revision":state["revision"]+1}
+        from .deferred_objects import apply_coarse_observations
+        apply_coarse_observations(landmark,lid,result,state.get("evidence_index",{}))
         if not tasks:continue
         landmark["detection_tasks"]=tasks
         statuses={v["status"] for v in tasks.values()}

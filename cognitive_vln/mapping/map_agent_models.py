@@ -194,7 +194,7 @@ class JointMappingDecision(BaseModel):
     scene_understanding:Optional[SceneUnderstanding]=None
     region_updates:list[SceneUnderstanding]=Field(default_factory=list,max_length=6)
     identity_merges:list[IdentityMerge]=Field(default_factory=list,max_length=8)
-    landmark_discovery:list[LandmarkCandidate]=Field(default_factory=list,max_length=12)
+    landmark_discovery:list[LandmarkCandidate]=Field(default_factory=list,max_length=64)
     entity_associations:list[EntityAssociationProposal]=Field(default_factory=list,max_length=16)
     spatial_relations:list[SpatialRelationProposal]=Field(default_factory=list,max_length=16)
     portal_proposals:list[PortalProposal]=Field(default_factory=list,max_length=8)

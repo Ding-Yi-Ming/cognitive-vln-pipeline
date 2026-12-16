@@ -1,0 +1,55 @@
+"""Deferred online object measurement and conservative identities."""
+import numpy as np
+from cognitive_vln.mapping.online_perception import OnlinePerception
+from cognitive_vln.mapping.deferred_objects import (coarse_observations,apply_coarse_observations,
+    provisional_context,final_landmark_lineage,valid_observations)
+from cognitive_vln.mapping.landmark_measurement import required_measurements
+
+def row(ref,point):
+    return {"semantic_status":"gpt_assessed","detector_category":"chair","proposed_category":"chair",
+            "region_id":"r","region_binding_status":"established","image_points":{ref:point}}
+
+def test_two_chairs_are_not_one_or_two_observation_counts():
+    camera={"position":[0.,0.,0.],"rotation_xyzw":[0.,0.,0.,1.],"width":20,"height":20,
+            "fx":10.,"fy":10.,"cx":9.5,"cy":9.5}
+    state={"working_landmarks":{"a":row("f",[.25,.5]),"b":row("f",[.75,.5])},
+           "evidence_index":{"f":{}},"room_knowledge":{"room":{"region_id":"r"}}}
+    response={"detections":[{"raw_mask_id":"one","proposal_hint":"chair","polygon":[[.1,.1],[.4,.1],[.4,.9],[.1,.9]]},
+                            {"raw_mask_id":"two","proposal_hint":"chair","polygon":[[.6,.1],[.9,.1],[.9,.9],[.6,.9]]}]}
+    observations=coarse_observations(state,"f",response,np.ones((20,20)),camera)
+    assert set(observations)=={"a","b"}
+    for lid,r in state["working_landmarks"].items():
+        apply_coarse_observations(r,lid,{"views":[{"coarse_observations":observations}]},state["evidence_index"])
+    cats,hints=provisional_context(state,["room"],state["working_landmarks"])
+    assert cats=={"room":["chair"]}
+    assert "possible_same_as" not in hints["a"]
+    assert hints["a"]["coarse_measurement_view_count"]==1
+    spanning={"detections":[{"raw_mask_id":"wide","proposal_hint":"chair","polygon":[[0,0],[1,0],[1,1],[0,1]]}]}
+    assert coarse_observations(state,"f",spanning,np.ones((20,20)),camera)=={}
+    canonical={"x":{"detections":[{"frame":"f","values":{"polygon":response["detections"][0]["polygon"],"raw_mask_id":"one"}}]}}
+    assert final_landmark_lineage(state,canonical)["a"]["canonical_id"]=="x"
+    assert final_landmark_lineage(state,canonical)["b"]["canonical_id"] is None
+    state["working_landmarks"]["a"]["detector_category"]="sofa"
+    assert valid_observations(state["working_landmarks"]["a"],state["evidence_index"])=={}
+
+def test_deferred_batch_and_restore_never_fuse(monkeypatch):
+    worker=object.__new__(OnlinePerception)
+    worker.defer_instance_fusion=True
+    worker.disabled=False
+    def forbidden(*args,**kwargs):raise AssertionError("online fusion was called")
+    monkeypatch.setattr(worker,"_fuse",forbidden)
+    monkeypatch.setattr(worker,"execute",lambda request,task,decision,**kw:({"request":request,"status":"observed","views":[{"status":"admitted"}]},None))
+    assert worker.restore()["status"]=="raw_observations_retained"
+    results=worker.execute_sam_batch([{"tool":"sam"},{"tool":"sam"}],"task","decision")
+    assert len(results)==2 and all(rows is None for _,rows in results)
+
+def test_coarse_evidence_stops_repeated_measurement():
+    index={};r=row("f0",[.5,.5]);r["coarse_observations"]={}
+    for i in range(3):
+        ref=f"f{i}"
+        index[ref]={"source":"measured_capture","rgb_sha256":"r","depth_sha256":"d",
+                    "camera_pose_world":{"position":[i,0,0],"rotation_xyzw":[0,0,0,1]},"camera_intrinsics":{"fx":1}}
+        r["image_points"][ref]=[.5,.5]
+        r["coarse_observations"][ref]={"point":[.5,.5],"category":"chair","raw_mask_id":str(i),"position":[0,0,0]}
+    state={"evidence_index":index,"working_landmarks":{"a":r},"perception_results":[],"joint_decisions":{}}
+    assert required_measurements(state,{"defer_instance_fusion":True,"landmark_target_views":3})==[]

@@ -77,6 +77,9 @@ def required_measurements(state,config=None):
         if not category:continue
         if row.get("canonical_entity_id") and row["canonical_entity_id"] in state.get("entities",{}):continue
         if row.get("geometry_status")=="online_localized" and row.get("measurement_view_count",0)>=target:continue
+        if cfg.get("defer_instance_fusion",False):
+            from .deferred_objects import valid_observations
+            if len(distinct_view_refs(valid_observations(row,index),index))>=target:continue
         refs=[ref for ref in points if measured_view(ref,index)]
         covered=lambda ref:(canonical_ref(ref,index),category) in covered_pairs
         used=distinct_view_refs([ref for ref in refs if covered(ref)],index)

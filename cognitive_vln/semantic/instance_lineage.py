@@ -51,6 +51,10 @@ def resolve_online_relations(state,lineage,canonical,regions):
     for lid,landmark in state.get("working_landmarks",{}).items():
         target=landmark.get("canonical_entity_id") or exact.get(landmark.get("matched_entity_id"))
         if target in canonical:exact[lid]=target
+    from ..mapping.deferred_objects import final_landmark_lineage
+    for lid,entry in final_landmark_lineage(state,canonical).items():
+        if entry.get("canonical_id") is not None and lid not in exact:
+            exact[lid]=entry["canonical_id"]
     result={}
     for rid,row in state.get("working_relations",{}).items():
         # Do not reinterpret arbitrary relation schemas or turn them into graph edges.

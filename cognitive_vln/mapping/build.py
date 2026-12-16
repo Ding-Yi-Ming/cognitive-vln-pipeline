@@ -567,6 +567,9 @@ def build(args,cfg):
             resident.close()
         rooms,entities,relations=bind(nodes,edges,frames,traces,semantic.entities,advanced=True,atomic_objects=True,
                                      include_gpt_object_cues=not detector_owned)
+        if agent is not None and cfg.get("perception",{}).get("defer_instance_fusion",False):
+            from .deferred_objects import final_landmark_lineage
+            write_json(root/"deferred-landmark-lineage.json",final_landmark_lineage(agent.store.state,entities))
         high=decision_graph(nodes,edges,entities)
         assert_connected_graph(nodes,edges,high)
         connectors=connector_catalog(nodes)

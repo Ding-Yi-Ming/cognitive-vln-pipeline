@@ -268,6 +268,14 @@ class MapAgent:
                  "working_relations":{k:_selected(v,("subject_id","relation","object_id","evidence_refs")) for k,v in relevant_rows("working_relations",30)},
                  "working_landmarks":{k:_selected(v,("visual_description","proposed_category","detector_category","navigation_role","region_id","region_binding_status","region_binding_source","matched_entity_id","canonical_entity_id","candidate_entity_ids","visual_attributes","importance","visibility","confidence","semantic_status","geometry_status","current_view_hint","evidence_refs","detection_status","measurement_view_count","detection_tasks")) for k,v in relevant_rows("working_landmarks",40)},
                  "available_perception_tools":available}
+        if getattr(self.online_perception,"defer_instance_fusion",False):
+            from .deferred_objects import provisional_context
+            context["object_memory_mode"]="category_presence_and_provisional_identity"
+            categories,hints=provisional_context(state,scope.room_ids,context["working_landmarks"])
+            for rid,room in context.get("room_context",{}).get("rooms",{}).items():
+                room["object_categories"]=categories.get(rid,[])
+            for lid,hint in hints.items():
+                context["working_landmarks"][lid].update(hint)
         # Progress belongs to the current task only, not to a remembered room.
         previous_task=next((v for k,v in reversed(list(state["joint_decisions"].items())) if k!=decision_key and v.get("task")==request["task"]),{})
         context["task_progress"]=previous_task.get("task_progress",{})
