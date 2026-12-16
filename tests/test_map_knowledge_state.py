@@ -85,3 +85,14 @@ def test_perception_row_delta_replay_and_revision_isolation(tmp_path):
     assert old["perception_results"]==[]
     assert MapKnowledgeState(tmp_path,"scene",{},"sensor").snapshot()==s.snapshot()
     with pytest.raises(ValueError):s.apply_perception_delta(**{**event,"event_id":"bad","base_revision":2,"row_updates":{"geometry":{"x":{}}}})
+
+def test_semantic_delta_hashes_only_changed_rows_and_recovers(tmp_path):
+    s=MapKnowledgeState(tmp_path,"scene",{},"sensor")
+    old={str(i):{"value":"x"*1000} for i in range(100)}
+    s.program_update(working_landmarks=old)
+    size=s.events.stat().st_size
+    s.apply_semantic_delta(event_id="new",base_revision=s.state["revision"],operation="joint_proposals",
+        reason="observed new object",evidence_refs=[],updates={"working_landmarks":{**old,"new":{"category":"chair"}}})
+    assert s.events.stat().st_size-size<1500
+    assert s.state["working_landmarks"]["new"]["category"]=="chair"
+    assert MapKnowledgeState(tmp_path,"scene",{},"sensor").snapshot()==s.snapshot()

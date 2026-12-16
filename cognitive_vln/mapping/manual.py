@@ -886,7 +886,7 @@ class Recorder:
                      if r.get("goal_id")==gid and r.get("source")=="fused_cell_change_audit"
                      and r.get("frame")==self.frames[-1]["id"])
 
-    def navigate_to(self, target, task_id, obs):
+    def navigate_to(self, target, task_id, obs, *, exploration_locked=False):
         """Reuse a world-coordinate route; every native step has a live guard.
 
         Replan only when a route is invalidated, tracking is lost, or final
@@ -975,7 +975,7 @@ class Recorder:
             # Continue an approved destination across ordinary movement/time.
             # Yield only for new high-level evidence or native failure; safety
             # checks above still execute for every step.
-            if self.phase=="TASK" and self.event_detector and moves and self.event_detector.due(
+            if not exploration_locked and self.phase=="TASK" and self.event_detector and moves and self.event_detector.due(
                     position=after,heading=yaw_from_forward(self.sim.forward()),now=perf_counter(),
                     approved_route=True,signals=self.route_cognition_signals(target)) and (
                     np.linalg.norm((after-goal)[[0,2]])>.22 or abs(after[1]-goal[1])>LAYER_HEIGHT_M/2+HEIGHT_QUANTUM_M/2):
@@ -983,7 +983,7 @@ class Recorder:
         return obs,{"moves":moves,"failure":failure,"start":start,"end":self.sim.pose()["position"],
                     "target_id":target["id"],"target_position":goal.tolist(),"target_floor_id":target["floor_id"],
                     "known_path_distance_m":target.get("known_path_distance_m"),
-                    "arrived":arrived,"replans":replans,"actions":len(self.sim.steps)-1-begin,
+                    "arrived":arrived,"exploration_locked":exploration_locked,"replans":replans,"actions":len(self.sim.steps)-1-begin,
                     "surveys":self.survey_history[survey_begin:]}
 
 
@@ -1570,6 +1570,8 @@ def collect(args, cfg):
                             signals.append(("PERCEPTION_RESULT",str(serial-1)))
                         if active_target is not None:
                             signals.extend(rec.route_cognition_signals(active_target))
+                        if previous_motion.get("exploration_locked") and previous_motion.get("arrived"):
+                            signals.append(("EXPLORATION_ARRIVAL",str(serial-1)))
                         if previous_motion.get("failure") not in {None,"cognition_due"}:
                             signals.append(("NATIVE_ROUTE_FAILURE",str(serial-1)))
                         event=event_detector.detect(task=(ident,phase),position=current,heading=yaw_from_forward(sim.forward()),
@@ -1755,7 +1757,9 @@ def collect(args, cfg):
                         elif choice.get("navigate_to"):
                             target=next(t for t in waypoints if t["id"]==choice["navigate_to"])
                             route_start=perf_counter()
-                            obs,motion=rec.navigate_to(target,ident,obs)
+                            joint_row=agent.store.state["joint_decisions"].get(f"{ident}:{serial}",{})
+                            locked=bool(phase=="TASK" and joint_row.get("observation_request"))
+                            obs,motion=rec.navigate_to(target,ident,obs,exploration_locked=locked)
                             motion["seconds"]=round(perf_counter()-route_start,3)
                             print(f"Waypoint {target['id']}: {motion['moves']} moves, {motion['actions']} actions, "
                                   f"{motion['replans']} replans, {motion['seconds']:.2f}s",flush=True)

@@ -454,10 +454,12 @@ class MapAgent:
             refs.update(joint.room_exploration.object_visibility_assessment.evidence_refs)
             refs.update(joint.room_exploration.traversable_space_assessment.evidence_refs)
             for gap in joint.room_exploration.unresolved_knowledge:refs.update(gap.evidence_refs)
-        self.store.apply_event(event_id=uuid4().hex,base_revision=state["revision"],
-            source="joint_validator",operation="joint_proposals",evidence_refs=sorted(refs),
-            reason="evidence-bound GPT semantic decisions committed; native physical verification independent",
-            updates={**working,"joint_candidates":candidates,"joint_decisions":{**state["joint_decisions"],key:row}})
+        updates={**working,"joint_candidates":candidates,"joint_decisions":{**state["joint_decisions"],key:row}}
+        event=dict(event_id=uuid4().hex,base_revision=state["revision"],operation="joint_proposals",
+            evidence_refs=sorted(refs),reason="evidence-bound GPT semantic decisions committed; native physical verification independent",
+            updates=updates)
+        if hasattr(self.store,"apply_semantic_delta"):self.store.apply_semantic_delta(**event)
+        else:self.store.apply_event(source="joint_validator",**event)
 
     def execute_joint_perception(self,joint,request):
         service=self.online_perception

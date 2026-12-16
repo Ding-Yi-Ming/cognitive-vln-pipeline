@@ -38,7 +38,7 @@ def retrieve(state,request,images,root,max_images=3,complex_max_images=4,*,selec
     event=request.get("cognition_event",{})
     complex_event=bool(request.get("geometry_repair_candidates") or request.get("route_survey") or
                        any("CONFLICT" in x or "PORTAL" in x or "GAP" in x for x in event.get("reasons",[])))
-    budget=complex_max_images if complex_event else max_images
+    budget=complex_max_images if complex_event or "EXPLORATION_ARRIVAL" in event.get("reasons",[]) else max_images
     if not 2<=max_images<=complex_max_images<=4:raise ValueError("invalid cognition image budgets")
     # Existing measured navigation preview, geometry preview and any repair/
     # survey panels are mandatory; do not delete safety-critical inputs.
@@ -52,6 +52,17 @@ def retrieve(state,request,images,root,max_images=3,complex_max_images=4,*,selec
     seen={evidence[ref].get("evidence_id",ref) for ref in refs}
     seen_hashes={evidence[ref]["rgb_sha256"] for ref in refs}
     related=[]
+    # Offer measured views from the preceding completed exploration macro.
+    for observation in reversed(state.get("observation_history",[])):
+        if observation.get("task")!=request.get("task"):continue
+        motion=observation.get("result",{})
+        if motion.get("exploration_locked") and motion.get("arrived"):
+            if observation.get("seq")==request.get("seq",0)-1:
+                related.extend((r,"exploration_route") for r in observation.get("evidence_refs",[])
+                    if evidence.get(r,{}).get("view")=="front"
+                    and evidence[r].get("depth_sha256")
+                    and evidence[r].get("frame_id")!=current)
+        break
     if event.get("requires_joint_cognition",True):
         from .decision_scope import select_local_records
         if selected_records is None:selected_records,_=select_local_records(state,request)
@@ -64,7 +75,7 @@ def retrieve(state,request,images,root,max_images=3,complex_max_images=4,*,selec
     # Keep task-critical images first; rank historical candidates by their
     # purpose, availability of metric evidence, proximity and freshness.
     reasons=" ".join(event.get("reasons",[]))
-    priorities={"pending_gap":0,"room_portal":1 if "PORTAL" in reasons else 3,
+    priorities={"exploration_route":-1,"pending_gap":0,"room_portal":1 if "PORTAL" in reasons else 3,
                 "room_observation":1,"room_representative":2,"room_entity":4}
     pose=request.get("pose") or {}
     xyz=pose.get("position") if isinstance(pose,dict) else pose
@@ -76,7 +87,7 @@ def retrieve(state,request,images,root,max_images=3,complex_max_images=4,*,selec
         except (TypeError,ValueError): distance=float("inf")
         frame=str(row.get("frame_id","")).lstrip("f")
         return (priorities.get(reason,5),not bool(row.get("depth_sha256")),
-                distance,-int(frame) if frame.isdecimal() else 0,ref)
+                -distance if reason=="exploration_route" and distance!=float("inf") else distance,-int(frame) if frame.isdecimal() else 0,ref)
     selected=[];profile_cache={}
     for ref,reason in sorted(related,key=rank):
         if len(images)>=budget:break

@@ -319,6 +319,29 @@ class MapKnowledgeState:
             return self._commit(event_id,fingerprint,delta,"perception_executor",operation,
                                 {"evidence_refs":evidence_refs,"reason":reason},prepared=({},delta))
 
+    def apply_semantic_delta(self,*,event_id,base_revision,operation,evidence_refs,reason,updates):
+        """Trusted joint validator: hash only actual changed rows and scalars."""
+        allowed={"joint_candidates","joint_decisions","working_regions","working_portals",
+                 "working_relations","working_entity_assessments","knowledge_gaps",
+                 "working_landmarks","room_knowledge","active_room","online_instances","tasks"}
+        if not isinstance(updates,dict) or not updates or set(updates)-allowed:
+            raise ValueError("invalid semantic delta authority")
+        if not isinstance(event_id,str) or not event_id or not isinstance(operation,str) or not operation or not isinstance(reason,str) or not reason.strip():
+            raise ValueError("invalid semantic delta metadata")
+        with self.lock.open("a") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            self._refresh_locked()
+            if event_id in self.ids:raise ValueError("event ID conflict")
+            if type(base_revision) is not int or base_revision!=self.state["revision"]:raise ValueError("stale tool event")
+            if self.state["phase"]=="done":raise ValueError("frozen run cannot change")
+            if not isinstance(evidence_refs,list) or any(not isinstance(r,str) or r not in self.state["evidence_index"] for r in evidence_refs):
+                raise ValueError("unknown tool evidence")
+            replacements,delta=self._delta(self.state,updates)
+            fingerprint=digest({"protocol":"semantic_delta_v1","event_id":event_id,"base_revision":base_revision,
+                "operation":operation,"reason":reason,"evidence_refs":evidence_refs,"updates":replacements,"delta":delta})
+            return self._commit(event_id,fingerprint,updates,"joint_validator",operation,
+                {"evidence_refs":evidence_refs,"reason":reason},prepared=(replacements,delta))
+
     def snapshot(self):
         return deepcopy(self.state)
 

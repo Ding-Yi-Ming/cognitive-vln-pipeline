@@ -123,6 +123,19 @@ class WaypointNavigation(unittest.TestCase):
             x,_,z=step["position"]
             self.assertTrue(x<1.0 or z<1.0,step)
 
+    def test_exploration_route_ignores_measured_change_until_arrival(self):
+        from cognitive_vln.mapping.event_detector import EventDetector
+        rec=self.recorder([.55,0,2.55],points(0,11,0,30))
+        rec.phase="TASK"
+        rec.event_detector=EventDetector()
+        rec.route_cognition_signals=lambda target:(("GOAL_MEASURED_CHANGE","first_step"),)
+        target={"id":"P1","position":[.55,0,.55],"floor_id":0}
+        _,motion=rec.navigate_to(target,"task",rec.sim.obs,exploration_locked=True)
+        self.assertTrue(motion["arrived"],motion)
+        self.assertGreater(motion["moves"],1)
+        self.assertTrue(motion["exploration_locked"])
+        self.assertIsNone(motion["failure"])
+
     def test_new_lidar_wall_blocks_route_before_next_forward(self):
         rec=self.recorder([.55,0,2.55],points(0,11,0,30))
         def wall(sim):
