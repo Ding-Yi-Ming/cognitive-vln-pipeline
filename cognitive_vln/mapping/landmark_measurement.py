@@ -98,3 +98,40 @@ def required_measurements(state,config=None):
                 batch["requested_categories"].append(category)
                 batch["directed_landmark_categories"].append(category)
     return list(batches.values())
+
+
+def directed_mapping_proposals(response,permitted,directed_categories,state,ref):
+    """Reuse fixed admission, with explicit GPT point-backed navigation masks.
+
+    A small mask can be valuable. The exception requires a matching category
+    and a GPT point inside that specific mask; never bypass depth quality.
+    """
+    from .object_vocabulary import sam31_mapping_detections
+    from ..sam31_detector import UNLABELED
+    from ..semantic.landmark_mapping import mark_fixed_proposals
+    from ..semantic.online_identity import _contains
+    active,excluded=sam31_mapping_detections(response,permitted)
+    directed={c for c in directed_categories if online_detection_category(c)==c}
+    extras=[v for v in excluded if v.get("category") in directed]
+    active["detections"].extend({**v,"category":UNLABELED,"proposal_hint":v["category"],"proposal_source":"text"} for v in extras)
+    excluded=[v for v in excluded if v.get("category") not in directed]
+    active=mark_fixed_proposals(active)
+    index=state.get("evidence_index",{})
+    canonical=canonical_ref(ref,index)
+    points=defaultdict(list)
+    for row in state.get("working_landmarks",{}).values():
+        if row.get("semantic_status")!="gpt_assessed":continue
+        cat=online_detection_category(row.get("proposed_category"))
+        if cat not in directed:continue
+        for source,point in row.get("image_points",{}).items():
+            if canonical_ref(source,index)==canonical and measured_view(source,index):
+                points[cat].append(point)
+    for mask in active["detections"]:
+        polygon=mask.get("polygon",[])
+        if len(polygon)<3:continue
+        labels=[mask.get("proposal_hint"),mask.get("category"),mask.get("discovery_category")]
+        labels.extend(v.get("category") for k in ("proposal_alternatives","alternative_categories") for v in mask.get(k,[]) if isinstance(v,dict))
+        categories={online_detection_category(c) for c in labels}
+        supported=sorted(c for c in categories if c and any(_contains(p,polygon) for p in points.get(c,[])))
+        if supported:mask["gpt_navigation_point_categories"]=supported
+    return active,excluded

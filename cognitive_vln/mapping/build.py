@@ -243,6 +243,7 @@ def build(args,cfg):
         independent=independent_labeling(mapping) and not args.no_detector
         fixed_landmarks=landmark_enabled(cfg)
         from .map_agent import active_agent,agent_dir
+        from .landmark_measurement import directed_mapping_proposals
         from .processing_ledger import ProcessingLedger,sensor_record,detector_identity,combine_responses,identity,evidence_id,snapshot_processing_ledger
         agent=active_agent()
         ledger_root=agent.store.root if agent is not None else agent_dir(root)
@@ -439,12 +440,12 @@ def build(args,cfg):
                             if not set(missing).intersection(classes):sampling["offline_skipped_all_core_views"]+=1
                             response=combine_responses(responses,eid=eid,aid=aid,did=did)
                             ctx["ledger_group"]=(eid,aid,did)
-                            active,excluded=sam31_mapping_detections(response,fixed_landmark_prompts(include_attribute_only=True))
+                            active,excluded=directed_mapping_proposals(response,fixed_landmark_prompts(include_attribute_only=True),
+                                [v["category"] for v in ledger.photo_requests(eid)],agent.store.state if agent else {},ref)
                         else:
                             response=cached_sam_detection(detector,request,cache,sampling)
                             active,excluded=sam31_mapping_detections(response,view_classes)
                         if fixed_landmarks:
-                            active=mark_fixed_proposals(active)
                             append_jsonl(root/"vlm_localization_audit.jsonl",{"view":ref,
                                 "detection_protocol":FIXED_DETECTION_PROTOCOL,"sam_prompt_count":len(missing),"photo_status_before":photo_status,"fixed_prompt_count":len(classes),"requested_prompt_count":len(view_classes),
                                 "discovery_status":"disabled"})
@@ -490,8 +491,8 @@ def build(args,cfg):
                             or any(original_record["camera"].get(k)!=v for k,v in record["camera"].items())):
                         raise ValueError("online raw mask RGB-D/calibration changed: "+ref)
                     response=combine_responses(ledger.responses(eid,aid,did),eid=eid,aid=aid,did=did)
-                    active,excluded=sam31_mapping_detections(response,fixed_landmark_prompts(include_attribute_only=True))
-                    active=mark_fixed_proposals(active)
+                    active,excluded=directed_mapping_proposals(response,fixed_landmark_prompts(include_attribute_only=True),
+                        [v["category"] for v in ledger.photo_requests(eid)],agent.store.state if agent else {},ref)
                     fid,view=ref.split(":",1)
                     ctx={"ident":fid,"view":view,"ref":ref,"signature":None,"reason":"online_raw_replay",
                          "ledger_group":(eid,aid,did),"raw_proposals":response.get("raw_proposal_count",0),"excluded":len(excluded)}

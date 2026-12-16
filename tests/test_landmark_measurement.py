@@ -61,3 +61,18 @@ def test_prompt_distinguishes_navigation_value_from_size():
     assert "irrespective of size" in JOINT_PROMPT
     assert "regardless of physical size" in PERCEPTION_EVENT
     assert "three distinct views" in PERCEPTION_EVENT
+
+
+def test_small_mask_exception_requires_actual_matching_gpt_point():
+    from cognitive_vln.mapping.landmark_measurement import directed_mapping_proposals
+    from cognitive_vln.sam31_detector import UNLABELED
+    s=fixture()
+    s["working_landmarks"]={"rail":landmark("towel rail",["a"])}
+    good={"category":UNLABELED,"proposal_hint":"towel rail","proposal_source":"text",
+          "polygon":[[.39,.49],[.41,.49],[.41,.51],[.39,.51]]}
+    other={**good,"polygon":[[.1,.1],[.2,.1],[.2,.2],[.1,.2]]}
+    wrong={**good,"proposal_hint":"sign"}
+    active,_=directed_mapping_proposals({"class_agnostic":True,"detections":[good,other,wrong]},
+                                       [],["towel rail","sign"],s,"a")
+    assert active["detections"][0]["gpt_navigation_point_categories"]==["towel rail"]
+    assert all("gpt_navigation_point_categories" not in x for x in active["detections"][1:])

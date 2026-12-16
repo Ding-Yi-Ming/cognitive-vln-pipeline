@@ -116,17 +116,11 @@ class OnlinePerception:
             if file_hash(image)!=entry["sha"] or file_hash(depth)!=record["depth_sha256"]:
                 raise ValueError("stored raw mask RGB-D artifact changed")
             response=combine_responses(self.ledger.responses(eid,aid,did),eid=eid,aid=aid,did=did)
-            accepted,excluded=sam31_mapping_detections(response,fixed_landmark_prompts(include_attribute_only=True))
-            # Hybrid masks already retain arbitrary text hints as unlabeled
-            # geometry. In text-only mode retain the same explicit directed
-            # evidence; do not extend the fixed offline reference vocabulary.
-            from .landmark_discovery import online_detection_category
-            from ..sam31_detector import UNLABELED
-            directed={v["category"] for v in self.ledger.photo_requests(eid)
-                      if online_detection_category(v["category"])==v["category"]}
-            accepted["detections"].extend({**v,"category":UNLABELED,"proposal_hint":v["category"],"proposal_source":"text"}
-                for v in excluded if v.get("category") in directed)
-            admit_view(world,mark_fixed_proposals(accepted),ref,load_depth(depth),record["camera"],image,source="sam31_rgbd",calibrated=True)
+            from .landmark_measurement import directed_mapping_proposals
+            directed=[v["category"] for v in self.ledger.photo_requests(eid)]
+            accepted,_=directed_mapping_proposals(response,fixed_landmark_prompts(include_attribute_only=True),
+                                                 directed,self.store.state,ref)
+            admit_view(world,accepted,ref,load_depth(depth),record["camera"],image,source="sam31_rgbd",calibrated=True)
         self.world=world
 
     def _fuse(self):
