@@ -3,7 +3,7 @@ from pathlib import Path
 from math import dist
 from .processing_ledger import file_hash,identity
 
-def retrieve(state,request,images,root,max_images=3,complex_max_images=4):
+def retrieve(state,request,images,root,max_images=3,complex_max_images=4,*,selected_records=None):
     event=request.get("cognition_event",{})
     complex_event=bool(request.get("geometry_repair_candidates") or request.get("route_survey") or
                        any("CONFLICT" in x or "PORTAL" in x or "GAP" in x for x in event.get("reasons",[])))
@@ -23,11 +23,11 @@ def retrieve(state,request,images,root,max_images=3,complex_max_images=4):
     related=[]
     if event.get("requires_joint_cognition",True):
         from .decision_scope import select_local_records
-        selected,_=select_local_records(state,request)
+        if selected_records is None:selected_records,_=select_local_records(state,request)
         for section,reason in (("knowledge_gaps","pending_gap"),("working_portals","room_portal"),
                                ("working_regions","room_representative"),("working_landmarks","room_entity"),
                                ("online_instances","room_entity"),("entities","room_entity")):
-            for row in selected[section].values():
+            for row in selected_records[section].values():
                 related.extend((r,reason) for r in [*row.get("observation_evidence_refs",[]),
                     *row.get("representative_evidence_refs",[]),*row.get("evidence_refs",[])])
     # Keep task-critical images first; rank historical candidates by their
@@ -58,10 +58,46 @@ def retrieve(state,request,images,root,max_images=3,complex_max_images=4):
         selected.append({"ref":ref,"evidence_id":eid,"image_index_1based":len(images),"reason":reason})
     return refs,images,selected
 
+def attachment_manifest(state,request,refs,images):
+    """Exact panel indices after deduplication; never claim unattached RGB."""
+    evidence=state.get("evidence_index",{})
+    history={v["image_index_1based"]:v for v in request.get("retrieved_history_images",[])}
+    survey=set((request.get("route_survey") or {}).get("frames",{}).values())
+    unique=[];manifest=[];aliases=[];hashes={}
+    for i,path in enumerate(images,1):
+        name=Path(path).name
+        if i in history:
+            role="history_rgb";panel_refs=[history[i]["ref"]]
+        elif name==request.get("geometry_repair_image"):
+            role="geometry_repair";panel_refs=[]
+        elif name==request.get("survey_image"):
+            role="survey_rgb";panel_refs=[r for r in refs if evidence.get(r,{}).get("frame_id") in survey and evidence[r].get("view")=="front"]
+        elif i==1:
+            role="current_rgb";panel_refs=[r for r in refs if evidence.get(r,{}).get("frame_id")==request.get("frame")]
+        elif i==2:
+            role="local_grid";panel_refs=[]
+        else:
+            role="other_panel";panel_refs=[]
+        panel_refs=[r for r in panel_refs if r in refs]
+        key=file_hash(path)
+        if key in hashes:
+            j=hashes[key]
+            manifest[j]["roles"]=sorted(set(manifest[j]["roles"])|{role})
+            manifest[j]["evidence_refs"]=sorted(set(manifest[j]["evidence_refs"])|set(panel_refs))
+            aliases.append({"duplicate_index":i,"representative_index":j+1})
+        else:
+            hashes[key]=len(unique);unique.append(path)
+            manifest.append({"image_index_1based":len(unique),"roles":[role],"evidence_refs":panel_refs})
+    offered={r for panel in manifest for r in panel["evidence_refs"]}
+    return [r for r in refs if r in offered],unique,manifest,aliases
+
 def rank_records(state,section,refs,limit,request=None):
     """Compatibility for offline callers; never refill a sparse eligible set."""
     from .decision_scope import select_local_records
-    selected,_=select_local_records(state,request or {})
+    if request is None:
+        frames={state.get("evidence_index",{}).get(r,{}).get("frame_id") for r in refs}-{None}
+        request={"frame":next(iter(frames))} if len(frames)==1 else {}
+    selected,_=select_local_records(state,request)
     return list(selected.get(section,{}).items())[:limit]
 
 

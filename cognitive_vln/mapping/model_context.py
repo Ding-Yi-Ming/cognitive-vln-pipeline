@@ -223,7 +223,7 @@ def project_prompt_context(context):
         result.pop("retrieved_evidence_refs",None)
     if "evidence_manifest" in context:
         result.pop("retrieved_history_images",None)
-        result["evidence_manifest"]=[pick(r,("ref","view","source","image_index_1based")) for r in context["evidence_manifest"]]
+        result["evidence_manifest"]=[pick(r,("ref","view","source","image_index_1based","roles","evidence_refs")) for r in context["evidence_manifest"]]
     semantic=semantic_observation_targets(context)
     rows=context.get("operation_catalog",[])
     offered=model_operations(rows,context)
@@ -314,6 +314,13 @@ def project_prompt_context(context):
     if "action_schema" in context:result["action_schema"]=compact_schema(context["action_schema"])
     if context.get("previous_invalid_response") is not None:
         result["previous_invalid_response"]={"rejected":True,"reason":context.get("validation_feedback","invalid decision")}
+    # Final visible IDs come only from the detail tables.
+    if "known_semantic_ids" in result:
+        old=result["known_semantic_ids"]
+        result["known_semantic_ids"]={"regions":list(result.get("working_regions",{})),
+            "entities":[i for i in result.get("recent_online_instances",{}) if i in old.get("entities",[])],
+            "online_instances":[i for i in result.get("recent_online_instances",{}) if i in old.get("online_instances",[])],
+            "portals":list(result.get("working_portals",{})),"joint_candidates":list(result.get("recent_region_candidates",{}))}
     # Trim dangling cross-scope IDs; physical target catalog is independent.
     known=set(result.get("working_regions",{}))|set((result.get("known_semantic_ids") or {}).get("regions",[]))
     entities=set(result.get("recent_online_instances",{}))|set((result.get("known_semantic_ids") or {}).get("entities",[]))

@@ -195,18 +195,26 @@ class MapAgent:
         if budgets.get("agent_decisions",0)>=self.config["max_total_decisions"]:return False
         return (self.phase!=MapAgentPhase.EXPLORE_TASK or budgets.get("task_joint_decisions",{}).get(request["task"],0)<self.config["max_joint_decisions_per_task"])
 
-    def joint_decide(self,teacher,request,images,*,supplement_enabled=False):
+    def joint_decide(self,teacher,request,images,*,supplement_enabled=False,evidence_root=None,evidence_budgets=(3,4)):
         from ..pipeline.teacher import TeacherError
         from pydantic import ValidationError
         catalog=operation_catalog(request,self.phase)
         state=self.store.state
+        from .decision_scope import build_decision_scope,select_local_records
+        scope=build_decision_scope(state,request)
+        selected,selection_audit=select_local_records(state,request,scope)
+        if evidence_root is not None:
+            from .evidence_retriever import retrieve
+            retrieved_refs,images,retrieved=retrieve(state,request,images,evidence_root,*evidence_budgets,selected_records=selected)
+            request={**request,"retrieved_evidence_refs":retrieved_refs,"retrieved_history_images":retrieved}
         gaps={k:v for k,v in state["knowledge_gaps"].items() if v.get("status") not in {"resolved","rejected"}}
         survey_frames=set((request.get("route_survey") or {}).get("frames",{}).values())
         refs=sorted(k for k,v in state["evidence_index"].items() if (v.get("frame_id")==request.get("frame") or (v.get("frame_id") in survey_frames and v.get("view")=="front")) and v.get("rgb_sha256"))
         if "retrieved_evidence_refs" in request:
             refs=[ref for ref in request["retrieved_evidence_refs"] if ref in state["evidence_index"] and state["evidence_index"][ref].get("rgb_sha256")]
-        from .evidence_retriever import cognition_fingerprint,request_fingerprint
-        prompt=build_joint_prompt(request)
+        from .evidence_retriever import cognition_fingerprint,request_fingerprint,attachment_manifest
+        refs,images,manifest,image_aliases=attachment_manifest(state,request,refs,images)
+        prompt=build_joint_prompt({**request,"room_exploration_policy":self.room_policy})
         replay_id=request_fingerprint(request,state,refs,images,teacher.request_settings(request),prompt)
         decision_key=f"{request['task']}:{request['seq']}"
         previous=state["joint_decisions"].get(decision_key,{})
@@ -219,9 +227,6 @@ class MapAgent:
                  "room_exploration_policy":dict(self.room_policy),
                  "max_observation_detour_m":self.config["max_observation_detour_m"]}
         from .room_exploration import room_context
-        from .decision_scope import build_decision_scope,select_local_records
-        scope=build_decision_scope(state,request)
-        selected,selection_audit=select_local_records(state,request,scope)
         request["room_context"]=room_context(state,request,refs,scope,selected) if self.room_policy["room_sufficiency"] else {}
         def relevant_rows(section,limit):
             return list(selected[section].items())
@@ -242,13 +247,7 @@ class MapAgent:
         # Progress belongs to the current task only, not to a remembered room.
         previous_task=next((v for v in reversed(list(state["joint_decisions"].values())) if v.get("task")==request["task"]),{})
         context["task_progress"]=previous_task.get("task_progress",{})
-        history={v.get("ref"):v for v in request.get("retrieved_history_images",[])}
-        survey=set((request.get("route_survey") or {}).get("frames",{}).values())
-        survey_index=3+int(bool(request.get("geometry_repair_candidates")))
-        context["evidence_manifest"]=[{"ref":r,"view":state["evidence_index"][r].get("view"),
-            "source":"historical" if r in history else "survey" if state["evidence_index"][r].get("frame_id") in survey and r not in scope.current_refs else "current",
-            "image_index_1based":history[r].get("image_index_1based") if r in history else survey_index if state["evidence_index"][r].get("frame_id") in survey and r not in scope.current_refs else 1}
-            for r in refs]
+        context["evidence_manifest"]=manifest
         def ask(context):
             # An exact replay of a journaled decision is not a fresh cognition
             # event merely because its own commit advanced semantic revision.
@@ -303,7 +302,7 @@ class MapAgent:
                 archive=self.store.root/"model_requests"/(uuid4().hex+".json")
                 write_json(archive,{"context_version":MODEL_CONTEXT_VERSION,"request_full":context,
                     "model_context":model_context,"model_operations":model_context["operation_catalog"],
-                    "selection_audit":selection_audit,
+                    "selection_audit":selection_audit,"image_aliases":image_aliases,
                     "native_target_bindings":{r["target_id"]:{k:r[k] for k in ("frontier_id","goal_id","goal_revision","viewpoint_id") if k in r}
                         for r in context["operation_catalog"] if r.get("target_id") is not None}})
                 info.update(context_version=MODEL_CONTEXT_VERSION,full_request_path=str(archive),
@@ -555,14 +554,15 @@ class MapAgent:
         if offered is None:return None
         return validate_action({**offered["choice"],"reason":"continue previously approved guarded subgoal"},request)
 
-    def decide(self,teacher,request,images,*,supplement_enabled):
+    def decide(self,teacher,request,images,*,supplement_enabled,evidence_root=None,evidence_budgets=(3,4)):
         """Dispatch native continuation before allocating a GPT decision budget."""
         self.drain_perception()
         native=self.native_continuation(request)
         if native is not None:
             self.audit({"event":"gpt_decision_skipped","reason":"approved_native_continuation","task":request.get("task"),"target_id":native.get("navigate_to")})
             return native
-        action,error=self.joint_decide(teacher,request,images,supplement_enabled=supplement_enabled)
+        action,error=self.joint_decide(teacher,request,images,supplement_enabled=supplement_enabled,
+            evidence_root=evidence_root,evidence_budgets=evidence_budgets)
         if error:return error
         return execution_choice(action,request,self.phase,known_gaps=self.store.state["knowledge_gaps"])
 

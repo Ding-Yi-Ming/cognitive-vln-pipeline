@@ -257,14 +257,18 @@ def test_incremental_coverage_matches_full_and_invalidates_changed_layer():
     compare(changed,run(False))
 
 
-def test_rank_records_prefers_current_evidence_over_recent_unrelated():
+def test_rank_records_filters_before_ranking_and_never_refills():
     from cognitive_vln.mapping.evidence_retriever import rank_records
     state={"active_room":"r","room_knowledge":{"r":{"region_id":"a"}},
-           "working_regions":{"a":{"adjacent_region_ids":["b"]}},
-           "working_landmarks":{"old":{"region_id":"a","evidence_refs":["f0:front"]},
-                                "adjacent":{"region_id":"b"},
-                                "recent":{"region_id":"z"}}}
-    assert [k for k,_ in rank_records(state,"working_landmarks",["f0:front"],2)]==["old","adjacent"]
+           "working_regions":{"a":{"adjacent_region_ids":["b","z"]}},
+           "portals":{"ab":{"binding_status":"bound","connections":["a","b"]}},
+           "evidence_index":{"f0:front":{"frame_id":"f0","rgb_sha256":"hash"}},
+           "working_landmarks":{"old":{"region_id":"a","region_binding_status":"established","evidence_refs":["f0:front"]},
+                                "adjacent":{"region_id":"b","region_binding_status":"established","proposed_category":"sofa"},
+                                "recent":{"region_id":"z","region_binding_status":"established","proposed_category":"sofa"},
+                                "irrelevant":{"region_id":"a","region_binding_status":"established","proposed_category":"clock"}}}
+    request={"frame":"f0","instruction":"Find the sofa"}
+    assert [k for k,_ in rank_records(state,"working_landmarks",["f0:front"],40,request)]==["old","adjacent"]
 
 
 def test_token_ledger_reports_measured_percentiles_and_wait():

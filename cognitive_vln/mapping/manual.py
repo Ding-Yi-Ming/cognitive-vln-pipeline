@@ -1624,12 +1624,9 @@ def collect(args, cfg):
                                         agent.observe(indexed_frames[frame],root=root)
                                         for fid in set((current_survey or {}).get("frames",{}).values())-{frame}:
                                             if fid in indexed_frames:agent.observe(indexed_frames[fid],root=root)
-                                        from .evidence_retriever import retrieve
-                                        refs,images,retrieved=retrieve(agent.store.state,request,images,root,
-                                            cfg.get("cognition",{}).get("max_images",3),cfg.get("cognition",{}).get("complex_max_images",4))
-                                        request["retrieved_evidence_refs"]=refs
-                                        request["retrieved_history_images"]=retrieved
-                                        raw=agent.decide(teacher,request,images,supplement_enabled=False)
+                                        raw=agent.decide(teacher,request,images,supplement_enabled=False,
+                                            evidence_root=root,evidence_budgets=(cfg.get("cognition",{}).get("max_images",3),
+                                            cfg.get("cognition",{}).get("complex_max_images",4)))
                                 except TeacherError:
                                     if not review: raise
                                     raw=blocked_choice(request,"GPT loop recovery unavailable; stop without claiming completion.")
