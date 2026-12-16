@@ -287,7 +287,7 @@ class Planner:
         from .compact_map import PROTOCOL as COMPACT_MAP
         self.compact_map=data.get("source",{}).get("navigation_map_protocol")==COMPACT_MAP
         if self.compact_map:
-            for obj in self.entities.values():obj["status"]="mapped"
+            for obj in self.entities.values():obj["_navigation_only"]=True
         self.data["semantic"]={**data["semantic"],"entities":self.entities}
         self.search_state=None
         self.task_queries=None

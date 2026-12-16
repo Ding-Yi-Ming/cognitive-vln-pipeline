@@ -30,6 +30,7 @@ def test_compact_map_removes_history_and_keeps_native_geometry():
     assert m["geometry"]["nodes"]["g"]["navigation_attributes"]=={"can_stop":False}
     assert m["geometry"]["nodes"]["g"]["position"]==n["position"]
     assert m["semantic"]["regions"]["r"]["entities"]==["sofa"]
-    assert object_trust({**o,"status":"mapped"})=="verified"
-    assert semantic_hint({**o,"status":"mapped"})=={}
+    assert object_trust({**o,"status":"mapped"})=="possible"
+    assert object_trust({**o,"_navigation_only":True})=="verified"
+    assert semantic_hint({**o,"_navigation_only":True})=={}
     assert compact_navigation_map(m)==m
