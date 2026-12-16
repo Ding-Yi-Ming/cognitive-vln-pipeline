@@ -5,7 +5,7 @@ the existing MaskClustering expects one observation per raw row. Never use a
 previous fused cluster as a new raw input. Global rebuild remains authoritative.
 """
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future,ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 from time import perf_counter
@@ -41,6 +41,58 @@ class OnlinePerception:
 
     def submit(self,request,task,decision):
         return self.executor.submit(self.execute,request,task,decision)
+
+    def submit_sam_batch(self,requests,task,decision):
+        """One fusion for a contiguous same-decision SAM wave, while each
+        request retains its individual durable detection/result identity."""
+        if not requests or any(r.get("tool")!="sam" for r in requests):
+            raise ValueError("SAM batch requires SAM requests")
+        if len(requests)==1:return [self.submit(requests[0],task,decision)]
+        children=[Future() for _ in requests]
+        def work():
+            try:results=self.execute_sam_batch(requests,task,decision)
+            except BaseException as error:
+                for future in children:future.set_exception(error)
+            else:
+                for future,result in zip(children,results):future.set_result(result)
+        parent=self.executor.submit(work)
+        def propagate_cancel(future):
+            if future.cancelled():
+                for child in children:child.cancel()
+        parent.add_done_callback(propagate_cancel)
+        return children
+
+    def execute_sam_batch(self,requests,task,decision):
+        started=perf_counter()
+        results=[]
+        for request in requests:
+            try:result,_=self.execute(request,task,decision,defer_fusion=True)
+            except Exception as error:
+                result={"task":task,"decision":decision,"request":request,"status":"failed",
+                        "views":[],"error":type(error).__name__,"reason":str(error)[:300]}
+            results.append(result)
+        # Never change detector categories, per-photo budgets or raw masks.
+        # Commit a single fused snapshot after the whole measurement wave.
+        eligible=[i for i,result in enumerate(results) if any(v.get("status") in {"admitted","already_admitted"} for v in result.get("views",[]))]
+        rows=None
+        if eligible and self.ledger.replay_inputs("online"):
+            last=eligible[-1]
+            before=dict(self.stats);prior=self._fusion_key
+            try:
+                report=self._fuse()
+                if self._fusion_key!=prior:rows=self._rows()
+            except Exception as error:
+                for i in eligible:
+                    results[i].update(status="partial",fusion_status="failed_retryable",
+                                      fusion_error=type(error).__name__)
+            else:
+                for i in eligible:results[i]["fusion_status"]="provisional"
+                results[last]["fusion_counts"]={k:report.get(k) for k in ("before","after","merged_clusters","blocked_distinct_count")}
+                results[last]["fusion_performance"]={k:v-before.get(k,0) for k,v in self.stats.items() if v!=before.get(k,0)}
+            results[last]["fusion_batch_size"]=len(requests)
+            results[last]["fusion_seconds"]=max(0.,round(perf_counter()-started-sum(r.get("seconds",0.) for r in results),3))
+            return [(result,rows if i==last else None) for i,result in enumerate(results)]
+        return [(result,None) for result in results]
 
     def _start(self):
         from ..pipeline.world import World
@@ -269,7 +321,7 @@ class OnlinePerception:
         return {**result,"status":"reviewed" if len(confirmed)==len(selected) else "partial" if confirmed else "unresolved","confirmed_online_ids":confirmed,
                 "audit_path":str(dest/"labels"),"summary":audit},rows
 
-    def execute(self,request,task,decision):
+    def execute(self,request,task,decision,*,defer_fusion=False):
         started=perf_counter()
         result={"task":task,"decision":decision,"request":request,"views":[]}
         if self.disabled:
@@ -297,6 +349,7 @@ class OnlinePerception:
         result.update(status="observed" if successes and successes==len(result["views"]) and not result["unsupported_categories"] else "partial" if successes else "unresolved",
                       seconds=round(perf_counter()-started,3),
                       cache_counts={k:v-before.get(k,0) for k,v in self.stats.items()})
+        if defer_fusion:return result,None
         if not self.ledger.replay_inputs("online"):return result,None
         prior_fusion_key=self._fusion_key
         # Existing MaskClustering/point fusion on a copy. Raw inputs remain
@@ -307,7 +360,7 @@ class OnlinePerception:
             return {**result,"status":"partial" if successes else "unresolved","fusion_status":"failed_retryable",
                     "fusion_error":type(error).__name__,"raw_mask_count":len(self.ledger.raw_masks())},None
         result["fusion_status"]="provisional"
-        result["fusion_seconds"]=round(perf_counter()-started-result["seconds"],3)
+        result["fusion_seconds"]=max(0.,round(perf_counter()-started-result["seconds"],3))
         result["fusion_performance"]={k:v-before.get(k,0) for k,v in self.stats.items() if v!=before.get(k,0)}
         if prior_fusion_key==self._fusion_key:return result,None
         result["fusion_counts"]={k:report.get(k) for k in ("before","after","merged_clusters","blocked_distinct_count")}

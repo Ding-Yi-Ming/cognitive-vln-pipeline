@@ -596,7 +596,7 @@ class MapAgent:
                 if job["request"].get("required_landmark_measurement"):continue
                 k=(state["joint_decisions"][key].get("task") or key.rsplit(":",1)[0],job["request"]["tool"])
                 count[k]=count.get(k,0)+1
-            pending=False
+            pending=False;ready=[]
             for key,decision in list(state["joint_decisions"].items()):
                 task=decision.get("task") or key.rsplit(":",1)[0]
                 for job in decision.get("perception_plan",[]):
@@ -605,7 +605,7 @@ class MapAgent:
                     pending=True
                     if committed_refs is not None and not set(req["frame_refs"])<=committed_refs:
                         self._commit_perception_result(key,job,{"status":"stale","views":[],"reason":"frame not in durable capture"},None);continue
-                    if len(self._perception_jobs)>=self._perception_queue_limit:continue
+                    if len(self._perception_jobs)+len(ready)>=self._perception_queue_limit:continue
                     tool=req["tool"];used=count.get((task,tool),0)
                     limit=service.cfg.get("perception",{}).get("max_sam_requests_per_task",5) if tool=="sam" else service.cfg.get("perception",{}).get("max_review_requests_per_task",3) if tool=="entity_review" else None
                     # Optional tool budget must not suppress required landmark geometry.
@@ -613,10 +613,26 @@ class MapAgent:
                         self._commit_perception_result(key,job,{"status":"budget_exhausted","views":[]},None);continue
                     if job["dependency"]!=self.perception_dependency(req,self.store.state):
                         self._commit_perception_result(key,job,{"status":"stale","views":[]},None);continue
-                    started=perf_counter()
-                    future=service.submit(req,task,key)
-                    self._perception_jobs[ident]=(key,job,future,started)
+                    ready.append((key,job,task))
                     if not req.get("required_landmark_measurement"):count[(task,tool)]=used+1
+            # Adjacent SAM jobs from one joint decision are independent image
+            # measurements. Preserve original queue order and every durable
+            # request, but run the expensive graph once per wave.
+            cursor=0
+            while cursor<len(ready):
+                key,job,task=ready[cursor]
+                req=job["request"];end=cursor+1
+                if (req["tool"]=="sam" and hasattr(service,"submit_sam_batch")
+                        and not req.get("target_entity_ids") and not req.get("target_region_ids") and not req.get("target_portal_ids")):
+                    while end<len(ready):
+                        k,j,t=ready[end];other=j["request"]
+                        if k!=key or t!=task or other["tool"]!="sam" or any(other.get(f) for f in ("target_entity_ids","target_region_ids","target_portal_ids")):break
+                        end+=1
+                group=ready[cursor:end];started=perf_counter()
+                futures=service.submit_sam_batch([j["request"] for _,j,_ in group],task,key) if len(group)>1 else [service.submit(req,task,key)]
+                for (k,j,_),future in zip(group,futures):
+                    self._perception_jobs[j["request_id"]]=(k,j,future,started)
+                cursor=end
             if not wait or (not self._perception_jobs and not pending):return
 
     def native_continuation(self,request):
