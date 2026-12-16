@@ -338,7 +338,7 @@ def project_prompt_context(context):
 
 
 # Request-local aliases only for semantic identities; never alias native operations.
-_ALIAS_FIELDS={"id","room_id","active_room_id","room_candidate_id","identity_candidate_region_ids","region_id","landmark_id","portal_id","relation_id","target_id","target_knowledge_gap","gap_id","subject_id","object_id","canonical_entity_id","matched_entity_id","matched_landmark_id","candidate_entity_ids","adjacent_region_ids","candidate_region_ids","target_entity_ids","target_region_ids","target_portal_ids","important_entities","important_relations","portal_assessments","resolved_knowledge_refs","landmark_ids","portal_ids","relation_ids","entity_candidate_ids","knowledge_gap_ids","regions","entities","portals","joint_candidates","online_instances"}
+_ALIAS_FIELDS={"keep_id","merge_id","id","room_id","active_room_id","room_candidate_id","identity_candidate_region_ids","region_id","landmark_id","portal_id","relation_id","target_id","target_knowledge_gap","gap_id","subject_id","object_id","canonical_entity_id","matched_entity_id","matched_landmark_id","candidate_entity_ids","adjacent_region_ids","candidate_region_ids","target_entity_ids","target_region_ids","target_portal_ids","important_entities","important_relations","portal_assessments","resolved_knowledge_refs","landmark_ids","portal_ids","relation_ids","entity_candidate_ids","knowledge_gap_ids","regions","entities","portals","joint_candidates","online_instances"}
 
 def alias_context(context):
     """Deterministic reversible semantic ID compression. Mapping is local, not sent."""

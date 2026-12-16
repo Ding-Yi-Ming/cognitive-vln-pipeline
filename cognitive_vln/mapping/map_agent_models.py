@@ -179,11 +179,21 @@ class RoomKnowledgeSummary(BaseModel):
     traversable_space_assessment:Optional[SufficiencyDimension]=None
     last_assessed_revision:int=0
 
+class IdentityMerge(BaseModel):
+    """Explicit GPT judgment that two previously registered semantic IDs are one."""
+    model_config=ConfigDict(extra="forbid",strict=True)
+    kind:Literal["region","landmark","portal"]
+    keep_id:str
+    merge_id:str
+    reason:str=Field(min_length=1,max_length=300)
+    evidence_refs:list[str]=Field(min_length=1,max_length=8)
+
 class JointMappingDecision(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
     navigation:AgentAction
     scene_understanding:Optional[SceneUnderstanding]=None
     region_updates:list[SceneUnderstanding]=Field(default_factory=list,max_length=6)
+    identity_merges:list[IdentityMerge]=Field(default_factory=list,max_length=8)
     landmark_discovery:list[LandmarkCandidate]=Field(default_factory=list,max_length=12)
     entity_associations:list[EntityAssociationProposal]=Field(default_factory=list,max_length=16)
     spatial_relations:list[SpatialRelationProposal]=Field(default_factory=list,max_length=16)

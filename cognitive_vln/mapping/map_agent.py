@@ -412,7 +412,7 @@ class MapAgent:
             proposal=joint.scene_understanding.model_dump(mode="json")
             refs.update(proposal["evidence_refs"])
             candidates[key+":scene"]={**proposal,"kind":"region_candidate"}
-        for group in ("region_updates","landmark_discovery","entity_associations","spatial_relations","portal_proposals","map_updates"):
+        for group in ("region_updates","landmark_discovery","entity_associations","spatial_relations","portal_proposals","map_updates","identity_merges"):
             for index,proposal in enumerate(row[group]):
                 refs.update(proposal["evidence_refs"])
                 candidates[f"{key}:{group}:{index}"]={**proposal,"kind":group}
@@ -423,6 +423,12 @@ class MapAgent:
         from ..semantic.online_identity import reconcile_online_identity
         working["working_landmarks"],working["online_instances"]=reconcile_online_identity({**state,**working})
         if self.room_policy["room_sufficiency"]:working.update(apply_room(state,working,joint,request,key))
+        if joint.identity_merges:
+            from ..semantic.identity_merge import apply_identity_merges
+            working.update(apply_identity_merges({**state,**working},row["identity_merges"],key))
+            working["working_landmarks"],working["online_instances"]=reconcile_online_identity({**state,**working})
+            from .decision_scope import rebuild_room_memberships
+            working["room_knowledge"]=rebuild_room_memberships({**state,**working})
         if joint.room_exploration:
             refs.update(joint.room_exploration.evidence_refs)
             refs.update(joint.room_exploration.object_visibility_assessment.evidence_refs)

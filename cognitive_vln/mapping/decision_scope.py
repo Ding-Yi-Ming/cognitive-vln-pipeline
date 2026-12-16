@@ -277,7 +277,14 @@ def validate_visible_decision(joint, context):
     for row in joint.entity_associations:check(row.candidate_entity_ids,entities)
     for row in joint.portal_proposals:check([row.portal_id],portals);check(row.candidate_region_ids,regions)
     for row in joint.spatial_relations:check([row.subject_id,row.object_id],all_ids)
-    for row in joint.map_updates:check([row.target_id],all_ids)
+    # Geometry conflict IDs are valid only as audit-only review requests;
+    # they never enter semantic identity matching or authorize a repair.
+    geometry={x.get("id") for x in context.get("geometry_repair_candidates",[]) if isinstance(x,dict)}
+    for row in joint.map_updates:
+        check([row.target_id],all_ids|geometry if row.operation=="request_review" else all_ids)
+    for row in joint.identity_merges:
+        allowed={"region":regions,"landmark":landmarks,"portal":portals}[row.kind]
+        check([row.keep_id,row.merge_id],allowed)
     for row in [*joint.perception_requests,*(d.perception_requests if d else [])]:
         check(row.target_entity_ids,entities);check(row.target_region_ids,regions);check(row.target_portal_ids,portals)
     check([joint.navigation.target_knowledge_gap],gaps)

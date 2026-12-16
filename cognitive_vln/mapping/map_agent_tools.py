@@ -100,6 +100,9 @@ def validate_joint(decision,request,state,phase):
     def refs(values,*,physical=False):
         if not values or any(v not in allowed or v not in evidence or not evidence[v].get("rgb_sha256") or (physical and (evidence[v].get("source")=="matterport3d_original_rgbd" or not all(evidence[v].get(k) for k in ("camera_pose_world","camera_intrinsics","depth_sha256")))) for v in values):
             raise ValueError("proposal has no offered measured RGB evidence")
+    from ..semantic.identity_merge import merge_plan
+    merge_plan(state,[x.model_dump(mode="json") for x in decision.identity_merges])
+    for row in decision.identity_merges:refs(row.evidence_refs)
     notes=decision.navigation.observations
     if notes.room and (not decision.scene_understanding or decision.scene_understanding.perspective!="camera_inside_candidate" or notes.room!=decision.scene_understanding.region_category):
         raise ValueError("room observation requires matching inside-camera candidate")
@@ -151,7 +154,8 @@ def validate_joint(decision,request,state,phase):
         if any(ref not in row.evidence_refs or len(uv)!=2 or any(not 0<=x<=1 for x in uv) for ref,uv in row.threshold_pixels.items()):raise ValueError("invalid normalized threshold pixels")
     for row in decision.map_updates:
         refs(row.evidence_refs)
-        if row.target_id not in known:raise ValueError("unknown proposal target")
+        geometry={x.get("id") for x in request.get("geometry_repair_candidates",[]) if isinstance(x,dict)}
+        if row.target_id not in known and not (row.operation=="request_review" and row.target_id in geometry):raise ValueError("unknown proposal target")
     for row in decision.perception_requests:
         refs(row.frame_refs,physical=row.tool in {"sam","spatial_understanding","portal_verification"})
         if row.tool not in request.get("available_perception_tools",[]):raise ValueError("perception tool is not currently available")
