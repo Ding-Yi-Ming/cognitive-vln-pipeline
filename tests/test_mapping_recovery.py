@@ -184,7 +184,11 @@ def test_resume_preserves_endpoint_and_task_after_teacher_failure(tmp_path, monk
                 if sum(r["phase"]==interrupted_phase for r in requests)==1:
                     ops=[r for r in request["operation_catalog"] if r["operation"] in {"EXECUTE_TASK_WAYPOINT","NAVIGATE_TO_VIEWPOINT"}]
                     assert ops,"the model must be offered a safe moving target before timeout"
-                    target=ops[0]["target_id"]
+                    # This fixture tests ordinary navigation recovery, not a
+                    # dedicated active-mapping observation (which has its own
+                    # gap/observation contract). Choose a task movement.
+                    observation_ids={v["id"] for v in request.get("observation_candidates",[])}
+                    target=next(r["target_id"] for r in ops if r["target_id"] not in observation_ids)
                     if target.startswith("motion:"):
                         _,yaw,count=target.split(":")
                         return {"yaw":int(yaw),"steps":int(count)}

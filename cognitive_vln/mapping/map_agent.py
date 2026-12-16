@@ -106,7 +106,7 @@ class MapAgent:
             reason="native executor returned",updates={"observation_history":self.store.state["observation_history"]+[row]})
         state=self.store.state;key=f"{request.get('task')}:{request.get('seq')}"
         if state["joint_decisions"].get(key,{}).get("observation_request"):
-            decisions=deepcopy(state["joint_decisions"])
+            decisions={**state["joint_decisions"],key:deepcopy(state["joint_decisions"][key])}
             decisions[key]["observation_status"]="new_evidence_unverified" if new_visual and not result.get("failure") else "unresolved"
             decisions[key]["observation_result_refs"]=new_visual
             gaps=deepcopy(state["knowledge_gaps"])
@@ -409,7 +409,7 @@ class MapAgent:
                    observation_status="requested" if joint.observation_request else "not_requested")
         if cognition_task_id is not None:
             row.update(cognition_task_id=cognition_task_id,request_fingerprint=request_fingerprint,validated_action=validated_action.model_dump(mode="json"))
-        candidates=deepcopy(state["joint_candidates"])
+        candidates=dict(state["joint_candidates"])
         refs=set()
         if joint.scene_understanding:
             proposal=joint.scene_understanding.model_dump(mode="json")
@@ -709,5 +709,6 @@ class MapAgent:
 
     def finish(self):
         self.transition(MapAgentPhase.DONE)
+        self.store.checkpoint()
         atomic_json(self.store.root/"audit_summary.json",self.summarize())
         atomic_json(self.store.root/"token_audit.json",self.token_ledger.summary())

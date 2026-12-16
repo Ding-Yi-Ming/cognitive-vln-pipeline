@@ -138,7 +138,7 @@ class MapKnowledgeState:
         while True:
             offset=stream.tell();line=stream.readline()
             if not line:break
-            if not line.endswith(b"\\n"):
+            if not line.endswith(b"\n"):
                 stream.seek(offset);stream.truncate();stream.flush();os.fsync(stream.fileno())
                 break
             self._apply_row(state,ids,json.loads(line))
@@ -148,7 +148,7 @@ class MapKnowledgeState:
         # journals and new row-delta journals are both supported.
         with self.events.open("r+b") as stream:
             line=stream.readline()
-            if not line or not line.endswith(b"\\n"):raise ValueError("incomplete knowledge genesis")
+            if not line or not line.endswith(b"\n"):raise ValueError("incomplete knowledge genesis")
             first=json.loads(line)
             if first.get("kind")!="genesis":raise ValueError("invalid knowledge genesis")
             state=first["state"]
@@ -224,7 +224,11 @@ class MapKnowledgeState:
             data=payload.encode("utf-8");stream.write(data);stream.flush();os.fsync(stream.fileno())
         self.performance["journal_bytes_written"]+=len(data)
         self.performance["journal_seconds"]+=perf_counter()-started
-        self._apply_row(self.state,self.ids,deepcopy(row))
+        # Publish a new root so readers holding the prior revision do not
+        # observe a partly updated map. Changed rows are copied, not history.
+        state=dict(self.state)
+        self._apply_row(state,self.ids,deepcopy(row))
+        self.state=state
         self._remember_journal()
         self._checkpoint_locked()
         append_event(self.root/"patches.jsonl",{"patch_id":patch_id,"revision":revision,
