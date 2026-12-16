@@ -107,13 +107,14 @@ class ElevationEvidence:
         cache[reference]=result
         return result
 
-    def step(self, start, target, forbidden):
+    def step(self, start, target, forbidden, *, support_query=None):
         """Certify one native horizontal action from measured support.
 
         A bounded vertical change at adjacent treads is allowed, but missing
         support, tall obstacles, hazardous cells and unobserved gaps are not.
         The expected elevations are for checking only, never setting the pose.
         """
+        supports=self.supports if support_query is None else support_query
         a, b = np.asarray(start, dtype=float), np.asarray(target, dtype=float)
         delta = b[[0, 2]] - a[[0, 2]]
         distance = float(np.linalg.norm(delta))
@@ -127,12 +128,11 @@ class ElevationEvidence:
         for t in np.linspace(0, 1, max(3, ceil(distance/(self.cell*.45))+1))[1:]:
             p = a + t * (b-a)
             p[1] = previous
-            if self.key(p) in initial and not self.supports(p, previous):
+            levels = supports(p, previous)
+            if not levels:
+                if self.key(p) not in initial:return None
                 p[1] = previous
             else:
-                levels = self.supports(p, previous)
-                if not levels:
-                    return None
                 p[1] = levels[0]
             # Prevent chaining many small changes down an effectively vertical
             # face. Allow one discrete ledge in addition to a 45 degree ramp.
@@ -146,7 +146,7 @@ class ElevationEvidence:
                     continue
                 # A neighboring tread may be higher/lower along the staircase,
                 # but a side drop or narrow ledge must not support the body.
-                levels = self.supports(q, p[1])
+                levels = supports(q, p[1])
                 if not levels or abs(levels[0]-p[1]) > .10:
                     return None
                 q[1] = levels[0]
@@ -161,13 +161,57 @@ class ElevationEvidence:
         along=np.array([delta[0],0.,delta[1]])/distance
         for angle in np.linspace(0,2*np.pi,8,endpoint=False):
             q=result[-1]+self.radius*(np.cos(angle)*along+np.sin(angle)*lateral)
-            levels=self.supports(q,previous)
+            levels=supports(q,previous)
             if not levels:
                 return None
             q[1]=levels[0]
             if forbidden(q):
                 return None
         return result
+
+
+class SweptStepCache:
+    """Bounded exact memoization for remote discovery, never the live guard.
+
+    Trace all support columns and safety vetoes actually queried, including
+    failed early exits. Unchanged dependencies prove the native sweep would
+    take the same deterministic branches. Never quantize motion coordinates.
+    """
+    def __init__(self, capacity=8192):
+        from collections import OrderedDict
+        self.entries=OrderedDict()
+        self.capacity=capacity
+        self.hits=self.misses=0
+        self.evidence=None
+        self.shape=None
+
+    def step(self,evidence,source_id,start,target,forbidden):
+        shape=(evidence.cell,evidence.radius,evidence.agent_height)
+        if self.evidence is not evidence or self.shape!=shape:
+            self.entries.clear();self.evidence=evidence;self.shape=shape
+        key=(source_id,tuple(map(float,start)),tuple(map(float,target)))
+        old=self.entries.get(key)
+        if old is not None:
+            support,veto,path=old
+            if (all(evidence.supported_surfaces(k)==v for k,v in support.items())
+                    and all(bool(forbidden(p))==v for p,v in veto.items())):
+                self.entries.move_to_end(key);self.hits+=1
+                return None if path is None else [np.asarray(p) for p in path]
+        self.misses+=1
+        support={};veto={}
+        def query(p,y):
+            k=evidence.key(p)
+            support[k]=evidence.supported_surfaces(k)
+            return evidence.supports(p,y)
+        def blocked(p):
+            k=tuple(map(float,p));v=bool(forbidden(p))
+            veto[k]=v
+            return v
+        path=evidence.step(start,target,blocked,support_query=query)
+        self.entries[key]=(support,veto,None if path is None else tuple(tuple(map(float,p)) for p in path))
+        self.entries.move_to_end(key)
+        while len(self.entries)>self.capacity:self.entries.popitem(last=False)
+        return path
 
 
 def walked_transition(floors, a, b):

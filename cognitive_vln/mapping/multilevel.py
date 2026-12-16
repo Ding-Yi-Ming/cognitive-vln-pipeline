@@ -238,6 +238,8 @@ class ElevationPassageIndex:
         self.last_stats={}
         self.last_changed_tiles=()
         self.resolved={}
+        from .elevation import SweptStepCache
+        self.step_cache=SweptStepCache()
 
     def tile(self, key):
         return tuple(int(v)//self.tile_cells for v in key)
@@ -324,6 +326,10 @@ def elevation_passages(fusion, floors, previous=(), *, incremental=True):
         todo=tracker.update_full(fusion,floors)
     rows = []
     forbidden = {f.id: elevation_forbidden(fusion, floors, f.id) for f in floors}
+    start_hits,start_misses=tracker.step_cache.hits,tracker.step_cache.misses
+    def sweep(fid,a,b,veto):
+        if incremental:return tracker.step_cache.step(evidence,fid,a,b,veto)
+        return evidence.step(a,b,veto)
     by_id = {f.id:f for f in floors}
     treads = None
     def get_treads():
@@ -395,13 +401,13 @@ def elevation_passages(fusion, floors, previous=(), *, incremental=True):
                                     [a.tolist(),[float(b[0]),float(y),float(b[2])]])
                                     for y in candidates):
                                 continue
-                        first=evidence.step(a,b,veto)
+                        first=sweep(f.id,a,b,veto)
                         if first is None or sign*(first[-1][1]-a[1]) < .074:
                             continue
                         mid=first[-1]
                         path=[a.tolist(),mid.tolist()]
                         if tuple(k2) in second_cells:
-                            second=evidence.step(mid,mid+STEP_DISTANCE*direction,veto)
+                            second=sweep(f.id,mid,mid+STEP_DISTANCE*direction,veto)
                             if (second is not None and sign*(second[-1][1]-mid[1])>=.074 and
                                     sign*(second[-1][1]-a[1])>=MIN_FLIGHT_RISE-1e-8):
                                 path.append(second[-1].tolist())
@@ -423,7 +429,7 @@ def elevation_passages(fusion, floors, previous=(), *, incremental=True):
                             end=np.asarray(path[-1])
                             third_key=evidence.key(end+STEP_DISTANCE*direction)
                             if endpoint_can_change(third_key,end[1],sign):
-                                third=evidence.step(end,end+STEP_DISTANCE*direction,veto)
+                                third=sweep(f.id,end,end+STEP_DISTANCE*direction,veto)
                                 continuation=bool(third is not None and sign*(third[-1][1]-end[1])>=.074)
                             if not continuation:
                                 continuation=supported_landing(evidence,path[-2],end,veto)
@@ -485,7 +491,10 @@ def elevation_passages(fusion, floors, previous=(), *, incremental=True):
             bounded and key in tracker.resolved and tracker.resolved[key] is False)
         add(row)
     tracker.resolved=retained_cache
-    tracker.last_stats.update(raw_candidates=len(rows),selected_passages=len(selected))
+    tracker.last_stats.update(raw_candidates=len(rows),selected_passages=len(selected),
+        swept_step_cache_hits=tracker.step_cache.hits-start_hits,
+        swept_step_cache_misses=tracker.step_cache.misses-start_misses,
+        swept_step_cache_entries=len(tracker.step_cache.entries))
     return selected
 
 

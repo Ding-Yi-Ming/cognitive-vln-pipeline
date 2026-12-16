@@ -398,7 +398,9 @@ class MappingQuality(unittest.TestCase):
                     self.assertTrue(final["decisions"][-1]["choice"]["blocked"])
                     self.assertEqual(final["post_task"]["termination"],"global_blocked")
                     self.assertNotIn("explore_after_stop",final["decisions"][0]["choice"])
-                    self.assertTrue(any(r.get("validation_feedback") for r in calls))
+                    # No admitted target: no paid GPT correction loop.
+                    self.assertFalse(any(r["phase"]=="POST_TASK" for r in calls))
+                    self.assertFalse(any(r.get("validation_feedback") for r in calls))
                     self.assertFalse(read_json(Path(folder)/"coverage_progress.json")[-1]["ready"])
                     validate_task_traces(traces,2)
                     restored=manual.Recorder(Path(folder),sim,cfg)

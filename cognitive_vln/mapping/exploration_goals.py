@@ -199,7 +199,7 @@ def useful_unknown_space(floor,row,views,blocked):
     radius=max(1,int(np.ceil(1./floor.cell)))
     lo=np.maximum(0,center-radius);hi=np.minimum(floor.nav.shape,center+radius+1)
     sl=tuple(slice(int(a),int(b)) for a,b in zip(lo,hi))
-    if any(hi<=lo):return 0.
+    if any(hi<=lo):return 0.,False
     x,z=np.ogrid[lo[0]:hi[0],lo[1]:hi[1]]
     disk=((x-center[0])**2+(z-center[1])**2)<=radius**2
     candidate=disk&~blocked[sl]&~floor.nav[sl]
@@ -210,7 +210,7 @@ def useful_unknown_space(floor,row,views,blocked):
         p=np.asarray(seed)-floor.origin-lo
         if all(p>=0) and all(p<hi-lo) and groups[tuple(p)]:
             ids.add(int(groups[tuple(p)]))
-    if not ids:return 0.
+    if not ids:return 0.,False
     # Compute EDT on a slightly padded actual obstacle mask, not on the
     # candidate mask (known navigable cells are not obstacles).
     pad=max(1,int(np.ceil(.20/floor.cell)))
@@ -218,7 +218,19 @@ def useful_unknown_space(floor,row,views,blocked):
     wider=tuple(slice(int(i),int(j)) for i,j in zip(a,b))
     crop=tuple(slice(int(i),int(j)) for i,j in zip(lo-a,hi-a))
     clear=distance_transform_edt(~blocked[wider])[crop]*floor.cell
-    return float((np.isin(groups,list(ids))&(clear>=.20-1e-8)).sum())*floor.cell**2
+    connected=np.isin(groups,list(ids))
+    area=float((connected&(clear>=.20-1e-8)).sum())*floor.cell**2
+    # A finite sensor raster is not a wall. Preserve a measured interface
+    # with a continuous wide exit at the actual raster boundary, not a crop.
+    need=max(2,int(np.ceil(.30/floor.cell-1e-8)))
+    def wide_run(mask):
+        return len(mask)>=need and np.convolve(mask.astype(int),np.ones(need,dtype=int),"valid").max()>=need
+    exit_open=((lo[0]==0 and wide_run(connected[0,:])) or
+               (hi[0]==floor.nav.shape[0] and wide_run(connected[-1,:])) or
+               (lo[1]==0 and wide_run(connected[:,0])) or
+               (hi[1]==floor.nav.shape[1] and wide_run(connected[:,-1])))
+    direct=cells(row.get("unknown_interface_cells",[]))
+    return area,bool(exit_open and len(direct)>=need)
 
 
 def build_observation_goals(raw_candidates,floors,config,*,spatial_by_floor=None):
@@ -263,12 +275,13 @@ def build_observation_goals(raw_candidates,floors,config,*,spatial_by_floor=None
             if local_height_patch(floor,by_floor):
                 admit,reason=False,"local_height_patch_not_storey"
             elif reason=="direct_unknown_boundary_with_safe_view":
-                area=useful_unknown_space(floor,row,views,blocked_by_floor[floor.id])
+                area,open_exit=useful_unknown_space(floor,row,views,blocked_by_floor[floor.id])
                 evidence["potential_wide_area_m2"]=round(area,4)
+                evidence["open_raster_exit"]=open_exit
                 # A 0.2m² cut would wrongly exclude narrow real entrances.
                 # At least five 10cm cells of potential interior are enough
                 # for a first inspection; leave genuinely unknown data intact.
-                if area<.05-1e-8:
+                if area<.05-1e-8 and not open_exit:
                     admit,reason=False,"insufficient_potential_space"
         # Preserve elevation hypotheses in diagnostics if no safe pose is known.
         row["admission_evidence"]=evidence

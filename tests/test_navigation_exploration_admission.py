@@ -78,3 +78,47 @@ def test_supported_surface_cache_matches_original_and_invalidates():
     verify();ev.columns[(2,2)].add(50);ev.columns[(2,1)].clear();verify()
     ev.columns={(0,0):{0},(0,1):{0},(1,0):{0}}
     verify()
+
+def test_remote_sweep_cache_reuses_exact_dependencies_and_rechecks_veto():
+    from cognitive_vln.mapping.elevation import SweptStepCache
+    ev=ElevationEvidence(.1,.1,.5)
+    for x in range(-8,9):
+        for z in range(-8,9):
+            ev.columns[(x,z)]={0 if x<2 else 6}
+    a,b=[.05,0,.05],[.30,0,.05]
+    veto=set()
+    def blocked(p):return ev.key(p) in veto
+    cache=SweptStepCache(8)
+    def check():
+        cold=ev.step(a,b,blocked)
+        warm=cache.step(ev,0,a,b,blocked)
+        assert (cold is None)==(warm is None)
+        if cold is not None:np.testing.assert_array_equal(cold,warm)
+        return warm
+    assert check() is not None
+    assert cache.misses==1
+    check();assert cache.hits==1
+    ev.columns[(80,80)]={8}
+    check();assert cache.hits==2
+    veto.add(ev.key(b))
+    assert check() is None
+    assert cache.misses==2
+    check();assert cache.hits==3
+    veto.clear();assert check() is not None
+    ev.columns[ev.key(b)].add(20)
+    assert check() is None
+    assert cache.misses==4
+
+def test_actual_raster_exit_can_preserve_narrow_door():
+    f=_floor()
+    free=f.free;free[:]=False;free[1:12,3:22]=True
+    f.nav=free.copy()
+    f.occupied[:]=True;f.occupied[free]=False
+    f.occupied[0,10:14]=False
+    row={**_row(f),"frontier_position":f.xyz((1,11)),"approach_position":f.xyz((2,11)),
+        "approach_positions":[f.xyz((2,11))],"boundary_xz_cells":[[1,z] for z in range(10,14)],
+        "unknown_interface_cells":[[1,z] for z in range(10,14)],
+        "unknown_target_cells":[[0,z] for z in range(10,14)]}
+    audit=build_observation_goals([row],[f],{})
+    assert audit["dispatch_frontiers"]
+    assert audit["dispatch_frontiers"][0]["admission_evidence"]["open_raster_exit"]
