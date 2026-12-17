@@ -598,7 +598,8 @@ def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None,prep
     return list(selected.values())
 
 
-def rebuild_semantics(result, floors, *, retained_base_anchors=(), require_object_regions=False, objects_already_bound=False):
+def rebuild_semantics(result, floors, *, retained_base_anchors=(), require_object_regions=False, objects_already_bound=False,
+                      relation_enricher=None):
     nodes=result["geometry"]["nodes"];edges=result["geometry"]["edges"]
     regions=result["semantic"]["regions"];entities=result["semantic"]["entities"]
     restore_entity_approaches(entities)
@@ -627,6 +628,8 @@ def rebuild_semantics(result, floors, *, retained_base_anchors=(), require_objec
         nodes, edges, entities, set(result.get("decision_graph",{}).get("nodes",[])))
     result["semantic"]["relations"]=bind_automatic_relations(nodes,edges,entities,regions)
     portal_anchors=bind_structural_portals(result)
+    if relation_enricher is not None:
+        relation_enricher(result)
     refresh_dimensions(nodes,edges,entities)
     return rebuild_route_graph(result, retained_base_anchors=retained_base_anchors, portal_anchors=portal_anchors)
 
@@ -768,7 +771,7 @@ def bind_approach_pins(row, patch, observer, edges):
 
 
 @timed("final_evidence")
-def build_geometry_evidence(auto, review, capture, traces, *, region_reviewer=None):
+def build_geometry_evidence(auto, review, capture, traces, *, region_reviewer=None, online_state=None):
     """Apply GPT's semantic deltas, then refine landings on frozen free space."""
     validate_detector_owned_objects(review, auto)
     result=deepcopy(auto);nodes=result["geometry"]["nodes"]
@@ -838,8 +841,21 @@ def build_geometry_evidence(auto, review, capture, traces, *, region_reviewer=No
     bind_object_regions(result, floors, require_bound=require_bound)
     if region_reviewer is not None and require_bound:
         region_reviewer(result)
+    # Native region ownership and any explicitly enabled legacy repair
+    # have finished. Only now enrich the canonical objects, before deriving
+    # navigation targets or route evidence; bind_object_regions would erase
+    # these fallbacks if called after the transfer.
+    relation_enricher=None
+    if online_state is not None:
+        from .online_semantic_transfer import PROTOCOL,transfer_online_entities,transfer_online_relations
+        plan=transfer_online_entities(result,online_state)
+        def relation_enricher(current):
+            summary=transfer_online_relations(current,online_state,plan)
+            current["source"]["online_semantic_transfer_summary"]=summary
+            current["source"]["online_semantic_transfer_protocol"]=PROTOCOL
     refine_object_approaches(result, floors, observer)
-    rebuild_semantics(result,floors,require_object_regions=require_bound,objects_already_bound=True)
+    rebuild_semantics(result,floors,require_object_regions=require_bound,objects_already_bound=True,
+                      **({"relation_enricher":relation_enricher} if relation_enricher is not None else {}))
     for index,row in enumerate(review.get("relations",[])):
         if any(x not in regions and x not in entities for x in (row["subject"],row["object"])): continue
         if any(entities.get(x,{}).get("status")=="rejected" for x in (row["subject"],row["object"])): continue
@@ -963,7 +979,8 @@ def main(argv=None):
     with agent_context(agent):
         result=build_geometry_evidence(auto,review,capture,traces,region_reviewer=None if native_finalize else lambda current:
             ensure_final_core_regions(current,capture,cfg,dest/"gpt_final_core_regions",
-                image_paths=image_paths,earlier=auto["source"].get("targeted_object_review",{}).get("object_region_fallback")))
+                image_paths=image_paths,earlier=auto["source"].get("targeted_object_review",{}).get("object_region_fallback")),
+                online_state=agent.store.state)
     if agent is not None:agent.sync_map(result,MapAgentPhase.KNOWLEDGE_AUDIT)
     request=read_json(dest/"gpt_review"/"review_request.json")["input"]
     selected=set(request["selected_view_refs"])
@@ -1003,11 +1020,13 @@ def main(argv=None):
         enrich(result, read_json(hints) if hints.exists() else {})
         write_json(dest / "directional-bindings.json", result["semantic_observation_audit"]["directional_bindings"])
     if agent is not None:
-        from .instance_lineage import instance_lineage,resolve_online_relations
+        from .instance_lineage import instance_lineage
         lineage=instance_lineage(agent.store.state["online_instance_history"],agent.store.state["online_instances"],result["semantic"]["entities"])
         write_json(dest/"instance_lineage.json",lineage)
         result["source"]["instance_lineage_summary"]={"versions":len(lineage),"exact":sum(v["canonical_id"] is not None for v in lineage.values()),"unresolved":sum(v["canonical_id"] is None for v in lineage.values())}
-        result["semantic"]["online_relation_audit"]=resolve_online_relations(agent.store.state,lineage,result["semantic"]["entities"],result["semantic"]["regions"])
+        # The earlier two-stage transfer has already validated and materialized
+        # online relations. Do not reintroduce an unvalidated export fallback.
+        result["semantic"].pop("online_relation_audit",None)
         result["semantic"]["online_landmark_hypotheses"]=agent.store.state.get("working_landmarks",{})
         result["semantic"]["room_knowledge"]=agent.store.state.get("room_knowledge",{})
         write_json(dest/"room-knowledge.json",result["semantic"]["room_knowledge"])

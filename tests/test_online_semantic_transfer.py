@@ -101,3 +101,75 @@ def test_confirmed_native_portal_relations_retained_without_new_edges():
     assert {"online:portal","online:connect"}<=set(result["semantic"]["relations"])
     assert "online:uncertain" not in result["semantic"]["relations"]
     assert result["geometry"]==geo
+
+
+def test_early_transfer_updates_native_ownership_audit_without_overwriting_owner():
+    from cognitive_vln.semantic.online_semantic_transfer import transfer_online_entities
+    data,state=fixture()
+    sofa=data["semantic"]["entities"]["sofa"]
+    sofa["region_binding"]={"method":"ambiguous","candidates":[{"region":"room"}],
+                            "requires_gpt_region_review":True}
+    data["semantic_observation_audit"]={"object_region_binding":{
+        "pending_core_ids":["sofa"],"core_region_binding_complete":False,
+        "unbound_retained":1,"unbound_secondary_ids":[]}}
+    plan=transfer_online_entities(data,state)
+    assert plan["summary"]["region_bindings_added"]==1
+    assert sofa["region"]=="room"
+    assert sofa["region_binding"]["method"]=="online_gpt_region_fallback"
+    assert sofa["region_binding"]["selected_region"]=="room"
+    assert sofa["region_binding"]["requires_gpt_region_review"] is False
+    audit=data["semantic_observation_audit"]["object_region_binding"]
+    assert audit["pending_core_ids"]==[] and audit["core_region_binding_complete"]
+    assert audit["unbound_retained"]==0
+    assert "online:r" not in data["semantic"]["relations"]
+
+    data,state=fixture()
+    data["semantic"]["regions"]["hall"]={"entities":[]}
+    data["semantic"]["entities"]["sofa"]["region"]="hall"
+    plan=transfer_online_entities(data,state)
+    assert data["semantic"]["entities"]["sofa"]["region"]=="hall"
+    assert plan["summary"]["region_conflicts"]==1
+
+def test_final_builder_uses_online_owner_before_approaches_and_relations_before_routes(monkeypatch):
+    from cognitive_vln.semantic import map as mapping
+    from cognitive_vln.semantic.online_semantic_transfer import PROTOCOL
+    data,state=fixture()
+    data["source"]["object_label_source"]="sam31_fixed"
+    data["frames"]={};data["floor_maps"]=[]
+    data["semantic"]["regions"]["room"].update(category="living_room",features=[],evidence_refs=[])
+    events=[]
+    def bind(current,floors,**kwargs):
+        events.append("native_binding")
+        current["semantic"]["entities"]["sofa"]["region_binding"]={"method":"ambiguous","candidates":[{"region":"room"}]}
+    def approaches(current,floors,observer):
+        events.append("approaches")
+        sofa=current["semantic"]["entities"]["sofa"]
+        assert sofa["region"]=="room" and sofa["attributes"]["color"]=="white"
+    def auto_relations(*args):
+        events.append("native_relations")
+        return {}
+    def bind_portals(current):
+        events.append("native_portals")
+        return []
+    def routes(current,**kwargs):
+        events.append("routes")
+        assert current["semantic"]["relations"]["online:r"]["subject"]=="sofa"
+        assert current["semantic"]["relations"]["online:owner"]["object"]=="room"
+        assert current["source"]["online_semantic_transfer_protocol"]==PROTOCOL
+        return current
+    monkeypatch.setattr(mapping,"validate_detector_owned_objects",lambda *args:None)
+    monkeypatch.setattr(mapping,"Observations",lambda *args:None)
+    monkeypatch.setattr(mapping,"restore_entity_approaches",lambda *args:None)
+    monkeypatch.setattr(mapping,"bind_object_regions",bind)
+    monkeypatch.setattr(mapping,"refine_object_approaches",approaches)
+    monkeypatch.setattr(mapping,"prefer_closer_verified_bindings",lambda *args:{})
+    monkeypatch.setattr(mapping,"bind_automatic_relations",auto_relations)
+    monkeypatch.setattr(mapping,"bind_structural_portals",bind_portals)
+    monkeypatch.setattr(mapping,"refresh_dimensions",lambda *args:None)
+    monkeypatch.setattr(mapping,"rebuild_route_graph",routes)
+    result=mapping.build_geometry_evidence(data,{"region_updates":{},"entity_updates":{},
+        "new_entities":{},"relations":[]},None,[],online_state=state)
+    assert events==["native_binding","approaches","native_relations","native_portals","routes"]
+    assert result["semantic"]["entities"]["sofa"]["region"]=="room"
+    assert result["source"]["online_semantic_transfer_summary"]["relations_added"]==2
+    assert compact_navigation_map(result)["semantic"]["entities"]["sofa"]["attributes"]["color"]=="white"

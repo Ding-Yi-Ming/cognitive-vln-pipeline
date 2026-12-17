@@ -15,13 +15,16 @@ def freeze_and_export(store,data,output):
     processing={"protocol":"processing_ledger_v6","summary":ledger.summary(),"table_hashes":ledger.verify()}
     store.apply_event(event_id=uuid4().hex,base_revision=store.state["revision"],source="mapping_controller",operation="record_processing_manifest",evidence_refs=[],reason="validated immutable processing ledger",updates={"processing_manifest":processing})
     payload=deepcopy(data)
-    from .online_semantic_transfer import transfer_online_semantics
-    # Apply before compacting or freezing, while final raw mask provenance
-    # and the online landmark identities are both available.
-    transfer_summary=transfer_online_semantics(payload,store.state)
-    # Counts alone support experimental verification; the navigation map
-    # never stores the intermediate landmark records or evidence list.
-    payload.setdefault("source",{})["online_semantic_transfer_summary"]=transfer_summary
+    from .online_semantic_transfer import PROTOCOL
+    # Navigation-derived data must already reflect the transferred semantics.
+    # Never mutate ownership or relations after the navigation graph is built.
+    source=payload.setdefault("source",{})
+    transfer_summary=source.get("online_semantic_transfer_summary",{})
+    if (store.state.get("working_landmarks") or store.state.get("working_relations")) and (
+            source.get("online_semantic_transfer_protocol")!=PROTOCOL or
+            not isinstance(transfer_summary,dict) or "relations_added" not in transfer_summary):
+        raise ValueError("online semantics must be transferred before navigation graph construction")
+    payload.get("semantic",{}).pop("online_relation_audit",None)
     gaps=sorted(k for k,v in store.state["knowledge_gaps"].items() if v.get("status") not in {"resolved","rejected"})
     lineage=payload.get("source",{}).get("instance_lineage_summary",{})
     unresolved_portals=payload.get("semantic",{}).get("unresolved_online_portals",{})

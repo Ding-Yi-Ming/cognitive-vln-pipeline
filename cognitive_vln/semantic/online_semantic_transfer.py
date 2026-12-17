@@ -3,7 +3,9 @@
 Native final instance identity, category, position and safe navigation
 geometry remain authoritative. Online records are not new objects.
 """
-from collections import defaultdict
+from collections import Counter, defaultdict
+
+PROTOCOL="online_semantics_before_navigation_v1"
 from .instance_lineage import instance_lineage,resolve_online_relations
 from .semantic_atoms import atom
 
@@ -35,12 +37,16 @@ def _canonical_regions(data):
         if row.get("canonical_id") in regions:aliases[rid]=row["canonical_id"]
     return regions,aliases
 
-def transfer_online_semantics(data,state):
+def transfer_online_entities(data,state):
+    """Resolve final identity and enrich entities after native ownership binding.
+
+    Return a local plan for relation transfer after native topology is built.
+    No geometric or identity changes are made.
+    """
     from ..mapping.deferred_objects import final_landmark_lineage
     sem=data["semantic"];objects=sem.get("entities",{})
     retained={k:v for k,v in objects.items() if v.get("status")!="rejected"}
     regions,region_ids=_canonical_regions(data)
-    portals=sem.get("portals",{})
     lineage=instance_lineage(state.get("online_instance_history",{}),state.get("online_instances",{}),retained)
     links=final_landmark_lineage(state,retained)
     # Prefer exact native identity, never an inferred nearest-object match.
@@ -110,15 +116,44 @@ def transfer_online_semantics(data,state):
             candidates={c["region"] for c in audit.get("candidates",[]) if isinstance(c,dict) and c.get("region") in regions}
             if not candidates or rid in candidates:
                 obj["region"]=rid
+                if isinstance(obj.get("region_binding"),dict):
+                    obj["region_binding"].update(method="online_gpt_region_fallback",
+                        selected_region=rid,requires_gpt_region_review=False)
                 members=regions[rid].setdefault("entities",[])
                 if eid not in members:members.append(eid);members.sort()
                 region_added+=1
             else:region_conflicts+=1
+    # Ownership was supplemented after native binding. Refresh its derived
+    # audit so a resolved core object no longer looks pending at freeze time.
+    binding=data.get("semantic_observation_audit",{}).get("object_region_binding")
+    if isinstance(binding,dict):
+        unbound={eid for eid,obj in retained.items() if obj.get("region") is None}
+        binding["unbound_retained"]=len(unbound)
+        binding["counts"]=dict(sorted(Counter(
+            obj["region_binding"]["method"] for obj in retained.values()
+            if obj.get("region_binding",{}).get("method")).items()))
+        for key in ("pending_core_ids","unbound_secondary_ids"):
+            if key in binding:binding[key]=[eid for eid in binding[key] if eid in unbound]
+        if "pending_core_ids" in binding:
+            binding["core_region_binding_complete"]=not binding["pending_core_ids"]
+        if "unbound_secondary_ids" in binding:
+            binding["unbound_secondary_count"]=len(binding["unbound_secondary_ids"])
+    return {"lineage":lineage,"authoritative":authoritative,
+            "summary":{"matched_landmark_records":assigned,"unresolved_landmark_records":unresolved,
+            "attributes_added":attributes_added,"region_bindings_added":region_added,
+            "attribute_conflicts":attribute_conflicts,"region_conflicts":region_conflicts}}
+
+def transfer_online_relations(data,state,plan):
+    """Append only validated relations after native relations and portals exist."""
+    sem=data["semantic"]
+    retained={k:v for k,v in sem.get("entities",{}).items() if v.get("status")!="rejected"}
+    regions,region_ids=_canonical_regions(data)
+    portals=sem.get("portals",{})
     # Resolve aliases before rewriting relations. Explicitly conflicting
     # provisional identities are not used by either the attributes or relations.
-    relation_audit=resolve_online_relations(state,lineage,retained,
+    relation_audit=resolve_online_relations(state,plan["lineage"],retained,
                   {**regions,**{k:regions[v] for k,v in region_ids.items()}},portals,
-                  landmark_lineage=authoritative)
+                  landmark_lineage=plan["authoritative"])
     relations=sem.setdefault("relations",{})
     signatures={(v.get("subject"),v.get("type"),v.get("object")) for v in relations.values()}
     # Only semantic relations supported by the current map schema. Physical
@@ -156,7 +191,11 @@ def transfer_online_semantics(data,state):
     # The legacy compact exporter must not reintroduce rejected/unverified
     # online relations after this validated transfer.
     sem.pop("online_relation_audit",None)
-    return {"matched_landmark_records":assigned,"unresolved_landmark_records":unresolved,
-            "attributes_added":attributes_added,"region_bindings_added":region_added,
-            "attribute_conflicts":attribute_conflicts,"region_conflicts":region_conflicts,
-            "relations_added":added}
+    return {**plan["summary"],"relations_added":added}
+
+def transfer_online_semantics(data,state):
+    """Compatibility helper for callers which already own a complete map.
+
+    Production mapping uses the two stages at their respective build points.
+    """
+    return transfer_online_relations(data,state,transfer_online_entities(data,state))
