@@ -360,12 +360,7 @@ class LandmarkMappingTests(unittest.TestCase):
                     assert a_pair[0] == b_pair[0] == "shared:front"
                     assert len(set(a_pair[1:]+b_pair[1:])) == 4
                     assert len(request["images"]) == 4
-                    assert ctx["a"]["position_m"] == [.1,0,.2]
-                    assert all(set(record) == {"position_m","bounds_xyz_m",
-                                               "size_xyz_m","aabb_volume_m3","view_pairs"} for record in ctx.values())
-                    assert ctx["a"]["bounds_xyz_m"] == [[0.,0.,0.],[.1,.1,.1]]
-                    assert ctx["a"]["size_xyz_m"] == [.1,.1,.1]
-                    assert ctx["a"]["aabb_volume_m3"] == .001
+                    assert all(set(record) == {"view_pairs"} for record in ctx.values())
                     return {"text":json.dumps({"objects":{"a":checks("pillow"),
                                 "b":checks("pillow",mask=False,suspects=["shared:front"])}})}
             audit = annotate_landmarks(manifest,root/"review",
