@@ -8,6 +8,7 @@ from collections import defaultdict
 import json
 import math
 import random
+import time
 from pathlib import Path
 import torch
 import torch.nn.functional as F
@@ -153,12 +154,42 @@ def load_checkpoint(path,device):
     return state
 
 
+def wait_for_cuda_budget(device, budget_mib):
+    """Wait between batches if other processes occupy the required GPU capacity."""
+    if not budget_mib:
+        return
+    if budget_mib<0 or device.type!='cuda':
+        raise ValueError('a positive CUDA budget requires a CUDA device')
+    waiting=False
+    while True:
+        free,total=torch.cuda.mem_get_info(device)
+        if budget_mib*2**20>total:
+            raise ValueError('CUDA budget exceeds device capacity')
+        # The budget covers this entire job. Include memory already held by our
+        # allocator so long-running workers cannot block on their own cache.
+        available=(free+torch.cuda.memory_reserved(device))//2**20
+        if available>=budget_mib:
+            if waiting:
+                print(json.dumps({'cuda_ready_mib':available}),flush=True)
+            return
+        if not waiting:
+            with torch.cuda.device(device):
+                torch.cuda.empty_cache()
+            waiting=True
+        print(json.dumps({'waiting_for_cuda_mib':budget_mib,'available_mib':available}),flush=True)
+        time.sleep(30)
+
+
 def run(args):
     cfg=json.loads(Path(args.config).read_text()); seed=cfg['seed']; random.seed(seed); torch.manual_seed(seed)
     patience=cfg.get('early_stopping_patience')
     if patience is not None and (type(patience) is not int or patience<1):
         raise ValueError('early_stopping_patience must be a positive integer')
-    device=torch.device(args.device); manifest=load_manifest(args.manifest,official_proxy_holdout=args.official_proxy_holdout)
+    device=torch.device(args.device)
+    budget=getattr(args,'cuda_budget_mib',0)
+    if budget<0 or (budget and device.type!='cuda'):
+        raise ValueError('a positive CUDA budget requires a CUDA device')
+    manifest=load_manifest(args.manifest,official_proxy_holdout=args.official_proxy_holdout)
     def rows_for(split,ann,ref,labels=None):
         rows,audit=generate_samples(manifest[split],ann,ref,split=split,stride=cfg['stride'],labels_path=labels)
         counts={scene:0 for scene in manifest[split]}
@@ -173,6 +204,7 @@ def run(args):
     if not train or not val: raise ValueError('nonempty building-disjoint train and validation required')
     vocab=vocabulary([v['graph'] for v in manifest['train'].values()])
     if cfg['slots']['goal']!=1: raise ValueError('goal decoder needs one slot')
+    wait_for_cuda_budget(device,budget)
     base=LanguageBackbone(args.weights,unfreeze_top=0).to(device).eval()
     model=model_from(cfg,base.dim).to(device); decoder=decoder_from(cfg,vocab).to(device)
     buildings={s:sorted(manifest[s]) for s in manifest}
@@ -196,6 +228,7 @@ def run(args):
     for epoch in range(cfg['epochs']):
         model.train(not bool(args.probe)); decoder.train(); records=[]
         for rows in grouped_batches(train,cfg['batch_size'],seed+epoch):
+            wait_for_cuda_budget(device,budget)
             opt.zero_grad(set_to_none=True)
             loss,metrics=execute(model,decoder,backbone,rows,vocab,device,cfg,args.baseline,teacher=teacher,training=True,seed=seed)
             if not torch.isfinite(loss): raise RuntimeError('nonfinite loss')
@@ -205,6 +238,7 @@ def run(args):
         model.eval(); decoder.eval(); vr=[]
         with torch.no_grad():
             for rows in grouped_batches(val,cfg['batch_size'],seed,shuffle=False):
+                wait_for_cuda_budget(device,budget)
                 _,m=execute(model,decoder,backbone,rows,vocab,device,cfg,args.baseline,seed=seed); vr.append(m)
         epoch_report={'epoch':epoch+1,'train':aggregate(records),'validation':aggregate(vr)}; hist.append(epoch_report)
         state={'protocol':'ip-hme-compression-v2','feature_version':FEATURE_VERSION,'model':model.state_dict(),'decoder':decoder.state_dict(),'backbone':base.state_dict(),'config':cfg,'vocabulary':vocab,'baseline':args.baseline,'epoch':epoch+1,'probe':bool(args.probe),'buildings':buildings,'official_proxy_holdout':args.official_proxy_holdout}
@@ -217,7 +251,7 @@ def run(args):
         stale=epoch+1-best_epoch
         stop=patience is not None and stale>=patience and epoch+1<cfg['epochs']
         report={'config':cfg,'baseline':args.baseline,'frozen_probe':bool(args.probe),'official_proxy_holdout':args.official_proxy_holdout,'teacher':args.teacher,'parameters':{'map':model.num_parameters(),'decoder':sum(p.numel() for p in decoder.parameters()),'language':sum(p.numel() for p in base.parameters())},'train_audit':ta,'val_audit':va,'buildings':state['buildings'],'history':hist}
-        report.update(best_epoch=best_epoch,early_stopped=stop)
+        report.update(best_epoch=best_epoch,early_stopped=stop,cuda_budget_mib=budget)
         (root/'report.json').write_text(json.dumps(report,indent=2),encoding='utf-8'); print(json.dumps(epoch_report),flush=True)
         if stop:
             print(json.dumps({'early_stopping':{'best_epoch':best_epoch,'stale_epochs':stale,'best_decode_loss':best}}),flush=True)
@@ -229,6 +263,7 @@ def run(args):
         state=load_checkpoint(root/'best.pt',device); model.load_state_dict(state['model']); decoder.load_state_dict(state['decoder']); model.eval(); decoder.eval(); tr=[]
         with torch.no_grad():
             for rows in grouped_batches(test,cfg['batch_size'],seed,shuffle=False):
+                wait_for_cuda_budget(device,budget)
                 _,m=execute(model,decoder,backbone,rows,vocab,device,cfg,args.baseline,seed=seed); tr.append(m)
         report['test_audit']=ts; report['test']=aggregate(tr); (root/'report.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
 
@@ -237,6 +272,7 @@ def main():
     p=argparse.ArgumentParser()
     for name in ('config','manifest','train-annotation','train-reference','val-annotation','val-reference','weights','output'): p.add_argument('--'+name,required=True)
     for name in ('train-labels','val-labels','test-annotation','test-reference','test-labels','teacher','probe'): p.add_argument('--'+name)
+    p.add_argument('--cuda-budget-mib',type=int,default=0,help='Wait for this much total GPU capacity including our own allocator, in MiB')
     p.add_argument('--official-proxy-holdout',action='store_true',help='offline representation evaluation ONLY on disjoint official TRAIN buildings'); p.add_argument('--baseline',choices=BASELINES,default='ip_hme'); p.add_argument('--device',default='cpu')
     run(p.parse_args())
 

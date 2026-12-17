@@ -94,3 +94,10 @@ of Transformers EarlyStoppingCallback to the project training loop. Without
 the setting, training runs for the configured epoch count. The report records
 `best_epoch` and `early_stopped`. Use `best.pt` for model selection and
 `last.pt` for the final completed epoch.
+
+On shared GPUs, pass e.g. `--cuda-budget-mib 12288` to pretraining. After CPU
+sample preparation, the worker waits for enough capacity before model placement
+and checks again before each batch. It counts device free memory plus memory
+reserved by its own PyTorch allocator. While waiting it releases unused cached
+blocks and retries every 30 seconds. This check cannot reserve the GPU against
+concurrent allocations. It leaves the precision, data order and batch size unchanged.

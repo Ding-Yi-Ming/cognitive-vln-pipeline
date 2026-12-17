@@ -156,3 +156,26 @@ def test_validation_patience_resets_and_retains_best(tmp_path,data,monkeypatch):
     assert report['early_stopped'] and report['best_epoch']==3 and len(report['history'])==5
     assert pretrain.load_checkpoint(root/'last.pt','cpu')['epoch']==5
     assert pretrain.load_checkpoint(root/'best.pt','cpu')['epoch']==3
+
+
+def test_shared_cuda_budget(monkeypatch,capsys):
+    from contextlib import nullcontext
+    from cognitive_vln.ip_hme import pretrain
+    device=torch.device('cuda:0')
+    mib=2**20
+    capacity=iter([4,7,9])
+    calls=[]
+    monkeypatch.setattr(torch.cuda,'mem_get_info',lambda dev:(next(capacity)*mib,20*mib))
+    monkeypatch.setattr(torch.cuda,'memory_reserved',lambda dev:3*mib)
+    monkeypatch.setattr(torch.cuda,'device',lambda dev:nullcontext())
+    monkeypatch.setattr(torch.cuda,'empty_cache',lambda:calls.append('release'))
+    monkeypatch.setattr(pretrain.time,'sleep',lambda n:calls.append(n))
+    pretrain.wait_for_cuda_budget(torch.device('cpu'),0)
+    pretrain.wait_for_cuda_budget(device,12)
+    assert calls==['release',30,30]
+    assert 'cuda_ready_mib' in capsys.readouterr().out
+    monkeypatch.setattr(torch.cuda,'mem_get_info',lambda dev:(1*mib,10*mib))
+    with pytest.raises(ValueError,match='capacity'):
+        pretrain.wait_for_cuda_budget(device,12)
+    with pytest.raises(ValueError,match='CUDA device'):
+        pretrain.wait_for_cuda_budget(torch.device('cpu'),12)
