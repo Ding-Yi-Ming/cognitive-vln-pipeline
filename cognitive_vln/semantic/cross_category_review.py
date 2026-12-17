@@ -17,33 +17,22 @@ from .local_category_agreement import (REVIEW_CLASSES, REVIEW_VOCABULARY_PROMPT,
     review_category, gpt_category, category_check, same_carrier_names)
 
 PROTOCOL = "surface_identity_and_blind_carrier_review_v5_one_name_per_object"
-PROMPT = """Compare two measured indoor candidates in each pair, separately from other pairs.
-No detector categories are provided. Independently identify each actual physical item.
-Inspect their red-marked contexts/crops and all target survey outlines using the
-1-based image indices. Cyan projected context is not a mask; use it only to
-recognize the whole physical item. XYZ, measured box size and shared 3D surface fractions
-are observations, NOT proof of identity. A shared_view_ref means the same
-camera image; inspect the two distinct red outlines, not the whole photograph.
-Is the target a non-independent integral part of the reference, the same whole
-object, a distinct physical object, or unclear? A TV display fragment is part of
-the TV, a table base part of the table, and an integrated glowing mirror border
-part of the mirror. A loose pillow on a sofa, a cup on a table, a separate lamp
-beside a mirror, and two adjacent chairs are distinct even if surfaces overlap.
-Do not dismiss partly visible whole objects, or infer components from overlap,
-size, room type or category alone. If any target views disagree or identity is
-unclear, use uncertain. First decide physical identity. If same_object, choose exactly ONE final physical name from the allowed vocabulary, and copy that identical name into target_category and reference_category. The initial labels are not authoritative. For distinct objects choose each name separately; do not force agreement. Use null when evidence is insufficient.
-For an integral target part with no independent physical identity, target_category must be null.
-Do not merge or alter geometry.
-Output one compact JSON object keyed directly by the actual input pair IDs.
-Example: {"ID":{"relation":"distinct","target_category":"chair",
-"reference_category":"chair","evidence":"separate visible objects"}}
-Replace ID with the real input key. Use one relation: component, same_object,
-distinct, uncertain. Use only allowed categories or null. Include each ID
-once. Keep evidence to one short visible feature. No wrapper, Markdown or prose.
-Start with { and end with }. Do NOT explain before or after the JSON.
-For component, reference must be the identifiable physical carrier, and all
-shown target outlines must be its integral part, not a separate object.
+PROMPT = """Compare the red-marked target and reference physical objects, independently for each pair.
+Use the indexed context/crop images and target survey outlines. A cyan projection
+is identity context, not a mask. A shared_view_ref is the same camera image;
+compare its two distinct outlines. Do not infer identity from overlap alone.
+Choose same_object, component (integral target part of reference), distinct,
+or uncertain. Loose pillows, separate lamps and adjacent chairs are distinct;
+partial visibility alone is not a component. If target views disagree, use uncertain.
+For same_object return one physical name in both category fields. For component,
+target_category is null; name the reference carrier. Otherwise name each
+independent item or use null if unclear. Detector names are hidden.
+Return JSON keyed by pair IDs, no prose:
+{"ID":{"relation":"distinct","target_category":"chair","reference_category":"chair","evidence":"two separate seats"}}
+Use allowed categories or null, one short visible reason, and every requested ID.
+Do not alter geometry.
 """ + "\n" + REVIEW_VOCABULARY_PROMPT
+
 
 def find_conflicts(frozen, proposals, pending, *, post_label=False):
     """Separate initial visual conflict retrieval from measured identity retrieval.
@@ -147,7 +136,7 @@ def validate_pair_verdicts(value, expected, proposals, local=None, *, open_gpt=F
     return valid,errors
 
 
-def pair_request(frozen,path,pairs,cfg,proposals):
+def pair_request(frozen,path,pairs,cfg,proposals, *, compact_local=False):
     """Target gets its usual complete view evidence, plus an exact paired view.
 
     Reference evidence is read-only. Preserve explicit per-mask image indices,
@@ -167,7 +156,8 @@ def pair_request(frozen,path,pairs,cfg,proposals):
     for pid,pair in pairs.items():
         target,reference=pair["target"],pair["reference"]
         shared=pair["shared_view_ref"]
-        refs,paths,ctx=_batch_evidence(frozen,path,[target],cfg["review_views"],survey=True)
+        refs,paths,ctx=_batch_evidence(frozen,path,[target],cfg["review_views"],survey=True,
+            include_projected_context="risk" if compact_local else True)
         info=ctx[target];add(info,paths)
         if shared and shared not in info["primary_refs"]:
             _,extra,extra_ctx=_batch_evidence(frozen,path,[target],1,preferred_refs={target:[shared]},include_projected_context=False)
@@ -175,7 +165,8 @@ def pair_request(frozen,path,pairs,cfg,proposals):
             info["image_layout"].extend(extra_info["image_layout"])
             info["allowed_refs"]=list(dict.fromkeys([*info["allowed_refs"],shared]))
         preferred=[shared] if shared else []
-        _,paths,ctx=_batch_evidence(frozen,path,[reference],1,preferred_refs={reference:preferred})
+        _,paths,ctx=_batch_evidence(frozen,path,[reference],1,preferred_refs={reference:preferred},
+            include_projected_context="risk" if compact_local else True)
         reference_info=ctx[reference];add(reference_info,paths)
         # Suppression requires every frozen target observation to have a
         # uniquely identified displayed outline. Older/incomplete evidence
@@ -193,12 +184,13 @@ def pair_request(frozen,path,pairs,cfg,proposals):
         paired=bool(shared and shared in reference_info["primary_refs"] and
                     any(x.get("ref")==shared and x["role"]=="outlined_crop" for x in info["image_layout"]))
         coverage[pid]={"complete_target_evidence":complete,"paired_high_resolution":paired}
-        compact=compact_validation_context({target:info,reference:reference_info})
+        compact=compact_validation_context({target:info,reference:reference_info},include_metric=not compact_local)
         payload[pid]={"target_id":target,"reference_id":reference,
                       "target":compact[target],"reference":compact[reference],
-                      "target_surface_fraction":pair["target_surface_fraction"],
-                      "reference_surface_fraction":pair["reference_surface_fraction"],
                       "shared_view_ref":shared if paired else None}
+        if not compact_local:
+            payload[pid].update(target_surface_fraction=pair["target_surface_fraction"],
+                                reference_surface_fraction=pair["reference_surface_fraction"])
     return images,payload,coverage
 
 
@@ -216,7 +208,21 @@ def review_pairs(worker,path,frozen,pairs,cfg,proposals,local,cache,stats):
     ids=list(pairs)
     def attempt(remaining, retry=False):
         try:
-            images,context,seen=pair_request(frozen,path,remaining,cfg,proposals)
+            images,context,seen=pair_request(frozen,path,remaining,cfg,proposals,compact_local=True)
+            # Bound actual deduplicated images, not merely pair count.
+            # A single oversized pair retains its complete evidence.
+            limit=cfg.get("landmark_local_max_images")
+            if limit and len(images)>limit and len(remaining)>1:
+                items=list(remaining.items())
+                mid=len(items)//2
+                attempt(dict(items[:mid]),retry)
+                attempt(dict(items[mid:]),retry)
+                return
+            stats["pair_requests_planned"]=stats.get("pair_requests_planned",0)+1
+            stats["pair_images_total"]=stats.get("pair_images_total",0)+len(images)
+            stats["pair_images_max"]=max(stats.get("pair_images_max",0),len(images))
+            if limit and len(images)>limit:
+                stats["pair_oversized_single"]=stats.get("pair_oversized_single",0)+1
             coverage.update(seen)
             req={"images":images,"prompt":PROMPT+"\n"+json.dumps(context,separators=(",",":"))+
                  ("\nReturn the requested pair ID as compact JSON only." if retry else ""),
