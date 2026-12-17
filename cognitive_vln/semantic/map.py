@@ -941,15 +941,27 @@ def main(argv=None):
     image_paths = {ref: detector_root/"detector_rgb"/(ref.split(":")[0])/(ref.split(":")[1]+".jpg")
                    for ref in old.get("semantic_observation_audit", {}).get("detector_refs", [])}
     if agent is not None:agent.sync_map(auto,MapAgentPhase.ENTITY_REVIEW)
-    with agent_context(agent):
-        review=agent.run_tool("REQUEST_ENTITY_REVIEW",lambda:run_review(auto,capture,traces,dest/"gpt_review",cfg,image_paths=image_paths))
+    native_finalize=not cfg.get("offline_finalization",{}).get("repeat_final_gpt_review",True)
+    if native_finalize:
+        # Instance labeling/identity review has already happened in the
+        # preceding offline stage. Online GPT supplies spatial semantics.
+        # Do not run the old whole-map/ownership/portal review a second time.
+        review={"scene":auto["source"]["scene"],"review":"native online-semantic consolidation",
+                "region_updates":{},"entity_updates":{},"new_entities":{},
+                "relations":[],"revisit_requests":[]}
+        write_json(dest/"gpt_review"/"review_request.json",{"input":{
+            "selected_view_refs":[],"acquired_view_count":sum(len(f["views"]) for f in auto["frames"].values()),
+            "image_manifest":[],"native_image_refs":[]}})
+    else:
+        with agent_context(agent):
+            review=agent.run_tool("REQUEST_ENTITY_REVIEW",lambda:run_review(auto,capture,traces,dest/"gpt_review",cfg,image_paths=image_paths))
     review_path=dest/"gpt_review"/"review.json"
     write_json(review_path,review)
     if review["scene"]!=old["source"]["scene"]:
         raise ValueError("review scene differs from capture")
     from .targeted_object_review import ensure_final_core_regions
     with agent_context(agent):
-        result=build_geometry_evidence(auto,review,capture,traces,region_reviewer=lambda current:
+        result=build_geometry_evidence(auto,review,capture,traces,region_reviewer=None if native_finalize else lambda current:
             ensure_final_core_regions(current,capture,cfg,dest/"gpt_final_core_regions",
                 image_paths=image_paths,earlier=auto["source"].get("targeted_object_review",{}).get("object_region_fallback")))
     if agent is not None:agent.sync_map(result,MapAgentPhase.KNOWLEDGE_AUDIT)
@@ -974,7 +986,13 @@ def main(argv=None):
         raise ValueError("whole-map review unresolved: revisit requested nodes; no final map written")
     result["source"].update(v2_map_sha256=file_digest(args.map),review_sha256=file_digest(review_path),
                             teacher_trace_sha256=file_digest(capture/"teacher_trajectories.jsonl"),
-                            whole_map_review_mode="gpt")
+                            whole_map_review_mode="online_gpt_native_finalize" if native_finalize else "gpt")
+    if native_finalize:
+        result["source"]["online_finalization"]={"protocol":"online_gpt_native_finalize_v1",
+            "repeated_final_gpt_review":False,
+            "offline_spatial_gpt_calls":result["source"].get("joint_spatial_portal_audit",{}).get("offline_reanalysis_calls",0),
+            "unresolved_scopes":list(result["source"].get("unresolved_spatial_scopes",[])),
+            "pending_core_region_count":len(result["semantic_observation_audit"].get("object_region_binding",{}).get("pending_core_ids",[]))}
     if result["source"].get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL or result["source"].get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL:
         result["region_connectivity_audit"]=audit_region_connectivity(result)
         write_json(dest/"region_connectivity_audit.json",result["region_connectivity_audit"])

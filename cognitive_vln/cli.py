@@ -98,12 +98,12 @@ def map_scene(argv):
             source=read_json(path).get("source",{})
             mapping = {**cfg["mapping"], "sam31_mode":args.sam31_mode or segmentation_mode(cfg["mapping"])}
             independent=independent_labeling(mapping) and not args.no_detector
-            from .semantic.landmark_mapping import (enabled as landmark_enabled, required_core_prompts,
+            from .semantic.landmark_mapping import (enabled as landmark_enabled, full_offline_prompts,
                                               configure_fixed_landmark_mapping, FIXED_DETECTION_PROTOCOL)
             fixed_landmarks = landmark_enabled({**cfg, "mapping": mapping})
             if fixed_landmarks:
                 configure_fixed_landmark_mapping(mapping)
-                expected_classes = required_core_prompts()
+                expected_classes = full_offline_prompts()
             else:
                 expected_classes=[] if segmentation_mode(mapping) == "automatic" else prompt_vocabulary(mapping,build.read_traces(capture/"teacher_trajectories.jsonl"),
                                                    {r["id"]:r for r in read_json(capture/"frames.json")})
@@ -122,7 +122,7 @@ def map_scene(argv):
             label_source=("sam31_fixed" if not args.no_detector and (independent or not expanded) else "mixed_visual")
             keyframes = SemanticKeyframes.from_mapping(mapping) if not (args.no_detector or args.sam31_all_views) else None
             sampling_policy=("disabled" if args.no_detector else
-                             "dense_pose" if args.sam31_all_views else keyframes.policy)
+                             "dense_pose" if args.sam31_all_views else "fixed_h3_or_keyframe_selection_v1" if fixed_landmarks else keyframes.policy)
             label_cfg = {**cfg, "instance_labeling": dict(cfg.get("instance_labeling", {}))}
             if args.label_model:
                 instance_labeler.use_qwen_label_model(label_cfg, args.label_model)
@@ -189,7 +189,7 @@ def rebuild_map(argv):
         cfg["review"]=current_cfg.get("review",cfg.get("review",{}))
         cfg["instance_labeling"]=current_cfg.get("instance_labeling",{})
         cfg.pop("map_agent",None)
-        for key in ("mapping_agent","portal_review","spatial_understanding"):
+        for key in ("mapping_agent","portal_review","spatial_understanding","offline_finalization","perception"):
             if key in current_cfg:cfg[key]=current_cfg[key]
         if args.label_model:
             instance_labeler.use_qwen_label_model(cfg, args.label_model)

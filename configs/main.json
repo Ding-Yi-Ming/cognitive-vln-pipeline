@@ -228,6 +228,10 @@
     "allow_local_candidates": false
   },
   "protocol": "r2r_ce_official_v1-3",
+  "offline_finalization": {
+    "allow_spatial_gpt_repair": false,
+    "repeat_final_gpt_review": false
+  },
   "region_boundary_review": {
     "max_calls": 3,
     "batch_size": 6,

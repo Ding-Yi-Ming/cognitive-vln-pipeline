@@ -51,7 +51,13 @@ def consolidate_online_spatial(data,capture,traces,config,dest,state):
                 failures[sid]=str(error);conflicts.setdefault(sid,[]).extend(getattr(error,"refs",[]))
         if sid in conflicts:failures.setdefault(sid,"conflicting online region evidence")
     teacher=None
-    budget=config["review"]["max_calls_total"]
+    # In normal Agent mapping the semantic interpretation belongs to the
+    # online phase. Native partitioning and validation may still leave an
+    # explicitly unknown physical scope; only an explicit experiment opts
+    # into a paid offline spatial re-interpretation.
+    allow_repair=config.get("offline_finalization",{}).get("allow_spatial_gpt_repair",True)
+    budget=config["review"]["max_calls_total"] if allow_repair else 0
+    audit["allow_spatial_gpt_repair"]=allow_repair
     context={"scene":data["source"]["scene"],"scopes":{sid:{"floor":s["floor"],"area_m2":s["area_m2"]}
                                                        for sid,s in scopes.items()}}
     audit["unreviewed_scopes"]=sorted(failures)
@@ -70,6 +76,7 @@ def consolidate_online_spatial(data,capture,traces,config,dest,state):
         if teacher is None:teacher=MappingTeacher("gpt",review_settings(config["review"],capture,region=True),dest)
         budget-=1
         audit["targeted_scope_requests"].append({"scope":sid,"refs":actual,"reason":error})
+        audit["offline_reanalysis_calls"]+=1
         try:
             raw=teacher.json_request(REPAIR_PROMPT,request,images)
             if raw.get("scene")!=context["scene"] or set(raw.get("scopes",{}))!={sid}:

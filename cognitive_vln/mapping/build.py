@@ -279,7 +279,7 @@ def build(args,cfg):
             successful_original=set()
             images=stack.enter_context(DetectorImages(cfg,frames,capture,root,meta["scene_identity"]))
             detection_paths = prepare_fixed_detection(cfg,frames,images,capture,root,dense=dense,
-                depth_loader=load_depth,forced_refs=online_refs,all_valid=True) if fixed_landmarks else {}
+                depth_loader=load_depth,forced_refs=online_refs) if fixed_landmarks else {}
             detector=stack.enter_context(open_detector(mapping,root/"detector.log", **({"directed_only": True} if fixed_landmarks else {})))
             detector_meta={**detector.meta,"input":images.metadata(),
                            **({"landmark_detection_protocol":FIXED_DETECTION_PROTOCOL} if fixed_landmarks else {})}
@@ -349,8 +349,19 @@ def build(args,cfg):
                     forced=ref in online_refs
                     if fixed_landmarks:
                         # Only actual archived calibrated RGB-D, never geometry-only aliases.
-                        if ref not in detection_paths:continue
-                        plan={"selected":True,"reason":"photo_level_detection"}
+                        if ref not in detection_paths:
+                            sampling["coverage_plan_skipped"]+=1
+                            append_jsonl(sampling_path,{"view":ref,"reason":"not_selected_for_offline_detection"})
+                            continue
+                        # prepare_fixed_detection owns selection (including the
+                        # legacy keyframe fallback). Do not override H3 or run a
+                        # second independent selector in the detection loop.
+                        if forced:
+                            plan={"selected":True,"reason":"online_evidence_override"}
+                        elif plan is None:
+                            plan={"selected":True,"reason":"dense_pose" if dense else "selected_keyframe"}
+                        elif not plan.get("selected"):
+                            raise ValueError("offline selection disagrees with acquired H3 plan: "+ref)
                         if not original:
                             eid=evidence_id(ref,record.get("source") or "measured_capture")
                             if ledger.photo_status(eid)=="online_completed":
@@ -515,7 +526,7 @@ def build(args,cfg):
                 raise RuntimeError("No SAM 3.1 evidence was produced; inspect detector.log")
         sampling_report={**dict(sampling),"selected_views":len(detector_refs),
                          "policy":"disabled" if args.no_detector else
-                         "dense_pose" if dense else meta.get("semantic_acquisition",{}).get("protocol",ACQUISITION_PROTOCOL) if sampling["coverage_plan_selected"] else keyframes.policy}
+                         "dense_pose" if dense else "fixed_h3_or_keyframe_selection_v1" if fixed_landmarks else meta.get("semantic_acquisition",{}).get("protocol",ACQUISITION_PROTOCOL) if sampling["coverage_plan_selected"] else keyframes.policy}
         if not args.no_detector and keyframes is not None:
             sampling_report.update(redundant_candidates=keyframes.redundant_candidates,
                                    range_m=keyframes.range_m,range_margin_m=keyframes.range_margin_m,near_only=keyframes.near_only,

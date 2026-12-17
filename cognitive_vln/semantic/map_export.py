@@ -31,6 +31,12 @@ def freeze_and_export(store,data,output):
     payload.setdefault("source",{})["room_knowledge_sha256"]=digest(rooms)
     payload["source"]["unresolved_room_ids"]=unresolved_rooms
     partial=bool(unresolved_rooms or payload.get("source",{}).get("unresolved_spatial_scopes") or payload.get("exploration_audit",{}).get("coverage_status")=="partial" or gaps or store.state.get("pending_reviews") or unresolved_portals or lineage.get("unresolved",0) or any(n for k,n in processing["summary"]["detection_status"].items() if k not in {"completed","completed_empty"}))
+    # Native finalization is not permission to declare incomplete semantics
+    # complete. Keep unresolved labels and region ownership explicit.
+    if payload.get("source",{}).get("whole_map_review_mode")=="online_gpt_native_finalize":
+        partial=bool(partial or transfer_summary.get("unresolved_landmark_records",0)
+                     or (payload["source"].get("instance_labeling") or {}).get("unresolved_count",0)
+                     or (payload["source"].get("online_finalization") or {}).get("pending_core_region_count",0))
     payload.setdefault("source",{})["processing_manifest"]=processing
     payload["source"]["freeze_status"]="partial" if partial else "complete"
     payload["source"]["unresolved_knowledge_gaps"]=gaps

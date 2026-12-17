@@ -396,11 +396,14 @@ def _prepare_detection_images(config, frames, images, capture, *, dense, depth_l
         for view, record in frame["views"].items():
             ref=f"{frame['id']}:{view}"
             forced=ref in forced_refs
-            if not dense and not forced and (record.get("semantic_replaced_by") or record.get("rgb_role")=="geometry_only"):continue
+            if not record.get("rgb") or not record.get("depth") or record.get("rgb_role")=="geometry_only":continue
+            # Render-primary mapping keeps the selected rendered evidence.
+            # Native photos supplement it; they never replace its geometry.
+            if not dense and not forced and record.get("semantic_replaced_by") and not config["mapping"].get("render_primary_instances",False):continue
             camera = record["camera"]
             original=is_original(record)
             sig = ("original",record["photo_id"]) if original else pose_signature(camera) if dense else None
-            if frame.get("geometry_reused_from") or (dense and sig in seen):
+            if frame.get("geometry_reused_from") or (dense and sig in seen and not forced):
                 continue
             plan=acquisition_decision(frame,view,dense)
             if not forced and plan is not None and not plan["selected"]:
@@ -436,7 +439,7 @@ def prepare_fixed_detection(config, frames, images, capture, output, *, dense, d
     else:
         paths = _prepare_detection_images(config, frames, images, capture, dense=dense, depth_loader=depth_loader,forced_refs=forced_refs)
     audit = {"protocol": LANDMARK_PROTOCOL, "detection_protocol": FIXED_DETECTION_PROTOCOL,
-             "status": "disabled", "reason": "photo_level_full_detection",
+             "status": "disabled", "reason": "explicit_all_valid" if all_valid else "dense_pose" if dense else "selected_acquired_photos",
              "selected_views": len(paths), "prompt_classes": full_offline_prompts(),"online_evidence_overrides":sorted(forced_refs),
              "attribute_only_prompts": sorted(ATTRIBUTE_ONLY_PROMPTS),
              "qwen_discovery_calls": 0}

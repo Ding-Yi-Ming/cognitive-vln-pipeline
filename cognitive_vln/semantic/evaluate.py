@@ -240,10 +240,15 @@ def validate_frozen_map(data, policy, *, allow_coarse=False):
             and handoff.get("native_validation_errors")==0 and labeling.get("coarse_experimental") is True
             and source.get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL
             and (data.get("region_refinement") or {}).get("protocol")==GLOBAL_REGION_PROTOCOL)
+    native=(source.get("whole_map_review_mode")=="online_gpt_native_finalize"
+            and (source.get("online_finalization") or {}).get("protocol")=="online_gpt_native_finalize_v1"
+            and (source.get("online_finalization") or {}).get("repeated_final_gpt_review") is False
+            and source.get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL
+            and (data.get("region_refinement") or {}).get("protocol")==GLOBAL_REGION_PROTOCOL)
     if (not audit.get("ready") or audit.get("reference_used") is not False
             or source.get("uses_reference_geometry") is not False
             or source.get("task_mapping_protocol")!="task_integrated_semantic_then_global_v3"
-            or (source.get("whole_map_review_mode")!="gpt" and not coarse)
+            or (source.get("whole_map_review_mode")!="gpt" and not coarse and not native)
             or audit.get("completion_claim")!="task_integrated_then_global_sensor_evidence_only"
             or data["settings"].get("geometry_mode")!="sensor_connected"):
         raise ValueError("evaluation requires a GPT-reviewed reference-free sensor-connected map")
@@ -252,7 +257,7 @@ def validate_frozen_map(data, policy, *, allow_coarse=False):
             source.get("elevation_connector_protocol")!=ELEVATION_CONNECTOR_PROTOCOL):
         raise ValueError("evaluation requires the current frozen map schema and paired elevation anchors")
     assert_connected_graph(geometry["nodes"],geometry["edges"],data["decision_graph"])
-    if coarse or source.get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL or source.get("region_refinement_protocol"):
+    if coarse or native or source.get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL or source.get("region_refinement_protocol"):
         audit_region_connectivity(data)
     if coarse and source.get("whole_map_review_mode")!="gpt":
         return "coarse_experimental"
