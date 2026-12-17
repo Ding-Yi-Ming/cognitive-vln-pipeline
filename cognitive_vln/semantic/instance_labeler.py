@@ -84,6 +84,7 @@ def settings(config):
            "near_visual_premerge": True,
            "native_incremental_supplement": True,
            "reuse_online_semantics": False, "landmark_local_max_images": None,
+           "risk_based_gpt_review": False,
            **config.get("instance_labeling", {})}
     if cfg["model"] not in MODELS:
         raise ValueError("instance_labeling.model must be Qwen3.8-27B or Qwen3.5-9B")
@@ -105,8 +106,9 @@ def settings(config):
     if cfg["landmark_local_max_images"] is not None and (
             type(cfg["landmark_local_max_images"]) is not int or cfg["landmark_local_max_images"] <= 0):
         raise ValueError("invalid instance_labeling.landmark_local_max_images")
-    if type(cfg["reuse_online_semantics"]) is not bool:
-        raise ValueError("invalid instance_labeling.reuse_online_semantics")
+    for key in ("reuse_online_semantics","risk_based_gpt_review"):
+        if type(cfg[key]) is not bool:
+            raise ValueError(f"invalid instance_labeling.{key}")
     if cfg["review_model"] is not None and cfg["review_model"] not in MODELS:
         raise ValueError("invalid instance_labeling.review_model")
     if not isinstance(cfg["landmark_gpt_model"], str) or not cfg["landmark_gpt_model"].strip():
@@ -613,8 +615,11 @@ def apply_labels(frozen, audit):
         row["mask_geometry_evidence"]=old
         row["detector_evidence"]={"tier":"candidate","reasons":["mask_score_not_semantic_confidence"],
                                   "category_source":"vlm","confidence_is_calibrated":False}
-        if verdict.get("review_stage") == "gpt":
+        if verdict.get("review_stage") in {"gpt","online_gpt_native"}:
             row["gpt_object_review"] = "confirmed"
+        if verdict.get("review_stage")=="online_gpt_native":
+            row["vlm_annotation"]["semantic_origin"]="online_gpt"
+            row["vlm_annotation"]["model"]="online_gpt"
         result[eid]=row
     # A subordinate item is still an actual measured item, not a duplicate.
     # Preserve its category, location, and citation as parent metadata without

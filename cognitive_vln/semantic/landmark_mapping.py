@@ -933,7 +933,29 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
 def gpt_review_reasons(row, verdict, cfg):
     proposal=proposed_label_evidence(row)
     reasons=[]
-    if mandatory_gpt_category(proposal["proposed_category"]) or mandatory_gpt_category((verdict or {}).get("category")) or mandatory_gpt_category((verdict or {}).get("qwen_category")):
+    from .online_review_reuse import PROTOCOL as ONLINE_REUSE_PROTOCOL
+    v=verdict or {}
+    online=v.get("validation_protocol")==ONLINE_REUSE_PROTOCOL
+    risk_based=cfg.get("risk_based_gpt_review",False)
+    clean=(v.get("status")=="confirmed" and all(v.get("checks",{}).get(k) is True
+            for k in ("category_correct","mask_correct","instance_consistent"))
+            and not v.get("issues") and not v.get("suspect_refs"))
+    # For navigation, semantic certainty and multi-view completeness are
+    # different. A reliable measured XYZ is mandatory for waiving a risk
+    # review, but it need not be observed from three separate stations.
+    from ..pipeline.surface_voxels import GRAPH_FIELD,decode_surface
+    position=row.get("position")
+    measured=(isinstance(position,(tuple,list)) and len(position)==3
+              and all(np.isfinite(x) for x in position)
+              and any(decode_surface(o["values"].get(GRAPH_FIELD,"")) for o in row.get("attributes",[])))
+    # Exact, uniquely grounded online GPT labels already have GPT semantic
+    # evidence. Do not apply the Qwen-only category agreement/mandatory gate.
+    mandatory=any(mandatory_gpt_category(c) for c in
+                 (proposal["proposed_category"],v.get("category"),v.get("qwen_category")))
+    optical={"mirror","blind","window blind","curtain","shower curtain",
+             "glass table","glass cabinet","glass door","glass panel","glass partition"}
+    actual_optical=any(c in optical for c in (proposal["proposed_category"],v.get("category"),v.get("qwen_category")))
+    if mandatory and not online and not (risk_based and clean and measured and not actual_optical):
         reasons.append("mandatory_risk_category")
     if point_only(row):
         reasons.append("semantic_point_visual_review")
@@ -941,7 +963,7 @@ def gpt_review_reasons(row, verdict, cfg):
         reasons.append("material_surface_risk")
     if row.get("experimental_geometry_pending"): reasons.append("geometry_pending")
     if row.get("fusion_geometry_review_required"): reasons.append("fusion_surface_ambiguity")
-    if not proposal["proposed_category"]: reasons.append("missing_proposed_category")
+    if not proposal["proposed_category"] and not online: reasons.append("missing_proposed_category")
     elif verdict is None: reasons.append("missing_or_invalid_qwen_verdict")
     else:
         for question, answer in verdict["checks"].items():
@@ -958,11 +980,12 @@ def gpt_review_reasons(row, verdict, cfg):
                 shown["hint_agreement"]>=.8 and proposal["hint_agreement"]>=.8)
         # A single acquired position is a valid observation, not a stand-alone
         # semantic error. Keep independent positions only for core/conflict risk.
-        if (shown["proposed_category"]!=proposal["proposed_category"] or
+        if not online and (shown["proposed_category"]!=proposal["proposed_category"] or
                 proposal["hint_agreement"]<1 or shown["hint_agreement"]<1):
             if not strong: reasons.append("discovery_label_conflict")
         if cfg["require_gpt_core_review"] and (is_core_review_category(proposal["proposed_category"]) or
-                    is_core_review_category(verdict.get("qwen_category"))) and not strong:
+                    is_core_review_category(verdict.get("qwen_category"))) and not strong and not online and not (
+                    risk_based and clean and measured and shown["hint_agreement"]>=.8 and proposal["hint_agreement"]>=.8):
             reasons.append("weak_core_evidence")
     if any(o["values"].get("possible_reflection") or o["values"].get("possible_reflection_hint")
            for o in row.get("attributes",[])):
@@ -1130,7 +1153,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     suppressed={}
     from .online_review_reuse import PROTOCOL as ONLINE_REUSE_PROTOCOL, reusable_verdicts
     reused={}
-    if not gpt_only and cfg.get("reuse_online_semantics",False):
+    if cfg.get("reuse_online_semantics",False):
         reused=reusable_verdicts(frozen,proposals,validation_pending,conflicts,cfg)
         local.update(reused)
     audit["online_semantic_reuse_count"]=len(reused)
@@ -1152,7 +1175,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     # verdict on another pair, nor can a bad carrier authorize suppression.
     pair_attention=unresolved_category_conflicts(conflict_review,pending,{})
     effective,suppressed=apply_pair_verdicts(local,conflict_review)
-    primary_reasons={eid:["gpt_only"] if gpt_only else gpt_review_reasons(rows[eid],local.get(eid),cfg)
+    primary_reasons={eid:["gpt_only"] if gpt_only and eid not in reused else gpt_review_reasons(rows[eid],local.get(eid),cfg)
                      for eid in pending}
     if render_primary:
         for eid in pending:
@@ -1508,9 +1531,9 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                      set(v["alternative_categories"]) | ({v["category"]} if v["category"] else set()))
         v["review_stage"]="geometry" if eid in identity_merges else "gpt" if eid in external else "online_gpt_native" if eid in reused else "qwen"
         v["requires_external_review"]=eid in queue and eid not in external
-        v["mandatory_gpt_required"]=(mandatory_gpt_category(proposals[eid]["proposed_category"]) or
-                                     mandatory_gpt_category(v.get("category")) or
-                                     mandatory_gpt_category(local.get(eid,{}).get("qwen_category")))
+        # Match the actual routing decision, rather than reapplying an
+        # unconditional category veto after successful online reuse.
+        v["mandatory_gpt_required"]="mandatory_risk_category" in reasons.get(eid,[])
         v["local_validation_passed"]=eid not in queue and v.get("validation_protocol") in {VALIDATION_PROTOCOL,ONLINE_REUSE_PROTOCOL} and v["status"]=="confirmed"
         # Geometry doubts are not resolvable by a text-only label correction.
         # Preserve the original measured instance for replay; do not activate it.

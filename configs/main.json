@@ -244,6 +244,7 @@
     "strategy": "landmark",
     "native_incremental_supplement": true,
     "reuse_online_semantics": true,
+    "risk_based_gpt_review": true,
     "landmark_local_max_images": 24,
     "landmark_reviewer": "qwen_then_gpt",
     "discovery_max_new_tokens": 128,

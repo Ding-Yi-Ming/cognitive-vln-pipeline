@@ -80,10 +80,18 @@ def review_category(value):
     return canonical
 
 
+# These are detector/closed-review equivalents only. They do not rename
+# an online GPT category or prove two different instances have the same ID.
+_REVIEW_ALIASES={"ceiling light":"light fixture","base cabinet":"cabinet",
+                 "sheer curtains":"curtain","sheer curtain":"curtain",
+                 "sofa cushion":"cushion","bed pillow":"pillow",
+                 "abstract painting":"painting"}
+
 def category_agreement(proposed, observed):
     """Exact alias, vetted same-carrier family, mismatch, or unavailable."""
     try:
-        a, b = review_category(proposed), review_category(observed)
+        a=review_category(_REVIEW_ALIASES.get(normalize_label(proposed),proposed))
+        b=review_category(_REVIEW_ALIASES.get(normalize_label(observed),observed))
     except ValueError:
         return None
     if not a or not b:
