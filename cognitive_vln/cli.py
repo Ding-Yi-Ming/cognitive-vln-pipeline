@@ -216,7 +216,9 @@ def rebuild_map(argv):
         from .mapping.processing_ledger import snapshot_processing_ledger
         snapshot_processing_ledger(agent_dir(capture),agent_dir(root))
         from .mapping.run import MappingRun
+        from .semantic.offline_handoff import restore_online_semantics
         with MappingRun(root,cfg,EVIDENCE_PROTOCOL) as run:
+            restore_online_semantics(agent_dir(capture),run.agent.store)
             run.agent.run_tool("REQUEST_SAM_DETECTION",lambda:build.main(["--config",str(effective),"--capture",str(capture),"--output",str(root/"geometry")]+
                        (["--sam31-cache-dir",args.sam31_cache_dir] if args.sam31_cache_dir else [])+
                        (["--no-detector"] if args.no_detector else [])+
