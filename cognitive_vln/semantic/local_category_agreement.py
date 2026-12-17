@@ -38,7 +38,7 @@ _COMPATIBLE = {
 SEMANTIC_COMPATIBLE_PAIRS = frozenset(frozenset((parent, child))
     for parent, children in _COMPATIBLE.items() for child in children)
 COMPATIBLE_PAIRS = frozenset(p for p in SEMANTIC_COMPATIBLE_PAIRS if p <= REVIEW_CLASS_SET)
-PROTOCOL = "closed_vocabulary_review_agreement_v1"
+PROTOCOL = "closed_vocabulary_review_agreement_v2_vetted_descriptive_aliases"
 
 
 def same_carrier_names(a, b):

@@ -934,8 +934,10 @@ def gpt_review_reasons(row, verdict, cfg):
     proposal=proposed_label_evidence(row)
     reasons=[]
     from .online_review_reuse import PROTOCOL as ONLINE_REUSE_PROTOCOL
+    from .cross_category_review import PAIR_CORRECTION_PROTOCOL
     v=verdict or {}
     online=v.get("validation_protocol")==ONLINE_REUSE_PROTOCOL
+    pair_corrected=v.get("pair_category_correction")==PAIR_CORRECTION_PROTOCOL
     risk_based=cfg.get("risk_based_gpt_review",False)
     clean=(v.get("status")=="confirmed" and all(v.get("checks",{}).get(k) is True
             for k in ("category_correct","mask_correct","instance_consistent"))
@@ -963,7 +965,7 @@ def gpt_review_reasons(row, verdict, cfg):
         reasons.append("material_surface_risk")
     if row.get("experimental_geometry_pending"): reasons.append("geometry_pending")
     if row.get("fusion_geometry_review_required"): reasons.append("fusion_surface_ambiguity")
-    if not proposal["proposed_category"] and not online: reasons.append("missing_proposed_category")
+    if not proposal["proposed_category"] and not online and not pair_corrected: reasons.append("missing_proposed_category")
     elif verdict is None: reasons.append("missing_or_invalid_qwen_verdict")
     else:
         for question, answer in verdict["checks"].items():
@@ -980,12 +982,13 @@ def gpt_review_reasons(row, verdict, cfg):
                 shown["hint_agreement"]>=.8 and proposal["hint_agreement"]>=.8)
         # A single acquired position is a valid observation, not a stand-alone
         # semantic error. Keep independent positions only for core/conflict risk.
-        if not online and (shown["proposed_category"]!=proposal["proposed_category"] or
+        if not online and not pair_corrected and (shown["proposed_category"]!=proposal["proposed_category"] or
                 proposal["hint_agreement"]<1 or shown["hint_agreement"]<1):
             if not strong: reasons.append("discovery_label_conflict")
         if cfg["require_gpt_core_review"] and (is_core_review_category(proposal["proposed_category"]) or
                     is_core_review_category(verdict.get("qwen_category"))) and not strong and not online and not (
-                    risk_based and clean and measured and shown["hint_agreement"]>=.8 and proposal["hint_agreement"]>=.8):
+                    risk_based and clean and measured and (pair_corrected or
+                    (shown["hint_agreement"]>=.8 and proposal["hint_agreement"]>=.8))):
             reasons.append("weak_core_evidence")
     if any(o["values"].get("possible_reflection") or o["values"].get("possible_reflection_hint")
            for o in row.get("attributes",[])):
@@ -1168,13 +1171,20 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
             before=stats.copy()
             conflict_review=review_pairs(worker,path,frozen,conflicts,cfg,proposals,local,cache,stats)
             conflict_review["performance"]={k:stats[k]-before[k] for k in ("calls","cache_hits","input_tokens","output_tokens","generation_seconds")}
-    audit["primary_local_verdicts"]=dict(local)
+    # Save the raw Qwen outputs before any pair-based category correction.
+    from copy import deepcopy
+    audit["primary_local_verdicts"]=deepcopy(local)
+    effective_review=conflict_review
+    if cfg.get("risk_based_gpt_review",False):
+        from .cross_category_review import reconcile_pair_categories
+        effective_review,corrections=reconcile_pair_categories(local,conflict_review)
+        audit["pair_category_corrections"]=corrections
     audit["local_category_agreement_counts"]=dict(Counter(
         local.get(eid,{}).get("category_agreement") or "unavailable" for eid in validation_pending))
     # A later contradictory pair must not be hidden by a successful duplicate
     # verdict on another pair, nor can a bad carrier authorize suppression.
-    pair_attention=unresolved_category_conflicts(conflict_review,pending,{})
-    effective,suppressed=apply_pair_verdicts(local,conflict_review)
+    pair_attention=unresolved_category_conflicts(effective_review,pending,{})
+    effective,suppressed=apply_pair_verdicts(local,effective_review)
     primary_reasons={eid:["gpt_only"] if gpt_only and eid not in reused else gpt_review_reasons(rows[eid],local.get(eid),cfg)
                      for eid in pending}
     if render_primary:
@@ -1224,7 +1234,8 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     distinct=distinct_endpoints(conflict_review)
     local_after,identity_merges=geometry_identity_merges(
         rows,local,pre_pairs,{eid for eid in pending if not reasons[eid]},distinct,
-        primary=audit["primary_local_verdicts"],protected=set(suppressed.values()) | {eid for eid in pending if reasons[eid]})
+        primary={**audit["primary_local_verdicts"],**{eid:dict(local[eid]) for eid in audit.get("pair_category_corrections",{})}},
+        protected=set(suppressed.values()) | {eid for eid in pending if reasons[eid]})
     local.update(local_after)
     # A small wrong furniture label can be almost completely contained by
     # a larger trusted body even when the reverse overlap is tiny. Run the

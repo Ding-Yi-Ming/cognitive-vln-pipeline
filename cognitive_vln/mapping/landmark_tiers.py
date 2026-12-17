@@ -157,8 +157,10 @@ def local_visual_confirmation(obj):
     actual=set(obj.get("evidence_refs") or obj.get("views") or [])
     if ann.get("validation_protocol") == "independent_category_visual_validation_v3":
         from ..semantic.local_category_agreement import category_check
+        from ..semantic.cross_category_review import PAIR_CORRECTION_PROTOCOL
         label_supported = (ann.get("qwen_category")==obj.get("category")==ann.get("category")
-                           and category_check(ann.get("proposed_category"), ann.get("qwen_category")) is True)
+                           and (category_check(ann.get("proposed_category"), ann.get("qwen_category")) is True
+                                or ann.get("pair_category_correction")==PAIR_CORRECTION_PROTOCOL))
     else:
         label_supported = ann.get("proposed_category")==obj.get("category")==ann.get("category")
     return (ann.get("validation_protocol") in LOCAL_QWEN_VALIDATION_PROTOCOLS

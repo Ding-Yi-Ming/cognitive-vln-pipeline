@@ -240,6 +240,63 @@ def review_pairs(worker,path,frozen,pairs,cfg,proposals,local,cache,stats):
             "seconds":perf_counter()-started}
 
 
+PAIR_CORRECTION_PROTOCOL="independent_pair_supported_category_v1"
+
+def reconcile_pair_categories(local,review):
+    """Use two independent local names plus a measured visual identity pair.
+
+    Do not use the original SAM label as a veto when both local visual
+    classifications and the explicit same-object verdict agree. Do not
+    erase any mask/instance failure or competing identity observation.
+    The existing geometry merge still decides whether to consolidate.
+    """
+    from copy import deepcopy
+    effective=deepcopy(review)
+    incident=defaultdict(list)
+    for pid,p in review["pairs"].items():
+        for eid in (p["target"],p["reference"]):incident[eid].append(pid)
+    corrected={}
+    for pid,p in review["pairs"].items():
+        a,b=p["target"],p["reference"]
+        va,vb=local.get(a,{}),local.get(b,{})
+        v=review["verdicts"].get(pid,{})
+        c=review["coverage"].get(pid,{})
+        label=v.get("target_category")
+        if not (v.get("relation")=="same_object" and label
+                and v.get("reference_category")==label
+                and va.get("qwen_category")==vb.get("qwen_category")==label
+                and surface_contained(p) and c.get("complete_target_evidence")):
+            continue
+        if not all(x.get("validation_protocol")=="independent_category_visual_validation_v3"
+                   and x.get("checks",{}).get("mask_correct") is True
+                   and x.get("checks",{}).get("instance_consistent") is True
+                   and not x.get("suspect_refs") and not set(x.get("issues",[]))-{"wrong_label","weak_evidence"}
+                   for x in (va,vb)):continue
+        # Any other recorded identity dispute is a veto. Other same-object
+        # pairs must explicitly agree on the carrier label; distinct
+        # relationships to third objects remain valid.
+        if any((w:=review["verdicts"].get(other,{})).get("relation") not in {"same_object","distinct"}
+               or (w.get("relation")=="same_object" and
+                   (w.get("target_category")!=label or w.get("reference_category")!=label))
+               for eid in (a,b) for other in incident[eid] if other!=pid):continue
+        if not c.get("paired_high_resolution"):
+            # Without a co-view, accept the correction only when both
+            # independent single-candidate reviews cite actual images.
+            if not all(x.get("evidence_refs") for x in (va,vb)):continue
+        for eid in (a,b):
+            x=local[eid]
+            if x.get("status")!="confirmed" or x.get("category")!=label:
+                x.update(status="confirmed",category=label,category_agreement="pair_supported",
+                         checks={**x["checks"],"category_correct":True},issues=[],
+                         object_type="independent_object",alternative_categories=[],
+                         pair_category_correction=PAIR_CORRECTION_PROTOCOL)
+                corrected[eid]={"pair_id":pid,"category":label}
+        # Keep raw verdicts intact in the original audit. Effective flags
+        # reflect the independent confirmation, not the initial SAM hint.
+        effective["pairs"][pid]["same_category"]=True
+        effective["verdicts"][pid].update(target_category_correct=True,reference_category_correct=True)
+    return effective,corrected
+
 def pair_identity_category_conflict(verdict):
     """One physical object cannot have incompatible independent identities."""
     return (verdict.get("relation") == "same_object"
