@@ -279,7 +279,7 @@ def build(args,cfg):
             successful_original=set()
             images=stack.enter_context(DetectorImages(cfg,frames,capture,root,meta["scene_identity"]))
             detection_paths = prepare_fixed_detection(cfg,frames,images,capture,root,dense=dense,
-                depth_loader=load_depth,forced_refs=online_refs) if fixed_landmarks else {}
+                depth_loader=load_depth,forced_refs=online_refs,require_rgbd=True) if fixed_landmarks else {}
             detector=stack.enter_context(open_detector(mapping,root/"detector.log", **({"directed_only": True} if fixed_landmarks else {})))
             detector_meta={**detector.meta,"input":images.metadata(),
                            **({"landmark_detection_protocol":FIXED_DETECTION_PROTOCOL} if fixed_landmarks else {})}
@@ -569,9 +569,12 @@ def build(args,cfg):
             from ..semantic.instance_view_selection import acquired_catalog
             catalog=acquired_catalog(frames,detection_paths,capture,load_depth) if fixed_landmarks else None
             evidence_images={**detection_paths,**label_images} if fixed_landmarks else label_images
+            from ..semantic.online_review_reuse import collect_mask_seeds
+            online_mask_seeds=collect_mask_seeds(agent.store.state) if agent is not None else {}
             frozen=freeze_instances(semantic.entities,lambda ref:evidence_images[ref],root,cfg,view_catalog=catalog,
                 identity=identity,metadata={"detector":detector_meta,"refs":detector_refs,
-                    "range_report":range_report,"spatial_audit":spatial,"object_policy":semantic.object_policy,"prompt_classes":classes,"proposal_audit":dict(proposal_report)})
+                    "range_report":range_report,"spatial_audit":spatial,"object_policy":semantic.object_policy,"prompt_classes":classes,"proposal_audit":dict(proposal_report),
+                    "online_mask_seeds":online_mask_seeds})
             label_summary=label_world(semantic,frozen,root/"instance_labels",cfg,identity=identity,
                 **({"worker_factory":resident.acquire} if resident else {}))
         if resident:

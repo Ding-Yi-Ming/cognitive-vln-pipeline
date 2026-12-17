@@ -22,7 +22,7 @@ Region 与 Portal 使用统一空间理解请求。实际相机位置决定区�
 
 ## 环境和资源
 
-仿真使用 Python 3.9、Habitat-Sim 0.3.3 headless EGL 和 NumPy 1.26.4。Qwen 与独立文本编码器使用 Python 3.12 模型环境、PyTorch 2.8.0 和 Transformers 5.3.0。SAM 3.1 使用独立的 Python 3.12 环境。Qwen 和 SAM 在 CUDA 上运行，文本编码器在 CPU 上运行。
+仿真使用 Python 3.9、Habitat-Sim 0.3.3 headless EGL 和 NumPy 1.26.4。Qwen 与独立文本编码器使用 Python 3.12 模型环境、PyTorch 2.8.0 和 Transformers 5.4.0。SAM 3.1 使用独立的 Python 3.12 环境。Qwen 和 SAM 在 CUDA 上运行，文本编码器在 CPU 上运行。
 
 ```bash
 scripts/setup_env.sh sim

@@ -384,7 +384,7 @@ def mark_fixed_proposals(response):
                                      for item in response["detections"]]}
 
 
-def _prepare_detection_images(config, frames, images, capture, *, dense, depth_loader, forced_refs=()):
+def _prepare_detection_images(config, frames, images, capture, *, dense, depth_loader, forced_refs=(), require_rgbd=False):
     """Preserve acquired-keyframe selection and release the renderer before SAM."""
     from ..io import relpath
     from ..mapping.original_photos import semantic_views, is_original
@@ -396,7 +396,8 @@ def _prepare_detection_images(config, frames, images, capture, *, dense, depth_l
         for view, record in frame["views"].items():
             ref=f"{frame['id']}:{view}"
             forced=ref in forced_refs
-            if not record.get("rgb") or not record.get("depth") or record.get("rgb_role")=="geometry_only":continue
+            if record.get("rgb_role")=="geometry_only":continue
+            if require_rgbd and (not record.get("rgb") or not record.get("depth")):continue
             # Render-primary mapping keeps the selected rendered evidence.
             # Native photos supplement it; they never replace its geometry.
             if not dense and not forced and record.get("semantic_replaced_by") and not config["mapping"].get("render_primary_instances",False):continue
@@ -426,7 +427,7 @@ def full_offline_prompts():
     return fixed_landmark_prompts(include_attribute_only=True)
 
 
-def prepare_fixed_detection(config, frames, images, capture, output, *, dense, depth_loader, forced_refs=(), all_valid=False):
+def prepare_fixed_detection(config, frames, images, capture, output, *, dense, depth_loader, forced_refs=(), all_valid=False, require_rgbd=False):
     if all_valid:
         paths={}
         for frame in frames.values():
@@ -437,7 +438,8 @@ def prepare_fixed_detection(config, frames, images, capture, output, *, dense, d
                 paths[ref]=str(images.archived_fallback(frame,view,record) if ref in forced_refs else images.path(frame,view,record))
         images.__exit__(None,None,None)
     else:
-        paths = _prepare_detection_images(config, frames, images, capture, dense=dense, depth_loader=depth_loader,forced_refs=forced_refs)
+        paths = _prepare_detection_images(config, frames, images, capture, dense=dense, depth_loader=depth_loader,
+                                          forced_refs=forced_refs,require_rgbd=require_rgbd)
     audit = {"protocol": LANDMARK_PROTOCOL, "detection_protocol": FIXED_DETECTION_PROTOCOL,
              "status": "disabled", "reason": "explicit_all_valid" if all_valid else "dense_pose" if dense else "selected_acquired_photos",
              "selected_views": len(paths), "prompt_classes": full_offline_prompts(),"online_evidence_overrides":sorted(forced_refs),
@@ -867,12 +869,16 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
     from .review_ledger import active_review_ledger,review_fingerprint,reuse,remember
     review_ledger=active_review_ledger()
     batch_size=cfg.get("landmark_local_batch_size") or cfg["batch_size"]
-    for i in range(0,len(pending),batch_size):
-        batch=pending[i:i+batch_size]
+    from .offline_review_batching import local_batches
+    from .group_identity_review import deduplicate_images
+    batches=local_batches(frozen,pending,cfg,batch_size)
+    done=0
+    for batch in batches:
         remaining=list(batch)
         truncated=False
         for attempt in range(2):
             refs,images,context=_batch_evidence(frozen,path,remaining,cfg["review_views"],survey=True)
+            images=deduplicate_images(images,context)
             review_prompt=VALIDATION_PROMPT+("\\nReturn every requested ID with valid evidence." if attempt else "")
             def key_for(eid):
                 return review_fingerprint(frozen["instances"][eid],refs[eid],images,context[eid],"qwen_mask_category",review_prompt,worker.meta,{"review_views":cfg["review_views"],"proposed_category":proposals[eid]["proposed_category"],"validation_protocol":VALIDATION_PROTOCOL}) if review_ledger is not None else None
@@ -884,6 +890,7 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
             remaining=[eid for eid in remaining if eid not in local]
             if not remaining:break
             refs,images,context=_batch_evidence(frozen,path,remaining,cfg["review_views"],survey=True)
+            images=deduplicate_images(images,context)
             fingerprints={eid:key_for(eid) for eid in remaining}
             local_context=compact_validation_context(context)
             # A bounded reason per ID adds a small actual output, but reserve
@@ -920,8 +927,9 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
                 for eid in remaining: errors[eid]=str(error)
             remaining=[eid for eid in batch if eid not in local]
             if not remaining: break
-        done=min(i+batch_size,len(pending))
-        if i==0 or done==len(pending) or done//cfg["checkpoint_every"]!=i//cfg["checkpoint_every"]:
+        before=done
+        done+=len(batch)
+        if before==0 or done==len(pending) or done//cfg["checkpoint_every"]!=before//cfg["checkpoint_every"]:
             write_json(output/"landmark_review_progress.json",{"reviewed":list(local),"errors":errors})
             print(f"Qwen landmark validation: {done}/{len(pending)} instances; {len(errors)} invalid; {stats['cache_hits']} cached",flush=True)
 
@@ -1124,12 +1132,20 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     conflicts=same_domain_pairs(find_conflicts(frozen,proposals,validation_pending),rows)
     conflict_review={"protocol":CONFLICT_PROTOCOL,"pairs":{},"verdicts":{},"coverage":{},"errors":{}}
     suppressed={}
-    if validation_pending and not gpt_only:
+    from .online_review_reuse import PROTOCOL as ONLINE_REUSE_PROTOCOL, reusable_verdicts
+    reused={}
+    if not gpt_only and cfg.get("reuse_online_semantics",False):
+        reused=reusable_verdicts(frozen,proposals,validation_pending,conflicts,cfg)
+        local.update(reused)
+    audit["online_semantic_reuse_count"]=len(reused)
+    audit["online_semantic_reuse_ids"]=sorted(reused)
+    review_pending=[eid for eid in validation_pending if eid not in reused]
+    if review_pending and not gpt_only:
         with worker_factory(cfg["model_python"],"instance-label",Path(cfg["model_root"])/audit["review_model"],
                             output/"landmark-review-model.log",timeout=cfg["timeout_s"]) as worker:
             audit["model_meta"]=worker.meta
             audit["review_model_meta"]=worker.meta
-            review_landmark_batches(worker, path, frozen, validation_pending, cfg, cache, stats, output, local, errors, proposals)
+            review_landmark_batches(worker, path, frozen, review_pending, cfg, cache, stats, output, local, errors, proposals)
             before=stats.copy()
             conflict_review=review_pairs(worker,path,frozen,conflicts,cfg,proposals,local,cache,stats)
             conflict_review["performance"]={k:stats[k]-before[k] for k in ("calls","cache_hits","input_tokens","output_tokens","generation_seconds")}
@@ -1494,12 +1510,12 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
             v["resolved_observation_issues"]=plan["resolved_issues"]
         v["candidate_categories"]=sorted(set(_hint_categories(rows[eid])) |
                      set(v["alternative_categories"]) | ({v["category"]} if v["category"] else set()))
-        v["review_stage"]="geometry" if eid in identity_merges else "gpt" if eid in external else "qwen"
+        v["review_stage"]="geometry" if eid in identity_merges else "gpt" if eid in external else "online_gpt_native" if eid in reused else "qwen"
         v["requires_external_review"]=eid in queue and eid not in external
         v["mandatory_gpt_required"]=(mandatory_gpt_category(proposals[eid]["proposed_category"]) or
                                      mandatory_gpt_category(v.get("category")) or
                                      mandatory_gpt_category(local.get(eid,{}).get("qwen_category")))
-        v["local_validation_passed"]=eid not in queue and v.get("validation_protocol")==VALIDATION_PROTOCOL and v["status"]=="confirmed"
+        v["local_validation_passed"]=eid not in queue and v.get("validation_protocol") in {VALIDATION_PROTOCOL,ONLINE_REUSE_PROTOCOL} and v["status"]=="confirmed"
         # Geometry doubts are not resolvable by a text-only label correction.
         # Preserve the original measured instance for replay; do not activate it.
         if (eid not in suppressed and (rows[eid].get("experimental_geometry_pending") or set(v["issues"]) & (GEOMETRY_ISSUES | {"weak_evidence", "wrong_label"})
@@ -1645,6 +1661,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     if gpt_only:
         audit["gpt_unreviewed_ids"]=sorted(set(queue)-set(external))
     audit["local_reviewed_count"]=len(local)
+    audit["qwen_local_reviewed_count"]=sum(eid not in reused for eid in local)
     audit["total_instances"]=len(ids)
     audit["source_instance_count"]=len(ids)-len(audit.get("mixed_recovery_parents",{}))
     audit["mixed_recovery_child_count"]=len(audit.get("mixed_recovery_parents",{}))

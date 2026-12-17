@@ -23,6 +23,11 @@ def require_qwen_acceleration(torch):
         import_module("fla.ops.gated_delta_rule")
         import_module("fla.modules")
         import_module("triton")
+        # Upstream v5.3.0 sends the 3-D rotary positions to FlashAttention
+        # packed-sequence detection (HF transformers issue #44643). Refuse
+        # that known broken combination before allocating a 27B checkpoint.
+        if getattr(import_module("transformers"),"__version__",None)=="5.3.0":
+            raise RuntimeError("Transformers 5.3.0 Qwen3.5 position_ids bug; install the pinned 5.4.0 from requirements-model.txt")
         utils = import_module("transformers.utils")
         modeling = import_module("transformers.models.qwen3_5.modeling_qwen3_5")
         if not utils.is_flash_attn_2_available():

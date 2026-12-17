@@ -569,6 +569,9 @@ def annotate_incremental(path, output, config, *, worker_factory, identity=None)
         audit[key]=sorted(set(sim_audit.get(key,[]))|set(native_audit.get(key,[])))
     for key in WORK_KEYS:
         audit[key]=sum(_stage_work(a)[key] for a in (sim_audit,native_audit))
+    audit["online_semantic_reuse_ids"]=sorted(set(sim_audit.get("online_semantic_reuse_ids",[]))|set(native_audit.get("online_semantic_reuse_ids",[])))
+    audit["online_semantic_reuse_count"]=len(audit["online_semantic_reuse_ids"])
+    audit["qwen_local_reviewed_count"]=sum(a.get("qwen_local_reviewed_count",a.get("local_reviewed_count",0)) for a in (sim_audit,native_audit))
     audit.update(objects=objects,counts=dict(Counter(v["status"] for v in objects.values())),
                  total_instances=len(objects),source_instance_count=len(rows),
                  input_sha256=file_digest(path),settings_sha256=annotation_settings_sha256(config),

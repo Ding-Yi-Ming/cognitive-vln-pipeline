@@ -83,6 +83,7 @@ def settings(config):
            "identity_group_review": True, "pre_review_geometry_merge": True,
            "near_visual_premerge": True,
            "native_incremental_supplement": True,
+           "reuse_online_semantics": False, "landmark_local_max_images": None,
            **config.get("instance_labeling", {})}
     if cfg["model"] not in MODELS:
         raise ValueError("instance_labeling.model must be Qwen3.8-27B or Qwen3.5-9B")
@@ -101,6 +102,11 @@ def settings(config):
     if cfg["landmark_local_batch_size"] is not None and (
             type(cfg["landmark_local_batch_size"]) is not int or cfg["landmark_local_batch_size"] <= 0):
         raise ValueError("invalid instance_labeling.landmark_local_batch_size")
+    if cfg["landmark_local_max_images"] is not None and (
+            type(cfg["landmark_local_max_images"]) is not int or cfg["landmark_local_max_images"] <= 0):
+        raise ValueError("invalid instance_labeling.landmark_local_max_images")
+    if type(cfg["reuse_online_semantics"]) is not bool:
+        raise ValueError("invalid instance_labeling.reuse_online_semantics")
     if cfg["review_model"] is not None and cfg["review_model"] not in MODELS:
         raise ValueError("invalid instance_labeling.review_model")
     if not isinstance(cfg["landmark_gpt_model"], str) or not cfg["landmark_gpt_model"].strip():
@@ -139,6 +145,9 @@ def annotation_settings_sha256(config):
         from .identity_containment import IDENTITY_CONTAINMENT, OBSERVATION_INHERITANCE_CONTAINMENT
         from .instance_view_selection import PROTOCOL as VIEW_PROTOCOL
         payload["instance_view_protocol"] = VIEW_PROTOCOL
+        if cfg["reuse_online_semantics"]:
+            from .online_review_reuse import PROTOCOL as ONLINE_REUSE_PROTOCOL
+            payload["online_semantic_reuse_protocol"]=ONLINE_REUSE_PROTOCOL
         if cfg["pre_review_geometry_merge"]:
             from .pre_review_geometry import PROTOCOL as PRE_REVIEW_PROTOCOL
             payload["pre_review_geometry_protocol"] = PRE_REVIEW_PROTOCOL
@@ -644,7 +653,7 @@ def label_world(world, frozen_path, output, config, *, identity=None, worker_fac
         raise RuntimeError("No valid VLM verdicts; frozen instances retained, check annotation_audit.json")
     world.entities=apply_labels(frozen,audit)
     return {k:v for k,v in audit.items() if k not in {"objects","errors","missing_images","unresolved",
-                "passes","sam_evidence","stage_errors","local_verdicts","primary_local_verdicts","cross_category_review","post_gpt_identity_review","pre_gpt_identity_review","identity_merges","gpt_verdicts","gpt_required_ids","gpt_required_reasons","observation_repairs","mixed_instance_recovery","core_geometry_review","cross_source_identity_review","pre_review_geometry","pre_review_cross_source","native_incremental"}} | {
+                "passes","sam_evidence","stage_errors","local_verdicts","primary_local_verdicts","cross_category_review","post_gpt_identity_review","pre_gpt_identity_review","identity_merges","gpt_verdicts","gpt_required_ids","gpt_required_reasons","online_semantic_reuse_ids","observation_repairs","mixed_instance_recovery","core_geometry_review","cross_source_identity_review","pre_review_geometry","pre_review_cross_source","native_incremental"}} | {
         "frozen_instances":str(frozen_path),"unresolved_count":len(audit["unresolved"]),
         "missing_images_count":len(audit["missing_images"])}
 

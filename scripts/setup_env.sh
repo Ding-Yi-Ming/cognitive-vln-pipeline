@@ -10,8 +10,8 @@ install_qwen_accel() {
   .model/bin/python - <<'CHECK_STACK'
 import torch
 import transformers
-if torch.__version__.split("+")[0] != "2.8.0" or torch.version.cuda != "12.8" or transformers.__version__ != "5.3.0":
-    raise SystemExit("Qwen acceleration expects torch 2.8.0/cu128 and transformers 5.3.0; restore the project model environment first.")
+if torch.__version__.split("+")[0] != "2.8.0" or torch.version.cuda != "12.8" or transformers.__version__ != "5.4.0":
+    raise SystemExit("Qwen acceleration expects torch 2.8.0/cu128 and transformers 5.4.0; run .model/bin/python -m pip install -r requirements-model.txt before the acceleration check.")
 CHECK_STACK
   .model/bin/python -m pip install setuptools wheel packaging psutil ninja einops
   # CUDA extensions must build against the existing torch/cu128 ABI, not a
