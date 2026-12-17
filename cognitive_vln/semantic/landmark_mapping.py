@@ -1155,9 +1155,19 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                             output/"landmark-review-model.log",timeout=cfg["timeout_s"]) as worker:
             audit["model_meta"]=worker.meta
             audit["review_model_meta"]=worker.meta
-            review_landmark_batches(worker, path, frozen, review_pending, cfg, cache, stats, output, local, errors, proposals)
-            before=stats.copy()
-            conflict_review=review_pairs(worker,path,frozen,conflicts,cfg,proposals,local,cache,stats)
+            if cfg["unified_local_review"]:
+                from .unified_local_review import review_unified
+                before=stats.copy()
+                conflict_review=review_unified(worker,path,frozen,review_pending,conflicts,cfg,
+                                               proposals,local,cache,stats,output,errors)
+                audit["unified_local_review"]=True
+                # Combined timing includes naming and identity, not an extra stage.
+                conflict_review["performance_scope"]="unified_category_and_identity"
+            else:
+                # Historical configurations may explicitly replay the old two-stage baseline.
+                review_landmark_batches(worker, path, frozen, review_pending, cfg, cache, stats, output, local, errors, proposals)
+                before=stats.copy()
+                conflict_review=review_pairs(worker,path,frozen,conflicts,cfg,proposals,local,cache,stats)
             conflict_review["performance"]={k:stats[k]-before[k] for k in ("calls","cache_hits","input_tokens","output_tokens","generation_seconds")}
     # Save the raw Qwen outputs before any pair-based category correction.
     from copy import deepcopy
