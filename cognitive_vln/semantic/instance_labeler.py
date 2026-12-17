@@ -84,7 +84,7 @@ def settings(config):
            "near_visual_premerge": True,
            "native_incremental_supplement": True,
            "reuse_online_semantics": False, "landmark_local_max_images": None,
-           "risk_based_gpt_review": False,
+           "risk_based_gpt_review": False, "unified_local_review": False,
            **config.get("instance_labeling", {})}
     if cfg["model"] not in MODELS:
         raise ValueError("instance_labeling.model must be Qwen3.8-27B or Qwen3.5-9B")
@@ -106,7 +106,7 @@ def settings(config):
     if cfg["landmark_local_max_images"] is not None and (
             type(cfg["landmark_local_max_images"]) is not int or cfg["landmark_local_max_images"] <= 0):
         raise ValueError("invalid instance_labeling.landmark_local_max_images")
-    for key in ("reuse_online_semantics","risk_based_gpt_review"):
+    for key in ("reuse_online_semantics","risk_based_gpt_review","unified_local_review"):
         if type(cfg[key]) is not bool:
             raise ValueError(f"invalid instance_labeling.{key}")
     if cfg["review_model"] is not None and cfg["review_model"] not in MODELS:
@@ -175,6 +175,9 @@ def annotation_settings_sha256(config):
             else:
                 payload["source_identity_protocol"] = digest({"protocol":"render_primary_identity_v1",
                     "prompt":PAIR_PROMPT.replace("drawn on different image sources","drawn on the same or different image sources")})
+        if cfg["unified_local_review"]:
+            from .unified_local_review import PROTOCOL as UNIFIED_PROTOCOL, RELATION_PROMPT
+            payload["unified_local_review"] = digest({"protocol":UNIFIED_PROTOCOL,"prompt":RELATION_PROMPT})
         payload["cross_category_review"] = digest({"protocol":CONFLICT_PROTOCOL,"prompt":CONFLICT_PROMPT,
                                                   "final_protocol":GEOMETRY_IDENTITY_PROTOCOL,
                                                   "containment":IDENTITY_CONTAINMENT,
