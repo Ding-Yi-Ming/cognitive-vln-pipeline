@@ -125,48 +125,25 @@ loose object with the furniture supporting it.""" + "\n" + CARRIER_ATTRIBUTE_PRO
 
 VALIDATION_PROTOCOL = "independent_category_visual_validation_v3"
 VALIDATION_REASON_MAX_CHARS = 96
-VALIDATION_INPUT_PROTOCOL = "blind_per_instance_visual_extent_v5_projected_context"
+VALIDATION_INPUT_PROTOCOL = "compact_local_visual_v6_risk_projected_context"
 GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v11_no_single_view_gate_unified_admission_conflicts_require_gpt"
-VALIDATION_PROMPT = """Validate each candidate ID separately, not the whole photograph.
-Even when several IDs share a source image, inspect only that ID's red outline.
-Independently recognize the actual physical object; no detector category is provided.
-position_m is measured XYZ for comparing nearby IDs, or an approximate point/null
-for localization_mode=semantic_point_only_v1. A point-only landmark has no 3D
-extent by design; judge its visual identity and independence, not missing geometry.
-bounds_xyz_m is the approximate measured 3D box [min XYZ, max XYZ];
-size_xyz_m is its XYZ side lengths (Y vertical); aabb_volume_m3 is the
-approximate bounding-box volume, not solid object volume. Null means unavailable.
-Use this coarse observed extent with the images to check whether a candidate's
-physical size and location fit the marked object or include unrelated surfaces.
-Thin objects and partial/occluded observations can have small or zero box volume;
-do not reject them or infer hidden geometry from dimensions alone.
-Each view_pairs entry is [view_ref, context_image_number, crop_image_number].
-survey_pages/legacy_sheets entries are [image_number, view_refs]; inspect every labeled outline.
-projected_contexts entries are [view_ref,image_number,visible_surface_fraction]; cyan dots indicate depth-supported projected points, NOT a SAM outline. Use for whole-object identity, never mask correctness or suspect_refs.
-risk_refs are geometric warnings, not proof of error. Image numbers start at 1.
-For each ID answer:
-category: Name the actual physical object covered by the outline using exactly one allowed category.
-Return null for an unrecognizable, out-of-list, non-independent, or ambiguous physical item.
-Look for the physical carrier, not a pattern, reflection, isolated upholstery or nearby object.
-Identify the category independently of mask and identity quality; if a real target is clearly
-recognizable but its mask is contaminated, still name the visible target and flag the bad mask.
-mask_correct: Does EVERY shown outline cover the visible target without substantial unrelated surfaces or other objects?
-instance_consistent: Do the outlines depict one physical instance, without mixing objects or duplicating a nearby ID?
-Partial visibility and minor edge errors are fine; a single clear observation can pass.
-Reject depicted/reflected content, scan artifacts, background (wall/floor/ceiling/vent) and integral parts (frames, handles, hinges, bedposts).
-Accept real carriers (painting/mirror/TV), identifiable partly visible objects, switches, fixtures, signs,
-loose pillows and towels. Upholstery alone is not a bed/sofa; door glazing is not a mirror.
-A vent or chandelier is not a fan. Do not infer a hidden category from room type.
-Use true only if supported, false for any definite failure, null if unclear.
-For wrong or unclear specific outlines, list their exact view_ref in suspect_refs for that ID.
-Never name a nearby object merely because it appears elsewhere in the image.
-For each ID first give reason: one short concrete English visual observation (at most 96 characters).
-Prioritize the evidence for any false or uncertain check; otherwise cite recognizable identity and consistent outlines.
-Do not repeat the questions or explain outside the JSON. Do not merge or invent geometry/refs.
-Return one compact JSON object keyed directly by the actual input IDs:
-{"ID":{"reason":"Seat and back match; outlines cover the same sofa.","category":"sofa","mask_correct":true,"instance_consistent":true,"suspect_refs":[]}}
-Replace ID with the real input key. No outer wrapper, Markdown or prose. Copy exact view_ref strings (not image numbers); use [] if none. Include every requested ID once.
-""" + "\n" + REVIEW_VOCABULARY_PROMPT + "\n" + CARRIER_ATTRIBUTE_PROMPT
+VALIDATION_PROMPT = """Review each ID's red-marked physical object independently; detector labels are hidden.
+Name one allowed category, or null if unclear, out of vocabulary, background,
+reflection or integral part. Keep recognizable partial objects and loose items.
+A painted/displayed/reflected object is not a separate physical object.
+Ignore minor mask errors; flag substantial contamination or multiple objects.
+view_pairs = [view_ref, context image, outlined crop]; survey_pages and
+legacy_sheets = [image, view_refs]. Inspect all supplied outlines.
+projected_contexts = [view_ref, image, coverage]; cyan projection is identity
+context only, not a mask. Image indices start at 1.
+mask_correct and instance_consistent: true if supported, false if clearly
+wrong, null if unclear. Give exact suspect_refs only for problematic outlines.
+Do not infer from room type; point-only landmarks need no 3D extent.
+Return compact JSON keyed by every ID:
+{"ID":{"reason":"short visible evidence","category":"sofa","mask_correct":true,"instance_consistent":true,"suspect_refs":[]}}
+Reason must be nonempty, at most 96 characters. No prose outside JSON.
+""" + "\n" + REVIEW_VOCABULARY_PROMPT
+
 
 GPT_REPAIR_PROMPT = AUDIT_PROMPT + """
 Additional authority: You may correct a measured instance by removing specific
@@ -600,6 +577,14 @@ def landmark_extent(row):
             "source":"observed_rgbd_robust_aabb","is_observed_extent":True}
 
 
+def local_projection_required(row):
+    """Keep identity-only projection for measured ambiguity and material risk."""
+    return (point_only(row) or bool(row.get("experimental_geometry_pending"))
+            or bool(row.get("fusion_geometry_review_required"))
+            or any(o.get("values",{}).get(k) for o in row.get("attributes",[])
+                   for k in ("possible_reflection", "possible_reflection_hint", "material_prompt")))
+
+
 def _batch_evidence(frozen,path,ids,views, *, survey=False, suspects=None, repair_dir=None, cfg=None, preferred_refs=None, include_projected_context=True):
     refs,images,context = {},[],{}
     for eid in ids:
@@ -652,7 +637,7 @@ def _batch_evidence(frozen,path,ids,views, *, survey=False, suspects=None, repai
                 else:
                     continue
                 refs[eid].append(ref)
-        if include_projected_context:
+        if include_projected_context is True or (include_projected_context == "risk" and local_projection_required(row)):
             for projected in rec.get("projected_contexts",[]):
                 images.append(str(path.parent/projected["path"]))
                 layout.append({"image":len(images),"ref":projected["ref"],"role":"reprojected_context",
@@ -804,7 +789,7 @@ def validate_visual_batch(value, presented, proposed, *, image_refs=None, requir
     return records,errors
 
 
-def compact_validation_context(context):
+def compact_validation_context(context, *, include_metric=True):
     """Model-facing layout only; leave metric evidence and GPT repair context intact.
 
     A frame ref may appear under several ID-specific masks. Preserve the explicit
@@ -845,6 +830,9 @@ def compact_validation_context(context):
             row.update(bounds_xyz_m=[[round(float(x),2) for x in p] for p in bounds],
                        size_xyz_m=[round(float(x),2) for x in size],
                        aabb_volume_m3=float(f"{float(np.prod(size)):.2g}"))
+        if not include_metric:
+            for key in ("position_m","bounds_xyz_m","size_xyz_m","aabb_volume_m3"):
+                row.pop(key,None)
         if projected:
             row["projected_contexts"] = projected
         if surveys:
@@ -855,7 +843,7 @@ def compact_validation_context(context):
         # routing and GPT. A single unique surface is not by itself an outlier.
         risks = [ref for ref, surface in info["observation_surface_evidence"].items()
                  if surface.get("unique_fraction", 0) > .5] if len(info["allowed_refs"]) > 1 else []
-        if risks:
+        if risks and include_metric:
             row["risk_refs"] = risks
         compact[eid] = row
     return compact
@@ -873,7 +861,7 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
         remaining=list(batch)
         truncated=False
         for attempt in range(2):
-            refs,images,context=_batch_evidence(frozen,path,remaining,cfg["review_views"],survey=True)
+            refs,images,context=_batch_evidence(frozen,path,remaining,cfg["review_views"],survey=True,include_projected_context="risk")
             images=deduplicate_images(images,context)
             review_prompt=VALIDATION_PROMPT+("\\nReturn every requested ID with valid evidence." if attempt else "")
             def key_for(eid):
@@ -885,10 +873,10 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
                     local[eid]=cached;errors.pop(eid,None);stats["review_ledger_hits"]+=1
             remaining=[eid for eid in remaining if eid not in local]
             if not remaining:break
-            refs,images,context=_batch_evidence(frozen,path,remaining,cfg["review_views"],survey=True)
+            refs,images,context=_batch_evidence(frozen,path,remaining,cfg["review_views"],survey=True,include_projected_context="risk")
             images=deduplicate_images(images,context)
             fingerprints={eid:key_for(eid) for eid in remaining}
-            local_context=compact_validation_context(context)
+            local_context=compact_validation_context(context,include_metric=False)
             # A bounded reason per ID adds a small actual output, but reserve
             # sufficient worst-case space so the JSON cannot be cut merely
             # for including a reason. The grammar limits the actual generation.
