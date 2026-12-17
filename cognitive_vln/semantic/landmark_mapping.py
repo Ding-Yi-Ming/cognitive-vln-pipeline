@@ -1184,7 +1184,15 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     # A later contradictory pair must not be hidden by a successful duplicate
     # verdict on another pair, nor can a bad carrier authorize suppression.
     pair_attention=unresolved_category_conflicts(effective_review,pending,{})
-    effective,suppressed=apply_pair_verdicts(local,effective_review)
+    # The new visual identity path performs one explicit merge below. Do
+    # not first downgrade or suppress its endpoints via the old 100% overlap gate.
+    legacy_review=effective_review
+    if cfg.get("risk_based_gpt_review",False):
+        legacy_review={**effective_review,"pairs":{pid:p for pid,p in effective_review["pairs"].items()
+            if effective_review["verdicts"].get(pid,{}).get("relation")!="same_object"
+            or effective_review["verdicts"][pid].get("target_category_correct") is not True
+            or effective_review["verdicts"][pid].get("reference_category_correct") is not True}}
+    effective,suppressed=apply_pair_verdicts(local,legacy_review)
     primary_reasons={eid:["gpt_only"] if gpt_only and eid not in reused else gpt_review_reasons(rows[eid],local.get(eid),cfg)
                      for eid in pending}
     if render_primary:
@@ -1232,11 +1240,20 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     # Reuse only a carrier that already passed local validation and routing.
     pre_pairs=same_domain_pairs(find_conflicts(frozen,proposals,validation_pending,post_label=True),rows)
     distinct=distinct_endpoints(conflict_review)
+    visual_merges={}
+    if cfg.get("risk_based_gpt_review",False):
+        from .cross_category_review import confirmed_visual_pair_merges
+        local_after,visual_merges=confirmed_visual_pair_merges(rows,local,effective_review,reasons,
+                                                              protected=set(suppressed.values()))
+        local.update(local_after)
     local_after,identity_merges=geometry_identity_merges(
         rows,local,pre_pairs,{eid for eid in pending if not reasons[eid]},distinct,
         primary={**audit["primary_local_verdicts"],**{eid:dict(local[eid]) for eid in audit.get("pair_category_corrections",{})}},
-        protected=set(suppressed.values()) | {eid for eid in pending if reasons[eid]})
+        protected=set(suppressed.values()) | {m["reference"] for m in visual_merges.values()} |
+                  {eid for eid in pending if reasons[eid]})
     local.update(local_after)
+    identity_merges={**visual_merges,**identity_merges}
+    audit["qwen_visual_identity_merges"]=visual_merges
     # A small wrong furniture label can be almost completely contained by
     # a larger trusted body even when the reverse overlap is tiny. Run the
     # additional one-way gate before GPT so deterministic fragments cost no

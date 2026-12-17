@@ -38,7 +38,7 @@ _COMPATIBLE = {
 SEMANTIC_COMPATIBLE_PAIRS = frozenset(frozenset((parent, child))
     for parent, children in _COMPATIBLE.items() for child in children)
 COMPATIBLE_PAIRS = frozenset(p for p in SEMANTIC_COMPATIBLE_PAIRS if p <= REVIEW_CLASS_SET)
-PROTOCOL = "closed_vocabulary_review_agreement_v2_vetted_descriptive_aliases"
+PROTOCOL = "closed_vocabulary_review_agreement_v1"
 
 
 def same_carrier_names(a, b):
@@ -80,18 +80,10 @@ def review_category(value):
     return canonical
 
 
-# These are detector/closed-review equivalents only. They do not rename
-# an online GPT category or prove two different instances have the same ID.
-_REVIEW_ALIASES={"ceiling light":"light fixture","base cabinet":"cabinet",
-                 "sheer curtains":"curtain","sheer curtain":"curtain",
-                 "sofa cushion":"cushion","bed pillow":"pillow",
-                 "abstract painting":"painting"}
-
 def category_agreement(proposed, observed):
     """Exact alias, vetted same-carrier family, mismatch, or unavailable."""
     try:
-        a=review_category(_REVIEW_ALIASES.get(normalize_label(proposed),proposed))
-        b=review_category(_REVIEW_ALIASES.get(normalize_label(observed),observed))
+        a, b = review_category(proposed), review_category(observed)
     except ValueError:
         return None
     if not a or not b:

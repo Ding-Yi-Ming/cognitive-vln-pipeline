@@ -137,9 +137,8 @@ def annotation_settings_sha256(config):
     if cfg["strategy"] == "landmark":
         # The same model/config with changed visual instructions is a different
         # semantic map. Prompt text already participates in per-request caching.
-        from .local_category_agreement import PROTOCOL as AGREEMENT_PROTOCOL, COMPATIBLE_PAIRS, REVIEW_CLASSES, _REVIEW_ALIASES
+        from .local_category_agreement import PROTOCOL as AGREEMENT_PROTOCOL, COMPATIBLE_PAIRS, REVIEW_CLASSES
         payload["local_category_agreement"] = {"protocol": AGREEMENT_PROTOCOL, "vocabulary": REVIEW_CLASSES,
-                                               "descriptive_aliases":_REVIEW_ALIASES,
                                                "compatible_pairs": sorted(sorted(p) for p in COMPATIBLE_PAIRS)}
         from .landmark_mapping import (FIXED_DETECTION_PROTOCOL,
                                        VALIDATION_PROTOCOL, VALIDATION_INPUT_PROTOCOL, VALIDATION_PROMPT, GPT_REPAIR_PROMPT, GPT_ROUTING_PROTOCOL, MIXED_RECOVERY_PROMPT)

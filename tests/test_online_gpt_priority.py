@@ -34,9 +34,8 @@ def test_online_original_name_wins_and_new_measured_views_do_not_require_qwen(mo
     row["attributes"][1]["values"][GRAPH_FIELD]=surface(list(range(100,130)))
     assert not reusable_verdicts(frozen,proposals,["obj"],{},cfg)
 
-def test_descriptive_aliases_are_review_only():
-    assert category_agreement("ceiling light","light fixture")=="exact"
-    assert category_agreement("base cabinet","cabinet")=="exact"
+def test_no_added_descriptive_aliases():
+    assert category_agreement("base cabinet","cabinet") is None
     assert category_agreement("mirror","curtain")=="mismatch"
 
 def test_pair_correction_keeps_raw_verdict_and_does_not_waive_mask_failure():
@@ -54,9 +53,27 @@ def test_pair_correction_keeps_raw_verdict_and_does_not_waive_mask_failure():
          "verdicts":{"p":{"relation":"same_object","target_category":"towel","reference_category":"towel",
                             "target_category_correct":True,"reference_category_correct":False}}}
     old=deepcopy(raw)
+    local["b"]["qwen_category"]="bag"
     effective,corrected=reconcile_pair_categories(local,raw)
     assert raw==old and "b" in corrected and local["b"]["category"]=="towel"
     assert effective["verdicts"]["p"]["reference_category_correct"] is True
     local["b"]=verdict("uncertain","bag")
     local["b"]["checks"]["mask_correct"]=False
     assert not reconcile_pair_categories(local,raw)[1]
+
+
+def test_qwen_same_object_is_not_vetoed_by_low_surface_overlap():
+    from cognitive_vln.semantic.cross_category_review import confirmed_visual_pair_merges
+    rows={e:{"attributes":[]} for e in ("a","b")}
+    local={e:{"status":"confirmed","category":"chair"} for e in rows}
+    p={"target":"a","reference":"b","target_voxels":100,"reference_voxels":200,
+       "shared_voxels":30,"target_surface_fraction":.3,"reference_surface_fraction":.15}
+    v={"relation":"same_object","target_category":"chair","reference_category":"chair",
+       "target_category_correct":True,"reference_category_correct":True}
+    review={"pairs":{"p":p},"verdicts":{"p":v},"coverage":{"p":{"complete_target_evidence":True}}}
+    result,merges=confirmed_visual_pair_merges(rows,local,review,{"a":[],"b":[]})
+    assert result["a"]["duplicate_of"]=="b" and result["b"]["category"]=="chair"
+    assert merges["a"]["visual_identity_review"] and merges["a"]["observation_keys"]==[]
+    assert local["a"]["status"]=="confirmed"
+    review["coverage"]["p"]["complete_target_evidence"]=False
+    assert not confirmed_visual_pair_merges(rows,local,review,{"a":[],"b":[]})[1]

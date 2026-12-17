@@ -16,7 +16,7 @@ from .identity_containment import (IDENTITY_CONTAINMENT, MIN_SHARED_CELLS,
 from .local_category_agreement import (REVIEW_CLASSES, REVIEW_VOCABULARY_PROMPT,
     review_category, gpt_category, category_check, same_carrier_names)
 
-PROTOCOL = "surface_identity_and_blind_carrier_review_v4_separate_geometry_candidates"
+PROTOCOL = "surface_identity_and_blind_carrier_review_v5_one_name_per_object"
 PROMPT = """Compare two measured indoor candidates in each pair, separately from other pairs.
 No detector categories are provided. Independently identify each actual physical item.
 Inspect their red-marked contexts/crops and all target survey outlines using the
@@ -31,7 +31,7 @@ part of the mirror. A loose pillow on a sofa, a cup on a table, a separate lamp
 beside a mirror, and two adjacent chairs are distinct even if surfaces overlap.
 Do not dismiss partly visible whole objects, or infer components from overlap,
 size, room type or category alone. If any target views disagree or identity is
-unclear, use uncertain. Name each marked physical item independently using one allowed category, or null.
+unclear, use uncertain. First decide physical identity. If same_object, choose exactly ONE final physical name from the allowed vocabulary, and copy that identical name into target_category and reference_category. The initial labels are not authoritative. For distinct objects choose each name separately; do not force agreement. Use null when evidence is insufficient.
 For an integral target part with no independent physical identity, target_category must be null.
 Do not merge or alter geometry.
 Output one compact JSON object keyed directly by the actual input pair IDs.
@@ -204,9 +204,13 @@ def pair_request(frozen,path,pairs,cfg,proposals):
 
 def review_pairs(worker,path,frozen,pairs,cfg,proposals,local,cache,stats):
     from .landmark_mapping import cached_call, decode_json
-    # Only candidates that would otherwise pass are reconsidered. A failed
-    # single-instance review is never turned into a positive by this pass.
-    pairs={pid:p for pid,p in pairs.items() if local.get(p["target"],{}).get("status")=="confirmed"}
+    # Identity review can correct a wrong single-instance name. Do not
+    # require the old SAM or Qwen category to have been accepted first.
+    if cfg.get("risk_based_gpt_review",False):
+        pairs={pid:p for pid,p in pairs.items() if all(
+            e in local for e in (p["target"],p["reference"]))}
+    else:
+        pairs={pid:p for pid,p in pairs.items() if local.get(p["target"],{}).get("status")=="confirmed"}
     started=perf_counter()
     verdicts,errors,coverage={}, {}, {}
     ids=list(pairs)
@@ -264,8 +268,7 @@ def reconcile_pair_categories(local,review):
         label=v.get("target_category")
         if not (v.get("relation")=="same_object" and label
                 and v.get("reference_category")==label
-                and va.get("qwen_category")==vb.get("qwen_category")==label
-                and surface_contained(p) and c.get("complete_target_evidence")):
+                and c.get("complete_target_evidence")):
             continue
         if not all(x.get("validation_protocol")=="independent_category_visual_validation_v3"
                    and x.get("checks",{}).get("mask_correct") is True
@@ -286,7 +289,7 @@ def reconcile_pair_categories(local,review):
         for eid in (a,b):
             x=local[eid]
             if x.get("status")!="confirmed" or x.get("category")!=label:
-                x.update(status="confirmed",category=label,category_agreement="pair_supported",
+                x.update(status="confirmed",category=label,qwen_category=label,category_agreement="pair_supported",
                          checks={**x["checks"],"category_correct":True},issues=[],
                          object_type="independent_object",alternative_categories=[],
                          pair_category_correction=PAIR_CORRECTION_PROTOCOL)
@@ -296,6 +299,71 @@ def reconcile_pair_categories(local,review):
         effective["pairs"][pid]["same_category"]=True
         effective["verdicts"][pid].update(target_category_correct=True,reference_category_correct=True)
     return effective,corrected
+
+def confirmed_visual_pair_merges(rows, local, review, reasons, protected=()):
+    """A complete, consistent visual same-object verdict decides identity.
+
+    The candidate overlap is used to retrieve pairs, not to overrule Qwen.
+    Retain one active carrier and all original evidence in the archive.
+    Only contained donor masks may change the carrier's measured geometry;
+    other views remain supplemental visual evidence. Never chain uncertain
+    links or suppress into an unresolved/reflected carrier.
+    """
+    from .observation_repair import observation_key
+    from copy import deepcopy
+    out=deepcopy(local)
+    merges={}
+    protected=set(protected)
+    distinct=distinct_endpoints(review)
+    incident=defaultdict(list)
+    for pid,p in review["pairs"].items():
+        for e in (p["target"],p["reference"]):incident[e].append(pid)
+    def safe(e):
+        return (not rows[e].get("experimental_geometry_pending") and
+                not any(o["values"].get("possible_reflection") or
+                        o["values"].get("possible_reflection_hint")
+                        for o in rows[e]["attributes"]))
+    def active(e):
+        return out.get(e,{}).get("status")=="confirmed" and not reasons.get(e) and safe(e)
+    members=defaultdict(set)
+    for pid,p in sorted(review["pairs"].items(),key=lambda item:
+                       (-item[1]["reference_voxels"],item[0])):
+        a,b=p["target"],p["reference"]
+        v=review["verdicts"].get(pid,{})
+        c=review["coverage"].get(pid,{})
+        label=v.get("target_category")
+        if (v.get("relation")!="same_object" or not label or label!=v.get("reference_category")
+                or not c.get("complete_target_evidence") or
+                v.get("target_category_correct") is not True or v.get("reference_category_correct") is not True
+                or not active(a) or not active(b) or a in protected or a in merges or b in merges
+                or a in members or out[a].get("category")!=label or out[b].get("category")!=label):
+            continue
+        if any(frozenset((a,x)) in distinct for x in {b}|members[b]):
+            continue
+        # Other contradictory identity evidence blocks removal. An explicit
+        # distinct relation to a third independent object is not a veto.
+        if any((w:=review["verdicts"].get(q,{})).get("relation") not in {"same_object","distinct"}
+               or (w.get("relation")=="same_object" and
+                   (w.get("target_category")!=label or w.get("reference_category")!=label))
+               for e in (a,b) for q in incident[e] if q!=pid):
+            continue
+        base=set().union(*(decode_surface(o["values"].get(GRAPH_FIELD) or "") for o in rows[b]["attributes"]))
+        keys=[]
+        for o in rows[a]["attributes"]:
+            cells=decode_surface(o["values"].get(GRAPH_FIELD) or "")
+            if cells and len(cells & base)>=OBSERVATION_INHERITANCE_CONTAINMENT*len(cells):
+                keys.append(observation_key(o))
+        merges[a]={"reference":b,"reference_category":label,"pair_id":pid,
+                   "visual_identity_review":True,"observation_keys":keys,
+                   "shared_voxels":p["shared_voxels"],
+                   "target_surface_fraction":p["target_surface_fraction"],
+                   "reference_surface_fraction":p["reference_surface_fraction"]}
+        members[b].add(a)
+        out[a].update(status="rejected",category=None,duplicate_of=b,
+                      object_type="partial_object",issues=[],suspect_refs=[],
+                      requires_external_review=False,local_validation_passed=False,
+                      review_stage="geometry")
+    return out,merges
 
 def pair_identity_category_conflict(verdict):
     """One physical object cannot have incompatible independent identities."""
