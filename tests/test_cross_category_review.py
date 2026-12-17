@@ -244,7 +244,8 @@ class CrossCategoryTests(unittest.TestCase):
         record={"relation":"distinct","target_category":"chair",
                 "reference_category":"chair","evidence":"separate objects"}
         seen=[]
-        def pair_request_fake(frozen,path,remaining,cfg,proposals):
+        def pair_request_fake(frozen,path,remaining,cfg,proposals, *, compact_local=False):
+            self.assertTrue(compact_local)
             seen.append(set(remaining))
             return [],remaining,{}
         def call_fake(worker,request,cache,stats):
