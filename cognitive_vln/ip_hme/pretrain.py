@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 import json
+import math
 import random
 from pathlib import Path
 import torch
@@ -154,6 +155,9 @@ def load_checkpoint(path,device):
 
 def run(args):
     cfg=json.loads(Path(args.config).read_text()); seed=cfg['seed']; random.seed(seed); torch.manual_seed(seed)
+    patience=cfg.get('early_stopping_patience')
+    if patience is not None and (type(patience) is not int or patience<1):
+        raise ValueError('early_stopping_patience must be a positive integer')
     device=torch.device(args.device); manifest=load_manifest(args.manifest,official_proxy_holdout=args.official_proxy_holdout)
     def rows_for(split,ann,ref,labels=None):
         rows,audit=generate_samples(manifest[split],ann,ref,split=split,stride=cfg['stride'],labels_path=labels)
@@ -188,7 +192,7 @@ def run(args):
         tm.load_state_dict(state['model']); td.load_state_dict(state['decoder']); tm.requires_grad_(False).eval(); td.requires_grad_(False).eval(); teacher=(tm,td)
     params=[p for m in (model,decoder) for p in m.parameters() if p.requires_grad]
     opt=torch.optim.AdamW(params,lr=cfg['learning_rate']); root=Path(args.output); root.mkdir(parents=True,exist_ok=False)
-    hist=[]; best=float('inf')
+    hist=[]; best=float('inf'); best_epoch=0
     for epoch in range(cfg['epochs']):
         model.train(not bool(args.probe)); decoder.train(); records=[]
         for rows in grouped_batches(train,cfg['batch_size'],seed+epoch):
@@ -204,11 +208,20 @@ def run(args):
                 _,m=execute(model,decoder,backbone,rows,vocab,device,cfg,args.baseline,seed=seed); vr.append(m)
         epoch_report={'epoch':epoch+1,'train':aggregate(records),'validation':aggregate(vr)}; hist.append(epoch_report)
         state={'protocol':'ip-hme-compression-v2','feature_version':FEATURE_VERSION,'model':model.state_dict(),'decoder':decoder.state_dict(),'backbone':base.state_dict(),'config':cfg,'vocabulary':vocab,'baseline':args.baseline,'epoch':epoch+1,'probe':bool(args.probe),'buildings':buildings,'official_proxy_holdout':args.official_proxy_holdout}
-        torch.save(state,root/'last.pt')
         score=epoch_report['validation']['decode_loss']
-        if score<best: best=score; torch.save(state,root/'best.pt')
+        if not math.isfinite(score): raise RuntimeError('nonfinite validation decode loss')
+        torch.save(state,root/'last.pt')
+        if score<best:
+            best=score; best_epoch=epoch+1
+            torch.save(state,root/'best.pt')
+        stale=epoch+1-best_epoch
+        stop=patience is not None and stale>=patience and epoch+1<cfg['epochs']
         report={'config':cfg,'baseline':args.baseline,'frozen_probe':bool(args.probe),'official_proxy_holdout':args.official_proxy_holdout,'teacher':args.teacher,'parameters':{'map':model.num_parameters(),'decoder':sum(p.numel() for p in decoder.parameters()),'language':sum(p.numel() for p in base.parameters())},'train_audit':ta,'val_audit':va,'buildings':state['buildings'],'history':hist}
+        report.update(best_epoch=best_epoch,early_stopped=stop)
         (root/'report.json').write_text(json.dumps(report,indent=2),encoding='utf-8'); print(json.dumps(epoch_report),flush=True)
+        if stop:
+            print(json.dumps({'early_stopping':{'best_epoch':best_epoch,'stale_epochs':stale,'best_decode_loss':best}}),flush=True)
+            break
     if args.test_annotation or args.test_reference:
         if not args.test_annotation or not args.test_reference: raise ValueError('both test files required')
         test,ts=rows_for('test',args.test_annotation,args.test_reference,args.test_labels)

@@ -48,22 +48,12 @@ def snap(graph,position,*,floor=None,max_distance=1.):
 
 
 def prepare_query(graph,instruction,position,heading,*,floor=None,local_radius=5.,task_budget=128,local_budget=128):
-    if min(task_budget,local_budget)<1 or local_radius<=0: raise ValueError('invalid query budget')
-    start,error=snap(graph,position,floor=floor); d=distances(graph,start)
-    current=graph.memberships[start]; rec=graph.records[start]; raw=rec['raw_record']
-    n=len(graph.records)
-    # 16-D: normalized xyz, heading sin/cos, snap error, clearance + validity,
-    # floor/region availability, current degree, reachable fraction, distance stats,
-    # same-floor reachable fraction, current-region fraction.
-    same_floor=sum(graph.records[i]['floor']==rec['floor'] for i in d) if rec['floor'] is not None else 0
-    region_count=sum(bool(graph.memberships[i]&current) for i in graph.adjacency)
-    vals=[*(math.tanh(float(v)/20) for v in position),math.sin(heading),math.cos(heading),math.tanh(error),
-          math.tanh(float(raw.get('clearance_m') or 0)/2),float(raw.get('clearance_m') is not None),
-          float(rec['floor'] is not None),float(bool(current)),math.log1p(len(graph.adjacency[start]))/4,
-          len(d)/len(graph.adjacency),math.tanh(sum(d.values())/len(d)/20),math.tanh(max(d.values())/50),
-          same_floor/len(d),region_count/len(graph.adjacency)]
-    assert len(vals)==16
-    global_mask=torch.tensor([r['kind'] in ('region','portal','object') for r in graph.records])
+    return {**pose_features(graph,position,heading,floor=floor,local_radius=local_radius,local_budget=local_budget),
+            **task_candidates(graph,instruction,task_budget=task_budget)}
+
+
+def task_candidates(graph,instruction,*,task_budget=128):
+    if task_budget<1: raise ValueError('invalid query budget')
     # Task candidates based only on lexical matches and their region hierarchy.
     # This is a conservative starter, not a pretrained semantic ranker.
     q=words(instruction); scores=[]
@@ -79,7 +69,27 @@ def prepare_query(graph,instruction,position,heading,*,floor=None,local_radius=5
         task.update(graph.memberships[i]); task.update(graph.geometry_bindings[i])
     # Retain matched seeds before truncating their associated geometry.
     selected=seeds+sorted(task-set(seeds)); selected=selected[:task_budget]
-    task_mask=torch.zeros(n,dtype=torch.bool); task_mask[selected]=True
+    task_mask=torch.zeros(len(graph.records),dtype=torch.bool); task_mask[selected]=True
+    return {'task_node_mask':task_mask,'matched_task_nodes':seeds}
+
+
+def pose_features(graph,position,heading,*,floor=None,local_radius=5.,local_budget=128):
+    if local_budget<1 or local_radius<=0: raise ValueError('invalid query budget')
+    start,error=snap(graph,position,floor=floor); d=distances(graph,start)
+    current=graph.memberships[start]; rec=graph.records[start]; raw=rec['raw_record']
+    n=len(graph.records)
+    # 16-D: normalized xyz, heading sin/cos, snap error, clearance + validity,
+    # floor/region availability, current degree, reachable fraction, distance stats,
+    # same-floor reachable fraction, current-region fraction.
+    same_floor=sum(graph.records[i]['floor']==rec['floor'] for i in d) if rec['floor'] is not None else 0
+    region_count=sum(bool(graph.memberships[i]&current) for i in graph.adjacency)
+    vals=[*(math.tanh(float(v)/20) for v in position),math.sin(heading),math.cos(heading),math.tanh(error),
+          math.tanh(float(raw.get('clearance_m') or 0)/2),float(raw.get('clearance_m') is not None),
+          float(rec['floor'] is not None),float(bool(current)),math.log1p(len(graph.adjacency[start]))/4,
+          len(d)/len(graph.adjacency),math.tanh(sum(d.values())/len(d)/20),math.tanh(max(d.values())/50),
+          same_floor/len(d),region_count/len(graph.adjacency)]
+    assert len(vals)==16
+    global_mask=torch.tensor([r['kind'] in ('region','portal','object') for r in graph.records])
     # Local candidates use only verified route distance and explicit bindings.
     # An approach binding gives proximity, not a claim of visibility.
     near=[]
@@ -103,8 +113,8 @@ def prepare_query(graph,instruction,position,heading,*,floor=None,local_radius=5
         relative_rows.append(features+[math.tanh(cost/20) if math.isfinite(cost) else 0.,float(math.isfinite(cost)),float(bool(bound)),float(bool(graph.memberships[i]&current)),float(r['floor'] is not None and r['floor']==rec['floor'])])
     relative=torch.tensor(relative_rows,dtype=torch.float32)
     return {'position_features':torch.tensor(vals,dtype=torch.float32),'relative_node_features':relative,'global_node_mask':global_mask,
-            'task_node_mask':task_mask,'local_node_mask':local_mask,'start_index':start,
-            'snap_error_m':error,'graph_distances':d,'matched_task_nodes':seeds}
+            'local_node_mask':local_mask,'start_index':start,
+            'snap_error_m':error,'graph_distances':d}
 
 
 def trace(graph,output,*,batch_index=0,k=10):

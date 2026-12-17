@@ -147,3 +147,29 @@ def test_official_converter_to_navigation_encoder(tmp_path):
         tokens = model(**batch)['map_tokens']
     assert tokens.shape == (1,48,32) and torch.isfinite(tokens).all()
     assert audit['visual_visibility_verified'] is False
+
+
+def test_repeated_poses_share_geometry_only(tmp_path, data):
+    from cognitive_vln.ip_hme.dataset import generate_samples
+    buildings={s:{'graph':tensorize(data)} for s in ('a','b')}
+    ann,refs=tmp_path/'ann.json',tmp_path/'ref.json'
+    episodes=[]; paths={}
+    for i,(scene,text,rot) in enumerate([('a','chair',[0,0,0,1]),('a','bedroom',[0,0,0,1]),
+                                        ('a','chair',[0,1,0,0]),('b','chair',[0,0,0,1])]):
+        episodes.append(dict(episode_id=i,scene_id=scene,start_position=[0,0,0],start_rotation=rot,
+                             instruction={'instruction_text':text}))
+        paths[str(i)]={'locations':[[0,0,0],[2,0,0]]}
+    ann.write_text(json.dumps({'episodes':episodes}))
+    refs.write_text(json.dumps(paths))
+    rows,_=generate_samples(buildings,ann,refs)
+    a,b,c,d=[r['query'] for r in rows]
+    assert a['relative_node_features'] is b['relative_node_features']
+    assert a['graph_distances'] is b['graph_distances']
+    assert not torch.equal(a['task_node_mask'],b['task_node_mask'])
+    assert not torch.equal(a['position_features'],c['position_features'])
+    assert a['graph_distances'] is not d['graph_distances']
+    for row in rows:
+        expected=prepare_query(row['graph'],row['instruction'],row['position'],row['heading'])
+        for key,value in expected.items():
+            actual=row['query'][key]
+            assert torch.equal(value,actual) if torch.is_tensor(value) else value==actual

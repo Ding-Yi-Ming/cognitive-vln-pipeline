@@ -116,3 +116,43 @@ def test_end_to_end_cli_checkpoint_probe_teacher(tmp_path,data,monkeypatch):
     a=pretrain.load_checkpoint(tmp_path/'student'/'best.pt','cpu'); b=pretrain.load_checkpoint(tmp_path/'probe'/'best.pt','cpu')
     assert all(torch.equal(x,b['model'][k]) for k,x in a['model'].items())
     assert json.loads((tmp_path/'probe'/'report.json').read_text())['test']['samples']>0
+
+
+def test_validation_patience_resets_and_retains_best(tmp_path,data,monkeypatch):
+    from argparse import Namespace
+    from cognitive_vln.ip_hme import pretrain
+    class Language(Stub):
+        def __init__(self,*a,**k):
+            super().__init__()
+            self.dummy=torch.nn.Parameter(torch.zeros(1),requires_grad=False)
+    rows,_=rows_for(data)
+    def samples(buildings,*args,**kwargs):
+        return [dict(r,scene=next(iter(buildings))) for r in rows],{}
+    def manifest(*args,**kwargs):
+        return {s:{s:{'graph':rows[0]['graph']}} for s in ('train','val')}
+    scores=iter([2.,3.,1.,1.,2.])
+    def controlled(*args,**kwargs):
+        loss,metrics=execute(*args,**kwargs)
+        if not kwargs.get('training'):
+            metrics['decode_loss']=next(scores)
+        return loss,metrics
+    monkeypatch.setattr(pretrain,'LanguageBackbone',Language)
+    monkeypatch.setattr(pretrain,'load_manifest',manifest)
+    monkeypatch.setattr(pretrain,'generate_samples',samples)
+    monkeypatch.setattr(pretrain,'execute',controlled)
+    cfg=dict(CFG,seed=173,stride=1,epochs=8,batch_size=2,learning_rate=.001,slots=SLOTS,
+             model=dict(dim=32,heads=4,mode='joint'),early_stopping_patience=2)
+    path=tmp_path/'cfg.json'; root=tmp_path/'out'
+    args=Namespace(config=path,output=root,baseline='ip_hme',device='cpu',manifest=None,
+                   official_proxy_holdout=True,probe=None,teacher=None,weights='stub',
+                   train_annotation=None,train_reference=None,train_labels=None,
+                   val_annotation=None,val_reference=None,val_labels=None,test_annotation=None,test_reference=None)
+    path.write_text(json.dumps(dict(cfg,early_stopping_patience=0)))
+    with pytest.raises(ValueError,match='early_stopping_patience'):
+        pretrain.run(args)
+    path.write_text(json.dumps(cfg))
+    pretrain.run(args)
+    report=json.loads((root/'report.json').read_text())
+    assert report['early_stopped'] and report['best_epoch']==3 and len(report['history'])==5
+    assert pretrain.load_checkpoint(root/'last.pt','cpu')['epoch']==5
+    assert pretrain.load_checkpoint(root/'best.pt','cpu')['epoch']==3

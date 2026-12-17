@@ -77,3 +77,20 @@ The sampled manifest splits whole buildings across area bands. The start pose al
 ### Navigation-only input contract (feature version 3)
 
 The graph now uses five node types and eight typed relations. Historical views, observation counts, confidence, review flags, visual confirmation flags and unverified geometry edges are not encoder inputs. Scalar features are 16 navigation values plus 16 validity flags (32 total): XYZ, clearance, area, approach/object range, region membership count, binding count, traversable degree, floor availability, XYZ extent and traversal/stop safety flags. Explicitly rejected objects are excluded at the export boundary; all retained objects and regions are map annotations independent of historical review metadata. Verified portal crossing and geometry edges remain physical topology constraints, not semantic-review signals. Independent task-relevance labels are still optional training-only supervision, never encoder features. Old weights must be retrained; cache feature version changes automatically. The 48-token readers and decoder architecture remain unchanged. Historical benchmark/parameter reports do not measure this revision.
+
+### Larger training splits and early stopping
+
+For an expanded training set, keep the same held-out training buildings when
+comparing against the earlier proxy experiment. Resolve every map from the new
+train conversion manifest. Official unseen validation and test maps stay excluded.
+The sampler shares read-only pose features across repeated instructions within
+one split, with exact building, position and heading keys. Each instruction keeps
+its own lexical candidates and each episode keeps its own route labels.
+
+Set `early_stopping_patience` in the pretraining JSON to a positive integer
+to stop after that many consecutive validation epochs without a strictly lower
+`decode_loss`. An improvement resets the count. This adapts the patience rule
+of Transformers EarlyStoppingCallback to the project training loop. Without
+the setting, training runs for the configured epoch count. The report records
+`best_epoch` and `early_stopped`. Use `best.pt` for model selection and
+`last.pt` for the final completed epoch.

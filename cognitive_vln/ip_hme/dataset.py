@@ -10,7 +10,7 @@ import math
 from pathlib import Path
 import torch
 from .schema7 import load_schema7,tensorize,collate_maps,EDGE_TYPES,recorded_semantic_fact
-from .query import snap,distances,prepare_query,node_text
+from .query import snap,distances,pose_features,task_candidates
 
 
 def read_json(path):
@@ -57,6 +57,9 @@ def generate_samples(buildings,annotation_path,reference_path,*,split='train',st
     episodes=read_json(annotation_path)['episodes']; refs=read_json(reference_path)
     external=read_json(labels_path) if labels_path else {}
     seen=set(); out=[]; audit={'missing_reference':0,'unsupported_pose':0,'unlinked_reference':0,'samples':0}
+    # R2R repeats trajectories with different instructions. Share only read-only
+    # geometry within this split, keyed by the exact scene, position and heading.
+    poses={}; snaps={}; link_costs={}
     for episode in episodes:
         scene=scene_id(episode['scene_id']); eid=str(episode['episode_id'])
         if scene not in buildings: continue
@@ -71,10 +74,14 @@ def generate_samples(buildings,annotation_path,reference_path,*,split='train',st
         # Official train_gt already includes the start. Keep reference offsets
         # aligned, including subsequent revisits, and exclude the terminal pose.
         route=points if math.dist(start,points[0]) < 1e-6 else [start,*points]
-        snapped=[]; path_costs={}
+        task=task_candidates(graph,instruction)
+        snapped=[]
         for p in route:
-            try: snapped.append(snap(graph,p)[0])
-            except ValueError: snapped.append(None)
+            key=(scene,tuple(p))
+            if key not in snaps:
+                try: snaps[key]=snap(graph,p)[0]
+                except ValueError: snaps[key]=None
+            snapped.append(snaps[key])
         for offset in range(0,max(1,len(route)-1),stride):
             p=route[offset]; g=snapped[offset]
             if g is None: audit['unsupported_pose']+=1; continue
@@ -82,18 +89,26 @@ def generate_samples(buildings,annotation_path,reference_path,*,split='train',st
             else:
                 a,b=route[offset-1],p
                 angle=math.atan2(b[0]-a[0],-(b[2]-a[2])) if math.dist(a,b)>1e-5 else heading
-            query=prepare_query(graph,instruction,p,angle)
+            key=(scene,tuple(p),angle)
+            if key not in poses:
+                poses[key]=pose_features(graph,p,angle)
+            query={**poses[key],**task}
             # No inference input below is modified using the reference trajectory.
             # Positives: explicit route-region proxy from valid, verified-reachable
             # remaining route samples. Off-route retained regions are negatives for
             # this narrow proxy, not assertions about task-language relevance.
-            suffix=snapped[offset:]; reachable=query['graph_distances']; linked=[]
+            suffix=snapped[offset:]; linked=[]
             prev=g
             for j,nxt in enumerate(suffix):
                 if nxt is None: break
                 if nxt!=prev:
-                    if prev not in path_costs: path_costs[prev]=distances(graph,prev)
-                    cost=path_costs[prev].get(nxt,float('inf'))
+                    # Cache the directed cost only. The consistency threshold
+                    # still depends on the current reference segment.
+                    pair=(scene,prev,nxt)
+                    if pair not in link_costs:
+                        costs=query['graph_distances'] if prev==g else distances(graph,prev)
+                        link_costs[pair]=costs.get(nxt,float('inf'))
+                    cost=link_costs[pair]
                     # Reject obvious wall-crossing/incorrect snapping rather than
                     # treating any reachable pair as reference-adjacent.
                     segment=math.dist(route[offset+j-1],route[offset+j])
