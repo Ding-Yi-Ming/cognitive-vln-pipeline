@@ -126,6 +126,8 @@ def legacy_pair_rows(raw, pairs, local):
     """Adapt one common identity name to existing conservative merge gates."""
     adapted={}
     for pid,v in raw.items():
+        if pid not in pairs:
+            continue
         p=pairs[pid]
         a,b=p["target"],p["reference"]
         if a not in local or b not in local:
@@ -149,7 +151,8 @@ def review_unified(worker,path,frozen,pending,pairs,cfg,proposals,local,cache,st
         validation_image_refs, review_landmark_batches)
     from .cross_category_review import validate_pair_verdicts
     started=perf_counter()
-    pending=set(pending)
+    pending_order=list(dict.fromkeys(pending))
+    pending=set(pending_order)
     pairs={pid:p for pid,p in pairs.items() if
            {p["target"],p["reference"]} <= pending | set(local)}
     raw,coverage,pair_errors={}, {}, {}
@@ -226,7 +229,7 @@ def review_unified(worker,path,frozen,pending,pairs,cfg,proposals,local,cache,st
     # never receive a separate identity call. Failed edge object rows retain
     # their error and are routed to GPT, not given a third normal review.
     incident={eid for p in pairs.values() for eid in (p["target"],p["reference"])}
-    isolated=sorted(pending-incident-set(local))
+    isolated=[eid for eid in pending_order if eid not in incident and eid not in local]
     if isolated:
         review_landmark_batches(worker,path,frozen,isolated,cfg,cache,stats,output,local,errors,proposals)
 
