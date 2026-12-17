@@ -6,7 +6,15 @@ class Images:
     def archived_fallback(self,frame,view,record):return Path(record["rgb"])
     def __exit__(self,*args):pass
 
-def test_fixed_detector_respects_h3_and_preserves_online_evidence(tmp_path):
+def test_fixed_detector_respects_h3_and_preserves_online_evidence(tmp_path, monkeypatch):
+    import json
+    import inspect
+    from cognitive_vln.semantic import landmark_mapping
+    def forbidden(*args, **kwargs):
+        raise AssertionError("fixed detection must not invoke a VLM discovery worker")
+    monkeypatch.setattr(landmark_mapping,"prepare_discovery",forbidden)
+    monkeypatch.setattr(landmark_mapping,"ModelWorker",forbidden)
+    assert "all_valid" not in inspect.signature(prepare_fixed_detection).parameters
     def record(name,role="raw_observation"):
         return {"rgb":name+".jpg","depth":name+".npy","rgb_role":role,"camera":{}}
     # Explicit H3 plans avoid legacy depth/keyframe evaluation in this fixture.
@@ -19,8 +27,12 @@ def test_fixed_detector_respects_h3_and_preserves_online_evidence(tmp_path):
     paths=prepare_fixed_detection({"mapping":{"render_primary_instances":True}},
         frames,Images(),tmp_path,tmp_path,dense=False,
         depth_loader=lambda _: (_ for _ in ()).throw(AssertionError("unexpected depth replay")),
-        forced_refs={"f:right"})
+        forced_refs={"f:right"},require_rgbd=True)
     assert set(paths)=={"f:front","f:right"}
+    audit=json.loads((tmp_path/"vlm_discovery.json").read_text())
+    assert audit["qwen_discovery_calls"]==0
+    assert audit["reason"]=="selected_acquired_photos"
+    assert audit["prompt_classes"]==landmark_mapping.full_offline_prompts()
 
 def test_local_review_image_budget_preserves_single_large_instance():
     from cognitive_vln.semantic.offline_review_batching import local_batches

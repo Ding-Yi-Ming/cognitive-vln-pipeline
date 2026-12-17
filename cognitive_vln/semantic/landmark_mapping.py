@@ -427,21 +427,17 @@ def full_offline_prompts():
     return fixed_landmark_prompts(include_attribute_only=True)
 
 
-def prepare_fixed_detection(config, frames, images, capture, output, *, dense, depth_loader, forced_refs=(), all_valid=False, require_rgbd=False):
-    if all_valid:
-        paths={}
-        for frame in frames.values():
-            if frame.get("geometry_reused_from"):continue
-            for view,record in frame["views"].items():
-                ref=f"{frame['id']}:{view}"
-                if not record.get("rgb") or not record.get("depth") or record.get("rgb_role")=="geometry_only":continue
-                paths[ref]=str(images.archived_fallback(frame,view,record) if ref in forced_refs else images.path(frame,view,record))
-        images.__exit__(None,None,None)
-    else:
-        paths = _prepare_detection_images(config, frames, images, capture, dense=dense, depth_loader=depth_loader,
-                                          forced_refs=forced_refs,require_rgbd=require_rgbd)
+def prepare_fixed_detection(config, frames, images, capture, output, *, dense, depth_loader, forced_refs=(), require_rgbd=False):
+    """Select SAM inputs only; never run a VLM before fixed-vocabulary SAM.
+
+    Normal mapping honors acquired H3 decisions, including negative ones.
+    Online raw evidence is preserved; dense is an explicit pose ablation.
+    There is deliberately no all-valid RGB-D bypass.
+    """
+    paths = _prepare_detection_images(config, frames, images, capture, dense=dense, depth_loader=depth_loader,
+                                      forced_refs=forced_refs,require_rgbd=require_rgbd)
     audit = {"protocol": LANDMARK_PROTOCOL, "detection_protocol": FIXED_DETECTION_PROTOCOL,
-             "status": "disabled", "reason": "explicit_all_valid" if all_valid else "dense_pose" if dense else "selected_acquired_photos",
+             "status": "disabled", "reason": "dense_pose" if dense else "selected_acquired_photos",
              "selected_views": len(paths), "prompt_classes": full_offline_prompts(),"online_evidence_overrides":sorted(forced_refs),
              "attribute_only_prompts": sorted(ATTRIBUTE_ONLY_PROMPTS),
              "qwen_discovery_calls": 0}
