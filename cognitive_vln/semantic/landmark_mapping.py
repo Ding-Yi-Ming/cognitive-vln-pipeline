@@ -1186,10 +1186,10 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                                   local.get(eid,{}).get("qwen_category") or proposals[eid]["proposed_category"])
         if shape:
             shape_risks[eid]=shape
+    from .unified_local_review import PROTOCOL as UNIFIED_PROTOCOL, resolve_decisions
     unified=bool(audit.get("unified_local_review"))
     if unified:
-        from .unified_local_review import resolve_decisions, PROTOCOL as decision_protocol
-        audit["validation_protocol"]=decision_protocol
+        audit["validation_protocol"]=UNIFIED_PROTOCOL
         reasons,suppressed,visual_merges=resolve_decisions(frozen,local,review_pending,conflict_review,repairs)
         reasons.update({eid:[] for eid in reused})
         category_conflicts={}
@@ -1278,7 +1278,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     # additional one-way gate before GPT so deterministic fragments cost no
     # extra calls. Ambiguous cross-label pairs use the existing GPT batch.
     nested_labels={eid:local.get(eid,{}).get("category") or proposals[eid]["proposed_category"]
-                   for eid in validation_pending if eid not in suppressed and eid not in identity_merges}
+                   for eid in validation_pending if eid not in suppressed and eid not in identity_merges and eid not in repairs}
     nested_pairs=same_domain_pairs(nested_core_pairs(rows,nested_labels),rows)
     local_after,nested_merges=nested_core_merges(
         rows,local,nested_pairs,{eid for eid in pending if not reasons[eid]},distinct,
@@ -1587,10 +1587,10 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
         # Match the actual routing decision, rather than reapplying an
         # unconditional category veto after successful online reuse.
         v["mandatory_gpt_required"]="mandatory_risk_category" in reasons.get(eid,[])
-        v["local_validation_passed"]=eid not in queue and v.get("validation_protocol") in {VALIDATION_PROTOCOL,ONLINE_REUSE_PROTOCOL,audit.get("validation_protocol","")} and v["status"]=="confirmed"
+        v["local_validation_passed"]=eid not in queue and v.get("validation_protocol") in {VALIDATION_PROTOCOL,ONLINE_REUSE_PROTOCOL,UNIFIED_PROTOCOL} and v["status"]=="confirmed"
         # Geometry doubts are not resolvable by a text-only label correction.
         # Preserve the original measured instance for replay; do not activate it.
-        if (eid not in suppressed and v["status"]!="rejected" and (rows[eid].get("experimental_geometry_pending") or set(v["issues"]) & (GEOMETRY_ISSUES | {"weak_evidence", "wrong_label"})
+        if (eid not in suppressed and not (unified and v["status"]=="rejected") and (rows[eid].get("experimental_geometry_pending") or set(v["issues"]) & (GEOMETRY_ISSUES | {"weak_evidence", "wrong_label"})
                 or v.get("suspect_refs"))):
             v.update(status="uncertain",category=None,requires_external_review=True)
         if (not unified and eid not in suppressed and eid not in external and eid not in qwen_confirmed and

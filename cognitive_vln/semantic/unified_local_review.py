@@ -305,12 +305,12 @@ def resolve_decisions(frozen, local, ids, review, repairs):
         if a not in reasons or reasons[a]:
             continue
         pid,b,relation=edges[0]
-        if len(edges)!=1 or relation=="uncertain" or b in repairs or a in repairs or (
+        if len(edges)!=1 or relation=="uncertain" or b in links or b in repairs or a in repairs or (
                 local.get(b,{}).get("status")!="confirmed" or
                 not review["coverage"].get(pid,{}).get("complete_target_evidence")):
             defer(a,"unresolved_identity")
         elif relation=="component":
-            if b in links or rows[b].get("experimental_geometry_pending"):
+            if rows[b].get("experimental_geometry_pending"):
                 defer(a,"unresolved_identity")
             else:
                 components[a]=b

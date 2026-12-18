@@ -141,3 +141,46 @@ def test_component_and_distinct_are_decisions_not_label_conflicts():
         assert parts==({"a":"b"} if relation=="component" else {})
         assert bool(reasons["a"])==(relation=="uncertain")
         assert local["b"]["status"]=="confirmed"
+
+
+def test_no_merge_into_an_unresolved_carrier():
+    ids=["a","b","c"]
+    local,_=parse_objects({eid:checks("chair") for eid in ids},dict.fromkeys(ids,["x"]),
+                          dict.fromkeys(ids,"chair"))
+    pairs={"p":{"target":"a","reference":"b","reference_voxels":5},
+           "q":{"target":"b","reference":"c","reference_voxels":6}}
+    review={"pairs":pairs,"coverage":dict.fromkeys(pairs,{"complete_target_evidence":True}),
+            "verdicts":pair_rows({"p":"same_object","q":"uncertain"},pairs,local)}
+    reasons,parts,merges=resolve_decisions({"instances":{eid:{"attributes":[]} for eid in ids}},
+                                           local,ids,review,{})
+    assert not parts and not merges
+    assert {eid for eid in ids if reasons[eid]}=={"a","b"}
+    assert local["c"]["status"]=="confirmed"
+
+
+def test_repair_removes_only_exact_reviewed_view():
+    with TemporaryDirectory() as tmp:
+        path,config,_=fixture(Path(tmp))
+        frozen=load_frozen(path)
+        eid="separate"
+        original=frozen["instances"][eid]["attributes"][0]
+        from copy import deepcopy
+        from cognitive_vln.semantic.observation_repair import observation_key
+        bad=deepcopy(original)
+        bad["frame"]="other:front"
+        attrs=frozen["instances"][eid]["attributes"]
+        index=len(attrs)
+        attrs.append(bad)
+        frozen["evidence"][eid]["view_images"][bad["frame"]]={
+            "observation_index":index,"observation_key":observation_key(bad)}
+        refs=[original["frame"],bad["frame"]]
+        data={eid:{**checks("chair"),"invalid_views":[bad["frame"]]}}
+        local,errors=parse_objects(data,{eid:refs},{eid:"desk"})
+        assert not errors
+        local[eid]["judged_refs"]=refs
+        review={"pairs":{},"coverage":{},"verdicts":{}}
+        repairs={}
+        reasons,_,_=resolve_decisions(frozen,local,[eid],review,repairs)
+        assert not reasons[eid]
+        assert [x["index"] for x in repairs[eid]["removed"]]==[index]
+        assert local[eid]["evidence_refs"]==[original["frame"]]
