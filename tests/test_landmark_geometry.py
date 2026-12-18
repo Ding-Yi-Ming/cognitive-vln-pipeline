@@ -362,7 +362,7 @@ class LandmarkGeometryTests(unittest.TestCase):
         self.assertEqual(exported["large"]["position"],rows["large"]["position"])
         self.assertEqual(rows,original)
 
-    def test_pipeline_routes_shape_and_eliminates_fragment_without_gpt(self):
+    def test_pipeline_routes_only_unconfirmed_shape_risk_and_eliminates_fragment_without_gpt(self):
         rows = self.fixture()
         rows["decor"] = candidate("decor","table",grid(38,8,18,(10.,0.,0.)),poses=2)
         rows["oven_bad"] = candidate("oven_bad", "oven", grid(38, 1, 18, (15.,0.,0.)), poses=2)
@@ -386,7 +386,7 @@ class LandmarkGeometryTests(unittest.TestCase):
             def call(self, req):
                 self.assert_prompt(req)
                 ctx=json.loads(req["prompt"][len(VALIDATION_PROMPT)+1:])
-                return {"text":json.dumps({eid:checks(rows[eid]["attributes"][0]["values"]["proposal_hint"]) for eid in ctx})}
+                return {"text":json.dumps({eid:checks("plant" if eid=="decor" else rows[eid]["attributes"][0]["values"]["proposal_hint"]) for eid in ctx})}
             @staticmethod
             def assert_prompt(req):
                 assert req["prompt"].startswith(VALIDATION_PROMPT)
@@ -396,7 +396,7 @@ class LandmarkGeometryTests(unittest.TestCase):
                 self.calls+=1
                 assert prompt==GPT_REPAIR_PROMPT
                 seen.extend(ctx["entities"])
-                assert set(ctx["entities"]) <= risky
+                assert set(ctx["entities"]) == {"decor"}
                 for info in ctx["entities"].values():
                     assert info["geometry_shape_risks"]["cues"]
                 return {"objects": {eid: {**verdict(info["allowed_refs"], "plant"), "remove_refs": {}}
@@ -409,10 +409,13 @@ class LandmarkGeometryTests(unittest.TestCase):
                                       "landmark_gpt_review":True,"batch_size":4}}
             path=freeze_instances(rows,lambda _:photo,root,cfg,identity={},metadata={})
             audit=annotate_landmarks(path,root/"review",cfg,worker_factory=Local,teacher_factory=Teacher)
-            self.assertEqual(set(audit["gpt_required_ids"]), risky)
-            self.assertCountEqual(seen, risky)
-            for eid in risky:
-                self.assertIn("core_landmark_shape_risk", audit["gpt_required_reasons"][eid])
+            self.assertEqual(audit["gpt_required_ids"], ["decor"])
+            self.assertEqual(seen, ["decor"])
+            self.assertIn("core_landmark_shape_risk", audit["gpt_required_reasons"]["decor"])
+            for eid in risky - {"decor"}:
+                self.assertIn(eid, audit["core_geometry_review"]["shape_risks"])
+                self.assertTrue(audit["objects"][eid]["local_validation_passed"])
+                self.assertFalse(audit["objects"][eid]["requires_external_review"])
             self.assertEqual(set(audit["core_geometry_review"]["pre_gpt_nested_merges"]),{"seat_a","seat_b"})
             final=apply_labels(load_frozen(path),audit)
             self.assertEqual(set(final), set(rows) - {"seat_a", "seat_b"})

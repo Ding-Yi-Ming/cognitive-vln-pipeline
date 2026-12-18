@@ -705,9 +705,10 @@ class LandmarkMappingTests(unittest.TestCase):
             skipped=annotate_landmarks(manifest,root/"skip",config,worker_factory=Local)
             self.assertTrue(skipped["objects"]["a"]["requires_external_review"])
             self.assertIn("a",skipped["unresolved"])
-            pending_obj=apply_labels(load_frozen(manifest),skipped)["a"]
-            self.assertEqual(object_trust({**pending_obj,"status":"confirmed"},apply_core_policy=False),"possible")
-            self.assertEqual(pending_obj["vlm_annotation"]["protocol"],LANDMARK_PROTOCOL)
+            self.assertNotIn("a",apply_labels(load_frozen(manifest),skipped))
+            pending=json.loads((root/"skip"/"pending_landmarks.json").read_text())
+            self.assertEqual(pending["verdicts"]["a"]["status"],"uncertain")
+            self.assertIn("wrong_label",pending["verdicts"]["a"]["issues"])
 
     def test_large_gpt_batch_profiles_keep_local_review_unchanged(self):
         from cognitive_vln.semantic.instance_labeler import settings
