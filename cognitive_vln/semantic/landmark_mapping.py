@@ -1186,7 +1186,28 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     audit["online_semantic_reuse_count"]=len(reused)
     audit["online_semantic_reuse_ids"]=sorted(reused)
     review_pending=[eid for eid in validation_pending if eid not in reused]
-    if review_pending and not gpt_only:
+    qwen_pending = review_pending
+    if review_pending and not gpt_only and cfg["unified_local_review"]:
+        from .siglip_review import screen, accepted
+        risks = {eid for eid in review_pending if point_only(rows[eid])
+                 or rows[eid].get("experimental_geometry_pending")
+                 or landmark_shape_risk(rows[eid], proposals[eid]["proposed_category"])
+                 or any(v.get("surface_risk", {}).get("unique_fraction", 0) > .5
+                        for v in frozen["evidence"][eid].get("view_images", {}).values())}
+        report = screen(path, frozen, review_pending, proposals, cfg, risks, output)
+        qwen_pending = []
+        for eid in review_pending:
+            decision = report["decisions"][eid]
+            if decision["route"] == "accept":
+                local[eid] = accepted(proposals[eid]["proposed_category"], decision)
+            else:
+                qwen_pending.append(eid)
+        audit.update(unified_local_review=True, siglip2=report,
+                     siglip2_accepted=len(review_pending)-len(qwen_pending),
+                     qwen_pending_ids=qwen_pending, review_gpu_batches=0, review_gpu_batch_max=0)
+        write_json(output / "siglip2_review.json", report)
+        print(f"SigLIP 2: {audit['siglip2_accepted']} accepted, {len(qwen_pending)} for Qwen", flush=True)
+    if qwen_pending and not gpt_only:
         with worker_factory(cfg["model_python"],"instance-label",Path(cfg["model_root"])/audit["review_model"],
                             output/"landmark-review-model.log",timeout=cfg["timeout_s"]) as worker:
             audit["model_meta"]=worker.meta
@@ -1194,7 +1215,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
             if cfg["unified_local_review"]:
                 from .unified_local_review import review_unified
                 before=stats.copy()
-                review_unified(worker,path,frozen,review_pending,cfg,proposals,local,cache,stats,output,errors)
+                review_unified(worker,path,frozen,qwen_pending,cfg,proposals,local,cache,stats,output,errors)
                 audit["unified_local_review"]=True
                 audit["review_gpu_batches"]=stats["review_gpu_batches"]
                 audit["review_gpu_batch_max"]=stats["review_gpu_batch_max"]
@@ -1615,7 +1636,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
             v["resolved_observation_issues"]=plan["resolved_issues"]
         v["candidate_categories"]=sorted(set(_hint_categories(rows[eid])) |
                      set(v["alternative_categories"]) | ({v["category"]} if v["category"] else set()))
-        v["review_stage"]="geometry" if eid in identity_merges else "gpt" if eid in external else "online_gpt_native" if eid in reused else "qwen"
+        v["review_stage"]="geometry" if eid in identity_merges else "gpt" if eid in external else "online_gpt_native" if eid in reused else "siglip2" if v.get("semantic_protocol") else "qwen"
         v["requires_external_review"]=eid in queue and eid not in external
         # Match the actual routing decision, rather than reapplying an
         # unconditional category veto after successful online reuse.

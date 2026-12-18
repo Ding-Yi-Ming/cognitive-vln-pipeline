@@ -252,7 +252,7 @@ def select_observations(obj, limit, conflict_threshold=.50):
 
 
 def panel(path, polygon, context_size=320, crop_size=512, *, dim_crop_background=False,
-          include_undimmed_crop=False):
+          include_undimmed_crop=False, semantic_crop=None):
     """Crop native source pixels before downsampling; retain the actual pixel count."""
     with Image.open(path) as original:
         image = original.convert("RGB")
@@ -265,6 +265,9 @@ def panel(path, polygon, context_size=320, crop_size=512, *, dim_crop_background
            min(w, int(right+pad)+1), min(h, int(bottom+pad)+1))
     crop = image.crop(box)
     original_crop = crop
+    if semantic_crop is not None:
+        semantic_crop.update(image=original_crop, box=[
+            int(left)-box[0], int(top)-box[1], int(right)+1-box[0], int(bottom)+1-box[1]])
     if dim_crop_background:
         mask = Image.new("L",crop.size)
         ImageDraw.Draw(mask).polygon([(x-box[0], y-box[1]) for x,y in points],fill=255)
