@@ -17,7 +17,7 @@ from test_cross_category_review import make
 
 
 def verdict(**changes):
-    return {**dict.fromkeys(CHECKS,"correct"),"corrected_category":None,"invalid_views":[],**changes}
+    return {"clarity":"clear",**dict.fromkeys(CHECKS,"correct"),"corrected_category":None,"invalid_views":[],**changes}
 
 
 def fixture(root):
@@ -162,3 +162,44 @@ def test_worker_batches_conversations_not_prompts():
     assert [r["text"] for r in result]==["[7, 9]","[8, 8, 9]"]
     assert [r["input_tokens"] for r in result]==[1,2]
     assert worker.processor.tokenizer.padding_side=="right"
+
+
+def test_clarity_is_additional_and_independent():
+    from cognitive_vln.semantic.unified_local_review import max_mask_fraction
+    assert list(object_schema()["properties"])[:4] == ["clarity", *CHECKS]
+    area = max_mask_fraction({"attributes":[{"values":{"mask_rgb_area_fraction":.01}},
+        {"values":{"rgb_width":100,"rgb_height":100,"mask_rgb_pixels":1000}}]})
+    assert area == .1
+    answer = verdict(clarity="unclear", category_correct="uncertain",
+                     mask_correct="incorrect", instance_consistent="correct")
+    for fraction, status in [(.0999,"rejected"), (area,"uncertain"), (None,"uncertain")]:
+        v = parse_verdict(answer,"desk",["r"],area=fraction)
+        assert v["status"] == status and v["category"] is None
+        assert v["checks"] == dict(category_correct=None, mask_correct=False, instance_consistent=True)
+    v = parse_verdict(verdict(clarity="uncertain"),"desk",["r"],area=.01)
+    assert v["status"] == "uncertain"
+    assert parse_verdict(verdict(category_correct="uncertain"),"desk",["r"],area=.01)["status"] == "uncertain"
+
+
+def test_unclear_rejects_locally_except_large_mask(tmp_path):
+    _,config,rows=fixture(tmp_path)
+    for eid,row in rows.items():
+        row["attributes"][0]["values"]["mask_rgb_area_fraction"] = .10 if eid=="large" else .03
+    path=freeze_instances(rows,lambda _:tmp_path/"photo.jpg",tmp_path,config,identity={},metadata={})
+    calls=[]
+    class Local:
+        def __init__(self,*args,**kwargs): self.meta={}
+        def __enter__(self): return self
+        def __exit__(self,*args): pass
+        def call(self,req):
+            calls.append(len(req["independent_reviews"]))
+            answer=verdict(clarity="unclear",**dict.fromkeys(CHECKS,"uncertain"))
+            return {"responses":[{"text":json.dumps(answer)} for _ in req["independent_reviews"]]}
+    audit=annotate_landmarks(path,tmp_path/"review",config,worker_factory=Local)
+    assert calls==[3]
+    assert audit["gpt_required_reasons"]=={"large":["large_unclear_mask"]}
+    assert audit["unresolved"]==["large"]
+    for eid in ("small","separate"):
+        v=audit["objects"][eid]
+        assert v["status"]=="rejected" and v["quality_action"]=="unrecognizable"
+        assert not v["requires_external_review"] and v["category"] is None

@@ -117,7 +117,7 @@ SAM_CORE_RISK_OBJECTS = frozenset({
 # v3 names the class independently; the program derives the category check.
 # None of these is independent GPT evidence. Old maps remain readable.
 LOCAL_QWEN_VALIDATION_PROTOCOLS = frozenset({
-    "sam_single_target_verification_v3",
+    "sam_single_target_verification_v4",
     "fixed_category_visual_validation_v1",
     "fixed_category_visual_validation_v2_reason_schema",
     "independent_category_visual_validation_v3",
@@ -156,7 +156,9 @@ def local_visual_confirmation(obj):
     checks=ann.get("checks") or {}
     refs=set(ann.get("evidence_refs") or [])
     actual=set(obj.get("evidence_refs") or obj.get("views") or [])
-    if ann.get("validation_protocol") == "sam_single_target_verification_v3":
+    if ann.get("validation_protocol") == "sam_single_target_verification_v4":
+        if ann.get("clarity") != "clear":
+            return False
         # Keep the three original checks intact. Only a validated correction
         # or a committed mask repair can resolve an explicit negative.
         checks=dict(checks)

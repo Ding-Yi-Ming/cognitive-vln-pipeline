@@ -237,6 +237,7 @@
     "reuse_online_semantics": true,
     "risk_based_gpt_review": true,
     "unified_local_review": true,
+    "large_mask_area_fraction": 0.10,
     "landmark_local_max_images": 24,
     "landmark_reviewer": "gpt",
     "discovery_max_new_tokens": 128,

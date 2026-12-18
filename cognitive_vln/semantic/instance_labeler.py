@@ -85,7 +85,11 @@ def settings(config):
            "native_incremental_supplement": True,
            "reuse_online_semantics": False, "landmark_local_max_images": None,
            "risk_based_gpt_review": False, "unified_local_review": False,
+           "large_mask_area_fraction": 0.10,
            **config.get("instance_labeling", {})}
+    threshold = cfg["large_mask_area_fraction"]
+    if type(threshold) not in (int, float) or not 0 < threshold <= 1:
+        raise ValueError("invalid instance_labeling.large_mask_area_fraction")
     if cfg["model"] not in MODELS:
         raise ValueError("instance_labeling.model must be Qwen3.8-27B or Qwen3.5-9B")
     if cfg["strategy"] not in {"verified", "single_pass", "landmark"}:
