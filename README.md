@@ -32,6 +32,10 @@ scripts/setup_env.sh sam31
 scripts/download_models.sh
 ```
 
+### 静态地图编码器对照
+
+使用已转换的完整 MP3D 图，独立比较冻结 NeoBERT 和 EdgeCoder-31M 的节点表示。训练与评测不读取导航轨迹。运行方式、数据边界和指标见[静态地图编码器对照](docs/static_map.md)。
+
 ### 官方训练地图转换（独立离线数据准备）
 
 使用 Matterport3D 官方 HOUSE 和 NavMesh，将 R2R-CE train 场景转换成与当前冻结地图相同的语义图结构。该入口只用于训练数据准备，不进入自主建图或无真值评测流程。完整命令和限制见 [官方训练地图转换](docs/official_training_map.md)。
