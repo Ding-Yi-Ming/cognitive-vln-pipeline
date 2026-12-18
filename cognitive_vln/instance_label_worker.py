@@ -144,12 +144,12 @@ class InstanceLabelWorker:
         with torch.inference_mode():
             result = self.model.generate(**inputs, do_sample=False, use_cache=True,
                                          max_new_tokens=request["max_new_tokens"], **generation_kwargs)
-        sequences = result[:, n:].tolist()
+        sequences = [result[0, n:].tolist()] if batch is None else result[:, n:].tolist()
         generation_seconds = perf_counter()-generation_start
         if len(sequences) != len(requests):
             raise ValueError("unexpected model response count")
         sizes = inputs["attention_mask"].sum(-1).tolist() if batch is not None else [n]
-        eos = self.model.generation_config.eos_token_id
+        eos = self.model.generation_config.eos_token_id if batch is not None else None
         stops = set(eos if isinstance(eos, (list,tuple)) else [eos])
         responses = []
         for generated, size in zip(sequences, sizes):
