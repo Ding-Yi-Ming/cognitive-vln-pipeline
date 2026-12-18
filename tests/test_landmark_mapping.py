@@ -654,11 +654,30 @@ class LandmarkMappingTests(unittest.TestCase):
         self.assertEqual(landmark_extent(exported),landmark_extent(raw))
         self.assertEqual(landmark_extent(exported)["footprint_xz"],[[0.,0.],[.1,.1]])
 
+    def test_confirmed_qwen_skips_gpt_even_for_weak_core_evidence(self):
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            image=root/"rgb.jpg"
+            Image.new("RGB",(100,100),"white").save(image)
+            manifest=freeze_instances({"a":row("a")},lambda ref:image,root,{},
+                                      identity={"scene":"test"},metadata={})
+            config={"instance_labeling":{"strategy":"landmark","require_gpt_core_review":True,
+                                         "landmark_local_response":"json","landmark_gpt_review":True}}
+            def forbidden(*args,**kwargs):
+                self.fail("confirmed Qwen verdict opened a GPT reviewer")
+            audit=annotate_landmarks(manifest,root/"review",config,worker_factory=Local,teacher_factory=forbidden)
+            self.assertEqual(audit["gpt_required_ids"],[])
+            self.assertEqual(audit["gpt_required_reasons"],{})
+            self.assertEqual(audit["objects"]["a"]["status"],"confirmed")
+            self.assertTrue(audit["objects"]["a"]["local_validation_passed"])
+            self.assertFalse(audit["objects"]["a"]["requires_external_review"])
+
     def test_audit_all_candidates_external_correction_and_pending(self):
         with TemporaryDirectory() as tmp:
             root=Path(tmp)
             image=root/"rgb.jpg";Image.new("RGB",(100,100),"white").save(image)
-            raw={eid:row(eid) for eid in ("a","b","c")}
+            # Force a genuine category mismatch so GPT correction is still exercised.
+            raw={"a":row("a","table"),"b":row("b"),"c":row("c")}
             def image_for(ref):
                 if ref.startswith("c"): raise KeyError(ref)
                 return image

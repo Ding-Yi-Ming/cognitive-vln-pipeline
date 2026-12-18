@@ -126,7 +126,7 @@ loose object with the furniture supporting it.""" + "\n" + CARRIER_ATTRIBUTE_PRO
 VALIDATION_PROTOCOL = "independent_category_visual_validation_v3"
 VALIDATION_REASON_MAX_CHARS = 96
 VALIDATION_INPUT_PROTOCOL = "compact_local_visual_v6_risk_projected_context"
-GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v11_no_single_view_gate_unified_admission_conflicts_require_gpt"
+GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v12_no_single_view_gate_qwen_confirmation_final"
 VALIDATION_PROMPT = """Review each ID's red-marked physical object independently; detector labels are hidden.
 Name one allowed category, or null if unclear, out of vocabulary, background,
 reflection or integral part. Keep recognizable partial objects and loose items.
@@ -1289,6 +1289,12 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
         "pairs":pre_pairs,"suppressed_duplicates":{eid:ref for eid,ref in pre_suppressed.items() if eid not in pre_attachments},
         "suppressed_attachments":pre_attachments}
     audit["pre_gpt_identity_merge_count"]=len(pre_suppressed)-len(pre_attachments)
+    # Keep risk signals for local merge decisions above. Once those are
+    # complete, a final Qwen confirmation closes the semantic review.
+    qwen_confirmed={eid for eid in review_pending if not gpt_only
+                    and local.get(eid,{}).get("status")=="confirmed"}
+    for eid in qwen_confirmed:
+        reasons[eid]=[]
     queue=[eid for eid in pending if reasons[eid]]
     audit["gpt_required_reasons"]={eid:reasons[eid] for eid in queue}
     audit["gpt_required_reason_counts"]=dict(Counter(reason for eid in queue for reason in reasons[eid]))
@@ -1566,7 +1572,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
         if (eid not in suppressed and (rows[eid].get("experimental_geometry_pending") or set(v["issues"]) & (GEOMETRY_ISSUES | {"weak_evidence", "wrong_label"})
                 or v.get("suspect_refs"))):
             v.update(status="uncertain",category=None,requires_external_review=True)
-        if (eid not in suppressed and eid not in external and
+        if (eid not in suppressed and eid not in external and eid not in qwen_confirmed and
                 (eid in category_conflicts or v["mandatory_gpt_required"] or point_only(rows[eid])
                  or (render_primary and observation_domain(rows[eid])=="original"))):
             v.update(status="uncertain",category=None,requires_external_review=True,
