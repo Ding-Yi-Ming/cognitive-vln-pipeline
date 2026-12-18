@@ -171,3 +171,42 @@ def test_pose_perturbation_deterministic(data):
     a,u=perturb_samples([r],.25,15,173); b,v=perturb_samples([r],.25,15,173)
     assert u==v==0 and a[0]['position']==b[0]['position'] and a[0]['positive']==r['positive']
     assert a[0]['position']!=r['position'] and a[0]['query']['position_features'].shape==(16,)
+
+
+def test_route_index_and_shortest_cost(data):
+    from cognitive_vln.ip_hme.dataset import _RouteIndex
+    from cognitive_vln.ip_hme.query import snap, pose_features
+    g = tensorize(data)
+    a,b,c = [g.lookup['geometry',name] for name in ('a','b','c')]
+    g.adjacency[a].append((c,9.))
+    assert distances(g,a,target=c) == {c:4.}
+    assert distances(g,c,target=a) == {}
+    index = _RouteIndex(g)
+    route = [[1.,0.,0.], [2.5,0.,0.], [4.001,0.,0.]]
+    matches = index.snap_route(route)
+    assert matches[:2] == [snap(g,p) for p in route[:2]] == [(a,1.),(b,.5)]
+    assert matches[2][0] is None
+    q = pose_features(g,route[0],.3,index=index,snapped=matches[0],local_budget=1)
+    assert q['local_node_mask'].sum() == 1 and q['local_node_mask'][a]
+    assert q['relative_node_features'][c,5] == pytest.approx(torch.tanh(torch.tensor(.2)).item())
+    assert not q['relative_node_features'][g.lookup['geometry','isolated'],6]
+
+
+def test_checkpointed_attention_matches_full_heads_and_dropout(monkeypatch):
+    from cognitive_vln.ip_hme import model
+    layer = model.SparseRelationalLayer(24,3,3,.25)
+    x = torch.randn(7,24,requires_grad=True)
+    edges = torch.tensor([[0,2,2,4,5,6,0],[1,1,1,3,2,3,5]])
+    types = torch.tensor([0,1,2,0,1,2,1])
+    probe = torch.randn_like(x)
+    def evaluate():
+        torch.manual_seed(31)
+        y = layer(x,edges,types)
+        grads = torch.autograd.grad((y*probe).sum(),(x,*layer.parameters()))
+        return y,grads,torch.rand(3)
+    reference = evaluate()
+    # Split three heads into two blocks, exercising a shorter tail block.
+    monkeypatch.setattr(model,'_ATTENTION_BLOCK_BYTES',2*len(types)*8*x.element_size())
+    monkeypatch.setattr(model,'_CHECKPOINT_BYTES',1)
+    torch.testing.assert_close(evaluate(),reference)
+    assert torch.isfinite(layer(x,edges[:,:0],types[:0])).all()

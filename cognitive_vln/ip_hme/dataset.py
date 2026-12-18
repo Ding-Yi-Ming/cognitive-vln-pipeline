@@ -10,7 +10,7 @@ import math
 from pathlib import Path
 import torch
 from .schema7 import load_schema7,tensorize,collate_maps,EDGE_TYPES,recorded_semantic_fact
-from .query import snap,distances,pose_features,task_candidates
+from .query import PoseIndex,distances,pose_features,task_candidates
 
 
 def read_json(path):
@@ -52,6 +52,28 @@ def heading_from_xyzw(q):
     return math.atan2(-2*(x*z+w*y),1-2*(x*x+y*y))
 
 
+class _RouteIndex(PoseIndex):
+    def __init__(self, graph):
+        from scipy.spatial import cKDTree
+        super().__init__(graph)
+        self.ids = [i for i in graph.adjacency if self.positioned[i]]
+        self.tree = cKDTree(self.xyz[self.ids])
+        self.regions = {i for i,r in enumerate(graph.records) if r['kind']=='region'
+                        and recorded_semantic_fact(r) and graph.geometry_bindings[i]}
+
+    def snap_route(self, route):
+        # Use the spatial tree only to shortlist candidates. Resolve distance
+        # and exact ties by (Euclidean distance, node index) as for live queries.
+        near = self.tree.query_ball_point(route, 1. + 1e-12)
+        result = []
+        for point,neighbors in zip(route,near):
+            nodes = (self.ids[j] for j in neighbors)
+            d,i = min(((math.dist(point,self.graph.records[i]['position']),i) for i in nodes),
+                      default=(math.inf,None))
+            result.append((i,d) if d<=1. else (None,math.inf))
+        return result
+
+
 def generate_samples(buildings,annotation_path,reference_path,*,split='train',stride=5,labels_path=None):
     if split not in ('train','val','test') or stride<1: raise ValueError('invalid split or stride')
     episodes=read_json(annotation_path)['episodes']; refs=read_json(reference_path)
@@ -59,7 +81,7 @@ def generate_samples(buildings,annotation_path,reference_path,*,split='train',st
     seen=set(); out=[]; audit={'missing_reference':0,'unsupported_pose':0,'unlinked_reference':0,'samples':0}
     # R2R repeats trajectories with different instructions. Share only read-only
     # geometry within this split, keyed by the exact scene, position and heading.
-    poses={}; snaps={}; link_costs={}
+    poses={}; indexes={}; link_costs={}
     for episode in episodes:
         scene=scene_id(episode['scene_id']); eid=str(episode['episode_id'])
         if scene not in buildings: continue
@@ -75,13 +97,11 @@ def generate_samples(buildings,annotation_path,reference_path,*,split='train',st
         # aligned, including subsequent revisits, and exclude the terminal pose.
         route=points if math.dist(start,points[0]) < 1e-6 else [start,*points]
         task=task_candidates(graph,instruction)
-        snapped=[]
-        for p in route:
-            key=(scene,tuple(p))
-            if key not in snaps:
-                try: snaps[key]=snap(graph,p)[0]
-                except ValueError: snaps[key]=None
-            snapped.append(snaps[key])
+        if scene not in indexes:
+            indexes[scene]=_RouteIndex(graph)
+        index=indexes[scene]
+        matches=index.snap_route(route)
+        snapped=[i for i,_ in matches]
         for offset in range(0,max(1,len(route)-1),stride):
             p=route[offset]; g=snapped[offset]
             if g is None: audit['unsupported_pose']+=1; continue
@@ -91,7 +111,7 @@ def generate_samples(buildings,annotation_path,reference_path,*,split='train',st
                 angle=math.atan2(b[0]-a[0],-(b[2]-a[2])) if math.dist(a,b)>1e-5 else heading
             key=(scene,tuple(p),angle)
             if key not in poses:
-                poses[key]=pose_features(graph,p,angle)
+                poses[key]=pose_features(graph,p,angle,index=index,snapped=matches[offset])
             query={**poses[key],**task}
             # No inference input below is modified using the reference trajectory.
             # Positives: explicit route-region proxy from valid, verified-reachable
@@ -106,7 +126,7 @@ def generate_samples(buildings,annotation_path,reference_path,*,split='train',st
                     # still depends on the current reference segment.
                     pair=(scene,prev,nxt)
                     if pair not in link_costs:
-                        costs=query['graph_distances'] if prev==g else distances(graph,prev)
+                        costs=query['graph_distances'] if prev==g else distances(graph,prev,target=nxt)
                         link_costs[pair]=costs.get(nxt,float('inf'))
                     cost=link_costs[pair]
                     # Reject obvious wall-crossing/incorrect snapping rather than
@@ -119,7 +139,7 @@ def generate_samples(buildings,annotation_path,reference_path,*,split='train',st
             # Region negatives are valid only for a fully supported suffix.
             if len(linked)==len(suffix):
                 for n in linked: positive.update(graph.memberships[n])
-                known.update(i for i,r in enumerate(graph.records) if r['kind']=='region' and recorded_semantic_fact(r) and graph.geometry_bindings[i])
+                known.update(index.regions)
                 # Do not upgrade unknown region membership into positive truth.
                 positive &= known
             label=external.get(scene,{}).get(eid,{}).get(str(offset),{})

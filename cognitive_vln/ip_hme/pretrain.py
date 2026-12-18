@@ -25,7 +25,7 @@ BASELINES=('ip_hme','full','topk','pool','random','null')
 class FrozenLanguageCache(torch.nn.Module):
     """Frozen node text cache in CPU RAM, reusable over all epochs; no label keys."""
     def __init__(self,base):
-        super().__init__(); self.base=base; self.dim=base.dim; self.memo={}
+        super().__init__(); self.base=base; self.dim=base.dim; self.memo={}; self.graph_memo={}
     def forward(self,texts):
         with torch.no_grad(): return self.base(texts)
     def node_embeddings(self,texts):
@@ -82,10 +82,11 @@ def grouped_batches(rows,batch_size,seed,*,paired=True,shuffle=True):
     yield from blocks
 
 
-def execute(model,decoder,backbone,rows,vocab,device,cfg,baseline,*,teacher=None,training=False,seed=0):
+def execute(model,decoder,backbone,rows,vocab,device,cfg,baseline,*,teacher=None,training=False,seed=0,target_cache=None):
     batch,positive,known,_,_=encode_batch(rows,backbone,device,graph_targets=False)
     out=model(**batch); mem,pad=memory_for(model,out,batch,baseline,seed=seed)
-    targets=[target_sets(r,vocab,radius=cfg['local_radius_m']) for r in rows]
+    if target_cache is None: target_cache={}
+    targets=[target_sets(r,vocab,radius=cfg['local_radius_m'],cache=target_cache) for r in rows]
     pred=decoder(mem,pad); teacher_pred=None
     if teacher is not None:
         tm,td=teacher
@@ -191,11 +192,13 @@ def run(args):
         raise ValueError('a positive CUDA budget requires a CUDA device')
     manifest=load_manifest(args.manifest,official_proxy_holdout=args.official_proxy_holdout)
     def rows_for(split,ann,ref,labels=None):
+        started = time.perf_counter()
+        print(json.dumps({'preparing_samples':split,'buildings':len(manifest[split])}),flush=True)
         rows,audit=generate_samples(manifest[split],ann,ref,split=split,stride=cfg['stride'],labels_path=labels)
         counts={scene:0 for scene in manifest[split]}
         for row in rows: counts[row['scene']]+=1
         audit['samples_by_scene']=counts
-        print(json.dumps({split:audit}),flush=True)
+        print(json.dumps({split:audit,'preparation_seconds':time.perf_counter()-started}),flush=True)
         if 0 in counts.values():
             raise ValueError(f'no supported examples for some {split} buildings: {counts}')
         return rows,audit
@@ -224,22 +227,34 @@ def run(args):
         tm.load_state_dict(state['model']); td.load_state_dict(state['decoder']); tm.requires_grad_(False).eval(); td.requires_grad_(False).eval(); teacher=(tm,td)
     params=[p for m in (model,decoder) for p in m.parameters() if p.requires_grad]
     opt=torch.optim.AdamW(params,lr=cfg['learning_rate']); root=Path(args.output); root.mkdir(parents=True,exist_ok=False)
+    target_cache={}
     hist=[]; best=float('inf'); best_epoch=0
     for epoch in range(cfg['epochs']):
         model.train(not bool(args.probe)); decoder.train(); records=[]
+        if device.type=='cuda':
+            torch.cuda.reset_peak_memory_stats(device)
+        started = time.perf_counter()
+        seen = 0
         for rows in grouped_batches(train,cfg['batch_size'],seed+epoch):
             wait_for_cuda_budget(device,budget)
             opt.zero_grad(set_to_none=True)
-            loss,metrics=execute(model,decoder,backbone,rows,vocab,device,cfg,args.baseline,teacher=teacher,training=True,seed=seed)
+            loss,metrics=execute(model,decoder,backbone,rows,vocab,device,cfg,args.baseline,teacher=teacher,training=True,seed=seed,target_cache=target_cache)
             if not torch.isfinite(loss): raise RuntimeError('nonfinite loss')
             loss.backward(); torch.nn.utils.clip_grad_norm_(params,1.); opt.step(); records.append(metrics)
+            seen += len(rows)
             if len(records)==1 or len(records)%100==0:
-                print(json.dumps({'epoch':epoch+1,'batch':len(records),'batch_loss':metrics['loss']}),flush=True)
+                progress = dict(epoch=epoch+1,batch=len(records),batch_loss=metrics['loss'],samples=seen)
+                if device.type=='cuda':
+                    torch.cuda.synchronize(device)
+                    progress.update(peak_allocated_mib=torch.cuda.max_memory_allocated(device)//2**20,
+                                    peak_reserved_mib=torch.cuda.max_memory_reserved(device)//2**20)
+                progress['samples_per_second'] = seen / (time.perf_counter()-started)
+                print(json.dumps(progress),flush=True)
         model.eval(); decoder.eval(); vr=[]
         with torch.no_grad():
             for rows in grouped_batches(val,cfg['batch_size'],seed,shuffle=False):
                 wait_for_cuda_budget(device,budget)
-                _,m=execute(model,decoder,backbone,rows,vocab,device,cfg,args.baseline,seed=seed); vr.append(m)
+                _,m=execute(model,decoder,backbone,rows,vocab,device,cfg,args.baseline,seed=seed,target_cache=target_cache); vr.append(m)
         epoch_report={'epoch':epoch+1,'train':aggregate(records),'validation':aggregate(vr)}; hist.append(epoch_report)
         state={'protocol':'ip-hme-compression-v2','feature_version':FEATURE_VERSION,'model':model.state_dict(),'decoder':decoder.state_dict(),'backbone':base.state_dict(),'config':cfg,'vocabulary':vocab,'baseline':args.baseline,'epoch':epoch+1,'probe':bool(args.probe),'buildings':buildings,'official_proxy_holdout':args.official_proxy_holdout}
         score=epoch_report['validation']['decode_loss']
@@ -264,7 +279,7 @@ def run(args):
         with torch.no_grad():
             for rows in grouped_batches(test,cfg['batch_size'],seed,shuffle=False):
                 wait_for_cuda_budget(device,budget)
-                _,m=execute(model,decoder,backbone,rows,vocab,device,cfg,args.baseline,seed=seed); tr.append(m)
+                _,m=execute(model,decoder,backbone,rows,vocab,device,cfg,args.baseline,seed=seed,target_cache=target_cache); tr.append(m)
         report['test_audit']=ts; report['test']=aggregate(tr); (root/'report.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
 
 

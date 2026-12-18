@@ -5,7 +5,9 @@ identities stay on the supervision side. Sets describe recorded map facts,
 not unobserved physical truth. Task set is the supported remaining region proxy.
 """
 from __future__ import annotations
+from concurrent.futures import ThreadPoolExecutor
 import math
+import numpy as np
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -47,26 +49,60 @@ def region_links(graph):
     return links
 
 
-def target_sets(row, vocab, *, radius=5.):
-    """Targets independent of Reader candidate masks; unknown task labels are masked."""
-    g=row['graph']; ids={s:i for i,s in enumerate(vocab)}
-    confirmed={i for i,r in enumerate(g.records) if eligible(r)}
-    regions={i for i in confirmed if g.records[i]['kind']=='region'}
-    # Only emit a region set if every eligible region has a known proxy label.
-    task_valid=bool(regions) and regions.issubset(row['known'])
-    global_ids=sorted(i for i in confirmed if g.records[i]['kind']!='geometry')
-    task_ids=sorted(regions & row['positive']) if task_valid else []
-    distances=row['query']['graph_distances']
-    local_ids=sorted(i for i in confirmed if g.records[i]['kind']!='region' and any(distances.get(n,math.inf)<=radius for n in g.geometry_bindings[i]))
-    links=region_links(g)
-    def pack(indexes, valid=True):
+class TargetIndex:
+    """Read-only CPU map facts scoped to a frozen graph and a training vocabulary."""
+    def __init__(self, graph, vocab):
+        self.graph = graph
+        self.vocab = vocab
+        self.class_ids = {s:i for i,s in enumerate(vocab)}
+        self.region_classes = [i for i,v in enumerate(vocab) if v.startswith('region:')]
+        self.links = region_links(graph)
+        self.confirmed = {i for i,r in enumerate(graph.records) if eligible(r)}
+        self.regions = {i for i in self.confirmed if graph.records[i]['kind']=='region'}
+        self.local_candidates = sorted(self.confirmed - self.regions)
+        self.global_set = self.pack(sorted(i for i in self.confirmed
+                                           if graph.records[i]['kind']!='geometry'))
+        self.neighborhoods = {}
+
+    def pack(self, indexes, valid=True):
+        records = self.graph.records
         return {'ids':indexes,'valid':valid,
-                'class':torch.tensor([ids.get(category(g.records[i]),1) for i in indexes],dtype=torch.long),
-                'xyz':torch.tensor([g.records[i]['position'] for i in indexes],dtype=torch.float32).reshape(-1,3),
-                'regions':torch.tensor([g.records[i]['kind']=='region' for i in indexes],dtype=torch.bool),
-                'links':links,'region_class_ids':[i for i,v in enumerate(vocab) if v.startswith('region:')]}
-    goal=row.get('goal_node'); goal_valid=goal is not None and goal in confirmed and g.records[goal]['kind']=='geometry'
-    return {'global':pack(global_ids), 'task':pack(task_ids,task_valid), 'local':pack(local_ids), 'goal':pack([goal] if goal_valid else [],goal_valid)}
+                'class':torch.tensor([self.class_ids.get(category(records[i]),1) for i in indexes],dtype=torch.long),
+                'xyz':torch.tensor([records[i]['position'] for i in indexes],dtype=torch.float32).reshape(-1,3),
+                'regions':torch.tensor([records[i]['kind']=='region' for i in indexes],dtype=torch.bool),
+                'links':self.links,'region_class_ids':self.region_classes}
+
+    def local(self, query, radius):
+        # Directed graph distances depend on the snapped node, not the
+        # instruction or heading. Do not use the truncated reader mask here.
+        key = (query.get('start_index'),radius)
+        if key in self.neighborhoods:
+            return self.neighborhoods[key]
+        distances = query['graph_distances']
+        bindings = self.graph.geometry_bindings
+        ids = [i for i in self.local_candidates
+               if any(distances.get(n,math.inf)<=radius for n in bindings[i])]
+        result = self.pack(ids)
+        if key[0] is not None:
+            self.neighborhoods[key] = result
+        return result
+
+
+def target_sets(row, vocab, *, radius=5., cache=None):
+    """Cache only map-derived facts. Route labels are specific to each row."""
+    graph = row['graph']
+    index = cache.get(id(graph)) if cache is not None else None
+    if index is None or index.vocab is not vocab:
+        index = TargetIndex(graph, vocab)
+        if cache is not None:
+            cache[id(graph)] = index
+    valid = bool(index.regions) and index.regions.issubset(row['known'])
+    task = sorted(index.regions & row['positive']) if valid else []
+    goal = row.get('goal_node')
+    supported = goal in index.confirmed and graph.records[goal]['kind']=='geometry'
+    return {'global':index.global_set, 'task':index.pack(task,valid),
+            'local':index.local(row['query'],radius),
+            'goal':index.pack([goal] if supported else [],supported)}
 
 
 class SetDecoder(nn.Module):
@@ -98,114 +134,203 @@ class SetDecoder(nn.Module):
         return out
 
 
-def match(logits,xyz,target):
-    if not len(target['ids']):
-        return torch.empty(0,dtype=torch.long,device=xyz.device),torch.empty(0,dtype=torch.long,device=xyz.device)
-    c=target['class'].to(xyz.device); p=target['xyz'].to(xyz.device)
+_METRIC_NAMES = ('targets','oov','overflow','predictions','matched_correct',
+                 'link_tp','link_fp','link_fn','link_pairs','e2e_link_tp',
+                 'e2e_link_fp','e2e_link_fn','valid_sets','coordinate_count', 'coordinate_abs_m')
+
+
+# SciPy releases the GIL in the solver. Keep the pool bounded on shared hosts
+# and avoid thread dispatch for small local, task and counterfactual sets.
+_MATCH_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix='ip-hme-match')
+
+
+def _assigned_loss(pred, targets, radius=.75, teacher=None, *, metrics=True):
+    """Batched costs, exact rectangular assignments and per-example reductions.
+
+    As in DETR's HungarianMatcher, transfer costs together, then solve on CPU.
+    Here each row has its own targets. Padding is excluded before assignment.
+    """
+    logits, xyz = pred['logits'], pred['xyz']
+    batch, slots, classes = logits.shape
+    device = logits.device
+    sizes = [len(t['ids']) for t in targets]
+    width = max(1, max(sizes))
+    labels = torch.zeros(batch, width, dtype=torch.long)
+    points = torch.zeros(batch, width, 3)
+    for i, t in enumerate(targets):
+        labels[i, :sizes[i]] = t['class']
+        points[i, :sizes[i]] = t['xyz']
+    c, p = labels.to(device), points.to(device)
+
+    def assign(output):
+        with torch.no_grad():
+            prob = output['logits'].float().softmax(-1)
+            cost = torch.cdist(output['xyz'].float(), p, p=1) / 6
+            cost -= prob.gather(2, c[:, None].expand(-1, prob.shape[1], -1))
+            matrices = cost.cpu().numpy()
+        rows = [m[:, :n] for m,n in zip(matrices, sizes)]
+        if batch > 1 and min(matrices.shape[1:]) >= 64:
+            return list(_MATCH_POOL.map(linear_sum_assignment, rows))
+        return [linear_sum_assignment(m) for m in rows]
+
+    matches = assign(pred)
+    # The empty class has weight 0.2. Loss is averaged per example before
+    # averaging the branch, even with different assignment sizes or overflow.
+    slot_labels = np.zeros((batch, slots), dtype=np.int64)
+    slot_points = np.zeros((batch, slots, 3), dtype=np.float32)
+    matched = np.zeros((batch, slots), dtype=bool)
+    for i, (a,b) in enumerate(matches):
+        slot_labels[i,a] = labels[i].numpy()[b]
+        slot_points[i,a] = points[i].numpy()[b]
+        matched[i,a] = True
+    y = torch.from_numpy(slot_labels).to(device)
+    weights = logits.new_ones(classes)
+    weights[0] = .2
+    ce = F.cross_entropy(logits.flatten(0,1), y.flatten(), weight=weights, reduction='none')
+    loss = ce.view(batch, slots).sum(1) / weights[y].sum(1)
+    delta = xyz - torch.from_numpy(slot_points).to(device)
+    active = torch.from_numpy(matched).to(device)
+    per = F.smooth_l1_loss(delta / 2, torch.zeros_like(delta), reduction='none')
+    loss = loss + (per.sum(2)*active).sum(1) / (3*active.sum(1)).clamp_min(1)
+    if not metrics:
+        return loss, {}
+
     with torch.no_grad():
-        # Coordinates are meters, robustly scaled; rectangular assignment reports overflow.
-        cost=-logits.float().softmax(-1)[:,c]+torch.cdist(xyz.float(),p,p=1)/6
-        a,b=linear_sum_assignment(cost.cpu().numpy())
-    return torch.as_tensor(a,device=xyz.device),torch.as_tensor(b,device=xyz.device)
+        predicted = logits.argmax(-1)
+        good = (predicted[:,:,None] == c[:,None]) & (c[:,None] > 1)
+        good &= torch.cdist(xyz.float(), p) <= radius
+        hits = good.cpu().numpy()
+        predictions = predicted.cpu().numpy()
+        errors = (delta.abs().sum(2)*active).sum(1).tolist()
+    total = dict.fromkeys(_METRIC_NAMES, 0)
+    total.update(valid_sets=batch, targets=sum(sizes),
+                 overflow=sum(max(0,n-slots) for n in sizes),
+                 oov=int((labels==1).sum()), predictions=int((predictions!=0).sum()),
+                 coordinate_abs_m=sum(errors), coordinate_count=3*int(matched.sum()))
+    # Hit matching is independent of the training cost and includes OOV and
+    # overflow in the denominator. Only global predictions have topology.
+    have_links = 'links' in pred
+    if have_links:
+        predicted_links = (pred['links'].detach()>0).cpu().numpy()
+        edge_indices, edge_labels, edge_weights = [], [], []
+    for i, (t,(a,b),n) in enumerate(zip(targets, matches, sizes)):
+        hit = hits[i,:,:n]
+        mapping = {}
+        if hit.any():
+            ga,gb = linear_sum_assignment(-hit.astype('int32'))
+            mapping = {int(x):t['ids'][int(j)] for x,j in zip(ga,gb) if hit[x,j]}
+            total['matched_correct'] += len(mapping)
+        if not have_links:
+            continue
+        region = t['regions'].cpu().numpy()
+        idx = region[b]
+        ra, rb = a[idx], b[idx]
+        if len(ra)>1:
+            ids = [t['ids'][j] for j in rb]
+            src,dst = np.where(~np.eye(len(ids),dtype=bool))
+            links = np.array([(ids[x],ids[y]) in t['links'] for x,y in zip(src,dst)])
+            pos = predicted_links[i,ra[src],ra[dst]]
+            total['link_tp'] += int((pos & links).sum())
+            total['link_fp'] += int((pos & ~links).sum())
+            total['link_fn'] += int((~pos & links).sum())
+            total['link_pairs'] += len(links)
+            # Independently balance positive/negative edges for this row.
+            counts = np.bincount(links.astype(np.int64), minlength=2)
+            weight = 1. / (np.count_nonzero(counts) * counts[links.astype(np.int64)])
+            edge_indices.append((i*slots + ra[src])*slots + ra[dst])
+            edge_labels.append(links)
+            edge_weights.append(weight)
+        if 'region_class_ids' in t:
+            rr = np.flatnonzero(np.isin(predictions[i], t['region_class_ids']))
+            actual = {t['ids'][j] for j in np.flatnonzero(region)}
+            actual_edges = {(x,y) for x,y in t['links'] if x in actual and y in actual}
+            src,dst = np.nonzero(predicted_links[i][np.ix_(rr,rr)])
+            pairs = [(mapping.get(rr[x]),mapping.get(rr[y])) for x,y in zip(src,dst) if x!=y]
+            tp = len(actual_edges.intersection(pairs))
+            total['e2e_link_tp'] += tp
+            total['e2e_link_fp'] += len(pairs)-tp
+            total['e2e_link_fn'] += len(actual_edges)-tp
+    if have_links and edge_indices:
+        index = torch.from_numpy(np.concatenate(edge_indices)).to(device)
+        edge = pred['links'].flatten()[index]
+        truth = torch.from_numpy(np.concatenate(edge_labels)).to(edge)
+        weight = torch.from_numpy(np.concatenate(edge_weights)).to(edge)
+        binary = F.binary_cross_entropy_with_logits(edge, truth, reduction='none')
+        loss = loss.index_add(0, index//(slots*slots), binary*weight)
+    if teacher is not None:
+        # A teacher only contributes at matched, correct, in-tolerance slots.
+        tclass = teacher['logits'].detach().argmax(-1).cpu().numpy()
+        tpos = teacher['xyz'].detach().cpu()
+        extras = []
+        for i, ((a,b),(ta,tb)) in enumerate(zip(matches, assign(teacher))):
+            by_target = dict(zip(tb,ta))
+            selected = [(s,by_target[j]) for s,j in zip(a,b) if j in by_target
+                        and labels[i,j]>1 and tclass[i,by_target[j]]==labels[i,j]
+                        and torch.linalg.vector_norm(tpos[i,by_target[j]]-points[i,j])<=radius]
+            if not selected:
+                extras.append(loss.new_zeros(()))
+                continue
+            student_ids, teacher_ids = map(list, zip(*selected))
+            extras.append(F.kl_div(F.log_softmax(logits[i,student_ids]/2,-1),
+                                   F.softmax(teacher['logits'][i,teacher_ids].detach()/2,-1),reduction='batchmean')
+                          + .1*F.smooth_l1_loss(xyz[i,student_ids]/2, teacher['xyz'][i,teacher_ids].detach()/2))
+        loss = loss + torch.stack(extras)
+    return loss, total
 
 
 def set_loss(pred, target, *, radius=.75, teacher=None):
-    logits,xyz=pred['logits'],pred['xyz']; zero=logits.sum()*0
-    m={k:0 for k in ('targets','oov','overflow','predictions','matched_correct','link_tp','link_fp','link_fn','link_pairs','e2e_link_tp','e2e_link_fp','e2e_link_fn','valid_sets')}
-    m['coordinate_abs_m']=0.; m['coordinate_count']=0
-    if not target['valid']: return zero, m
-    a,b=match(logits,xyz,target); c=target['class'].to(xyz.device); p=target['xyz'].to(xyz.device)
-    label=torch.zeros(len(logits),dtype=torch.long,device=xyz.device); label[a]=c[b]
-    # unknown vocabulary is a dedicated class; it never counts as exact reconstruction.
-    weights=torch.ones(logits.shape[-1],device=xyz.device); weights[0]=.2
-    loss=F.cross_entropy(logits,label,weight=weights)
-    if len(a): loss=loss+F.smooth_l1_loss(xyz[a]/2,p[b]/2)
-    m.update(valid_sets=1,targets=len(c),oov=int((c==1).sum()),overflow=max(0,len(c)-len(logits)),predictions=int((logits.argmax(-1)!=0).sum()))
-    hit_mapping={}
-    if len(a):
-        m['coordinate_abs_m']=float((xyz[a]-p[b]).abs().sum().detach()); m['coordinate_count']=3*len(a)
-        # Evaluation assignment is independent of training matching: maximize exact
-        # class + radius hits, then count all unmatched predictions and targets.
-        with torch.no_grad():
-            predicted=logits.argmax(-1); valid=predicted!=0
-            good=(predicted[:,None]==c[None,:]) & (c[None,:]>1) & (torch.cdist(xyz.float(),p)<=radius) & valid[:,None]
-            # SciPy already needs this matrix on CPU. Avoid a separate device
-            # synchronization for every assigned slot in large buildings.
-            hits_cpu=good.cpu().numpy()
-            ga,gb=linear_sum_assignment(-hits_cpu.astype('int32'))
-            m['matched_correct']=int(hits_cpu[ga,gb].sum())
-            hit_mapping={int(x):target['ids'][int(y)] for x,y in zip(ga,gb) if hits_cpu[x,y]}
-    if 'links' in pred and len(a):
-        r=target['regions'].to(xyz.device)[b]; ra=a[r]; rb=b[r]
-        if len(ra)>1:
-            idx=[target['ids'][i] for i in rb.tolist()]
-            t=torch.tensor([[(x,y) in target['links'] for y in idx] for x in idx],device=xyz.device)
-            mask=~torch.eye(len(ra),dtype=torch.bool,device=xyz.device)
-            edge=pred['links'][ra[:,None],ra[None,:]][mask]; y=t[mask]
-            # Balance positive/negative observed edges where present.
-            per=F.binary_cross_entropy_with_logits(edge,y.float(),reduction='none')
-            loss=loss+sum(per[v].mean() for v in (y,~y) if v.any())/sum(bool(v.any()) for v in (y,~y))
-            pos=edge.detach()>0; m.update(link_tp=int((pos&y).sum()),link_fp=int((pos&~y).sum()),link_fn=int((~pos&y).sum()),link_pairs=len(y))
-    if 'links' in pred and 'region_class_ids' in target:
-        predicted_class=logits.detach().argmax(-1)
-        region_classes=torch.as_tensor(target['region_class_ids'],device=xyz.device,dtype=torch.long)
-        rr=torch.where(torch.isin(predicted_class,region_classes))[0].tolist()
-        actual={target['ids'][i] for i,r in enumerate(target['regions']) if bool(r)}
-        actual_edges={(x,y) for x,y in target['links'] if x in actual and y in actual}
-        hits=set(); fp=0
-        predicted_links=(pred['links'].detach()>0).cpu().numpy()
-        for a_idx,b_idx in zip(*predicted_links[rr][:,rr].nonzero()):
-            x,y=rr[a_idx],rr[b_idx]
-            if x==y: continue
-            pair=(hit_mapping.get(x),hit_mapping.get(y))
-            if pair in actual_edges and pair not in hits: hits.add(pair)
-            else: fp+=1
-        m.update(e2e_link_tp=len(hits),e2e_link_fp=fp,e2e_link_fn=len(actual_edges)-len(hits))
-    if teacher is not None and len(a):
-        # Match teacher/student via the same reference entities, not arbitrary slot order.
-        ta,tb=match(teacher['logits'],teacher['xyz'],target); by_target={int(t):int(s) for s,t in zip(ta,tb)}
-        sids=[]; tids=[]
-        for s,t in zip(a,b):
-            if int(t) in by_target:
-                ti=by_target[int(t)]
-                if int(teacher['logits'][ti].argmax())==int(c[t]) and c[t]>1 and torch.linalg.vector_norm(teacher['xyz'][ti]-p[t])<=radius:
-                    sids.append(int(s)); tids.append(ti)
-        if sids:
-            loss=loss+.25*F.kl_div(F.log_softmax(logits[sids]/2,-1),F.softmax(teacher['logits'][tids].detach()/2,-1),reduction='batchmean')*4
-            loss=loss+.1*F.smooth_l1_loss(xyz[sids]/2,teacher['xyz'][tids].detach()/2)
-    return loss,m
-
-
-def at(pred,i): return {k:v[i] for k,v in pred.items()}
+    def single(row):
+        return {k:v.unsqueeze(0) for k,v in row.items()}
+    if not target['valid']:
+        return pred['logits'].sum()*0, dict.fromkeys(_METRIC_NAMES, 0)
+    loss,metrics = _assigned_loss(single(pred), [target], radius, single(teacher) if teacher else None)
+    return loss[0], metrics
 
 
 def objective(pred,targets,teacher=None):
     losses={}; metrics={}
     for name in BRANCHES:
-        ls=[]; ms=[]
-        for i,t in enumerate(targets):
-            if not t[name]['valid']: continue
-            l,m=set_loss(at(pred[name],i),t[name],teacher=at(teacher[name],i) if teacher is not None else None)
-            ls.append(l); ms.append(m)
-        losses[name]=torch.stack(ls).mean() if ls else pred[name]['logits'].sum()*0
-        metrics[name]={k:sum(m[k] for m in ms) for k in ms[0]} if ms else {}
-    # Higher weight on task-conditioned reconstruction, not arbitrary full-map details.
+        keep = [i for i,t in enumerate(targets) if t[name]['valid']]
+        if not keep:
+            losses[name] = pred[name]['logits'].sum()*0
+            metrics[name] = {}
+            continue
+        def take(output):
+            if len(keep)==len(targets):
+                return output[name]
+            return {k:v[keep] for k,v in output[name].items()}
+        loss,metrics[name] = _assigned_loss(take(pred), [targets[i][name] for i in keep],
+                                            teacher=take(teacher) if teacher else None)
+        losses[name] = loss.mean()
     return (losses['global']+2*losses['task']+losses['local']+2*losses['goal'])/6,metrics
 
 
 def counterfactual_loss(pred,rows,targets,margin=.2):
-    """Same graph/instruction, different known remaining regions. No fake labels."""
-    losses=[]; pred=pred['task']
-    for i in range(len(rows)):
+    """Match each distinct (prediction, target row) once, retaining all pair weights."""
+    task = pred['task']
+    pairs = []
+    assignments = {}
+    def use(x,y):
+        return assignments.setdefault((x,y),len(assignments))
+    for i,a in enumerate(rows):
+        t = targets[i]['task']
+        if not t['valid']:
+            continue
         for j in range(i+1,len(rows)):
-            a,b=rows[i],rows[j]; t,u=targets[i]['task'],targets[j]['task']
-            if a['graph'] is not b['graph'] or a['instruction']!=b['instruction'] or not(t['valid'] and u['valid']) or set(t['ids'])==set(u['ids']): continue
-            # Exclude ambiguous repeated positions and insignificant changes.
-            if math.dist(a['position'],b['position'])<.25: continue
-            for x,y,v in ((i,j,t),(j,i,u)):
-                own,_=set_loss(at(pred,x),v); swapped,_=set_loss(at(pred,y),v)
-                losses.append(F.relu(margin+own-swapped))
-    return (torch.stack(losses).mean() if losses else pred['logits'].sum()*0),len(losses)
+            b=rows[j]; u=targets[j]['task']
+            if (a['graph'] is not b['graph'] or a['instruction']!=b['instruction']
+                    or not u['valid'] or set(t['ids'])==set(u['ids'])
+                    or math.dist(a['position'],b['position'])<.25):
+                continue
+            for x,y in ((i,j),(j,i)):
+                pairs.append((use(x,x),use(y,x)))
+    if not pairs:
+        return task['logits'].sum()*0,0
+    which = [x for x,_ in assignments]
+    per,_ = _assigned_loss({k:v[which] for k,v in task.items()},
+                           [targets[y]['task'] for _,y in assignments],metrics=False)
+    own,swapped = zip(*pairs)
+    return F.relu(margin+per[list(own)]-per[list(swapped)]).mean(),len(pairs)
 
 
 def reviewed_relevance(decoder,tokens,pad,rows,vocab):

@@ -179,3 +179,73 @@ def test_shared_cuda_budget(monkeypatch,capsys):
         pretrain.wait_for_cuda_budget(device,12)
     with pytest.raises(ValueError,match='CUDA device'):
         pretrain.wait_for_cuda_budget(torch.device('cpu'),12)
+
+
+def test_target_cache_keeps_route_labels_separate(data):
+    rows,vocab = rows_for(data)
+    cache = {}
+    a = target_sets(rows[0],vocab,cache=cache)
+    other = dict(rows[0],positive=set(),goal_node=None)
+    b = target_sets(other,vocab,cache=cache)
+    assert a['global'] is b['global'] and a['local'] is b['local']
+    assert a['task']['ids'] and not b['task']['ids']
+    assert a['goal']['valid'] and not b['goal']['valid']
+    assert not target_sets(dict(other,known=set()),vocab,cache=cache)['task']['valid']
+    assert len(target_sets(other,vocab,cache=cache,radius=1.)['local']['ids']) < len(a['local']['ids'])
+    unseen = target_sets(other,vocab[:2],cache=cache)
+    assert (unseen['global']['class']==1).all()
+
+
+def test_batched_matching_ragged_teacher_and_counterfactual(data):
+    from cognitive_vln.ip_hme.compression import _assigned_loss
+    rows,vocab = rows_for(data)
+    rows.append(dict(rows[1],position=[3.,0.,0.],positive=set()))
+    targets = [target_sets(r,vocab) for r in rows]
+    # Two, one and zero references against one student slot, two teacher slots.
+    refs = [t['task'] for t in targets]
+    logits = torch.randn(3,1,len(vocab),requires_grad=True)
+    xyz = torch.randn(3,1,3,requires_grad=True)
+    pred = dict(logits=logits,xyz=xyz)
+    teacher = dict(logits=torch.zeros(3,2,len(vocab)),xyz=torch.zeros(3,2,3))
+    for i,t in enumerate(refs):
+        n = len(t['ids'])
+        teacher['logits'][i,range(n),t['class']] = 10.
+        teacher['xyz'][i,:n] = t['xyz']
+    def row(output,i):
+        return {k:v[i] for k,v in output.items()}
+    actual,metrics = _assigned_loss(pred,refs,teacher=teacher)
+    assert metrics['overflow']==1 and metrics['valid_sets']==3 and metrics['targets']==3
+    expected = torch.stack([set_loss(row(pred,i),t,teacher=row(teacher,i))[0] for i,t in enumerate(refs)])
+    torch.testing.assert_close(actual,expected)
+    cf,count = counterfactual_loss({'task':pred},rows,targets)
+    pairs = []
+    for i,t in enumerate(refs):
+        for j in range(len(rows)):
+            if i!=j:
+                own = set_loss(row(pred,i),t)[0]
+                swapped = set_loss(row(pred,j),t)[0]
+                pairs.append(torch.relu(.2+own-swapped))
+    assert count==len(pairs)==6
+    reference = torch.stack(pairs).mean()
+    torch.testing.assert_close(cf,reference)
+    torch.testing.assert_close(torch.autograd.grad(actual.mean()+cf,(logits,xyz)),
+                               torch.autograd.grad(expected.mean()+reference,(logits,xyz)))
+
+
+def test_graph_embeddings_reused_only_for_frozen_text(data,monkeypatch):
+    from cognitive_vln.ip_hme.pretrain import FrozenLanguageCache
+    from cognitive_vln.ip_hme.train import encode_batch
+    rows,_ = rows_for(data)
+    base = Stub()
+    base.dummy = torch.nn.Parameter(torch.zeros(1),requires_grad=False)
+    frozen = FrozenLanguageCache(base)
+    first = encode_batch(rows,frozen,'cpu',graph_targets=False)[0]['node_text']
+    monkeypatch.setattr(frozen,'node_embeddings',lambda texts:pytest.fail('re-encoding a cached map'))
+    again = encode_batch(rows,frozen,'cpu',graph_targets=False)[0]['node_text']
+    torch.testing.assert_close(first,again)
+    assert again.stride(0)==0
+    base.dummy.requires_grad_(True)
+    monkeypatch.setattr(base,'node_embeddings',lambda texts:base.dummy.expand(len(texts),384))
+    for _ in range(2):
+        batch = encode_batch(rows,base,'cpu',graph_targets=False)[0]
+        assert torch.autograd.grad(batch['node_text'].sum(),base.dummy)[0].item()==batch['node_text'].numel()

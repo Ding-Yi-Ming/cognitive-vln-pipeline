@@ -22,15 +22,28 @@ from .losses import retrieval_loss,graph_loss,navigation_loss
 def encode_batch(rows,backbone,device,*,node_chunk=128,graph_targets=True):
     batch,pos,known,pairs,labels=collate_samples(rows,graph_targets=graph_targets)
     text,pad=backbone([r['instruction'] for r in rows]); b,n=batch['node_mask'].shape
-    # Cache at call level when the same graph occurs more than once in this batch.
-    encoded={}; node=[]
-    for r in rows:
-        graph=r['graph']; key=id(graph)
-        if key not in encoded:
-            labels_text=[node_text(x) for x in graph.records]
-            encoded[key]=torch.cat([backbone.node_embeddings(labels_text[i:i+node_chunk]) for i in range(0,len(labels_text),node_chunk)])
-        z=encoded[key]; node.append(torch.nn.functional.pad(z,(0,0,0,n-len(z))))
-    batch.update(instruction_tokens=text,instruction_mask=pad,node_text=torch.stack(node))
+    # Only the frozen pretrainer supplies a persistent CPU cache. A trainable
+    # text backbone must rebuild embeddings and their gradient graph each step.
+    cache = getattr(backbone, 'graph_memo', None)
+    encoded = {}
+    for graph in (r['graph'] for r in rows):
+        key = id(graph)
+        if key in encoded:
+            continue
+        if cache is not None and key in cache and cache[key][0] is graph:
+            z = cache[key][1].to(device)
+        else:
+            texts = [node_text(x) for x in graph.records]
+            z = torch.cat([backbone.node_embeddings(texts[i:i+node_chunk])
+                           for i in range(0,len(texts),node_chunk)])
+            if cache is not None:
+                cache[key] = (graph, z.detach().cpu())
+        encoded[key] = z if n==len(z) else torch.nn.functional.pad(z,(0,0,0,n-len(z)))
+    if len(encoded)==1:
+        node = next(iter(encoded.values())).expand(b,-1,-1)
+    else:
+        node = torch.stack([encoded[id(r['graph'])] for r in rows])
+    batch.update(instruction_tokens=text,instruction_mask=pad,node_text=node)
     return {k:v.to(device) for k,v in batch.items()},pos.to(device),known.to(device),pairs.to(device),labels.to(device)
 
 

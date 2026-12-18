@@ -43,11 +43,47 @@ No test set is needed for development. Once selection is frozen, optionally spec
 - F1 is one-to-one exact category and Euclidean distance <= 0.75m. Report all targets, predicted slots, OOV, overflow, coordinate MAE on forced matches, observed topology F1 with oracle-matched slots and stricter end-to-end topology F1 including missed nodes and spurious edges. No graph edge prediction is accepted as a physical safety guarantee. `matched` vs `swapped` are exactly the paired-subset intervention. Report task/goal metrics separately. Decoder has finite output slots (256 global, 32 task, 128 local, 1 goal); overflow can cap recall. These budgets are experimental, not validated choices.
 - Null/control probes are essential: even a strong decoder can learn common map priors. A high reconstruction score does not prove navigation success. Need real scene-held-out tests, A–F comparisons, controlled frozen probe results, complete latency/memory measures, and ultimately fixed-policy navigation to establish the original H1–H5 hypotheses. Do not call current implementation a SOTA solution.
 
-## Current validation / limitations
+## Training performance and validation
 
-`python -m pytest tests/test_ip_hme.py tests/test_ip_hme_compression.py -q`: 31 passed (19 prior + 12 additional). Tests include gradient flow into all readers/gate, pose-isolation, verified-only label handling, OOV/overflow, matched topology, six baselines, frozen teacher, same-map swap, reviewed-label masking, CLI checkpoint/teacher/probe integration, and tiny overfit. `reports/synthetic_overfit.json` records a two-pose toy task with a deterministic fake language backbone and dim=32 (not production 256); all four set F1 reach 1.0 on training examples after 301 steps. No genuine pretrained language model, real data, hardware latency or cross-building generalization experiment was run. The v1 benchmark report is historical, not a v2 performance measurement. The historical synthetic reports are not real-data or current CI results. The cache uses map/checkpoint file metadata, plus in-memory tensor fingerprints; no full-file checksum.
+The sampler indexes traversable positions with a KD-tree, resolves ties by
+distance and node index, and stops segment searches only when Dijkstra has
+finalized the requested cost. Pose features still use all reachable nodes.
+The frozen language backbone caches node embeddings in host memory. Map
+targets and directed neighborhoods are reusable across epochs. Task labels,
+instruction candidates and supported goals remain specific to each example.
 
-Practical limitation: global set matching is CPU Hungarian assignment, graph distances and labels are currently constructed per pose, and training duplicates graph encoding across rows. Real full-size GPU memory/throughput must be measured before choosing batch size. Checkpoint/probe paths and frozen model identity verified; no optimizer resume interface in this independent pretraining entry. Real labels for object/portal task relevance are still required; route geometry alone cannot establish them. Full upstream source transplantation not done; project-specific adaptation only.
+The loss batches the cost transfer as in the
+[DETR matcher](https://github.com/facebookresearch/detr/blob/main/models/matcher.py).
+Each example uses its own rectangular matrix, excluding padding. Up to four
+CPU threads solve large independent assignments. Counterfactual pairs reuse
+repeated assignments while retaining the original pair weights. Large sparse
+attention layers process independent heads in blocks and use
+[PyTorch activation checkpointing](https://docs.pytorch.org/docs/stable/checkpoint.html)
+on deterministic attention only. Dropout remains outside recomputation.
+Normalization still covers every incoming edge. The model uses FP32.
+
+A short comparison against revision `2807a7d` used a shared A100, frozen
+MiniLM, seed 173, the 250-class training vocabulary, the joint 256-dimensional
+model and batch limit 16. Times are medians of three passes after one warmup,
+including forward, backward, clipping and AdamW updates. Memory is the peak
+PyTorch allocation. GPU sharing affects timings.
+
+| Training workload | Earlier time | Updated time | Earlier peak | Updated peak |
+| --- | ---: | ---: | ---: | ---: |
+| 74 poses, eight route batches on four maps | 14.46 s | 4.09 s | 11.34 GiB | 4.83 GiB |
+| 16 poses on vyrNrziPKCB, episode 10367 | 5.52 s | 1.53 s | 18.03 GiB | 7.55 GiB |
+
+The four maps were GdvgFV5R1Z5, mJXqzFtmKg4, ur6pFq6Qu1A and vyrNrziPKCB.
+The 74 poses had identical input features and targets in both versions.
+With identical fixed decoder predictions on CPU, maximum absolute differences
+were below 1e-6 for loss and 3e-9 for gradients with respect to predictions.
+Floating-point reductions can change later training trajectories. These
+measurements establish neither full-epoch throughput nor validation quality.
+
+Run `python -m pytest -q tests/test_ip_hme*.py tests/test_official_training_map.py`
+in the training environment. Earlier synthetic reports cover toy examples
+only. The independent pretraining entry saves best and last epoch weights
+without optimizer resume. Object and portal relevance still require reviewed labels.
 
 ## Current map contract and first official-map experiment
 
@@ -101,3 +137,9 @@ and checks again before each batch. It counts device free memory plus memory
 reserved by its own PyTorch allocator. While waiting it releases unused cached
 blocks and retries every 30 seconds. This check cannot reserve the GPU against
 concurrent allocations. It leaves the precision, data order and batch size unchanged.
+
+
+The training log reports sample preparation time for each split. At the
+first batch and every 100 batches, it reports cumulative examples per second
+since the start of the epoch (including capacity waits), plus peak allocated
+and reserved CUDA memory in MiB for that training epoch.

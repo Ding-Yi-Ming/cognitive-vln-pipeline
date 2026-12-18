@@ -6,10 +6,16 @@ Node IDs are used only to trace outputs, not as network inputs.
 from __future__ import annotations
 import torch
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 import torch.nn.functional as F
 from .schema7 import NODE_DIM, NODE_TYPES, EDGE_TYPES
 
 MODES = ('static', 'instruction', 'position', 'joint', 'joint-no-global', 'joint-no-local')
+
+
+# Size of one expanded edge tensor. Larger blocks trade memory for fewer launches.
+_ATTENTION_BLOCK_BYTES = 128 << 20
+_CHECKPOINT_BYTES = 16 << 20
 
 
 class SparseRelationalLayer(nn.Module):
@@ -23,22 +29,48 @@ class SparseRelationalLayer(nn.Module):
         self.ffn = nn.Sequential(nn.Linear(dim, dim*2), nn.GELU(), nn.Dropout(dropout), nn.Linear(dim*2, dim))
         self.dropout = nn.Dropout(dropout)
 
+    def _attention(self, q, k, v, rel_k, rel_v, edges, types):
+        # Heads are independent. Each block still normalizes over *all*
+        # incoming edges of every destination, including parallel relations.
+        src, dst = edges
+        n, heads, width = q.shape
+        keys = k[src] + F.embedding(types, rel_k).reshape(-1, heads, width)
+        score = (q[dst] * keys).sum(-1).float() / width**.5
+        index = dst[:, None].expand(-1, heads)
+        maxima = score.new_full((n, heads), -torch.inf)
+        maxima.scatter_reduce_(0, index, score.detach(), reduce='amax', include_self=True)
+        exp = (score - maxima[dst]).exp()
+        total = score.new_zeros(n, heads).scatter_add_(0, index, exp)
+        values = v[src] + F.embedding(types, rel_v).reshape(-1, heads, width)
+        weight = (exp / total[dst].clamp_min(1e-12)).to(values.dtype)
+        return values.new_zeros(n, heads, width).index_add_(
+            0, dst, weight[..., None] * values)
+
     def forward(self, x, edges, types):
         n, d = x.shape
-        agg = torch.zeros_like(x)
-        if edges.numel():
-            src, dst = edges
-            q = self.q(x)[dst].reshape(-1,self.heads,self.width)
-            k = (self.k(x)[src] + self.rel_k(types)).reshape_as(q)
-            v = (self.v(x)[src] + self.rel_v(types)).reshape_as(q)
-            score = (q*k).sum(-1).float() / self.width**.5
-            index = dst[:,None].expand(-1,self.heads)
-            maxima = score.new_full((n,self.heads), -torch.inf)
-            maxima.scatter_reduce_(0,index,score.detach(),reduce='amax',include_self=True)
-            exp = (score-maxima[dst]).exp()
-            total = score.new_zeros(n,self.heads).scatter_add_(0,index,exp)
-            w = (exp / total[dst].clamp_min(1e-12)).to(v.dtype)
-            agg = agg.index_add(0,dst,(w[...,None]*v).reshape(-1,d))
+        if not edges.numel():
+            agg = torch.zeros_like(x)
+        else:
+            q, k, v = (proj(x).reshape(n, self.heads, self.width)
+                       for proj in (self.q, self.k, self.v))
+            # Bound the live edge expansion. Recompute only deterministic
+            # attention, keeping the independent per-position dropout masks.
+            per_head = types.numel() * self.width * x.element_size()
+            block = max(1, _ATTENTION_BLOCK_BYTES // per_head)
+            recompute = torch.is_grad_enabled() and per_head * self.heads >= _CHECKPOINT_BYTES
+            parts = []
+            for start in range(0, self.heads, block):
+                end = min(start + block, self.heads)
+                cols = slice(start * self.width, end * self.width)
+                args = (q[:, start:end], k[:, start:end], v[:, start:end],
+                        self.rel_k.weight[:, cols], self.rel_v.weight[:, cols], edges, types)
+                if recompute:
+                    part = checkpoint(self._attention, *args, use_reentrant=False,
+                                      preserve_rng_state=False)
+                else:
+                    part = self._attention(*args)
+                parts.append(part)
+            agg = (parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)).reshape(n, d)
         x = self.norm1(x+self.dropout(self.out(agg)))
         return self.norm2(x+self.dropout(self.ffn(x)))
 
@@ -149,8 +181,8 @@ class IPHME(nn.Module):
         if self.learned_candidates and use_i:
             # Additional learned global semantic candidates; no ground-truth injection.
             allowed=(~pad) & (global_node_mask.bool() if global_node_mask is not None else full) & ~masks['task'].bool()
-            ranks=(self.retrieval_key(memory)*self.retrieval_query(joint)[:,None,:]).sum(-1)/d**.5
-            ids=ranks.masked_fill(~allowed,-torch.inf).topk(min(n,self.learned_candidates),dim=1).indices
+            scores=(self.retrieval_key(memory)*self.retrieval_query(joint)[:,None,:]).sum(-1)/d**.5
+            ids=scores.detach().masked_fill(~allowed,-torch.inf).topk(min(n,self.learned_candidates),dim=1).indices
             extra=torch.zeros_like(pad).scatter(1,ids,allowed.gather(1,ids))
             masks['task']=masks['task'].bool() | extra
         conditions={'global':joint,'task':joint,'local':joint}
@@ -163,8 +195,9 @@ class IPHME(nn.Module):
         fused=(torch.stack([z.mean(1) for z in zs],1)*gate[...,None]).sum(1)
         # A learnable full-graph score enables supervision even if heuristic candidates miss a target.
         # Static mode uses a constant learned query bias from the gate-compatible reader summary.
-        rq = joint if use_i or use_p else fused
-        scores=(self.retrieval_key(memory)*self.retrieval_query(rq)[:,None,:]).sum(-1)/d**.5
+        if not (self.learned_candidates and use_i):
+            rq = joint if use_i or use_p else fused
+            scores=(self.retrieval_key(memory)*self.retrieval_query(rq)[:,None,:]).sum(-1)/d**.5
         scores=scores.masked_fill(pad,-torch.inf)
         result.update(map_tokens=self.output_norm(torch.cat(zs,1)+fused[:,None,:]),branch_gate=gate,
                       node_importance=(torch.stack([w.mean(1) for w in imp],1)*gate[...,None]).sum(1),
