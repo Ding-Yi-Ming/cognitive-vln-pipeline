@@ -390,7 +390,6 @@ class World:
                 **({"experiment_mask_id": item["experiment_mask_id"]} if "experiment_mask_id" in item else {}), **details})
 
         candidates = []
-        from ..mapping.landmark_tiers import is_core_review_category
         for item in response["detections"]:
             polygon = item["polygon"]
             if len(polygon) < 3:
@@ -403,23 +402,12 @@ class World:
                 area_info = {"mask_rgb_pixels": area_pixels, "mask_rgb_area_fraction": fraction,
                              "rgb_width": rgb_size[0], "rgb_height": rgb_size[1]}
                 if fraction < self.object_policy["min_mask_area_fraction"]:
-                    # Core or explicitly GPT point-backed navigation landmarks bypass the ordinary area gate.
-                    # The marker is audit-only; all admitted masks use the same
-                    # depth, fusion and review pipeline.
-                    hint = item.get("proposal_hint") or item.get("discovery_category") or item["category"]
-                    # SAM may suppress a cross-prompt duplicate of this same
-                    # mask while retaining its label as an alternative. Don't
-                    # lose a core hypothesis just because a detail label won.
-                    hints = [hint, *(a.get("category") for field in
-                              ("proposal_alternatives", "alternative_categories")
-                              for a in item.get(field, []) if isinstance(a, dict))]
-                    core_hints = sorted({c for c in hints if c and is_core_review_category(c)})
-                    directed_hints=item.get("gpt_navigation_point_categories",[])
-                    if not area_pixels or not item.get("landmark_proposal") or not (core_hints or directed_hints):
+                    # Only explicit GPT navigation points may bypass the RGB area gate.
+                    directed_hints = item.get("gpt_navigation_point_categories", [])
+                    if not area_pixels or not item.get("landmark_proposal") or not directed_hints:
                         reject(item, "mask_area_below_threshold", **area_info)
                         continue
-                    if core_hints:area_info.update(core_small_mask=True, core_small_categories=core_hints)
-                    if directed_hints:area_info.update(gpt_navigation_small_mask=True,gpt_navigation_point_categories=directed_hints)
+                    area_info.update(gpt_navigation_small_mask=True, gpt_navigation_point_categories=directed_hints)
             candidates.append((item, area_info))
 
         # Mask-level containment is only a review trigger, not automatic rejection.
@@ -531,8 +519,6 @@ class World:
             report["accepted_categories"].append(cat)
             if admission:
                 self.sam31_range_counts["accepted"] += 1
-                if area_info.get("core_small_mask"):
-                    self.sam31_range_counts["accepted_small_core"] += 1
                 if item.get("from_detection_cap"):
                     self.sam31_range_counts["accepted_from_detection_cap"] += 1
         return report
