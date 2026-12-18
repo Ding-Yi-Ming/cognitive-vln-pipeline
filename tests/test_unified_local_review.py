@@ -9,13 +9,16 @@ import numpy as np
 from PIL import Image
 
 from cognitive_vln.semantic.instance_labeler import freeze_instances, load_frozen, settings
-from cognitive_vln.semantic.landmark_mapping import annotate_landmarks, proposed_label_evidence, VALIDATION_PROMPT
+from cognitive_vln.semantic.landmark_mapping import annotate_landmarks, proposed_label_evidence
 from cognitive_vln.semantic.cross_category_review import find_conflicts
 from cognitive_vln.semantic.unified_local_review import (
-    RELATION_PROMPT, evidence_for_pairs, review_unified, parse_relations, legacy_pair_rows,
+    OBJECT_PROMPT, RELATION_PROMPT, parse_objects, resolve_decisions, evidence_for_pairs, review_unified, parse_relations, pair_rows,
 )
 from test_cross_category_review import make
-from test_landmark_mapping import checks
+
+
+def checks(category):
+    return {"status":"valid","category":category,"invalid_views":[]}
 
 
 def fixture(root):
@@ -43,7 +46,7 @@ def test_joint_request_covers_identity_once_and_does_not_repeat_categories():
             def __enter__(self):return self
             def __exit__(self,*a):pass
             def call(self,req):
-                prompt=VALIDATION_PROMPT+"\n"+RELATION_PROMPT
+                prompt=OBJECT_PROMPT+"\n"+RELATION_PROMPT
                 if req["prompt"].startswith(prompt):
                     ctx=json.loads(req["prompt"][len(prompt)+1:])
                     calls.append((ctx["review_ids"],list(ctx["pairs"])))
@@ -52,18 +55,22 @@ def test_joint_request_covers_identity_once_and_does_not_repeat_categories():
                     assert all(1<=n<=len(req["images"]) for x in ctx["candidates"].values()
                                for _,*ns in x["view_pairs"] for n in ns)
                     return {"text":json.dumps({"objects":{eid:checks("sofa") for eid in ctx["review_ids"]},
-                        "pairs":{pid:{"relation":"same_object","category":"sofa","evidence":"same sofa"}
+                        "pairs":{pid:"same_object"
                                  for pid in ctx["pairs"]}})}
-                ctx=json.loads(req["prompt"][len(VALIDATION_PROMPT)+1:])
+                ctx=json.loads(req["prompt"][len(OBJECT_PROMPT)+1:])
                 calls.append((list(ctx),[]))
                 assert set(ctx)=={"separate"}
-                return {"text":json.dumps({"separate":checks("chair")})}
+                return {"text":json.dumps({"separate":checks("armchair")})}
         with patch("cognitive_vln.semantic.cross_category_review.review_pairs",
                    side_effect=AssertionError("legacy second pass must not run")):
             audit=annotate_landmarks(path,root/"review",config,worker_factory=Local)
         assert len(calls)==2
         assert Counter(eid for ids,_ in calls for eid in ids)=={"small":1,"large":1,"separate":1}
         assert audit["unified_local_review"]
+        assert audit["objects"]["separate"]["category"]=="armchair"
+        assert audit["objects"]["separate"]["local_validation_passed"]
+        assert audit["gpt_required_ids"]==[]
+        assert audit["objects"]["small"]["duplicate_of"]=="large"
         review=audit["cross_category_review"]
         assert review["performance_scope"]=="unified_category_and_identity"
         assert len(review["verdicts"])==1
@@ -87,13 +94,12 @@ def test_retry_only_missing_relation_not_already_classified_objects():
         class Local:
             meta={}
             def call(self,req):
-                prefix=VALIDATION_PROMPT+"\n"+RELATION_PROMPT
+                prefix=OBJECT_PROMPT+"\n"+RELATION_PROMPT
                 ctx=json.loads(req["prompt"][len(prefix)+1:])
                 seen.append(ctx["review_ids"])
                 return {"text":json.dumps({
                     "objects":{eid:checks("sofa") for eid in ctx["review_ids"]},
-                    "pairs":{} if len(seen)==1 else {pid:{"relation":"distinct","category":None,
-                        "evidence":"separate seats"} for pid in ctx["pairs"]}})}
+                    "pairs":{} if len(seen)==1 else {pid:"distinct" for pid in ctx["pairs"]}})}
         result=review_unified(Local(),path,frozen,pending,pairs,settings(config),proposals,
                               local,cache,stats,root,errors)
         assert seen==[["large","small"],[]]
@@ -104,6 +110,34 @@ def test_retry_only_missing_relation_not_already_classified_objects():
 def test_invalid_relation_and_missing_object_do_not_authorize_merge():
     good,bad=parse_relations({"p":{"relation":"distinct","category":"chair","evidence":"separate"}},{"p":{}})
     assert not good and "p" in bad
-    raw={"p":{"relation":"same_object","category":"chair","evidence":"same"}}
-    assert legacy_pair_rows(raw,{"p":{"target":"a","reference":"b"}},{"a":{"qwen_category":"chair"}})=={}
-    assert legacy_pair_rows(raw,{}, {})=={}
+    raw={"p":"same_object"}
+    assert pair_rows(raw,{"p":{"target":"a","reference":"b"}},{"a":{"qwen_category":"chair"}})=={}
+    assert pair_rows(raw,{}, {})=={}
+
+
+def test_compact_decisions_are_independent_of_detector_names():
+    ids=["a","b","c","d"]
+    refs={eid:["frame"] for eid in ids}
+    data={"a":checks("chair"),"b":{"status":"invalid","category":None,"invalid_views":[]},
+          "c":{"status":"uncertain","category":None,"invalid_views":[]},
+          "d":{**checks("lamp"),"invalid_views":["unseen"]}}
+    local,bad=parse_objects(data,refs,dict.fromkeys(ids,"desk"))
+    assert set(bad)=={"d"}
+    review={"pairs":{},"coverage":{},"verdicts":{}}
+    reasons,_,_=resolve_decisions({"instances":{}},local,ids,review,{})
+    assert local["a"]["category"]=="chair" and local["b"]["status"]=="rejected"
+    assert {k for k in reasons if reasons[k]}=={"c","d"}
+
+
+def test_component_and_distinct_are_decisions_not_label_conflicts():
+    for relation in ("component","distinct","uncertain"):
+        refs={"a":["x"],"b":["y"]}
+        local,bad=parse_objects({"a":checks("cushion"),"b":checks("chair")},refs,dict.fromkeys(refs,"desk"))
+        assert not bad
+        pairs={"p":{"target":"a","reference":"b","reference_voxels":5}}
+        review={"pairs":pairs,"coverage":{"p":{"complete_target_evidence":True}},
+                "verdicts":pair_rows({"p":relation},pairs,local)}
+        reasons,parts,_=resolve_decisions({"instances":{"a":{},"b":{}}},local,refs,review,{})
+        assert parts==({"a":"b"} if relation=="component" else {})
+        assert bool(reasons["a"])==(relation=="uncertain")
+        assert local["b"]["status"]=="confirmed"

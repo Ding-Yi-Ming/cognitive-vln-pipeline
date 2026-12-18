@@ -9,24 +9,69 @@ import json
 
 from ..io import write_json
 from .group_identity_review import plan_groups, pack_groups, deduplicate_images
-from .local_category_agreement import REVIEW_CLASSES, review_category
+from .local_category_agreement import gpt_category
 
-PROTOCOL = "unified_local_category_identity_v1"
-RELATION_PROMPT = """In the same request, also compare ONLY the listed candidate pairs.
-Use each ID's already indexed images; do not classify an ID twice.
-review_ids specifies which IDs need an object verdict; other IDs are visual references.
-For each pair choose same_object, component (target is integral part of reference),
-distinct, or uncertain. Two adjacent or touching items may be independent.
-Loose pillows and separate lamps are distinct from their carriers; partial
-visibility is not proof of a component. Do not infer identity from overlap.
-If any target outline disagrees, return uncertain. For same_object choose one
-common physical category (or null if unresolved); for other relations use null.
-Use a short visible reason. Never infer identity transitively or alter geometry.
-Return exactly {"objects":{ID:object_verdict},"pairs":{PAIR_ID:
-{"relation":"distinct","category":null,"evidence":"separate seats"}}}.
-Return only the requested object and pair IDs; either map can be empty.
-This wrapper replaces the object-only output format above.
+PROTOCOL = "unified_local_category_identity_v2"
+OBJECT_PROMPT = """Judge only the red outline in each view, never nearby objects.
+view_pairs=[ref,context,crop], survey_pages and legacy_sheets=[image,refs].
+Images start at 1. Cyan projections give context only. Inspect every outline.
+valid: one recognizable physical item, even partly visible. Name it with a short
+English noun phrase. List only clearly wrong view IDs in invalid_views.
+invalid: all views clearly show background, reflection, depiction or noise.
+uncertain: unclear identity, mixed objects or no reliable remaining view.
+Use null category unless valid. Return only JSON keyed by requested ID:
+{"ID":{"category":"sofa","status":"valid","invalid_views":[]}}
 """
+RELATION_PROMPT = """For objects return only review_ids. Other IDs are references.
+For each listed pair choose same_object, distinct, component (target is integral
+to reference), or uncertain. Loose items are distinct. Overlap alone proves
+nothing. Use uncertain if views conflict. Return the two maps as
+{"objects":{ID:object_verdict},"pairs":{PAIR_ID:"distinct"}}.
+"""
+
+
+def object_schema(refs):
+    properties={}
+    for eid,views in refs.items():
+        fields={"category":{"type":["string","null"],"maxLength":64},
+                "status":{"enum":["valid","invalid","uncertain"]},
+                "invalid_views":{"type":"array","items":{"type":"string","enum":list(dict.fromkeys(views))},
+                                 "maxItems":len(views)}}
+        properties[eid]={"type":"object","properties":fields,"required":list(fields),"additionalProperties":False}
+    return {"type":"object","properties":properties,"required":list(properties),"additionalProperties":False}
+
+
+def parse_objects(value, refs, proposed):
+    """Translate one visual decision into the map's existing audit fields."""
+    good,bad={},{}
+    for eid,views in refs.items():
+        try:
+            row=value[eid]
+            if not isinstance(row,dict) or set(row)!={"status","category","invalid_views"}:
+                raise ValueError("invalid object fields")
+            status={"valid":"confirmed","invalid":"rejected","uncertain":"uncertain"}[row["status"]]
+            label=gpt_category(row["category"])
+            if (status=="confirmed") != bool(label) or (label and len(label)>64):
+                raise ValueError("inconsistent status and name")
+            excluded=row["invalid_views"]
+            if not isinstance(excluded,list) or len(set(excluded))!=len(excluded) or set(excluded)-set(views):
+                raise ValueError("invalid view references")
+            if status=="confirmed" and not set(views)-set(excluded):
+                raise ValueError("no supporting view")
+            passed=True if status=="confirmed" else False if status=="rejected" else None
+            good[eid]={"status":status,"category":label,"qwen_category":label,
+                "proposed_category":proposed[eid],"validation_protocol":PROTOCOL,
+                "category_agreement":("exact" if label==proposed[eid] else "renamed") if label else None,
+                "checks":dict.fromkeys(("category_correct","mask_correct","instance_consistent"),passed),
+                "object_type":"independent_object" if passed else "unclear",
+                "alternative_categories":[],"issues":["weak_evidence"] if passed is None else [],
+                "suspect_refs":excluded if passed is None else [],"invalid_views":excluded,
+                "remove_refs":{ref:"incorrect outline" for ref in excluded} if passed else {},
+                "evidence_refs":[ref for ref in views if ref not in excluded],
+                "evidence_ref_source":"provided_views","visual_cues":{}}
+        except (ValueError,KeyError,TypeError) as error:
+            bad[eid]=str(error)
+    return good,bad
 
 
 def evidence_for_pairs(frozen, path, pairs, requested, cfg):
@@ -88,68 +133,46 @@ def evidence_for_pairs(frozen, path, pairs, requested, cfg):
     return images,refs,context,coverage,links
 
 
+RELATIONS=("same_object","component","distinct","uncertain")
+
+
 def response_schema(refs, pairs):
-    from .landmark_mapping import validation_response_schema
-    pair_fields={"relation":{"enum":["same_object","component","distinct","uncertain"]},
-                 "category":{"enum":[*REVIEW_CLASSES,None]},
-                 "evidence":{"type":"string","minLength":1,"maxLength":96}}
-    pair_schema={"type":"object","properties":{pid:{"type":"object","properties":pair_fields,
-        "required":list(pair_fields),"additionalProperties":False} for pid in pairs},
-        "required":list(pairs),"additionalProperties":False}
-    return {"type":"object","properties":{"objects":validation_response_schema(refs),"pairs":pair_schema},
+    pair_schema={"type":"object","properties":{pid:{"enum":list(RELATIONS)} for pid in pairs},
+                 "required":list(pairs),"additionalProperties":False}
+    return {"type":"object","properties":{"objects":object_schema(refs),"pairs":pair_schema},
             "required":["objects","pairs"],"additionalProperties":False}
 
 
-def parse_relations(value, pairs):
+def parse_relations(value,pairs):
     good,bad={},{}
-    if not isinstance(value,dict):
-        return {},{pid:"missing relation map" for pid in pairs}
     for pid in pairs:
-        row=value.get(pid)
-        try:
-            if (not isinstance(row,dict) or set(row)!={"relation","category","evidence"} or
-                row["relation"] not in {"same_object","component","distinct","uncertain"} or
-                not isinstance(row["evidence"],str) or not row["evidence"].strip() or len(row["evidence"])>96):
-                raise ValueError("invalid relation")
-            category=review_category(row["category"])
-            if row["relation"]!="same_object" and category is not None:
-                raise ValueError("category is only required for same-object relation")
-            good[pid]={**row,"category":category}
-        except (ValueError,TypeError,KeyError) as error:
-            bad[pid]=str(error)
-    if set(value)-set(pairs):
-        bad["_unexpected_pairs"]="unexpected pair IDs ignored"
+        relation=value.get(pid) if isinstance(value,dict) else None
+        if relation in RELATIONS:
+            good[pid]=relation
+        else:
+            bad[pid]="invalid or missing relation"
     return good,bad
 
 
-def legacy_pair_rows(raw, pairs, local):
-    """Adapt one common identity name to existing conservative merge gates."""
-    adapted={}
-    for pid,v in raw.items():
+def pair_rows(raw,pairs,local):
+    result={}
+    for pid,relation in raw.items():
         if pid not in pairs:
             continue
         p=pairs[pid]
         a,b=p["target"],p["reference"]
         if a not in local or b not in local:
             continue
-        ca,cb=local[a].get("qwen_category"),local[b].get("qwen_category")
-        relation=v["relation"]
-        if relation=="same_object":
-            ca=cb=v["category"]
-            if ca is None:
-                relation="uncertain"
-        elif relation=="component":
-            ca=None
-        adapted[pid]={"relation":relation,"target_category":ca,"reference_category":cb,
-                      "evidence":v["evidence"]}
-    return adapted
+        ca,cb=local[a].get("category"),local[b].get("category")
+        result[pid]={"relation":relation,"target_category":ca,"reference_category":cb,
+                     "target_category_correct":bool(ca),"reference_category_correct":bool(cb)}
+    return result
 
 
 def review_unified(worker,path,frozen,pending,pairs,cfg,proposals,local,cache,stats,output,errors):
-    from .landmark_mapping import (VALIDATION_PROMPT, VALIDATION_REASON_MAX_CHARS,
-        compact_validation_context, cached_call, decode_json, validate_visual_batch,
-        validation_image_refs, review_landmark_batches)
-    from .cross_category_review import validate_pair_verdicts
+    from .landmark_mapping import (VALIDATION_REASON_MAX_CHARS,
+        compact_validation_context, cached_call, decode_json,
+        review_landmark_batches)
     started=perf_counter()
     pending_order=list(dict.fromkeys(pending))
     pending=set(pending_order)
@@ -158,7 +181,7 @@ def review_unified(worker,path,frozen,pending,pairs,cfg,proposals,local,cache,st
     raw,coverage,pair_errors={}, {}, {}
     batch_size=max(2,cfg.get("landmark_local_batch_size") or cfg["batch_size"])
     budget=cfg.get("landmark_local_max_images")
-    prompt=VALIDATION_PROMPT+"\n"+RELATION_PROMPT
+    prompt=OBJECT_PROMPT+"\n"+RELATION_PROMPT
 
     def execute(batch, retry=False):
         requested=sorted({eid for p in batch.values() for eid in (p["target"],p["reference"])}
@@ -193,13 +216,12 @@ def review_unified(worker,path,frozen,pending,pairs,cfg,proposals,local,cache,st
                 raise ValueError("invalid unified response wrapper")
             if requested:
                 try:
-                    valid,bad=validate_visual_batch(decoded.get("objects",{}),request_refs,
-                        {eid:proposals[eid]["proposed_category"] for eid in requested},
-                        image_refs=validation_image_refs(compact),require_reason=True)
+                    valid,bad=parse_objects(decoded.get("objects",{}),request_refs,
+                        {eid:proposals[eid]["proposed_category"] for eid in requested})
                     errors.update(bad)
                     for eid,v in valid.items():
                         v["judged_refs"]=list(refs[eid])
-                        v["evidence_refs"]=[ref for ref in context[eid]["primary_refs"] if ref not in v["suspect_refs"]]
+                        v["evidence_refs"]=[ref for ref in context[eid]["primary_refs"] if ref not in v["invalid_views"]]
                         local[eid]=v;errors.pop(eid,None)
                 except (ValueError,TypeError,KeyError) as error:
                     for eid in requested:errors[eid]=str(error)
@@ -236,11 +258,72 @@ def review_unified(worker,path,frozen,pending,pairs,cfg,proposals,local,cache,st
     # Retain missing verdicts as unresolved wherever a target row exists.
     # Existing downstream apply_pair_verdicts assumes a target row is present.
     eligible={pid:p for pid,p in pairs.items() if p["target"] in local}
-    adapted=legacy_pair_rows(raw,eligible,local)
-    verdicts,bad=validate_pair_verdicts(adapted,eligible,proposals,local) if eligible else ({},{})
-    pair_errors.update(bad)
+    verdicts=pair_rows(raw,eligible,local)
     for pid in verdicts:pair_errors.pop(pid,None)
     print(f"Qwen unified review: {len(pending & set(local))}/{len(pending)} objects; "
           f"{len(verdicts)}/{len(pairs)} identity edges",flush=True)
     return {"protocol":PROTOCOL,"pairs":eligible,"verdicts":verdicts,"coverage":coverage,
             "errors":pair_errors,"seconds":perf_counter()-started}
+
+
+def resolve_decisions(frozen, local, ids, review, repairs):
+    """Apply visual decisions once. Keep unresolvable identities for GPT."""
+    from .observation_repair import repair_plan
+    from .cross_category_review import confirmed_visual_pair_merges
+    rows=frozen["instances"]
+    reasons={eid:[] for eid in ids}
+    components={}
+    def defer(eid,reason):
+        if eid not in reasons or reasons[eid]:
+            return
+        reasons[eid]=[reason]
+        if eid in local:
+            local[eid].update(status="uncertain",category=None,issues=["weak_evidence"])
+    for eid in ids:
+        v=local.get(eid)
+        if not v:
+            defer(eid,"missing_or_invalid_qwen_verdict")
+        elif v["status"]=="uncertain":
+            defer(eid,"qwen_uncertain")
+        elif v["status"]=="confirmed" and v.get("remove_refs"):
+            try:
+                if not v["evidence_refs"]:
+                    raise ValueError("no surviving primary view")
+                repairs[eid]=repair_plan(rows[eid],frozen["evidence"][eid],v,v["judged_refs"])
+            except (KeyError,ValueError,TypeError):
+                defer(eid,"unresolved_observation_repair")
+
+    links=defaultdict(list)
+    for pid,pair in review["pairs"].items():
+        a,b=pair["target"],pair["reference"]
+        relation=review["verdicts"].get(pid,{}).get("relation","uncertain")
+        if relation=="distinct" or any(local.get(k,{}).get("status")=="rejected" for k in (a,b)):
+            continue
+        links[a].append((pid,b,relation))
+    # A part may attach to one surviving body, never a chain or cycle.
+    for a,edges in links.items():
+        if a not in reasons or reasons[a]:
+            continue
+        pid,b,relation=edges[0]
+        if len(edges)!=1 or relation=="uncertain" or b in repairs or a in repairs or (
+                local.get(b,{}).get("status")!="confirmed" or
+                not review["coverage"].get(pid,{}).get("complete_target_evidence")):
+            defer(a,"unresolved_identity")
+        elif relation=="component":
+            if b in links or rows[b].get("experimental_geometry_pending"):
+                defer(a,"unresolved_identity")
+            else:
+                components[a]=b
+                local[a].update(status="rejected",category=None,component_of=b,object_type="partial_object")
+    # Use existing containment checks for donor observations. Never import
+    # geometry from an invalid view or infer a third object's identity.
+    after,merges=confirmed_visual_pair_merges(rows,local,review,reasons,
+                                             protected=set(components.values())|set(repairs))
+    local.update(after)
+    for a in links:
+        if a not in merges and a not in components:
+            defer(a,"unresolved_identity")
+    for eid in reasons:
+        if reasons[eid]:
+            repairs.pop(eid,None)
+    return reasons,components,merges

@@ -126,7 +126,7 @@ loose object with the furniture supporting it.""" + "\n" + CARRIER_ATTRIBUTE_PRO
 VALIDATION_PROTOCOL = "independent_category_visual_validation_v3"
 VALIDATION_REASON_MAX_CHARS = 96
 VALIDATION_INPUT_PROTOCOL = "compact_local_visual_v6_risk_projected_context"
-GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v12_no_single_view_gate_qwen_confirmation_final"
+GPT_ROUTING_PROTOCOL = "targeted_landmark_review_v13_no_single_view_gate_visual_decision"
 VALIDATION_PROMPT = """Review each ID's red-marked physical object independently; detector labels are hidden.
 Name one allowed category, or null if unclear, out of vocabulary, background,
 reflection or integral part. Keep recognizable partial objects and loose items.
@@ -850,6 +850,8 @@ def compact_validation_context(context, *, include_metric=True):
 
 
 def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, output, local, errors, proposals):
+    from .unified_local_review import OBJECT_PROMPT, object_schema, parse_objects
+    prompt,schema=(OBJECT_PROMPT,object_schema) if cfg["unified_local_review"] else (VALIDATION_PROMPT,validation_response_schema)
     from .review_ledger import active_review_ledger,review_fingerprint,reuse,remember
     review_ledger=active_review_ledger()
     batch_size=cfg.get("landmark_local_batch_size") or cfg["batch_size"]
@@ -863,7 +865,7 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
         for attempt in range(2):
             refs,images,context=_batch_evidence(frozen,path,remaining,cfg["review_views"],survey=True,include_projected_context="risk")
             images=deduplicate_images(images,context)
-            review_prompt=VALIDATION_PROMPT+("\\nReturn every requested ID with valid evidence." if attempt else "")
+            review_prompt=prompt+("\\nReturn every requested ID with valid evidence." if attempt else "")
             def key_for(eid):
                 return review_fingerprint(frozen["instances"][eid],refs[eid],images,context[eid],"qwen_mask_category",review_prompt,worker.meta,{"review_views":cfg["review_views"],"proposed_category":proposals[eid]["proposed_category"],"validation_protocol":VALIDATION_PROTOCOL}) if review_ledger is not None else None
             fingerprints={eid:key_for(eid) for eid in remaining}
@@ -882,10 +884,10 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
             # for including a reason. The grammar limits the actual generation.
             budget=48+(80+VALIDATION_REASON_MAX_CHARS)*len(remaining)+12*sum(len(r) for r in refs.values())
             cap=min(cfg["landmark_audit_max_new_tokens"],budget*(2 if truncated else 1))
-            request={"images":images,"prompt":VALIDATION_PROMPT+"\n"+json.dumps(local_context,separators=(",",":"))+
+            request={"images":images,"prompt":prompt+"\n"+json.dumps(local_context,separators=(",",":"))+
                      ("\nReturn every requested ID with valid evidence." if attempt else ""),
                      "enable_thinking":False,"max_new_tokens":cap,
-                     "json_schema":validation_response_schema(refs)}
+                     "json_schema":schema(refs)}
             stats["validation_requests_planned"] += 1
             stats["validation_images_total"] += len(images)
             stats["validation_images_max"] = max(stats["validation_images_max"], len(images))
@@ -896,12 +898,16 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
                 truncated=bool(response.get("reached_token_cap"))
                 if truncated:
                     stats["validation_token_cap"] += 1
-                valid,bad=validate_visual_batch(decode_json(response["text"]),refs,
-                    {eid:proposals[eid]["proposed_category"] for eid in remaining},
-                    image_refs=validation_image_refs(local_context),require_reason=True)
+                names={eid:proposals[eid]["proposed_category"] for eid in remaining}
+                decoded=decode_json(response["text"])
+                if cfg["unified_local_review"]:
+                    valid,bad=parse_objects(decoded,refs,names)
+                else:
+                    valid,bad=validate_visual_batch(decoded,refs,names,
+                        image_refs=validation_image_refs(local_context),require_reason=True)
                 for eid,v in valid.items():
                     v["judged_refs"]=list(refs[eid])
-                    v["evidence_refs"]=[ref for ref in context[eid]["primary_refs"] if ref not in v["suspect_refs"]]
+                    v["evidence_refs"]=[ref for ref in context[eid]["primary_refs"] if ref not in v.get("invalid_views",v["suspect_refs"])]
                 for eid,v in valid.items():
                     remember(review_ledger,fingerprints[eid],v,review_type="qwen_mask_category",model=getattr(worker,"meta",None),refs=refs[eid])
                 local.update(valid)
@@ -1172,78 +1178,93 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     # Save the raw Qwen outputs before any pair-based category correction.
     from copy import deepcopy
     audit["primary_local_verdicts"]=deepcopy(local)
-    effective_review=conflict_review
-    if cfg.get("risk_based_gpt_review",False):
-        from .cross_category_review import reconcile_pair_categories
-        effective_review,corrections=reconcile_pair_categories(local,conflict_review)
-        audit["pair_category_corrections"]=corrections
-    audit["local_category_agreement_counts"]=dict(Counter(
-        local.get(eid,{}).get("category_agreement") or "unavailable" for eid in validation_pending))
-    # A later contradictory pair must not be hidden by a successful duplicate
-    # verdict on another pair, nor can a bad carrier authorize suppression.
-    pair_attention=unresolved_category_conflicts(effective_review,pending,{})
-    # The new visual identity path performs one explicit merge below. Do
-    # not first downgrade or suppress its endpoints via the old 100% overlap gate.
-    legacy_review=effective_review
-    if cfg.get("risk_based_gpt_review",False):
-        legacy_review={**effective_review,"pairs":{pid:p for pid,p in effective_review["pairs"].items()
-            if effective_review["verdicts"].get(pid,{}).get("relation")!="same_object"
-            or effective_review["verdicts"][pid].get("target_category_correct") is not True
-            or effective_review["verdicts"][pid].get("reference_category_correct") is not True}}
-    effective,suppressed=apply_pair_verdicts(local,legacy_review)
-    primary_reasons={eid:["gpt_only"] if gpt_only and eid not in reused else gpt_review_reasons(rows[eid],local.get(eid),cfg)
-                     for eid in pending}
-    if render_primary:
-        for eid in pending:
-            if observation_domain(rows[eid])=="original":
-                primary_reasons[eid].append("native_supplement_independence_review")
-    # Include programmatic risks before deciding even an otherwise valid
-    # duplicate: a later risk must not be lost because its ID was suppressed.
     risk_refs,shape_risks={},{}
     for eid in pending:
         risk={**frozen["evidence"][eid].get("survey_views",{}),**frozen["evidence"][eid].get("view_images",{})}
         risk_refs[eid]=[ref for ref,r in risk.items() if r.get("surface_risk",{}).get("unique_fraction",0)>.5] if len(rows[eid]["attributes"])>1 else []
-        if risk_refs[eid]:
-            primary_reasons[eid].append("dominant_unsupported_surface")
         shape=landmark_shape_risk(rows[eid],local.get(eid,{}).get("category") or
                                   local.get(eid,{}).get("qwen_category") or proposals[eid]["proposed_category"])
         if shape:
             shape_risks[eid]=shape
-            primary_reasons[eid].append("core_landmark_shape_risk")
-    for eid,ref in list(suppressed.items()):
-        if eid in pair_attention or ref in pair_attention or primary_reasons[eid] or primary_reasons[ref]:
-            effective[eid]=dict(local[eid])
-            suppressed.pop(eid)
-    local.update(effective)
-    audit["cross_category_review"]={**conflict_review,"geometric_candidates":conflicts,"suppressed_components":{eid:ref for eid,ref in suppressed.items() if local[eid].get("component_of")},
-        "suppressed_duplicates":{eid:ref for eid,ref in suppressed.items() if local[eid].get("duplicate_of")}}
-    reasons={eid:[] if eid in suppressed else list(dict.fromkeys(
-        [*primary_reasons[eid],*([] if gpt_only else gpt_review_reasons(rows[eid],local.get(eid),cfg))]))
-        for eid in pending}
-    # Keep geometric conflicts even when the initial Qwen category failed.
-    # review_pairs deliberately only sees locally confirmed targets; its
-    # filtered result must NOT determine what identity evidence GPT receives.
-    affected={p["target"] for p in conflicts.values()}
-    for eid in affected:
-        if eid not in suppressed and local.get(eid,{}).get("status")!="confirmed":
-            reasons[eid].append("cross_category_identity_unresolved")
-    # A directional pair review can flag the reference label as wrong. Review
-    # both unresolved conflicting labels in the EXISTING GPT batch rather than
-    # allowing an earlier positive Qwen verdict to bypass correction.
-    category_conflicts=pair_attention
-    for eid in category_conflicts:
-        reasons[eid].append("cross_category_label_conflict")
-    audit["gpt_category_conflict_pairs"]=category_conflicts
-    # Near-identical measured fragments do not need a second semantic ID.
-    # Reuse only a carrier that already passed local validation and routing.
-    pre_pairs=same_domain_pairs(find_conflicts(frozen,proposals,validation_pending,post_label=True),rows)
-    distinct=distinct_endpoints(conflict_review)
-    visual_merges={}
-    if cfg.get("risk_based_gpt_review",False):
-        from .cross_category_review import confirmed_visual_pair_merges
-        local_after,visual_merges=confirmed_visual_pair_merges(rows,local,effective_review,reasons,
-                                                              protected=set(suppressed.values()))
-        local.update(local_after)
+    unified=bool(audit.get("unified_local_review"))
+    if unified:
+        from .unified_local_review import resolve_decisions, PROTOCOL as decision_protocol
+        audit["validation_protocol"]=decision_protocol
+        reasons,suppressed,visual_merges=resolve_decisions(frozen,local,review_pending,conflict_review,repairs)
+        reasons.update({eid:[] for eid in reused})
+        category_conflicts={}
+        audit["local_category_agreement_counts"]=dict(Counter(
+            local.get(eid,{}).get("category_agreement") or "unavailable" for eid in validation_pending))
+        audit["cross_category_review"]={**conflict_review,"geometric_candidates":conflicts,
+            "suppressed_components":dict(suppressed),"suppressed_duplicates":{}}
+        distinct=distinct_endpoints(conflict_review)
+        # Pre-review pairs were already decided against the original views.
+        pre_pairs={}
+    else:
+        effective_review=conflict_review
+        if cfg.get("risk_based_gpt_review",False):
+            from .cross_category_review import reconcile_pair_categories
+            effective_review,corrections=reconcile_pair_categories(local,conflict_review)
+            audit["pair_category_corrections"]=corrections
+        audit["local_category_agreement_counts"]=dict(Counter(
+            local.get(eid,{}).get("category_agreement") or "unavailable" for eid in validation_pending))
+        # A later contradictory pair must not be hidden by a successful duplicate
+        # verdict on another pair, nor can a bad carrier authorize suppression.
+        pair_attention=unresolved_category_conflicts(effective_review,pending,{})
+        # The new visual identity path performs one explicit merge below. Do
+        # not first downgrade or suppress its endpoints via the old 100% overlap gate.
+        legacy_review=effective_review
+        if cfg.get("risk_based_gpt_review",False):
+            legacy_review={**effective_review,"pairs":{pid:p for pid,p in effective_review["pairs"].items()
+                if effective_review["verdicts"].get(pid,{}).get("relation")!="same_object"
+                or effective_review["verdicts"][pid].get("target_category_correct") is not True
+                or effective_review["verdicts"][pid].get("reference_category_correct") is not True}}
+        effective,suppressed=apply_pair_verdicts(local,legacy_review)
+        primary_reasons={eid:["gpt_only"] if gpt_only and eid not in reused else gpt_review_reasons(rows[eid],local.get(eid),cfg)
+                         for eid in pending}
+        if render_primary:
+            for eid in pending:
+                if observation_domain(rows[eid])=="original":
+                    primary_reasons[eid].append("native_supplement_independence_review")
+        # Include programmatic risks before deciding even an otherwise valid
+        # duplicate: a later risk must not be lost because its ID was suppressed.
+        for eid in pending:
+            if risk_refs[eid]: primary_reasons[eid].append("dominant_unsupported_surface")
+            if eid in shape_risks: primary_reasons[eid].append("core_landmark_shape_risk")
+        for eid,ref in list(suppressed.items()):
+            if eid in pair_attention or ref in pair_attention or primary_reasons[eid] or primary_reasons[ref]:
+                effective[eid]=dict(local[eid])
+                suppressed.pop(eid)
+        local.update(effective)
+        audit["cross_category_review"]={**conflict_review,"geometric_candidates":conflicts,"suppressed_components":{eid:ref for eid,ref in suppressed.items() if local[eid].get("component_of")},
+            "suppressed_duplicates":{eid:ref for eid,ref in suppressed.items() if local[eid].get("duplicate_of")}}
+        reasons={eid:[] if eid in suppressed else list(dict.fromkeys(
+            [*primary_reasons[eid],*([] if gpt_only else gpt_review_reasons(rows[eid],local.get(eid),cfg))]))
+            for eid in pending}
+        # Keep geometric conflicts even when the initial Qwen category failed.
+        # review_pairs deliberately only sees locally confirmed targets; its
+        # filtered result must NOT determine what identity evidence GPT receives.
+        affected={p["target"] for p in conflicts.values()}
+        for eid in affected:
+            if eid not in suppressed and local.get(eid,{}).get("status")!="confirmed":
+                reasons[eid].append("cross_category_identity_unresolved")
+        # A directional pair review can flag the reference label as wrong. Review
+        # both unresolved conflicting labels in the EXISTING GPT batch rather than
+        # allowing an earlier positive Qwen verdict to bypass correction.
+        category_conflicts=pair_attention
+        for eid in category_conflicts:
+            reasons[eid].append("cross_category_label_conflict")
+        audit["gpt_category_conflict_pairs"]=category_conflicts
+        # Near-identical measured fragments do not need a second semantic ID.
+        # Reuse only a carrier that already passed local validation and routing.
+        pre_pairs=same_domain_pairs(find_conflicts(frozen,proposals,validation_pending,post_label=True),rows)
+        distinct=distinct_endpoints(conflict_review)
+        visual_merges={}
+        if cfg.get("risk_based_gpt_review",False):
+            from .cross_category_review import confirmed_visual_pair_merges
+            local_after,visual_merges=confirmed_visual_pair_merges(rows,local,effective_review,reasons,
+                                                                  protected=set(suppressed.values()))
+            local.update(local_after)
     local_after,identity_merges=geometry_identity_merges(
         rows,local,pre_pairs,{eid for eid in pending if not reasons[eid]},distinct,
         primary={**audit["primary_local_verdicts"],**{eid:dict(local[eid]) for eid in audit.get("pair_category_corrections",{})}},
@@ -1271,7 +1292,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                 or pair["same_category"] or pair.get("attachment") or frozenset((a,b)) in distinct
                 or same_carrier_names(nested_labels[a],nested_labels[b])):
             continue
-        if local.get(a,{}).get("status") == "confirmed" and local.get(b,{}).get("status") == "confirmed":
+        if not unified and local.get(a,{}).get("status") == "confirmed" and local.get(b,{}).get("status") == "confirmed":
             reasons[a].append("core_nested_category_conflict")
     # Nested pairs also supply the actual reference images to GPT if routed.
     conflicts={**conflicts,**nested_pairs}
@@ -1566,13 +1587,13 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
         # Match the actual routing decision, rather than reapplying an
         # unconditional category veto after successful online reuse.
         v["mandatory_gpt_required"]="mandatory_risk_category" in reasons.get(eid,[])
-        v["local_validation_passed"]=eid not in queue and v.get("validation_protocol") in {VALIDATION_PROTOCOL,ONLINE_REUSE_PROTOCOL} and v["status"]=="confirmed"
+        v["local_validation_passed"]=eid not in queue and v.get("validation_protocol") in {VALIDATION_PROTOCOL,ONLINE_REUSE_PROTOCOL,audit.get("validation_protocol","")} and v["status"]=="confirmed"
         # Geometry doubts are not resolvable by a text-only label correction.
         # Preserve the original measured instance for replay; do not activate it.
-        if (eid not in suppressed and (rows[eid].get("experimental_geometry_pending") or set(v["issues"]) & (GEOMETRY_ISSUES | {"weak_evidence", "wrong_label"})
+        if (eid not in suppressed and v["status"]!="rejected" and (rows[eid].get("experimental_geometry_pending") or set(v["issues"]) & (GEOMETRY_ISSUES | {"weak_evidence", "wrong_label"})
                 or v.get("suspect_refs"))):
             v.update(status="uncertain",category=None,requires_external_review=True)
-        if (eid not in suppressed and eid not in external and eid not in qwen_confirmed and
+        if (not unified and eid not in suppressed and eid not in external and eid not in qwen_confirmed and
                 (eid in category_conflicts or v["mandatory_gpt_required"] or point_only(rows[eid])
                  or (render_primary and observation_domain(rows[eid])=="original"))):
             v.update(status="uncertain",category=None,requires_external_review=True,
@@ -1718,6 +1739,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     audit["mixed_recovery_child_count"]=len(audit.get("mixed_recovery_parents",{}))
     audit.update(objects=result,counts=dict(Counter(v["status"] for v in result.values())),
                  unresolved=sorted(eid for eid in ids if eid not in suppressed and
+                                   not (unified and local.get(eid,{}).get("status")=="rejected") and
                                    (result.get(eid,{}).get("status")!="confirmed" or
                                     result.get(eid,{}).get("requires_external_review"))),
                  seconds=perf_counter()-started,**{k:stats[k] for k in ("calls","cache_hits","input_tokens","output_tokens","preprocess_seconds","generation_seconds",
