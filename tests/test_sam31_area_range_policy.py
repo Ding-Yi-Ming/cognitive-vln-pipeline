@@ -6,7 +6,7 @@ import numpy as np
 
 from cognitive_vln.io import read_json
 from cognitive_vln.pipeline.world import World, rgb_mask_area
-from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface, encode_surface
+from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, decode_surface
 from cognitive_vln.semantic.semantic_keyframes import SemanticKeyframes
 
 CAM = {"position": [0., 1.25, 0.], "rotation_xyzw": [0., 0., 0., 1.],
@@ -104,7 +104,7 @@ class AreaRangePolicy(unittest.TestCase):
         self.assertEqual(detect(w,0.,mapping_admission=False,rgb_size=None)["accepted_categories"], ["sofa"])
         self.assertIsNone(next(iter(w.entities.values()))["position"])
 
-    def test_core_landmarks_obey_area_filter_unless_gpt_directed(self):
+    def test_core_landmarks_obey_area_filter_even_when_gpt_directed(self):
         w=world(min_depth_pixels=3)
         tiny=[[.48,.48],[.52,.48],[.52,.52],[.48,.52]]
         def proposal(label):
@@ -113,8 +113,10 @@ class AreaRangePolicy(unittest.TestCase):
         self.assertFalse(w.entities)
         self.assertEqual([r["reason"] for r in result["rejected"]], ["mask_area_below_threshold"]*3)
         directed = dict(proposal("sink"), gpt_navigation_point_categories=["sink"])
-        self.assertEqual(detect(w,0.,directed)["rejected"][0]["reason"],"no_valid_depth")
-        self.assertEqual(detect(w,2.,directed)["accepted_categories"],["unlabeled_object"])
+        for depth in (0., 2.):
+            result = detect(w, depth, directed)
+            self.assertEqual(result["rejected"][0]["reason"], "mask_area_below_threshold")
+            self.assertFalse(w.entities)
 
     def test_core_alternative_cannot_bypass_area_filter(self):
         tiny=[[.48,.48],[.52,.48],[.52,.52],[.48,.52]]
@@ -128,47 +130,28 @@ class AreaRangePolicy(unittest.TestCase):
                 self.assertEqual(result["rejected"][0]["reason"],"mask_area_below_threshold")
                 self.assertFalse(w.entities)
 
-    def test_gpt_directed_small_and_normal_observations_share_graph_fusion(self):
-        from copy import deepcopy
+    def test_gpt_directed_only_admitted_views_reach_fusion(self):
         from cognitive_vln.pipeline.mask_graph_fusion import consolidate_mask_graph
-        w=world(min_depth_pixels=3)
-        tiny=[[.48,.48],[.52,.48],[.52,.52],[.48,.52]]
-        def proposal(poly):
-            return item("unlabeled_object",poly,landmark_proposal=True,
-                        proposal_source="text",proposal_hint="chair",gpt_navigation_point_categories=["chair"])
-        # Same measured object from two views, one below the area threshold.
-        detect(w,2.,proposal(CENTER),frame="whole")
-        detect(w,2.,proposal(tiny),frame="part")
-        # A distinct object with only one valid view must remain an ordinary
-        # candidate; the normal review policy decides whether to confirm it.
-        detect(w,2.,proposal(tiny),frame="distant")
-        raw=list(w.entities.items())
-        pts=np.array([[x*.025+.0125, .5125, z*.025+.0125] for x in range(8) for z in range(8)])
-        for i,(_,row) in enumerate(raw):
-            v=row["attributes"][0]["values"]
-            p=pts if i==0 else pts[:32] if i==1 else pts[:32]+[3.,0.,0.]
-            v.update({GRAPH_FIELD:encode_surface(p,GRAPH_VOXEL_M),
-                      "camera_xyz":[i*.3,1.,0.]})
-        control=deepcopy(w.entities)
-        for row in control.values():
-            row["attributes"][0]["values"].pop("gpt_navigation_small_mask",None)
-        report=consolidate_mask_graph(w.entities,w.object_policy)
-        normal_report=consolidate_mask_graph(control,w.object_policy)
-        self.assertEqual(report["observations"],3)
-        self.assertEqual(report["clusters"],normal_report["clusters"])
-        self.assertNotIn("small_core_pool",report)
-        self.assertEqual(len(w.entities),2)
-        views={frozenset(r["views"]) for r in w.entities.values()}
-        self.assertEqual(views,{frozenset({"whole","part"}),frozenset({"distant"})})
-        markers=[o["values"].get("gpt_navigation_small_mask") for row in w.entities.values()
-                 for o in row["attributes"]]
-        self.assertEqual(markers.count(True),2)
+        w = world(min_depth_pixels=3)
+        def proposal(right):
+            poly = [[100/999,20/99],[right/999,20/99],[right/999,29/99],[100/999,29/99]]
+            return item("unlabeled_object", poly, landmark_proposal=True,
+                        proposal_source="text", proposal_hint="chair", gpt_navigation_point_categories=["chair"])
+        depth = np.full((100,1000),2.)
+        for frame, right in (("equal",129), ("below",128)):
+            result = detect(w, depth, proposal(right), frame=frame, rgb_size=(1000,100))
+            if frame == "below":
+                self.assertEqual(result["rejected"][0]["reason"], "mask_area_below_threshold")
+            else:
+                self.assertEqual(result["accepted_categories"], ["unlabeled_object"])
+        report = consolidate_mask_graph(w.entities, w.object_policy)
+        self.assertEqual(report["observations"], 1)
+        self.assertEqual(set(next(iter(w.entities.values()))["views"]), {"equal"})
 
-    def test_gpt_directed_small_mirror_proposal_uses_normal_reflection_hint(self):
+    def test_gpt_directed_mirror_proposal_uses_normal_reflection_hint(self):
         w=world(min_depth_pixels=3)
-        tiny=[[.48,.48],[.52,.48],[.52,.52],[.48,.52]]
         def proposal(label):
-            return item("unlabeled_object",tiny,landmark_proposal=True,
+            return item("unlabeled_object",CENTER,landmark_proposal=True,
                         proposal_source="text",proposal_hint=label,gpt_navigation_point_categories=[label])
         detect(w,2.,proposal("mirror"),proposal("chair"))
         obs={r["attributes"][0]["values"]["proposal_hint"]:r["attributes"][0]["values"]

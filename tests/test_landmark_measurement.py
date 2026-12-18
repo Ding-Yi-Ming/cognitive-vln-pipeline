@@ -63,7 +63,7 @@ def test_prompt_distinguishes_navigation_value_from_size():
     assert "Do not seek a fixed number of views" in PERCEPTION_EVENT
 
 
-def test_small_mask_exception_requires_actual_matching_gpt_point():
+def test_point_annotation_requires_actual_matching_gpt_point():
     from cognitive_vln.mapping.landmark_measurement import directed_mapping_proposals
     from cognitive_vln.sam31_detector import UNLABELED
     s=fixture()

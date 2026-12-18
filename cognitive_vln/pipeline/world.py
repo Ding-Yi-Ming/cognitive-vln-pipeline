@@ -402,12 +402,8 @@ class World:
                 area_info = {"mask_rgb_pixels": area_pixels, "mask_rgb_area_fraction": fraction,
                              "rgb_width": rgb_size[0], "rgb_height": rgb_size[1]}
                 if fraction < self.object_policy["min_mask_area_fraction"]:
-                    # Only explicit GPT navigation points may bypass the RGB area gate.
-                    directed_hints = item.get("gpt_navigation_point_categories", [])
-                    if not area_pixels or not item.get("landmark_proposal") or not directed_hints:
-                        reject(item, "mask_area_below_threshold", **area_info)
-                        continue
-                    area_info.update(gpt_navigation_small_mask=True, gpt_navigation_point_categories=directed_hints)
+                    reject(item, "mask_area_below_threshold", **area_info)
+                    continue
             candidates.append((item, area_info))
 
         # Mask-level containment is only a review trigger, not automatic rejection.

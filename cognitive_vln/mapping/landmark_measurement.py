@@ -147,11 +147,7 @@ def directed_points_index(state):
 
 
 def directed_mapping_proposals(response,permitted,directed_categories,state,ref,*,point_index=None):
-    """Reuse fixed admission, with explicit GPT point-backed navigation masks.
-
-    A small mask can be valuable. The exception requires a matching category
-    and a GPT point inside that specific mask; never bypass depth quality.
-    """
+    """Mark matching GPT points without overriding RGB area or depth checks."""
     from .object_vocabulary import sam31_mapping_detections
     from ..sam31_detector import UNLABELED
     from ..semantic.landmark_mapping import mark_fixed_proposals
