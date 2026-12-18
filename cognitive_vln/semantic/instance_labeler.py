@@ -86,10 +86,6 @@ def settings(config):
            "reuse_online_semantics": False, "landmark_local_max_images": None,
            "risk_based_gpt_review": False, "unified_local_review": False,
            **config.get("instance_labeling", {})}
-    if cfg["unified_local_review"] and cfg.get("landmark_reviewer") != "gpt":
-        from .siglip_review import DEFAULTS, validate
-        cfg = {**DEFAULTS, **cfg}
-        validate(cfg)
     if cfg["model"] not in MODELS:
         raise ValueError("instance_labeling.model must be Qwen3.8-27B or Qwen3.5-9B")
     if cfg["strategy"] not in {"verified", "single_pass", "landmark"}:
@@ -181,8 +177,7 @@ def annotation_settings_sha256(config):
                     "prompt":PAIR_PROMPT.replace("drawn on different image sources","drawn on the same or different image sources")})
         if cfg["unified_local_review"]:
             from .unified_local_review import PROTOCOL as UNIFIED_PROTOCOL, OBJECT_PROMPT, object_schema
-            from .siglip_review import PROTOCOL as SIGLIP_PROTOCOL
-            payload["unified_local_review"] = digest({"screen": SIGLIP_PROTOCOL,"protocol":UNIFIED_PROTOCOL,"objects":OBJECT_PROMPT,"schema":object_schema()})
+            payload["unified_local_review"] = digest({"protocol":UNIFIED_PROTOCOL,"objects":OBJECT_PROMPT,"schema":object_schema()})
         payload["cross_category_review"] = digest({"protocol":CONFLICT_PROTOCOL,"prompt":CONFLICT_PROMPT,
                                                   "final_protocol":GEOMETRY_IDENTITY_PROTOCOL,
                                                   "containment":IDENTITY_CONTAINMENT,
@@ -307,9 +302,8 @@ def freeze_instances(entities, image_for, output, config, *, identity, metadata,
         for ref, poly in ordered:
             try:
                 source = image_for(ref)
-                raw = {} if "siglip2_model" in cfg and cfg["strategy"] == "landmark" and cfg.get("landmark_reviewer") != "gpt" else None
                 full, crop, details, outline = panel(source, poly, cfg["context_resolution"],
-                    cfg["crop_resolution"], dim_crop_background=True, include_undimmed_crop=True, semantic_crop=raw)
+                    cfg["crop_resolution"], dim_crop_background=True, include_undimmed_crop=True)
             except (OSError, KeyError, ValueError):
                 continue
             paths = {}
@@ -319,10 +313,6 @@ def freeze_instances(entities, image_for, output, config, *, identity, metadata,
                 paths[role] = {"path": str(path.relative_to(root)), "sha256": file_digest(path)}
             view_images[ref] = {"images": paths, "native_pixels": details["source_pixels"],
                                 "native_crop_pixels": details["native_crop_pixels"]}
-            if raw is not None:
-                rgb = sheets / f"{eid}-{len(actual):02d}-rgb.png"
-                raw["image"].save(rgb, compress_level=1)
-                view_images[ref]["semantic_crop"] = dict(path=str(rgb.relative_to(root)), box=raw["box"])
             index=selected_index(row,ref,poly)
             if index is not None:
                 view_images[ref].update(observation_index=index,

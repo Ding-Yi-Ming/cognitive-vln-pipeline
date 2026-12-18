@@ -35,39 +35,6 @@ def fixture(root):
     return path,config,rows
 
 
-def test_review_subset_keeps_siglip_crops(tmp_path):
-    from cognitive_vln.semantic.native_incremental import write_subset
-    from cognitive_vln.semantic.siglip_worker import crops
-
-    path, _, _ = fixture(tmp_path)
-    frozen = load_frozen(path)
-    subset = write_subset(frozen, ["large"], path, tmp_path / "rendered")
-    evidence = load_frozen(subset)["evidence"]
-    assert set(evidence) == {"large"}
-    views = evidence["large"]["view_images"]
-    assert views
-    for view in views.values():
-        crop = view["semantic_crop"]
-        images = list(crops({**crop, "path": subset.parent / crop["path"]}))
-        assert len(images) == 3 and all(np.asarray(im).min() == 255 for im in images)
-
-
-def fake_encoder(cmd, check):
-    from cognitive_vln.semantic.siglip_worker import crops
-    job = Path(cmd[-1])
-    args = json.loads(job.read_text())
-    text = np.eye(len(args["labels"]))
-    features = []
-    for views in args["views"].values():
-        for item in views.values():
-            rgb = list(crops(item))
-            assert len(rgb) == 3 and rgb[0].width < rgb[-1].width
-            assert all(np.asarray(c).min() == 255 for c in rgb)
-            features.append([text[args["labels"].index("sofa")]]*3)
-    np.savez(job.with_suffix(".npz"), text=text, features=features, weights="{}")
-
-
-@patch("cognitive_vln.semantic.siglip_review.run", new=fake_encoder)
 def test_one_target_per_conversation_including_overlapping_instances():
     with TemporaryDirectory() as tmp:
         root=Path(tmp)
@@ -107,7 +74,6 @@ def test_one_target_per_conversation_including_overlapping_instances():
         assert local_visual_confirmation({"category":"armchair","vlm_annotation":v,"views":v["evidence_refs"]})
 
 
-@patch("cognitive_vln.semantic.siglip_review.run", new=fake_encoder)
 def test_uncertainty_never_retries_or_gets_overwritten_by_guessed_name():
     with TemporaryDirectory() as tmp:
         root=Path(tmp)
@@ -196,50 +162,3 @@ def test_worker_batches_conversations_not_prompts():
     assert [r["text"] for r in result]==["[7, 9]","[8, 8, 9]"]
     assert [r["input_tokens"] for r in result]==[1,2]
     assert worker.processor.tokenizer.padding_side=="right"
-
-
-def test_siglip_gate():
-    from cognitive_vln.semantic.siglip_review import assess, DEFAULTS
-    labels = ["chair", "table", "sofa"]
-    text = np.eye(3)
-    def score(ids, name="chair", risk=False):
-        return assess(text[ids, None, :], text, list(map(str, range(len(ids)))),
-                      name, DEFAULTS, risk=risk, labels=labels)
-    assert score([0, 0])["route"] == "accept"
-    assert score([0, 0], "armchair")["route"] == "accept"
-    assert score([0, 0], "table")["route"] == "qwen"
-    assert score([0, 0], risk=True)["route"] == "qwen"
-    assert score([0])["route"] == "qwen"
-    assert "view_disagreement" in score([0, 0, 1])["reasons"]
-    assert "weak_semantics" in score([0, 1])["reasons"]
-    with np.testing.assert_raises_regex(ValueError, "view count mismatch"):
-        assess(text[:2, None, :], text, ["one"], "chair", DEFAULTS, labels=labels)
-
-
-@patch("cognitive_vln.semantic.siglip_review.run", new=fake_encoder)
-def test_siglip_only_skips_worker_and_never_claims_mask_or_gpt_checks(tmp_path):
-    from copy import deepcopy
-    from cognitive_vln.mapping.landmark_tiers import gpt_visual_confirmation
-    _, config, rows = fixture(tmp_path)
-    row = rows["large"]
-    first = row["attributes"][0]
-    from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
-    xyz = np.array([[i*.08, j*.08, k*.08] for i in range(25) for j in range(10) for k in range(12)])
-    first["values"][GRAPH_FIELD] = encode_surface(xyz, GRAPH_VOXEL_M)
-    first["values"]["camera_xyz"] = [0,0,0]
-    second = deepcopy(first)
-    second["frame"] = "next:front"
-    second["values"]["camera_xyz"] = [1,0,0]
-    row["attributes"].append(second)
-    row["views"].append(second["frame"])
-    path = freeze_instances({"large": row}, lambda _: tmp_path/"photo.jpg",
-                            tmp_path, config, identity={}, metadata={})
-    def forbidden(*args, **kw):
-        raise AssertionError("unexpected Qwen call")
-    audit = annotate_landmarks(path, tmp_path/"review", config, worker_factory=forbidden)
-    assert audit["siglip2_accepted"] == 1 and not audit["gpt_required_ids"]
-    v = audit["objects"]["large"]
-    assert v["review_stage"] == "siglip2" and v["checks"]["mask_correct"] is None
-    obj = dict(category="sofa", status="confirmed", vlm_annotation=v,
-               evidence_refs=v["evidence_refs"], review_evidence=v["evidence_refs"])
-    assert local_visual_confirmation(obj) and not gpt_visual_confirmation(obj)

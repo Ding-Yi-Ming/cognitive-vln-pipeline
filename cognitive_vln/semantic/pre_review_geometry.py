@@ -175,8 +175,6 @@ def _link_evidence(rec, source_root, dest_root):
     for e in rec.get("view_images",{}).values():
         for item in e["images"].values():
             link(item["path"])
-        if "semantic_crop" in e:
-            link(e["semantic_crop"]["path"])
     for e in [*rec.get("survey_pages",[]),*rec.get("projected_contexts",[])]:
         link(e["path"])
 

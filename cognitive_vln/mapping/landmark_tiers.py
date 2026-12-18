@@ -136,7 +136,7 @@ def gpt_visual_confirmation(obj):
     requires_external = (obj.get("vlm_annotation") or {}).get("requires_external_review", False)
     annotation = obj.get("vlm_annotation") or {}
     local_only = (annotation.get("validation_protocol") in LOCAL_QWEN_VALIDATION_PROTOCOLS
-                  and annotation.get("review_stage") in {"qwen", "siglip2"}
+                  and annotation.get("review_stage") == "qwen"
                   and obj.get("gpt_object_review") != "confirmed")
     if not local_only and (not requires_external or obj.get("gpt_object_review") == "confirmed") and (
             isinstance(review, list) and review and all(isinstance(r,str) and r in refs for r in review)):
@@ -156,15 +156,6 @@ def local_visual_confirmation(obj):
     checks=ann.get("checks") or {}
     refs=set(ann.get("evidence_refs") or [])
     actual=set(obj.get("evidence_refs") or obj.get("views") or [])
-    if ann.get("review_stage") == "siglip2":
-        from ..semantic.siglip_review import PROTOCOL
-        return (ann.get("semantic_protocol") == PROTOCOL
-                and ann.get("validation_protocol") == "sam_single_target_verification_v3"
-                and ann.get("local_validation_passed") is True and ann.get("status") == "confirmed"
-                and ann.get("requires_external_review") is False and not ann.get("issues")
-                and not ann.get("suspect_refs") and checks.get("category_correct") is True
-                and bool(obj.get("category")) and ann.get("category") == obj["category"] == ann.get("proposed_category")
-                and len(refs) >= 2 and refs <= actual)
     if ann.get("validation_protocol") == "sam_single_target_verification_v3":
         # Keep the three original checks intact. Only a validated correction
         # or a committed mask repair can resolve an explicit negative.
