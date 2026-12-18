@@ -117,7 +117,7 @@ SAM_CORE_RISK_OBJECTS = frozenset({
 # v3 names the class independently; the program derives the category check.
 # None of these is independent GPT evidence. Old maps remain readable.
 LOCAL_QWEN_VALIDATION_PROTOCOLS = frozenset({
-    "unified_local_category_identity_v2",
+    "sam_single_target_verification_v3",
     "fixed_category_visual_validation_v1",
     "fixed_category_visual_validation_v2_reason_schema",
     "independent_category_visual_validation_v3",
@@ -156,7 +156,14 @@ def local_visual_confirmation(obj):
     checks=ann.get("checks") or {}
     refs=set(ann.get("evidence_refs") or [])
     actual=set(obj.get("evidence_refs") or obj.get("views") or [])
-    if ann.get("validation_protocol") == "unified_local_category_identity_v2":
+    if ann.get("validation_protocol") == "sam_single_target_verification_v3":
+        # Keep the three original checks intact. Only a validated correction
+        # or a committed mask repair can resolve an explicit negative.
+        checks=dict(checks)
+        if checks.get("category_correct") is False and ann.get("corrected_category")==ann.get("category"):
+            checks["category_correct"]=True
+        if checks.get("mask_correct") is False and ann.get("local_mask_repaired") and ann.get("remove_refs"):
+            checks["mask_correct"]=True
         label_supported = bool(ann.get("category")) and ann.get("qwen_category")==obj.get("category")==ann["category"]
     elif ann.get("validation_protocol") == "independent_category_visual_validation_v3":
         from ..semantic.local_category_agreement import category_check

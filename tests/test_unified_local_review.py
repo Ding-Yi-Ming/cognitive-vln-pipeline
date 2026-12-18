@@ -1,6 +1,5 @@
-"""One request classifies identity neighbors, then program applies existing gates."""
+"""Contracts for independent SAM verification and batched inference."""
 import json
-from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -8,17 +7,17 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
-from cognitive_vln.semantic.instance_labeler import freeze_instances, load_frozen, settings
-from cognitive_vln.semantic.landmark_mapping import annotate_landmarks, proposed_label_evidence
-from cognitive_vln.semantic.cross_category_review import find_conflicts
+from cognitive_vln.semantic.instance_labeler import freeze_instances, load_frozen
+from cognitive_vln.semantic.landmark_mapping import annotate_landmarks
 from cognitive_vln.semantic.unified_local_review import (
-    OBJECT_PROMPT, RELATION_PROMPT, parse_objects, resolve_decisions, evidence_for_pairs, review_unified, parse_relations, pair_rows,
+    OBJECT_PROMPT, CHECKS, object_schema, parse_verdict, resolve_decisions,
 )
+from cognitive_vln.mapping.landmark_tiers import local_visual_confirmation
 from test_cross_category_review import make
 
 
-def checks(category):
-    return {"status":"valid","category":category,"invalid_views":[]}
+def verdict(**changes):
+    return {**dict.fromkeys(CHECKS,"correct"),"corrected_category":None,"invalid_views":[],**changes}
 
 
 def fixture(root):
@@ -36,126 +35,76 @@ def fixture(root):
     return path,config,rows
 
 
-def test_joint_request_covers_identity_once_and_does_not_repeat_categories():
+def test_one_target_per_conversation_including_overlapping_instances():
     with TemporaryDirectory() as tmp:
         root=Path(tmp)
-        path,config,rows=fixture(root)
+        path,config,_=fixture(root)
         calls=[]
         class Local:
-            def __init__(self,*a,**kw):self.meta={}
-            def __enter__(self):return self
-            def __exit__(self,*a):pass
+            def __init__(self,*a,**kw): self.meta={}
+            def __enter__(self): return self
+            def __exit__(self,*a): pass
             def call(self,req):
-                prompt=OBJECT_PROMPT+"\n"+RELATION_PROMPT
-                if req["prompt"].startswith(prompt):
-                    ctx=json.loads(req["prompt"][len(prompt)+1:])
-                    calls.append((ctx["review_ids"],list(ctx["pairs"])))
-                    assert set(ctx["review_ids"])=={"small","large"}
-                    assert all(set(x)=={"view_pairs"} for x in ctx["candidates"].values())
-                    assert all(1<=n<=len(req["images"]) for x in ctx["candidates"].values()
-                               for _,*ns in x["view_pairs"] for n in ns)
-                    return {"text":json.dumps({"objects":{eid:checks("sofa") for eid in ctx["review_ids"]},
-                        "pairs":{pid:"same_object"
-                                 for pid in ctx["pairs"]}})}
-                ctx=json.loads(req["prompt"][len(OBJECT_PROMPT)+1:])
-                calls.append((list(ctx),[]))
-                assert set(ctx)=={"separate"}
-                return {"text":json.dumps({"separate":checks("armchair")})}
-        with patch("cognitive_vln.semantic.cross_category_review.review_pairs",
-                   side_effect=AssertionError("legacy second pass must not run")):
+                requests=req["independent_reviews"]
+                calls.append(len(requests))
+                results=[]
+                for r in requests:
+                    assert r["json_schema"]==object_schema()
+                    assert r["prompt"].startswith(OBJECT_PROMPT)
+                    ctx=json.loads(r["prompt"][len(OBJECT_PROMPT):])
+                    assert set(ctx)=={"proposed_category","views"}
+                    assert ctx["proposed_category"] in {"chair","sofa"}
+                    assert ctx["views"]["view_pairs"]
+                    assert all(1<=n<=len(r["images"]) for _,*idx in ctx["views"]["view_pairs"] for n in idx)
+                    v=verdict() if ctx["proposed_category"]=="sofa" else verdict(
+                        category_correct="incorrect",corrected_category="armchair")
+                    results.append({"text":json.dumps(v)})
+                return {"responses":results}
+        with patch("cognitive_vln.semantic.cross_category_review.review_pairs",side_effect=AssertionError):
             audit=annotate_landmarks(path,root/"review",config,worker_factory=Local)
-        assert len(calls)==2
-        assert Counter(eid for ids,_ in calls for eid in ids)=={"small":1,"large":1,"separate":1}
-        assert audit["unified_local_review"]
-        assert audit["objects"]["separate"]["category"]=="armchair"
-        assert audit["objects"]["separate"]["local_validation_passed"]
-        assert audit["gpt_required_ids"]==[]
+        assert calls==[3]
+        assert audit["validation_instances_max"]==1
+        assert audit["review_gpu_batch_max"]==3
+        assert not audit["gpt_required_ids"]
         assert audit["objects"]["small"]["duplicate_of"]=="large"
-        review=audit["cross_category_review"]
-        assert review["performance_scope"]=="unified_category_and_identity"
-        assert len(review["verdicts"])==1
-        assert next(iter(review["coverage"].values()))=={
-            "complete_target_evidence":True,"paired_high_resolution":True}
-        assert audit["primary_local_verdicts"]["small"]["category"]=="sofa"
+        assert audit["primary_local_verdicts"]["large"]["category"]=="sofa"
+        v=audit["objects"]["separate"]
+        assert v["category"]=="armchair" and v["proposed_category"]=="chair"
+        assert v["checks"]=={"category_correct":False,"mask_correct":True,"instance_consistent":True}
+        assert local_visual_confirmation({"category":"armchair","vlm_annotation":v,"views":v["evidence_refs"]})
 
 
-def test_retry_only_missing_relation_not_already_classified_objects():
+def test_uncertainty_never_retries_or_gets_overwritten_by_guessed_name():
     with TemporaryDirectory() as tmp:
         root=Path(tmp)
-        path,config,rows=fixture(root)
-        frozen=load_frozen(path)
-        proposals={eid:proposed_label_evidence(row) for eid,row in frozen["instances"].items()}
-        pairs=find_conflicts(frozen,proposals,["small","large"])
-        pending=["small","large"]
-        cache=root/"cache";cache.mkdir()
-        stats=Counter()
-        local,errors={},{}
-        seen=[]
+        path,config,_=fixture(root)
+        calls=[]
         class Local:
-            meta={}
+            def __init__(self,*a,**kw): self.meta={}
+            def __enter__(self): return self
+            def __exit__(self,*a): pass
             def call(self,req):
-                prefix=OBJECT_PROMPT+"\n"+RELATION_PROMPT
-                ctx=json.loads(req["prompt"][len(prefix)+1:])
-                seen.append(ctx["review_ids"])
-                return {"text":json.dumps({
-                    "objects":{eid:checks("sofa") for eid in ctx["review_ids"]},
-                    "pairs":{} if len(seen)==1 else {pid:"distinct" for pid in ctx["pairs"]}})}
-        result=review_unified(Local(),path,frozen,pending,pairs,settings(config),proposals,
-                              local,cache,stats,root,errors)
-        assert seen==[["large","small"],[]]
-        assert len(result["verdicts"])==1
-        assert not result["errors"] and not errors
+                calls.append(len(req["independent_reviews"]))
+                return {"responses":[{"text":json.dumps(verdict(**{field:"uncertain"},corrected_category="chair"))}
+                                     for field in CHECKS]}
+        audit=annotate_landmarks(path,root/"review",config,worker_factory=Local)
+        assert calls==[3]
+        assert set(audit["gpt_required_ids"])=={"small","large","separate"}
+        for k in audit["gpt_required_ids"]:
+            assert audit["gpt_required_reasons"][k]==["qwen_uncertain"]
+            assert audit["objects"][k]["category"] is None
+            assert audit["objects"][k]["requires_external_review"]
 
 
-def test_invalid_relation_and_missing_object_do_not_authorize_merge():
-    good,bad=parse_relations({"p":{"relation":"distinct","category":"chair","evidence":"separate"}},{"p":{}})
-    assert not good and "p" in bad
-    raw={"p":"same_object"}
-    assert pair_rows(raw,{"p":{"target":"a","reference":"b"}},{"a":{"qwen_category":"chair"}})=={}
-    assert pair_rows(raw,{}, {})=={}
-
-
-def test_compact_decisions_are_independent_of_detector_names():
-    ids=["a","b","c","d"]
-    refs={eid:["frame"] for eid in ids}
-    data={"a":checks("chair"),"b":{"status":"invalid","category":None,"invalid_views":[]},
-          "c":{"status":"uncertain","category":None,"invalid_views":[]},
-          "d":{**checks("lamp"),"invalid_views":["unseen"]}}
-    local,bad=parse_objects(data,refs,dict.fromkeys(ids,"desk"))
-    assert set(bad)=={"d"}
-    review={"pairs":{},"coverage":{},"verdicts":{}}
-    reasons,_,_=resolve_decisions({"instances":{}},local,ids,review,{})
-    assert local["a"]["category"]=="chair" and local["b"]["status"]=="rejected"
-    assert {k for k in reasons if reasons[k]}=={"c","d"}
-
-
-def test_component_and_distinct_are_decisions_not_label_conflicts():
-    for relation in ("component","distinct","uncertain"):
-        refs={"a":["x"],"b":["y"]}
-        local,bad=parse_objects({"a":checks("cushion"),"b":checks("chair")},refs,dict.fromkeys(refs,"desk"))
-        assert not bad
-        pairs={"p":{"target":"a","reference":"b","reference_voxels":5}}
-        review={"pairs":pairs,"coverage":{"p":{"complete_target_evidence":True}},
-                "verdicts":pair_rows({"p":relation},pairs,local)}
-        reasons,parts,_=resolve_decisions({"instances":{"a":{},"b":{}}},local,refs,review,{})
-        assert parts==({"a":"b"} if relation=="component" else {})
-        assert bool(reasons["a"])==(relation=="uncertain")
-        assert local["b"]["status"]=="confirmed"
-
-
-def test_no_merge_into_an_unresolved_carrier():
-    ids=["a","b","c"]
-    local,_=parse_objects({eid:checks("chair") for eid in ids},dict.fromkeys(ids,["x"]),
-                          dict.fromkeys(ids,"chair"))
-    pairs={"p":{"target":"a","reference":"b","reference_voxels":5},
-           "q":{"target":"b","reference":"c","reference_voxels":6}}
-    review={"pairs":pairs,"coverage":dict.fromkeys(pairs,{"complete_target_evidence":True}),
-            "verdicts":pair_rows({"p":"same_object","q":"uncertain"},pairs,local)}
-    reasons,parts,merges=resolve_decisions({"instances":{eid:{"attributes":[]} for eid in ids}},
-                                           local,ids,review,{})
-    assert not parts and not merges
-    assert {eid for eid in ids if reasons[eid]}=={"a","b"}
-    assert local["c"]["status"]=="confirmed"
+def test_invalid_correction_and_conflicting_views_are_not_accepted():
+    for v in [verdict(category_correct="incorrect"),verdict(corrected_category="chair"),
+              verdict(instance_consistent="incorrect"),verdict(mask_correct="incorrect"),
+              verdict(mask_correct="incorrect",invalid_views=["unseen"]),
+              verdict(mask_correct="incorrect",invalid_views=["only"])]:
+        assert parse_verdict(v,"desk",["only"])["status"]=="uncertain"
+    assert parse_verdict(verdict(category_correct="non_object",mask_correct="incorrect"),
+                         "desk",["only"])["status"]=="rejected"
+    assert "sofa" not in OBJECT_PROMPT and "chair" not in OBJECT_PROMPT
 
 
 def test_repair_removes_only_exact_reviewed_view():
@@ -174,13 +123,42 @@ def test_repair_removes_only_exact_reviewed_view():
         frozen["evidence"][eid]["view_images"][bad["frame"]]={
             "observation_index":index,"observation_key":observation_key(bad)}
         refs=[original["frame"],bad["frame"]]
-        data={eid:{**checks("chair"),"invalid_views":[bad["frame"]]}}
-        local,errors=parse_objects(data,{eid:refs},{eid:"desk"})
-        assert not errors
-        local[eid]["judged_refs"]=refs
-        review={"pairs":{},"coverage":{},"verdicts":{}}
+        local={eid:parse_verdict(verdict(mask_correct="incorrect",invalid_views=[bad["frame"]]),"chair",refs)}
         repairs={}
-        reasons,_,_=resolve_decisions(frozen,local,[eid],review,repairs)
+        reasons=resolve_decisions(frozen,local,[eid],repairs)
         assert not reasons[eid]
+        assert local[eid]["checks"]["mask_correct"] is False
         assert [x["index"] for x in repairs[eid]["removed"]]==[index]
         assert local[eid]["evidence_refs"]==[original["frame"]]
+
+
+def test_worker_batches_conversations_not_prompts():
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from cognitive_vln.instance_label_worker import InstanceLabelWorker
+    class Inputs(dict):
+        def to(self, device): return self
+    class Processor:
+        tokenizer=SimpleNamespace(padding_side="right")
+        def apply_chat_template(self,chats,**kwargs):
+            assert kwargs["padding"] and self.tokenizer.padding_side=="left"
+            assert [len(c[0]["content"]) for c in chats]==[2,3]
+            assert [c[0]["content"][-1]["text"] for c in chats]==["one","two"]
+            return Inputs(input_ids=np.array([[0,1],[1,2]]),attention_mask=np.array([[0,1],[1,1]]),
+                          pixel_values=np.ones(3))
+        def decode(self,ids,**kwargs):return str(ids)
+    def generate(**kwargs):
+        assert kwargs["use_cache"] and not kwargs["do_sample"]
+        assert kwargs["logits_processor"]==["grammar"]
+        return np.array([[0,1,7,9,0],[1,2,8,8,9]])
+    worker=object.__new__(InstanceLabelWorker)
+    worker.processor=Processor()
+    worker.torch=SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda:None),inference_mode=nullcontext)
+    worker.model=SimpleNamespace(device="cpu",generate=generate,generation_config=SimpleNamespace(eos_token_id=9))
+    worker._json_logits_processor=lambda schema:"grammar"
+    requests=[dict(images=["img"]*n,prompt=p,max_new_tokens=3,json_schema=object_schema())
+              for n,p in enumerate(["one","two"],1)]
+    result=worker.infer({"independent_reviews":requests})["responses"]
+    assert [r["text"] for r in result]==["[7, 9]","[8, 8, 9]"]
+    assert [r["input_tokens"] for r in result]==[1,2]
+    assert worker.processor.tokenizer.padding_side=="right"

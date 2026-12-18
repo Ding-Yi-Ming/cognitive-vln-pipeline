@@ -304,7 +304,7 @@ def parse_discovery(text):
     return validate_discovery(names)
 
 
-def cached_call(worker, request, cache, stats):
+def _cached_response(worker, request, cache, stats):
     key = digest({"protocol":LANDMARK_PROTOCOL,"model":worker.meta,"request":{k:v for k,v in request.items() if k!="images"},
                   "image_digests":[file_digest(p) for p in request["images"]]})
     path = cache / f"{key}.json"
@@ -312,10 +312,14 @@ def cached_call(worker, request, cache, stats):
         value = read_json(path)
         if value["key"] == key and digest(value["response"]) == value["sha256"]:
             stats["cache_hits"] += 1
-            return value["response"]
+            return key, value["response"]
     except (OSError, ValueError, TypeError, KeyError):
         pass
-    response = worker.call(request)
+    return key, None
+
+
+def _record_response(key, response, cache, stats):
+    path = cache / f"{key}.json"
     for field in ("input_tokens","output_tokens","seconds","preprocess_seconds","generation_seconds","grammar_prepare_seconds"):
         stats[field] += response.get(field,0)
     if response.get("structured_decoding") == "xgrammar_json_schema":
@@ -323,6 +327,36 @@ def cached_call(worker, request, cache, stats):
     stats["calls"] += 1
     write_json(path,{"key":key,"sha256":digest(response),"response":response})
     return response
+
+
+def cached_call(worker, request, cache, stats):
+    key, hit = _cached_response(worker, request, cache, stats)
+    if hit is not None:
+        return hit
+    return _record_response(key, worker.call(request), cache, stats)
+
+
+def cached_review_batch(worker, requests, cache, stats):
+    answers, misses = {}, {}
+    for eid, request in requests.items():
+        key, hit = _cached_response(worker, request, cache, stats)
+        if hit is None:
+            misses[eid] = key
+        else:
+            answers[eid] = hit
+    if misses:
+        batch = [requests[eid] for eid in misses]
+        if len(batch) == 1:
+            results = [worker.call(batch[0])]
+        else:
+            results = worker.call({"independent_reviews": batch})["responses"]
+        if not isinstance(results, list) or len(results) != len(batch):
+            raise ValueError("worker response count differs from review batch")
+        stats["review_gpu_batches"] += 1
+        stats["review_gpu_batch_max"] = max(stats["review_gpu_batch_max"], len(batch))
+        for (eid,key), response in zip(misses.items(), results):
+            answers[eid] = _record_response(key, response, cache, stats)
+    return answers
 
 
 def fixed_landmark_prompts(*, include_attribute_only=False):
@@ -850,8 +884,7 @@ def compact_validation_context(context, *, include_metric=True):
 
 
 def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, output, local, errors, proposals):
-    from .unified_local_review import OBJECT_PROMPT, object_schema, parse_objects
-    prompt,schema=(OBJECT_PROMPT,object_schema) if cfg["unified_local_review"] else (VALIDATION_PROMPT,validation_response_schema)
+    prompt,schema=VALIDATION_PROMPT,validation_response_schema
     from .review_ledger import active_review_ledger,review_fingerprint,reuse,remember
     review_ledger=active_review_ledger()
     batch_size=cfg.get("landmark_local_batch_size") or cfg["batch_size"]
@@ -900,10 +933,7 @@ def review_landmark_batches(worker, path, frozen, pending, cfg, cache, stats, ou
                     stats["validation_token_cap"] += 1
                 names={eid:proposals[eid]["proposed_category"] for eid in remaining}
                 decoded=decode_json(response["text"])
-                if cfg["unified_local_review"]:
-                    valid,bad=parse_objects(decoded,refs,names)
-                else:
-                    valid,bad=validate_visual_batch(decoded,refs,names,
+                valid,bad=validate_visual_batch(decoded,refs,names,
                         image_refs=validation_image_refs(local_context),require_reason=True)
                 for eid,v in valid.items():
                     v["judged_refs"]=list(refs[eid])
@@ -1164,11 +1194,11 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
             if cfg["unified_local_review"]:
                 from .unified_local_review import review_unified
                 before=stats.copy()
-                conflict_review=review_unified(worker,path,frozen,review_pending,conflicts,cfg,
-                                               proposals,local,cache,stats,output,errors)
+                review_unified(worker,path,frozen,review_pending,cfg,proposals,local,cache,stats,output,errors)
                 audit["unified_local_review"]=True
-                # Combined timing includes naming and identity, not an extra stage.
-                conflict_review["performance_scope"]="unified_category_and_identity"
+                audit["review_gpu_batches"]=stats["review_gpu_batches"]
+                audit["review_gpu_batch_max"]=stats["review_gpu_batch_max"]
+                conflict_review["performance_scope"]="single_target_sam_verification"
             else:
                 # Historical configurations may explicitly replay the old two-stage baseline.
                 review_landmark_batches(worker, path, frozen, review_pending, cfg, cache, stats, output, local, errors, proposals)
@@ -1190,7 +1220,8 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     unified=bool(audit.get("unified_local_review"))
     if unified:
         audit["validation_protocol"]=UNIFIED_PROTOCOL
-        reasons,suppressed,visual_merges=resolve_decisions(frozen,local,review_pending,conflict_review,repairs)
+        reasons=resolve_decisions(frozen,local,review_pending,repairs)
+        visual_merges={}
         reasons.update({eid:[] for eid in reused})
         category_conflicts={}
         audit["local_category_agreement_counts"]=dict(Counter(
@@ -1198,8 +1229,10 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
         audit["cross_category_review"]={**conflict_review,"geometric_candidates":conflicts,
             "suppressed_components":dict(suppressed),"suppressed_duplicates":{}}
         distinct=distinct_endpoints(conflict_review)
-        # Pre-review pairs were already decided against the original views.
-        pre_pairs={}
+        # Only measured geometry can consolidate verified instances.
+        verified={eid:{"proposed_category":v["category"]} for eid,v in local.items()
+                  if v["status"]=="confirmed" and eid not in repairs}
+        pre_pairs=same_domain_pairs(find_conflicts(frozen,verified,list(verified),post_label=True),rows)
     else:
         effective_review=conflict_review
         if cfg.get("risk_based_gpt_review",False):
@@ -1588,6 +1621,8 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
         # unconditional category veto after successful online reuse.
         v["mandatory_gpt_required"]="mandatory_risk_category" in reasons.get(eid,[])
         v["local_validation_passed"]=eid not in queue and v.get("validation_protocol") in {VALIDATION_PROTOCOL,ONLINE_REUSE_PROTOCOL,UNIFIED_PROTOCOL} and v["status"]=="confirmed"
+        if unified and eid in repairs and eid not in external:
+            v["local_mask_repaired"]=True
         # Geometry doubts are not resolvable by a text-only label correction.
         # Preserve the original measured instance for replay; do not activate it.
         if (eid not in suppressed and not (unified and v["status"]=="rejected") and (rows[eid].get("experimental_geometry_pending") or set(v["issues"]) & (GEOMETRY_ISSUES | {"weak_evidence", "wrong_label"})

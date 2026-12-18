@@ -93,12 +93,21 @@ class InstanceLabelWorker:
                     "reserved_mib": torch.cuda.memory_reserved()/2**20,
                     "free_mib": free/2**20, "total_mib": total/2**20}
         start = perf_counter()
-        images = request["images"]
-        if not isinstance(images, list) or not images:
-            raise ValueError("instance annotation requires visual evidence")
-        content = [{"type": "image", "image": str(Path(p).resolve())} for p in images]
-        content.append({"type": "text", "text": request["prompt"]})
-        messages = [{"role": "user", "content": content}]
+        batch = request.get("independent_reviews")
+        requests = [request] if batch is None else batch
+        if not isinstance(requests, list) or not requests:
+            raise ValueError("empty review batch")
+        request = requests[0]
+        conversations = []
+        for row in requests:
+            if any(row.get(k) != request.get(k) for k in ("json_schema","enable_thinking","max_new_tokens")):
+                raise ValueError("incompatible review generation settings")
+            images = row["images"]
+            if not isinstance(images, list) or not images:
+                raise ValueError("instance annotation requires visual evidence")
+            content = [{"type": "image", "image": str(Path(p).resolve())} for p in images]
+            content.append({"type": "text", "text": row["prompt"]})
+            conversations.append([{"role": "user", "content": content}])
         thinking = request.get("enable_thinking", False)
         if type(thinking) is not bool:
             raise ValueError("enable_thinking must be boolean")
@@ -111,8 +120,22 @@ class InstanceLabelWorker:
             grammar_start = perf_counter()
             generation_kwargs["logits_processor"] = [self._json_logits_processor(schema)]
             grammar_seconds = perf_counter()-grammar_start
-        inputs = self.processor.apply_chat_template(messages, tokenize=True, add_generation_prompt=True,
-                    enable_thinking=thinking, return_dict=True, return_tensors="pt").to(self.model.device)
+        options = dict(tokenize=True, add_generation_prompt=True, enable_thinking=thinking,
+                       return_dict=True, return_tensors="pt")
+        if batch is None:
+            inputs = self.processor.apply_chat_template(conversations[0], **options)
+        else:
+            # Decoder-only generation starts at the last column for every row.
+            tokenizer = self.processor.tokenizer
+            previous = tokenizer.padding_side
+            try:
+                tokenizer.padding_side = "left"
+                inputs = self.processor.apply_chat_template(conversations, padding=True, **options)
+            finally:
+                tokenizer.padding_side = previous
+            if len(inputs["input_ids"]) != len(requests) or not inputs["attention_mask"][:, -1].all():
+                raise ValueError("invalid independent review batch or right padding")
+        inputs = inputs.to(self.model.device)
         if "pixel_values" not in inputs:
             raise ValueError("missing visual tensors")
         n = inputs["input_ids"].shape[-1]
@@ -121,12 +144,29 @@ class InstanceLabelWorker:
         with torch.inference_mode():
             result = self.model.generate(**inputs, do_sample=False, use_cache=True,
                                          max_new_tokens=request["max_new_tokens"], **generation_kwargs)
-        generated = result[0, n:].tolist()
+        sequences = result[:, n:].tolist()
         generation_seconds = perf_counter()-generation_start
-        text = decode_final_answer(self.processor, generated, thinking)
-        response = {"text": text, "input_tokens": int(n), "output_tokens": len(generated),
-                    "preprocess_seconds": generation_start-start, "generation_seconds": generation_seconds,
-                    "thinking_enabled": thinking, "reached_token_cap": len(generated) >= request["max_new_tokens"]}
-        if schema is not None:
-            response.update(structured_decoding="xgrammar_json_schema",grammar_prepare_seconds=grammar_seconds)
-        return {**response, "seconds": perf_counter()-start}
+        if len(sequences) != len(requests):
+            raise ValueError("unexpected model response count")
+        sizes = inputs["attention_mask"].sum(-1).tolist() if batch is not None else [n]
+        eos = self.model.generation_config.eos_token_id
+        stops = set(eos if isinstance(eos, (list,tuple)) else [eos])
+        responses = []
+        for generated, size in zip(sequences, sizes):
+            # Rows finish independently. Discard only padding after the first EOS.
+            end = next((i+1 for i,t in enumerate(generated) if t in stops), None)
+            generated = generated[:end]
+            text = decode_final_answer(self.processor, generated, thinking)
+            response = {"text": text, "input_tokens": int(size), "output_tokens": len(generated),
+                        "preprocess_seconds": (generation_start-start)/len(requests),
+                        "generation_seconds": generation_seconds/len(requests),
+                        "thinking_enabled": thinking, "reached_token_cap": end is None and
+                        len(generated) >= request["max_new_tokens"]}
+            if schema is not None:
+                response.update(structured_decoding="xgrammar_json_schema",
+                                grammar_prepare_seconds=grammar_seconds/len(requests))
+            responses.append(response)
+        elapsed = perf_counter()-start
+        for row in responses:
+            row.update(seconds=elapsed/len(requests), generation_batch_size=len(requests))
+        return responses[0] if batch is None else {"responses": responses}
