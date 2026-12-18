@@ -37,6 +37,8 @@ def unit(x):
 
 def assess(features, text, refs, name, cfg, *, risk=False, labels=REVIEW_CLASSES):
     # [views, scales, embedding]. Never average softmax probabilities.
+    if len(refs) != len(features):
+        raise ValueError("SigLIP view count mismatch")
     views = unit(unit(features).mean(axis=1))
     scores = unit(views.mean(axis=0)) @ text.T
     tops = [labels[i] for i in (views @ text.T).argmax(axis=1)]
@@ -59,7 +61,7 @@ def assess(features, text, refs, name, cfg, *, risk=False, labels=REVIEW_CLASSES
             or entropy > cfg["siglip2_max_entropy"]):
         reasons.append("weak_semantics")
     return dict(route="qwen" if reasons else "accept", reasons=reasons,
-                per_view=dict(zip(refs, tops, strict=True)), margin=margin, entropy=entropy,
+                per_view=dict(zip(refs, tops)), margin=margin, entropy=entropy,
                 top=[dict(label=labels[i], score=float(scores[i]), probability=float(p[i]))
                      for i in order[:5]])
 

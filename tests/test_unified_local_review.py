@@ -35,6 +35,23 @@ def fixture(root):
     return path,config,rows
 
 
+def test_review_subset_keeps_siglip_crops(tmp_path):
+    from cognitive_vln.semantic.native_incremental import write_subset
+    from cognitive_vln.semantic.siglip_worker import crops
+
+    path, _, _ = fixture(tmp_path)
+    frozen = load_frozen(path)
+    subset = write_subset(frozen, ["large"], path, tmp_path / "rendered")
+    evidence = load_frozen(subset)["evidence"]
+    assert set(evidence) == {"large"}
+    views = evidence["large"]["view_images"]
+    assert views
+    for view in views.values():
+        crop = view["semantic_crop"]
+        images = list(crops({**crop, "path": subset.parent / crop["path"]}))
+        assert len(images) == 3 and all(np.asarray(im).min() == 255 for im in images)
+
+
 def fake_encoder(cmd, check):
     from cognitive_vln.semantic.siglip_worker import crops
     job = Path(cmd[-1])
@@ -195,6 +212,8 @@ def test_siglip_gate():
     assert score([0])["route"] == "qwen"
     assert "view_disagreement" in score([0, 0, 1])["reasons"]
     assert "weak_semantics" in score([0, 1])["reasons"]
+    with np.testing.assert_raises_regex(ValueError, "view count mismatch"):
+        assess(text[:2, None, :], text, ["one"], "chair", DEFAULTS, labels=labels)
 
 
 @patch("cognitive_vln.semantic.siglip_review.run", new=fake_encoder)
