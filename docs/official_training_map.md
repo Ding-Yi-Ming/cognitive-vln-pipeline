@@ -19,12 +19,10 @@ python -m cognitive_vln.semantic.official_training_map \
   --output artifacts/official-training-maps
 ```
 
-For the 10/3 experiment add `--sample-scenes 13 --seed 173`. This orders the
+For a 13-building sample add `--sample-scenes 13 --seed 173`. This orders the
 training buildings by largest connected NavMesh island area, divides the list
 into 13 equal-rank bins, and draws one building per bin using a local RNG.
-`sampling.json` records all areas and the selected IDs before conversion. The
-IP-HME manifest builder samples one validation building from each of three
-area bands and checks that the sampled conversion is complete. No goals,
+`sampling.json` records all areas and the selected IDs before conversion. No goals,
 instructions, object counts or coverage scores participate in the draw.
 
 Alternatively, repeat `--scene <training-scene-id>` to specify buildings.

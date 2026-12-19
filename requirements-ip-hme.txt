@@ -1,6 +1,0 @@
-# Optional IP-HME training environment, isolated from mapping dependencies.
-torch>=2.2,<3
-transformers>=4.46,<5
-pytest>=8,<10
-
-scipy>=1.13,<2
