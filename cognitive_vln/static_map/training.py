@@ -12,7 +12,7 @@ import torch_geometric
 from .common import dump, file_info, load, read, save
 from .dataset import Dataset, file_version
 from .evaluation import evaluate, selection_score, precision
-from .model import Tasks, D, clean_mask, masks
+from .model import export_memory, Tasks, D, clean_mask, masks
 from .objectives import losses, sample_edges, sample_links
 
 
@@ -53,7 +53,7 @@ def train(prepared, out, name, config, seed, device, resume=False):
     training = Dataset(prepared, 'train', name)
     validation = Dataset(prepared, 'val_unseen', name)
     task = Tasks(training.schema, training.meta['dimension']).to(device)
-    state_config = dict(version='static-map-v2', name=name, seed=seed, settings=cfg,
+    state_config = dict(version='static-map-local-region-1', name=name, seed=seed, settings=cfg,
                         schema=training.schema, text=training.meta, code=code_identity(),
                         prepared_inputs=training.versions, validation_inputs=validation.versions,
                         pyg=str(torch_geometric.__version__),
@@ -170,7 +170,7 @@ def check_best(path, state):
     """Check the full epoch budget and recompute the fixed criterion from validation."""
     history = read(path / "history.json")
     cfg = state["config"]
-    if (cfg["version"] != "static-map-v2" or cfg["code"] != code_identity()
+    if (cfg["version"] != "static-map-local-region-1" or cfg["code"] != code_identity()
             or len(history) != cfg["settings"]["epochs"]):
         raise ValueError(f"Different experiment or incomplete training: {path}")
     for epoch, row in enumerate(history, 1):
@@ -187,8 +187,8 @@ def load_task(checkpoint, device):
     state = load(Path(checkpoint))
     state['checkpoint'] = info
     cfg = state['config']
-    if cfg.get('version') != 'static-map-v2':
-        raise ValueError('Not a V2 checkpoint; V1 decoder state is not compatible')
+    if cfg.get('version') != 'static-map-local-region-1':
+        raise ValueError('Expected a local-region checkpoint. Retrain in a fresh directory.')
     if cfg['code'] != code_identity():
         raise ValueError('Source changed since training; use the archived source for this checkpoint')
     task = Tasks(cfg['schema'], cfg['text']['dimension'])
@@ -233,7 +233,7 @@ def export(prepared, checkpoint, directory, device):
     check_best(Path(checkpoint).parent, state)
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    bundle = dict(version='static-map-v2', config=c, encoder=task.encoder.state_dict(),
+    bundle = dict(version='static-map-local-region-1', config=c, encoder=task.encoder.state_dict(),
                   source_checkpoint=state['checkpoint'], epoch=state['epoch'])
     save(directory / 'encoder_only.pt', bundle)
     # Full best.pt remains the authoritative encoder+decoder bundle; explicitly export decoder too.
@@ -246,7 +246,8 @@ def export(prepared, checkpoint, directory, device):
         for scene in dataset.scenes:
             g = dataset.get(scene, device)
             with precision(device, c['settings']['precision']):
-                z = task.encoder(g).float().cpu()
+                memory = export_memory(task.encoder(g, return_memory=True))
+                z = memory["embeddings"]
             if z.shape != (len(dataset.ids[scene]), D) or not torch.isfinite(z).all():
                 raise ValueError(f'Invalid output {scene}')
             # Structured sidecar is NOT fed to the diagnostic decoders.
@@ -256,7 +257,7 @@ def export(prepared, checkpoint, directory, device):
                     file_version(path) != {k: dataset.versions[f'graphs/{scene}.pt'][k]
                                            for k in ('bytes', 'mtime_ns')}):
                 raise ValueError(f'Input changed while exporting {scene}')
-            save(directory / f'{scene}.pt', dict(embeddings=z, node_ids=dataset.ids[scene], split=split,
+            save(directory / f'{scene}.pt', dict(**memory, node_ids=dataset.ids[scene], split=split,
                  map_tensor=dataset.versions[f'graphs/{scene}.pt'],
                  checkpoint=bundle['source_checkpoint'],
                  text_checkpoint=c['text']['checkpoint'], text_revision=c['text']['revision'],

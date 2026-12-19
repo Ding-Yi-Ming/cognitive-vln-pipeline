@@ -1,1 +1,1 @@
-"""Static map encoder V2: clean reconstruction and masked recovery."""
+"""Static map local-region encoder: clean reconstruction and masked recovery."""

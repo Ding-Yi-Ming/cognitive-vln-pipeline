@@ -1,7 +1,7 @@
 """Per-kind/per-field reconstruction, plus explicit recorded-topology discrimination."""
 import torch
 from torch.nn import functional as F
-from .data import KINDS
+from .data import KINDS, RELATIONS
 
 
 def balanced(values, valid, kinds):
@@ -21,6 +21,23 @@ def safe_mean(values, valid):
     return (values * valid).sum() / valid.sum().clamp_min(1)
 
 
+def region_contents(task, z, g):
+    """Targets are known object categories linked by direct memberships."""
+    rooms = (g['kind'] == KINDS.index('region')).nonzero().flatten()
+    a, b = g['edge']
+    selected = ((g['rel'] == RELATIONS.index('membership')) &
+                (g['kind'][a] == KINDS.index('object')) & (g['label'][a] >= 0))
+    if selected.any():
+        logits = task.contents(z[rooms]).float()
+        target = torch.zeros_like(logits)
+        rows = torch.searchsorted(rooms, b[selected])
+        target[rows, g['label'][a[selected]]] = 1
+        # No labelled members means unknown contents, not an empty room.
+        return logits, target
+    empty = z.new_empty((0, task.contents.out_features))
+    return empty, empty
+
+
 def losses(task, z, p, g, mask, indices, weights, class_weights, clean, links=None):
     n = len(g['kind'])
     selection = torch.ones(n, dtype=torch.bool, device=z.device) if clean else mask['sem']
@@ -29,7 +46,7 @@ def losses(task, z, p, g, mask, indices, weights, class_weights, clean, links=No
                          ignore_index=-1, reduction='none')
     cosine = 1 - (p['semantic'] * F.normalize(g['text'].float(), dim=1)).sum(1)
     attributes = z.sum() * 0
-    # Attributes are not independently masked in V2. Clean-view reconstruction only.
+    # Attributes are not independently masked. Clean-view reconstruction only.
     if clean:
         target = g['categorical']
         attr_ce = F.cross_entropy(torch.stack(p['categorical'], dim=2), target, reduction='none')
@@ -58,6 +75,15 @@ def losses(task, z, p, g, mask, indices, weights, class_weights, clean, links=No
         target = torch.zeros_like(logits); target[:, 0] = 1
         terms['link'] = (F.binary_cross_entropy_with_logits(logits[:, 0], target[:, 0]) +
                          F.binary_cross_entropy_with_logits(logits[:, 1:], target[:, 1:])) / 2
+    # Decode recorded object classes using only the contextual region row.
+    terms['contents'] = z.sum() * 0
+    if clean:
+        logits, target = region_contents(task, z, g)
+        if target.numel():
+            valid = target.any(dim=1, keepdim=True)
+            positive = safe_mean(F.softplus(-logits), target.bool())
+            negative = safe_mean(F.softplus(logits), valid & ~target.bool())
+            terms['contents'] = (positive + negative) / 2
     total = sum(terms[key] * float(weights[key]) for key in terms)
     return total, terms
 

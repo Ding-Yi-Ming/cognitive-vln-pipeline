@@ -4,7 +4,7 @@ from pathlib import Path
 import zipfile
 p = argparse.ArgumentParser()
 p.add_argument('--runs', type=Path, default=Path('runs'))
-p.add_argument('--output', type=Path, default=Path('v2_results.zip'))
+p.add_argument('--output', type=Path, default=Path('static_map_results.zip'))
 a = p.parse_args()
 a.output.parent.mkdir(parents=True, exist_ok=True)
 with zipfile.ZipFile(a.output, 'w', compression=zipfile.ZIP_DEFLATED) as z:

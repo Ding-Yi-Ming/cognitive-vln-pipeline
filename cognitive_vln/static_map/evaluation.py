@@ -5,7 +5,7 @@ import torch
 from torch.nn import functional as F
 from .data import FIELDS, KINDS
 from .model import masks, clean_mask
-from .objectives import sample_edges, sample_links
+from .objectives import region_contents, sample_edges, sample_links
 
 
 def precision(device, mode):
@@ -49,6 +49,7 @@ class Accumulator:
         self.raw_desc_correct = self.raw_desc_rr = 0
         self.link_correct = self.link_rr = self.link_n = self.link_attempted = 0
         self.link_width = None
+        self.room_count = self.room_tp = self.room_pred = self.room_true = 0
 
     def add(self, task, z, p, g, m, ids, links, schema, gallery, clean):
         selection = torch.ones_like(g['kind'], dtype=torch.bool) if clean else m['sem']
@@ -77,6 +78,14 @@ class Accumulator:
         self.fp += int((~actual & estimate).sum())
         self.fn += int((actual & ~estimate).sum())
         if clean:
+            logits, contents = region_contents(task, z, g)
+            present = contents.bool()
+            valid_rooms = present.any(dim=1, keepdim=True)
+            guessed = (logits > 0) & valid_rooms
+            self.room_count += int(valid_rooms.sum())
+            self.room_tp += int((guessed & present).sum())
+            self.room_pred += int(guessed.sum())
+            self.room_true += int(present.sum())
             self.kind_correct += int((p['kind'].argmax(1) == g['kind']).sum())
             self.kind_n += len(z)
             for j, logits in enumerate(p['categorical']):
@@ -94,7 +103,8 @@ class Accumulator:
             # Both sides in THIS frozen text model's space, not heterogeneous graph paths.
             y = g['desc'][choose]
             for vectors, raw in [(p['semantic'][choose], False), (g['text'][choose], True)]:
-                scores = F.normalize(vectors.float(), dim=1) @ F.normalize(gallery.float(), dim=1).T
+                with torch.autocast(device_type=z.device.type, enabled=False):
+                    scores = F.normalize(vectors.float(), dim=1) @ F.normalize(gallery.float(), dim=1).T
                 target_score = scores.gather(1, y[:, None])
                 rank = 1 + (scores > target_score).sum(1) + .5 * ((scores == target_score).sum(1) - 1)
                 correct, rr = int((rank == 1).sum()), float(rank.reciprocal().sum())
@@ -122,7 +132,9 @@ class Accumulator:
                 numeric={key: dict(mae=safe_ratio(self.err[i, j], self.n[i, j]), n=int(self.n[i, j]))
                          for j, key in enumerate(FIELDS)})
         width = self.link_width
-        return dict(category=classification(self.conf), object_category=classification(self.objects),
+        return dict(region_contents=dict(n=self.room_count,
+                        micro_f1=safe_ratio(2*self.room_tp, self.room_true+self.room_pred)),
+                    category=classification(self.conf), object_category=classification(self.objects),
                     numeric={key: dict(mae=safe_ratio(errors[i], counts[i]), n=int(counts[i]))
                              for i, key in enumerate(FIELDS)},
                     coords_mae_m=safe_ratio(errors[:3].sum(), counts[:3].sum()),

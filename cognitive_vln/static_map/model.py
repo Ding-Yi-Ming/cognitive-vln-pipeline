@@ -1,4 +1,4 @@
-"""Four sparse edge-conditioned transformer blocks, retaining all node rows."""
+"""Local message passing, region queries and sparse topological exchange."""
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -8,9 +8,9 @@ from torch_geometric.nn import TransformerConv
 from .data import DISCRETE, EDGE_FIELDS, FIELDS, KINDS, RELATIONS
 from .text import DESCRIPTIONS
 
-D = 1024
+D = 256
 HEADS = 8
-DEPTH = 4
+DEPTH = 2
 DROPOUT = .1
 EDGE_DIM = 128
 ABLATIONS = ("full", "no_gnn", "shuffle", "no_self", "no_text", "rewire")
@@ -107,13 +107,72 @@ class Block(nn.Module):
         self.attention = TransformerConv(D, D // HEADS, heads=HEADS, edge_dim=EDGE_DIM,
                                          dropout=DROPOUT, root_weight=False)
         self.project = nn.Sequential(nn.Linear(D, D, bias=False), nn.Dropout(DROPOUT))
-        self.ffn = nn.Sequential(nn.LayerNorm(D), nn.Linear(D, 2048), nn.GELU(),
-                                 nn.Dropout(DROPOUT), nn.Linear(2048, D), nn.Dropout(DROPOUT))
+        self.ffn = nn.Sequential(nn.LayerNorm(D), nn.Linear(D, 2 * D), nn.GELU(),
+                                 nn.Dropout(DROPOUT), nn.Linear(2 * D, D), nn.Dropout(DROPOUT))
 
     def forward(self, x, edge, attr):
         if edge is not None:
             x = x + self.project(self.attention(self.norm(x), edge, attr))
         return x + self.ffn(x)
+
+
+def routes(kind, edge, rel):
+    """Source -> destination masks over visible messages only, including reverse tags."""
+    a, b = edge
+    region = kind == KINDS.index("region")
+    portal = kind == KINDS.index("portal")
+    high = region | portal
+    # Portal anchors can exchange local geometry. Portals themselves relay between rooms.
+    topology = high[a] & high[b]
+    up = ~high[a] & region[b]
+    down = region[a] & ~high[b]
+    local = ~region[a] & ~region[b] & ~topology
+    # Never mix known distinct rooms via a boundary geometry edge. Multi-membership
+    # nodes still contribute to every declared room in the pooling step.
+    member = up & (rel == RELATIONS.index("membership"))
+    owner = torch.full_like(kind, len(kind))
+    owner.scatter_reduce_(0, a[member], b[member], reduce="amin")
+    # Shared boundary nodes must not choose a primary room by input row order.
+    last = torch.full_like(kind, -1)
+    last.scatter_reduce_(0, a[member], b[member], reduce="amax")
+    owner.masked_fill_(last != owner, len(kind))
+    # Approaches inherit the visible object's owner; do not use held references.
+    approach = (rel == RELATIONS.index("object_approach")) & (kind[b] == KINDS.index("approach"))
+    owner.scatter_reduce_(0, b[approach], owner[a[approach]], reduce="amin")
+    x, y = owner[a], owner[b]
+    local &= (x == y) | (x == len(kind)) | (y == len(kind))
+    return local, up, topology, down
+
+
+class RegionPool(nn.Module):
+    """Ragged learned queries. A sparse edge list implements the attention mask."""
+    def __init__(self):
+        super().__init__()
+        self.queries = nn.Parameter(torch.randn(4, D) * D**-.5)
+        self.read = TransformerConv((D, D), D // HEADS, heads=HEADS, edge_dim=EDGE_DIM,
+                                    dropout=DROPOUT, root_weight=False)
+        self.norm = nn.LayerNorm(D)
+        self.summary = nn.Linear(D, D, bias=False)
+
+    def forward(self, x, rooms, edge, attr):
+        src, dst = edge
+        ids = torch.zeros(len(x), dtype=torch.long, device=x.device)
+        ids[rooms] = torch.arange(len(rooms), device=x.device)
+        group = ids[dst]
+        counts = torch.zeros_like(rooms).scatter_add_(0, group, torch.ones_like(group))
+        # One query per eight incident local references, at least one, capped at four.
+        sizes = ((counts + 7) // 8).clamp(1, len(self.queries))
+        valid = torch.arange(len(self.queries), device=x.device)[None] < sizes[:, None]
+        owner, slot = valid.nonzero(as_tuple=True)
+        query = self.queries[slot] + x[rooms[owner]]
+        ref, k = valid[group].nonzero(as_tuple=True)
+        dest = (sizes.cumsum(0) - sizes)[group[ref]] + k
+        links = torch.stack((src[ref], dest))
+        update = self.read((x, query), links, attr[ref])
+        slots = self.norm(query + update)
+        pooled = torch.zeros_like(x[rooms]).index_add(0, owner, slots.to(x.dtype))
+        context = self.summary(pooled / sizes[:, None]).to(x.dtype)
+        return x.index_add(0, rooms, context), slots, rooms[owner]
 
 
 class Encoder(nn.Module):
@@ -128,12 +187,16 @@ class Encoder(nn.Module):
         self.relation = nn.Embedding(2 * len(RELATIONS), EDGE_DIM)
         self.edge = nn.Linear(2 * len(EDGE_FIELDS), EDGE_DIM)
         self.blocks = nn.ModuleList(Block() for _ in range(DEPTH))
+        self.pool = RegionPool()
+        self.topology = nn.ModuleList([Block(), Block()])
+        self.feedback = TransformerConv(D, D // HEADS, heads=HEADS, edge_dim=EDGE_DIM,
+                                        root_weight=False, dropout=DROPOUT)
         self.output = nn.Sequential(nn.LayerNorm(D), nn.Linear(D, D), nn.LayerNorm(D))
         # Keep all common parameter initializations independent of input width.
         with torch.random.fork_rng(devices=[]):
             self.projection = nn.Sequential(nn.Linear(dim, D), nn.LayerNorm(D))
 
-    def forward(self, g, mask=None, mode="full"):
+    def forward(self, g, mask=None, mode="full", *, return_memory=False):
         if mode not in ABLATIONS:
             raise ValueError(mode)
         if mask is None:
@@ -158,12 +221,54 @@ class Encoder(nn.Module):
                                            mask["seed"] if mode == "shuffle" else None,
                                            mask["seed"] if mode == "rewire" else None)
             attr = self.relation(rel) + self.edge(features)
+        rooms = (g["kind"] == KINDS.index("region")).nonzero().flatten()
+        if edge is not None:
+            local, up, topology, down = routes(g["kind"], edge, rel)
+            le, la = edge[:, local], attr[local]
+        else:
+            le = la = None
         for block in self.blocks:
-            if self.training and edge is not None and edge.size(1) > 24000:
-                x = checkpoint(block, x, edge, attr, use_reentrant=False)
+            if self.training and le is not None and le.size(1) > 24000:
+                x = checkpoint(block, x, le, la, use_reentrant=False)
             else:
-                x = block(x, edge, attr)
-        return self.output(x)
+                x = block(x, le, la)
+
+        slots, owners = x[rooms], rooms
+        if edge is not None and len(rooms):
+            x, slots, owners = self.pool(x, rooms, edge[:, up], attr[up])
+            # Two hops let information pass through a shared portal. Only
+            # regions and portals enter these layers, even on a huge map.
+            high = ((g["kind"] == KINDS.index("region")) |
+                    (g["kind"] == KINDS.index("portal"))).nonzero().flatten()
+            index = torch.zeros_like(g["kind"])
+            index[high] = torch.arange(len(high), device=x.device)
+            he, ha = index[edge[:, topology]], attr[topology]
+            h = x[high]
+            for block in self.topology:
+                h = block(h, he, ha)
+            x = x.index_copy(0, high, h.to(x.dtype))
+            slots = slots + x[owners]
+            # Broadcast only over recorded reverse memberships / region anchors.
+            update = self.feedback(x, edge[:, down], attr[down])
+            x = x + update.to(x.dtype)
+        z = self.output(x)
+        slots = self.output(slots)
+        if edge is not None and len(rooms):
+            # Train the region decoder on exactly the exported slot representation.
+            groups = torch.searchsorted(rooms, owners)
+            pooled = torch.zeros_like(z[rooms]).index_add(0, groups, slots.to(z.dtype))
+            count = torch.zeros_like(rooms).scatter_add_(0, groups, torch.ones_like(groups))
+            z = z.index_copy(0, rooms, pooled / count[:, None])
+        if return_memory:
+            return z, slots, owners
+        return z
+
+
+def export_memory(result):
+    nodes, slots, owners = (t.detach().cpu() for t in result)
+    if not torch.isfinite(slots).all():
+        raise ValueError("Nonfinite region tokens")
+    return dict(embeddings=nodes.float(), region_tokens=slots.float(), region_node_index=owners)
 
 
 class Tasks(nn.Module):
@@ -176,6 +281,7 @@ class Tasks(nn.Module):
         super().__init__()
         self.encoder = Encoder(schema, dim)
         self.numeric = nn.Linear(D, len(FIELDS) * 2)
+        self.contents = nn.Linear(D, len(schema["labels"]))
         self.category = nn.Linear(D, len(schema["labels"]))
         self.node_type = nn.Linear(D, len(KINDS))
         self.attribute_decoder = nn.ModuleList(

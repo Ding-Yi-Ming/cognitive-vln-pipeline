@@ -36,10 +36,10 @@ def fmt(x):
 def compare(root, output, seed):
     base = Path(root) / f"seed_{seed}"
     selected = read(base / "selection.json")
-    rows = [f"# 静态地图编码器 V2 配对评测（种子 {seed}）", "",
+    rows = [f"# 静态地图分层编码器配对评测（种子 {seed}）", "",
             "两组各自按验证集选轮。以下是独立测试建筑的汇总指标。", "",
-            "|模型|轮次|视图|物体准确率|物体 Macro-F1|坐标 MAE (m)|尺寸 MAE (m)|相对距离 MAE (m)|",
-            "|---|---:|---|---:|---:|---:|---:|---:|"]
+            "|模型|轮次|视图|物体准确率|物体 Macro-F1|坐标 MAE (m)|尺寸 MAE (m)|相对距离 MAE (m)|区域内容 micro-F1|",
+            "|---|---:|---|---:|---:|---:|---:|---:|---:|"]
     retrieval = ["|模型|视图|描述 Top1|原文本 Top1|描述 MRR|原文本 MRR|描述样本|",
                  "|---|---|---:|---:|---:|---:|---:|"]
     links = ["|模型|视图|连接 Top1|随机 Top1|连接 MRR|随机 MRR|候选数|有效/尝试|覆盖率|",
@@ -54,7 +54,7 @@ def compare(root, output, seed):
             p = report[view]["pooled"]
             obj, desc, link = p["object_category"], p["description"], p["recorded_links"]
             values = [obj["accuracy"], obj["macro_f1"], p["coords_mae_m"], p["size_mae_m"],
-                      p["relative_distance_mae_m"]]
+                      p["relative_distance_mae_m"], p["region_contents"]["micro_f1"]]
             rows.append(f"|{name}|{report['epoch']}|{view}|" + "|".join(map(fmt, values)) + "|")
             values = [desc[k] for k in ("top1", "raw_text_top1", "mrr", "raw_text_mrr")]
             retrieval.append(f"|{name}|{view}|" + "|".join(map(fmt, values)) + f"|{desc['n']}|")

@@ -170,7 +170,7 @@ def test_encoder_and_pretext_tasks():
         mask = clean_mask(g) if clean else m
         ids = torch.arange(len(g["rel"])) if clean else mask["held"].nonzero().flatten()
         z = task.encoder(g, mask)
-        assert z.shape == (17, 1024)
+        assert z.shape == (17, 256)
         pred = task.predict(z, g["edge"][:, ids])
         links = sample_links(g, ids, 4, 173)
         loss, terms = losses(task, z, pred, g, mask, ids, weights,
@@ -180,6 +180,8 @@ def test_encoder_and_pretext_tasks():
             assert terms["kind"] == terms["attributes"] == 0
         (loss * (1 if clean else .5)).backward()
     assert task.encoder.projection[0].weight.grad.norm() > 0
+    assert task.encoder.pool.queries.grad.norm() > 0
+    assert task.contents.weight.grad.norm() > 0
     assert task.semantic_output.weight.grad.norm() > 0
     assert task.link[-1].weight.grad.norm() > 0
     task.eval()
@@ -243,6 +245,8 @@ def test_pair_training_resume_and_export(tmp_path, monkeypatch):
         assert report["clean"]["pooled"]["object_category"]["n"] == 5
         assert report["masked"]["pooled"]["object_category"]["n"] == 5
         assert report["masked"]["pooled"]["kind_accuracy"] is None
+        assert report["clean"]["pooled"]["region_contents"]["n"] == 1
+        assert report["masked"]["pooled"]["region_contents"]["micro_f1"] is None
         dest = path / "export"
         training.export(tmp_path, path / "best.pt", dest, device)
         api = inference.StaticMapEncoder(dest / "encoder_only.pt", "cpu")
@@ -251,8 +255,69 @@ def test_pair_training_resume_and_export(tmp_path, monkeypatch):
         encoded = api.encode_graph(raw, cache["vectors"], cache["metadata"])
         exported = load(dest / "map_test.pt")
         assert encoded["node_ids"] == exported["node_ids"] == raw["ids"]
-        torch.testing.assert_close(encoded["embeddings"], exported["embeddings"])
+        for key in ("embeddings", "region_tokens", "region_node_index"):
+            torch.testing.assert_close(encoded[key], exported[key])
+        assert encoded["region_tokens"].shape == (2, 16)
+        assert [raw["ids"][i] for i in encoded["region_node_index"]] == ["r", "r"]
         with pytest.raises(ValueError, match="revision"):
             api.encode_graph(raw, cache["vectors"], dict(cache["metadata"], revision="changed"))
     compare(out, out / "comparison.md", 173)
     assert "edgecoder" in (out / "comparison.md").read_text()
+
+
+def test_region_topology_and_held_portal():
+    from cognitive_vln.static_map.data import RELATIONS
+    data = example()
+    sem = data["semantic"]
+    sem["regions"]["other"] = dict(category="room", nodes=[])
+    sem["portals"]["p"] = dict(connections=["r", "other"], anchors=[])
+    raw = graph(data)
+    schema = fit([raw])
+    g = inputs(raw, schema, torch.randn(len(raw["ids"]), 8))
+    task = Tasks(schema, 8).eval()
+    r, other, obj = (raw["ids"].index(k) for k in ("r", "other", "s0"))
+    modified = dict(g, text=g["text"].clone())
+    modified["text"][obj] += torch.arange(8)
+    with torch.no_grad():
+        z, slots, owner = task.encoder(g, return_memory=True)
+        assert owner.tolist() == [r, r, other]
+        torch.testing.assert_close(z[r], slots[:2].mean(0))
+        assert not torch.allclose(z[other], task.encoder(modified)[other])
+        m = clean_mask(g)
+        m["held"] = (g["rel"] == RELATIONS.index("portal_region")) & (g["edge"][1] == other)
+        torch.testing.assert_close(task.encoder(g, m)[other], task.encoder(modified, m)[other])
+        m["held"].fill_(True)
+        _, slots, owner = task.encoder(g, m, return_memory=True)
+        assert owner.tolist() == [r, other] and torch.isfinite(slots).all()
+
+
+def test_roomless_and_slot_budget():
+    from cognitive_vln.static_map.model import RegionPool, D, EDGE_DIM
+    data = example()
+    data["semantic"]["regions"].clear()
+    for row in data["geometry"]["nodes"].values():
+        row["regions"] = []
+    for row in data["semantic"]["entities"].values():
+        row["region"] = None
+    raw = graph(data)
+    schema = fit([raw])
+    g = inputs(raw, schema, torch.randn(len(raw["ids"]), 8))
+    z, slots, owner = Tasks(schema, 8).encoder(g, return_memory=True)
+    assert slots.shape == (0, D) and not len(owner) and torch.isfinite(z).all()
+    src = torch.arange(40)
+    edges = torch.stack((src, torch.full_like(src, 40)))
+    _, slots, owner = RegionPool()(torch.randn(41, D), torch.tensor([40]), edges,
+                                   torch.randn(40, EDGE_DIM))
+    assert slots.shape == (4, D) and owner.tolist() == [40]*4
+
+def test_sparse_mask_blocks_room_boundary_and_uses_recorded_passage():
+    from cognitive_vln.static_map.model import routes
+    from cognitive_vln.static_map.data import KINDS, RELATIONS
+    kinds = torch.tensor([KINDS.index(k) for k in ("geometry", "geometry", "region", "region")])
+    edge = torch.tensor([[0, 1, 0, 2], [2, 3, 1, 3]])
+    rel = torch.tensor([RELATIONS.index(k) for k in
+                        ("membership", "membership", "geometry", "connected_passage")])
+    local, up, topology, down = routes(kinds, edge, rel)
+    assert not local.any() and not down.any()
+    assert up.tolist() == [True, True, False, False]
+    assert topology.tolist() == [False, False, False, True]
