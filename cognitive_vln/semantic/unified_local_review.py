@@ -9,11 +9,14 @@ OBJECT_PROMPT = """Verify one SAM candidate using only its red marked regions ac
 The proposed category is a hypothesis. Inspect the evidence before deciding.
 Images are numbered from 1. view_pairs gives view reference, context and crop.
 Survey pages and legacy sheets give image number and references. Cyan is context only.
-First report clarity across ALL views. Use clear if any view or the combined views
-show enough detail to assess the marked target. A recognizable partial view is enough.
-Use unclear only when all views are too blurred, small, occluded or truncated to tell
-what is marked. Use uncertain for borderline visibility. A visible target with an
-ambiguous name is clear, with category_correct uncertain.
+First assess clarity across ALL views without relying on the proposed label.
+Use clear only if visible features in one or more views distinguish the target
+from plausible alternatives or clearly establish non_object. Size and sharpness
+alone are insufficient. Use unclear if the combined evidence lacks distinctive
+features, including when only a generic surface, edge or fragment is visible.
+Use uncertain for borderline visual evidence. If clarity is unclear or uncertain,
+set category_correct to uncertain and corrected_category to null.
+If only the name is ambiguous, use clear with category_correct uncertain.
 Always report the three independent checks below as well. Use uncertain for
 each check you cannot assess. Never infer a category from an unclear view.
 category_correct: does the proposed category describe the marked object?
