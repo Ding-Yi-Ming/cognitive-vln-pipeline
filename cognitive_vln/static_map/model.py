@@ -35,27 +35,39 @@ def inputs(g, schema, vectors):
                                    for k, v in zip(g["kind"].tolist(), g["labels"])]))
 
 
-def masks(g, seed, fold=0):
-    # Five complementary 20% partitions for nodes. One independent set of 15%
-    # of unordered pairs per fold. Seeded separately from network construction.
+def masks(g, seed, fold=None, node_rate=.20, edge_rate=.15):
+    """Unbiased Bernoulli training masks; deterministic disjoint evaluation folds.
+
+    Small node types are NOT forced to be masked. Parallel/opposite edges share a group.
+    """
     device = g["kind"].device
-    rng = torch.Generator(device=device).manual_seed(seed)
+    rng = torch.Generator(device=device).manual_seed(int(seed))
     n = len(g["kind"])
-
     def partition(size):
-        return torch.randperm(size, generator=rng, device=device) % 5 == fold
-
+        if fold is None:
+            return torch.rand(size, generator=rng, device=device) < node_rate
+        # Random phase avoids always assigning singleton types to fold zero.
+        phase = torch.randint(0, 5, (), generator=rng, device=device)
+        return (torch.randperm(size, generator=rng, device=device) + phase) % 5 == fold
     sem = torch.zeros(n, device=device, dtype=torch.bool)
-    for k in range(len(KINDS)):
-        indices = (g["kind"] == k).nonzero().flatten()
-        sem[indices] = partition(len(indices))
+    for kind in range(len(KINDS)):
+        rows = (g["kind"] == kind).nonzero().flatten()
+        sem[rows] = partition(len(rows))
     coords, size = partition(n), partition(n)
     rest = partition(n)[:, None].expand(-1, len(FIELDS) - 12)
     fields = torch.cat((coords[:, None].expand(-1, 3), size[:, None].expand(-1, 3),
                         (coords | size)[:, None].expand(-1, 6), rest), 1)
-    rng.manual_seed(seed + 10_000 + fold)
-    held = torch.randperm(g["pairs"], device=device, generator=rng) < max(1, round(.15 * g["pairs"]))
-    return dict(sem=sem, fields=fields, held=held[g["group"]], seed=seed + fold)
+    # Dedicated generator: edge selection independent of text embedding width.
+    rng.manual_seed(int(seed) + 10000 + (0 if fold is None else fold))
+    pairs = torch.rand(g["pairs"], device=device, generator=rng) < edge_rate
+    return dict(sem=sem, fields=fields, held=pairs[g["group"]],
+                seed=int(seed) + (0 if fold is None else fold))
+
+
+def clean_mask(g):
+    return dict(sem=torch.zeros_like(g["kind"], dtype=torch.bool),
+                fields=torch.zeros_like(g["valid"]),
+                held=torch.zeros_like(g["rel"], dtype=torch.bool), seed=0)
 
 
 def messages(g, held, hide_position, shuffle=None, rewire=None):
@@ -155,38 +167,41 @@ class Encoder(nn.Module):
 
 
 class Tasks(nn.Module):
+    """Small decoders see only Z (and requested pair indices / relation queries).
+
+    A query relation in link_score asks 'does this relation exist?'; it is not
+    evidence of its existence. The rel-classification head gets no relation ID.
+    """
     def __init__(self, schema, dim):
         super().__init__()
         self.encoder = Encoder(schema, dim)
         self.numeric = nn.Linear(D, len(FIELDS) * 2)
         self.category = nn.Linear(D, len(schema["labels"]))
-        self.semantic = nn.Sequential(nn.Linear(D, D), nn.GELU(), nn.LayerNorm(D))
-        self.pair = nn.Sequential(nn.Linear(2 * D, 512), nn.GELU(), nn.Linear(512, len(RELATIONS) + 4))
+        self.node_type = nn.Linear(D, len(KINDS))
+        self.attribute_decoder = nn.ModuleList(
+            nn.Linear(D, len(schema["attrs"]) + 2) for _ in DISCRETE)
+        self.semantic_hidden = nn.Sequential(nn.Linear(D, D), nn.GELU(), nn.LayerNorm(D))
+        self.pair = nn.Sequential(nn.Linear(2 * D, 512), nn.GELU(),
+                                  nn.Linear(512, len(RELATIONS) + 4))
+        self.link_relation = nn.Embedding(len(RELATIONS), 64)
+        self.link = nn.Sequential(nn.Linear(2 * D + 64, 256), nn.GELU(), nn.Linear(256, 1))
+        # Input and output text adapters necessarily differ in parameter count.
+        # Do not let that alter initialization of the common modules.
+        with torch.random.fork_rng(devices=[]):
+            self.semantic_output = nn.Linear(D, dim)
 
     def predict(self, z, endpoints):
-        s, t = endpoints
-        edge = self.pair(torch.cat((z[s], z[t]), 1)).float()
+        source, target = endpoints
+        pair = self.pair(torch.cat((z[source], z[target]), 1)).float()
         x, valid = self.numeric(z).float().chunk(2, 1)
-        # Transpose the input projection to decode without adding a width-dependent head.
-        semantic = F.linear(self.semantic(z), self.encoder.projection[0].weight.T)
+        semantic = self.semantic_output(self.semantic_hidden(z)).float()
         return dict(x=x, valid=valid, category=self.category(z).float(),
-                    semantic=F.normalize(semantic.float(), dim=1),
-                    rel=edge[:, :-4], relative=edge[:, -4:])
+                    kind=self.node_type(z).float(),
+                    categorical=[head(z).float() for head in self.attribute_decoder],
+                    semantic=F.normalize(semantic, dim=1),
+                    rel=pair[:, :-4], relative=pair[:, -4:])
 
-
-def average(x, mask):
-    return (x * mask).sum() / mask.sum().clamp_min(1)
-
-
-def losses(g, mask, p):
-    sem, fields, held = mask["sem"], mask["fields"], mask["held"]
-    category = F.cross_entropy(p["category"], g["label"], ignore_index=-1, reduction="none")
-    attr = (average(category, sem & (g["label"] >= 0))
-            + average(F.smooth_l1_loss(p["x"], g["x"], reduction="none"), fields & g["valid"])
-            + average(F.binary_cross_entropy_with_logits(
-                p["valid"], g["valid"].float(), reduction="none"), fields))
-    cosine = 1 - (p["semantic"] * g["text"]).sum(1)
-    semantic = .8 * average(cosine, sem) + .2 * average(cosine, ~sem)
-    relative = F.smooth_l1_loss(p["relative"], g["e"][held, :4], reduction="none")
-    return dict(attr=attr, semantic=semantic, edge=F.cross_entropy(p["rel"], g["rel"][held]),
-                relative=average(relative, g["ev"][held, :4]))
+    def link_score(self, z, pairs, relation):
+        source, target = pairs
+        features = torch.cat((z[source], z[target], self.link_relation(relation)), 1)
+        return self.link(features).flatten().float()

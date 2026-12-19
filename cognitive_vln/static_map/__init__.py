@@ -1,1 +1,1 @@
-"""Self-supervised static encoding of complete converted MP3D graphs."""
+"""Static map encoder V2: clean reconstruction and masked recovery."""

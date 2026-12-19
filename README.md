@@ -34,7 +34,7 @@ scripts/download_models.sh
 
 ### 静态地图编码器对照
 
-使用已转换的完整 MP3D 图，独立比较冻结 NeoBERT 和 EdgeCoder-31M 的节点表示。训练与评测不读取导航轨迹。运行方式、数据边界和指标见[静态地图编码器对照](docs/static_map.md)。
+使用已转换的完整 MP3D 图，比较冻结 NeoBERT 和 EdgeCoder-31M 特征下的完整图重建、遮蔽恢复和具体连接检索。训练与评测不读取导航轨迹。运行方式、数据边界和指标见[静态地图编码器对照](docs/static_map.md)。
 
 ### 官方训练地图转换（独立离线数据准备）
 
