@@ -92,8 +92,7 @@ def semantic_observation_targets(context):
     # has registered a gap. GPT may bind a new gap in the same decision.
     policy=context.get("room_exploration_policy") or {}
     proactive=(context.get("phase")=="TASK" and
-               (context.get("cognition_event") or {}).get("requires_joint_cognition",True)
-               and policy.get("active_observation",True) and policy.get("room_sufficiency",True))
+               policy.get("active_observation",True) and policy.get("room_sufficiency",True))
     if not (semantic or proactive) or context.get("remaining_observation_budget",1)<=0 or not policy.get("active_observation",True):return {}
     scoped={r["id"] for r in context.get("local_frontier_candidates",[]) if "id" in r}
     if context.get("phase")=="POST_TASK":
@@ -316,7 +315,7 @@ def project_prompt_context(context):
         feedback=context["last_action_feedback"]
         result["last_action_feedback"]={**pick(feedback,("new_evidence_cells","failure","arrived")),
              "choice":pick(feedback.get("choice") or {},("navigate_to","yaw","steps","room","room_features","stop","end")),
-             "motion":pick(feedback.get("motion") or {},("arrived","failure","moves","actions","target_id","known_path_distance_m","new_evidence_cells"))}
+             "motion":pick(feedback.get("motion") or {},("arrived","failure","observation_pause","travelled_m","moves","actions","target_id","known_path_distance_m","new_evidence_cells"))}
     if isinstance(context.get("sensor_frontier_audit"),dict):
         audit=context["sensor_frontier_audit"]
         result["sensor_frontier_audit"]=pick(audit,("coverage_claim","true_coverage","actionable_frontier_groups",

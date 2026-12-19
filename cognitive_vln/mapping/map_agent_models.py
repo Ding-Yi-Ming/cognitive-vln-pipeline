@@ -216,6 +216,7 @@ class BoundaryEdit(BaseModel):
 class JointMappingDecision(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
     navigation:AgentAction
+    observe_after_m:Optional[float]=Field(default=None,ge=.25,allow_inf_nan=False)
     boundary_edits:list[BoundaryEdit]=Field(default_factory=list,max_length=6)
     scene_understanding:Optional[SceneUnderstanding]=None
     region_updates:list[SceneUnderstanding]=Field(default_factory=list,max_length=6)
@@ -231,3 +232,11 @@ class JointMappingDecision(BaseModel):
     task_progress:TaskProgressAssessment
     unresolved_questions:list[str]=Field(default_factory=list,max_length=8)
     decision_summary:str=Field(min_length=1,max_length=500)
+
+    @model_validator(mode="after")
+    def check_observation_pause(self):
+        if self.observe_after_m is not None and (
+            self.navigation.operation != "EXECUTE_TASK_WAYPOINT" or self.observation_request is not None
+        ):
+            raise ValueError("observe_after_m requires an ordinary task waypoint")
+        return self

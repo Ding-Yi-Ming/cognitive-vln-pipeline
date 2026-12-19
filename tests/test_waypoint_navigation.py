@@ -98,6 +98,19 @@ class WaypointNavigation(unittest.TestCase):
                 sim.step("move_forward")
                 np.testing.assert_allclose(sim.p,np.asarray(saved["position"])+forward*.25,atol=1e-12)
 
+    def test_agent_pause_returns_control_without_failure(self):
+        ground=points(0,10,0,35)
+        rec=self.recorder([.55,0,2.55],ground)
+        target={"id":"P1","position":[.55,0,.55],"floor_id":0}
+        obs,first=rec.navigate_to(target,"task",rec.sim.obs,observe_after_m=.5)
+        self.assertTrue(first["observation_pause"],first)
+        self.assertFalse(first["arrived"])
+        self.assertIsNone(first["failure"])
+        self.assertAlmostEqual(first["travelled_m"],.5)
+        _,last=rec.navigate_to(target,"task",obs,observe_after_m=5.)
+        self.assertTrue(last["arrived"],last)
+        self.assertFalse(last["observation_pause"])
+
     def test_single_command_turns_corner_and_records_every_motion(self):
         ground=np.concatenate((points(0,10,0,30),points(0,30,0,10)))
         rec=self.recorder([.55,0,2.55],ground)
@@ -183,8 +196,12 @@ class WaypointNavigation(unittest.TestCase):
         self.assertEqual(motion["actions"],3)
 
     def test_collect_calls_gpt_at_waypoint_endpoint_not_each_step_without_cognition_event(self):
-        # Isolate macro execution; the normal V6 distance/time cognition event
-        # is allowed to interrupt a route at a guarded step boundary.
+        self.collect_waypoint(pause=False)
+
+    def test_observation_pause_reaches_next_model_request_and_trace(self):
+        self.collect_waypoint(pause=True)
+
+    def collect_waypoint(self, pause):
         self.cfg.setdefault("event_triggers",{}).update(max_cognition_distance_m=100,max_cognition_interval_s=3600)
         self.cfg["mapping_tasks"]=1
         self.cfg["evaluation_tasks"]=0
@@ -194,6 +211,11 @@ class WaypointNavigation(unittest.TestCase):
         calls=[]
         class GPT(JointTeacherFixture):
             def __init__(self,*args): pass
+            def json_request(self,system,request,images):
+                result=super().json_request(system,request,images)
+                if pause and len(calls)==1:
+                    result["observe_after_m"]=.5
+                return result
             def legacy_request(self,system,request,images):
                 calls.append(request)
                 if request["phase"]=="TASK":
@@ -204,13 +226,23 @@ class WaypointNavigation(unittest.TestCase):
                 return {"end":True,"blocked":True,"reason":"synthetic sensor observation ends here"}
         tasks=[{"id":"one","start":[.55,0,2.55],"rotation":[0,0,0,1],"instruction":"Go down the corridor."}]
         root=self.temp.name
-        args=SimpleNamespace(output=root,resume=False,revisit=None,teacher="gpt",no_detector=True,teacher_max_calls=None,max_decisions=5)
+        args=SimpleNamespace(output=root,tasks_only=pause,resume=False,revisit=None,teacher="gpt",no_detector=True,teacher_max_calls=None,max_decisions=5)
         with patch.object(manual,"Habitat",return_value=sim), patch.object(manual,"scene",return_value=SimpleNamespace(path="test",identity=lambda:{"scene":"test"})), patch.object(manual,"select",return_value={"mapping":tasks,"evaluation":[]}), patch.object(manual,"MappingTeacher",GPT):
             manual.collect(args,self.cfg)
         trace=manual.read_traces(Path(root)/"teacher_trajectories.jsonl")[0]
         task_calls=[r for r in calls if r["phase"]=="TASK"]
         self.assertEqual(len(task_calls),2)
         first=trace["decisions"][0]
+        if pause:
+            feedback=task_calls[1]["last_action_feedback"]["motion"]
+            self.assertTrue(feedback["observation_pause"])
+            self.assertEqual(feedback["travelled_m"],.5)
+            self.assertIsNone(feedback["failure"])
+            manual.validate_task_traces([trace],1)
+            first["motion"]["observe_after_m"]=2.
+            with self.assertRaisesRegex(ValueError,"observation pause"):
+                manual.validate_task_traces([trace],1)
+            return
         self.assertTrue(first["motion"]["arrived"],first)
         self.assertGreater(first["motion"]["moves"],4)
         self.assertEqual(trace["decisions"][1]["step_index"],first["motion"]["actions"])
@@ -221,12 +253,25 @@ class WaypointNavigation(unittest.TestCase):
         # archive; final safety geometry must agree. No detector/GPU needed.
         from cognitive_vln.mapping.build import build
         from cognitive_vln.mapping.fusion_checkpoint import NAME
+        # The production export uses the capture agent and a station review.
+        from cognitive_vln.mapping.map_agent import MapAgent, agent_context
+        from cognitive_vln.mapping import teacher_mapping
+        def review(prompt, context, images):
+            return {"scene":context["scene"],"scopes":{
+                sid:[dict(id=None,category="hallway",features=[],areas=[area["number"]])
+                     for area in scope["areas"]] for sid,scope in context["scopes"].items()}}
+        def export(dest):
+            agent=MapAgent.open(root,self.cfg,manual.EVIDENCE_PROTOCOL)
+            with agent_context(agent), patch.object(teacher_mapping,"MappingTeacher") as teacher:
+                teacher.return_value.json_request.side_effect=review
+                build(SimpleNamespace(capture=root,output=str(dest),no_detector=True),self.cfg)
+                teacher.return_value.json_request.assert_called_once()
         frozen=Path(root)/"checkpoint_export"
-        build(SimpleNamespace(capture=root,output=str(frozen),no_detector=True),self.cfg)
+        export(frozen)
         self.assertTrue(read_json(frozen/"construction.json")["geometry_checkpoint_used"])
         (Path(root)/NAME).unlink()
         replay=Path(root)/"raw_export"
-        build(SimpleNamespace(capture=root,output=str(replay),no_detector=True),self.cfg)
+        export(replay)
         self.assertFalse(read_json(replay/"construction.json")["geometry_checkpoint_used"])
         self.assertEqual(read_json(frozen/"map.json")["floor_maps"],
                          read_json(replay/"map.json")["floor_maps"])

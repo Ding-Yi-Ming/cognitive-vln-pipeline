@@ -886,7 +886,7 @@ class Recorder:
                      if r.get("goal_id")==gid and r.get("source")=="fused_cell_change_audit"
                      and r.get("frame")==self.frames[-1]["id"])
 
-    def navigate_to(self, target, task_id, obs, *, exploration_locked=False):
+    def navigate_to(self, target, task_id, obs, *, exploration_locked=False, observe_after_m=None):
         """Reuse a world-coordinate route; every native step has a live guard.
 
         Replan only when a route is invalidated, tracking is lost, or final
@@ -896,6 +896,8 @@ class Recorder:
         begin=len(self.sim.steps)-1
         goal=np.asarray(target["position"])
         moves=0; replans=0; survey_begin=len(self.survey_history); failures=0; seen=set()
+        travelled_m=0.0
+        observation_pause=False
         route_positions=deque(maxlen=64)
         failure=None; arrived=False; path=None; cursor=0
         while True:
@@ -972,6 +974,14 @@ class Recorder:
             else:
                 failures=0
             after=np.asarray(self.sim.pose()["position"])
+            travelled_m += float(np.linalg.norm((after-current)[[0,2]]))
+            # Yield a successful intermediate observation, never a route failure.
+            # Let normal arrival validation win at the destination.
+            if (observe_after_m is not None and travelled_m >= observe_after_m
+                    and not segment["failure"] and not exploration_locked and self.phase=="TASK"
+                    and np.linalg.norm((after-goal)[[0,2]]) > .22):
+                observation_pause=True
+                break
             # Continue an approved destination across ordinary movement/time.
             # Yield only for new high-level evidence or native failure; safety
             # checks above still execute for every step.
@@ -983,6 +993,8 @@ class Recorder:
         return obs,{"moves":moves,"failure":failure,"start":start,"end":self.sim.pose()["position"],
                     "target_id":target["id"],"target_position":goal.tolist(),"target_floor_id":target["floor_id"],
                     "known_path_distance_m":target.get("known_path_distance_m"),
+                    "observation_pause":observation_pause,"observe_after_m":observe_after_m,
+                    "travelled_m":round(travelled_m,3),
                     "arrived":arrived,"exploration_locked":exploration_locked,"replans":replans,"actions":len(self.sim.steps)-1-begin,
                     "surveys":self.survey_history[survey_begin:]}
 
@@ -1523,7 +1535,7 @@ def collect(args, cfg):
                                  "last_action_feedback":({"choice":decisions[-1]["choice"],
                                      "motion":{k:v for k,v in decisions[-1].get("motion",{}).items()
                                          if k in {"moves","failure","arrived","target_id","target_position",
-                                                  "start","end","actions","known_path_distance_m"}}} if decisions else None),
+                                                  "start","end","actions","observation_pause","travelled_m","known_path_distance_m"}}} if decisions else None),
                                  "last_action_new_evidence_cells":(loop_guard.history[-1]["new_evidence_cells"]
                                      if loop_guard.history else None),
                                  "mapping_context":context,"revisit_requests":revisit,
@@ -1563,11 +1575,15 @@ def collect(args, cfg):
                         # Deferred frontier summaries remain in the structured context.
                         # Do not resend the whole historical photo pool.
                         signals=[("MAP_OBSERVATION_CONFLICT",str(r["id"])) for r in repairs]
-                        for eid,obj in agent.store.state["online_instances"].items():
-                            if obj.get("position") is not None and dist(current,obj["position"])<=cfg.get("event_triggers",{}).get("portal_proximity_m",1.5):
-                                signals.append(("APPROACH_PORTAL" if obj.get("category") in {"door","doorway"} else "NEW_LANDMARK_CANDIDATE",eid))
+                        # Global coverage has a native scheduler. In task mode
+                        # return control at tool completion or an explicit pause.
+                        if phase=="POST_TASK":
+                            for eid,obj in agent.store.state["online_instances"].items():
+                                if obj.get("position") is not None and dist(current,obj["position"])<=cfg.get("event_triggers",{}).get("portal_proximity_m",1.5):
+                                    signals.append(("APPROACH_PORTAL" if obj.get("category") in {"door","doorway"} else "NEW_LANDMARK_CANDIDATE",eid))
                         previous_motion=decisions[-1].get("motion",{}) if decisions else {}
-                        prior_choice=decisions[-1].get("choice",{}) if decisions else {}
+                        if previous_motion.get("observation_pause"):
+                            signals.append(("AGENT_OBSERVATION_PAUSE",str(serial-1)))
                         active_target=next((t for t in waypoints if
                             previous_motion.get("target_position") is not None and
                             t.get("floor_id")==previous_motion.get("target_floor_id") and
@@ -1582,7 +1598,7 @@ def collect(args, cfg):
                         if last_observation.get("revision",0)>room.get("last_assessed_revision",0):
                             signals.append(("ROOM_GAP_REASSESSMENT",str(last_observation["revision"])))
                         last_joint=agent.store.state["joint_decisions"].get(f"{ident}:{serial-1}",{})
-                        if last_joint.get("perception_status") in {"completed","partial_or_unresolved"}:
+                        if phase=="POST_TASK" and last_joint.get("perception_status") in {"completed","partial_or_unresolved"}:
                             signals.append(("PERCEPTION_RESULT",str(serial-1)))
                         if active_target is not None:
                             signals.extend(rec.route_cognition_signals(active_target))
@@ -1776,7 +1792,8 @@ def collect(args, cfg):
                             route_start=perf_counter()
                             joint_row=agent.store.state["joint_decisions"].get(f"{ident}:{serial}",{})
                             exploration_route_locked=bool(phase=="TASK" and joint_row.get("observation_request"))
-                            obs,motion=rec.navigate_to(target,ident,obs,exploration_locked=exploration_route_locked)
+                            obs,motion=rec.navigate_to(target,ident,obs,exploration_locked=exploration_route_locked,
+                                observe_after_m=joint_row.get("observe_after_m"))
                             motion["seconds"]=round(perf_counter()-route_start,3)
                             print(f"Waypoint {target['id']}: {motion['moves']} moves, {motion['actions']} actions, "
                                   f"{motion['replans']} replans, {motion['seconds']:.2f}s",flush=True)

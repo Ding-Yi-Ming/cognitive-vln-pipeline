@@ -151,7 +151,7 @@ def test_agent_observation_round_trip_and_exact_replay(tmp_path):
     base={"task":"t","seq":1,"frame":"f0","phase":"TASK","exploration_scope":"task_integrated",
         "instruction":"Find a useful landmark","views":["front"],"navigation_targets":[],
         "scan_yaws":[15],"max_forward_steps_by_yaw":{},"survey_available":True,
-        "cognition_event":{"requires_joint_cognition":True,"reasons":["TASK_START"]}}
+        "cognition_event":{"requires_joint_cognition":True,"reasons":["ROOM_SELECTED_VIEW"]}}
     class Teacher:
         calls=0
         def request_settings(self,request):return {"model":"test"}
@@ -278,10 +278,12 @@ def test_space_cannot_be_certified_by_historical_rgb_only(tmp_path):
 
 
 @pytest.mark.parametrize("reasons,cognition,required",[
-    (["TASK_START"],True,True),
-    (["PERIODIC_COGNITION"],True,True),
-    (["NEW_LANDMARK_CANDIDATE"],True,True),
-    (["APPROACH_PORTAL"],True,True),
+    (["TASK_START"],True,False),
+    (["AGENT_OBSERVATION_PAUSE"],True,False),
+    (["EXPLORATION_ARRIVAL"],True,True),
+    (["PERIODIC_COGNITION"],True,False),
+    (["NEW_LANDMARK_CANDIDATE"],True,False),
+    (["APPROACH_PORTAL"],True,False),
     (["ROOM_ENTERED"],False,True),
     (["OBSERVATION_COMPLETED"],True,True),
     (["KNOWLEDGE_GAP"],False,True),
@@ -290,7 +292,7 @@ def test_space_cannot_be_certified_by_historical_rgb_only(tmp_path):
     (["MAP_OBSERVATION_CONFLICT"],True,False),
     (["NATIVE_ROUTE_FAILURE"],True,False),
     (["GOAL_MEASURED_CHANGE"],True,False),
-    (["PERCEPTION_RESULT"],True,True),
+    (["PERCEPTION_RESULT"],True,False),
     (["ROOM_SELECTED_VIEW"],True,True),
     (["ROOM_GAP_REASSESSMENT"],True,True),
     (["MAPPING_LOOP_RECOVERY"],True,False),
@@ -317,7 +319,7 @@ def test_room_assessment_required_by_native_event(tmp_path,reasons,cognition,req
 
 
 @pytest.mark.parametrize("phase,reasons,final_recovery,required",[
-    ("TASK",["TASK_START"],False,True),
+    ("TASK",["TASK_START"],False,False),
     ("POST_TASK",["TASK_START","MAP_OBSERVATION_CONFLICT"],False,False),
     ("POST_TASK",["TASK_START","ROOM_GAP_REASSESSMENT"],False,True),
     ("POST_TASK",["ROOM_GAP_REASSESSMENT"],True,False),

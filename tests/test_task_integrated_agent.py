@@ -49,3 +49,27 @@ def test_joint_rejects_coordinates_and_missing_evidence():
     with pytest.raises(ValidationError):JointMappingDecision.model_validate(raw)
     raw=decision();raw["scene_understanding"]["evidence_refs"]=[]
     with pytest.raises(ValidationError):JointMappingDecision.model_validate(raw)
+
+
+def test_task_tools_do_not_depend_on_semantic_event():
+    from cognitive_vln.mapping.agent_prompts import build_joint_prompt
+    def prompt(reason, joint):
+        return build_joint_prompt({"phase":"TASK","cognition_event":{
+            "reasons":[reason],"requires_joint_cognition":joint}})
+    ordinary=prompt("NAVIGATION_REPLAN",False)
+    assert ordinary==prompt("TASK_START",True)==prompt("AGENT_OBSERVATION_PAUSE",True)
+    assert "observe_after_m" in ordinary and "boundary_edits" in ordinary
+    assert "observe_after_m" not in build_joint_prompt({"phase":"POST_TASK"})
+
+
+def test_pause_only_valid_for_ordinary_task_waypoint():
+    import pytest
+    from pydantic import ValidationError
+    row=decision()
+    with pytest.raises(ValidationError):
+        JointMappingDecision.model_validate(dict(row,observe_after_m=.5))
+    row["navigation"].update(operation="EXECUTE_TASK_WAYPOINT",target_id="P1")
+    assert JointMappingDecision.model_validate(dict(row,observe_after_m=.5)).observe_after_m==.5
+    for invalid in (0,-1,float("inf"),float("nan")):
+        with pytest.raises(ValidationError):
+            JointMappingDecision.model_validate(dict(row,observe_after_m=invalid))

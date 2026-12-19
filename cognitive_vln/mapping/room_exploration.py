@@ -115,17 +115,10 @@ def room_assessment_required(request):
     reasons={str(x).upper() for x in event.get("reasons",[])}
     kind=event.get("type") or event.get("event_type")
     if kind:reasons.add(str(kind).upper())
-    # These signals reflect new semantic evidence or a room knowledge gap.
-    if any(reason.startswith(("ROOM_","REGION_","KNOWLEDGE_GAP","OBSERVATION_"))
-           or reason in {"APPROACH_PORTAL","NEW_LANDMARK_CANDIDATE","PERCEPTION_RESULT"}
-           for reason in reasons):
-        return True
-    # A POST_TASK phase start is the native geometry scheduler's start,
-    # not a new language-navigation task or a new room.
-    if request.get("phase")=="POST_TASK" or request.get("exploration_scope")=="global_completion":
-        return False
-    return event.get("requires_joint_cognition") is True and bool(
-        reasons & {"TASK_START","PERIODIC_COGNITION"})
+    # Routine tool results, proximity and elapsed time do not require a
+    # room report. Keep explicit room inspections and outstanding requests.
+    return any(reason.startswith(("ROOM_", "REGION_", "KNOWLEDGE_GAP", "OBSERVATION_"))
+               or reason == "EXPLORATION_ARRIVAL" for reason in reasons)
 
 def validate_room_presence(joint,request):
     if room_assessment_required(request) and joint.room_exploration is None:

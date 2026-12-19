@@ -309,12 +309,22 @@ def validate_task_traces(traces,mapping_task_budget=None):
                     motion=d.get("motion",{})
                     a=d["step_index"]; n=motion.get("actions")
                     next_index=rows[i+1]["step_index"] if i+1<len(rows) else endpoint
+                    paused=motion.get("observation_pause",False)
                     if (motion.get("target_id")!=d["choice"]["navigate_to"] or type(n)!=int
                             or not 0<=n<=next_index-a or type(motion.get("arrived")) is not bool
-                            or motion["arrived"]!=(motion.get("failure") is None)
+                            or type(paused) is not bool
+                            or motion["arrived"]!=(motion.get("failure") is None and not paused)
                             or motion.get("start")!=t["steps"][a]["position"]
                             or motion.get("end")!=t["steps"][a+n]["position"]):
                         raise ValueError("destination navigation trace disagrees with actual motion")
+                    if paused:
+                        points=np.asarray([step["position"] for step in t["steps"][a:a+n+1]])
+                        distance=np.linalg.norm(np.diff(points[:,[0,2]],axis=0),axis=1).sum()
+                        requested=motion.get("observe_after_m")
+                        if (rows is not task or motion.get("exploration_locked") or motion.get("failure") is not None
+                                or type(requested) not in (int,float) or not .25 <= requested <= distance+1e-6
+                                or not np.isclose(distance,motion.get("travelled_m",-1),atol=.00051)):
+                            raise ValueError("observation pause disagrees with actual motion")
                     if motion["arrived"]:
                         delta=np.subtract(motion["end"],motion["target_position"])
                         if np.linalg.norm(delta[[0,2]])>.22+1e-6 or abs(delta[1])>.24+1e-6:
