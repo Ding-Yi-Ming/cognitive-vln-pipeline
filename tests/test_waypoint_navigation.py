@@ -234,7 +234,10 @@ class WaypointNavigation(unittest.TestCase):
         self.assertEqual(len(task_calls),2)
         first=trace["decisions"][0]
         if pause:
-            feedback=task_calls[1]["last_action_feedback"]["motion"]
+            last=task_calls[1]["last_action_feedback"]
+            self.assertEqual(last["purpose"],"scripted regression test")
+            self.assertEqual(last["reason"],"scripted regression action")
+            feedback=last["motion"]
             self.assertTrue(feedback["observation_pause"])
             self.assertEqual(feedback["travelled_m"],.5)
             self.assertIsNone(feedback["failure"])

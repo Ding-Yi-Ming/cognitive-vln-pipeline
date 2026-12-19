@@ -154,3 +154,62 @@ def overlay(floor, cuts, draw, scale, lo):
                            separates=key in used,ref=r["ref"],
                            pending=r.get("pending") or r.get("pending_edit",{}).get("pending"))
     return result
+
+
+def room_markers(floor, state):
+    """Anchor each label at an actual interior visit, never at a distant sighting."""
+    from hashlib import sha256
+    from ..semantic.candidate_resolver import evidence_matches
+    rows = state.get("evidence_index", {})
+    markers = {}
+    for rid, room in sorted(state.get("working_regions", {}).items()):
+        if room.get("semantic_status") != "gpt_assessed" or not room.get("category"):
+            continue
+        cells = set()
+        for ref in room.get("inside_evidence_refs", []):
+            row = rows.get(ref, {})
+            pos = (row.get("robot_pose_world") or {}).get("position")
+            if not pos or abs(pos[1]-floor.y) >= .22 or not evidence_matches(room, ref, row):
+                continue
+            cell = floor.index(pos)
+            if floor.contains(cell):
+                cells.add(cell)
+        if not cells:
+            continue
+        center = np.mean(sorted(cells), axis=0)
+        anchor = min(cells, key=lambda c: (np.linalg.norm(c-center), c))
+        digest = sha256(rid.encode()).hexdigest().upper()
+        tag = "R"+digest[:4]
+        while tag in markers:
+            tag += digest[len(tag)-1]
+        markers[tag] = (rid, room["category"], anchor)
+    return markers
+
+
+def draw_room_markers(image, floor, markers, scale, lo, reserved):
+    from PIL import ImageDraw
+    draw = ImageDraw.Draw(image)
+    occupied = list(reserved)
+    width, height = image.width, image.height-28
+    for tag, (_, name, anchor) in markers.items():
+        x, z = (np.asarray(anchor)+floor.origin-lo+.5)*scale
+        label = f"{tag} {name}"
+        w = int(draw.textlength(label))+10
+        if w > width:
+            label, w = tag, int(draw.textlength(tag))+10
+        # Prefer a short leader and avoid covering the robot or other labels.
+        for offset in (-24, 8, -44, 28, -64, 48):
+            a = max(0, min(width-w, int(x-w/2)))
+            b = int(z+offset)
+            box = (a,b,a+w,b+16)
+            if b < 14 or b+16 >= height or any(
+                a < r and a+w > l and b < bottom and b+16 > top
+                for l,top,r,bottom in occupied
+            ):
+                continue
+            occupied.append(box)
+            draw.line((x,z,a+w/2,b+8),fill="#243448",width=1)
+            draw.ellipse((x-2,z-2,x+2,z+2),fill="#243448")
+            draw.rounded_rectangle(box,radius=4,fill="#243448")
+            draw.text((a+4,b+1),label,fill="white")
+            break

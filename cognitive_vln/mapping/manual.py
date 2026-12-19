@@ -1023,7 +1023,7 @@ def preview(path, obs, options, position, instruction):
     canvas.save(path,quality=95)
 
 
-def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=(), repairs=(), cuts=None):
+def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=(), repairs=(), cuts=None, *, state=None, room_labels=None):
     """Use only acquired live sensor evidence; never render reference-only cells."""
     at=rec.grid.key(rec.sim.pose()["position"]); y=at[1]
     floor=next((f for f in floors if f.id==y),None)
@@ -1054,6 +1054,16 @@ def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=(), repairs
     for a,b in zip(rec.task_route(),rec.task_route()[1:]):
         if rec.grid.key(a)[1]==y==rec.grid.key(b)[1]:
             draw.line([pixel(a),pixel(b)],fill="#efad22",width=max(2,scale//2))
+    if floor is not None and state and room_labels is not None:
+        from .semantic_cuts import room_markers, draw_room_markers
+        markers = room_markers(floor,state)
+        room_labels.update({tag:dict(region_id=rid,category=name)
+                            for tag,(rid,name,_) in markers.items()})
+        reserved = [(u-5,v-10,u+28,v+7) for u,v in
+                    [pixel(t["position"]) for t in waypoints if t["floor_id"]==y]]
+        u,v=pixel(rec.sim.pose()["position"])
+        reserved.append((u-7,v-7,u+7,v+7))
+        draw_room_markers(image,floor,markers,scale,lo,reserved)
     for f in catalog:
         if f.get("floor_id",rec.grid.key(f["frontier_position"])[1])!=y: continue
         u,v=pixel(f["frontier_position"])
@@ -1501,8 +1511,10 @@ def collect(args, cfg):
                         with rec.timed("geometry_repair_catalog"):
                             repairs=geometry_repair.catalog(rec.fusion,rec.fused_layers,indexed_frames,
                                 frame,current_survey,current,root,load_depth)
+                        room_labels={}
                         boundary_map=observed_map_preview(rec,grid_image,catalog,current_layers,waypoints,repairs,
-                            agent.store.state.get("semantic_cuts") if agent else None)
+                            agent.store.state.get("semantic_cuts") if agent else None,
+                            state=agent.store.state if agent else None,room_labels=room_labels)
                         request={"seq":serial,"task":ident,"instruction":task["instruction"],"phase":phase,
                                  "task_completed":phase=="POST_TASK" and terminal=="teacher_stop","task_end_step":task_end,
                                  "mapping_task_index":len(rec.traces)+1,"mapping_task_count":cfg["mapping_tasks"],
@@ -1527,12 +1539,13 @@ def collect(args, cfg):
                                      "room":d["choice"].get("room"),"room_features":d["choice"].get("room_features",[]),"cues":d["choice"].get("cues",{}),
                                      "survey_cues":d["choice"].get("survey_cues",{}),"phase":d["phase"]}
                                      for d in decisions if d["choice"].get("room") or d["choice"].get("cues") or d["choice"].get("survey_cues")],
-                                 "frame":frame,"boundary_map":boundary_map,"mosaic":image.name,"observed_map":grid_image.name,"pose":sim.pose(),
+                                 "frame":frame,"boundary_map":boundary_map,"room_labels":room_labels,"mosaic":image.name,"observed_map":grid_image.name,"pose":sim.pose(),
                                  "views":list(panorama(obs)),"max_forward_steps_by_yaw":options,
                                  "scan_yaws":rec.scan_options(),"prior":[d["choice"] for d in decisions[-6:]],
                                  "exploration_strategy":"native_goal_registry",
                                  "local_review_required":force_local_review,
                                  "last_action_feedback":({"choice":decisions[-1]["choice"],
+                                     **next((d["gpt_intent"] for d in reversed(decisions) if d.get("gpt_intent") and d["phase"]==phase),{}),
                                      "motion":{k:v for k,v in decisions[-1].get("motion",{}).items()
                                          if k in {"moves","failure","arrived","target_id","target_position",
                                                   "start","end","actions","observation_pause","travelled_m","known_path_distance_m"}}} if decisions else None),
@@ -1722,6 +1735,10 @@ def collect(args, cfg):
                             break
                         note={"frame":frame,"choice":choice,"decision_source":decision_source,"phase":phase,"route_survey":current_survey,
                               "step_index":len(sim.steps)-1};decisions.append(note)
+                        if decision_source=="gpt":
+                            nav=agent.store.state["joint_decisions"].get(f"{ident}:{serial}",{}).get("navigation",{})
+                            if nav:
+                                note["gpt_intent"]={k:nav[k] for k in ("purpose","reason")}
                         if loop_context is not None:
                             note["mapping_loop_recovery"]=loop_context
                             note["loop_gpt_review_requested"]=loop_review_called

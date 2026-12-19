@@ -313,7 +313,7 @@ def project_prompt_context(context):
     result.pop("retrieved_evidence_refs",None)
     if "last_action_feedback" in context and isinstance(context["last_action_feedback"],dict):
         feedback=context["last_action_feedback"]
-        result["last_action_feedback"]={**pick(feedback,("new_evidence_cells","failure","arrived")),
+        result["last_action_feedback"]={**pick(feedback,("purpose","reason","new_evidence_cells","failure","arrived")),
              "choice":pick(feedback.get("choice") or {},("navigate_to","yaw","steps","room","room_features","stop","end")),
              "motion":pick(feedback.get("motion") or {},("arrived","failure","observation_pause","travelled_m","moves","actions","target_id","known_path_distance_m","new_evidence_cells"))}
     if isinstance(context.get("sensor_frontier_audit"),dict):
@@ -337,6 +337,9 @@ def project_prompt_context(context):
             "portals":list(result.get("working_portals",{})),"joint_candidates":list(result.get("recent_region_candidates",{}))}
     # Trim dangling cross-scope IDs; physical target catalog is independent.
     known=set(result.get("working_regions",{}))|set(result.get("region_identity_index",{}))|set((result.get("known_semantic_ids") or {}).get("regions",[]))
+    for marker in result.get("room_labels",{}).values():
+        if marker.get("region_id") not in known:
+            marker.pop("region_id",None)
     entities=set(result.get("recent_online_instances",{}))|set((result.get("known_semantic_ids") or {}).get("entities",[]))
     for row in result.get("working_regions",{}).values():
         if "adjacent_region_ids" in row:row["adjacent_region_ids"]=[r for r in row["adjacent_region_ids"] if r in known]

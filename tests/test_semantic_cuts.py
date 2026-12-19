@@ -32,6 +32,34 @@ class BoundaryTests(unittest.TestCase):
         self.request["boundary_map"]=overlay(self.f,cuts,ImageDraw.Draw(Image.new("RGB",(100,100))),8,(0,0))
         return cuts
 
+    def test_live_room_tags_use_verified_inside_positions_and_model_ids(self):
+        from cognitive_vln.mapping.semantic_cuts import room_markers, draw_room_markers
+        from cognitive_vln.mapping.model_context import alias_context, project_prompt_context
+        from cognitive_vln.semantic.candidate_resolver import evidence_fingerprint
+        row=self.state["evidence_index"][self.ref]
+        rid="region_"+"a"*32
+        room=dict(category="bedroom",semantic_status="gpt_assessed",
+                  inside_evidence_refs=[self.ref],evidence_fingerprints={self.ref:evidence_fingerprint(row)})
+        self.state["working_regions"]={rid:room}
+        row["robot_pose_world"]["position"]=[1,0,1]
+        labels=room_markers(self.f,self.state)
+        tag,=labels
+        self.assertEqual(labels[tag],(rid,"bedroom",(5,5)))
+        image=Image.new("RGB",(200,228))
+        draw_room_markers(image,self.f,labels,20,(0,0),[])
+        self.assertIsNotNone(image.getbbox())
+        ctx={"working_regions":{rid:room},"room_labels":{tag:dict(region_id=rid,category="bedroom")}}
+        view,aliases=alias_context(project_prompt_context(ctx))
+        self.assertEqual(aliases[view["room_labels"][tag]["region_id"]],rid)
+        row["robot_pose_world"]["position"][1]=3
+        self.assertFalse(room_markers(self.f,self.state))
+        row["robot_pose_world"]["position"][1]=0
+        room["inside_evidence_refs"]=[]
+        self.assertFalse(room_markers(self.f,self.state))
+        room["inside_evidence_refs"]=[self.ref]
+        row["rgb_sha256"]="changed"
+        self.assertFalse(room_markers(self.f,self.state))
+
     def test_add_confirm_update_remove_no_motion_change(self):
         before=list(self.f.neighbors((4,4)))
         cuts=self.apply("add",**self.line)
