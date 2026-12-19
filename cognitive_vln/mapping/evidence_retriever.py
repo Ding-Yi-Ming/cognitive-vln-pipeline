@@ -151,7 +151,7 @@ def rank_records(state,section,refs,limit,request=None):
 
 def cognition_fingerprint(request,state,refs,images,model,prompt):
     # Exclude audit/budget-only revisions: they do not change semantic evidence.
-    relevant={key:state.get(key,{}) for key in ("working_regions","working_portals","working_landmarks","online_instances","knowledge_gaps","room_knowledge","active_room")}
+    relevant={key:state.get(key,{}) for key in ("semantic_cuts","working_regions","working_portals","working_landmarks","online_instances","knowledge_gaps","room_knowledge","active_room")}
     safety={key:request.get(key) for key in ("pose","instruction","navigation_targets","scan_yaws","max_forward_steps_by_yaw","remaining_action_budget","last_action_feedback","task_region_observations","route_survey","geometry_repair_candidates","exploration_registry_revision","frontier_catalog","global_geometry_ready")}
     return identity({"task":request["task"],"event":request.get("cognition_event"),"evidence_ids":sorted(state["evidence_index"][ref].get("evidence_id",ref) for ref in refs),"image_hashes":[file_hash(p) for p in images],"relevant_state":relevant,"navigation":safety,"model":model,"prompt":prompt})
 

@@ -87,6 +87,7 @@ def consolidate_online_spatial(data,capture,traces,config,dest,state):
         audit["status"]="completed_with_pending_evidence"
     result["source"]["joint_spatial_portal_audit"]={k:v for k,v in audit.items() if k not in {"updates","pending_online_portals"}}
     result["source"]["online_region_lineage"]={rid:{"canonical_id":rid if rid in stable.values() else None,"geometry_membership_revision":revision,"status":"exact_reuse" if rid in stable.values() else "unresolved"} for rid in state["working_regions"]}
+    result["semantic"]["semantic_cuts"]=state.get("semantic_cuts",{})
     result["semantic"]["unresolved_online_portals"]=pending
     result["source"]["unresolved_spatial_scopes"]=list(audit["unreviewed_scopes"])
     write_json(dest/"region_lineage.json",result["source"]["online_region_lineage"])

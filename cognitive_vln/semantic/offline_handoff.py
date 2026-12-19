@@ -9,7 +9,7 @@ ONLINE_SECTIONS = (
     "evidence_index", "working_regions", "working_portals", "working_relations",
     "working_landmarks", "working_entity_assessments", "online_instances",
     "online_instance_history", "room_knowledge", "active_room", "knowledge_gaps",
-    "perception_results", "joint_decisions", "joint_candidates",
+    "perception_results", "semantic_cuts", "joint_decisions", "joint_candidates",
     "observation_history", "tasks",
 )
 

@@ -1,27 +1,23 @@
-"""One post-exploration review. The model groups measured stations, never draws geometry."""
+"""One post-exploration review. Audit the regions already drawn during navigation."""
 from copy import deepcopy
 
 from ..io import read_json, write_json, relpath, digest
 from ..mapping.geometry import Floor
-from .annotation import partition_regions, region_components
-from .region_refine import partition
+from .annotation import region_components
+from ..mapping.semantic_cuts import components, on_floor
 from .semantic_atoms import region_fields, GENERIC
 from .camera_region_binding import safe_anchor
 from .review_cache import review_settings
 
-PROTOCOL = "post_exploration_station_review_v1"
-PROMPT = """Review all floors once. Images start with numbered navigation maps; colors
-are tentative clearance basins, gray obstacles, white unexplored. Numbers identify
-measured stations, not rooms. Use passages, narrow openings, photographs, room
-observations and landmark positions to confirm, split, merge, rename or adjust
-boundaries. Separate disconnected rooms even when their functions match. Consider
-open-plan functional boundaries. Do not infer camera membership from visibility alone.
-Return only JSON with scene and scopes. scopes maps each supplied scope ID to a list
-of final rooms. Each room has id (reuse its online ID if applicable, otherwise null),
-category (short English room type), features (0-3 short visual noun phrases),
-stations (integer station numbers). Assign each listed station exactly once within
-its scope. Each room must be connected via supplied neighbors. For uncertain function
-use area with a visual feature. Do not output coordinates or invent stations."""
+PROTOCOL = "online_rgb_boundary_review_v1"
+PROMPT = """Check the colored areas built during navigation using the supplied views,
+online rooms, landmarks and openings. Each number is a whole connected area.
+Return only JSON with scene and scopes. For each supplied scope ID return a list
+of rooms with id (reuse online room ID or null), category (short English room type),
+features (0-3 visual noun phrases), and areas (integer area numbers). Cover each
+number once. Merge adjacent areas only to correct a mistaken unconfirmed boundary.
+Preserve confirmed separations. If a boundary is missing or function uncertain use
+area with an observed feature. Do not invent a room from a distant view."""
 
 
 class StationPlan(dict):
@@ -34,14 +30,18 @@ def group_stations(sid, scope, plan, nodes, edges, floor, index):
     if any(not isinstance(g,list) for g in groups):
         raise ValueError("station groups must be lists")
     ids = [i for group in groups for i in group]
-    if not groups or not all(groups) or any(type(i) is not int for i in ids) or sorted(ids) != list(range(len(ordered))):
+    if not groups or any(type(i) is not int for i in ids) or sorted(ids) != list(range(len(ordered))):
         raise ValueError(f"{sid}: each station must occur exactly once")
     members = [[ordered[i] for i in group] for group in groups]
     for ns in members:
-        if len(region_components(nodes, edges, ns)) != 1:
+        if ns and len(region_components(nodes, edges, ns)) != 1:
             raise ValueError(f"{sid}: disconnected station group {ns}")
-    seeds = [{tuple(nodes[n]["cell"]) for n in ns} for ns in members]
-    cells, owners = partition(floor, scope, seeds, clearance_bias=.10)
+    cells = [{tuple(c) for j in item["areas"] for c in plan["areas"][j]["cells"]}
+             for item in plan["rooms"]]
+    owners = {c:i for i,part in enumerate(cells) for c in part}
+    from .region_refine import connected
+    if set(owners)!=set(map(tuple,scope["cells"])) or not all(connected(floor,g) for g in cells):
+        raise ValueError("incomplete or disconnected area union")
     leaves = {}
     for i, (item, ns, part) in enumerate(zip(plan["rooms"], members, cells)):
         rid = item["id"]
@@ -55,11 +55,11 @@ def group_stations(sid, scope, plan, nodes, edges, floor, index):
                   safe_anchor(floor, index.cell(r), stations, part, .95) is not None]
         bounds = [floor.xyz(tuple(fn(axis) for axis in zip(*part)))[::2] for fn in (min, max)]
         leaves[rid] = dict(fields, scope=sid, floor=scope["floor"], parent_region=None,
-            status="confirmed" if labels and fields["category"] not in GENERIC else "uncertain",
-            source=PROTOCOL, boundary_status="reviewed_stations", nodes=sorted(ns),
+            status="confirmed" if labels and not item.get("ambiguous") and fields["category"] not in GENERIC else "uncertain",
+            source=PROTOCOL, boundary_status="online_rgb_boundaries", nodes=sorted(ns),
             cells=[list(c) for c in sorted(part)], area_m2=round(len(part)*floor.cell**2, 3),
             observed_bounds_xz=bounds, evidence_refs=refs, label_evidence=labels,
-            anchors=[max(ns, key=lambda n: nodes[n]["clearance_m"])], entities=[], portals=[])
+            anchors=sorted(ns,key=lambda n:-nodes[n]["clearance_m"])[:1], entities=[], portals=[])
     return leaves, {}
 
 
@@ -75,6 +75,7 @@ def station_map(scope, floor, nodes, basins, path):
         draw.rectangle((x, y, x+scale-1, y+scale-1), fill=color)
     for p in np.argwhere(floor.occupied):
         square(p, "#c1c8ce")
+    basins=list(basins)
     for i, basin in enumerate(basins):
         if basin["floor"] == floor.id:
             color = tuple(int(255*c) for c in colorsys.hsv_to_rgb(i*.618 % 1, .48, .95))
@@ -84,8 +85,11 @@ def station_map(scope, floor, nodes, basins, path):
         font = ImageFont.truetype("DejaVuSans-Bold.ttf", 18)
     except OSError:
         font = ImageFont.load_default()
-    for i, n in enumerate(sorted(scope["nodes"])):
-        x, y = ((v+.5)*scale for v in nodes[n]["cell"])
+    for i, basin in enumerate(basins):
+        if basin["floor"] != floor.id:
+            continue
+        center = max(basin["cells"],key=lambda p:floor.clearance[tuple(p)])
+        x, y = ((v+.5)*scale for v in center)
         draw.text((x,y), str(i), anchor="mm", font=font, fill="black", stroke_width=2, stroke_fill="white")
     image.save(path)
 
@@ -96,7 +100,9 @@ def review_stations(scoped, capture, state, cfg, dest, rows, index):
     nodes = scoped["geometry"]["nodes"]
     edges = scoped["geometry"]["edges"]
     floors = {f.id:f for f in map(Floor.load, scoped["floor_maps"])}
-    basins = partition_regions(list(floors.values()), deepcopy(nodes))
+    cuts=state.get("semantic_cuts",{})
+    layouts={}
+    area_lookup={}
     scopes = {k:s for k,s in scoped["semantic"]["regions"].items() if s["nodes"] and set(s["evidence_refs"]) & set(index)}
     ctx = dict(scene=scoped["source"]["scene"], phase=PROTOCOL, scopes={}, photos=[],
                rooms={}, landmarks=[], portals=[])
@@ -105,15 +111,25 @@ def review_stations(scoped, capture, state, cfg, dest, rows, index):
     for sid, scope in sorted(scopes.items()):
         floor = floors[scope["floor"]]
         path = dest / (sid+".png")
-        station_map(scope, floor, nodes, basins.values(), path)
+        pairs={}
+        parts,used = components(floor,set(map(tuple,scope["cells"])),cuts,pairs)
+        basins = [dict(floor=floor.id,cells=[list(c) for c in sorted(part)],
+                       nodes=sorted(n for n in scope["nodes"] if tuple(nodes[n]["cell"]) in part))
+                  for part in parts]
+        layouts[sid]=basins
+        station_map(scope, floor, nodes, basins, path)
         images.append(path)
-        numbers = {n:i for i,n in enumerate(sorted(scope["nodes"]))}
+        numbers = {n:i for i,g in enumerate(basins) for n in g["nodes"]}
+        area_lookup[sid]={c:i for i,g in enumerate(parts) for c in g}
         def nearest(position):
             return min(numbers, key=lambda n: sum((a-b)**2 for a,b in zip(nodes[n]["position"],position)))
         ctx["scopes"][sid] = dict(image=len(images), floor=floor.id,
-            stations=[dict(number=i, cell=nodes[n]["cell"], neighbors=sorted(
-                numbers[edges[e]["to"]] for e in nodes[n]["adjacent"] if edges[e]["to"] in numbers))
-                for n,i in numbers.items()])
+            boundaries={k:dict(kind=r["kind"],sides=r["sides"],confirmed=r["confirmed"],
+                              separates=k in used,between=sorted(pairs.get(k,[]))) for k,r in on_floor(cuts,floor).items()},
+            areas=[dict(number=i, size_m2=round(len(g["cells"])*floor.cell**2,2),
+                        neighbors=sorted({numbers[edges[e]["to"]] for n in g["nodes"]
+                        for e in nodes[n]["adjacent"] if edges[e]["to"] in numbers
+                        and numbers[edges[e]["to"]]!=i})) for i,g in enumerate(basins)])
         for obj in state.get("entities",{}).values():
             p = obj.get("position")
             if p and obj.get("semantic_status")=="gpt_assessed" and abs(p[1]-floor.y)<1.5:
@@ -124,10 +140,11 @@ def review_stations(scoped, capture, state, cfg, dest, rows, index):
             inside = sorted(r for r in set(room["inside_evidence_refs"]) & set(refs) if evidence_matches(room,r,rows[r]))
             if inside:
                 ctx["rooms"][rid] = dict(scope=sid, category=room["category"], features=room["features"],
-                    stations=sorted({numbers[index[r]] for r in inside}))
+                    areas=sorted({area_lookup[sid][index.cell(r)] for r in inside}))
                 candidates.append(inside)
-        for basin in basins.values():
-            group = [r for r in refs if index[r] in basin["nodes"]]
+        for basin in basins:
+            part=set(map(tuple,basin["cells"]))
+            group = [r for r in refs if index.cell(r) in part]
             if group:
                 candidates.append(group)
         for pid, portal in sorted(state["working_portals"].items()):
@@ -147,7 +164,7 @@ def review_stations(scoped, capture, state, cfg, dest, rows, index):
             if path.is_file():
                 photos[ref] = path
                 sid = rows[ref]["camera_region"]
-                ctx["photos"].append([sid, sorted(scopes[sid]["nodes"]).index(index[ref]),ref])
+                ctx["photos"].append([sid, area_lookup[sid][index.cell(ref)],ref])
     if not photos:
         raise ValueError("no measured photographs available for station review")
     ctx["landmark_image_points"] = [
@@ -167,8 +184,24 @@ def review_stations(scoped, capture, state, cfg, dest, rows, index):
     for sid, items in sorted(answer["scopes"].items()):
         if not isinstance(items,list) or not items:
             raise ValueError("each reviewed scope needs a room list")
-        plans[sid] = StationPlan(rooms=deepcopy(items), shown=sorted(photos))
+        areas=layouts[sid]
+        ids=[i for item in items for i in item["areas"]]
+        if any(not item["areas"] for item in items) or any(type(i) is not int for i in ids) or sorted(ids)!=list(range(len(areas))):
+            raise ValueError("each online area must occur once")
+        order={n:i for i,n in enumerate(sorted(scopes[sid]["nodes"]))}
+        # Distinct online rooms in an uncut area are unresolved, never silently confirmed.
+        claims={}
+        for room in ctx["rooms"].values():
+            if room["scope"]==sid:
+                for j in room["areas"]:
+                    claims[j]=claims.get(j,0)+1
+        plans[sid] = StationPlan(rooms=deepcopy(items), shown=sorted(photos), areas=areas)
         for i, item in enumerate(plans[sid]["rooms"],1):
+            item["ambiguous"]=any(claims.get(j,0)>1 for j in item["areas"])
+            item["stations"]=[order[n] for j in item["areas"] for n in areas[j]["nodes"]]
+            if any(v["confirmed"] and a in item["areas"] and b in item["areas"]
+                   for v in ctx["scopes"][sid]["boundaries"].values() for a,b in v["between"]):
+                raise ValueError("review cannot override confirmed cuts")
             key = f"{sid}.r{i:03d}"
             rid = item["id"]
             if rid is not None and (not isinstance(rid,str) or rid not in state["working_regions"]):
@@ -191,6 +224,7 @@ def freeze_after_exploration(agent, root, capture, cfg, traces, meta, frames,
     dest.mkdir(parents=True, exist_ok=True)
     checkpoint = dest / "frozen-regions.json"
     signature = digest([PROTOCOL, meta["scene"], manifest, cfg["review"], cfg.get("spatial_understanding"),
+                        agent.store.state.get("semantic_cuts",{}),
                         [(n, row["floor"], row["cell"]) for n,row in sorted(nodes.items())],
                         sorted(edges)])
     if checkpoint.exists():

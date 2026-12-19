@@ -385,6 +385,8 @@ class MapAgent:
                        for r in joint.landmark_discovery):
                     raise ValueError("landmark requested an unoffered model viewpoint")
                 validate_joint(joint,request,self.store.state,self.phase)
+                from .semantic_cuts import edit_cuts
+                cuts=edit_cuts(joint.boundary_edits,self.store.state,request,evidence_root) if joint.boundary_edits else None
                 action=joint.navigation
                 # Preserve task-time semantic observations in the normal trace
                 # so the final full-map tool can re-evaluate them against images.
@@ -397,7 +399,7 @@ class MapAgent:
                 self.processing_ledger.record_stage("cognition",cognition_id,"failed",{**info,"error":str(error)[:500]})
                 self.audit({"event":"agent_action_rejected","response":raw,"reason":str(error)})
                 return None,{"_invalid_agent_action":raw,"_validation_error":str(error)[:1000]}
-            self.commit_joint_proposals(joint,request,cognition_task_id=cognition_id,request_fingerprint=replay_id,validated_action=action)
+            self.commit_joint_proposals(joint,request,cuts=cuts,cognition_task_id=cognition_id,request_fingerprint=replay_id,validated_action=action)
             receipt={**info,"decision_key":f"{request['task']}:{request['seq']}","joint":joint.model_dump(mode="json"),"action":action.model_dump(mode="json")}
             self.processing_ledger.record_stage("cognition",cognition_id,"validated",receipt)
             self.execute_joint_perception(joint,request)
@@ -408,7 +410,7 @@ class MapAgent:
         if error:return None,error
         return action,None
 
-    def commit_joint_proposals(self,joint,request,*,cognition_task_id=None,request_fingerprint=None,validated_action=None):
+    def commit_joint_proposals(self,joint,request,*,cuts=None,cognition_task_id=None,request_fingerprint=None,validated_action=None):
         """Commit validated proposals only, never inferred geometry or instance identity."""
         state=self.store.state
         key=f"{request['task']}:{request['seq']}"
@@ -455,6 +457,9 @@ class MapAgent:
             refs.update(joint.room_exploration.traversable_space_assessment.evidence_refs)
             for gap in joint.room_exploration.unresolved_knowledge:refs.update(gap.evidence_refs)
         updates={**working,"joint_candidates":candidates,"joint_decisions":{**state["joint_decisions"],key:row}}
+        if cuts is not None:
+            refs.update(e.ref for e in joint.boundary_edits if e.ref)
+            updates["semantic_cuts"]=cuts
         event=dict(event_id=uuid4().hex,base_revision=state["revision"],operation="joint_proposals",
             evidence_refs=sorted(refs),reason="evidence-bound GPT semantic decisions committed; native physical verification independent",
             updates=updates)

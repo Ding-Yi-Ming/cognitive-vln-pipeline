@@ -1,0 +1,85 @@
+import tempfile
+import unittest
+from pathlib import Path
+import numpy as np
+from PIL import Image, ImageDraw
+from cognitive_vln.mapping.semantic_cuts import components, edit_cuts, overlay
+from cognitive_vln.mapping.geometry import Floor
+from cognitive_vln.mapping.map_agent_models import BoundaryEdit
+
+
+class BoundaryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name)
+        self.ref="f:front"
+        self.request=dict(frame="f",joint_evidence_refs=[self.ref])
+        row=dict(frame_id="f",robot_pose_world=dict(position=[0,0,0]),depth_path="d.npy",
+                 camera_pose_world=dict(position=[1,1,3],rotation_xyzw=[0,0,0,1]),
+                 camera_intrinsics=dict(width=101,height=101,cx=50,cy=50,fx=50,fy=50),
+                 rgb_sha256="measured",depth_sha256="measured")
+        self.state=dict(revision=1,evidence_index={self.ref:row})
+        np.save(self.root/"d.npy",np.full((101,101),2.))
+        self.line=dict(kind="functional",ref=self.ref,points=[[.25,.75],[.75,.75]],sides=["a","b"])
+        nav=np.ones((10,10),bool)
+        self.f=Floor(0,0.,.2,(0,0),nav,~nav,nav.astype(float),nav)
+        self.cells=set(map(tuple,np.argwhere(nav)))
+
+    def apply(self,op,**kwargs):
+        cuts=edit_cuts([BoundaryEdit(op=op,**kwargs)],self.state,self.request,self.root)
+        self.state["semantic_cuts"]=cuts
+        self.request["boundary_map"]=overlay(self.f,cuts,ImageDraw.Draw(Image.new("RGB",(100,100))),8,(0,0))
+        return cuts
+
+    def test_add_confirm_update_remove_no_motion_change(self):
+        before=list(self.f.neighbors((4,4)))
+        cuts=self.apply("add",**self.line)
+        key=next(iter(cuts))
+        self.assertEqual(cuts[key]["xz"],[[0.,1.],[2.,1.]])
+        parts,used=components(self.f,self.cells,cuts)
+        self.assertEqual(used,{key})
+        self.assertEqual(list(map(len,parts)),[50,50])
+        self.assertEqual(list(self.f.neighbors((4,4))),before)
+        self.assertTrue(self.request["boundary_map"][key]["separates"])
+        self.assertTrue(self.apply("confirm",id=key)[key]["confirmed"])
+        cuts=self.apply("update",id=key,**dict(self.line,points=[[.35,.75],[.65,.75]]))
+        self.assertFalse(components(self.f,self.cells,cuts)[1])
+        self.assertEqual(self.apply("remove",id=key),{})
+
+    def test_bad_depth_no_cut(self):
+        np.save(self.root/"d.npy",np.zeros((101,101)))
+        cuts=self.apply("add",**self.line)
+        self.assertIn("pending",next(iter(cuts.values())))
+        self.assertEqual(components(self.f,self.cells,cuts),([self.cells],set()))
+
+    def test_wrong_floor_and_unoffered_evidence(self):
+        cuts=self.apply("add",**self.line)
+        self.f.y=3.
+        self.assertFalse(components(self.f,self.cells,cuts)[1])
+        self.request["joint_evidence_refs"]=[]
+        with self.assertRaises(ValueError):
+            self.apply("add",**self.line)
+
+    def test_wall_and_invalid_pixel_rejected(self):
+        for fields in [dict(kind="wall"),dict(points=[[0.,.8],[1.1,.5]])]:
+            with self.assertRaises(ValueError):
+                BoundaryEdit(op="add",**dict(self.line,**fields))
+
+    def test_journal_and_offline_handoff(self):
+        from cognitive_vln.semantic.map_knowledge_state import MapKnowledgeState
+        from cognitive_vln.semantic.offline_handoff import restore_online_semantics
+        origin=MapKnowledgeState(self.root/"online","scene",{},"sensor")
+        origin.register_evidence({self.ref:dict(self.state["evidence_index"][self.ref],ref=self.ref)})
+        cuts=self.apply("add",**self.line)
+        from cognitive_vln.mapping.map_agent import MapAgent,DEFAULTS
+        from cognitive_vln.mapping.map_agent_models import JointMappingDecision
+        agent=MapAgent(origin,DEFAULTS,dict(room_sufficiency=False,active_observation=False))
+        joint=JointMappingDecision.model_validate(dict(
+            navigation=dict(operation="STOP",purpose="complete",reason="at destination"),
+            task_progress=dict(possible_goal=True),decision_summary="test",
+            boundary_edits=[dict(op="add",**self.line)]))
+        agent.commit_joint_proposals(joint,dict(task="test",seq=1,frame="f"),cuts=cuts)
+        dest=MapKnowledgeState(self.root/"offline","scene",{},"sensor")
+        restore_online_semantics(origin.root,dest)
+        self.assertEqual(dest.state["semantic_cuts"],cuts)

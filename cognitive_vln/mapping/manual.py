@@ -1011,7 +1011,7 @@ def preview(path, obs, options, position, instruction):
     canvas.save(path,quality=95)
 
 
-def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=(), repairs=()):
+def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=(), repairs=(), cuts=None):
     """Use only acquired live sensor evidence; never render reference-only cells."""
     at=rec.grid.key(rec.sim.pose()["position"]); y=at[1]
     floor=next((f for f in floors if f.id==y),None)
@@ -1034,6 +1034,8 @@ def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=(), repairs
         a,b=(x-lo[0])*scale,(z-lo[1])*scale
         color="#70bba2" if v<0 else "#39424b" if v>0 else "#d8dce3"
         draw.rectangle((a,b,a+scale-1,b+scale-1),fill=color)
+    from .semantic_cuts import overlay
+    boundaries=overlay(floor,cuts,draw,scale,lo) if floor is not None and cuts else {}
     def pixel(position):
         x,_,z=rec.grid.key(position)
         return ((x-lo[0]+.5)*scale,(z-lo[1]+.5)*scale)
@@ -1067,6 +1069,7 @@ def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=(), repairs
     draw.text((2,2),f"Height layer {y} | y={rec.sim.pose()['position'][1]:.2f} m",fill="#17212a",stroke_width=1,stroke_fill="white")
     draw.text((2,image.height-22),"green=traversable; dark=blocked; gray=unknown; F=frontier; P=waypoint",fill="#17212a")
     image.save(path,quality=90)
+    return boundaries
 
 
 def restore(rec, scene_identity=None):
@@ -1486,7 +1489,8 @@ def collect(args, cfg):
                         with rec.timed("geometry_repair_catalog"):
                             repairs=geometry_repair.catalog(rec.fusion,rec.fused_layers,indexed_frames,
                                 frame,current_survey,current,root,load_depth)
-                        observed_map_preview(rec,grid_image,catalog,current_layers,waypoints,repairs)
+                        boundary_map=observed_map_preview(rec,grid_image,catalog,current_layers,waypoints,repairs,
+                            agent.store.state.get("semantic_cuts") if agent else None)
                         request={"seq":serial,"task":ident,"instruction":task["instruction"],"phase":phase,
                                  "task_completed":phase=="POST_TASK" and terminal=="teacher_stop","task_end_step":task_end,
                                  "mapping_task_index":len(rec.traces)+1,"mapping_task_count":cfg["mapping_tasks"],
@@ -1511,7 +1515,7 @@ def collect(args, cfg):
                                      "room":d["choice"].get("room"),"room_features":d["choice"].get("room_features",[]),"cues":d["choice"].get("cues",{}),
                                      "survey_cues":d["choice"].get("survey_cues",{}),"phase":d["phase"]}
                                      for d in decisions if d["choice"].get("room") or d["choice"].get("cues") or d["choice"].get("survey_cues")],
-                                 "frame":frame,"mosaic":image.name,"observed_map":grid_image.name,"pose":sim.pose(),
+                                 "frame":frame,"boundary_map":boundary_map,"mosaic":image.name,"observed_map":grid_image.name,"pose":sim.pose(),
                                  "views":list(panorama(obs)),"max_forward_steps_by_yaw":options,
                                  "scan_yaws":rec.scan_options(),"prior":[d["choice"] for d in decisions[-6:]],
                                  "exploration_strategy":"native_goal_registry",

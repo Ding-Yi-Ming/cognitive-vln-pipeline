@@ -193,9 +193,30 @@ class IdentityMerge(BaseModel):
     reason:str=Field(min_length=1,max_length=300)
     evidence_refs:list[str]=Field(min_length=1,max_length=8)
 
+class BoundaryEdit(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    op:Literal["add","update","remove","confirm"]
+    id:Optional[str]=None
+    ref:Optional[str]=None
+    kind:Optional[Literal["doorway","functional"]]=None
+    sides:list[str]=Field(default_factory=list,max_length=2)
+    points:list[list[float]]=Field(default_factory=list,max_length=6)
+
+    @model_validator(mode="after")
+    def check_stroke(self):
+        if self.op in {"add","update"}:
+            if not self.ref or not self.kind or len(self.points)<2 or any(
+                len(p)!=2 or any(not 0<=v<=1 for v in p) for p in self.points):
+                raise ValueError("mark 2-6 normalized RGB points")
+        elif self.points or self.ref or self.kind or self.sides:
+            raise ValueError("confirm/remove require only op and id")
+        return self
+
+
 class JointMappingDecision(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
     navigation:AgentAction
+    boundary_edits:list[BoundaryEdit]=Field(default_factory=list,max_length=6)
     scene_understanding:Optional[SceneUnderstanding]=None
     region_updates:list[SceneUnderstanding]=Field(default_factory=list,max_length=6)
     identity_merges:list[IdentityMerge]=Field(default_factory=list,max_length=8)

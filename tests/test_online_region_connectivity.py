@@ -26,8 +26,8 @@ class OnlineConnectivity(unittest.TestCase):
     def group(self, groups):
         scope = dict(nodes=list(self.nodes), cells=np.argwhere(self.floor.nav).tolist(),
                      floor=0, evidence_refs=[])
-        plan = StationPlan(rooms=[dict(stations=g,id=str(i),category="bedroom",features=[])
-                                  for i,g in enumerate(groups)],shown=[])
+        plan = StationPlan(rooms=[dict(stations=g,areas=g,id=str(i),category="bedroom",features=[])
+                                  for i,g in enumerate(groups)],shown=[],areas=[dict(cells=[c for c in scope["cells"] if c[0]//3==j]) for j in range(4)])
         return group_stations("scope",scope,plan,self.nodes,self.edges,self.floor,CameraViewIndex({}))[0]
 
     def test_separate_same_type_and_preserve_unobserved(self):
@@ -50,14 +50,18 @@ class OnlineConnectivity(unittest.TestCase):
         pose=dict(position=self.floor.xyz((2,2)),rotation_xyzw=[0,0,0,1])
         camera=dict(pose,fx=8,fy=8,cx=4,cy=4,width=8,height=8)
         frames={"f":dict(pose=pose,views={"front":dict(camera=camera,rgb="rgb.png",depth="d.npy")})}
-        state=dict(working_regions={},working_portals={},revision=1)
+        state=dict(working_regions={},working_portals={},revision=1,semantic_cuts={
+            "B1":dict(kind="doorway",sides=["a","b"],confirmed=True,y=0.,xz=[[1.5,0.],[1.5,1.25]])})
         agent=Mock()
+        agent.store.state=state
         agent.run_tool.side_effect=lambda op,fn:fn()
         agent.run_spatial.side_effect=lambda *args:consolidate_online_spatial(*args,state)
         def answer(prompt,ctx,images):
             self.assertEqual(len(images),2)
+            self.assertEqual(len(ctx["scopes"]["scope_0000"]["areas"]),2)
+            self.assertTrue(ctx["scopes"]["scope_0000"]["boundaries"]["B1"]["separates"])
             return dict(scene="test",scopes={s:[dict(id=None,category="bedroom",features=[],
-                stations=list(range(len(row["stations"]))))] for s,row in ctx["scopes"].items()})
+                areas=[i]) for i in range(len(row["areas"]))] for s,row in ctx["scopes"].items()})
         with tempfile.TemporaryDirectory() as temp, patch(
                 "cognitive_vln.mapping.teacher_mapping.MappingTeacher") as teacher:
             root=Path(temp)
@@ -71,4 +75,6 @@ class OnlineConnectivity(unittest.TestCase):
             data=dict(source={},geometry=dict(nodes=nodes),semantic=dict(entities={"e":{}}))
             attach_freeze(data,saved)
             self.assertIn("e",data["semantic"]["entities"])
+            self.assertEqual(data["semantic"]["semantic_cuts"],state["semantic_cuts"])
+            self.assertEqual([len(g["cells"]) for g in data["semantic"]["regions"].values()],[30,30])
             self.assertEqual(next(iter(data["semantic"]["regions"].values()))["label_evidence"],["f:front"])

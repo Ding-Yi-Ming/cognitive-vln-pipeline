@@ -437,7 +437,7 @@ class Floor:
         values = self.nav if mask is None else mask
         return 0 <= x < values.shape[0] and 0 <= z < values.shape[1] and bool(values[cell])
 
-    def neighbors(self, cell):
+    def neighbors(self, cell, *, distances=True):
         x, z = cell
         for dx, dz, cost in NEIGHBORS:
             other = x+dx, z+dz
@@ -445,9 +445,9 @@ class Floor:
                 continue
             if self.links is not None:
                 if tuple(sorted((cell,other))) in self.links:
-                    yield other, float(np.linalg.norm(np.subtract(self.xyz(cell),self.xyz(other))))
+                    yield other, float(np.linalg.norm(np.subtract(self.xyz(cell),self.xyz(other)))) if distances else None
             elif not dx or not dz or self.contains((x+dx,z)) and self.contains((x,z+dz)):
-                yield other, cost*self.cell
+                yield other, cost*self.cell if distances else None
 
     @property
     def blocked(self):

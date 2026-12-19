@@ -48,7 +48,7 @@ GEOMETRY_EVENT="""Review only offered conflicts. Geometry repair IDs are not sem
 def build_joint_prompt(request):
     event=request.get("cognition_event") or {}
     reasons=" ".join(str(x) for x in event.get("reasons",[]))
-    parts=[JOINT_PROMPT]
+    parts=[JOINT_PROMPT, """Check boundary_map against current RGB. Only mark walkable room openings or open functional transitions, never walls or furniture. Omit unchanged boundaries. For boundary_edits add/update use current ref, kind, sides (near then far room names if known), and 2-6 floor points [u,v] normalized within that RGB tile from top left. Use displayed id for update/remove/confirm. Purple separates colored areas, orange is incomplete. Reobserve uncertain gaps when useful. These strokes never authorize motion."""]
     cognition=event.get("requires_joint_cognition",True)
     from .room_exploration import room_assessment_required
     if cognition:
