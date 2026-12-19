@@ -259,6 +259,10 @@ def build(args,cfg):
             if any(prior.get(k)!=manifest[k] for k in ("frames_sha256","traces_sha256","online_evidence_refs")):raise ValueError("offline capture inputs changed; use a new output directory")
             manifest=prior
         else:write_json(manifest_path,manifest)
+        # Final measured geometry is now available. Freeze it before detector or label workers.
+        from ..semantic.station_review import freeze_after_exploration
+        freeze = freeze_after_exploration(agent, root, capture, cfg, traces, meta, frames,
+                                         floors, nodes, edges, validation, manifest)
         if fixed_landmarks:
             configure_fixed_landmark_mapping(mapping)
             classes=full_offline_prompts()
@@ -580,7 +584,7 @@ def build(args,cfg):
         if resident:
             resident.close()
         rooms,entities,relations=bind(nodes,edges,frames,traces,semantic.entities,advanced=True,atomic_objects=True,
-                                     include_gpt_object_cues=not detector_owned)
+                                     include_gpt_object_cues=not detector_owned, frozen_rooms=freeze["semantic"]["regions"])
         if agent is not None and cfg.get("perception",{}).get("defer_instance_fusion",False):
             from .deferred_objects import final_landmark_lineage
             write_json(root/"deferred-landmark-lineage.json",final_landmark_lineage(agent.store.state,entities))
@@ -612,10 +616,12 @@ def build(args,cfg):
                                          "regular_spacing_m":.85,"narrow_spacing_m":.55,"geometry_mode":mode},
              "exploration_audit":validation,"hazard_observations":hazard_observations,
              "geometry_repair_audit":fusion.repair_history}
+        from ..semantic.station_review import attach_freeze
+        attach_freeze(out,freeze)
         write_json(root/"map.json",out)
         stats={"source":meta,"floors":audit,"nodes":len(nodes),"directed_edges":len(edges),
                "elevation_connectors":sum(len(n.get("elevation_connections",[])) for n in nodes.values())//2, "high_nodes":len(high["nodes"]),"high_directed_edges":len(high["edges"]),
-               "landmarks":len(entities),"rooms":len(rooms),"region_relations":len(relations),
+               "landmarks":len(entities),"rooms":len(out["semantic"]["regions"]),"region_relations":len(relations),
                "depth_detector_errors":errors,"sha256":file_digest(root/"map.json"),
                "geometry_checkpoint_used":checkpoint_used,
                "timings":{"checkpoint_validation_seconds":checkpoint_seconds,

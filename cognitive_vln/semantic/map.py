@@ -23,7 +23,7 @@ from .annotation import (partition_regions, geometry_review_scopes, approach_fac
                          bind_automatic_relations, audit_region_connectivity, GLOBAL_REGION_PROTOCOL)
 from ..mapping.coverage import assert_connected_graph, pose_floor
 from ..mapping.navigation import line_checked
-from .review import run_review, representative_refs, validate_detector_owned_objects
+from .review import representative_refs, validate_detector_owned_objects
 from ..mapping.landmark_tiers import core_risk_needs_visual_review
 from .portal_review import bind_structural_portals, route_portal_events
 from .object_regions import bind_object_regions
@@ -695,31 +695,34 @@ def build_automatic_evidence(old,capture,traces, *, region_mode="physical"):
     if old["source"].get("object_vocabulary_protocol")==OBJECT_PROTOCOL:
         result["source"]["landmark_hierarchy_protocol"]=LANDMARK_HIERARCHY_PROTOCOL
     nodes=result["geometry"]["nodes"];floors=[Floor.load(r) for r in result["floor_maps"]]
-    if region_mode not in {"physical","watershed"}:raise ValueError("unknown region mode")
-    regions=geometry_review_scopes(floors,nodes) if region_mode=="physical" else partition_regions(floors,nodes)
     observer=Observations(result["frames"],capture,nodes,floors)
-    votes=defaultdict(Counter)
-    for frame,record in result["frames"].items():
-        anchor=observer.floor_anchor(frame,.95)
-        if anchor:
-            rid=nodes[anchor]["regions"][0]
-            regions[rid]["evidence_refs"].extend(f"{frame}:{view}" for view,item in record["views"].items() if item.get("rgb_role")!="geometry_only")
-    for t in traces:
-        for d in t["decisions"]:
-            frame=d["frame"];choice=d.get("choice",{});label=choice.get("room")
+    if region_mode=="frozen":
+        regions=result["semantic"]["regions"]
+    else:
+        if region_mode not in {"physical","watershed"}:raise ValueError("unknown region mode")
+        regions=geometry_review_scopes(floors,nodes) if region_mode=="physical" else partition_regions(floors,nodes)
+        votes=defaultdict(Counter)
+        for frame,record in result["frames"].items():
             anchor=observer.floor_anchor(frame,.95)
-            if label and anchor:
-                try:
-                    fields=region_fields(label,choice.get("room_features",[]))
-                except ValueError:
-                    # Legacy capture may contain prose; final review re-labels it.
-                    continue
-                votes[nodes[anchor]["regions"][0]][(fields["category"],tuple(fields["features"]))]+=1
-    for rid,r in regions.items():
-        if region_mode=="watershed" and votes[rid]:
-            (category,features),_=votes[rid].most_common(1)[0]
-            r.update(**region_fields(category,list(features)),status="visual_label_provisional",
-                     source="geometry_and_online_gpt_cue")
+            if anchor:
+                rid=nodes[anchor]["regions"][0]
+                regions[rid]["evidence_refs"].extend(f"{frame}:{view}" for view,item in record["views"].items() if item.get("rgb_role")!="geometry_only")
+        for t in traces:
+            for d in t["decisions"]:
+                frame=d["frame"];choice=d.get("choice",{});label=choice.get("room")
+                anchor=observer.floor_anchor(frame,.95)
+                if label and anchor:
+                    try:
+                        fields=region_fields(label,choice.get("room_features",[]))
+                    except ValueError:
+                        # Legacy capture may contain prose; final review re-labels it.
+                        continue
+                    votes[nodes[anchor]["regions"][0]][(fields["category"],tuple(fields["features"]))]+=1
+        for rid,r in regions.items():
+            if region_mode=="watershed" and votes[rid]:
+                (category,features),_=votes[rid].most_common(1)[0]
+                r.update(**region_fields(category,list(features)),status="visual_label_provisional",
+                         source="geometry_and_online_gpt_cue")
     entities={}
     atomic=old["source"].get("object_vocabulary_protocol")==OBJECT_PROTOCOL
     for eid,obj in old["semantic"]["entities"].items():
@@ -744,7 +747,10 @@ def build_automatic_evidence(old,capture,traces, *, region_mode="physical"):
         row["instance_observations"]=len(set(row["evidence_refs"]))
         row["representative_views"]=representative_refs(row)
         entities[eid]=row
-    result["semantic"]={"regions":regions,"entities":entities,"relations":{}}
+    if region_mode=="frozen":
+        result["semantic"].update(entities=entities,relations={})
+    else:
+        result["semantic"]={"regions":regions,"entities":entities,"relations":{}}
     return rebuild_semantics(result,floors)
 
 
@@ -779,6 +785,8 @@ def build_geometry_evidence(auto, review, capture, traces, *, region_reviewer=No
     observer=Observations(result["frames"],capture,nodes,floors)
     regions=result["semantic"]["regions"];entities=result["semantic"]["entities"]
     restore_entity_approaches(entities)
+    if result["source"].get("station_review_protocol") and review["region_updates"]:
+        raise ValueError("object review cannot change frozen rooms")
     for rid,patch in review["region_updates"].items():
         regions[rid].update(**region_fields(patch["category"],patch.get("features",[])),status=patch["status"],
                            label_evidence=patch["evidence_refs"],source="geometry_and_gpt_review")
@@ -940,47 +948,34 @@ def main(argv=None):
     for key, filename in (("frames_sha256","frames.json"),("teacher_trace_sha256","teacher_trajectories.jsonl")):
         if old["source"].get(key)!=file_digest(capture/filename):
             raise ValueError("capture changed after geometry freeze; rebuild geometry before review")
-    # Physical scopes are only the domains of deterministic partition.
-    # Reuse task-time semantic records; review missing scopes only.
-    auto=build_automatic_evidence(old,capture,traces,
-                                region_mode="physical")
+    from .station_review import PROTOCOL
+    if old["source"].get("station_review_protocol")!=PROTOCOL:
+        raise ValueError("missing post-exploration room freeze; rebuild geometry")
+    auto=build_automatic_evidence(old,capture,traces,region_mode="frozen")
+    detector_root=Path(args.map).resolve().parent
     cfg=read_json(args.config)
     from ..mapping.map_agent import MapAgent,active_agent,agent_context,PROTOCOL as AGENT_PROTOCOL
     from ..mapping.map_agent_models import MapAgentPhase
     agent=active_agent() or MapAgent.open(dest,cfg,old["source"].get("mapping_evidence_protocol"),old["source"]["scene"])
-    if agent is not None:
-        agent.sync_map(auto,MapAgentPhase.SPATIAL_UNDERSTANDING)
-    with agent_context(agent):
-        auto,_=agent.run_tool("REQUEST_SPATIAL_UNDERSTANDING",lambda:agent.run_spatial(auto,capture,traces,cfg,dest/"spatial_understanding"))
-    # Prefer the native same-pose RGB used by SAM, not 224px archive images.
-    detector_root = Path(args.map).resolve().parent
-    image_paths = {ref: detector_root/"detector_rgb"/(ref.split(":")[0])/(ref.split(":")[1]+".jpg")
-                   for ref in old.get("semantic_observation_audit", {}).get("detector_refs", [])}
     if agent is not None:agent.sync_map(auto,MapAgentPhase.ENTITY_REVIEW)
-    native_finalize=not cfg.get("offline_finalization",{}).get("repeat_final_gpt_review",True)
-    if native_finalize:
-        # Instance labeling/identity review has already happened in the
-        # preceding offline stage. Online GPT supplies spatial semantics.
-        # Do not run the old whole-map/ownership/portal review a second time.
-        review={"scene":auto["source"]["scene"],"review":"native online-semantic consolidation",
-                "region_updates":{},"entity_updates":{},"new_entities":{},
-                "relations":[],"revisit_requests":[]}
-        write_json(dest/"gpt_review"/"review_request.json",{"input":{
-            "selected_view_refs":[],"acquired_view_count":sum(len(f["views"]) for f in auto["frames"].values()),
-            "image_manifest":[],"native_image_refs":[]}})
-    else:
-        with agent_context(agent):
-            review=agent.run_tool("REQUEST_ENTITY_REVIEW",lambda:run_review(auto,capture,traces,dest/"gpt_review",cfg,image_paths=image_paths))
+    review={"scene":auto["source"]["scene"],"review":"native online-semantic consolidation",
+            "region_updates":{},"entity_updates":{},"new_entities":{},
+            "relations":[],"revisit_requests":[]}
+    write_json(dest/"gpt_review"/"review_request.json",{"input":{
+        "selected_view_refs":[],"acquired_view_count":sum(len(f["views"]) for f in auto["frames"].values()),
+        "image_manifest":[],"native_image_refs":[]}})
     review_path=dest/"gpt_review"/"review.json"
     write_json(review_path,review)
     if review["scene"]!=old["source"]["scene"]:
         raise ValueError("review scene differs from capture")
-    from .targeted_object_review import ensure_final_core_regions
     with agent_context(agent):
-        result=build_geometry_evidence(auto,review,capture,traces,region_reviewer=None if native_finalize else lambda current:
-            ensure_final_core_regions(current,capture,cfg,dest/"gpt_final_core_regions",
-                image_paths=image_paths,earlier=auto["source"].get("targeted_object_review",{}).get("object_region_fallback")),
-                online_state=agent.store.state)
+        result=build_geometry_evidence(auto,review,capture,traces,online_state=agent.store.state)
+    frozen = old["semantic"]["regions"]
+    current = result["semantic"]["regions"]
+    if current.keys()!=frozen.keys() or any(
+            current[rid][key]!=room[key] for rid,room in frozen.items()
+            for key in ("category","cells","nodes","status")):
+        raise ValueError("object processing changed frozen room memberships")
     if agent is not None:agent.sync_map(result,MapAgentPhase.KNOWLEDGE_AUDIT)
     request=read_json(dest/"gpt_review"/"review_request.json")["input"]
     selected=set(request["selected_view_refs"])
@@ -1003,13 +998,12 @@ def main(argv=None):
         raise ValueError("whole-map review unresolved: revisit requested nodes; no final map written")
     result["source"].update(v2_map_sha256=file_digest(args.map),review_sha256=file_digest(review_path),
                             teacher_trace_sha256=file_digest(capture/"teacher_trajectories.jsonl"),
-                            whole_map_review_mode="online_gpt_native_finalize" if native_finalize else "gpt")
-    if native_finalize:
-        result["source"]["online_finalization"]={"protocol":"online_gpt_native_finalize_v1",
-            "repeated_final_gpt_review":False,
-            "offline_spatial_gpt_calls":result["source"].get("joint_spatial_portal_audit",{}).get("offline_reanalysis_calls",0),
-            "unresolved_scopes":list(result["source"].get("unresolved_spatial_scopes",[])),
-            "pending_core_region_count":len(result["semantic_observation_audit"].get("object_region_binding",{}).get("pending_core_ids",[]))}
+                            whole_map_review_mode="online_gpt_native_finalize")
+    result["source"]["online_finalization"]={"protocol":"online_gpt_native_finalize_v1",
+        "repeated_final_gpt_review":False,
+        "offline_spatial_gpt_calls":result["source"].get("joint_spatial_portal_audit",{}).get("offline_reanalysis_calls",0),
+        "unresolved_scopes":list(result["source"].get("unresolved_spatial_scopes",[])),
+        "pending_core_region_count":len(result["semantic_observation_audit"].get("object_region_binding",{}).get("pending_core_ids",[]))}
     if result["source"].get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL or result["source"].get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL:
         result["region_connectivity_audit"]=audit_region_connectivity(result)
         write_json(dest/"region_connectivity_audit.json",result["region_connectivity_audit"])

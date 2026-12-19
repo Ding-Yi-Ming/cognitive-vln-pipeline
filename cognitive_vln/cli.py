@@ -189,7 +189,7 @@ def rebuild_map(argv):
         cfg["review"]=current_cfg.get("review",cfg.get("review",{}))
         cfg["instance_labeling"]=current_cfg.get("instance_labeling",{})
         cfg.pop("map_agent",None)
-        for key in ("mapping_agent","portal_review","spatial_understanding","offline_finalization","perception"):
+        for key in ("mapping_agent","portal_review","spatial_understanding","perception"):
             if key in current_cfg:cfg[key]=current_cfg[key]
         if args.label_model:
             instance_labeler.use_qwen_label_model(cfg, args.label_model)

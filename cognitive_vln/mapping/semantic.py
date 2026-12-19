@@ -71,7 +71,7 @@ def normalize_region(label):
 
 
 def bind(nodes, edges, frames, traces, detected, *, advanced=True, atomic_objects=False,
-         include_gpt_object_cues=True):
+         include_gpt_object_cues=True, frozen_rooms=None):
     for node in nodes.values():
         node.update(roles=["transit"], regions=[], entities=[], evidence_refs=[])
     rooms, entities, relations = {}, {}, {}
@@ -129,7 +129,7 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True, atomic_object
                 if anchor is None:
                     continue
                 text = choice.get("room")
-                if text:
+                if text and frozen_rooms is None:
                     text = normalize_region(text)
                     if "doorway" in text:
                         roles = nodes[anchor]["roles"]
@@ -187,16 +187,22 @@ def bind(nodes, edges, frames, traces, detected, *, advanced=True, atomic_object
                         if anchor not in entity["view_anchors"]:
                             entity["view_anchors"].append(anchor)
 
-    # Region support follows validated graph distance. Unlabeled cells remain unlabeled.
-    memberships = {}
-    for rid,room in rooms.items():
-        for anchor in room["anchors"]:
-            costs,_ = graph_distances(nodes,edges,anchor)
-            for node,cost in costs.items():
-                if cost <= 2.4 and (cost,rid)<memberships.get(node,(float("inf"),"")):
-                    memberships[node]=(cost,rid)
-    for node,(_,rid) in memberships.items():
-        nodes[node]["regions"]=[rid]
+    if frozen_rooms is not None:
+        rooms = frozen_rooms
+        for rid, room in rooms.items():
+            for n in room["nodes"]:
+                nodes[n]["regions"] = [rid]
+    else:
+        # Region support follows validated graph distance. Unlabeled cells remain unlabeled.
+        memberships = {}
+        for rid,room in rooms.items():
+            for anchor in room["anchors"]:
+                costs,_ = graph_distances(nodes,edges,anchor)
+                for node,cost in costs.items():
+                    if cost <= 2.4 and (cost,rid)<memberships.get(node,(float("inf"),"")):
+                        memberships[node]=(cost,rid)
+        for node,(_,rid) in memberships.items():
+            nodes[node]["regions"]=[rid]
 
     # Keep open-vocabulary detections, even singleton/low-confidence/view-only ones.
     # Uncertainty is metadata; it is not permission to invent a navigable target.
