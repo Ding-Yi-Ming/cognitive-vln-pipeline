@@ -211,7 +211,7 @@ def connected(floor, cells):
     return seen == cells
 
 
-def partition(floor, parent, seeds, *, clearance_bias=.10):
+def _geodesic_groups(floor, parent, seeds, *, clearance_bias):
     """Multi-source geodesic partition over verified parent cells, not Euclidean polygons."""
     cells = {tuple(c) for c in parent["cells"]}
     if not cells or any(not floor.contains(c) for c in cells):
@@ -235,7 +235,14 @@ def partition(floor, parent, seeds, *, clearance_bias=.10):
             if (new,i)<(costs.get(q,float("inf")),owners.get(q,len(seeds))):
                 costs[q]=new; owners[q]=i; heappush(queue,(new,i,q))
     groups = [{p for p,owner in owners.items() if owner==i} for i in range(len(seeds))]
-    if set(owners)!=cells or any(not connected(floor,g) for g in groups):
+    if set(owners)!=cells:
+        raise ValueError("split cannot form connected parts covering parent")
+    return groups,owners
+
+
+def partition(floor, parent, seeds, *, clearance_bias=.10):
+    groups,owners=_geodesic_groups(floor,parent,seeds,clearance_bias=clearance_bias)
+    if any(not connected(floor,g) for g in groups):
         raise ValueError("split cannot form connected parts covering parent")
     return groups, owners
 

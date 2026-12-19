@@ -17,7 +17,7 @@ from .review_cache import review_settings
 from .annotation import (GLOBAL_REGION_PROTOCOL, geometry_review_scopes,
                          region_components, audit_region_connectivity)
 from .map import Observations, rebuild_semantics
-from .region_refine import partition, prepare
+from .region_refine import partition, prepare, connected, _geodesic_groups
 from .semantic_atoms import GENERIC, REGION_NAMING_PROTOCOL, region_fields
 
 PROMPT = """Create a reusable hierarchical indoor semantic region map for a small
@@ -189,6 +189,101 @@ class RegionPatchError(ValueError):
         self.refs=list(refs)
 
 
+def _seed_bridge(floor, owners, group, seeds, locked):
+    """Reach another seed component via verified cells, never through a foreign seed."""
+    from heapq import heappop, heappush
+    start=min(seeds)
+    component={start}
+    stack=[start]
+    while stack:
+        for q,_ in floor.neighbors(stack.pop()):
+            if q in group and q not in component:
+                component.add(q)
+                stack.append(q)
+    targets=seeds-component
+    queue=[]
+    costs={}
+    prev={}
+    for cell in sorted(component & seeds):
+        costs[cell]=0.
+        heappush(queue,(0.,cell))
+    while queue:
+        d,p=heappop(queue)
+        if d!=costs[p]:
+            continue
+        if p in targets:
+            path=set()
+            while p in prev:
+                path.add(p)
+                p=prev[p]
+            return path
+        for q,w in floor.neighbors(p):
+            if q in owners and q not in locked and d+w<costs.get(q,float("inf")):
+                costs[q]=d+w
+                prev[q]=p
+                heappush(queue,(d+w,q))
+    raise ValueError("no verified path between camera seed components")
+
+
+def _online_partition(floor,scope,seeds,nodes,edges):
+    """Repair disconnected online evidence without changing camera refs or geometry."""
+    pins=[set(s) for s in seeds]
+    groups,owners=_geodesic_groups(floor,scope,pins,clearance_bias=0.)
+    repairs=[]
+    # A room observed on two sides of a competing seed can have disconnected
+    # Voronoi cells. Each pass joins at least two components of its fixed pins.
+    for i in range(len(seeds)):
+        group=groups[i]
+        while not connected(floor,group):
+            path=_seed_bridge(floor,owners,group,pins[i],set().union(*pins)-pins[i])
+            pins[i].update(path)
+            groups,owners=_geodesic_groups(floor,scope,pins,clearance_bias=0.)
+            group=groups[i]
+            repairs.append({"leaf":i,"path_cells":sorted(path)})
+    if any(not connected(floor,g) for g in groups):
+        raise ValueError("seed repair disconnected a neighboring region")
+
+    # Sparse navigation stations can straddle a boundary even when all dense
+    # regions are connected. Try a single adjacent station as a boundary pin.
+    cells={n:tuple(nodes[n]["cell"]) for n in scope["nodes"]}
+    def components(mapping):
+        members=[[] for _ in seeds]
+        for n,p in cells.items():
+            members[mapping[p]].append(n)
+        return [len(region_components(nodes,edges,ns)) for ns in members]
+
+    counts=components(owners)
+    for i in range(len(seeds)):
+        while counts[i]>1:
+            locked=set().union(*pins)
+            candidates=set()
+            for n,p in cells.items():
+                if owners[p]!=i:
+                    continue
+                for eid in nodes[n]["adjacent"]:
+                    other=edges[eid]["to"]
+                    if other in cells and cells[other] not in locked and owners[cells[other]]!=i:
+                        candidates.add(other)
+            best=None
+            for n in sorted(candidates):
+                trial=pins.copy()
+                trial[i]=pins[i]|{cells[n]}
+                parts,mapping=_geodesic_groups(floor,scope,trial,clearance_bias=0.)
+                sizes=components(mapping)
+                if sizes[i]>=counts[i] or any(not a or a>b for a,b in zip(sizes,counts)):
+                    continue
+                if not all(connected(floor,g) for g in parts):
+                    continue
+                score=(sum(sizes),sum(owners[p]!=v for p,v in mapping.items()),n)
+                if best is None or score<best[0]:
+                    best=score,trial,parts,mapping,sizes
+            if best is None:
+                raise ValueError("no connected navigation boundary adjustment")
+            score,pins,groups,owners,counts=best
+            repairs.append({"leaf":i,"boundary_node":score[2]})
+    return groups,owners,repairs
+
+
 def _partition_scope(sid,scope,patch,nodes,edges,floors,selected,index,*,stable_ids=None):
     """Validate one physical scope independently without mutating the map."""
     leaves={};groups={}
@@ -228,7 +323,11 @@ def _partition_scope(sid,scope,patch,nodes,edges,floors,selected,index,*,stable_
     if camera_cells and sum(map(len,seeds))!=len(set().union(*seeds)):
         raise RegionPatchError("different semantic leaves claim the same measured camera cell",
                                [r for rid in leaf_ids for r in descriptors[rid]["label_evidence"]])
-    cell_groups,owners=partition(floor,scope,seeds,clearance_bias=0.)
+    repairs=[]
+    if camera_cells and stable_ids and all(rid in stable_ids.values() for rid in leaf_ids):
+        cell_groups,owners,repairs=_online_partition(floor,scope,seeds,nodes,edges)
+    else:
+        cell_groups,owners=partition(floor,scope,seeds,clearance_bias=0.)
     members=[[] for _ in leaf_ids]
     for n in scope["nodes"]:
         members[owners[tuple(nodes[n]["cell"])]].append(n)
@@ -261,6 +360,10 @@ def _partition_scope(sid,scope,patch,nodes,edges,floors,selected,index,*,stable_
                      "observed_bounds_xz":[floor.xyz(lo)[::2],floor.xyz(hi)[::2]],
                      "evidence_refs":refs,"entities":[],"portals":[],
                      "boundary_status":"global_geodesic_from_semantic_seeds"}
+    for repair in repairs:
+        rid=leaf_ids[repair["leaf"]]
+        leaves[rid]["boundary_status"]="verified_connectivity_repair"
+        leaves[rid].setdefault("boundary_repairs",[]).append(repair)
     for gid in reversed(group_ids):
         descriptor=descriptors[gid]; children=descriptor["children"]
         descendant=[]
