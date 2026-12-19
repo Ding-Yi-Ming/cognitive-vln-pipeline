@@ -22,6 +22,6 @@ The frozen payload records ledger table hashes, lineage ambiguity, pending knowl
 
 See the source history and Actions logs for actual tests. 
 
-Matterport RGB-D is independently projected and clustered. Cross-source position proximity is an association candidate, not a deletion rule. Native candidates receive independent review; a confirmed compatible native instance can be suppressed only with sufficient measured surface coverage by a single confirmed Habitat carrier and without distinct or unsupported observation evidence. Point-only and other ambiguous candidates remain separate rather than overriding Habitat geometry.
+Matterport RGB-D is independently projected and clustered. Before native review, filter against confirmed Habitat landmarks by compatible centers (0.75 m, or 0.15 m for point landmarks), then by compatible measured surface union (10 cm, 80% coverage). Preserve protected glass, distinct pairs and unsupported views at admission. After semantic correction and same-source deduplication, repeat cross-source checks with confirmed labels and allow reverse surface coverage. Keep Habitat geometry separate and record eligible single-reference supplementary evidence.
 
 Independent `rebuild-map` snapshots the capture's original SQLite processing ledger using SQLite backup, including committed WAL records. It replays completed online photos against the original capture RGB-D after checking file hashes and calibration, rather than starting a fresh detection ledger.

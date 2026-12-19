@@ -21,17 +21,19 @@ def scene():
     pts=np.array([[i*.025+.01,.01,.01] for i in range(100)])
     native={"n":row("f001:original_front",pts)}
     # Each reference explains only half. Their union explains the full native
-    # surface despite the 5cm depth offset and disagreeing SAM category.
-    render={"a":row("f002:front",pts[:50]+[0,.05,0],"sofa",True),
-            "b":row("f003:front",pts[50:]+[0,.05,0],"cabinet",True)}
+    # surface despite the 5cm depth offset. Keep centers outside the position gate.
+    render={"a":row("f002:front",pts[:50]+[0,.05,0],"chair",True),
+            "b":row("f003:front",pts[50:]+[0,.05,0],"chair",True)}
+    native["n"]["position"]=[1.,0.,0.]
     return native,render,{"n":{"proposed_category":"chair"}}
 
-def test_union_coverage_without_category_match_does_not_remove_native():
+def test_compatible_union_coverage_filters_without_single_carrier():
     native,render,proposals=scene()
     before=deepcopy((native,render))
     report=plan_native_coverage(native,render,proposals)
-    assert not report["filtered"]
-    assert report["decisions"]["n"]["reason"]=="requires_independent_native_review"
+    assert set(report["filtered"])=={"n"}
+    assert report["filtered"]["n"]["coverage_fraction"]==1.
+    assert report["filtered"]["n"]["covering_rendered_ids"]==["a","b"]
     assert plan_native_coverage(native,{"a":render["a"]},proposals)["native_after"]==1
     assert (native,render)==before
 
@@ -101,19 +103,19 @@ def test_same_source_point_and_overlapping_glass_masks():
     assert not plan_within_source({"a":a,"b":b})["filtered"]
 
 
-def test_cross_source_75cm_alone_does_not_remove_native():
+def test_cross_source_75cm_retained_and_post_review_table_no_longer_exempt():
     pts=np.array([[i*.025+.01,.01,.01] for i in range(20)])
     a=row("f001:front",pts,"table",True)
     b=row("f002:original_front",pts+[0,0,.6],"table",True)
     b["position"]=[0,0,.6]
     assert not plan_native_coverage({"b":b},{"a":a},{"b":{"proposed_category":"table"}})["filtered"]
-    assert not plan_native_coverage({"b":b},{"a":a},{},post_review=True)["filtered"]
+    assert plan_native_coverage({"b":b},{"a":a},{},post_review=True)["filtered"]["b"]["reason"]=="covered_by_same_category_position"
     b["attributes"][0]["values"]["material_hint"]="glass"
     assert not plan_native_coverage({"b":b},{"a":a},{},post_review=True)["filtered"]
 
 
 def test_within_source_replay_and_cross_domain_rejection():
-    import pytest
+    from unittest import TestCase
     pts=np.array([[i*.025+.01,.01,.01] for i in range(20)])
     rows={"a":row("f001:front",pts),"b":row("f002:front",pts),"n":row("f003:original_front",pts)}
     frozen={"instances":rows,"evidence":{eid:{} for eid in rows}}
@@ -125,7 +127,7 @@ def test_within_source_replay_and_cross_domain_rejection():
                                     "within_source_dedup":{"filtered":{"b":{"reference":"a"}}}}}
     assert set(apply_incremental(frozen,{"native_incremental":report}))=={"a"}
     report["post_review_coverage"]["within_source_dedup"]["filtered"]["b"]["reference"]="n"
-    with pytest.raises(ValueError):
+    with TestCase().assertRaises(ValueError):
         apply_incremental(frozen,{"native_incremental":report})
 
 
@@ -143,7 +145,7 @@ def test_final_hard_surface_ignores_optical_and_old_distinct_vetoes():
         assert not plan_within_source({"a":a,"b":b})["filtered"]
 
 
-def test_final_cross_source_preserves_distinct_or_unresolved_evidence():
+def test_final_cross_source_hard_surface_ignores_optical_and_extra_view():
     pts=np.array([[i*.025+.01,.01,.01] for i in range(100)])
     a=row("f001:front",pts,"mirror",True)
     b=row("f002:original_front",pts+[0,.05,0],"mirror",True)
@@ -151,8 +153,8 @@ def test_final_cross_source_preserves_distinct_or_unresolved_evidence():
     extra=row("f003:original_front",pts[:12]+[0,.5,0],"mirror",True)["attributes"][0]
     b["attributes"].append(extra)
     report=plan_native_coverage({"b":b},{"a":a},{},[["a","b"]],post_review=True)
-    assert not report["filtered"]
-    assert report["decisions"]["b"]["reason"]=="explicit_distinct_evidence"
+    assert report["filtered"]["b"]["coverage_fraction"]>=.80
+    assert report["filtered"]["b"]["reason"]=="covered_by_confirmed_rendered_union"
     assert not plan_native_coverage({"b":b},{"a":a},{"b":{"proposed_category":"mirror"}},post_review=False)["filtered"]
 
 
@@ -166,26 +168,34 @@ def test_shower_alias_requires_surface_not_75cm_position():
     assert not plan_native_coverage({"b":b},{"a":a},{},post_review=True)["filtered"]
 
 
-def test_reverse_surface_and_reflected_point_remain_ambiguous():
+def test_reverse_surface_and_reflected_point_cross_source():
     pts=np.array([[i*.025+.01,.01,.01] for i in range(100)])
     a=row("f001:front",pts[:60],"oven",True)
     b=row("f002:original_front",pts,"oven",True)
     b["attributes"][0]["values"]["material_hint"]="specular"
     report=plan_native_coverage({"b":b},{"a":a},{},post_review=True)
-    assert not report["filtered"]
+    assert report["filtered"]["b"]["reason"]=="covered_by_confirmed_rendered_reverse_surface"
     a["category"]=b["category"]="mirror"
     a["localization_mode"]="semantic_point_only_v1"
     b["position"]=[.08,0,0]
     b["attributes"][0]["values"]["possible_reflection_hint"]=True
     report=plan_native_coverage({"b":b},{"a":a},{},post_review=True)
-    assert not report["filtered"]
+    assert report["filtered"]["b"]["reason"]=="covered_by_same_category_position"
 
-def test_reviewed_compatible_single_surface_can_supplement_without_duplicate():
+def test_pre_review_sink_survives_counter_and_cabinet_coverage():
+    native,render,_=scene()
+    native["n"]["category"]="sink"
+    for ref,label in zip(render.values(),("counter","base cabinet")):
+        ref["category"]=ref["vlm_annotation"]["category"]=label
+    assert not plan_native_coverage(native,render,{"n":{"proposed_category":"sink"}})["filtered"]
+
+def test_confirmed_single_surface_retains_supplementary_lineage():
     pts=np.array([[i*.025+.01,.01,.01] for i in range(100)])
     a=row("f001:front",pts,"chair",True)
     b=row("f002:original_front",pts+[0,.05,0],"chair",True)
+    b["position"]=[1.,0.,0.]
     before=deepcopy((a,b))
     report=plan_native_coverage({"b":b},{"a":a},{},post_review=True)
-    assert report["filtered"]["b"]["covering_rendered_ids"]==["a"]
     assert report["filtered"]["b"]["identity_policy"]=="single_confirmed_reference"
+    assert report["filtered"]["b"]["covering_rendered_ids"]==["a"]
     assert (a,b)==before
