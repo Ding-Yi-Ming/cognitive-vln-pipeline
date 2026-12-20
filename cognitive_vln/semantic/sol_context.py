@@ -6,7 +6,7 @@ from textwrap import shorten
 from ..habitat import signed_turn
 from ..pipeline.point_landmarks import point_only
 from ..pipeline.world import vector
-from .approach_refine import POINT_RAY
+from .approach_refine import is_point_approach
 from .directional_bindings import PROTOCOL as DIRECTIONAL_PROTOCOL
 from .map import project_on_path, route_evidence
 from .portal_discovery import SEMANTIC_ANCHOR_M
@@ -77,7 +77,8 @@ object. Check the final relation and the whole route even when a label matches."
 _EVIDENCE = """Observed size is [X span, height, Z span] in metres. observed_bounds_xz
 gives [[west,north],[east,south]] for the measured part only. To walk around
 an object check the ends and change of side against the actual path.
-near_point_estimate is approximate proximity with a clear floor ray only.
+near_point_estimate marks a nearby navigation node. The space between the node
+and the estimated object position may be blocked.
 observe_landmark names a historical viewpoint. Neither proves visibility or
 arrival. Compare door descriptions and connected rooms. nearest_openings,
 route_near_openings and near_openings give distance in metres only. A route
@@ -238,7 +239,7 @@ def map_facts(data):
             info["requires_visual_confirmation"] = True
             # Keep the point and the archived viewpoint separate on older
             # maps too. A region assigned from a point can be across a wall.
-            checked = [t for t in obj["targets"] if t.get("physical_proximity_method") == POINT_RAY]
+            checked = [t for t in obj["targets"] if is_point_approach(t)]
             if checked:
                 for target in checked:
                     bindings[target["node"]]["near_point_estimate"].append(eid)

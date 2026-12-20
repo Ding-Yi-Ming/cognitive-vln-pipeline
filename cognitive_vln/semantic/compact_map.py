@@ -177,7 +177,7 @@ def compact_navigation_map(data):
     Build all reference tables from the final bindings on every export.
     Keep measured geometry and the original review data intact.
     """
-    from .approach_refine import POINT_RAY,verified_near_target
+    from .approach_refine import is_point_approach,verified_near_target
     from ..pipeline.point_landmarks import point_only
     from .landmark_mapping import landmark_extent
     sem=data["semantic"];geo=data["geometry"];nodes=geo["nodes"]
@@ -212,13 +212,15 @@ def compact_navigation_map(data):
             if t.get("node") not in nodes:continue
             kind=t.get("kind")
             if kind=="near_landmark" and t.get("approach_quality") not in {None,"near"}:continue
-            if kind=="near_landmark" and point_only(row) and t.get("physical_proximity_method")!=POINT_RAY:continue
+            if kind=="near_landmark" and point_only(row) and not is_point_approach(t):continue
             if kind not in {"near_landmark","threshold"}:continue
             target=_pick(t,TARGET_FIELDS)
             if kind=="near_landmark":
                 target["approach_quality"]="near"
-                if verified_near_target(t):target["geometry_verified"]=True
-                if point_only(row):target["physical_proximity_method"]=POINT_RAY
+                if point_only(row):
+                    target["physical_proximity_method"]=t["physical_proximity_method"]
+                elif verified_near_target(t):
+                    target["geometry_verified"]=True
             targets.append(target)
         obj["targets"]=targets
         valid={t["node"] for t in targets}

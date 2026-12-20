@@ -29,7 +29,7 @@ from ..mapping.landmark_tiers import core_risk_needs_visual_review
 from .portal_review import bind_structural_portals, route_portal_events
 from .object_regions import bind_object_regions
 from .landmark_geometry import measured_cells, shape_risk_from_cells, thickness_rejection
-from .approach_refine import refine_object_approaches, bind_point, point_approach, POINT_RAY
+from .approach_refine import refine_object_approaches, bind_point, point_approach, is_point_approach
 from .entity_proximity import prefer_closer_verified_bindings, restore_entity_approaches
 
 
@@ -485,7 +485,7 @@ def route_evidence(data,path,node_ids,geometry_edges=(),*,flight_edges=None,prep
             continue
         if point_only(obj):
             target=next((t for t in obj.get("targets",[]) if t["node"] in via_nodes
-                         and t.get("physical_proximity_method")==POINT_RAY),None)
+                         and is_point_approach(t)),None)
             if target:
                 where=project(nodes[target["node"]]["position"],height_aware=True)
                 if where and where[0]<.4:

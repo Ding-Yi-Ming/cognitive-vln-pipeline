@@ -8,7 +8,8 @@ import pytest
 from cognitive_vln.pipeline.point_landmarks import POINT_MODE
 from cognitive_vln.mapping.geometry import Floor
 from cognitive_vln.semantic import sol_navigation as sol
-from cognitive_vln.semantic.approach_refine import POINT_RAY
+from cognitive_vln.semantic.approach_refine import POINT_RAY, POINT_PROXIMITY
+from cognitive_vln.semantic.compact_map import compact_navigation_map
 from cognitive_vln.semantic.directional_bindings import PROTOCOL, _refresh_points
 from cognitive_vln.semantic.map import route_evidence
 from cognitive_vln.semantic.sol_context import directional_preview, history_entry, map_facts
@@ -69,13 +70,61 @@ def test_high_point_keeps_observed_floor_and_clear_ray_in_navigation():
     assert nearby[0]["requires_visual_confirmation"]
     floor.occupied[10, :] = True
     _refresh_points(data, {0: floor, 1: upper})
-    assert obj["approach_state"] == "observation_only"
+    assert obj["approach_state"] == "point_approach"
+    assert obj["anchor"] in {"left", "right"}
+    assert obj["targets"][0]["physical_proximity_method"] == POINT_PROXIMITY
 
 
-def test_blocked_target_preserves_photograph_without_asserting_arrival():
+def test_blocked_point_uses_nearest_safe_node_without_claiming_clearance():
+    data, floor, nodes, obj = scene()
+    floor.occupied[10, :] = True
+    nodes["left"]["position"][0] = .65
+    nodes["other"] = dict(nodes["right"], position=[.84, 0., .15], regions=["elsewhere"])
+    nodes["unsafe"] = dict(nodes["right"], position=[.75, 0., .15])
+    nodes["no_stop"] = dict(nodes["right"], position=[.86, 0., .15],
+                            navigation_attributes={"can_stop": False})
+    _refresh_points(data, {0: floor})
+    assert obj["anchor"] == "left"
+    target, = obj["targets"]
+    assert target["physical_proximity_method"] == POINT_PROXIMITY
+    assert target["requires_visual_confirmation"]
+    assert target["approximate_range_m"] == .2
+    assert map_facts(data)[1]["left"] == {"near_point_estimate": ["mirror"]}
+    ev, = route_evidence(data, [[.15, 0., .15], [.65, 0., .15]], ["left"])
+    assert ev["type"] == "near_point_estimate" and ev["requires_visual_confirmation"]
+    compact = compact_navigation_map(data)
+    kept, = compact["semantic"]["entities"]["mirror"]["targets"]
+    assert kept["physical_proximity_method"] == POINT_PROXIMITY
+    assert not kept.get("geometry_verified")
+    assert compact_navigation_map(compact) == compact
+    assert not compact["geometry"]["edges"]
+
+
+def test_obstructed_representative_retries_retained_measurements_before_fallback():
+    data, floor, nodes, obj = scene()
+    floor.occupied[10, :] = True
+    def sample(ref, x, support, **flags):
+        return dict(frame=ref, values=dict(center_xyz=[x, 1., .15],
+                    depth_quality=dict(point_depth_pixels=support), **flags))
+    obj["detections"] = [sample("f:front", .85, 500), sample("weak", .58, 3),
+                         sample("good", 1.19, 100), sample("removed", .56, 1000),
+                         sample("reflection", .57, 900, possible_reflection=True)]
+    obj["evidence_refs"] += ["weak", "good", "reflection"]
+    for _ in range(2):
+        _refresh_points(data, {0: floor})
+        assert obj["position"] == [1.19, 1., .15]
+        assert obj["anchor"] == "right"
+        target, = obj["targets"]
+        assert target["point_ref"] == "good"
+        assert target["physical_proximity_method"] == POINT_RAY
+        assert target["approximate_range_m"] == .04
+
+
+def test_missing_point_preserves_photograph_without_asserting_arrival():
     data, f, nodes, obj = scene()
     audit = {"point_approach_entities": 1}
     data["semantic_observation_audit"] = {"approach_refinement": audit}
+    obj["position"] = None
     f.occupied[10, :] = True
     assert "left" not in map_facts(data)[1]  # unmodified legacy map
     path = [[.15, 0., .15], [.55, 0., .15]]

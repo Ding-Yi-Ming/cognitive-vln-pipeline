@@ -29,7 +29,7 @@ from .candidate_ranker import select_candidates
 from .candidate_supplement import propose, ACTION_LABELS, PROTOCOL as SUPPLEMENT_PROTOCOL
 from .live_semantics import LiveSemantic
 from .annotation import approach_clear
-from .approach_refine import POINT_RAY
+from .approach_refine import is_point_approach
 from .task_query import region_matches, matches_target, target_approaches
 from .visual_evidence import save_current, decision_visual
 from .evidence_trust import usable_object, semantic_hint, object_trust
@@ -310,10 +310,9 @@ class Planner:
         self.targets={}
         for eid,e in self.entities.items():
             if point_only(e):
-                # Historical proximity-only records lack a checked ray. Do
-                # not reinstate them when loading a map before it is rebound.
+                # Only explicitly bound safe nodes are usable as point estimates.
                 e["targets"] = [t for t in e["targets"] if t["kind"] != "near_landmark"
-                                or t.get("physical_proximity_method") == POINT_RAY]
+                                or is_point_approach(t)]
                 if not e["targets"]:
                     e["anchor"] = e["decision_anchor"] = e["coarse_anchor"] = None
             for target in e["targets"]:

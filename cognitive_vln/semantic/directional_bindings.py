@@ -13,7 +13,7 @@ from ..mapping.geometry import Floor
 from ..mapping.original_photos import is_original
 from ..mapping.semantic import refresh_dimensions
 from .annotation import approach_fact
-from .approach_refine import (NEAR_M, POINT_RAY, approach_range, bind_point,
+from .approach_refine import (NEAR_M, POINT_BINDING_PROTOCOL, approach_range, bind_point,
                               verified_near_target)
 from .evidence_trust import object_trust
 from .large_physical_approaches import clear_surface_ray, PHYSICAL_STATUS
@@ -163,7 +163,7 @@ def enrich(data, inherited=None):
     from .map import Observations, rebuild_route_graph
     existing = data["source"].get("directional_bindings") == PROTOCOL
     previous = data.get("semantic_observation_audit", {}).get("directional_bindings", {})
-    if existing and previous.get("point_protocol") == POINT_RAY:
+    if existing and previous.get("point_protocol") == POINT_BINDING_PROTOCOL:
         return previous
     nodes, edges = data["geometry"]["nodes"], data["geometry"]["edges"]
     floors = {r["id"]: Floor.load(r) for r in data["floor_maps"]}
@@ -237,7 +237,7 @@ def enrich(data, inherited=None):
     if existing:
         audit = {**previous, "high_after": len(new_high),
                  "promoted": sorted(set(previous.get("promoted", [])) | (new_high - high))}
-    audit.update(point_protocol=POINT_RAY, point_bindings=points)
+    audit.update(point_protocol=POINT_BINDING_PROTOCOL, point_bindings=points)
     data["source"]["directional_bindings"] = PROTOCOL
     data.setdefault("semantic_observation_audit", {})["directional_bindings"] = audit
     return audit

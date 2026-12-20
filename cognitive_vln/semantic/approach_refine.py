@@ -20,6 +20,8 @@ from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface
 NEAR_M = 1.10
 POINT_PREFERRED_M = 3.0
 POINT_RAY = "approximate_point_clear_floor_ray_v1"
+POINT_PROXIMITY = "approximate_point_same_region_v1"
+POINT_BINDING_PROTOCOL = "measured_point_prefer_clear_ray_v2"
 PROTOCOL = "geometry_first_multiview_landing_v9_surface_coverage"
 ATTACHMENT_PROTOCOL = "measured_semantic_carrier_shared_landing_v2"
 ATTACHMENT_CONTAINMENT = .80
@@ -177,7 +179,33 @@ def _align_primary(obj, nodes):
     obj["anchor"] = primary["node"]
 
 
-def point_approach(nodes, views, position, *, region=None, safe=None, poses=(), refs=(), floors=None):
+def is_point_approach(target):
+    return (target.get("kind") == "near_landmark"
+            and target.get("physical_proximity_method") in (POINT_RAY, POINT_PROXIMITY))
+
+
+def _point_samples(position, detections, refs):
+    """Try the fused representative first, then retained samples by depth support."""
+    samples = {}
+    for obs in detections:
+        v = obs["values"]
+        xyz = v.get("center_xyz")
+        if (xyz is None or v.get("possible_reflection") or obs["frame"] not in refs
+                or len(xyz) != 3 or not np.isfinite(xyz).all()):
+            continue
+        count = v.get("depth_quality", {}).get("point_depth_pixels", 0)
+        key = tuple(xyz)
+        rank = (-count, obs["frame"])
+        if key not in samples or rank < samples[key]:
+            samples[key] = rank
+    if position is not None:
+        yield position, samples.pop(tuple(position), (0, None))[1]
+    for xyz in sorted(samples, key=lambda p: (samples[p], p)):
+        yield list(xyz), samples[xyz][1]
+
+
+def point_approach(nodes, views, position, *, region=None, safe=None, poses=(), refs=(), floors=None,
+                   detections=()):
     """Select one existing safe node, with a soft point-centre distance
     preference instead of the measured object's 1.1 m surface gate.
     Never invent object coordinates or claim a fallback is a verified sightline.
@@ -212,20 +240,28 @@ def point_approach(nodes, views, position, *, region=None, safe=None, poses=(), 
     def pose_gap(n):
         p=nodes[n]["position"]
         return min((dist(p,q) for _,q in poses if abs(p[1]-q[1])<=.45),default=float("inf"))
-    def clear(n):
+    def clear(n, xyz):
         row = nodes[n]
         floor = floors[row["floor"]]
         # A hanging landmark can be high above its observed floor. Check the
         # horizontal footprint while keeping the observed floor restriction.
-        return clear_surface_ray(floor, row["position"], np.asarray(position), blocked[row["floor"]])
+        return clear_surface_ray(floor, row["position"], np.asarray(xyz), blocked[row["floor"]])
 
-    # A point can be on the wrong face of a wall in its assigned room.
-    # A stored camera station is still useful, but only as a viewpoint.
+    # A point can lie behind its own surface. The node must still be safe.
+    # The segment to the estimate is never added to the navigation graph.
+    proximity = point_ref = None
     if floors is not None:
         candidates = region_nodes if region is not None else list(observed)
-        nearby = [n for n in candidates if position is not None and clear(n)]
-        if nearby:
-            candidates = nearby
+        for xyz, sample_ref in _point_samples(position, detections, refs):
+            nearby = [n for n in candidates if clear(n, xyz)]
+            if nearby:
+                position, point_ref = xyz, sample_ref
+                candidates, proximity = nearby, POINT_RAY
+                break
+            if region_nodes and proximity is None:
+                position, point_ref = xyz, sample_ref
+                proximity = POINT_PROXIMITY
+        if proximity:
             method = "approximate_point_proximity"
         elif observed:
             n = min(observed, key=lambda n: (pose_gap(n), gap(n), n))
@@ -274,7 +310,8 @@ def point_approach(nodes, views, position, *, region=None, safe=None, poses=(), 
              "visibility_method":"registered_observation" if n in observed else method,
              "localization_quality":"approximate" if position is not None else "view_only",
              "requires_visual_confirmation":True,
-             **({"physical_proximity_method":POINT_RAY} if floors is not None else {}),
+             **({"physical_proximity_method":proximity} if proximity else {}),
+             **({"point_xyz":position,"point_ref":point_ref} if point_ref else {}),
              **({"approximate_range_m":round(gap(n),3),
                  "outside_preferred_radius":gap(n)>POINT_PREFERRED_M} if position is not None else {})}]
 
@@ -283,7 +320,10 @@ def bind_point(obj, nodes, floors, frames):
     refs = obj.get("evidence_refs", [])
     targets = point_approach(nodes, obj.get("views", []), obj.get("position"),
                              region=obj.get("region"), floors=floors,
-                             poses=captured_poses(refs, frames), refs=refs)
+                             poses=captured_poses(refs, frames), refs=refs, detections=obj.get("detections", ()))
+    if targets and "point_xyz" in targets[0]:
+        obj["position"] = targets[0]["point_xyz"]
+        obj["localization_quality"] = "approximate"
     obj["targets"] = targets
     obj["anchor"] = targets[0]["node"] if targets else None
     obj["approach_state"] = ("no_visible_landing" if not targets else
