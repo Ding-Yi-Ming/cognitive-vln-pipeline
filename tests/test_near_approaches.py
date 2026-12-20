@@ -17,6 +17,7 @@ from cognitive_vln.semantic.entity_proximity import prefer_closer_verified_bindi
 from cognitive_vln.semantic.large_physical_approaches import physical_landings, PHYSICAL_STATUS
 from cognitive_vln.semantic.ordered_retrieval import instruction_mentions
 from cognitive_vln.semantic.map_only_policy import query_anchors
+from cognitive_vln.semantic.map import validate_frozen_rooms
 from cognitive_vln.semantic.navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
 
 
@@ -321,6 +322,31 @@ class LargePhysicalApproaches(unittest.TestCase):
 
 
 class NearApproaches(unittest.TestCase):
+    def test_frozen_rooms_allow_only_new_in_room_approaches(self):
+        data, floor, obj = fixture()
+        data["semantic"]["regions"]["r"].update(category="bathroom", status="confirmed")
+        frozen = deepcopy(data)
+        refine_object_approaches(data, [floor], Observer(floor.xyz((16, 1))))
+        validate_frozen_rooms(frozen, data)
+        landing = obj["anchor"]
+        for change in (dict(cell=[30, 1]), dict(floor=1), dict(regions=["other"]),
+                       dict(generated_for_approach=False)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                bad = deepcopy(data)
+                bad["geometry"]["nodes"][landing].update(change)
+                validate_frozen_rooms(frozen, bad)
+        members = data["semantic"]["regions"]["r"]["nodes"]
+        for change in (dict(nodes=members[:-1]), dict(nodes=members[1:]),
+                       dict(nodes=members + [landing]), dict(cells=[]),
+                       dict(category="kitchen"), dict(status="uncertain")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                bad = deepcopy(data)
+                bad["semantic"]["regions"]["r"].update(change)
+                validate_frozen_rooms(frozen, bad)
+        data["geometry"]["nodes"][members[0]]["regions"] = ["other"]
+        with self.assertRaises(ValueError):
+            validate_frozen_rooms(frozen, data)
+
     def test_observed_cell_generates_connected_node_and_reuses_it(self):
         data, f, obj = fixture()
         data["semantic"]["entities"]["b"] = deepcopy(obj)

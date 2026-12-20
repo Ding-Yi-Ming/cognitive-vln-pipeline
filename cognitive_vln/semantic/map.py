@@ -915,6 +915,41 @@ def summarize(data):
                                  for t in sorted({r["type"] for r in data["semantic"]["relations"].values()})}}
 
 
+def validate_frozen_rooms(old, result):
+    """Keep the partition and original stations fixed while adding object approaches."""
+    frozen = old["semantic"]["regions"]
+    current = result["semantic"]["regions"]
+    original = old["geometry"]["nodes"]
+    nodes = result["geometry"]["nodes"]
+    if current.keys() != frozen.keys():
+        raise ValueError("object processing changed frozen room identities")
+    added = nodes.keys() - original.keys()
+    for rid, room in frozen.items():
+        row = current[rid]
+        count = len(room["nodes"])
+        if (any(row[key] != room[key] for key in ("category", "cells", "floor", "status"))
+                or row["nodes"][:count] != room["nodes"]):
+            raise ValueError("object processing changed frozen room memberships: " + rid)
+        for key in room["nodes"]:
+            if key not in nodes or any(nodes[key][k] != original[key][k] for k in ("floor", "cell", "regions")):
+                raise ValueError("object processing changed frozen station: " + key)
+        extra = row["nodes"][count:]
+        if not extra:
+            continue
+        cells = set(map(tuple, room["cells"]))
+        for key in extra:
+            if key not in added:
+                raise ValueError("unexpected station in frozen room: " + key)
+            node = nodes[key]
+            if (node.get("generated_for_approach") is not True
+                    or node["regions"] != [rid] or node["floor"] != room["floor"]
+                    or tuple(node["cell"]) not in cells):
+                raise ValueError("invalid approach station in frozen room: " + key)
+            added.remove(key)
+    if added:
+        raise ValueError("unassigned approach stations: " + str(sorted(added)))
+
+
 @timed("final_map")
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
@@ -970,12 +1005,7 @@ def main(argv=None):
         raise ValueError("review scene differs from capture")
     with agent_context(agent):
         result=build_geometry_evidence(auto,review,capture,traces,online_state=agent.store.state)
-    frozen = old["semantic"]["regions"]
-    current = result["semantic"]["regions"]
-    if current.keys()!=frozen.keys() or any(
-            current[rid][key]!=room[key] for rid,room in frozen.items()
-            for key in ("category","cells","nodes","status")):
-        raise ValueError("object processing changed frozen room memberships")
+    validate_frozen_rooms(old, result)
     if agent is not None:agent.sync_map(result,MapAgentPhase.KNOWLEDGE_AUDIT)
     request=read_json(dest/"gpt_review"/"review_request.json")["input"]
     selected=set(request["selected_view_refs"])
