@@ -24,6 +24,56 @@ def _clean(value):
 def _pick(row,keys):
     return {k:_clean(row[k]) for k in keys if k in row}
 
+def _select_node_landmarks(entities, evidence, graph, nodes):
+    """Keep one approach per displayed name at each node. Never remove an entity."""
+    winners = {}
+    high = set(graph.get("nodes", ()))
+    for eid, obj in entities.items():
+        name = " ".join((obj.get("name") or obj.get("category") or eid).casefold().split())
+        raw = evidence.get(eid, {})
+        views = len(set(raw.get("evidence_refs") or ()))
+        attrs = sum(bool(v) for v in (obj.get("attributes") or {}).values())
+        for index, target in enumerate(obj["targets"]):
+            if target.get("kind") != "near_landmark":
+                continue  # thresholds carry connectivity, not proximity
+            key = target["node"], name
+            gap = target.get("approach_range_m")
+            rank = (target.get("geometry_verified") is not True,
+                    obj.get("localization_quality") == "approximate",
+                    -views, -attrs, gap if gap is not None else float("inf"),
+                    target.get("approach_role") != "primary", eid, index)
+            if key not in winners or rank < winners[key]:
+                winners[key] = rank
+    keep = {rank[-2:] for rank in winners.values()}
+    for eid, obj in entities.items():
+        before = obj["targets"]
+        targets = [t for i,t in enumerate(before)
+                   if t.get("kind") != "near_landmark" or (eid,i) in keep]
+        if len(targets) == len(before):
+            continue
+        obj["targets"] = targets
+        valid = {t["node"] for t in targets}
+        if obj.get("anchor") not in valid:
+            obj["anchor"] = next((t["node"] for t in targets), None)
+        if targets and not any(t.get("approach_role") == "primary" for t in targets):
+            primary = next(t for t in targets if t["node"] == obj["anchor"])
+            if primary["kind"] == "near_landmark":
+                primary["approach_role"] = "primary"
+        if obj.get("decision_anchor") and obj["decision_anchor"] not in valid:
+            obj["decision_anchor"] = next((t["node"] for t in targets
+                if t["node"] in high and t.get("geometry_verified")), None)
+        if obj.get("coarse_anchor") in {t["node"] for t in before} - valid or not targets:
+            obj["coarse_anchor"] = obj.get("decision_anchor")
+        if not obj.get("decision_anchor") and obj.get("navigation_role") == "global_landmark":
+            obj["navigation_role"] = "local_object"
+
+    bindings = {n: set() for n in nodes}
+    for eid, obj in entities.items():
+        for target in obj["targets"]:
+            bindings[target["node"]].add(eid)
+    return bindings
+
+
 def compact_navigation_map(data):
     """Remove evidence after final fusion/review, not while mapping.
 
@@ -31,7 +81,14 @@ def compact_navigation_map(data):
     rejected objects are removed. Keep all measured physical edges/floors.
     Never turn a historical viewpoint into an approach or a traversable edge.
     """
-    if data.get("source",{}).get("navigation_map_protocol")==PROTOCOL:return deepcopy(data)
+    if data.get("source",{}).get("navigation_map_protocol")==PROTOCOL:
+        out = deepcopy(data)
+        entities = out["semantic"]["entities"]
+        nodes = out["geometry"]["nodes"]
+        bindings = _select_node_landmarks(entities, {}, out["decision_graph"], nodes)
+        for n, ids in bindings.items():
+            nodes[n]["entities"] = sorted(ids)
+        return out
     from .approach_refine import POINT_RAY,verified_near_target
     from ..pipeline.point_landmarks import point_only
     from .landmark_mapping import landmark_extent
@@ -79,9 +136,7 @@ def compact_navigation_map(data):
         if obj.get("decision_anchor") not in valid:obj["decision_anchor"]=None
         if not targets:obj["coarse_anchor"]=None
         entities[eid]=obj
-    bindings={n:set() for n in nodes}
-    for eid,row in entities.items():
-        for t in row["targets"]:bindings[t["node"]].add(eid)
+    bindings = _select_node_landmarks(entities, sem.get("entities", {}), data["decision_graph"], nodes)
     new_nodes={}
     for n,row in nodes.items():
         clean=_clean(row)
