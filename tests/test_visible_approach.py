@@ -7,6 +7,7 @@ import numpy as np
 
 from cognitive_vln.mapping.geometry import Floor
 from cognitive_vln.semantic.annotation import approach_clear
+from cognitive_vln.semantic.compact_map import compact_navigation_map
 from cognitive_vln.semantic.map import Observations, make_entity
 
 
@@ -107,6 +108,12 @@ class VisibleApproachTests(unittest.TestCase):
         refs=[n+":front" for n in obs.nodes]
         return obs,refs,[2.,.75,-3.]
 
+    def exported_nodes(self, obs, result):
+        data = dict(geometry=dict(nodes=obs.nodes, edges={}), decision_graph=dict(nodes=[], edges={}),
+                    semantic=dict(entities={"object": result}, regions={}))
+        obj = compact_navigation_map(data)["semantic"]["entities"]["object"]
+        return {t["node"] for t in obj["targets"]}
+
     def test_long_object_keeps_both_ends_without_redundant_nodes(self):
         obs,refs,pos=self.multi_view_fixture()
         detections=[{"frame":r,"values":{"center_xyz":pos,
@@ -114,9 +121,10 @@ class VisibleApproachTests(unittest.TestCase):
         result=make_entity("sofa","sofa","sofa",[],pos,refs,obs,"multi_view_detection",
                            "sam31_depth",detections=detections)
         self.assertEqual(result["anchor"],"middle")
-        self.assertEqual({t["node"] for t in result["targets"]},{"left","middle","right"})
+        self.assertEqual({t["node"] for t in result["targets"]},set(obs.nodes))
+        self.assertEqual(self.exported_nodes(obs, result), {"left","middle","right"})
         self.assertEqual([t["approach_role"] for t in result["targets"]],
-                         ["primary","alternative","alternative"])
+                         ["primary"]+["alternative"]*4)
         self.assertEqual(len(result["views"]),5)
         self.assertEqual(len(result["evidence_refs"]),5)
 
@@ -126,15 +134,16 @@ class VisibleApproachTests(unittest.TestCase):
                       "bounds_xyz":[[.6,.3,-3.2],[3.4,1.,-2.8]]}} for r in refs]
         result=make_entity("sofa","sofa","sofa",[],pos,refs,obs,"multi_view_detection",
                            "sam31_depth",detections=detections)
-        self.assertEqual([t["node"] for t in result["targets"]],["middle"])
+        self.assertEqual(len(result["targets"]),5)
+        self.assertEqual(self.exported_nodes(obs, result), {"middle"})
 
-    def test_same_views_of_small_object_still_have_one_target(self):
+    def test_small_object_uses_the_same_direction_rule(self):
         obs,refs,pos=self.multi_view_fixture()
         detections=[{"frame":r,"values":{"center_xyz":pos,
                       "bounds_xyz":[[1.8,.6,-3.2],[2.2,.8,-2.8]]}} for r in refs]
         result=make_entity("cup","cup","cup",[],pos,refs,obs,"multi_view_detection",
                            "sam31_depth",detections=detections)
-        self.assertEqual([t["node"] for t in result["targets"]],["middle"])
+        self.assertEqual(self.exported_nodes(obs, result), {"left","middle","right"})
 
     def test_fused_bed_retains_more_than_six_observed_approaches(self):
         obs,_,_=fixture(self.tmp_path)
@@ -174,9 +183,7 @@ class VisibleApproachTests(unittest.TestCase):
         with patch.object(obs,"depth_visible",wraps=obs.depth_visible) as visibility:
             result=make_entity("bed","bed","bed",[],pos,["f:front"],obs,
                                "multi_view_detection","sam31_depth",detections=[detection])
-        visibility.assert_called_with("f:front","closer",pos)
-        # Checked for primary and again for the diverse alternative.
-        self.assertGreaterEqual(visibility.call_count,2)
+        visibility.assert_called_once_with("f:front","closer",pos)
         self.assertEqual([t["node"] for t in result["targets"]],["observed"])
 
     def test_partial_views_have_extent_even_without_boxes(self):

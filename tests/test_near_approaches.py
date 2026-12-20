@@ -14,7 +14,7 @@ from cognitive_vln.mapping.semantic import decision_graph, refresh_dimensions
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
 from cognitive_vln.semantic.approach_refine import refine_object_approaches, navigation_attachment_candidates
 from cognitive_vln.semantic.entity_proximity import prefer_closer_verified_bindings
-from cognitive_vln.semantic.large_physical_approaches import bed_panel_surfaces, physical_landings, PHYSICAL_STATUS
+from cognitive_vln.semantic.large_physical_approaches import matching_surface_parts, physical_landings, PHYSICAL_STATUS
 from cognitive_vln.semantic.ordered_retrieval import instruction_mentions
 from cognitive_vln.semantic.map_only_policy import query_anchors
 from cognitive_vln.semantic.navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
@@ -267,7 +267,7 @@ class SharedLandmarkApproaches(unittest.TestCase):
         self.assertEqual(child["anchor"], previous)
 
 
-class LargePhysicalApproaches(unittest.TestCase):
+class PhysicalApproaches(unittest.TestCase):
     def large_fixture(self):
         data, f, obj = fixture()
         obj.update(category="sofa", region="r", position=[1.2, .8, .15],
@@ -292,7 +292,7 @@ class LargePhysicalApproaches(unittest.TestCase):
         self.assertEqual(new[0]["approach_role"], "alternative")
         self.assertEqual(new[0]["kind"], "near_landmark")
         self.assertNotIn("visibility_method", new[0])
-        self.assertEqual(data["semantic_observation_audit"]["approach_refinement"]["large_physical_added"], 1)
+        self.assertEqual(data["semantic_observation_audit"]["approach_refinement"]["physical_added"], 1)
         refine_object_approaches(data, [f], Observer(f.xyz((25, 1)), False))
         self.assertEqual(obj["anchor"], "g00001")
         self.assertEqual([t["node"] for t in obj["targets"]], ["g00001", "g00000"])
@@ -306,7 +306,37 @@ class LargePhysicalApproaches(unittest.TestCase):
             self.assertEqual([t["node"] for t in obj["targets"] if t["approach_role"] == "primary"],
                              ["g00001"])
 
-    def test_only_unambiguous_measured_board_extends_bed_surface(self):
+    def test_physical_primary_replaces_pending_role_and_revisit(self):
+        data, f, obj = self.large_fixture()
+        obj.update(targets=[], anchor=None)
+        refine_object_approaches(data, [f], Observer(f.xyz((25, 1)), False))
+        self.assertEqual(obj["approach_state"], "near")
+        primary, = [t for t in obj["targets"] if t.get("approach_role") == "primary"]
+        self.assertEqual(primary["node"], obj["anchor"])
+        self.assertEqual(primary["status"], PHYSICAL_STATUS)
+        self.assertFalse(data["approach_revisit_requests"])
+        audit = data["semantic_observation_audit"]["approach_refinement"]
+        self.assertEqual(audit["physical_new_primary"], 1)
+        self.assertEqual(audit["trusted_verified_visibility"], 0)
+
+    def test_small_object_can_use_nodes_on_opposite_sides(self):
+        data, f, obj = self.large_fixture()
+        obj.update(category="cup", position=[.3, .8, .15])
+        points = [[x, .8, .15] for x in np.arange(.2, .41, .025)]
+        obj["detections"][0]["values"] = {GRAPH_FIELD: encode_surface(points, GRAPH_VOXEL_M),
+                                          "bounds_xyz": [[.2, .8, .15], [.4, .8, .15]]}
+        refine_object_approaches(data, [f], Observer(f.xyz((25, 1)), False))
+        self.assertEqual({t["node"] for t in obj["targets"]}, {"g00000", "g00001"})
+
+    def test_extra_camera_station_cannot_bypass_a_blocked_surface_ray(self):
+        data, f, obj = self.large_fixture()
+        obj["targets"].append(dict(obj["targets"][0], node="g00000", approach_role="alternative"))
+        f.occupied[1, :] = True
+        f.free[1, :] = False
+        refine_object_approaches(data, [f], Observer(f.xyz((25, 1)), False))
+        self.assertEqual([t["node"] for t in obj["targets"]], ["g00001"])
+
+    def test_only_unambiguous_measured_parts_extend_owner_surface(self):
         def entity(name, z, height=.8):
             points = [[x, height, z] for x in np.arange(1., 2.51, .025)]
             return dict(category=name, status="confirmed", region="r", position=[1.75, height, z],
@@ -315,13 +345,16 @@ class LargePhysicalApproaches(unittest.TestCase):
         bed = entity("bed", 1.5)
         board = entity("headboard", 1.35)
         entities = {"b": bed, "h": board}
-        panels = bed_panel_surfaces(entities)
-        self.assertEqual(set(panels["b"]), {"h"})
-        self.assertFalse(bed_panel_surfaces(dict(entities, other=deepcopy(bed))))
+        parts = matching_surface_parts(entities)
+        self.assertEqual(set(parts["b"]), {"h"})
+        for owner, part in (("cabinet", "drawer"), ("table", "tabletop")):
+            pair = {"o": entity(owner, 1.5), "p": entity(part, 1.35)}
+            self.assertEqual(set(matching_surface_parts(pair)["o"]), {"p"})
+        self.assertFalse(matching_surface_parts(dict(entities, other=deepcopy(bed))))
         for invalid in (dict(board, region="other"), dict(board, status="uncertain"),
                         entity("footboard", .5), entity("headboard", 1.35, 2.),
                         entity("cabinet", 1.35)):
-            self.assertFalse(bed_panel_surfaces({"b": bed, "h": invalid}))
+            self.assertFalse(matching_surface_parts({"b": bed, "h": invalid}))
 
         nav = np.ones((40, 40), bool)
         f = Floor(0, 0., .1, (0, 0), nav.copy(), ~nav, np.ones_like(nav, float), nav, links=set())
@@ -329,11 +362,11 @@ class LargePhysicalApproaches(unittest.TestCase):
         f.occupied[:, 13:16] = True
         args = (bed, nodes, f, "r", {(17, 8)})
         self.assertFalse(physical_landings(*args, near_m=1.1))
-        target, = physical_landings(*args, near_m=1.1, panels=panels["b"])
+        target, = physical_landings(*args, near_m=1.1, parts=parts["b"])
         self.assertEqual(target["surface_component"], "h")
         self.assertEqual(target["node"], "top")
         f.occupied[:, 11] = True
-        self.assertFalse(physical_landings(*args, near_m=1.1, panels=panels["b"]))
+        self.assertFalse(physical_landings(*args, near_m=1.1, parts=parts["b"]))
 
     def test_rejects_occupied_ray_wrong_region_and_unreachable_node(self):
         data, f, obj = self.large_fixture()
@@ -347,7 +380,7 @@ class LargePhysicalApproaches(unittest.TestCase):
         f.free[1, :] = False
         self.assertFalse(physical_landings(obj, nodes, f, "r", reachable, near_m=1.1))
 
-    def test_no_bbox_only_or_small_surface_completion(self):
+    def test_rejects_missing_surface_and_two_isolated_voxels(self):
         data, f, obj = self.large_fixture()
         nodes = data["geometry"]["nodes"]
         reachable = {tuple(c) for c in np.argwhere(f.nav)}

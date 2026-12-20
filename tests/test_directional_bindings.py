@@ -46,7 +46,7 @@ def station(x, z, **kwargs):
 
 
 def grid():
-    return SimpleNamespace(id=1, contains=lambda c: True, index=lambda p: (0, 0))
+    return SimpleNamespace(id=1, cell=.1, free=np.ones((1, 1), bool), contains=lambda c: True, index=lambda p: (0, 0))
 
 
 @pytest.mark.parametrize("changes", [
@@ -60,7 +60,7 @@ def test_ineligible_landing(changes):
     assert not _eligible({**node, **changes}, "room", grid(), np.array([[False]]))
 
 
-def test_require_depth_and_keep_one_alternative_per_direction():
+def test_require_depth_but_leave_direction_selection_to_export():
     nodes = {"main": station(0, -.8), "same": station(0, -.7), "opposite": station(0, .9),
              "closer": station(0, .65), "far": station(2, 0)}
     primary = {"node": "main", "kind": "near_landmark", "approach_quality": "near",
@@ -74,7 +74,9 @@ def test_require_depth_and_keep_one_alternative_per_direction():
     observer.multi_view_sightline.return_value = None
     assert not list(_alternatives(*args))
     observer.multi_view_sightline.return_value = ["a:f", "b:f"]
-    alt, = _alternatives(*args)
+    alternatives = list(_alternatives(*args))
+    assert {t["node"] for t in alternatives} == {"opposite", "same", "closer"}
+    alt = alternatives[0]
     assert alt["node"] == "opposite" and alt["approach_range_m"] == .7
     assert alt["visibility_evidence_refs"] == ["a:f", "b:f"]
     assert obj["targets"] == [primary]

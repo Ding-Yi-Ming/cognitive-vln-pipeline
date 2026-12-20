@@ -14,11 +14,11 @@ from ..mapping.original_photos import is_original
 from ..mapping.semantic import refresh_dimensions
 from .annotation import approach_fact
 from .approach_refine import (NEAR_M, POINT_RAY, approach_range, bind_point,
-                              directional_approaches, verified_near_target)
+                              verified_near_target)
 from .evidence_trust import object_trust
-from .large_physical_approaches import PHYSICAL_STATUS
+from .large_physical_approaches import clear_surface_ray, PHYSICAL_STATUS
 
-PROTOCOL = "observed_directional_approaches_v1"
+PROTOCOL = "observed_directional_approaches_v2"
 
 
 def _observation(obs):
@@ -100,9 +100,7 @@ def _eligible(node, room, floor, blocked):
 def _alternatives(obj, nodes, floor, blocked, observer, measurements, bounds, high):
     targets = obj["targets"]
     used = {t["node"] for t in targets}
-    near = [t for t in targets if _near(t)]
     center = obj["position"]
-    sectors = {side(nodes[t["node"]]["position"], center) for t in near}
     candidates = []
     for nid, node in nodes.items():
         if nid in used or not _eligible(node, obj["region"], floor, blocked):
@@ -112,17 +110,11 @@ def _alternatives(obj, nodes, floor, blocked, observer, measurements, bounds, hi
         if .01 < gap <= NEAR_M and side(point, center):
             candidates.append((nid not in high, gap, nid))
     for _, gap, nid in sorted(candidates):
-        sector = side(nodes[nid]["position"], center)
-        if sector in sectors:
-            continue
-        # Keep primary/previously verified alternatives even if a new point is closer.
-        probe = {"node": nid}
-        if any(len(directional_approaches(nodes, center, [t, probe])) == 1 for t in near):
-            continue
         point = nodes[nid]["position"]
         for m in sorted(measurements, key=lambda x: dist(point, x["point"])):
             ref, surface = m["frame"], m["point"]
-            if abs(surface[1] - point[1]) > 2. or ":" not in ref:
+            if (":" not in ref or dist(point[::2], surface[::2]) > NEAR_M + 1e-8
+                    or not clear_surface_ray(floor, point, np.asarray(surface), blocked)):
                 continue
             frame, view = ref.split(":", 1)
             views = observer.frames.get(frame, {}).get("views", {})
@@ -138,8 +130,6 @@ def _alternatives(obj, nodes, floor, blocked, observer, measurements, bounds, hi
                 visibility_method="rgbd_sightline" if len(evidence) == 1 else "rgbd_multiview_sightline",
                 visibility_evidence_refs=evidence, measured_surface_xyz=surface,
                 directional_source=m.get("donor", "retained"))
-            near.append(t)
-            sectors.add(sector)
             yield t
             break
 
@@ -211,9 +201,9 @@ def enrich(data, inherited=None):
         candidates = [t for t in obj["targets"] if _near(t)
                       and side(nodes[t["node"]]["position"], obj["position"])]
         primary = next((t for t in candidates if t["node"] == obj["decision_anchor"]), None)
-        distinct = directional_approaches(nodes, obj["position"], candidates, preferred=primary)
+        # Sides select high-level route representatives only. Keep all local candidates.
         by_side = {}
-        for t in sorted(distinct, key=lambda t: (t is not primary, t["node"] not in high,
+        for t in sorted(candidates, key=lambda t: (t is not primary, t["node"] not in high,
                                                  t["approach_range_m"], t["node"])):
             by_side.setdefault(side(nodes[t["node"]]["position"], obj["position"]), t)
         if len(by_side) < 2:

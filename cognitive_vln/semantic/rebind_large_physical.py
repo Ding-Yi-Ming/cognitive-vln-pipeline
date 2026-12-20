@@ -1,14 +1,12 @@
-"""A/B test large-object physical bindings on a frozen map, without remapping."""
+"""A/B test object approaches on a frozen map, without remapping."""
 import argparse
 from collections import defaultdict
 from pathlib import Path
 
 from ..io import read_json, write_json
 from ..mapping.geometry import Floor
-from ..pipeline.point_landmarks import point_only
-from .evidence_trust import object_trust
 from .approach_refine import NEAR_M
-from .large_physical_approaches import bed_panel_surfaces, physical_landings, PHYSICAL_STATUS
+from .large_physical_approaches import physical_candidates, PHYSICAL_STATUS
 
 
 def complete_frozen_bindings(data):
@@ -51,16 +49,7 @@ def complete_frozen_bindings(data):
                     reachable[fid].add(other)
                     queue.append(other)
     added, affected = 0, {}
-    panels = bed_panel_surfaces(entities)
-    for eid, obj in entities.items():
-        rid = obj.get("region")
-        if (object_trust(obj) not in {"verified", "reliable"} or point_only(obj)
-                or obj.get("position") is None or rid not in regions):
-            continue
-        f = floors[regions[rid]["floor"]]
-        extra = physical_landings(obj, nodes, f, rid, reachable[f.id], near_m=NEAR_M, panels=panels.get(eid))
-        if not extra:
-            continue
+    for eid, obj, extra in physical_candidates(entities, nodes, regions, floors, reachable, near_m=NEAR_M):
         obj.setdefault("targets", []).extend(extra)
         added += len(extra)
         affected[eid] = [t["node"] for t in extra]
@@ -79,13 +68,13 @@ def complete_frozen_bindings(data):
                     semantic_roles.append(role)
             attrs = node.setdefault("navigation_attributes", {})
             attrs["approach_entities"] = sorted(set(attrs.get("approach_entities", [])) | {eid})
-    audit = {"protocol": "frozen_large_physical_binding_overlay_v1",
+    audit = {"protocol": "frozen_physical_binding_overlay_v2",
              "near_threshold_m": NEAR_M, "added": added,
              "affected_entities": len(affected), "added_by_entity": affected,
              "total_physical_bindings": sum(t.get("status") == PHYSICAL_STATUS
                     for obj in entities.values() for t in obj.get("targets", [])),
              "geometry_nodes": len(nodes), "high_level_nodes": len(data["decision_graph"]["nodes"])}
-    data.setdefault("semantic_observation_audit", {})["frozen_large_physical_binding_overlay"] = audit
+    data.setdefault("semantic_observation_audit", {})["frozen_physical_binding_overlay"] = audit
     return audit
 
 

@@ -89,6 +89,45 @@ def test_final_direction_filter_keeps_inner_node_and_other_sides_after_name_sele
     assert {t["node"] for t in bed["targets"]} == {"outer","side","up","portal"}
 
 
+def test_redundant_direction_never_revives_same_name_loser_regardless_of_input_order():
+    nodes = {n: dict(position=[x, 0, 0], floor=0)
+             for n, x in [("left", -.2), ("inner", .2), ("outer", .9)]}
+    def obj(name, x, stations):
+        return dict(name=name, position=[x, .8, 0], targets=[
+            dict(node=n, kind="near_landmark", geometry_verified=True, approach_range_m=gap)
+            for n, gap in stations])
+    rows = {"a": obj("Cup", 0, [("left", .2), ("inner", .2), ("outer", .6)]),
+            "b": obj(" cup ", 1.6, [("outer", .7)]),
+            "c": obj("plate", 1.6, [("outer", .7)])}
+    data = dict(geometry=dict(nodes=nodes, edges={}), decision_graph=dict(nodes=[], edges={}),
+                semantic=dict(entities=rows, regions={}))
+    for _ in range(2):
+        result = compact_navigation_map(data)
+        bound = result["geometry"]["nodes"]
+        assert bound["left"]["entities"] == bound["inner"]["entities"] == ["a"]
+        assert bound["outer"]["entities"] == ["c"]
+        assert "b" not in result["semantic"]["entities"]
+        assert result == compact_navigation_map(result)
+        data["semantic"]["entities"] = dict(reversed(list(rows.items())))
+        rows["a"]["targets"].reverse()
+
+
+def test_no_first_approach_priority_for_a_weaker_namesake():
+    nodes = {"a": dict(position=[.2, 0, 0], floor=0), "b": dict(position=[0, 0, 1], floor=0)}
+    def obj(*stations):
+        return dict(name="chair", position=[0, .8, 0], targets=[
+            dict(node=n, kind="near_landmark", approach_range_m=.5, geometry_verified=True)
+            for n in stations])
+    rows = {"first": obj("a", "b"), "second": obj("b")}
+    rows["first"]["evidence_refs"] = ["f1", "f2"]
+    data = dict(geometry=dict(nodes=nodes, edges={}), decision_graph=dict(nodes=[], edges={}),
+                semantic=dict(entities=rows, regions={}))
+    kept = compact_navigation_map(data)["geometry"]["nodes"]
+    assert kept["a"]["entities"] == ["first"]
+    assert kept["b"]["entities"] == ["first"]
+    assert "second" not in compact_navigation_map(data)["semantic"]["entities"]
+
+
 def test_export_prunes_unbound_instances_and_references_but_keeps_thresholds():
     from cognitive_vln.pipeline.point_landmarks import POINT_MODE
     from cognitive_vln.semantic.approach_refine import POINT_RAY

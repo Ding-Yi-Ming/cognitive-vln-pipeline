@@ -3,7 +3,7 @@ import argparse
 from collections import defaultdict, Counter
 from copy import deepcopy
 from heapq import heappop, heappush
-from math import ceil, cos, dist, radians
+from math import dist
 from pathlib import Path
 
 import numpy as np
@@ -28,8 +28,7 @@ from .review import representative_refs, validate_detector_owned_objects
 from ..mapping.landmark_tiers import core_risk_needs_visual_review
 from .portal_review import bind_structural_portals, route_portal_events
 from .object_regions import bind_object_regions
-from .approach_refine import (refine_object_approaches, bind_point, point_approach, POINT_RAY,
-                              APPROACH_DIRECTION_DEG)
+from .approach_refine import refine_object_approaches, bind_point, point_approach, POINT_RAY
 from .entity_proximity import prefer_closer_verified_bindings, restore_entity_approaches
 
 
@@ -270,39 +269,14 @@ class Observations:
         return None
 
     def visible_approaches(self, position, views, detections=()):
-        """Keep the old closest visible primary, plus diverse local landings.
-
-        This is the legacy visual seed pass, not the final physical coverage.
-        Extent and spacing only control its visual representatives. Large-object
-        physical alternatives are completed independently in approach_refine.
-        """
+        """Collect supported nodes. Only the final map resolves competing directions."""
         if position is None or not views:
             return []
         surfaces=defaultdict(list)
-        bounds=[]
         for detection in detections:
-            values=detection.get("values",{})
-            point=values.get("center_xyz")
+            point=detection.get("values",{}).get("center_xyz")
             if point is not None and detection.get("frame"):
                 surfaces[detection["frame"]].append(point)
-            box=np.asarray(values.get("bounds_xyz"),dtype=float)
-            if box.shape==(2,3) and np.all(np.isfinite(box)) and np.all(box[0]<=box[1]):
-                bounds.append(box[:,[0,2]])
-        center=np.asarray(position,dtype=float)[[0,2]]
-        if bounds:
-            # Robust multi-view footprint: tolerate a single noisy depth box.
-            lo=np.quantile([b[0] for b in bounds],.10,axis=0)
-            hi=np.quantile([b[1] for b in bounds],.90,axis=0)
-        else:
-            points=[np.asarray(p,dtype=float)[[0,2]] for seq in surfaces.values() for p in seq
-                    if len(p)==3 and np.all(np.isfinite(p))]
-            lo,hi=(np.quantile(points,[.10,.90],axis=0) if points else (center,center))
-        # Keep the single landing for small objects. Larger fused instances
-        # need a generous map-side budget: their valid landings may span
-        # several sides, even though the runtime action list remains capped.
-        # This is a count budget, not a spacing or visibility threshold.
-        extent=float(np.max(hi-lo))
-        budget=1 if extent<=.75 else min(24,ceil(extent/.20))
         direct=defaultdict(list); nearby=defaultdict(list)
         for view in views:
             ref,anchor=view["frame"],view["node"]
@@ -329,38 +303,9 @@ class Observations:
                           key=lambda n:(horizontal(position,self.nodes[n]["position"]),n))
         selected=[]
         for node in candidates:
-            if (target:=supported(node,"primary")) is not None:
+            role="alternative" if selected else "primary"
+            if (target:=supported(node,role)) is not None:
                 selected.append(target)
-                break
-        if not selected or budget==1:
-            return selected
-
-        # Prefer points close to the measured footprint, not distant stations
-        # that happen to see a large object. No maximum object distance gate.
-        def xz(node):
-            return np.asarray(self.nodes[node]["position"],dtype=float)[[0,2]]
-        def surface(node):
-            return np.clip(xz(node),lo,hi)
-        def diverse(node, other):
-            p,q=xz(node),xz(other)
-            if dist(p,q)<.55:
-                return False
-            # Do not let a different footprint projection bypass directional
-            # suppression: inner and outer landings on one ray are redundant.
-            a,b=p-center,q-center
-            scale=np.linalg.norm(a)*np.linalg.norm(b)
-            return scale>1e-6 and float(np.dot(a,b))/scale<cos(radians(APPROACH_DIRECTION_DEG))
-
-        primary=selected[0]["node"]
-        for node in sorted((n for n in candidates if n!=primary),
-                           key=lambda n:(dist(xz(n),surface(n)),
-                                         horizontal(position,self.nodes[n]["position"]),n)):
-            if not all(diverse(node,t["node"]) for t in selected):
-                continue
-            if (target:=supported(node,"alternative")) is not None:
-                selected.append(target)
-                if len(selected)>=budget:
-                    break
         return selected
 
 

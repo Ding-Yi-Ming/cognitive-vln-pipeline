@@ -1,7 +1,7 @@
 """Offline proximity refinement without enlarging the observed free-space map."""
 from collections import Counter, defaultdict
 from heapq import heappop, heappush
-from math import dist, cos, radians
+from math import dist
 
 import numpy as np
 
@@ -10,7 +10,8 @@ from ..pipeline.point_landmarks import (point_only, captured_poses, glass_distan
                                         GLASS_SPACE_PROTOCOL, GLASS_SPACE_M)
 from ..mapping.coverage import pose_floor
 from .annotation import approach_fact
-from .large_physical_approaches import bed_panel_surfaces, clear_surface_ray, physical_landings, PHYSICAL_STATUS
+from .large_physical_approaches import (clear_surface_ray, physical_candidates, physical_landings,
+                                        PHYSICAL_STATUS)
 from .evidence_trust import object_trust
 from .navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
 from ..mapping.object_vocabulary import known_object_category
@@ -19,8 +20,7 @@ from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface
 NEAR_M = 1.10
 POINT_PREFERRED_M = 3.0
 POINT_RAY = "approximate_point_clear_floor_ray_v1"
-APPROACH_DIRECTION_DEG = 35.0
-PROTOCOL = "geometry_first_multiview_landing_v8_directional_coverage"
+PROTOCOL = "geometry_first_multiview_landing_v9_surface_coverage"
 ATTACHMENT_PROTOCOL = "measured_semantic_carrier_shared_landing_v2"
 ATTACHMENT_CONTAINMENT = .80
 ATTACHMENT_SUPPORT = .25
@@ -159,61 +159,22 @@ def approach_range(point, bounds):
     return dist(xz, np.clip(xz, *bounds))
 
 
-def _same_direction(nodes, center, first, second):
-    if first == second:
-        return True
-    a, b = nodes[first], nodes[second]
-    if a.get("floor") != b.get("floor"):
-        return False
-    u = np.asarray(a["position"])[[0, 2]] - center
-    v = np.asarray(b["position"])[[0, 2]] - center
-    scale = float(np.linalg.norm(u) * np.linalg.norm(v))
-    return (dist(u, v) < .55 or
-            (scale > 1e-8 and np.dot(u, v) / scale >= cos(radians(APPROACH_DIRECTION_DEG))))
-
-
-def directional_approaches(nodes, position, targets, *, preferred=None):
-    """Keep the inner landing of each direction, not several radial layers.
-
-    The comparison is relative to the object centre, on the same floor.
-    An explicit recovery/attachment primary may be protected by the caller;
-    structural thresholds and the raw observation evidence are not pruned.
-    """
-    if position is None:
-        return list(targets)
-    center=np.asarray(position,dtype=float)[[0,2]]
-    def delta(t):
-        return np.asarray(nodes[t["node"]]["position"],dtype=float)[[0,2]]-center
-    ordered=sorted((t for t in targets if t["node"] in nodes),
-                   key=lambda t:(t is not preferred if preferred is not None else False,
-                                 float(np.linalg.norm(delta(t))),t["node"]))
-    selected=[]
-    for t in ordered:
-        if not any(_same_direction(nodes, center, t["node"], q["node"]) for q in selected):
-            selected.append(t)
-    return selected
+def _center_range(nodes, position, target):
+    x, _, z = position
+    u, _, v = nodes[target["node"]]["position"]
+    return (u - x)**2 + (v - z)**2
 
 
 def _align_primary(obj, nodes):
-    """Move the route anchor inward if a physical candidate supersedes it.
-
-    Keep alternatives until export so that a same-name conflict at a node
-    can still fall back to the next valid approach.
-    """
+    """Choose a provisional route anchor without excluding any fallback."""
     near = [t for t in obj["targets"] if t["kind"] == "near_landmark"]
-    primary = next((t for t in near if t.get("approach_role") == "primary"), None)
-    if primary is None or primary["node"] not in nodes:
+    if not near or obj.get("navigation_attachment"):
         return
-    selected = directional_approaches(nodes, obj["position"], near)
-    if primary in selected:
-        return
-    # The first retained node that suppressed this primary is on its floor.
-    center = np.asarray(obj["position"])[[0, 2]]
-    replacement = next(t for t in selected
-                       if _same_direction(nodes, center, t["node"], primary["node"]))
-    primary["approach_role"] = "alternative"
-    replacement["approach_role"] = "primary"
-    obj["anchor"] = replacement["node"]
+    primary = min(near, key=lambda t: (_center_range(nodes, obj["position"], t), t["node"]))
+    for t in obj["targets"]:
+        if t["kind"] in {"near_landmark", "observe_landmark", "candidate_landmark"}:
+            t["approach_role"] = "primary" if t is primary else "alternative"
+    obj["anchor"] = primary["node"]
 
 
 def point_approach(nodes, views, position, *, region=None, safe=None, poses=(), refs=(), floors=None):
@@ -372,7 +333,7 @@ def refine_object_approaches(data, floors, observer):
     trusted entity. Only existing verified floor cells and links may be used.
     Geometry-only recovery candidates remain explicitly unverified until visibility
     is established; remote sightings are never semantic arrival goals. A separate
-    final pass completes large-object physical alternatives from measured surfaces
+    final pass completes directional alternatives for all measured objects
     and aligns the primary before high-level routing on the existing graph.
     """
     nodes, edges = data["geometry"]["nodes"], data["geometry"]["edges"]
@@ -665,6 +626,7 @@ def refine_object_approaches(data, floors, observer):
         if obj.get("position") is None:
             continue
         bounds = footprint(obj)
+        owner = regions.get(obj.get("region"), {})
         others, near, far = [], [], []
         for t in obj.get("targets", []):
             if t["kind"]=="candidate_landmark" or t.get("approach_quality") in {"candidate_near","candidate_fallback"}:
@@ -675,17 +637,32 @@ def refine_object_approaches(data, floors, observer):
             if t["node"] not in nodes:
                 continue
             station = nodes[t["node"]]
+            attrs = station.get("navigation_attributes", {})
+            if not attrs.get("can_stop", True) or not attrs.get("can_traverse", True):
+                continue
             f = floors[station["floor"]]
             cell = f.index(station["position"])
             if not f.contains(cell) or blocked[f.id][cell]:
                 continue
             gap = approach_range(station["position"], bounds)
             t["approach_range_m"] = round(gap, 3)
-            owner = regions.get(obj.get("region"), {})
             same_floor = not owner or owner["floor"] == f.id
             t["approach_quality"] = "near" if same_floor and gap <= NEAR_M + 1e-8 else "observation_only"
             t["kind"] = "near_landmark" if t["approach_quality"] == "near" else "observe_landmark"
             (near if t["approach_quality"] == "near" else far).append(t)
+        # Retain the original observed landing. Additional camera stations
+        # must qualify for the same physical approach as an unobserved node.
+        # In particular, seeing over furniture cannot create a new approach.
+        if len(near) > 1:
+            seed = min(near, key=lambda t: (_center_range(nodes, obj["position"], t), t["node"]))
+            station = nodes[seed["node"]]
+            floor = floors[station["floor"]]
+            rooms = station.get("regions", [])
+            rid = obj["region"] if owner else rooms[0] if len(rooms) == 1 else None
+            additional = {t["node"]: nodes[t["node"]] for t in near if t is not seed}
+            valid = {t["node"] for t in physical_landings(
+                dict(obj, targets=[]), additional, floor, rid, reachable[floor.id], near_m=NEAR_M)}
+            near = [t for t in near if t is seed or t["node"] in valid]
         trusted = object_trust(obj) in {"verified", "reliable"}
         audit["localized_entities"] += 1
         audit["trusted_entities"] += trusted
@@ -716,14 +693,6 @@ def refine_object_approaches(data, floors, observer):
             recovered = recover(obj,bounds)
             if recovered is not None and recovered["approach_quality"]=="near":
                 near.append(recovered)
-        before_direction=len(near)+len(far)
-        near=directional_approaches(nodes,obj["position"],near)
-        # The shared landing is independently verified for both objects. Keep
-        # the child's nearer fallback too, in case the carrier is invalidated.
-        if shared is not None and not any(t["node"] == shared["node"] for t in near):
-            near.append(shared)
-        far=directional_approaches(nodes,obj["position"],far)
-        audit["directional_targets_removed"]+=before_direction-len(near)-len(far)
         if near:
             obj.pop("approach_refinement_reason", None)
             near.sort(key=lambda t: (t is not shared if shared is not None else False,
@@ -736,8 +705,7 @@ def refine_object_approaches(data, floors, observer):
             audit["trusted_near_after"] += trusted
             obj["approach_state"] = "near"
         elif recovered is not None:
-            alternatives=directional_approaches(nodes,obj["position"],[recovered]+far,preferred=recovered)
-            audit["directional_targets_removed"]+=1+len(far)-len(alternatives)
+            alternatives=[recovered]+[t for t in far if t["node"] != recovered["node"]]
             for t in alternatives[1:]:
                 t["approach_role"]="alternative"
             obj["targets"]=alternatives+others
@@ -758,31 +726,23 @@ def refine_object_approaches(data, floors, observer):
             obj["approach_refinement_reason"] = "no_supported_near_landing" if trusted else "unconfirmed_entity_no_new_node"
             audit[obj["approach_state"]] += 1
     # Complete physical approaches before the route graph picks its anchors.
-    panels = bed_panel_surfaces(entities)
-    for eid, obj in entities.items():
-        rid = obj.get("region")
-        if (object_trust(obj) not in {"verified", "reliable"} or point_only(obj)
-                or obj.get("position") is None or rid not in regions):
-            continue
-        f = floors[regions[rid]["floor"]]
-        extra = physical_landings(obj, nodes, f, rid, reachable[f.id], near_m=NEAR_M, panels=panels.get(eid))
-        if not extra:
-            continue
-        if not obj.get("targets") and not obj.get("anchor"):
-            primary = min(extra, key=lambda t: (t["approach_range_m"], t["node"]))
-            primary["approach_role"] = "primary"
-            extra = [primary] + [t for t in extra if t is not primary]
-            obj["anchor"] = primary["node"]
+    for eid, obj, extra in physical_candidates(entities, nodes, regions, floors, reachable, near_m=NEAR_M):
+        if obj["approach_state"] != "near":
+            audit[obj["approach_state"]] -= 1
+            audit["near_after"] += 1
+            audit["trusted_near_after"] += 1
             obj["approach_state"] = "near"
             obj.pop("approach_refinement_reason", None)
-            audit["large_physical_new_primary"] += 1
+            audit["physical_new_primary"] += 1
         obj.setdefault("targets", []).extend(extra)
         _align_primary(obj, nodes)
-        audit["large_physical_entities"] += 1
-        audit["large_physical_added"] += len(extra)
+        audit["physical_entities"] += 1
+        audit["physical_added"] += len(extra)
+    for n, rows in revisits.items():
+        revisits[n] = [row for row in rows if entities[row["entity"]]["approach_state"] != "near"]
     data["approach_revisit_requests"]=[{"node":n,"position":nodes[n]["position"],
         "region":nodes[n]["regions"][0],"entities":rows,"reason":"verify_object_visibility"}
-        for n,rows in sorted(revisits.items())]
+        for n,rows in sorted(revisits.items()) if rows]
     data["source"]["object_approach_protocol"] = PROTOCOL
     data.setdefault("semantic_observation_audit", {})["navigation_attachments"] = {
         "protocol": ATTACHMENT_PROTOCOL, "containment": ATTACHMENT_CONTAINMENT,
@@ -799,7 +759,7 @@ def refine_object_approaches(data, floors, observer):
             "candidate_near", "candidate_fallback", "fallback_visible")},
         "trusted_with_approach":audit["trusted_near_after"]+audit["candidate_near"]+audit["candidate_fallback"]+audit["fallback_visible"],
         "trusted_within_preferred_radius":audit["trusted_near_after"]+audit["candidate_near"],
-        "trusted_verified_visibility":audit["trusted_near_after"]+audit["fallback_visible"],
+        "trusted_verified_visibility":audit["trusted_near_after"]-audit["physical_new_primary"]+audit["fallback_visible"],
         "trusted_pending_visibility":audit["candidate_near"]+audit["candidate_fallback"],
         "trusted_without_safe_candidate":audit["trusted_entities"]-audit["trusted_near_after"]-audit["candidate_near"]-audit["candidate_fallback"]-audit["fallback_visible"],
         "point_approach_entities":audit["point_approach_entities"],
@@ -807,10 +767,8 @@ def refine_object_approaches(data, floors, observer):
         "point_without_approach":audit["point_without_approach"],
         "point_without_approach_ids":unbound_points,
         "point_preferred_center_radius_m":POINT_PREFERRED_M,
-        "directional_dedup_degrees":APPROACH_DIRECTION_DEG,
-        "directional_targets_removed":audit["directional_targets_removed"],
-        "large_physical_entities": audit["large_physical_entities"],
-        "large_physical_added": audit["large_physical_added"],
-        "large_physical_new_primary": audit["large_physical_new_primary"],
-        "revisit_stations":len(revisits)}
+        "physical_entities": audit["physical_entities"],
+        "physical_added": audit["physical_added"],
+        "physical_new_primary": audit["physical_new_primary"],
+        "revisit_stations":len(data["approach_revisit_requests"])}
     return data

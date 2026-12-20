@@ -1,9 +1,11 @@
 """Final navigation-only map. Raw RGB-D/SAM and mapping journals stay in place."""
+from collections import defaultdict
 from copy import deepcopy
-from math import dist, isclose, isfinite
+from math import cos, dist, hypot, isclose, isfinite, radians
 
 PROTOCOL="navigation_only_geometry_semantics_v1"
 REGION_POLICY="bound_nodes_then_geometry_v1"
+APPROACH_DIRECTION_DEG = 35.0
 ENTITY_FIELDS=("name","category","aliases","position","region","attributes","landmark_extent",
                "anchor","decision_anchor","coarse_anchor","navigation_role","threshold","connections",
                "localization_mode","localization_quality")
@@ -26,12 +28,25 @@ def _clean(value):
 def _pick(row,keys):
     return {k:_clean(row[k]) for k in keys if k in row}
 
-def _select_node_landmarks(entities, evidence, graph, nodes):
-    """Resolve node-name conflicts before pruning redundant directions."""
-    from .approach_refine import directional_approaches
 
+def _same_direction(nodes, center, first, second):
+    a, b = nodes[first], nodes[second]
+    if (a.get("floor") is None or a["floor"] != b.get("floor")
+            or a.get("position") is None or b.get("position") is None):
+        return False
+    x, z = center
+    u, v = a["position"], b["position"]
+    ux, uz = u[0] - x, u[2] - z
+    vx, vz = v[0] - x, v[2] - z
+    scale = hypot(ux, uz) * hypot(vx, vz)
+    if scale <= 1e-8:
+        return hypot(ux - vx, uz - vz) <= 1e-8
+    return ux * vx + uz * vz >= scale * cos(radians(APPROACH_DIRECTION_DEG))
+
+
+def _directional_winners(entities, evidence, nodes):
+    """Resolve all names and directions once, without redistributing lost bids."""
     winners = {}
-    high = set(graph.get("nodes", ()))
     for eid, obj in entities.items():
         name = " ".join((obj.get("name") or obj.get("category") or eid).casefold().split())
         raw = evidence.get(eid, {})
@@ -48,35 +63,54 @@ def _select_node_landmarks(entities, evidence, graph, nodes):
                     target.get("approach_role") != "primary", eid, index)
             if key not in winners or rank < winners[key]:
                 winners[key] = rank
-    keep = {rank[-2:] for rank in winners.values()}
+
+    # A suppressed direction leaves its slot empty. Never reconsider a
+    # same-name loser, even if it would otherwise have no approach.
+    by_entity = defaultdict(list)
+    for (nid, _), rank in winners.items():
+        eid, index = rank[-2:]
+        center, point = entities[eid].get("position"), nodes[nid].get("position")
+        radius = dist(center[::2], point[::2]) if center is not None and point is not None else float("inf")
+        by_entity[eid].append((radius, nid, index))
+
+    keep = set()
+    for eid, candidates in by_entity.items():
+        center = entities[eid].get("position")
+        selected = []
+        for _, nid, index in sorted(candidates):
+            if center is not None and any(_same_direction(nodes, center[::2], nid, n) for n in selected):
+                continue
+            selected.append(nid)
+            keep.add((eid, index))
+    return keep
+
+
+def _select_node_landmarks(entities, evidence, graph, nodes):
+    """Keep final node assignments and refresh anchors and reverse memberships."""
+    high = set(graph.get("nodes", ()))
+    keep = _directional_winners(entities, evidence, nodes)
     for eid, obj in list(entities.items()):
         before = obj["targets"]
         targets = [t for i,t in enumerate(before)
                    if t.get("kind") != "near_landmark" or (eid,i) in keep]
-        # The physical surface pass can add a closer landing after the visual
-        # pass. Compare all winners together, leaving structural links intact.
-        near = [t for t in targets if t.get("kind") == "near_landmark"]
-        if len(near) > 1 and obj.get("position") is not None and all(
-                nodes[t["node"]].get("floor") is not None for t in near):
-            distinct = directional_approaches(nodes, obj["position"], near)
-            if len(distinct) < len(near):
-                targets = distinct + [t for t in targets if t.get("kind") != "near_landmark"]
         if not targets:
             del entities[eid]
             continue
-        if len(targets) == len(before):
+        if len(targets) == len(before) and any(t.get("approach_role") == "primary" for t in targets):
             continue
         obj["targets"] = targets
         valid = {t["node"] for t in targets}
         if obj.get("anchor") not in valid:
-            obj["anchor"] = targets[0]["node"]
+            obj["anchor"] = min(targets, key=lambda t: (t.get("approach_role") != "primary",
+                t["approach_range_m"] if t.get("approach_range_m") is not None else float("inf"), t["node"]))["node"]
         if not any(t.get("approach_role") == "primary" for t in targets):
             primary = next(t for t in targets if t["node"] == obj["anchor"])
             if primary["kind"] == "near_landmark":
                 primary["approach_role"] = "primary"
         if obj.get("decision_anchor") and obj["decision_anchor"] not in valid:
-            obj["decision_anchor"] = next((t["node"] for t in targets
-                if t["node"] in high and t.get("geometry_verified")), None)
+            eligible = [t for t in targets if t["node"] in high and t.get("geometry_verified")]
+            obj["decision_anchor"] = next((t["node"] for t in eligible if t["node"] == obj["anchor"]),
+                                          eligible[0]["node"] if eligible else None)
         if obj.get("coarse_anchor") in {t["node"] for t in before} - valid:
             obj["coarse_anchor"] = obj.get("decision_anchor")
         if not obj.get("decision_anchor") and obj.get("navigation_role") == "global_landmark":

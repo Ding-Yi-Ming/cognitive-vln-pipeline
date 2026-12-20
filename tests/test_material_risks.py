@@ -289,12 +289,16 @@ def test_glass_view_only_distance_uses_observation_pose_not_room():
 
 
 def test_directional_approaches_remove_outer_layer_not_other_sides():
-    from cognitive_vln.semantic.approach_refine import directional_approaches
+    from cognitive_vln.semantic.compact_map import compact_navigation_map
     nodes={k:{"position":p,"floor":"f0"} for k,p in {
         "inner_e":[1.,0.,0.],"outer_e":[2.,0.,.15],"north":[0.,0.,1.],
         "south":[0.,0.,-1.],"west":[-1.,0.,0.]}.items()}
     targets=[{"node":n,"kind":"near_landmark"} for n in nodes]
-    assert {t["node"] for t in directional_approaches(nodes,[0.,1.,0.],targets)}=={
+    obj = dict(position=[0., 1., 0.], targets=targets)
+    data = dict(geometry=dict(nodes=nodes, edges={}), decision_graph=dict(nodes=[], edges={}),
+                semantic=dict(entities={"x":obj}, regions={}))
+    kept = compact_navigation_map(data)["semantic"]["entities"]["x"]["targets"]
+    assert {t["node"] for t in kept}=={
         "inner_e","north","south","west"}
 
 
