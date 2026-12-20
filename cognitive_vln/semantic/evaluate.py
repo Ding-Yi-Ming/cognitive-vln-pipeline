@@ -229,7 +229,7 @@ def summarize(out, rows):
     write_table(out/"metrics.csv",csv_rows)
 
 
-def validate_frozen_map(data, policy, *, allow_coarse=False):
+def validate_frozen_map(data, policy, *, allow_coarse=False, region_audit_path=None):
     """Require the current reference-free geometry and elevation gates."""
     audit=data.get("exploration_audit") or {}
     source=data["source"]
@@ -258,7 +258,9 @@ def validate_frozen_map(data, policy, *, allow_coarse=False):
         raise ValueError("evaluation requires the current frozen map schema and paired elevation anchors")
     assert_connected_graph(geometry["nodes"],geometry["edges"],data["decision_graph"])
     if coarse or native or source.get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL or source.get("region_refinement_protocol"):
-        audit_region_connectivity(data)
+        report = audit_region_connectivity(data)
+        if region_audit_path is not None:
+            write_json(region_audit_path, report)
     if coarse and source.get("whole_map_review_mode")!="gpt":
         return "coarse_experimental"
     return "current"

@@ -17,7 +17,6 @@ from cognitive_vln.semantic.entity_proximity import prefer_closer_verified_bindi
 from cognitive_vln.semantic.large_physical_approaches import physical_landings, PHYSICAL_STATUS
 from cognitive_vln.semantic.ordered_retrieval import instruction_mentions
 from cognitive_vln.semantic.map_only_policy import query_anchors
-from cognitive_vln.semantic.map import validate_frozen_rooms
 from cognitive_vln.semantic.navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
 
 
@@ -321,32 +320,57 @@ class LargePhysicalApproaches(unittest.TestCase):
         self.assertFalse(physical_landings(obj, nodes, f, "r", reachable, near_m=1.1))
 
 
-class NearApproaches(unittest.TestCase):
-    def test_frozen_rooms_allow_only_new_in_room_approaches(self):
-        data, floor, obj = fixture()
-        data["semantic"]["regions"]["r"].update(category="bathroom", status="confirmed")
-        frozen = deepcopy(data)
-        refine_object_approaches(data, [floor], Observer(floor.xyz((16, 1))))
-        validate_frozen_rooms(frozen, data)
-        landing = obj["anchor"]
-        for change in (dict(cell=[30, 1]), dict(floor=1), dict(regions=["other"]),
-                       dict(generated_for_approach=False)):
-            with self.subTest(change=change), self.assertRaises(ValueError):
-                bad = deepcopy(data)
-                bad["geometry"]["nodes"][landing].update(change)
-                validate_frozen_rooms(frozen, bad)
-        members = data["semantic"]["regions"]["r"]["nodes"]
-        for change in (dict(nodes=members[:-1]), dict(nodes=members[1:]),
-                       dict(nodes=members + [landing]), dict(cells=[]),
-                       dict(category="kitchen"), dict(status="uncertain")):
-            with self.subTest(change=change), self.assertRaises(ValueError):
-                bad = deepcopy(data)
-                bad["semantic"]["regions"]["r"].update(change)
-                validate_frozen_rooms(frozen, bad)
-        data["geometry"]["nodes"][members[0]]["regions"] = ["other"]
-        with self.assertRaises(ValueError):
-            validate_frozen_rooms(frozen, data)
+def test_export_checks_final_approach_membership_once(tmp_path):
+    from unittest.mock import patch
+    import pytest
+    from cognitive_vln.io import read_json
+    from cognitive_vln.semantic import evaluate
+    from cognitive_vln.semantic.map_export import freeze_and_export
+    from cognitive_vln.semantic.map_knowledge_state import MapKnowledgeState
 
+    data, floor, obj = fixture()
+    rooms = data["semantic"]["regions"]
+    rooms["r"].update(category="bathroom", status="confirmed")
+    before = deepcopy(rooms["r"])
+    refine_object_approaches(data, [floor], Observer(floor.xyz((16, 1))))
+    landing = obj["anchor"]
+    assert rooms["r"] == {**before, "nodes": before["nodes"] + [landing]}
+    # The final map uses the same physical partition regardless of station order.
+    rooms["r"]["nodes"].reverse()
+    data["semantic"].pop("region_groups")
+    data["semantic"]["relations"] = {}
+    data["source"].update(uses_reference_geometry=False,
+        elevation_connector_protocol=evaluate.ELEVATION_CONNECTOR_PROTOCOL,
+        task_mapping_protocol="task_integrated_semantic_then_global_v3",
+        whole_map_review_mode="online_gpt_native_finalize",
+        online_finalization={"protocol":"online_gpt_native_finalize_v1","repeated_final_gpt_review":False},
+        region_partition_protocol=evaluate.GLOBAL_REGION_PROTOCOL)
+    data.update(schema_version=7, floor_maps=[floor.dictionary()],
+        region_refinement={"protocol":evaluate.GLOBAL_REGION_PROTOCOL},
+        settings={"geometry_mode":"sensor_connected"},
+        exploration_audit={"ready":True, "reference_used":False,
+                           "completion_claim":"task_integrated_then_global_sensor_evidence_only"},
+        decision_graph={"nodes":["g00000"],"edges":{}})
+    store = MapKnowledgeState(tmp_path / "agent", "scene", {}, "sensor")
+    store.program_update(phase="freeze")
+    with patch.object(evaluate, "audit_region_connectivity", wraps=evaluate.audit_region_connectivity) as audit:
+        freeze_and_export(store, data, tmp_path)
+    audit.assert_called_once()
+    exported = read_json(tmp_path / "map.json")
+    assert audit.call_args.args[0] == exported
+    assert read_json(tmp_path / "region_connectivity_audit.json")["connected"]
+    assert landing in exported["semantic"]["regions"]["r"]["nodes"]
+    bad = deepcopy(exported)
+    bad["geometry"]["nodes"][landing]["cell"] = [30, 1]
+    with pytest.raises(ValueError, match="outside assigned cells"):
+        evaluate.validate_frozen_map(bad, "map_only")
+    bad = deepcopy(exported)
+    bad["semantic"]["regions"]["r"]["nodes"].append(landing)
+    with pytest.raises(ValueError, match="overlapping region membership"):
+        evaluate.validate_frozen_map(bad, "map_only")
+
+
+class NearApproaches(unittest.TestCase):
     def test_observed_cell_generates_connected_node_and_reuses_it(self):
         data, f, obj = fixture()
         data["semantic"]["entities"]["b"] = deepcopy(obj)

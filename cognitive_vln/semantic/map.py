@@ -20,8 +20,8 @@ from ..mapping.semantic import route_points, decision_graph, refresh_dimensions,
 from ..mapping.stair_graph import ELEVATION_CONNECTOR_PROTOCOL, route_elevation_summary
 from .semantic_atoms import region_fields, atom, GENERIC, REGION_NAMING_PROTOCOL
 from .annotation import (partition_regions, geometry_review_scopes, approach_fact,
-                         bind_automatic_relations, audit_region_connectivity, GLOBAL_REGION_PROTOCOL)
-from ..mapping.coverage import assert_connected_graph, pose_floor
+                         bind_automatic_relations, GLOBAL_REGION_PROTOCOL)
+from ..mapping.coverage import pose_floor
 from ..mapping.navigation import line_checked
 from .review import representative_refs, validate_detector_owned_objects
 from ..mapping.landmark_tiers import core_risk_needs_visual_review
@@ -915,41 +915,6 @@ def summarize(data):
                                  for t in sorted({r["type"] for r in data["semantic"]["relations"].values()})}}
 
 
-def validate_frozen_rooms(old, result):
-    """Keep the partition and original stations fixed while adding object approaches."""
-    frozen = old["semantic"]["regions"]
-    current = result["semantic"]["regions"]
-    original = old["geometry"]["nodes"]
-    nodes = result["geometry"]["nodes"]
-    if current.keys() != frozen.keys():
-        raise ValueError("object processing changed frozen room identities")
-    added = nodes.keys() - original.keys()
-    for rid, room in frozen.items():
-        row = current[rid]
-        count = len(room["nodes"])
-        if (any(row[key] != room[key] for key in ("category", "cells", "floor", "status"))
-                or row["nodes"][:count] != room["nodes"]):
-            raise ValueError("object processing changed frozen room memberships: " + rid)
-        for key in room["nodes"]:
-            if key not in nodes or any(nodes[key][k] != original[key][k] for k in ("floor", "cell", "regions")):
-                raise ValueError("object processing changed frozen station: " + key)
-        extra = row["nodes"][count:]
-        if not extra:
-            continue
-        cells = set(map(tuple, room["cells"]))
-        for key in extra:
-            if key not in added:
-                raise ValueError("unexpected station in frozen room: " + key)
-            node = nodes[key]
-            if (node.get("generated_for_approach") is not True
-                    or node["regions"] != [rid] or node["floor"] != room["floor"]
-                    or tuple(node["cell"]) not in cells):
-                raise ValueError("invalid approach station in frozen room: " + key)
-            added.remove(key)
-    if added:
-        raise ValueError("unassigned approach stations: " + str(sorted(added)))
-
-
 @timed("final_map")
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
@@ -1005,14 +970,12 @@ def main(argv=None):
         raise ValueError("review scene differs from capture")
     with agent_context(agent):
         result=build_geometry_evidence(auto,review,capture,traces,online_state=agent.store.state)
-    validate_frozen_rooms(old, result)
     if agent is not None:agent.sync_map(result,MapAgentPhase.KNOWLEDGE_AUDIT)
     request=read_json(dest/"gpt_review"/"review_request.json")["input"]
     selected=set(request["selected_view_refs"])
     result["semantic_observation_audit"].update(review_selected_views=len(selected),
         review_acquired_views=request["acquired_view_count"],review_image_count=len(request["image_manifest"]),
         entities_with_selected_evidence=sum(bool(selected.intersection(o["evidence_refs"])) for o in auto["semantic"]["entities"].values()))
-    assert_connected_graph(result["geometry"]["nodes"],result["geometry"]["edges"],result["decision_graph"])
     requests=list(review["revisit_requests"])
     for n,r in result["geometry"]["nodes"].items():
         if not r["regions"]:
@@ -1034,9 +997,6 @@ def main(argv=None):
         "offline_spatial_gpt_calls":result["source"].get("joint_spatial_portal_audit",{}).get("offline_reanalysis_calls",0),
         "unresolved_scopes":list(result["source"].get("unresolved_spatial_scopes",[])),
         "pending_core_region_count":len(result["semantic_observation_audit"].get("object_region_binding",{}).get("pending_core_ids",[]))}
-    if result["source"].get("region_partition_protocol")==GLOBAL_REGION_PROTOCOL or result["source"].get("landmark_hierarchy_protocol")==LANDMARK_HIERARCHY_PROTOCOL:
-        result["region_connectivity_audit"]=audit_region_connectivity(result)
-        write_json(dest/"region_connectivity_audit.json",result["region_connectivity_audit"])
     write_json(dest/"approach_revisit_requests.json",result.get("approach_revisit_requests",[]))
     if cfg.get("mapping", {}).get("directional_bindings"):
         from .directional_bindings import enrich
