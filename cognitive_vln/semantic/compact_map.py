@@ -3,8 +3,11 @@ from collections import defaultdict
 from copy import deepcopy
 from math import cos, dist, hypot, isclose, isfinite, radians
 
+from .nearby_landmarks import landmark_name, nearby_duplicates
+
 PROTOCOL="navigation_only_geometry_semantics_v1"
 REGION_POLICY="bound_nodes_then_geometry_v1"
+PRUNING_POLICY="bounded_reflectors_and_nearby_names_v1"
 APPROACH_DIRECTION_DEG = 35.0
 ENTITY_FIELDS=("name","category","aliases","position","region","attributes","landmark_extent",
                "anchor","decision_anchor","coarse_anchor","navigation_role","threshold","connections",
@@ -48,7 +51,7 @@ def _directional_winners(entities, evidence, nodes):
     """Resolve all names and directions once, without redistributing lost bids."""
     winners = {}
     for eid, obj in entities.items():
-        name = " ".join((obj.get("name") or obj.get("category") or eid).casefold().split())
+        name = landmark_name(obj, eid)
         raw = evidence.get(eid, {})
         views = len(set(raw.get("evidence_refs") or ()))
         attrs = sum(bool(v) for v in (obj.get("attributes") or {}).values())
@@ -171,7 +174,7 @@ def _bind_navigation_regions(entities, evidence, nodes, regions, groups, already
     return assigned
 
 
-def compact_navigation_map(data):
+def compact_navigation_map(data, *, pruning_audit=None):
     """Export only instances with a surviving approach or threshold binding.
 
     Build all reference tables from the final bindings on every export.
@@ -180,6 +183,7 @@ def compact_navigation_map(data):
     from .approach_refine import is_point_approach,verified_near_target
     from ..pipeline.point_landmarks import point_only
     from .landmark_mapping import landmark_extent
+    from .reflected_landmarks import reflected_landmarks
     sem=data["semantic"];geo=data["geometry"];nodes=geo["nodes"]
     out={k:deepcopy(v) for k,v in data.items() if k not in {
          "semantic","geometry","decision_graph","frames","semantic_observation_audit",
@@ -236,6 +240,24 @@ def compact_navigation_map(data):
     regions = region_table(sem.get("regions", {}))
     groups = region_table(sem.get("region_groups", {}))
     assigned = _bind_navigation_regions(entities, sem.get("entities", {}), nodes, regions, groups, already_bound)
+    # Run once on the final bindings. A discarded member can rule out a
+    # transitive merge, and its evidence is absent on a second export.
+    if out["source"].get("navigation_pruning_policy") != PRUNING_POLICY:
+        evidence = sem.get("entities", {})
+        reflections = reflected_landmarks(entities, evidence, data.get("frames", {}), data.get("capture_root"))
+        for eid in reflections:
+            del entities[eid]
+        duplicates = nearby_duplicates(entities, evidence, nodes, geo["edges"])
+        for eid in duplicates:
+            del entities[eid]
+        if pruning_audit is not None:
+            pruning_audit.update(reflections=reflections, nearby_duplicates=duplicates)
+        out["source"]["navigation_pruning_policy"] = PRUNING_POLICY
+        for members in bindings.values():
+            members.intersection_update(entities.keys())
+        for table in (regions, groups):
+            for row in table.values():
+                row["entities"] = [eid for eid in row["entities"] if eid in entities]
     finalization = out["source"].get("online_finalization")
     if finalization is not None:
         from .object_regions import core_region_required
