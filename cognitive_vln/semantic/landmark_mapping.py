@@ -160,12 +160,17 @@ verdict with the accurate category and remove_refs mapping exact displayed
 mask refs to short visible reasons. Cite only surviving supporting views in
 evidence_refs. Use issues for problems that still remain AFTER the correction.
 Example: "remove_refs":{"f00001:right":"outline includes padded wall"}.
-Return remove_refs={} when no correction is necessary. Do not invent
-coordinates, polygons, unshown refs or identities. If the surviving views do
-not reliably identify an object, return status="rejected", category=null,
-issues=[], suspect_refs=[] and remove_refs={}. Explain the limitation in
-visual_cues. Minor clipping or a legitimate unseen surface is not sufficient
-reason to remove a mask.
+Always include suspect_refs and remove_refs. Use [] and {} when empty.
+Minor clipping alone does not justify removal. Cite only exact allowed_refs.
+Do not invent coordinates, polygons, unshown refs or identities.
+Use category=null for every uncertain or rejected verdict.
+Doors, windows, railings and fixed glass partitions belong to the structural
+map. Return status=rejected with object_type=structure for these targets.
+For unresolved mixtures of distinct objects, use status=uncertain with
+object_type=mixed and issues=["mixed_instances"]. Never reject a mixed target.
+For indistinct evidence, use status=rejected with object_type=unclear,
+alternative_categories=[], issues=[], suspect_refs=[] and remove_refs={}.
+Explain the limitation in visual_cues for each cited ref.
 """
 
 MIXED_RECOVERY_PROMPT = """Judge each reconstructed indoor navigation landmark
@@ -1440,18 +1445,9 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                             payload["validation_feedback"]={eid:validation_errors[eid] for eid in remaining if eid in validation_errors}
                             from .local_category_agreement import OPEN_GPT_CATEGORY_PROMPT
                             prompt += "\n\n" + OPEN_GPT_CATEGORY_PROMPT + (
-                                "\nUse the validation feedback to reconsider each remaining verdict against its images. "
-                                "Use the accurate physical category, including names outside the detector vocabulary. If the shown views "
-                                "do not reliably identify a physical object, return rejected with category null, "
-                                "issues=[], suspect_refs=[] and remove_refs={}. Leave alternative_categories "
-                                "empty when no supported alternatives remain. Use object_type=unclear for "
-                                "indistinct evidence. Doors, windows and railings belong to the structural "
-                                "map. If the marked target is such a structure, return rejected with "
-                                "object_type=structure and category null. For a clearly visible lamp or "
-                                "light fixture, name the physical fixture, not the illumination 'light'. "
-                                "Cite only exact allowed_refs and give each cited ref its own visual cue. "
-                                "If retained views still show mixed "
-                                "identities after a proposed removal, report the unresolved mixture instead of confirming it."
+                                "\nUse validation_feedback to check each remaining verdict against its images. "
+                                "For a visible lamp or light fixture, name the physical fixture. "
+                                "Leave alternative_categories empty when no supported alternatives remain."
                             )
                         value=teacher.json_request(prompt,payload,images)
                         valid,bad=validate_batch(value,refs,allow_repair=True)

@@ -16,6 +16,7 @@ from cognitive_vln.semantic.instance_labeler import apply_labels, freeze_instanc
 from cognitive_vln.semantic.landmark_mapping import (
     AUDIT_PROMPT, VALIDATION_PROMPT, DISCOVERY_PROMPT, DISCOVERY_PROTOCOL, PHYSICAL_OBJECT_RULES, LANDMARK_PROTOCOL, attach_discovery, annotate_landmarks,
     landmark_extent, prepare_discovery, prompts_for_view, validate_discovery, parse_discovery, decode_json, validation_image_refs, validate_visual_batch, validation_response_schema, VALIDATION_REASON_MAX_CHARS, proposed_label_evidence, gpt_review_reasons, compact_validation_context,
+    validate_batch,
 )
 from test_instance_labeler import row as raw_row
 
@@ -743,6 +744,17 @@ class LandmarkMappingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, key):
                 settings({"instance_labeling": {key: 0}})
 
+    def test_first_pass_structure_and_mixed_verdicts(self):
+        refs = ["f00059:right"]
+        structure = dict(verdict(refs, None), status="rejected", object_type="structure",
+                         suspect_refs=[], remove_refs={})
+        mixed = dict(structure, status="uncertain", object_type="mixed", issues=["mixed_instances"])
+        rows = {"door": structure, "cabinet_and_appliances": mixed,
+                "invalid": dict(mixed, status="rejected")}
+        valid, errors = validate_batch({"objects": rows}, dict.fromkeys(rows, refs), allow_repair=True)
+        self.assertEqual(set(valid), {"door", "cabinet_and_appliances"})
+        self.assertEqual(set(errors), {"invalid"})
+
     def test_gpt_only_routes_every_evidenced_instance_without_opening_qwen(self):
         def forbidden_worker(*args, **kwargs):
             self.fail("GPT-only mode opened a local model")
@@ -754,6 +766,8 @@ class LandmarkMappingTests(unittest.TestCase):
                     item["remove_refs"]={}
                 if context["phase"] == "landmark_final_review":
                     if context["attempt"] == 0:
+                        test.assertIn("status=rejected with object_type=structure", prompt)
+                        test.assertIn("status=uncertain with object_type=mixed", " ".join(prompt.split()))
                         result["objects"]["a"]["alternative_categories"] = ["structural wall fragment"]
                     else:
                         test.assertEqual(set(context["entities"]), {"a"})
