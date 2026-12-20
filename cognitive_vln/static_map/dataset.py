@@ -1,10 +1,12 @@
 """Portable use of the submitted tensor caches; never require old absolute paths."""
 from pathlib import Path
+
 import torch
+
 from .common import load, read
-from .data import DISCRETE, FIELDS, EDGE_FIELDS, KINDS, RELATIONS, PROTOCOL, SPLITS, fit
-from .model import inputs
-from .text import CHECKPOINTS, DESCRIPTIONS
+from .data import DISCRETE, EDGE_FIELDS, FIELDS, KINDS, PROTOCOL, RELATIONS, SPLITS, fit
+from .text import CHECKPOINTS, DESCRIPTIONS, strict_contract, strip_features
+from .views import inputs
 
 
 def file_version(path):
@@ -61,7 +63,7 @@ def move(g, device):
 
 
 class Dataset:
-    def __init__(self, root, split, name):
+    def __init__(self, root, split, name, strict=False, vocabulary=None):
         self.root, self.name, self.split = Path(root), name, split
         self.schema = read(self.root / 'schema.json')
         audit = read(self.root / 'audit.json')
@@ -69,6 +71,8 @@ class Dataset:
         self.scenes = list(audit['splits'][split])
         names = ['schema.json', 'audit.json', 'descriptions.json', 'text_index.pt',
                  f'{name}.pt'] + [f'graphs/{s}.pt' for s in self.scenes]
+        if strict:
+            names.append(f'{name}.strict.pt')
         declared = supplied_ids(self.root)
         self.versions = {p: dict(**file_version(self.root / p), declared_id=declared.get(p))
                          for p in names}
@@ -89,6 +93,13 @@ class Dataset:
                 or self.gallery.shape != (len(DESCRIPTIONS), self.meta['dimension'])
                 or not torch.isfinite(self.gallery).all()):
             raise ValueError('Frozen model metadata / text table mismatch')
+        if strict:
+            stripped = [strip_features(t) for t in index['texts']]
+            clean = load(self.root / f'{name}.strict.pt')
+            if (clean['contract'] != strict_contract(self.meta, stripped)
+                    or clean['vectors'].shape != cache['vectors'].shape
+                    or not torch.isfinite(clean['vectors']).all()):
+                raise ValueError('Invalid strict text cache')
         self.graphs, self.ids, self.sources = {}, {}, {}
         self.eval_classes = self.schema['labels'].copy()
         raws = {}
@@ -115,12 +126,27 @@ class Dataset:
                             raise ValueError(f"Wrong train statistics: {key}.{stat}")
                 elif expected != self.schema[key]:
                     raise ValueError(f"Wrong train schema: {key}")
+        if split == 'train' or vocabulary is None:
+            from collections import Counter
+            scenes = audit['splits']['train']
+            counts = Counter()
+            for scene in scenes:
+                raw = raws.get(scene) or load(self.root / 'graphs' / f'{scene}.pt')
+                counts.update(v for v,k in zip(raw['labels'],raw['kind'].tolist())
+                              if k == KINDS.index('object') and v)
+            vocabulary = dict(object_labels=sorted(counts),
+                              object_to_label=[self.schema['labels'].index(k) for k in sorted(counts)],
+                              object_frequency=dict(counts))
+        self.schema.update(vocabulary)
+        self.vocabulary = vocabulary
         lookup = {value: i for i, value in enumerate(self.eval_classes)}
         for scene, g in raws.items():
             vectors = cache['vectors'][index['rows'][scene]['text_index']].float()
             if not torch.isfinite(vectors).all():
                 raise ValueError(f'Nonfinite text cache: {scene}')
             batch = inputs(g, self.schema, vectors)
+            if strict:
+                batch['strict_text'] = clean['vectors'][index['rows'][scene]['text_index']].float()
             batch['eval_label'] = torch.tensor([lookup.get(x, -1) for x in g['labels']])
             self.graphs[scene] = batch
             self.ids[scene], self.sources[scene] = g['ids'], g['source']

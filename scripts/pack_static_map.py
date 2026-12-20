@@ -9,6 +9,6 @@ a = p.parse_args()
 a.output.parent.mkdir(parents=True, exist_ok=True)
 with zipfile.ZipFile(a.output, 'w', compression=zipfile.ZIP_DEFLATED) as z:
     for path in a.runs.rglob('*'):
-        if path.is_file() and path.suffix in ('.json', '.md', '.log', '.txt'):
+        if path.is_file() and path.suffix in ('.json', '.md', '.log', '.txt', '.csv'):
             z.write(path, path.relative_to(a.runs))
 print(a.output.resolve())

@@ -1,1 +1,1 @@
-"""Static map local-region encoder: clean reconstruction and masked recovery."""
+"""H3 static map encoder: clean reconstruction and masked recovery."""

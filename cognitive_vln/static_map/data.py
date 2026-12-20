@@ -1,7 +1,7 @@
 """Official converted MP3D graph, in source order. No decision_graph or episodes."""
-from collections import Counter
 import json
 import math
+from collections import Counter
 from pathlib import Path
 
 import torch
@@ -169,7 +169,8 @@ def graph(data):
     # Group all parallel and opposite edges before sampling supervision.
     pair = s.minimum(t) * len(ids) + s.maximum(t)
     pairs, group = torch.unique(pair, return_inverse=True)
-    return dict(ids=ids, kind=torch.tensor(kinds), texts=texts, labels=labels, attrs=attrs,
+    return dict(base_region=torch.tensor([v in sem["regions"] for v in ids]),
+                ids=ids, kind=torch.tensor(kinds), texts=texts, labels=labels, attrs=attrs,
                 x=x, valid=valid, origins=origins, edge=edge, rel=torch.tensor(relations),
                 e=torch.cat((relative.masked_fill(~rel_valid, 0), raw), 1),
                 ev=torch.cat((rel_valid, raw_valid), 1), group=group, pairs=len(pairs))

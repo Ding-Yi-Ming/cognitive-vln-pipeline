@@ -115,3 +115,29 @@ def cache(out, models, device):
         save(out / f"{name}.pt", dict(vectors=vectors[:len(lookup)], gallery=vectors[len(lookup):],
                                        metadata=meta))
         print(name, vectors.shape, meta, flush=True)
+
+
+def strip_features(text):
+    if text.startswith('Node type: region.'):
+        return '\n'.join(line for line in text.splitlines() if not line.startswith('Features:'))
+    return text
+
+
+def strict_contract(meta, strings):
+    from .config import STRICT, identity
+    return dict(policy=STRICT, template='text_of_v1', model=identity(meta),
+                text_ids=[identity(t) for t in strings])
+
+
+def cache_strict(root, models, device, name):
+    """Encode distinct sanitized strings. The index maps original rows to sanitized text."""
+    strings = [strip_features(t) for t in load(root / 'text_index.pt')['texts']]
+    unique = sorted(set(strings))
+    vectors, meta = encode(name, unique, models, device)
+    original = load(root / f'{name}.pt')['metadata']
+    for key in ('checkpoint', 'revision', 'dimension', 'normalization', 'pooling', 'tokenizer_revision'):
+        if meta[key] != original[key]:
+            raise ValueError(f'Strict text mismatch: {key}')
+    lookup = {t:i for i,t in enumerate(unique)}
+    save(root / f'{name}.strict.pt', dict(contract=strict_contract(original, strings),
+         vectors=vectors[[lookup[t] for t in strings]], metadata=meta))

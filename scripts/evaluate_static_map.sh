@@ -11,9 +11,9 @@ export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1} OPENBLAS_NUM_THREADS=${OPENBLAS_NUM
 "$PYTHON" -m cognitive_vln.static_map select-pair --out "$OUT" --seed "$SEED"
 for name in neobert edgecoder; do
     path="$OUT/seed_${SEED}/$name"
-    "$PYTHON" -u -m cognitive_vln.static_map evaluate --prepared "$PREPARED" --checkpoint "$path/best.pt" \
+    "$PYTHON" -u -m cognitive_vln.static_map evaluate --prepared "$PREPARED" --checkpoint "$path/best_common.pt" \
       --result "$path/evaluation_test.json" --device "$DEVICE"
-    "$PYTHON" -u -m cognitive_vln.static_map export --prepared "$PREPARED" --checkpoint "$path/best.pt" \
+    "$PYTHON" -u -m cognitive_vln.static_map export --prepared "$PREPARED" --checkpoint "$path/best_common.pt" \
       --directory "$path/export" --device "$DEVICE"
 done
 "$PYTHON" -m cognitive_vln.static_map compare --out "$OUT" --seed "$SEED" --result "$OUT/comparison_${SEED}.md"
