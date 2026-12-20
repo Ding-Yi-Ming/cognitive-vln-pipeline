@@ -256,19 +256,19 @@ class WaypointNavigation(unittest.TestCase):
         # archive; final safety geometry must agree. No detector/GPU needed.
         from cognitive_vln.mapping.build import build
         from cognitive_vln.mapping.fusion_checkpoint import NAME
-        # The production export uses the capture agent and a station review.
+        # Both export paths must freeze the capture agent's partition locally.
         from cognitive_vln.mapping.map_agent import MapAgent, agent_context
         from cognitive_vln.mapping import teacher_mapping
-        def review(prompt, context, images):
-            return {"scene":context["scene"],"scopes":{
-                sid:[dict(id=None,category="hallway",features=[],areas=[area["number"]])
-                     for area in scope["areas"]] for sid,scope in context["scopes"].items()}}
         def export(dest):
             agent=MapAgent.open(root,self.cfg,manual.EVIDENCE_PROTOCOL)
             with agent_context(agent), patch.object(teacher_mapping,"MappingTeacher") as teacher:
-                teacher.return_value.json_request.side_effect=review
                 build(SimpleNamespace(capture=root,output=str(dest),no_detector=True),self.cfg)
-                teacher.return_value.json_request.assert_called_once()
+                teacher.assert_not_called()
+            exported=read_json(dest/"map.json")
+            audit=exported["source"]["joint_spatial_portal_audit"]
+            self.assertEqual(audit["offline_reanalysis_calls"],0)
+            self.assertEqual(audit["requests"],0)
+            self.assertTrue(exported["semantic"]["regions"])
         frozen=Path(root)/"checkpoint_export"
         export(frozen)
         self.assertTrue(read_json(frozen/"construction.json")["geometry_checkpoint_used"])
