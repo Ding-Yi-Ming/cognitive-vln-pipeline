@@ -391,7 +391,7 @@ def validate_visible_decision(joint, context):
     def check(values,allowed):
         if any(x is not None and x not in allowed for x in values):
             raise ValueError("semantic ID was not offered in this model request")
-    for stroke in joint.boundary_edits:
+    for stroke in [*joint.boundary_edits,*joint.map_boundary_edits]:
         sides=getattr(stroke,"sides",[])
         check(sides,regions)
         if len(set(sides))!=len(sides):

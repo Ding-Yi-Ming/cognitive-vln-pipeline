@@ -113,7 +113,7 @@ def validate_joint(decision,request,state,phase):
     tools=[*decision.perception_requests,*(decision.room_exploration.perception_requests if decision.room_exploration else [])]
     if choice.get("tool")=="UPDATE_MAP" and not any((choice.get("hazards"),decision.scene_understanding,decision.region_updates,
             decision.landmark_discovery,decision.portal_proposals,decision.spatial_relations,decision.identity_merges,
-            decision.stair_reports,decision.boundary_edits,decision.entity_associations,decision.map_updates,decision.room_exploration,
+            decision.stair_reports,decision.boundary_edits,decision.map_boundary_edits,decision.entity_associations,decision.map_updates,decision.room_exploration,
             decision.unresolved_questions,decision.task_progress,decision.decision_summary)):
         raise ValueError("UPDATE_MAP needs a map update, hazard annotation, question, task progress or decision summary")
     if choice.get("tool")=="REQUEST_PERCEPTION" and not tools:

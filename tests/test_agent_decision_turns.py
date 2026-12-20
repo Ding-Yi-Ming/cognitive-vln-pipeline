@@ -319,3 +319,29 @@ def test_global_inspection_without_frontier_still_requires_an_offered_view(turn)
     assert result["yaw"]==30 and result["steps"]==0
     assert result["observation_purpose"]=="INSPECT_CURRENT_VIEW"
     assert "navigation.operation" in script.calls[-1]["validation_feedback"]
+
+
+@pytest.mark.parametrize("phase",["TASK","POST_TASK"])
+def test_online_plan_edits_ride_existing_decision_without_extra_request(turn,phase):
+    import numpy as np
+    from cognitive_vln.mapping.geometry import Floor
+    from cognitive_vln.mapping.map_point import map_projection
+    from cognitive_vln.mapping.semantic_cuts import components
+    agent,_=turn
+    if phase=="POST_TASK":
+        agent.transition(MapAgentPhase.GLOBAL_COVERAGE)
+    nav=np.ones((10,10),bool)
+    floor=Floor(0,0.,.2,(0,0),nav,~nav,nav.astype(float),nav)
+    request={"task":"t","phase":phase,"frame":"f","seq":1,"views":["front"],
+             "exploration_scope":"global_completion" if phase=="POST_TASK" else "task_integrated",
+             "observed_map":"grid-001.jpg","map_selection":map_projection(0,(0,0),8,(80,108),(2,2))}
+    action=dict(operation="FINISH_PARTIAL" if phase=="POST_TASK" else "UPDATE_MAP",
+                reason="two rooms share this area",purpose="separate kitchen")
+    script=Script(dict(navigation=action,map_boundary_edits=[dict(op="add",kind="functional",
+                    points=[[.5,0],[.5,80/108]])]))
+    choice=agent.decide(script,request,[],supplement_enabled=False,map_floor=floor)
+    assert len(script.calls)==1
+    assert choice.get("partial") if phase=="POST_TASK" else choice["tool"]=="UPDATE_MAP"
+    cuts=agent.store.state["semantic_cuts"]
+    assert len(components(floor,set(map(tuple,np.argwhere(nav))),cuts)[0])==2
+    assert next(iter(cuts.values()))["ref"]=="grid-001.jpg"

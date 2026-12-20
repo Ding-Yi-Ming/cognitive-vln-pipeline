@@ -45,52 +45,56 @@ class OnlineConnectivity(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"exactly once"):
                 self.group(groups)
 
-    def test_review_then_resume_and_attach(self):
-        self.review(False)
+    def test_freeze_uses_inside_evidence_without_model_or_extra_review(self):
+        self.freeze_case(False)
 
-    def test_plan_edit_recomputed_before_freeze(self):
-        self.review(True)
+    def test_conflicting_room_claims_do_not_receive_a_guessed_label(self):
+        self.freeze_case(True)
 
-    def review(self,edit):
+    def freeze_case(self,conflict):
+        from cognitive_vln.semantic.candidate_resolver import evidence_fingerprint
+        from cognitive_vln.semantic.evidence_registry import evidence_registry
         nodes,edges=geometry([self.floor])
-        pose=dict(position=self.floor.xyz((2,2)),rotation_xyzw=[0,0,0,1])
-        camera=dict(pose,fx=8,fy=8,cx=4,cy=4,width=8,height=8)
-        frames={"f":dict(pose=pose,views={"front":dict(camera=camera,rgb="rgb.png",depth="d.npy")})}
-        state=dict(working_regions={},working_portals={},revision=1,semantic_cuts={
+        frames={}
+        for frame, cell in (("f",(2,2)),("g",(9,2))):
+            pose=dict(position=self.floor.xyz(cell),rotation_xyzw=[0,0,0,1])
+            camera=dict(pose,fx=8,fy=8,cx=4,cy=4,width=8,height=8)
+            frames[frame]=dict(pose=pose,views={"front":dict(camera=camera,rgb="rgb.png",depth="d.npy")})
+        state=dict(working_regions={},working_portals={},revision=1,semantic_cuts={} if conflict else {
             "B1":dict(kind="doorway",sides=["a","b"],confirmed=True,y=0.,xz=[[1.5,0.],[1.5,1.25]])})
-        if edit:
-            state["semantic_cuts"]={}
         agent=Mock()
         agent.store.state=state
-        agent.run_tool.side_effect=lambda op,fn:fn()
         agent.run_spatial.side_effect=lambda *args:consolidate_online_spatial(*args,state)
-        def answer(prompt,ctx,images):
-            self.assertEqual(len(images),2)
-            if edit and ctx["edit_rounds_left"]==3:
-                self.assertEqual(len(ctx["scopes"]["scope_0000"]["areas"]),1)
-                return dict(scene="test",edits=[dict(scope="scope_0000",op="add",
-                    kind="functional",points=[[.5,0],[.5,1]])])
-            self.assertEqual(len(ctx["scopes"]["scope_0000"]["areas"]),2)
-            self.assertTrue(ctx["scopes"]["scope_0000"]["boundaries"]["plan_0_0" if edit else "B1"]["separates"])
-            return dict(scene="test",scopes={s:[dict(id=None,category="bedroom",features=[],
-                areas=[i]) for i in range(len(row["areas"]))] for s,row in ctx["scopes"].items()})
         with tempfile.TemporaryDirectory() as temp, patch(
-                "cognitive_vln.mapping.teacher_mapping.MappingTeacher") as teacher:
+                "cognitive_vln.mapping.teacher_mapping.MappingTeacher",side_effect=AssertionError("extra review")):
             root=Path(temp)
             Image.new("RGB",(8,8)).save(root/"rgb.png")
             np.save(root/"d.npy",np.ones((8,8)))
-            teacher.return_value.json_request.side_effect=answer
+            rows=evidence_registry(frames,root=root)
+            for rid,ref,category in (("a","f:front","bedroom"),("b","g:front","kitchen")):
+                state["working_regions"][rid]=dict(category=category,features=[],semantic_status="gpt_assessed",
+                    inside_evidence_refs=[ref],evidence_fingerprints={ref:evidence_fingerprint(rows[ref])})
             args=(agent,root,root,{"review":{}},[],{"scene":"test"},frames,[self.floor],nodes,edges,{}, {})
             freeze_after_exploration(*args)
             saved=freeze_after_exploration(*args)
-            self.assertEqual(teacher.return_value.json_request.call_count,2 if edit else 1)
+            agent.run_spatial.assert_called_once()
+            agent.run_tool.assert_not_called()
             data=dict(source={},geometry=dict(nodes=nodes),semantic=dict(entities={"e":{}}))
             attach_freeze(data,saved)
             self.assertIn("e",data["semantic"]["entities"])
-            if edit:
-                self.assertFalse(state["semantic_cuts"])
-                self.assertEqual(data["semantic"]["semantic_cuts"]["plan_0_0"]["xz"],[[1.5,0],[1.5,1.25]])
+            audit=data["source"]["joint_spatial_portal_audit"]
+            self.assertEqual(audit["offline_reanalysis_calls"],0)
+            self.assertEqual(data["semantic"]["semantic_cuts"],state["semantic_cuts"])
+            rooms=data["semantic"]["regions"]
+            self.assertEqual(sum(len(g["cells"]) for g in rooms.values()),60)
+            if conflict:
+                self.assertEqual(len(rooms),1)
+                room=next(iter(rooms.values()))
+                self.assertEqual((room["category"],room["status"],room["label_evidence"]),("area","uncertain",[]))
+                self.assertEqual(list(audit["area_conflicts"].values()),[["a","b"]])
             else:
-                self.assertEqual(data["semantic"]["semantic_cuts"],state["semantic_cuts"])
-            self.assertEqual([len(g["cells"]) for g in data["semantic"]["regions"].values()],[30,30])
-            self.assertEqual(next(iter(data["semantic"]["regions"].values()))["label_evidence"],["f:front"])
+                self.assertEqual(set(rooms),{"a","b"})
+                self.assertEqual(rooms["a"]["label_evidence"],["f:front"])
+                self.assertEqual(rooms["b"]["label_evidence"],["g:front"])
+                self.assertEqual(rooms["b"]["category"],"kitchen")
+                self.assertEqual(rooms["b"]["status"],"confirmed")

@@ -1053,7 +1053,7 @@ def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=(), repairs
     from .semantic_cuts import room_markers, draw_room_markers
     markers=room_markers(floor,state) if floor is not None and state and room_labels is not None else {}
     membership={}
-    boundaries=overlay(floor,cuts,draw,scale,lo,anchors=markers,membership=membership) if floor is not None and cuts else {}
+    boundaries=overlay(floor,cuts or {},draw,scale,lo,image.size,anchors=markers,membership=membership) if floor is not None else {}
     def pixel(position):
         x,_,z=rec.grid.key(position)
         return ((x-lo[0]+.5)*scale,(z-lo[1]+.5)*scale)
@@ -1069,7 +1069,8 @@ def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=(), repairs
             draw.line([pixel(a),pixel(b)],fill="#efad22",width=max(2,scale//2))
     if floor is not None and state and room_labels is not None:
         for tag,(rid,name,anchor) in markers.items():
-            marker=room_labels[tag]=dict(region_id=rid,category=name)
+            u,v=(np.asarray(anchor)+floor.origin-lo+.5)*scale
+            marker=room_labels[tag]=dict(region_id=rid,category=name,point=[round(float(u/image.width),5),round(float(v/image.height),5)])
             if tag in membership:
                 marker["area"]=membership[tag]
             elif not boundaries:
@@ -1104,7 +1105,7 @@ def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=(), repairs
     draw.ellipse((a-4,b-4,a+4,b+4),fill="#d52b31")
     fx,_,fz=rec.sim.forward();draw.line((a,b,a+fx*scale*4,b+fz*scale*4),fill="#b82024",width=2)
     draw.text((2,2),f"Height layer {y} | y={rec.sim.pose()['position'][1]:.2f} m",fill="#17212a",stroke_width=1,stroke_fill="white")
-    draw.text((2,image.height-22),"green=floor  teal=visited  dark=blocked  gray=unknown  F=frontier  P=waypoint",fill="#17212a")
+    draw.text((2,image.height-22),"colors=areas  teal=visited  dark=blocked  gray=unknown  F=frontier  P=waypoint",fill="#17212a")
     image.save(path,quality=90)
     return boundaries
 
@@ -1547,6 +1548,7 @@ def collect(args, cfg):
                         request={"seq":serial,"task":ident,"instruction":instruction,"phase":phase,
                                  "perception_available":agent.perception_available,
                                  "map_selection":projection if graph[0] else {},
+                                 "boundary_projection":projection if not graph[0] else {},
                                  "memory_views":memory_views(agent.store.state,frame),
                                  "task_completed":phase=="POST_TASK" and terminal=="teacher_stop","task_end_step":task_end,
                                  "mapping_task_index":len(rec.traces)+1,"mapping_task_count":cfg["mapping_tasks"],
@@ -1696,6 +1698,7 @@ def collect(args, cfg):
                                         for fid in set((current_survey or {}).get("frames",{}).values())-{frame}:
                                             if fid in indexed_frames:agent.observe(indexed_frames[fid],root=root)
                                         raw=agent.decide(teacher,request,images,supplement_enabled=False,resolve_point=resolve_point,
+                                            map_floor=next((f for f in current_layers if f.id==projection.get("layer")),None),
                                             evidence_root=root,evidence_budgets=(cfg.get("cognition",{}).get("max_images",3),
                                             cfg.get("cognition",{}).get("complex_max_images",4)))
                                 except TeacherError:
@@ -1858,6 +1861,13 @@ def collect(args, cfg):
                     else:
                         post_terminal=phase_terminal
                         rec.save(obs,ident,"post_task_end")
+                        if error is None:
+                            labels, projection = {}, {}
+                            final_cuts = observed_map_preview(rec,root/"final-grid.jpg",floors=rec.fused_layers,
+                                cuts=agent.store.state["semantic_cuts"],state=agent.store.state,
+                                room_labels=labels,projection=projection)
+                            write_json(root/"final-grid.json",dict(projection=projection,room_labels=labels,
+                                       boundary_map=final_cuts,termination=post_terminal))
                 trace={"episode_id":ident,"instruction":task["instruction"],"terminal":terminal,
                        "task_end_step":task_end,"decisions":decisions,"steps":sim.steps,
                        "post_task":{"requested":post_requested,"scope":rec.post_scope,"termination":post_terminal,

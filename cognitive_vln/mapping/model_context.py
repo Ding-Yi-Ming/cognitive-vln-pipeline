@@ -4,7 +4,7 @@ import json
 import math
 from collections import defaultdict
 
-MODEL_CONTEXT_VERSION="joint-context-v19-repair-observations"
+MODEL_CONTEXT_VERSION="joint-context-v20-online-partition"
 # These fields identify runtime records, not model-selectable objects.
 _INTERNAL={"state_revision","agent_phase","cognition_task_id","input_evidence_ids",
            "exploration_registry_revision","exploration_policy_version","coverage_cache_stats",
@@ -94,7 +94,37 @@ def model_operations(rows,context):
 
 
 def operation_keys(context):
-    return {(r["operation"],r.get("target_id")) for r in context.get("operation_catalog",[])}
+    keys=set()
+    for row in context.get("operation_catalog",[]):
+        if row["operation"]=="RECALL_VIEW" and row.get("target_ids_from")=="memory_views":
+            keys.update(("RECALL_VIEW",ref) for ref in context["memory_views"])
+        else:
+            keys.add((row["operation"],row.get("target_id")))
+    return keys
+
+
+def _compact_recall(result):
+    """Share poses without truncating the history or granting an extra target."""
+    rows=result.get("operation_catalog",[])
+    refs=[r["target_id"] for r in rows if r["operation"]=="RECALL_VIEW"]
+    views=result.get("memory_views",{})
+    if not refs or set(refs)!=set(views):
+        return
+    poses, indices, lookup = [], {}, {}
+    for ref in refs:
+        row=views[ref]
+        pose=dict(row)
+        if pose.get("view")==ref.partition(":")[2]:
+            pose.pop("view")
+        key=compact_json(pose)
+        if key not in lookup:
+            lookup[key]=len(poses)
+            poses.append(pose)
+        indices[ref]=lookup[key]
+    result["memory_views"]=indices
+    result["memory_poses"]=poses
+    result["operation_catalog"]=[r for r in rows if r["operation"]!="RECALL_VIEW"]
+    result["operation_catalog"].append({"operation":"RECALL_VIEW","target_ids_from":"memory_views"})
 
 
 def _records(value):
@@ -313,6 +343,35 @@ def project_prompt_context(context):
         if "candidate_entity_ids" in row:row["candidate_entity_ids"]=[r for r in row["candidate_entity_ids"] if r in entities]
         if row.get("matched_entity_id") not in entities:row.pop("matched_entity_id",None)
         if row.get("canonical_entity_id") not in entities:row.pop("canonical_entity_id",None)
+    _compact_recall(result)
+    landmarks=result.get("working_landmarks",{})
+    # Factor out identical status fields only. Keep evidence and IDs explicit.
+    if len(landmarks)>1:
+        defaults={}
+        for field in ("semantic_status","geometry_status","identity_status","region_binding_status",
+                      "region_binding_source","motion_status","visibility","detection_status","importance"):
+            values=[row.get(field) for row in landmarks.values()]
+            if values[0] is not None and all(v==values[0] for v in values):
+                defaults[field]=values[0]
+                for row in landmarks.values():
+                    del row[field]
+        if defaults:
+            result["landmark_defaults"]=defaults
+    for row in landmarks.values():
+        for field in ("visual_description","detector_category"):
+            if field in row and row[field]==row.get("proposed_category"):
+                del row[field]
+        for field in ("confidence","possible_same_as","candidate_entity_ids","visual_attributes"):
+            if row.get(field) in (None,[]):
+                row.pop(field,None)
+    # A shared prefix keeps the stable schema cacheable across independent turns.
+    if "action_schema" in result:
+        schema=result.pop("action_schema")
+        definitions=schema.get("$defs",{})
+        for key in ("AgentAction","PerceptionRequest"):
+            if key in definitions:
+                definitions[key]=definitions.pop(key)
+        result={"action_schema":schema,**result}
     return clean(result)
 
 
@@ -323,6 +382,7 @@ def alias_context(context):
     """Deterministic reversible semantic ID compression. Mapping is local, not sent."""
     tables={"working_regions":"r","region_identity_index":"ri","working_landmarks":"l","recent_online_instances":"e","working_portals":"p","working_relations":"x","open_knowledge_gaps":"g","recent_region_candidates":"c"}
     reserved={r.get("target_id") for r in context.get("operation_catalog",[])}
+    reserved.update(context.get("memory_views",{}))
     reserved.update(context.get("joint_evidence_refs",[]))
     forward={}
     for key,prefix in tables.items():

@@ -1,4 +1,4 @@
-"""RGB floor strokes change semantic connectivity only. Never edit Floor or motion edges."""
+"""RGB and plan strokes change semantic connectivity only. Never edit Floor or motion edges."""
 from math import hypot
 import numpy as np
 
@@ -74,6 +74,65 @@ def edit_cuts(edits, state, request, root):
     return cuts
 
 
+def edit_partition(rgb, plan, state, request, root, floor):
+    """Validate both tools atomically against the floor displayed for this turn."""
+    if not rgb and not plan:
+        return None
+    original = state.get("semantic_cuts", {})
+    offered = request.get("boundary_map", {})
+    edited = set()
+    for stroke in [*rgb, *plan]:
+        if stroke.op == "add":
+            continue
+        key = stroke.id
+        if key in edited or key not in offered or key not in original:
+            raise ValueError("use each displayed boundary ID once across both tools")
+        if original[key].get("confirmed") and stroke.op != "confirm":
+            raise ValueError(f"preserve confirmed boundary {key}")
+        edited.add(key)
+    cuts = edit_cuts(rgb, state, request, root) if rgb else dict(original)
+    if not plan:
+        return cuts
+    projection = request.get("map_selection") or request.get("boundary_projection")
+    if floor is None or not projection or projection["layer"] != floor.id:
+        raise ValueError("map_boundary_edits requires the displayed floor")
+    ox, oz = projection["origin"]
+    scale = projection["pixels_per_cell"]
+    drawn = {}
+    for i, stroke in enumerate(plan):
+        key = f"M{state['revision']+1}_{i}" if stroke.op == "add" else stroke.id
+        if stroke.op != "add" and key not in on_floor(original, floor):
+            raise ValueError("boundary not on the displayed floor")
+        if stroke.op == "remove":
+            del cuts[key]
+            continue
+        if stroke.op == "confirm":
+            if not offered[key].get("separates"):
+                raise ValueError(f"map_boundary_edits.{i}: update the incomplete boundary first")
+            cuts[key] = dict(cuts[key], confirmed=True)
+            continue
+        xz = []
+        for u, v in stroke.points:
+            x, z = u*projection["width"], v*projection["height"]
+            if z > projection["map_height"]:
+                raise ValueError(f"map_boundary_edits.{i}.points: keep endpoints above the map legend")
+            xz.append([float((ox+x/scale)*floor.cell), float((oz+z/scale)*floor.cell)])
+        if any(hypot(a[0]-b[0],a[1]-b[1]) < .05 for a,b in zip(xz,xz[1:])):
+            raise ValueError(f"map_boundary_edits.{i}.points: degenerate boundary")
+        cuts[key] = dict(kind=stroke.kind, sides=stroke.sides, y=floor.y, xz=xz, confirmed=False,
+                         source="local_grid", ref=request["observed_map"], points=stroke.points)
+        drawn[key] = i
+    cells = set(map(tuple, np.argwhere(floor.nav)))
+    _, used = components(floor, cells, cuts)
+    for key, i in drawn.items():
+        if key not in used:
+            raise ValueError(f"map_boundary_edits.{i}.points: span the full opening to separate measured floor, or omit this edit")
+    if any(row["confirmed"] and key not in used for key,row in on_floor(cuts,floor).items()
+           if offered.get(key,{}).get("separates")):
+        raise ValueError("preserve confirmed separations")
+    return cuts
+
+
 def on_floor(cuts, floor):
     return {k:r for k,r in cuts.items() if abs(r["y"]-floor.y)<.22}
 
@@ -82,8 +141,6 @@ def components(floor, cells, cuts, pairs=None):
     """Cut links crossing a stroke, including diagonals. Use a consistent half-open side."""
     segments = [(key,a,b) for key,r in on_floor(cuts,floor).items()
                 for a,b in zip(r.get("xz",[]),r.get("xz",[])[1:])]
-    if not segments:
-        return [set(cells)], set()
     blocked = {}
     def side(a,b,p):
         return (b[0]-a[0])*(p[1]-a[1]) > (b[1]-a[1])*(p[0]-a[0])
@@ -131,10 +188,8 @@ def components(floor, cells, cuts, pairs=None):
     return parts,effective
 
 
-def overlay(floor, cuts, draw, scale, lo, *, anchors=None, membership=None):
+def overlay(floor, cuts, draw, scale, lo, image_size, *, anchors=None, membership=None):
     local = on_floor(cuts,floor)
-    if not local:
-        return {}
     parts,used = components(floor,set(map(tuple,np.argwhere(floor.nav))),local)
     if anchors and membership is not None:
         for tag,(_,_,anchor) in anchors.items():
@@ -142,7 +197,7 @@ def overlay(floor, cuts, draw, scale, lo, *, anchors=None, membership=None):
                 if anchor in part:
                     membership[tag]=i
                     break
-    if used:
+    if len(parts)>1:
         for i,part in enumerate(parts):
             color = ("#8ed0bf","#f4c37c","#95b9ee","#d5a6dc","#df9d93")[i%5]
             for p in part:
@@ -156,6 +211,8 @@ def overlay(floor, cuts, draw, scale, lo, *, anchors=None, membership=None):
             draw.text(pts[0],key,fill="black",stroke_width=1,stroke_fill="white")
         result[key] = dict(kind=r["kind"],sides=r["sides"],confirmed=r["confirmed"],
                            separates=key in used,ref=r["ref"],
+                           points=[[round(float((v/floor.cell-o)*scale/n),5) for v,o,n in zip(p,lo,image_size)]
+                                   for p in r.get("xz",[])],
                            pending=r.get("pending") or r.get("pending_edit",{}).get("pending"))
     return result
 

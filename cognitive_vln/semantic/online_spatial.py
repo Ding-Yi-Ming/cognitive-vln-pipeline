@@ -1,12 +1,11 @@
-"""Freeze reviewed station groups before offline object processing."""
+"""Freeze online room assignments before offline object processing."""
 from pathlib import Path
 from ..io import write_json,relpath,digest
 from .camera_region_binding import CameraViewIndex
 from .global_regions import scope_map
-from .station_review import review_stations, PROTOCOL
+from .station_review import station_plans, PROTOCOL
 from .spatial_understanding import validate_spatial_response,SpatialRepairRequired
 
-from .online_spatial_plan import online_region_plan
 from .candidate_resolver import evidence_matches
 
 def consolidate_online_spatial(data,capture,traces,config,dest,state):
@@ -15,23 +14,22 @@ def consolidate_online_spatial(data,capture,traces,config,dest,state):
     rows=scoped["_camera_evidence"]
     index=CameraViewIndex(rows)
     scopes=scoped["semantic"]["regions"]
-    _,_,_,unresolved=online_region_plan(state,rows,scopes)
+    cuts=state.get("semantic_cuts",{})
     context={"scene":data["source"]["scene"]}
-    audit={"protocol":PROTOCOL,"status":"started","offline_reanalysis_calls":1,
-           "unreviewed_scopes":[],"unresolved_online_regions":unresolved}
+    audit={"protocol":PROTOCOL,"status":"started","offline_reanalysis_calls":0,
+           "unreviewed_scopes":[]}
     def save():write_json(dest/"online-spatial-audit.json",audit)
     save()
     try:
-        patches,stable,selected,cuts,calls=review_stations(scoped,capture,state,config,dest,rows,index)
+        patches,stable,selected,partition=station_plans(scoped,state,rows)
     except (ValueError,TypeError,KeyError,IndexError) as error:
-        audit.update(status="blocked_station_review",reason=str(error))
+        audit.update(status="blocked_online_partition",reason=str(error))
         save()
         raise
-    audit["offline_reanalysis_calls"]=calls
+    audit.update(partition)
+    unresolved=partition["unresolved_online_regions"]
     audit["unreviewed_scopes"]=sorted(s for s,v in scopes.items() if v["nodes"] and s not in patches)
     audit["reused_online_region_ids"]=sorted(set(stable.values()) & set(state["working_regions"]))
-    unresolved={k:v for k,v in unresolved.items() if k not in stable.values()}
-    audit["unresolved_online_regions"]=unresolved
     # Build portal input from archived measured views already interpreted online.
     # No images are rendered or sent to GPT for these portals.
     picked=[];portals=[];portal_ids=[];pending={}
@@ -72,7 +70,7 @@ def consolidate_online_spatial(data,capture,traces,config,dest,state):
     # Unbound proposals stay in the audit; never insert missing coordinates into
     # the executable portal graph. Known portal IDs remain stable.
     audit.update(status="completed_with_pending_evidence" if pending or unverified or unresolved or audit["unreviewed_scopes"] else "completed",
-                 requests=calls,updates=confirmed,
+                 requests=0,updates=confirmed,
                  reused_portal_ids=portal_ids,pending_online_portals=pending,
                  unresolved_portal_ids=sorted(set(unverified)|set(pending)),
                  photo_confirmation={"mode":"online_spatial_consolidation","confirmed":len(confirmed),"pending":len(unverified)+len(pending)})
@@ -82,9 +80,10 @@ def consolidate_online_spatial(data,capture,traces,config,dest,state):
         room.update(semantic_status="gpt_assessed" if room["status"]=="confirmed" else "needs_review",
             geometry_status="geometry_supported",
             semantic_record_revision=record.get("last_assessed_revision",state["revision"]),geometry_membership_revision=revision)
+    result["region_refinement"].update(discarded_old_semantic_boundaries=False,review_requests=0)
     result["source"]["station_review_protocol"]=PROTOCOL
     audit["uncertain_rooms"]=[rid for rid in stable.values() if result["semantic"]["regions"][rid]["status"]=="uncertain"]
-    if audit["uncertain_rooms"]:
+    if audit["uncertain_rooms"] or audit["ineffective_boundary_ids"]:
         audit["status"]="completed_with_pending_evidence"
     result["source"]["joint_spatial_portal_audit"]={k:v for k,v in audit.items() if k not in {"updates","pending_online_portals"}}
     result["source"]["online_region_lineage"]={rid:{"canonical_id":rid if rid in stable.values() else None,"geometry_membership_revision":revision,"status":"exact_reuse" if rid in stable.values() else "unresolved"} for rid in state["working_regions"]}

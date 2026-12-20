@@ -105,3 +105,26 @@ def test_task_active_mapping_offers_bounded_unseen_targets_without_existing_gap(
     assert semantic_observation_targets({**req,"remaining_observation_budget":0})=={}
     assert semantic_observation_targets({**req,"phase":"POST_TASK"})=={}
     assert semantic_observation_targets({**req,"room_exploration_policy":{"active_observation":False}})=={}
+
+
+def test_recall_compaction_preserves_targets_poses_and_native_context():
+    rows={f"f1:{view}":dict(view=view,task="t",position=[1.,2.,3.]) for view in ("left","right","back","front")}
+    ctx=dict(phase="TASK",memory_views=rows,operation_catalog=[
+        dict(operation="RECALL_VIEW",target_id=ref) for ref in rows])
+    old=deepcopy(ctx)
+    result=project_prompt_context(ctx)
+    assert ctx==old
+    assert len(result["operation_catalog"])==1 and operation_keys(result)==operation_keys(ctx)
+    assert len(result["memory_poses"])==1
+    for ref,i in result["memory_views"].items():
+        assert dict(result["memory_poses"][i],view=ref.split(":")[1])==rows[ref]
+
+
+def test_codex_cli_records_completed_turns_and_counts_cached_tokens():
+    from cognitive_vln.codex_reviewer import completed_usage
+    from cognitive_vln.mapping.token_ledger import _usage
+    usage=completed_usage(['log', '{"type":"turn.started"}',
+        '{"type":"turn.completed","usage":{"input_tokens":51,"cached_input_tokens":30,"output_tokens":7}}',
+        '{"type":"turn.completed","usage":{"input_tokens":28,"cached_input_tokens":20,"output_tokens":3}}'])
+    assert _usage({"usage":usage})==dict(input_tokens=79,cache_read_tokens=50,output_tokens=10)
+    assert not completed_usage(["log"])

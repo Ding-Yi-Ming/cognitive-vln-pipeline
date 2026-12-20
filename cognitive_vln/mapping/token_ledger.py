@@ -69,7 +69,7 @@ def _usage(row):
     inp=u.get("prompt_tokens",u.get("input_tokens"))
     out=u.get("completion_tokens",u.get("output_tokens"))
     details=u.get("prompt_tokens_details") or u.get("input_tokens_details") or {}
-    cached=details.get("cached_tokens",u.get("cache_read_input_tokens"))
+    cached=details.get("cached_tokens",u.get("cache_read_input_tokens",u.get("cached_input_tokens")))
     return {"input_tokens":inp,"output_tokens":out,"cache_read_tokens":cached}
 
 def summarize(rows):

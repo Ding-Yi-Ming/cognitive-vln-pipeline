@@ -228,12 +228,24 @@ class IdentityMerge(BaseModel):
     reason:str=Field(min_length=1,max_length=300)
     evidence_refs:list[str]=Field(min_length=1,max_length=8)
 
-class BoundaryStroke(BaseModel):
+class FloorStroke(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    ref: str = Field(min_length=1)
     kind: Literal["doorway", "functional"]
     sides: list[str] = Field(default_factory=list, max_length=2)
     points: list[ImagePoint] = Field(min_length=2, max_length=6)
+
+
+class BoundaryStroke(FloorStroke):
+    ref: str = Field(min_length=1)
+
+
+class AddMapBoundary(FloorStroke):
+    op: Literal["add"]
+
+
+class UpdateMapBoundary(FloorStroke):
+    op: Literal["update"]
+    id: str = Field(min_length=1)
 
 
 class AddBoundary(BoundaryStroke):
@@ -254,12 +266,16 @@ class BoundaryStatus(BaseModel):
 BoundaryEdit = Annotated[Union[AddBoundary, UpdateBoundary, BoundaryStatus], Field(discriminator="op")]
 
 
+MapBoundaryEdit = Annotated[Union[AddMapBoundary, UpdateMapBoundary, BoundaryStatus], Field(discriminator="op")]
+
+
 class JointMappingDecision(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
     navigation:AgentAction
     observe_after_m:Optional[float]=Field(default=None,ge=.25,allow_inf_nan=False)
     stair_reports:list[StairReport]=Field(default_factory=list,max_length=4)
     boundary_edits:list[BoundaryEdit]=Field(default_factory=list,max_length=6)
+    map_boundary_edits:list[MapBoundaryEdit]=Field(default_factory=list,max_length=6)
     scene_understanding:Optional[SceneUnderstanding]=None
     region_updates:list[SceneUnderstanding]=Field(default_factory=list,max_length=6)
     identity_merges:list[IdentityMerge]=Field(default_factory=list,max_length=8)

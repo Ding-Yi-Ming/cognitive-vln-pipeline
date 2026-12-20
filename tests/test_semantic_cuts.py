@@ -46,7 +46,8 @@ class BoundaryTests(unittest.TestCase):
     def apply(self,op,**kwargs):
         cuts=edit_cuts([TypeAdapter(BoundaryEdit).validate_python(dict(op=op,**kwargs))],self.state,self.request,self.root)
         self.state["semantic_cuts"]=cuts
-        self.request["boundary_map"]=overlay(self.f,cuts,ImageDraw.Draw(Image.new("RGB",(100,100))),8,(0,0))
+        image=Image.new("RGB",(100,100))
+        self.request["boundary_map"]=overlay(self.f,cuts,ImageDraw.Draw(image),8,(0,0),image.size)
         return cuts
 
     def test_live_room_tags_use_verified_inside_positions_and_model_ids(self):
@@ -151,22 +152,30 @@ def test_boundary_identity_survives_request_renumbering():
         restore_response_aliases({"sides":["@r9"]},aliases)
 
 
-def test_review_rejects_bad_cuts_and_protects_navigation():
-    from cognitive_vln.semantic.plan_edits import apply_edits
+def test_live_plan_edits_use_display_scale_padding_and_footer():
+    import pytest
+    from cognitive_vln.mapping.semantic_cuts import edit_partition
+    from cognitive_vln.mapping.map_agent_models import MapBoundaryEdit
+    from cognitive_vln.mapping.map_point import map_projection
     nav=np.ones((10,10),bool)
     floor=Floor(0,0.,.2,(-5,-5),nav,~nav,nav.astype(float),nav)
-    scopes={"s":{"floor":0,"cells":np.argwhere(nav).tolist()}}
+    projection=map_projection(0,(-9,-6),8,(128,124),(20,20))
     def edit(cuts,**op):
-        return apply_edits([dict(scope="s",**op)],scopes,{0:floor},cuts,0)
-    cuts=edit({},op="add",kind="functional",points=[[.5,0],[.5,1]])
+        request=dict(map_selection=projection,observed_map="grid-001.jpg",
+                     boundary_map={k:{"separates":True} for k in cuts})
+        return edit_partition([], [TypeAdapter(MapBoundaryEdit).validate_python(op)],
+                              dict(semantic_cuts=cuts,revision=3),request,None,floor)
+    cuts=edit({},op="add",kind="functional",points=[[72/128,8/124],[72/128,88/124]])
     key,=cuts
-    assert cuts[key]["xz"]==[[0,-1],[0,1]]
-    shifted=edit(cuts,op="update",id=key,points=[[.6,0],[.6,1]])
+    np.testing.assert_allclose(cuts[key]["xz"],[[0,-1],[0,1]],atol=1e-8)
+    shifted=edit(cuts,op="update",id=key,kind="functional",points=[[80/128,0],[80/128,90/124]])
     assert shifted!=cuts
     assert not edit(shifted,op="remove",id=key)
-    cuts[key]["confirmed"]=True
-    with unittest.TestCase().assertRaises(ValueError):
-        edit(cuts,op="remove",id=key)
-    with unittest.TestCase().assertRaises(ValueError):
-        edit({},op="add",kind="functional",points=[[.5,.4],[.5,.6]])
-    assert floor.nav.all()
+    confirmed=edit(cuts,op="confirm",id=key)
+    with pytest.raises(ValueError,match="confirmed"):
+        edit(confirmed,op="remove",id=key)
+    with pytest.raises(ValueError,match="legend"):
+        edit({},op="add",kind="functional",points=[[.5,0],[.5,1]])
+    with pytest.raises(ValueError,match="opening"):
+        edit({},op="add",kind="functional",points=[[.5,.3],[.5,.45]])
+    assert floor.nav.all() and not floor.occupied.any()

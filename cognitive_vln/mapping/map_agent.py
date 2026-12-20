@@ -213,7 +213,7 @@ class MapAgent:
     def decision_budget_available(self,request):
         return self.remaining_decisions(request)>0
 
-    def joint_decide(self,teacher,request,images,*,supplement_enabled=False,evidence_root=None,evidence_budgets=(3,4),resolve_point=None):
+    def joint_decide(self,teacher,request,images,*,supplement_enabled=False,evidence_root=None,evidence_budgets=(3,4),resolve_point=None,map_floor=None):
         from ..pipeline.teacher import TeacherError
         from .decision_reply import validate_reply, validation_feedback, correction_context, apply_correction
         from .room_exploration import clear_stale_task_observation
@@ -378,7 +378,7 @@ class MapAgent:
                     raise
                 try:
                     candidate=apply_correction(candidate,raw) if isinstance(candidate,dict) else raw
-                    joint,cuts=validate_reply(candidate,semantic_aliases,visible,request,state,self.phase,evidence_root,resolve_point)
+                    joint,cuts=validate_reply(candidate,semantic_aliases,visible,request,state,self.phase,evidence_root,resolve_point,map_floor)
                     from .stair_reports import project_reports
                     measurements=project_reports(joint.stair_reports,state,request,evidence_root)
                     action=joint.navigation
@@ -716,14 +716,14 @@ class MapAgent:
         from .teacher_mapping import validate_action
         return validate_action({**offered["choice"],"reason":"continue approved guarded subgoal"},request)
 
-    def decide(self,teacher,request,images,*,supplement_enabled,evidence_root=None,evidence_budgets=(3,4),resolve_point=None):
+    def decide(self,teacher,request,images,*,supplement_enabled,evidence_root=None,evidence_budgets=(3,4),resolve_point=None,map_floor=None):
         """Return to GPT on new evidence, intent or ambiguity."""
         self.drain_perception()
         continuation=self.native_continuation(request)
         if continuation is not None:return continuation
         request={**request,"perception_available":self.perception_available}
         action,error=self.joint_decide(teacher,request,images,supplement_enabled=supplement_enabled,
-            evidence_root=evidence_root,evidence_budgets=evidence_budgets,resolve_point=resolve_point)
+            evidence_root=evidence_root,evidence_budgets=evidence_budgets,resolve_point=resolve_point,map_floor=map_floor)
         if error:return error
         if action.operation=="REQUEST_PERCEPTION":self.drain_perception(wait=True)
         return execution_choice(action,bind_point(request,action.map_point,resolve_point),self.phase,known_gaps=self.store.state["knowledge_gaps"])

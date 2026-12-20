@@ -12,6 +12,25 @@ from time import sleep
 from .io import read_json, write_json
 
 
+def completed_usage(events):
+    """Count only completed Codex turns for this request, including retries."""
+    totals = {}
+    for line in events:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("type") != "turn.completed":
+            continue
+        usage = row.get("usage")
+        if not isinstance(usage, dict):
+            continue
+        for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens"):
+            if type(usage.get(key)) is int:
+                totals[key] = totals.get(key, 0) + usage[key]
+    return totals
+
+
 def answer(request_path, *, qoder_model=None):
     request = read_json(request_path)
     reviewer = request["codex_reviewer"]
@@ -36,6 +55,7 @@ def answer(request_path, *, qoder_model=None):
         command.extend(("--image", image))
     with TemporaryDirectory(dir=request_path.parent) as temporary, \
             (request_path.parent / "codex.jsonl").open("a", encoding="utf-8") as events:
+        start = events.tell()
         output = Path(temporary) / "answer.txt"
         for attempt in range(2):
             try:
@@ -47,6 +67,12 @@ def answer(request_path, *, qoder_model=None):
                 response = json.loads(text)
                 if not isinstance(response, dict):
                     raise ValueError("Expected a JSON object from Codex")
+                with Path(events.name).open(encoding="utf-8", errors="replace") as log:
+                    log.seek(start)
+                    usage = completed_usage(log)
+                if usage:
+                    write_json(request_path.with_name("usage.json"),
+                               {"call": request["call"], **reviewer, "usage": usage})
                 write_json(request_path.with_name("response.json"), response)
                 print(f"Answered {request['call']} with {model} {effort}", flush=True)
                 return

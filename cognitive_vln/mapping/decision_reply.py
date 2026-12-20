@@ -9,7 +9,7 @@ from .map_agent_tools import validate_joint
 from .map_point import bind_point
 from .model_context import operation_keys, restore_response_aliases
 from .room_exploration import bind_new_gap, bind_room_identity
-from .semantic_cuts import edit_cuts
+from .semantic_cuts import edit_partition
 
 
 def validation_feedback(error):
@@ -19,7 +19,7 @@ def validation_feedback(error):
     for issue in error.errors(include_url=False, include_context=False, include_input=False):
         loc = list(issue["loc"])
         # Pydantic includes the discriminator value in a union error path.
-        if loc[:1] == ["boundary_edits"] and len(loc) > 2 and loc[2] in {"add", "update", "confirm", "remove"}:
+        if loc[:1] in (["boundary_edits"], ["map_boundary_edits"]) and len(loc) > 2 and loc[2] in {"add", "update", "confirm", "remove"}:
             loc.pop(2)
         path = ".".join(map(str, loc)) or "reply"
         hint = issue["msg"]
@@ -63,7 +63,7 @@ def apply_correction(previous, patch):
             **{k: v for k, v in patch.items() if k != "omit_fields"}}
 
 
-def validate_reply(raw, aliases, visible, request, state, phase, evidence_root, resolve_point=None):
+def validate_reply(raw, aliases, visible, request, state, phase, evidence_root, resolve_point=None, map_floor=None):
     reply = MappingReply.model_validate(raw)
     if (reply.navigation.operation, reply.navigation.target_id) not in operation_keys(visible):
         raise ValueError("navigation.operation and navigation.target_id must match one operation_catalog entry")
@@ -85,9 +85,9 @@ def validate_reply(raw, aliases, visible, request, state, phase, evidence_root, 
     inspection_ids = {r["id"] for r in visible.get("observation_candidates", [])}
     if joint.navigation.target_id in inspection_ids and not joint.observation_request:
         raise ValueError("observation_request must describe the expected knowledge for this task detour")
-    targets = {r.get("target_id") for r in visible["operation_catalog"]}
+    targets = {target for _,target in operation_keys(visible)}
     if any(x.requested_viewpoint is not None and x.requested_viewpoint not in targets
            for x in joint.landmark_discovery):
         raise ValueError("landmark_discovery.requested_viewpoint must name an offered viewpoint")
-    cuts = edit_cuts(joint.boundary_edits, state, request, evidence_root) if joint.boundary_edits else None
+    cuts = edit_partition(joint.boundary_edits, joint.map_boundary_edits, state, request, evidence_root, map_floor)
     return joint, cuts
