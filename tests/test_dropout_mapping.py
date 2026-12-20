@@ -8,9 +8,10 @@ import numpy as np
 import pytest
 from scipy.ndimage import distance_transform_edt
 
+from mapping_joint_fixture import global_catalog
 from cognitive_vln.io import read_json
 from cognitive_vln.mapping.coverage import TaskMapMonitor, assess, completion_status, assert_connected_graph
-from cognitive_vln.mapping.frontier import FrontierHistory, automatic_global_choice, frontier_routes
+from cognitive_vln.mapping.frontier import FrontierHistory, frontier_routes
 from cognitive_vln.mapping.geometry import Floor, geometry
 from cognitive_vln.mapping.manual import Recorder
 from cognitive_vln.mapping.semantic import bind, decision_graph
@@ -129,8 +130,8 @@ def test_suspended_targets_end_as_blocked_not_complete():
              "frontier_catalog":[],"suspended_frontier_groups":3}
     # No executable goal triggers bounded cognition; it does not mean
     # completion and cannot revive a suspended goal by an unbound scan.
-    assert automatic_global_choice(request) is None
-    assert automatic_global_choice({**request,"survey_available":True}) is None
+    assert set(global_catalog(request))=={("BLOCKED",None),("UPDATE_MAP",None)}
+    assert set(global_catalog({**request,"survey_available":True}))=={("BLOCKED",None),("UPDATE_MAP",None)}
     from cognitive_vln.mapping.teacher_mapping import validate_action
     from cognitive_vln.mapping.coverage import geometry_completion_reasons
     import pytest

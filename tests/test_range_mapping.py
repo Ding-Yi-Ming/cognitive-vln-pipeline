@@ -4,10 +4,10 @@ import unittest
 from pathlib import Path
 import numpy as np
 
+from mapping_joint_fixture import global_catalog
 from cognitive_vln.mapping.geometry import Fusion, Floor
 from cognitive_vln.mapping.range_observations import capture_clouds, replay_clouds
 from cognitive_vln.mapping.hazards import glass_boundary, detector_marks
-from cognitive_vln.mapping.frontier import automatic_global_choice
 from cognitive_vln.mapping.ros_slam import traversability_grid
 
 
@@ -125,19 +125,21 @@ class RangeMapping(unittest.TestCase):
             rec.save(obs,"t","decision")
             self.assertNotIn("+0",rec.options())
 
-    def test_global_program_routes_without_gpt_and_never_fakes_completion(self):
+    def test_global_catalog_requires_an_admitted_route_and_never_fakes_completion(self):
         request={"phase":"POST_TASK","exploration_scope":"global_completion",
                  "global_geometry_ready":False,"pose":{"position":[0,0,0],"rotation_xyzw":[0,0,0,1]},
                  "frontier_catalog":[{"id":"F","frontier_position":[0,0,-1],"boundary_cells":4}],
                  "known_frontier_routes":[{"id":"F","next_action":{"yaw":0,"steps":1},"at_approach":False}]}
-        self.assertTrue(automatic_global_choice(request)["follow_frontier_route"])
+        request["max_forward_steps_by_yaw"]={"+0":1}
+        self.assertIn(("NAVIGATE_TO_VIEWPOINT","motion:+0:1"),global_catalog(request))
         request["known_frontier_routes"]=[]
-        self.assertIsNone(automatic_global_choice(request))
+        self.assertEqual(set(global_catalog(request)),{("BLOCKED",None),("UPDATE_MAP",None)})
         request["action_budget_exhausted"]=True
-        self.assertTrue(automatic_global_choice(request)["blocked"])
+        self.assertTrue(global_catalog(request)["BLOCKED",None]["choice"]["blocked"])
         request["global_geometry_ready"]=True
-        self.assertTrue(automatic_global_choice(request)["end"])
-        self.assertNotIn("blocked",automatic_global_choice(request))
+        complete=global_catalog(request)["COMPLETE_GLOBAL_COVERAGE",None]["choice"]
+        self.assertTrue(complete["end"])
+        self.assertNotIn("blocked",complete)
 
 
 if __name__=="__main__":

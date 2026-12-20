@@ -31,20 +31,13 @@ class JointTeacherFixture:
                               "observations":notes},
                 "task_progress":{"possible_goal":bool(choice.get("stop"))},
                 "decision_summary":"scripted regression action"}
-        # These tests script only motion; a mandatory room assessment still
-        # needs current offered measured evidence. Never claim room sufficiency
-        # or invent semantic facts on the synthetic camera images.
-        if request.get("room_assessment_required"):
-            context=request["room_context"]
-            refs=context["room_candidate_evidence"]
-            assert refs, "mandatory room assessment has no current measured evidence"
-            dimension={"status":"uncertain","reason":"synthetic motion fixture has no room labels",
-                       "observed_facts":[],"unresolved_areas":["room contents and extent"],"evidence_refs":refs[:1]}
-            result["room_exploration"]={
-                "room_id":context.get("active_room_id") or context["room_candidate_id"],
-                "room_understanding":"room identity not established by this synthetic motion fixture",
-                "object_visibility_assessment":dict(dimension),
-                "traversable_space_assessment":dict(dimension),
-                "exploration_status":"continue","sufficiency_reason":"insufficient semantic evidence",
-                "evidence_refs":refs[:1]}
         return result
+
+
+def global_catalog(request):
+    """Exercise the same binding and safety catalogue as the live controller."""
+    from cognitive_vln.mapping.map_agent_models import MapAgentPhase
+    from cognitive_vln.mapping.map_agent_tools import operation_catalog
+    goals=[{"goal_id":f"goal:{row['id']}",**row} for row in request.get("frontier_catalog",[])]
+    return operation_catalog({**request,"exploration_registry_revision":"test","frontier_catalog":goals},
+                             MapAgentPhase.GLOBAL_COVERAGE)

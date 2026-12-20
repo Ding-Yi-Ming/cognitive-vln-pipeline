@@ -4,7 +4,7 @@ import json
 import math
 from collections import defaultdict
 
-MODEL_CONTEXT_VERSION="joint-context-v17-view-priority"
+MODEL_CONTEXT_VERSION="joint-context-v18-agent-decisions"
 # These fields identify runtime records, not model-selectable objects.
 _INTERNAL={"state_revision","agent_phase","cognition_task_id","input_evidence_ids",
            "exploration_registry_revision","exploration_policy_version","coverage_cache_stats",
@@ -74,106 +74,23 @@ def restore_references(context):
 
 
 def semantic_observation_targets(context):
-    """Small safe local candidates for semantic gaps or active task mapping.
-    Native still admits all targets and owns global geometry exploration.
-    """
-    room=context.get("room_context") or {}
-    active=room.get("active_room_id") or room.get("room_candidate_id")
-    local=room.get("rooms",{}).get(active,{})
-    gaps=[g for g in (context.get("open_knowledge_gaps") or {}).values()
-          if g.get("status") not in {"resolved","rejected"} and
-             (g.get("room_id")==active or g.get("target_id")==active)]
-    gaps.extend(g for g in (local.get("knowledge_gaps") or {}).values()
-                if g.get("status") not in {"resolved","rejected"})
-    reasons=set((context.get("cognition_event") or {}).get("reasons",[]))
-    semantic=bool(gaps or reasons&{"ROOM_GAP_REASSESSMENT","APPROACH_PORTAL","ROOM_SELECTED_VIEW",
-                                  "NEW_LANDMARK_CANDIDATE","MAP_OBSERVATION_CONFLICT"})
-    # A task-time unexplored branch is a valid opportunity even before GPT
-    # has registered a gap. GPT may bind a new gap in the same decision.
+    """Offer all live local task detours within the inspection budget."""
     policy=context.get("room_exploration_policy") or {}
-    proactive=(context.get("phase")=="TASK" and
-               policy.get("active_observation",True) and policy.get("room_sufficiency",True))
-    if not (semantic or proactive) or context.get("remaining_observation_budget",1)<=0 or not policy.get("active_observation",True):return {}
+    if (context.get("phase")!="TASK" or context.get("remaining_observation_budget",1)<=0
+            or not policy.get("active_observation",True) or not policy.get("room_sufficiency",True)):
+        return {}
     scoped={r["id"] for r in context.get("local_frontier_candidates",[]) if "id" in r}
-    if context.get("phase")=="POST_TASK":
-        scoped={r["id"] for r in context.get("frontier_catalog",[]) if "id" in r}
-    targets={t["id"]:t for t in context.get("navigation_targets",[]) if "id" in t}
-    allowed=[targets[v["id"]] for v in room.get("room_viewpoint_candidates",[])
-             if v.get("id") in targets and targets[v["id"]].get("frontier_id") in scoped]
-    wanted={g.get("target_id") for g in gaps}|{node for g in gaps for node in g.get("candidate_nodes",[]) if isinstance(node,str)}
-    frontiers={r["id"]:r for r in context.get("frontier_catalog",[]) if "id" in r}
-    def score(t):
-        f=frontiers.get(t.get("frontier_id"),{})
-        def n(x):return x if type(x) in (int,float) and math.isfinite(x) else 0
-        gain=max(0,n(f.get("gain_unknown")))+max(0,n(f.get("gain_connectivity")))
-        distance=t.get("known_path_distance_m",float("inf"))
-        return (t["id"] not in wanted, -gain/max(1.,distance) if proactive else 0,
-                distance,-n(t.get("viewpoint_novelty")),t["id"])
-    allowed.sort(key=score)
-    # Limit only proactive task-time options; preserve global semantic recovery.
-    if proactive:allowed=allowed[:4]
-    return {t["id"]:t for t in allowed}
+    candidates={r["id"] for r in (context.get("room_context") or {}).get("room_viewpoint_candidates",[])}
+    return {t["id"]:t for t in context.get("navigation_targets",[])
+            if t.get("id") in candidates and t.get("frontier_id") in scoped}
 
 
 def model_operations(rows,context):
-    """Filter offered actions only; never manufacture a native operation."""
+    """The executor has already checked global goal admission and local motion."""
+    if context.get("phase")=="POST_TASK":return list(rows)
     semantic=semantic_observation_targets(context)
-    targets={t["id"] for t in context.get("navigation_targets",[]) if "id" in t
-             and (not t.get("frontier_id") or t["id"] in semantic)}
-    recovery_context=bool(context.get("mapping_loop_recovery") or
-                         ((context.get("last_action_feedback") or {}).get("motion") or {}).get("failure"))
-    # In a genuine recovery only, expose a few legal low-level moves. For
-    # normal cognition do not offer ordinary frontier-associated actions.
-    frontier_targets={t["id"] for t in context.get("navigation_targets",[]) if t.get("frontier_id")}
-    rows=[r for r in rows if (not r.get("frontier_id") and r.get("target_id") not in frontier_targets)
-          or r.get("target_id") in semantic or
-          recovery_context and str(r.get("target_id")).startswith(("motion:","scan:"))]
-    high=[r for r in rows if r.get("target_id") in targets]
-    local=[r for r in rows if str(r.get("target_id")).startswith("motion:")]
-    feedback=(context.get("last_action_feedback") or {}).get("motion") or {}
-    event=context.get("cognition_event") or {}
-    recovery=bool((not high and context.get("phase")!="POST_TASK") or feedback.get("failure") or context.get("mapping_loop_recovery")
-                  or any(any(word in str(reason) for word in ("ROUTE_FAILED","UNREACHABLE","RECOVERY","COLLISION"))
-                         for reason in event.get("reasons",[])))
-    scored={}
-    for c in (context.get("mapping_context") or {}).get("candidates",[]):
-        if type(c.get("yaw")) is int and type(c.get("steps")) is int:
-            scored["motion:%+d:%d"%(c["yaw"],c["steps"])]=c
-    def number(value,default=0):
-        return value if type(value) in (int,float) and math.isfinite(value) else default
-    def rank(row):
-        ident=row["target_id"]
-        c=scored.get(ident,{})
-        _,yaw,count=ident.split(":");yaw,count=int(yaw),int(count)
-        # Missing/unknown distance is not a positive information gain.
-        return (number(c.get("visited_endpoint_count"),0)>0,
-                -number(c.get("frontier_gain_estimate")),
-                -number(c.get("frontier_distance_reduction_cells")),
-                abs(yaw),count,ident)
-    # Keep a bounded native recovery action for a frontier which has no
-    # offered waypoint or survey. Otherwise a valid at-approach goal could
-    # disappear from the model view merely because another goal has a route.
-    represented={r.get("frontier_id") for r in rows
-                 if not str(r.get("target_id")).startswith("motion:")}
-    orphaned=[r for r in local if r.get("frontier_id") and r["frontier_id"] not in represented]
-    elevation=[r for r in local if r.get("observation_purpose")=="ELEVATION"]
-    chosen=[];directions=set()
-    # Preserve the best native step for each distinct direction; avoid
-    # spending all three slots on nearly identical strides.
-    for pool in (elevation if recovery else [],orphaned if recovery else [],local if recovery else []):
-        for r in sorted(pool,key=rank):
-            if len(chosen)>=3:break
-            direction=r["target_id"].split(":")[1]
-            if direction in directions:continue
-            chosen.append(r);directions.add(direction)
-    chosen_ids={(r["operation"],r.get("target_id")) for r in chosen}
-    scans=[r for r in rows if str(r.get("target_id")).startswith("scan:")]
-    # A few directed scans remain available for newly discovered semantic
-    # questions even before the model creates a gap. Never expose a full yaw list.
-    scans=sorted(scans,key=lambda r:(abs(int(r["target_id"].split(":")[1])),r["target_id"]))[:3]
-    chosen_ids.update((r["operation"],r["target_id"]) for r in scans)
-    return [r for r in rows if not str(r.get("target_id")).startswith(("motion:","scan:"))
-            or (r["operation"],r.get("target_id")) in chosen_ids]
+    frontiers={t["id"] for t in context.get("navigation_targets",[]) if t.get("frontier_id")}
+    return [r for r in rows if r.get("target_id") not in frontiers or r["target_id"] in semantic]
 
 
 def operation_keys(context):
@@ -230,6 +147,8 @@ def project_prompt_context(context):
     """The sole production projection. No mutation or JSON truncation."""
     result=clean(context)
     result["model_context_version"]=MODEL_CONTEXT_VERSION
+    if "cognition_event" in context:
+        result["cognition_event"]=pick(context["cognition_event"] or {},("type","reasons"))
     refs=set(context.get("joint_evidence_refs",[]))
     # Current refs, original historical refs and ordered attachment index remain
     # meaningful. Only the duplicate retrieved list and long audit IDs disappear.
@@ -251,27 +170,34 @@ def project_prompt_context(context):
                 "previous_deferred_frontiers","suspended_frontier_ids",
                 "local_frontier_candidates_note","local_scope_policy"):
         result.pop(key,None)
-    result["observation_candidates"]=[]
+    coverage=context.get("phase")=="POST_TASK"
+    candidates="coverage_candidates" if coverage else "observation_candidates"
+    result[candidates]=[]
+    targets={t["id"]:t for t in context.get("navigation_targets",[])}
+    if coverage:
+        semantic={r["target_id"]:{**targets.get(r["target_id"],{}),"frontier_id":r["frontier_id"]}
+                  for r in offered if r.get("frontier_id") and r.get("target_id")}
     for alias,t in semantic.items():
         if alias not in visible_ids:continue
         f=raw_frontiers.get(t["frontier_id"],{})
         route=routes.get(t["frontier_id"],{})
         views=f.get("goal_viewpoints",[])
         view=next((v for v in views if v.get("viewpoint_id")==route.get("viewpoint_id")),views[0] if views else {})
-        result["observation_candidates"].append({"id":alias,"kind":"semantic_observation",
+        result[candidates].append({"id":alias,"kind":"coverage" if coverage else "semantic_observation",
             "type":f.get("kind_flags",[]),"known_path_distance_m":t.get("known_path_distance_m"),
             "position":t.get("position"),"direction_xz":view.get("direction_xz"),
             "predicted_unknown_gain":f.get("gain_unknown"),"connectivity_gain":f.get("gain_connectivity"),
             "conflict_gain":f.get("gain_conflict"),"alternate_count":max(0,len(views)-1),
             "predicted_novelty":view.get("expected_novelty"),"status":f.get("inspection_status"),
-            "semantic_reason":"bounded local inspection of an existing gap or unseen navigation-relevant space"})
+            "frontier_position":f.get("frontier_position"),"at_approach":route.get("at_approach"),
+            "attempts":f.get("attempt_count",0),"no_gain_attempts":f.get("no_gain_attempts",0),
+            "recent_outcomes":[r.get("outcome") for r in f.get("recent_attempts",[])[-3:]]})
     if "navigation_targets" in context:
         result["navigation_targets"]=[pick(t,("id","kind","position","floor_id","known_path_distance_m",
                                               "crosses_height_layers","status"))
               for t in context["navigation_targets"] if t["id"] in visible_ids and t["id"] not in semantic]
     if "operation_catalog" in context:
         result["operation_catalog"]=[pick(r,("operation","target_id","observation_purpose")) for r in offered]
-        motions={r["target_id"] for r in offered if str(r.get("target_id")).startswith("motion:")}
         result.pop("max_forward_steps_by_yaw",None)
         result.pop("scan_yaws",None)
         # Scan and motion IDs in the single catalogue are the only authority.
@@ -308,14 +234,17 @@ def project_prompt_context(context):
     for key in ("working_regions","recent_region_candidates"):
         if key in context:result[key]={ident:_entity(row,refs)|pick(row,("region_category",)) for ident,row in context[key].items()}
     result.pop("task_region_observations",None)
-    result.pop("prior",None)
+    if "prior" in context:
+        result["recent_actions"]=[pick(row,("navigate_to","yaw","steps","survey","tool","ref","map_point","stop","end","reason"))
+                                  for row in context.get("prior",[])[-6:]]
+        result.pop("prior")
     result.pop("knowledge_summary",None)
     result.pop("retrieved_evidence_refs",None)
     if "last_action_feedback" in context and isinstance(context["last_action_feedback"],dict):
         feedback=context["last_action_feedback"]
         result["last_action_feedback"]={**pick(feedback,("purpose","reason","new_evidence_cells","failure","arrived")),
-             "choice":pick(feedback.get("choice") or {},("navigate_to","yaw","steps","room","room_features","stop","end")),
-             "motion":pick(feedback.get("motion") or {},("arrived","failure","observation_pause","travelled_m","moves","actions","target_id","known_path_distance_m","new_evidence_cells"))}
+             "choice":pick(feedback.get("choice") or {},("navigate_to","yaw","steps","tool","ref","map_point","room","room_features","stop","end")),
+             "motion":pick(feedback.get("motion") or {},("arrived","failure","observation_pause","perception_status","travelled_m","moves","actions","target_id","known_path_distance_m","new_evidence_cells"))}
     if isinstance(context.get("sensor_frontier_audit"),dict):
         audit=context["sensor_frontier_audit"]
         result["sensor_frontier_audit"]=pick(audit,("coverage_claim","true_coverage","actionable_frontier_groups",
@@ -325,9 +254,26 @@ def project_prompt_context(context):
         result["sensor_frontier_audit"]["multilevel"]=pick(audit.get("multilevel",{}),("level_detection_status",
              "remaining_elevation_passages","remaining_local_step_inspections","remaining_substantial_elevation_passages",
              "estimated_connected_storeys","connected_floor_like_levels","elevation_search_deferred"))
-    if "action_schema" in context:result["action_schema"]=compact_schema(context["action_schema"])
-    if context.get("previous_invalid_response") is not None:
-        result["previous_invalid_response"]={"rejected":True,"reason":context.get("validation_feedback","invalid decision")}
+    if "action_schema" in context:
+        schema=result["action_schema"]=compact_schema(context["action_schema"])
+        definitions=schema.get("$defs",{})
+        if "AgentAction" in definitions and offered:
+            props=definitions["AgentAction"]["properties"]
+            props["operation"]["enum"]=sorted({r["operation"] for r in offered})
+            if "NAVIGATE_TO_MAP_POINT" in props["operation"]["enum"]:
+                definitions["AgentAction"].update({
+                    "if":{"properties":{"operation":{"const":"NAVIGATE_TO_MAP_POINT"}}},
+                    "then":{"required":["map_point"],"properties":{"map_point":{"type":"array"},"target_id":{"type":"null"}}},
+                    "else":{"properties":{"map_point":{"type":"null"}}}})
+            else:
+                props.pop("map_point",None)
+        if "PerceptionRequest" in definitions:
+            tools=context.get("available_perception_tools",[])
+            if tools:
+                definitions["PerceptionRequest"]["properties"]["tool"]["enum"]=tools
+            else:
+                for obj in (schema,definitions.get("RoomAssessment",{})):
+                    obj.get("properties",{}).get("perception_requests",{})["maxItems"]=0
     # Final visible IDs come only from the detail tables.
     if "known_semantic_ids" in result:
         old=result["known_semantic_ids"]
@@ -393,7 +339,7 @@ def restore_response_aliases(response,aliases):
         if isinstance(value,dict):return {k:walk(v,k) for k,v in value.items()}
         if isinstance(value,list):return [walk(x,field) for x in value]
         if isinstance(value,str) and field in _ALIAS_FIELDS and value.startswith("@"):
-            if value not in aliases:raise ValueError("semantic alias was not offered in this request")
+            if value not in aliases:raise ValueError(f"{field}: semantic alias {value!r} was not offered in this request")
             return aliases[value]
         return value
     return walk(response)

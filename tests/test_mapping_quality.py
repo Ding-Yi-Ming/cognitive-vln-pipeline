@@ -398,9 +398,11 @@ class MappingQuality(unittest.TestCase):
                     self.assertTrue(final["decisions"][-1]["choice"]["blocked"])
                     self.assertEqual(final["post_task"]["termination"],"global_blocked")
                     self.assertNotIn("explore_after_stop",final["decisions"][0]["choice"])
-                    # No admitted target: no paid GPT correction loop.
-                    self.assertFalse(any(r["phase"]=="POST_TASK" for r in calls))
-                    self.assertFalse(any(r.get("validation_feedback") for r in calls))
+                    # Neither premature success nor a corrected, unbound step is executable.
+                    post=[r for r in calls if r["phase"]=="POST_TASK"]
+                    self.assertEqual(len(post),2)
+                    self.assertIn("navigation.operation",post[1]["validation_feedback"])
+                    self.assertEqual(post[1]["previous_invalid_response"]["navigation"]["operation"],"COMPLETE_GLOBAL_COVERAGE")
                     self.assertFalse(read_json(Path(folder)/"coverage_progress.json")[-1]["ready"])
                     validate_task_traces(traces,2)
                     restored=manual.Recorder(Path(folder),sim,cfg)

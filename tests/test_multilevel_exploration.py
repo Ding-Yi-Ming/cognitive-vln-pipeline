@@ -8,7 +8,8 @@ from scipy.ndimage import distance_transform_edt
 
 from cognitive_vln.io import read_json
 from cognitive_vln.mapping.coverage import assess, geometry_completion_reasons
-from cognitive_vln.mapping.frontier import (FrontierHistory, automatic_global_choice, frontier_routes,
+from mapping_joint_fixture import global_catalog
+from cognitive_vln.mapping.frontier import (FrontierHistory, frontier_routes,
                                        known_routes, navigation_targets)
 from cognitive_vln.mapping.geometry import Floor, Fusion
 from cognitive_vln.mapping.manual import Recorder
@@ -60,17 +61,16 @@ class MultiLevel(unittest.TestCase):
              "pose":{"position":self.start,"rotation_xyzw":[0,0,0,1]},"frontier_catalog":rows,
              "navigation_targets":targets,"known_frontier_routes":routes,"max_forward_steps_by_yaw":options,
              "observed_elevation_steps":{}}
-        choice=automatic_global_choice(req)
-        self.assertIn("navigate_to",choice)
-        self.assertIn(choice["frontier_id"],{r["id"] for r in passages})
+        offered=[r["choice"] for r in global_catalog(req).values() if r["choice"].get("navigate_to")]
+        self.assertTrue({r["frontier_id"] for r in offered}&{r["id"] for r in passages})
         # Arriving only offers a live matched stair action, not a blind flat step.
         r=passages[0];req.update({"pose":{"position":r["approach_position"],"rotation_xyzw":[0,0,0,1]},
                                  "frontier_catalog":[r],"known_frontier_routes":[{"id":r["id"],"at_approach":True}],
                                  "max_forward_steps_by_yaw":{"+0":1}})
-        self.assertIsNone(automatic_global_choice(req))
+        self.assertNotIn(("NAVIGATE_TO_VIEWPOINT","motion:+0:1"),global_catalog(req))
         req["observed_elevation_steps"]={"+0":{"position":r["frontier_position"],
                 "rise_m":r["frontier_position"][1]-r["approach_position"][1],"unvisited":True}}
-        choice=automatic_global_choice(req)
+        choice=global_catalog(req)["NAVIGATE_TO_VIEWPOINT","motion:+0:1"]["choice"]
         self.assertEqual(choice["steps"],1)
         self.assertEqual(choice["frontier_id"],r["id"])
 

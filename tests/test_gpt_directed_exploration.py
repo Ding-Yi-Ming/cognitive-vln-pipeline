@@ -47,7 +47,7 @@ class GPTDirectedExploration(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_action(action,req)
 
-    def test_no_local_review_and_native_global_waypoint_then_look(self):
+    def test_no_local_review_and_gpt_selects_admitted_global_goal(self):
         cfg=self.config()
         cfg["mapping_tasks"]=2
         cfg["mapping"]["post_task_exploration"]["final_global_max_actions"]=25
@@ -57,6 +57,11 @@ class GPTDirectedExploration(unittest.TestCase):
         seen=[]
         class GPT(JointTeacherFixture):
             def __init__(self,*args): pass
+            def json_request(self,system,request,images):
+                result=super().json_request(system,request,images)
+                if result["navigation"]["operation"]=="NAVIGATE_TO_VIEWPOINT":
+                    result["observe_after_m"]=.25
+                return result
             def legacy_request(self,system,request,images):
                 seen.append(request)
                 assert request["exploration_strategy"]=="native_goal_registry"
@@ -67,6 +72,10 @@ class GPTDirectedExploration(unittest.TestCase):
                     raise AssertionError("non-final task started forbidden local exploration")
                 assert "frontier_catalog" not in request
                 assert "known_frontier_routes" not in request
+                if sum(r["phase"]=="POST_TASK" for r in seen)==1:
+                    assert request["instruction"].startswith("FINAL GLOBAL MAPPING")
+                    selected=max((c for c in request["coverage_candidates"] if c.get("position")),key=lambda c:c["known_path_distance_m"])
+                    return {"navigate_to":selected["id"]}
                 return {"end":True,"blocked":True,"reason":"Synthetic remaining boundary"}
         tasks=[{"id":str(i),"start":[.55,0,2.55],"rotation":[0,0,0,1],
                 "instruction":"Inspect the room."} for i in range(2)]
@@ -84,9 +93,10 @@ class GPTDirectedExploration(unittest.TestCase):
             self.assertNotIn("explore_after_stop",traces[0]["decisions"][0]["choice"])
             self.assertEqual(traces[0]["task_end_step"],0)
             global_trace=traces[1]
-            self.assertGreater(global_trace["global_geometry_decisions"],0)
+            self.assertEqual(global_trace["global_geometry_decisions"],0)
             post=[d for d in global_trace["decisions"] if d["phase"]=="POST_TASK"]
-            self.assertTrue(any(d["decision_source"]=="geometry" and d["choice"].get("goal_id") for d in post))
+            self.assertTrue(any(d["decision_source"]=="gpt" and d["choice"].get("goal_id") for d in post))
+            self.assertTrue(post[0]["motion"]["observation_pause"])
             self.assertEqual(global_trace["global_gpt_requests"],sum(r["phase"]=="POST_TASK" for r in seen))
             self.assertEqual(global_trace["post_task"]["termination"],"global_blocked")
             manual.validate_task_traces(traces,2)

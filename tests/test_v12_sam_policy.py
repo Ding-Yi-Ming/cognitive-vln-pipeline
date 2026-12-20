@@ -159,18 +159,18 @@ def test_existing_mask_reused_new_view_can_supply_independent_mask(tmp_path):
 def test_prompt_preserves_selectivity_and_native_geometry_boundary():
     from cognitive_vln.mapping.agent_prompts import build_joint_prompt
     prompt=build_joint_prompt({"cognition_event":{"requires_joint_cognition":True}})
-    for fragment in ("ALL clearly recognizable independent objects",
+    for fragment in ("Choose when to record or refine objects",
                      "Exclude generic walls/floor/ceiling, unrecognizable fragments and guessed objects",
                      "never request the whole vocabulary",
-                     "A SAM mask alone is not a verified 3D object",
+                     "A SAM mask alone cannot verify a 3D object",
                      "Sufficient requires both",
-                     "unknown is not traversable",
-                     "Historical RGB aids recognition, not physical clearance",
+                     "Unknown space remains unverified",
+                     "Past views support recognition, never current clearance",
                      "operation_catalog"):
         assert fragment in prompt
     ordinary=build_joint_prompt({"cognition_event":{"requires_joint_cognition":False}})
     assert "Request SAM only" not in ordinary
-    assert "Native owns ordinary frontier selection" in ordinary
+    assert "A navigation-only reply is valid" in ordinary
 
 
 def test_async_semantic_result_is_nonblocking_and_stale_is_not_committed():

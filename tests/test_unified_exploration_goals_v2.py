@@ -210,21 +210,23 @@ def test_approved_route_is_not_interrupted_by_time_or_distance():
     assert d.due(position=[8,0,0],heading=0,now=60,approved_route=True,signals=[("GOAL_MEASURED_CHANGE","r1")])
     assert d.detect(task="t",position=[8,0,0],heading=0,now=60,approved_route=True,signals=[("GOAL_MEASURED_CHANGE","r1")]).requires_joint_cognition
 
-def test_native_continuation_does_not_call_gpt(monkeypatch):
+def test_approved_route_continues_until_evidence_requires_a_new_decision(tmp_path):
     from cognitive_vln.mapping.map_agent import MapAgent
-    from cognitive_vln.mapping.map_agent_models import MapAgentPhase
-    from types import SimpleNamespace
-    agent=object.__new__(MapAgent)
-    agent.store=SimpleNamespace(state={"phase":MapAgentPhase.EXPLORE_TASK.value})
-    agent.online_perception=None
-    from cognitive_vln.mapping.map_agent import room_policy
-    agent.room_policy=room_policy({})
-    agent.audit=lambda row:None
-    agent.joint_decide=lambda *args,**kwargs: (_ for _ in ()).throw(AssertionError("unexpected GPT call"))
-    req={"phase":"TASK","views":["front"],"exploration_registry_revision":"r1",
-         "navigation_targets":[{"id":"p"}],"approved_navigation_target_id":"p",
+    agent=MapAgent.open(tmp_path,{"scene":"test"},"sensor")
+    class Teacher:
+        def request_settings(self,request):return {}
+        def json_request(self,prompt,request,images):
+            assert request["approved_navigation_target_id"]=="p"
+            return {"navigation":{"operation":"EXECUTE_TASK_WAYPOINT","target_id":"q",
+                                  "purpose":"change course","reason":"the next doorway is visible"}}
+    req={"phase":"TASK","seq":1,"task":"t","frame":"f","views":["front"],"exploration_registry_revision":"r1",
+         "navigation_targets":[{"id":"p"},{"id":"q"}],"approved_navigation_target_id":"p",
          "cognition_event":{"requires_joint_cognition":False,"navigation_replan_required":False}}
     assert agent.decide(None,req,[],supplement_enabled=False)["navigate_to"]=="p"
+    assert agent.model_requests==0
+    req["cognition_event"]["requires_joint_cognition"]=True
+    assert agent.decide(Teacher(),req,[],supplement_enabled=False)["navigate_to"]=="q"
+    assert agent.model_requests==1
 
 
 def test_incremental_coverage_matches_full_and_invalidates_changed_layer():

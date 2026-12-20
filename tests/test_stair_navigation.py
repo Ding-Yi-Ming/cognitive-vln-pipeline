@@ -5,11 +5,11 @@ import unittest
 
 import numpy as np
 
+from mapping_joint_fixture import global_catalog
 from cognitive_vln.io import read_json
 from cognitive_vln.mapping.elevation import ElevationEvidence, walked_transition
 from cognitive_vln.mapping.geometry import Floor, Fusion
 from cognitive_vln.mapping.coverage import assess
-from cognitive_vln.mapping.frontier import automatic_global_choice
 from cognitive_vln.mapping.manual import Recorder
 from cognitive_vln.semantic.navigation import Motor, Planner
 from types import SimpleNamespace
@@ -143,11 +143,11 @@ class StairNavigation(unittest.TestCase):
             f.visit([.05,.03*i,-.025-.04*i])
         self.assertIsNone(walked_transition(f.finalize(),[.05,0,-.025],[.05,.15,-.225]))
 
-    def test_automatic_global_sweep_can_explore_supported_stair_without_gpt(self):
+    def test_supported_stair_is_available_for_global_inspection(self):
         req={"phase":"POST_TASK","exploration_scope":"global_completion",
              "global_geometry_ready":False,"max_forward_steps_by_yaw":{"+0":1},
              "observed_elevation_steps":{"+0":{"unvisited":True,"rise_m":.15}}}
-        self.assertEqual(automatic_global_choice(req)["steps"],1)
+        self.assertIn(("NAVIGATE_TO_VIEWPOINT","motion:+0:1"),global_catalog(req))
 
 
 if __name__=="__main__":

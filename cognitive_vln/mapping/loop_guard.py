@@ -34,6 +34,7 @@ def _heading(yaw):
 def _action(choice,request,heading):
     if choice.get("stop") or choice.get("end"):
         return None
+    if choice.get("tool"):return {"kind":"tool","tool":choice["tool"],"ref":choice.get("ref")}
     if choice.get("geometry_repair"):
         return {"kind":"geometry_repair","target_id":choice["geometry_repair"]["target_id"]}
     if choice.get("navigate_to"):
@@ -54,6 +55,7 @@ def _action(choice,request,heading):
 def same_action(a,b,position_m=.20,height_m=.12):
     if a is None or b is None or a["kind"]!=b["kind"]:
         return False
+    if a["kind"]=="tool":return a==b
     if a["kind"]=="geometry_repair":
         return a["target_id"]==b["target_id"]
     if a["kind"]=="navigate_to" and a["floor_id"]!=b["floor_id"]:

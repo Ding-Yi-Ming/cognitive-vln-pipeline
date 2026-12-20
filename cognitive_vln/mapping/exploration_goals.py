@@ -405,7 +405,7 @@ def goal_binding(request,choice,*,allow_semantic=False):
     if "exploration_registry_revision" not in request:
         return choice
     choice=dict(choice)
-    if choice.get("stop") or choice.get("end") or choice.get("geometry_repair"):
+    if choice.get("stop") or choice.get("end") or choice.get("geometry_repair") or choice.get("tool"):
         return choice
     goals={row["id"]:row for row in request.get("frontier_catalog",[])
            if row.get("goal_id") and not row.get("exploration_suspended")}
@@ -417,14 +417,18 @@ def goal_binding(request,choice,*,allow_semantic=False):
         target=next((t for t in request.get("navigation_targets",[]) if t["id"]==choice["navigate_to"]),None)
         if target is None:
             raise ValueError("destination not offered")
+        if target.get("kind")=="map_point":
+            if not request.get("map_selection") or not target.get("map_point") or choice.get("map_point")!=target["map_point"]:
+                raise ValueError("navigation.map_point requires a live sensor map binding")
+            return {**choice,"observation_purpose":"MODEL_MAP_POINT"}
         fid=target.get("frontier_id")
         if fid is not None and fid not in routes:
             raise ValueError("observation destination lacks a current goal route")
         if request.get("phase")=="POST_TASK" and fid is None:
             raise ValueError("global observation waypoint must bind an admitted goal")
     elif request.get("phase")=="POST_TASK" and not allow_semantic:
-        # A free-form global scan/step must not bypass the goal catalogue.
-        # Native elevation and explicit loop recovery remain separate purposes.
+        # An in-place inspection can serve a model-selected viewpoint even
+        # when no frontier route ends here. Movement still needs a binding.
         yaw=choice.get("yaw")
         count=choice.get("steps")
         elevation=request.get("observed_elevation_steps",{}).get(f"{yaw:+d}",{}) if type(yaw) is int else {}
@@ -444,8 +448,20 @@ def goal_binding(request,choice,*,allow_semantic=False):
                     axis=np.asarray(rotation[:3]);w=rotation[3]
                     forward=np.array([0.,0.,-1.])
                     forward+=2*np.cross(axis,np.cross(axis,forward)+w*forward)
+                    from .multilevel import PASSAGE
                     for key,route in routes.items():
                         goal=goals[key]
+                        if goal.get("classification")==PASSAGE:
+                            # A direction aligned with a staircase is insufficient.
+                            # Require a live supported step matching its entrance.
+                            if route.get("at_approach") and native_elevation and elevation.get("position"):
+                                sign=1 if goal.get("elevation_direction")=="up" else -1
+                                delta=np.subtract(elevation["position"],pose["position"])
+                                expected=np.subtract(goal["frontier_position"],goal["approach_position"])
+                                if (sign*elevation["rise_m"]>.074 and np.linalg.norm(delta[[0,2]]-expected[[0,2]])<=.16
+                                        and np.linalg.norm(np.subtract(elevation["position"],goal["frontier_position"]))<=.35):
+                                    candidates.append(key)
+                            continue
                         if not route.get("at_approach") or (goal.get("classification")=="contradictory_passage" and "OPEN_UNKNOWN" not in goal.get("kind_flags",[])):
                             continue
                         turn=signed_turn(forward,np.subtract(goal["frontier_position"],pose["position"]))
@@ -455,6 +471,8 @@ def goal_binding(request,choice,*,allow_semantic=False):
             raise ValueError("global observation action is not supported by its current goal route")
         if fid is None and candidates:
             fid=sorted(candidates)[0]
+        if fid is None and request.get("map_selection") and (choice.get("survey") or count==0):
+            return {**choice,"observation_purpose":"INSPECT_CURRENT_VIEW"}
         if fid is None and not native_elevation and not request.get("mapping_loop_recovery"):
             raise ValueError("global mapping action requires an admitted observation goal or explicit native recovery")
         if fid is None:

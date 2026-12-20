@@ -105,25 +105,6 @@ def bind_new_gap(joint,state,request=None):
         "target_knowledge_gap":ident,"target_new_gap_index":None})})
 
 
-def room_assessment_required(request):
-    """Use the collector's semantic events, not generic replanning signals."""
-    if not (request.get("room_exploration_policy") or {}).get("room_sufficiency",True):
-        return False
-    if request.get("geometry_repair_only_on_final_recovery"):
-        return False
-    event=request.get("cognition_event") or {}
-    reasons={str(x).upper() for x in event.get("reasons",[])}
-    kind=event.get("type") or event.get("event_type")
-    if kind:reasons.add(str(kind).upper())
-    # Routine tool results, proximity and elapsed time do not require a
-    # room report. Keep explicit room inspections and outstanding requests.
-    return any(reason.startswith(("ROOM_", "REGION_", "KNOWLEDGE_GAP", "OBSERVATION_"))
-               or reason == "EXPLORATION_ARRIVAL" for reason in reasons)
-
-def validate_room_presence(joint,request):
-    if room_assessment_required(request) and joint.room_exploration is None:
-        raise ValueError("room_exploration required for this cognition event: submit current room object_visibility_assessment and traversable_space_assessment (uncertain or insufficient when evidence is incomplete)")
-
 def bind_room_identity(joint,request,state):
     """Resolve redundant room/category fields from one GPT region decision.
 
@@ -157,7 +138,6 @@ def bind_room_identity(joint,request,state):
     return joint.model_copy(update={"navigation":joint.navigation.model_copy(update={"observations":notes})})
 
 def validate_room(joint,request,state):
-    validate_room_presence(joint,request)
     d=joint.room_exploration
     if d is None:return
     ctx=request.get("room_context") or room_context(state,request,request.get("joint_evidence_refs",[]))
@@ -252,7 +232,7 @@ def validate_room(joint,request,state):
         raise ValueError("blocked requires important unresolved uncertainty")
 
 def observing_without_assessment(state,working,joint,request):
-    """Preserve an unassessed room on missing/legacy GPT room output.
+    """Keep measured evidence without inferring a GPT room assessment.
 
     No semantic completion is inferred. Create a new candidate only on a
     measured inside-region proposal or the initial measured task view.
@@ -284,8 +264,10 @@ def observing_without_assessment(state,working,joint,request):
                    region_features=region.get("features",[]),
                    region_evidence_refs=region.get("inside_evidence_refs",[]))
     row.update(left=False,revision=rev)
-    if row["status"] not in {"sufficient","blocked"}:
-        row.update(status="observing",phase="INITIAL_OBSERVATION",source="measured_candidate")
+    if rid not in rooms:
+        row["phase"]="INITIAL_OBSERVATION"
+    elif row["phase"]=="LEFT":
+        row["phase"]="REASSESSMENT"
     rooms[rid]=row
     from .decision_scope import refresh_semantic_room_memberships
     return {"room_knowledge":refresh_semantic_room_memberships(state,{**state,**working,"active_room":rid},rooms),"active_room":rid}

@@ -59,8 +59,8 @@ def test_directed_out_of_vocabulary_labels_and_background():
 
 def test_prompt_distinguishes_navigation_value_from_size():
     assert "irrespective of navigation importance or size" in JOINT_PROMPT
-    assert "ALL clearly recognizable independent objects" in PERCEPTION_EVENT
-    assert "Do not seek a fixed number of views" in PERCEPTION_EVENT
+    assert "Choose when to record or refine objects" in PERCEPTION_EVENT
+    assert "No per-turn inventory or fixed view quota" in PERCEPTION_EVENT
 
 
 def test_point_annotation_requires_actual_matching_gpt_point():

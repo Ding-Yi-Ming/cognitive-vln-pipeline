@@ -1,10 +1,30 @@
-# Task-integrated GPT Mapping Agent — V6 implementation and acceptance status
+# Task-integrated GPT Mapping Agent
 
-This is an engineering implementation, not a claim of completed experimental validation. V6 builds on main at f639d15. Use a fresh run directory. Frozen map remains Schema 7.
+Use a fresh run directory for each code revision. The frozen map remains Schema 7.
 
-## Runtime architecture
+## Online decisions
 
-H3 is the only normal semantic evidence selection mechanism; raw RGB is retained separately for evidence overrides. A cognition event manager gates joint GPT reasoning. GPT can propose open-vocabulary landmarks, normalized by the existing vocabulary policy before SAM, and request observations or safe actions. Unsupported labels remain hypotheses. The fixed task endpoint does not trigger a local post-task exploration loop; the final task retains a global coverage phase.
+GPT decides which problem to investigate, what evidence to collect, which destination to use and which claims the evidence supports. The controller measures depth and motion, deduplicates views, fills routine sensor gaps, plans paths, checks every step and enforces budgets. An approved destination stays active until arrival, a requested pause, a significant observation or an execution problem. Semantic events provide context. They do not require a room report or object inventory.
+
+Each turn includes the instruction, current images, live map, recent intentions, measured outcomes, available operations and remaining budgets. Only `navigation` is required. The model can combine a primary operation with semantic changes, outstanding questions, task progress and asynchronous perception requests. It can also wait for a result and choose its next operation after seeing it.
+
+| Operation | Effect |
+| --- | --- |
+| `EXECUTE_TASK_WAYPOINT`, `NAVIGATE_TO_VIEWPOINT` | Choose an offered movement or destination during the corresponding phase. |
+| `NAVIGATE_TO_MAP_POINT` | Give `navigation.map_point` as normalized [u,v] on the complete displayed map. Omit target_id. The controller checks the exact cell, measured connectivity and initial step. It rejects the legend, obstacles and unknown or disconnected cells. |
+| `REQUEST_SURVEY` | Select an available scan, survey, focused opening or repair review. |
+| `RECALL_VIEW` | Select a historical camera ref from `memory_views`. Check `recall_result` and the attached evidence on the next turn. |
+| `REQUEST_PERCEPTION` | Submit perception requests and wait at the current pose for their results. |
+| `UPDATE_MAP` | Record an evidence-based update, question or decision note without moving. |
+| `STOP`, `COMPLETE_GLOBAL_COVERAGE`, `BLOCKED` | End a task, report verified coverage or explain why progress is blocked. |
+
+Set `observe_after_m` to pause partway along a waypoint route. Use `observation_request` for a task detour and describe its expected knowledge. A new question need not be tied to an existing room or object. Only actual new evidence can resolve a gap. The H3 acquisition policy continues to select routine semantic views. Historical views support recognition only.
+
+The response schema separates room assessment from internal room identity. For boundary confirmation and removal give only `op` and `id`. A region proposal index may only reference a decided region. Index zero selects `scene_understanding` and indices one through six select `region_updates` in order.
+
+On validation failure GPT receives the rejected reply with the same images and aliases, plus the validation error. It replaces changed top-level fields in full or explicitly deletes optional fields via `omit_fields`. The complete result must pass validation before any proposal or action is committed. Corrections count toward the teacher call cap. The decision budget counts journaled decisions, including stationary tools. The main profile allows 12 per task, 40 during global coverage and 120 overall, with one correction per decision. A transport interruption preserves the active room for same-revision recovery.
+
+## Evidence and processing
 
 Online SAM and offline SAM share the run SQLite ProcessingLedger. Detection coverage is per evidence, actual image artifact, model/config fingerprint and category. Successful empty detections are complete, failed categories are retryable. Raw native masks and completion status commit transactionally before fusion. Photo-level completion is derived from all durable actual online tasks, including successful empty detections. Offline SAM skips the entire completed photo and replays its native masks; it does not fill Core45 or Detail195. The normal offline photo set is the existing H3/keyframe selection plus necessary online evidence; archived but unselected RGB-D is not a new SAM task. Selected unprocessed valid RGB-D photos use all 240 base prompts plus existing material aliases. There is no pre-SAM Qwen discovery pass. An explicit dense-pose ablation remains separate from normal mapping. Incomplete online photos recover only missing original requests under the same artifact/model fingerprint. Archived RGB is the default; re-rendering is experimental and disabled. Raw observations enter the existing MaskClustering/World fusion, not provisional fused clusters. Existing geometry, material and point-landmark safety policies remain.
 

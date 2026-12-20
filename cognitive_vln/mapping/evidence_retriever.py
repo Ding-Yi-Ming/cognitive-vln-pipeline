@@ -34,9 +34,25 @@ def similar_rgbd_ref(a,b,evidence,root,cache):
     x,y=profile(a),profile(b)
     return x is not None and y is not None and similar_observation(x,y)
 
+def memory_views(state,current_frame):
+    """Expose measured images from decision poses without attaching them all."""
+    poses={row["frame"]:row for row in state["joint_decisions"].values() if row.get("frame")}
+    choices={}
+    for ref,row in state["evidence_index"].items():
+        frame=row.get("frame_id")
+        if (frame not in poses or frame==current_frame or not row.get("rgb_sha256")
+                or not row.get("rgb_path") or row.get("source")=="matterport3d_original_rgbd"):
+            continue
+        pose=row.get("camera_pose_world") or {}
+        choices[ref]={"view":row.get("view"),"task":poses[frame]["task"],
+                      "position":pose.get("position") if isinstance(pose,dict) else None}
+    return choices
+
+
 def retrieve(state,request,images,root,max_images=3,complex_max_images=4,*,selected_records=None):
     event=request.get("cognition_event",{})
-    complex_event=bool(request.get("geometry_repair_candidates") or request.get("route_survey") or
+    recall=request.get("recall_view")
+    complex_event=bool(recall or request.get("geometry_repair_candidates") or request.get("route_survey") or
                        any("CONFLICT" in x or "PORTAL" in x or "GAP" in x for x in event.get("reasons",[])))
     budget=complex_max_images if complex_event or "EXPLORATION_ARRIVAL" in event.get("reasons",[]) else max_images
     if not 2<=max_images<=complex_max_images<=4:raise ValueError("invalid cognition image budgets")
@@ -51,7 +67,7 @@ def retrieve(state,request,images,root,max_images=3,complex_max_images=4,*,selec
           (row.get("frame_id")==current or row.get("frame_id") in survey and row.get("view")=="front")]
     seen={evidence[ref].get("evidence_id",ref) for ref in refs}
     seen_hashes={evidence[ref]["rgb_sha256"] for ref in refs}
-    related=[]
+    related=[(recall,"requested_view")] if recall else []
     # Offer measured views from the preceding completed exploration macro.
     for observation in reversed(state.get("observation_history",[])):
         if observation.get("task")!=request.get("task"):continue
@@ -75,7 +91,7 @@ def retrieve(state,request,images,root,max_images=3,complex_max_images=4,*,selec
     # Keep task-critical images first; rank historical candidates by their
     # purpose, availability of metric evidence, proximity and freshness.
     reasons=" ".join(event.get("reasons",[]))
-    priorities={"exploration_route":-1,"pending_gap":0,"room_portal":1 if "PORTAL" in reasons else 3,
+    priorities={"requested_view":-2,"exploration_route":-1,"pending_gap":0,"room_portal":1 if "PORTAL" in reasons else 3,
                 "room_observation":1,"room_representative":2,"room_entity":4}
     pose=request.get("pose") or {}
     xyz=pose.get("position") if isinstance(pose,dict) else pose
@@ -93,12 +109,12 @@ def retrieve(state,request,images,root,max_images=3,complex_max_images=4,*,selec
         if len(images)>=budget:break
         row=evidence.get(ref,{})
         eid=row.get("evidence_id",ref)
-        if eid in seen or row.get("rgb_sha256") in seen_hashes or not row.get("rgb_path") or row.get("source")=="matterport3d_original_rgbd":continue
+        if (reason!="requested_view" and (eid in seen or row.get("rgb_sha256") in seen_hashes)) or not row.get("rgb_path") or row.get("source")=="matterport3d_original_rgbd":continue
         path=Path(root)/row["rgb_path"]
         if not path.is_file() or file_hash(path)!=row.get("rgb_sha256"):continue
         # Explicit pending-gap evidence may show a small but critical change;
         # preserve it, as well as all mandatory navigation/repair panels.
-        if reason!="pending_gap" and any(similar_rgbd_ref(ref,old,evidence,root,profile_cache) for old in refs):continue
+        if reason not in {"pending_gap","requested_view"} and any(similar_rgbd_ref(ref,old,evidence,root,profile_cache) for old in refs):continue
         images.append(path);refs.append(ref);seen.add(eid);seen_hashes.add(row["rgb_sha256"])
         selected.append({"ref":ref,"evidence_id":eid,"image_index_1based":len(images),"reason":reason})
     return refs,images,selected
@@ -112,7 +128,7 @@ def attachment_manifest(state,request,refs,images):
     for i,path in enumerate(images,1):
         name=Path(path).name
         if i in history:
-            role="exploration_route_rgb" if history[i].get("reason")=="exploration_route" else "history_rgb"
+            role={"exploration_route":"exploration_route_rgb","requested_view":"requested_history_rgb"}.get(history[i].get("reason"),"history_rgb")
             panel_refs=[history[i]["ref"]]
         elif name==request.get("geometry_repair_image"):
             role="geometry_repair";panel_refs=[r for row in request.get("geometry_repair_candidates",[]) for r in row.get("evidence_refs",[]) if evidence.get(r,{}).get("rgb_sha256")]
@@ -152,7 +168,7 @@ def rank_records(state,section,refs,limit,request=None):
 def cognition_fingerprint(request,state,refs,images,model,prompt):
     # Exclude audit/budget-only revisions: they do not change semantic evidence.
     relevant={key:state.get(key,{}) for key in ("semantic_cuts","working_regions","working_portals","working_landmarks","online_instances","knowledge_gaps","room_knowledge","active_room")}
-    safety={key:request.get(key) for key in ("pose","instruction","navigation_targets","scan_yaws","max_forward_steps_by_yaw","remaining_action_budget","last_action_feedback","task_region_observations","route_survey","geometry_repair_candidates","exploration_registry_revision","frontier_catalog","global_geometry_ready")}
+    safety={key:request.get(key) for key in ("pose","instruction","navigation_targets","scan_yaws","max_forward_steps_by_yaw","remaining_action_budget","last_action_feedback","task_region_observations","route_survey","geometry_repair_candidates","exploration_registry_revision","frontier_catalog","global_geometry_ready","map_selection","recall_view","perception_available")}
     return identity({"task":request["task"],"event":request.get("cognition_event"),"evidence_ids":sorted(state["evidence_index"][ref].get("evidence_id",ref) for ref in refs),"image_hashes":[file_hash(p) for p in images],"relevant_state":relevant,"navigation":safety,"model":model,"prompt":prompt})
 
 
@@ -161,7 +177,7 @@ def request_fingerprint(request,state,refs,images,model,prompt):
     fields=("task","seq","frame","phase","instruction","pose","cognition_event","navigation_targets",
             "scan_yaws","max_forward_steps_by_yaw","remaining_action_budget","last_action_feedback",
             "route_survey","geometry_repair_candidates","survey_available","action_budget_exhausted",
-            "exploration_registry_revision","frontier_catalog","global_geometry_ready")
+            "exploration_registry_revision","frontier_catalog","global_geometry_ready","map_selection","recall_view","perception_available")
     return identity({"request":{k:request.get(k) for k in fields},
         "evidence":[(ref,state["evidence_index"][ref].get("evidence_id"),state["evidence_index"][ref].get("rgb_sha256")) for ref in refs],
         "images":[file_hash(p) for p in images],"model":model,"prompt":prompt})

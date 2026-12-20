@@ -4,7 +4,8 @@ import numpy as np
 from scipy.ndimage import distance_transform_edt
 
 from cognitive_vln.mapping.coverage import assess
-from cognitive_vln.mapping.frontier import (FrontierHistory, automatic_global_choice,
+from mapping_joint_fixture import global_catalog
+from cognitive_vln.mapping.frontier import (FrontierHistory,
     frontier_routes, known_routes, navigation_targets, elevation_frontier)
 from cognitive_vln.mapping.geometry import Floor, Fusion
 from cognitive_vln.habitat import camera_points
@@ -81,11 +82,12 @@ class FrontierBoundaryRecovery(unittest.TestCase):
              "observed_elevation_steps":{"+0":{"unvisited":True,"exploration_candidate":True}},
              "frontier_catalog":[{"id":"frontier:0:1","frontier_position":[1,0,0]}],
              "known_frontier_routes":[{"id":"frontier:0:1","target_id":"F1","at_approach":False}]}
-        self.assertEqual(automatic_global_choice(req)["navigate_to"],"F1")
+        req["navigation_targets"]=[{"id":"F1","frontier_id":"frontier:0:1"}]
+        self.assertIn(("NAVIGATE_TO_VIEWPOINT","F1"),global_catalog(req))
         req["known_frontier_routes"]=[]
-        self.assertEqual(automatic_global_choice(req)["steps"],1)
+        self.assertIn(("NAVIGATE_TO_VIEWPOINT","motion:+0:1"),global_catalog(req))
         req["observed_elevation_steps"]["+0"]["exploration_candidate"]=False
-        self.assertIsNone(automatic_global_choice(req))
+        self.assertEqual(set(global_catalog(req)),{("BLOCKED",None),("UPDATE_MAP",None)})
         self.assertFalse(elevation_frontier(req["observed_elevation_steps"]["+0"]))
 
     def test_coarse_calibrated_black_contour_is_blocked_but_not_a_wall(self):

@@ -3,15 +3,15 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from hashlib import sha256
-from math import isfinite
 from pathlib import Path
 from uuid import uuid4
 import fcntl
 
-from .map_agent_models import AgentAction,MapAgentPhase,JointMappingDecision
-from .map_agent_tools import operation_catalog,public_catalog,execution_choice,validate_joint
+from .map_agent_models import AgentAction,MapAgentPhase,JointMappingDecision,MappingReply
+from .map_agent_tools import operation_catalog,public_catalog,execution_choice
 from .agent_prompts import JOINT_PROMPT,build_joint_prompt
-from .model_context import project_prompt_context, operation_keys, MODEL_CONTEXT_VERSION
+from .map_point import bind_point
+from .model_context import project_prompt_context, MODEL_CONTEXT_VERSION
 from ..semantic.map_knowledge_state import MapKnowledgeState,append_event,atomic_json,utc
 from ..semantic.evidence_registry import evidence_registry
 
@@ -61,6 +61,7 @@ class MapAgent:
     def __init__(self,state_store,config,room_options=None):
         self.store=state_store;self.config=config
         self.room_policy=room_policy({"room_exploration":room_options or {}})
+        self.model_requests=0
         self.online_perception=None
         self._perception_jobs={}
         self._perception_queue_limit=8
@@ -192,15 +193,29 @@ class MapAgent:
             atomic_json(self.store.root/"knowledge_observation_plans.json",
                         {"start_node":start,"active_observation":False,"plans":plans})
 
-    def decision_budget_available(self,request):
-        budgets=self.store.state["budgets"]
-        if budgets.get("agent_decisions",0)>=self.config["max_total_decisions"]:return False
-        return (self.phase!=MapAgentPhase.EXPLORE_TASK or budgets.get("task_joint_decisions",{}).get(request["task"],0)<self.config["max_joint_decisions_per_task"])
+    @property
+    def perception_available(self):
+        return self.room_policy["online_perception"] and self.online_perception is not None and not self.online_perception.disabled
 
-    def joint_decide(self,teacher,request,images,*,supplement_enabled=False,evidence_root=None,evidence_budgets=(3,4)):
+    def remaining_decisions(self,request):
+        # The commit journal is the durable counter. A correction or crash
+        # before validation cannot spend a second decision at the same pose.
+        rows=self.store.state["joint_decisions"].values()
+        remaining=self.config["max_total_decisions"]-len(rows)
+        if self.phase==MapAgentPhase.EXPLORE_TASK:
+            count=sum(v.get("phase")==self.phase.value and v.get("task")==request["task"] for v in rows)
+            remaining=min(remaining,self.config["max_joint_decisions_per_task"]-count)
+        elif self.phase==MapAgentPhase.GLOBAL_COVERAGE:
+            count=sum(v.get("phase")==self.phase.value for v in rows)
+            remaining=min(remaining,self.config["max_global_observations"]-count)
+        return max(0,remaining)
+
+    def decision_budget_available(self,request):
+        return self.remaining_decisions(request)>0
+
+    def joint_decide(self,teacher,request,images,*,supplement_enabled=False,evidence_root=None,evidence_budgets=(3,4),resolve_point=None):
         from ..pipeline.teacher import TeacherError
-        from pydantic import ValidationError
-        catalog=operation_catalog(request,self.phase)
+        from .decision_reply import validate_reply, validation_feedback, correction_context, apply_correction
         from .room_exploration import clear_stale_task_observation
         clear_stale_task_observation(self.store,request.get("task"))
         state=self.store.state
@@ -212,6 +227,9 @@ class MapAgent:
         selected,selection_audit=select_local_records(state,request,scope,view_priority=view_priority)
         if evidence_root is not None:
             from .evidence_retriever import retrieve
+            prior_choice=(request.get("last_action_feedback") or {}).get("choice",{})
+            if prior_choice.get("tool")=="RECALL_VIEW":
+                request={**request,"recall_view":prior_choice["ref"]}
             retrieved_refs,images,retrieved=retrieve(state,request,images,evidence_root,*evidence_budgets,selected_records=selected)
             request={**request,"retrieved_evidence_refs":retrieved_refs,"retrieved_history_images":retrieved}
         gaps={k:v for k,v in state["knowledge_gaps"].items() if v.get("status") not in {"resolved","rejected"}}
@@ -226,28 +244,23 @@ class MapAgent:
         decision_key=f"{request['task']}:{request['seq']}"
         previous=state["joint_decisions"].get(decision_key,{})
         cognition_id=cognition_fingerprint(request,state,refs,images,teacher.request_settings(request),prompt)
-        cached=self.processing_ledger.stage("cognition",cognition_id)
         obs_used=sum(v.get("task")==request["task"] and v.get("observation_request") is not None for v in state["joint_decisions"].values())
         available=[]
-        if self.room_policy["online_perception"] and self.online_perception is not None and not self.online_perception.disabled:
+        if self.perception_available:
             available=["sam"]
             if selected["working_regions"]:available.append("spatial_understanding")
             if selected["working_portals"]:available.append("portal_verification")
             # No routine second semantic classifier after GPT's clear decision.
             # Legacy entity_review remains available to explicit offline tools.
         request={**request,"joint_evidence_refs":refs,"available_perception_tools":available,
+                 "perception_available":bool(available),"remaining_decisions":self.remaining_decisions(request),
                  "remaining_observation_budget":max(0,self.config["max_observation_subtasks_per_task"]-obs_used) if self.room_policy["active_observation"] else 0,
                  "room_exploration_policy":dict(self.room_policy),
                  "max_observation_detour_m":self.config["max_observation_detour_m"]}
-        from .room_exploration import room_context,room_assessment_required,validate_room_presence
+        from .room_exploration import room_context
         request["room_context"]=room_context(state,request,refs,scope,selected) if self.room_policy["room_sufficiency"] else {}
-        # The conditional obligation is generated by the program and sent in
-        # both the context and response schema, then enforced before commit.
-        request["room_assessment_required"]=room_assessment_required(request)
-        action_schema=JointMappingDecision.model_json_schema()
-        if request["room_assessment_required"]:
-            action_schema["required"].append("room_exploration")
-            action_schema["properties"]["room_exploration"]={"$ref":"#/$defs/RoomExplorationDecision"}
+        catalog=operation_catalog(request,self.phase)
+        action_schema=MappingReply.model_json_schema()
         def relevant_rows(section,limit):
             return list(selected[section].items())
         context={**request,"cognition_task_id":cognition_id,"agent_phase":self.phase.value,"state_revision":state["revision"],
@@ -277,9 +290,27 @@ class MapAgent:
             for lid,hint in hints.items():
                 context["working_landmarks"][lid].update(hint)
         # Progress belongs to the current task only, not to a remembered room.
-        previous_task=next((v for k,v in reversed(list(state["joint_decisions"].items())) if k!=decision_key and v.get("task")==request["task"]),{})
+        previous_task=next((v for k,v in reversed(list(state["joint_decisions"].items())) if k!=decision_key and v.get("task")==request["task"] and v.get("task_progress") is not None),{})
         context["task_progress"]=previous_task.get("task_progress",{})
         context["evidence_manifest"]=manifest
+        if request.get("recall_view"):
+            context["recall_result"]="attached" if request["recall_view"] in refs else "unavailable or image budget full"
+        # Carry GPT's open questions and expected evidence across tool turns.
+        # These are intentions, never new visual evidence or object labels.
+        context["recent_intentions"]=[
+            {"operation":d["navigation"]["operation"],"purpose":d["navigation"]["purpose"],
+             "expected_evidence":d["navigation"].get("expected_evidence",[]),
+             "decision_summary":d.get("decision_summary"),"unresolved_questions":d.get("unresolved_questions",[])}
+            for d in list(state["joint_decisions"].values())[-6:] if d.get("task")==request["task"] and d.get("navigation")]
+        context["recent_perception_results"]=[
+            {**_selected(r,("status","reason","decision","unsupported_categories","fusion_status")),
+             **_selected(r.get("request",{}),("tool","requested_categories","frame_refs")),
+             "spatial_checks":[{"target_id":target,**_selected(check,("status","distinct_pose_count","motion_status"))}
+                 for target,check in r.get("spatial_checks",{}).items()
+                 if target in context["working_regions"] or target in context["working_portals"]],
+             "views":[_selected(v,("status","reason","ref","category_status","coarse_localization_error"))
+                      for v in r.get("views",[]) if isinstance(v,dict)]}
+            for r in state["perception_results"][-4:] if r.get("task")==request["task"]]
         def ask(context):
             # An exact replay of a journaled decision is not a fresh cognition
             # event merely because its own commit advanced semantic revision.
@@ -288,9 +319,8 @@ class MapAgent:
                     return None,{"_invalid_agent_action":True,"_validation_error":"observation already executed; request reassessment with new evidence"}
                 try:
                     prior=JointMappingDecision.model_validate({k:v for k,v in previous.items() if k in JointMappingDecision.model_fields})
-                    validate_room_presence(prior,request)
                     action=AgentAction.model_validate(previous["validated_action"])
-                    execution_choice(action,request,self.phase,known_gaps=self.store.state["knowledge_gaps"])
+                    execution_choice(action,bind_point(request,action.map_point,resolve_point),self.phase,known_gaps=self.store.state["knowledge_gaps"])
                 except (ValueError,KeyError,TypeError):
                     return None,{"_invalid_agent_action":True,"_validation_error":"previous decision is no longer safe; request a new decision"}
                 # Durable per-request receipts make interrupted perception
@@ -302,38 +332,15 @@ class MapAgent:
                      "request_fingerprint":replay_id,"recovered":True})
                 self.audit({"event":"cognition_reused","decision_key":decision_key,"cognition_task_id":previous["cognition_task_id"]})
                 return action,None
-            if cached and cached.get("status")=="completed" and cached.get("decision_key") in self.store.state["joint_decisions"]:
-                # Reuse only a decision without side-effecting perception or
-                # observation requests; never repeat a physical subtask on cache hit.
-                try:
-                    prior=JointMappingDecision.model_validate(cached["joint"])
-                    validate_room_presence(prior,request)
-                    if not prior.observation_request:
-                        # Validated semantic proposals and perception requests
-                        # are already journaled; never run their tools twice.
-                        action=AgentAction.model_validate(cached["action"])
-                        if (action.operation,action.target_id) not in operation_keys(project_prompt_context(context)):
-                            raise ValueError("cached action no longer in model view")
-                        execution_choice(action,request,self.phase,known_gaps=gaps)
-                        self.audit({"event":"cognition_reused","cognition_task_id":cognition_id,"decision_key":cached["decision_key"]})
-                        return action,None
-                except (ValueError,KeyError,TypeError):pass
-            budgets=dict(self.store.state["budgets"])
-            used=budgets.get("agent_decisions",0)
             if not self.decision_budget_available(request):
-                self.audit({"event":"agent_budget_exhausted","decisions":used})
+                self.audit({"event":"agent_budget_exhausted","decisions":len(state["joint_decisions"])})
                 raise TeacherError("mapping Agent decision budget exhausted")
-            budgets["agent_decisions"]=used+1
-            if self.phase==MapAgentPhase.EXPLORE_TASK:
-                counts=dict(budgets.get("task_joint_decisions",{}));counts[request["task"]]=counts.get(request["task"],0)+1
-                budgets["task_joint_decisions"]=counts
-            self.store.program_update(budgets=budgets)
             info={"task":request["task"],"purpose":"joint_cognition" if request.get("cognition_event",{}).get("requires_joint_cognition",True) else "navigation_replan","event":request.get("cognition_event"),"input_evidence_ids":context["input_evidence_ids"],"input_revision":state["revision"],"model":teacher.request_settings(request),"prompt_hash":sha256(prompt.encode()).hexdigest()}
-            self.processing_ledger.record_stage("cognition",cognition_id,"running",info)
-            try:
-                from .model_context import alias_context,restore_response_aliases
-                native_model_context=project_prompt_context(context)
-                model_context,semantic_aliases=alias_context(native_model_context)
+            from .model_context import alias_context
+            visible=project_prompt_context(context)
+            initial,semantic_aliases=alias_context(visible)
+
+            def call_model(model_context):
                 from ..io import write_json
                 archive=self.store.root/"model_requests"/(uuid4().hex+".json")
                 write_json(archive,{"context_version":MODEL_CONTEXT_VERSION,"request_full":context,
@@ -357,48 +364,31 @@ class MapAgent:
                 self.processing_ledger.record_stage("cognition",cognition_id,"running",info)
                 from .token_ledger import model_request_metrics,context_metrics
                 with agent_context(self),model_request_metrics(context_metrics(context,model_context)):
-                    raw=teacher.json_request(prompt,model_context,images)
-            except Exception as error:
-                self.processing_ledger.record_stage("cognition",cognition_id,"failed",{**info,"error":str(error)[:500]})
-                raise
-            try:
-                joint=JointMappingDecision.model_validate(restore_response_aliases(raw,semantic_aliases))
-                from .decision_scope import validate_visible_decision
-                validate_visible_decision(joint,native_model_context)
-                from .room_exploration import bind_new_gap,bind_room_identity
-                joint=bind_room_identity(joint,request,self.store.state)
-                joint=bind_new_gap(joint,self.store.state,request)
-                if (joint.navigation.operation,joint.navigation.target_id) not in operation_keys(model_context):
-                    raise ValueError("operation or target ID was not offered in the model view")
-                if joint.room_exploration:
-                    room=joint.room_exploration
-                    joint=joint.model_copy(update={"landmark_discovery":list({x.model_dump_json():x for x in [*joint.landmark_discovery,*room.important_landmarks]}.values()),
-                        "perception_requests":list({x.model_dump_json():x for x in [*joint.perception_requests,*room.perception_requests]}.values())})
-                # A geometry alias shown for semantic inspection must be
-                # explicitly tied to a new/existing gap and a real observation.
-                semantic_ids={r["id"] for r in model_context.get("observation_candidates",[])}
-                if joint.navigation.target_id in semantic_ids and not (
-                        joint.observation_request and joint.navigation.target_knowledge_gap):
-                    raise ValueError("semantic observation target requires an evidence-bound knowledge gap")
-                visible_targets={r.get("target_id") for r in model_context["operation_catalog"]}
-                if any(r.requested_viewpoint is not None and r.requested_viewpoint not in visible_targets
-                       for r in joint.landmark_discovery):
-                    raise ValueError("landmark requested an unoffered model viewpoint")
-                validate_joint(joint,request,self.store.state,self.phase)
-                from .semantic_cuts import edit_cuts
-                cuts=edit_cuts(joint.boundary_edits,self.store.state,request,evidence_root) if joint.boundary_edits else None
-                action=joint.navigation
-                # Preserve task-time semantic observations in the normal trace
-                # so the final full-map tool can re-evaluate them against images.
-                scene=joint.scene_understanding
-                if scene and scene.region_category and scene.perspective=="camera_inside_candidate" and not action.observations.room:
-                    action=action.model_copy(update={"observations":action.observations.model_copy(update={"room":scene.region_category,"room_features":scene.features})})
-                    from .room_exploration import proposed_gaps
-                    execution_choice(action,request,self.phase,known_gaps=proposed_gaps(self.store.state,joint.room_exploration,request))
-            except (ValidationError,ValueError,TypeError,KeyError) as error:
-                self.processing_ledger.record_stage("cognition",cognition_id,"failed",{**info,"error":str(error)[:500]})
-                self.audit({"event":"agent_action_rejected","response":raw,"reason":str(error)})
-                return None,{"_invalid_agent_action":raw,"_validation_error":str(error)[:1000]}
+                    self.model_requests+=1
+                    return teacher.json_request(prompt,model_context,images)
+
+            model_context=initial
+            candidate=None
+            for attempt in range(self.config["max_retries_per_decision"]+1):
+                info["attempt"]=attempt+1
+                try:
+                    raw=call_model(model_context)
+                except Exception as error:
+                    self.processing_ledger.record_stage("cognition",cognition_id,"failed",{**info,"error":str(error)[:500]})
+                    raise
+                try:
+                    candidate=apply_correction(candidate,raw) if isinstance(candidate,dict) else raw
+                    joint,cuts=validate_reply(candidate,semantic_aliases,visible,request,state,self.phase,evidence_root,resolve_point)
+                    action=joint.navigation
+                    break
+                except ValueError as error:
+                    feedback=validation_feedback(error)
+                    self.audit({"event":"agent_action_rejected","response":raw,"reason":feedback,
+                                "decision_key":decision_key,"attempt":attempt+1})
+                    if attempt==self.config["max_retries_per_decision"]:
+                        self.processing_ledger.record_stage("cognition",cognition_id,"failed",{**info,"error":feedback})
+                        return None,{"_invalid_agent_action":candidate,"_validation_error":feedback}
+                    model_context=correction_context(initial,candidate,feedback)
             self.commit_joint_proposals(joint,request,cuts=cuts,cognition_task_id=cognition_id,request_fingerprint=replay_id,validated_action=action)
             receipt={**info,"decision_key":f"{request['task']}:{request['seq']}","joint":joint.model_dump(mode="json"),"action":action.model_dump(mode="json")}
             self.processing_ledger.record_stage("cognition",cognition_id,"validated",receipt)
@@ -406,9 +396,7 @@ class MapAgent:
             self.processing_ledger.record_stage("cognition",cognition_id,"completed",receipt)
             self.audit({"event":"agent_action_accepted","action":action.model_dump(mode="json")})
             return action,None
-        action,error=ask(context)
-        if error:return None,error
-        return action,None
+        return ask(context)
 
     def commit_joint_proposals(self,joint,request,*,cuts=None,cognition_task_id=None,request_fingerprint=None,validated_action=None):
         """Commit validated proposals only, never inferred geometry or instance identity."""
@@ -458,7 +446,7 @@ class MapAgent:
             for gap in joint.room_exploration.unresolved_knowledge:refs.update(gap.evidence_refs)
         updates={**working,"joint_candidates":candidates,"joint_decisions":{**state["joint_decisions"],key:row}}
         if cuts is not None:
-            refs.update(e.ref for e in joint.boundary_edits if e.ref)
+            refs.update(e.ref for e in joint.boundary_edits if getattr(e,"ref",None))
             updates["semantic_cuts"]=cuts
         event=dict(event_id=uuid4().hex,base_revision=state["revision"],operation="joint_proposals",
             evidence_refs=sorted(refs),reason="evidence-bound GPT semantic decisions committed; native physical verification independent",
@@ -639,7 +627,7 @@ class MapAgent:
                 updates={"joint_decisions":decisions})
 
     def drain_perception(self,*,wait=False,committed_refs=None):
-        """Poll on the capture thread; only explicit finalization may wait."""
+        """Poll on the capture thread or wait for an explicit tool turn or finalization."""
         from time import perf_counter
         service=self.online_perception
         if service is None or not self.room_policy["online_perception"]:return
@@ -700,30 +688,32 @@ class MapAgent:
             if not wait or (not self._perception_jobs and not pending):return
 
     def native_continuation(self,request):
-        """Reuse a still-offered approved destination; never pick a new high-level goal."""
-        event=request.get("cognition_event",{})
+        """Continue only a previously approved, still-safe route with no new decision due."""
         target=request.get("approved_navigation_target_id")
-        from .room_exploration import room_assessment_required
-        if room_assessment_required({**request,"room_exploration_policy":self.room_policy}):return None
-        if not target or event.get("requires_joint_cognition",True) or event.get("navigation_replan_required",True):return None
-        if request.get("action_budget_exhausted") or request.get("mapping_loop_recovery"):return None
+        event=request.get("cognition_event") or {}
+        if (not target or event.get("requires_joint_cognition",True) or event.get("navigation_replan_required",True)
+                or request.get("mapping_loop_recovery") or request.get("action_budget_exhausted")):
+            return None
+        last=(request.get("last_action_feedback") or {}).get("motion",{})
+        if last.get("observation_pause") or last.get("arrived") or last.get("failure") not in {None,"cognition_due"}:
+            return None
         op="EXECUTE_TASK_WAYPOINT" if self.phase==MapAgentPhase.EXPLORE_TASK else "NAVIGATE_TO_VIEWPOINT"
-        from .teacher_mapping import validate_action
         offered=operation_catalog(request,self.phase).get((op,target))
         if offered is None:return None
-        return validate_action({**offered["choice"],"reason":"continue previously approved guarded subgoal"},request)
+        from .teacher_mapping import validate_action
+        return validate_action({**offered["choice"],"reason":"continue approved guarded subgoal"},request)
 
-    def decide(self,teacher,request,images,*,supplement_enabled,evidence_root=None,evidence_budgets=(3,4)):
-        """Dispatch native continuation before allocating a GPT decision budget."""
+    def decide(self,teacher,request,images,*,supplement_enabled,evidence_root=None,evidence_budgets=(3,4),resolve_point=None):
+        """Return to GPT on new evidence, intent or ambiguity."""
         self.drain_perception()
-        native=self.native_continuation(request)
-        if native is not None:
-            self.audit({"event":"gpt_decision_skipped","reason":"approved_native_continuation","task":request.get("task"),"target_id":native.get("navigate_to")})
-            return native
+        continuation=self.native_continuation(request)
+        if continuation is not None:return continuation
+        request={**request,"perception_available":self.perception_available}
         action,error=self.joint_decide(teacher,request,images,supplement_enabled=supplement_enabled,
-            evidence_root=evidence_root,evidence_budgets=evidence_budgets)
+            evidence_root=evidence_root,evidence_budgets=evidence_budgets,resolve_point=resolve_point)
         if error:return error
-        return execution_choice(action,request,self.phase,known_gaps=self.store.state["knowledge_gaps"])
+        if action.operation=="REQUEST_PERCEPTION":self.drain_perception(wait=True)
+        return execution_choice(action,bind_point(request,action.map_point,resolve_point),self.phase,known_gaps=self.store.state["knowledge_gaps"])
 
     def run_spatial(self,data,capture,traces,config,dest):
         from ..semantic.online_spatial import consolidate_online_spatial

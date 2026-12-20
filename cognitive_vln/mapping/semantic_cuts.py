@@ -39,8 +39,6 @@ def edit_cuts(edits, state, request, root):
     touched = set()
     for e in edits:
         if e.op=="add":
-            if e.id is not None:
-                raise ValueError("new boundaries have no ID")
             key = f"B{state['revision']+1}_{len(touched)}"
         else:
             key = e.id

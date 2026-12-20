@@ -1,4 +1,3 @@
-from mapping_joint_fixture import JointTeacherFixture
 """Sensor-only waypoint macro regression tests (no Habitat or API required)."""
 import tempfile
 import unittest
@@ -8,10 +7,11 @@ from unittest.mock import patch
 
 import numpy as np
 
+from mapping_joint_fixture import JointTeacherFixture, global_catalog
 from cognitive_vln.habitat import heading_vector
 from cognitive_vln.io import read_json
 from cognitive_vln.mapping.coverage import candidate_floor
-from cognitive_vln.mapping.frontier import (automatic_global_choice, frontier_routes,
+from cognitive_vln.mapping.frontier import (frontier_routes,
     known_routes, navigation_targets)
 from cognitive_vln.mapping import manual
 from cognitive_vln.mapping.manual import Recorder, safe
@@ -321,7 +321,7 @@ class WaypointNavigation(unittest.TestCase):
         self.assertTrue(validate_action({"stop":True},{**request,"exploration_scope":"task_integrated"})["stop"])
         with self.assertRaises(ValueError): validate_action({"stop":True,"explore_after_stop":False},request)
 
-    def test_gpt_and_automatic_choice_use_offered_connected_ids_in_all_phases(self):
+    def test_gpt_selects_connected_ids_in_both_phases(self):
         rec=self.recorder([.55,0,2.55],points(0,11,0,30))
         floors=[candidate_floor(f,.1)[0] for f in rec.fusion.finalize()]
         pos=rec.sim.pose()["position"];forward=rec.sim.forward()
@@ -345,7 +345,7 @@ class WaypointNavigation(unittest.TestCase):
         with self.assertRaises(ValueError):validate_action({"navigate_to":"F1"},local)
         with self.assertRaises(ValueError): validate_action({"navigate_to":"F1","local_intent":"return_to_local_gap"},local)
         global_request={**local,"exploration_scope":"global_completion"}
-        choice=automatic_global_choice(global_request)
+        choice=global_catalog(global_request)["NAVIGATE_TO_VIEWPOINT","F1"]["choice"]
         self.assertEqual(choice["navigate_to"],"F1")
         self.assertNotIn("steps",validate_action(choice,global_request))
         self.assertEqual(validate_action({"frontier_id":"gap","follow_frontier_route":True},

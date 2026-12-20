@@ -321,7 +321,7 @@ def validate_task_traces(traces,mapping_task_budget=None):
                         points=np.asarray([step["position"] for step in t["steps"][a:a+n+1]])
                         distance=np.linalg.norm(np.diff(points[:,[0,2]],axis=0),axis=1).sum()
                         requested=motion.get("observe_after_m")
-                        if (rows is not task or motion.get("exploration_locked") or motion.get("failure") is not None
+                        if (motion.get("exploration_locked") or motion.get("failure") is not None
                                 or type(requested) not in (int,float) or not .25 <= requested <= distance+1e-6
                                 or not np.isclose(distance,motion.get("travelled_m",-1),atol=.00051)):
                             raise ValueError("observation pause disagrees with actual motion")

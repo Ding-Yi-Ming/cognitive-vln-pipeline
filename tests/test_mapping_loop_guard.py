@@ -138,17 +138,22 @@ class CollectorLoop(unittest.TestCase):
         cfg["mapping_tasks"]=1
         cfg["mapping"]["route_survey"]["enabled"]=False
         cfg["mapping"]["robot_clearance_m"]=.1
-        cfg["mapping"]["automatic_frontier"].update({"max_gpt_requests":budget})
+        cfg["mapping_agent"]["max_global_observations"]=budget
         sim=Sim([.55,0,2.55])
         sim.obs["mapping_clouds"]=[{"source":"ground_depth","origin":[.55,.6,2.55],
                                    "points":points(0,11,0,30)}]
-        calls=[];auto_calls=[]
+        calls=[];legs=[]
         class GPT(JointTeacherFixture):
             def __init__(self,*args): pass
             def legacy_request(self,system,request,images):
                 calls.append(request)
                 if request["phase"]=="TASK":
                     return {"stop":True}
+                if not request.get("mapping_loop_recovery"):
+                    yaw=0 if not legs else 180
+                    assert any(c["id"]==f"motion:{yaw:+d}:1" for c in request["coverage_candidates"])
+                    legs.append(yaw)
+                    return {"yaw":yaw,"steps":1}
                 assert request["mapping_loop_recovery"]["event"]["stage"]=="gpt_review"
                 if review_mode=="unavailable":
                     raise TeacherError("test API unavailable")
@@ -157,27 +162,23 @@ class CollectorLoop(unittest.TestCase):
                 # Try the same physical leg of the cycle; program must reject
                 # it even though this is a valid offered yaw/step action.
                 return {"yaw":180,"steps":1}
-        def automatic(request):
-            auto_calls.append(request)
-            route=next(r for r in request["known_frontier_routes"] if r.get("next_action")=={"yaw":0 if len(auto_calls)==1 else 180,"steps":1})
-            return {"frontier_id":route["id"],**route["next_action"]}
         original_routes=manual.frontier_routes
         def cycle_routes(*args,**kwargs):
             # Isolate a faulty native route planner that repeatedly offers a
             # safe but cyclic leg of an admitted goal. Do not bypass binding.
             routes=original_routes(*args,**kwargs)
             if routes:
-                routes[0]["next_action"]={"yaw":0 if not auto_calls else 180,"steps":1}
+                routes[0]["next_action"]={"yaw":0 if not legs else 180,"steps":1}
             return routes
         tasks=[{"id":"loop","start":[.55,0,2.55],"rotation":[0,0,0,1],"instruction":"Go forward."}]
         with tempfile.TemporaryDirectory() as tmp:
             args=SimpleNamespace(output=tmp,resume=False,revisit=None,teacher="gpt",no_detector=True,teacher_max_calls=None,max_decisions=6)
-            with patch.object(manual,"Habitat",return_value=sim), patch.object(manual,"scene",return_value=SimpleNamespace(path="test",identity=lambda:{"scene":"test"})), patch.object(manual,"select",return_value={"mapping":tasks,"evaluation":[]}), patch.object(manual,"MappingTeacher",GPT), patch.object(manual,"automatic_global_choice",side_effect=automatic), patch.object(manual,"frontier_routes",side_effect=cycle_routes):
+            with patch.object(manual,"Habitat",return_value=sim), patch.object(manual,"scene",return_value=SimpleNamespace(path="test",identity=lambda:{"scene":"test"})), patch.object(manual,"select",return_value={"mapping":tasks,"evaluation":[]}), patch.object(manual,"MappingTeacher",GPT), patch.object(manual,"frontier_routes",side_effect=cycle_routes):
                 manual.collect(args,cfg)
             trace=manual.read_traces(Path(tmp)/"teacher_trajectories.jsonl")[0]
             global_calls=[r for r in calls if r["phase"]=="POST_TASK"]
-            self.assertEqual(len(global_calls),int(budget>0))
-            self.assertEqual(trace["global_gpt_requests"],int(budget>0))
+            self.assertEqual(len(global_calls),4+int(budget>4)+int(review_mode=="invalid"))
+            self.assertEqual(trace["global_gpt_requests"],len(global_calls))
             self.assertEqual(trace["post_task"]["termination"],"global_blocked")
             self.assertTrue(trace["decisions"][-1]["choice"]["blocked"])
             self.assertTrue(trace["decisions"][-1]["loop_blocked"])
@@ -226,19 +227,19 @@ class CollectorLoop(unittest.TestCase):
             self.assertFalse(any(d["choice"].get("stop") for d in trace["decisions"]))
             manual.validate_task_traces([trace],1)
 
-    def test_global_auto_cycle_calls_gpt_once_then_stops_repeated_action(self):
+    def test_global_gpt_cycle_stops_repeated_action_after_review(self):
         trace=self.run_cycle()
         self.assertEqual([r["stage"] for r in trace["mapping_loop_events"]],["gpt_review","stop"])
 
-    def test_global_loop_budget_exhausted_stops_without_gpt(self):
-        trace=self.run_cycle(budget=0)
+    def test_global_loop_budget_exhausted_stops_before_review(self):
+        trace=self.run_cycle(budget=4)
         self.assertIn("budget exhausted",trace["decisions"][-1]["choice"]["reason"])
 
     def test_global_loop_review_unavailable_or_invalid_stops(self):
         for mode in ("unavailable","invalid"):
             with self.subTest(mode=mode):
                 trace=self.run_cycle(review_mode=mode)
-                self.assertIn(mode,trace["decisions"][-1]["choice"]["reason"])
+                self.assertIn("validation error" if mode=="invalid" else mode,trace["decisions"][-1]["choice"]["reason"])
 
 
 if __name__=="__main__":

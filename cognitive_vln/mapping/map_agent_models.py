@@ -1,6 +1,6 @@
-"""Formal mapping operations. Model responses never contain motion coordinates."""
+"""Formal mapping operations. The only free destination input is a normalized point on the live map."""
 from enum import Enum
-from typing import Literal, Optional, Any
+from typing import Annotated, Literal, Optional, Any, Union
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 class MapAgentPhase(str,Enum):
@@ -15,29 +15,49 @@ class MapAgentPhase(str,Enum):
     DONE="done"
     BLOCKED="blocked"
 
+Coordinate = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
+ImagePoint = Annotated[list[Coordinate], Field(min_length=2, max_length=2)]
+
+
+class HazardMark(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    category:Literal["swimming_pool","water","drop_off","void","glass"]
+    view:str
+    polygon:list[ImagePoint]=Field(min_length=3,max_length=16)
+
+
 class ObservationNotes(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
     room:Optional[str]=None
     room_features:list[str]=Field(default_factory=list,max_length=3)
     cues:dict[str,list[str]]=Field(default_factory=dict)
     survey_cues:dict[str,list[str]]=Field(default_factory=dict)
-    hazards:list[dict[str,Any]]=Field(default_factory=list)
+    hazards:list[HazardMark]=Field(default_factory=list)
     uncertainty:Optional[str]=None
     repair_verdict:Optional[Literal["confirmed","false_positive","uncertain"]]=None
 
 class AgentAction(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
-    operation:Literal["EXECUTE_TASK_WAYPOINT","REQUEST_SURVEY","REQUEST_SAM_DETECTION",
-        "REQUEST_ENTITY_REVIEW","REQUEST_SPATIAL_UNDERSTANDING","NAVIGATE_TO_VIEWPOINT",
-        "REQUEST_PORTAL_VERIFICATION","COMPLETE_GLOBAL_COVERAGE",
-        "REQUEST_FREEZE_AUDIT","STOP","BLOCKED"]
+    operation:Literal["EXECUTE_TASK_WAYPOINT","REQUEST_SURVEY","REQUEST_PERCEPTION",
+        "NAVIGATE_TO_MAP_POINT","RECALL_VIEW","UPDATE_MAP",
+        "NAVIGATE_TO_VIEWPOINT","COMPLETE_GLOBAL_COVERAGE","STOP","BLOCKED"]
     target_id:Optional[str]=None
+    map_point:Optional[ImagePoint]=None
     purpose:str=Field(min_length=1,max_length=200)
     target_knowledge_gap:Optional[str]=None
     target_new_gap_index:Optional[int]=Field(default=None,ge=0)
     expected_evidence:list[str]=Field(default_factory=list,max_length=8)
     reason:str=Field(min_length=1,max_length=1000)
     observations:ObservationNotes=Field(default_factory=ObservationNotes)
+
+    @model_validator(mode="after")
+    def check_target(self):
+        if (self.operation=="NAVIGATE_TO_MAP_POINT") != (self.map_point is not None):
+            raise ValueError("navigation.map_point is required only for NAVIGATE_TO_MAP_POINT")
+        if self.map_point is not None and self.target_id is not None:
+            raise ValueError("omit navigation.target_id when choosing a map point")
+        return self
+
 
 class Proposal(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
@@ -68,8 +88,8 @@ class PortalProposal(Proposal):
     portal_id:Optional[str]=None
     opening_description:str=Field(min_length=1,max_length=200)
     candidate_region_ids:list[str]=Field(default_factory=list,max_length=2)
-    region_proposal_indices:list[int]=Field(default_factory=list,max_length=2)
-    threshold_pixels:dict[str,list[float]]=Field(default_factory=dict)
+    region_proposal_indices:list[Annotated[int, Field(ge=0, le=6)]]=Field(default_factory=list,max_length=2)
+    threshold_pixels:dict[str,ImagePoint]=Field(default_factory=dict)
 
 class MapUpdateProposal(Proposal):
     target_id:str
@@ -81,7 +101,7 @@ class LandmarkCandidate(Proposal):
     region_id:Optional[str]=None
     region_proposal_index:Optional[int]=Field(default=None,ge=0,le=6)
     matched_entity_id:Optional[str]=None
-    image_points:dict[str,list[float]]=Field(default_factory=dict)
+    image_points:dict[str,ImagePoint]=Field(default_factory=dict)
     correct_existing:bool=False
     candidate_entity_ids:list[str]=Field(default_factory=list,max_length=8)
     visual_attributes:list[str]=Field(default_factory=list,max_length=8)
@@ -139,9 +159,8 @@ class SufficiencyDimension(BaseModel):
     unresolved_areas:list[str]=Field(default_factory=list,max_length=12)
     evidence_refs:list[str]=Field(min_length=1,max_length=8)
 
-class RoomExplorationDecision(BaseModel):
+class RoomAssessment(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
-    room_id:Optional[str]=None
     room_understanding:str=Field(min_length=1,max_length=500)
     region_category:Optional[str]=None
     distinguishing_features:list[str]=Field(default_factory=list,max_length=8)
@@ -160,6 +179,10 @@ class RoomExplorationDecision(BaseModel):
     candidate_viewpoint_id:Optional[str]=None
     expected_evidence:list[str]=Field(default_factory=list,max_length=8)
     perception_requests:list[PerceptionRequest]=Field(default_factory=list,max_length=4)
+
+class RoomExplorationDecision(RoomAssessment):
+    """Internal identity assigned after validating GPT's selected region."""
+    room_id:Optional[str]=None
 
 class RoomKnowledgeSummary(BaseModel):
     room_id:str
@@ -193,24 +216,30 @@ class IdentityMerge(BaseModel):
     reason:str=Field(min_length=1,max_length=300)
     evidence_refs:list[str]=Field(min_length=1,max_length=8)
 
-class BoundaryEdit(BaseModel):
-    model_config=ConfigDict(extra="forbid",strict=True)
-    op:Literal["add","update","remove","confirm"]
-    id:Optional[str]=None
-    ref:Optional[str]=None
-    kind:Optional[Literal["doorway","functional"]]=None
-    sides:list[str]=Field(default_factory=list,max_length=2)
-    points:list[list[float]]=Field(default_factory=list,max_length=6)
+class BoundaryStroke(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    ref: str = Field(min_length=1)
+    kind: Literal["doorway", "functional"]
+    sides: list[str] = Field(default_factory=list, max_length=2)
+    points: list[ImagePoint] = Field(min_length=2, max_length=6)
 
-    @model_validator(mode="after")
-    def check_stroke(self):
-        if self.op in {"add","update"}:
-            if not self.ref or not self.kind or len(self.points)<2 or any(
-                len(p)!=2 or any(not 0<=v<=1 for v in p) for p in self.points):
-                raise ValueError("mark 2-6 normalized RGB points")
-        elif self.points or self.ref or self.kind or self.sides:
-            raise ValueError("confirm/remove require only op and id")
-        return self
+
+class AddBoundary(BoundaryStroke):
+    op: Literal["add"]
+
+
+class UpdateBoundary(BoundaryStroke):
+    op: Literal["update"]
+    id: str = Field(min_length=1)
+
+
+class BoundaryStatus(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    op: Literal["remove", "confirm"]
+    id: str = Field(min_length=1)
+
+
+BoundaryEdit = Annotated[Union[AddBoundary, UpdateBoundary, BoundaryStatus], Field(discriminator="op")]
 
 
 class JointMappingDecision(BaseModel):
@@ -229,14 +258,18 @@ class JointMappingDecision(BaseModel):
     perception_requests:list[PerceptionRequest]=Field(default_factory=list,max_length=4)
     observation_request:Optional[ObservationRequest]=None
     room_exploration:Optional[RoomExplorationDecision]=None
-    task_progress:TaskProgressAssessment
+    task_progress:Optional[TaskProgressAssessment]=None
     unresolved_questions:list[str]=Field(default_factory=list,max_length=8)
-    decision_summary:str=Field(min_length=1,max_length=500)
+    decision_summary:Optional[str]=Field(default=None,min_length=1,max_length=500)
 
     @model_validator(mode="after")
     def check_observation_pause(self):
         if self.observe_after_m is not None and (
-            self.navigation.operation != "EXECUTE_TASK_WAYPOINT" or self.observation_request is not None
+            self.navigation.operation not in {"EXECUTE_TASK_WAYPOINT","NAVIGATE_TO_VIEWPOINT","NAVIGATE_TO_MAP_POINT"} or self.observation_request is not None
         ):
-            raise ValueError("observe_after_m requires an ordinary task waypoint")
+            raise ValueError("observe_after_m requires waypoint travel without an observation_request")
         return self
+
+class MappingReply(JointMappingDecision):
+    """Model-facing schema. The stored decision additionally includes the bound room."""
+    room_exploration: Optional[RoomAssessment] = None

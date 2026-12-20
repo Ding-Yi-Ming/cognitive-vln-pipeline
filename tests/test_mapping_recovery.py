@@ -179,8 +179,6 @@ def test_resume_preserves_endpoint_and_task_after_teacher_failure(tmp_path, monk
         def legacy_request(self,system,request,images):
             requests.append(request)
             if not available and request["phase"]==interrupted_phase:
-                if interrupted_phase=="POST_TASK":
-                    raise TeacherError("injected GPT timeout")
                 if sum(r["phase"]==interrupted_phase for r in requests)==1:
                     ops=[r for r in request["operation_catalog"] if r["operation"] in {"EXECUTE_TASK_WAYPOINT","NAVIGATE_TO_VIEWPOINT"}]
                     assert ops,"the model must be offered a safe moving target before timeout"
@@ -203,15 +201,6 @@ def test_resume_preserves_endpoint_and_task_after_teacher_failure(tmp_path, monk
     monkeypatch.setattr(manual,"scene",lambda config:SimpleNamespace(path="test",identity=lambda:{"scene":"test"}))
     monkeypatch.setattr(manual,"select",lambda config:{"mapping":tasks,"evaluation":[]})
     monkeypatch.setattr(manual,"MappingTeacher",Teacher)
-    if interrupted_phase=="POST_TASK":
-        native_choice=manual.automatic_global_choice
-        native_calls=[]
-        def one_native_then_review(request):
-            if available or native_calls:return None
-            choice=native_choice(request)
-            if choice and not choice.get("end"):native_calls.append(choice)
-            return choice
-        monkeypatch.setattr(manual,"automatic_global_choice",one_native_then_review)
     args=SimpleNamespace(output=tmp_path,resume=False,continue_global=False,revisit=None,
                          teacher_max_calls=None,max_decisions=None,no_detector=True)
     with pytest.raises(TeacherError, match="injected GPT timeout"):
@@ -227,6 +216,7 @@ def test_resume_preserves_endpoint_and_task_after_teacher_failure(tmp_path, monk
         manual.collect(args,cfg)
     trace,=manual.read_traces(trace_path)
     assert requests[0]["phase"]==interrupted_phase
+    if interrupted_phase=="TASK":assert requests[0]["room_context"]["active_room_id"] is not None
     assert requests[0]["pose"]["position"]==original["steps"][-1]["position"]
     # A quaternion and its negation encode the same physical rotation.
     saved_rotation=np.asarray(original["steps"][-1]["rotation_xyzw"])

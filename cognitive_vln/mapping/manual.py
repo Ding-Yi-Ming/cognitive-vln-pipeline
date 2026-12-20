@@ -11,15 +11,17 @@ from .tread_spans import tread_step
 from .multilevel import PASSAGE, elevation_forbidden, same_passage, connected_local_step
 from .loop_guard import MappingLoopGuard, blocked_choice, return_indices
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion, capture_clouds, replay_clouds
-from .frontier import (FrontierHistory, frontier_routes, automatic_global_choice, known_routes,
+from .frontier import (FrontierHistory, frontier_routes, known_routes,
                        navigation_targets, route_points, next_route_angle, elevation_frontier)
 from .hazards import apply_marks, replay_detector_marks
 from .black_void import footprint as black_void_footprint, replay_black_void
 from . import geometry_repair
 from .capture_profile import capture_sensors, image_tile
 from .teacher_mapping import MappingTeacher, validate_action
-from .agent_prompts import JOINT_PROMPT
+from .agent_prompts import JOINT_PROMPT,build_joint_prompt
 from .event_detector import EventDetector
+from .map_point import map_projection,point_target,bind_point
+from .evidence_retriever import memory_views
 from .online_perception import OnlinePerception
 from ..pipeline.teacher import TeacherError
 from .exploration_goals import dispatch_rows,audit_history,policy as exploration_policy,POLICY_VERSION
@@ -978,7 +980,7 @@ class Recorder:
             # Yield a successful intermediate observation, never a route failure.
             # Let normal arrival validation win at the destination.
             if (observe_after_m is not None and travelled_m >= observe_after_m
-                    and not segment["failure"] and not exploration_locked and self.phase=="TASK"
+                    and not segment["failure"] and not exploration_locked
                     and np.linalg.norm((after-goal)[[0,2]]) > .22):
                 observation_pause=True
                 break
@@ -1023,7 +1025,7 @@ def preview(path, obs, options, position, instruction):
     canvas.save(path,quality=95)
 
 
-def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=(), repairs=(), cuts=None, *, state=None, room_labels=None):
+def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=(), repairs=(), cuts=None, *, state=None, room_labels=None, projection=None):
     """Use only acquired live sensor evidence; never render reference-only cells."""
     at=rec.grid.key(rec.sim.pose()["position"]); y=at[1]
     floor=next((f for f in floors if f.id==y),None)
@@ -1051,6 +1053,13 @@ def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=(), repairs
     def pixel(position):
         x,_,z=rec.grid.key(position)
         return ((x-lo[0]+.5)*scale,(z-lo[1]+.5)*scale)
+    if projection is not None and floor is not None:
+        projection.update(map_projection(y,lo,scale,image.size,pixel(rec.sim.pose()["position"])))
+        # Past stations with usable depth are evidence of a visit only.
+        for x,layer,z in {key for key,sector in rec.observed_views}:
+            if layer==y:
+                u,v=(x-lo[0]+.5)*scale,(z-lo[1]+.5)*scale
+                draw.ellipse((u-1,v-1,u+1,v+1),fill="#00665c")
     for a,b in zip(rec.task_route(),rec.task_route()[1:]):
         if rec.grid.key(a)[1]==y==rec.grid.key(b)[1]:
             draw.line([pixel(a),pixel(b)],fill="#efad22",width=max(2,scale//2))
@@ -1089,7 +1098,7 @@ def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=(), repairs
     draw.ellipse((a-4,b-4,a+4,b+4),fill="#d52b31")
     fx,_,fz=rec.sim.forward();draw.line((a,b,a+fx*scale*4,b+fz*scale*4),fill="#b82024",width=2)
     draw.text((2,2),f"Height layer {y} | y={rec.sim.pose()['position'][1]:.2f} m",fill="#17212a",stroke_width=1,stroke_fill="white")
-    draw.text((2,image.height-22),"green=traversable; dark=blocked; gray=unknown; F=frontier; P=waypoint",fill="#17212a")
+    draw.text((2,image.height-22),"green=floor  teal=visited  dark=blocked  gray=unknown  F=frontier  P=waypoint",fill="#17212a")
     image.save(path,quality=90)
     return boundaries
 
@@ -1172,7 +1181,7 @@ def collect(args, cfg):
     with locked(root):
         mapping=cfg["mapping"]
         exploration_policy(mapping)
-        if "gpt_exploration" in mapping or set(mapping.get("automatic_frontier",{}))-{"max_gpt_requests"}:
+        if "gpt_exploration" in mapping or "automatic_frontier" in mapping:
             raise ValueError("obsolete frontier strategy settings; use the current native goal configuration")
         if mapping.get("geometry_mode")!="sensor_connected" or cfg.get("protocol")!="r2r_ce_official_v1-3":
             raise ValueError("only the official sensor-connected mapping protocol is supported")
@@ -1511,11 +1520,23 @@ def collect(args, cfg):
                         with rec.timed("geometry_repair_catalog"):
                             repairs=geometry_repair.catalog(rec.fusion,rec.fused_layers,indexed_frames,
                                 frame,current_survey,current,root,load_depth)
-                        room_labels={}
+                        room_labels={};projection={}
                         boundary_map=observed_map_preview(rec,grid_image,catalog,current_layers,waypoints,repairs,
                             agent.store.state.get("semantic_cuts") if agent else None,
-                            state=agent.store.state if agent else None,room_labels=room_labels)
-                        request={"seq":serial,"task":ident,"instruction":task["instruction"],"phase":phase,
+                            state=agent.store.state if agent else None,room_labels=room_labels,projection=projection)
+                        # Share a single physical binding across reply validation,
+                        # journaling and dispatch. A new decision rebuilds the map.
+                        point_bindings={}
+                        def resolve_point(uv):
+                            key=tuple(uv)
+                            if key not in point_bindings:
+                                point_bindings[key]=point_target(projection,uv,current_layers,graph,current,sim.forward(),
+                                                                lambda a,b:rec.forward_guard(a,b) is None)
+                            return point_bindings[key]
+                        request={"seq":serial,"task":ident,"instruction":instruction,"phase":phase,
+                                 "perception_available":agent.perception_available,
+                                 "map_selection":projection if graph[0] else {},
+                                 "memory_views":memory_views(agent.store.state,frame),
                                  "task_completed":phase=="POST_TASK" and terminal=="teacher_stop","task_end_step":task_end,
                                  "mapping_task_index":len(rec.traces)+1,"mapping_task_count":cfg["mapping_tasks"],
                                  "is_final_mapping_task":final_task,"exploration_scope":rec.post_scope,
@@ -1532,9 +1553,9 @@ def collect(args, cfg):
                                  "observed_elevation_steps":rec.elevation_options,
                                  "observed_height_layers":[{"id":f.id,"y_m":f.y,"active_cells":int(f.nav.sum())} for f in connected],
                                  "blocked_cell_count":sum(int(f.blocked.sum()) for f in current_layers),
-                                 "local_frontier_candidates_note":"Program-scoped native observation goals; not model-selected geometry.",
+                                 "local_frontier_candidates_note":"Measured goals available for inspection.",
                                  "previous_deferred_frontiers":deferred+task_deferred,
-                                 "local_scope_policy":"Native route scope and detour budget retain goal identity; GPT may assess semantic gaps.",
+                                 "local_scope_policy":"Connected routes within the detour budget.",
                                  "task_region_observations":[{"frame":d["frame"],"position":rec.frames[int(d["frame"][1:])]["pose"]["position"],
                                      "room":d["choice"].get("room"),"room_features":d["choice"].get("room_features",[]),"cues":d["choice"].get("cues",{}),
                                      "survey_cues":d["choice"].get("survey_cues",{}),"phase":d["phase"]}
@@ -1548,7 +1569,7 @@ def collect(args, cfg):
                                      **next((d["gpt_intent"] for d in reversed(decisions) if d.get("gpt_intent") and d["phase"]==phase),{}),
                                      "motion":{k:v for k,v in decisions[-1].get("motion",{}).items()
                                          if k in {"moves","failure","arrived","target_id","target_position",
-                                                  "start","end","actions","observation_pause","travelled_m","known_path_distance_m"}}} if decisions else None),
+                                                  "start","end","actions","observation_pause","travelled_m","known_path_distance_m","perception_status"}}} if decisions else None),
                                  "last_action_new_evidence_cells":(loop_guard.history[-1]["new_evidence_cells"]
                                      if loop_guard.history else None),
                                  "mapping_context":context,"revisit_requests":revisit,
@@ -1588,8 +1609,7 @@ def collect(args, cfg):
                         # Deferred frontier summaries remain in the structured context.
                         # Do not resend the whole historical photo pool.
                         signals=[("MAP_OBSERVATION_CONFLICT",str(r["id"])) for r in repairs]
-                        # Global coverage has a native scheduler. In task mode
-                        # return control at tool completion or an explicit pause.
+                        # Signals describe changes observed since the last decision.
                         if phase=="POST_TASK":
                             for eid,obj in agent.store.state["online_instances"].items():
                                 if obj.get("position") is not None and dist(current,obj["position"])<=cfg.get("event_triggers",{}).get("portal_proximity_m",1.5):
@@ -1629,7 +1649,8 @@ def collect(args, cfg):
                             "spatial_cognition_required":event.spatial_cognition_required,
                             "navigation_replan_required":event.navigation_replan_required,
                             "event_fingerprint":event.event_fingerprint}
-                        write_json(root/"request.json",{**request,"teacher_system":JOINT_PROMPT})
+                        write_json(root/"request.json",{**request,"teacher_system":build_joint_prompt(
+                            {**request,"room_exploration_policy":agent.room_policy})})
                         write_json(root/"native_requests"/f"{serial:06d}.json",request)
                         print(f"Decision {serial} {phase} {ident}: {options}",flush=True)
                         command=root/f"action-{serial:03}.json"
@@ -1637,84 +1658,43 @@ def collect(args, cfg):
                             global_phase=phase=="POST_TASK" and final_task
                             review=bool(loop_event and loop_event["stage"]=="gpt_review") or final_repair_review
                             loop_stop=False; loop_review_called=False
-                            # Ordinary geometry has exactly one scheduler. Only new
-                            # semantic evidence or a specific recovery problem calls GPT.
-                            semantic_reasons={"MAP_OBSERVATION_CONFLICT","APPROACH_PORTAL",
-                                "NEW_LANDMARK_CANDIDATE","ROOM_GAP_REASSESSMENT","ROOM_SELECTED_VIEW",
-                                "PERCEPTION_RESULT"}
-                            semantic_review=bool(semantic_reasons.intersection(event.reasons))
                             raw=None
-                            if global_phase and (exhausted or global_geometry_ready or
-                                                  (no_navigation_exploration_goals and not final_repair_review)):
-                                raw=automatic_global_choice(request)
-                            if raw is None and loop_event and loop_event["stage"]=="stop" and not final_repair_review:
+                            if loop_event and loop_event["stage"]=="stop" and not final_repair_review:
                                 raw=blocked_choice(request,"Mapping loop persisted after GPT recovery; keep unresolved geometry unknown.")
                                 loop_stop=True
-                            if raw is None and global_phase and not (review or semantic_review):
-                                raw=automatic_global_choice(request)
-                            if raw is None and not global_phase:
+                            elif exhausted and not final_repair_review:
+                                raw=({"end":True,"reason":"Measured coverage checks passed at the action limit."}
+                                     if global_phase and global_geometry_ready else
+                                     blocked_choice(request,"Action budget exhausted with unresolved evidence."))
+                            elif not review:
                                 raw=agent.native_continuation(request)
-                                if raw is not None:agent.audit({"event":"gpt_decision_skipped","reason":"approved_native_continuation","task":ident,"target_id":raw.get("navigate_to")})
-                            decision_source="geometry" if raw is not None else "gpt"
-                            count_global=global_phase
-                            global_limit=mapping.get("automatic_frontier",{}).get("max_gpt_requests",8)
-                            if raw is None and count_global and global_limit is not None and global_gpt_requests>=global_limit:
-                                raw=blocked_choice(request,"Global GPT decision budget exhausted; keep unresolved geometry unknown.")
-                                decision_source="geometry"
-                                loop_stop=loop_guard.recovering
                             if raw is None and not agent.decision_budget_available(request):
-                                raw=blocked_choice(request,"Joint cognition budget exhausted; preserve unknown knowledge and task result.")
-                                decision_source="geometry"
+                                raw=blocked_choice(request,"Decision budget exhausted; leave remaining gaps unresolved.")
+                                loop_stop=loop_guard.recovering
+                            decision_source="geometry" if raw is not None else "gpt"
                             if raw is None:
-                                if count_global: global_gpt_requests+=1
+                                before=agent.model_requests
                                 loop_review_called=review
                                 try:
                                     with rec.timed("gpt"):
                                         agent.observe(indexed_frames[frame],root=root)
                                         for fid in set((current_survey or {}).get("frames",{}).values())-{frame}:
                                             if fid in indexed_frames:agent.observe(indexed_frames[fid],root=root)
-                                        raw=agent.decide(teacher,request,images,supplement_enabled=False,
+                                        raw=agent.decide(teacher,request,images,supplement_enabled=False,resolve_point=resolve_point,
                                             evidence_root=root,evidence_budgets=(cfg.get("cognition",{}).get("max_images",3),
                                             cfg.get("cognition",{}).get("complex_max_images",4)))
                                 except TeacherError:
                                     if not review: raise
                                     raw=blocked_choice(request,"GPT loop recovery unavailable; stop without claiming completion.")
                                     decision_source="geometry";loop_stop=True
-                            try:
-                                choice=validate_action(raw,request)
-                            except ValueError as exc:
-                                if isinstance(raw,dict) and "geometry_repair" in raw:
-                                    append_jsonl(root/"geometry_repairs.jsonl",{"status":"rejected_invalid_request",
-                                        "decision":serial,"frame":frame,"task":ident,"phase":phase,
-                                        "proposed":raw["geometry_repair"],"reason":str(exc)})
-                                if decision_source=="geometry":
-                                    raise
-                                if review:
-                                    choice=validate_action(blocked_choice(request,
-                                        "GPT loop recovery proposed an invalid action; stop without claiming completion."),request)
-                                    decision_source="geometry";loop_stop=True
-                                elif not agent.decision_budget_available(request) or agent.config["max_retries_per_decision"]==0 or (count_global and global_limit is not None and global_gpt_requests>=global_limit):
-                                    choice=validate_action(blocked_choice(request,
-                                        "Ambiguity review budget exhausted after invalid response."),request)
-                                    decision_source="geometry"
-                                else:
-                                    correction={**request,"validation_feedback":str(exc),"previous_invalid_response":raw}
-                                    if count_global: global_gpt_requests+=1
-                                    with rec.timed("gpt"):
-                                        corrected=agent.decide(teacher,correction,images,supplement_enabled=False,
-                                            evidence_root=root,evidence_budgets=(cfg.get("cognition",{}).get("max_images",3),
-                                            cfg.get("cognition",{}).get("complex_max_images",4)))
-                                    try:
-                                        choice=validate_action(corrected,request)
-                                    except ValueError as exc:
-                                        if isinstance(corrected,dict) and "geometry_repair" in corrected:
-                                            append_jsonl(root/"geometry_repairs.jsonl",{"status":"rejected_invalid_request",
-                                                "decision":serial,"frame":frame,"task":ident,"phase":phase,
-                                                "proposed":corrected["geometry_repair"],"reason":str(exc)})
-                                        if not count_global: raise
-                                        choice=validate_action(blocked_choice(request,
-                                            "Ambiguity review twice proposed invalid actions; keep unresolved bounds unknown."),request)
-                                        decision_source="geometry"
+                                finally:
+                                    if global_phase:global_gpt_requests+=agent.model_requests-before
+                            if "_invalid_agent_action" in raw:
+                                raw=blocked_choice(request,"Unresolved model validation error: "+raw["_validation_error"])
+                                decision_source="geometry"
+                                loop_stop=review
+                            request=bind_point(request,raw.get("map_point"),resolve_point)
+                            choice=validate_action(raw,request)
                             if final_repair_review and choice.get("end"):
                                 choice=validate_action(blocked_choice(request,
                                     "Final geometry repair review found no supported correction."),request)
@@ -1799,13 +1779,16 @@ def collect(args, cfg):
                                 rec.save(obs,ident,"decision")
                             agent.record_execution(request,note["motion"],rec.frames[execution_frame_start:],root)
                             continue
-                        if choice.get("survey"):
+                        if choice.get("tool"):
+                            result=agent.store.state["joint_decisions"][f"{ident}:{serial}"]
+                            note["motion"]={"moves":0,"actions":0,"tool":choice["tool"],"perception_status":result["perception_status"]}
+                        elif choice.get("survey"):
                             focused=by_id.get(choice.get("frontier_id"),{}).get("frontier_position")
                             obs,pending_survey=(rec.survey(obs,ident,"teacher_requested",frontier_position=focused)
                                                 if focused is not None else rec.survey(obs,ident,"teacher_requested"))
                             note["motion"]={"moves":0,"survey":pending_survey}
                         elif choice.get("navigate_to"):
-                            target=next(t for t in waypoints if t["id"]==choice["navigate_to"])
+                            target=next(t for t in request["navigation_targets"] if t["id"]==choice["navigate_to"])
                             route_start=perf_counter()
                             joint_row=agent.store.state["joint_decisions"].get(f"{ident}:{serial}",{})
                             exploration_route_locked=bool(phase=="TASK" and joint_row.get("observation_request"))
@@ -1843,7 +1826,7 @@ def collect(args, cfg):
                                                         approach_position=route_map.get(choice["frontier_id"],{}).get("approach_position"))
                     if phase=="TASK":
                         from .room_exploration import finish_room
-                        finish_room(agent.store,phase_terminal)
+                        if error is None:finish_room(agent.store,phase_terminal)
                         terminal=phase_terminal
                         task_end=len(sim.steps)-1
                         rec.task_boundary=task_end
@@ -1868,7 +1851,7 @@ def collect(args, cfg):
                        "route_surveys":rec.survey_history,"survey_turn_actions":rec.survey_turns,
                        "route_station_checks":rec.route_station_checks,
                        "distance_since_last_survey_check_m":rec.survey_distance}
-                trace["global_geometry_decisions"]=sum(d.get("decision_source")=="geometry" for d in decisions)
+                trace["global_geometry_decisions"]=sum(d["phase"]=="POST_TASK" and d.get("decision_source")=="geometry" for d in decisions)
                 trace["global_gpt_requests"]=(previous or {}).get("global_gpt_requests",0)+global_gpt_requests
                 trace["mapping_loop_events"]=loop_events
                 rec.traces.append(trace)

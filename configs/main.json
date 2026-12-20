@@ -153,9 +153,6 @@
       "min_new_evidence_cells": 6,
       "position_tolerance_m": 0.2,
       "height_tolerance_m": 0.12
-    },
-    "automatic_frontier": {
-      "max_gpt_requests": 8
     }
   },
   "planning": {

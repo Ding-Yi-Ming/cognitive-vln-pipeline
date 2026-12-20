@@ -157,8 +157,9 @@ def test_agent_observation_round_trip_and_exact_replay(tmp_path):
         def request_settings(self,request):return {"model":"test"}
         def json_request(self,prompt,request,images):
             self.calls+=1;ctx=request["room_context"];ref=request["frame"]+":front"
-            assert request["room_assessment_required"] is True
-            assert "room_exploration" in request["action_schema"]["required"]
+            assert "room_assessment_required" not in request
+            assert request["action_schema"]["required"]==["navigation"]
+            assert "room_id" not in request["action_schema"]["$defs"]["RoomAssessment"]["properties"]
             assert request["working_relations"]=={}
             assert "important_relations accepts keys of working_relations" in prompt
             assert "portal_assessments accepts keys of working_portals" in prompt
@@ -169,7 +170,7 @@ def test_agent_observation_round_trip_and_exact_replay(tmp_path):
             scene={"evidence_refs":[ref],"region_category":"living room","perspective":"camera_inside_candidate",
                 "region_action":"same_region" if old else "create_candidate","region_id":old.get("region_id")}
             gap={"gap_id":gid,"kind":"landmark","description":"identify landmark","evidence_refs":[ref]}
-            room={"room_id":rid,"region_category":"living room","room_understanding":"navigation room",
+            room={"region_category":"living room","room_understanding":"navigation room",
                 "sufficiency_reason":"new evidence needed" if not old else "new evidence identifies landmark",
                 "evidence_refs":[ref],"exploration_status":"continue" if not old else "sufficient"}
             room.update(object_visibility_assessment=dimension(ref, "sufficient" if old else "insufficient"),
@@ -277,55 +278,12 @@ def test_space_cannot_be_certified_by_historical_rgb_only(tmp_path):
         validate_room(joint,req,store.state)
 
 
-@pytest.mark.parametrize("reasons,cognition,required",[
-    (["TASK_START"],True,False),
-    (["AGENT_OBSERVATION_PAUSE"],True,False),
-    (["EXPLORATION_ARRIVAL"],True,True),
-    (["PERIODIC_COGNITION"],True,False),
-    (["NEW_LANDMARK_CANDIDATE"],True,False),
-    (["APPROACH_PORTAL"],True,False),
-    (["ROOM_ENTERED"],False,True),
-    (["OBSERVATION_COMPLETED"],True,True),
-    (["KNOWLEDGE_GAP"],False,True),
-    (["NAVIGATION_REPLAN"],False,False),
-    (["GEOMETRY_CONFLICT"],True,False),
-    (["MAP_OBSERVATION_CONFLICT"],True,False),
-    (["NATIVE_ROUTE_FAILURE"],True,False),
-    (["GOAL_MEASURED_CHANGE"],True,False),
-    (["PERCEPTION_RESULT"],True,False),
-    (["ROOM_SELECTED_VIEW"],True,True),
-    (["ROOM_GAP_REASSESSMENT"],True,True),
-    (["MAPPING_LOOP_RECOVERY"],True,False),
-    (["GEOMETRY_CONFLICT","ROOM_ENTERED"],True,True),
-])
-def test_room_assessment_required_by_native_event(tmp_path,reasons,cognition,required):
-    from cognitive_vln.mapping.room_exploration import room_assessment_required
-    from cognitive_vln.mapping.agent_prompts import build_joint_prompt
+@pytest.mark.parametrize("phase",["TASK","POST_TASK"])
+@pytest.mark.parametrize("reason",["ROOM_ENTERED","OBSERVATION_COMPLETED","KNOWLEDGE_GAP","ROOM_SELECTED_VIEW",
+                                   "ROOM_GAP_REASSESSMENT","EXPLORATION_ARRIVAL","MAPPING_LOOP_RECOVERY"])
+def test_room_assessment_is_optional_at_every_event(tmp_path,phase,reason):
     store,req=fixture(tmp_path)
-    req["cognition_event"]={"reasons":reasons,"requires_joint_cognition":cognition}
-    assert room_assessment_required(req) is required
+    req.update(phase=phase,cognition_event={"reasons":[reason],"requires_joint_cognition":True})
     joint=decision(store.state,req)
-    missing=joint.model_copy(update={"room_exploration":None})
-    if required:
-        with pytest.raises(ValueError,match="room_exploration required"):
-            validate_room(missing,req,store.state)
-        validate_room(joint,req,store.state)
-        assert "both assessments are mandatory" in build_joint_prompt(req)
-    else:
-        validate_room(missing,req,store.state)
-    disabled={**req,"room_exploration_policy":{"room_sufficiency":False}}
-    assert not room_assessment_required(disabled)
-    validate_room(missing,disabled,store.state)
-
-
-@pytest.mark.parametrize("phase,reasons,final_recovery,required",[
-    ("TASK",["TASK_START"],False,False),
-    ("POST_TASK",["TASK_START","MAP_OBSERVATION_CONFLICT"],False,False),
-    ("POST_TASK",["TASK_START","ROOM_GAP_REASSESSMENT"],False,True),
-    ("POST_TASK",["ROOM_GAP_REASSESSMENT"],True,False),
-])
-def test_room_assessment_uses_actual_collector_phase_and_event_type(phase,reasons,final_recovery,required):
-    from cognitive_vln.mapping.room_exploration import room_assessment_required
-    req={"phase":phase,"geometry_repair_only_on_final_recovery":final_recovery,
-         "cognition_event":{"type":reasons[0],"reasons":reasons,"requires_joint_cognition":True}}
-    assert room_assessment_required(req) is required
+    validate_room(joint,req,store.state)
+    validate_room(joint.model_copy(update={"room_exploration":None}),req,store.state)

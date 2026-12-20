@@ -5,7 +5,7 @@ from cognitive_vln.mapping.map_agent_tools import operation_catalog,public_catal
 from cognitive_vln.mapping.map_agent_models import MapAgentPhase
 
 
-def test_missing_candidate_scores_and_hidden_motion():
+def test_missing_candidate_scores_keep_all_guarded_motion():
     req={"phase":"TASK","navigation_targets":[{"id":"P1"}],
          "max_forward_steps_by_yaw":{"+0":3,"+30":2,"-30":2,"+180":1},
          "mapping_context":{"candidates":[{"yaw":0,"steps":1,"frontier_distance_reduction_cells":None,
@@ -15,26 +15,26 @@ def test_missing_candidate_scores_and_hidden_motion():
     context={**req,"operation_catalog":rows}
     projected=project_prompt_context(context)
     assert ("EXECUTE_TASK_WAYPOINT","P1") in operation_keys(projected)
-    assert not any(str(r["target_id"]).startswith("motion:") for r in projected["operation_catalog"])
+    assert operation_keys(projected)==operation_keys(context)
     assert req==snapshot
-    # No known high-level route: native prescreen exposes at most three
-    # distinct directions without changing the underlying safety catalogue.
     req["navigation_targets"]=[]
     rows=public_catalog(operation_catalog(req,MapAgentPhase.EXPLORE_TASK))
     visible=model_operations(rows,req)
     moves=[r for r in visible if str(r["target_id"]).startswith("motion:")]
-    assert len(moves)==3
-    assert len({r["target_id"].split(":")[1] for r in moves})==3
+    assert len(moves)==8
+    assert len({r["target_id"].split(":")[1] for r in moves})==4
     assert all(r in rows for r in moves)
 
 
-def test_ordinary_frontier_is_native_not_model_owned():
+def test_global_candidates_include_admitted_waypoints_and_steps():
     rows=[{"operation":"NAVIGATE_TO_VIEWPOINT","target_id":"F2","frontier_id":"f2"},
           {"operation":"NAVIGATE_TO_VIEWPOINT","target_id":"motion:+0:1","frontier_id":"f1"}]
     req={"phase":"POST_TASK","navigation_targets":[{"id":"F2","frontier_id":"f2"}],"mapping_context":{}}
-    assert model_operations(rows,req)==[]
+    assert model_operations(rows,req)==rows
+    view=project_prompt_context({**req,"operation_catalog":rows})
+    assert {x["id"] for x in view["coverage_candidates"]}=={"F2","motion:+0:1"}
     recovery={**req,"mapping_loop_recovery":{"stage":"gpt_review"}}
-    assert model_operations(rows,recovery)==[rows[1]]
+    assert model_operations(rows,recovery)==rows
 
 
 def test_repair_verdict_depends_on_selected_operation_and_kind():
@@ -98,7 +98,7 @@ def test_task_active_mapping_offers_bounded_unseen_targets_without_existing_gap(
          "navigation_targets":targets,"local_frontier_candidates":frontiers,"frontier_catalog":frontiers,
          "operation_catalog":rows,"open_knowledge_gaps":{}}
     selected=semantic_observation_targets(req)
-    assert len(selected)==4 and "v5" in selected and "v0" not in selected
+    assert set(selected)=={t["id"] for t in targets}
     assert {r["target_id"] for r in model_operations(rows,req)}==set(selected)
     prompt=build_joint_prompt(req)
     assert "Unseen space itself is a valid new gap" in prompt and "resume the original task" in prompt

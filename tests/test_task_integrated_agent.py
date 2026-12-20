@@ -59,16 +59,18 @@ def test_task_tools_do_not_depend_on_semantic_event():
     ordinary=prompt("NAVIGATION_REPLAN",False)
     assert ordinary==prompt("TASK_START",True)==prompt("AGENT_OBSERVATION_PAUSE",True)
     assert "observe_after_m" in ordinary and "boundary_edits" in ordinary
-    assert "observe_after_m" not in build_joint_prompt({"phase":"POST_TASK"})
+    assert "observe_after_m" in build_joint_prompt({"phase":"POST_TASK"})
 
 
-def test_pause_only_valid_for_ordinary_task_waypoint():
+def test_pause_only_valid_for_waypoint_travel():
     import pytest
     from pydantic import ValidationError
     row=decision()
     with pytest.raises(ValidationError):
         JointMappingDecision.model_validate(dict(row,observe_after_m=.5))
     row["navigation"].update(operation="EXECUTE_TASK_WAYPOINT",target_id="P1")
+    assert JointMappingDecision.model_validate(dict(row,observe_after_m=.5)).observe_after_m==.5
+    row["navigation"].update(operation="NAVIGATE_TO_VIEWPOINT",target_id="F1")
     assert JointMappingDecision.model_validate(dict(row,observe_after_m=.5)).observe_after_m==.5
     for invalid in (0,-1,float("inf"),float("nan")):
         with pytest.raises(ValidationError):

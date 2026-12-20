@@ -184,6 +184,18 @@ def validate_action(choice, request):
     if request.get("geometry_repair_only_on_final_recovery") and not (
             "geometry_repair" in choice or choice.get("end")):
         raise ValueError("last loop recovery allows only an evidence-bound repair or unresolved END")
+    if "tool" in choice:
+        tool=choice["tool"]
+        if request.get("action_budget_exhausted") or tool not in {"REQUEST_PERCEPTION","RECALL_VIEW","UPDATE_MAP"}:
+            raise ValueError("unavailable stationary operation")
+        if tool=="REQUEST_PERCEPTION" and not request.get("perception_available"):
+            raise ValueError("perception unavailable")
+        if tool=="RECALL_VIEW" and choice.get("ref") not in request.get("memory_views",{}):
+            raise ValueError("RECALL_VIEW requires an offered historical image")
+        if set(choice)-{"tool","ref","reason","hazards","room","room_features","cues","survey_cues","uncertainty"}:
+            raise ValueError("stationary tools cannot be combined with movement")
+    if "map_point" in choice and choice.get("navigate_to")!="map_point":
+        raise ValueError("map point requires its own bound destination")
     if "geometry_repair" in choice:
         from .geometry_repair import validate_choice
         return validate_choice(choice,request)
@@ -248,7 +260,7 @@ def validate_action(choice, request):
     elif choice.get("survey"):
         if not request.get("survey_available"):
             raise ValueError("survey unavailable at this pose or action budget")
-    elif not choice.get("end") and not choice.get("navigate_to"):
+    elif not choice.get("end") and not choice.get("navigate_to") and not choice.get("tool"):
         yaw,count=choice.get("yaw"),choice.get("steps")
         if request.get("action_budget_exhausted") or type(yaw)!=int or type(count)!=int or not ((count==0 and yaw in request.get("scan_yaws",[])) or 1<=count<=request["max_forward_steps_by_yaw"].get(f"{yaw:+d}",0)):
             raise ValueError("invalid or unsafe mapping action")

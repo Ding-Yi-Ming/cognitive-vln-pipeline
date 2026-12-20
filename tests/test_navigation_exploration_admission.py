@@ -1,9 +1,9 @@
 """Regression: useful exploration is distinct from raw height/unknown storage."""
 import numpy as np
 from scipy.ndimage import distance_transform_edt
+from mapping_joint_fixture import global_catalog
 from cognitive_vln.mapping.geometry import Floor
 from cognitive_vln.mapping.exploration_goals import build_observation_goals,local_height_patch,useful_unknown_space
-from cognitive_vln.mapping.frontier import automatic_global_choice
 from cognitive_vln.mapping.elevation import ElevationEvidence,HEIGHT_QUANTUM_M,MAX_STEP_M,MAX_SLOPE_DEG
 from math import tan,radians
 
@@ -48,7 +48,7 @@ def test_unconfirmed_elevation_not_a_global_exploration_target():
     assert build_observation_goals([{**r,"continuation_supported":True}],[f],{})["dispatch_frontiers"]
     request={"phase":"POST_TASK","exploration_scope":"global_completion",
         "global_geometry_ready":False,"no_navigation_exploration_goals":True}
-    assert automatic_global_choice(request)["blocked"]
+    assert set(global_catalog(request))=={("BLOCKED",None),("UPDATE_MAP",None)}
 
 def _original_supports(ev,p,reference):
     x,z=ev.key(p)

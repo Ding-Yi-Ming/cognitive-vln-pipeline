@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from pydantic import TypeAdapter
 import numpy as np
 from PIL import Image, ImageDraw
 from cognitive_vln.mapping.semantic_cuts import components, edit_cuts, overlay
@@ -27,7 +28,7 @@ class BoundaryTests(unittest.TestCase):
         self.cells=set(map(tuple,np.argwhere(nav)))
 
     def apply(self,op,**kwargs):
-        cuts=edit_cuts([BoundaryEdit(op=op,**kwargs)],self.state,self.request,self.root)
+        cuts=edit_cuts([TypeAdapter(BoundaryEdit).validate_python(dict(op=op,**kwargs))],self.state,self.request,self.root)
         self.state["semantic_cuts"]=cuts
         self.request["boundary_map"]=overlay(self.f,cuts,ImageDraw.Draw(Image.new("RGB",(100,100))),8,(0,0))
         return cuts
@@ -92,7 +93,7 @@ class BoundaryTests(unittest.TestCase):
     def test_wall_and_invalid_pixel_rejected(self):
         for fields in [dict(kind="wall"),dict(points=[[0.,.8],[1.1,.5]])]:
             with self.assertRaises(ValueError):
-                BoundaryEdit(op="add",**dict(self.line,**fields))
+                TypeAdapter(BoundaryEdit).validate_python(dict(self.line,op="add",**fields))
 
     def test_journal_and_offline_handoff(self):
         from cognitive_vln.semantic.map_knowledge_state import MapKnowledgeState
