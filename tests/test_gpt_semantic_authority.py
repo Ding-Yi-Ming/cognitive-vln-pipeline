@@ -67,7 +67,7 @@ def test_historical_identity_evidence_is_not_inside_camera_seed():
     s.update(resolve_candidates(s,"task:2",{"frame":"new","scene_understanding":region("new:front",evidence_refs=["old:front","new:front"])}))
     assert len(s["working_regions"])==2
     row=next(v for v in s["working_regions"].values() if v["category"]=="living room")
-    assert row["inside_evidence_refs"]==["new:front"] and row["identity_evidence_refs"]==["old:front"]
+    assert set(row["evidence_refs"])=={"new:front","old:front"} and "inside_evidence_refs" not in row
     assert all(v["semantic_status"]=="gpt_assessed" for v in s["working_regions"].values())
 
 def test_room_identity_is_derived_from_gpt_region_choice():
@@ -197,7 +197,7 @@ def test_visible_only_region_and_distant_task_start_are_retrieved():
     assert rid in scope.identity_candidate_region_ids
     selected,_=select_local_records(s,{"frame":"start"},scope)
     assert rid in selected["working_regions"] and len(selected["working_landmarks"])==1
-    assert not s["working_regions"][rid]["inside_evidence_refs"]
+    assert s["working_regions"][rid]["observation_status"]=="visible_candidate"
 
 def test_identity_index_is_bounded_and_not_a_full_map_retrieval():
     from cognitive_vln.mapping.model_context import project_prompt_context
@@ -335,7 +335,7 @@ def test_view_priority_selects_far_visible_region_and_landmark_before_nearby_hid
     s["evidence_index"]["far:front"]=_calibrated_view("far",(20,1.25,0))
     for n in range(70):
         rid=f"r{n:02d}"
-        s["working_regions"][rid]={"category":"bedroom","semantic_status":"gpt_assessed","inside_evidence_refs":["old:front"]}
+        s["working_regions"][rid]={"category":"bedroom","semantic_status":"gpt_assessed","evidence_refs":["old:front"]}
         s["working_landmarks"][f"l{n:02d}"]={"proposed_category":"chair","semantic_status":"gpt_assessed",
             "region_id":rid,"region_binding_status":"established","region_binding_source":"gpt",
             "position":[0,1.25,1+n*.01],"evidence_refs":["old:front"]}

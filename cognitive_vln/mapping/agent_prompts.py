@@ -18,7 +18,7 @@ GLOBAL = """The task has ended. Choose how to cover the remaining map from the m
 ROOM_EVENT = """For scene_understanding give the camera region. Use region_updates for other regions. Reuse offered region_id for same_region or update_existing. For a distinct new region use create_candidate with a category and omit its ID. Use identity_merges only for proven duplicates. Check region_identity_index and room_labels. A map tag is never an ID.
 Choose room_exploration only when assessing a room or managing its gaps. Never emit room_id. The executor binds it from your inside-camera region or current room. Distinguish object visibility and traversable extent. Sufficient requires both, current inside evidence, facts, resolved_knowledge_refs and a reason. Keep unresolved questions open. Reuse gap_id when resolving with new evidence, omit it for new gaps. important_relations accepts keys of working_relations and portal_assessments accepts keys of working_portals."""
 
-BOUNDARIES = """Check room_labels against boundary_map during navigation and global coverage. Room names alone do not split the floor. Different rooms sharing an area or one room spanning areas may need a correction. Reuse verified identities, merge only real duplicates. Use region_updates to correct names with evidence.
+BOUNDARIES = """Check room_labels against boundary_map during navigation and global coverage. Room names alone do not split the floor. Check for missing or misplaced cuts. Reuse verified identities, merge only real duplicates. Use region_updates to correct names with evidence.
 Choose either or both tools alongside your action. boundary_edits uses a current measured RGB ref and normalized floor points in that tile. map_boundary_edits uses the entire displayed local_grid including its footer for normalization and takes no ref. You may edit remote areas without travelling. Use room visit points, openings and memory views as needed. Never guess.
 For add give op, kind (doorway or functional), 2–6 [u,v] points from top left in [0,1], and optional sides (offered region IDs, omit unknowns). Span the traversable opening edge to edge, outside the legend. For update also supply id. For confirm or remove give only op and id. Use each displayed ID once. Preserve confirmed cuts. Purple separates areas, orange is incomplete. Check the next map and fix incomplete or misplaced cuts. No stroke changes physical clearance."""
 
@@ -36,8 +36,8 @@ def build_joint_prompt(request):
     parts = [JOINT_PROMPT, TOOLS, GLOBAL if request.get("phase") == "POST_TASK" else TASK,
              ROOM_EVENT, PERCEPTION_EVENT, PORTAL_EVENT, GEOMETRY_EVENT]
     parts.append(BOUNDARIES)
-    if any(label.get("inside_visits_by_area") for label in request.get("room_labels",{}).values()):
-        parts.append("inside_visits_by_area lists visits to one room on different sides of a cut. Check the boundary and use RECALL_VIEW as needed. If a past camera was wrongly marked inside, use map_updates with operation withdraw_inside_visit, target_id of that region, the attached historical ref in evidence_refs and a reason. This retracts that frame's inside claim only. Leave uncertain cases open.")
+    if request.get("room_labels"):
+        parts.append("Bind known map areas as you go. area_assignments uses the displayed integer area_id and region_id (null clears), or region_proposal_index (0 scene_understanding, 1+ region_updates). Only send changes. Visits never assign rooms. Use visual evidence even from outside. Split mixed areas first and bind the refreshed numbers on the next turn. Check remaining unnamed areas before finishing.")
     if request.get("phase") == "TASK":
         parts.append("Complete the partition along your route while the transition is in view. Pause for a better view if helpful. Before STOP fix visible gaps or note unresolved ones.")
     else:

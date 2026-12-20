@@ -214,42 +214,22 @@ def overlay(floor, cuts, draw, scale, lo, image_size, *, areas=None):
     return result
 
 
-def room_markers(floor, state, *, areas=None, labels=None):
-    """Anchor each label at an actual interior visit, never at a distant sighting."""
-    from hashlib import sha256
-    from ..semantic.candidate_resolver import evidence_matches
-    rows = state.get("evidence_index", {})
-    markers = {}
-    for rid, room in sorted(state.get("working_regions", {}).items()):
-        if room.get("semantic_status") != "gpt_assessed" or not room.get("category"):
-            continue
-        cells = set()
-        visits = {}
-        for ref in room.get("inside_evidence_refs", []):
-            row = rows.get(ref, {})
-            pos = (row.get("robot_pose_world") or {}).get("position")
-            if not pos or abs(pos[1]-floor.y) >= .22 or not evidence_matches(room, ref, row):
-                continue
-            cell = floor.index(pos)
-            if floor.contains(cell):
-                cells.add(cell)
-                if labels is not None:
-                    visits.setdefault(areas[cell],{}).setdefault(row["frame_id"],ref)
-        if not cells:
-            continue
-        center = np.mean(sorted(cells), axis=0)
-        anchor = min(cells, key=lambda c: (np.linalg.norm(c-center), c))
-        digest = sha256(rid.encode()).hexdigest().upper()
-        tag = "R"+digest[:4]
-        while tag in markers:
-            tag += digest[len(tag)-1]
-        markers[tag] = (rid, room["category"], anchor)
-        if labels is not None:
-            label=labels[tag]=dict(region_id=rid,category=room["category"],area=areas[anchor])
-            # One tag can hide visits on opposite sides of a newer cut. Offer
-            # one existing recall ref per frame only when there is a conflict.
-            if len(visits)>1:
-                label["inside_visits_by_area"]={str(i):sorted(group.values()) for i,group in visits.items()}
+def room_markers(floor, state, *, areas, labels):
+    """Display every component, including those without an assignment."""
+    from ..semantic.online_spatial_plan import match_areas
+    snapshot=state.get("area_bindings",{}).get(str(floor.id))
+    assigned=match_areas(snapshot,floor,areas)
+    groups={}
+    for cell,i in areas.items():
+        groups.setdefault(i,[]).append(cell)
+    markers={}
+    for i,cells in sorted(groups.items()):
+        rid=assigned.get(i)
+        name=state.get("working_regions",{}).get(rid,{}).get("category") or "?"
+        tag=f"A{i}"
+        anchor=max(cells,key=lambda c:(floor.clearance[c],c))
+        markers[tag]=(rid,name,anchor)
+        labels[tag]=dict(region_id=rid,category=name,area=i)
     return markers
 
 

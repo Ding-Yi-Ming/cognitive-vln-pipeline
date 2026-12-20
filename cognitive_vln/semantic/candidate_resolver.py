@@ -55,22 +55,19 @@ def resolve_candidates(state,key,row):
         new={**old,**base(item),"geometry_status":old.get("geometry_status","pending")}
         inside=item["perspective"]=="camera_inside_candidate"
         refs=item["evidence_refs"]
-        # Historical identity evidence must never become a new partition seed.
-        current=[r for r in refs if state["evidence_index"][r].get("frame_id")==row["frame"]] if row.get("frame") is not None else refs
-        inside_refs=current if inside else []
-        new["inside_evidence_refs"]=_union(old.get("inside_evidence_refs",[]),inside_refs)
-        new["identity_evidence_refs"]=_union(old.get("identity_evidence_refs",[]),[r for r in refs if inside and r not in inside_refs])
-        new["visible_evidence_refs"]=_union(old.get("visible_evidence_refs",[]),[] if inside else refs)
+        # Photos support recognition regardless of where the robot stood.
+        if not inside:
+            new["visible_evidence_refs"]=_union(old.get("visible_evidence_refs",[]),refs)
         new["evidence_refs"]=_union(old.get("evidence_refs",[]),refs)
         new["evidence_fingerprints"]={**old.get("evidence_fingerprints",{}),**new["evidence_fingerprints"]}
         new["category"]=item.get("region_category") or old.get("category")
         new["features"]=item.get("features") or old.get("features",[])
-        new["observation_status"]="inside_observed" if new["inside_evidence_refs"] else "visible_candidate"
+        new["observation_status"]="inside_observed" if inside or old.get("observation_status")=="inside_observed" else "visible_candidate"
         # Model adjacency is a proposal, not verified graph membership.
         new["adjacent_region_ids"]=_union(old.get("adjacent_region_ids",[]),item.get("adjacent_region_ids",[]))
         new["adjacency_status"]="proposed"
         new["boundary_hypotheses"]=item.get("boundary_hypotheses",[]) or old.get("boundary_hypotheses",[])
-        new["representative_evidence_refs"]=(new["inside_evidence_refs"] or new["visible_evidence_refs"])[:3]
+        new["representative_evidence_refs"]=new["evidence_refs"][:3]
         new["region_id"]=ident
         if action=="uncertain" or item.get("status")=="uncertain":
             new["category"]=old.get("category") or new["category"]
@@ -83,30 +80,6 @@ def resolve_candidates(state,key,row):
             gap(ident,"region","region_inside_or_semantics_unresolved",new["evidence_refs"])
         else:resolve_semantic_gap(ident,"region_inside_or_semantics_unresolved",refs)
         regions[ident]=new
-    # All camera directions of a historical frame share one robot position.
-    # Preserve the images and their identity evidence without giving another
-    # room an inside visit based on a recalled photo.
-    for update in row.get("map_updates",[]):
-        if update["operation"]!="withdraw_inside_visit":
-            continue
-        room=regions[update["target_id"]]
-        frames={state["evidence_index"][r]["frame_id"] for r in update["evidence_refs"]}
-        withdrawn={r for r in room["inside_evidence_refs"]
-                   if state["evidence_index"].get(r,{}).get("frame_id") in frames}
-        room["inside_evidence_refs"]=sorted(set(room["inside_evidence_refs"])-withdrawn)
-        room["identity_evidence_refs"]=_union(room.get("identity_evidence_refs",[]),withdrawn)
-        room["observation_status"]="inside_observed" if room["inside_evidence_refs"] else "visible_candidate"
-        room["representative_evidence_refs"]=(room["inside_evidence_refs"] or room.get("visible_evidence_refs",[]))[:3]
-        room["last_assessed_revision"]=revision
-    # A physical view cannot be the inside observation of two distinct leaves.
-    claims={}
-    for ident,region in regions.items():
-        for ref in region["inside_evidence_refs"]:claims.setdefault(ref,[]).append(ident)
-    for ref,ids in claims.items():
-        if len(ids)>1:
-            for ident in ids:
-                regions[ident]["semantic_status"]="unresolved"
-                gap(ident,"region","conflicting_inside_evidence",[ref])
     for i,item in enumerate(row.get("portal_proposals",[])):
         sides=list(dict.fromkeys([*item["candidate_region_ids"],*(region_ids[j] for j in item.get("region_proposal_indices",[]))]))
         ident=item.get("portal_id")

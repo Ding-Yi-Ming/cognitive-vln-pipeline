@@ -1,5 +1,5 @@
 from cognitive_vln.semantic.candidate_resolver import resolve_candidates,evidence_fingerprint
-from cognitive_vln.semantic.online_spatial_plan import online_region_plan
+
 from cognitive_vln.semantic.instance_lineage import instance_lineage,observation_keys
 from cognitive_vln.mapping.token_ledger import deduplicate_images,summarize
 
@@ -18,31 +18,13 @@ def region(ref,action="create_candidate",rid=None,inside=True,category="bedroom"
             "perspective":"camera_inside_candidate" if inside else "visible_only",
             "evidence_refs":[ref],"status":"candidate","features":[]}
 
-def test_visible_only_never_becomes_partition_seed_and_id_is_stable():
+def test_shared_photos_never_invalidate_rooms():
     s=state()
-    s.update(resolve_candidates(s,"t:1",{"scene_understanding":region("f1:front",inside=False)}))
-    rid=next(iter(s["working_regions"]))
-    assert not s["working_regions"][rid]["inside_evidence_refs"]
-    assert online_region_plan(s,s["evidence_index"],{"scope_0000":{}})[0]=={}
-    s.update(resolve_candidates(s,"t:2",{"scene_understanding":region("f2:front","same_region",rid)}))
-    assert list(s["working_regions"])==[rid]
-    patches,stable,selected,unresolved=online_region_plan(s,s["evidence_index"],{"scope_0000":{}})
-    assert stable=={"scope_0000.r001":rid} and selected=={"f2:front"} and not unresolved
-    assert patches["scope_0000"]["regions"][0]["category"]=="bedroom"
-
-def test_same_category_rooms_are_distinct_and_conflicting_view_is_unresolved():
-    s=state()
-    s.update(resolve_candidates(s,"t:1",{"scene_understanding":region("f1:front")}))
-    s.update(resolve_candidates(s,"t:2",{"scene_understanding":region("f2:front")}))
+    for i in range(2):
+        s.update(resolve_candidates(s,f"t:{i}",{"scene_understanding":region("f1:front",inside=bool(i))}))
     assert len(s["working_regions"])==2
-    s.update(resolve_candidates(s,"t:3",{"scene_understanding":region("f1:front")}))
-    assert sum(v["semantic_status"]=="unresolved" for v in s["working_regions"].values())==2
-
-def test_changed_evidence_is_not_reused():
-    s=state();s.update(resolve_candidates(s,"t:1",{"scene_understanding":region("f1:front")}))
-    rows={**s["evidence_index"],"f1:front":{**evidence("f1:front"),"rgb_sha256":"changed"}}
-    patches,_,_,unresolved=online_region_plan(s,rows,{"scope_0000":{}})
-    assert not patches and unresolved
+    assert all(v["semantic_status"]=="gpt_assessed" for v in s["working_regions"].values())
+    assert not s["knowledge_gaps"]
 
 def test_exact_mask_lineage_and_split_not_confirmed():
     row={"detections":[{"frame":"f1:front","values":{"polygon":[[0,0],[1,0],[1,1]]}}]}

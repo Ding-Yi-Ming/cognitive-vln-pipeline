@@ -165,7 +165,7 @@ def validate_room(joint,request,state):
         if owners and d.room_id not in owners:raise ValueError("reuse the existing room identity")
     if d.exploration_status=="sufficient":
         inside=set(scene.evidence_refs) if scene and scene.perspective=="camera_inside_candidate" else set(
-            state.get("working_regions",{}).get(old.get("region_id"),{}).get("inside_evidence_refs",[]))
+            state.get("working_regions",{}).get(old.get("region_id"),{}).get("representative_evidence_refs",[]))
         if not inside&set(d.evidence_refs)&set(ctx["room_candidate_evidence"]):
             raise ValueError("sufficiency needs current inside-camera evidence")
     for p in d.unresolved_knowledge:
@@ -262,7 +262,7 @@ def observing_without_assessment(state,working,joint,request):
         region=working["working_regions"][region_id]
         row.update(region_id=region_id,region_category=region.get("category"),
                    region_features=region.get("features",[]),
-                   region_evidence_refs=region.get("inside_evidence_refs",[]))
+                   region_evidence_refs=region.get("representative_evidence_refs",[]))
     row.update(left=False,revision=rev)
     if rid not in rooms:
         row["phase"]="INITIAL_OBSERVATION"

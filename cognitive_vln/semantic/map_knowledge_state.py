@@ -19,7 +19,7 @@ PHASES={"explore_task","global_coverage","spatial_understanding",
         "entity_review","approach_generation","knowledge_audit","targeted_observation","freeze","done","blocked"}
 SECTIONS={"phase","coverage","regions","entities","portals","approaches",
           "knowledge_gaps","pending_reviews","evidence_index","budgets","last_update",
-          "geometry","tasks","tool_history","observation_history","frozen_map","semantic_cuts","joint_candidates","joint_decisions","online_instances","perception_results","working_regions","working_portals","working_relations","working_entity_assessments","online_instance_history","working_landmarks","processing_manifest","room_knowledge","active_room"}
+          "geometry","tasks","tool_history","observation_history","frozen_map","area_bindings","semantic_cuts","joint_candidates","joint_decisions","online_instances","perception_results","working_regions","working_portals","working_relations","working_entity_assessments","online_instance_history","working_landmarks","processing_manifest","room_knowledge","active_room"}
 OPERATIONS={
     "update_entity_review":("entities",{"status","reason"}),
     "add_region_semantics":("regions",{"category","features","status"}),
@@ -74,7 +74,7 @@ class MapKnowledgeState:
                          "portals":{},"approaches":{},"knowledge_gaps":{},"pending_reviews":[],
                          "evidence_index":{},"budgets":{},"last_update":{},
                          "geometry":{},"tasks":{},"tool_history":[],"observation_history":[],
-                         "frozen_map":None,"semantic_cuts":{},"joint_candidates":{},"joint_decisions":{},"online_instances":{},"perception_results":[],"working_regions":{},"working_portals":{},"working_relations":{},"working_entity_assessments":{},"online_instance_history":{},"working_landmarks":{},"processing_manifest":{},"room_knowledge":{},"active_room":None}
+                         "frozen_map":None,"area_bindings":{},"semantic_cuts":{},"joint_candidates":{},"joint_decisions":{},"online_instances":{},"perception_results":[],"working_regions":{},"working_portals":{},"working_relations":{},"working_entity_assessments":{},"online_instance_history":{},"working_landmarks":{},"processing_manifest":{},"room_knowledge":{},"active_room":None}
                 append_event(self.events,{"kind":"genesis","state":initial})
             self.state,self.ids=self._replay()
             self._remember_journal()
@@ -259,7 +259,7 @@ class MapKnowledgeState:
             "evidence_registry":{"evidence_index"},
             "semantic_validator":{"regions","entities","portals","approaches","geometry","knowledge_gaps","pending_reviews","evidence_index","phase","room_knowledge"},
             "mapping_controller":{"tool_history","budgets","phase","processing_manifest"},
-            "joint_validator":{"semantic_cuts","joint_candidates","joint_decisions","working_regions","working_portals","working_relations","working_entity_assessments","knowledge_gaps","working_landmarks","room_knowledge","active_room","online_instances","tasks"},
+            "joint_validator":{"area_bindings","semantic_cuts","joint_candidates","joint_decisions","working_regions","working_portals","working_relations","working_entity_assessments","knowledge_gaps","working_landmarks","room_knowledge","active_room","online_instances","tasks"},
             "perception_executor":{"online_instances","perception_results","joint_decisions","online_instance_history","knowledge_gaps","working_landmarks","room_knowledge"},
             "freeze_validator":{"frozen_map","phase"},
         }
@@ -322,7 +322,7 @@ class MapKnowledgeState:
 
     def apply_semantic_delta(self,*,event_id,base_revision,operation,evidence_refs,reason,updates):
         """Trusted joint validator: hash only actual changed rows and scalars."""
-        allowed={"semantic_cuts","joint_candidates","joint_decisions","working_regions","working_portals",
+        allowed={"area_bindings","semantic_cuts","joint_candidates","joint_decisions","working_regions","working_portals",
                  "working_relations","working_entity_assessments","knowledge_gaps",
                  "working_landmarks","room_knowledge","active_room","online_instances","tasks"}
         if not isinstance(updates,dict) or not updates or set(updates)-allowed:

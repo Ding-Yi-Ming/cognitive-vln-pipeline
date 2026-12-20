@@ -106,9 +106,8 @@ def build_decision_scope(state, request, *, view_priority=None):
     region_view=view_priority.region_priorities(established_owner_region) if view_priority else {}
     ranked=[]
     for rid,row in eligible.items():
-        inside=min((_near_distance(points,_position(evidence.get(ref,{}))) for ref in row.get("inside_evidence_refs",[])),default=float("inf"))
-        visible=min((_near_distance(points,_position(evidence.get(ref,{}))) for ref in row.get("visible_evidence_refs",[])),default=float("inf"))
-        distance=min(inside,visible+0.25)
+        distance=min((_near_distance(points,_position(evidence.get(ref,{})))
+                     for ref in _refs(row)),default=float("inf"))
         score=min(region_view.get(rid,4),view_priority.observation_priority(_refs(row)) if view_priority else 4)
         ranked.append((score,distance,rid))
     ranked.sort()
@@ -391,6 +390,8 @@ def validate_visible_decision(joint, context):
     def check(values,allowed):
         if any(x is not None and x not in allowed for x in values):
             raise ValueError("semantic ID was not offered in this model request")
+    for assignment in joint.area_assignments:
+        check([assignment.region_id],regions)
     for stroke in [*joint.boundary_edits,*joint.map_boundary_edits]:
         sides=getattr(stroke,"sides",[])
         check(sides,regions)

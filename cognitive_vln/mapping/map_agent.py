@@ -378,7 +378,7 @@ class MapAgent:
                     raise
                 try:
                     candidate=apply_correction(candidate,raw) if isinstance(candidate,dict) else raw
-                    joint,cuts=validate_reply(candidate,semantic_aliases,visible,request,state,self.phase,evidence_root,resolve_point,map_floor)
+                    joint,cuts,bindings=validate_reply(candidate,semantic_aliases,visible,request,state,self.phase,evidence_root,resolve_point,map_floor)
                     from .stair_reports import project_reports
                     measurements=project_reports(joint.stair_reports,state,request,evidence_root)
                     action=joint.navigation
@@ -391,7 +391,7 @@ class MapAgent:
                         self.processing_ledger.record_stage("cognition",cognition_id,"failed",{**info,"error":feedback})
                         return None,{"_invalid_agent_action":candidate,"_validation_error":feedback}
                     model_context=correction_context(initial,candidate,feedback)
-            self.commit_joint_proposals(joint,request,cuts=cuts,measurements=measurements,cognition_task_id=cognition_id,request_fingerprint=replay_id,validated_action=action)
+            self.commit_joint_proposals(joint,request,cuts=cuts,bindings=bindings,measurements=measurements,cognition_task_id=cognition_id,request_fingerprint=replay_id,validated_action=action)
             receipt={**info,"decision_key":f"{request['task']}:{request['seq']}","joint":joint.model_dump(mode="json"),"action":action.model_dump(mode="json")}
             self.processing_ledger.record_stage("cognition",cognition_id,"validated",receipt)
             self.execute_joint_perception(joint,request)
@@ -400,7 +400,7 @@ class MapAgent:
             return action,None
         return ask(context)
 
-    def commit_joint_proposals(self,joint,request,*,cuts=None,measurements=(),cognition_task_id=None,request_fingerprint=None,validated_action=None):
+    def commit_joint_proposals(self,joint,request,*,cuts=None,bindings=None,measurements=(),cognition_task_id=None,request_fingerprint=None,validated_action=None):
         """Commit validated proposals only, never inferred geometry or instance identity."""
         state=self.store.state
         key=f"{request['task']}:{request['seq']}"
@@ -458,6 +458,8 @@ class MapAgent:
             refs.update(joint.room_exploration.traversable_space_assessment.evidence_refs)
             for gap in joint.room_exploration.unresolved_knowledge:refs.update(gap.evidence_refs)
         updates={**working,"joint_candidates":candidates,"joint_decisions":{**state["joint_decisions"],key:row}}
+        if bindings is not None:
+            updates["area_bindings"]=bindings
         if cuts is not None:
             refs.update(e.ref for e in joint.boundary_edits if getattr(e,"ref",None))
             updates["semantic_cuts"]=cuts

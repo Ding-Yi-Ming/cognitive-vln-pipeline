@@ -61,7 +61,7 @@ def _combine(keep,removed,kind,proposal,revision,decision_key):
     result=deepcopy(keep)
     # Only evidence/semantic history is unioned. A selected keep_id retains
     # its category and ownership unless GPT explicitly corrected it this turn.
-    list_fields=("evidence_refs","inside_evidence_refs","visible_evidence_refs","identity_evidence_refs",
+    list_fields=("evidence_refs","visible_evidence_refs",
         "representative_evidence_refs","features","boundary_hypotheses","adjacent_region_ids",
         "visual_attributes","candidate_entity_ids","semantic_correction_history","uncertain_observations",
         "conflicting_proposals","merged_identity_ids")
@@ -78,8 +78,8 @@ def _combine(keep,removed,kind,proposal,revision,decision_key):
     result["semantic_status"]=keep.get("semantic_status",removed.get("semantic_status","gpt_assessed"))
     result["last_assessed_revision"]=revision
     if kind=="region":
-        result["observation_status"]="inside_observed" if result.get("inside_evidence_refs") else "visible_candidate"
-        result["representative_evidence_refs"]=(result.get("inside_evidence_refs") or result.get("visible_evidence_refs",[]))[:3]
+        result["observation_status"]="inside_observed" if "inside_observed" in (keep.get("observation_status"),removed.get("observation_status")) else "visible_candidate"
+        result["representative_evidence_refs"]=result.get("evidence_refs",[])[:3]
     elif kind=="landmark":
         if not result.get("region_id") and removed.get("region_binding_status")=="established":
             for field in ("region_id","region_binding_status","region_binding_source"):result[field]=removed.get(field)

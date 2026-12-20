@@ -6,9 +6,9 @@ from ..mapping.geometry import Floor
 from .annotation import region_components
 from ..mapping.semantic_cuts import components, on_floor
 from .semantic_atoms import region_fields, GENERIC
-from .camera_region_binding import safe_anchor, bind_camera_views
+from .online_spatial_plan import match_areas
 
-PROTOCOL = "online_partition_freeze_v3"
+PROTOCOL = "direct_area_freeze_v4"
 
 
 class StationPlan(dict):
@@ -41,16 +41,14 @@ def group_stations(sid, scope, plan, nodes, edges, floor, index):
         fields = (dict(category="area",label="area",features=[]) if item.get("ambiguous")
                   else region_fields(item["category"], item["features"]))
         refs = sorted(r for r in scope["evidence_refs"] if r in index and owners.get(index.cell(r)) == i)
-        stations = {tuple(nodes[n]["cell"]): n for n in ns}
-        # A neighboring room cannot lend its images to this label.
-        labels = [r for r in refs if r in item.get("inside_refs",[]) and
-                  safe_anchor(floor, index.cell(r), stations, part, .95) is not None]
+        # The identifying photo may have been taken across the doorway.
+        labels = item.get("label_refs",[])
         bounds = [floor.xyz(tuple(fn(axis) for axis in zip(*part)))[::2] for fn in (min, max)]
         leaves[rid] = dict(fields, scope=sid, floor=scope["floor"], parent_region=None,
             status="confirmed" if labels and not item.get("ambiguous") and fields["category"] not in GENERIC else "uncertain",
             source=PROTOCOL, boundary_status="online_partition", nodes=sorted(ns),
             cells=[list(c) for c in sorted(part)], area_m2=round(len(part)*floor.cell**2, 3),
-            observed_bounds_xz=bounds, evidence_refs=refs, label_evidence=labels,
+            observed_bounds_xz=bounds, evidence_refs=refs, label_evidence=[r for r in labels if r in refs], identity_evidence_refs=labels,
             anchors=sorted(ns,key=lambda n:-nodes[n]["clearance_m"])[:1], entities=[], portals=[])
     return leaves, {}
 
@@ -94,9 +92,8 @@ def station_map(scope, floor, nodes, basins, path, cuts=None):
 
 
 def station_plans(scoped, state, rows):
-    """Apply online cuts and bind room IDs only to unique, verified inside visits."""
+    """Replay explicit area bindings without camera-position votes."""
     from .candidate_resolver import evidence_matches
-    from .online_spatial_plan import online_region_plan
     nodes = scoped["geometry"]["nodes"]
     floors = {f.id:f for f in map(Floor.load, scoped["floor_maps"])}
     scopes = scoped["semantic"]["regions"]
@@ -115,35 +112,29 @@ def station_plans(scoped, state, rows):
                               nodes=sorted(n for n in scope["nodes"] if tuple(nodes[n]["cell"]) in group))
             layouts[sid].append(key)
 
-    # Rebind after cutting. A camera near a boundary may lose its safe anchor.
-    bound = bind_camera_views(scoped["frames"], list(floors.values()), parts, nodes, registry=rows)
-    _, _, _, unresolved = online_region_plan(state, bound, parts)
-    claims = {key:{} for key in parts}
-    for rid, room in sorted(state["working_regions"].items()):
-        for ref in room["inside_evidence_refs"]:
-            row = bound.get(ref, {})
-            key = row.get("camera_region")
-            if key in claims and row["binding_status"]=="bound" and evidence_matches(room,ref,row):
-                claims[key].setdefault(rid,[]).append(ref)
-
+    # Match across every physical scope on each layer before resolving names.
+    assigned={}
+    for fid,floor in floors.items():
+        areas={tuple(c):key for key,part in parts.items() if part["floor"]==fid for c in part["cells"]}
+        assigned.update(match_areas(state.get("area_bindings",{}).get(str(fid)),floor,areas))
+    unresolved={rid:dict(reason="unassigned_area") for rid in state["working_regions"]}
     plans, stable, selected, conflicts = {}, {}, set(), {}
     for sid, keys in layouts.items():
         order = {n:i for i,n in enumerate(sorted(scopes[sid]["nodes"]))}
         plan = StationPlan(rooms=[], areas=[parts[key] for key in keys])
         for i,key in enumerate(keys):
-            owners = claims[key]
-            rid = next(iter(owners)) if len(owners)==1 else None
-            if rid is None or rid in unresolved:
-                if owners:
-                    conflicts[key] = sorted(owners)
-                    for ident in owners:
-                        unresolved.setdefault(ident, {"reason":"shared_area","area":key,"refs":owners[ident]})
-                item = dict(id=key,category="area",features=[],ambiguous=True,inside_refs=[])
+            rid=assigned.get(key)
+            record=state["working_regions"].get(rid,{})
+            refs=sorted(ref for ref in record.get("evidence_refs",[])
+                        if ref in rows and evidence_matches(record,ref,rows[ref]))
+            if not refs or record.get("semantic_status")!="gpt_assessed" or not record.get("category"):
+                if rid:
+                    unresolved[rid]=dict(reason="missing_semantic_evidence")
+                item=dict(id=key,category="area",features=[],ambiguous=True,label_refs=[])
             else:
-                record = state["working_regions"][rid]
-                item = dict(id=rid,category=record["category"],features=record["features"],
-                            inside_refs=sorted(owners[rid]))
-                selected.update(owners[rid])
+                unresolved.pop(rid,None)
+                item=dict(id=rid,category=record["category"],features=record["features"],label_refs=refs)
+                selected.update(refs)
             stable[key] = item["id"]
             plan["rooms"].append(dict(item,areas=[i],stations=[order[n] for n in parts[key]["nodes"]]))
         plans[sid] = plan
@@ -165,7 +156,7 @@ def freeze_after_exploration(agent, root, capture, cfg, traces, meta, frames,
     checkpoint = dest / "frozen-regions.json"
     signature = digest([PROTOCOL, meta["scene"], manifest, cfg.get("spatial_understanding"),
                         agent.store.state.get("working_regions",{}), agent.store.state.get("working_portals",{}),
-                        agent.store.state.get("semantic_cuts",{}),
+                        agent.store.state.get("semantic_cuts",{}),agent.store.state.get("area_bindings",{}),
                         [(n, row["floor"], row["cell"]) for n,row in sorted(nodes.items())],
                         sorted(edges)])
     if checkpoint.exists():

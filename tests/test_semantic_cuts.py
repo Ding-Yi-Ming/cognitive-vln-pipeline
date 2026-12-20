@@ -50,57 +50,22 @@ class BoundaryTests(unittest.TestCase):
         self.request["boundary_map"]=overlay(self.f,cuts,ImageDraw.Draw(image),8,(0,0),image.size)
         return cuts
 
-    def test_room_tag_reports_verified_visits_across_cuts_once_per_frame(self):
-        from copy import deepcopy
-        from cognitive_vln.mapping.agent_prompts import build_joint_prompt
+    def test_markers_ignore_robot_position_and_area_number(self):
         from cognitive_vln.mapping.semantic_cuts import room_markers
-        from cognitive_vln.semantic.candidate_resolver import evidence_fingerprint
-        rows=self.state["evidence_index"]
-        for ref in ("g:front","g:back"):
-            row=rows[ref]=deepcopy(rows[self.ref])
-            row["frame_id"]="g"
-            row["robot_pose_world"]["position"]=[1.5,0,1]
-        self.state["working_regions"]={"room":dict(category="kitchen",semantic_status="gpt_assessed",
-            inside_evidence_refs=list(rows),evidence_fingerprints={r:evidence_fingerprint(x) for r,x in rows.items()})}
-        areas={cell:int(cell[0]>=5) for cell in self.cells}
+        from cognitive_vln.semantic.online_spatial_plan import footprint,match_areas
+        west={c for c in self.cells if c[0]<5}
+        east=self.cells-west
+        snap=dict(cell=self.f.cell,parts=[dict(region_id=k,runs=footprint(self.f,g))
+                                        for k,g in [("k",west),("b",east)]])
+        self.state.update(area_bindings={"0":snap},working_regions={"k":{"category":"kitchen"},"b":{"category":"bedroom"}})
+        areas={c:7 if c in west else 3 for c in self.cells}
         labels={}
         room_markers(self.f,self.state,areas=areas,labels=labels)
-        marker,=labels.values()
-        self.assertEqual(marker["inside_visits_by_area"],{"0":[self.ref],"1":["g:front"]})
-        for phase in ("TASK","POST_TASK"):
-            prompt=build_joint_prompt(dict(phase=phase,room_labels=labels))
-            self.assertIn("withdraw_inside_visit",prompt)
-            self.assertNotIn("final plan review",prompt)
-        room_markers(self.f,self.state,areas=dict.fromkeys(self.cells,0),labels=labels)
-        self.assertNotIn("inside_visits_by_area",next(iter(labels.values())))
-
-    def test_live_room_tags_use_verified_inside_positions_and_model_ids(self):
-        from cognitive_vln.mapping.semantic_cuts import room_markers, draw_room_markers
-        from cognitive_vln.mapping.model_context import alias_context, project_prompt_context
-        from cognitive_vln.semantic.candidate_resolver import evidence_fingerprint
-        row=self.state["evidence_index"][self.ref]
-        rid="region_"+"a"*32
-        room=dict(category="bedroom",semantic_status="gpt_assessed",
-                  inside_evidence_refs=[self.ref],evidence_fingerprints={self.ref:evidence_fingerprint(row)})
-        self.state["working_regions"]={rid:room}
-        row["robot_pose_world"]["position"]=[1,0,1]
-        labels=room_markers(self.f,self.state)
-        tag,=labels
-        self.assertEqual(labels[tag],(rid,"bedroom",(5,5)))
-        image=Image.new("RGB",(200,228))
-        draw_room_markers(image,self.f,labels,20,(0,0),[])
-        self.assertIsNotNone(image.getbbox())
-        ctx={"working_regions":{rid:room},"room_labels":{tag:dict(region_id=rid,category="bedroom")}}
-        view,aliases=alias_context(project_prompt_context(ctx))
-        self.assertEqual(aliases[view["room_labels"][tag]["region_id"]],rid)
-        row["robot_pose_world"]["position"][1]=3
-        self.assertFalse(room_markers(self.f,self.state))
-        row["robot_pose_world"]["position"][1]=0
-        room["inside_evidence_refs"]=[]
-        self.assertFalse(room_markers(self.f,self.state))
-        room["inside_evidence_refs"]=[self.ref]
-        row["rgb_sha256"]="changed"
-        self.assertFalse(room_markers(self.f,self.state))
+        self.assertEqual(labels["A7"]["region_id"],"k")
+        self.assertEqual(labels["A3"]["region_id"],"b")
+        self.assertFalse(match_areas(snap,self.f,dict.fromkeys(self.cells,0)))
+        split={c:8 if c[0]<2 else areas[c] for c in self.cells}
+        self.assertEqual(match_areas(snap,self.f,split),{3:"b"})
 
     def test_add_confirm_update_remove_no_motion_change(self):
         before=list(self.f.neighbors((4,4)))

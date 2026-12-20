@@ -105,7 +105,7 @@ class PortalProposal(Proposal):
 
 class MapUpdateProposal(Proposal):
     target_id:str
-    operation:Literal["add_semantic_evidence","request_review","withdraw_inside_visit"]
+    operation:Literal["add_semantic_evidence","request_review"]
     reason:str=Field(min_length=1,max_length=300)
 
 class LandmarkCandidate(Proposal):
@@ -269,12 +269,27 @@ BoundaryEdit = Annotated[Union[AddBoundary, UpdateBoundary, BoundaryStatus], Fie
 MapBoundaryEdit = Annotated[Union[AddMapBoundary, UpdateMapBoundary, BoundaryStatus], Field(discriminator="op")]
 
 
+class AreaAssignment(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    area_id:int=Field(ge=0)
+    region_id:Optional[str]=Field(default=None,min_length=1)
+    region_proposal_index:Optional[int]=Field(default=None,ge=0,le=6)
+
+    @model_validator(mode="after")
+    def unique_target(self):
+        if (self.region_proposal_index is not None and self.region_id is not None
+                or self.region_proposal_index is None and "region_id" not in self.model_fields_set):
+            raise ValueError("give region_id, explicit null to clear, or region_proposal_index")
+        return self
+
+
 class JointMappingDecision(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
     navigation:AgentAction
     observe_after_m:Optional[float]=Field(default=None,ge=.25,allow_inf_nan=False)
     stair_reports:list[StairReport]=Field(default_factory=list,max_length=4)
     boundary_edits:list[BoundaryEdit]=Field(default_factory=list,max_length=6)
+    area_assignments:list[AreaAssignment]=Field(default_factory=list)
     map_boundary_edits:list[MapBoundaryEdit]=Field(default_factory=list,max_length=6)
     scene_understanding:Optional[SceneUnderstanding]=None
     region_updates:list[SceneUnderstanding]=Field(default_factory=list,max_length=6)

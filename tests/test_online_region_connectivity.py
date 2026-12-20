@@ -45,7 +45,7 @@ class OnlineConnectivity(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"exactly once"):
                 self.group(groups)
 
-    def test_freeze_uses_inside_evidence_without_model_or_extra_review(self):
+    def test_freeze_uses_explicit_areas_without_model_or_extra_review(self):
         self.freeze_case(False)
 
     def test_conflicting_room_claims_do_not_receive_a_guessed_label(self):
@@ -73,7 +73,11 @@ class OnlineConnectivity(unittest.TestCase):
             rows=evidence_registry(frames,root=root)
             for rid,ref,category in (("a","f:front","bedroom"),("b","g:front","kitchen")):
                 state["working_regions"][rid]=dict(category=category,features=[],semantic_status="gpt_assessed",
-                    inside_evidence_refs=[ref],evidence_fingerprints={ref:evidence_fingerprint(rows[ref])})
+                    evidence_refs=[ref],evidence_fingerprints={ref:evidence_fingerprint(rows[ref])})
+            from cognitive_vln.semantic.online_spatial_plan import footprint
+            state["area_bindings"]={"0":dict(cell=.25,parts=[
+                dict(region_id=rid,runs=footprint(self.floor,[tuple(c) for c in np.argwhere(self.floor.nav)
+                     if (c[0]<6)==(rid=="b")])) for rid in ("a","b")])}
             args=(agent,root,root,{"review":{}},[],{"scene":"test"},frames,[self.floor],nodes,edges,{}, {})
             freeze_after_exploration(*args)
             saved=freeze_after_exploration(*args)
@@ -91,10 +95,10 @@ class OnlineConnectivity(unittest.TestCase):
                 self.assertEqual(len(rooms),1)
                 room=next(iter(rooms.values()))
                 self.assertEqual((room["category"],room["status"],room["label_evidence"]),("area","uncertain",[]))
-                self.assertEqual(list(audit["area_conflicts"].values()),[["a","b"]])
+                self.assertEqual(set(audit["unresolved_online_regions"]),{"a","b"})
             else:
                 self.assertEqual(set(rooms),{"a","b"})
-                self.assertEqual(rooms["a"]["label_evidence"],["f:front"])
-                self.assertEqual(rooms["b"]["label_evidence"],["g:front"])
+                self.assertEqual(rooms["a"]["identity_evidence_refs"],["f:front"])
+                self.assertEqual(rooms["b"]["identity_evidence_refs"],["g:front"])
                 self.assertEqual(rooms["b"]["category"],"kitchen")
                 self.assertEqual(rooms["b"]["status"],"confirmed")

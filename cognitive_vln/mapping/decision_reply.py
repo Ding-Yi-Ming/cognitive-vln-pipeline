@@ -90,4 +90,5 @@ def validate_reply(raw, aliases, visible, request, state, phase, evidence_root, 
            for x in joint.landmark_discovery):
         raise ValueError("landmark_discovery.requested_viewpoint must name an offered viewpoint")
     cuts = edit_partition(joint.boundary_edits, joint.map_boundary_edits, state, request, evidence_root, map_floor)
-    return joint, cuts
+    from ..semantic.online_spatial_plan import bind_areas
+    return joint, cuts, bind_areas(joint,state,request,map_floor,cuts)

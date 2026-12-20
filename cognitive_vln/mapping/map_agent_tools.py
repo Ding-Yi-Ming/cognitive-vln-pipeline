@@ -113,7 +113,7 @@ def validate_joint(decision,request,state,phase):
     tools=[*decision.perception_requests,*(decision.room_exploration.perception_requests if decision.room_exploration else [])]
     if choice.get("tool")=="UPDATE_MAP" and not any((choice.get("hazards"),decision.scene_understanding,decision.region_updates,
             decision.landmark_discovery,decision.portal_proposals,decision.spatial_relations,decision.identity_merges,
-            decision.stair_reports,decision.boundary_edits,decision.map_boundary_edits,decision.entity_associations,decision.map_updates,decision.room_exploration,
+            decision.area_assignments,decision.stair_reports,decision.boundary_edits,decision.map_boundary_edits,decision.entity_associations,decision.map_updates,decision.room_exploration,
             decision.unresolved_questions,decision.task_progress,decision.decision_summary)):
         raise ValueError("UPDATE_MAP needs a map update, hazard annotation, question, task progress or decision summary")
     if choice.get("tool")=="REQUEST_PERCEPTION" and not tools:
@@ -191,15 +191,6 @@ def validate_joint(decision,request,state,phase):
         if any(ref not in row.evidence_refs or len(uv)!=2 or any(not 0<=x<=1 for x in uv) for ref,uv in row.threshold_pixels.items()):raise ValueError("invalid normalized threshold pixels")
     for row in decision.map_updates:
         refs(row.evidence_refs)
-        if row.operation=="withdraw_inside_visit":
-            from ..semantic.candidate_resolver import evidence_matches
-            room=state.get("working_regions",{}).get(row.target_id,{})
-            if row.status=="uncertain" or any(
-                ref not in room.get("inside_evidence_refs",[]) or
-                not evidence[ref].get("frame_id") or evidence[ref]["frame_id"]==request.get("frame") or
-                not evidence_matches(room,ref,evidence[ref]) for ref in row.evidence_refs
-            ):
-                raise ValueError("withdraw_inside_visit requires an attached verified past inside view of the target room")
         geometry={x.get("id") for x in request.get("geometry_repair_candidates",[]) if isinstance(x,dict)}
         if row.target_id not in known and not (row.operation=="request_review" and row.target_id in geometry):raise ValueError("unknown proposal target")
     for row in tools:
