@@ -10,7 +10,7 @@ from ..pipeline.point_landmarks import (point_only, captured_poses, glass_distan
                                         GLASS_SPACE_PROTOCOL, GLASS_SPACE_M)
 from ..mapping.coverage import pose_floor
 from .annotation import approach_fact
-from .large_physical_approaches import clear_surface_ray, physical_landings, PHYSICAL_STATUS
+from .large_physical_approaches import bed_panel_surfaces, clear_surface_ray, physical_landings, PHYSICAL_STATUS
 from .evidence_trust import object_trust
 from .navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
 from ..mapping.object_vocabulary import known_object_category
@@ -20,7 +20,7 @@ NEAR_M = 1.10
 POINT_PREFERRED_M = 3.0
 POINT_RAY = "approximate_point_clear_floor_ray_v1"
 APPROACH_DIRECTION_DEG = 35.0
-PROTOCOL = "geometry_first_multiview_landing_v7_large_physical_alternatives"
+PROTOCOL = "geometry_first_multiview_landing_v8_directional_coverage"
 ATTACHMENT_PROTOCOL = "measured_semantic_carrier_shared_landing_v2"
 ATTACHMENT_CONTAINMENT = .80
 ATTACHMENT_SUPPORT = .25
@@ -159,6 +159,19 @@ def approach_range(point, bounds):
     return dist(xz, np.clip(xz, *bounds))
 
 
+def _same_direction(nodes, center, first, second):
+    if first == second:
+        return True
+    a, b = nodes[first], nodes[second]
+    if a.get("floor") != b.get("floor"):
+        return False
+    u = np.asarray(a["position"])[[0, 2]] - center
+    v = np.asarray(b["position"])[[0, 2]] - center
+    scale = float(np.linalg.norm(u) * np.linalg.norm(v))
+    return (dist(u, v) < .55 or
+            (scale > 1e-8 and np.dot(u, v) / scale >= cos(radians(APPROACH_DIRECTION_DEG))))
+
+
 def directional_approaches(nodes, position, targets, *, preferred=None):
     """Keep the inner landing of each direction, not several radial layers.
 
@@ -176,20 +189,31 @@ def directional_approaches(nodes, position, targets, *, preferred=None):
                                  float(np.linalg.norm(delta(t))),t["node"]))
     selected=[]
     for t in ordered:
-        a=delta(t)
-        na=float(np.linalg.norm(a))
-        def duplicate(q):
-            if t["node"]==q["node"]:
-                return True
-            if nodes[t["node"]].get("floor")!=nodes[q["node"]].get("floor"):
-                return False
-            b=delta(q)
-            nb=float(np.linalg.norm(b))
-            return (dist(a,b)<.55 or
-                    (na*nb>1e-8 and float(np.dot(a,b))/(na*nb)>=cos(radians(APPROACH_DIRECTION_DEG))))
-        if not any(duplicate(q) for q in selected):
+        if not any(_same_direction(nodes, center, t["node"], q["node"]) for q in selected):
             selected.append(t)
     return selected
+
+
+def _align_primary(obj, nodes):
+    """Move the route anchor inward if a physical candidate supersedes it.
+
+    Keep alternatives until export so that a same-name conflict at a node
+    can still fall back to the next valid approach.
+    """
+    near = [t for t in obj["targets"] if t["kind"] == "near_landmark"]
+    primary = next((t for t in near if t.get("approach_role") == "primary"), None)
+    if primary is None or primary["node"] not in nodes:
+        return
+    selected = directional_approaches(nodes, obj["position"], near)
+    if primary in selected:
+        return
+    # The first retained node that suppressed this primary is on its floor.
+    center = np.asarray(obj["position"])[[0, 2]]
+    replacement = next(t for t in selected
+                       if _same_direction(nodes, center, t["node"], primary["node"]))
+    primary["approach_role"] = "alternative"
+    replacement["approach_role"] = "primary"
+    obj["anchor"] = replacement["node"]
 
 
 def point_approach(nodes, views, position, *, region=None, safe=None, poses=(), refs=(), floors=None):
@@ -349,7 +373,7 @@ def refine_object_approaches(data, floors, observer):
     Geometry-only recovery candidates remain explicitly unverified until visibility
     is established; remote sightings are never semantic arrival goals. A separate
     final pass completes large-object physical alternatives from measured surfaces
-    without changing legacy primary/coarse choices or inventing graph nodes.
+    and aligns the primary before high-level routing on the existing graph.
     """
     nodes, edges = data["geometry"]["nodes"], data["geometry"]["edges"]
     regions = data["semantic"]["regions"]
@@ -733,16 +757,15 @@ def refine_object_approaches(data, floors, observer):
             obj["approach_state"] = "observation_only" if far else "no_visible_landing"
             obj["approach_refinement_reason"] = "no_supported_near_landing" if trusted else "unconfirmed_entity_no_new_node"
             audit[obj["approach_state"]] += 1
-    # Complete large landmarks AFTER the legacy primary/attachment and angular
-    # filtering pass. These are physical near relations, not observed viewpoints.
-    # Keep the existing main/high-level representatives and add no graph nodes.
-    for obj in entities.values():
+    # Complete physical approaches before the route graph picks its anchors.
+    panels = bed_panel_surfaces(entities)
+    for eid, obj in entities.items():
         rid = obj.get("region")
         if (object_trust(obj) not in {"verified", "reliable"} or point_only(obj)
                 or obj.get("position") is None or rid not in regions):
             continue
         f = floors[regions[rid]["floor"]]
-        extra = physical_landings(obj, nodes, f, rid, reachable[f.id], near_m=NEAR_M)
+        extra = physical_landings(obj, nodes, f, rid, reachable[f.id], near_m=NEAR_M, panels=panels.get(eid))
         if not extra:
             continue
         if not obj.get("targets") and not obj.get("anchor"):
@@ -754,6 +777,7 @@ def refine_object_approaches(data, floors, observer):
             obj.pop("approach_refinement_reason", None)
             audit["large_physical_new_primary"] += 1
         obj.setdefault("targets", []).extend(extra)
+        _align_primary(obj, nodes)
         audit["large_physical_entities"] += 1
         audit["large_physical_added"] += len(extra)
     data["approach_revisit_requests"]=[{"node":n,"position":nodes[n]["position"],

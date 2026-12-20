@@ -14,7 +14,7 @@ from cognitive_vln.mapping.semantic import decision_graph, refresh_dimensions
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
 from cognitive_vln.semantic.approach_refine import refine_object_approaches, navigation_attachment_candidates
 from cognitive_vln.semantic.entity_proximity import prefer_closer_verified_bindings
-from cognitive_vln.semantic.large_physical_approaches import physical_landings, PHYSICAL_STATUS
+from cognitive_vln.semantic.large_physical_approaches import bed_panel_surfaces, physical_landings, PHYSICAL_STATUS
 from cognitive_vln.semantic.ordered_retrieval import instruction_mentions
 from cognitive_vln.semantic.map_only_policy import query_anchors
 from cognitive_vln.semantic.navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
@@ -281,7 +281,7 @@ class LargePhysicalApproaches(unittest.TestCase):
         obj["anchor"] = "g00001"
         return data, f, obj
 
-    def test_final_pass_adds_same_direction_node_without_view_or_primary_change(self):
+    def test_physical_candidate_pool_keeps_same_direction_fallback_until_export(self):
         data, f, obj = self.large_fixture()
         before_nodes = set(data["geometry"]["nodes"])
         refine_object_approaches(data, [f], Observer(f.xyz((25, 1)), False))
@@ -296,6 +296,44 @@ class LargePhysicalApproaches(unittest.TestCase):
         refine_object_approaches(data, [f], Observer(f.xyz((25, 1)), False))
         self.assertEqual(obj["anchor"], "g00001")
         self.assertEqual([t["node"] for t in obj["targets"]], ["g00001", "g00000"])
+
+    def test_inner_physical_landing_replaces_outer_route_anchor(self):
+        data, f, obj = self.large_fixture()
+        obj["anchor"] = obj["targets"][0]["node"] = "g00000"
+        for _ in range(2):
+            refine_object_approaches(data, [f], Observer(f.xyz((25, 1)), False))
+            self.assertEqual(obj["anchor"], "g00001")
+            self.assertEqual([t["node"] for t in obj["targets"] if t["approach_role"] == "primary"],
+                             ["g00001"])
+
+    def test_only_unambiguous_measured_board_extends_bed_surface(self):
+        def entity(name, z, height=.8):
+            points = [[x, height, z] for x in np.arange(1., 2.51, .025)]
+            return dict(category=name, status="confirmed", region="r", position=[1.75, height, z],
+                        detections=[{"values": {GRAPH_FIELD: encode_surface(points, GRAPH_VOXEL_M)}}])
+
+        bed = entity("bed", 1.5)
+        board = entity("headboard", 1.35)
+        entities = {"b": bed, "h": board}
+        panels = bed_panel_surfaces(entities)
+        self.assertEqual(set(panels["b"]), {"h"})
+        self.assertFalse(bed_panel_surfaces(dict(entities, other=deepcopy(bed))))
+        for invalid in (dict(board, region="other"), dict(board, status="uncertain"),
+                        entity("footboard", .5), entity("headboard", 1.35, 2.),
+                        entity("cabinet", 1.35)):
+            self.assertFalse(bed_panel_surfaces({"b": bed, "h": invalid}))
+
+        nav = np.ones((40, 40), bool)
+        f = Floor(0, 0., .1, (0, 0), nav.copy(), ~nav, np.ones_like(nav, float), nav, links=set())
+        nodes = {"top": dict(position=f.xyz((17, 8)), adjacent=["edge"], regions=["r"], floor=0)}
+        f.occupied[:, 13:16] = True
+        args = (bed, nodes, f, "r", {(17, 8)})
+        self.assertFalse(physical_landings(*args, near_m=1.1))
+        target, = physical_landings(*args, near_m=1.1, panels=panels["b"])
+        self.assertEqual(target["surface_component"], "h")
+        self.assertEqual(target["node"], "top")
+        f.occupied[:, 11] = True
+        self.assertFalse(physical_landings(*args, near_m=1.1, panels=panels["b"]))
 
     def test_rejects_occupied_ray_wrong_region_and_unreachable_node(self):
         data, f, obj = self.large_fixture()

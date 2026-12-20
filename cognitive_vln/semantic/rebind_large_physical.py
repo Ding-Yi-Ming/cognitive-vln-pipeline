@@ -8,7 +8,7 @@ from ..mapping.geometry import Floor
 from ..pipeline.point_landmarks import point_only
 from .evidence_trust import object_trust
 from .approach_refine import NEAR_M
-from .large_physical_approaches import physical_landings, PHYSICAL_STATUS
+from .large_physical_approaches import bed_panel_surfaces, physical_landings, PHYSICAL_STATUS
 
 
 def complete_frozen_bindings(data):
@@ -51,13 +51,14 @@ def complete_frozen_bindings(data):
                     reachable[fid].add(other)
                     queue.append(other)
     added, affected = 0, {}
+    panels = bed_panel_surfaces(entities)
     for eid, obj in entities.items():
         rid = obj.get("region")
         if (object_trust(obj) not in {"verified", "reliable"} or point_only(obj)
                 or obj.get("position") is None or rid not in regions):
             continue
         f = floors[regions[rid]["floor"]]
-        extra = physical_landings(obj, nodes, f, rid, reachable[f.id], near_m=NEAR_M)
+        extra = physical_landings(obj, nodes, f, rid, reachable[f.id], near_m=NEAR_M, panels=panels.get(eid))
         if not extra:
             continue
         obj.setdefault("targets", []).extend(extra)

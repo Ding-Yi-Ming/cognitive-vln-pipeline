@@ -27,7 +27,9 @@ def _pick(row,keys):
     return {k:_clean(row[k]) for k in keys if k in row}
 
 def _select_node_landmarks(entities, evidence, graph, nodes):
-    """Keep one approach per displayed name at each node and drop unbound instances."""
+    """Resolve node-name conflicts before pruning redundant directions."""
+    from .approach_refine import directional_approaches
+
     winners = {}
     high = set(graph.get("nodes", ()))
     for eid, obj in entities.items():
@@ -51,6 +53,14 @@ def _select_node_landmarks(entities, evidence, graph, nodes):
         before = obj["targets"]
         targets = [t for i,t in enumerate(before)
                    if t.get("kind") != "near_landmark" or (eid,i) in keep]
+        # The physical surface pass can add a closer landing after the visual
+        # pass. Compare all winners together, leaving structural links intact.
+        near = [t for t in targets if t.get("kind") == "near_landmark"]
+        if len(near) > 1 and obj.get("position") is not None and all(
+                nodes[t["node"]].get("floor") is not None for t in near):
+            distinct = directional_approaches(nodes, obj["position"], near)
+            if len(distinct) < len(near):
+                targets = distinct + [t for t in targets if t.get("kind") != "near_landmark"]
         if not targets:
             del entities[eid]
             continue

@@ -64,6 +64,31 @@ def test_per_node_name_winners_preserve_other_targets_and_regions():
     assert compact_navigation_map(data)["geometry"]["nodes"]["a"]["entities"] == ["other","x"]
 
 
+def test_final_direction_filter_keeps_inner_node_and_other_sides_after_name_selection():
+    nodes = {n: dict(position=p, floor=1 if n == "up" else 0)
+             for n,p in {"inner":[.8,0,0], "outer":[1.7,0,.03], "side":[0,0,1],
+                         "up":[1.6,3,0], "portal":[1.5,0,0]}.items()}
+    targets = [dict(node=n, kind="near_landmark", approach_role="primary" if n == "outer" else "alternative",
+                    approach_range_m=.8 if n == "outer" else .3, geometry_verified=True)
+               for n in ("outer", "side", "inner", "up")]
+    targets.append(dict(node="portal", kind="threshold"))
+    obj = dict(name="bed", anchor="outer", decision_anchor="outer", coarse_anchor="outer",
+               position=[0,.6,0], targets=targets, navigation_role="global_landmark")
+    data = dict(geometry=dict(nodes=nodes, edges={}), decision_graph=dict(nodes=list(nodes), edges={}),
+                semantic=dict(entities={"b":obj}, regions={}))
+    result = compact_navigation_map(data)
+    bed = result["semantic"]["entities"]["b"]
+    assert {t["node"] for t in bed["targets"]} == {"inner","side","up","portal"}
+    assert bed["anchor"] == bed["decision_anchor"] == bed["coarse_anchor"] == "inner"
+    assert result["geometry"]["nodes"]["outer"]["entities"] == []
+    assert compact_navigation_map(result) == result
+    # A second bed wins the inner node. The first can still use its outer candidate.
+    data["semantic"]["entities"]["other"] = dict(name="bed", targets=[
+        dict(node="inner", kind="near_landmark", approach_range_m=.1, geometry_verified=True)])
+    bed = compact_navigation_map(data)["semantic"]["entities"]["b"]
+    assert {t["node"] for t in bed["targets"]} == {"outer","side","up","portal"}
+
+
 def test_export_prunes_unbound_instances_and_references_but_keeps_thresholds():
     from cognitive_vln.pipeline.point_landmarks import POINT_MODE
     from cognitive_vln.semantic.approach_refine import POINT_RAY
