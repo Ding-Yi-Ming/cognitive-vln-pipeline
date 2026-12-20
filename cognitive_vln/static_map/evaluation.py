@@ -1,24 +1,19 @@
-"""All metrics are computed from final memory. Aggregate sufficient statistics by building."""
-
-import json
-from collections import defaultdict
-from contextlib import nullcontext
+"""Fixed candidates and support-aware clean preservation metrics."""
 
 import torch
-from torch.nn import functional as F
-
-from .data import FIELDS, KINDS, RELATIONS
-from .objectives import approach_scores
-from .scoring import ranking, similarity, strict_matmul
+from contextlib import nullcontext
+from .scoring import ranking
+from .data import KINDS
 from .targets import to_device
-from .views import visible
+from .views import clean_view
+from .objectives import loss
 
 
 def precision(device, mode):
-    if device.type == 'cuda' and mode == 'bf16':
+    if device.type == "cuda" and mode == "bf16":
         if not torch.cuda.is_bf16_supported():
-            raise RuntimeError('BF16 unsupported')
-        return torch.autocast('cuda', dtype=torch.bfloat16)
+            raise RuntimeError("BF16 unsupported")
+        return torch.autocast("cuda", dtype=torch.bfloat16)
     return nullcontext()
 
 
@@ -42,7 +37,9 @@ def classify(y, pred, n):
         balanced_accuracy=avg(recall[count > 0]),
         all_macro_f1=avg(f1),
         per_class={
-            str(i): dict(n=int(count[i]), f1=float(f1[i]), recall=ratio(tp[i], count[i]))
+            str(i): dict(
+                n=int(count[i]), f1=float(f1[i]), recall=ratio(tp[i], count[i])
+            )
             for i in range(n)
         },
     )
@@ -69,8 +66,12 @@ def content_metrics(logits, log_counts, counts, present, valid, detailed=True):
         log_mae=avg((log_counts - counts.log1p()).abs()[valid]),
     )
     if detailed:
-        result['per_class'] = {
-            str(i): dict(n=int(support[i]), f1=float(f1[i]), count_mae=avg(errors[:, i][valid[:, i]]))
+        result["per_class"] = {
+            str(i): dict(
+                n=int(support[i]),
+                f1=float(f1[i]),
+                count_mae=avg(errors[:, i][valid[:, i]]),
+            )
             for i in range(len(f1))
         }
     return result
@@ -79,365 +80,210 @@ def content_metrics(logits, log_counts, counts, present, valid, detailed=True):
 def geometry(error):
     distance = error.norm(dim=1)
     horizontal = error[:, [0, 2]].norm(dim=1)
-    result = dict(n=len(error), euclidean_3d_m=avg(distance), horizontal_m=avg(horizontal))
-    for label, x in [('horizontal', horizontal), ('3d', distance)]:
-        for p in (90, 95):
-            result[f'{label}_p{p}_m'] = float(torch.quantile(x, p / 100)) if len(x) else None
-    return result
-
-
-def retrieval(row, groups=None):
-    n = len(row['strict_top1'])
-    result = dict(n=n, **{k: avg(v) for k, v in row.items()})
-    for label, index in (groups or {}).items():
-        result[label] = {}
-        for i in index.unique().tolist():
-            select = index == i
-            result[label][str(i)] = dict(
-                n=int(select.sum()), **{k: avg(v[select]) for k, v in row.items()}
-            )
-    return result
-
-
-class Metrics:
-    def __init__(self):
-        self.data = defaultdict(list)
-        self.attempts = defaultdict(int)
-
-    def add(self, key, *values):
-        self.data[key].append(tuple(v.detach().cpu() for v in values))
-
-    def combine(self, other):
-        for k, v in other.data.items():
-            self.data[k].extend(v)
-        for k, v in other.attempts.items():
-            self.attempts[k] += v
-
-    def read(self, key):
-        return tuple(torch.cat(col) for col in zip(*self.data[key]))
-
-    def ranks(self, key, scores, positive, attempted, group=None, groups=()):
-        self.attempts[key] += attempted
-        if not scores.numel():
-            return {}
-        result = ranking(scores, positive, group)
-        self.add('rank/' + key, *result.values(), *groups)
-        return result
-
-    def result(self, dataset, detailed):
-        schema, labels = dataset.schema, dataset.eval_classes
-        y, pred, k = self.read('category')
-        objects = k == KINDS.index('object')
-        obj = classify(y[objects], pred[objects], len(labels))
-        freq = torch.tensor([schema['object_frequency'].get(c, 0) for c in labels])
-        known = freq[y] > 0
-        obj['coverage'] = avg(known[objects])
-        for label, flag in [
-            ('in_vocab', known),
-            ('oov', ~known),
-            ('tail', known & (freq[y] < 20)),
-            ('common', freq[y] >= 20),
-        ]:
-            keep = objects & flag
-            sub = classify(y[keep], pred[keep], len(labels))
-            if label == 'in_vocab':
-                ids = torch.tensor(schema['object_to_label'], dtype=torch.long)
-                sub['all_macro_f1'] = avg(
-                    torch.tensor([sub['per_class'][str(int(i))]['f1'] for i in ids])
-                )
-            sub.pop('per_class')
-            obj[label] = sub
-        result = dict(object_category=obj, category=classify(y, pred, len(labels)))
-        error, valid, k, actual, estimate, fields = self.read('numeric')
-        semantic, sk = self.read('semantic')
-        for i, kind in enumerate((*KINDS, 'all')):
-            rows = k == i if kind != 'all' else torch.ones_like(k, dtype=torch.bool)
-            choose = sk == i if kind != 'all' else torch.ones_like(sk, dtype=torch.bool)
-            ok = valid & rows[:, None]
-            scores = geometry(error[ok[:, :3].all(1), :3])
-            scores.update(
-                semantic_cosine=avg(semantic[choose]),
-                semantic_n=int(choose.sum()),
-                numeric={
-                    key: dict(mae=avg(error[:, j][ok[:, j]]), n=int(ok[:, j].sum()))
-                    for j, key in enumerate(FIELDS)
-                },
-            )
-            if kind == 'all':
-                result.update(scores)
-            else:
-                result.setdefault('per_kind', {})[kind] = scores
-        for start, key in [(0, 'coords_mae_m'), (3, 'size_mae_m')]:
-            result[key] = avg(error[:, start : start + 3][valid[:, start : start + 3]])
-        tp = (actual & estimate & fields).sum()
-        a, b = (actual & fields).sum(), (estimate & fields).sum()
-        result['validity'] = dict(
-            n=int(fields.sum()), precision=ratio(tp, b), recall=ratio(tp, a), f1=ratio(2 * tp, a + b)
-        )
-        for key in ('kind', 'categorical', 'edge_type', 'relative_distance'):
-            value = self.read(key)[0] if key in self.data else torch.empty(0)
-            result[key + '_n'] = len(value)
-            result[key + ('_mae_m' if key == 'relative_distance' else '_accuracy')] = avg(value)
-        for key, attempted in self.attempts.items():
-            fields = self.read('rank/' + key)
-            if fields:
-                columns = (
-                    'strict_top1',
-                    'expected_top1',
-                    'top_set_hit',
-                    'tie_rate',
-                    'near_tie_rate',
-                    'mrr_avg_rank',
-                    'recall_at_1',
-                    'recall_at_5',
-                )
-                groups = (
-                    ('relation', 'candidate_count')
-                    if key.startswith('link/')
-                    else ('same_class', 'object_class', 'room')
-                    if key == 'object_approach'
-                    else ('class',)
-                )
-                report = retrieval(dict(zip(columns, fields)), dict(zip(groups, fields[len(columns) :])))
-            else:
-                report = dict(n=0, mrr_avg_rank=None)
-            report.update(attempted=attempted, coverage=ratio(report['n'], attempted))
-            result[key] = report
-        for key in ('region', 'global', 'constant', 'scale'):
-            if key in self.data:
-                values = self.read(key)
-                result[key] = content_metrics(*values, detailed)
-                if key == 'region':
-                    size = values[2].sum(1)
-                    for name, keep in [
-                        ('empty', size == 0),
-                        ('small', (size > 0) & (size < 6)),
-                        ('large', size >= 6),
-                    ]:
-                        result[key][name] = content_metrics(*(v[keep] for v in values), False)
-        if 'stats' in self.data:
-            estimate, actual = self.read('stats')
-            result['global']['base_region_mae'] = avg((estimate - actual).abs())
-        if 'region_baseline' in self.data:
-            result['constant']['base_region_mae'] = avg(self.read('region_baseline')[0])
-        for key in ('region_pair_region_only', 'region_pair_with_global'):
-            if key in self.data:
-                result[key] = classify(*self.read(key), 5)
-        if not detailed:
-            for value in result.values():
-                if isinstance(value, dict):
-                    value.pop('per_class', None)
-        return result
-
-
-def add_local(metrics, task, z, p, g, m, ids, samples, schema, gallery, clean, record):
-    selection = torch.ones_like(m['sem']) if clean else m['sem']
-    fields = torch.ones_like(g['valid']) if clean else m['fields']
-    choose = selection & (g['eval_label'] >= 0)
-    predicted = p['category'].argmax(1)
-    metrics.add('category', g['eval_label'][choose], predicted[choose], g['kind'][choose])
-    error = ((p['x'] - g['x']) * g['x'].new_tensor(schema['x']['std'])).abs()
-    metrics.add('numeric', error, fields & g['valid'], g['kind'], g['valid'], p['valid'] > 0, fields)
-    cosine = (p['semantic'] * F.normalize(g['text'].float(), dim=1)).sum(1)
-    metrics.add('semantic', cosine[selection], g['kind'][selection])
-    if clean:
-        metrics.add('kind', p['kind'].argmax(1) == g['kind'])
-        for j, logits in enumerate(p['categorical']):
-            y = g['categorical'][:, j]
-            metrics.add('categorical', (logits.argmax(1) == y)[y >= 2])
-    metrics.add('edge_type', p['rel'].argmax(1) == g['rel'][ids])
-    delta = (p['relative'][:, 3] - g['e'][ids, 3]).abs() * schema['e']['std'][3]
-    metrics.add('relative_distance', delta[g['ev'][ids, 3]])
-    desc = selection & (g['desc'] >= 0)
-    y = g['desc'][desc]
-    for key, vectors in [('description', p['semantic']), ('raw_text', g['text'])]:
-        scores = similarity(vectors[desc], gallery)
-        metrics.ranks(key, scores, F.one_hot(y, len(gallery)), len(y), groups=(y,))
-    if record is not None:
-        record.update(
-            node_rows=choose.nonzero().flatten().tolist(),
-            predicted=predicted[choose].tolist(),
-            actual=g['eval_label'][choose].tolist(),
-            link_mrr={},
-        )
-    for key, link in samples.items():
-        device = z.device
-        scores = torch.cat(
-            [
-                task.link_score(z, pairs.to(device), rel.to(device))
-                for pairs, rel in zip(link['pairs'].split(32768, 1), link['relation'].split(32768))
-            ]
-        )
-        ranks = metrics.ranks(
-            'link/' + key,
-            scores,
-            link['positive'],
-            link['attempted'],
-            link['group'],
-            (link['relation'][link['positive']], torch.bincount(link['group'])),
-        )
-        if record is not None and ranks:
-            record['link_mrr'][key] = ranks['mrr_avg_rank'].tolist()
-
-
-def add_heads(metrics, task, memory, targets, g, record, baselines, fused, weights):
-    pairs = targets['region_pairs']
-    pred = task.hierarchical(memory, pairs['pairs'])
-    # A1 keeps G for feedback, but the independent readout heads receive no training.
-    if not any(weights[k] for k in ('global_presence', 'global_count', 'global_stats')):
-        pred.pop('global', None)
-    for name, truth in [('region', targets['region']), ('global', targets['global_'])]:
-        if name not in pred:
-            continue
-        logits, counts = pred[name]
-        labels = (truth['counts'], truth['presence_valid'], truth['count_valid'])
-        metrics.add(name, logits, counts, *labels)
-        if record is not None:
-            record[name] = dict(presence=(logits > 0).int().tolist(), counts=counts.expm1().tolist())
-        if name == 'global':
-            metrics.add('stats', pred['global_stats'].expm1(), truth['stats'])
-            if baselines:
-                constant = baselines['constant']
-                scaled = baselines['scale'] * targets['coverage']['objects']
-                metrics.add('constant', baselines['class_rate'] - 0.5, constant.log1p(), *labels)
-                metrics.add('scale', scaled - 0.5, scaled.log1p(), *labels)
-                metrics.add('region_baseline', (baselines['regions'] - truth['stats']).abs())
-    key = 'region_pair_region_only'
-    y = pairs['bucket']
-    metrics.add(key, y, pred[key].argmax(1))
-    if fused is not None:
-        from .model import region_features
-
-        features = region_features(
-            memory.node_embeddings[memory.region_rows], pairs['pairs'], memory.global_tokens
-        )
-        metrics.add('region_pair_with_global', y, fused(features).argmax(1))
-    data = targets['instance_pairs']
-    scores = approach_scores(task, memory.node_embeddings, data)
-    sizes = torch.bincount(data['group'])
-    idx = data['pairs'][0, sizes.cumsum(0) - sizes]
-    room = torch.full_like(g['kind'], -1)
-    a, b = g['edge'][:, g['rel'] == RELATIONS.index('membership')]
-    unique = torch.bincount(a, minlength=len(room)) == 1
-    room[a[unique[a]]] = b[unique[a]]
-    instance = metrics.ranks(
-        'object_approach',
-        scores,
-        data['positive'],
-        data['attempted'],
-        data['group'],
-        (data['hard'], g['label'][idx], room[idx]),
+    result = dict(
+        n=len(error), euclidean_3d_m=avg(distance), horizontal_m=avg(horizontal)
     )
-    if record is not None:
-        record.update(
-            pair_bucket=y.tolist(),
-            pair_prediction=pred[key].argmax(1).tolist(),
-            approach={k: v.tolist() for k, v in instance.items()},
-        )
-
-
-def diagnostics(memory):
-    dbg = memory.debug
-    values = {k: float(v) for k, v in dbg.items() if k != 'gate'}
-    if 'gate' in dbg:
-        gate = dbg['gate'].float()
-        values.update(
-            gate_mean=float(gate.mean()),
-            gate_quantiles=torch.quantile(gate.flatten(), gate.new_tensor([0.1, 0.5, 0.9])).tolist(),
-        )
-    tokens = memory.global_tokens
-    if len(tokens) > 1:
-        values['slot_cosines'] = similarity(tokens, tokens).tolist()
-    return values
-
-
-@torch.inference_mode()
-def evaluate(
-    task,
-    dataset,
-    cfg,
-    device,
-    view,
-    scenes=None,
-    writer=None,
-    protocol=None,
-    baselines=None,
-    fused=None,
-    mode='full',
-):
-    strict_matmul()
-    task.eval()
-    clean = view == 'clean'
-    if view not in ('clean', 'masked'):
-        raise ValueError(view)
-    settings = cfg['training']
-    protocol = protocol or settings['mask_protocol']
-    aggregate, maps = Metrics(), {}
-    slices = defaultdict(Metrics)
-    gallery = dataset.gallery.to(device)
-    for scene in scenes or dataset.scenes:
-        metrics = Metrics()
-        g = dataset.get(scene, device)
-        if settings['mask_protocol'] == 'strict_semantic_mask_v1':
-            g['text'] = g['strict_text']
-        folds = dataset.candidates[scene]
-        coverage = []
-        for i, sample in enumerate(folds[:1] if clean else folds[1:]):
-            mask = to_device(sample['mask'], device)
-            ids = sample['ids'].to(device)
-            v = visible(g, mask, mode, protocol)
-            with precision(device, settings['precision']):
-                memory = task.encoder(v)
-                z = memory.node_embeddings
-                p = task.predict(z, g['edge'][:, ids])
-            if not all(torch.isfinite(x).all() for x in (z, memory.region_tokens, memory.global_tokens)):
-                raise FloatingPointError(f'Nonfinite memory {scene}')
-            record = dict(scene=scene, view=view, fold=i) if writer else None
-            add_local(
-                metrics, task, z, p, g, mask, ids, sample['links'], dataset.schema, gallery, clean, record
+    for label, x in [("horizontal", horizontal), ("3d", distance)]:
+        for p in (90, 95):
+            result[f"{label}_p{p}_m"] = (
+                float(torch.quantile(x, p / 100)) if len(x) else None
             )
-            if clean:
-                t = to_device(dataset.targets[scene], device)
-                add_heads(metrics, task, memory, t, g, record, baselines or {}, fused, cfg['loss_weights'])
-                debug = diagnostics(memory)
-            else:
-                held = mask['held']
-                coverage.append(
-                    dict(
-                        edge_fraction=float(held.float().mean()),
-                        groups=len(g['group'][held].unique()),
-                        total_groups=g['pairs'],
-                    )
+    return result
+
+
+def one(encoder, head, g, index, targets, cfg, weights, device):
+    t = to_device(targets, device)
+    v = clean_view(to_device(g, device))
+    with precision(device, cfg["training"]["precision"]):
+        memory = encoder(v, to_device(index, device))
+    # Projection is complete. Keep the actual heads and comparisons in FP32.
+    with torch.autocast(device.type, enabled=False):
+        total, terms, counts, p = loss(head, memory, t, cfg["loss_weights"], weights)
+    if not torch.isfinite(total) or any(
+        not torch.isfinite(x).all() for x in vars(memory).values()
+    ):
+        raise FloatingPointError("nonfinite map")
+    return (
+        memory,
+        t,
+        total,
+        {k: float(v.detach()) if counts[k] else None for k, v in terms.items()},
+        {k: int(v) for k, v in counts.items()},
+        p,
+    )
+
+
+def predictions(head, m, t, p, g, schema):
+    with torch.autocast(m.node_embeddings.device.type, enabled=False):
+        (presence, count), top = head.hierarchical(m, t["region_pairs"]["pairs"])
+        y = t["local"]
+        attrs = torch.stack([a.argmax(1) for a in p["categorical"]], 1)
+        error = (p["x"] - y["x"]) * p["x"].new_tensor(schema["x"]["std"])
+        r = t["region"]
+        data = dict(
+            label=g["eval_label"],
+            known=g["label"] >= 0,
+            pred=p["category"].argmax(1),
+            obj=g["kind"] == KINDS.index("object"),
+            attr=(attrs == y["categorical"])[y["categorical"] >= 2],
+            error=error[:, :3][y["valid"][:, :3].all(1)],
+            presence=presence,
+            counts=count,
+            truth=r["counts"],
+            pv=r["presence_valid"],
+            cv=r["count_valid"],
+            base=g["base_region"][m.region_rows.cpu()],
+            bucket=t["region_pairs"]["bucket"],
+            bucket_pred=top.argmax(1),
+            kind=p["kind"].argmax(1) == y["kind"],
+            edge=p["rel"].argmax(1) == y["rel"][t["edges"]],
+        )
+        for key in ("random", "hard", "distance", "instance_pairs"):
+            a = t[key]
+            rel = a.get("relation")
+            if rel is None:
+                from .data import RELATIONS
+
+                rel = torch.full_like(a["group"], RELATIONS.index("object_approach"))
+            scores = head.link_score(m.node_embeddings, a["pairs"], rel)
+            data[key + "_attempted"] = torch.ones(a["attempted"], dtype=torch.bool)
+            data[key + "_width"] = torch.bincount(a["group"])
+            ranks = ranking(scores, a["positive"], a["group"]) if len(scores) else {}
+            for metric in (
+                "strict_top1",
+                "expected_top1",
+                "tie_rate",
+                "mrr_avg_rank",
+                "recall_at_1",
+                "recall_at_5",
+            ):
+                data[key + "_" + metric] = ranks.get(metric, torch.empty(0))
+    return {k: v.detach().cpu() for k, v in data.items()}
+
+
+def describe(x, classes):
+    def semantic(mask):
+        valid = mask & (x["label"] >= 0)
+        result = classify(x["label"][valid], x["pred"][valid], classes)
+        result["vocabulary_coverage"] = avg(x["known"][valid])
+        if not valid.any():
+            result["all_macro_f1"] = None
+        return result
+
+    def directory(mask):
+        logits, c, y, p, v = [
+            x[k][mask] for k in ("presence", "counts", "truth", "pv", "cv")
+        ]
+        result = content_metrics(logits, c, y, p, v, False)
+        pred = (logits > 0) & p
+        truth = (y > 0) & p
+        tp = (pred & truth).sum()
+        result.update(
+            precision=ratio(tp, pred.sum()),
+            recall=ratio(tp, truth.sum()),
+            predicted_classes=int(pred.sum()),
+            true_classes=int(truth.sum()),
+            zero_mae=avg(c.expm1().abs()[v & ~truth]),
+            regions=len(y),
+        )
+        return result
+
+    err = x["error"]
+    geo = geometry(err)
+    geo["axis_mae_m"] = [avg(v.abs()) for v in err.T]
+    topology = classify(x["bucket"], x["bucket_pred"], 5)
+    if not topology["n"]:
+        topology["all_macro_f1"] = None
+    result = dict(
+        category=semantic(torch.ones_like(x["obj"])),
+        object_category=semantic(x["obj"]),
+        attribute_accuracy=avg(x["attr"]),
+        attribute_n=len(x["attr"]),
+        geometry=geo,
+        kind_accuracy=avg(x["kind"]),
+        edge_accuracy=avg(x["edge"]),
+        content={
+            name: directory(mask)
+            for name, mask in [
+                ("all", torch.ones_like(x["base"])),
+                ("base", x["base"]),
+                ("group", ~x["base"]),
+            ]
+        },
+        topology=dict(
+            base_base=topology,
+            group_involved=dict(n=0, accuracy=None, reason="not physical vertices"),
+        ),
+    )
+    for key in ("random", "hard", "distance", "instance_pairs"):
+        widths = x[key + "_width"]
+        result[key] = dict(
+            n=len(widths),
+            attempted=len(x[key + "_attempted"]),
+            candidate_counts=torch.bincount(widths).tolist(),
+            **{
+                k: avg(x[key + "_" + k])
+                for k in (
+                    "strict_top1",
+                    "expected_top1",
+                    "tie_rate",
+                    "mrr_avg_rank",
+                    "recall_at_1",
+                    "recall_at_5",
                 )
-            if writer:
-                writer.write(json.dumps(record, allow_nan=False) + '\n')
-        report = metrics.result(dataset, False)
-        report['coverage'] = dataset.targets[scene]['coverage']
-        if clean:
-            report['diagnostics'] = debug
-            if 'global' in metrics.data:
-                c = report['coverage']
-                for label in (
-                    'overlap' if c['multi_region_objects'] else 'single_membership',
-                    'unassigned' if c['unassigned_objects'] else 'assigned',
-                    'under_250_objects' if c['objects'] < 250 else 'at_least_250_objects',
-                ):
-                    slices[label].add('global', *metrics.read('global'))
-        else:
-            if report['semantic_n'] != len(g['kind']):
-                raise ValueError('Incomplete evaluation masks')
-            report['edge_masks'] = coverage
-        maps[scene] = report
-        aggregate.combine(metrics)
-    grouped = {k: content_metrics(*v.read('global'), False) for k, v in slices.items()}
+            },
+        )
+    return result
+
+
+def summarize(rows):
+    def mean(seq):
+        vals = [v for v in seq if v is not None]
+        return sum(vals) / len(vals) if vals else None
+
     return dict(
-        view=view,
-        folds=1 if clean else 5,
-        pooled=aggregate.result(dataset, True),
-        maps=maps,
-        global_groups=grouped,
+        clean_loss=mean(x["total"] for x in rows),
+        losses={k: mean(x["losses"][k] for x in rows) for k in rows[0]["losses"]},
+        support={k: sum(x["support"][k] for x in rows) for k in rows[0]["support"]},
+    )
+
+
+@torch.no_grad()
+def evaluate(enc, head, dataset, cache, cfg, weights, device, output=None):
+    from .common import save
+
+    enc.eval()
+    head.eval()
+    buildings = {}
+    data = []
+    if output:
+        output.mkdir(exist_ok=True)
+    for scene in dataset.scenes:
+        g = dataset.graphs[scene]
+        idx, t = cache[scene]
+        mem, target, total, terms, counts, p = one(
+            enc, head, g, idx, t, cfg, weights, device
+        )
+        x = predictions(head, mem, target, p, g, dataset.schema)
+        if output:
+            save(
+                output / (scene + ".pt"),
+                dict(scene=scene, node_ids=dataset.ids[scene], values=x),
+            )
+        data.append(x)
+        buildings[scene] = dict(
+            total=float(total),
+            losses=terms,
+            support=counts,
+            metrics=describe(x, len(dataset.eval_classes)),
+        )
+    return dict(
+        protocol=cfg["evaluation"]["protocol"],
         classes=dataset.eval_classes,
-        object_labels=dataset.schema['object_labels'],
-        relations=RELATIONS,
-        mask_protocol=protocol,
+        **summarize(list(buildings.values())),
+        metrics=describe(
+            {k: torch.cat([x[k] for x in data]) for k in data[0]},
+            len(dataset.eval_classes),
+        ),
+        buildings=buildings,
     )

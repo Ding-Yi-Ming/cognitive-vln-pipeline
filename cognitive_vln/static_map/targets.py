@@ -1,24 +1,26 @@
-"""Truth is computed on the complete recorded graph only, on CPU."""
+"""Fixed clean targets, separate from the structural input."""
 
 import random
-from collections import defaultdict, deque
-
 import torch
-
-from .data import KINDS, RELATIONS
+from .candidates import Pools
+from collections import defaultdict, deque
+from .data import RELATIONS
+from .objectives import sample_edges
+from .data import KINDS
+from .map_index import DIRECT
 
 
 def transitions(g, base):
     """Official MP3D conversion stores each verified *bidirectional* passage once."""
     neighbors = {i: set() for i in base}
     portals = defaultdict(set)
-    for (a, b), r in zip(g['edge'].T.tolist(), g['rel'].tolist()):
-        if RELATIONS[r] == 'connected_passage' and a in neighbors and b in neighbors:
+    for (a, b), r in zip(g["edge"].T.tolist(), g["rel"].tolist()):
+        if RELATIONS[r] == "connected_passage" and a in neighbors and b in neighbors:
             neighbors[a].add(b)
             neighbors[b].add(a)
-        elif RELATIONS[r] == 'portal_region':
-            if g['kind'][a] != KINDS.index('portal'):
-                raise ValueError('Invalid portal endpoint')
+        elif RELATIONS[r] == "portal_region":
+            if g["kind"][a] != KINDS.index("portal"):
+                raise ValueError("Invalid portal endpoint")
             portals[a].add(b)
     ambiguous = 0
     for adjacent in portals.values():
@@ -51,18 +53,6 @@ def distances(neighbors, index):
     )
 
 
-def balanced_pairs(bucket, budget, seed):
-    rng = torch.Generator().manual_seed(seed)
-    groups = [(bucket == i).nonzero().flatten() for i in range(5)]
-    groups = [v for v in groups if len(v)]
-    if not groups:
-        return bucket
-    n = (budget + len(groups) - 1) // len(groups)
-    return torch.stack([v[torch.randint(len(v), (n,), generator=rng)] for v in groups], 1).flatten()[
-        :budget
-    ]
-
-
 def content(rows, labels, annotated, c):
     counts = torch.zeros((len(rows), c))
     complete = torch.zeros(len(rows), dtype=torch.bool)
@@ -76,7 +66,9 @@ def content(rows, labels, annotated, c):
                 counts[i, labels[a]] += 1
         # A named OOV label cannot equal an in-vocabulary class. An unnamed
         # instance can. An inventory with only unknown classes is never negative.
-        complete[i] = not members or (counts[i].sum() > 0 and all(annotated[a] for a in members))
+        complete[i] = not members or (
+            counts[i].sum() > 0 and all(annotated[a] for a in members)
+        )
     positive = counts > 0
     valid = complete[:, None].expand_as(counts)
     return dict(
@@ -91,8 +83,8 @@ def content(rows, labels, annotated, c):
 def approach_candidates(g, seed):
     positives = defaultdict(set)
     by_class = defaultdict(set)
-    labels = g['label'].tolist()
-    for a, b in g['edge'][:, g['rel'] == RELATIONS.index('object_approach')].T.tolist():
+    labels = g["label"].tolist()
+    for a, b in g["edge"][:, g["rel"] == RELATIONS.index("object_approach")].T.tolist():
         positives[a].add(b)
         by_class[labels[a]].add(b)
     rng = random.Random(seed)
@@ -119,55 +111,96 @@ def approach_candidates(g, seed):
     )
 
 
-def build_targets(g, schema, seed=99173):
-    rows = (g['kind'] == KINDS.index('region')).nonzero().flatten().tolist()
-    rooms = set(g['base_region'].nonzero().flatten().tolist())
-    index = {r: i for i, r in enumerate(rows)}
-    objects = set((g['kind'] == KINDS.index('object')).nonzero().flatten().tolist())
-    members = {i: set() for i in rooms}
-    owners = defaultdict(set)
-    for a, b in g['edge'][:, g['rel'] == RELATIONS.index('membership')].T.tolist():
-        if b not in index:
-            raise ValueError('Membership destination must be a region')
-        if b in rooms:
-            owners[a].add(b)
-            if a in objects:
-                members[b].add(a)
-    vocab = {j: i for i, j in enumerate(schema['object_to_label'])}
-    labels = [vocab.get(i, -1) for i in g['label'].tolist()]
-    annotated = g['annotated'].tolist()
-    args = (labels, annotated, len(vocab))
-    region = content([members.get(r) for r in rows], *args)
-    global_ = content([objects], *args)
-    global_['stats'] = torch.tensor([[float(len(rooms))]])
-    global_['stats_valid'] = torch.ones((1, 1), dtype=torch.bool)
-    neighbors, ambiguous = transitions(g, rooms)
-    topology = distances(neighbors, index)
-    unassigned = sum(not owners[a] for a in objects)
-    coverage = dict(
-        objects=len(objects),
-        base_regions=len(rooms),
-        region_groups=len(rows) - len(rooms),
-        annotated_objects=sum(annotated[a] for a in objects),
-        known_class_objects=sum(labels[a] >= 0 for a in objects),
-        unassigned_objects=unassigned,
-        multi_region_objects=sum(len(owners[a]) > 1 for a in objects),
-        membership_coverage=1 - unassigned / len(objects) if objects else None,
-        known_empty=int(region['known_empty'].sum()),
-        unknown_regions=int((~region['presence_valid'].any(1)).sum()) - (len(rows) - len(rooms)),
-        ambiguous_portals=ambiguous,
-        distance_support=torch.bincount(topology['bucket'], minlength=5).tolist(),
-    )
-    return dict(
-        region=region,
-        global_=global_,
-        region_pairs=topology,
-        instance_pairs=approach_candidates(g, seed),
-        coverage=coverage,
-    )
-
-
 def to_device(t, device):
     if isinstance(t, dict):
         return {k: to_device(v, device) for k, v in t.items()}
     return t.to(device) if torch.is_tensor(t) else t
+
+
+def random_links(pool, ids, seed):
+    rng = random.Random(seed)
+    pairs, rels, pos, groups, query = [], [], [], [], []
+    for j in ids.tolist():
+        a, b = pool.edges[j]
+        r = pool.rel[j]
+        available = pool.pool[pool.kinds[b]]
+        excluded = pool.known[a, r] | {a}
+        candidates = [
+            v
+            for v in rng.sample(available, min(len(available), 4 + len(excluded)))
+            if v not in excluded
+        ][:4]
+        if not candidates:
+            continue
+        candidates.append(b)
+        rng.shuffle(candidates)
+        for v in candidates:
+            pairs.append((a, v))
+            rels.append(r)
+            pos.append(v == b)
+            groups.append(len(query))
+        query.append(j)
+    return dict(
+        pairs=torch.tensor(pairs, dtype=torch.long).reshape(-1, 2).T.contiguous(),
+        relation=torch.tensor(rels, dtype=torch.long),
+        positive=torch.tensor(pos, dtype=torch.bool),
+        group=torch.tensor(groups, dtype=torch.long),
+        query=torch.tensor(query, dtype=torch.long),
+        attempted=len(ids),
+    )
+
+
+def build_targets(g, i, schema, settings, seed):
+    rooms = i["region_rows"].tolist()
+    members = []
+    ptr = i["region_member_ptr"]
+    for r in range(len(rooms)):
+        members.append(
+            {
+                a
+                for j in range(int(ptr[r]), int(ptr[r + 1]))
+                if int(i["region_member_source"][j]) & DIRECT
+                and g["kind"][a := int(i["region_member_rows"][j])]
+                == KINDS.index("object")
+            }
+            or None
+        )
+    vocab = {v: j for j, v in enumerate(schema["object_to_label"])}
+    labels = [vocab.get(x, -1) for x in g["label"].tolist()]
+    region = content(members, labels, g["annotated"].tolist(), len(vocab))
+    base = {j for j in rooms if g["base_region"][j]}
+    neighbors, ambiguous = transitions(g, base)
+    pairs = distances(neighbors, {j: r for r, j in enumerate(rooms)})
+    ids = sample_edges(
+        g, torch.ones_like(g["rel"], dtype=torch.bool), settings["pair_budget"], seed
+    )
+    pool = Pools(g)
+    k = len(pairs["bucket"])
+    return dict(
+        region=region,
+        region_pairs=pairs,
+        region_sample=torch.randperm(k, generator=torch.Generator().manual_seed(seed))[
+            : settings["region_pair_budget"]
+        ],
+        ambiguous_portals=ambiguous,
+        edges=ids,
+        instance_pairs=approach_candidates(g, seed),
+        random=random_links(pool, ids, seed),
+        hard=pool.candidates(ids, "hard_same_region", seed),
+        distance=pool.candidates(ids, "hard_distance", seed),
+        local={
+            k: g[k]
+            for k in (
+                "kind",
+                "label",
+                "categorical",
+                "valid",
+                "text",
+                "x",
+                "edge",
+                "rel",
+                "e",
+                "ev",
+            )
+        },
+    )

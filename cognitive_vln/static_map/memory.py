@@ -1,89 +1,248 @@
-from dataclasses import dataclass, field
+"""Standalone CPU reader. Does not import model, PyG, or text encoders."""
 
+from dataclasses import dataclass
+from pathlib import Path
 import torch
-from torch import Tensor
+from .common import load
+from .data import KINDS, RELATIONS, FIELDS, EDGE_FIELDS, DISCRETE
+from .config import MEMORY, VERSION, INDEX
 
-from .config import MEMORY, identity
-from .data import KINDS
-
-
-def means(slots, owners, count):
-    out = slots.float().new_zeros((count, slots.size(1))).index_add(0, owners, slots.float())
-    sizes = owners.new_zeros(count).index_add(0, owners, torch.ones_like(owners))
-    return out / sizes[:, None]
+FRAME = "Habitat scene origin, metres, Y up, XZ horizontal; transform poses into the original scene frame"
+TYPES = dict(
+    node=KINDS, relation=RELATIONS, numeric=FIELDS, edge=EDGE_FIELDS, attribute=DISCRETE
+)
 
 
-@dataclass
-class EncoderMemory:
-    node_embeddings: Tensor
-    region_tokens: Tensor
-    region_token_owner: Tensor
-    region_rows: Tensor
-    global_tokens: Tensor
-    global_valid: bool
-    debug: dict = field(default_factory=dict)
-
-    @property
-    def region_node_index(self):
-        return self.region_rows[self.region_token_owner]
+@dataclass(frozen=True)
+class IndexedMapMemory:
+    node_embeddings: torch.Tensor
+    region_content: torch.Tensor
+    region_topology: torch.Tensor
+    region_rows: torch.Tensor
+    content_valid: torch.Tensor
 
 
-def export_memory(memory, raw, cfg, checkpoint, map_version):
-    a = cfg['settings']['architecture']
-    d = a['memory_dim']
-    g = a['global']
-    n = len(raw['ids'])
-    z, r, glob = [
-        x.detach().cpu().float()
-        for x in (memory.node_embeddings, memory.region_tokens, memory.global_tokens)
-    ]
-    rows, owner = memory.region_rows.cpu(), memory.region_token_owner.cpu()
-    actual = raw['kind'] == KINDS.index('region')
-    if (
-        not n
-        or len(set(raw['ids'])) != n
-        or z.shape != (n, d)
-        or r.shape != (len(owner), d)
-        or glob.shape != (g['num_tokens'] if g['enabled'] else 0, d)
-        or memory.global_valid != g['enabled']
-        or not torch.equal(rows, actual.nonzero().flatten())
-        or owner.ndim != 1
-        or owner.dtype != torch.long
-        or (owner < 0).any()
-        or (owner >= len(rows)).any()
-        or len(owner.unique()) != len(rows)
-        or not all(torch.isfinite(x).all() for x in (z, r, glob))
-        or not torch.allclose(z[rows], means(r, owner, len(rows)), atol=1e-5, rtol=1e-5)
-    ):
-        raise ValueError('Invalid H3 output or region owners')
+def export_memory(m, raw, index, metadata):
     return dict(
         format_version=MEMORY,
-        node_ids=raw['ids'],
-        embeddings=z,
-        local_node_index=(~actual).nonzero().flatten(),
-        region_rows=rows,
-        region_tokens=r,
-        region_token_owner=owner,
-        region_node_index=rows[owner],
-        global_tokens=glob,
-        global_valid=memory.global_valid,
-        coordinates=raw['x'][:, :3].clone(),
-        coordinate_valid=raw['valid'][:, :3].clone(),
-        node_kind=raw['kind'],
-        edge_references=dict(
-            edge_index=raw['edge'], relation=raw['rel'], features=raw['e'], valid=raw['ev']
+        node_ids=raw["ids"],
+        node_kind=raw["kind"],
+        region_ids=[raw["ids"][j] for j in index["region_rows"]],
+        **index,
+        **{k: v.detach().cpu() for k, v in vars(m).items() if k != "region_rows"},
+        coordinates=raw["x"][:, :3],
+        coordinate_valid=raw["valid"][:, :3],
+        sizes=raw["x"][:, 3:6],
+        size_valid=raw["valid"][:, 3:6],
+        other_numeric=raw["x"][:, 6:],
+        other_valid=raw["valid"][:, 6:],
+        edge_references={k: raw[k] for k in ("edge", "rel", "e", "ev")},
+        records={k: raw[k] for k in ("labels", "attrs", "origins", "texts", "source")},
+        metadata={
+            **metadata,
+            "architecture": "static_map_indexed",
+            "version": VERSION,
+            "storage_dtype": "float32",
+            "index_contract_version": INDEX,
+            "types": TYPES,
+            "coordinate_frame": FRAME,
+        },
+    )
+
+
+def same(a, b):
+    if torch.is_tensor(a):
+        return torch.is_tensor(b) and a.dtype == b.dtype and torch.equal(a, b)
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(same(v, b[k]) for k, v in a.items())
+    return a == b
+
+
+class Directory:
+    def __init__(self, data, expected=None):
+        if data.get("format_version") != MEMORY:
+            raise ValueError("expected indexed memory v1")
+        self.data = d = data
+        m = d["metadata"]
+        for key, val in dict(
+            version=VERSION,
+            architecture="static_map_indexed",
+            storage_dtype="float32",
+            types=TYPES,
+            coordinate_frame=FRAME,
+            index_contract_version=INDEX,
+        ).items():
+            if m.get(key) != val:
+                raise ValueError(key)
+        if any(
+            not m.get(k + "_hash")
+            for k in ("checkpoint", "config", "schema", "map", "text_contract")
+        ):
+            raise ValueError("missing identity")
+        for k, v in (expected or {}).items():
+            if m.get(k) != v:
+                raise ValueError("stale memory " + k)
+        self.scene = m["scene"]
+        if d["records"]["source"]["scene"] != self.scene:
+            raise ValueError("building")
+        self.nodes = {k: i for i, k in enumerate(d["node_ids"])}
+        self.rooms = {k: i for i, k in enumerate(d["region_ids"])}
+        n, r = len(self.nodes), len(self.rooms)
+        if (
+            n != len(d["node_ids"])
+            or r != len(d["region_ids"])
+            or n != len(d["node_kind"])
+        ):
+            raise ValueError("identity")
+        for k, length in [
+            ("node_embeddings", n),
+            ("region_content", r),
+            ("region_topology", r),
+        ]:
+            if (
+                d[k].shape != (length, m["memory_dim"])
+                or d[k].dtype != torch.float32
+                or not torch.isfinite(d[k]).all()
+            ):
+                raise ValueError(k)
+        for a, b in [("coordinates", "coordinate_valid"), ("sizes", "size_valid")]:
+            if (
+                d[a].shape != (n, 3)
+                or d[b].shape != (n, 3)
+                or d[b].dtype != torch.bool
+                or not torch.isfinite(d[a][d[b]]).all()
+            ):
+                raise ValueError(a)
+        rows = d["region_rows"]
+        if [d["node_ids"][j] for j in rows] != d["region_ids"] or not torch.equal(
+            d["node_embeddings"][rows], d["region_content"]
+        ):
+            raise ValueError("region alignment")
+        base = torch.zeros(n, dtype=torch.bool)
+        base[rows] = d["base_region_mask"]
+        raw = dict(kind=d["node_kind"], base_region=base, **d["edge_references"])
+        from .map_index import build_index
+
+        for k, v in build_index(raw).items():
+            if not same(v, d[k]):
+                raise ValueError("index " + k)
+        self.lookup = {}
+        for k in ("region_passage_index", "object_approach_index"):
+            self.lookup[k] = {}
+            for j, a in enumerate(d[k][0].tolist()):
+                self.lookup[k].setdefault(a, []).append(j)
+
+    def _records(self, rows):
+        d = self.data
+        return dict(
+            scene=self.scene,
+            rows=rows,
+            node_ids=[d["node_ids"][j] for j in rows],
+            **{
+                k: d[k][rows]
+                for k in (
+                    "node_embeddings",
+                    "node_kind",
+                    "coordinates",
+                    "coordinate_valid",
+                    "sizes",
+                    "size_valid",
+                )
+            },
+        )
+
+    def get_node_records(self, node_ids):
+        return self._records([self.nodes[a] for a in node_ids])
+
+    def get_region_directory(self, region_ids):
+        ids = list(region_ids)
+        rows = [self.rooms[k] for k in ids]
+        return dict(
+            scene=self.scene,
+            region_ids=ids,
+            rows=rows,
+            **{
+                k: self.data[k][rows]
+                for k in (
+                    "region_content",
+                    "region_topology",
+                    "region_rows",
+                    "base_region_mask",
+                    "content_valid",
+                )
+            },
+        )
+
+    def get_region_members(self, region_ids, node_kinds=None, deduplicate=True):
+        d = self.data
+        ptr = d["region_member_ptr"]
+        kinds = (
+            None
+            if node_kinds is None
+            else {KINDS.index(k) if isinstance(k, str) else k for k in node_kinds}
+        )
+        rows = []
+        for key in region_ids:
+            r = self.rooms[key]
+            rows.extend(
+                j
+                for j in d["region_member_rows"][ptr[r] : ptr[r + 1]].tolist()
+                if kinds is None or int(d["node_kind"][j]) in kinds
+            )
+        return self._records(list(dict.fromkeys(rows)) if deduplicate else rows)
+
+    def _links(self, k, rows):
+        edges = self.data[k][:, [j for r in rows for j in self.lookup[k].get(r, [])]]
+        return dict(index=edges, **self._records(edges[1].tolist()))
+
+    def get_region_passages(self, region_ids):
+        return self._links("region_passage_index", [self.rooms[a] for a in region_ids])
+
+    def get_object_approaches(self, object_ids):
+        rows = [self.nodes[a] for a in object_ids]
+        if any(self.data["node_kind"][j] != KINDS.index("object") for j in rows):
+            raise ValueError("expected object")
+        return self._links("object_approach_index", rows)
+
+
+def load_memory(path, expected=None):
+    return Directory(load(Path(path)), expected)
+
+
+def verify(reader, expected):
+    if not same(expected, reader.data):
+        raise ValueError("serialized data mismatch")
+    ids = expected["node_ids"]
+    if reader.get_node_records(ids)["node_ids"] != ids:
+        raise ValueError("ID mismatch")
+    for r, key in enumerate(expected["region_ids"]):
+        p = expected["region_member_ptr"]
+        rows = expected["region_member_rows"][p[r] : p[r + 1]].tolist()
+        if reader.get_region_members([key])["rows"] != rows:
+            raise ValueError("members")
+        if not same(
+            reader.get_region_directory([key])["region_topology"],
+            expected["region_topology"][[r]],
+        ):
+            raise ValueError("directory")
+    for k, fn, keys in [
+        ("region_passage_index", reader.get_region_passages, expected["region_ids"]),
+        (
+            "object_approach_index",
+            reader.get_object_approaches,
+            [
+                a
+                for j, a in enumerate(ids)
+                if expected["node_kind"][j] == KINDS.index("object")
+            ],
         ),
-        metadata=dict(
-            architecture=a['name'],
-            hidden_dim=a['hidden_dim'],
-            memory_dim=d,
-            checkpoint=checkpoint,
-            map=map_version,
-            config_id=identity(cfg['settings']),
-            schema_id=identity(cfg['schema']),
-            text_contract_id=identity(cfg['text']),
-            geometry_frame='Habitat Y up, metres',
-            storage_dtype='float32',
-            local='all non-region rows including portals',
-        ),
+    ]:
+        if not same(fn(keys)["index"], expected[k]):
+            raise ValueError(k)
+    return dict(
+        nodes=len(ids),
+        regions=len(expected["region_ids"]),
+        members=len(expected["region_member_rows"]),
+        approaches=expected["object_approach_index"].size(1),
+        passages=expected["region_passage_index"].size(1),
     )

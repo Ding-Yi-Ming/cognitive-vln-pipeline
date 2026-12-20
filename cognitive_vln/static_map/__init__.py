@@ -1,1 +1,1 @@
-"""H3 static map encoder: clean reconstruction and masked recovery."""
+"""StaticMap-IndexedMemory-v1. Standalone CPU memory is available in memory.py."""

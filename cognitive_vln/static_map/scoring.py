@@ -8,14 +8,20 @@ from torch.nn import functional as F
 
 
 def strict_matmul():
-    torch.set_float32_matmul_precision('highest')
+    torch.set_float32_matmul_precision("highest")
     torch.backends.cuda.matmul.allow_tf32 = False
-    return dict(matmul=torch.get_float32_matmul_precision(), tf32=torch.backends.cuda.matmul.allow_tf32)
+    return dict(
+        matmul=torch.get_float32_matmul_precision(),
+        tf32=torch.backends.cuda.matmul.allow_tf32,
+    )
 
 
 def similarity(vectors, gallery):
     with torch.autocast(vectors.device.type, enabled=False):
-        return F.normalize(vectors.float(), dim=-1) @ F.normalize(gallery.float(), dim=-1).T
+        return (
+            F.normalize(vectors.float(), dim=-1)
+            @ F.normalize(gallery.float(), dim=-1).T
+        )
 
 
 def ranking(scores, positive, group=None, eps=1e-6):
@@ -26,18 +32,18 @@ def ranking(scores, positive, group=None, eps=1e-6):
     group = group.cpu()
     scores, positive = scores.flatten(), positive.flatten()
     if not len(scores) or not torch.isfinite(scores).all():
-        raise ValueError('Empty or nonfinite ranking scores')
+        raise ValueError("Empty or nonfinite ranking scores")
     n = int(group.max()) + 1
 
     def count(mask):
         return torch.zeros(n).index_add_(0, group, mask.float())
 
     def maximum(x):
-        return x.new_full((n,), -torch.inf).scatter_reduce_(0, group, x, 'amax')
+        return x.new_full((n,), -torch.inf).scatter_reduce_(0, group, x, "amax")
 
     top, pos = maximum(scores), maximum(scores.masked_fill(~positive, -torch.inf))
     if not torch.isfinite(pos).all():
-        raise ValueError('Candidate set is missing a positive')
+        raise ValueError("Candidate set is missing a positive")
     winners = scores == top[group]
     t, p = count(winners), count(winners & positive)
     higher, equal = count(scores > pos[group]), count(scores == pos[group])
@@ -51,7 +57,9 @@ def ranking(scores, positive, group=None, eps=1e-6):
             level = maximum(remaining)
             same = (remaining == level[group]) & torch.isfinite(remaining)
             size = count(same)
-            found += count(same & positive) * ((k - previous) / size.clamp_min(1)).clamp(0, 1)
+            found += count(same & positive) * (
+                (k - previous) / size.clamp_min(1)
+            ).clamp(0, 1)
             previous += size
             remaining[same] = -torch.inf
         return found / count(positive)
@@ -76,15 +84,15 @@ def reproducible_encoding():
     an invalid map or a mismatched encoder aborts an export.
     """
     previous = torch.get_deterministic_debug_mode()
-    workspace = os.environ.get('CUBLAS_WORKSPACE_CONFIG')
+    workspace = os.environ.get("CUBLAS_WORKSPACE_CONFIG")
     try:
-        if workspace not in (':4096:8', ':16:8'):
-            os.environ['CUBLAS_WORKSPACE_CONFIG'] = ':4096:8'
+        if workspace not in (":4096:8", ":16:8"):
+            os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
         torch.use_deterministic_algorithms(True)
         yield
     finally:
         torch.set_deterministic_debug_mode(previous)
         if workspace is None:
-            os.environ.pop('CUBLAS_WORKSPACE_CONFIG', None)
+            os.environ.pop("CUBLAS_WORKSPACE_CONFIG", None)
         else:
-            os.environ['CUBLAS_WORKSPACE_CONFIG'] = workspace
+            os.environ["CUBLAS_WORKSPACE_CONFIG"] = workspace

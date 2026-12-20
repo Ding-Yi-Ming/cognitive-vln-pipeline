@@ -1,63 +1,68 @@
-"""Head-free offline encoding from aligned static map records."""
-
 from pathlib import Path
-
 import torch
+from .common import load
 
-from .common import file_info, load
-from .config import STRICT, VERSION, validate
-from .dataset import move
+from .views import inputs
 from .evaluation import precision
-from .memory import export_memory
-from .model import Encoder
-from .scoring import reproducible_encoding, strict_matmul
-from .views import inputs, visible
+from .targets import to_device
+from .config import identity, VERSION, validate
+from .memory import export_memory, load_memory as load_memory
+from .model import IndexedMapEncoder
+from .views import clean_view
+from .map_index import build_index
+
+
+def open_encoder(path, device="cpu"):
+    state = load(Path(path))
+    return StaticMapEncoder(state, device)
 
 
 class StaticMapEncoder:
-    def __init__(self, checkpoint, device='cuda'):
-        self.device = torch.device(device)
-        self.checkpoint = file_info(checkpoint)
-        state = load(Path(checkpoint))
+    def __init__(self, state, device="cpu"):
+        if isinstance(state, (str, Path)):
+            state = load(Path(state))
         if (
-            state.get('version') != VERSION
-            or 'encoder' not in state
-            or state['config'].get('version') != VERSION
+            state.get("version") != VERSION
+            or "encoder" not in state
+            or "optimizer" in state
         ):
-            raise ValueError('Expected an H3 encoder_only.pt')
-        self.config = state['config']
-        self.source = state['source_checkpoint']
-        settings = validate(self.config['settings'])
-        self.model = Encoder(
-            self.config['schema'], self.config['text']['dimension'], settings['architecture']
+            raise ValueError("expected indexed encoder_only.pt")
+        self.device = torch.device(device)
+        self.cfg = validate(state["config"])
+        self.schema, self.text, self.meta = (
+            state["schema"],
+            state["text"],
+            state["metadata"],
         )
-        self.model.load_state_dict(state['encoder'], strict=True)
+        self.model = IndexedMapEncoder(
+            self.schema, self.text["dimension"], self.cfg["architecture"]
+        )
+        self.model.load_state_dict(state["encoder"])
         self.model.to(self.device).eval()
 
     @torch.inference_mode()
-    @reproducible_encoding()
-    def encode_graph(self, graph, text_vectors, text_metadata, *, strict_vectors=None, map_version=None):
-        strict_matmul()
-        expected = self.config['text']
-        for key in ('checkpoint', 'revision', 'dimension', 'pooling', 'normalization', 'frozen'):
-            if text_metadata.get(key) != expected.get(key):
-                raise ValueError(f'Text feature contract mismatch: {key}')
+    def encode_graph(self, raw, vectors, text_metadata, node_ids, texts, map_version):
         if (
-            text_vectors.shape != (len(graph['ids']), expected['dimension'])
-            or not torch.isfinite(text_vectors).all()
+            text_metadata != self.text
+            or raw["ids"] != node_ids
+            or raw["texts"] != texts
+            or len(set(node_ids)) != len(node_ids)
         ):
-            raise ValueError('Invalid aligned text matrix')
-        batch = inputs(graph, self.config['schema'], text_vectors.cpu().float())
-        t = self.config['settings']['training']
-        if t['mask_protocol'] == STRICT:
-            if (
-                strict_vectors is None
-                or strict_vectors.shape != text_vectors.shape
-                or not torch.isfinite(strict_vectors).all()
-            ):
-                raise ValueError('Sanitized vectors required')
-            batch['strict_text'] = strict_vectors.cpu().float()
-        v = visible(move(batch, self.device), protocol=t['mask_protocol'])
-        with precision(self.device, t['precision']):
-            memory = self.model(v)
-        return export_memory(memory, graph, self.config, self.source, map_version or graph.get('source'))
+            raise ValueError("text contract / row mismatch")
+        g = inputs(raw, self.schema, vectors.detach().cpu().float())
+        idx = build_index(g)
+        view = clean_view(to_device(g, self.device))
+        with precision(self.device, self.cfg["training"]["precision"]):
+            m = self.model(view, to_device(idx, self.device))
+        return export_memory(
+            m,
+            raw,
+            idx,
+            dict(
+                **self.meta,
+                scene=raw["source"]["scene"],
+                map_hash=identity(map_version),
+                map_version=map_version,
+                memory_dim=self.cfg["architecture"]["memory_dim"],
+            ),
+        )

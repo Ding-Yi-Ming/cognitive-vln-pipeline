@@ -1,36 +1,44 @@
-# 静态地图编码器 · H3 三级离线记忆
+# StaticMap-IndexedMemory-v1
 
-本文记录目前可运行的实验。[地图记忆与按需读取](map_memory.md) 说明后续研究方向。每个原始节点保留一行，同时输出可变数量的区域摘要。只缩小向量维度，尚未减少局部节点数量。
+唯一配置为 [static_map_indexed.json](../configs/static_map_indexed.json)。离线训练使用完整地图和冻结 NeoBERT 特征。当前阶段验证保真与按索引访问，不学习压缩预算、指令读取、历史建模或动作决策。
 
-在原有 MP3D 转换结果上学习节点表示。只读取转换清单和 map.json 中的原生几何、语义和来源信息。61 栋训练，11 栋验证，18 栋测试。后两组保留 reference_only 标记。所有结果仅解释特权静态图表示，不推断导航成功率。转换过程本身的限制见 [官方地图转换](official_training_map.md)。
+## 运行
 
-## 实现与数据边界
+安装 requirements-static-map.txt 中的依赖。已有 prepared 缓存时直接训练。如需从官方转换图重建缓存，再安装 requirements-static-map-text.txt 并执行前两步。模型放在 models/NeoBERT，保留 Hugging Face 下载元数据，版本见 text.py。
 
-- 以 JSON 中各类的原顺序拼接 geometry.nodes、entities、regions、region_groups、portals 和全部 targets。每个 target 按所属实体与原始序号获得 approach 行。按 ID 一一导出，区域质心来自成员坐标，接近点坐标来自绑定节点。缺失位置不参加坐标和相对几何监督。坐标为 Habitat Y 向上，长度为米，面积为平方米。此转换没有原始朝向和独立的置信度，不从边路径猜测朝向。
-- 不读取 decision_graph、轨迹、专家动作或覆盖审计。保留有方向的原生几何边、成员、锚点、接近点及 connected_passage 引用。相同的双向成员声明只计一次。原生边的长度、净空、宽度来自地图，位移、直线距离、单位方向来自有效端点。单向引用有带方向标签的反向消息，反向消息保留原边坐标系。所有平行边和反向边按无序端点对同时移除。仅对有记录的关系做分类。
-- 原始文件保持独立，记录路径、文件属性和转换版本。训练词表与归一化只拟合训练图。缺失、未知和遮蔽分开编码。坐标或尺寸被遮蔽时同步隐藏边界框，遮蔽坐标的节点不接收可还原该坐标的边向量。
-- 冻结 [NeoBERT](https://huggingface.co/chandar-lab/NeoBERT) 和 [EdgeCoder-31M](https://huggingface.co/knowledgator/EdgeCoder-31M)。加载预训练编码部分，NeoBERT 排除 MLM 头。按固定模板编码相同文本，排除 padding 和特殊标记后做均值池化并 L2 归一。记录实际参数量、配置、版本和单条与补齐批次的一致性。text_index.pt 存公共文本表、逐图 ID、文本行索引，两个同名缓存分别存向量表。训练不调用教师。
-- 使用 [PyG TransformerConv](https://pytorch-geometric.readthedocs.io/en/latest/generated/torch_geometric.nn.conv.TransformerConv.html)，宽度 256、8 头、FFN 512、dropout 0.1。公共层使用相同初值，输入和输出语义适配器按各自冻结特征维度构造。两组分别优化。
-- 当前契约有 5 类节点、10 种关系、17 个节点数值、7 个离散属性和 10 个边数值。没有补造朝向、路径折线、可通行性或 approach_side。地图数据及文本模型仍受各自许可约束。
-
-## H3 入口
-
-- [实际前向和权重](static_map_h3_design.md)
-- [数据、遮蔽和候选](static_map_h3_data_contract.md)
-- [训练顺序、选轮和测试](static_map_h3_experiments.md)
-- [报告模板](static_map_h3_results_template.md)
-
-`python -m cognitive_vln.static_map --help` 列出所有阶段。使用 PyTorch 2.8 和 PyG 2.7，依赖见 requirements-static-map.txt。已有完整 prepared 时无需重新建图。严格对照额外需要本地冻结文本模型和 requirements-static-map-text.txt。完整示例见 scripts/run_static_map_h3.sh。
-
-```python
-from cognitive_vln.static_map.inference import StaticMapEncoder
-
-encoder = StaticMapEncoder("runs/E4/seed_173/neobert/export/encoder_only.pt", "cuda")
-result = encoder.encode_graph(graph, text_vectors, text_metadata)
-assert result["node_ids"] == graph["ids"]
-assert result["embeddings"].shape[1] == result["metadata"]["memory_dim"]
+```bash
+python -m cognitive_vln.static_map prepare --maps maps --out prepared
+python -m cognitive_vln.static_map cache-text --prepared prepared --models models
+PREPARED=prepared OUT=runs/static_map_indexed_v1 bash scripts/train_static_map_indexed.sh
 ```
 
-graph 使用 data.graph 或 prepared 的原始图记录。text_vectors 必须严格按图内 ID 顺序对齐。去派生摘要的独立训练配置需要额外传入 strict_vectors。
+maps 下使用 train、reference_only/val_unseen、reference_only/test 各自的 manifest.json 与逐建筑 map.json。划分固定为 61、11、18 栋。只在训练集拟合词表、归一化和类别权重。检查节点 ID、文本与缓存行对齐。用 --train-only 在选轮后停止，再用同一命令加 --resume 继续验收。恢复时检查配置、代码和数据版本。文件版本依赖属性和已有来源声明，不能证明文件内容未被改写。
 
-[首轮 13 组结果与限制](../reports/static_map_h3_primary.md) 记录同预算对照、逐建筑差异与独立复读结果。
+## 表示和监督
+
+每栋图单独计算。两层局部图网络后，按物体、几何与接近点、边界三组做注意力聚合，分别保留有效位。直接物体另有求和分支。区域自身与聚合结果生成 C，两层区域与通路网络生成 T。两者门控回传，局部再细化一次。输出 N 行节点向量和各 R 行的 C、T，默认宽度 256。区域节点行取 C。无区域时区域表为空，空图拒绝。
+
+C 只监督去重后的直接记录物体。未知类别、无支持目标单列，计数用 log1p。T 的基础区域距离按 1、2、3、至少 4 跳和不可达分桶。父子关系不提供物理捷径。多正例检索排除其他正确答案。固定候选用 FP32 评分。按验证集 clean loss 最小选轮，同分取早，选定后才评测测试集。
+
+## 记忆契约
+
+- 精确保留转换图的节点 ID、类型、数值、有效位、关系及其特征。坐标为 Habitat 原场景坐标，Y 向上，XZ 水平。长度为米，面积为平方米，楼层为编号，方向为单位向量。数值按输入图 FP32 保存，缺失看有效位，质心来源见 origins。
+- 标签、属性、来源和文本在 records 归档。读取诊断头时不提供这些答案字段。原始照片、完整网格及未转换的源字段只在源数据归档。当前不支持额外 elevation_connectors 或任意自建图格式。
+- region_rows 将区域序号映射到节点行。region_member_ptr/rows 为区域到节点的分段表，node_region_ptr/rows 反向查关联区域。来源位 1 为直接、2 为锚点、4 为派生、8 为边界，可组合。反查包含锚点关联，不能据此认定直接归属。未关联节点单列。
+- 每列表达一条关系。region_passage_index 为区域序号、对侧区域或边界节点行、原始边号。region_parent_index 为子、父区域序号。object_approach_index 为物体、接近点节点行。derived_membership_index 为区域序号、物体行、接近点行。
+
+```python
+from cognitive_vln.static_map.memory import load_memory
+m = load_memory(path, expected={"scene": scene})
+directory = m.get_region_directory(region_ids)
+members = m.get_region_members(region_ids, node_kinds=["object"])
+records = m.get_node_records(members["node_ids"])
+passages = m.get_region_passages(region_ids)
+approaches = m.get_object_approaches(members["node_ids"])
+```
+
+## 验收
+
+seed_173/neobert 下保存 history.json、last.pt、best_preservation.pt、encoder_only.pt 和 diagnostic_heads.pt。逐建筑查看 evaluation_*.json、field_coverage.json、index_validation.json 和 memory_access_report.json。export_manifest.json 单列向量及其余存储开销。memories 下每栋一个文件。旧格式拒绝加载。
+
+用 python -m pytest -q tests/test_static_map_indexed.py 运行合成图回归。该测试使用模拟文本，无法证明真实地图精度或下游导航收益。
