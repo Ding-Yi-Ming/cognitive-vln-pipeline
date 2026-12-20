@@ -140,3 +140,20 @@ def test_cached_identity_replay_uses_old_wrong_label_verdict():
     final,report=replay_identity_reviews(rows,{"cross_source_identity_review":review})
     assert set(final)=={"a"} and final["a"]["category"]=="dishwasher"
     assert rows["a"]["category"]=="refrigerator" and report["gpt_calls"]==0
+
+
+def test_identity_replay_cannot_reuse_aquarium_point_for_painting():
+    from cognitive_vln.pipeline.point_landmarks import POINT_MODE
+    from cognitive_vln.semantic.cross_source_identity import replay_identity_reviews
+
+    rows = {"a": {"category": "aquarium", "localization_mode": POINT_MODE,
+                  "attributes": [{"values": {"material_hint": "glass", "proposal_hint": "aquarium"}}]},
+            "b": {"category": "chair", "attributes": []}}
+    review = {"pairs": {"x": {"reference": "a", "target": "b", "point_candidate": True, "distance_m": .4}},
+              "verdicts": {"x": {"relation": "distinct", "reference_category": "painting",
+                                 "target_category": "chair", "reference_category_correct": False,
+                                 "target_category_correct": True}}, "coverage": {"x": True}}
+    active, report = replay_identity_reviews(rows, {"cross_source_identity_review": review})
+    assert set(active) == {"b"}
+    assert report["category_corrections"]["a"]["excluded"] == "reviewed_category_requires_surface"
+    assert rows["a"]["category"] == "aquarium"

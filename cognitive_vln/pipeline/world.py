@@ -11,9 +11,32 @@ from ..habitat import camera_points, direction, signed_turn
 from ..io import file_digest, read_json, relpath, write_json
 from ..sam31_detector import UNLABELED
 from .depth_quality import DepthQuality
+from .material_risk import point_material
 from .point_landmarks import POINT_MODE, point_from_mask
 from .object_fusion import LARGE_OBJECTS, evidence_policy, geometry_match, summarize_observations, supported, landmark_hint_conflict
-from .surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, FIELD as SURFACE_FIELD, VOXEL_CATEGORIES, encode_surface, observed_voxels, strong_surface_match
+from .surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, FIELD as SURFACE_FIELD, encode_surface, observed_voxels, strong_surface_match
+
+
+def mask_samples(depth, polygon, limit):
+    h, w = depth.shape
+    mask = Image.new("1", (w, h))
+    ImageDraw.Draw(mask).polygon([(u * (w - 1), v * (h - 1)) for u, v in polygon], fill=1)
+    v, u = np.where(mask)
+    values = depth[v, u]
+    return v, u, np.isfinite(values) & (values > .15) & (values < limit)
+
+
+def project_surface(depth, v, u, valid, camera, source, category):
+    """Project only the pixels retained by the caller's depth quality gate."""
+    v, u = v[valid], u[valid]
+    support = camera_points(u, v, depth[v, u], camera)
+    center = np.median(support, axis=0).tolist()
+    bounds = np.quantile(support, [.05, .95], axis=0).tolist()
+    surface = graph_surface = None
+    if source == "sam31_rgbd" and category not in {"door", "doorway"}:
+        surface = encode_surface(support)
+        graph_surface = encode_surface(support, GRAPH_VOXEL_M)
+    return center, bounds, surface, graph_surface
 
 
 def rgb_mask_area(polygon, rgb_size):
@@ -363,7 +386,9 @@ class World:
 
     def sam31_range_report(self):
         """Counts describe detections, not unique physical instances."""
-        return {"protocol": "sam31_mask_area_quality_v8_semantic_points",
+        return {"protocol": "sam31_mask_area_quality_v9_material_points",
+                "sensor_depth_min_m": self.depth_quality.min_depth_m,
+                "sensor_depth_max_m": self.object_depth_limit,
                 "max_range_m": None, "distance_limit_applied": False,
                 "min_mask_area_fraction": self.object_policy["min_mask_area_fraction"],
                 "depth_quality": "local_surface_quality_v1",
@@ -418,12 +443,7 @@ class World:
                 (mirrors if row["category"].lower() == "mirror" else mirror_hints).append(np.asarray(mask, dtype=bool))
         for item, area_info in candidates:
             polygon = item["polygon"]
-            mask = Image.new("1", (w, h))
-            ImageDraw.Draw(mask).polygon([(u * (w - 1), v * (h - 1)) for u, v in polygon], fill=1)
-            v, u = np.where(mask)
-            values = depth[v, u]
-            valid = np.isfinite(values) & (values > .15) & (
-                values < (self.object_depth_limit if admission else 6.))
+            v, u, valid = mask_samples(depth, polygon, self.object_depth_limit if admission else 6.)
             center = None
             bounds = None
             surface = None
@@ -433,25 +453,14 @@ class World:
             point_mode = False
             if admission:
                 profile = item.get("surface_risk_profile") if item.get("landmark_proposal") else None
-                material = item.get("material_hint")
                 # Transparent glass/plastic and mirrors never enter the measured
                 # surface path; transmitted background is not object geometry.
-                point_mode = bool(profile and (material in {"glass", "transparent_plastic"} or
-                    (item.get("proposal_hint") or item["category"]) == "mirror"))
-                original_valid = valid
-                if not point_mode:
-                    valid, range_details, problem = self.depth_quality(
-                        depth, v, u, valid, camera, self.object_policy)
-                    # Keep the ordinary path unchanged. Material/shape-risk
-                    # candidates with failed depth are visual landmarks only.
-                    point_mode = bool(profile and problem)
-                    if problem and not point_mode:
-                        reject(item, problem, **area_info, **range_details)
-                        continue
+                point_mode = bool(profile and point_material(
+                    item.get("proposal_hint") or item["category"], item.get("material_hint")))
                 if point_mode:
                     center, range_details = point_from_mask(
-                        depth, v, u, original_valid, camera, self.object_depth_limit)
-                    valid = np.zeros_like(original_valid, dtype=bool)
+                        depth, v, u, valid, camera, self.object_depth_limit)
+                    valid = np.zeros_like(valid, dtype=bool)
                     if center is None:
                         reject(item, "point_localization_no_depth", polygon=polygon,
                                **area_info, **range_details)
@@ -459,23 +468,22 @@ class World:
                     self.sam31_range_counts["semantic_point_only"] += 1
                     self.sam31_range_counts["semantic_point_xyz"] += 1
                     self.sam31_range_counts[range_details["point_reason"]] += 1
+                else:
+                    valid, range_details, problem = self.depth_quality(
+                        depth, v, u, valid, camera, self.object_policy)
+                    if problem:
+                        reject(item, problem, **area_info, **range_details)
+                        continue
                 median_range = range_details.get("median_range_m")
             if valid.sum() >= 3:
                 # Transient live and non-SAM detections retain their original depth logic.
                 if not admission:
+                    values = depth[v, u]
                     median = np.median(values[valid])
                     valid &= np.abs(values - median) < max(.25, .17 * median)
                 if valid.sum() >= 3:
-                    support = camera_points(u[valid], v[valid], values[valid], camera)
-                    center = np.median(support, axis=0).tolist()
-                    bounds = np.quantile(support, [.05,.95], axis=0).tolist()
-                    if source == "sam31_rgbd" and item["category"].lower() in VOXEL_CATEGORIES | {UNLABELED}:
-                        surface = encode_surface(support)
-                    if (source == "sam31_rgbd"
-                            and item["category"].lower() not in {"door", "doorway"}):
-                        graph_surface = encode_surface(support, GRAPH_VOXEL_M)
-                        if not surface:
-                            surface = encode_surface(support)
+                    center, bounds, surface, graph_surface = project_surface(
+                        depth, v, u, valid, camera, source, item["category"].lower())
             # All new offline landmarks require XYZ. Point-only material
             # landmarks may use an approximate nearby depth sample instead.
             if admission and center is None:

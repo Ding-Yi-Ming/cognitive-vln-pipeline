@@ -74,8 +74,7 @@ INTRINSIC = {
     "ladder":("unknown","thin"),
 }
 # Generic official labels omit material (notably table, cabinet, vase).
-# Do not assume glass. Retain a visual point-only hypothesis if standard
-# admission fails; successful normal observations are unchanged.
+# Shape is a review cue only. It cannot replace a measured surface.
 POTENTIAL = {
     **{k:"horizontal" for k in ("table","coffee table","dining table","side table","desk","shelf","counter")},
     **{k:"vertical" for k in ("cabinet","wardrobe","dresser","shower","picture frame","refrigerator","dishwasher","oven","microwave")},
@@ -86,6 +85,25 @@ POTENTIAL = {
 # Structural glazing remains in the exploration hazard layer, not the object
 # inventory; a raised window must pass native floor-reaching safety checks.
 STRUCTURAL_GLASS=("glass shower door","glass shower partition","glass railing","glass window")
+TABLE_FAMILY = {"table", "coffee table", "dining table", "side table"}
+
+
+def point_material(category, material):
+    return category == "mirror" or material in {"glass", "transparent_plastic"}
+
+
+def reviewed_point_allowed(category, observations):
+    """A correction invalidates material inferred for a different object class."""
+    if point_material(category, INTRINSIC.get(category, (None,))[0]):
+        return True
+    for obs in observations:
+        values = obs["values"]
+        hint = values.get("proposal_hint") or values.get("discovery_category")
+        if hint != category and not {hint, category} <= TABLE_FAMILY:
+            return False
+        if not point_material(category, values.get("material_hint")):
+            return False
+    return bool(observations)
 
 def active_material_prompts(base):
     allowed=set(base)
@@ -102,9 +120,8 @@ def risk_proposal(raw, base):
     canonical=prompts.get(primary,(primary,None,None))[0]
     # A specific table subtype and generic table are a compatible family;
     # don't transfer a glass cup's attributes to the table carrying it.
-    tables={"table","coffee table","dining table","side table"}
     candidates=[p for p in labels if p in prompts and
-                (prompts[p][0]==canonical or {prompts[p][0],canonical}<=tables)]
+                (prompts[p][0]==canonical or {prompts[p][0],canonical}<=TABLE_FAMILY)]
     if candidates:
         p=next((p for p in candidates if prompts[p][0]==canonical),candidates[0])
         _,material,profile=prompts[p]

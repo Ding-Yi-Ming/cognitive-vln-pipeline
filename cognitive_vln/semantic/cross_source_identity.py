@@ -5,6 +5,7 @@ from time import perf_counter
 import numpy as np
 from scipy.spatial import cKDTree
 from ..pipeline.point_landmarks import point_only
+from ..pipeline.material_risk import reviewed_point_allowed
 from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface, voxel_centers
 from ..pipeline.teacher import TeacherError
 from ..mapping.original_photos import is_original_ref
@@ -216,6 +217,11 @@ def replay_identity_reviews(rows,audit):
         cat=verdicts[eid]["category"]
         if cat!=row.get("category"):
             corrected[eid]={"before":row.get("category"),"after":cat}
+            # This replay has no frozen RGB-D catalog for a surface retry.
+            if point_only(row) and not reviewed_point_allowed(cat, row["attributes"]):
+                corrected[eid]["excluded"] = "reviewed_category_requires_surface"
+                del out[eid]
+                continue
             row=deepcopy(row)
             row["category"]=cat
             row["vlm_annotation"]={**row.get("vlm_annotation",{}),"category":cat,

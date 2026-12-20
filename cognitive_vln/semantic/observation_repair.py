@@ -5,7 +5,7 @@ from copy import deepcopy
 import numpy as np
 
 from ..io import digest
-from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface, voxel_centers
+from ..pipeline.surface_voxels import FIELD, GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface, voxel_centers
 from ..pipeline.point_landmarks import point_only, representative_point
 
 REPAIR_PROTOCOL = "retained_measured_surface_without_reclustering_v1"
@@ -187,6 +187,58 @@ def merge_identity_observations(reference, donor, donor_id, plan):
             out.update(position=bounds.mean(axis=0).tolist(),anchors=[])
             out.pop("region_binding",None)
     return out
+
+
+def recover_reviewed_surface(row, category, frozen):
+    """Retry the ordinary depth gate on original masks after a point loses eligibility."""
+    from ..mapping.build import load_depth
+    from ..pipeline.depth_quality import DepthQuality
+    from ..pipeline.world import mask_samples, project_surface
+    from .mixed_instance_recovery import verified_path
+
+    metadata = frozen.get("metadata", {})
+    policy = metadata.get("object_policy")
+    limits = metadata.get("range_report", {})
+    if not policy or not limits or not frozen.get("recovery_views"):
+        return None
+    quality = DepthQuality(min_depth_m=limits["sensor_depth_min_m"])
+    kept = []
+    for obs in row["attributes"]:
+        values = obs["values"]
+        source = frozen["recovery_views"].get(obs["frame"])
+        if not source or values.get("possible_reflection") or not values.get("polygon"):
+            continue
+        camera = source["camera"]
+        depth = np.asarray(load_depth(verified_path(source["depth"]))).squeeze()
+        if depth.shape != (camera["height"], camera["width"]):
+            raise ValueError("review depth calibration mismatch")
+        v, u, valid = mask_samples(depth, values["polygon"], limits["sensor_depth_max_m"])
+        valid, details, problem = quality(depth, v, u, valid, camera, policy)
+        if problem:
+            continue
+        center, bounds, surface, graph = project_surface(
+            depth, v, u, valid, camera, "sam31_rgbd", category)
+        if not graph:
+            continue
+        # The original material and approximate position remain in the frozen evidence.
+        measured = dict(values)
+        for key in ("localization_mode", "material_hint", "material_prompt", "surface_risk_profile"):
+            measured.pop(key, None)
+        measured.update(center_xyz=center, bounds_xyz=bounds, depth_quality=details,
+                        depth_supported_pixels=int(valid.sum()), mask_pixels=len(u),
+                        median_range_m=details["median_range_m"],
+                        median_mask_range_m=details["median_mask_range_m"])
+        measured[FIELD], measured[GRAPH_FIELD] = surface, graph
+        kept.append({**obs, "values": measured})
+    if not kept:
+        return None
+    result = dict(row, attributes=kept)
+    for key in ("localization_mode", "localization_quality", "glass_distance_supports",
+                "point_space_member_ids", "merged_entity_ids"):
+        result.pop(key, None)
+    result = trim_observations(result, [])
+    result["observation_repair"]["reason"] = "reviewed_category_requires_surface"
+    return result
 
 
 def repaired_rows(frozen,audit):

@@ -11,6 +11,7 @@ import numpy as np
 from ..habitat import camera_points, direction, signed_turn
 from ..io import file_digest, read_json, relpath, write_json
 from ..pipeline.world import length, vector
+from ..pipeline.material_risk import reviewed_point_allowed
 from ..pipeline.point_landmarks import POINT_MODE, point_only, captured_poses
 from ..mapping.build import load_depth, read_traces, INSTANCE_FUSION_PROTOCOL, INSTANCE_FUSION_METHOD
 from ..mapping.original_photos import is_original
@@ -798,6 +799,12 @@ def build_geometry_evidence(auto, review, capture, traces, *, region_reviewer=No
         if atomic and (patch["status"]=="rejected" or object_category(category) is None):
             excluded[eid]={"category":category,"reason":
                            "gpt_rejected" if patch["status"]=="rejected" else "non_object_review_correction"}
+            del entities[eid]
+            continue
+        if (patch["status"] != "rejected" and category != row["category"] and point_only(row)
+                and not reviewed_point_allowed(category, row.get("detections", []))):
+            # A late semantic patch cannot turn a previously frozen point into a surface.
+            excluded[eid] = {"category": category, "reason": "reviewed_category_requires_surface"}
             del entities[eid]
             continue
         row.update(status=patch["status"],review_evidence=patch["evidence_refs"])

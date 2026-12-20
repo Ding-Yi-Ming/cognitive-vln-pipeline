@@ -21,6 +21,8 @@ from ..run_identity import code_revision, require_current_revision
 from ..sam31_detector import UNLABELED, segmentation_mode
 from ..worker import ModelWorker
 from ..performance import timed, record_details
+from ..pipeline.material_risk import reviewed_point_allowed
+from ..pipeline.point_landmarks import point_only
 from ..pipeline.teacher import DEFAULT_GPT_MODEL
 from ..mapping.object_vocabulary import object_category, normalize_label
 from .targeted_object_review import panel
@@ -378,6 +380,8 @@ def freeze_instances(entities, image_for, output, config, *, identity, metadata,
         from .mixed_instance_recovery import capture_recovery_views
         refs = {ref for rec in records.values() for ref in
                 set(rec.get("view_images",{})) | set(rec.get("survey_views",{}))}
+        refs.update(obs["frame"] for row in entities.values() if point_only(row)
+                    for obs in row["attributes"])
         artifact["recovery_views"] = capture_recovery_views(view_catalog,image_for,refs)
     if projection_report is not None:
         projection_report["saved"]=sum(len(r.get("projected_contexts",[])) for r in records.values())
@@ -577,7 +581,7 @@ def apply_labels(frozen, audit):
     if audit.get("native_incremental"):
         from .native_incremental import apply_incremental
         return apply_incremental(frozen,audit)
-    from .observation_repair import repaired_rows
+    from .observation_repair import repaired_rows, recover_reviewed_surface
     # Public callers may still pass the original frozen artifact. Reproduce
     # the exact pre-review mask inheritance before applying semantic repairs.
     from .pre_review_geometry import replay_premerge
@@ -603,6 +607,10 @@ def apply_labels(frozen, audit):
         category=verdict["category"]
         if carrier_profile and category in ATTRIBUTE_ONLY_PROMPTS:
             continue
+        if point_only(row) and not reviewed_point_allowed(category, row["attributes"]):
+            row = recover_reviewed_surface(row, category, frozen)
+            if row is None:
+                continue
         row["category"]=category
         row["kind"]="portal" if category in {"door","doorway"} else "landmark"
         row["vlm_annotation"]={**verdict,"model":audit["model"],"protocol":audit.get("annotation_protocol", PROTOCOL),

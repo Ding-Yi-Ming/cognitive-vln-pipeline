@@ -288,3 +288,86 @@ def test_glass_space_real_unlabeled_category_uses_distinct_material_hints():
     b["attributes"][0]["values"].update(category=UNLABELED,material_hint="glass")
     assert glass_point_category(a)=="table"
     assert glass_point_category(b)=="vase"
+
+
+def _point_candidate(hint, depth):
+    from cognitive_vln.pipeline.world import World
+    from cognitive_vln.sam31_detector import UNLABELED
+    from cognitive_vln.semantic.landmark_mapping import mark_fixed_proposals
+
+    world = World("test", {"cell_m": .1, "floor_bin_m": .48}, {"radius_m": .1})
+    item = {"category": UNLABELED, "proposal_hint": hint, "proposal_source": "text",
+            "polygon": [[.3,.3],[.7,.3],[.7,.7],[.3,.7]], "confidence": .9}
+    inputs = mark_fixed_proposals({"detections": [item]})
+    report = world.detect(inputs, "f0:front", depth, CAM, None, rgb_size=(100,100))
+    return world, report
+
+
+def test_shape_risk_cannot_bypass_surface_admission():
+    from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD
+
+    for hint in ("blind", "curtain", "light fixture", "table", "cabinet", "plate", "stainless steel sink"):
+        depth = np.full((100,100), 3., np.float32)
+        depth[25:75,25:75] = 0.
+        depth[45,45] = 2.
+        world, report = _point_candidate(hint, depth)
+        assert not world.entities
+        assert report["rejected"][0]["reason"] == "insufficient_resolved_surface"
+        assert not world.sam31_range_counts["semantic_point_only"]
+        depth[:] = 2.
+        world, _ = _point_candidate(hint, depth)
+        row = next(iter(world.entities.values()))
+        assert "localization_mode" not in row
+        assert row["attributes"][0]["values"][GRAPH_FIELD]
+
+
+def _review_candidate(tmp_path, hint, category, depth):
+    from cognitive_vln.semantic.instance_labeler import apply_labels
+    from cognitive_vln.semantic.mixed_instance_recovery import file_record
+    from copy import deepcopy
+
+    world, _ = _point_candidate(hint, depth)
+    row = next(iter(world.entities.values()))
+    assert row["localization_mode"] == POINT_MODE
+    original = deepcopy(row)
+    ref = "f0:front"
+    path = tmp_path / "depth.npy"
+    np.save(path, depth)
+    frozen = {"instances": {"s": row},
+              "metadata": {"object_policy": world.object_policy, "range_report": world.sam31_range_report()},
+              "recovery_views": {ref: {"camera": CAM, "depth": file_record(path)}}}
+    audit = {"model": "test", "objects": {"s": {"status": "confirmed", "category": category,
+                                                 "evidence_refs": [ref], "review_stage": "gpt"}}}
+    active = apply_labels(frozen, audit)
+    assert row == original
+    return active
+
+
+def test_review_reprojects_only_real_surfaces_after_category_correction(tmp_path):
+    from cognitive_vln.pipeline.surface_voxels import FIELD, GRAPH_FIELD
+
+    depth = np.full((100,100), 2., np.float32)
+    for hint, category in (("aquarium","painting"), ("glass aquarium","picture"),
+                           ("transparent shower curtain","screen"), ("transparent shower curtain","curtain")):
+        row = _review_candidate(tmp_path, hint, category, depth)["s"]
+        assert row["category"] == category and "localization_mode" not in row
+        v = row["attributes"][0]["values"]
+        assert "localization_mode" not in v and "material_hint" not in v
+        assert v[FIELD] and v[GRAPH_FIELD] and supported(v, DEFAULT_POLICY)
+        assert v["depth_quality"]["method"] == "local_surface_quality"
+        assert row["position"] is not None
+    depth[25:75,25:75] = 0.
+    depth[45,45] = 2.
+    assert not _review_candidate(tmp_path, "glass aquarium", "picture", depth)
+
+
+def test_review_retains_eligible_points_only(tmp_path):
+    from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD
+
+    depth = np.full((100,100), 2., np.float32)
+    for hint, category in (("glass cabinet","mirror"), ("mirror","mirror"), ("glass table","coffee table"),
+                           ("transparent shower curtain","shower curtain"), ("aquarium","aquarium")):
+        row = _review_candidate(tmp_path, hint, category, depth)["s"]
+        assert row["localization_mode"] == POINT_MODE
+        assert row["category"] == category
+        assert GRAPH_FIELD not in row["attributes"][0]["values"]

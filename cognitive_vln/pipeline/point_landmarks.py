@@ -145,7 +145,7 @@ GLASS_SPACE_M = 3.0
 
 def glass_point_category(row):
     """Restrict the lossy spatial policy to explicitly glass point hypotheses."""
-    if not point_only(row):
+    if not point_only(row) or row.get("category") == "mirror":
         return None
     observations = row.get("detections", row.get("attributes", []))
     from .material_risk import MATERIAL_PROMPTS
