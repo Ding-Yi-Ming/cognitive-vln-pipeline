@@ -10,7 +10,8 @@ from .data import KINDS, RELATIONS, FIELDS
 from .scoring import strict_matmul
 from .config import INDEX, TARGETS, VERSION, identity, validate
 from .map_index import build_index, validate_index
-from .targets import build_targets, to_device
+from .targets import build_targets, to_device, sample_targets
+from .candidates import Pools
 from .views import clean_view
 from .evaluation import precision
 from .model import IndexedMapEncoder, DiagnosticHeads
@@ -77,6 +78,7 @@ def prepare(ds, root, cfg):
             base=int(g["base_region"].sum()),
             groups=int((~idx["base_region_mask"]).sum()),
             unassigned=len(idx["unassigned_node_rows"]),
+            known_empty=int(target["region"]["known_empty"].sum()),
             unsupported_content=int((~target["region"]["presence_valid"].any(1)).sum()),
             ambiguous_portals=target["ambiguous_portals"],
         )
@@ -120,11 +122,12 @@ def peak():
     )
 
 
-def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, epoch):
+def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, pools, epoch):
     start = time.perf_counter()
     enc.train()
     head.train()
     t = cfg["training"]
+    sampling = {}
     order = ds.scenes.copy()
     random.shuffle(order)
     rows = []
@@ -136,8 +139,21 @@ def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, epoch):
         )
         opt.param_groups[0]["lr"] = lr[-1]
         opt.zero_grad(set_to_none=True)
+        idx, fixed = cache[scene]
+        seed = t["seed"] + epoch * len(ds.scenes) + ds.scenes.index(scene)
+        sampled = sample_targets(ds.graphs[scene], fixed, t, seed, pools[scene])
+        rel = ds.graphs[scene]["rel"][sampled["edges"]]
+        sampling[scene] = dict(
+            seed=seed,
+            edges_by_relation=dict(
+                zip(RELATIONS, torch.bincount(rel, minlength=len(RELATIONS)).tolist())
+            ),
+            region_pairs=len(sampled["region_sample"]),
+            link_queries=len(sampled["random"]["query"]),
+            approach_queries=len(sampled["instance_pairs"]["hard"]),
+        )
         mem, _, total, terms, counts, _ = one(
-            enc, head, ds.graphs[scene], *cache[scene], cfg, weights, device
+            enc, head, ds.graphs[scene], idx, sampled, cfg, weights, device
         )
         total.backward()
         for k in grads:
@@ -161,6 +177,7 @@ def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, epoch):
         seconds=time.perf_counter() - start,
         lr=lr,
         finite=True,
+        sampling=sampling,
         gradient_norms={k: sum(v) / len(v) if v else None for k, v in grads.items()},
         **peak(),
     )
@@ -231,11 +248,12 @@ def run(prepared, root, cfg, device="cuda", resume=False, train_only=False):
             torch.cuda.set_rng_state_all(state["cuda_rng"])
         save(root / "best_preservation.pt", state["best"])
         del state
+    pools = {s: Pools(train.graphs[s]) for s in train.scenes}
     for epoch in range(len(history) + 1, t["epochs"] + 1):
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
         training = train_epoch(
-            enc, head, opt, train, cache, cfg, weights, device, epoch
+            enc, head, opt, train, cache, cfg, weights, device, pools, epoch
         )
         report = evaluate(enc, head, val, valid, cfg, weights, device)
         history.append(

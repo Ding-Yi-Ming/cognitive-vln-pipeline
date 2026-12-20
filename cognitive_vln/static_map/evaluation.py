@@ -3,7 +3,7 @@
 import torch
 from contextlib import nullcontext
 from .scoring import ranking
-from .data import KINDS
+from .data import KINDS, RELATIONS
 from .targets import to_device
 from .views import clean_view
 from .objectives import loss
@@ -59,6 +59,9 @@ def content_metrics(logits, log_counts, counts, present, valid, detailed=True):
         macro_f1=avg(f1[support > 0]),
         all_macro_f1=avg(f1) if present.any() else None,
         count_n=int(valid.sum()),
+        zero_n=int((valid & ~truth).sum()),
+        zero_presence_fp_rate=avg(pred[valid & ~truth]),
+        zero_count_fp_rate=avg((log_counts.expm1() >= 0.5)[valid & ~truth]),
         nonzero_n=int((valid & truth).sum()),
         count_mae=avg(errors[valid]),
         nonzero_mae=avg(errors[valid & truth]),
@@ -119,6 +122,12 @@ def predictions(head, m, t, p, g, schema):
         y = t["local"]
         attrs = torch.stack([a.argmax(1) for a in p["categorical"]], 1)
         error = (p["x"] - y["x"]) * p["x"].new_tensor(schema["x"]["std"])
+        pos_ok = y["valid"][:, :3].all(1)
+        obj = y["kind"] == KINDS.index("object")
+        edges = t["edges"]
+        relative = (p["relative"] - y["e"][edges, :4]) * error.new_tensor(
+            schema["e"]["std"][:4]
+        )
         r = t["region"]
         data = dict(
             label=g["eval_label"],
@@ -126,7 +135,15 @@ def predictions(head, m, t, p, g, schema):
             pred=p["category"].argmax(1),
             obj=g["kind"] == KINDS.index("object"),
             attr=(attrs == y["categorical"])[y["categorical"] >= 2],
-            error=error[:, :3][y["valid"][:, :3].all(1)],
+            error=error[pos_ok, :3],
+            position_kind=y["kind"][pos_ok],
+            size_error=error[obj, 3:6],
+            size_valid=y["valid"][obj, 3:6],
+            relative_error=relative,
+            relative_valid=y["ev"][edges, :4],
+            relation_total=torch.bincount(y["rel"], minlength=len(RELATIONS))[None],
+            sampled_relation=y["rel"][edges],
+            sampled_edge_ids=edges,
             presence=presence,
             counts=count,
             truth=r["counts"],
@@ -142,9 +159,9 @@ def predictions(head, m, t, p, g, schema):
             a = t[key]
             rel = a.get("relation")
             if rel is None:
-                from .data import RELATIONS
-
                 rel = torch.full_like(a["group"], RELATIONS.index("object_approach"))
+            else:
+                data[key + "_relation"] = y["rel"][a["query"]]
             scores = head.link_score(m.node_embeddings, a["pairs"], rel)
             data[key + "_attempted"] = torch.ones(a["attempted"], dtype=torch.bool)
             data[key + "_width"] = torch.bincount(a["group"])
@@ -159,6 +176,47 @@ def predictions(head, m, t, p, g, schema):
             ):
                 data[key + "_" + metric] = ranks.get(metric, torch.empty(0))
     return {k: v.detach().cpu() for k, v in data.items()}
+
+
+def physical_mae(errors, valid, fields):
+    return {
+        name: dict(n=int(mask.sum()), mae_m=avg(axis[mask].abs()))
+        for name, axis, mask in zip(fields, errors.T, valid.T)
+    }
+
+
+def relation_metrics(x):
+    totals = x["relation_total"].sum(0)
+    result = {}
+    for r, name in enumerate(RELATIONS):
+        selected = x["sampled_relation"] == r
+        n, total = int(selected.sum()), int(totals[r])
+        row = dict(
+            total=total,
+            sampled=n,
+            coverage=ratio(n, total),
+            edge_accuracy=avg(x["edge"][selected]),
+        )
+        for protocol in ("random", "hard", "distance"):
+            valid = x[protocol + "_relation"] == r
+            count = int(valid.sum())
+            row[protocol] = dict(
+                n=count,
+                coverage=ratio(count, total),
+                **{
+                    k: avg(x[protocol + "_" + k][valid])
+                    for k in (
+                        "strict_top1",
+                        "expected_top1",
+                        "tie_rate",
+                        "mrr_avg_rank",
+                        "recall_at_1",
+                        "recall_at_5",
+                    )
+                },
+            )
+        result[name] = row
+    return result
 
 
 def describe(x, classes):
@@ -200,6 +258,22 @@ def describe(x, classes):
         attribute_accuracy=avg(x["attr"]),
         attribute_n=len(x["attr"]),
         geometry=geo,
+        position_by_kind={
+            name: geometry(err[x["position_kind"] == j]) for j, name in enumerate(KINDS)
+        },
+        object_size=physical_mae(x["size_error"], x["size_valid"], ("x", "y", "z")),
+        relative_geometry=physical_mae(
+            x["relative_error"], x["relative_valid"], ("dx", "dy", "dz", "distance")
+        ),
+        relative_position=geometry(
+            x["relative_error"][x["relative_valid"][:, :3].all(1), :3]
+        ),
+        edge_sampling=dict(
+            total=int(x["relation_total"].sum()),
+            sampled=len(x["edge"]),
+            coverage=ratio(len(x["edge"]), int(x["relation_total"].sum())),
+        ),
+        by_relation=relation_metrics(x),
         kind_accuracy=avg(x["kind"]),
         edge_accuracy=avg(x["edge"]),
         content={

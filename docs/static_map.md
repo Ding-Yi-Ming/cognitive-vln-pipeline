@@ -42,3 +42,12 @@ approaches = m.get_object_approaches(members["node_ids"])
 seed_173/neobert 下保存 history.json、last.pt、best_preservation.pt、encoder_only.pt 和 diagnostic_heads.pt。逐建筑查看 evaluation_*.json、field_coverage.json、index_validation.json 和 memory_access_report.json。export_manifest.json 单列向量及其余存储开销。memories 下每栋一个文件。旧格式拒绝加载。
 
 用 python -m pytest -q tests/test_static_map_indexed.py 运行合成图回归。该测试使用模拟文本，无法证明真实地图精度或下游导航收益。
+
+## 训练采样与保真报告
+
+目标与评测协议分别为 static-map-indexed-targets-v2 和 static_map_indexed_clean_v2。更改监督协议后使用新的输出目录从头训练。模型和记忆格式保持原样。
+
+- 每栋建筑缓存完整区域距离、成员真值、固定评测候选。训练按基础种子加轮次乘训练建筑数再加清单序号重新抽样，顺序打乱不影响结果。边预算默认 1024，超预算时按关系类型预留名额，再从余下边随机补足。区域对预算为 256。history.json 的 training.sampling 记录逐轮种子与各关系样本数。
+- 仅 connected_passage 反向排除负例。完整官方图的基础区域按直接成员去重计数，无记录为零。显式 entities 为 null 表示清单未知。父组不监督，存在未标注物体时保留已知正例，屏蔽不确定的计数和缺失类别。
+- 验证、测试和最终训练集报告均使用固定样本。edge_sampling 与 by_relation 的 total 为原图存储边数，sampled 为抽中数，各候选协议的 n 为有合法负例的题数，coverage 均以原图对应边数为分母。无支持时均值为空。sampled_edge_ids 可回查原边。
+- object_size 按地图 X、Y、Z 轴报告尺寸 MAE，Y 为高度。position_by_kind、relative_position 和 relative_geometry 均用米。每项单独过滤无效字段。content 同时报告非零类 MAE、真实零类的存在头误报率和计数头误报率。存在 logit 大于 0 或复原计数至少 0.5 分别判正。

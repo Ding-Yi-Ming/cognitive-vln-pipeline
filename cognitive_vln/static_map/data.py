@@ -201,7 +201,7 @@ def graph(data):
         for region in row["regions"]:
             link(name, region, "membership")
     for name, row in regions.items():
-        for member in row.get("nodes", []) + row.get("entities", []):
+        for member in row.get("nodes", []) + (row.get("entities") or []):
             link(member, name, "membership")
         for node in row.get("anchors", []):
             link(name, node, "region_anchor")
@@ -242,6 +242,13 @@ def graph(data):
     pair = s.minimum(t) * len(ids) + s.maximum(t)
     pairs, group = torch.unique(pair, return_inverse=True)
     return dict(
+        inventory_known=torch.tensor(
+            [
+                v in sem["regions"]
+                and sem["regions"][v].get("entities", []) is not None
+                for v in ids
+            ]
+        ),
         base_region=torch.tensor([v in sem["regions"] for v in ids]),
         ids=ids,
         kind=torch.tensor(kinds),
@@ -353,7 +360,7 @@ def fit(graphs):
 def prepare(base, out):
     splits, paths = manifests(base)
     directory = out / "graphs"
-    directory.mkdir(exist_ok=True)
+    directory.mkdir(parents=True, exist_ok=True)
     maps = {}
     for split, scenes in splits.items():
         for scene in scenes:

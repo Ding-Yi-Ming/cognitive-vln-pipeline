@@ -19,6 +19,8 @@ class Pools:
                 rooms[i].add(i)
         for (a, b), r in zip(self.edges, self.rel):
             self.known[a, r].add(b)
+            if RELATIONS[r] == "connected_passage":
+                self.known[b, r].add(a)
             if RELATIONS[r] == "membership":
                 rooms[a].add(b)
         for (a, b), r in zip(self.edges, self.rel):

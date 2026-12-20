@@ -440,3 +440,140 @@ def fixture_graph(data=None):
     )
     g = inputs(raw, schema, torch.randn(len(raw["ids"]), 8))
     return g, schema, raw["ids"]
+
+
+def test_passage_reverse_exclusion_and_directed_membership():
+    from cognitive_vln.static_map.candidates import Pools
+    from cognitive_vln.static_map.data import RELATIONS
+    from cognitive_vln.static_map.targets import random_links
+
+    data = example_scene(False)
+    sem = data["semantic"]
+    for j, name in enumerate(("r", "other", "third", "fourth")):
+        sem["regions"][name] = dict(position=[j, 0, 0], entities=[])
+    for a, b in [
+        ("r", "other"),
+        ("other", "third"),
+        ("third", "fourth"),
+        ("third", "r"),
+    ]:
+        sem["relations"][a + b] = dict(
+            subject=a, object=b, type="connected_passage", status="verified_geometry"
+        )
+    g, _, ids = fixture_graph(data)
+    pool = Pools(g)
+    a, b, c, d = map(ids.index, ("r", "other", "third", "fourth"))
+    rel = RELATIONS.index("connected_passage")
+    assert pool.known[b, rel] == {a, c}
+    assert ids.index("s0") not in pool.known[a, RELATIONS.index("membership")]
+    query = torch.tensor([pool.edges.index([b, c])])
+    for batch in [
+        random_links(pool, query, 1),
+        pool.candidates(query, "hard_same_region", 1),
+        pool.candidates(query, "hard_distance", 1),
+    ]:
+        assert batch["pairs"][1, ~batch["positive"]].tolist() == [d]
+
+
+def test_training_draws_replay_and_reuse(monkeypatch):
+    from cognitive_vln.static_map import targets
+    from cognitive_vln.static_map.candidates import Pools
+
+    data = example_scene()
+    for j in range(6):
+        data["semantic"]["regions"][str(j)] = dict(entities=[])
+    g, s, _ = fixture_graph(data)
+    settings = dict(DEFAULT["training"], pair_budget=16, region_pair_budget=3)
+    fixed = build_targets(g, build_index(g), s, settings, 173)
+    saved = copy.deepcopy(fixed)
+    pool = Pools(g)
+    monkeypatch.setattr(
+        targets, "distances", lambda *_: pytest.fail("recomputed paths")
+    )
+
+    def draw(seed):
+        return targets.sample_targets(g, fixed, settings, seed, pool)
+
+    a, b = draw(174), draw(175)
+    assert len(a["edges"].unique()) == 16
+    assert set(g["rel"][a["edges"]].tolist()) == set(g["rel"].tolist())
+    assert a["region_pairs"] is fixed["region_pairs"]
+    for k in ("edges", "region_sample"):
+        assert set(a[k].tolist()) != set(b[k].tolist())
+    for k in ("random", "instance_pairs"):
+        assert not torch.equal(a[k]["pairs"], b[k]["pairs"])
+    torch.testing.assert_close(a, draw(174))
+    torch.testing.assert_close(saved, fixed)
+
+
+def test_inventory_empty_unknown_and_unlabeled():
+    data = example_scene(False)
+    sem = data["semantic"]
+    sem["regions"]["other"]["entities"] = []
+    sem["regions"]["unknown"] = dict(entities=None)
+    sem["region_groups"]["parent"] = dict(entities=["s0"])
+    sem["entities"]["s1"]["category"] = None
+    g, s, _ = fixture_graph(data)
+    t = build_targets(g, build_index(g), s, DEFAULT["training"], 173)["region"]
+    assert t["known_empty"].tolist() == [False, True, False, False]
+    assert t["count_valid"].flatten().tolist() == [False, True, False, False]
+    assert t["presence_valid"].flatten().tolist() == [True, True, False, False]
+    assert t["counts"][1].sum() == 0
+
+
+def test_physical_metrics_and_sampling_support():
+    from cognitive_vln.static_map.evaluation import (
+        predictions,
+        describe,
+        content_metrics,
+    )
+
+    g, s, _, enc, head = setup()
+    g["eval_label"] = g["label"]
+    idx = build_index(g)
+    t = build_targets(g, idx, s, dict(DEFAULT["training"], pair_budget=12), 173)
+    m = enc(clean_view(g), idx)
+    p = head.predict(m.node_embeddings, g["edge"][:, t["edges"]])
+    p["x"] = g["x"] + torch.tensor(2.0) / torch.tensor(s["x"]["std"])
+    p["relative"] = g["e"][t["edges"], :4] + torch.tensor(
+        [1.0, 2.0, 3.0, 4.0]
+    ) / torch.tensor(s["e"]["std"][:4])
+    x = predictions(head, m, t, p, g, s)
+    report = describe(x, len(s["labels"]))
+    assert report["object_size"]["y"] == dict(n=5, mae_m=2.0)
+    assert report["relative_geometry"]["distance"]["mae_m"] == pytest.approx(4.0)
+    assert report["relative_position"]["euclidean_3d_m"] == pytest.approx(14**0.5)
+    assert report["position_by_kind"]["approach"]["n"] == 5
+    assert sum(v["sampled"] for v in report["by_relation"].values()) == 12
+    assert report["edge_sampling"]["coverage"] == pytest.approx(12 / len(g["rel"]))
+    assert (
+        sum(v["random"]["n"] for v in report["by_relation"].values())
+        == report["random"]["n"]
+    )
+    valid = torch.tensor([[True, True, False]])
+    zero = content_metrics(
+        torch.tensor([[1.0, -1.0, 1.0]]),
+        torch.tensor([[0.0, 1.0, 1.0]]),
+        torch.zeros(1, 3),
+        valid,
+        valid,
+    )
+    assert zero["nonzero_mae"] is None
+    assert zero["zero_count_fp_rate"] == zero["zero_presence_fp_rate"] == 0.5
+
+
+def test_prepare_new_root(tmp_path, monkeypatch):
+    from cognitive_vln.static_map import data
+
+    out = tmp_path / "new" / "prepared"
+    monkeypatch.setattr(
+        data, "manifests", lambda _: ({"train": ["s"]}, {"s": (None, None)})
+    )
+
+    def stop(*args):
+        assert (out / "graphs").is_dir()
+        raise InterruptedError
+
+    monkeypatch.setattr(data, "read_graph", stop)
+    with pytest.raises(InterruptedError):
+        data.prepare(tmp_path, out)

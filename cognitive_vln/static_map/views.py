@@ -22,6 +22,7 @@ def inputs(g, schema, vectors):
     if "base_region" not in g and (g["rel"] == RELATIONS.index("region_parent")).any():
         raise ValueError("Explicit region group mask required for nested regions")
     x["base_region"] = g.get("base_region", g["kind"] == KINDS.index("region"))
+    x["inventory_known"] = g.get("inventory_known", x["base_region"])
     x["coordinates"] = g["x"][:, :3]
     x["annotated"] = torch.tensor([bool(v) for v in g["labels"]])
     x["centroid"] = torch.tensor([o == "member_centroid" for o in g["origins"]])

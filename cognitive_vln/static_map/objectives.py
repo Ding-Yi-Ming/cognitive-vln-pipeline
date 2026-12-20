@@ -34,11 +34,21 @@ def approach_scores(task, z, data):
     return task.link_score(z, data["pairs"], rel)
 
 
-def sample_edges(g, eligible, maximum, seed):
+def sample_edges(g, eligible, maximum, seed, stratified=False):
     ids = eligible.nonzero().flatten().cpu()
     rng = torch.Generator().manual_seed(int(seed))
     if len(ids) > maximum:
-        ids = ids[torch.randperm(len(ids), generator=rng)[:maximum]]
+        ids = ids[torch.randperm(len(ids), generator=rng)]
+        if stratified:
+            # Reserve up to half the budget uniformly across observed types.
+            # Shuffling before grouping randomizes which types win a tiny budget.
+            rel = g["rel"].cpu()[ids]
+            quota = max(1, maximum // (2 * len(rel.unique())))
+            reserved = torch.zeros(len(ids), dtype=torch.bool)
+            for r in rel.unique():
+                reserved[(rel == r).nonzero().flatten()[:quota]] = True
+            ids = torch.cat([ids[reserved], ids[~reserved]])
+        ids = ids[:maximum]
     return ids.to(g["rel"].device)
 
 

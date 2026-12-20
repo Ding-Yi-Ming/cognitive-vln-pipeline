@@ -1,4 +1,4 @@
-"""Fixed clean targets, separate from the structural input."""
+"""Clean targets, separate from the structural input."""
 
 import random
 import torch
@@ -154,7 +154,10 @@ def build_targets(g, i, schema, settings, seed):
     rooms = i["region_rows"].tolist()
     members = []
     ptr = i["region_member_ptr"]
-    for r in range(len(rooms)):
+    for r, node in enumerate(rooms):
+        if not i["base_region_mask"][r] or not g["inventory_known"][node]:
+            members.append(None)
+            continue
         members.append(
             {
                 a
@@ -163,7 +166,6 @@ def build_targets(g, i, schema, settings, seed):
                 and g["kind"][a := int(i["region_member_rows"][j])]
                 == KINDS.index("object")
             }
-            or None
         )
     vocab = {v: j for j, v in enumerate(schema["object_to_label"])}
     labels = [vocab.get(x, -1) for x in g["label"].tolist()]
@@ -171,23 +173,10 @@ def build_targets(g, i, schema, settings, seed):
     base = {j for j in rooms if g["base_region"][j]}
     neighbors, ambiguous = transitions(g, base)
     pairs = distances(neighbors, {j: r for r, j in enumerate(rooms)})
-    ids = sample_edges(
-        g, torch.ones_like(g["rel"], dtype=torch.bool), settings["pair_budget"], seed
-    )
-    pool = Pools(g)
-    k = len(pairs["bucket"])
-    return dict(
+    fixed = dict(
         region=region,
         region_pairs=pairs,
-        region_sample=torch.randperm(k, generator=torch.Generator().manual_seed(seed))[
-            : settings["region_pair_budget"]
-        ],
         ambiguous_portals=ambiguous,
-        edges=ids,
-        instance_pairs=approach_candidates(g, seed),
-        random=random_links(pool, ids, seed),
-        hard=pool.candidates(ids, "hard_same_region", seed),
-        distance=pool.candidates(ids, "hard_distance", seed),
         local={
             k: g[k]
             for k in (
@@ -203,4 +192,38 @@ def build_targets(g, i, schema, settings, seed):
                 "ev",
             )
         },
+    )
+
+    pool = Pools(g)
+    sampled = sample_targets(g, fixed, settings, seed, pool, training=False)
+    ids = sampled["edges"]
+    sampled.update(
+        hard=pool.candidates(ids, "hard_same_region", seed),
+        distance=pool.candidates(ids, "hard_distance", seed),
+    )
+    return sampled
+
+
+def sample_targets(g, fixed, settings, seed, pool, *, training=True):
+    """Reuse complete truths, never mutate the evaluation draws."""
+    ids = sample_edges(
+        g,
+        torch.ones_like(g["rel"], dtype=torch.bool),
+        settings["pair_budget"],
+        seed,
+        stratified=training,
+    )
+    k = len(fixed["region_pairs"]["bucket"])
+    return dict(
+        **{
+            key: fixed[key]
+            for key in ("local", "region", "region_pairs", "ambiguous_portals")
+        },
+        sample_seed=seed,
+        region_sample=torch.randperm(k, generator=torch.Generator().manual_seed(seed))[
+            : settings["region_pair_budget"]
+        ],
+        edges=ids,
+        instance_pairs=approach_candidates(g, seed),
+        random=random_links(pool, ids, seed),
     )
