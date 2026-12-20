@@ -4,6 +4,8 @@
 
 ## 运行
 
+训练前先按[官方地图完整转换](official_training_map.md)从原始 HOUSE 和 NavMesh 重建 90 栋地图。下方 maps 需指向新转换目录，若使用文档示例则为 artifacts/mp3d_reconverted。旧地图和旧 prepared 缓存不参与本轮实验。
+
 安装 requirements-static-map.txt 中的依赖。已有 prepared 缓存时直接训练。如需从官方转换图重建缓存，再安装 requirements-static-map-text.txt 并执行前两步。模型放在 models/NeoBERT，保留 Hugging Face 下载元数据，版本见 text.py。
 
 ```bash
@@ -45,7 +47,7 @@ seed_173/neobert 下保存 history.json、last.pt、best_preservation.pt、encod
 
 ## 训练采样与保真报告
 
-目标与评测协议分别为 static-map-indexed-targets-v3 和 static_map_indexed_clean_v3。更改监督协议后使用新的输出目录从头训练。图协议为 full-static-mp3d-v2，新增结构化颜色字段。使用新目录重新运行 prepare、cache-text 和训练，旧图缓存及旧权重不可混用。
+目标与评测协议分别为 static-map-indexed-targets-v3 和 static_map_indexed_clean_v3。更改监督协议后使用新的输出目录从头训练。图协议为 full-static-mp3d-v3，新增结构化颜色字段。使用新目录重新运行 prepare、cache-text 和训练，旧图缓存及旧权重不可混用。
 
 - 每栋建筑缓存完整区域距离、成员真值、固定评测候选。训练按基础种子加轮次乘训练建筑数再加清单序号重新抽样，顺序打乱不影响结果。边预算默认 1024，超预算时按关系类型预留名额，再从余下边随机补足。区域对预算为 256。history.json 的 training.sampling 记录逐轮种子与各关系样本数。
 - 仅 connected_passage 反向排除负例。完整官方图的基础区域按直接成员去重计数，无记录为零。显式 entities 为 null 表示清单未知。父组不监督，存在未标注物体时保留已知正例，屏蔽不确定的计数和缺失类别。

@@ -193,8 +193,61 @@ class OfficialTrainingMap(unittest.TestCase):
         self.assertEqual(audit["unbound_entities_removed"], 1)
         self.assertEqual(audit["exported_entities"], 0)
         self.assertFalse(data["semantic"]["entities"])
+        self.assertTrue(all(not row["features"] for row in data["semantic"]["regions"].values()))
         self.assertTrue(all(not r["entities"] for r in data["semantic"]["regions"].values()))
 
     def test_no_validation_split(self):
         with self.assertRaises(ValueError):
             training_scenes("val_unseen/val_unseen.json.gz")
+
+    def test_all_candidates_before_export_and_region_geometry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)/"fixture.house"
+            p.write_text(HOUSE)
+            house = read_house(p)
+        data, audit = convert(house, FlatPathfinder(), "mp3d/fixture/fixture.glb", split="test")
+        self.assertFalse(data["source"]["official_training_only"])
+        self.assertTrue(data["source"]["official_reference_only"])
+        self.assertGreater(audit["approach_candidates"], 4)
+        self.assertGreater(audit["exported_approaches"], 4)
+        self.assertEqual(audit["exported_approaches"], len(data["semantic"]["entities"]["s00000"]["targets"]))
+        region = data["semantic"]["regions"]["mp3d_r0_f0"]
+        np.testing.assert_allclose(region["position"], [1,0,1])
+        self.assertEqual(region["landmark_extent"]["size_xyz_m"], [2,None,2])
+        self.assertEqual(region["area_m2"], 4.)
+        with self.assertRaises(ValueError):
+            convert(house, FlatPathfinder(), "mp3d/fixture/fixture.glb", split="test", episodes=[{}])
+
+    def test_obb_clearance_links_and_safety(self):
+        pf = FlatPathfinder()
+        points = raster_navmesh(pf, 0, .1)
+        links = verified_cell_links(pf, points)
+        floors = make_floors(points, links, set(points), .1)
+        floor = floors[0]
+        obj = dict(center=np.array([1.45,.5,.55]), axes=np.eye(3), radii=np.array([.1,.5,.1]),
+                   lo=np.array([1.35,0,.45]), hi=np.array([1.55,1,.65]))
+        nodes = {"n":dict(position=[.55,0,.55], floor=0, adjacent=["e"], clearance_m=.5)}
+        self.assertEqual(len(object_targets(obj, nodes, nodes, floors, .1)), 1)
+        nodes["n"]["navigation_attributes"] = {"can_stop":False}
+        self.assertFalse(object_targets(obj, nodes, nodes, floors, .1))
+        nodes["n"]["navigation_attributes"] = {}
+        floor.links = set()
+        self.assertFalse(object_targets(obj, nodes, nodes, floors, .1))
+
+    def test_reference_partition(self):
+        from cognitive_vln.semantic.official_training_map import full_splits
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scenes = [f"mp3d/s{i}/s{i}.glb" for i in range(90)]
+            for scene in scenes:
+                path = (root/scene).with_suffix(".house")
+                path.parent.mkdir(parents=True)
+                path.touch()
+            val_path = root/"val_unseen"/"val_unseen.json.gz"
+            val_path.parent.mkdir()
+            with gzip.open(val_path,"wt") as f:
+                json.dump({"episodes":[{"scene_id":s} for s in scenes[61:72]]}, f)
+            splits = full_splits(root, scenes[:61], val_path)
+            self.assertEqual(set(splits["test"]), set(scenes[72:]))
+            with self.assertRaises(ValueError):
+                full_splits(root, scenes[1:62], val_path)

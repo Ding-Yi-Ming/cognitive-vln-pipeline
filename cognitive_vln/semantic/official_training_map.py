@@ -1,10 +1,13 @@
-"""Offline Matterport3D ground-truth maps for TRAINING ONLY.
+"""Offline Matterport3D ground-truth maps for static-map training and isolated reference splits.
 
 The autonomous mapping/evaluation entry points must never consume these maps.
 Official format: https://github.com/niessner/Matterport/blob/master/data_organization.md
 Navigation API: https://aihabitat.org/docs/habitat-sim/habitat_sim.nav.PathFinder.html
 """
 import argparse
+import os
+import subprocess
+from scipy.spatial import ConvexHull
 import random
 from collections import Counter, defaultdict
 from itertools import product
@@ -28,7 +31,7 @@ from .compact_map import compact_navigation_map, PROTOCOL as NAVIGATION_PROTOCOL
 from .online_semantic_transfer import _attribute
 from .verified_instance_labeling import _category as physical_category
 
-PROTOCOL = "official_mp3d_training_map_v1"
+PROTOCOL = "official_mp3d_training_map_v2"
 SEMANTIC_POLICY = "mp3d_named_landmarks_v2"
 ROOMS = dict(zip("abcdefghijklmnoprstuvwxyz", (
     "bathroom", "bedroom", "closet", "dining room", "entryway", "family room",
@@ -284,7 +287,12 @@ def build_regions(floors, nodes, house):
             if row["floor"] == f.id:
                 row["area_m2"] = round(len(row["cells"])*f.cell**2, 4)
                 xy = np.asarray(row["cells"])
-                row["observed_bounds_xz"] = [f.xyz(tuple(xy.min(0)))[::2], f.xyz(tuple(xy.max(0)))[::2]]
+                # Raster cell edges, not navigation-node density or building dimensions.
+                lo = (xy.min(0)+f.origin)*f.cell
+                hi = (xy.max(0)+f.origin+1)*f.cell
+                row["observed_bounds_xz"] = [lo.tolist(), hi.tolist()]
+                row["raster_centroid"] = [float(v) for v in
+                    ((xy.mean(0)+f.origin+.5)*f.cell)]
     for n, node in nodes.items():
         rid = owners[(node["floor"], tuple(node["cell"]))]
         node.update(regions=[rid], entities=[], roles=["transit"], evidence_refs=[])
@@ -294,30 +302,73 @@ def build_regions(floors, nodes, house):
     return regions
 
 
-def object_targets(obj, candidates, nodes, *, max_targets=4):
-    """Same-official-room, navigable-node proximity, NOT a visibility claim."""
-    lo, hi, center = obj["lo"], obj["hi"], obj["center"]
+def projected_obb(obj):
+    """Convex footprint of all eight transformed corners, including tilted boxes."""
+    corners = obj["center"] + (np.asarray(list(product((-1, 1), repeat=3))) * obj["radii"]) @ obj["axes"]
+    plane = corners[:, [0, 2]]
+    if np.linalg.matrix_rank(plane-plane[0]) < 2:
+        # Zero-thickness annotations can project to a segment or a single point.
+        axis = int(np.argmax(np.ptp(plane, axis=0)))
+        return plane[[plane[:,axis].argmin(),plane[:,axis].argmax()]], None
+    hull = ConvexHull(plane)
+    return plane[hull.vertices], hull.equations
+
+
+def clear_approach(floor, position, contact, radius):
+    # The official NavMesh is already eroded. Check the navigable part of the
+    # segment, including verified links between adjacent cells across thin walls.
+    gap = dist(position[::2], contact)
+    endpoint = np.array(position, dtype=float)
+    endpoint[[0, 2]] = contact
+    length = gap if floor.contains(floor.index(endpoint)) else max(0., gap - radius)
+    start = np.asarray(position)
+    end = start.copy()
+    end[[0, 2]] += (contact-start[::2]) * (length/gap if gap else 0.)
+    last = floor.index(start)
+    for sample in np.linspace(start, end, max(2, int(np.ceil(length/(.4*floor.cell)))+1)):
+        cell = floor.index(sample)
+        if not floor.contains(cell):
+            return False
+        if cell != last and tuple(sorted((cell, last))) not in floor.links:
+            return False
+        last = cell
+    return True
+
+
+def object_targets(obj, candidates, nodes, floors, radius):
+    """Keep all eligible candidates. Only compact_navigation_map resolves conflicts."""
+    from .approach_refine import NEAR_M
+    from .annotation import approach_fact
+    vertices, planes = projected_obb(obj)
+    segments = np.roll(vertices, -1, axis=0) - vertices
+    squared = (segments**2).sum(1)
     ranked = []
     for n in candidates:
-        p = np.asarray(nodes[n]["position"])
-        if not lo[1]-2.2 <= p[1] <= hi[1]+.25:
+        row = nodes[n]
+        attrs = row.get("navigation_attributes", {})
+        if (not row["adjacent"] or not attrs.get("can_stop", True)
+                or not attrs.get("can_traverse", True) or row.get("generated_for_approach")):
             continue
-        # Horizontal gap to the OBB's enclosing AABB is an approximation.
-        # It is not a line-of-sight or actual surface distance measurement.
-        gap = float(np.linalg.norm(np.maximum(np.maximum(lo[[0,2]]-p[[0,2]], p[[0,2]]-hi[[0,2]]), 0)))
-        if gap <= 1.10:
-            ranked.append((gap, dist(p[[0,2]], center[[0,2]]), -nodes[n]["clearance_m"], n))
-    chosen = []
-    for gap, center_range, _, n in sorted(ranked):
-        if any(dist(nodes[n]["position"], nodes[t["node"]]["position"]) < .55 for t in chosen):
+        p = np.asarray(row["position"], dtype=float)
+        if not obj["lo"][1]-2.2 <= p[1] <= obj["hi"][1]+.25:
             continue
-        chosen.append(dict(node=n, kind="near_landmark", status="official_geometry_proximity",
-            approach_quality="near", approach_role="primary" if not chosen else "alternative",
-            approach_range_m=round(gap, 4), object_range_m=round(center_range, 4),
-            visibility_method="not_verified", evidence_ref=None, requires_visual_confirmation=True))
-        if len(chosen) >= max_targets:
-            break
-    return chosen
+        xz = p[::2]
+        if np.any(xz < obj["lo"][::2]-NEAR_M) or np.any(xz > obj["hi"][::2]+NEAR_M):
+            continue
+        if planes is not None and np.all(planes[:, :2] @ xz + planes[:, 2] <= 1e-8):
+            contact = xz
+        else:
+            fraction = np.clip(((xz-vertices)*segments).sum(1)/np.maximum(squared, 1e-20), 0, 1)
+            closest = vertices + fraction[:, None]*segments
+            contact = closest[np.argmin(np.linalg.norm(closest-xz, axis=1))]
+        gap = dist(contact, xz)
+        if gap <= NEAR_M+1e-8 and clear_approach(floors[row["floor"]], p, contact, radius):
+            ranked.append((gap, dist(xz, obj["center"][::2]), -row["clearance_m"], n))
+    return [approach_fact(nodes, obj["center"], n, status="official_geometry_proximity",
+                approach_quality="near", approach_role="primary" if j == 0 else "alternative",
+                approach_range_m=round(gap,4), visibility_method="not_verified",
+                evidence_ref=None, requires_visual_confirmation=True)
+            for j, (gap, _, _, n) in enumerate(sorted(ranked))]
 
 
 def landmark_facts(raw, coarse):
@@ -356,7 +407,7 @@ def landmark_facts(raw, coarse):
     return category, [name] if name != category else [], attrs
 
 
-def build_entities(house, regions, nodes):
+def build_entities(house, regions, nodes, floors, radius):
     entities, excluded = {}, Counter()
     by_room = defaultdict(list)
     for rid, row in regions.items():
@@ -371,7 +422,7 @@ def build_entities(house, regions, nodes):
         category, aliases, attributes = facts
         room_ids = by_room.get(obj["region"], [])
         candidates = [n for rid in room_ids for n in regions[rid]["nodes"]]
-        targets = object_targets(obj, candidates, nodes)
+        targets = object_targets(obj, candidates, nodes, floors, radius)
         anchor = targets[0]["node"] if targets else None
         rid = nodes[anchor]["regions"][0] if anchor else min(room_ids,
             key=lambda rid: min((abs(nodes[n]["position"][1]-obj["lo"][1])
@@ -391,10 +442,13 @@ def build_entities(house, regions, nodes):
             regions[rid]["entities"].append(eid)
         for t in targets:
             nodes[t["node"]]["entities"].append(eid)
+    return entities, dict(excluded)
+
+
+def refresh_features(regions, entities):
     for region in regions.values():
         counts = Counter(entities[e]["category"] for e in region["entities"])
         region["features"] = sorted(counts, key=lambda c: (not is_core_review_category(c), -counts[c], c))[:3]
-    return entities, dict(excluded)
 
 
 def add_portals(data, house):
@@ -435,7 +489,9 @@ def add_portals(data, house):
     return sorted(anchors), unmatched
 
 
-def convert(house, pf, scene, *, cell=.1, radius=.1, island=None, episodes=()):
+def convert(house, pf, scene, *, cell=.1, radius=.1, island=None, episodes=(), split="train"):
+    if split not in {"train","val_unseen","test"} or (split != "train" and episodes):
+        raise ValueError("invalid official split or held-out endpoints")
     if not .04 <= cell <= .25 or not 0 < radius <= .5:
         raise ValueError("invalid cell or robot radius")
     # Do not choose geometry based on ground-truth goals, routes or instructions.
@@ -451,7 +507,8 @@ def convert(house, pf, scene, *, cell=.1, radius=.1, island=None, episodes=()):
     for edge in edges.values():
         edge["evidence"] = "official_navmesh_bidirectional_step"
     regions = build_regions(floors, nodes, house)
-    entities, excluded = build_entities(house, regions, nodes)
+    refresh_dimensions(nodes, edges, {})
+    entities, excluded = build_entities(house, regions, nodes, floors, radius)
     relations = {}
     for eid, edge in edges.items():
         a, b = (nodes[edge[k]]["regions"][0] for k in ("from", "to"))
@@ -461,7 +518,8 @@ def convert(house, pf, scene, *, cell=.1, radius=.1, island=None, episodes=()):
                 type="connected_passage", status="verified_geometry", edges=[], evidence_refs=[]))
             row["edges"].append(eid)
     data = dict(schema_version=7, source=dict(scene=scene, uses_reference_geometry=True,
-        official_training_only=True, training_map_protocol=PROTOCOL, dataset_split="train",
+        official_training_only=split=="train", official_reference_only=split!="train",
+        training_map_protocol=PROTOCOL, dataset_split=split,
         training_semantic_policy=SEMANTIC_POLICY,
         object_label_source="official_mp3d", whole_map_review_mode="official_annotations",
         landmark_hierarchy_protocol=LANDMARK_HIERARCHY_PROTOCOL, core_landmark_policy=CORE_LANDMARK_POLICY,
@@ -482,7 +540,7 @@ def convert(house, pf, scene, *, cell=.1, radius=.1, island=None, episodes=()):
         for field, p in [("start", row["start_position"]), ("goal", row["goals"][0]["position"])]:
             if min(dist(p, node["position"]) for node in nodes.values()) > .94:
                 missing.append({"episode_id":str(row["episode_id"]), "endpoint":field})
-    audit = dict(protocol=PROTOCOL, selected_island=island, official_islands=pf.num_islands,
+    audit = dict(protocol=PROTOCOL, split=split, selected_island=island, official_islands=pf.num_islands,
         official_island_area_m2=float(pf.island_area(island)), raster_cells=len(points),
         retained_cells=len(parts[0]), dropped_disconnected_cells=len(points)-len(parts[0]),
         components=len(parts), official_rooms=len(house["rooms"]),
@@ -509,6 +567,26 @@ def convert(house, pf, scene, *, cell=.1, radius=.1, island=None, episodes=()):
     # Build and audit the complete native graph first; only then drop provenance.
     # In particular, never mark official OBB proximity as RGB-D verified visibility.
     compact = compact_navigation_map(data)
+    final = compact["semantic"]
+    refresh_features(final["regions"], final["entities"])
+    for rid, row in final["regions"].items():
+        original = regions[rid]
+        lo, hi = original["observed_bounds_xz"]
+        cx, cz = original["raster_centroid"]
+        cells = np.asarray(original["cells"])
+        cy = float(floors[row["floor"]].heights[tuple(cells.T)].mean())
+        row["position"] = [cx, cy, cz]
+        row["landmark_extent"] = dict(bounds_xyz=[[lo[0], None, lo[1]], [hi[0], None, hi[1]]],
+                                      size_xyz_m=[hi[0]-lo[0], None, hi[1]-lo[1]])
+        if row["category"] == "area":
+            row["category"] = None  # A geometric partition has no annotated room class.
+    compact["source"]["region_geometry"] = "navmesh_raster_centroid_and_xz_bounds"
+    audit["approach_method"] = "projected_obb_navmesh_link_check"
+    audit["navigation_region_policy"] = compact["source"]["navigation_region_policy"]
+    audit["approach_candidates"] = sum(len(o["targets"]) for o in entities.values())
+    audit["exported_approaches"] = sum(len(o["targets"]) for o in final["entities"].values())
+    audit["removed_by_binding_competition"] = sorted(e for e,o in entities.items() if o["targets"] and e not in final["entities"])
+    audit["exported_entities_without_region"] = sum(o["region"] is None for o in final["entities"].values())
     audit["exported_entities"] = len(compact["semantic"]["entities"])
     audit["unbound_entities_removed"] = len(entities) - audit["exported_entities"]
     for key in ("capture_root", "exploration_audit", "hazard_observations", "geometry_repair_audit"):
@@ -529,6 +607,10 @@ def training_scenes(train_annotation):
     path = Path(train_annotation)
     if path.name != "train.json.gz" or path.parent.name != "train":
         raise ValueError("only the official R2R-CE train/train.json.gz split is accepted")
+    return annotation_scenes(path)
+
+
+def annotation_scenes(path):
     grouped = defaultdict(list)
     for row in annotation(path)["episodes"]:
         scene = row["scene_id"].removeprefix("data/scene_datasets/")
@@ -537,7 +619,7 @@ def training_scenes(train_annotation):
             raise ValueError(f"unexpected MP3D scene path {scene}")
         grouped[scene].append(row)
     if not grouped:
-        raise ValueError("empty training annotation")
+        raise ValueError("empty scene annotation")
     return grouped
 
 
@@ -551,12 +633,34 @@ def sample_by_area(areas, count, seed):
     return [rng.choice(ordered[i*n//count:(i+1)*n//count]) for i in range(count)]
 
 
+def full_splits(root, train, val_path):
+    """The official 90-building release partitions into 61/11/18 scenes."""
+    if val_path.name != "val_unseen.json.gz" or val_path.parent.name != "val_unseen":
+        raise ValueError("expected val_unseen/val_unseen.json.gz")
+    val = set(annotation_scenes(val_path))
+    available = {f"mp3d/{p.stem}/{p.stem}.glb" for p in (root/"mp3d").glob("*/*.house")
+                 if p.parent.name == p.stem}
+    test = available - set(train) - val
+    if (len(train)!=61 or len(val)!=11 or len(test)!=18 or set(train)&val
+            or not (set(train)|val)<=available):
+        raise ValueError("expected disjoint official MP3D 61/11/18 and exactly 90 scene directories")
+    return {"train":sorted(train), "val_unseen":sorted(val), "test":sorted(test)}
+
+
+def revision():
+    explicit = os.environ.get("STATIC_MAP_REVISION")
+    if explicit:
+        return explicit
+    return subprocess.check_output(["git","rev-parse","HEAD"], cwd=Path(__file__).parent, text=True).strip()
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--scene-root", required=True, type=Path)
     p.add_argument("--train-annotation", required=True, type=Path)
     p.add_argument("--output", required=True, type=Path)
     selection = p.add_mutually_exclusive_group()
+    selection.add_argument("--val-unseen-annotation", type=Path, help="Convert the complete official release including isolated validation and test references")
     selection.add_argument("--scene", action="append", help="Training scene ID; repeatable; default all")
     selection.add_argument("--sample-scenes", type=int, help="Stratified random sample by navigable area")
     p.add_argument("--seed", type=int, default=173)
@@ -571,7 +675,8 @@ def main(argv=None):
     if a.output.exists() and any(a.output.iterdir()):
         p.error("choose a fresh output directory; existing maps are immutable")
     # Preflight every selected scene before starting expensive conversion.
-    for scene in selected:
+    splits = full_splits(a.scene_root, grouped, a.val_unseen_annotation) if a.val_unseen_annotation else {"train": selected}
+    for scene in (s for scenes in splits.values() for s in scenes):
         base = a.scene_root/scene
         for path in (base.with_suffix(".house"), base.with_suffix(".navmesh")):
             if not path.is_file():
@@ -583,15 +688,28 @@ def main(argv=None):
             pf = open_pathfinder((a.scene_root/scene).with_suffix(".navmesh"))
             areas[scene] = max(float(pf.island_area(i)) for i in range(pf.num_islands))
         selected = sample_by_area(areas, a.sample_scenes, a.seed)
+        splits["train"] = selected
         sampling = dict(method="largest_island_area_rank_bins", seed=a.seed,
                         areas_m2={Path(k).stem: v for k,v in areas.items()},
                         selected=[Path(k).stem for k in selected])
-    a.output.mkdir(parents=True, exist_ok=True)
+    rev = revision()
+    for split, scenes in splits.items():
+        output = a.output
+        if a.val_unseen_annotation:
+            output = output/"train" if split=="train" else output/"reference_only"/split
+        write_split(a, split, scenes, grouped, output, sampling, rev)
+
+
+def write_split(a, split, selected, grouped, output, sampling, rev):
+    output.mkdir(parents=True, exist_ok=True)
+    source = {"train":a.train_annotation, "val_unseen":a.val_unseen_annotation}.get(split)
     manifest = dict(protocol=PROTOCOL, navigation_map_protocol=NAVIGATION_PROTOCOL,
-                    split="train", annotation=str(a.train_annotation.resolve()), scenes={})
+                    revision=rev, split=split, annotation=str(source.resolve()) if source else None,
+                    selection="official_release_complement" if split=="test" else "annotation",
+                    cell_m=a.cell_m, robot_radius_m=a.robot_radius_m, scenes={})
     if sampling:
         manifest["sampling"] = sampling
-        write_json(a.output/"sampling.json", sampling)
+        write_json(output/"sampling.json", sampling)
         print("Selected by NavMesh area:", sampling["selected"], flush=True)
     for scene in selected:
         base = a.scene_root/scene
@@ -599,13 +717,13 @@ def main(argv=None):
         if house["name"] != base.stem:
             raise ValueError(f"house identity mismatch: {house['name']} != {base.stem}")
         pf = open_pathfinder(base.with_suffix(".navmesh"))
-        data, audit = convert(house, pf, scene, cell=a.cell_m, radius=a.robot_radius_m, episodes=grouped[scene])
-        root = a.output/base.stem
+        data, audit = convert(house, pf, scene, cell=a.cell_m, radius=a.robot_radius_m, episodes=grouped[scene] if split=="train" else (), split=split)
+        root = output/base.stem
         write_json(root/"map.json", data)
         write_json(root/"conversion-audit.json", audit)
         manifest["scenes"][base.stem] = {"map":f"{base.stem}/map.json", "audit":f"{base.stem}/conversion-audit.json"}
         print(f"{base.stem}: {len(data['geometry']['nodes'])} nodes, {len(data['semantic']['entities'])} objects", flush=True)
-        write_json(a.output/"manifest.json", manifest)
+        write_json(output/"manifest.json", manifest)
         del data, house, pf
 
 

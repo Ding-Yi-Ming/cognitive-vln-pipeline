@@ -1,6 +1,6 @@
 # Official MP3D training-map conversion
 
-This is an independent, privileged **training-only** data preparation tool.
+This is an independent, privileged **static-map training and reference** data preparation tool.
 It never runs from autonomous capture, build, review, or official held-out evaluation.
 It deliberately does not satisfy the existing reference-free evaluator's provenance gate.
 
@@ -10,7 +10,30 @@ The official formats are documented in
 [MP3D data organization](https://github.com/niessner/Matterport/blob/master/data_organization.md)
 and [Habitat PathFinder](https://aihabitat.org/docs/habitat-sim/habitat_sim.nav.PathFinder.html).
 
-Run in the existing simulation Python environment:
+## 完整转换与静态训练验收
+
+在具备 Habitat-Sim 的服务器运行以下命令。先确认 mp3d 目录仅包含完整授权发行版的 90 栋建筑。每栋都要有同名 .house 和 .navmesh。地图输出使用一个新目录。
+
+```bash
+python -m cognitive_vln.semantic.official_training_map \
+  --scene-root data/scene_datasets \
+  --train-annotation data/r2r/R2R_VLNCE_v1-3/train/train.json.gz \
+  --val-unseen-annotation data/r2r/R2R_VLNCE_v1-3/val_unseen/val_unseen.json.gz \
+  --output artifacts/mp3d_reconverted
+
+python -m cognitive_vln.static_map prepare \
+  --maps artifacts/mp3d_reconverted --out prepared_reconverted
+```
+
+train 下保存 61 栋训练图。reference_only/val_unseen 保存 11 栋未见验证图。reference_only/test 保存从 90 栋中扣除前两组得到的 18 栋参考图。这里按发行版补集得到测试建筑，不使用测试任务标注。请勿混入额外场景。未见验证标注只取场景路径。只有训练集做起终点覆盖审计。参考图只用于静态保真评测，禁止用于自主导航评测建图。
+
+三个清单均带 Git revision 和转换协议 official_mp3d_training_map_v2。prepare 拒绝旧图。区域中心和水平尺寸来自分区后的可通行网格，面积为可通行投影面积，不能解释为建筑套内面积。缺少高度和房间类型时保留未知。区域特征只统计最终导出成员。
+
+接近点按官方 OBB 水平投影计算，复用 NEAR_M 和最终同名竞争、方向去重及区域重绑定。检查现有节点可停、可通过和路径网格连边。NavMesh 已腐蚀，物体端点不在网格时按配置的机器人半径缩短检查段。该近似无法证明真实表面或视觉可见性。逐栋核对 conversion-audit.json 中的 approach_candidates、exported_approaches、entities_without_approach、removed_by_binding_competition 和 exported_entities_without_region。完成后用新目录重新生成文本缓存。
+
+## Training-only sampling
+
+For a training-only run without the reference directories use:
 
 ```bash
 python -m cognitive_vln.semantic.official_training_map \
@@ -37,7 +60,7 @@ not authentication of the annotation contents; use the original official train f
 
 Each scene exports `map.json` in the same schema-7 compact navigation protocol
 as the captured maps, plus a separate `conversion-audit.json` and top-level manifest.
-The map retains the training-only provenance gate, native topology, region membership,
+The map retains the split-specific provenance gate, native topology, region membership,
 landmark geometry (`landmark_extent`) and geometric approach candidates. It does not
 carry historical views, review/confidence fields or raw observation evidence. The
 conversion audit (including official levels and coverage) is stored separately, not

@@ -68,7 +68,7 @@ SPLITS = {
     "val_unseen": ("reference_only/val_unseen", 11),
     "test": ("reference_only/test", 18),
 }
-PROTOCOL = "full-static-mp3d-v2"
+PROTOCOL = "full-static-mp3d-v3"
 
 
 def unique(pairs):
@@ -275,7 +275,9 @@ def manifests(base):
         manifest = read(folder / "manifest.json")
         scenes = manifest["scenes"]
         if (
-            manifest["split"] != split
+            manifest.get("protocol") != "official_mp3d_training_map_v2"
+            or not manifest.get("revision")
+            or manifest["split"] != split
             or len(scenes) != count
             or seen.intersection(scenes)
             or {p.parent.name for p in folder.glob("*/map.json")} != set(scenes)
@@ -299,7 +301,8 @@ def read_graph(path, scene, split):
     )
     source = data["source"]
     if (
-        Path(source["scene"]).stem != scene
+        source.get("training_map_protocol") != "official_mp3d_training_map_v2"
+        or Path(source["scene"]).stem != scene
         or source["dataset_split"] != split
         or source.get("official_training_only") != (split == "train")
         or source.get("official_reference_only", False) != (split != "train")
