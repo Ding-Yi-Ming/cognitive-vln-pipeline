@@ -35,7 +35,7 @@ def build_joint_prompt(request):
              ROOM_EVENT, PERCEPTION_EVENT, PORTAL_EVENT, GEOMETRY_EVENT]
     parts.append(BOUNDARIES)
     if request.get("phase") == "TASK":
-        parts.append("Complete the partition along your route while the transition is in view. Pause for a better view if helpful. Before STOP fix visible gaps or note unresolved ones; do not leave routine partitioning to coverage.")
+        parts.append("Complete the partition along your route while the transition is in view. Pause for a better view if helpful. Before STOP fix visible gaps or note unresolved ones.")
     else:
         parts.append("Fix missed or misplaced boundaries along the coverage route. Leave corrections supported by past views to final plan review if the opening is no longer visible. Do not retrace the route solely to draw a line.")
     if request.get("phase") == "TASK" and (request.get("room_exploration_policy") or {}).get("active_observation", True):
