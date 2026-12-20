@@ -22,11 +22,12 @@ def consolidate_online_spatial(data,capture,traces,config,dest,state):
     def save():write_json(dest/"online-spatial-audit.json",audit)
     save()
     try:
-        patches,stable,selected=review_stations(scoped,capture,state,config,dest,rows,index)
+        patches,stable,selected,cuts,calls=review_stations(scoped,capture,state,config,dest,rows,index)
     except (ValueError,TypeError,KeyError,IndexError) as error:
         audit.update(status="blocked_station_review",reason=str(error))
         save()
         raise
+    audit["offline_reanalysis_calls"]=calls
     audit["unreviewed_scopes"]=sorted(s for s,v in scopes.items() if v["nodes"] and s not in patches)
     audit["reused_online_region_ids"]=sorted(set(stable.values()) & set(state["working_regions"]))
     unresolved={k:v for k,v in unresolved.items() if k not in stable.values()}
@@ -71,7 +72,7 @@ def consolidate_online_spatial(data,capture,traces,config,dest,state):
     # Unbound proposals stay in the audit; never insert missing coordinates into
     # the executable portal graph. Known portal IDs remain stable.
     audit.update(status="completed_with_pending_evidence" if pending or unverified or unresolved or audit["unreviewed_scopes"] else "completed",
-                 requests=1,updates=confirmed,
+                 requests=calls,updates=confirmed,
                  reused_portal_ids=portal_ids,pending_online_portals=pending,
                  unresolved_portal_ids=sorted(set(unverified)|set(pending)),
                  photo_confirmation={"mode":"online_spatial_consolidation","confirmed":len(confirmed),"pending":len(unverified)+len(pending)})
@@ -87,7 +88,7 @@ def consolidate_online_spatial(data,capture,traces,config,dest,state):
         audit["status"]="completed_with_pending_evidence"
     result["source"]["joint_spatial_portal_audit"]={k:v for k,v in audit.items() if k not in {"updates","pending_online_portals"}}
     result["source"]["online_region_lineage"]={rid:{"canonical_id":rid if rid in stable.values() else None,"geometry_membership_revision":revision,"status":"exact_reuse" if rid in stable.values() else "unresolved"} for rid in state["working_regions"]}
-    result["semantic"]["semantic_cuts"]=state.get("semantic_cuts",{})
+    result["semantic"]["semantic_cuts"]=cuts
     result["semantic"]["unresolved_online_portals"]=pending
     result["source"]["unresolved_spatial_scopes"]=list(audit["unreviewed_scopes"])
     write_json(dest/"region_lineage.json",result["source"]["online_region_lineage"])

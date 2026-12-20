@@ -1050,7 +1050,10 @@ def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=(), repairs
         color="#70bba2" if v<0 else "#39424b" if v>0 else "#d8dce3"
         draw.rectangle((a,b,a+scale-1,b+scale-1),fill=color)
     from .semantic_cuts import overlay
-    boundaries=overlay(floor,cuts,draw,scale,lo) if floor is not None and cuts else {}
+    from .semantic_cuts import room_markers, draw_room_markers
+    markers=room_markers(floor,state) if floor is not None and state and room_labels is not None else {}
+    membership={}
+    boundaries=overlay(floor,cuts,draw,scale,lo,anchors=markers,membership=membership) if floor is not None and cuts else {}
     def pixel(position):
         x,_,z=rec.grid.key(position)
         return ((x-lo[0]+.5)*scale,(z-lo[1]+.5)*scale)
@@ -1065,10 +1068,12 @@ def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=(), repairs
         if rec.grid.key(a)[1]==y==rec.grid.key(b)[1]:
             draw.line([pixel(a),pixel(b)],fill="#efad22",width=max(2,scale//2))
     if floor is not None and state and room_labels is not None:
-        from .semantic_cuts import room_markers, draw_room_markers
-        markers = room_markers(floor,state)
-        room_labels.update({tag:dict(region_id=rid,category=name)
-                            for tag,(rid,name,_) in markers.items()})
+        for tag,(rid,name,anchor) in markers.items():
+            marker=room_labels[tag]=dict(region_id=rid,category=name)
+            if tag in membership:
+                marker["area"]=membership[tag]
+            elif not boundaries:
+                marker["area"]=0
         reserved = [(u-5,v-10,u+28,v+7) for u,v in
                     [pixel(t["position"]) for t in waypoints if t["floor_id"]==y]]
         u,v=pixel(rec.sim.pose()["position"])

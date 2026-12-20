@@ -391,6 +391,11 @@ def validate_visible_decision(joint, context):
     def check(values,allowed):
         if any(x is not None and x not in allowed for x in values):
             raise ValueError("semantic ID was not offered in this model request")
+    for stroke in joint.boundary_edits:
+        sides=getattr(stroke,"sides",[])
+        check(sides,regions)
+        if len(set(sides))!=len(sides):
+            raise ValueError("use distinct region IDs for boundary sides")
     for row in ([joint.scene_understanding] if joint.scene_understanding else [])+joint.region_updates:
         check([row.region_id,*row.adjacent_region_ids],regions)
     d=joint.room_exploration

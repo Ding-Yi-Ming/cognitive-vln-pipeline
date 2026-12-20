@@ -431,7 +431,15 @@ class MapAgent:
         working["working_landmarks"],working["online_instances"]=reconcile_online_identity({**state,**working})
         if self.room_policy["room_sufficiency"]:working.update(apply_room(state,working,joint,request,key))
         if joint.identity_merges:
-            from ..semantic.identity_merge import apply_identity_merges
+            from ..semantic.identity_merge import apply_identity_merges, merge_plan
+            if cuts is not None or state.get("semantic_cuts"):
+                from copy import deepcopy
+                redirects=merge_plan({**state,**working},row["identity_merges"])
+                cuts=deepcopy(cuts if cuts is not None else state["semantic_cuts"])
+                for line in cuts.values():
+                    for stroke in (line,line.get("pending_edit")):
+                        if stroke:
+                            stroke["sides"]=list(dict.fromkeys(redirects.get(r,r) for r in stroke["sides"]))
             working.update(apply_identity_merges({**state,**working},row["identity_merges"],key))
             working["working_landmarks"],working["online_instances"]=reconcile_online_identity({**state,**working})
             from .decision_scope import refresh_semantic_room_memberships

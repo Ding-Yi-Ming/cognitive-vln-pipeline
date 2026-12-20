@@ -317,7 +317,7 @@ def project_prompt_context(context):
 
 
 # Request-local aliases only for semantic identities; never alias native operations.
-_ALIAS_FIELDS={"keep_id","merge_id","id","room_id","active_room_id","room_candidate_id","identity_candidate_region_ids","region_id","landmark_id","portal_id","relation_id","target_id","target_knowledge_gap","gap_id","subject_id","object_id","canonical_entity_id","matched_entity_id","matched_landmark_id","candidate_entity_ids","adjacent_region_ids","candidate_region_ids","target_entity_ids","target_region_ids","target_portal_ids","important_entities","important_relations","portal_assessments","resolved_knowledge_refs","landmark_ids","possible_same_as","portal_ids","relation_ids","entity_candidate_ids","knowledge_gap_ids","regions","entities","portals","joint_candidates","online_instances"}
+_ALIAS_FIELDS={"sides","keep_id","merge_id","id","room_id","active_room_id","room_candidate_id","identity_candidate_region_ids","region_id","landmark_id","portal_id","relation_id","target_id","target_knowledge_gap","gap_id","subject_id","object_id","canonical_entity_id","matched_entity_id","matched_landmark_id","candidate_entity_ids","adjacent_region_ids","candidate_region_ids","target_entity_ids","target_region_ids","target_portal_ids","important_entities","important_relations","portal_assessments","resolved_knowledge_refs","landmark_ids","possible_same_as","portal_ids","relation_ids","entity_candidate_ids","knowledge_gap_ids","regions","entities","portals","joint_candidates","online_instances"}
 
 def alias_context(context):
     """Deterministic reversible semantic ID compression. Mapping is local, not sent."""
@@ -343,12 +343,21 @@ def alias_context(context):
     return walk(context),{v:k for k,v in forward.items()}
 
 def restore_response_aliases(response,aliases):
-    """Resolve only schema identity fields before validation; reject unknown aliases."""
+    """Resolve request identities before either records or notes enter memory."""
+    import re
+    token = re.compile(r"(?<![\w@])@(?:(?:ri|room|[rlepxgc])\d+|current_room|new_room)(?![a-zA-Z0-9_])")
     def walk(value,field=None):
         if isinstance(value,dict):return {k:walk(v,k) for k,v in value.items()}
         if isinstance(value,list):return [walk(x,field) for x in value]
         if isinstance(value,str) and field in _ALIAS_FIELDS and value.startswith("@"):
             if value not in aliases:raise ValueError(f"{field}: semantic alias {value!r} was not offered in this request")
             return aliases[value]
+        if isinstance(value,str) and "@" in value:
+            def expand(match):
+                key=match.group()
+                if key not in aliases:
+                    raise ValueError(f"{field}: semantic alias {key!r} was not offered in this request")
+                return aliases[key]
+            return token.sub(expand,value)
         return value
     return walk(response)

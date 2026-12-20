@@ -18,7 +18,7 @@ GLOBAL = """The task has ended. Choose how to cover the remaining map from the m
 ROOM_EVENT = """For scene_understanding give the camera region. Use region_updates for other regions. Reuse offered region_id for same_region or update_existing. For a distinct new region use create_candidate with a category and omit its ID. Use identity_merges only for proven duplicates. Check region_identity_index and room_labels. A map tag is never an ID.
 Choose room_exploration only when assessing a room or managing its gaps. Never emit room_id. The executor binds it from your inside-camera region or current room. Distinguish object visibility and traversable extent. Sufficient requires both, current inside evidence, facts, resolved_knowledge_refs and a reason. Keep unresolved questions open. Reuse gap_id when resolving with new evidence, omit it for new gaps. important_relations accepts keys of working_relations and portal_assessments accepts keys of working_portals."""
 
-BOUNDARIES = """When an opening or functional transition needs editing, use boundary_edits. Each displayed boundary ID can occur once. For confirm and remove output ONLY op and id, no ref or points. Confirm only a separating boundary. For add use op, current measured RGB ref, kind, optional sides (near then far), and 2–6 floor points [u,v] in [0,1] from the top left of that tile. For update also supply id. Never draw walls or furniture. Purple separates areas, orange is incomplete. No stroke authorizes motion."""
+BOUNDARIES = """At a doorway, open transition or room change, compare current RGB with room_labels and boundary_map. Different functions sharing a map area may need a cut. Room names and portal records alone never split the map. Draw visible missing boundaries now alongside your action using boundary_edits. Check the next map and fix incomplete or misplaced cuts. Never guess. Each displayed boundary ID can occur once. For confirm and remove output ONLY op and id, no ref or points. Confirm only a separating boundary. For add use op, current measured RGB ref, kind, optional sides (offered region IDs near then far, omit unknowns), and 2–6 floor points [u,v] in [0,1] from the top left of that tile. For update also supply id. Never draw walls or furniture. Purple separates areas, orange is incomplete. No stroke authorizes motion."""
 
 ACTIVE_MAPPING_EVENT = """You may inspect a useful observation_candidates target and resume the original task. Unseen space itself is a valid new gap. For a task detour to an observation_candidates ID, set observation_request.target_id equal to navigation.target_id and give expected_knowledge. You may link a pending gap via navigation.target_knowledge_gap or target_new_gap_index (zero-based into room_exploration.unresolved_knowledge). Omit candidate_viewpoint_id unless planning a dedicated room observation with a pending gap, next_observation_goal and exploration_status=continue."""
 
@@ -32,7 +32,12 @@ Geometry repair is a separate stationary edit to an offered conflict. REQUEST_SU
 
 def build_joint_prompt(request):
     parts = [JOINT_PROMPT, TOOLS, GLOBAL if request.get("phase") == "POST_TASK" else TASK,
-             ROOM_EVENT, BOUNDARIES, PERCEPTION_EVENT, PORTAL_EVENT, GEOMETRY_EVENT]
+             ROOM_EVENT, PERCEPTION_EVENT, PORTAL_EVENT, GEOMETRY_EVENT]
+    parts.append(BOUNDARIES)
+    if request.get("phase") == "TASK":
+        parts.append("Complete the partition along your route while the transition is in view. Pause for a better view if helpful. Before STOP fix visible gaps or note unresolved ones; do not leave routine partitioning to coverage.")
+    else:
+        parts.append("Fix missed or misplaced boundaries along the coverage route. Leave corrections supported by past views to final plan review if the opening is no longer visible. Do not retrace the route solely to draw a line.")
     if request.get("phase") == "TASK" and (request.get("room_exploration_policy") or {}).get("active_observation", True):
         parts.append(ACTIVE_MAPPING_EVENT)
     return "\n\n".join(parts)

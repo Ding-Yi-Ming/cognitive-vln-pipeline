@@ -128,3 +128,45 @@ class BoundaryTests(unittest.TestCase):
         dest=MapKnowledgeState(self.root/"offline","scene",{},"sensor")
         restore_online_semantics(origin.root,dest)
         self.assertEqual(dest.state["semantic_cuts"],cuts)
+
+
+def test_partition_tools_in_both_phases():
+    from cognitive_vln.mapping.agent_prompts import build_joint_prompt
+    for phase in ("TASK","POST_TASK"):
+        assert "boundary_edits" in build_joint_prompt({"phase":phase})
+
+
+def test_boundary_identity_survives_request_renumbering():
+    from cognitive_vln.mapping.model_context import alias_context,restore_response_aliases
+    a,b,c=["region_"+s*32 for s in "abc"]
+    _,aliases=alias_context({"working_regions":{b:{},c:{}}})
+    row=restore_response_aliases({"boundary_edits":[{"sides":["@r1","@r2"]}],
+                                  "decision_summary":"inside @r2."},aliases)
+    assert row["decision_summary"]=="inside "+c+"."
+    line=row["boundary_edits"][0]
+    assert line["sides"]==[b,c]
+    view,_=alias_context({"working_regions":{a:{},b:{},c:{}},"boundary_map":{"B":line}})
+    assert view["boundary_map"]["B"]["sides"]==["@r2","@r3"]
+    with unittest.TestCase().assertRaises(ValueError):
+        restore_response_aliases({"sides":["@r9"]},aliases)
+
+
+def test_review_rejects_bad_cuts_and_protects_navigation():
+    from cognitive_vln.semantic.plan_edits import apply_edits
+    nav=np.ones((10,10),bool)
+    floor=Floor(0,0.,.2,(-5,-5),nav,~nav,nav.astype(float),nav)
+    scopes={"s":{"floor":0,"cells":np.argwhere(nav).tolist()}}
+    def edit(cuts,**op):
+        return apply_edits([dict(scope="s",**op)],scopes,{0:floor},cuts,0)
+    cuts=edit({},op="add",kind="functional",points=[[.5,0],[.5,1]])
+    key,=cuts
+    assert cuts[key]["xz"]==[[0,-1],[0,1]]
+    shifted=edit(cuts,op="update",id=key,points=[[.6,0],[.6,1]])
+    assert shifted!=cuts
+    assert not edit(shifted,op="remove",id=key)
+    cuts[key]["confirmed"]=True
+    with unittest.TestCase().assertRaises(ValueError):
+        edit(cuts,op="remove",id=key)
+    with unittest.TestCase().assertRaises(ValueError):
+        edit({},op="add",kind="functional",points=[[.5,.4],[.5,.6]])
+    assert floor.nav.all()

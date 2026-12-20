@@ -1,4 +1,4 @@
-"""One post-exploration review. Audit the regions already drawn during navigation."""
+"""Post-exploration review with bounded plan corrections. Audit the regions already drawn during navigation."""
 from copy import deepcopy
 
 from ..io import read_json, write_json, relpath, digest
@@ -8,11 +8,21 @@ from ..mapping.semantic_cuts import components, on_floor
 from .semantic_atoms import region_fields, GENERIC
 from .camera_region_binding import safe_anchor
 from .review_cache import review_settings
+from .plan_edits import apply_edits, uv
 
-PROTOCOL = "online_rgb_boundary_review_v1"
+PROTOCOL = "navigation_partition_review_v2"
 PROMPT = """Check the colored areas built during navigation using the supplied views,
 online rooms, landmarks and openings. Each number is a whole connected area.
-Return only JSON with scene and scopes. For each supplied scope ID return a list
+Verify the partition before naming areas. Check shared_areas against the room visit points,
+photos and portals. Resolve distinct rooms still joined, especially open functional transitions.
+If corrections are supported, return only scene and edits, a list of up to 12 operations.
+Each has scope and op. For add give kind (doorway or functional) and points. For update
+give id and replacement points. For remove give id only. Edit only unconfirmed strokes.
+Use 2-6 [u,v] vertices normalized from the top left of the full indicated plan image,
+u right and v down. Span the opening edge to edge. Purple lines are cuts. Never draw walls.
+The next turn shows recomputed areas. Recheck them. Never guess or request travel.
+When done or no edit rounds remain, return JSON with scene and scopes. If shared_areas
+remain, include unresolved_reason describing why further cuts lack evidence. For each supplied scope ID return a list
 of rooms with id (reuse online room ID or null), category (short English room type),
 features (0-3 visual noun phrases), and areas (integer area numbers). Cover each
 number once. Merge adjacent areas only to correct a mistaken unconfirmed boundary.
@@ -56,14 +66,14 @@ def group_stations(sid, scope, plan, nodes, edges, floor, index):
         bounds = [floor.xyz(tuple(fn(axis) for axis in zip(*part)))[::2] for fn in (min, max)]
         leaves[rid] = dict(fields, scope=sid, floor=scope["floor"], parent_region=None,
             status="confirmed" if labels and not item.get("ambiguous") and fields["category"] not in GENERIC else "uncertain",
-            source=PROTOCOL, boundary_status="online_rgb_boundaries", nodes=sorted(ns),
+            source=PROTOCOL, boundary_status="reviewed_partition", nodes=sorted(ns),
             cells=[list(c) for c in sorted(part)], area_m2=round(len(part)*floor.cell**2, 3),
             observed_bounds_xz=bounds, evidence_refs=refs, label_evidence=labels,
             anchors=sorted(ns,key=lambda n:-nodes[n]["clearance_m"])[:1], entities=[], portals=[])
     return leaves, {}
 
 
-def station_map(scope, floor, nodes, basins, path):
+def station_map(scope, floor, nodes, basins, path, cuts=None):
     from PIL import Image, ImageDraw, ImageFont
     import colorsys
     import numpy as np
@@ -81,6 +91,11 @@ def station_map(scope, floor, nodes, basins, path):
             color = tuple(int(255*c) for c in colorsys.hsv_to_rgb(i*.618 % 1, .48, .95))
             for p in basin["cells"]:
                 square(p, color)
+    for key,line in on_floor(cuts or {},floor).items():
+        points=[tuple(v*n for v,n in zip(uv(floor,xz),image.size)) for xz in line.get("xz",[])]
+        if len(points)>=2:
+            draw.line(points, fill="#602695", width=4)
+            draw.text(points[0], key, fill="#482075",stroke_width=1,stroke_fill="white")
     try:
         font = ImageFont.truetype("DejaVuSans-Bold.ttf", 18)
     except OSError:
@@ -96,11 +111,44 @@ def station_map(scope, floor, nodes, basins, path):
 
 def review_stations(scoped, capture, state, cfg, dest, rows, index):
     from ..mapping.teacher_mapping import MappingTeacher
-    from .candidate_resolver import evidence_matches
     nodes = scoped["geometry"]["nodes"]
     edges = scoped["geometry"]["edges"]
     floors = {f.id:f for f in map(Floor.load, scoped["floor_maps"])}
     cuts=state.get("semantic_cuts",{})
+    teacher=MappingTeacher("gpt",review_settings(cfg["review"],capture,region=True),dest)
+    feedback=None
+    for turn in range(4):
+        ctx,images,layouts,photos,scopes=_layout(scoped,capture,state,cfg,dest,rows,index,
+                                                nodes,edges,floors,cuts)
+        ctx["edit_rounds_left"]=3-turn
+        if feedback:
+            ctx["edit_feedback"]=feedback
+        write_json(dest/f"station-request-{turn}.json",ctx)
+        answer=teacher.json_request(PROMPT,ctx,images)
+        write_json(dest/f"station-answer-{turn}.json",answer)
+        if answer.get("scene")!=ctx["scene"]:
+            raise ValueError("station review scene mismatch")
+        if not answer.get("edits"):
+            if (turn<3 and any(s["shared_areas"] for s in ctx["scopes"].values())
+                    and not str(answer.get("unresolved_reason") or "").strip()):
+                feedback="Different rooms still share areas. Fix supported gaps or give unresolved_reason."
+                continue
+            break
+        if turn==3:
+            raise ValueError("final review requires room assignments")
+        try:
+            cuts=apply_edits(answer["edits"],scopes,floors,cuts,turn)
+            feedback="Applied. Verify the new map and use current area numbers."
+        except ValueError as error:
+            feedback="No changes applied. "+str(error)[:400]
+    write_json(dest/"station-request.json",ctx)
+    write_json(dest/"station-answer.json",answer)
+    plans,stable,shown=_assign(ctx,answer,layouts,photos,scopes,state)
+    return plans,stable,shown,cuts,turn+1
+
+
+def _layout(scoped,capture,state,cfg,dest,rows,index,nodes,edges,floors,cuts):
+    from .candidate_resolver import evidence_matches
     layouts={}
     area_lookup={}
     scopes = {k:s for k,s in scoped["semantic"]["regions"].items() if s["nodes"] and set(s["evidence_refs"]) & set(index)}
@@ -117,14 +165,14 @@ def review_stations(scoped, capture, state, cfg, dest, rows, index):
                        nodes=sorted(n for n in scope["nodes"] if tuple(nodes[n]["cell"]) in part))
                   for part in parts]
         layouts[sid]=basins
-        station_map(scope, floor, nodes, basins, path)
+        station_map(scope, floor, nodes, basins, path, cuts)
         images.append(path)
         numbers = {n:i for i,g in enumerate(basins) for n in g["nodes"]}
         area_lookup[sid]={c:i for i,g in enumerate(parts) for c in g}
         def nearest(position):
             return min(numbers, key=lambda n: sum((a-b)**2 for a,b in zip(nodes[n]["position"],position)))
         ctx["scopes"][sid] = dict(image=len(images), floor=floor.id,
-            boundaries={k:dict(kind=r["kind"],sides=r["sides"],confirmed=r["confirmed"],
+            boundaries={k:dict(points=[uv(floor,p) for p in r.get("xz",[])],kind=r["kind"],sides=r["sides"],confirmed=r["confirmed"],
                               separates=k in used,between=sorted(pairs.get(k,[]))) for k,r in on_floor(cuts,floor).items()},
             areas=[dict(number=i, size_m2=round(len(g["cells"])*floor.cell**2,2),
                         neighbors=sorted({numbers[edges[e]["to"]] for n in g["nodes"]
@@ -140,8 +188,15 @@ def review_stations(scoped, capture, state, cfg, dest, rows, index):
             inside = sorted(r for r in set(room["inside_evidence_refs"]) & set(refs) if evidence_matches(room,r,rows[r]))
             if inside:
                 ctx["rooms"][rid] = dict(scope=sid, category=room["category"], features=room["features"],
-                    areas=sorted({area_lookup[sid][index.cell(r)] for r in inside}))
+                    areas=sorted({area_lookup[sid][index.cell(r)] for r in inside}),
+                    visits=[uv(floor,floor.xyz(c)[::2]) for c in sorted({index.cell(r) for r in inside})])
                 candidates.append(inside)
+        shared={}
+        for rid,room in ctx["rooms"].items():
+            if room["scope"]==sid:
+                for j in room["areas"]:
+                    shared.setdefault(str(j),[]).append(rid)
+        ctx["scopes"][sid]["shared_areas"]={j:r for j,r in shared.items() if len(r)>1}
         for basin in basins:
             part=set(map(tuple,basin["cells"]))
             group = [r for r in refs if index.cell(r) in part]
@@ -174,10 +229,10 @@ def review_stations(scoped, capture, state, cfg, dest, rows, index):
         for ref,point in landmark.get("image_points",{}).items() if ref in photos
     ]
     images.extend(photos.values())
-    write_json(dest/"station-request.json",ctx)
-    teacher = MappingTeacher("gpt", review_settings(cfg["review"],capture,region=True),dest)
-    answer = teacher.json_request(PROMPT,ctx,images)
-    write_json(dest/"station-answer.json",answer)
+    return ctx,images,layouts,photos,scopes
+
+
+def _assign(ctx,answer,layouts,photos,scopes,state):
     if answer["scene"] != ctx["scene"] or set(answer["scopes"]) != set(scopes):
         raise ValueError("station review scene or scope mismatch")
     plans, stable = {}, {}

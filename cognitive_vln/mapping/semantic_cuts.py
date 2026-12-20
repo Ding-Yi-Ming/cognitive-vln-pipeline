@@ -131,11 +131,17 @@ def components(floor, cells, cuts, pairs=None):
     return parts,effective
 
 
-def overlay(floor, cuts, draw, scale, lo):
+def overlay(floor, cuts, draw, scale, lo, *, anchors=None, membership=None):
     local = on_floor(cuts,floor)
     if not local:
         return {}
     parts,used = components(floor,set(map(tuple,np.argwhere(floor.nav))),local)
+    if anchors and membership is not None:
+        for tag,(_,_,anchor) in anchors.items():
+            for i,part in enumerate(parts):
+                if anchor in part:
+                    membership[tag]=i
+                    break
     if used:
         for i,part in enumerate(parts):
             color = ("#8ed0bf","#f4c37c","#95b9ee","#d5a6dc","#df9d93")[i%5]
