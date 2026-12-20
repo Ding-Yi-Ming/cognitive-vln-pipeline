@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import copy
+import os
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -19,6 +20,7 @@ from cognitive_vln.static_map.map_index import (
 )
 from cognitive_vln.static_map.memory import load_memory
 from cognitive_vln.static_map.inference import open_encoder
+from cognitive_vln.static_map.evaluation import precision
 from cognitive_vln.static_map.views import clean_view
 from cognitive_vln.static_map.training import run
 from cognitive_vln.static_map.targets import build_targets
@@ -40,6 +42,30 @@ def test_contract():
     assert best([dict(epoch=i, validation=dict(clean_loss=1.0)) for i in (2, 1)]) == 1
     with pytest.raises(ValueError):
         best([dict(epoch=1, validation=dict(clean_loss=float("nan")))])
+
+
+def test_deterministic_encoding_scope(monkeypatch):
+    # FP32 exercises the CUDA context policy without allocating a GPU in CI.
+    cuda = torch.device("cuda")
+    previous = torch.get_deterministic_debug_mode()
+    monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
+    try:
+        torch.set_deterministic_debug_mode("warn")
+        with torch.enable_grad(), precision(cuda, "fp32"):
+            assert torch.get_deterministic_debug_mode() == 1
+            assert "CUBLAS_WORKSPACE_CONFIG" not in os.environ
+        with torch.no_grad(), precision(torch.device("cpu"), "fp32"):
+            assert torch.get_deterministic_debug_mode() == 1
+        for context in (torch.no_grad, torch.inference_mode):
+            with pytest.raises(ValueError, match="bad graph"):
+                with context(), precision(cuda, "fp32"):
+                    assert torch.get_deterministic_debug_mode() == 2
+                    assert os.environ["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8"
+                    raise ValueError("bad graph")
+            assert torch.get_deterministic_debug_mode() == 1
+            assert "CUBLAS_WORKSPACE_CONFIG" not in os.environ
+    finally:
+        torch.set_deterministic_debug_mode(previous)
 
 
 def test_batch_permutation():

@@ -1,10 +1,10 @@
 """Fixed candidates and support-aware clean preservation metrics."""
 
 import torch
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager
 from collections import defaultdict
 from itertools import combinations
-from .scoring import ranking
+from .scoring import ranking, reproducible_encoding
 from .data import KINDS, RELATIONS, FIELDS
 from .facts import report as fact_report
 from .targets import to_device
@@ -12,12 +12,18 @@ from .views import clean_view
 from .objectives import loss
 
 
+@contextmanager
 def precision(device, mode):
-    if device.type == "cuda" and mode == "bf16":
-        if not torch.cuda.is_bf16_supported():
-            raise RuntimeError("BF16 unsupported")
-        return torch.autocast("cuda", dtype=torch.bfloat16)
-    return nullcontext()
+    """Use the same reduction order for validation, export and standalone reads."""
+    with ExitStack() as stack:
+        if device.type == "cuda":
+            if not torch.is_grad_enabled():
+                stack.enter_context(reproducible_encoding())
+            if mode == "bf16":
+                if not torch.cuda.is_bf16_supported():
+                    raise RuntimeError("BF16 unsupported")
+                stack.enter_context(torch.autocast("cuda", dtype=torch.bfloat16))
+        yield
 
 
 def ratio(a, b):
