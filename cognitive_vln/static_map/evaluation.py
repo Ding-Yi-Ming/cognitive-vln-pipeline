@@ -280,9 +280,12 @@ def add_local(metrics, task, z, p, g, m, ids, samples, schema, gallery, clean, r
             record['link_mrr'][key] = ranks['mrr_avg_rank'].tolist()
 
 
-def add_heads(metrics, task, memory, targets, g, record, baselines, fused):
+def add_heads(metrics, task, memory, targets, g, record, baselines, fused, weights):
     pairs = targets['region_pairs']
     pred = task.hierarchical(memory, pairs['pairs'])
+    # A1 keeps G for feedback, but the independent readout heads receive no training.
+    if not any(weights[k] for k in ('global_presence', 'global_count', 'global_stats')):
+        pred.pop('global', None)
     for name, truth in [('region', targets['region']), ('global', targets['global_'])]:
         if name not in pred:
             continue
@@ -395,7 +398,7 @@ def evaluate(
             )
             if clean:
                 t = to_device(dataset.targets[scene], device)
-                add_heads(metrics, task, memory, t, g, record, baselines or {}, fused)
+                add_heads(metrics, task, memory, t, g, record, baselines or {}, fused, cfg['loss_weights'])
                 debug = diagnostics(memory)
             else:
                 held = mask['held']

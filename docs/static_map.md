@@ -32,3 +32,5 @@ assert result["embeddings"].shape[1] == result["metadata"]["memory_dim"]
 ```
 
 graph 使用 data.graph 或 prepared 的原始图记录。text_vectors 必须严格按图内 ID 顺序对齐。去派生摘要的独立训练配置需要额外传入 strict_vectors。
+
+[首轮 13 组结果与限制](../reports/static_map_h3_primary.md) 记录同预算对照、逐建筑差异与独立复读结果。

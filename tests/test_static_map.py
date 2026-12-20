@@ -660,3 +660,16 @@ def test_export_determinism_scope(monkeypatch):
             raise RuntimeError('invalid map')
     assert torch.get_deterministic_debug_mode() == previous
     assert 'CUBLAS_WORKSPACE_CONFIG' not in os.environ
+
+
+def test_a1_reports_no_untrained_global_probe():
+    from cognitive_vln.static_map.evaluation import Metrics, add_heads
+
+    g, schema, _ = fixture_graph()
+    task = task_for(schema, 'a1_no_global_loss')
+    memory = task.encoder(visible(g))
+    weights = read_config('configs/static_map_h3/a1_no_global_loss.json')['loss_weights']
+    report = Metrics()
+    add_heads(report, task, memory, build_targets(g, schema), g, None, {}, None, weights)
+    assert memory.global_valid and 'region' in report.data
+    assert 'global' not in report.data and 'stats' not in report.data
