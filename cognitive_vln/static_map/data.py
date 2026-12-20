@@ -7,6 +7,7 @@ from pathlib import Path
 
 import torch
 
+from ..semantic.navigation_protocol import NAVIGATION_POLICIES, OFFICIAL_PROTOCOL
 from .common import dump, file_info, load, read, save
 
 KINDS = ("geometry", "object", "region", "portal", "approach")
@@ -68,7 +69,7 @@ SPLITS = {
     "val_unseen": ("reference_only/val_unseen", 11),
     "test": ("reference_only/test", 18),
 }
-PROTOCOL = "full-static-mp3d-v4"
+PROTOCOL = "full-static-mp3d-v5"
 
 
 def unique(pairs):
@@ -270,19 +271,23 @@ def graph(data):
 
 def manifests(base):
     seen, splits, paths = set(), {}, {}
+    revision = None
     for split, (folder, count) in SPLITS.items():
         folder = base / folder
         manifest = read(folder / "manifest.json")
         scenes = manifest["scenes"]
         if (
-            manifest.get("protocol") != "official_mp3d_training_map_v3"
+            manifest.get("protocol") != OFFICIAL_PROTOCOL
+            or any(manifest.get(k) != v for k, v in NAVIGATION_POLICIES.items())
             or not manifest.get("revision")
+            or (revision is not None and revision != manifest["revision"])
             or manifest["split"] != split
             or len(scenes) != count
             or seen.intersection(scenes)
             or {p.parent.name for p in folder.glob("*/map.json")} != set(scenes)
         ):
             raise ValueError(f"incorrect building split {split}")
+        revision = manifest["revision"]
         splits[split] = sorted(scenes)
         seen.update(scenes)
         for scene in scenes:
@@ -301,7 +306,8 @@ def read_graph(path, scene, split):
     )
     source = data["source"]
     if (
-        source.get("training_map_protocol") != "official_mp3d_training_map_v3"
+        source.get("training_map_protocol") != OFFICIAL_PROTOCOL
+        or any(source.get(k) != v for k, v in NAVIGATION_POLICIES.items())
         or Path(source["scene"]).stem != scene
         or source["dataset_split"] != split
         or source.get("official_training_only") != (split == "train")

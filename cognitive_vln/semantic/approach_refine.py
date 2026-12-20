@@ -167,7 +167,7 @@ def _center_range(nodes, position, target):
     return (u - x)**2 + (v - z)**2
 
 
-def _align_primary(obj, nodes):
+def align_primary(obj, nodes):
     """Choose a provisional route anchor without excluding any fallback."""
     near = [t for t in obj["targets"] if t["kind"] == "near_landmark"]
     if not near or obj.get("navigation_attachment"):
@@ -775,7 +775,7 @@ def refine_object_approaches(data, floors, observer):
             obj.pop("approach_refinement_reason", None)
             audit["physical_new_primary"] += 1
         obj.setdefault("targets", []).extend(extra)
-        _align_primary(obj, nodes)
+        align_primary(obj, nodes)
         audit["physical_entities"] += 1
         audit["physical_added"] += len(extra)
     for n, rows in revisits.items():

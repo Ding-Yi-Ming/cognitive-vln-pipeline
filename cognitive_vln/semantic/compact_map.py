@@ -1,13 +1,11 @@
 """Final navigation-only map. Raw RGB-D/SAM and mapping journals stay in place."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from copy import deepcopy
 from math import cos, dist, hypot, isclose, isfinite, radians
 
 from .nearby_landmarks import landmark_name, nearby_duplicates
+from .navigation_protocol import NAVIGATION_PROTOCOL as PROTOCOL, OFFICIAL_PROTOCOL, REGION_POLICY, PRUNING_POLICY
 
-PROTOCOL="navigation_only_geometry_semantics_v1"
-REGION_POLICY="bound_nodes_then_geometry_v1"
-PRUNING_POLICY="bounded_reflectors_and_nearby_names_v1"
 APPROACH_DIRECTION_DEG = 35.0
 ENTITY_FIELDS=("name","category","aliases","position","region","attributes","landmark_extent",
                "anchor","decision_anchor","coarse_anchor","navigation_role","threshold","connections",
@@ -47,7 +45,7 @@ def _same_direction(nodes, center, first, second):
     return ux * vx + uz * vz >= scale * cos(radians(APPROACH_DIRECTION_DEG))
 
 
-def _directional_winners(entities, evidence, nodes):
+def _directional_winners(entities, evidence, nodes, audit=None):
     """Resolve all names and directions once, without redistributing lost bids."""
     winners = {}
     for eid, obj in entities.items():
@@ -85,13 +83,16 @@ def _directional_winners(entities, evidence, nodes):
                 continue
             selected.append(nid)
             keep.add((eid, index))
+    if audit is not None:
+        audit["node_name_wins"] = {eid: len(rows) for eid, rows in by_entity.items()}
+        audit["direction_wins"] = dict(Counter(eid for eid, _ in keep))
     return keep
 
 
-def _select_node_landmarks(entities, evidence, graph, nodes):
+def _select_node_landmarks(entities, evidence, graph, nodes, audit=None):
     """Keep final node assignments and refresh anchors and reverse memberships."""
     high = set(graph.get("nodes", ()))
-    keep = _directional_winners(entities, evidence, nodes)
+    keep = _directional_winners(entities, evidence, nodes, audit)
     for eid, obj in list(entities.items()):
         before = obj["targets"]
         targets = [t for i,t in enumerate(before)
@@ -231,11 +232,14 @@ def compact_navigation_map(data, *, pruning_audit=None):
         if obj.get("anchor") not in valid:obj["anchor"]=targets[0]["node"] if targets else None
         if obj.get("decision_anchor") not in valid:obj["decision_anchor"]=None
         entities[eid]=obj
-    bindings = _select_node_landmarks(entities, sem.get("entities", {}), data["decision_graph"], nodes)
+    bindings = _select_node_landmarks(entities, sem.get("entities", {}), data["decision_graph"], nodes, pruning_audit)
     # Finalize ownership only after filtering, same-name selection and pruning.
     # Keep the upstream physical partition intact for approach generation.
+    region_fields = REGION_FIELDS
+    if out["source"].get("training_map_protocol") == OFFICIAL_PROTOCOL:
+        region_fields += ("position", "landmark_extent")
     def region_table(table):
-        return {rid: {**_pick(row, REGION_FIELDS), "entities": [e for e in row.get("entities", []) if e in entities]}
+        return {rid: {**_pick(row, region_fields), "entities": [e for e in row.get("entities", []) if e in entities]}
                 for rid, row in table.items()}
     regions = region_table(sem.get("regions", {}))
     groups = region_table(sem.get("region_groups", {}))

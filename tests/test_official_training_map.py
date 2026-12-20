@@ -270,3 +270,49 @@ class OfficialTrainingMap(unittest.TestCase):
             for k in ("center", "lo", "hi"):
                 obj[k][1] += shift
             self.assertEqual(bindings(), expected)
+
+    def test_official_uses_final_navigation_pruning_once(self):
+        from cognitive_vln.semantic.compact_map import compact_navigation_map
+        from cognitive_vln.semantic.navigation_protocol import NAVIGATION_POLICIES
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)/"fixture.house"
+            base = HOUSE.replace("O 0 0 0 1 -1", "O 0 0 0 .45 -1")
+            for x, reason in [(".45", "binding_competition"), (".55", "nearby_duplicate")]:
+                p.write_text(base + f"O 1 0 0 {x} -1 .5 1 0 0 0 1 0 .2 .2 .5 0 0 0 0 0 0 0 0\n")
+                data, audit = convert(read_house(p), FlatPathfinder(), "mp3d/fixture/fixture.glb")
+                self.assertEqual(data, compact_navigation_map(data))
+                self.assertTrue(NAVIGATION_POLICIES.items() <= data["source"].items())
+                self.assertEqual(audit["approach_outcomes"], {"kept": 1, reason: 1})
+                lost = audit["approach_stages"]["s00001"]
+                self.assertGreater(lost["clear"], 0)
+                self.assertEqual(lost["node_name_wins"] == 0, reason == "binding_competition")
+                self.assertEqual(lost["direction_wins"] == 0, reason == "binding_competition")
+                self.assertEqual(lost["exported"], 0)
+                self.assertEqual(audit["pruning"]["reflections"], {})
+                self.assertEqual(audit["region_connectivity"]["represented_regions"], 1)
+                self.assertEqual(data["semantic"]["regions"]["mp3d_r0_f0"]["entities"], ["s00000"])
+                for node in data["geometry"]["nodes"].values():
+                    self.assertNotIn("s00001", node["entities"])
+
+    def test_projected_contacts_require_clear_links_and_center_primary(self):
+        nav = np.ones((22, 22), dtype=bool)
+        links = {tuple(sorted(((x, z), (x+dx, z+dz))))
+                 for x, z in np.ndindex(nav.shape) for dx, dz in ((0, 1), (1, 0), (1, 1), (1, -1))}
+        floor = Floor(0, 0, .1, (0, 0), nav.copy(), ~nav, nav.astype(float), nav, links=links)
+        obj = dict(center=np.array([1.05, 3., 1.05]), axes=np.eye(3), radii=np.array([.6, .1, .1]),
+                   lo=np.array([.45, 2.9, .95]), hi=np.array([1.65, 3.1, 1.15]))
+        nodes = {k: dict(position=floor.xyz(cell), floor=0, adjacent=["e"])
+                 for k, cell in [("tip", (3, 10)), ("center", (10, 6))]}
+        targets = object_targets(obj, nodes, nodes, [floor], .1)
+        self.assertEqual([t["node"] for t in targets if t["approach_role"] == "primary"], ["center"])
+        floor.occupied[10, 8] = True
+        stats = {}
+        target, = object_targets(obj, ["center"], nodes, [floor], .1, stats=stats)
+        self.assertEqual(stats["alternate_contact"], 1)
+        self.assertGreater(target["approach_range_m"], .3)
+        self.assertFalse(target.get("geometry_verified"))
+        floor.occupied[:, 8] = True
+        self.assertFalse(object_targets(obj, ["center"], nodes, [floor], .1))
+        floor.occupied[:] = False
+        floor.occupied[10, 6] = True
+        self.assertFalse(object_targets(obj, ["center"], nodes, [floor], .1))

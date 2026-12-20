@@ -10,6 +10,7 @@ import subprocess
 from scipy.spatial import ConvexHull
 import random
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from itertools import product
 from math import dist
 from pathlib import Path
@@ -27,11 +28,14 @@ from ..mapping.landmark_tiers import is_core_review_category
 from ..mapping.semantic import refresh_dimensions, LANDMARK_HIERARCHY_PROTOCOL, CORE_LANDMARK_POLICY
 from .map import rebuild_route_graph, summarize
 from .portal_review import crossing_candidates, _binding
-from .compact_map import compact_navigation_map, PROTOCOL as NAVIGATION_PROTOCOL
+from .annotation import approach_fact, audit_region_connectivity, bind_automatic_relations
+from .approach_refine import NEAR_M, align_primary
+from .compact_map import compact_navigation_map
+from .large_physical_approaches import ordered_contacts, safe_landing, surface_ray_cells
+from .navigation_protocol import NAVIGATION_POLICIES, NAVIGATION_PROTOCOL, OFFICIAL_PROTOCOL as PROTOCOL
 from .online_semantic_transfer import _attribute
 from .verified_instance_labeling import _category as physical_category
 
-PROTOCOL = "official_mp3d_training_map_v3"
 SEMANTIC_POLICY = "mp3d_named_landmarks_v2"
 ROOMS = dict(zip("abcdefghijklmnoprstuvwxyz", (
     "bathroom", "bedroom", "closet", "dining room", "entryway", "family room",
@@ -314,7 +318,7 @@ def projected_obb(obj):
     return plane[hull.vertices], hull.equations
 
 
-def clear_approach(floor, position, contact, radius):
+def clear_approach(floor, position, contact, radius, blocked):
     # The official NavMesh is already eroded. Check the navigable part of the
     # segment, including verified links between adjacent cells across thin walls.
     gap = dist(position[::2], contact)
@@ -325,9 +329,8 @@ def clear_approach(floor, position, contact, radius):
     end = start.copy()
     end[[0, 2]] += (contact-start[::2]) * (length/gap if gap else 0.)
     last = floor.index(start)
-    for sample in np.linspace(start, end, max(2, int(np.ceil(length/(.4*floor.cell)))+1)):
-        cell = floor.index(sample)
-        if not floor.contains(cell):
+    for cell in surface_ray_cells(floor, start, end):
+        if not floor.contains(cell) or blocked[cell]:
             return False
         if cell != last and tuple(sorted((cell, last))) not in floor.links:
             return False
@@ -335,21 +338,39 @@ def clear_approach(floor, position, contact, radius):
     return True
 
 
-def object_targets(obj, candidates, nodes, floors, radius, *, stats=None):
+def projected_contacts(vertices, cell):
+    """Split each projected box edge at grid lines to cover even short cell crossings."""
+    points = []
+    for a, b in zip(vertices, np.roll(vertices, -1, axis=0)):
+        delta = b - a
+        cuts = [0., 1.]
+        for x, y in zip(a, b):
+            if x != y:
+                lo, hi = sorted((x / cell, y / cell))
+                lines = np.arange(np.floor(lo)+1, np.ceil(hi)) * cell
+                cuts.extend((lines-x)/(y-x))
+        cuts = np.unique(np.clip(cuts, 0., 1.))
+        # Include the vertices as well as a point inside every crossed cell.
+        points.append(a + np.r_[0., (cuts[1:] + cuts[:-1]) / 2][:, None] * delta)
+    return np.concatenate(points)
+
+
+def object_targets(obj, candidates, nodes, floors, radius, *, stats=None, blocked=None):
     """Keep all eligible candidates. Only compact_navigation_map resolves conflicts."""
-    from .approach_refine import NEAR_M
-    from .annotation import approach_fact
     vertices, planes = projected_obb(obj)
     segments = np.roll(vertices, -1, axis=0) - vertices
     squared = (segments**2).sum(1)
+    contour = None
+    if blocked is None:
+        blocked = {f.id: f.blocked for f in floors}
     stats = stats if stats is not None else {}
-    stats.update(same_room=len(candidates), safe=0, near_xz=0, clear=0)
-    ranked = []
-    for n in candidates:
+    stats.update(same_room=len(candidates), safe=0, near_xz=0, clear=0, alternate_contact=0)
+    targets = []
+    for n in sorted(candidates):
         row = nodes[n]
-        attrs = row.get("navigation_attributes", {})
-        if (not row["adjacent"] or not attrs.get("can_stop", True)
-                or not attrs.get("can_traverse", True) or row.get("generated_for_approach")):
+        floor = floors[row["floor"]]
+        # The official floors contain only the largest verified connected component.
+        if floor.links is None or not safe_landing(row, floor, blocked[floor.id]):
             continue
         p = np.asarray(row["position"], dtype=float)
         # The landing is on the floor. Never gate it by the object's vertical extent.
@@ -358,23 +379,29 @@ def object_targets(obj, candidates, nodes, floors, radius, *, stats=None):
         if np.any(xz < obj["lo"][::2]-NEAR_M) or np.any(xz > obj["hi"][::2]+NEAR_M):
             continue
         if planes is not None and np.all(planes[:, :2] @ xz + planes[:, 2] <= 1e-8):
-            contact = xz
+            contacts = xz[None, :]
         else:
             fraction = np.clip(((xz-vertices)*segments).sum(1)/np.maximum(squared, 1e-20), 0, 1)
             closest = vertices + fraction[:, None]*segments
-            contact = closest[np.argmin(np.linalg.norm(closest-xz, axis=1))]
-        gap = dist(contact, xz)
-        if gap > NEAR_M+1e-8:
-            continue
-        stats["near_xz"] += 1
-        if clear_approach(floors[row["floor"]], p, contact, radius):
+            if contour is None:
+                contour = projected_contacts(vertices, floor.cell)
+            contacts = np.concatenate((closest, contour))
+        gaps = np.linalg.norm(contacts-xz, axis=1)
+        cells = np.floor(contacts/floor.cell).astype(int) - floor.origin
+        for attempt, i in enumerate(ordered_contacts(gaps, cells, NEAR_M)):
+            if attempt == 0:
+                stats["near_xz"] += 1
+            if not clear_approach(floor, p, contacts[i], radius, blocked[floor.id]):
+                continue
             stats["clear"] += 1
-            ranked.append((gap, dist(xz, obj["center"][::2]), -row["clearance_m"], n))
-    return [approach_fact(nodes, obj["center"], n, status="official_geometry_proximity",
-                approach_quality="near", approach_role="primary" if j == 0 else "alternative",
-                approach_range_m=round(gap,4), visibility_method="not_verified",
-                evidence_ref=None, requires_visual_confirmation=True)
-            for j, (gap, _, _, n) in enumerate(sorted(ranked))]
+            stats["alternate_contact"] += int(attempt > 0)
+            targets.append(approach_fact(nodes, obj["center"], n, status="official_geometry_proximity",
+                approach_quality="near", approach_role="alternative",
+                approach_range_m=round(float(gaps[i]), 3), visibility_method="not_verified",
+                evidence_ref=None, requires_visual_confirmation=True))
+            break
+    align_primary(dict(position=obj["center"], targets=targets), nodes)
+    return targets
 
 
 def landmark_facts(raw, coarse):
@@ -415,6 +442,7 @@ def landmark_facts(raw, coarse):
 
 def build_entities(house, regions, nodes, floors, radius):
     entities, excluded, stages = {}, Counter(), {}
+    blocked = {f.id: f.blocked for f in floors}
     by_room = defaultdict(list)
     for rid, row in regions.items():
         by_room[row["official_room_id"]].append(rid)
@@ -428,13 +456,13 @@ def build_entities(house, regions, nodes, floors, radius):
         category, aliases, attributes = facts
         room_ids = by_room.get(obj["region"], [])
         candidates = [n for rid in room_ids for n in regions[rid]["nodes"]]
-        stages[f"s{i:05d}"] = {}
-        targets = object_targets(obj, candidates, nodes, floors, radius, stats=stages[f"s{i:05d}"])
-        anchor = targets[0]["node"] if targets else None
+        eid = f"s{i:05d}"
+        stages[eid] = {}
+        targets = object_targets(obj, candidates, nodes, floors, radius, stats=stages[eid], blocked=blocked)
+        anchor = next((t["node"] for t in targets if t["approach_role"] == "primary"), None)
         rid = nodes[anchor]["regions"][0] if anchor else min(room_ids,
             key=lambda rid: min((abs(nodes[n]["position"][1]-obj["lo"][1])
                                   for n in regions[rid]["nodes"]), default=float("inf")), default=None)
-        eid = f"s{i:05d}"
         row = dict(name=category, category=category, aliases=aliases, region=rid, position=obj["center"].tolist(),
             anchor=anchor, views=[], targets=targets, evidence_refs=[], threshold=None, connections=[],
             source=PROTOCOL, status="confirmed", confidence=None, attributes=attributes,
@@ -516,14 +544,7 @@ def convert(house, pf, scene, *, cell=.1, radius=.1, island=None, episodes=(), s
     regions = build_regions(floors, nodes, house)
     refresh_dimensions(nodes, edges, {})
     entities, excluded, stages = build_entities(house, regions, nodes, floors, radius)
-    relations = {}
-    for eid, edge in edges.items():
-        a, b = (nodes[edge[k]]["regions"][0] for k in ("from", "to"))
-        if a != b:
-            x, y = sorted((a, b))
-            row = relations.setdefault(f"geometry:{x}:{y}", dict(subject=x, object=y,
-                type="connected_passage", status="verified_geometry", edges=[], evidence_refs=[]))
-            row["edges"].append(eid)
+    relations = bind_automatic_relations(nodes, edges, entities, regions)
     data = dict(schema_version=7, source=dict(scene=scene, uses_reference_geometry=True,
         official_training_only=split=="train", official_reference_only=split!="train",
         training_map_protocol=PROTOCOL, dataset_split=split,
@@ -589,14 +610,18 @@ def convert(house, pf, scene, *, cell=.1, radius=.1, island=None, episodes=(), s
         if row["category"] == "area":
             row["category"] = None  # A geometric partition has no annotated room class.
     compact["source"]["region_geometry"] = "navmesh_raster_centroid_and_xz_bounds"
-    audit["approach_method"] = "projected_obb_navmesh_link_check"
+    audit["approach_method"] = "projected_obb_ordered_contacts_navmesh_links"
     audit["navigation_region_policy"] = compact["source"]["navigation_region_policy"]
     audit["approach_candidates"] = sum(len(o["targets"]) for o in entities.values())
     audit["exported_approaches"] = sum(len(o["targets"]) for o in final["entities"].values())
     audit["navigation_pruning_policy"] = compact["source"]["navigation_pruning_policy"]
-    audit["pruning"] = pruning
     audit["approach_stages"] = stages
+    name_wins = pruning.pop("node_name_wins")
+    direction_wins = pruning.pop("direction_wins")
+    audit["pruning"] = pruning
     for eid, counts in stages.items():
+        counts["node_name_wins"] = name_wins.get(eid, 0)
+        counts["direction_wins"] = direction_wins.get(eid, 0)
         counts["exported"] = len(final["entities"].get(eid, {}).get("targets", []))
         if eid in final["entities"]:
             counts["result"] = "kept"
@@ -604,8 +629,10 @@ def convert(house, pf, scene, *, cell=.1, radius=.1, island=None, episodes=(), s
             counts["result"] = "nearby_duplicate"
         elif eid in pruning["reflections"]:
             counts["result"] = "reflection"
-        elif entities[eid]["targets"]:
+        elif entities[eid]["targets"] and not counts["node_name_wins"]:
             counts["result"] = "binding_competition"
+        elif entities[eid]["targets"]:
+            raise ValueError(f"unaccounted navigation removal: {eid}")
         else:
             counts["result"] = next(reason for stage, reason in (
                 ("same_room", "no_room_node"), ("safe", "unsafe_node"),
@@ -624,9 +651,10 @@ def convert(house, pf, scene, *, cell=.1, radius=.1, island=None, episodes=(), s
     for portal in compact["semantic"]["portals"].values():
         portal.pop("official_portal_id", None)
         portal.pop("position_source", None)
-    if compact["source"].get("navigation_map_protocol") != NAVIGATION_PROTOCOL:
+    if any(compact["source"].get(k) != v for k, v in NAVIGATION_POLICIES.items()):
         raise ValueError("official conversion did not produce a compact navigation map")
     assert_connected_graph(compact["geometry"]["nodes"], compact["geometry"]["edges"], compact["decision_graph"])
+    audit["region_connectivity"] = audit_region_connectivity(compact)
     return compact, audit
 
 
@@ -693,7 +721,10 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=173)
     p.add_argument("--cell-m", type=float, default=.1)
     p.add_argument("--robot-radius-m", type=float, default=.1)
+    p.add_argument("--workers", type=int, default=1, help="Independent scene processes per split")
     a = p.parse_args(argv)
+    if a.workers < 1:
+        p.error("--workers must be positive")
     grouped = training_scenes(a.train_annotation)
     available = {Path(scene).stem for scene in grouped}
     if a.scene and not set(a.scene) <= available:
@@ -727,10 +758,25 @@ def main(argv=None):
         write_split(a, split, scenes, grouped, output, sampling, rev)
 
 
+def write_scene(job):
+    scene, scene_root, output, split, cell, radius, episodes = job
+    base = scene_root/scene
+    house = read_house(base.with_suffix(".house"))
+    if house["name"] != base.stem:
+        raise ValueError(f"house identity mismatch: {house['name']} != {base.stem}")
+    pf = open_pathfinder(base.with_suffix(".navmesh"))
+    data, audit = convert(house, pf, scene, cell=cell, radius=radius, episodes=episodes, split=split)
+    root = output/base.stem
+    write_json(root/"map.json", data)
+    write_json(root/"conversion-audit.json", audit)
+    print(f"{base.stem}: {len(data['geometry']['nodes'])} nodes, {len(data['semantic']['entities'])} objects", flush=True)
+    return base.stem
+
+
 def write_split(a, split, selected, grouped, output, sampling, rev):
     output.mkdir(parents=True, exist_ok=True)
     source = {"train":a.train_annotation, "val_unseen":a.val_unseen_annotation}.get(split)
-    manifest = dict(protocol=PROTOCOL, navigation_map_protocol=NAVIGATION_PROTOCOL,
+    manifest = dict(protocol=PROTOCOL, **NAVIGATION_POLICIES,
                     revision=rev, split=split, annotation=str(source.resolve()) if source else None,
                     selection="official_release_complement" if split=="test" else "annotation",
                     cell_m=a.cell_m, robot_radius_m=a.robot_radius_m, scenes={})
@@ -738,20 +784,17 @@ def write_split(a, split, selected, grouped, output, sampling, rev):
         manifest["sampling"] = sampling
         write_json(output/"sampling.json", sampling)
         print("Selected by NavMesh area:", sampling["selected"], flush=True)
-    for scene in selected:
-        base = a.scene_root/scene
-        house = read_house(base.with_suffix(".house"))
-        if house["name"] != base.stem:
-            raise ValueError(f"house identity mismatch: {house['name']} != {base.stem}")
-        pf = open_pathfinder(base.with_suffix(".navmesh"))
-        data, audit = convert(house, pf, scene, cell=a.cell_m, radius=a.robot_radius_m, episodes=grouped[scene] if split=="train" else (), split=split)
-        root = output/base.stem
-        write_json(root/"map.json", data)
-        write_json(root/"conversion-audit.json", audit)
-        manifest["scenes"][base.stem] = {"map":f"{base.stem}/map.json", "audit":f"{base.stem}/conversion-audit.json"}
-        print(f"{base.stem}: {len(data['geometry']['nodes'])} nodes, {len(data['semantic']['entities'])} objects", flush=True)
-        write_json(output/"manifest.json", manifest)
-        del data, house, pf
+    jobs = [(scene, a.scene_root, output, split, a.cell_m, a.robot_radius_m,
+             grouped[scene] if split == "train" else ()) for scene in selected]
+    if a.workers == 1:
+        names = list(map(write_scene, jobs))
+    else:
+        with ProcessPoolExecutor(max_workers=a.workers) as pool:
+            names = list(pool.map(write_scene, jobs))
+    # The parent publishes one complete manifest in input order after all workers succeed.
+    for name in names:
+        manifest["scenes"][name] = {"map":f"{name}/map.json", "audit":f"{name}/conversion-audit.json"}
+    write_json(output/"manifest.json", manifest)
 
 
 if __name__ == "__main__":

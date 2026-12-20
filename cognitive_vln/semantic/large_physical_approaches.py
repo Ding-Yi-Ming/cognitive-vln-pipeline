@@ -121,23 +121,47 @@ def physical_candidates(entities, nodes, regions, floors, reachable, *, near_m):
             yield eid, obj, extra
 
 
+def surface_ray_cells(floor, point, surface):
+    gap = float(np.linalg.norm(np.asarray(point)[[0, 2]]-surface[[0, 2]]))
+    for sample in np.linspace(point, surface, max(2, ceil(gap/(.4*floor.cell))+1)):
+        yield floor.index(sample)
+
+
 def clear_surface_ray(floor, point, surface, blocked):
     """Check the free horizontal segment, allowing only its object endpoint cell.
 
     No camera station, visibility claim, new graph node, or invented free space.
     """
-    gap = float(np.linalg.norm(np.asarray(point)[[0, 2]]-surface[[0, 2]]))
-    samples = np.linspace(point, surface, max(2, ceil(gap/(.4*floor.cell))+1))
     endpoint = floor.index(surface)
     if not all(0 <= c < size for c, size in zip(endpoint, floor.free.shape)):
         return False
-    for sample in samples:
-        cell = floor.index(sample)
+    for cell in surface_ray_cells(floor, point, surface):
         if cell == endpoint:
             continue
         if not floor.contains(cell, floor.free) or blocked[cell]:
             return False
     return True
+
+
+def safe_landing(row, floor, blocked):
+    attrs = row.get("navigation_attributes", {})
+    if (row.get("generated_for_approach") or row.get("floor") != floor.id
+            or not row.get("adjacent") or not attrs.get("can_stop", True)
+            or not attrs.get("can_traverse", True)):
+        return False
+    cell = floor.index(row["position"])
+    return floor.contains(cell) and not blocked[cell]
+
+
+def ordered_contacts(gaps, surface_cells, near_m):
+    """Try the closest point in each distinct horizontal cell, nearest first."""
+    candidates = np.flatnonzero(gaps <= near_m + 1e-8)
+    tested = set()
+    for i in candidates[np.argsort(gaps[candidates], kind="stable")]:
+        cell = tuple(surface_cells[i])
+        if cell not in tested:
+            tested.add(cell)
+            yield i
 
 
 def physical_landings(obj, nodes, floor, region, reachable, *, near_m, parts=None):
@@ -164,26 +188,15 @@ def physical_landings(obj, nodes, floor, region, reachable, *, near_m, parts=Non
     for node, row in sorted(nodes.items()):
         # A station generated for a particular observation must be independently
         # verified for a second object before sharing it.
-        if (node in existing or row.get("generated_for_approach")
-                or row.get("floor") != floor.id or region not in row.get("regions", [])):
-            continue
-        attrs = row.get("navigation_attributes", {})
-        if not row.get("adjacent") or not attrs.get("can_stop", True) or not attrs.get("can_traverse", True):
+        if node in existing or region not in row.get("regions", []) or not safe_landing(row, floor, blocked):
             continue
         point = np.asarray(row["position"], dtype=float)
-        cell = floor.index(point)
-        if cell not in reachable or not floor.contains(cell) or blocked[cell]:
+        if floor.index(point) not in reachable:
             continue
         gaps = np.linalg.norm(xz-point[[0, 2]], axis=1)
         if parts and gaps[:body_count].min() > near_m + 1e-8:
             continue
-        candidates = np.flatnonzero(gaps <= near_m + 1e-8)
-        tested = set()
-        for i in candidates[np.argsort(gaps[candidates], kind="stable")]:
-            surface_cell = tuple(surface_cells[i])
-            if surface_cell in tested:
-                continue
-            tested.add(surface_cell)
+        for i in ordered_contacts(gaps, surface_cells, near_m):
             surface = points[i]
             if not clear_surface_ray(floor, point, surface, blocked):
                 continue

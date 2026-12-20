@@ -562,6 +562,22 @@ def test_physical_metrics_and_sampling_support():
     assert zero["zero_count_fp_rate"] == zero["zero_presence_fp_rate"] == 0.5
 
 
+def test_require_current_navigation_export(tmp_path):
+    from cognitive_vln.semantic.navigation_protocol import NAVIGATION_POLICIES, OFFICIAL_PROTOCOL
+    from cognitive_vln.static_map.data import read_graph
+
+    path = tmp_path / "map.json"
+    scene = example_scene()
+    scene["source"].update(**NAVIGATION_POLICIES, training_map_protocol=OFFICIAL_PROTOCOL,
+                           scene="mp3d/s/s.glb", dataset_split="train", official_training_only=True)
+    dump(path, scene)
+    read_graph(path, "s", "train")
+    for field in (*NAVIGATION_POLICIES, "training_map_protocol"):
+        dump(path, dict(scene, source={**scene["source"], field: "obsolete"}))
+        with pytest.raises(ValueError, match="split provenance"):
+            read_graph(path, "s", "train")
+
+
 def test_prepare_new_root(tmp_path, monkeypatch):
     from cognitive_vln.static_map import data
 
