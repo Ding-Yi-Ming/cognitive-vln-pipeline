@@ -19,6 +19,13 @@ Coordinate = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
 ImagePoint = Annotated[list[Coordinate], Field(min_length=2, max_length=2)]
 
 
+class StairReport(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    ref:str
+    point:ImagePoint
+    direction:Literal["up","down"]
+
+
 class HazardMark(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
     category:Literal["swimming_pool","water","drop_off","void","glass"]
@@ -40,7 +47,7 @@ class AgentAction(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
     operation:Literal["EXECUTE_TASK_WAYPOINT","REQUEST_SURVEY","REQUEST_PERCEPTION",
         "NAVIGATE_TO_MAP_POINT","RECALL_VIEW","UPDATE_MAP",
-        "NAVIGATE_TO_VIEWPOINT","COMPLETE_GLOBAL_COVERAGE","STOP","BLOCKED"]
+        "NAVIGATE_TO_VIEWPOINT","COMPLETE_GLOBAL_COVERAGE","FINISH_PARTIAL","STOP","BLOCKED"]
     target_id:Optional[str]=None
     map_point:Optional[ImagePoint]=None
     purpose:str=Field(min_length=1,max_length=200)
@@ -251,6 +258,7 @@ class JointMappingDecision(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
     navigation:AgentAction
     observe_after_m:Optional[float]=Field(default=None,ge=.25,allow_inf_nan=False)
+    stair_reports:list[StairReport]=Field(default_factory=list,max_length=4)
     boundary_edits:list[BoundaryEdit]=Field(default_factory=list,max_length=6)
     scene_understanding:Optional[SceneUnderstanding]=None
     region_updates:list[SceneUnderstanding]=Field(default_factory=list,max_length=6)

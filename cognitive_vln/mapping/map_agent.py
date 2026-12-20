@@ -379,6 +379,8 @@ class MapAgent:
                 try:
                     candidate=apply_correction(candidate,raw) if isinstance(candidate,dict) else raw
                     joint,cuts=validate_reply(candidate,semantic_aliases,visible,request,state,self.phase,evidence_root,resolve_point)
+                    from .stair_reports import project_reports
+                    measurements=project_reports(joint.stair_reports,state,request,evidence_root)
                     action=joint.navigation
                     break
                 except ValueError as error:
@@ -389,7 +391,7 @@ class MapAgent:
                         self.processing_ledger.record_stage("cognition",cognition_id,"failed",{**info,"error":feedback})
                         return None,{"_invalid_agent_action":candidate,"_validation_error":feedback}
                     model_context=correction_context(initial,candidate,feedback)
-            self.commit_joint_proposals(joint,request,cuts=cuts,cognition_task_id=cognition_id,request_fingerprint=replay_id,validated_action=action)
+            self.commit_joint_proposals(joint,request,cuts=cuts,measurements=measurements,cognition_task_id=cognition_id,request_fingerprint=replay_id,validated_action=action)
             receipt={**info,"decision_key":f"{request['task']}:{request['seq']}","joint":joint.model_dump(mode="json"),"action":action.model_dump(mode="json")}
             self.processing_ledger.record_stage("cognition",cognition_id,"validated",receipt)
             self.execute_joint_perception(joint,request)
@@ -398,7 +400,7 @@ class MapAgent:
             return action,None
         return ask(context)
 
-    def commit_joint_proposals(self,joint,request,*,cuts=None,cognition_task_id=None,request_fingerprint=None,validated_action=None):
+    def commit_joint_proposals(self,joint,request,*,cuts=None,measurements=(),cognition_task_id=None,request_fingerprint=None,validated_action=None):
         """Commit validated proposals only, never inferred geometry or instance identity."""
         state=self.store.state
         key=f"{request['task']}:{request['seq']}"
@@ -410,6 +412,9 @@ class MapAgent:
             row.update(cognition_task_id=cognition_task_id,request_fingerprint=request_fingerprint,validated_action=validated_action.model_dump(mode="json"))
         candidates=dict(state["joint_candidates"])
         refs=set()
+        if measurements:
+            row["stair_measurements"]=measurements
+            refs.update(m["ref"] for m in measurements)
         if joint.scene_understanding:
             proposal=joint.scene_understanding.model_dump(mode="json")
             refs.update(proposal["evidence_refs"])

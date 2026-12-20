@@ -87,7 +87,7 @@ class FrontierBoundaryRecovery(unittest.TestCase):
         req["known_frontier_routes"]=[]
         self.assertIn(("NAVIGATE_TO_VIEWPOINT","motion:+0:1"),global_catalog(req))
         req["observed_elevation_steps"]["+0"]["exploration_candidate"]=False
-        self.assertEqual(set(global_catalog(req)),{("BLOCKED",None),("UPDATE_MAP",None)})
+        self.assertEqual(set(global_catalog(req)),{("BLOCKED",None),("UPDATE_MAP",None),("FINISH_PARTIAL",None)})
         self.assertFalse(elevation_frontier(req["observed_elevation_steps"]["+0"]))
 
     def test_coarse_calibrated_black_contour_is_blocked_but_not_a_wall(self):

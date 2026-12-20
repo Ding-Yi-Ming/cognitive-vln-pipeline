@@ -8,6 +8,7 @@ from pathlib import Path
 from .geometry import LAYER_HEIGHT_M
 from .elevation import GROUND_TOLERANCE_M, HEIGHT_QUANTUM_M, walked_transition
 from .tread_spans import tread_step
+from .stair_reports import entrances, near_entrance
 from .multilevel import PASSAGE, elevation_forbidden, same_passage, connected_local_step
 from .loop_guard import MappingLoopGuard, blocked_choice, return_indices
 from .range_observations import EVIDENCE_PROTOCOL, make_fusion, capture_clouds, replay_clouds
@@ -1272,7 +1273,7 @@ def collect(args, cfg):
 
             previous=rec.traces.pop() if continuing or interrupted else None
             if continuing and (interrupted=="TASK" or previous["post_task"]["termination"] not in {
-                    "global_blocked","action_budget","decision_budget","teacher_error","skipped_by_request"}):
+                    "global_blocked","global_partial","action_budget","decision_budget","teacher_error","skipped_by_request"}):
                 raise ValueError("global continuation requires a previously incomplete global pass")
 
             def checkpoint(finalize=False):
@@ -1415,10 +1416,11 @@ def collect(args, cfg):
                         options=rec.options()
                         if exhausted: options={}
                         live_audit=None; local_frontiers=[]
+                        stair_marks=entrances(agent.store.state)
                         floors=rec.fused_layers
                         with rec.timed("global_coverage_audit"):
                             connected,live_audit,live_evidence=assess(floors,initial,mapping,fusion=rec.fusion,
-                                previous_passages=rec.frontier_history.records.values(),timed=rec.timed)
+                                previous_passages=rec.frontier_history.records.values(),timed=rec.timed,stair_marks=stair_marks)
                         if live_audit.get("exploration_policy_version"):
                             receipts=rec.frontier_history.record_fused_changes(floors,frame,phase)
                             for receipt in receipts:
@@ -1449,7 +1451,7 @@ def collect(args, cfg):
                         current_layers=connected
                         if not current_attached:
                             with rec.timed("global_coverage_audit"):
-                                current_layers,local_audit,_=assess(floors,current,mapping,fusion=rec.fusion,timed=rec.timed)
+                                current_layers,local_audit,_=assess(floors,current,mapping,fusion=rec.fusion,timed=rec.timed,stair_marks=stair_marks)
                             # Retain the original connected area's unresolved targets
                             # as well as those available from this disconnected reset.
                             local_frontiers=local_frontiers+[r for r in dispatch_rows(local_audit)
@@ -1469,7 +1471,8 @@ def collect(args, cfg):
                             dest=pose_floor(current_layers,endpoint)
                             key=(dest.id,dest.index(endpoint)) if dest is not None else None
                             origin=[current[0],row["support_origin_y_m"],current[2]]
-                            row["exploration_candidate"]=bool(row["unvisited"] and not
+                            row["exploration_candidate"]=bool(row["unvisited"] and
+                                near_entrance(stair_marks,origin,"up" if row["rise_m"]>0 else "down") and not
                                 connected_local_step(current_layers,[origin,endpoint]) and (
                                 key not in graph[0] or abs(dest.xyz(key[1])[1]-endpoint[1])>.12))
                             # During global completion, a native local step is
@@ -1553,7 +1556,8 @@ def collect(args, cfg):
                                  "suspended_frontier_ids":[f["id"] for f in suspended],
                                  "known_frontier_routes":routes,"navigation_targets":waypoints,"current_attached_to_start":current_attached,
                                  "current_height_layer":int(rec.grid.key(current)[1]),
-                                 "observed_elevation_steps":rec.elevation_options,
+                                 "reported_stairs":stair_marks,
+                                 "observed_elevation_steps":{k:v for k,v in rec.elevation_options.items() if v["exploration_candidate"]},
                                  "observed_height_layers":[{"id":f.id,"y_m":f.y,"active_cells":int(f.nav.sum())} for f in connected],
                                  "blocked_cell_count":sum(int(f.blocked.sum()) for f in current_layers),
                                  "local_frontier_candidates_note":"Measured goals available for inspection.",
@@ -1634,6 +1638,9 @@ def collect(args, cfg):
                         if last_observation.get("revision",0)>room.get("last_assessed_revision",0):
                             signals.append(("ROOM_GAP_REASSESSMENT",str(last_observation["revision"])))
                         last_joint=agent.store.state["joint_decisions"].get(f"{ident}:{serial-1}",{})
+                        pending_stairs=[m for m in last_joint.get("stair_measurements",[]) if m.get("pending")]
+                        if pending_stairs:
+                            request["unlocated_stairs_last_turn"]=pending_stairs
                         if phase=="POST_TASK" and last_joint.get("perception_status") in {"completed","partial_or_unresolved"}:
                             signals.append(("PERCEPTION_RESULT",str(serial-1)))
                         if active_target is not None:
@@ -1744,7 +1751,8 @@ def collect(args, cfg):
                         note["deferred_frontier_evidence"]=task_deferred[-len(choice["deferred_frontiers"]):] if choice.get("deferred_frontiers") else []
                         if choice.get("stop") or choice.get("end"):
                             if phase=="POST_TASK" and final_task:
-                                phase_terminal="global_blocked" if choice.get("blocked") else "global_complete"
+                                phase_terminal=("global_blocked" if choice.get("blocked") else
+                                                "global_partial" if choice.get("partial") else "global_complete")
                             else:
                                 phase_terminal="loop_blocked" if loop_stop else (
                                     "teacher_stop" if choice.get("stop") else (
@@ -1854,6 +1862,7 @@ def collect(args, cfg):
                        "route_surveys":rec.survey_history,"survey_turn_actions":rec.survey_turns,
                        "route_station_checks":rec.route_station_checks,
                        "distance_since_last_survey_check_m":rec.survey_distance}
+                trace["reported_stairs"]=entrances(agent.store.state)
                 trace["global_geometry_decisions"]=sum(d["phase"]=="POST_TASK" and d.get("decision_source")=="geometry" for d in decisions)
                 trace["global_gpt_requests"]=(previous or {}).get("global_gpt_requests",0)+global_gpt_requests
                 trace["mapping_loop_events"]=loop_events

@@ -125,13 +125,13 @@ def test_no_return_view_is_attempted_but_not_geometry():
     assert r.observed_views  # later valid returns still contribute normally
 
 
-def test_suspended_targets_end_as_blocked_not_complete():
+def test_suspended_targets_allow_partial_or_blocked_not_complete():
     request={"phase":"POST_TASK","exploration_scope":"global_completion",
              "frontier_catalog":[],"suspended_frontier_groups":3}
     # No executable goal triggers bounded cognition; it does not mean
     # completion and cannot revive a suspended goal by an unbound scan.
-    assert set(global_catalog(request))=={("BLOCKED",None),("UPDATE_MAP",None)}
-    assert set(global_catalog({**request,"survey_available":True}))=={("BLOCKED",None),("UPDATE_MAP",None)}
+    assert set(global_catalog(request))=={("BLOCKED",None),("UPDATE_MAP",None),("FINISH_PARTIAL",None)}
+    assert set(global_catalog({**request,"survey_available":True}))=={("BLOCKED",None),("UPDATE_MAP",None),("FINISH_PARTIAL",None)}
     from cognitive_vln.mapping.teacher_mapping import validate_action
     from cognitive_vln.mapping.coverage import geometry_completion_reasons
     import pytest

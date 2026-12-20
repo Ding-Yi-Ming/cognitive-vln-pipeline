@@ -62,6 +62,8 @@ def operation_catalog(request,phase):
         if task:offer("STOP",None,{"stop":True},"finish current task")
         elif request.get("global_geometry_ready"):
             offer("COMPLETE_GLOBAL_COVERAGE",None,{"end":True},"finish global coverage")
+        elif global_phase:
+            offer("FINISH_PARTIAL",None,{"end":True,"partial":True},"finish with documented gaps if further exploration has little value")
     blocked={"end":True}
     if global_phase:blocked["blocked"]=True
     offer("BLOCKED",None,blocked,"report specific unresolved or unsafe condition")
@@ -111,7 +113,7 @@ def validate_joint(decision,request,state,phase):
     tools=[*decision.perception_requests,*(decision.room_exploration.perception_requests if decision.room_exploration else [])]
     if choice.get("tool")=="UPDATE_MAP" and not any((choice.get("hazards"),decision.scene_understanding,decision.region_updates,
             decision.landmark_discovery,decision.portal_proposals,decision.spatial_relations,decision.identity_merges,
-            decision.boundary_edits,decision.entity_associations,decision.map_updates,decision.room_exploration,
+            decision.stair_reports,decision.boundary_edits,decision.entity_associations,decision.map_updates,decision.room_exploration,
             decision.unresolved_questions,decision.task_progress,decision.decision_summary)):
         raise ValueError("UPDATE_MAP needs a map update, hazard annotation, question, task progress or decision summary")
     if choice.get("tool")=="REQUEST_PERCEPTION" and not tools:

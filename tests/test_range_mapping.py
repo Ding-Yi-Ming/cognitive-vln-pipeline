@@ -133,7 +133,7 @@ class RangeMapping(unittest.TestCase):
         request["max_forward_steps_by_yaw"]={"+0":1}
         self.assertIn(("NAVIGATE_TO_VIEWPOINT","motion:+0:1"),global_catalog(request))
         request["known_frontier_routes"]=[]
-        self.assertEqual(set(global_catalog(request)),{("BLOCKED",None),("UPDATE_MAP",None)})
+        self.assertEqual(set(global_catalog(request)),{("BLOCKED",None),("UPDATE_MAP",None),("FINISH_PARTIAL",None)})
         request["action_budget_exhausted"]=True
         self.assertTrue(global_catalog(request)["BLOCKED",None]["choice"]["blocked"])
         request["global_geometry_ready"]=True

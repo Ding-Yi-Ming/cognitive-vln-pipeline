@@ -350,8 +350,12 @@ def validate_task_traces(traces,mapping_task_budget=None):
         if global_pass:
             request=t["terminal"]!="teacher_error" and not skipped
             if meta.get("termination")=="global_complete" and (not post or
-                    not post[-1]["choice"].get("end") or post[-1]["choice"].get("blocked")):
+                    not post[-1]["choice"].get("end") or post[-1]["choice"].get("blocked") or post[-1]["choice"].get("partial")):
                 raise ValueError("global completion requires an explicit final unblocked review decision")
+            if meta.get("termination")=="global_partial" and (not post or not post[-1]["choice"].get("end")
+                    or not post[-1]["choice"].get("partial") or post[-1]["choice"].get("blocked")
+                    or not post[-1]["choice"].get("reason") or post[-1].get("continued_global_pass")):
+                raise ValueError("partial coverage requires an explicit reasoned finish")
             if meta.get("termination")=="global_blocked" and (not post or
                     post[-1].get("continued_global_pass") or not post[-1]["choice"].get("end")
                     or not post[-1]["choice"].get("blocked")):
@@ -442,7 +446,7 @@ def completion_status(audit,history,traces,mapping_task_budget=None):
     termination=post.get("termination")
     global_pass=bool(post.get("scope")=="global_completion" and post.get("requested")
                      and any(d.get("phase")=="POST_TASK" for d in final.get("decisions",[])))
-    global_finished=global_pass and termination in {"global_complete","global_blocked","action_budget","decision_budget"}
+    global_finished=global_pass and termination in {"global_complete","global_blocked","global_partial","action_budget","decision_budget"}
     global_complete=global_finished and termination=="global_complete" and not coverage_reasons
     if mapping_task_budget is not None:
         if len(traces)!=mapping_task_budget:
@@ -490,7 +494,7 @@ def prepared_candidate(source,radius,*,fusion=None,incremental=True,reset_stats=
     return entry,False
 
 
-def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None,search_elevation=True,incremental=True):
+def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None,search_elevation=True,incremental=True,stair_marks=()):
     """One coverage algorithm with world-aligned local dependencies."""
     from .exploration_goals import policy
     radius=mapping["robot_clearance_m"]
@@ -564,7 +568,7 @@ def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None,se
               "visited_cells_recovered_from_clearance","minor_frontier_cells","other_unconfirmed_boundary_cells",
               "enclosed_subwidth_unknown_cells")
     with (timed("elevation_passage_search") if timed and search_elevation else nullcontext()):
-        passages=elevation_passages(fusion,results,previous_passages,incremental=incremental) if search_elevation else []
+        passages=elevation_passages(fusion,results,previous_passages,incremental=incremental,entrances=stair_marks) if search_elevation and stair_marks else []
     frontiers=[row for a in audits for row in a["actionable_frontiers"]]+passages
     audit={**{k:sum(a[k] for a in audits) for k in additive},
            "geometry_mode":"sensor_connected","true_coverage":None,"reference_used":False,
@@ -574,10 +578,11 @@ def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None,se
            "layer_audits":[{"floor_id":f.id,"height_m":f.y,**{k:v for k,v in a.items() if k!="actionable_frontiers"}} for f,a in zip(results,audits)],
            "actionable_frontier_groups":len(frontiers),"actionable_frontiers":frontiers,
            "multilevel":{**multilevel_audit(results,audits,passages),"elevation_evidence_available":fusion is not None and search_elevation,
-                         "passage_search_executed":search_elevation and fusion is not None,
+                         "stair_source":"gpt_rgb","reported_stairs":list(stair_marks),
+                         "passage_search_executed":bool(stair_marks) and search_elevation and fusion is not None,
                          "elevation_search_deferred":not search_elevation,
                          "passage_search_stats":(fusion._passage_index.last_stats.copy()
-                             if incremental and search_elevation and fusion is not None and hasattr(fusion,"_passage_index") else {})},
+                             if incremental and search_elevation and stair_marks and fusion is not None and hasattr(fusion,"_passage_index") else {})},
            "observed_evidence_digest":digest(sorted(observed)),"cell_m":mapping.get("cell_m",floors[0].cell if floors else .1)}
     from .exploration_goals import build_observation_goals
     with (timed("observation_goal_audit") if timed else nullcontext()):
@@ -602,7 +607,8 @@ class TaskMapMonitor:
         self.mapping=mapping;self.history=list(history or []);self.seen={tuple(x) for x in (seen or [])}
 
     def observe(self,floors,start,traces,*,fusion=None,previous_passages=(),timed=None):
-        _,audit,observed=assess(floors,start,self.mapping,fusion=fusion,previous_passages=previous_passages,timed=timed)
+        _,audit,observed=assess(floors,start,self.mapping,fusion=fusion,previous_passages=previous_passages,timed=timed,
+                                stair_marks=traces[-1].get("reported_stairs",[]) if traces else [])
         new=observed-self.seen;self.seen.update(observed)
         entry={**audit,"task_ids":[t["episode_id"] for t in traces],
                "new_observed_cells":len(new),"new_free_cells":sum(p[2]=="free" for p in new),

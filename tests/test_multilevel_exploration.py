@@ -26,6 +26,9 @@ def cloud(surface=height):
                      for x in range(-6,7) for z in range(-75,35)])
 
 
+REPORT = [{"position":[.05,0,.15],"direction":"up"}]
+
+
 class MultiLevel(unittest.TestCase):
     def setUp(self):
         self.settings={"robot_clearance_m":.1,"cell_m":.1}
@@ -37,8 +40,30 @@ class MultiLevel(unittest.TestCase):
         f.visit(self.start)
         return f
 
-    def audit(self,f,previous=()):
-        return assess(f.finalize(),self.start,self.settings,fusion=f,previous_passages=previous)
+    def audit(self,f,previous=(),marks=REPORT):
+        return assess(f.finalize(),self.start,self.settings,fusion=f,previous_passages=previous,stair_marks=marks)
+
+    def test_unreported_distant_and_wrong_direction_do_not_dispatch(self):
+        f=self.ground(cloud())
+        _,a,_=self.audit(f)
+        old=[r for r in a["actionable_frontiers"] if r["classification"]==PASSAGE]
+        self.assertTrue(old)
+        for marks in ([],[dict(REPORT[0],position=self.start)],[dict(REPORT[0],direction="down")]):
+            _,audit,_=self.audit(f,old,marks)
+            self.assertFalse(audit["multilevel"]["remaining_elevation_passages"])
+            self.assertEqual(audit["multilevel"]["passage_search_executed"],bool(marks))
+        self.assertTrue(self.audit(f)[1]["multilevel"]["remaining_elevation_passages"])
+
+    def test_partial_global_finish_is_explicit(self):
+        from cognitive_vln.mapping.map_agent_tools import execution_choice
+        request=dict(phase="POST_TASK",exploration_scope="global_completion",views=["front"],
+                     global_geometry_ready=False)
+        action=dict(operation="FINISH_PARTIAL",purpose="finish",reason="only repeated scans remain")
+        choice=execution_choice(action,request,"global_coverage")
+        self.assertTrue(choice["partial"] and choice["end"])
+        self.assertNotIn("blocked",choice)
+        with self.assertRaises(ValueError):
+            execution_choice(action,request,"explore_task")
 
     def test_remote_stairs_detected_and_program_routes_to_approach(self):
         f=self.ground(cloud())
@@ -113,7 +138,7 @@ class MultiLevel(unittest.TestCase):
     def test_single_step_into_measured_landing_is_retained(self):
         for rise in (.15,-.15):
             f=self.ground(cloud(lambda z:rise if z<0 else 0.))
-            _,a,_=self.audit(f)
+            _,a,_=self.audit(f,marks=[dict(REPORT[0],direction="up" if rise>0 else "down")])
             rows=[r for r in a["actionable_frontiers"] if r["classification"]==PASSAGE]
             self.assertTrue(rows,rise)
             self.assertTrue(all(r["elevation_evidence_kind"]=="isolated_local_step" for r in rows))
@@ -142,7 +167,7 @@ class MultiLevel(unittest.TestCase):
             points=cloud()
             rec.fusion.observe_points(points,[0,.6,0],start,raycast=False)
             rec.integrate(sim.obs);rec.save(sim.obs,"stairs","decision")
-            _,before,_=assess(rec.fusion.finalize(),start,self.settings,fusion=rec.fusion)
+            _,before,_=assess(rec.fusion.finalize(),start,self.settings,stair_marks=REPORT,fusion=rec.fusion)
             self.assertGreater(before["multilevel"]["remaining_elevation_passages"],0)
             history=rec.frontier_history.update(before["actionable_frontiers"])
             for _ in range(17):
@@ -152,7 +177,7 @@ class MultiLevel(unittest.TestCase):
                 self.assertEqual(motion["moves"],1,motion)
             rec.fusion.observe_points(points,[0,sim.p[1]+.6,sim.p[2]],sim.p,raycast=False)
             rec.sync_grid()
-            floors,a,_=assess(rec.fusion.finalize(),start,self.settings,fusion=rec.fusion,
+            floors,a,_=assess(rec.fusion.finalize(),start,self.settings,stair_marks=REPORT,fusion=rec.fusion,
                               previous_passages=history)
             m=a["multilevel"]
             self.assertGreaterEqual(a["verified_cross_layer_links"],5)

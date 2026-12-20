@@ -304,7 +304,7 @@ class ElevationPassageIndex:
         return todo
 
 
-def elevation_passages(fusion, floors, previous=(), *, incremental=True):
+def elevation_passages(fusion, floors, previous=(), *, incremental=True, entrances=None):
     """Discover remote supported flights and retain unresolved prior observations.
 
     Require two supported monotone transitions for a flight hypothesis.
@@ -313,13 +313,17 @@ def elevation_passages(fusion, floors, previous=(), *, incremental=True):
     only to the known approach; each native step still passes the live guard.
     Unadmitted remote hypotheses do not modify occupancy or the native guard.
     """
-    if fusion is None:
+    from .stair_reports import near_entrance
+    if fusion is None or (entrances is not None and not entrances):
         return []
+    scope = None if entrances is None else tuple(sorted(
+        (m["direction"], tuple(m["position"])) for m in entrances))
     evidence = fusion.elevation
     if incremental:
         tracker=getattr(fusion,"_passage_index",None)
-        if tracker is None:
+        if tracker is None or getattr(tracker,"scope",None) != scope:
             tracker=fusion._passage_index=ElevationPassageIndex(fusion)
+            tracker.scope=scope
         todo=tracker.update(fusion,floors)
     else:
         tracker=ElevationPassageIndex(fusion)
@@ -370,8 +374,13 @@ def elevation_passages(fusion, floors, previous=(), *, incremental=True):
         points=np.asarray(points)
         heights=np.rint(points[:,1]/HEIGHT_QUANTUM_M).astype(int)
         for h in np.unique(heights):
-            origins=points[heights==h]
             for sign in (1,-1):
+                origins=points[heights==h]
+                if entrances is not None:
+                    direction_name="up" if sign>0 else "down"
+                    origins=origins[[near_entrance(entrances,p,direction_name) for p in origins]]
+                    if not len(origins):
+                        continue
                 low, high = (3,15) if sign>0 else (-15,-3)
                 first_cells=possible_cells(int(h),low,high)
                 low, high = (10,30) if sign>0 else (-30,-10)
@@ -458,6 +467,8 @@ def elevation_passages(fusion, floors, previous=(), *, incremental=True):
     retained_cache={}
     for old in previous:
         if old.get("classification") != PASSAGE or not old.get("elevation_path"):
+            continue
+        if entrances is not None and not near_entrance(entrances,old["elevation_path"][0],old["elevation_direction"]):
             continue
         if overlaps(old):
             continue

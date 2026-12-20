@@ -27,6 +27,22 @@ class BoundaryTests(unittest.TestCase):
         self.f=Floor(0,0.,.2,(0,0),nav,~nav,nav.astype(float),nav)
         self.cells=set(map(tuple,np.argwhere(nav)))
 
+    def test_stair_report_requires_live_depth_for_position(self):
+        from cognitive_vln.mapping.map_agent_models import StairReport
+        from cognitive_vln.mapping.stair_reports import project_reports
+        report=StairReport(ref=self.ref,point=[.5,.75],direction="up")
+        def measure():
+            return project_reports([report],self.state,self.request,self.root)[0]
+        np.testing.assert_allclose(measure()["position"],[1,0,1])
+        self.request.update(frame="later",route_survey={"frames":{"left":"f"}})
+        self.state["evidence_index"][self.ref]["view"]="front"
+        np.testing.assert_allclose(measure()["position"],[1,0,1])
+        self.state["evidence_index"][self.ref].pop("depth_sha256")
+        self.assertNotIn("position",measure())
+        del self.request["route_survey"]
+        with self.assertRaises(ValueError):
+            measure()
+
     def apply(self,op,**kwargs):
         cuts=edit_cuts([TypeAdapter(BoundaryEdit).validate_python(dict(op=op,**kwargs))],self.state,self.request,self.root)
         self.state["semantic_cuts"]=cuts

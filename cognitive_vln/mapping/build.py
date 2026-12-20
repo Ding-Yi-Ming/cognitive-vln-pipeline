@@ -202,7 +202,7 @@ def build(args,cfg):
         history_path=capture/"frontier_history.json"
         history=read_json(history_path) if history_path.exists() else {}
         floors,validation,_=assess(floors,traces[0]["steps"][0]["position"],settings,
-            fusion=fusion,previous_passages=history.get("records",{}).values())
+            fusion=fusion,stair_marks=traces[-1].get("reported_stairs",[]),previous_passages=history.get("records",{}).values())
         progress=read_json(capture/"coverage_progress.json")
         validation.update(completion_status(validation,progress,traces,cfg["mapping_tasks"]))
         if history_path.exists():

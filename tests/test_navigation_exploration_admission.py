@@ -48,7 +48,7 @@ def test_unconfirmed_elevation_not_a_global_exploration_target():
     assert build_observation_goals([{**r,"continuation_supported":True}],[f],{})["dispatch_frontiers"]
     request={"phase":"POST_TASK","exploration_scope":"global_completion",
         "global_geometry_ready":False,"no_navigation_exploration_goals":True}
-    assert set(global_catalog(request))=={("BLOCKED",None),("UPDATE_MAP",None)}
+    assert set(global_catalog(request))=={("BLOCKED",None),("UPDATE_MAP",None),("FINISH_PARTIAL",None)}
 
 def _original_supports(ev,p,reference):
     x,z=ev.key(p)

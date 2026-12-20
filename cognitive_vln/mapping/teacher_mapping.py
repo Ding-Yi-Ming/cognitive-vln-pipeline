@@ -173,7 +173,7 @@ def validate_action(choice, request):
         raise ValueError("executor choice must be an object")
     if "_invalid_agent_action" in choice:
         raise ValueError(choice.get("_validation_error","invalid AgentAction"))
-    if any(k in choice and type(choice[k]) is not bool for k in ("stop","end","survey","explore_after_stop","blocked","local_blocked","follow_frontier_route")):
+    if any(k in choice and type(choice[k]) is not bool for k in ("stop","end","survey","explore_after_stop","blocked","partial","local_blocked","follow_frontier_route")):
         raise ValueError("phase/action flags must be JSON booleans")
     if sum(bool(choice.get(k)) for k in ("stop","end","survey"))>1:
         raise ValueError("choose just one of STOP, END or SURVEY")
@@ -236,10 +236,14 @@ def validate_action(choice, request):
             choice={**choice,"frontier_id":target["frontier_id"]}
         elif "frontier_id" in choice:
             raise ValueError("ordinary waypoint cannot claim a frontier approach")
+    if choice.get("partial") and (scope!="global_completion" or request["phase"]!="POST_TASK"
+            or not choice.get("end") or choice.get("blocked") or request.get("global_geometry_ready")
+            or not str(choice.get("reason") or "").strip()):
+        raise ValueError("partial finish requires an incomplete global pass and a reason")
     if choice.get("blocked") and (scope!="global_completion" or request["phase"]!="POST_TASK" or not choice.get("end")):
         raise ValueError("blocked is reserved for ending an incomplete global pass")
     if request["phase"]=="POST_TASK" and scope=="global_completion" and choice.get("end"):
-        if not request.get("global_geometry_ready") and not choice.get("blocked"):
+        if not request.get("global_geometry_ready") and not choice.get("blocked") and not choice.get("partial"):
             raise ValueError("global gaps remain; continue or explicitly report why safe progress is blocked")
         if choice.get("blocked") and (not isinstance(choice.get("reason"),str) or not choice["reason"].strip()):
             raise ValueError("blocked global pass requires a specific reason")
