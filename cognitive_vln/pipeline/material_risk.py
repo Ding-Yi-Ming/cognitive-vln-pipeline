@@ -88,6 +88,35 @@ STRUCTURAL_GLASS=("glass shower door","glass shower partition","glass railing","
 TABLE_FAMILY = {"table", "coffee table", "dining table", "side table"}
 
 
+def _alternative_labels(item):
+    return [a.get("category") for field in ("proposal_alternatives", "alternative_categories")
+            for a in item.get(field, []) if isinstance(a, dict)]
+
+
+def reflection_surface_types(item):
+    """Potential reflectors on one mask, including labels suppressed by SAM."""
+    from ..mapping.object_vocabulary import known_object_category, normalize_label
+
+    types = set(item.get("reflection_surface_types", []))
+    labels = [item.get(k) for k in ("category", "raw_category", "proposal_hint", "material_prompt")]
+    for raw in labels + _alternative_labels(item):
+        label = normalize_label(raw)
+        if not label:
+            continue
+        name = known_object_category(label) or label
+        if name in {"mirror", "television", "monitor"}:
+            types.add(name)
+        material = MATERIAL_PROMPTS[label][1] if label in MATERIAL_PROMPTS else INTRINSIC.get(name, (None,))[0]
+        if "glass" in label.split() or material == "glass":
+            types.add("glass")
+        elif material == "specular" and name != "mirror":
+            types.add("specular")
+    material = item.get("material_hint")
+    if material == "glass" or (material == "specular" and "mirror" not in types):
+        types.add(material)
+    return sorted(types)
+
+
 def point_material(category, material):
     return category == "mirror" or material in {"glass", "transparent_plastic"}
 
@@ -114,9 +143,13 @@ def risk_proposal(raw, base):
     item={**raw}
     prompts=active_material_prompts(base)
     primary=item.get("proposal_hint") or item.get("category")
-    labels=[primary,*[a.get("category") for field in
-               ("proposal_alternatives","alternative_categories")
-               for a in item.get(field,[]) if isinstance(a,dict)]]
+    labels=[primary, *_alternative_labels(item)]
+    # Only labels converted to canonical names can lose their material here.
+    # Preserve the optical cue separately from point localization eligibility.
+    if any(p in prompts for p in labels) or raw.get("material_hint"):
+        surfaces = reflection_surface_types(raw)
+        if surfaces:
+            item["reflection_surface_types"] = surfaces
     canonical=prompts.get(primary,(primary,None,None))[0]
     # A specific table subtype and generic table are a compatible family;
     # don't transfer a glass cup's attributes to the table carrying it.

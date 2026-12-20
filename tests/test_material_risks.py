@@ -1,7 +1,9 @@
 """Risk routing and measured-only geometry guards (CPU tests)."""
 import numpy as np
 
-from cognitive_vln.pipeline.material_risk import active_material_prompts,risk_proposal
+from cognitive_vln.pipeline.material_risk import (
+    MATERIAL_PROMPTS, active_material_prompts, reflection_surface_types, risk_proposal,
+)
 from cognitive_vln.pipeline.point_landmarks import POINT_MODE,point_from_mask,merge_point_observations
 from cognitive_vln.pipeline.object_fusion import DEFAULT_POLICY,supported
 from cognitive_vln.semantic.landmark_mapping import fixed_landmark_prompts
@@ -28,6 +30,25 @@ def test_material_prompts_keep_canonical_vocabulary():
                              "proposal_alternatives":[{"category":"glass bottle"}]},BASE_OBJECTS)
     assert unrelated.get("material_hint")=="unknown" and not unrelated.get("material_prompt")
     assert risk_proposal({"proposal_hint":"mirror"},BASE_OBJECTS)["surface_risk_profile"]=="vertical"
+
+def test_reflection_surfaces_include_all_glass_without_transferring_material():
+    for prompt, (_, material, _) in MATERIAL_PROMPTS.items():
+        if material == "glass":
+            assert "glass" in reflection_surface_types({"proposal_hint": prompt})
+    for label in ("glass", "glass partition", "aquarium", "drinking glass"):
+        assert "glass" in reflection_surface_types({"category": label})
+    assert reflection_surface_types({"category": "cabinet", "material_hint": "glass"}) == ["glass"]
+    assert reflection_surface_types({"category": "tv"}) == ["television"]
+    assert reflection_surface_types({"proposal_hint": "computer monitor"}) == ["monitor"]
+    assert reflection_surface_types({"category": "stainless steel refrigerator"}) == ["specular"]
+    for label in ("cabinet", "television stand", "blind", "transparent plastic jar", "eyeglasses"):
+        assert not reflection_surface_types({"category": label})
+    for field in ("proposal_alternatives", "alternative_categories"):
+        row = risk_proposal({"category": "table", field: [{"category": "glass bottle"}]}, BASE_OBJECTS)
+        assert row[field][0]["category"] == "bottle"
+        assert row["reflection_surface_types"] == ["glass"]
+        assert row["material_hint"] == "unknown"
+
 
 def test_background_only_keeps_approximate_mask_point():
     depth=np.full((100,100),3.,np.float32)

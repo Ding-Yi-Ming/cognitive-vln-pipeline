@@ -160,6 +160,61 @@ class AreaRangePolicy(unittest.TestCase):
         self.assertFalse(obs["chair"]["possible_reflection"])
         self.assertFalse(obs["mirror"]["possible_reflection_hint"])
 
+    def test_reflector_retains_suppressed_mirror_without_recreating_it(self):
+        from cognitive_vln.sam31_detector import deduplicate, hybrid_proposals
+        from cognitive_vln.semantic.landmark_mapping import mark_fixed_proposals
+
+        outer = [[.1, .1], [.9, .1], [.9, .9], [.1, .9]]
+        mask = np.ones((20, 20), dtype=bool)
+        inner = np.zeros_like(mask)
+        inner[7:13, 7:13] = True
+        for name, sources in (("glass display cabinet", ["glass", "mirror"]), ("cabinet", ["mirror"])):
+            kept, suppressed, _ = deduplicate([
+                (item(name, outer, confidence=.6372), mask),
+                (item("mirror", outer, confidence=.5674), mask),
+                (item("cushion"), inner)])
+            self.assertEqual([r["category"] for r in suppressed], ["mirror"])
+            response = mark_fixed_proposals(hybrid_proposals(
+                {"detections": kept, "same_mask_suppressed": suppressed}, {"detections": []}))
+            w = world()
+            w.detect(response, "f0", np.full((100, 100), 2.), CAM, None, rgb_size=RGB_SIZE)
+            values = {o["values"]["proposal_hint"]: o["values"]
+                      for row in w.entities.values() for o in row["attributes"]}
+            self.assertEqual(set(values), {"cabinet", "cushion"})
+            self.assertFalse(values["cabinet"]["possible_reflection_hint"])
+            self.assertEqual("localization_mode" in values["cabinet"], name.startswith("glass"))
+            target = values["cushion"]
+            self.assertTrue(target["possible_reflection_hint"])
+            self.assertFalse(target["possible_reflection"])
+            self.assertEqual(target["reflection_sources"], sources)
+            self.assertTrue(decode_surface(target[GRAPH_FIELD]))
+
+    def test_glass_material_alone_triggers_review_without_mirror(self):
+        outer = [[.1, .1], [.9, .1], [.9, .9], [.1, .9]]
+        for material, expected in (("glass", True), ("unknown", False)):
+            w = world()
+            detect(w, 2., item("cabinet", outer, material_hint=material), item("vase"))
+            values = {o["values"]["raw_category"]: o["values"]
+                      for row in w.entities.values() for o in row["attributes"]}
+            self.assertFalse(values["cabinet"]["possible_reflection_hint"])
+            self.assertEqual(values["vase"]["possible_reflection_hint"], expected)
+            self.assertFalse(values["vase"]["possible_reflection"])
+            self.assertTrue(decode_surface(values["vase"][GRAPH_FIELD]))
+
+    def test_reflection_coverage_is_target_relative_and_view_local(self):
+        for width, expected in ((16, True), (15, False)):
+            # 100x100 grid, exactly 20 columns in the target and 16 or 15 covered.
+            host = [[0, 0], [(39+width)/99, 0], [(39+width)/99, 1], [0, 1]]
+            target = [[40/99, .4], [59/99, .4], [59/99, .6], [40/99, .6]]
+            w = world()
+            detect(w, 2., item("monitor", host), item("chair", target))
+            detect(w, 2., item("chair", target), frame="f1")
+            views = {o["frame"]: o["values"] for r in w.entities.values()
+                     for o in r["attributes"] if o["values"]["raw_category"] == "chair"}
+            self.assertEqual(views["f0"]["possible_reflection_hint"], expected)
+            self.assertFalse(views["f1"]["possible_reflection_hint"])
+            self.assertFalse(views["f0"]["possible_reflection"])
+
     def test_full_view_keyframes_and_invalid_settings(self):
         mapping = read_json(Path("configs/main.json"))["mapping"]
         sampler = SemanticKeyframes.from_mapping(mapping)

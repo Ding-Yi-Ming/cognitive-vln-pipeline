@@ -11,19 +11,39 @@ from ..habitat import camera_points, direction, signed_turn
 from ..io import file_digest, read_json, relpath, write_json
 from ..sam31_detector import UNLABELED
 from .depth_quality import DepthQuality
-from .material_risk import point_material
+from .material_risk import point_material, reflection_surface_types
 from .point_landmarks import POINT_MODE, point_from_mask
 from .object_fusion import LARGE_OBJECTS, evidence_policy, geometry_match, summarize_observations, supported, landmark_hint_conflict
 from .surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, FIELD as SURFACE_FIELD, encode_surface, observed_voxels, strong_surface_match
 
 
-def mask_samples(depth, polygon, limit):
-    h, w = depth.shape
+def _polygon_mask(polygon, h, w):
     mask = Image.new("1", (w, h))
     ImageDraw.Draw(mask).polygon([(u * (w - 1), v * (h - 1)) for u, v in polygon], fill=1)
-    v, u = np.where(mask)
+    return np.asarray(mask, dtype=bool)
+
+
+def mask_samples(depth, polygon, limit):
+    v, u = np.where(_polygon_mask(polygon, *depth.shape))
     values = depth[v, u]
     return v, u, np.isfinite(values) & (values > .15) & (values < limit)
+
+
+def _reflection_evidence(item, v, u, reflectors):
+    """Measure coverage of the target, never IoU or overlap of bounding boxes."""
+    direct = False
+    hints = set()
+    if len(u) and item["category"].lower() != "mirror":
+        for host, types, mask in reflectors:
+            if host is item or mask[v, u].mean() < .80:
+                continue
+            if host["category"].lower() == "mirror":
+                direct = True
+            elif item.get("proposal_hint") != "mirror":
+                hints.update(types)
+    sources = hints | ({"mirror"} if direct else set())
+    return {"possible_reflection": direct, "possible_reflection_hint": bool(hints),
+            **({"reflection_sources": sorted(sources)} if sources else {})}
 
 
 def project_surface(depth, v, u, valid, camera, source, category):
@@ -431,16 +451,14 @@ class World:
                     continue
             candidates.append((item, area_info))
 
-        # Mask-level containment is only a review trigger, not automatic rejection.
-        mirrors, mirror_hints = [], []
+        # Use the retained mask once, with all its same-mask hypotheses. A
+        # reflector can provide evidence even if its own depth fails later.
+        reflectors = []
         if admission:
             for row, _ in candidates:
-                if (row["category"].lower() != "mirror" and not (
-                        row.get("proposal_source") == "text" and row.get("proposal_hint") == "mirror")) or len(row.get("polygon", [])) < 3:
-                    continue
-                mask = Image.new("1", (w, h))
-                ImageDraw.Draw(mask).polygon([(u*(w-1), v*(h-1)) for u,v in row["polygon"]], fill=1)
-                (mirrors if row["category"].lower() == "mirror" else mirror_hints).append(np.asarray(mask, dtype=bool))
+                types = reflection_surface_types(row)
+                if types:
+                    reflectors.append((row, types, _polygon_mask(row["polygon"], h, w)))
         for item, area_info in candidates:
             polygon = item["polygon"]
             v, u, valid = mask_samples(depth, polygon, self.object_depth_limit if admission else 6.)
@@ -513,11 +531,7 @@ class World:
                                     **({"camera_xyz":camera["position"],
                                         "raw_category":item.get("raw_category",cat),
                                         "alternative_categories":item.get("alternative_categories", []),
-                                        "possible_reflection":bool(cat != "mirror" and len(u) and
-                                            any(m[v,u].mean() >= .80 for m in mirrors)),
-                                        # Unverified SAM hints schedule visual review, not geometry exclusion.
-                                        "possible_reflection_hint":bool(item.get("proposal_hint") != "mirror" and len(u) and
-                                            any(m[v,u].mean() >= .80 for m in mirror_hints))})},anchor=anchor)
+                                        **_reflection_evidence(item, v, u, reflectors)})},anchor=anchor)
             if point_mode:
                 self.entities[ident]["localization_mode"] = POINT_MODE
             report["accepted_categories"].append(cat)

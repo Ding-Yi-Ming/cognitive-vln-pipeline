@@ -10,7 +10,7 @@ from PIL import Image
 from cognitive_vln.semantic.instance_labeler import freeze_instances, load_frozen
 from cognitive_vln.semantic.landmark_mapping import annotate_landmarks
 from cognitive_vln.semantic.unified_local_review import (
-    OBJECT_PROMPT, CHECKS, object_schema, parse_verdict, resolve_decisions,
+    OBJECT_PROMPT, CHECKS, object_schema, parse_verdict, reflection_context, resolve_decisions,
 )
 from cognitive_vln.mapping.landmark_tiers import local_visual_confirmation
 from test_cross_category_review import make
@@ -26,6 +26,8 @@ def fixture(root):
     rows={"small":make("small","sofa",pts[:400],poly),
           "large":make("large","sofa",pts,poly),
           "separate":make("separate","chair",pts+[3,0,0],poly)}
+    rows["separate"]["attributes"][0]["values"].update(
+        possible_reflection_hint=True, reflection_sources=["glass", "mirror"])
     photo=root/"photo.jpg"
     Image.new("RGB",(128,128),"white").save(photo)
     config={"instance_labeling":{"strategy":"landmark","require_gpt_core_review":False,
@@ -54,6 +56,11 @@ def test_one_target_per_conversation_including_overlapping_instances():
                     ctx=json.loads(r["prompt"][len(OBJECT_PROMPT):])
                     assert set(ctx)=={"proposed_category","views"}
                     assert ctx["proposed_category"] in {"chair","sofa"}
+                    if ctx["proposed_category"] == "chair":
+                        assert ctx["views"]["possible_reflectors_by_view"] == {"shared:front": ["glass", "mirror"]}
+                        assert "through glass" in ctx["views"]["reflection_check"]
+                    else:
+                        assert "possible_reflectors_by_view" not in ctx["views"]
                     assert ctx["views"]["view_pairs"]
                     assert all(1<=n<=len(r["images"]) for _,*idx in ctx["views"]["view_pairs"] for n in idx)
                     v=verdict() if ctx["proposed_category"]=="sofa" else verdict(
@@ -72,6 +79,16 @@ def test_one_target_per_conversation_including_overlapping_instances():
         assert v["category"]=="armchair" and v["proposed_category"]=="chair"
         assert v["checks"]=={"category_correct":False,"mask_correct":True,"instance_consistent":True}
         assert local_visual_confirmation({"category":"armchair","vlm_annotation":v,"views":v["evidence_refs"]})
+
+
+def test_reflection_review_only_marks_visible_evidence():
+    instance = {"attributes": [
+        {"frame": "a", "values": {"possible_reflection_hint": True, "reflection_sources": ["glass"]}},
+        {"frame": "b", "values": {"possible_reflection": True, "reflection_sources": ["mirror"]}},
+        {"frame": "c", "values": {"possible_reflection_hint": False}},
+    ]}
+    assert reflection_context(instance, ["a", "c"])["possible_reflectors_by_view"] == {"a": ["glass"]}
+    assert not reflection_context(instance, ["c"])
 
 
 def test_uncertainty_never_retries_or_gets_overwritten_by_guessed_name():
