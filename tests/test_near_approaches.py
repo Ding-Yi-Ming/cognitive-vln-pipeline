@@ -343,7 +343,8 @@ def test_export_checks_final_approach_membership_once(tmp_path):
         elevation_connector_protocol=evaluate.ELEVATION_CONNECTOR_PROTOCOL,
         task_mapping_protocol="task_integrated_semantic_then_global_v3",
         whole_map_review_mode="online_gpt_native_finalize",
-        online_finalization={"protocol":"online_gpt_native_finalize_v1","repeated_final_gpt_review":False},
+        online_finalization={"protocol":"online_gpt_native_finalize_v1","repeated_final_gpt_review":False,
+                             "pending_core_region_count":1},
         region_partition_protocol=evaluate.GLOBAL_REGION_PROTOCOL)
     data.update(schema_version=7, floor_maps=[floor.dictionary()],
         region_refinement={"protocol":evaluate.GLOBAL_REGION_PROTOCOL},
@@ -358,6 +359,8 @@ def test_export_checks_final_approach_membership_once(tmp_path):
     audit.assert_called_once()
     exported = read_json(tmp_path / "map.json")
     assert audit.call_args.args[0] == exported
+    assert exported["source"]["online_finalization"]["pending_core_region_count"] == 0
+    assert exported["source"]["freeze_status"] == "complete"
     assert read_json(tmp_path / "region_connectivity_audit.json")["connected"]
     assert landing in exported["semantic"]["regions"]["r"]["nodes"]
     bad = deepcopy(exported)

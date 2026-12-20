@@ -1,7 +1,9 @@
 """Final navigation-only map. Raw RGB-D/SAM and mapping journals stay in place."""
 from copy import deepcopy
+from math import dist, isclose, isfinite
 
 PROTOCOL="navigation_only_geometry_semantics_v1"
+REGION_POLICY="bound_nodes_then_geometry_v1"
 ENTITY_FIELDS=("name","category","aliases","position","region","attributes","landmark_extent",
                "anchor","decision_anchor","coarse_anchor","navigation_role","threshold","connections",
                "localization_mode","localization_quality")
@@ -77,6 +79,54 @@ def _select_node_landmarks(entities, evidence, graph, nodes):
     return bindings
 
 
+def _navigation_region(landings, rooms, position, measured_region):
+    """Choose among final landing rooms only, without voting by station count."""
+    candidates = set.union(*rooms)
+    if len(candidates) == 1:
+        return next(iter(candidates))
+    if measured_region in candidates:
+        return measured_region
+
+    # No exclusive footprint in these rooms. Compare the closest bound node
+    # per room in XYZ, leaving exact ties or missing measurements unresolved.
+    if position is None or any(n.get("position") is None for n in landings):
+        return None
+    nearest = {}
+    for node, labels in zip(landings, rooms):
+        gap = dist(position, node["position"])
+        if not isfinite(gap):
+            return None
+        for rid in labels:
+            nearest[rid] = min(gap, nearest.get(rid, gap))
+    first, second = sorted(nearest, key=nearest.get)[:2]
+    return None if isclose(nearest[first], nearest[second], abs_tol=1e-9) else first
+
+
+def _bind_navigation_regions(entities, evidence, nodes, regions, groups, already_bound):
+    """Rebuild both directions of membership for objects with labelled nodes."""
+    assigned = set()
+    members = {rid: [] for rid in regions}
+    for eid, obj in entities.items():
+        landings = [nodes[t["node"]] for t in obj["targets"]]
+        rooms = [set(n.get("regions", ())) & regions.keys() for n in landings]
+        if not all(rooms):
+            continue  # Missing node labels cannot establish consensus.
+        method = (evidence[eid].get("region_binding") or {}).get("method")
+        geometric = already_bound or method in {"position_cell", "physical_region_cell", "nearby_region_cell"}
+        rid = _navigation_region(landings, rooms, obj["position"], obj["region"] if geometric else None)
+        obj["region"] = rid
+        assigned.add(eid)
+        if rid is not None:
+            members[rid].append(eid)
+    for rid, row in regions.items():
+        row["entities"] = [e for e in row.get("entities", []) if e not in assigned] + members[rid]
+    for group in groups.values():
+        group["entities"] = [e for e in group.get("entities", []) if e not in assigned]
+        for rid in group.get("leaf_regions", ()):
+            group["entities"].extend(members[rid])
+    return assigned
+
+
 def compact_navigation_map(data):
     """Export only instances with a surviving approach or threshold binding.
 
@@ -90,7 +140,9 @@ def compact_navigation_map(data):
     out={k:deepcopy(v) for k,v in data.items() if k not in {
          "semantic","geometry","decision_graph","frames","semantic_observation_audit",
          "approach_revisit_requests","region_connectivity_audit"}}
-    out["source"]={**out.get("source",{}),"navigation_map_protocol":PROTOCOL}
+    already_bound = out.get("source", {}).get("navigation_region_policy") == REGION_POLICY
+    out["source"]={**out.get("source",{}),"navigation_map_protocol":PROTOCOL,
+                   "navigation_region_policy":REGION_POLICY}
     entities={}
     for eid,row in sem.get("entities",{}).items():
         if row.get("status")=="rejected":continue
@@ -130,6 +182,19 @@ def compact_navigation_map(data):
         if obj.get("decision_anchor") not in valid:obj["decision_anchor"]=None
         entities[eid]=obj
     bindings = _select_node_landmarks(entities, sem.get("entities", {}), data["decision_graph"], nodes)
+    # Finalize ownership only after filtering, same-name selection and pruning.
+    # Keep the upstream physical partition intact for approach generation.
+    def region_table(table):
+        return {rid: {**_pick(row, REGION_FIELDS), "entities": [e for e in row.get("entities", []) if e in entities]}
+                for rid, row in table.items()}
+    regions = region_table(sem.get("regions", {}))
+    groups = region_table(sem.get("region_groups", {}))
+    assigned = _bind_navigation_regions(entities, sem.get("entities", {}), nodes, regions, groups, already_bound)
+    finalization = out["source"].get("online_finalization")
+    if finalization is not None:
+        from .object_regions import core_region_required
+        finalization["pending_core_region_count"] = sum(
+            obj["region"] is None and core_region_required(obj) for obj in entities.values())
     new_nodes={}
     for n,row in nodes.items():
         clean=_clean(row)
@@ -142,16 +207,15 @@ def compact_navigation_map(data):
         if attrs:clean["navigation_attributes"]=attrs
         else:clean.pop("navigation_attributes",None)
         new_nodes[n]=clean
-    def region_table(table):
-        return {rid:{**_pick(row,REGION_FIELDS),**({"entities":[e for e in row.get("entities",[]) if e in entities]} if "entities" in row else {})}
-                for rid,row in table.items()}
-    regions=region_table(sem.get("regions",{}));groups=region_table(sem.get("region_groups",{}))
     portals=_clean(sem.get("portals",{}))
     allowed=set(entities)|set(regions)|set(groups)|set(portals)|set(nodes)
     relations={}
     for rid,row in sem.get("relations",{}).items():
         if row.get("type")=="visible_from":continue
         if any(row.get(k) is not None and row[k] not in allowed for k in ("subject","object","towards")):continue
+        if (row.get("type") in {"object_region", "in"} and row.get("subject") in assigned
+                and row.get("object") in regions and entities[row["subject"]]["region"] != row["object"]):
+            continue  # Never relabel a conflicting visual assertion as new evidence.
         relations[rid]=_clean(row)
     # Carry resolved semantic relations, not temporary identities/history.
     signatures={(v.get("subject"),v.get("type"),v.get("object")) for v in relations.values()}

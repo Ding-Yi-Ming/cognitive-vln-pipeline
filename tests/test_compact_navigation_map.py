@@ -111,3 +111,63 @@ def test_export_prunes_unbound_instances_and_references_but_keeps_thresholds():
     assert again["decision_graph"]["edges"]["ab"]["nearby_entity_ids"] == ["door"]
     assert not again["geometry"]["nodes"]["b"]["entities"]
     assert "landmark" not in again["geometry"]["nodes"]["b"]["roles"]
+
+
+def test_final_node_rooms_override_grid_after_selection_and_refresh_membership():
+    from cognitive_vln.pipeline.point_landmarks import POINT_MODE
+    from cognitive_vln.semantic.approach_refine import POINT_RAY
+
+    def near(node, gap=.4, **extra):
+        return dict(kind="near_landmark", node=node, approach_range_m=gap, **extra)
+
+    rows = {
+        "first": dict(name="chair", region="A", targets=[near("a", .1)]),
+        "second": dict(name="chair", region="A", region_binding={"method":"physical_region_cell"},
+                       targets=[near("a"), near("b"), near("c"), near("a", approach_quality="candidate_near")]),
+        "point": dict(name="mirror", localization_mode=POINT_MODE, region="A", views=[{"node":"a"}],
+                      targets=[near("b", physical_proximity_method=POINT_RAY)]),
+        "new": dict(name="sofa", region=None, targets=[near("b")]),
+        "door": dict(targets=[dict(node="a", kind="threshold")]),
+    }
+    data = dict(source={"online_finalization":{"pending_core_region_count":1}},
+                geometry=dict(nodes={n:{"regions":[r]} for n,r in zip("abc","ABB")}, edges={}),
+                decision_graph=dict(nodes=[],edges={}),
+                semantic=dict(entities=rows, regions={"A":{"entities":["first","second","point"]},"B":{}},
+                    region_groups={"left":{"leaf_regions":["A"],"entities":["first","second","point"]},
+                                   "right":{"leaf_regions":["B"]}},
+                    relations={"old":dict(type="object_region",subject="second",object="A"),
+                               "ok":dict(type="object_region",subject="first",object="A")}))
+    before = deepcopy(data)
+    result = compact_navigation_map(data)
+    sem = result["semantic"]
+    assert data == before
+    assert {e:o["region"] for e,o in sem["entities"].items()} == {
+        "first":"A", "second":"B", "point":"B", "new":"B", "door":"A"}
+    assert sem["regions"]["A"]["entities"] == sem["region_groups"]["left"]["entities"] == ["first","door"]
+    assert sem["regions"]["B"]["entities"] == sem["region_groups"]["right"]["entities"] == ["second","point","new"]
+    assert set(sem["relations"]) == {"ok"}
+    assert result["source"]["online_finalization"]["pending_core_region_count"] == 0
+    assert compact_navigation_map(result) == result
+
+
+def test_cross_room_landings_use_geometry_without_view_votes_or_gpt():
+    def obj(region, method, x):
+        return dict(region=region, region_binding={"method":method}, position=[x,1,0],
+                    targets=[dict(node=n, kind="near_landmark") for n in "abc"])
+    rows = {
+        "footprint": obj("B", "physical_region_cell", .1),
+        "outside": obj("C", "position_cell", .1),
+        "review": obj("A", "online_gpt_region_fallback", 1.8),
+        "tie": obj(None, "ambiguous", 1),
+    }
+    data = dict(geometry=dict(nodes={n:dict(regions=[r], position=[x,0,0])
+                                    for n,r,x in [("a","A",0),("b","B",2),("c","A",-1)]}, edges={}),
+                decision_graph=dict(nodes=[],edges={}),
+                semantic=dict(entities=rows, regions={"A":{},"B":{},"C":{"entities":["outside"]}}))
+    result = compact_navigation_map(data)
+    sem = result["semantic"]
+    assert {e:o["region"] for e,o in sem["entities"].items()} == {
+        "footprint":"B", "outside":"A", "review":"B", "tie":None}
+    assert sem["regions"]["C"]["entities"] == []
+    assert all(len(o["targets"]) == 3 for o in sem["entities"].values())
+    assert compact_navigation_map(result) == result

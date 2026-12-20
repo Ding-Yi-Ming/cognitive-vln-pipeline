@@ -16,8 +16,8 @@ def freeze_and_export(store,data,output):
     store.apply_event(event_id=uuid4().hex,base_revision=store.state["revision"],source="mapping_controller",operation="record_processing_manifest",evidence_refs=[],reason="validated immutable processing ledger",updates={"processing_manifest":processing})
     payload=deepcopy(data)
     from .online_semantic_transfer import PROTOCOL
-    # Navigation-derived data must already reflect the transferred semantics.
-    # Never mutate ownership or relations after the navigation graph is built.
+    # Transfer online evidence before graph construction. Final navigation
+    # ownership depends on the bindings that survive compaction.
     source=payload.setdefault("source",{})
     transfer_summary=source.get("online_semantic_transfer_summary",{})
     if (store.state.get("working_landmarks") or store.state.get("working_relations")) and (
@@ -34,6 +34,9 @@ def freeze_and_export(store,data,output):
     payload.setdefault("source",{})["room_knowledge_sha256"]=digest(rooms)
     payload["source"]["unresolved_room_ids"]=unresolved_rooms
     partial=bool(unresolved_rooms or payload.get("source",{}).get("unresolved_spatial_scopes") or payload.get("exploration_audit",{}).get("coverage_status")=="partial" or gaps or store.state.get("pending_reviews") or unresolved_portals or lineage.get("unresolved",0) or any(n for k,n in processing["summary"]["detection_status"].items() if k not in {"completed","completed_empty"}))
+    if payload.get("schema_version")!=7:raise ValueError("formal export requires schema 7")
+    from .compact_map import compact_navigation_map
+    payload=compact_navigation_map(payload)
     # Native finalization is not permission to declare incomplete semantics
     # complete. Keep unresolved labels and region ownership explicit.
     if payload.get("source",{}).get("whole_map_review_mode")=="online_gpt_native_finalize":
@@ -43,9 +46,6 @@ def freeze_and_export(store,data,output):
     payload.setdefault("source",{})["processing_manifest"]=processing
     payload["source"]["freeze_status"]="partial" if partial else "complete"
     payload["source"]["unresolved_knowledge_gaps"]=gaps
-    if payload.get("schema_version")!=7:raise ValueError("formal export requires schema 7")
-    from .compact_map import compact_navigation_map
-    payload=compact_navigation_map(payload)
     # Validate the graph that will actually be frozen and keep its connectivity report.
     validate_frozen_map(payload, "map_only", region_audit_path=output / "region_connectivity_audit.json")
     if store.state["phase"]!="freeze":raise ValueError("run not in freeze phase")
