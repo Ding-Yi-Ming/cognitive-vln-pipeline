@@ -1,4 +1,4 @@
-"""Strict identity for the one supported committed source revision."""
+"""Record capture provenance separately from the revision of frozen artifacts."""
 from pathlib import Path
 import subprocess
 
@@ -19,6 +19,23 @@ def code_revision():
     if git("status", "--porcelain", "--untracked-files=normal", "--", "cognitive_vln", "scripts", "pyproject.toml"):
         raise ValueError("commit source changes before starting or resuming an experiment")
     return revision
+
+
+def recorded_revision(metadata):
+    revision = metadata.get("code_revision")
+    if not isinstance(revision, str) or not revision.strip():
+        raise ValueError("experiment code revision missing")
+    return revision
+
+
+def capture_revisions(metadata):
+    """The capture writer changes on resume. The original run options do not."""
+    last = recorded_revision(metadata)
+    history = metadata.get("code_revisions", [last])
+    if (not isinstance(history, list) or not history or history[-1] != last
+            or any(not isinstance(r, str) or not r.strip() for r in history)):
+        raise ValueError("invalid capture code revision history")
+    return list(history)
 
 
 def require_current_revision(metadata, revision=None):

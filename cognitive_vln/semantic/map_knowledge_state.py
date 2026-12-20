@@ -13,7 +13,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import perf_counter
 from uuid import uuid4
-from ..run_identity import code_revision
+from ..run_identity import code_revision, recorded_revision
 
 PHASES={"explore_task","global_coverage","spatial_understanding",
         "entity_review","approach_generation","knowledge_audit","targeted_observation","freeze","done","blocked"}
@@ -62,14 +62,14 @@ class MapKnowledgeState:
         self.path=self.root/"knowledge_state.json"
         self.events=self.root/"knowledge_state_events.jsonl"
         self.lock=self.root/"knowledge_state.lock"
-        self.identity={"scene_id":scene_id,"config_sha256":digest(config),"code_revision":code_revision(),
+        self.identity={"scene_id":scene_id,"config_sha256":digest(config),
                        "sensor_protocol":sensor_protocol,"state_schema_version":7,
                        "map_schema_version":7}
         with self.lock.open("a") as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
             if not self.events.exists():
                 if self.path.exists():raise ValueError("knowledge state journal missing")
-                initial={**self.identity,"run_id":uuid4().hex,"revision":0,
+                initial={**self.identity,"code_revision":code_revision(),"run_id":uuid4().hex,"revision":0,
                          "phase":"explore_task","coverage":{},"regions":{},"entities":{},
                          "portals":{},"approaches":{},"knowledge_gaps":{},"pending_reviews":[],
                          "evidence_index":{},"budgets":{},"last_update":{},
@@ -152,8 +152,9 @@ class MapKnowledgeState:
             first=json.loads(line)
             if first.get("kind")!="genesis":raise ValueError("invalid knowledge genesis")
             state=first["state"]
+            recorded_revision(state)
             if any(state.get(k)!=v for k,v in self.identity.items()) or not SECTIONS<=state.keys():
-                raise ValueError("knowledge state scene/config/protocol changed or code revision differs; start a new run")
+                raise ValueError("knowledge state scene/config/protocol changed; start a new run")
             ids={}
             self._consume(stream,state,ids)
         if self.path.exists():

@@ -1,6 +1,8 @@
 # Task-integrated GPT Mapping Agent
 
-Use a fresh run directory for each code revision. The frozen map remains Schema 7.
+Online capture can resume across Git commits when the scene, tasks, settings, policy, evidence protocol and state schemas match. The original run options and journal retain the starting commit. The capture manifest records the latest writer in `code_revision` and the ordered history in `code_revisions`. Frozen maps retain their existing revision and Schema 7 checks.
+
+To continue an unfinished global pass only, use the original configuration and options with `python -m cognitive_vln.cli map --config "$CONFIG" --output "$ROOT" --resume --continue-global --capture-only`. This preserves the task trajectories and remaining budgets, resumes at the saved endpoint and stops before offline processing.
 
 ## Online decisions
 

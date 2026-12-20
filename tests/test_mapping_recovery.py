@@ -226,6 +226,24 @@ def test_resume_preserves_endpoint_and_task_after_teacher_failure(tmp_path, monk
     assert read_json(tmp_path/"capture.json")["interrupted_phase"] is None
     manual.validate_task_traces([trace],1)
 
+    # A patched agent can resume only the blocked global pass from its endpoint.
+    original_revision=read_json(tmp_path/"capture.json")["code_revision"]
+    args.continue_global=True
+    requests.clear()
+    with patch.object(manual,"code_revision",return_value="patched"), \
+         patch("cognitive_vln.semantic.map_knowledge_state.code_revision",return_value="patched"):
+        manual.collect(args,cfg)
+    assert requests and all(r["phase"]=="POST_TASK" for r in requests)
+    assert requests[0]["pose"]["position"]==trace["steps"][-1]["position"]
+    resumed,=manual.read_traces(trace_path)
+    assert resumed["steps"][:len(trace["steps"])]==trace["steps"]
+    assert resumed["task_end_step"]==trace["task_end_step"]
+    assert resumed["decisions"][len(trace["decisions"])-1]["continued_global_pass"]
+    meta=read_json(tmp_path/"capture.json")
+    assert meta["code_revision"]=="patched"
+    assert meta["code_revisions"]==[original_revision,"patched"]
+    manual.validate_task_traces([resumed],1)
+
 
 def test_changed_geometry_cannot_reuse_old_completion_certificate():
     traces=[{"episode_id":"test","terminal":"teacher_stop","task_end_step":0,"steps":[{}],

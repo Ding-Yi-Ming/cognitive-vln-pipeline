@@ -5,7 +5,7 @@ import sys
 
 from .io import file_digest, read_json, write_json
 from .performance import run_metrics
-from .run_identity import code_revision, require_current_revision
+from .run_identity import capture_revisions, code_revision, require_current_revision
 from .mapping.exploration_goals import POLICY_VERSION
 from .pipeline.cli import immutable
 from .mapping import build, manual, reference_audit
@@ -34,6 +34,8 @@ def map_scene(argv):
                        help="Save the online task capture without global exploration, offline processing or freeze")
     scope.add_argument("--continue-global", action="store_true",
                         help="With --resume, continue an incomplete global pass from its last recorded pose")
+    parser.add_argument("--capture-only", action="store_true",
+                        help="Stop after online capture, before offline processing or freeze")
     parser.add_argument("--teacher-max-calls", type=int)
     parser.add_argument("--no-detector", action="store_true", help="Use GPT and RGB-D without SAM 3.1")
     parser.add_argument("--sam31-all-views", action="store_true", help="Use dense SAM 3.1 pose sampling for a current-version experiment")
@@ -50,14 +52,15 @@ def map_scene(argv):
         raise FileExistsError("capture exists; use --resume or a new output directory")
     cfg = read_json(args.config)
     revision=code_revision()
+    initial_revision=revision
     if args.resume:
         if not (capture/"capture.json").exists():
             raise ValueError("resume requires an existing capture")
         saved=read_json(capture/"capture.json")
-        require_current_revision(saved,revision)
+        initial_revision=capture_revisions(saved)[0]
         if saved.get("exploration_policy_version")!=POLICY_VERSION or read_json(capture/"config.json")!=cfg:
             raise ValueError("resume requires identical mapping settings and observation policy")
-    options={"code_revision":revision,"teacher_max_calls":args.teacher_max_calls,
+    options={"code_revision":initial_revision,"teacher_max_calls":args.teacher_max_calls,
              "no_detector":args.no_detector,"sam31_all_views":args.sam31_all_views,
              "sam31_mode":args.sam31_mode,"label_model":args.label_model}
     root.mkdir(parents=True,exist_ok=True)
@@ -80,7 +83,7 @@ def map_scene(argv):
                 collect_more=bool(capture_meta["interrupted_phase"])
             if args.continue_global or collect_more:
                 manual.main(capture_args + ["--resume"] + (["--continue-global"] if args.continue_global else []))
-                if args.continue_global and not read_json(capture/"capture.json")["mapping_coverage_ready"]:
+                if args.continue_global and not args.capture_only and not read_json(capture/"capture.json")["mapping_coverage_ready"]:
                     raise ValueError("continued capture is not exportable; inspect coverage_progress.json")
         else:
             if args.continue_global:
@@ -93,6 +96,8 @@ def map_scene(argv):
             if (not traces or len(traces)!=meta["tasks"] or len(traces)!=cfg["mapping_tasks"]
                     or meta.get("interrupted_phase") or traces[-1]["post_task"]["termination"]!="skipped_by_request"):
                 raise ValueError("expected a completed task-only capture without global exploration")
+            return
+        if args.capture_only:
             return
         def compatible(path):
             source=read_json(path).get("source",{})

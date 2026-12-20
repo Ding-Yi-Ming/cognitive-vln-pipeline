@@ -41,7 +41,7 @@ from PIL import Image, ImageDraw
 from ..habitat import Habitat, heading_vector, signed_turn
 from ..io import append_jsonl, read_json, write_json, relpath
 from ..pipeline.cli import locked, scene, select, write_jsonl
-from ..run_identity import code_revision, require_current_revision
+from ..run_identity import capture_revisions, code_revision
 from ..pipeline.planning import yaw_from_forward
 from ..pipeline.world import Grid, clearance
 from math import dist
@@ -1175,6 +1175,7 @@ def collect(args, cfg):
     if continuing and not args.resume:
         raise ValueError("global continuation requires --resume")
     revision=code_revision()
+    revisions=[revision]
     acquisition_options={"teacher_max_calls":getattr(args,"teacher_max_calls",None),
                          "max_decisions":getattr(args,"max_decisions",None),
                          "no_detector":bool(getattr(args,"no_detector",False))}
@@ -1192,7 +1193,9 @@ def collect(args, cfg):
             if not existing:
                 raise ValueError("resume requires an existing capture")
             saved_meta=read_json(root/"capture.json")
-            require_current_revision(saved_meta,revision)
+            revisions=capture_revisions(saved_meta)
+            if revisions[-1]!=revision:
+                revisions.append(revision)
             if saved_meta.get("exploration_policy_version")!=POLICY_VERSION:
                 raise ValueError("capture uses another observation policy; start a new run")
             if read_json(root/"config.json")!=cfg or saved_meta.get("acquisition_options")!=acquisition_options:
@@ -1302,7 +1305,7 @@ def collect(args, cfg):
                     if finalize:agent.transition(MapAgentPhase.SPATIAL_UNDERSTANDING)
                     agent.store.checkpoint()
                 write_json(root/"capture.json",{"scene":cfg["scene"],"scene_identity":asset_identity,
-                    "code_revision":revision,"acquisition_options":acquisition_options,
+                    "code_revision":revision,"code_revisions":revisions,"acquisition_options":acquisition_options,
                     "teacher":("Qoder " + teacher_cfg["model"] if teacher_cfg.get("interactive_provider")=="qoder"
                                else "GPT mapping Teacher"),"capture_sensors":sensors,
                     "original_photos":rec.original_photos.report(),
