@@ -60,6 +60,31 @@ def fixture():
     return old,traces
 
 
+def test_final_thickness_filter_uses_corrected_category_before_binding(tmp_path):
+    from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
+    old, traces = fixture()
+    old["semantic"]["entities"] = {
+        eid: {"category": category, "position": [.8, .5, .8], "evidence_refs": ["f0:front"]}
+        for eid, category in (("thin", "mirror"), ("keep", "sofa"), ("unchanged", "bed"))}
+    auto = build_automatic_evidence(old, tmp_path, traces)
+    plane = [[x/40., y/40., .8] for x in range(48) for y in range(20)]
+    for row in auto["semantic"]["entities"].values():
+        row["detections"] = [{"frame": "f0:front", "values": {
+            GRAPH_FIELD: encode_surface(plane, GRAPH_VOXEL_M)}}]
+    review = {"region_updates": {}, "new_entities": {}, "entity_updates": {
+        eid: {"status": "corrected", "category": category, "evidence_refs": ["f0:front"]}
+        for eid, category in (("thin", "sofa"), ("keep", "mirror"))},
+        "relations": [{"subject": "thin", "object": "keep", "type": "near"}]}
+    result = build_geometry_evidence(auto, review, tmp_path, traces)
+    assert set(result["semantic"]["entities"]) == {"keep"}
+    excluded = result["semantic_observation_audit"]["excluded_review_entities"]
+    assert {eid: r["minimum_m"] for eid, r in excluded.items()} == {"thin": .2, "unchanged": .3}
+    assert all(not set(excluded).intersection(row["entities"])
+               for table in (result["geometry"]["nodes"], result["semantic"]["regions"])
+               for row in table.values())
+    assert "visual:0" not in result["semantic"]["relations"]
+
+
 def test_atomic_region_review_and_dynamic_query(tmp_path):
     old,traces=fixture();auto=build_automatic_evidence(old,tmp_path,traces)
     rid=next(iter(auto['semantic']['regions']))

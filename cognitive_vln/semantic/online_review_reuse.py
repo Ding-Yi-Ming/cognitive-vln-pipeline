@@ -40,7 +40,7 @@ def collect_mask_seeds(state):
 
 def reusable_verdicts(frozen,proposals,pending,conflicts,cfg):
     from .landmark_mapping import gpt_review_reasons
-    from .landmark_geometry import landmark_shape_risk
+    from .landmark_geometry import landmark_shape_risk, thickness_rejection
     from .observation_repair import surface_risks
     from .local_category_agreement import category_agreement
     seeds=frozen.get("metadata",{}).get("online_mask_seeds",{})
@@ -94,7 +94,8 @@ def reusable_verdicts(frozen,proposals,pending,conflicts,cfg):
             grounded.extend(supported)
             rest=[cells for cells in rest if cells not in supported]
         if rest:continue
-        if landmark_shape_risk(row,category):continue
+        risk=landmark_shape_risk(row,category)
+        if risk and not thickness_rejection(risk):continue
         if len(observations)>1 and any(v["unique_fraction"]>.5 for v in surface_risks(row).values()):continue
         refs=sorted(o["frame"] for o in direct)
         verdict={"status":"confirmed","category":category,"proposed_category":proposal.get("proposed_category"),

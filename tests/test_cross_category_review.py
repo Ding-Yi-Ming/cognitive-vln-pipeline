@@ -26,15 +26,23 @@ def make(eid, category, points, polygon, ref="shared:front"):
     return r
 
 
+def seat_surface(width=24, samples=24):
+    # Seat and backrest form an L. Keep each sample distinct for exact overlap counts.
+    mid = samples // 2
+    return np.array([[x, max(0, i-mid), max(0, mid-i)]
+                     for x in range(width) for i in range(samples)]) * GRAPH_VOXEL_M + .01
+
+
 class CrossCategoryTests(unittest.TestCase):
     def test_visual_component_and_contained_cushion_use_different_relations(self):
         pts=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(24) for y in range(24)])
+        seat=seat_surface()
         rows={
             "screen_fragment":make("screen_fragment","pillow",pts[:24],[[.1,.1],[.2,.1],[.2,.4],[.1,.4]]),
             "tv":make("tv","television",pts,[[.08,.08],[.9,.08],[.9,.9],[.08,.9]]),
-            "cushion":make("cushion","pillow",(pts+3.)[:48],[[.1,.1],[.2,.1],[.2,.4],[.1,.4]],"sofa:front"),
-            "sofa":make("sofa","sofa",pts+3.,[[.08,.08],[.9,.08],[.9,.9],[.08,.9]],"sofa:front"),
-            "nearby":make("nearby","chair",pts+[1.,0.,0.],[[.91,.1],[.99,.1],[.99,.8],[.91,.8]]),
+            "cushion":make("cushion","pillow",(seat+3.)[:48],[[.1,.1],[.2,.1],[.2,.4],[.1,.4]],"sofa:front"),
+            "sofa":make("sofa","sofa",seat+3.,[[.08,.08],[.9,.08],[.9,.9],[.08,.9]],"sofa:front"),
+            "nearby":make("nearby","chair",seat+[1.,0.,0.],[[.91,.1],[.99,.1],[.99,.8],[.91,.8]]),
         }
         original=deepcopy(rows)
         with TemporaryDirectory() as tmp:
@@ -560,7 +568,7 @@ class CrossCategoryTests(unittest.TestCase):
     def test_gpt_confirmed_cushion_becomes_subordinate_not_duplicate(self):
         """Replay 1518/1529 vs 1518/2721: high overlap is not physical identity."""
         from test_landmark_mapping import verdict
-        pts=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(80) for y in range(55)])
+        pts=seat_surface(80,55)
         poly=[[.1,.1],[.8,.1],[.8,.8],[.1,.8]]
         rows={"cushion":make("cushion","cushion",pts[:1529],poly,"chair:front"),
               "chair":make("chair","chair",np.vstack([pts[:1518],pts[1529:2732]]),

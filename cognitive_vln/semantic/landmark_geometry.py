@@ -1,7 +1,7 @@
 """Measured-surface gates for important landmarks; never fabricate geometry.
 
-Shape priors are review cues, not detection/fusion thresholds. Nested surface
-identity is separate from proximity and from filled bounding-box containment.
+Insufficient horizontal depth rejects a measured landmark after labeling.
+Other shape priors are review cues. Neither changes raw detection or fusion.
 """
 from collections import defaultdict, Counter
 
@@ -15,7 +15,7 @@ from .local_category_agreement import same_carrier_names
 
 from .identity_containment import IDENTITY_CONTAINMENT, MIN_SHARED_CELLS, contained
 
-PROTOCOL = "core_landmark_measured_geometry_v11_one_way_80"
+PROTOCOL = "core_landmark_measured_geometry_v12_min_depth"
 # All measured identity routes share one directed surface threshold.
 # Attachments keep their existing independent semantic eligibility checks.
 NESTED_ATTACHMENT_FRACTION = IDENTITY_CONTAINMENT
@@ -104,7 +104,7 @@ def measured_cells(row):
 
 
 def shape_risk_from_cells(category, cells):
-    """Return auditable physical measurements and weak review cues, or None."""
+    """Measure the observed surface, including any violations of the class bounds."""
     category = known_object_category(category, strip_modifiers=False)
     if not is_core(category) or category in _VARIABLE_SHAPES or len(cells) < 48:
         return None
@@ -134,16 +134,28 @@ def shape_risk_from_cells(category, cells):
             "cues": reasons} if reasons else None
 
 
+def thickness_rejection(risk):
+    """Only the short horizontal span is a hard exclusion, regardless of pose count."""
+    if risk:
+        for cue in risk["cues"]:
+            if cue["cue"] == "small_observed_horizontal_depth":
+                return {"reason": cue["cue"], "measured_m": cue["measured_m"],
+                        "minimum_m": cue["review_below_m"], "surface_voxels": risk["surface_voxels"]}
+    return None
+
+
 def landmark_shape_risk(row, category):
     from ..pipeline.point_landmarks import point_only
     if point_only(row):
         return None
-    # Partial single-view observations already use the weak-evidence policy.
-    # Require independent acquired positions before using a shape prior here.
+    risk = shape_risk_from_cells(category, measured_cells(row))
+    if not risk or thickness_rejection(risk):
+        return risk
+    # Only advisory width/height cues require independent observations.
     from .mixed_instance_recovery import camera_position, pose_count
     if pose_count(camera_position(o) for o in row.get("attributes", [])) < 2:
         return None
-    return shape_risk_from_cells(category, measured_cells(row))
+    return risk
 
 
 def nested_core_pairs(rows, labels):

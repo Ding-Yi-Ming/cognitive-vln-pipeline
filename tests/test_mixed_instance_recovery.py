@@ -16,10 +16,11 @@ from cognitive_vln.semantic.cross_category_review import find_conflicts, protect
 from cognitive_vln.semantic.observation_repair import repaired_rows
 from cognitive_vln.semantic.landmark_mapping import review_mixed_batch
 from test_observation_repair import make_row
+from test_cross_category_review import seat_surface
 
 
 def add_small_outlier(row):
-    base=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(12) for y in range(12)])
+    base=seat_surface(width=12)
     pts=np.vstack((base,base[:36]+[0,2.,0]))
     v=row["attributes"][0]["values"]
     v.update({GRAPH_FIELD:encode_surface(pts,GRAPH_VOXEL_M),
@@ -183,7 +184,7 @@ class MixedRecoveryTests(unittest.TestCase):
             photo=root/"photo.jpg"
             Image.new("RGB",(128,128),"white").save(photo)
             row=make_row()
-            base=np.array([[x*.025+.0125,y*.025+.0125,.0125] for x in range(12) for y in range(12)])
+            base=seat_surface(width=12)
             for i,o in enumerate(row["attributes"]):
                 shift=0 if i<5 else 2.
                 j=i if i<5 else i-5

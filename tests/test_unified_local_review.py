@@ -13,7 +13,7 @@ from cognitive_vln.semantic.unified_local_review import (
     OBJECT_PROMPT, CHECKS, object_schema, parse_verdict, resolve_decisions,
 )
 from cognitive_vln.mapping.landmark_tiers import local_visual_confirmation
-from test_cross_category_review import make
+from test_cross_category_review import make, seat_surface
 
 
 def verdict(**changes):
@@ -21,7 +21,7 @@ def verdict(**changes):
 
 
 def fixture(root):
-    pts=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(24) for y in range(24)])
+    pts=seat_surface()
     poly=[[.1,.1],[.8,.1],[.8,.8],[.1,.8]]
     rows={"small":make("small","sofa",pts[:400],poly),
           "large":make("large","sofa",pts,poly),

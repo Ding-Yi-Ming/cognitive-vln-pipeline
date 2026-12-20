@@ -28,6 +28,7 @@ from .review import representative_refs, validate_detector_owned_objects
 from ..mapping.landmark_tiers import core_risk_needs_visual_review
 from .portal_review import bind_structural_portals, route_portal_events
 from .object_regions import bind_object_regions
+from .landmark_geometry import measured_cells, shape_risk_from_cells, thickness_rejection
 from .approach_refine import refine_object_approaches, bind_point, point_approach, POINT_RAY
 from .entity_proximity import prefer_closer_verified_bindings, restore_entity_approaches
 
@@ -797,6 +798,16 @@ def build_geometry_evidence(auto, review, capture, traces, *, region_reviewer=No
         row["instance_observations"]=len(set(row["evidence_refs"]))
         row["representative_views"]=representative_refs(row)
         entities[eid]=row
+    # Late category changes and surfaces recovered from point observations
+    # must pass the same gate before they can claim regions or approach nodes.
+    for eid,row in list(entities.items()):
+        if point_only(row) or not row.get("detections"):
+            continue
+        cells=measured_cells({"attributes":row["detections"]})
+        rejection=thickness_rejection(shape_risk_from_cells(row["category"],cells))
+        if rejection:
+            excluded[eid]={"category":row["category"],**rejection}
+            del entities[eid]
     require_bound=result["source"].get("object_label_source")=="sam31_fixed"
     bind_object_regions(result, floors, require_bound=require_bound)
     if region_reviewer is not None and require_bound:

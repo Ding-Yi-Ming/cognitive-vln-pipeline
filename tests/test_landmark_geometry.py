@@ -10,7 +10,7 @@ from PIL import Image
 
 from cognitive_vln.pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
 from cognitive_vln.semantic.landmark_geometry import (measured_cells, nested_core_pairs,
-    nested_core_merges, shape_risk_from_cells, landmark_shape_risk)
+    nested_core_merges, shape_risk_from_cells, landmark_shape_risk, thickness_rejection)
 from cognitive_vln.semantic.instance_labeler import freeze_instances, load_frozen, apply_labels
 from cognitive_vln.semantic.landmark_mapping import annotate_landmarks, VALIDATION_PROMPT, GPT_REPAIR_PROMPT
 from test_landmark_mapping import row, checks, verdict
@@ -179,10 +179,11 @@ class LandmarkGeometryTests(unittest.TestCase):
                                      recovered={"seat_a"})
         self.assertIn("seat_a",merges)
 
-    def test_measured_shape_cues_no_hard_rejection(self):
+    def test_only_horizontal_depth_is_a_hard_rejection(self):
         tabletop = candidate("decor","table",grid(38,8,18),poses=2)
         risk = landmark_shape_risk(tabletop,"table")
         self.assertIn("small_observed_vertical_span",{c["cue"] for c in risk["cues"]})
+        self.assertIsNone(thickness_rejection(risk))
         good = candidate("table","table",grid(40,24,25),poses=2)
         self.assertIsNone(landmark_shape_risk(good,"table"))
         # A narrow oblique vertical surface should not acquire a fake depth
@@ -195,9 +196,24 @@ class LandmarkGeometryTests(unittest.TestCase):
         self.assertIn("small_observed_horizontal_depth",{c["cue"] for c in landmark_shape_risk(bench,"bench")["cues"]})
         self.assertIsNone(shape_risk_from_cells("mirror",measured_cells(bench)))
         self.assertIsNone(shape_risk_from_cells("pillow",measured_cells(tabletop)))
-        # Unknown dimensions from scant single-view evidence use the
-        # existing weak-core policy, not these multi-view shape priors.
+        # Height alone still requires multiple viewpoints for a review cue.
         self.assertIsNone(landmark_shape_risk(candidate("one","table",grid(38,8,18)),"table"))
+
+    def test_thickness_uses_the_measured_union_even_without_camera_positions(self):
+        from cognitive_vln.pipeline.point_landmarks import POINT_MODE
+        plane = grid(48, 20, 1)
+        row = candidate("reflection", "sofa", plane)
+        row["attributes"][0]["values"].pop("camera_xyz")
+        rejection = thickness_rejection(landmark_shape_risk(row, "sofa"))
+        self.assertEqual(rejection, {"reason": "small_observed_horizontal_depth",
+                                    "measured_m": 0., "minimum_m": .20, "surface_voxels": 960})
+        self.assertIsNone(thickness_rejection(landmark_shape_risk(row, "mirror")))
+        self.assertIsNone(landmark_shape_risk(dict(row, localization_mode=POINT_MODE), "sofa"))
+        self.assertIsNone(landmark_shape_risk(candidate("few", "sofa", plane[:47]), "sofa"))
+        # Two individually flat sides can form one sufficiently deep object.
+        other = candidate("side", "sofa", plane + [0., 0., .50])
+        row["attributes"].extend(other["attributes"])
+        self.assertIsNone(thickness_rejection(landmark_shape_risk(row, "sofa")))
 
     def test_expanded_core_geometry_policy_has_no_unclassified_labels(self):
         from cognitive_vln.mapping.landmark_tiers import CORE_OBJECTS, CORE_REVIEW_SUBTYPES, CORE_SEMANTIC_EXTRA
@@ -364,6 +380,9 @@ class LandmarkGeometryTests(unittest.TestCase):
 
     def test_pipeline_routes_only_unconfirmed_shape_risk_and_eliminates_fragment_without_gpt(self):
         rows = self.fixture()
+        for poses in (1, 2):
+            eid = f"flat{poses}"
+            rows[eid] = candidate(eid, "sofa", grid(48, 20, 1, (60.*poses,0.,0.)), poses=poses)
         rows["decor"] = candidate("decor","table",grid(38,8,18,(10.,0.,0.)),poses=2)
         rows["oven_bad"] = candidate("oven_bad", "oven", grid(38, 1, 18, (15.,0.,0.)), poses=2)
         rows["oven_good"] = candidate("oven_good", "oven", grid(30, 26, 8, (20.,0.,0.)), poses=2)
@@ -419,7 +438,11 @@ class LandmarkGeometryTests(unittest.TestCase):
                 self.assertFalse(audit["objects"][eid]["requires_external_review"])
             self.assertEqual(set(audit["core_geometry_review"]["pre_gpt_nested_merges"]),{"seat_a","seat_b"})
             final=apply_labels(load_frozen(path),audit)
-            self.assertEqual(set(final), set(rows) - {"seat_a", "seat_b"})
+            self.assertEqual(set(audit["core_geometry_review"]["thickness_rejections"]), {"flat1", "flat2"})
+            for eid in ("flat1", "flat2"):
+                self.assertEqual(audit["objects"][eid]["status"], "rejected")
+                self.assertNotIn(eid, audit["unresolved"])
+            self.assertEqual(set(final), set(rows) - {"seat_a", "seat_b", "flat1", "flat2"})
             for label in ("oven", "chandelier", "fountain"):
                 self.assertEqual(final[label + "_good"]["category"], label)
             self.assertEqual(final["large"]["category"],"sofa")

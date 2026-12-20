@@ -1143,7 +1143,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
         final_identity_candidates, geometry_identity_merges, distinct_endpoints, hold_unresolved_identity,
         protect_existing_from_recovery,
         unresolved_category_conflicts, GEOMETRY_IDENTITY_PROTOCOL, PROTOCOL as CONFLICT_PROTOCOL)
-    from .landmark_geometry import (PROTOCOL as CORE_GEOMETRY_PROTOCOL, landmark_shape_risk,
+    from .landmark_geometry import (PROTOCOL as CORE_GEOMETRY_PROTOCOL, landmark_shape_risk, thickness_rejection,
                                     nested_core_pairs, nested_core_merges, hold_nested_category_conflicts)
     path,output=Path(path).resolve(),Path(output)
     output.mkdir(parents=True,exist_ok=True)
@@ -1268,7 +1268,8 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
         # duplicate: a later risk must not be lost because its ID was suppressed.
         for eid in pending:
             if risk_refs[eid]: primary_reasons[eid].append("dominant_unsupported_surface")
-            if eid in shape_risks: primary_reasons[eid].append("core_landmark_shape_risk")
+            if eid in shape_risks and not thickness_rejection(shape_risks[eid]):
+                primary_reasons[eid].append("core_landmark_shape_risk")
         for eid,ref in list(suppressed.items()):
             if eid in pair_attention or ref in pair_attention or primary_reasons[eid] or primary_reasons[ref]:
                 effective[eid]=dict(local[eid])
@@ -1687,16 +1688,26 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
                                     "identity_merges":{**identity_merges,**post_merges}})
     active_labels={eid:v["category"] for eid,v in result.items()
                    if v["status"]=="confirmed" and not v.get("requires_external_review") and v.get("category")}
-    final_nested=same_domain_pairs(nested_core_pairs(final_rows,active_labels),final_rows)
     final_shape_risks={eid:risk for eid,c in active_labels.items()
                        if (risk:=landmark_shape_risk(final_rows[eid],c))}
+    # Use the corrected label and the surviving measured union. A rejected
+    # surface must not suppress another landmark or return to the review queue.
+    thickness_rejections={}
+    for eid,risk in final_shape_risks.items():
+        rejection=thickness_rejection(risk)
+        if rejection:
+            thickness_rejections[eid]={"category":active_labels.pop(eid),**rejection}
+            result[eid].update(status="rejected", category=None, review_stage="geometry",
+                               requires_external_review=False, local_validation_passed=False,
+                               rejection_reason=rejection["reason"])
+    final_nested=same_domain_pairs(nested_core_pairs(final_rows,active_labels),final_rows)
     result,final_nested_merges=nested_core_merges(
         final_rows,result,final_nested,
         set(active_labels) - (set(final_shape_risks)-set(external)),distinct,
         protected=set(suppressed.values()) | {m["reference"] for m in post_merges.values()},
         recovered=recovered_ids)
     post_merges.update(final_nested_merges)
-    audit["core_geometry_review"].update(final_nested_pairs=final_nested,
+    audit["core_geometry_review"].update(thickness_rejections=thickness_rejections,final_nested_pairs=final_nested,
         final_nested_merges=final_nested_merges,final_shape_risks=final_shape_risks)
     # A newly introduced cross-label conflict may be ambiguous. If its
     # smaller candidate has never been independently reviewed, keep it
@@ -1769,7 +1780,7 @@ def annotate_landmarks(path,output,config,*,worker_factory=ModelWorker,teacher_f
     audit["source_instance_count"]=len(ids)-len(audit.get("mixed_recovery_parents",{}))
     audit["mixed_recovery_child_count"]=len(audit.get("mixed_recovery_parents",{}))
     audit.update(objects=result,counts=dict(Counter(v["status"] for v in result.values())),
-                 unresolved=sorted(eid for eid in ids if eid not in suppressed and
+                 unresolved=sorted(eid for eid in ids if eid not in suppressed and eid not in thickness_rejections and
                                    not (unified and local.get(eid,{}).get("status")=="rejected") and
                                    (result.get(eid,{}).get("status")!="confirmed" or
                                     result.get(eid,{}).get("requires_external_review"))),

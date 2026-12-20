@@ -11,10 +11,11 @@ from cognitive_vln.sam31_detector import UNLABELED
 from cognitive_vln.semantic.instance_labeler import freeze_instances,load_frozen,apply_labels
 from cognitive_vln.semantic.landmark_mapping import annotate_landmarks, VALIDATION_PROMPT, landmark_extent
 from cognitive_vln.semantic.observation_repair import repair_plan, observation_key
+from test_cross_category_review import seat_surface
 
 
 def make_row():
-    base=np.array([[x*.025+.01,y*.025+.01,0.] for x in range(12) for y in range(12)])
+    base=seat_surface(width=12)
     attrs=[]
     for i in range(8):
         pts=np.vstack([base,base+[0.,2.,0.]]) if i==0 else base
