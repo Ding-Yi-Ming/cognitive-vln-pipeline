@@ -251,3 +251,22 @@ class OfficialTrainingMap(unittest.TestCase):
             self.assertEqual(set(splits["test"]), set(scenes[72:]))
             with self.assertRaises(ValueError):
                 full_splits(root, scenes[1:62], val_path)
+
+    def test_vertical_translation_preserves_official_bindings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)/"fixture.house"
+            p.write_text(HOUSE)
+            house = read_house(p)
+        obj = house["objects"][0]
+        def bindings():
+            data, audit = convert(house, FlatPathfinder(), "mp3d/fixture/fixture.glb")
+            self.assertEqual(audit["approach_outcomes"], {"kept": 1})
+            stats = audit["approach_stages"]["s00000"]
+            self.assertEqual(stats["clear"], audit["approach_candidates"])
+            self.assertEqual(stats["exported"], audit["exported_approaches"])
+            return data["semantic"]["entities"]["s00000"]["targets"]
+        expected = bindings()
+        for shift in (4., -8.):
+            for k in ("center", "lo", "hi"):
+                obj[k][1] += shift
+            self.assertEqual(bindings(), expected)

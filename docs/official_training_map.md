@@ -27,9 +27,9 @@ python -m cognitive_vln.static_map prepare \
 
 train 下保存 61 栋训练图。reference_only/val_unseen 保存 11 栋未见验证图。reference_only/test 保存从 90 栋中扣除前两组得到的 18 栋参考图。这里按发行版补集得到测试建筑，不使用测试任务标注。请勿混入额外场景。未见验证标注只取场景路径。只有训练集做起终点覆盖审计。参考图只用于静态保真评测，禁止用于自主导航评测建图。
 
-三个清单均带 Git revision 和转换协议 official_mp3d_training_map_v2。prepare 拒绝旧图。区域中心和水平尺寸来自分区后的可通行网格，面积为可通行投影面积，不能解释为建筑套内面积。缺少高度和房间类型时保留未知。区域特征只统计最终导出成员。
+三个清单均带 Git revision 和转换协议 official_mp3d_training_map_v3。prepare 拒绝旧图。区域中心和水平尺寸来自分区后的可通行网格，面积为可通行投影面积，不能解释为建筑套内面积。缺少高度和房间类型时保留未知。区域特征只统计最终导出成员。
 
-接近点按官方 OBB 水平投影计算，复用 NEAR_M 和最终同名竞争、方向去重及区域重绑定。检查现有节点可停、可通过和路径网格连边。NavMesh 已腐蚀，物体端点不在网格时按配置的机器人半径缩短检查段。该近似无法证明真实表面或视觉可见性。逐栋核对 conversion-audit.json 中的 approach_candidates、exported_approaches、entities_without_approach、removed_by_binding_competition 和 exported_entities_without_region。完成后用新目录重新生成文本缓存。
+接近点不使用物体顶部或底部与节点之间的高度差筛选。保留楼层分层、房间分配和地面通行检查。接近点按官方 OBB 水平投影计算，复用 NEAR_M 和最终同名竞争、方向去重及区域重绑定。检查现有节点可停、可通过和路径网格连边。NavMesh 已腐蚀，物体端点不在网格时按配置的机器人半径缩短检查段。该近似无法证明真实表面或视觉可见性。逐栋核对 conversion-audit.json 中的 approach_candidates、exported_approaches、entities_without_approach、removed_by_binding_competition 和 exported_entities_without_region。approach_stages 逐实例列出同房候选、安全节点、水平近邻、直线通行筛选和最终导出数量。approach_outcomes 按最终原因互斥统计。blocked_segment 表示水平近邻均未通过到投影最近点的直线检查，不能据此推断不存在绕行路径。完成后用新目录重新生成文本缓存。
 
 ## Training-only sampling
 

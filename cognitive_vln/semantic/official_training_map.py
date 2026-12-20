@@ -31,7 +31,7 @@ from .compact_map import compact_navigation_map, PROTOCOL as NAVIGATION_PROTOCOL
 from .online_semantic_transfer import _attribute
 from .verified_instance_labeling import _category as physical_category
 
-PROTOCOL = "official_mp3d_training_map_v2"
+PROTOCOL = "official_mp3d_training_map_v3"
 SEMANTIC_POLICY = "mp3d_named_landmarks_v2"
 ROOMS = dict(zip("abcdefghijklmnoprstuvwxyz", (
     "bathroom", "bedroom", "closet", "dining room", "entryway", "family room",
@@ -335,13 +335,15 @@ def clear_approach(floor, position, contact, radius):
     return True
 
 
-def object_targets(obj, candidates, nodes, floors, radius):
+def object_targets(obj, candidates, nodes, floors, radius, *, stats=None):
     """Keep all eligible candidates. Only compact_navigation_map resolves conflicts."""
     from .approach_refine import NEAR_M
     from .annotation import approach_fact
     vertices, planes = projected_obb(obj)
     segments = np.roll(vertices, -1, axis=0) - vertices
     squared = (segments**2).sum(1)
+    stats = stats if stats is not None else {}
+    stats.update(same_room=len(candidates), safe=0, near_xz=0, clear=0)
     ranked = []
     for n in candidates:
         row = nodes[n]
@@ -350,8 +352,8 @@ def object_targets(obj, candidates, nodes, floors, radius):
                 or not attrs.get("can_traverse", True) or row.get("generated_for_approach")):
             continue
         p = np.asarray(row["position"], dtype=float)
-        if not obj["lo"][1]-2.2 <= p[1] <= obj["hi"][1]+.25:
-            continue
+        # The landing is on the floor. Never gate it by the object's vertical extent.
+        stats["safe"] += 1
         xz = p[::2]
         if np.any(xz < obj["lo"][::2]-NEAR_M) or np.any(xz > obj["hi"][::2]+NEAR_M):
             continue
@@ -362,7 +364,11 @@ def object_targets(obj, candidates, nodes, floors, radius):
             closest = vertices + fraction[:, None]*segments
             contact = closest[np.argmin(np.linalg.norm(closest-xz, axis=1))]
         gap = dist(contact, xz)
-        if gap <= NEAR_M+1e-8 and clear_approach(floors[row["floor"]], p, contact, radius):
+        if gap > NEAR_M+1e-8:
+            continue
+        stats["near_xz"] += 1
+        if clear_approach(floors[row["floor"]], p, contact, radius):
+            stats["clear"] += 1
             ranked.append((gap, dist(xz, obj["center"][::2]), -row["clearance_m"], n))
     return [approach_fact(nodes, obj["center"], n, status="official_geometry_proximity",
                 approach_quality="near", approach_role="primary" if j == 0 else "alternative",
@@ -408,7 +414,7 @@ def landmark_facts(raw, coarse):
 
 
 def build_entities(house, regions, nodes, floors, radius):
-    entities, excluded = {}, Counter()
+    entities, excluded, stages = {}, Counter(), {}
     by_room = defaultdict(list)
     for rid, row in regions.items():
         by_room[row["official_room_id"]].append(rid)
@@ -422,7 +428,8 @@ def build_entities(house, regions, nodes, floors, radius):
         category, aliases, attributes = facts
         room_ids = by_room.get(obj["region"], [])
         candidates = [n for rid in room_ids for n in regions[rid]["nodes"]]
-        targets = object_targets(obj, candidates, nodes, floors, radius)
+        stages[f"s{i:05d}"] = {}
+        targets = object_targets(obj, candidates, nodes, floors, radius, stats=stages[f"s{i:05d}"])
         anchor = targets[0]["node"] if targets else None
         rid = nodes[anchor]["regions"][0] if anchor else min(room_ids,
             key=lambda rid: min((abs(nodes[n]["position"][1]-obj["lo"][1])
@@ -442,7 +449,7 @@ def build_entities(house, regions, nodes, floors, radius):
             regions[rid]["entities"].append(eid)
         for t in targets:
             nodes[t["node"]]["entities"].append(eid)
-    return entities, dict(excluded)
+    return entities, dict(excluded), stages
 
 
 def refresh_features(regions, entities):
@@ -508,7 +515,7 @@ def convert(house, pf, scene, *, cell=.1, radius=.1, island=None, episodes=(), s
         edge["evidence"] = "official_navmesh_bidirectional_step"
     regions = build_regions(floors, nodes, house)
     refresh_dimensions(nodes, edges, {})
-    entities, excluded = build_entities(house, regions, nodes, floors, radius)
+    entities, excluded, stages = build_entities(house, regions, nodes, floors, radius)
     relations = {}
     for eid, edge in edges.items():
         a, b = (nodes[edge[k]]["regions"][0] for k in ("from", "to"))
@@ -566,7 +573,8 @@ def convert(house, pf, scene, *, cell=.1, radius=.1, island=None, episodes=(), s
     audit["navigation_map_protocol"] = NAVIGATION_PROTOCOL
     # Build and audit the complete native graph first; only then drop provenance.
     # In particular, never mark official OBB proximity as RGB-D verified visibility.
-    compact = compact_navigation_map(data)
+    pruning = {}
+    compact = compact_navigation_map(data, pruning_audit=pruning)
     final = compact["semantic"]
     refresh_features(final["regions"], final["entities"])
     for rid, row in final["regions"].items():
@@ -585,10 +593,29 @@ def convert(house, pf, scene, *, cell=.1, radius=.1, island=None, episodes=(), s
     audit["navigation_region_policy"] = compact["source"]["navigation_region_policy"]
     audit["approach_candidates"] = sum(len(o["targets"]) for o in entities.values())
     audit["exported_approaches"] = sum(len(o["targets"]) for o in final["entities"].values())
-    audit["removed_by_binding_competition"] = sorted(e for e,o in entities.items() if o["targets"] and e not in final["entities"])
+    audit["navigation_pruning_policy"] = compact["source"]["navigation_pruning_policy"]
+    audit["pruning"] = pruning
+    audit["approach_stages"] = stages
+    for eid, counts in stages.items():
+        counts["exported"] = len(final["entities"].get(eid, {}).get("targets", []))
+        if eid in final["entities"]:
+            counts["result"] = "kept"
+        elif eid in pruning["nearby_duplicates"]:
+            counts["result"] = "nearby_duplicate"
+        elif eid in pruning["reflections"]:
+            counts["result"] = "reflection"
+        elif entities[eid]["targets"]:
+            counts["result"] = "binding_competition"
+        else:
+            counts["result"] = next(reason for stage, reason in (
+                ("same_room", "no_room_node"), ("safe", "unsafe_node"),
+                ("near_xz", "outside_horizontal_range"), ("clear", "blocked_segment"))
+                if not counts.get(stage))
+    audit["approach_outcomes"] = dict(Counter(c["result"] for c in stages.values()))
+    audit["removed_by_binding_competition"] = sorted(e for e,c in stages.items() if c["result"] == "binding_competition")
     audit["exported_entities_without_region"] = sum(o["region"] is None for o in final["entities"].values())
     audit["exported_entities"] = len(compact["semantic"]["entities"])
-    audit["unbound_entities_removed"] = len(entities) - audit["exported_entities"]
+    audit["unbound_entities_removed"] = audit["entities_without_approach"] + len(audit["removed_by_binding_competition"])
     for key in ("capture_root", "exploration_audit", "hazard_observations", "geometry_repair_audit"):
         compact.pop(key, None)
     for table in (compact["geometry"]["edges"], compact["decision_graph"]["edges"]):
