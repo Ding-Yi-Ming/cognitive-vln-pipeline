@@ -107,6 +107,48 @@ def test_invalid_correction_cannot_bypass_motion_checks_or_commit_partial_record
             apply_correction(bad,patch)
 
 
+@pytest.mark.parametrize("report_first", [True, False])
+def test_global_repair_and_hazards_require_separate_turns(turn, report_first):
+    agent,decide=turn
+    agent.transition(MapAgentPhase.GLOBAL_COVERAGE)
+    row={"id":"R1","kind":"contradicted_rgbd_wall","evidence_refs":[REF]}
+    repair={"operation":"REQUEST_SURVEY","target_id":"repair:R1",
+            "purpose":"check the wall","reason":"contradictory measured floor"}
+    marks=[{"category":"glass","view":"front","polygon":[[0,0],[1,0],[1,1]]}]
+    mixed={"navigation":dict(repair,observations={"hazards":marks}),"decision_summary":"wall by glass"}
+    report={"operation":"UPDATE_MAP","purpose":"record glass","reason":"floor-reaching panel",
+            "observations":{"hazards":marks}}
+    script=Script(mixed,{"navigation":report if report_first else repair})
+    result=decide(script,phase="POST_TASK",exploration_scope="global_completion",
+                  navigation_targets=[],geometry_repair_candidates=[row])
+    first,retry=script.calls
+    assert "navigation.observations.hazards" in retry["validation_feedback"]
+    assert retry["action_schema"]["required"]==["navigation"]
+    assert retry["previous_invalid_response"]==mixed
+    rule,=first["action_schema"]["$defs"]["AgentAction"]["allOf"]
+    assert rule["if"]["properties"]["target_id"]["enum"]==["repair:R1"]
+    assert rule["then"]["properties"]["observations"]["properties"]["hazards"]["maxItems"]==0
+    assert agent.store.state["joint_decisions"]["t:1"]["decision_summary"]=="wall by glass"
+    if report_first:
+        assert result["tool"]=="UPDATE_MAP" and result["hazards"]==marks
+        assert "geometry_repair" not in result
+    else:
+        assert result["geometry_repair"]=={"target_id":"R1","evidence_refs":[REF],"reason":repair["reason"]}
+        assert "hazards" not in result
+
+
+def test_hazard_only_update_is_a_measured_map_edit(turn):
+    agent,decide=turn
+    mark={"category":"glass","view":"front","polygon":[[0,0],[1,0],[1,1]]}
+    nav={"operation":"UPDATE_MAP","purpose":"record panel","reason":"floor-reaching glass"}
+    script=Script({"navigation":nav},{"navigation":dict(nav,observations={"hazards":[mark]})})
+    assert decide(script)["hazards"]==[mark]
+    assert "UPDATE_MAP needs" in script.calls[1]["validation_feedback"]
+    with pytest.raises(ValueError,match="hazard category and view"):
+        validate_action({"tool":"UPDATE_MAP","hazards":[dict(mark,view="unseen")]},
+                        {"phase":"TASK","views":["front"]})
+
+
 def test_stationary_tool_turn_waits_and_exposes_outcome(turn):
     agent,decide=turn
     def submit(req,task,key):

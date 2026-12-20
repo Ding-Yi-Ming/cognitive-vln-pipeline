@@ -4,7 +4,7 @@ import json
 import math
 from collections import defaultdict
 
-MODEL_CONTEXT_VERSION="joint-context-v18-agent-decisions"
+MODEL_CONTEXT_VERSION="joint-context-v19-repair-observations"
 # These fields identify runtime records, not model-selectable objects.
 _INTERNAL={"state_revision","agent_phase","cognition_task_id","input_evidence_ids",
            "exploration_registry_revision","exploration_policy_version","coverage_cache_stats",
@@ -267,6 +267,15 @@ def project_prompt_context(context):
                     "else":{"properties":{"map_point":{"type":"null"}}}})
             else:
                 props.pop("map_point",None)
+            repairs=[r["target_id"] for r in offered if r["operation"]=="REQUEST_SURVEY"
+                     and (r.get("target_id") or "").startswith("repair:")]
+            if repairs:
+                # Keep the independent map-point condition above intact.
+                definitions["AgentAction"]["allOf"]=[{
+                    "if":{"required":["target_id"],"properties":{"operation":{"const":"REQUEST_SURVEY"},
+                          "target_id":{"enum":repairs}}},
+                    "then":{"properties":{"observations":{"properties":{"hazards":{"maxItems":0}}}}}
+                }]
         if "PerceptionRequest" in definitions:
             tools=context.get("available_perception_tools",[])
             if tools:

@@ -32,7 +32,7 @@ class ObservationNotes(BaseModel):
     room_features:list[str]=Field(default_factory=list,max_length=3)
     cues:dict[str,list[str]]=Field(default_factory=dict)
     survey_cues:dict[str,list[str]]=Field(default_factory=dict)
-    hazards:list[HazardMark]=Field(default_factory=list)
+    hazards:list[HazardMark]=Field(default_factory=list,max_length=8)
     uncertainty:Optional[str]=None
     repair_verdict:Optional[Literal["confirmed","false_positive","uncertain"]]=None
 
@@ -56,6 +56,11 @@ class AgentAction(BaseModel):
             raise ValueError("navigation.map_point is required only for NAVIGATE_TO_MAP_POINT")
         if self.map_point is not None and self.target_id is not None:
             raise ValueError("omit navigation.target_id when choosing a map point")
+        if (self.operation=="REQUEST_SURVEY" and (self.target_id or "").startswith("repair:")
+                and self.observations.hazards):
+            raise ValueError("navigation.observations.hazards conflicts with a repair target. "
+                             "Replace the full navigation object. Report hazards with an offered non-repair "
+                             "action such as UPDATE_MAP, or omit hazards for the repair. Keep unrelated fields.")
         return self
 
 

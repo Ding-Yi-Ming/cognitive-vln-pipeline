@@ -4,7 +4,7 @@ from copy import deepcopy
 from pydantic import ValidationError
 
 from .decision_scope import validate_visible_decision
-from .map_agent_models import JointMappingDecision, MappingReply
+from .map_agent_models import AgentAction, JointMappingDecision, MappingReply
 from .map_agent_tools import validate_joint
 from .map_point import bind_point
 from .model_context import operation_keys, restore_response_aliases
@@ -35,6 +35,12 @@ def correction_context(context, previous, feedback):
     if isinstance(previous, dict):
         schema = deepcopy(context["action_schema"])
         required = schema.pop("required", [])
+        # An invalid action cannot be fixed by dropping unrelated proposals.
+        # Leave navigation optional for errors elsewhere in the joint reply.
+        try:
+            AgentAction.model_validate(previous.get("navigation"))
+        except ValidationError:
+            schema["required"] = ["navigation"]
         removable = sorted(set(previous) - set(required))
         if removable:
             schema["properties"]["omit_fields"] = {

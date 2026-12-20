@@ -109,11 +109,11 @@ def validate_joint(decision,request,state,phase):
     room_gaps=proposed_gaps(state,decision.room_exploration,request)
     choice=execution_choice(decision.navigation,request,phase,known_gaps=room_gaps)
     tools=[*decision.perception_requests,*(decision.room_exploration.perception_requests if decision.room_exploration else [])]
-    if choice.get("tool")=="UPDATE_MAP" and not any((decision.scene_understanding,decision.region_updates,
+    if choice.get("tool")=="UPDATE_MAP" and not any((choice.get("hazards"),decision.scene_understanding,decision.region_updates,
             decision.landmark_discovery,decision.portal_proposals,decision.spatial_relations,decision.identity_merges,
             decision.boundary_edits,decision.entity_associations,decision.map_updates,decision.room_exploration,
             decision.unresolved_questions,decision.task_progress,decision.decision_summary)):
-        raise ValueError("UPDATE_MAP needs a map update, question, task progress or decision summary")
+        raise ValueError("UPDATE_MAP needs a map update, hazard annotation, question, task progress or decision summary")
     if choice.get("tool")=="REQUEST_PERCEPTION" and not tools:
         raise ValueError("REQUEST_PERCEPTION needs a nonempty perception_requests list")
     if decision.observe_after_m is not None and not choice.get("navigate_to"):
