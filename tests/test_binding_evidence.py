@@ -50,6 +50,28 @@ def test_old_point_across_wall_or_unknown_is_replaced_with_clear_side(unknown):
     assert ev[0]["type"] == "near_point_estimate" and ev[0]["requires_visual_confirmation"]
 
 
+def test_high_point_keeps_observed_floor_and_clear_ray_in_navigation():
+    from cognitive_vln.semantic.retrieval import environment
+
+    data, floor, nodes, obj = scene()
+    obj.update(position=[.85, 3.6, .15], threshold=None)
+    upper = Floor.load({**floor.dictionary(), "id": 1, "y_m": 3.5})
+    nodes["upstairs"] = dict(nodes["right"], position=[.85, 3.5, .15], floor=1)
+    _refresh_points(data, {0: floor, 1: upper})
+    assert obj["anchor"] == "right"
+    assert obj["targets"][0]["physical_proximity_method"] == POINT_RAY
+    data["semantic"]["relations"] = {}
+    planner = SimpleNamespace(data=data, nodes=nodes, regions=data["semantic"]["regions"],
+                              entities=data["semantic"]["entities"], floors=[floor, upper],
+                              flight_connections={})
+    nearby = environment(planner, "right", nodes["right"]["position"], [0,0,-1], False)["nearby"]
+    assert [v["id"] for v in nearby] == ["mirror"]
+    assert nearby[0]["requires_visual_confirmation"]
+    floor.occupied[10, :] = True
+    _refresh_points(data, {0: floor, 1: upper})
+    assert obj["approach_state"] == "observation_only"
+
+
 def test_blocked_target_preserves_photograph_without_asserting_arrival():
     data, f, nodes, obj = scene()
     audit = {"point_approach_entities": 1}

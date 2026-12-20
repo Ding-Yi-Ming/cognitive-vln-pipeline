@@ -96,7 +96,7 @@ def environment(planner,anchor,point,forward,compact):
             continue
         ground=[p[0],point[1],p[2]]
         distance=dist(point,ground)
-        if distance>3. or abs(p[1]-point[1])>2.:
+        if distance>3. or (not point_only(obj) and abs(p[1]-point[1])>2.):
             continue
         item={"id":eid,"label":obj["name"],"side":direction_to(point,forward,ground),"m":round(distance,2)}
         targets=obj["targets"]

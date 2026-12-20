@@ -230,9 +230,9 @@ def point_approach(nodes, views, position, *, region=None, safe=None, poses=(), 
     def clear(n):
         row = nodes[n]
         floor = floors[row["floor"]]
-        start = row["position"]
-        return (abs(position[1] - start[1]) <= 2.
-                and clear_surface_ray(floor, start, np.asarray(position), blocked[row["floor"]]))
+        # A hanging landmark can be high above its observed floor. Check the
+        # horizontal footprint while keeping the observed floor restriction.
+        return clear_surface_ray(floor, row["position"], np.asarray(position), blocked[row["floor"]])
 
     # A point can be on the wrong face of a wall in its assigned room.
     # A stored camera station is still useful, but only as a viewpoint.
