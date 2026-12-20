@@ -20,7 +20,7 @@ from .dataset import Dataset, file_version
 from .evaluation import diagnostics, evaluate, precision
 from .model import Tasks, pair_head, region_features
 from .objectives import losses, sample_edges, sample_links
-from .scoring import strict_matmul
+from .scoring import reproducible_encoding, strict_matmul
 from .selection import check_best, measurements, reference_for, select, winners
 from .targets import balanced_pairs, to_device
 from .views import clean_mask, masks, visible
@@ -534,6 +534,7 @@ def evaluate_checkpoint(
 
 
 @torch.inference_mode()
+@reproducible_encoding()
 def export(prepared, checkpoint, directory, device):
     from .inference import StaticMapEncoder
     from .memory import export_memory
@@ -545,6 +546,7 @@ def export(prepared, checkpoint, directory, device):
     memory_dir = directory / 'memories'
     memory_dir.mkdir(parents=True, exist_ok=True)
     common = dict(
+        deterministic_export=torch.are_deterministic_algorithms_enabled(),
         version=VERSION,
         config=c,
         source_checkpoint=state['checkpoint'],

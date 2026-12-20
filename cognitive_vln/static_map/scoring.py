@@ -1,5 +1,8 @@
 """All comparisons use full FP32 significands, independently of encoder AMP."""
 
+import os
+from contextlib import contextmanager
+
 import torch
 from torch.nn import functional as F
 
@@ -63,3 +66,25 @@ def ranking(scores, positive, group=None, eps=1e-6):
         recall_at_1=p / t / count(positive),
         recall_at_5=recall(5),
     )
+
+
+@contextmanager
+def reproducible_encoding():
+    """Make duplicate CUDA scatter reductions repeatable during offline export.
+
+    Enter before the first CUDA matmul. Restore the caller's settings even if
+    an invalid map or a mismatched encoder aborts an export.
+    """
+    previous = torch.get_deterministic_debug_mode()
+    workspace = os.environ.get('CUBLAS_WORKSPACE_CONFIG')
+    try:
+        if workspace not in (':4096:8', ':16:8'):
+            os.environ['CUBLAS_WORKSPACE_CONFIG'] = ':4096:8'
+        torch.use_deterministic_algorithms(True)
+        yield
+    finally:
+        torch.set_deterministic_debug_mode(previous)
+        if workspace is None:
+            os.environ.pop('CUBLAS_WORKSPACE_CONFIG', None)
+        else:
+            os.environ['CUBLAS_WORKSPACE_CONFIG'] = workspace

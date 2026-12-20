@@ -10,7 +10,7 @@ from .dataset import move
 from .evaluation import precision
 from .memory import export_memory
 from .model import Encoder
-from .scoring import strict_matmul
+from .scoring import reproducible_encoding, strict_matmul
 from .views import inputs, visible
 
 
@@ -35,6 +35,7 @@ class StaticMapEncoder:
         self.model.to(self.device).eval()
 
     @torch.inference_mode()
+    @reproducible_encoding()
     def encode_graph(self, graph, text_vectors, text_metadata, *, strict_vectors=None, map_version=None):
         strict_matmul()
         expected = self.config['text']

@@ -641,3 +641,22 @@ def test_shared_parameters_and_token_budget():
         data['semantic']['entities'][f'copy{i}'] = data['semantic']['entities']['s0'].copy()
     g, schema, ids = fixture_graph(data)
     assert task_for(schema).encoder(visible(g)).region_node_index.tolist() == [ids.index('r')] * 4
+
+
+def test_export_determinism_scope(monkeypatch):
+    import os
+
+    from cognitive_vln.static_map.scoring import reproducible_encoding
+
+    previous = torch.get_deterministic_debug_mode()
+    monkeypatch.delenv('CUBLAS_WORKSPACE_CONFIG', raising=False)
+    with pytest.raises(RuntimeError, match='invalid map'):
+        with reproducible_encoding():
+            assert torch.are_deterministic_algorithms_enabled()
+            assert os.environ['CUBLAS_WORKSPACE_CONFIG'] == ':4096:8'
+            with reproducible_encoding():
+                assert torch.get_deterministic_debug_mode() == 2
+            assert torch.are_deterministic_algorithms_enabled()
+            raise RuntimeError('invalid map')
+    assert torch.get_deterministic_debug_mode() == previous
+    assert 'CUBLAS_WORKSPACE_CONFIG' not in os.environ
