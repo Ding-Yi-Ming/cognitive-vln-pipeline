@@ -10,7 +10,6 @@ from PIL import Image
 
 from cognitive_vln.sam31_detector import UNLABELED, hybrid_proposals
 from cognitive_vln.pipeline.world import World
-from cognitive_vln.pipeline.surface_voxels import observed_voxels
 from cognitive_vln.instance_label_worker import decode_final_answer
 from cognitive_vln.semantic.instance_labeler import (freeze_instances, load_frozen, annotate,
     apply_labels, representative_observations, annotation_settings_sha256, MODELS)
@@ -44,18 +43,15 @@ class VerifiedLabelingTests(unittest.TestCase):
         self.assertEqual(proposals["detections"][0]["proposal_alternatives"][0]["category"],"picture")
         self.assertNotIn("alternative_categories",proposals["detections"][0])
         world=World("test",{"cell_m":.1,"floor_bin_m":.48},{"radius_m":.1,"depth_max_m":10.})
-        world.detect(proposals,"f:front",np.full((100,100),1.5),CAMERA,None,rgb_size=(100,100))
-        self.assertEqual(len(world.entities),2)
+        result=world.detect(proposals,"f:front",np.full((100,100),1.5),CAMERA,None,rgb_size=(100,100))
+        self.assertEqual(len(world.entities),1)
         values=[r["attributes"][0]["values"] for r in world.entities.values()]
         text_values=next(v for v in values if v.get("proposal_hint")=="mirror")
-        other=next(v for v in values if v.get("proposal_source")=="automatic")
         self.assertTrue(all(r["category"]==UNLABELED for r in world.entities.values()))
         self.assertEqual(text_values["proposal_alternatives"][0]["category"],"picture")
         self.assertEqual(text_values["alternative_categories"],[])
-        self.assertTrue(other["possible_reflection_hint"])
-        self.assertFalse(other["possible_reflection"])
-        self.assertTrue(observed_voxels(other))  # hint never erases geometry
-        self.assertFalse(text_values["possible_reflection_hint"])
+        self.assertEqual(result["rejected"][0]["reason"], "reflection_mask_overlap")
+        self.assertEqual(result["rejected"][0]["reflection_sources"], ["mirror"])
 
     def test_invalid_schema_and_grounding(self):
         self.assertEqual(validate_verdict(verdict("tv"),["f:front"])["category"],"television")

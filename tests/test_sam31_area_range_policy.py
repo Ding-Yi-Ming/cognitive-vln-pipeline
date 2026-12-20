@@ -74,7 +74,7 @@ class AreaRangePolicy(unittest.TestCase):
             self.assertEqual(result["rejected"][0]["reason"], "mask_area_below_threshold")
             self.assertFalse(w.entities)
 
-    def test_sensor_validity_minimum_support_and_reflections_preserved(self):
+    def test_sensor_validity_minimum_support_and_reflection_rejection(self):
         w = world()
         for val in (0., float("nan"), float("inf"), 10.):
             self.assertEqual(detect(w,val)["rejected"][0]["reason"], "no_valid_depth")
@@ -82,9 +82,10 @@ class AreaRangePolicy(unittest.TestCase):
         depth[49:51,49:51] = 5.
         self.assertEqual(detect(w,depth)["rejected"][0]["reason"], "insufficient_resolved_surface")
         result = detect(w,5.,item("mirror"),item("sofa"))
-        self.assertEqual(result["accepted_categories"], ["mirror", "sofa"])
-        obs = next(e for e in w.entities.values() if e["category"]=="sofa")["attributes"][0]["values"]
-        self.assertTrue(obs["possible_reflection"])
+        self.assertEqual(result["accepted_categories"], ["mirror"])
+        self.assertEqual(result["rejected"][0]["reason"], "reflection_mask_overlap")
+        self.assertEqual(result["rejected"][0]["reflection_coverage"], 1.)
+        self.assertEqual(w.sam31_range_report()["counts"]["reflection_mask_overlap"], 1)
 
     def test_cross_3m_surface_not_artificially_truncated(self):
         w = world()
@@ -148,17 +149,15 @@ class AreaRangePolicy(unittest.TestCase):
         self.assertEqual(report["observations"], 1)
         self.assertEqual(set(next(iter(w.entities.values()))["views"]), {"equal"})
 
-    def test_gpt_directed_mirror_proposal_uses_normal_reflection_hint(self):
+    def test_gpt_directed_target_cannot_bypass_reflection_filter(self):
         w=world(min_depth_pixels=3)
         def proposal(label):
             return item("unlabeled_object",CENTER,landmark_proposal=True,
                         proposal_source="text",proposal_hint=label,gpt_navigation_point_categories=[label])
-        detect(w,2.,proposal("mirror"),proposal("chair"))
-        obs={r["attributes"][0]["values"]["proposal_hint"]:r["attributes"][0]["values"]
-             for r in w.entities.values()}
-        self.assertTrue(obs["chair"]["possible_reflection_hint"])
-        self.assertFalse(obs["chair"]["possible_reflection"])
-        self.assertFalse(obs["mirror"]["possible_reflection_hint"])
+        result=detect(w,2.,proposal("chair"),proposal("mirror"))
+        self.assertEqual([r["proposal_hint"] for r in result["rejected"]], ["chair"])
+        self.assertEqual([o["values"]["proposal_hint"] for r in w.entities.values()
+                          for o in r["attributes"]], ["mirror"])
 
     def test_reflector_retains_suppressed_mirror_without_recreating_it(self):
         from cognitive_vln.sam31_detector import deduplicate, hybrid_proposals
@@ -172,34 +171,42 @@ class AreaRangePolicy(unittest.TestCase):
             kept, suppressed, _ = deduplicate([
                 (item(name, outer, confidence=.6372), mask),
                 (item("mirror", outer, confidence=.5674), mask),
-                (item("cushion"), inner)])
+                (item("cushion", raw_mask_id="target"), inner)])
             self.assertEqual([r["category"] for r in suppressed], ["mirror"])
             response = mark_fixed_proposals(hybrid_proposals(
                 {"detections": kept, "same_mask_suppressed": suppressed}, {"detections": []}))
             w = world()
-            w.detect(response, "f0", np.full((100, 100), 2.), CAM, None, rgb_size=RGB_SIZE)
+            result = w.detect(response, "f0", np.full((100, 100), 2.), CAM, None, rgb_size=RGB_SIZE)
             values = {o["values"]["proposal_hint"]: o["values"]
                       for row in w.entities.values() for o in row["attributes"]}
-            self.assertEqual(set(values), {"cabinet", "cushion"})
-            self.assertFalse(values["cabinet"]["possible_reflection_hint"])
+            self.assertEqual(set(values), {"cabinet"})
             self.assertEqual("localization_mode" in values["cabinet"], name.startswith("glass"))
-            target = values["cushion"]
-            self.assertTrue(target["possible_reflection_hint"])
-            self.assertFalse(target["possible_reflection"])
+            target, = result["rejected"]
+            self.assertEqual(target["reason"], "reflection_mask_overlap")
+            self.assertEqual(target["raw_mask_id"], "target")
             self.assertEqual(target["reflection_sources"], sources)
-            self.assertTrue(decode_surface(target[GRAPH_FIELD]))
 
-    def test_glass_material_alone_triggers_review_without_mirror(self):
+    def test_glass_material_alone_removes_target_without_mirror(self):
         outer = [[.1, .1], [.9, .1], [.9, .9], [.1, .9]]
         for material, expected in (("glass", True), ("unknown", False)):
             w = world()
-            detect(w, 2., item("cabinet", outer, material_hint=material), item("vase"))
-            values = {o["values"]["raw_category"]: o["values"]
-                      for row in w.entities.values() for o in row["attributes"]}
-            self.assertFalse(values["cabinet"]["possible_reflection_hint"])
-            self.assertEqual(values["vase"]["possible_reflection_hint"], expected)
-            self.assertFalse(values["vase"]["possible_reflection"])
-            self.assertTrue(decode_surface(values["vase"][GRAPH_FIELD]))
+            result = detect(w, 2., item("cabinet", outer, material_hint=material), item("vase"))
+            self.assertIn("cabinet", result["accepted_categories"])
+            self.assertEqual("vase" in result["accepted_categories"], not expected)
+            self.assertEqual(bool(result["rejected"]), expected)
+
+    def test_filter_precedes_point_localization_and_does_not_affect_live_hints(self):
+        w = world()
+        items = [item("television"), item("cup", landmark_proposal=True,
+                      surface_risk_profile="compact", material_hint="glass")]
+        outer = [[.1, .1], [.9, .1], [.9, .9], [.1, .9]]
+        items[0]["polygon"] = outer
+        result = detect(w, 0., *items)
+        self.assertEqual([r["reason"] for r in result["rejected"]],
+                         ["no_valid_depth", "reflection_mask_overlap"])
+        self.assertFalse(w.entities)
+        live = detect(w, 2., *items, mapping_admission=False)
+        self.assertEqual(live["accepted_categories"], ["television", "cup"])
 
     def test_reflection_coverage_is_target_relative_and_view_local(self):
         for width, expected in ((16, True), (15, False)):
@@ -211,9 +218,8 @@ class AreaRangePolicy(unittest.TestCase):
             detect(w, 2., item("chair", target), frame="f1")
             views = {o["frame"]: o["values"] for r in w.entities.values()
                      for o in r["attributes"] if o["values"]["raw_category"] == "chair"}
-            self.assertEqual(views["f0"]["possible_reflection_hint"], expected)
-            self.assertFalse(views["f1"]["possible_reflection_hint"])
-            self.assertFalse(views["f0"]["possible_reflection"])
+            self.assertEqual(set(views), {"f1"} if expected else {"f0", "f1"})
+            self.assertTrue(decode_surface(views["f1"][GRAPH_FIELD]))
 
     def test_full_view_keyframes_and_invalid_settings(self):
         mapping = read_json(Path("configs/main.json"))["mapping"]

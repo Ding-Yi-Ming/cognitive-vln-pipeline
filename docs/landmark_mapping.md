@@ -57,8 +57,9 @@ This does not change SAM, MaskClustering, review routing or online navigation.
    subtype bypass the area cutoff when the mask is nonempty, including a
    retained SAM alternative-category hypothesis for that same mask. This
    does not change the primary SAM hint or confirm an object's category.
-   All admitted
-   masks run through the same depth/surface-quality and reflection checks,
+   Drop a target observation when another reflective mask in the same view
+   covers at least 80% of its pixels. Keep independent views of that object.
+   Surviving masks run through the same depth/surface-quality checks,
    normal MaskClustering graph, conflict checks, Qwen validation and GPT
    routing. The small-mask flag and count are audit metadata only. The raw
    observations remain available for replay. No separate small-mask pool or
@@ -193,7 +194,7 @@ This does not change SAM, MaskClustering, review routing or online navigation.
 7. External GPT reviews a candidate when independent categories disagree or
    Qwen returns null/false on the visual checks, flags a
    suspect observation, is missing/invalid, or there is no proposed category;
-   also when geometry remains pending, there is a reflection hint, a dominant
+   also when geometry remains pending, there is a dominant
    unsupported surface (over 50% unique surface in one observation), or unresolved
    label disagreement. An instance observed from a single independent camera
    position does not by itself require GPT. A positive Qwen validation can

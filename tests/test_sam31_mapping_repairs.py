@@ -178,16 +178,15 @@ class MappingRepairs(unittest.TestCase):
         self.assertEqual(out["accepted_categories"],["bed"])
         self.assertLess(next(iter(w.entities.values()))["position"][2],-3.)
 
-    def test_mirror_containment_flags_physical_review(self):
+    def test_mirror_containment_removes_observation_before_fusion(self):
         camera={"position":[0,1.25,0],"rotation_xyzw":[0,0,0,1],
                 "cx":49.5,"cy":49.5,"fx":50.,"fy":50.}
         w=World("test",{"cell_m":.1,"floor_bin_m":.5},{"radius_m":.1,"depth_max_m":10.})
         w.detect({"detections":[{"category":"mirror","polygon":polygon(.2,.8,.2,.8),"confidence":.9},
                                 {"category":"chair","polygon":polygon(.4,.6),"confidence":.95}]},
                  "f",np.ones((100,100))*1.8,camera,None,rgb_size=(100,100))
-        chair=next(r for r in w.entities.values() if r["category"]=="chair")
-        self.assertTrue(chair["detector_evidence"]["possible_reflection"])
-        self.assertEqual(chair["detector_evidence"]["tier"],"candidate")
+        self.assertEqual([r["category"] for r in w.entities.values()], ["mirror"])
+        self.assertEqual(w.sam31_range_report()["counts"]["reflection_mask_overlap"], 1)
 
 
 if __name__=="__main__":

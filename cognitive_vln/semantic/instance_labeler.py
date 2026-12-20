@@ -182,9 +182,8 @@ def annotation_settings_sha256(config):
                 payload["source_identity_protocol"] = digest({"protocol":"render_primary_identity_v1",
                     "prompt":PAIR_PROMPT.replace("drawn on different image sources","drawn on the same or different image sources")})
         if cfg["unified_local_review"]:
-            from .unified_local_review import PROTOCOL as UNIFIED_PROTOCOL, OBJECT_PROMPT, REFLECTION_CHECK, object_schema
-            payload["unified_local_review"] = digest({"protocol":UNIFIED_PROTOCOL,"objects":OBJECT_PROMPT,
-                                                      "reflection_check":REFLECTION_CHECK,"schema":object_schema()})
+            from .unified_local_review import PROTOCOL as UNIFIED_PROTOCOL, OBJECT_PROMPT, object_schema
+            payload["unified_local_review"] = digest({"protocol":UNIFIED_PROTOCOL,"objects":OBJECT_PROMPT,"schema":object_schema()})
         payload["cross_category_review"] = digest({"protocol":CONFLICT_PROTOCOL,"prompt":CONFLICT_PROMPT,
                                                   "final_protocol":GEOMETRY_IDENTITY_PROTOCOL,
                                                   "containment":IDENTITY_CONTAINMENT,

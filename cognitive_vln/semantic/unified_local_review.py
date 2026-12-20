@@ -31,14 +31,6 @@ Use correct, incorrect or uncertain for each check. Use uncertain whenever evide
 is insufficient. Do not supply coordinates, explanations or other objects.
 """
 
-REFLECTION_CHECK = (
-    "These overlaps are only hints. The two masks may describe the same physical object. "
-    "Distinguish a reflected image from a real object in front of or visible through glass. "
-    "Use non_object if all views clearly show only reflections. For mixed views, mark "
-    "mask_correct incorrect and list clearly reflected views in invalid_views. "
-    "Use uncertain when indistinguishable."
-)
-
 CHECKS = ("category_correct", "mask_correct", "instance_consistent")
 ANSWERS = {"correct": True, "incorrect": False, "uncertain": None}
 
@@ -51,22 +43,6 @@ def object_schema():
     fields["invalid_views"] = {"type": "array", "items": {"type": "string"}}
     return {"type": "object", "properties": fields, "required": list(fields),
             "additionalProperties": False}
-
-
-def reflection_context(instance, refs):
-    """Limit optical warnings to the marked target and views actually shown."""
-    candidates = {}
-    for obs in instance.get("attributes", []):
-        values = obs["values"]
-        ref = obs["frame"]
-        if ref in refs and (values.get("possible_reflection") or values.get("possible_reflection_hint")):
-            candidates.setdefault(ref, set()).update(values.get("reflection_sources", []))
-    if not candidates:
-        return {}
-    return {
-        "possible_reflectors_by_view": {ref: sorted(types) for ref, types in candidates.items()},
-        "reflection_check": REFLECTION_CHECK,
-    }
 
 
 def max_mask_fraction(instance):
@@ -166,7 +142,6 @@ def review_unified(worker, path, frozen, pending, cfg, proposals, local, cache, 
                 survey=True, include_projected_context="risk")
             images = deduplicate_images(images, context)
             evidence = compact_validation_context(context, include_metric=False)[eid]
-            evidence.update(reflection_context(frozen["instances"][eid], refs[eid]))
             prompt = OBJECT_PROMPT + json.dumps({"proposed_category": name, "views": evidence},
                                                 ensure_ascii=False, separators=(",", ":"))
             area = max_mask_fraction(frozen["instances"][eid])

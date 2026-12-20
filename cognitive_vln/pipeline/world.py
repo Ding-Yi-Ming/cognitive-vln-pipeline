@@ -17,6 +17,9 @@ from .object_fusion import LARGE_OBJECTS, evidence_policy, geometry_match, summa
 from .surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, FIELD as SURFACE_FIELD, encode_surface, observed_voxels, strong_surface_match
 
 
+REFLECTION_COVERAGE = .80
+
+
 def _polygon_mask(polygon, h, w):
     mask = Image.new("1", (w, h))
     ImageDraw.Draw(mask).polygon([(u * (w - 1), v * (h - 1)) for u, v in polygon], fill=1)
@@ -29,21 +32,22 @@ def mask_samples(depth, polygon, limit):
     return v, u, np.isfinite(values) & (values > .15) & (values < limit)
 
 
-def _reflection_evidence(item, v, u, reflectors):
-    """Measure coverage of the target, never IoU or overlap of bounding boxes."""
-    direct = False
-    hints = set()
-    if len(u) and item["category"].lower() != "mirror":
-        for host, types, mask in reflectors:
-            if host is item or mask[v, u].mean() < .80:
-                continue
-            if host["category"].lower() == "mirror":
-                direct = True
-            elif item.get("proposal_hint") != "mirror":
-                hints.update(types)
-    sources = hints | ({"mirror"} if direct else set())
-    return {"possible_reflection": direct, "possible_reflection_hint": bool(hints),
-            **({"reflection_sources": sorted(sources)} if sources else {})}
+def _reflection_overlap(item, v, u, reflectors):
+    """Reject by coverage of this target by any one other mask in this view."""
+    if not len(u) or item["category"].lower() == "mirror":
+        return None
+    sources = set()
+    maximum = 0.
+    for host, types, mask in reflectors:
+        if host is item or (item.get("proposal_hint") == "mirror" and host["category"].lower() != "mirror"):
+            continue
+        coverage = float(mask[v, u].mean())
+        if coverage >= REFLECTION_COVERAGE:
+            sources.update(types)
+            maximum = max(maximum, coverage)
+    if sources:
+        return {"reflection_sources": sorted(sources), "reflection_coverage": maximum}
+    return None
 
 
 def project_surface(depth, v, u, valid, camera, source, category):
@@ -406,7 +410,8 @@ class World:
 
     def sam31_range_report(self):
         """Counts describe detections, not unique physical instances."""
-        return {"protocol": "sam31_mask_area_quality_v9_material_points",
+        return {"protocol": "sam31_mask_area_quality_v10_reflection_filter",
+                "reflection_coverage_threshold": REFLECTION_COVERAGE,
                 "sensor_depth_min_m": self.depth_quality.min_depth_m,
                 "sensor_depth_max_m": self.object_depth_limit,
                 "max_range_m": None, "distance_limit_applied": False,
@@ -462,6 +467,11 @@ class World:
         for item, area_info in candidates:
             polygon = item["polygon"]
             v, u, valid = mask_samples(depth, polygon, self.object_depth_limit if admission else 6.)
+            if admission and (overlap := _reflection_overlap(item, v, u, reflectors)):
+                # Do not localize, fuse or send this observation to a reviewer.
+                reject(item, "reflection_mask_overlap", **overlap, **area_info,
+                       **{k: item[k] for k in ("raw_mask_id", "proposal_hint") if k in item})
+                continue
             center = None
             bounds = None
             surface = None
@@ -530,8 +540,7 @@ class World:
                                          "distance_limit_applied":False} if admission else {}),
                                     **({"camera_xyz":camera["position"],
                                         "raw_category":item.get("raw_category",cat),
-                                        "alternative_categories":item.get("alternative_categories", []),
-                                        **_reflection_evidence(item, v, u, reflectors)})},anchor=anchor)
+                                        "alternative_categories":item.get("alternative_categories", [])})},anchor=anchor)
             if point_mode:
                 self.entities[ident]["localization_mode"] = POINT_MODE
             report["accepted_categories"].append(cat)

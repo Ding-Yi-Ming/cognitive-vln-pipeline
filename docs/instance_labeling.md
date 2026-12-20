@@ -10,9 +10,9 @@ The current default is [fixed-vocabulary metric landmark mapping](landmark_mappi
   range filter. Raw text/automatic inference caches remain compatible.
 - Hybrid candidates are unnamed for RGB-D association. Preserve the original
   SAM text prompt and alternatives in `proposal_hint` / `proposal_alternatives`,
-  separately from the semantic label used by geometry. The mirror hypothesis
-  becomes `possible_reflection_hint`: a visual-review trigger, not permission
-  to erase measured voxels. Unnamed masks still require measured surface
+  separately from the semantic label used by geometry. A reflector covering
+  at least 80% of a target mask excludes that observation before localization
+  or visual review. Surviving unnamed masks still require measured surface
   overlap and the co-visible distinct-object veto.
 - Freeze immutable 3D instances and up to five quality/diversity-ranked views.
   Save three separate images per view: full scene with mask boundary (648 px
