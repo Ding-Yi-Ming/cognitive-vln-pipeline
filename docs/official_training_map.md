@@ -59,8 +59,10 @@ as model input. Generate fresh maps for each new experiment. The converter:
   synonyms and only unambiguous appearance modifiers present in the label. Room
   features list up to three categories from assigned instances, ordered by core
   status, frequency and name. Audits excluded labels and additional admissions.
-  Retains known objects even without a nearby node. Same-room approach candidates
-  use geometric proximity, not a fabricated RGB-D or visual proof.
+  Same-room approach candidates use geometric proximity. The final map drops
+  objects with no node binding after same-name selection. The conversion audit
+  records the original count in `entities` and the final counts in
+  `exported_entities` and `unbound_entities_removed`.
 - Binds official portals only to already verified crossing edges and exports
   semantic relations and high-level route evidence.
 

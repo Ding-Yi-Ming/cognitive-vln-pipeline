@@ -45,8 +45,15 @@ def fixture():
                       "relations":{},"online_landmark_hypotheses":state["working_landmarks"]}}
     return data,state
 
+def bind_approach(data,eid):
+    node="node_"+eid
+    data["geometry"]["nodes"][node]={}
+    data["semantic"]["entities"][eid]["targets"]=[{"node":node,"kind":"near_landmark"}]
+
 def test_final_mask_and_pixel_lineage_many_to_one_survives_compaction():
     data,state=fixture()
+    for eid in data["semantic"]["entities"]:
+        bind_approach(data,eid)
     assert observation_keys(data["semantic"]["entities"]["sofa"])==["m1","m2"]
     links=final_landmark_lineage(state,data["semantic"]["entities"])
     assert links["first"]["canonical_id"]==links["second"]["canonical_id"]=="sofa"
@@ -145,6 +152,7 @@ def test_final_builder_uses_online_owner_before_approaches_and_relations_before_
         events.append("approaches")
         sofa=current["semantic"]["entities"]["sofa"]
         assert sofa["region"]=="room" and sofa["attributes"]["color"]=="white"
+        bind_approach(current,"sofa")
     def auto_relations(*args):
         events.append("native_relations")
         return {}

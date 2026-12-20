@@ -509,6 +509,8 @@ def convert(house, pf, scene, *, cell=.1, radius=.1, island=None, episodes=()):
     # Build and audit the complete native graph first; only then drop provenance.
     # In particular, never mark official OBB proximity as RGB-D verified visibility.
     compact = compact_navigation_map(data)
+    audit["exported_entities"] = len(compact["semantic"]["entities"])
+    audit["unbound_entities_removed"] = len(entities) - audit["exported_entities"]
     for key in ("capture_root", "exploration_audit", "hazard_observations", "geometry_repair_audit"):
         compact.pop(key, None)
     for table in (compact["geometry"]["edges"], compact["decision_graph"]["edges"]):

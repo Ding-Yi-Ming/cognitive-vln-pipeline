@@ -182,6 +182,19 @@ class OfficialTrainingMap(unittest.TestCase):
                 self.assertNotIn("confidence", event)
                 self.assertNotEqual(event["type"], "visible_landmark")
 
+    def test_conversion_audits_unbound_objects_before_dropping_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "fixture.house"
+            p.write_text(HOUSE)
+            house = read_house(p)
+        with patch("cognitive_vln.semantic.official_training_map.object_targets", return_value=[]):
+            data, audit = convert(house, FlatPathfinder(), "mp3d/fixture/fixture.glb")
+        self.assertEqual(audit["entities"], 1)
+        self.assertEqual(audit["unbound_entities_removed"], 1)
+        self.assertEqual(audit["exported_entities"], 0)
+        self.assertFalse(data["semantic"]["entities"])
+        self.assertTrue(all(not r["entities"] for r in data["semantic"]["regions"].values()))
+
     def test_no_validation_split(self):
         with self.assertRaises(ValueError):
             training_scenes("val_unseen/val_unseen.json.gz")
