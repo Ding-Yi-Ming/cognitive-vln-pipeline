@@ -26,7 +26,7 @@ def identity(value):
 VERSION = "StaticMap-IndexedMemory-v1"
 INDEX = "static-map-index-v1"
 MEMORY = "static-map-indexed-memory-v1"
-TARGETS = "static-map-indexed-targets-v2"
+TARGETS = "static-map-indexed-targets-v3"
 ARCH = dict(
     name="static_map_indexed",
     hidden_dim=256,
@@ -80,11 +80,12 @@ DEFAULT = dict(
         link=1.0,
         region_presence=1.0,
         region_count=0.25,
+        region_facts=0.5,
         region_pair=0.25,
         object_approach=0.1,
     ),
     evaluation=dict(
-        protocol="static_map_indexed_clean_v2",
+        protocol="static_map_indexed_clean_v3",
         score_dtype="float32",
         export_predictions=True,
     ),

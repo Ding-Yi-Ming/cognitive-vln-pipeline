@@ -1,6 +1,7 @@
 import torch
 from torch.nn import functional as F
 from .data import KINDS, RELATIONS
+from .facts import FAMILIES
 
 
 def balanced(values, valid, kinds):
@@ -134,6 +135,16 @@ def loss(head, memory, t, weights, class_weights):
         mask = truth[key + "_valid"]
         terms["region_" + key] = binary_balanced(value, mask, truth["presence"])
         counts["region_" + key] = mask.sum()
+    facts = t["facts"]
+    q, answer = facts["questions"], facts["answers"]
+    logits = head.facts(memory.region_content, q)
+    errors = F.binary_cross_entropy_with_logits(
+        logits, answer.float(), reduction="none"
+    )
+    masks = q[:, 1, None] == torch.arange(len(FAMILIES), device=q.device)
+    losses = torch.stack([binary_balanced(errors, mask, answer) for mask in masks.T])
+    terms["region_facts"] = safe_mean(losses, masks.any(0))
+    counts["region_facts"] = len(answer)
     terms["region_pair"] = (
         F.cross_entropy(topo, t["region_pairs"]["bucket"][picks])
         if len(picks)

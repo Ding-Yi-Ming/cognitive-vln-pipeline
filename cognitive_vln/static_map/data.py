@@ -61,13 +61,14 @@ DISCRETE = (
     "approach_quality",
     "material",
     "shape",
+    "color",
 )
 SPLITS = {
     "train": ("train", 61),
     "val_unseen": ("reference_only/val_unseen", 11),
     "test": ("reference_only/test", 18),
 }
-PROTOCOL = "full-static-mp3d-v1"
+PROTOCOL = "full-static-mp3d-v2"
 
 
 def unique(pairs):

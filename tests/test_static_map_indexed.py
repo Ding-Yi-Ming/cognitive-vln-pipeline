@@ -577,3 +577,123 @@ def test_prepare_new_root(tmp_path, monkeypatch):
     monkeypatch.setattr(data, "read_graph", stop)
     with pytest.raises(InterruptedError):
         data.prepare(tmp_path, out)
+
+
+def matched_rooms():
+    data = example_scene()
+    sem = data["semantic"]
+    sem["entities"].clear()
+    sem["portals"]["p"]["position"] = [2, 0, 0]
+    for j, r in enumerate(("r", "other")):
+        sem["regions"][r].update(position=[0, 0, 0], area_m2=10 + 10 * j)
+        for k, cls in enumerate(("chair", "table", "window")):
+            idx = k ^ j if k < 2 else k
+            sem["entities"][r + cls] = dict(
+                category=cls,
+                region=r,
+                anchor=None,
+                targets=[],
+                position=[[0, 0, 0], [4, 0, 0], [0, 0, 1]][idx],
+                attributes=dict(
+                    color=["red", "blue", "unknown"][idx],
+                    material=["wood", "metal", None][idx],
+                ),
+            )
+    raw = graph(data)
+    s = fit([raw])
+    s["object_labels"] = ["chair", "table", "window"]
+    s["object_to_label"] = [s["labels"].index(name) for name in s["object_labels"]]
+    g = inputs(raw, s, torch.zeros(len(raw["ids"]), 8))
+    g["eval_label"] = g["label"]
+    return g, s, raw["ids"]
+
+
+def test_fact_questions_bind_attributes_and_coordinates():
+    from cognitive_vln.static_map.facts import FAMILIES
+
+    g, s, ids = matched_rooms()
+
+    def query():
+        t = build_targets(g, build_index(g), s, DEFAULT["training"], 173)
+        torch.testing.assert_close(*t["region"]["counts"])
+        f = t["facts"]
+        return {
+            (r, FAMILIES[k], a, b): v
+            for (r, k, a, b), v in zip(f["questions"].tolist(), f["answers"].tolist())
+        }
+
+    answers = query()
+    for task, value in [("color", "red"), ("material", "wood")]:
+        arg = next(i + 2 for i, v in enumerate(s["attrs"]) if v.endswith(":" + value))
+        assert answers[0, task, 0, arg] and not answers[1, task, 0, arg]
+        assert answers[1, task, 1, arg] and not answers[0, task, 1, arg]
+        assert (0, task, 2, arg) not in answers
+    assert answers[0, "near", 0, 2] and not answers[1, "near", 0, 2]
+    assert answers[0, "object_cell", 0, 4] and answers[1, "object_cell", 0, 5]
+    assert answers[0, "portal_cell", 3, 5]
+    g["valid"][ids.index("otherchair"), 0] = False
+    excluded = query()
+    assert (1, "near", 0, 2) not in excluded and (
+        1,
+        "object_cell",
+        0,
+        4,
+    ) not in excluded
+
+
+def test_fact_gradient_and_matched_report():
+    from cognitive_vln.static_map.evaluation import (
+        predictions,
+        describe,
+        merge_predictions,
+    )
+    from cognitive_vln.static_map.objectives import loss
+    from cognitive_vln.static_map.facts import report
+
+    g, s, _ = matched_rooms()
+    cfg = dict(DEFAULT["architecture"], hidden_dim=32, memory_dim=16)
+    enc = IndexedMapEncoder(s, 8, cfg).eval()
+    head = DiagnosticHeads(s, 8, cfg)
+    idx = build_index(g)
+    t = build_targets(g, idx, s, DEFAULT["training"], 173)
+    m = enc(clean_view(g), idx)
+    _, terms, counts, p = loss(
+        head, m, t, DEFAULT["loss_weights"], torch.ones(len(s["labels"]))
+    )
+    assert counts["region_facts"] > 0
+    terms["region_facts"].backward()
+    assert any(
+        v.grad is not None and v.grad.norm() > 0
+        for v in enc.content_output.parameters()
+    )
+    assert all(
+        v.grad is None
+        for mod in [enc.local_output, enc.topology_output]
+        for v in mod.parameters()
+    )
+    x = predictions(head, m, t, p, g, s)
+    changed = replace(
+        m,
+        node_embeddings=torch.randn_like(m.node_embeddings),
+        region_topology=torch.randn_like(m.region_topology),
+    )
+    x2 = predictions(head, changed, t, p, g, s)
+    torch.testing.assert_close(x["fact_score"], x2["fact_score"])
+    metrics = describe(x, len(s["labels"]))
+    assert metrics["region_fields"]["area_m2"]["n"] == 2
+    assert metrics["region_fields"]["area_m2"]["matched_pairs"] == 1
+    assert metrics["region_facts"]["near"]["matched_pairs"] == 2
+    assert metrics["region_facts"]["shape"]["accuracy"] is None
+    perfect = dict(x, fact_score=x["fact_answer"].float())
+    assert (
+        report(merge_predictions([perfect, perfect]))["color"][
+            "matched_strict_accuracy"
+        ]
+        == 1
+    )
+    assert (
+        report(dict(x, fact_score=torch.zeros_like(x["fact_score"])))["near"][
+            "matched_strict_accuracy"
+        ]
+        == 0
+    )

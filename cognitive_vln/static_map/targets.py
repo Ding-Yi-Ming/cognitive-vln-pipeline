@@ -8,6 +8,7 @@ from .data import RELATIONS
 from .objectives import sample_edges
 from .data import KINDS
 from .map_index import DIRECT
+from .facts import build_facts
 
 
 def transitions(g, base):
@@ -174,6 +175,7 @@ def build_targets(g, i, schema, settings, seed):
     neighbors, ambiguous = transitions(g, base)
     pairs = distances(neighbors, {j: r for r, j in enumerate(rooms)})
     fixed = dict(
+        facts=build_facts(g, i, members, labels, schema),
         region=region,
         region_pairs=pairs,
         ambiguous_portals=ambiguous,
@@ -217,7 +219,7 @@ def sample_targets(g, fixed, settings, seed, pool, *, training=True):
     return dict(
         **{
             key: fixed[key]
-            for key in ("local", "region", "region_pairs", "ambiguous_portals")
+            for key in ("local", "facts", "region", "region_pairs", "ambiguous_portals")
         },
         sample_seed=seed,
         region_sample=torch.randperm(k, generator=torch.Generator().manual_seed(seed))[

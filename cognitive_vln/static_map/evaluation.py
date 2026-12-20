@@ -2,8 +2,11 @@
 
 import torch
 from contextlib import nullcontext
+from collections import defaultdict
+from itertools import combinations
 from .scoring import ranking
-from .data import KINDS, RELATIONS
+from .data import KINDS, RELATIONS, FIELDS
+from .facts import report as fact_report
 from .targets import to_device
 from .views import clean_view
 from .objectives import loss
@@ -129,7 +132,23 @@ def predictions(head, m, t, p, g, schema):
             schema["e"]["std"][:4]
         )
         r = t["region"]
+        facts = t["facts"]
+        q = facts["questions"]
+        c = m.region_content.float()
+        region_numeric = head.numeric(c).chunk(2, 1)[0]
+        scale = error.new_tensor(schema["x"]["std"])
+        region_truth = y["x"][m.region_rows]
         data = dict(
+            fact_row=q[:, 0],
+            fact_query=q[:, 1:],
+            fact_answer=facts["answers"],
+            fact_match=facts["comparable"],
+            fact_score=head.facts(c, q),
+            region_error=(region_numeric - region_truth) * scale,
+            region_valid=y["valid"][m.region_rows],
+            region_target=region_truth * scale + error.new_tensor(schema["x"]["mean"]),
+            region_label=g["eval_label"][m.region_rows.cpu()],
+            region_pred=head.category(c).argmax(1),
             label=g["eval_label"],
             known=g["label"] >= 0,
             pred=p["category"].argmax(1),
@@ -219,6 +238,51 @@ def relation_metrics(x):
     return result
 
 
+def region_fields(x):
+    result = {}
+    inventories = defaultdict(list)
+    for row, ok in enumerate(x["fact_match"].tolist()):
+        if ok:
+            inventories[tuple(x["truth"][row].tolist())].append(row)
+    for j, name in enumerate(FIELDS):
+        if name == "floor":
+            continue
+        mask = x["region_valid"][:, j] & x["base"]
+        result[name] = dict(
+            n=int(mask.sum()),
+            mae=avg(x["region_error"][mask, j].abs()),
+            unit="m2" if name == "area_m2" else "m",
+        )
+        if name in ("area_m2", "size_x", "size_y", "size_z"):
+            target = x["region_target"][:, j].tolist()
+            estimate = (x["region_target"][:, j] + x["region_error"][:, j]).tolist()
+            valid = mask.tolist()
+            total = correct = 0
+            for rows in inventories.values():
+                for a, b in combinations((r for r in rows if valid[r]), 2):
+                    diff = target[a] - target[b]
+                    if abs(diff) > 1e-5:
+                        total += 1
+                        correct += int(diff * (estimate[a] - estimate[b]) > 0)
+            result[name].update(
+                matched_pairs=total, matched_strict_accuracy=ratio(correct, total)
+            )
+    return result
+
+
+def merge_predictions(data):
+    # Region ordinals restart in each building. Preserve the local IDs on disk.
+    offset = 0
+    rows = []
+    for item in data:
+        rows.append(item["fact_row"] + offset)
+        offset += len(item["truth"])
+    return {
+        k: torch.cat(rows if k == "fact_row" else [item[k] for item in data])
+        for k in data[0]
+    }
+
+
 def describe(x, classes):
     def semantic(mask):
         valid = mask & (x["label"] >= 0)
@@ -258,6 +322,16 @@ def describe(x, classes):
         attribute_accuracy=avg(x["attr"]),
         attribute_n=len(x["attr"]),
         geometry=geo,
+        region_fields=region_fields(x),
+        region_facts=fact_report(x),
+        region_identity=dict(
+            n=int((x["base"] & (x["region_label"] >= 0)).sum()),
+            accuracy=avg(
+                (x["region_label"] == x["region_pred"])[
+                    x["base"] & (x["region_label"] >= 0)
+                ]
+            ),
+        ),
         position_by_kind={
             name: geometry(err[x["position_kind"] == j]) for j, name in enumerate(KINDS)
         },
@@ -356,7 +430,7 @@ def evaluate(enc, head, dataset, cache, cfg, weights, device, output=None):
         classes=dataset.eval_classes,
         **summarize(list(buildings.values())),
         metrics=describe(
-            {k: torch.cat([x[k] for x in data]) for k in data[0]},
+            merge_predictions(data),
             len(dataset.eval_classes),
         ),
         buildings=buildings,

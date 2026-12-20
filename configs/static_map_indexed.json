@@ -1,7 +1,7 @@
 {
   "config_version": "StaticMap-IndexedMemory-v1",
   "index_contract_version": "static-map-index-v1",
-  "target_protocol": "static-map-indexed-targets-v2",
+  "target_protocol": "static-map-indexed-targets-v3",
   "architecture": {
     "name": "static_map_indexed",
     "hidden_dim": 256,
@@ -54,11 +54,12 @@
     "link": 1.0,
     "region_presence": 1.0,
     "region_count": 0.25,
+    "region_facts": 0.5,
     "region_pair": 0.25,
     "object_approach": 0.1
   },
   "evaluation": {
-    "protocol": "static_map_indexed_clean_v2",
+    "protocol": "static_map_indexed_clean_v3",
     "score_dtype": "float32",
     "export_predictions": true
   },

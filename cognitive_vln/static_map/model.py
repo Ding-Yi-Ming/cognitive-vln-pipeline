@@ -5,6 +5,7 @@ from torch.utils.checkpoint import checkpoint
 from torch_geometric.nn import TransformerConv
 from .data import KINDS, RELATIONS, DISCRETE, FIELDS, EDGE_FIELDS
 from .directory import RegionContentEncoder, RegionToLocalFusion
+from .facts import FactHead
 from .memory import IndexedMapMemory
 from .views import check
 
@@ -211,6 +212,7 @@ class DiagnosticHeads(nn.Module):
             self.semantic_output = nn.Linear(D, dim)
 
         self.region_pair = pair_head(D)
+        self.facts = FactHead(D, schema)
 
     def hierarchical(self, memory, pairs):
         return self.contents(memory.region_content), self.region_pair(
