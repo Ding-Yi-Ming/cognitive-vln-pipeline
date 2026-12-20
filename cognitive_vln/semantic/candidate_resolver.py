@@ -83,6 +83,21 @@ def resolve_candidates(state,key,row):
             gap(ident,"region","region_inside_or_semantics_unresolved",new["evidence_refs"])
         else:resolve_semantic_gap(ident,"region_inside_or_semantics_unresolved",refs)
         regions[ident]=new
+    # All camera directions of a historical frame share one robot position.
+    # Preserve the images and their identity evidence without giving another
+    # room an inside visit based on a recalled photo.
+    for update in row.get("map_updates",[]):
+        if update["operation"]!="withdraw_inside_visit":
+            continue
+        room=regions[update["target_id"]]
+        frames={state["evidence_index"][r]["frame_id"] for r in update["evidence_refs"]}
+        withdrawn={r for r in room["inside_evidence_refs"]
+                   if state["evidence_index"].get(r,{}).get("frame_id") in frames}
+        room["inside_evidence_refs"]=sorted(set(room["inside_evidence_refs"])-withdrawn)
+        room["identity_evidence_refs"]=_union(room.get("identity_evidence_refs",[]),withdrawn)
+        room["observation_status"]="inside_observed" if room["inside_evidence_refs"] else "visible_candidate"
+        room["representative_evidence_refs"]=(room["inside_evidence_refs"] or room.get("visible_evidence_refs",[]))[:3]
+        room["last_assessed_revision"]=revision
     # A physical view cannot be the inside observation of two distinct leaves.
     claims={}
     for ident,region in regions.items():

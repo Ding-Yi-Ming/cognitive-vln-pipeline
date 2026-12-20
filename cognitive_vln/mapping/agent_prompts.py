@@ -36,10 +36,12 @@ def build_joint_prompt(request):
     parts = [JOINT_PROMPT, TOOLS, GLOBAL if request.get("phase") == "POST_TASK" else TASK,
              ROOM_EVENT, PERCEPTION_EVENT, PORTAL_EVENT, GEOMETRY_EVENT]
     parts.append(BOUNDARIES)
+    if any(label.get("inside_visits_by_area") for label in request.get("room_labels",{}).values()):
+        parts.append("inside_visits_by_area lists visits to one room on different sides of a cut. Check the boundary and use RECALL_VIEW as needed. If a past camera was wrongly marked inside, use map_updates with operation withdraw_inside_visit, target_id of that region, the attached historical ref in evidence_refs and a reason. This retracts that frame's inside claim only. Leave uncertain cases open.")
     if request.get("phase") == "TASK":
         parts.append("Complete the partition along your route while the transition is in view. Pause for a better view if helpful. Before STOP fix visible gaps or note unresolved ones.")
     else:
-        parts.append("Fix missed or misplaced boundaries along the coverage route. Leave corrections supported by past views to final plan review if the opening is no longer visible. Do not retrace the route solely to draw a line.")
+        parts.append("Use past views and map_boundary_edits for supported corrections anywhere on the displayed floor. Do not retrace the route solely to draw a line.")
     if request.get("phase") == "TASK" and (request.get("room_exploration_policy") or {}).get("active_observation", True):
         parts.append(ACTIVE_MAPPING_EVENT)
     return "\n\n".join(parts)

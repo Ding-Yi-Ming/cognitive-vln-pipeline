@@ -1051,9 +1051,8 @@ def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=(), repairs
         draw.rectangle((a,b,a+scale-1,b+scale-1),fill=color)
     from .semantic_cuts import overlay
     from .semantic_cuts import room_markers, draw_room_markers
-    markers=room_markers(floor,state) if floor is not None and state and room_labels is not None else {}
-    membership={}
-    boundaries=overlay(floor,cuts or {},draw,scale,lo,image.size,anchors=markers,membership=membership) if floor is not None else {}
+    areas={}
+    boundaries=overlay(floor,cuts or {},draw,scale,lo,image.size,areas=areas) if floor is not None else {}
     def pixel(position):
         x,_,z=rec.grid.key(position)
         return ((x-lo[0]+.5)*scale,(z-lo[1]+.5)*scale)
@@ -1068,13 +1067,10 @@ def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=(), repairs
         if rec.grid.key(a)[1]==y==rec.grid.key(b)[1]:
             draw.line([pixel(a),pixel(b)],fill="#efad22",width=max(2,scale//2))
     if floor is not None and state and room_labels is not None:
+        markers=room_markers(floor,state,areas=areas,labels=room_labels)
         for tag,(rid,name,anchor) in markers.items():
             u,v=(np.asarray(anchor)+floor.origin-lo+.5)*scale
-            marker=room_labels[tag]=dict(region_id=rid,category=name,point=[round(float(u/image.width),5),round(float(v/image.height),5)])
-            if tag in membership:
-                marker["area"]=membership[tag]
-            elif not boundaries:
-                marker["area"]=0
+            room_labels[tag]["point"]=[round(float(u/image.width),5),round(float(v/image.height),5)]
         reserved = [(u-5,v-10,u+28,v+7) for u,v in
                     [pixel(t["position"]) for t in waypoints if t["floor_id"]==y]]
         u,v=pixel(rec.sim.pose()["position"])
@@ -1108,6 +1104,15 @@ def observed_map_preview(rec, path, catalog=(), floors=(), waypoints=(), repairs
     draw.text((2,image.height-22),"colors=areas  teal=visited  dark=blocked  gray=unknown  F=frontier  P=waypoint",fill="#17212a")
     image.save(path,quality=90)
     return boundaries
+
+
+def save_final_preview(rec, root, layers, state, termination):
+    """Render only the reachable cells from the terminal coverage observation."""
+    labels, projection = {}, {}
+    cuts = observed_map_preview(rec,root/"final-grid.jpg",floors=layers,
+        cuts=state["semantic_cuts"],state=state,room_labels=labels,projection=projection)
+    write_json(root/"final-grid.json",dict(projection=projection,room_labels=labels,
+               boundary_map=cuts,termination=termination))
 
 
 def restore(rec, scene_identity=None):
@@ -1861,13 +1866,6 @@ def collect(args, cfg):
                     else:
                         post_terminal=phase_terminal
                         rec.save(obs,ident,"post_task_end")
-                        if error is None:
-                            labels, projection = {}, {}
-                            final_cuts = observed_map_preview(rec,root/"final-grid.jpg",floors=rec.fused_layers,
-                                cuts=agent.store.state["semantic_cuts"],state=agent.store.state,
-                                room_labels=labels,projection=projection)
-                            write_json(root/"final-grid.json",dict(projection=projection,room_labels=labels,
-                                       boundary_map=final_cuts,termination=post_terminal))
                 trace={"episode_id":ident,"instruction":task["instruction"],"terminal":terminal,
                        "task_end_step":task_end,"decisions":decisions,"steps":sim.steps,
                        "post_task":{"requested":post_requested,"scope":rec.post_scope,"termination":post_terminal,
@@ -1883,6 +1881,8 @@ def collect(args, cfg):
                 trace["mapping_loop_events"]=loop_events
                 rec.traces.append(trace)
                 audit=rec.coverage(initial,monitor,rec.traces)
+                if post_requested and error is None:
+                    save_final_preview(rec,root,monitor.connected_layers,agent.store.state,post_terminal)
                 print(f"After {len(rec.traces)} tasks: {audit['actionable_frontier_groups']} actionable frontiers; "
                       f"{audit['new_observed_cells']} new evidence states; ready={audit['ready']}; "
                       f"coverage={audit['coverage_status']} (true coverage unknown)",flush=True)

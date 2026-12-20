@@ -605,9 +605,10 @@ def assess(floors,start,mapping,*,fusion=None,previous_passages=(),timed=None,se
 class TaskMapMonitor:
     def __init__(self,mapping,history=None,seen=None):
         self.mapping=mapping;self.history=list(history or []);self.seen={tuple(x) for x in (seen or [])}
+        self.connected_layers=[]
 
     def observe(self,floors,start,traces,*,fusion=None,previous_passages=(),timed=None):
-        _,audit,observed=assess(floors,start,self.mapping,fusion=fusion,previous_passages=previous_passages,timed=timed,
+        self.connected_layers,audit,observed=assess(floors,start,self.mapping,fusion=fusion,previous_passages=previous_passages,timed=timed,
                                 stair_marks=traces[-1].get("reported_stairs",[]) if traces else [])
         new=observed-self.seen;self.seen.update(observed)
         entry={**audit,"task_ids":[t["episode_id"] for t in traces],

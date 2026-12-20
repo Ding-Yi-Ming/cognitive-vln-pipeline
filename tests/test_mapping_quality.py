@@ -96,6 +96,10 @@ class MappingQuality(unittest.TestCase):
         monitor=TaskMapMonitor(mapping)
         a=monitor.observe([source()],[.25,0,.35],[self.task(0)])
         self.assertTrue(a["ready"])
+        layer,=monitor.connected_layers
+        self.assertEqual(int(layer.nav.sum()),a["active_cells"])
+        self.assertTrue(layer.contains((2,3)))  # recovered walked cell
+        self.assertFalse(layer.contains((16,5)))  # unconnected patch
         self.assertGreater(a["new_observed_cells"],10)
         self.assertEqual(a["completion_claim"],"task_integrated_then_global_sensor_evidence_only")
         self.assertIsNone(a["true_coverage"])

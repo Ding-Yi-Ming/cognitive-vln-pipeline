@@ -177,8 +177,7 @@ def validate_joint(decision,request,state,phase):
         refs(row.evidence_refs)
         if not row.category.strip() or len(row.category)>100 or any(v not in entity_ids for v in row.candidate_entity_ids):
             raise ValueError("unknown entity category or ID")
-    # Both relations and map updates are recorded only as proposals. Keep
-    # working landmark IDs separate from the instance IDs in entity_ids.
+    # Keep working landmark IDs separate from the instance IDs in entity_ids.
     known.update(state.get("working_landmarks",{}))
     for row in decision.spatial_relations:
         refs(row.evidence_refs)
@@ -192,6 +191,15 @@ def validate_joint(decision,request,state,phase):
         if any(ref not in row.evidence_refs or len(uv)!=2 or any(not 0<=x<=1 for x in uv) for ref,uv in row.threshold_pixels.items()):raise ValueError("invalid normalized threshold pixels")
     for row in decision.map_updates:
         refs(row.evidence_refs)
+        if row.operation=="withdraw_inside_visit":
+            from ..semantic.candidate_resolver import evidence_matches
+            room=state.get("working_regions",{}).get(row.target_id,{})
+            if row.status=="uncertain" or any(
+                ref not in room.get("inside_evidence_refs",[]) or
+                not evidence[ref].get("frame_id") or evidence[ref]["frame_id"]==request.get("frame") or
+                not evidence_matches(room,ref,evidence[ref]) for ref in row.evidence_refs
+            ):
+                raise ValueError("withdraw_inside_visit requires an attached verified past inside view of the target room")
         geometry={x.get("id") for x in request.get("geometry_repair_candidates",[]) if isinstance(x,dict)}
         if row.target_id not in known and not (row.operation=="request_review" and row.target_id in geometry):raise ValueError("unknown proposal target")
     for row in tools:

@@ -321,6 +321,32 @@ def test_global_inspection_without_frontier_still_requires_an_offered_view(turn)
     assert "navigation.operation" in script.calls[-1]["validation_feedback"]
 
 
+def test_retract_only_verified_historical_visit_and_preserve_rgb(turn,tmp_path):
+    agent,decide=turn
+    row=agent.store.state["evidence_index"][REF]
+    agent.store.register_evidence({"f:left":dict(row,ref="f:left"),"g:front":dict(row,ref="g:front",frame_id="g")})
+    scene=dict(region_action="create_candidate",region_category="kitchen",
+               perspective="camera_inside_candidate",evidence_refs=[REF,"f:left"])
+    decide(Script(dict(navigation=NAV,scene_understanding=scene)))
+    rid,=agent.store.state["working_regions"]
+    def reply(ref):
+        return dict(navigation=NAV,map_updates=[dict(operation="withdraw_inside_visit",target_id="@r1",
+                    evidence_refs=[ref],reason="The camera was on the other side of the opening.")])
+    script=Script(reply("g:front"),reply(REF))
+    current=tmp_path/"current.png"
+    Image.new("RGB",(4,4),"white").save(current)
+    request={"task":"t","seq":2,"frame":"g","phase":"TASK","views":["front"],
+             "navigation_targets":[{"id":"P1","known_path_distance_m":1.}],
+             "retrieved_evidence_refs":["g:front",REF],
+             "retrieved_history_images":[dict(ref=REF,image_index_1based=2,reason="requested_view")]}
+    agent.decide(script,request,[current,tmp_path/"front.png"],supplement_enabled=False)
+    assert "verified past inside view" in script.calls[1]["validation_feedback"]
+    room=agent.store.state["working_regions"][rid]
+    assert room["inside_evidence_refs"]==[]
+    assert set(room["identity_evidence_refs"])==set(room["evidence_refs"])=={REF,"f:left"}
+    assert room["observation_status"]=="visible_candidate"
+
+
 @pytest.mark.parametrize("phase",["TASK","POST_TASK"])
 def test_online_plan_edits_ride_existing_decision_without_extra_request(turn,phase):
     import numpy as np

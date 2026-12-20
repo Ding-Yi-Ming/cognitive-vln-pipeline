@@ -188,15 +188,12 @@ def components(floor, cells, cuts, pairs=None):
     return parts,effective
 
 
-def overlay(floor, cuts, draw, scale, lo, image_size, *, anchors=None, membership=None):
+def overlay(floor, cuts, draw, scale, lo, image_size, *, areas=None):
     local = on_floor(cuts,floor)
     parts,used = components(floor,set(map(tuple,np.argwhere(floor.nav))),local)
-    if anchors and membership is not None:
-        for tag,(_,_,anchor) in anchors.items():
-            for i,part in enumerate(parts):
-                if anchor in part:
-                    membership[tag]=i
-                    break
+    if areas is not None:
+        for i,part in enumerate(parts):
+            areas.update(dict.fromkeys(part,i))
     if len(parts)>1:
         for i,part in enumerate(parts):
             color = ("#8ed0bf","#f4c37c","#95b9ee","#d5a6dc","#df9d93")[i%5]
@@ -217,7 +214,7 @@ def overlay(floor, cuts, draw, scale, lo, image_size, *, anchors=None, membershi
     return result
 
 
-def room_markers(floor, state):
+def room_markers(floor, state, *, areas=None, labels=None):
     """Anchor each label at an actual interior visit, never at a distant sighting."""
     from hashlib import sha256
     from ..semantic.candidate_resolver import evidence_matches
@@ -227,6 +224,7 @@ def room_markers(floor, state):
         if room.get("semantic_status") != "gpt_assessed" or not room.get("category"):
             continue
         cells = set()
+        visits = {}
         for ref in room.get("inside_evidence_refs", []):
             row = rows.get(ref, {})
             pos = (row.get("robot_pose_world") or {}).get("position")
@@ -235,6 +233,8 @@ def room_markers(floor, state):
             cell = floor.index(pos)
             if floor.contains(cell):
                 cells.add(cell)
+                if labels is not None:
+                    visits.setdefault(areas[cell],{}).setdefault(row["frame_id"],ref)
         if not cells:
             continue
         center = np.mean(sorted(cells), axis=0)
@@ -244,6 +244,12 @@ def room_markers(floor, state):
         while tag in markers:
             tag += digest[len(tag)-1]
         markers[tag] = (rid, room["category"], anchor)
+        if labels is not None:
+            label=labels[tag]=dict(region_id=rid,category=room["category"],area=areas[anchor])
+            # One tag can hide visits on opposite sides of a newer cut. Offer
+            # one existing recall ref per frame only when there is a conflict.
+            if len(visits)>1:
+                label["inside_visits_by_area"]={str(i):sorted(group.values()) for i,group in visits.items()}
     return markers
 
 

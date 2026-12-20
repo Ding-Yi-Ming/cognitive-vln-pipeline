@@ -105,7 +105,7 @@ class PortalProposal(Proposal):
 
 class MapUpdateProposal(Proposal):
     target_id:str
-    operation:Literal["add_semantic_evidence","request_review"]
+    operation:Literal["add_semantic_evidence","request_review","withdraw_inside_visit"]
     reason:str=Field(min_length=1,max_length=300)
 
 class LandmarkCandidate(Proposal):
