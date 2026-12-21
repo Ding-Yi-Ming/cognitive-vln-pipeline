@@ -16,6 +16,10 @@ def episodes(c, split):
         gt = json.load(f)
     if len(eps) != len(gt):
         raise ValueError("GT count mismatch")
+    return group_episodes(eps, gt, split)
+
+
+def group_episodes(eps, gt, split):
     groups = defaultdict(list)
     for e in eps:
         key = str(e["episode_id"])
@@ -31,7 +35,7 @@ def episodes(c, split):
         scene = Path(e["scene_id"]).stem
         groups[scene].append(
             dict(
-                id=key,
+                id=f"envdrop-{key}" if split == "envdrop" else key,
                 trajectory=e["trajectory_id"],
                 text=e["instruction"]["instruction_text"],
                 scene=scene,
@@ -49,7 +53,7 @@ def episodes(c, split):
 def corpus(c):
     groups = {s: episodes(c, s) for s in SPLITS}
     previous = set()
-    for split, scenes in groups.items():
+    for scenes in groups.values():
         paths = {(scene, e["trajectory"]) for scene, eps in scenes.items() for e in eps}
         if paths & previous:
             raise ValueError("Trajectory shared across splits")

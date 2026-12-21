@@ -8,6 +8,14 @@ from scipy.spatial.transform import Rotation
 from .route_alignment import AlignmentError
 
 
+def relative_progress(distances):
+    """VLN-CE geodesic progress relative to the actual attached start."""
+    start = distances[0]
+    if start <= 0 or not all(math.isfinite(d) for d in distances):
+        raise ValueError("Invalid training geodesic distances")
+    return [(start - d) / start for d in distances]
+
+
 def terminal_start(distances, anchor_indices, success_m):
     # Match VLN-CE's strict geodesic success inequality, including at 3 m.
     if not distances or not distances[-1] < success_m:

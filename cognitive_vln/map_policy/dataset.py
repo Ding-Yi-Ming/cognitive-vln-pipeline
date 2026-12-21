@@ -48,9 +48,15 @@ class Dataset:
         self.memories = {}
         self.segments = {}
         self.split = split
+        self.episodes = self.aligned = 0
+        if split == "envdrop":
+            manifest = read(out / "jobs.json")
+            allowed = {s for s, groups in manifest.items() if "train" in groups}
         size = c["training"]["segment_steps"]
         for file in sorted(out.glob(split + "-*.pkl")):
             scene = file.stem.split("-")[-1]
+            if split == "envdrop" and scene not in allowed:
+                raise ValueError("EnvDrop building outside training split")
             words = load(out / "words" / (file.stem + ".pt"))
             with file.open("rb") as f:
                 rows = pickle.load(f)
@@ -59,11 +65,13 @@ class Dataset:
             segments = []
             seen = set()
             for eid, text, trace in rows:
+                self.episodes += 1
                 original, features = words[eid]
                 if text != original:
                     raise ValueError(f"Instruction mismatch {scene}/{eid}")
                 if trace["invalid"]:
                     continue
+                self.aligned += 1
                 xs = trace["samples"]
                 if small and (id(trace) in seen or len(seen) >= 4):
                     continue
@@ -87,21 +95,11 @@ class Dataset:
         if not self.segments:
             raise ValueError("Empty dataset")
 
-    def batches(self, training=False, extra=None):
-        if extra and (
-            self.split != "train"
-            or not training
-            or extra.keys() != self.segments.keys()
-        ):
-            raise ValueError(
-                "Expected additional training segments for the training scenes"
-            )
+    def batches(self, training=False):
         groups = []
         size = self.c["training"]["segments_per_batch"]
         for scene, segments in self.segments.items():
             rows = segments.copy()
-            if extra:
-                rows.extend(extra[scene])
             if training:
                 random.shuffle(rows)
             groups.extend(

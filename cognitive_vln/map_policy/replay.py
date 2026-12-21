@@ -9,10 +9,16 @@ from .candidates import RouteState
 from .config import directory, read
 from .geometry_graph import GeometryGraph, Surface
 from .route_alignment import Aligner, AlignmentError
-from .targets import ReferenceRoute, groups, label_waypoints, terminal_start
+from .targets import (
+    ReferenceRoute,
+    groups,
+    label_waypoints,
+    relative_progress,
+    terminal_start,
+)
 
 
-def trace_route(graph, aligner, e, c):
+def trace_route(graph, aligner, e, c, *, training):
     trace = dict(start=None, invalid="", nodes=[], indices=[], events=[], samples=[])
     try:
         start = aligner.attach(e["start"])
@@ -20,6 +26,7 @@ def trace_route(graph, aligner, e, c):
         nodes, indices = aligner.route(e, start)
         distances = [aligner.surface.distance(graph.xyz[i], e["goal"]) for i in nodes]
         first = terminal_start(distances, indices, c["navigation"]["success_m"])
+        progress = relative_progress(distances) if training else None
         route = ReferenceRoute(graph, nodes)
         events = []
         samples = []
@@ -33,6 +40,8 @@ def trace_route(graph, aligner, e, c):
             x["label"] = label_waypoints(
                 state, aligner.surface, route, t, t >= first, c["labels"]
             )
+            if training:
+                x["label"]["progress"] = progress[t]
             x["label"]["tags"] = groups(graph, state, x, v, c["labels"]["turn_deg"])
             samples.append(x)
         trace.update(
@@ -59,9 +68,12 @@ def dump(path, value):
 
 
 def scene_job(c, scene, groups):
-    graph = GeometryGraph.build(c, scene, "val_unseen" in groups)
     out = directory(c)
-    dump(out / f"{scene}.graph", graph)
+    if set(groups) == {"envdrop"}:
+        graph = GeometryGraph.load(c, scene)
+    else:
+        graph = GeometryGraph.build(c, scene, "val_unseen" in groups)
+        dump(out / f"{scene}.graph", graph)
     surface = Surface(c, next(iter(groups.values()))[0]["asset"])
     aligner = Aligner(graph, surface, c["labels"])
     summary = {}
@@ -71,7 +83,12 @@ def scene_job(c, scene, groups):
         for e in eps:
             trajectory = e["trajectory"]
             if trajectory not in traces:
-                traces[trajectory] = (e, trace_route(graph, aligner, e, c))
+                traces[trajectory] = (
+                    e,
+                    trace_route(
+                        graph, aligner, e, c, training=split in {"train", "envdrop"}
+                    ),
+                )
             original, trace = traces[trajectory]
             if any(
                 original[k] != e[k]
@@ -84,8 +101,7 @@ def scene_job(c, scene, groups):
     return scene, summary
 
 
-def run(c):
-    jobs = read(directory(c) / "jobs.json")
+def run(c, jobs):
     with ProcessPoolExecutor(max_workers=c["data"]["workers"]) as pool:
         futures = [pool.submit(scene_job, c, s, g) for s, g in jobs.items()]
         for f in as_completed(futures):
@@ -93,4 +109,5 @@ def run(c):
 
 
 if __name__ == "__main__":
-    run(read(Path(sys.argv[1])))
+    cfg = read(Path(sys.argv[1]))
+    run(cfg, read(directory(cfg) / "jobs.json"))
