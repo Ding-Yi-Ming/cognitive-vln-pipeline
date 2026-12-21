@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 from ..static_map.common import file_info, save
-from .config import config, directory, parser, read, write
+from .config import config, directory, parser, read, write, static_source
 from .dataset import Dataset
 from .evaluate import evaluate, headline
 from .export import bundle, restore
@@ -24,14 +24,15 @@ def seed_all(seed):
     torch.manual_seed(seed)
 
 
-def grad(module):
+def grad(modules):
     values = [
         p.grad.detach().float().norm()
+        for module in modules
         for p in module.parameters()
         if p.grad is not None
     ]
     if not values:
-        return next(module.parameters()).new_zeros(())
+        return next(modules[0].parameters()).new_zeros(())
     return torch.stack(values).norm()
 
 
@@ -53,16 +54,7 @@ def step(net, m, batch, optimizer, c):
         loss = loss + c["move_loss_weight"] * move
     y.map_token.retain_grad()
     loss.backward()
-    norms = [
-        grad(mod)
-        for mod in (
-            net.reader,
-            net.reader.fuse,
-            net.history,
-            net.head.stop,
-            net.head.score,
-        )
-    ]
+    norms = [grad(group) for group in net.groups().values()]
     total = torch.nn.utils.clip_grad_norm_(
         net.parameters(), c["clip_grad_norm"], error_if_nonfinite=True
     )
@@ -99,9 +91,13 @@ def fit(c):
         net.train()
         stats = step(net, m, batch, optimizer, c["training"])
         if not i:
-            if min(stats[2:8]) <= 0 or m.local.requires_grad:
+            if min(stats[2:-1]) <= 0 or any(
+                t.requires_grad for t in (m.local, m.content, m.topology)
+            ):
                 raise RuntimeError("Broken policy gradients")
-            rows[0]["gradients"] = stats[2:8]
+            rows[0]["gradients"] = dict(
+                zip((*net.groups(), "token", "total"), stats[2:-1], strict=True)
+            )
     out = Path(c["run"])
     write(out / "fit.json", rows)
     if metrics["move_top1"] <= 0.9 or metrics["stop_f1"] <= 0.9:
@@ -155,6 +151,11 @@ def train(c):
             total_steps=total,
             batches_per_epoch=count,
             initialization="fresh",
+            selection=["success", "spl", "ndtw"],
+            early_stop="epochs_since_validation_rollout_improvement",
+            parameters=net.parameter_counts(),
+            device=torch.cuda.get_device_name(),
+            static_source=static_source(c),
             static_encoder=file_info(
                 Path(c["data"]["memory_root"]).parent / "encoder_only.pt"
             ),
@@ -164,7 +165,7 @@ def train(c):
         ),
     )
     best = best_closed = None
-    stale = updates = 0
+    last_improvement = updates = 0
     print(
         "Starting frozen ideal one-hop training. batches/epoch",
         count,
@@ -210,21 +211,23 @@ def train(c):
             rank = val["score"], -val["move_nll"] - val["stop_bce"]
             if best is None or rank > best:
                 best = rank
-                stale = 0
                 save(out / "best_supervised.pt", bundle(net, c, epoch, val))
-            else:
-                stale += 1
-            finish = epoch == settings["max_epochs"] or (
+            # A patience boundary always gets a fresh closed-loop evaluation.
+            due = (
                 epoch >= settings["min_epochs_before_early_stop"]
-                and stale >= settings["early_stop_patience"]
+                and epoch - last_improvement >= settings["early_stop_patience"]
             )
+            finish = epoch == settings["max_epochs"]
             loop = None
-            if epoch == 1 or epoch % settings["rollout_interval"] == 0 or finish:
+            if epoch == 1 or epoch % settings["rollout_interval"] == 0 or finish or due:
                 loop = monitor.run(net, val["threshold"], epoch)
                 rank_loop = tuple(loop[k] for k in ("success", "spl", "ndtw"))
                 if best_closed is None or rank_loop > best_closed:
                     best_closed = rank_loop
+                    last_improvement = epoch
                     save(out / "best_rollout.pt", bundle(net, c, epoch, val, loop))
+                elif due:
+                    finish = True
             row = dict(
                 epoch=epoch,
                 updates=updates,
@@ -236,16 +239,9 @@ def train(c):
                 move_loss=float(np.average(a[:, 1], weights=n - positives)),
                 gradients=dict(
                     zip(
-                        (
-                            "reader",
-                            "fusion",
-                            "history",
-                            "stop_head",
-                            "move_head",
-                            "token",
-                            "total",
-                        ),
-                        a[:, 2:9].mean(0).tolist(),
+                        (*net.groups(), "token", "total"),
+                        a[:, 2:-2].mean(0).tolist(),
+                        strict=True,
                     )
                 ),
                 seconds=time.monotonic() - start,

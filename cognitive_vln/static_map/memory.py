@@ -5,7 +5,7 @@ from pathlib import Path
 import torch
 from .common import load
 from .data import KINDS, RELATIONS, FIELDS, EDGE_FIELDS, DISCRETE
-from .config import MEMORY, VERSION, INDEX
+from .config import ARCH, MEMORY, VERSION, INDEX
 
 FRAME = "Habitat scene origin, metres, Y up, XZ horizontal; transform poses into the original scene frame"
 TYPES = dict(
@@ -61,11 +61,12 @@ def same(a, b):
 class Directory:
     def __init__(self, data, expected=None):
         if data.get("format_version") != MEMORY:
-            raise ValueError("expected indexed memory v1")
+            raise ValueError("expected StaticMap-512 indexed memory")
         self.data = d = data
         m = d["metadata"]
         for key, val in dict(
             version=VERSION,
+            memory_dim=ARCH["memory_dim"],
             architecture="static_map_indexed",
             storage_dtype="float32",
             types=TYPES,

@@ -1,24 +1,25 @@
-# StaticMap-IndexedMemory-v1
+# StaticMap-512-v2
 
 唯一配置为 [static_map_indexed.json](../configs/static_map_indexed.json)。离线训练使用完整地图和冻结 NeoBERT 特征。当前阶段验证保真与按索引访问，不学习压缩预算、指令读取、历史建模或动作决策。
 
 ## 运行
 
-训练前先按[官方地图完整转换](official_training_map.md)从原始 HOUSE 和 NavMesh 重建 90 栋地图。下方 maps 需指向新转换目录，若使用文档示例则为 artifacts/mp3d_reconverted。旧地图和旧 prepared 缓存不参与本轮实验。
+使用[官方地图完整转换](official_training_map.md)生成的 90 栋完整地图。可复用输入一致的原始图和冻结文本特征。所有 L/C/T 向量从完整图重算。下方 maps 对应 artifacts/mp3d_reconverted。
 
 安装 requirements-static-map.txt 中的依赖。已有 prepared 缓存时直接训练。如需从官方转换图重建缓存，再安装 requirements-static-map-text.txt 并执行前两步。模型放在 models/NeoBERT，保留 Hugging Face 下载元数据，版本见 text.py。
 
 ```bash
 python -m cognitive_vln.static_map prepare --maps maps --out prepared
 python -m cognitive_vln.static_map cache-text --prepared prepared --models models
-PREPARED=prepared OUT=runs/static_map_indexed_v1 bash scripts/train_static_map_indexed.sh
+PREPARED=prepared OUT=runs/static_map_512 bash scripts/train_static_map_indexed.sh --train-only
+PREPARED=prepared OUT=runs/static_map_512 bash scripts/train_static_map_indexed.sh --export-only
 ```
 
-maps 下使用 train、reference_only/val_unseen、reference_only/test 各自的 manifest.json 与逐建筑 map.json。划分固定为 61、11、18 栋。只在训练集拟合词表、归一化和类别权重。检查节点 ID、文本与缓存行对齐。用 --train-only 在选轮后停止，再用同一命令加 --resume 继续验收。恢复时检查配置、代码和数据版本。文件版本依赖属性和已有来源声明，不能证明文件内容未被改写。
+maps 下使用 train、reference_only/val_unseen、reference_only/test 各自的 manifest.json 与逐建筑 map.json。划分固定为 61、11、18 栋。只在训练集拟合词表、归一化和类别权重。检查节点 ID、文本与缓存行对齐。--train-only 在选轮后停止，--export-only 校验全部轮次并加载选中权重导出。中断续训使用 --resume。恢复时检查配置、代码和数据版本。文件版本依赖属性和已有来源声明，不能证明文件内容未被改写。
 
 ## 表示和监督
 
-每栋图单独计算。两层局部图网络后，按物体、几何与接近点、边界三组做注意力聚合，分别保留有效位。直接物体另有求和分支。区域自身与聚合结果生成 C，两层区域与通路网络生成 T。两者门控回传，局部再细化一次。输出 N 行节点向量和各 R 行的 C、T，默认宽度 256。区域节点行取 C。无区域时区域表为空，空图拒绝。
+每栋图单独计算。四层局部图网络后，按物体、几何与接近点、边界三组做注意力聚合，分别保留有效位。直接物体另有求和分支。区域自身与聚合结果生成 C，四层区域与通路网络生成 T。两者门控回传，局部再细化一次。输出 N 行节点向量和各 R 行的 C、T，宽度统一为 512。每层使用 8 头 PyG TransformerConv、256 维边、残差和 512→2048→512 前馈层。PyG 在禁用内部根节点投影时仍注册 lin_skip，该投影冻结，图块自行加残差。区域节点行取 C。无区域时区域表为空，空图拒绝。
 
 C 的类别和数量只统计去重后的直接记录物体，另有区域事实监督。未知类别、无支持目标单列，计数用 log1p。T 的基础区域距离按 1、2、3、至少 4 跳和不可达分桶。父子关系不提供物理捷径。多正例检索排除其他正确答案。固定候选用 FP32 评分。按验证集 clean loss 最小选轮，同分取早，选定后才评测测试集。
 
@@ -43,7 +44,7 @@ approaches = m.get_object_approaches(members["node_ids"])
 
 CUDA 验证、导出和独立重编码使用确定性归约，避免 BF16 放大图消息聚合的顺序差异。训练梯度计算沿用原设置。启动脚本在首次 CUDA 运算前设置 `CUBLAS_WORKSPACE_CONFIG=:4096:8`。独立程序也应在启动前设置该变量，已有 `:16:8` 可以保留。编码后会恢复进程级设置，避免在同一进程内并发切换训练和推理。
 
-seed_173/neobert 下保存 history.json、last.pt、best_preservation.pt、encoder_only.pt 和 diagnostic_heads.pt。逐建筑查看 evaluation_*.json、field_coverage.json、index_validation.json 和 memory_access_report.json。export_manifest.json 单列向量及其余存储开销。memories 下每栋一个文件。旧格式拒绝加载。
+seed_173/neobert 下保存 history.json、last.pt、best_preservation.pt、encoder_only.pt 和 diagnostic_heads.pt。逐建筑查看 evaluation_*.json、field_coverage.json、index_validation.json 和 memory_access_report.json。export_manifest.json 单列向量及其余存储开销。memories 下每栋一个文件。旧格式拒绝加载。parameters.json 单列编码器注册参数、其中可训练的参数、诊断头及共享的冻结文本骨干。export_manifest.json 按建筑记录独立编码时间和相对常驻模型的增量峰值分配。该时间包括构造输入、前向与返回 CPU，排除写盘和二次验证。
 
 用 python -m pytest -q tests/test_static_map_indexed.py 运行合成图回归。该测试使用模拟文本，无法证明真实地图精度或下游导航收益。
 

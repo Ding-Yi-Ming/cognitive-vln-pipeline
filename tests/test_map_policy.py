@@ -1,4 +1,5 @@
 import inspect
+import json
 import math
 from types import SimpleNamespace
 
@@ -6,6 +7,8 @@ import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
+from cognitive_vln.static_map.config import MEMORY
+from cognitive_vln.map_policy.config import config
 from cognitive_vln.map_policy.candidates import (
     RouteState,
     build_neighbors,
@@ -114,6 +117,10 @@ def example(tmp_path):
     cfg = dict(
         model=dict(
             hidden_dim=32,
+            language_ffn_dim=128,
+            interaction_rounds=3,
+            ffn_dim=128,
+            output_ffn_dim=64,
             attention_heads=4,
             text_dim=8,
             dropout=0.0,
@@ -121,22 +128,34 @@ def example(tmp_path):
             near_m=3.0,
         ),
         seed=173,
-        data={},
+        data={"memory_root": str(tmp_path / "memories")},
         candidates={},
         labels={},
         navigation={},
         policy={},
-        history={},
+        history=dict(event_embed_dim=256, num_layers=2, bidirectional=False),
         run=str(tmp_path),
+    )
+    (tmp_path / "export_manifest.json").write_text(
+        json.dumps(
+            dict(
+                memory_format=MEMORY,
+                memory_dim=32,
+                epoch=1,
+                checkpoint_hash="check",
+                run_id="run",
+                config_hash="cfg",
+            )
+        )
     )
     (tmp_path / "data").mkdir()
     (tmp_path / "data" / "budget.json").write_text('{"max_moves":42}')
     m = SceneMemory(
         "a",
         ["a", "b", "c", "d", "r", "s"],
-        torch.randn(6, 256),
-        torch.randn(2, 256),
-        torch.randn(2, 256),
+        torch.randn(6, 32),
+        torch.randn(2, 32),
+        torch.randn(2, 32),
         torch.randn(6, 3),
         torch.tensor([0, 0, 0, 0, 2, 2]),
         torch.ones(6, dtype=torch.bool),
@@ -182,8 +201,8 @@ def test_independent_stop_padding_order_and_export(example, tmp_path):
     (bce + move).backward()
     for mod in (
         net.reader.fuse,
-        net.reader.region,
-        net.reader.local,
+        net.maps,
+        *net.reader.rounds,
         net.head.score,
         net.head.stop,
         net.history,
@@ -198,6 +217,8 @@ def test_independent_stop_padding_order_and_export(example, tmp_path):
         saved["policy"]["stop_threshold"] == 0.45
         and saved["navigation"]["max_moves"] == 42
     )
+    with pytest.raises(ValueError):
+        restore(path, dict(cfg, model=dict(cfg["model"], hidden_dim=256)), "cpu")
     net2.reader.chunk = 200
     torch.testing.assert_close(
         y.move_logits, net2(m, batch.inputs).move_logits, atol=1.0e-5, rtol=1.0e-5
@@ -211,7 +232,24 @@ def test_prefix_equivalence_causality_and_scene_guard(example):
     a = net(m, x)
     current = dict(s.samples[1], t=0)
     b = collate([Segment(s.scene, s.eid, s.words, [s.events[1]], [current])])
-    predicted = net(m, b.inputs, previous=a.history_state[0][None, None])
+    first = collate([Segment(s.scene, s.eid, s.words, s.events[:1], s.samples[:1])])
+    initial = net(m, first.inputs)
+    predicted = net(m, b.inputs, previous=initial.history_state)
+    assert predicted.history_state.shape == (2, 1, 32)
+    torch.testing.assert_close(a.history_state, predicted.history_state)
+    mixed = collate(
+        [Segment(s.scene, s.eid, s.words[:1], s.events[:1], s.samples[:1]), s]
+    )
+    result = net(m, mixed.inputs)
+    short = net(
+        m,
+        collate(
+            [Segment(s.scene, s.eid, s.words[:1], s.events[:1], s.samples[:1])]
+        ).inputs,
+    )
+    torch.testing.assert_close(result.history_state[:, :1], short.history_state)
+    torch.testing.assert_close(result.map_token[:1], short.map_token)
+    torch.testing.assert_close(result.history_state[:, 1:], a.history_state)
     torch.testing.assert_close(a.map_token[1], predicted.map_token[0])
     s.samples[0]["label"]["positive"] = [0]
     s.events[-1] = s.events[0]
@@ -266,7 +304,7 @@ def test_closed_loop_uses_own_route_and_only_issued_edges(example):
             return SimpleNamespace(
                 move_logits=torch.tensor([[5.0, 0.0]]),
                 stop_logit=torch.tensor([10.0 if node == 1 else -10.0]),
-                history_state=torch.zeros((1, 32)),
+                history_state=torch.zeros((2, 1, 32)),
             )
 
     (result,) = navigate(
@@ -278,3 +316,48 @@ def test_closed_loop_uses_own_route_and_only_issued_edges(example):
         and result["length_m"] == 0.25
     )
     assert len(result["path"]) == 3
+
+
+def test_large_rounds_are_distinct_and_consume_one_event_prefix(example):
+    from dataclasses import replace
+
+    _, m, s = example
+    c = config("configs/map_point_policy_large_gru.yaml")
+    net = Policy(c).eval()
+    assert net.history.gru.num_layers == 2 and not net.history.gru.bidirectional
+    assert len({id(r.language.in_proj_weight) for r in net.reader.rounds}) == 3
+    m = replace(
+        m,
+        approach=torch.tensor([False, False, False, True, False, False]),
+        local=torch.randn(6, 512),
+        content=torch.randn(2, 512),
+        topology=torch.randn(2, 512),
+    )
+    s.words = torch.randn(3, 768)
+    batch = collate([s])
+    calls = []
+    net.history.gru.register_forward_hook(lambda *args: calls.append("gru"))
+
+    def observe(_, args, result):
+        calls.append((args[0].detach(), result[0].detach()))
+
+    for r in net.reader.rounds:
+        r.register_forward_hook(observe)
+    out = net(m, batch.inputs)
+    assert out.map_token.shape == (2, 1, 512) and out.history_state.shape == (2, 1, 512)
+    assert len(calls) == 4 and calls[0] == "gru"
+    for i in range(1, 4):
+        before, after = calls[i]
+        assert not torch.equal(before, after)
+        if i > 1:
+            torch.testing.assert_close(before, calls[i - 1][1])
+    assert len(out.diagnostics["region_weights"][0]) == 2
+    assert net.parameter_counts()["total"] == sum(p.numel() for p in net.parameters())
+    sum(losses(out, batch)).backward()
+    for name, modules in net.groups().items():
+        for module in modules:
+            assert all(
+                p.grad is not None and p.grad.isfinite().all()
+                for p in module.parameters()
+            ), name
+            assert any(p.grad.norm() > 0 for p in module.parameters()), name

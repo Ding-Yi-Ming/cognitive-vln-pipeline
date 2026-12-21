@@ -9,7 +9,7 @@ from torch import Tensor
 
 from ..static_map.data import EDGE_FIELDS, KINDS, RELATIONS
 from ..static_map.memory import load_memory
-from .config import directory
+from .config import directory, static_source
 
 
 @dataclass(frozen=True)
@@ -33,7 +33,7 @@ class MemoryAdapter:
     def __init__(self, c, scene):
         self.scene = scene
         self.path = Path(c["data"]["memory_root"]) / (scene + ".pt")
-        self.d = load_memory(self.path, {"scene": scene}).data
+        self.d = load_memory(self.path, {"scene": scene, **static_source(c)}).data
 
     def geometry(self, c):
         d = self.d

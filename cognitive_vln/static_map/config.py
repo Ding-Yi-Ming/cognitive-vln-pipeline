@@ -23,20 +23,20 @@ def identity(value):
     )
 
 
-VERSION = "StaticMap-IndexedMemory-v1"
+VERSION = "StaticMap-512-v2"
 INDEX = "static-map-index-v1"
-MEMORY = "static-map-indexed-memory-v1"
+MEMORY = "static-map-indexed-memory-512-v2"
 TARGETS = "static-map-indexed-targets-v3"
 ARCH = dict(
     name="static_map_indexed",
-    hidden_dim=256,
-    memory_dim=256,
+    hidden_dim=512,
+    memory_dim=512,
     heads=8,
-    edge_dim=128,
-    ffn_multiplier=2,
+    edge_dim=256,
+    ffn_dim=2048,
     dropout=0.1,
-    local_layers=2,
-    region_layers=2,
+    local_layers=4,
+    region_layers=4,
     local_refine_layers=1,
     region_content=dict(
         pool="typed_attention",
@@ -112,10 +112,7 @@ def validate(cfg):
     if cfg.keys() != DEFAULT.keys():
         raise ValueError("invalid fields")
     a, t = cfg["architecture"], cfg["training"]
-    if (
-        a != {**ARCH, "hidden_dim": a["hidden_dim"], "memory_dim": a["memory_dim"]}
-        or a["hidden_dim"] % a["heads"]
-    ):
+    if a != ARCH:
         raise ValueError("architecture")
     for key in (
         "clean_weight",

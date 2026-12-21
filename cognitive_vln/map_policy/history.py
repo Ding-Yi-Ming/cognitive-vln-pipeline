@@ -1,26 +1,49 @@
 import torch
 from torch import nn
+from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
 from .candidates import EVENT_DIM
 
 
 class History(nn.Module):
-    """One START or arrival per GRU update. Padded suffixes are never read."""
+    """Consume one START or arrival per valid timestep, keeping both layers."""
 
-    def __init__(self, d):
+    def __init__(self, model, history):
         super().__init__()
-        self.local = nn.Linear(256, 32, bias=False)
-        self.gru = nn.GRU(EVENT_DIM + 32, d, batch_first=True)
+        d = model["hidden_dim"]
+        event_dim = history["event_embed_dim"]
+        self.events = nn.Sequential(
+            nn.Linear(EVENT_DIM, 128), nn.GELU(), nn.Linear(128, event_dim)
+        )
+        self.fusion = nn.Linear(event_dim + d, d)
+        self.gru = nn.GRU(
+            d,
+            d,
+            num_layers=history["num_layers"],
+            batch_first=True,
+            dropout=model["dropout"],
+            bidirectional=history["bidirectional"],
+        )
 
-    def observe(self, events, anchors, passages, memory, state=None):
+    def forward(self, x, memory, state=None):
+        anchors, passages = x["anchors"], x["passages"]
         local = memory.local[anchors.clamp_min(0)]
-        # Emphasize recent regions along this recorded edge, including intermediate ones.
+        # Preserve the order-weighted room context, including intermediate rooms.
         weight = (passages >= 0) * torch.arange(
-            1, passages.size(-1) + 1, device=events.device
+            1, passages.size(-1) + 1, device=anchors.device
         )
         rooms = memory.content[passages.clamp_min(0)]
         route = (rooms * weight[..., None]).sum(-2) / weight.sum(
             -1, keepdim=True
         ).clamp_min(1)
-        context = self.local(local + route).masked_fill((anchors < 0).unsqueeze(-1), 0)
-        return self.gru(torch.cat([events, context], -1), state)
+        events = self.events(x["events"])
+        inputs = self.fusion(torch.cat([events, local + route], -1))
+        # A single arrival per live lane needs no sorting or packing.
+        with torch.autocast(inputs.device.type, enabled=False):
+            if inputs.size(1) == 1:
+                return self.gru(inputs.float(), state)
+            packed = pack_padded_sequence(
+                inputs.float(), x["lengths"], batch_first=True, enforce_sorted=False
+            )
+            outputs, final = self.gru(packed, state)
+            return pad_packed_sequence(outputs, batch_first=True)[0], final

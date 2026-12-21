@@ -17,14 +17,14 @@ def layers(cfg, name):
             cfg["heads"],
             cfg["edge_dim"],
             cfg["dropout"],
-            cfg["ffn_multiplier"],
+            cfg["ffn_dim"],
         )
         for _ in range(cfg[name])
     )
 
 
 class Block(nn.Module):
-    def __init__(self, D, HEADS, EDGE_DIM, DROPOUT, multiplier):
+    def __init__(self, D, HEADS, EDGE_DIM, DROPOUT, ffn_dim):
         super().__init__()
         self.norm = nn.LayerNorm(D)
         self.attention = TransformerConv(
@@ -35,13 +35,16 @@ class Block(nn.Module):
             dropout=DROPOUT,
             root_weight=False,
         )
+        # TransformerConv allocates this projection even with root_weight=False.
+        # The block supplies its own residual, so it never trains PyG's skip.
+        self.attention.lin_skip.requires_grad_(False)
         self.project = nn.Sequential(nn.Linear(D, D, bias=False), nn.Dropout(DROPOUT))
         self.ffn = nn.Sequential(
             nn.LayerNorm(D),
-            nn.Linear(D, multiplier * D),
+            nn.Linear(D, ffn_dim),
             nn.GELU(),
             nn.Dropout(DROPOUT),
-            nn.Linear(multiplier * D, D),
+            nn.Linear(ffn_dim, D),
             nn.Dropout(DROPOUT),
         )
 

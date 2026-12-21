@@ -8,10 +8,11 @@ import zipfile
 from pathlib import Path
 
 from ..static_map.common import load
-from .config import SPLITS, config, directory, parser, read, write
+from .config import SPLITS, config, directory, parser, read, write, static_source
 from .evaluate import headline
 from .export import restore
 from .geometry_graph import GeometryGraph
+from ..static_map.selection import best
 
 
 def archive_references(c):
@@ -130,6 +131,54 @@ def check_paths(c, folder, threshold, limit):
     return success
 
 
+def static_summary(c, training):
+    root = Path(c["data"]["memory_root"]).parent
+    manifest = read(root / "export_manifest.json")
+    source = static_source(c)
+    history = read(root / "history.json")
+    splits = read(root / "split_manifest.json")
+    scenes = {s for split in splits.values() for s in split}
+    if (
+        training["static_source"] != source
+        or best(history) != source["epoch"]
+        or set(manifest["files"]) != scenes
+        or set(read(root / "memory_access_report.json")) != scenes
+    ):
+        raise ValueError("Static export does not match the selected encoder")
+    metrics = {}
+    for split in ("train", "val", "test"):
+        evaluation = read(root / f"evaluation_{split}.json")
+        if any(
+            evaluation["metadata"][k] != source[k]
+            for k in ("epoch", "run_id", "checkpoint_hash")
+        ):
+            raise ValueError("Stale static evaluation")
+        metrics[split] = dict(
+            clean_loss=evaluation["clean_loss"], metrics=evaluation["metrics"]
+        )
+    sizes = read(root / "parameters.json")
+    policy = training["parameters"]
+    total = sum(sizes[k] for k in ("encoder", "heads", "frozen_text")) + policy["total"]
+    return dict(
+        source=source,
+        buildings={s: len(v) for s, v in splits.items()},
+        parameters=dict(**sizes, online=policy, total_including_decoders=total),
+        metrics=metrics,
+        encoding={
+            k: manifest[k]
+            for k in (
+                "encoding_total_s",
+                "encoding_peak_extra_gpu_bytes",
+                "encoder_resident_bytes",
+                "total_bytes",
+            )
+        },
+        training_peak_gpu_bytes=max(
+            row["training"]["gpu_peak_bytes"] or 0 for row in history
+        ),
+    )
+
+
 def report(c):
     out = Path(c["run"])
     epochs = [
@@ -151,11 +200,15 @@ def report(c):
         coverage=read(directory(c) / "coverage.json"),
         budget=read(directory(c) / "budget.json"),
         epochs=len(epochs),
+        static_map=static_summary(c, read(out / "training.json")),
+        policy_training_peak_gpu_bytes=max(row["peak_bytes"] for row in epochs),
         checkpoints={},
     )
     for name, expected in (("best_supervised", single), ("best_rollout", closed)):
         file = out / (name + ".pt")
-        _, resolved = restore(file, c, "cpu")
+        model, resolved = restore(file, c, "cpu")
+        if model.parameter_counts() != result["static_map"]["parameters"]["online"]:
+            raise ValueError("Incorrect parameter report")
         epoch = load(file)["epoch"]
         threshold = resolved["policy"]["stop_threshold"]
         if (
@@ -166,7 +219,10 @@ def report(c):
         folder = out / "rollouts" / "val_unseen" / name
         rollout = read(folder / "rollout.json")
         if (
-            check_paths(c, folder, threshold, resolved["navigation"]["max_moves"])
+            rollout["epoch"] != epoch
+            or rollout["threshold"] != threshold
+            or rollout["max_moves"] != resolved["navigation"]["max_moves"]
+            or check_paths(c, folder, threshold, resolved["navigation"]["max_moves"])
             != rollout["counts"]["success"]
         ):
             raise ValueError("Rollout success mismatch")
@@ -218,8 +274,32 @@ def package(c, archive, path):
         ):
             for file in root.glob(pattern):
                 z.write(file, file.relative_to(root))
+        static = Path(c["data"]["memory_root"]).parent
+        for name in (
+            "resolved_config.json",
+            "parameters.json",
+            "split_manifest.json",
+            "field_coverage.json",
+            "index_validation.json",
+            "history.json",
+            "evaluation_train.json",
+            "evaluation_val.json",
+            "evaluation_test.json",
+            "memory_access_report.json",
+            "export_manifest.json",
+            "encoder_only.pt",
+            "diagnostic_heads.pt",
+        ):
+            z.write(static / name, "static_map/" + name)
         for file in [
             Path(path),
+            Path("configs/static_map_indexed.json"),
+            Path("docs/static_map.md"),
+            Path("requirements-static-map.txt"),
+            Path("requirements-static-map-text.txt"),
+            Path("scripts/train_static_map_indexed.sh"),
+            Path("tests/test_static_map_indexed.py"),
+            *Path("cognitive_vln/static_map").glob("*.py"),
             Path("docs/map_point_policy.md"),
             Path("requirements-map-policy.txt"),
             Path("tests/test_map_policy.py"),

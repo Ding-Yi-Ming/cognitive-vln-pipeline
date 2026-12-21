@@ -3,12 +3,12 @@ import json
 from pathlib import Path
 
 SPLITS = ("train", "val_unseen", "val_seen")
-VERSION = "MapPointPolicy-ideal-hop-v2"
+VERSION = "MapPointPolicy-Large-GRU-v3"
 
 
 def parser():
     p = argparse.ArgumentParser()
-    p.add_argument("--config", default="configs/map_point_policy_hop.yaml")
+    p.add_argument("--config", default="configs/map_point_policy_large_gru.yaml")
     return p
 
 
@@ -17,6 +17,18 @@ def config(path):
 
     c = yaml.safe_load(Path(path).read_text())
     fixed = {
+        "model": dict(
+            hidden_dim=512,
+            language_layers=1,
+            language_ffn_dim=2048,
+            interaction_rounds=3,
+            ffn_dim=2048,
+            output_ffn_dim=1024,
+            attention_heads=8,
+            text_dim=768,
+            near_m=3.0,
+            dropout=0.1,
+        ),
         "navigation": dict(
             transition="ideal_graph_edge",
             use_rgb=False,
@@ -30,7 +42,14 @@ def config(path):
             min_move_m=None,
             allow_revisit=True,
         ),
-        "history": dict(mode="high_level_route", execution_events=False),
+        "history": dict(
+            mode="high_level_route",
+            execution_events=False,
+            type="gru",
+            event_embed_dim=256,
+            num_layers=2,
+            bidirectional=False,
+        ),
         "policy": dict(separate_stop_head=True, shared_candidate_scorer=True),
         "labels": dict(
             move="next_adjacent_reference_node",
@@ -68,9 +87,25 @@ def read(path):
     return json.loads(path.read_text())
 
 
+def static_source(c):
+    from ..static_map.config import MEMORY
+
+    manifest = read(Path(c["data"]["memory_root"]).parent / "export_manifest.json")
+    if (
+        manifest.get("memory_format") != MEMORY
+        or manifest.get("memory_dim") != c["model"]["hidden_dim"]
+    ):
+        raise ValueError("Expected newly encoded StaticMap-512 memory")
+    return {
+        k: manifest[k]
+        for k in ("run_id", "epoch", "checkpoint_hash", "config_hash", "memory_dim")
+    }
+
+
 def protocol(c):
     return dict(
         version=VERSION,
+        static_source=static_source(c),
         **{
             k: c[k]
             for k in (

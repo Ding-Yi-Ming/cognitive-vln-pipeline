@@ -34,7 +34,8 @@ class Batch:
     def to(self, device):
         for group in (self.inputs, self.targets):
             for key, x in group.items():
-                group[key] = x.to(device, non_blocking=True)
+                if key != "lengths":  # pack_padded_sequence requires CPU lengths
+                    group[key] = x.to(device, non_blocking=True)
         return self
 
 
@@ -153,6 +154,7 @@ def collate(segments, shuffle=False):
         episode=torch.tensor([i for i, s in enumerate(segments) for _ in s.samples]),
         step=torch.tensor([x["t"] for x in xs]),
         events=torch.from_numpy(events),
+        lengths=torch.tensor([len(s.events) for s in segments]),
         anchors=torch.from_numpy(anchors),
         passages=torch.from_numpy(passages),
         position=torch.tensor([x["position"] for x in xs], dtype=torch.float32),

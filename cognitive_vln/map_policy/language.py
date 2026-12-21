@@ -18,16 +18,23 @@ class Language(nn.Module):
         self.adapter = nn.Sequential(
             nn.LayerNorm(m["text_dim"]),
             nn.Linear(m["text_dim"], d),
-            nn.GELU(),
-            nn.Dropout(m["dropout"]),
         )
-        self.attend = nn.MultiheadAttention(d, m["attention_heads"], batch_first=True)
+        self.encoder = nn.TransformerEncoderLayer(
+            d,
+            m["attention_heads"],
+            m["language_ffn_dim"],
+            m["dropout"],
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.norm = nn.LayerNorm(d)
 
-    def forward(self, query, words, mask, episode):
-        u = self.adapter(words.float())[episode]
-        return self.attend(
-            query[:, None], u, u, key_padding_mask=~mask[episode], need_weights=False
-        )[0][:, 0]
+    def forward(self, words, mask):
+        # Frozen contextual NeoBERT tokens already carry word order.
+        u = self.encoder(self.adapter(words.float()), src_key_padding_mask=~mask)
+        u = self.norm(u).masked_fill(~mask[..., None], 0)
+        return u, u.sum(1) / mask.sum(1, keepdim=True).clamp_min(1)
 
 
 @torch.inference_mode()

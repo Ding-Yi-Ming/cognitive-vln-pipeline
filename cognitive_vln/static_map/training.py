@@ -132,7 +132,8 @@ def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, pools, epoch):
     random.shuffle(order)
     rows = []
     lr = []
-    grads = {k: [] for k in ("local_output", "content_output", "topology_output")}
+    modules = dict(enc.named_children(), diagnostic_heads=head)
+    grads = {k: [] for k in modules}
     for j, scene in enumerate(order):
         lr.append(
             learning_rate((epoch - 1) * len(order) + j + 1, t["epochs"] * len(order), t)
@@ -158,9 +159,7 @@ def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, pools, epoch):
         total.backward()
         for k in grads:
             values = [
-                p.grad.norm()
-                for p in getattr(enc, k).parameters()
-                if p.grad is not None
+                p.grad.norm() for p in modules[k].parameters() if p.grad is not None
             ]
             if values:
                 grads[k].append(float(torch.stack(values).norm()))
@@ -170,6 +169,11 @@ def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, pools, epoch):
             error_if_nonfinite=True,
         )
         opt.step()
+        if j == 0 or (j + 1) % 20 == 0:
+            print(
+                f"static epoch={epoch} update={j + 1}/{len(order)} loss={float(total.detach()):.5f}",
+                flush=True,
+            )
         rows.append(dict(total=float(total.detach()), losses=terms, support=counts))
         del mem, total
     return dict(
@@ -183,7 +187,15 @@ def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, pools, epoch):
     )
 
 
-def run(prepared, root, cfg, device="cuda", resume=False, train_only=False):
+def run(
+    prepared,
+    root,
+    cfg,
+    device="cuda",
+    resume=False,
+    train_only=False,
+    export_only=False,
+):
     validate(cfg)
     root = Path(root)
     device = torch.device(device)
@@ -210,7 +222,17 @@ def run(prepared, root, cfg, device="cuda", resume=False, train_only=False):
     )
     run_id = identity(contract)
     root.mkdir(parents=True, exist_ok=True)
-    if resume:
+    history = []
+    if export_only:
+        if train_only or resume:
+            raise ValueError("Export requires a finished static run")
+        history = read(root / "history.json")
+        if len(history) != t["epochs"] or any(
+            row["run_id"] != run_id or row["epoch"] != i
+            for i, row in enumerate(history, 1)
+        ):
+            raise ValueError("Incomplete or incompatible static training history")
+    elif resume:
         state = load(root / "last.pt")
         if state.get("run_id") != run_id or state.get("version") != VERSION:
             raise ValueError("resume contract mismatch")
@@ -233,8 +255,21 @@ def run(prepared, root, cfg, device="cuda", resume=False, train_only=False):
         lr=t["learning_rate"],
         weight_decay=t["weight_decay"],
     )
+    parameters = {
+        key: sum(p.numel() for p in module.parameters())
+        for key, module in (("encoder", enc), ("heads", head))
+    }
+    dump(
+        root / "parameters.json",
+        dict(
+            **parameters,
+            frozen_text=train.meta.get("parameters"),
+            encoder_trainable=sum(
+                p.numel() for p in enc.parameters() if p.requires_grad
+            ),
+        ),
+    )
     weights = train.class_weights().to(device)
-    history = []
     if resume:
         history = state["history"]
         if len(history) != state["epoch"] or not history:
@@ -306,12 +341,16 @@ def run(prepared, root, cfg, device="cuda", resume=False, train_only=False):
     if train_only:
         return
     chosen = load(root / "best_preservation.pt")
-    if chosen["run_id"] != run_id or chosen["epoch"] != winner:
+    if (
+        chosen["version"] != VERSION
+        or chosen["run_id"] != run_id
+        or chosen["epoch"] != winner
+    ):
         raise ValueError("bad checkpoint")
     enc.load_state_dict(chosen["encoder"])
     head.load_state_dict(chosen["heads"])
-    enc.eval()
-    head.eval()
+    enc.requires_grad_(False).eval()
+    head.requires_grad_(False).eval()
     test = Dataset(prepared, "test", "neobert", vocabulary=train.vocabulary)
     independent, tc, ic = prepare(test, root, cfg)
     dump(root / "field_coverage.json", {**coverage, **tc})
@@ -333,6 +372,7 @@ def run(prepared, root, cfg, device="cuda", resume=False, train_only=False):
     )
     save(root / "encoder_only.pt", dict(**bundle, encoder=chosen["encoder"]))
     save(root / "diagnostic_heads.pt", dict(**bundle, heads=chosen["heads"]))
+    del opt, chosen
     reader = open_encoder(root / "encoder_only.pt", device)
     files, access = {}, {}
     folder = root / "memories"
@@ -346,9 +386,16 @@ def run(prepared, root, cfg, device="cuda", resume=False, train_only=False):
             enc, head, ds, c, cfg, weights, device, root / f"predictions_{name}"
         )
         dump(root / f"evaluation_{name}.json", dict(**report, metadata=meta))
+        print(
+            f"Exporting {name}: {len(ds.scenes)} buildings, epoch {winner}", flush=True
+        )
         for scene in ds.scenes:
             raw = load(ds.root / "graphs" / f"{scene}.pt")
             version = ds.versions[f"graphs/{scene}.pt"]
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+                torch.cuda.reset_peak_memory_stats(device)
+                baseline = torch.cuda.memory_allocated(device)
             start = time.perf_counter()
             data = reader.encode_graph(
                 raw,
@@ -359,6 +406,11 @@ def run(prepared, root, cfg, device="cuda", resume=False, train_only=False):
                 version,
             )
             elapsed = time.perf_counter() - start
+            workspace = (
+                torch.cuda.max_memory_allocated(device) - baseline
+                if device.type == "cuda"
+                else None
+            )
             idx = c[scene][0]
             validate_index(raw, idx)
             with (
@@ -372,6 +424,7 @@ def run(prepared, root, cfg, device="cuda", resume=False, train_only=False):
             for key, value in vars(original).items():
                 torch.testing.assert_close(value.cpu(), data[key], rtol=1e-4, atol=1e-5)
 
+            del original, value
             path = folder / f"{scene}.pt"
             save(path, data)
             start = time.perf_counter()
@@ -387,6 +440,7 @@ def run(prepared, root, cfg, device="cuda", resume=False, train_only=False):
                 split=name,
                 version=version,
                 encoding_s=elapsed,
+                encoding_extra_gpu_bytes=workspace,
                 total_bytes=path.stat().st_size,
                 vector_bytes=vectors,
                 side_tables_and_container_bytes=path.stat().st_size - vectors,
@@ -397,11 +451,21 @@ def run(prepared, root, cfg, device="cuda", resume=False, train_only=False):
         dict(
             **meta,
             files=files,
-            parameters={
-                k: sum(p.numel() for p in v.parameters())
-                for k, v in [("encoder", enc), ("heads", head)]
-            },
-            **peak(),
+            parameters=parameters,
+            memory_format=cfg["export"]["memory_format"],
+            memory_dim=cfg["architecture"]["memory_dim"],
+            encoding_total_s=sum(v["encoding_s"] for v in files.values()),
+            encoding_peak_extra_gpu_bytes=max(
+                (
+                    v["encoding_extra_gpu_bytes"]
+                    for v in files.values()
+                    if v["encoding_extra_gpu_bytes"] is not None
+                ),
+                default=None,
+            ),
+            encoder_resident_bytes=sum(
+                t.nbytes for t in reader.model.state_dict().values()
+            ),
             total_bytes=sum(v["total_bytes"] for v in files.values()),
         ),
     )

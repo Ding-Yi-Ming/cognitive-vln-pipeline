@@ -1,4 +1,4 @@
-"""IndexedMemory v1 uses generated maps and dummy frozen text features for CI only."""
+"""StaticMap-512 uses generated maps and dummy frozen text features for CI only."""
 
 from dataclasses import replace
 import copy
@@ -29,14 +29,30 @@ from cognitive_vln.static_map.common import save, load, read, dump
 from cognitive_vln.static_map.scoring import ranking
 
 
-def setup(data=None):
+def setup(data=None, memory_dim=16):
     g, s, ids = fixture_graph(data)
-    cfg = dict(DEFAULT["architecture"], hidden_dim=32, memory_dim=16)
+    cfg = dict(
+        DEFAULT["architecture"], hidden_dim=32, memory_dim=memory_dim, ffn_dim=128
+    )
     return g, s, ids, IndexedMapEncoder(s, 8, cfg).eval(), DiagnosticHeads(s, 8, cfg)
 
 
 def test_contract():
     assert read_config("configs/static_map_indexed.json") == DEFAULT
+    a = DEFAULT["architecture"]
+    assert (a["hidden_dim"], a["memory_dim"], a["edge_dim"], a["ffn_dim"]) == (
+        512,
+        512,
+        256,
+        2048,
+    )
+    assert (a["local_layers"], a["region_layers"], a["local_refine_layers"]) == (
+        4,
+        4,
+        1,
+    )
+    with pytest.raises(ValueError, match="architecture"):
+        validate(dict(DEFAULT, architecture=dict(a, hidden_dim=256, memory_dim=256)))
     with pytest.raises(ValueError):
         validate(dict(DEFAULT, training=dict(DEFAULT["training"], masked_weight=0.5)))
     assert best([dict(epoch=i, validation=dict(clean_loss=1.0)) for i in (2, 1)]) == 1
@@ -239,11 +255,20 @@ def prepared(tmp_path, monkeypatch):
     return raw
 
 
+def tiny_graph_layers(cfg, monkeypatch):
+    # Keep the actual export width, and shrink internal synthetic CI graphs only.
+    from cognitive_vln.static_map.config import ARCH
+
+    for key, value in dict(hidden_dim=32, ffn_dim=128).items():
+        monkeypatch.setitem(ARCH, key, value)
+        cfg["architecture"][key] = value
+
+
 def test_single_run(tmp_path, monkeypatch):
     raw = prepared(tmp_path, monkeypatch)
     cfg = copy.deepcopy(DEFAULT)
     cfg["training"].update(epochs=2, precision="fp32")
-    cfg["architecture"].update(hidden_dim=32, memory_dim=16)
+    tiny_graph_layers(cfg, monkeypatch)
     out = tmp_path / "run"
     run(tmp_path, out, cfg, "cpu", train_only=True)
     assert not (out / "evaluation_test.json").exists()
@@ -255,7 +280,16 @@ def test_single_run(tmp_path, monkeypatch):
             "cpu",
             True,
         )
-    run(tmp_path, out, cfg, "cpu", True)
+    with pytest.raises(ValueError, match="Incomplete"):
+        run(
+            tmp_path,
+            out,
+            dict(cfg, training=dict(cfg["training"], epochs=3)),
+            "cpu",
+            export_only=True,
+        )
+    run(tmp_path, out, cfg, "cpu", export_only=True)
+    assert read(out / "export_manifest.json")["memory_dim"] == 512
     assert (
         read(out / "evaluation_test.json")["metrics"]["topology"]["base_base"]["n"] == 1
     )
@@ -297,7 +331,7 @@ def test_interrupted_resume_matches(tmp_path, monkeypatch):
 
     prepared(tmp_path, monkeypatch)
     cfg = copy.deepcopy(DEFAULT)
-    cfg["architecture"].update(hidden_dim=16, memory_dim=16)
+    tiny_graph_layers(cfg, monkeypatch)
     cfg["training"].update(epochs=3)
     out = tmp_path / "retry"
     run(tmp_path, tmp_path / "reference", cfg, "cpu", train_only=True)
@@ -330,7 +364,7 @@ def test_no_region_export(tmp_path):
         r["regions"] = []
     for r in data["semantic"]["entities"].values():
         r["region"] = None
-    g, s, ids, model, head = setup(data)
+    g, s, ids, model, head = setup(data, memory_dim=512)
     g["eval_label"] = g["label"]
     i = build_index(g)
     t = build_targets(g, i, s, DEFAULT["training"], 1)
@@ -349,7 +383,7 @@ def test_no_region_export(tmp_path):
         i,
         dict(
             scene="example",
-            memory_dim=16,
+            memory_dim=512,
             map_hash="a",
             schema_hash="b",
             config_hash="c",
@@ -361,7 +395,7 @@ def test_no_region_export(tmp_path):
     save(path, record)
     d = load_memory(path)
     assert verify(d, record)["regions"] == 0
-    assert d.get_region_members([])["node_embeddings"].shape == (0, 16)
+    assert d.get_region_members([])["node_embeddings"].shape == (0, 512)
     assert d.get_region_passages([])["rows"] == []
     import subprocess, sys
 
@@ -589,13 +623,21 @@ def test_physical_metrics_and_sampling_support():
 
 
 def test_require_current_navigation_export(tmp_path):
-    from cognitive_vln.semantic.navigation_protocol import NAVIGATION_POLICIES, OFFICIAL_PROTOCOL
+    from cognitive_vln.semantic.navigation_protocol import (
+        NAVIGATION_POLICIES,
+        OFFICIAL_PROTOCOL,
+    )
     from cognitive_vln.static_map.data import read_graph
 
     path = tmp_path / "map.json"
     scene = example_scene()
-    scene["source"].update(**NAVIGATION_POLICIES, training_map_protocol=OFFICIAL_PROTOCOL,
-                           scene="mp3d/s/s.glb", dataset_split="train", official_training_only=True)
+    scene["source"].update(
+        **NAVIGATION_POLICIES,
+        training_map_protocol=OFFICIAL_PROTOCOL,
+        scene="mp3d/s/s.glb",
+        dataset_split="train",
+        official_training_only=True,
+    )
     dump(path, scene)
     read_graph(path, "s", "train")
     for field in (*NAVIGATION_POLICIES, "training_map_protocol"):

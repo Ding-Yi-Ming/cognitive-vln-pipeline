@@ -1,17 +1,17 @@
 {
-  "config_version": "StaticMap-IndexedMemory-v1",
+  "config_version": "StaticMap-512-v2",
   "index_contract_version": "static-map-index-v1",
   "target_protocol": "static-map-indexed-targets-v3",
   "architecture": {
     "name": "static_map_indexed",
-    "hidden_dim": 256,
-    "memory_dim": 256,
+    "hidden_dim": 512,
+    "memory_dim": 512,
     "heads": 8,
-    "edge_dim": 128,
-    "ffn_multiplier": 2,
+    "edge_dim": 256,
+    "ffn_dim": 2048,
     "dropout": 0.1,
-    "local_layers": 2,
-    "region_layers": 2,
+    "local_layers": 4,
+    "region_layers": 4,
     "local_refine_layers": 1,
     "region_content": {
       "pool": "typed_attention",
@@ -69,7 +69,7 @@
     "direction": "minimize"
   },
   "export": {
-    "memory_format": "static-map-indexed-memory-v1",
+    "memory_format": "static-map-indexed-memory-512-v2",
     "dtype": "float32",
     "include_exact_geometry": true
   }

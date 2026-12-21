@@ -1,17 +1,22 @@
-name: map_point_policy_hop
+name: map_point_policy_large_gru
 seed: 173
-run: runs/map_point_policy_hop
+run: runs/map_point_policy_large_gru
 data:
   episode_root: data/r2r/R2R_VLNCE_v1-3
   gt_root: data/r2r/R2R_VLNCE_v1-3_preprocessed
   scene_root: data/scene_datasets
   map_root: artifacts/mp3d_reconverted
-  memory_root: runs/static_map_reconverted/seed_173/neobert/memories
+  memory_root: runs/static_map_512/seed_173/neobert/memories
   text_root: models/NeoBERT
   simulator: .sim/bin/python
   workers: 4
 model:
-  hidden_dim: 256
+  hidden_dim: 512
+  language_layers: 1
+  language_ffn_dim: 2048
+  interaction_rounds: 3
+  ffn_dim: 2048
+  output_ffn_dim: 1024
   attention_heads: 8
   dropout: 0.1
   chunk: 1024
@@ -31,6 +36,10 @@ candidates:
   allow_revisit: true
   shuffle_train_order: true
 history:
+  type: gru
+  event_embed_dim: 256
+  num_layers: 2
+  bidirectional: false
   mode: high_level_route
   execution_events: false
 policy:

@@ -17,10 +17,12 @@ def main():
     p.add_argument("--device", default="cuda")
     p = sub.add_parser("train")
     p.add_argument("--prepared", type=Path, required=True)
-    p.add_argument("--out", type=Path, default=Path("runs/static_map_indexed_v1"))
+    p.add_argument("--out", type=Path, default=Path("runs/static_map_512"))
     p.add_argument("--config", default="configs/static_map_indexed.json")
     p.add_argument("--device", default="cuda")
-    p.add_argument("--resume", action="store_true")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--resume", action="store_true")
+    mode.add_argument("--export-only", action="store_true")
     p.add_argument("--train-only", action="store_true")
     a = cli.parse_args()
     if a.stage == "prepare":
@@ -43,6 +45,7 @@ def main():
             a.device,
             a.resume,
             a.train_only,
+            a.export_only,
         )
 
 

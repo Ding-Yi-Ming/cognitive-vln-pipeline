@@ -55,6 +55,11 @@ def corpus(c):
             raise ValueError("Trajectory shared across splits")
         previous.update(paths)
     manifest = read(Path(c["data"]["memory_root"]).parent / "split_manifest.json")
-    if set(groups["val_unseen"]) & (set(groups["train"]) | set(manifest["train"])):
-        raise ValueError("Unseen buildings were used for training")
+    if (
+        set(groups["train"]) != set(manifest["train"])
+        or not set(groups["val_seen"]) <= set(manifest["train"])
+        or set(groups["val_unseen"]) != set(manifest["val_unseen"])
+        or set(groups["val_unseen"]) & set(manifest["train"])
+    ):
+        raise ValueError("Navigation and static building splits disagree")
     return groups

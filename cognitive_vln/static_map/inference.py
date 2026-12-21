@@ -38,7 +38,7 @@ class StaticMapEncoder:
             self.schema, self.text["dimension"], self.cfg["architecture"]
         )
         self.model.load_state_dict(state["encoder"])
-        self.model.to(self.device).eval()
+        self.model.requires_grad_(False).to(self.device).eval()
 
     @torch.inference_mode()
     def encode_graph(self, raw, vectors, text_metadata, node_ids, texts, map_version):

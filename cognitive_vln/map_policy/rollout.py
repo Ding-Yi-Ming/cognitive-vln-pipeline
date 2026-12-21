@@ -75,14 +75,14 @@ def transition(graph, state, run, command, v, max_moves):
 
 
 @torch.inference_mode()
-def navigate(net, m, graph, starts, threshold, limit):
+def navigate(net, m, graph, starts, threshold, limit, profile=False):
     """Each active lane consumes one new event. Drop completed lanes, never reset a drifting lane."""
     states, runs = zip(*(initialize(graph, e) for e in starts))
     active = [i for i, s in enumerate(states) if s is not None]
     previous = None
     while active:
         snapshots = [states[i].snapshot(0) for i in active]
-        timer = Timer(m.xyz.device, True)
+        timer = Timer(m.xyz.device, True, profile and len(active) == 1)
         segments = [
             Segment(m.scene, starts[i].eid, starts[i].words, [states[i].event], [x])
             for i, x in zip(active, snapshots)
@@ -107,6 +107,7 @@ def navigate(net, m, graph, starts, threshold, limit):
                     decision=command,
                     selected=graph.ids[v] if v is not None else None,
                     batch_size=len(active),
+                    extra_gpu_bytes=timer.extra_bytes,
                     times=dict(candidate=x["candidate_ms"], **timer.times),
                 )
             )
@@ -114,24 +115,25 @@ def navigate(net, m, graph, starts, threshold, limit):
             if run["status"] is None:
                 keep.append(j)
         active = [active[j] for j in keep]
-        previous = out.history_state[keep][None] if active else None
+        previous = out.history_state[:, keep, :].contiguous() if active else None
     return runs
 
 
-def runs_for_scene(net, m, graph, starts, threshold, limit):
+def runs_for_scene(net, m, graph, starts, threshold, limit, profile):
     # Isolate a latency sample per building. Other routes are batched for throughput.
     for index in range(0, len(starts), 32):
         group = starts[index : index + 32]
         if index == 0:
-            yield from navigate(net, m, graph, group[:1], threshold, limit)
+            yield from navigate(net, m, graph, group[:1], threshold, limit, profile)
             group = group[1:]
         if group:
-            yield from navigate(net, m, graph, group, threshold, limit)
+            yield from navigate(net, m, graph, group, threshold, limit, profile)
 
 
 def aggregate(runs):
     values = defaultdict(list)
     latency = defaultdict(list)
+    extra = defaultdict(list)
     statuses = Counter()
     for run in runs:
         statuses[run["status"]] += 1
@@ -144,6 +146,9 @@ def aggregate(runs):
         values["decisions"].append(len(run["decisions"]))
         for d in run["decisions"]:
             if d["batch_size"] == 1:
+                for k, v in d["extra_gpu_bytes"].items():
+                    extra[k].append(v)
+                latency["total"].append(sum(d["times"].values()))
                 for k, v in d["times"].items():
                     latency[k].append(v)
     summary = {k: float(np.mean(v)) for k, v in values.items()}
@@ -151,6 +156,7 @@ def aggregate(runs):
         episodes=len(runs),
         statuses=dict(statuses),
         latency_ms_single={k: percentiles(v) for k, v in latency.items()},
+        peak_extra_gpu_bytes_single={k: max(v) for k, v in extra.items()},
         latency_samples=len(latency["candidate"]),
         stop_error_count=len(values["stop_error"]),
         ne_count=len(values["ne"]),
@@ -281,13 +287,14 @@ class ValidationRollout:
             if memory.ids != graph.ids:
                 raise ValueError("Stale graph")
             for r in runs_for_scene(
-                net, memory, graph, starts, threshold, self.max_moves
+                net, memory, graph, starts, threshold, self.max_moves, not self.monitor
             ):
                 runs.append(dict(scene=scene, **r))
             if not self.monitor:
                 print(scene, len(runs), flush=True)
         result = score_runs(self.c, runs, self.split, out)
         result.update(
+            policy_resident_bytes=sum(p.nbytes for p in net.parameters()),
             epoch=epoch,
             threshold=threshold,
             max_moves=self.max_moves,
