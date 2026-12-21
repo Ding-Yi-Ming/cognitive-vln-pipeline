@@ -7,15 +7,20 @@ from pathlib import Path
 from .config import read, write
 
 EPISODES = 1839
+MIN_ROUNDS = 5
 
 
 def decision(counts):
     if not counts or any(type(n) is not int or not 0 <= n <= EPISODES for n in counts):
         raise ValueError("Expected ordered success counts including baseline")
-    # Compare integers before rounding percentages. A regression contributes its signed delta.
-    if 5 * counts[-1] >= 4 * EPISODES:
+    rounds = len(counts) - 1  # R0 is the baseline.
+    if rounds < MIN_ROUNDS:
+        return "continue"
+    # Retain a model that met the target during the five required rounds.
+    if 5 * max(counts[1:]) >= 4 * EPISODES:
         return "target_reached"
-    if len(counts) >= 3 and 10 * (counts[-1] - counts[-3]) < EPISODES:
+    # R6 minus R4 is the first eligible two-change comparison.
+    if rounds > MIN_ROUNDS and 10 * (counts[-1] - counts[-3]) < EPISODES:
         return "pause_low_gain"
     return "continue"
 
@@ -70,6 +75,9 @@ def compare(directories):
     return {
         "primary": "best_rollout",
         "episodes": EPISODES,
+        "completed_rounds": len(counts) - 1,
+        "minimum_rounds": MIN_ROUNDS,
+        "first_gain_check_round": MIN_ROUNDS + 1,
         "runs": runs,
         "best": max(runs, key=lambda r: (r["successes"], r["spl"], r["ndtw"]))["run"],
         "decision": decision(counts),

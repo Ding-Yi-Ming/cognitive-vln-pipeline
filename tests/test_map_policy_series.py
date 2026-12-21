@@ -12,12 +12,22 @@ from cognitive_vln.map_policy.series import EPISODES, compare, decision
         ([700, 680], "continue"),
         ([700, 755, 957], "continue"),
         ([700, 829, 958], "continue"),
-        ([700, 737, 774], "pause_low_gain"),
-        ([700, 900, 883], "pause_low_gain"),
+        ([700, 737, 774], "continue"),
+        ([700, 900, 883], "continue"),
         ([700, 680, 884], "continue"),
-        ([700, 850, 900, 990], "pause_low_gain"),
-        ([1471], "continue"),
-        ([1460, 1465, 1472], "target_reached"),
+        ([700, 850, 900, 990], "continue"),
+        ([697] * 6, "continue"),
+        ([697] * 7, "pause_low_gain"),
+        ([697, 696, 695, 694, 693, 692], "continue"),
+        ([697, 696, 695, 694, 693, 692, 691], "pause_low_gain"),
+        ([697, 700, 710, 720, 730, 950, 913], "pause_low_gain"),
+        ([697, 700, 710, 720, 730, 700, 914], "continue"),
+        ([697, 700, 710, 720, 730, 800, 920, 960], "pause_low_gain"),
+        ([697, 1472, 710, 720, 730], "continue"),
+        ([697, 1472, 710, 720, 730, 735], "target_reached"),
+        ([697, 700, 710, 720, 730, 1471], "continue"),
+        ([697, 700, 710, 720, 730, 1472], "target_reached"),
+        ([697, 700, 710, 720, 1460, 1465, 1472], "target_reached"),
     ],
 )
 def test_research_decision(counts, expected):
@@ -54,8 +64,17 @@ def test_research_compares_only_main_full_results(tmp_path):
         return root
 
     dirs = [run("a", 670), run("b", 710), run("c", 700)]
+    assert compare(dirs)["decision"] == "continue"
+    dirs.extend(run(name, 700) for name in "def")
+    report = compare(dirs)
+    assert report["completed_rounds"] == report["minimum_rounds"] == 5
+    assert report["first_gain_check_round"] == 6
+    assert report["decision"] == "continue"
+    dirs.append(run("g", 700))
     report = compare(dirs)
     assert report["decision"] == "pause_low_gain" and report["best"] == "b"
+    with pytest.raises(ValueError, match="continued after termination"):
+        compare([*dirs, run("h", 900)])
     with pytest.raises(ValueError, match="duplicate"):
         compare(dirs[:1] * 2)
     (dirs[1] / "validation-subset.json").write_text(
