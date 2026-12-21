@@ -53,8 +53,10 @@ class WaypointPlan(nn.Module):
         self.update = mlp(ROUTE_POINTS * (h + 2), h, d, p)
         self.gate = nn.Linear(d, 1)
         self.preference = nn.Linear(d, ROUTE_POINTS)
+        self.hypothesis = nn.Linear(h, h)
+        self.confidence = nn.Linear(d, 1)
 
-    def forward(self, m, x, z, task):
+    def forward(self, m, x, z, task, paths):
         start = x["start"]
         current = x["anchors"][x["episode"], x["step"]]
         centers = m.centers
@@ -69,13 +71,23 @@ class WaypointPlan(nn.Module):
         )
         region = m.membership[centers] @ torch.cat([m.content, m.topology], -1)
         objects = self.semantic(torch.cat([m.local[centers], region], -1))
-        query = self.norm(objects[None] + self.space(space) + self.state(z))
+        vectors, prior = paths
+        path = self.hypothesis(vectors)[x["episode"]]
+        query = self.norm(objects[None] + self.space(space) + self.state(z) + path)
         _, words, mask = task
         text, _ = self.words(
             query, words, words, key_padding_mask=~mask, need_weights=False
         )
         cells = query + self.match(torch.cat([query, text, query * text], -1))
         logits = self.location(cells).transpose(1, 2).float()
+        # Only the endpoint gets a direct vote from the start-only ranking.
+        # Remove -inf before multiplying by a learned gate, then reinstate the mask.
+        ranking = prior[x["episode"]]
+        vote = (
+            ranking.masked_fill(~ranking.isfinite(), 0)
+            * self.confidence(z[:, 0]).float().sigmoid()
+        )
+        logits = torch.cat([logits[:, :-1], logits[:, -1:] + vote[:, None]], 1)
         # Past route points can be behind one-way edges. Mask from the start.
         logits = logits.masked_fill(~origin[:, None, :].isfinite(), -torch.inf)
         probabilities = logits.softmax(-1)
@@ -91,7 +103,11 @@ class WaypointPlan(nn.Module):
             )
             weight = self.preference(token[:, 0].float()).softmax(-1) * pending
             bias = (advance * weight[:, None]).sum(-1)
-        return token, bias, dict(route_logits=logits, traversed_logits=passed)
+        return (
+            token,
+            bias,
+            dict(route_logits=logits, traversed_logits=passed, path_logits=ranking),
+        )
 
 
 def path_losses(diagnostics, travel, records):
@@ -111,4 +127,7 @@ def path_losses(diagnostics, travel, records):
     coverage = F.binary_cross_entropy_with_logits(
         diagnostics["traversed_logits"], passed
     )
-    return location, coverage
+    prior = diagnostics["path_logits"]
+    log_prior = prior.log_softmax(-1).masked_fill(~prior.isfinite(), 0)
+    ranking = F.kl_div(log_prior, heat[:, -1], reduction="batchmean")
+    return location, coverage, ranking

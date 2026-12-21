@@ -73,8 +73,9 @@ def step(net, progress, m, batch, optimizer, c):
         loss = loss + c["move_loss_weight"] * move
     auxiliary = progress.loss(y.map_token, batch.records)
     loss = loss + c["progress_weight"] * auxiliary
-    location, traversal = path_losses(y.diagnostics, m.travel, batch.records)
+    location, traversal, ranking = path_losses(y.diagnostics, m.travel, batch.records)
     loss = loss + c["waypoint_weight"] * location + c["traversal_weight"] * traversal
+    loss = loss + c["ranking_weight"] * ranking
     y.map_token.retain_grad()
     loss.backward()
     norms = [grad(group) for group in net.groups().values()]
@@ -90,6 +91,7 @@ def step(net, progress, m, batch, optimizer, c):
                 auxiliary.detach(),
                 location.detach(),
                 traversal.detach(),
+                ranking.detach(),
                 *norms,
                 grad([progress]),
                 y.map_token.grad.float().norm(),
@@ -120,14 +122,14 @@ def fit(c):
         net.train()
         stats = step(net, progress, m, batch, optimizer, c["training"])
         if not i:
-            if min(stats[5:-2]) <= 0 or any(
+            if min(stats[6:-2]) <= 0 or any(
                 t.requires_grad for t in (m.local, m.content, m.topology)
             ):
                 raise RuntimeError("Broken policy gradients")
             rows[0]["gradients"] = dict(
                 zip(
                     (*net.groups(), "progress", "token", "total"),
-                    stats[5:-2],
+                    stats[6:-2],
                     strict=True,
                 )
             )
@@ -166,8 +168,8 @@ def train_epoch(net, progress, data, optimizer, scheduler, epoch, count):
                 i,
                 "/",
                 count,
-                "recent stop/move/progress/waypoint/traversal",
-                np.mean(values[-100:], axis=0)[:5],
+                "recent stop/move/progress/waypoint/traversal/ranking",
+                np.mean(values[-100:], axis=0)[:6],
                 flush=True,
             )
     if len(values) != count:
@@ -184,10 +186,11 @@ def train_epoch(net, progress, data, optimizer, scheduler, epoch, count):
         progress_mse=float(np.average(a[:, 2], weights=n)),
         waypoint_kl=float(np.average(a[:, 3], weights=n)),
         traversal_bce=float(np.average(a[:, 4], weights=n)),
+        ranking_kl=float(np.average(a[:, 5], weights=n)),
         gradients=dict(
             zip(
                 (*net.groups(), "progress", "token", "total"),
-                a[:, 5:-3].mean(0).tolist(),
+                a[:, 6:-3].mean(0).tolist(),
                 strict=True,
             )
         ),

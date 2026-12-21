@@ -1,6 +1,6 @@
-name: map_point_policy_waypoints
+name: map_point_policy_paths
 seed: 173
-run: runs/map_point_policy_waypoints
+run: runs/map_point_policy_paths
 data:
   episode_root: data/r2r/R2R_VLNCE_v1-3
   gt_root: data/r2r/R2R_VLNCE_v1-3_preprocessed
@@ -26,6 +26,8 @@ model:
   landmarks: 6
   landmark_radius_m: 4.0
   route_centers: 192
+  path_segments: 6
+  path_layers: 4
 navigation:
   transition: ideal_graph_shortest_path
   use_rgb: false
@@ -82,3 +84,4 @@ training:
   envdrop_examples: 24000
   waypoint_weight: 0.2
   traversal_weight: 0.2
+  ranking_weight: 0.2

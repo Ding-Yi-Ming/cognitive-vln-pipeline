@@ -175,6 +175,8 @@ def example(tmp_path):
         model=dict(
             hidden_dim=32,
             action_dim=16,
+            path_segments=6,
+            path_layers=4,
             language_ffn_dim=128,
             interaction_rounds=3,
             ffn_dim=128,
@@ -233,6 +235,17 @@ def example(tmp_path):
                 [torch.inf] * 3,
                 [torch.inf] * 3,
             ]
+        ),
+        torch.tensor(
+            [
+                [[0] * 5, [0, 1, 1, 1, 2], [0, 1, 1, 3, 3]],
+                [[1, 1, 0, 0, 0], [1, 1, 1, 2, 2], [1, 1, 1, 3, 3]],
+                [[-1] * 5, [2] * 5, [-1] * 5],
+                [[-1] * 5, [-1] * 5, [3] * 5],
+                [[-1] * 5] * 3,
+                [[-1] * 5] * 3,
+            ],
+            dtype=torch.int16,
         ),
     )
     g = graph()
@@ -521,3 +534,35 @@ def test_shuffled_candidate_ids_follow_geometry_and_positives(example, monkeypat
     assert b.inputs["candidates"].tolist() == [[2, 3], [-1, -1]]
     assert b.targets["positive"].tolist() == [[True, False], [False, False]]
     assert b.inputs["geometry"][0, :, 7].tolist() == pytest.approx([2.5, 1.15])
+
+
+def test_ranker_conditions_on_start_and_words_exclusively(example):
+    from dataclasses import replace
+
+    c, m, s = example
+    net = Policy(c).eval()
+    x = collate([s]).inputs
+    pred = net(m, x)
+    rank = pred.diagnostics["path_logits"]
+    assert torch.equal(rank[0], rank[1])
+    assert rank.isfinite().all()
+    changed = dict(
+        x, events=x["events"] + 0.7, visits=x["visits"] + 1, position=x["position"] + 1
+    )
+    torch.testing.assert_close(rank, net(m, changed).diagnostics["path_logits"])
+    assert not torch.allclose(
+        rank,
+        net(m, dict(x, words=torch.randn_like(x["words"]))).diagnostics["path_logits"],
+    )
+    perm = torch.tensor([2, 0, 1])
+    permuted = replace(
+        m, centers=m.centers[perm], travel=m.travel[:, perm], paths=m.paths[:, perm]
+    )
+    after = net(permuted, x)
+    torch.testing.assert_close(rank[:, perm], after.diagnostics["path_logits"])
+    torch.testing.assert_close(pred.stop_logit, after.stop_logit)
+    torch.testing.assert_close(pred.move_logits, after.move_logits)
+    isolated = net(m, dict(x, start=torch.tensor([2, 2])))
+    assert isolated.diagnostics["path_logits"][:, [0, 2]].isneginf().all()
+    assert isolated.stop_logit.isfinite().all()
+    assert isolated.move_logits[x["valid"]].isfinite().all()

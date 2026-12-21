@@ -33,9 +33,38 @@ class SceneMemory:
     landmarks: Tensor
     centers: Tensor
     travel: Tensor
+    paths: Tensor
 
 
-def route_index(valid, edges, lengths, count):
+def path_samples(distances, following, segments):
+    """Sample interior nodes by arclength along a directed shortest-path tree.
+
+    Every finite node points toward the center. Jump 1, 2, 4, ... edges to
+    locate the two nodes bracketing each mark, then keep the nearer one.
+    """
+    rows = np.flatnonzero(np.isfinite(distances))
+    next_row = np.where(following < 0, np.arange(len(following)), following)
+    jumps = [next_row]
+    while True:
+        jump = jumps[-1][jumps[-1]]
+        if np.array_equal(jump, jumps[-1]):
+            break
+        jumps.append(jump)
+    marks = distances[rows, None] * (np.arange(segments - 1, 0, -1) / segments)
+    before = rows[:, None]
+    for jump in reversed(jumps):
+        candidate = jump[before]
+        before = np.where(distances[candidate] >= marks, candidate, before)
+    after = next_row[before]
+    dtype = np.int16 if len(distances) <= 32768 else np.int32
+    result = np.full((len(distances), segments - 1), -1, dtype=dtype)
+    result[rows] = np.where(
+        distances[before] - marks <= marks - distances[after], before, after
+    )
+    return result
+
+
+def route_index(valid, edges, lengths, count, segments):
     """Greedy graph covering, with explicit coverage of disconnected components."""
     rows = np.flatnonzero(valid.numpy())
     if not len(rows) or count < 1:
@@ -54,17 +83,23 @@ def route_index(valid, edges, lengths, count):
     best = np.full(len(rows), np.inf)
     centers = []
     costs = []
+    paths = []
     while True:
         idx = best.argmax()
         if np.isfinite(best[idx]) and (len(centers) >= count or best[idx] <= 0.5):
             break
         center = rows[idx]
-        distances = dijkstra(reverse, directed=True, indices=int(center))
+        distances, following = dijkstra(
+            reverse, directed=True, indices=int(center), return_predecessors=True
+        )
+        paths.append(path_samples(distances, following, segments))
         best = np.minimum(best, distances[rows])
         centers.append(center)
         costs.append(distances.astype(np.float16))
-    return torch.tensor(centers, dtype=torch.long), torch.from_numpy(
-        np.stack(costs, axis=1)
+    return (
+        torch.tensor(centers, dtype=torch.long),
+        torch.from_numpy(np.stack(costs, axis=1)),
+        torch.from_numpy(np.stack(paths, axis=1)),
     )
 
 
@@ -166,8 +201,12 @@ class MemoryAdapter:
             self.model["landmark_radius_m"],
         )
         g, ref, j, ok = self.verified_edges()
-        centers, travel = route_index(
-            g, ref["edge"][:, ok], ref["e"][ok, j], self.model["route_centers"]
+        centers, travel, paths = route_index(
+            g,
+            ref["edge"][:, ok],
+            ref["e"][ok, j],
+            self.model["route_centers"],
+            self.model["path_segments"],
         )
         arrays = (
             d["node_embeddings"],
@@ -184,5 +223,6 @@ class MemoryAdapter:
             landmarks,
             centers,
             travel,
+            paths,
         )
         return SceneMemory(self.scene, d["node_ids"], *(x.to(device) for x in arrays))

@@ -7,6 +7,7 @@ from torch import nn
 from .candidates import CANDIDATE_DIM
 from .grounding import GroundedActions
 from .history import History
+from .paths import PathRanker
 from .reader import MapAdapters, Reader, mlp
 from .waypoints import WaypointPlan
 
@@ -93,6 +94,7 @@ class Policy(nn.Module):
         self.head = PointHead(m["hidden_dim"])
         self.grounding = GroundedActions(m)
         self.plan = WaypointPlan(m)
+        self.ranker = PathRanker(m)
 
     def groups(self):
         """Disjoint groups used for both gradient and parameter accounting."""
@@ -115,6 +117,7 @@ class Policy(nn.Module):
             "move_head": (self.head.candidate, self.head.score),
             "grounding": (self.grounding,),
             "waypoints": (self.plan,),
+            "paths": (self.ranker,),
             "stop_head": (self.head.stop,),
         }
 
@@ -143,7 +146,9 @@ class Policy(nn.Module):
             m, task, x["position"], x["rotation"], x["current"], x["visits"]
         )
         timer.mark("map_read")
-        z, bias, plan = self.plan(m, x, z, task)
+        paths = self.ranker(m, x, task)
+        timer.mark("paths")
+        z, bias, plan = self.plan(m, x, z, task, paths)
         diagnostics.update(plan)
         timer.mark("waypoints")
         scores, stop = self.head(z, x["geometry"], x["valid"])
