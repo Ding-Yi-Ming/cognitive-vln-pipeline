@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 SPLITS = ("train", "val_unseen", "val_seen")
-VERSION = "MapPointPolicy-Progress-GRU-v7"
+VERSION = "MapPointPolicy-Waypoints-GRU-v8"
 
 
 def parser():
@@ -31,6 +31,7 @@ def config(path):
             action_dim=128,
             landmarks=6,
             landmark_radius_m=4.0,
+            route_centers=192,
         ),
         "navigation": dict(
             transition="ideal_graph_shortest_path",
@@ -79,6 +80,8 @@ def config(path):
         raise ValueError("Invalid rollout settings")
     if c["training"]["progress_weight"] <= 0 or c["training"]["envdrop_examples"] < 1:
         raise ValueError("Invalid progress pretraining settings")
+    if min(c["training"]["waypoint_weight"], c["training"]["traversal_weight"]) <= 0:
+        raise ValueError("Invalid path supervision weights")
     return c
 
 

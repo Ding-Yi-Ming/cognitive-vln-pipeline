@@ -14,6 +14,7 @@ from .targets import (
     groups,
     label_waypoints,
     relative_progress,
+    route_targets,
     terminal_start,
 )
 
@@ -28,6 +29,8 @@ def trace_route(graph, aligner, e, c, *, training):
         first = terminal_start(distances, indices, c["navigation"]["success_m"])
         progress = relative_progress(distances) if training else None
         route = ReferenceRoute(graph, nodes)
+        if training:
+            waypoints, steps = route_targets(nodes, route.offsets)
         events = []
         samples = []
         state = RouteState(graph, start, e["rotation"])
@@ -41,7 +44,11 @@ def trace_route(graph, aligner, e, c, *, training):
                 state, aligner.surface, route, t, t >= first, c["labels"]
             )
             if training:
-                x["label"]["progress"] = progress[t]
+                x["label"].update(
+                    progress=progress[t],
+                    route=waypoints,
+                    traversed=[i <= t for i in steps],
+                )
             x["label"]["tags"] = groups(graph, state, x, v, c["labels"]["turn_deg"])
             samples.append(x)
         trace.update(

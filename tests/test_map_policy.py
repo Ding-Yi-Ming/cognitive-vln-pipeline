@@ -223,6 +223,17 @@ def example(tmp_path):
         torch.tensor([False, False, False, False, True, False]),
         torch.zeros(6, dtype=torch.bool),
         torch.tensor([[-1, -1], [-1, -1], [-1, -1], [1, -1], [-1, -1], [-1, -1]]),
+        torch.tensor([0, 2, 3]),
+        torch.tensor(
+            [
+                [0, 2.5, 1.15],
+                [0.1, 2.6, 0.9],
+                [torch.inf, 0, torch.inf],
+                [torch.inf, torch.inf, 0],
+                [torch.inf] * 3,
+                [torch.inf] * 3,
+            ]
+        ),
     )
     g = graph()
     state = RouteState(g, 0, [0, 0, 0, 1])

@@ -7,6 +7,16 @@ from scipy.spatial.transform import Rotation
 
 from .route_alignment import AlignmentError
 
+ROUTE_POINTS = 4
+
+
+def route_targets(nodes, offsets):
+    """Nearest aligned node at each path quartile, including the actual endpoint."""
+    marks = np.linspace(0, offsets[-1], ROUTE_POINTS + 1)[1:]
+    steps = [int(np.argmin(np.abs(offsets - d))) for d in marks]
+    steps[-1] = len(nodes) - 1
+    return [nodes[i] for i in steps], steps
+
 
 def relative_progress(distances):
     """VLN-CE geodesic progress relative to the actual attached start."""

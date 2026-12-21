@@ -28,6 +28,8 @@ def unit(v):
 class RouteState:
     def __init__(self, graph, start, rotation):
         self.graph = graph
+        self.start = start
+        self.initial_rotation = rotation
         self.node = start
         self.rotation = rotation
         self.distance = 0.0
@@ -127,6 +129,8 @@ class RouteState:
         ).astype("f")
         return dict(
             t=t,
+            start=self.start,
+            initial_rotation=self.initial_rotation,
             node=self.node,
             position=self.position.tolist(),
             rotation=self.rotation,

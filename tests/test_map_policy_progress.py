@@ -91,7 +91,12 @@ def test_progress_only_labels_training_replay():
         y = b["samples"][i]
         assert "progress" not in x and "progress" not in y
         assert x["label"].pop("progress") == pytest.approx(i / 5)
+        assert x["label"].pop("route") == [1, 2, 4, 5]
+        assert x["label"].pop("traversed") == [i >= j for j in (1, 2, 4, 5)]
         assert x["label"] == y["label"]
+        assert x["start"] == y["start"] == 0
+        assert x["initial_rotation"] == y["initial_rotation"] == e["rotation"]
+        assert x["node"] == y["node"]
 
 
 def test_progress_monitor_is_training_only():

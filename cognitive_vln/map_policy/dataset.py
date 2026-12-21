@@ -163,6 +163,12 @@ def collate(segments, shuffle=False):
         < torch.tensor([len(s.words) for s in segments])[:, None],
         episode=torch.tensor([i for i, s in enumerate(segments) for _ in s.samples]),
         step=torch.tensor([x["t"] for x in xs]),
+        start=torch.tensor([x["start"] for x in xs], dtype=torch.long),
+        initial_rotation=torch.from_numpy(
+            Rotation.from_quat([x["initial_rotation"] for x in xs])
+            .as_matrix()
+            .astype("f")
+        ),
         events=torch.from_numpy(events),
         lengths=torch.tensor([len(s.events) for s in segments]),
         anchors=torch.from_numpy(anchors),

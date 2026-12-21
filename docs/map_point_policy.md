@@ -20,7 +20,7 @@ python -m cognitive_vln.map_policy.prepare --pilot 15
 python -m cognitive_vln.map_policy.prepare
 python -m cognitive_vln.map_policy.inspect
 python -m cognitive_vln.map_policy.train --stage fit
-.sim/bin/python -m cognitive_vln.map_policy.augmentation --config runs/map_point_policy_progress/data/config.json
+.sim/bin/python -m cognitive_vln.map_policy.augmentation --config runs/map_point_policy_waypoints/data/config.json
 "${MAP_TEXT_PYTHON:-python}" -m cognitive_vln.map_policy.language --envdrop
 python -m cognitive_vln.map_policy.train --stage pretrain
 python -m cognitive_vln.map_policy.train --stage frozen
@@ -79,9 +79,19 @@ L、C、T 各自经过独立的残差适配器。将 256 维事件表示与 512 
 
 对每个几何落点，按直接归属找同区域、三维直线距离 4 米内最近的至多 6 个物体。只限制用于打分的物体数，移动候选仍全部保留。共享区域不能保证视线可达。准备场景时只缓存行索引。训练和闭环使用相同的坐标、节点和区域表示，不读取诊断头答案、目标或未来。每个候选查询融合几何、L、C、T、通路、接近点、到访次数和当前任务，再对物体向量及相对位移做注意力汇聚，空物体集返回零向量。候选查询对指令逐词交叉注意力，经共享网络打分。门控只从全局向量和有效候选的局部表示均值预测。训练打乱候选时同步打乱地址、几何和标签。
 
+### 全图路线预测
+
+R4 保留 R3 的合成预训练、进度监督和局部选点。新模块参考 [CM² 论文](https://openaccess.thecvf.com/content/CVPR2022/papers/Georgakis_Cross-Modal_Map_Learning_for_Vision_and_Language_Navigation_CVPR_2022_paper.pdf) 和[作者的路线预测实现](https://github.com/ggeorgak11/CM2/blob/4730cfdf49c468d6632fff03ecc9cee9955e7dee/models/vln_goal_predictor.py#L33-L126)。原作在栅格语义图上用起点和语言预测路线热图与经过状态。这里使用已有的有向几何图，不补全未知地图。沿对齐路径的累计弧长取 25%、50%、75% 和终点，选择最近的参考节点。每个位置是否已经经过按其在参考序列里的步号监督，允许回访。
+
+对每栋楼，按到已选中心的最短通行距离依次加入最远节点。所有节点都在中心的 0.5 米内或已选 192 个中心时结束。若仍有节点无法到达任何中心，继续补足。反向搜索只用于计算原图各节点到中心的有向距离，平行边保留较短边。距离表用半精度常驻，每栋楼的实际开销随地图大小变化。中心只用于预测，执行仍在原图上进行。
+
+每个中心读取 L、所属区域的 C 和 T、相对起点与当前位置的几何信息和图距离，结合当前查询对指令逐词做交叉注意力。只屏蔽从起点不可达的中心。每个路线位置独立预测中心分布与经过概率。将四个位置的汇聚表示、未经过概率及预计距离经门控残差写回同一 512 维 Token。对合法候选，计算走到它之后距预测中心的通行距离减少量，按中心概率求期望，再按学习到的权重和未经过概率加到移动分数。当前已不可达的位置不投票，移动后变为不可达按 −3 米计。STOP 不读取候选分数。
+
+只在训练样本中生成四个位置与经过状态的标签。按参考节点到中心的有向距离构造标准差为 1 米的归一化离散高斯分布，以 KL 散度监督位置，以二分类交叉熵监督经过状态，两项权重均为 0.2。验证和部署不读取这些标签。图上中心与对齐参考终点的距离用于诊断采样精度，正式成功率仍按原始任务目标和 NavMesh 计算。
+
 ## 训练进度监督与合成路线
 
-R3 以 R1 的候选融合网络为起点，取消 R2 的混合纠错采样。依据 [VLN-CE 论文第 5.2 节](https://arxiv.org/abs/2004.02857) 的消融实验，单独的进度损失有过拟合风险。本轮将它与 EnvDrop 合成路线结合。参考 [官方传感器](https://github.com/jacobkrantz/VLN-CE/blob/729d141b2ee10628061ada74dd3a5b9f70faeba5/habitat_extensions/sensors.py#L54-L94)、[CMA 进度头](https://github.com/jacobkrantz/VLN-CE/blob/729d141b2ee10628061ada74dd3a5b9f70faeba5/vlnce_baselines/models/cma_policy.py#L296-L307) 和 [预训练配置](https://github.com/jacobkrantz/VLN-CE/blob/729d141b2ee10628061ada74dd3a5b9f70faeba5/vlnce_baselines/config/r2r_baselines/cma_pm_aug.yaml)。
+R3 以 R1 的候选融合网络为起点，取消 R2 的混合纠错采样。依据 [VLN-CE 论文第 5.2 节](https://arxiv.org/abs/2004.02857) 的消融实验，单独的进度损失有过拟合风险。R3 和 R4 将它与 EnvDrop 合成路线结合。参考 [官方传感器](https://github.com/jacobkrantz/VLN-CE/blob/729d141b2ee10628061ada74dd3a5b9f70faeba5/habitat_extensions/sensors.py#L54-L94)、[CMA 进度头](https://github.com/jacobkrantz/VLN-CE/blob/729d141b2ee10628061ada74dd3a5b9f70faeba5/vlnce_baselines/models/cma_policy.py#L296-L307) 和 [预训练配置](https://github.com/jacobkrantz/VLN-CE/blob/729d141b2ee10628061ada74dd3a5b9f70faeba5/vlnce_baselines/config/r2r_baselines/cma_pm_aug.yaml)。
 
 从数据目录 gt_root 下的 envdrop/envdrop.json.gz 和 envdrop/envdrop_gt.json.gz 读取官方合成数据。限定原训练建筑，使用固定随机种子打乱后保留 24,000 条指令，按小写合并空白后的文本和同建筑起终点坐标对分别去重。选定后核对原任务的起终点对没有重合。对合成数据使用独立 ID、词缓存和监督文件。对齐规则、地图和动作空间与原指令相同，无法对齐的样本不参与训练。只在合成数据上预训练一个 epoch，以控制开销。加载在线网络和训练专用的进度头，重建优化器后在全部对齐人工训练指令上微调。合成数据不参与选轮、阈值校准或移动预算的确定。
 
@@ -100,7 +110,7 @@ AdamW 以新动作序列的实际批次数计算计划步数，线性预热 5% �
 和 epochs.jsonl。全量复测使用已保存阈值和统一预算，不再调参。
 
 ```bash
-D=runs/map_point_policy_progress
+D=runs/map_point_policy_waypoints
 for name in best_supervised best_rollout; do
   for split in val_unseen val_seen; do
     python -m cognitive_vln.map_policy.evaluate --checkpoint "$D/$name.pt" --split "$split"
@@ -132,5 +142,5 @@ nDTW 和 SDTW 对实际边的折线和参考位置分别按 0.25 米重采样后
 R1 至 R5 只记录提升幅度，忽略 10 个百分点的暂停条件。若任一轮成功数达到 1,472 条（80%），保留达标模型，完成至少 5 轮后结束。若尚未达标，从 R6 结束时首次比较 R6 与 R4，随后逐轮滚动。相对两次改动前净增不足 184 条时暂停。比较使用未舍入的成功数量，下降按负值计入。每次输出写入单独文件，便于回查。
 
 ```bash
-python -m cognitive_vln.map_policy.series runs/map_point_policy_multihop runs/map_point_policy_grounded runs/map_point_policy_recovery runs/map_point_policy_progress --out runs/map_point_policy_progress/series.json
+python -m cognitive_vln.map_policy.series runs/map_point_policy_multihop runs/map_point_policy_grounded runs/map_point_policy_recovery runs/map_point_policy_progress runs/map_point_policy_waypoints --out runs/map_point_policy_waypoints/series.json
 ```
