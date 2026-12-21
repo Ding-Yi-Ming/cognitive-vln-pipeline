@@ -1,9 +1,10 @@
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from time import perf_counter
 
 import torch
 from torch import nn
 
+from .candidates import CANDIDATE_DIM
 from .history import History
 from .reader import Reader, mlp
 
@@ -11,7 +12,8 @@ from .reader import Reader, mlp
 @dataclass
 class PolicyOutput:
     map_token: torch.Tensor
-    logits: torch.Tensor
+    move_logits: torch.Tensor
+    stop_logit: torch.Tensor
     history_state: torch.Tensor
     diagnostics: dict
 
@@ -38,7 +40,7 @@ class Timer:
 class PointHead(nn.Module):
     def __init__(self, d):
         super().__init__()
-        self.candidate = mlp(12, d, d, 0.0)
+        self.candidate = mlp(CANDIDATE_DIM, d, d, 0.0)
         self.score = mlp(3 * d, d, 1, 0.0)
         self.stop = mlp(d, d, 1, 0.0)
 
@@ -47,24 +49,14 @@ class PointHead(nn.Module):
             z = z.float()
             e = self.candidate(geometry.float())
             scores = self.score(torch.cat([z.expand_as(e), e, z * e], -1)).squeeze(-1)
-            return torch.cat(
-                [scores.masked_fill(~valid, -torch.inf), self.stop(z[:, 0])], -1
+            return scores.masked_fill(~valid, -torch.inf), self.stop(z[:, 0]).squeeze(
+                -1
             )
 
 
-def without_semantics(m):
-    return replace(
-        m,
-        local=torch.zeros_like(m.local),
-        content=torch.zeros_like(m.content),
-        topology=torch.zeros_like(m.topology),
-    )
-
-
 class Policy(nn.Module):
-    def __init__(self, c, semantic=True):
+    def __init__(self, c):
         super().__init__()
-        self.semantic = semantic
         m = c["model"]
         self.history = History(m["hidden_dim"])
         self.reader = Reader(m)
@@ -77,26 +69,23 @@ class Policy(nn.Module):
             m, q, x["position"], x["rotation"], x["current"], x["visits"]
         )
         timer.mark("map_read")
-        scores = self.head(z, x["geometry"], x["valid"])
+        scores, stop = self.head(z, x["geometry"], x["valid"])
         timer.mark("score")
-        return PolicyOutput(z, scores, h, diagnostics)
+        return PolicyOutput(z, scores, stop, h, diagnostics)
 
     def forward(self, m, x, timer=None, previous=None):
         timer = timer or Timer(m.xyz.device, False)
-        if not self.semantic:
-            m = without_semantics(m)
-        prefix, _ = self.history.observe(x["events"], x["anchors"], m, previous)
+        prefix, _ = self.history.observe(
+            x["events"], x["anchors"], x["passages"], m, previous
+        )
         h = prefix[x["episode"], x["step"]]
         timer.mark("history")
         return self.decide(m, x, h, timer)
 
 
-def action(ids, xyz, scores):
-    if not ids:
-        return dict(status="NO_CANDIDATE")
-    i = int(scores.argmax())
-    if i >= len(ids) and i != len(scores) - 1:
-        raise ValueError("Predicted a padded candidate")
-    if i == len(scores) - 1:
-        return dict(action="STOP", node_id=None, position=None)
-    return dict(action="GO_TO", node_id=ids[i], position=xyz[i].tolist())
+def action(rows, move_logits, stop_probability, threshold):
+    if stop_probability >= threshold:
+        return "STOP", None
+    if not rows:
+        return "NO_NEIGHBOR", None
+    return "GO_TO", rows[int(move_logits[: len(rows)].argmax())]

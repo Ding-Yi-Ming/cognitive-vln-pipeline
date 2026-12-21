@@ -1,4 +1,4 @@
-"""Scene-homogeneous segments with a complete physical prefix per instruction."""
+"""Scene-homogeneous segments with a complete high-level prefix per instruction."""
 
 import pickle
 import random
@@ -10,6 +10,7 @@ from scipy.spatial.transform import Rotation
 from torch.nn.utils.rnn import pad_sequence
 
 from ..static_map.common import load
+from .candidates import CANDIDATE_DIM, EVENT_DIM
 from .config import directory, protocol, read
 from .memory_adapter import MemoryAdapter
 
@@ -60,12 +61,10 @@ class Dataset:
                 original, features = words[eid]
                 if text != original:
                     raise ValueError(f"Instruction mismatch {scene}/{eid}")
+                if trace["invalid"]:
+                    continue
                 xs = trace["samples"]
-                if small and (
-                    not xs[-1]["label"]["covered"]
-                    or id(trace) in seen
-                    or len(seen) >= 4
-                ):
+                if small and (id(trace) in seen or len(seen) >= 4):
                     continue
                 seen.add(id(trace))
                 width = len(xs) if small else size
@@ -103,7 +102,7 @@ class Dataset:
             yield (
                 self.memories[scene],
                 collate(
-                    segments, training and self.c["candidate"]["shuffle_train_order"]
+                    segments, training and self.c["candidates"]["shuffle_train_order"]
                 ),
             )
 
@@ -119,17 +118,21 @@ def collate(segments, shuffle=False):
     t = max(len(s.events) for s in segments)
     r = len(xs[0]["counts"])
     words = pad_sequence([s.words for s in segments], batch_first=True)
-    events = np.zeros((len(segments), t, 18), dtype="f")
+    events = np.zeros((len(segments), t, EVENT_DIM), dtype="f")
     anchors = np.full((len(segments), t), -1, dtype="int64")
+    max_regions = max(len(rooms) for s in segments for _, _, rooms in s.events)
+    passages = np.full((len(segments), t, max_regions), -1, dtype="int64")
     for i, s in enumerate(segments):
-        e, a = zip(*s.events)
-        events[i, : len(e)] = e
-        anchors[i, : len(a)] = a
-    geometry = np.zeros((n, k, 12), dtype="f")
+        for j, (event, node, rooms) in enumerate(s.events):
+            events[i, j] = event
+            anchors[i, j] = node
+            passages[i, j, : len(rooms)] = rooms
+    geometry = np.zeros((n, k, CANDIDATE_DIM), dtype="f")
     valid = np.zeros((n, k), bool)
-    positive = np.zeros((n, k + 1), bool)
+    positive = np.zeros((n, k), bool)
+    stop = np.zeros(n, bool)
+    reliable = np.zeros(n, bool)
     regions = np.zeros((n, r), bool)
-    next_regions = np.zeros_like(regions)
     for i, x in enumerate(xs):
         m = len(x["rows"])
         perm = np.random.permutation(m) if shuffle else np.arange(m)
@@ -138,14 +141,11 @@ def collate(segments, shuffle=False):
         regions[i, x["rooms"]] = True
         if "label" in x:
             y = x["label"]
-            if y["covered"]:
-                if y["stop"]:
-                    positive[i, -1] = True
-                else:
-                    mask = np.zeros(m, bool)
-                    mask[y["positive"]] = True
-                    positive[i, :m] = mask[perm]
-                next_regions[i, y["region_target"]] = True
+            reliable[i] = True
+            stop[i] = y["stop"]
+            mask = np.zeros(m, bool)
+            mask[y["positive"]] = True
+            positive[i, :m] = mask[perm]
     inputs = dict(
         words=words,
         mask=torch.arange(words.size(1))[None, :]
@@ -154,6 +154,7 @@ def collate(segments, shuffle=False):
         step=torch.tensor([x["t"] for x in xs]),
         events=torch.from_numpy(events),
         anchors=torch.from_numpy(anchors),
+        passages=torch.from_numpy(passages),
         position=torch.tensor([x["position"] for x in xs], dtype=torch.float32),
         rotation=torch.from_numpy(
             Rotation.from_quat([x["rotation"] for x in xs]).as_matrix().astype("f")
@@ -167,7 +168,9 @@ def collate(segments, shuffle=False):
         scene,
         inputs,
         dict(
-            positive=torch.from_numpy(positive), region=torch.from_numpy(next_regions)
+            positive=torch.from_numpy(positive),
+            stop=torch.from_numpy(stop),
+            reliable=torch.from_numpy(reliable),
         ),
         records,
     )

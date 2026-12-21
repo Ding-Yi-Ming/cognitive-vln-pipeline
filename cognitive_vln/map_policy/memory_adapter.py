@@ -1,6 +1,6 @@
 """Read the indexed directory once per building. Only geometry crosses into Habitat."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -27,14 +27,6 @@ class SceneMemory:
     membership: Tensor
     passage: Tensor
     approach: Tensor
-
-    def encoded(self, m):
-        return replace(
-            self,
-            local=m.node_embeddings,
-            content=m.region_content,
-            topology=m.region_topology,
-        )
 
 
 class MemoryAdapter:
@@ -67,6 +59,7 @@ class MemoryAdapter:
             rooms=d["node_region_rows"].numpy(),
             base=d["base_region_mask"].numpy(),
             ids=np.asarray(d["node_ids"]),
+            region_ids=np.asarray(d["region_ids"]),
         )
 
     def tensors(self, device):

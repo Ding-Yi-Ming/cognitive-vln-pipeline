@@ -1,4 +1,5 @@
 import torch
+from torch import nn
 
 
 def selection_loss(logits, valid, positives, supervised):
@@ -14,13 +15,16 @@ def selection_loss(logits, valid, positives, supervised):
 
 
 def losses(output, batch):
-    mask = batch.inputs["valid"]
-    valid = torch.nn.functional.pad(mask, (0, 1), value=True)
-    pos = batch.targets["positive"]
-    rows = pos.any(-1)
-    select = selection_loss(output.logits, valid, pos, rows)
-    reg = batch.targets["region"]
-    region = selection_loss(
-        output.diagnostics["region_scores"], torch.ones_like(reg), reg, rows
+    targets = batch.targets
+    valid = targets["reliable"]
+    stop = targets["stop"]
+    pos = targets["positive"]
+    if (stop & pos.any(-1)).any():
+        raise ValueError("STOP and movement targets conflict")
+    binary = (
+        nn.BCEWithLogitsLoss()(output.stop_logit[valid].float(), stop[valid].float())
+        if valid.any()
+        else None
     )
-    return select, region
+    move = selection_loss(output.move_logits, batch.inputs["valid"], pos, valid & ~stop)
+    return binary, move

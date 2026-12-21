@@ -40,7 +40,6 @@ def episodes(c, split):
                 rotation=e["start_rotation"],
                 anchors=e["reference_path"],
                 goal=e["goals"][0]["position"],
-                actions=actions,
                 locations=truth["locations"],
             )
         )

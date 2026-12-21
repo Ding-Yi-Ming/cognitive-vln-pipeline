@@ -1,4 +1,4 @@
-"""Materialize deployment inputs and isolated labels by scene."""
+"""Isolate each preparation run from previous policy protocols."""
 
 import os
 import subprocess
@@ -6,6 +6,7 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+from ..static_map.common import file_info, load, read
 from .ce_data import corpus
 from .config import config, directory, parser, protocol, write
 from .memory_adapter import MemoryAdapter
@@ -17,20 +18,13 @@ def main():
     p.add_argument(
         "--pilot", type=int, help="train-only trajectories per pilot building"
     )
-    p.add_argument(
-        "--defaults", action="store_true", help="use proposal tolerances in the pilot"
-    )
     args = p.parse_args()
     c = config(args.config)
-    if args.defaults and not args.pilot:
-        p.error("--defaults requires --pilot")
     if args.pilot:
-        c["run"] += "/pilot" + ("-defaults" if args.defaults else "")
-        if args.defaults:
-            c["labels"].update(equivalent_distance_m=0.35, route_corridor_m=0.5)
-            c["candidate"]["attach_max_distance_m"] = 0.75
+        c["run"] += "/pilot"
     out = directory(c)
     out.mkdir(parents=True, exist_ok=True)
+    (out / "ready.json").unlink(missing_ok=True)
     jobs = defaultdict(dict)
     for split, scenes in corpus(c).items():
         for scene, eps in scenes.items():
@@ -49,7 +43,6 @@ def main():
         MemoryAdapter(c, scene).geometry(c)
     write(out / "jobs.json", jobs)
     write(out / "config.json", c)
-    (out / "ready.json").unlink(missing_ok=True)
     subprocess.run(
         [
             c["data"]["simulator"],
@@ -65,20 +58,18 @@ def main():
             "MAGNUM_LOG": "quiet",
         },
     )
-    if not args.pilot and not args.reuse_words:
-        subprocess.run(
-            [
-                os.getenv("MAP_TEXT_PYTHON", sys.executable),
-                "-m",
-                "cognitive_vln.map_policy.language",
-                "--config",
-                args.config,
-            ],
-            check=True,
-        )
     if not args.pilot:
-        from ..static_map.common import file_info, load, read
-
+        if not args.reuse_words:
+            subprocess.run(
+                [
+                    os.getenv("MAP_TEXT_PYTHON", sys.executable),
+                    "-m",
+                    "cognitive_vln.map_policy.language",
+                    "--config",
+                    args.config,
+                ],
+                check=True,
+            )
         words = out / "words"
         if read(words / "metadata.json")["weights"] != file_info(
             Path(c["data"]["text_root"]) / "model.safetensors"

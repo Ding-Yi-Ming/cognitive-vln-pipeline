@@ -1,218 +1,321 @@
-"""Separate simulator process for the project's Habitat / PyTorch Python ABIs."""
+"""Model-driven graph arrivals. Reference paths and goals only enter the offline scorer."""
 
 import gzip
 import json
 import os
-import shutil
+import random
 import subprocess
-import time
+import tempfile
 from collections import Counter, defaultdict
-from contextlib import contextmanager
-from multiprocessing import Pipe
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import torch
 
 from ..static_map.common import load
+from .candidates import RouteState
 from .ce_data import episodes
-from .config import config, directory, parser, write
+from .config import config, directory, parser, read, write
 from .dataset import Segment, collate
 from .export import restore
+from .geometry_graph import GeometryGraph
 from .inspect import percentiles
 from .memory_adapter import MemoryAdapter
 from .policy import Timer, action
 
 
-@contextmanager
-def simulator_pipe(c, scene, asset):
-    parent, child = Pipe()
-    fd = child.fileno()
-    env = {
-        **os.environ,
-        "PYTHONPATH": str(Path.cwd()),
-        "HABITAT_SIM_LOG": "quiet",
-        "MAGNUM_LOG": "quiet",
-    }
-    proc = subprocess.Popen(
-        [c["data"]["simulator"], "-m", "cognitive_vln.map_policy.executor", str(fd)],
-        pass_fds=(fd,),
-        env=env,
-    )
-    child.close()
-    try:
-        parent.send((c, scene, asset))
-        yield parent
-        parent.send(None)
-    finally:
-        parent.close()
-        if proc.wait() != 0:
-            raise RuntimeError(f"Simulator exited with {proc.returncode}")
+@dataclass
+class Start:
+    eid: str
+    node: int
+    rotation: list
+    words: torch.Tensor
 
 
-def navigate(pipe, net, m, words, start, rotation, limits):
-    pipe.send(("start", (start, rotation)))
-    state = None
-    selected = Counter()
-    history = []
-    failures = 0
-    status = "HIGH_LEVEL_LIMIT"
-    x, events, _, _ = pipe.recv()
-    for _ in range(limits["episode_high_level_limit"]):
-        if not x["rows"]:
-            status = x["status"]
-            break
-        timer = Timer(m.xyz.device, True)
-        batch = collate([Segment(m.scene, "current", words, events, [x])]).to(
-            m.xyz.device
+def initialize(graph, e):
+    if e.node is None:
+        return None, dict(
+            episode=e.eid,
+            status="NO_ATTACHMENT",
+            nodes=[],
+            path=[],
+            length_m=0.0,
+            decisions=[],
+            returns=0,
+            revisits=0,
         )
-        timer.mark("transfer")
-        result = net(m, batch.inputs, timer, state)
-        state = result.history_state[None]
-        pred = action(
-            x["candidate_ids"],
-            m.xyz[x["rows"]].cpu().numpy(),
-            result.logits[0].cpu().numpy(),
-        )
-        timer.mark("output")
-        item = dict(
-            position=x["position"],
-            rotation=x["rotation"],
-            choice=pred,
-            candidates=len(x["rows"]),
-            read_nodes=result.diagnostics["read_nodes"],
-            times=dict(candidate=x["candidate_ms"], **timer.times),
-        )
-        history.append(item)
-        if pred["action"] == "STOP":
-            status = "STOP"
-            break
-        selected[pred["node_id"]] += 1
-        pipe.send(("move", pred["node_id"]))
-        x, events, execution, ms = pipe.recv()
-        item.update(execution=execution, actions=len(events), execution_ms=ms)
-        failures += int(execution != "SUBGOAL_REACHED")
-        if execution == "ACTION_LIMIT" or not events:
-            status = execution
-            break
-    return dict(
-        status=status,
-        decisions=history,
-        failures=failures,
-        repeats=sum(v - 1 for v in selected.values()),
-        high_level=len(history),
+    state = RouteState(graph, e.node, e.rotation)
+    return state, dict(
+        episode=e.eid,
+        status=None,
+        nodes=[graph.ids[e.node]],
+        path=[state.position.tolist()],
+        length_m=0.0,
+        decisions=[],
+        returns=0,
+        revisits=0,
     )
+
+
+def transition(graph, state, run, command, v, max_moves):
+    if command != "GO_TO":
+        run["status"] = command
+        return
+    if len(run["nodes"]) - 1 >= max_moves:
+        run["status"] = "MOVE_LIMIT"
+        return
+    edge = graph.edge(state.node, v)
+    run["returns"] += int(v == state.previous)
+    run["revisits"] += int(state.node_visits[v] > 0)
+    run["path"].extend(edge.path[1:])
+    run["nodes"].append(graph.ids[v])
+    state.advance(v)
+    run["length_m"] = state.distance
 
 
 @torch.inference_mode()
-def rollout(c, checkpoint, split, out, limit):
-    net, adapt = restore(checkpoint, c, "cuda")
-    if adapt:
-        adapt.model.eval()
-    times = defaultdict(list)
-    stats = []
+def navigate(net, m, graph, starts, threshold, limit):
+    """Each active lane consumes one new event. Drop completed lanes, never reset a drifting lane."""
+    states, runs = zip(*(initialize(graph, e) for e in starts))
+    active = [i for i, s in enumerate(states) if s is not None]
+    previous = None
+    while active:
+        snapshots = [states[i].snapshot(0) for i in active]
+        timer = Timer(m.xyz.device, True)
+        segments = [
+            Segment(m.scene, starts[i].eid, starts[i].words, [states[i].event], [x])
+            for i, x in zip(active, snapshots)
+        ]
+        batch = collate(segments).to(m.xyz.device)
+        timer.mark("transfer")
+        out = net(m, batch.inputs, timer, previous)
+        scores = out.move_logits.cpu().numpy()
+        probabilities = out.stop_logit.sigmoid().cpu().tolist()
+        timer.mark("output")
+        keep = []
+        for j, (i, x) in enumerate(zip(active, snapshots)):
+            state, run = states[i], runs[i]
+            command, v = action(x["rows"], scores[j], probabilities[j], threshold)
+            run["decisions"].append(
+                dict(
+                    node=graph.ids[state.node],
+                    rotation=state.rotation,
+                    candidates=x["candidate_ids"],
+                    stop_probability=probabilities[j],
+                    move_logits=scores[j, : len(x["rows"])].tolist(),
+                    decision=command,
+                    selected=graph.ids[v] if v is not None else None,
+                    batch_size=len(active),
+                    times=dict(candidate=x["candidate_ms"], **timer.times),
+                )
+            )
+            transition(graph, state, run, command, v, limit)
+            if run["status"] is None:
+                keep.append(j)
+        active = [active[j] for j in keep]
+        previous = out.history_state[keep][None] if active else None
+    return runs
+
+
+def runs_for_scene(net, m, graph, starts, threshold, limit):
+    # Isolate a latency sample per building. Other routes are batched for throughput.
+    for index in range(0, len(starts), 32):
+        group = starts[index : index + 32]
+        if index == 0:
+            yield from navigate(net, m, graph, group[:1], threshold, limit)
+            group = group[1:]
+        if group:
+            yield from navigate(net, m, graph, group, threshold, limit)
+
+
+def aggregate(runs):
+    values = defaultdict(list)
+    latency = defaultdict(list)
     statuses = Counter()
-    with gzip.open(out / "rollout.jsonl.gz", "wt", compresslevel=2) as stream:
-        for scene, eps in sorted(episodes(c, split).items()):
-            if limit and len(stats) >= limit:
-                break
-            words = load(directory(c) / "words" / f"{split}-{scene}.pt")
-            m = MemoryAdapter(c, scene).tensors("cuda")
-            if adapt:
-                m = adapt(m)[0]
-            with simulator_pipe(c, scene, eps[0]["asset"]) as pipe:
-                for e in eps:
-                    if limit and len(stats) >= limit:
-                        break
-                    text, features = words[e["id"]]
-                    if text != e["text"]:
-                        raise ValueError("Wrong instruction")
-                    begin = time.perf_counter()
-                    trace = navigate(
-                        pipe, net, m, features, e["start"], e["rotation"], c["executor"]
-                    )
-                    seconds = time.perf_counter() - begin
-                    pipe.send(
-                        (
-                            "finish",
-                            (e["goal"], e["locations"], trace["status"] == "STOP"),
-                        )
-                    )
-                    steps, scores = pipe.recv()
-                    statuses[trace["status"]] += 1
-                    for d in trace["decisions"]:
-                        for name, ms in d["times"].items():
-                            times[name].append(ms)
-                    scores.update(
-                        seconds=seconds,
-                        **{k: trace[k] for k in ("high_level", "failures", "repeats")},
-                    )
-                    stats.append(scores)
-                    stream.write(
-                        json.dumps(
-                            dict(
-                                scene=scene,
-                                episode=e["id"],
-                                steps=steps,
-                                metrics=scores,
-                                **trace,
-                            ),
-                            allow_nan=False,
-                            separators=(",", ":"),
-                        )
-                        + "\n"
-                    )
-                    if len(stats) % 50 == 0:
-                        print("rollout", len(stats), dict(statuses), flush=True)
-    metrics = {
-        k: float(np.mean([s[k] for s in stats if s[k] is not None]))
-        for k in stats[0]
-        if any(s[k] is not None for s in stats)
-    }
-    report = dict(
-        split=split,
-        checkpoint=str(checkpoint),
-        episodes=len(stats),
-        metrics=metrics,
+    for run in runs:
+        statuses[run["status"]] += 1
+        for k, v in run["metrics"].items():
+            if v is not None:
+                values[k].append(v)
+        for k in ("length_m", "returns", "revisits"):
+            values[k].append(run[k])
+        values["moves"].append(max(len(run["nodes"]) - 1, 0))
+        values["decisions"].append(len(run["decisions"]))
+        for d in run["decisions"]:
+            if d["batch_size"] == 1:
+                for k, v in d["times"].items():
+                    latency[k].append(v)
+    summary = {k: float(np.mean(v)) for k, v in values.items()}
+    summary.update(
+        episodes=len(runs),
         statuses=dict(statuses),
-        missing_distance=sum(s["ne"] is None for s in stats),
-        latency_ms={k: percentiles(v) for k, v in times.items()},
-        settings=c["executor"],
-        execution="Known full NavMesh, discrete turns and forward steps, no visual policy",
+        latency_ms_single={k: percentiles(v) for k, v in latency.items()},
+        latency_samples=len(latency["candidate"]),
+        stop_error_count=len(values["stop_error"]),
+        ne_count=len(values["ne"]),
+        counts={
+            k: int(sum(values[k]))
+            for k in (
+                "success",
+                "entered",
+                "missed",
+                "never_entered",
+                "unattached",
+                "returns",
+                "revisits",
+            )
+        },
+        episodes_with_backtrack=sum(r["returns"] > 0 for r in runs),
+        episodes_with_revisit=sum(r["revisits"] > 0 for r in runs),
     )
-    write(out / "rollout.json", report)
-    print(report, flush=True)
-    return report
+    return summary
+
+
+def score_runs(c, runs, split, out):
+    out.mkdir(exist_ok=True, parents=True)
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        tmp = Path(tmp)
+        source, target = tmp / "paths.jsonl", tmp / "scores.json"
+        with source.open("w") as f:
+            for r in runs:
+                f.write(
+                    json.dumps(
+                        {
+                            k: r[k]
+                            for k in ("scene", "episode", "path", "status", "length_m")
+                        }
+                    )
+                    + "\n"
+                )
+        write(tmp / "config.json", c)
+        subprocess.run(
+            [
+                c["data"]["simulator"],
+                "-m",
+                "cognitive_vln.map_policy.scoring",
+                str(tmp / "config.json"),
+                split,
+                str(source),
+                str(target),
+            ],
+            check=True,
+            env={
+                **os.environ,
+                "PYTHONPATH": str(Path.cwd()),
+                "HABITAT_SIM_LOG": "quiet",
+                "MAGNUM_LOG": "quiet",
+            },
+        )
+        metrics = read(target)
+    with gzip.open(out / "trajectories.jsonl.gz", "wt", compresslevel=2) as f:
+        for r in runs:
+            r["metrics"] = metrics.pop(r["episode"])
+            f.write(json.dumps(r, separators=(",", ":"), allow_nan=False) + "\n")
+    if metrics:
+        raise ValueError("Score count mismatch")
+    return aggregate(runs)
+
+
+def select_subset(groups, c):
+    rng = random.Random(c["seed"])
+    selected = {}
+    for scene, eps in sorted(groups.items()):
+        unique = {}
+        for e in eps:
+            unique.setdefault(e["trajectory"], e)
+        routes = list(unique.values())
+        rng.shuffle(routes)
+        selected[scene] = routes[: c["training"]["validation_routes_per_scene"]]
+    return selected
+
+
+class ValidationRollout:
+    def __init__(self, c, data=None, split="val_unseen", limit=None):
+        self.c, self.split = c, split
+        self.monitor = data is not None
+        self.scenes = {}
+        self.graphs = {}
+        self.memories = data.memories if self.monitor else {}
+        groups = episodes(c, split)
+        if self.monitor:
+            groups = select_subset(groups, c)
+            write(
+                Path(c["run"]) / "validation-subset.json",
+                {s: [e["id"] for e in eps] for s, eps in groups.items()},
+            )
+        entries = read(directory(c) / f"{split}-episodes.json")
+        self.max_moves = read(directory(c) / "budget.json")["max_moves"]
+        for scene, eps in sorted(groups.items()):
+            if limit is not None:
+                if limit <= 0:
+                    break
+                eps = eps[:limit]
+                limit -= len(eps)
+            words = load(directory(c) / "words" / f"{split}-{scene}.pt")
+            self.scenes[scene] = []
+            for e in eps:
+                eid = e["id"]
+                text, features = words[eid]
+                if text != e["text"] or scene != entries[eid]["scene"]:
+                    raise ValueError("Episode mismatch")
+                # Only the landmark-independent surface attachment is loaded.
+                self.scenes[scene].append(
+                    Start(eid, entries[eid]["start"], e["rotation"], features)
+                )
+
+    def run(self, net, threshold, epoch, out=None):
+        net.eval()
+        runs = []
+        if out is None:
+            out = Path(self.c["run"]) / "monitor" / f"epoch-{epoch:02}"
+        for scene, starts in self.scenes.items():
+            if scene not in self.memories:
+                self.memories[scene] = MemoryAdapter(self.c, scene).tensors(
+                    next(net.parameters()).device
+                )
+            if scene not in self.graphs:
+                self.graphs[scene] = GeometryGraph.load(self.c, scene)
+            graph = self.graphs[scene]
+            memory = self.memories[scene]
+            if memory.ids != graph.ids:
+                raise ValueError("Stale graph")
+            for r in runs_for_scene(
+                net, memory, graph, starts, threshold, self.max_moves
+            ):
+                runs.append(dict(scene=scene, **r))
+            if not self.monitor:
+                print(scene, len(runs), flush=True)
+        result = score_runs(self.c, runs, self.split, out)
+        result.update(
+            epoch=epoch,
+            threshold=threshold,
+            max_moves=self.max_moves,
+            split=self.split,
+            condition="理想到达条件下的一跳几何选点结果",
+        )
+        write(out / "rollout.json", result)
+        return result
 
 
 if __name__ == "__main__":
     p = parser()
     p.add_argument("--checkpoint", type=Path, required=True)
-    p.add_argument("--compare", type=Path)
     p.add_argument("--split", choices=("val_seen", "val_unseen"), default="val_unseen")
     p.add_argument("--limit", type=int)
     args = p.parse_args()
     c = config(args.config)
-    checkpoints = [args.checkpoint]
-    if args.compare and load(args.compare)["epoch"] != load(args.checkpoint)["epoch"]:
-        checkpoints.append(args.compare)
-    results = []
-    for ck in checkpoints:
-        out = (
-            args.checkpoint.parent
-            / ("diagnostic" if args.limit else "rollouts")
-            / args.split
-            / ck.stem
-        )
-        out.mkdir(parents=True, exist_ok=True)
-        results.append(rollout(c, ck, args.split, out, args.limit))
-    if args.split == "val_unseen" and not args.limit:
-        best = max(
-            results,
-            key=lambda r: tuple(r["metrics"][k] for k in ("success", "spl", "ndtw")),
-        )
-        shutil.copyfile(best["checkpoint"], args.checkpoint.parent / "best_rollout.pt")
-        write(
-            args.checkpoint.parent / "rollout-selection.json",
-            dict(best=best, runs=results),
-        )
+    net, resolved = restore(args.checkpoint, c, "cuda")
+    runner = ValidationRollout(c, split=args.split, limit=args.limit)
+    if runner.max_moves != resolved["navigation"]["max_moves"]:
+        raise ValueError("Inconsistent deployment budget")
+    out = (
+        args.checkpoint.parent
+        / ("diagnostic" if args.limit else "rollouts")
+        / args.split
+        / args.checkpoint.stem
+    )
+    result = runner.run(
+        net, resolved["policy"]["stop_threshold"], load(args.checkpoint)["epoch"], out
+    )
+    print(result, flush=True)

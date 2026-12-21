@@ -1,106 +1,117 @@
-"""Directed physical edges only. Never add neural reverse or membership edges."""
+"""The directed physical graph. Never infer passability from message edges."""
 
-import heapq
 import math
-from collections import defaultdict
+import pickle
+from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
-from scipy.spatial import cKDTree
 
-from .config import directory
+from .config import directory, read
+
+
+@dataclass(frozen=True)
+class Edge:
+    path: list
+    length: float
+    regions: tuple
 
 
 class GeometryGraph:
-    def __init__(self, c, scene, env):
-        self.cfg = c["candidate"]
-        self.env = env
-        self.links = defaultdict(list)
+    def __init__(self, xyz, ids, rooms, n_regions):
+        self.xyz, self.ids, self.rooms = xyz, ids, rooms
+        self.n_regions = n_regions
+        self.links = {row: {} for row in rooms}
+
+    def add(self, u, v, edge):
+        if u == v:
+            return
+        if not math.isfinite(edge.length) or edge.length <= 0 or len(edge.path) < 2:
+            raise ValueError("Invalid recorded passage")
+        if (
+            math.dist(edge.path[0], self.xyz[u]) > 1e-4
+            or math.dist(edge.path[-1], self.xyz[v]) > 1e-4
+        ):
+            raise ValueError("Edge endpoints do not match indexed positions")
+        old = self.links[u].get(v)
+        if old is None or edge.length < old.length:
+            self.links[u][v] = edge
+
+    def neighbors(self, u):
+        return tuple(self.links[u])
+
+    def edge(self, u, v):
+        return self.links[u][v]
+
+    @classmethod
+    def build(cls, c, scene, unseen):
+        folder = "reference_only/val_unseen" if unseen else "train"
+        data = read(Path(c["data"]["map_root"]) / folder / scene / "map.json")
+        geo = data["geometry"]
         with np.load(directory(c) / (scene + ".npz")) as d:
-            self.xyz, self.ids, self.base = d["xyz"], d["ids"].tolist(), d["base"]
-            ptr, rooms = d["ptr"], d["rooms"]
-            self.rooms = [
-                rooms[ptr[i] : ptr[i + 1]].tolist() for i in range(len(ptr) - 1)
-            ]
-            tolerance = self.cfg["surface_tolerance_m"]
-            self.rows = [
-                i
-                for i in d["rows"].tolist()
-                if env.pathfinder.is_navigable(self.xyz[i], tolerance)
-            ]
-            valid = set(self.rows)
-            for (a, b), distance in zip(d["edge"].T.tolist(), d["length"].tolist()):
-                if (
-                    a in valid
-                    and b in valid
-                    and math.isfinite(distance)
-                    and distance > 0
-                ):
-                    self.links[a].append((b, distance))
-        self.tree = cKDTree(self.xyz[self.rows])
-        self.edges = {}
-
-    def attach(self, position):
-        radius = self.cfg["attach_max_distance_m"]
-        choices = []
-        for j in self.tree.query_ball_point(position, radius):
-            i = self.rows[j]
-            length, path = self.env.path(position, self.xyz[i])
-            if (
-                path
-                and length <= radius
-                and abs(self.xyz[i, 1] - position[1]) <= radius
-            ):
-                choices.append((length, i, path))
-        return sorted(choices)
-
-    def paths(self, position, attachments):
-        limit = self.cfg["radius_m"]
-        queue = []
-        best = {}
-        paths = {}
-        for d, i, p in attachments:
-            best[i] = d
-            paths[i] = p
-            heapq.heappush(queue, (d, i))
-        while queue:
-            d, i = heapq.heappop(queue)
-            if d != best[i]:
+            ids = d["ids"].tolist()
+            rows = d["rows"].tolist()
+            idx = {ids[i]: i for i in rows}
+            regions = {r: i for i, r in enumerate(d["region_ids"].tolist())}
+            nodes = geo["nodes"]
+            if set(nodes) != set(idx):
+                raise ValueError(f"Graph and memory nodes differ for {scene}")
+            rooms = {
+                idx[k]: tuple(regions[r] for r in v["regions"])
+                for k, v in nodes.items()
+            }
+            graph = cls(d["xyz"], ids, rooms, len(regions))
+            expected = {
+                (i, j): length
+                for (i, j), length in zip(d["edge"].T.tolist(), d["length"].tolist())
+                if i != j
+            }
+        # The official exporter stores both directions explicitly, including
+        # reversed paths. Never add a reverse arc to a one-way record.
+        cells = {}
+        for name, r in data["semantic"]["regions"].items():
+            for x, z in r["cells"]:
+                cells[r["floor"], x, z] = regions[name]
+        for raw in geo["edges"].values():
+            if raw["status"] != "geometry_verified":
                 continue
-            for j, length in self.links[i]:
-                if d + length > limit or d + length >= best.get(j, math.inf):
-                    continue
-                if (i, j) not in self.edges:
-                    self.edges[i, j] = self.env.path(self.xyz[i], self.xyz[j])
-                surface, points = self.edges[i, j]
-                # Preserve recorded cost and actual bends. Reject a detour through a different passage.
-                step = max(length, surface)
-                if (
-                    not points
-                    or surface > length + self.cfg["surface_tolerance_m"]
-                    or d + step > limit
-                ):
-                    continue
-                if d + step < best.get(j, math.inf):
-                    best[j] = d + step
-                    paths[j] = paths[i] + points[1:]
-                    heapq.heappush(queue, (d + step, j))
-        return [
-            (i, best[i], paths[i])
-            for i in sorted(best)
-            if best[i] >= self.cfg["min_move_m"]
-            and math.dist(position, self.xyz[i]) >= self.cfg["min_move_m"]
-        ]
+            a, b = raw["from"], raw["to"]
+            i, j = idx[a], idx[b]
+            if i == j:
+                continue
+            if (i, j) not in expected or abs(expected[i, j] - raw["length_m"]) > 1.0e-4:
+                raise ValueError("Invalid physical edge in indexed memory")
+            crossed = []
+            for n, (x, z) in enumerate(raw["cells"]):
+                floor = nodes[b if n == len(raw["cells"]) - 1 else a]["floor"]
+                room = cells[floor, x, z]
+                if not crossed or crossed[-1] != room:
+                    crossed.append(room)
+            graph.add(i, j, Edge(raw["path"], raw["length_m"], tuple(crossed)))
+        if {(i, j) for i in rows for j in graph.neighbors(i)} != set(expected):
+            raise ValueError("Missing or extra physical edges")
+        return graph
 
-    def region(self, attachments):
-        if not attachments:
-            return []
-        return [r for r in self.rooms[attachments[0][1]] if self.base[r]]
+    @staticmethod
+    def load(c, scene):
+        with (directory(c) / f"{scene}.graph").open("rb") as f:
+            return pickle.load(f)
 
-    def endpoint_error(self, position):
-        best = math.inf
-        distances, indices = self.tree.query(position, k=len(self.rows))
-        for d, j in zip(np.atleast_1d(distances), np.atleast_1d(indices)):
-            if d >= best:
-                break
-            best = min(best, self.env.path(position, self.xyz[self.rows[j]])[0])
-        return best if math.isfinite(best) else None
+
+class Surface:
+    """Offline attachment, alignment and metrics only. No simulator or agent."""
+
+    def __init__(self, c, asset):
+        import habitat_sim as hs
+
+        self.pf = hs.PathFinder()
+        mesh = (Path(c["data"]["scene_root"]) / asset).with_suffix(".navmesh")
+        if not self.pf.load_nav_mesh(str(mesh)):
+            raise ValueError(mesh)
+        self.request = hs.ShortestPath()
+
+    def distance(self, a, b):
+        q = self.request
+        q.requested_start = np.asarray(a, dtype=np.float32)
+        q.requested_end = np.asarray(b, dtype=np.float32)
+        return float(q.geodesic_distance) if self.pf.find_path(q) else math.inf

@@ -1,3 +1,5 @@
+"""Stop calibration is confined to val_unseen during training."""
+
 import gzip
 import json
 from collections import Counter, defaultdict
@@ -5,171 +7,160 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from torch.nn import functional as F
 
-from .config import SPLITS, config, parser, write
+from .config import SPLITS, config, directory, parser, read, write
 from .dataset import Dataset
 from .export import restore
 from .inspect import percentiles
-from .policy import Timer, action
 
 
 def ratio(a, b):
-    return a / b if b else 0.0
+    return float(a / b) if b else 0.0
+
+
+def harmonic(a, b):
+    return ratio(2 * a * b, a + b)
+
+
+def calibrate(probabilities, targets, grid):
+    p = np.asarray(probabilities)
+    t = np.asarray(targets, dtype=bool)
+    if not t.any() or t.all():
+        raise ValueError("STOP calibration needs both classes")
+
+    def rank(threshold):
+        pred = p >= threshold
+        return ratio(2 * (pred & t).sum(), pred.sum() + t.sum()), -abs(threshold - 0.5)
+
+    return max(grid, key=rank)
 
 
 def summary(z):
-    hit = ratio(z["hit"], z["go"])
-    p = ratio(z["tp"], z["tp"] + z["fp"])
-    r = ratio(z["tp"], z["stop"])
-    f = ratio(2 * p * r, p + r)
+    precision = ratio(z["tp"], z["tp"] + z["fp"])
+    recall = ratio(z["tp"], z["stop"])
+    f = harmonic(precision, recall)
+    hit = ratio(z["hits"], z["covered"])
     return dict(
         states=z["total"],
-        valid=z["valid"],
-        nonstop=z["go"],
+        move=z["move"],
         stop=z["stop"],
-        hits=z["hit"],
-        hit1=hit,
-        hit3=ratio(z["hit3"], z["go"]),
-        overall_hit1=ratio(z["hit"], z["all_go"]),
-        success_count=z["hit"] + z["tp"],
-        overall_accuracy=ratio(z["hit"] + z["tp"], z["total"]),
-        coverage=ratio(z["go"], z["all_go"]),
-        stop_precision=p,
-        stop_recall=r,
+        covered=z["covered"],
+        coverage=ratio(z["covered"], z["move"]),
+        move_hits=z["hits"],
+        move_top1=hit,
+        move_top3=ratio(z["top3"], z["covered"]),
+        correct_continue_and_move=ratio(z["correct_go"], z["move"]),
+        stop_precision=precision,
+        stop_recall=recall,
         stop_f1=f,
-        early_stop=ratio(z["fp"], z["go"]),
-        nll=ratio(z["nll"], z["valid"]),
-        distance_m=ratio(z["distance"], z["points"]),
-        distance_count=z["points"],
-        score=ratio(2 * hit * f, hit + f),
+        early_stop=ratio(z["fp"], z["move"]),
+        stop_bce=ratio(z["bce"], z["total"]),
+        move_nll=ratio(z["nll"], z["covered"]),
+        joint_accuracy=ratio(z["correct_go"] + z["tp"], z["total"]),
+        score=harmonic(hit, f),
     )
 
 
-class Metrics:
-    def __init__(self):
-        self.stats = defaultdict(Counter)
-        self.times = defaultdict(list)
-
-    def update(self, m, batch, scores, region=None, stream=None):
-        scores = scores.float()
-        mask = batch.targets["positive"]
-        covered = mask.any(-1)
-        nll = (
-            scores.logsumexp(-1) - scores.masked_fill(~mask, -torch.inf).logsumexp(-1)
-        ).masked_fill(~covered, 0)
-        top = scores.argsort(dim=-1, descending=True, stable=True)[:, :3]
-        hits = mask.gather(1, top)
-        results = (
-            torch.stack([top[:, 0], hits[:, 0], hits.any(1), nll], -1).cpu().tolist()
-        )
-        if stream:
-            raw = scores.cpu().tolist()
-            weights = region.cpu().tolist() if region is not None else None
-            xyz = m.xyz.cpu().numpy()
-        for i, (eid, x) in enumerate(batch.records):
-            y = x["label"]
-            choice, hit, hit3, loss = results[i]
-            j = int(choice)
-            stop = j == scores.shape[1] - 1
-            z = Counter(total=1, all_go=int(not y["stop"]))
-            if y["covered"]:
-                z.update(valid=1, nll=loss)
-                if y["stop"]:
-                    z.update(stop=1, tp=int(stop))
-                else:
-                    z.update(go=1, hit=int(hit), hit3=int(hit3), fp=int(stop))
-                    if not stop and np.isfinite(y["errors"][j]):
-                        z.update(distance=float(y["errors"][j]), points=1)
-            for key in ["total", "scene/" + m.scene, "episode/" + eid] + [
-                "group/" + t for t in y["tags"]
-            ]:
-                self.stats[key].update(z)
-            self.times["candidate"].append(x["candidate_ms"])
-            if stream:
-                rows = x["rows"]
-                pred = action(x["candidate_ids"], xyz[rows], np.asarray(raw[i]))
-                data = dict(
-                    scene=m.scene,
-                    episode=eid,
-                    step=x["t"],
-                    position=x["position"],
-                    rotation=x["rotation"],
-                    candidate_ids=x["candidate_ids"],
-                    geometry=x["geometry"].tolist(),
-                    xyz=xyz[rows].tolist(),
-                    positives=y["positive"],
-                    true_stop=y["stop"],
-                    scores=raw[i][: len(rows)] + [raw[i][-1]],
-                    prediction=pred,
-                    region_weights=weights[i] if weights else None,
-                    status=x["status"],
-                    covered=y["covered"],
-                    reason=y["reason"],
-                    tags=y["tags"],
-                )
-                stream.write(
-                    json.dumps(data, allow_nan=False, separators=(",", ":")) + "\n"
-                )
-
-    def report(self):
-        result = summary(self.stats["total"])
-        for kind in ("group", "scene", "episode"):
-            result[kind] = {
-                k.split("/", 1)[1]: summary(v)
-                for k, v in self.stats.items()
-                if k.startswith(kind + "/")
-            }
-        result["latency_ms"] = {k: percentiles(v) for k, v in self.times.items()}
-        return result
-
-
-def continuation(batch, lookahead):
-    geo = batch.inputs["geometry"]
-    direction = torch.tensor(
-        np.stack([x["continuation"] for _, x in batch.records]), device=geo.device
-    )
-    scores = (geo[:, :, 8:11] * direction[:, None]).sum(-1) - (
-        geo[:, :, 7] - lookahead
-    ).abs()
-    scores = scores.masked_fill(~batch.inputs["valid"], -torch.inf)
-    return torch.nn.functional.pad(scores, (0, 1), value=-10.0)
+def headline(report):
+    return {k: v for k, v in report.items() if k not in ("scene", "episode", "group")}
 
 
 @torch.inference_mode()
-def evaluate(net, data, adapt=None, stream=None, direction=False):
+def evaluate(net, data, threshold=None, stream=None):
     net.eval()
-    if adapt:
-        adapt.model.eval()
-    metrics = Metrics()
-    simple = Metrics()
+    results = []
+    times = []
     for memory, batch in data.batches():
         device = memory.xyz.device
-        timer = Timer(device, stream is not None)
         batch.to(device)
-        timer.mark("transfer")
         with torch.autocast(
             device.type,
             dtype=torch.bfloat16,
             enabled=device.type == "cuda" and data.c["training"]["precision"] == "bf16",
         ):
-            m = adapt(memory)[0] if adapt else memory
-            out = net(m, batch.inputs, timer)
-        for name, value in timer.times.items():
-            metrics.times["batch_" + name].append(value)
-        metrics.update(m, batch, out.logits, out.diagnostics["region_weights"], stream)
-        if direction:
-            simple.update(
-                m, batch, continuation(batch, data.c["labels"]["lookahead_m"])
+            out = net(memory, batch.inputs)
+        x = out.move_logits.float()
+        y = batch.targets
+        stop = out.stop_logit.float()
+        p = stop.sigmoid()
+        bce = F.binary_cross_entropy_with_logits(
+            stop, y["stop"].float(), reduction="none"
+        )
+        positive = y["positive"]
+        good = positive.any(-1)
+        nll = (
+            x.logsumexp(-1) - x.masked_fill(~positive, -torch.inf).logsumexp(-1)
+        ).masked_fill(~good, 0)
+        top = x.argsort(-1, descending=True)[:, :3]
+        hits = positive.gather(1, top)
+        best = hits[:, 0] if hits.size(1) else torch.zeros_like(good)
+        scores = torch.stack([p, bce, nll, best, hits.any(-1)], dim=1).cpu().tolist()
+        if stream:
+            raw = x.cpu().tolist()
+            attention = out.diagnostics["region_weights"].cpu().tolist()
+        for i, (eid, s) in enumerate(batch.records):
+            label = s["label"]
+            results.append((memory.scene, eid, label, *scores[i]))
+            times.append(s["candidate_ms"])
+            if stream:
+                record = dict(
+                    scene=memory.scene,
+                    episode=eid,
+                    index=s["t"],
+                    node=memory.ids[s["node"]],
+                    position=s["position"],
+                    rotation=s["rotation"],
+                    neighbors=s["candidate_ids"],
+                    edge_features=s["geometry"].tolist(),
+                    move_logits=raw[i][: len(s["rows"])],
+                    stop_probability=scores[i][0],
+                    threshold=threshold,
+                    region_weights=attention[i],
+                    label=label,
+                )
+                stream.write(
+                    json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n"
+                )
+    if threshold is None:
+        if data.split != "val_unseen" or stream:
+            raise ValueError("Only val_unseen can set the STOP threshold")
+        threshold = calibrate(
+            [r[3] for r in results],
+            [r[2]["stop"] for r in results],
+            data.c["policy"]["threshold_grid"],
+        )
+    stats = defaultdict(Counter)
+    for scene, eid, label, p, bce, nll, hit, top3 in results:
+        stopped = p >= threshold
+        z = Counter(total=1, bce=bce)
+        if label["stop"]:
+            z.update(stop=1, tp=int(stopped))
+        else:
+            z.update(
+                move=1,
+                covered=int(bool(label["positive"])),
+                hits=int(hit),
+                top3=int(top3),
+                correct_go=int(hit and not stopped),
+                fp=int(stopped),
+                nll=nll,
             )
-    return metrics.report(), simple.report() if direction else None
-
-
-def headline(report):
-    return {
-        k: v
-        for k, v in report.items()
-        if k not in ("scene", "episode", "latency_ms", "group")
-    }
+        for key in ["total", "scene/" + scene, "episode/" + eid] + [
+            "group/" + t for t in label["tags"]
+        ]:
+            stats[key].update(z)
+    result = summary(stats["total"])
+    for kind in ("group", "scene", "episode"):
+        result[kind] = {
+            k.split("/", 1)[1]: summary(v)
+            for k, v in stats.items()
+            if k.startswith(kind + "/")
+        }
+    for group in ("branch", "turn", "straight", "cross_region", "return", "single"):
+        result["group"].setdefault(group, summary(Counter()))
+    result.update(threshold=threshold, candidate_ms=percentiles(times))
+    return result
 
 
 if __name__ == "__main__":
@@ -178,13 +169,11 @@ if __name__ == "__main__":
     p.add_argument("--split", choices=SPLITS, default="val_unseen")
     args = p.parse_args()
     c = config(args.config)
-    net, adapt = restore(args.checkpoint, c, "cuda")
+    net, resolved = restore(args.checkpoint, c, "cuda")
     data = Dataset(c, args.split, "cuda")
-    out = args.checkpoint.parent
-    with gzip.open(
-        out / f"{args.split}-predictions.jsonl.gz", "wt", compresslevel=2
-    ) as f:
-        report, baseline = evaluate(net, data, adapt, f, True)
-    write(out / f"{args.split}-teacher.json", report)
-    write(out / f"{args.split}-direction.json", baseline)
-    print(args.split, headline(report), headline(baseline))
+    prefix = args.checkpoint.parent / (args.checkpoint.stem + "-" + args.split)
+    with gzip.open(str(prefix) + "-predictions.jsonl.gz", "wt", compresslevel=2) as f:
+        report = evaluate(net, data, resolved["policy"]["stop_threshold"], f)
+    report["alignment"] = read(directory(c) / "coverage.json")[args.split]
+    write(Path(str(prefix) + "-teacher.json"), report)
+    print(args.split, headline(report))

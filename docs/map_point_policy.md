@@ -1,81 +1,92 @@
-# MapPointPolicy v1
+# 理想到达条件下的一跳几何选点结果
 
-从项目根目录运行。训练使用 Python 3.12、PyTorch 2.8、CUDA BF16 和
-`requirements-map-policy.txt`。模拟器使用项目的 `.sim/bin/python` 与 Habitat-Sim 0.3.3，
-通过进程管道交换位姿和动作。NeoBERT 若安装在独立环境，可设置
-`MAP_TEXT_PYTHON`。地图缓存使用静态编码器的 `memories`、`split_manifest.json`
-和 `encoder_only.pt`，P2 还需要原始预处理图和文本索引。路径集中在
-`configs/map_point_policy_v1.yaml`。仅加载自己生成的本地回放文件。
+本轮训练一条专家序列模仿学习主线。静态 Local、C、T 和 NeoBERT 均冻结，
+保留原有 256 维查询、8 头语言注意力、单层 GRU 和单 Token 融合。
+策略、历史和两个头从头初始化。输入只有完整地图、指令、位姿和已走过的路线。
+模型不调用低层执行器，不使用 RGB、深度或碰撞事件。
 
-## 数据与回放
+## 输入与准备
 
-按 [VLN-CE 官方数据](https://jacobkrantz.github.io/vlnce/data) 的 train、val_seen 和
-val_unseen 划分准备数据。排除隐藏测试与 EnvDrop。训练前检查轨迹划分和静态训练建筑。
-按 [官方任务配置](https://github.com/jacobkrantz/VLN-CE/blob/master/habitat_extensions/config/vlnce_task.yaml)
-执行 0.25 米前进和 15 度转向，开启滑移。GT 的 locations 只在前进后推进索引。
-使用 [Habitat PathFinder](https://aihabitat.org/docs/habitat-sim/habitat_sim.nav.PathFinder.html)
-核对临时接入、真实有向边、参考锚点顺序和接受集合的表面距离。原始图已在静态导入时校验
-geometry_verified。仅保留有效 geometry 节点与有正长度的原始通行边。
-所有回放和闭环状态均采用 Habitat 原点、米、Y 轴向上、四元数 xyzw。
-相对坐标使用当前旋转的逆变换。
+在项目根目录运行。模型环境使用 `requirements-map-policy.txt`，默认通过
+`.sim/bin/python` 调用 Habitat-Sim 0.3.3 的 PathFinder，仅用于离线对应和事后评分。
+若 NeoBERT 在独立环境，设置 `MAP_TEXT_PYTHON`。配置文件为
+`configs/map_point_policy_hop.yaml`，所有下述命令也可显式传入 `--config`。
+需提供同一版 `artifacts/mp3d_reconverted` 官方转换地图、静态编码器导出的
+`memories` 和 `split_manifest.json`、原始 [VLN-CE 指令及轨迹](https://jacobkrantz.github.io/vlnce/data)、
+场景 NavMesh 和本地 NeoBERT。只读取可信的本地缓存。
 
 ```bash
-python -m cognitive_vln.map_policy.prepare --pilot 15 --defaults
 python -m cognitive_vln.map_policy.prepare --pilot 15
-python -m cognitive_vln.map_policy.prepare --config configs/map_point_policy_v1.yaml
+python -m cognitive_vln.map_policy.prepare
 python -m cognitive_vln.map_policy.inspect
-python -m cognitive_vln.map_policy.plot_routes
 python -m cognitive_vln.map_policy.train --stage fit
-```
-
-前两条命令用于训练集校准，结果分别写入 pilot-defaults 和 pilot。训练建筑节点最近邻间距
-P95 约 0.80 米。在 5 栋建筑的 75 条训练路线中，将接入、前视点等价和路线走廊距离从
-0.75、0.35、0.50 米调到 0.85、0.55、0.60 米后，有合法正例的非终止状态从
-836/1490 增至 1294/1490。沿两条路径归一化弧长同步采样并检查中间点的表面距离、
-路径长度差、终点偏差和向前进展。地图未覆盖的楼层仍记为失败。标签与指标共用
-一次冻结的几何协议。分岔分组以至少三个可达首段方向扇区为代理，开阔空间也会入组。
-转弯分组指触发累计 45 度朝向变化的决策，直行组含起点和未触发该阈值的移动状态。
-分组可以重叠。
-
-## 主线和参照
-
-```bash
-D=runs/map_point_policy_v1
 python -m cognitive_vln.map_policy.train --stage frozen
-python -m cognitive_vln.map_policy.train --stage frozen --no-semantics
-for model in "$D" "$D/no_semantics"; do
-  for split in val_seen val_unseen; do
-    python -m cognitive_vln.map_policy.evaluate --checkpoint "$model/best_supervised.pt" --split "$split"
-  done
-done
-python -m cognitive_vln.map_policy.rollout --checkpoint "$D/best_supervised.pt" --compare "$D/last.pt" --split val_unseen
-python -m cognitive_vln.map_policy.export --checkpoint "$D/best_supervised.pt" --out "$D/policy.pt"
-python -m cognitive_vln.map_policy.report
 ```
 
-每个片段重建从 START 到片段末尾的真实动作序列。单向 GRU 只向后续时刻传播信息。
-单建筑批次共享整图，局部注意力按块精确归一化。训练保留词级 NeoBERT 隐状态，
-所有 ID 仅用于寻址。无语义参照关闭 Local、C、T 及历史的嵌入输入，保留地图类型、
-拓扑、几何和历史事件。方向参照按路径首段与最近实际平移的夹角余弦减去路径长度
-偏离 1.5 米的绝对值排序。无平移时使用实际朝向。方向参照没有学习停止能力。
+可预先运行 `python -m cognitive_vln.map_policy.language`，再给 prepare 传
+`--reuse-words`。只复用同一新实验目录内通过权重属性和指令核对的词级缓存。
+每次 prepare 均重建相邻参考序列、状态、历史和标签。
 
-每轮输出 val_unseen 的逐建筑、逐 episode 和分组结果。Hit@1、Hit@3 和 STOP 指标
-使用有监督状态。overall_hit1 以全部非终止状态为分母，未覆盖计为失败。
-验证选轮使用 Hit@1 和 STOP F1 的调和平均，同分看 NLL。逐步预测保存在压缩 JSONL，
-最后一项分数对应 STOP。每轮记录训练损失和梯度，评测记录批次延迟，连续执行记录单次延迟。
+### 邻接和动作
 
-连续执行只收到模型选择的候选。固定执行器使用完整 NavMesh 到达临时目标，逐步记录转向、
-前进、碰撞与失败。只有模型 STOP 才能成功。任务上限为 500 个实际动作和 200 次高层决策。
-参考 [VLN-CE 路径指标](https://github.com/jacobkrantz/VLN-CE/blob/master/habitat_extensions/measures.py)
-计算实际路径的 NE、成功率、SPL 及精确 nDTW、SDTW。比较监督最优轮和末轮，按成功率、
-SPL、nDTW 依次选取闭环权重，若轮次相同只运行一次。加 `--limit 4` 可做短诊断，不参与选轮。
-已知完整地图和 NavMesh 构成额外执行条件。模型不使用 RGB 或深度。视觉属性缺失的归因
-需要对照原指令和地图做人工复核，避免把所有失败都归于输入缺失。
+原始图的 geometry_verified 边与静态记忆的几何边逐一核对。官方转换器已经显式写出
+双向边及各自的有序路径，单向边只按记录方向通行。剔除自环，重复终点保留较短合法边。
+所有相邻点均为候选，包括回头路，不使用距离、方向扇区或个数过滤。节点 ID 仅作寻址。
+每次移动按原始边长累计里程，取末个有效水平段为新朝向。无有效水平位移时保留原朝向。
+从边经过的有序栅格与楼层恢复区域穿越记录，包含中间经过又离开的区域。
 
-P2 仅通过下面的命令显式启动。每次更新重新执行可微地图前向，训练输出投影和区域模块，
-以冻结的原表示做小权重均方保真约束。部署包包含策略权重和配置，外部仍需同一版地图、
-文本骨干或对应缓存，P2 包还包含更新后的地图权重。
+训练与部署共用 RouteState。每条路径在初始节点写入一个 START，随后每次抵达写入一次事件。
+历史输入顺序为起始标志、上次坐标系中的位移三维、转角正弦和余弦、边长、累计里程的
+log1p、节点访问次数的 log1p、立即返回标志、有向边访问次数的 log1p、当前和累计跨区次数、
+当前区域访问次数的 log1p、当前前向方向的 X 和 Z 分量。GRU 还使用当前节点表示和沿边经过的
+区域表示，后经过的区域权重更高。训练按建筑分组，每段从头恢复因果前缀，闭环仅保留本条指令
+已经产生的历史。选错后从当前节点继续。
+
+### 路线与监督
+
+连续起点和参考锚点在 0.85 米内按 NavMesh 表面距离接入。官方 locations 按顺序匹配锚点，
+容许误差 0.60 米。每段单独在 1 米走廊内找合法有向路径，边代价包含对该段的偏离惩罚，
+再用离散 Fréchet 可达判定和表面距离检查有序一致性。保留 A→B→A 回访，去掉连续重复节点。
+对齐失败的指令不参与教师损失或条件命中率，原因和对应率单列。完整闭环覆盖验证集所有指令，
+不因教师对齐失败而排除能接入起点的路线，起点无法接入计失败。
+
+当前位置距任务目标的 NavMesh 最短距离严格小于 3 米，且位于满足该条件的连续尾段，
+并已走完倒数第二个锚点之前的必经区间，才监督 STOP。全程都在范围内时仍需末段锚点区分，
+无法区分则单列。每个继续状态唯一正例为下一相邻点，损失支持多正例。STOP 使用独立二分类
+交叉熵，移动使用正确候选概率和的负对数，两项各自取有效样本均值、等权相加。
+STOP 状态不计算移动损失。参考进度、距离和未来路线不进入模型。
+
+## 训练与部署选轮
+
+AdamW 以新动作序列的实际批次数计算计划步数，线性预热 5% 后余弦衰减。
+每轮用 val_unseen 的教师状态选择 STOP F1 最高的阈值，同分优先靠近 0.5，写入各自模型配置。
+单步最优权重按移动 Top1 和 STOP F1 的调和平均选取，同分看两项验证损失之和。
+每栋未见验证建筑用固定随机种子选择至多 10 条不同轨迹，每条只取一条指令。第 1 轮、
+每隔 2 轮和结束轮评估该固定子集，按任务成功率、SPL、nDTW 依次选出
+`best_rollout.pt` 作为主部署候选，单步最优另存为 `best_supervised.pt`。
+固定子集、训练预算和每轮阈值分别保存在 validation-subset.json、data/budget.json
+和 epochs.jsonl。全量复测使用已保存阈值和统一预算，不再调参。
 
 ```bash
-python -m cognitive_vln.map_policy.train --stage adapt --init runs/map_point_policy_v1/best_supervised.pt
+D=runs/map_point_policy_hop
+for name in best_supervised best_rollout; do
+  for split in val_unseen val_seen; do
+    python -m cognitive_vln.map_policy.evaluate --checkpoint "$D/$name.pt" --split "$split"
+  done
+  python -m cognitive_vln.map_policy.rollout --checkpoint "$D/$name.pt" --split val_unseen
+done
+python -m cognitive_vln.map_policy.export --checkpoint "$D/best_rollout.pt" --out "$D/policy.pt"
+python -m cognitive_vln.map_policy.report --zip "$D/results.zip"
 ```
+
+移动 Top1 统计所有应继续状态的移动头命中率，另报同时选对继续和下一点的比例。
+分岔为出度至少 3，单候选单列，转弯为下一邻居方向与当前朝向夹角至少 45 度，
+跨区计入途中跨界，返回指再次进入已访问节点。组别可重叠。
+
+闭环统一移动预算取训练集最长有效路线边数的 1.5 倍向上取整。耗尽后仍允许判断一次 STOP，
+若继续则记录 MOVE_LIMIT。NO_NEIGHBOR 与 NO_ATTACHMENT 也单列，均不计为成功。
+成功要求主动 STOP 且目标表面距离严格小于 3 米。统计实际边路径的中间经过点是否进入范围、
+最终误差、停止误差、原始边长度总和、立即折返和回访。SPL 基于映射起点和实际行进边长。
+nDTW 和 SDTW 对实际边的折线和参考位置分别按 0.25 米重采样后计算，单独反映顺序一致性。
+延迟统计仅使用实际批大小为 1 的决策。模型未接受偏离状态纠错训练，闭环指标受理想到达和
+完整已知地图条件影响，不能直接与上一轮使用低层执行器的成功率作模型增益比较。

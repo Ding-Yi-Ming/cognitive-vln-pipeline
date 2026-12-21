@@ -1,16 +1,24 @@
+"""Summarize alignment, one-hop labels and training-only budget calibration."""
+
+import math
 import pickle
 from collections import Counter
 from pathlib import Path
 
 import numpy as np
-from scipy.spatial import cKDTree
 
 from .config import SPLITS, config, directory, parser, read, write
+from .geometry_graph import GeometryGraph
 
 
 def percentiles(x):
-    return (
-        dict(zip(("p50", "p95"), np.percentile(x, [50, 95]).tolist())) if len(x) else {}
+    if not len(x):
+        return {}
+    return dict(
+        zip(
+            ("min", "p50", "p95", "p99", "max"),
+            np.percentile(x, [0, 50, 95, 99, 100]).tolist(),
+        )
     )
 
 
@@ -18,87 +26,111 @@ def inspect(c, jobs):
     out = directory(c)
     report = {}
     for split in SPLITS:
-        episodes = {}
-        counts, ms, endpoints, spacing, lengths = [], [], [], [], []
-        failed, branches = Counter(), Counter()
-        stops = valid_stops = valid = mapped = 0
         scenes = [s for s, g in jobs.items() if split in g]
         if not scenes:
             continue
-        for s in scenes:
-            with np.load(out / (s + ".npz")) as d:
-                xyz = d["xyz"][d["rows"]]
-                spacing.extend(cKDTree(xyz).query(xyz, k=2)[0][:, 1])
-                lengths.extend(d["length"])
-            with (out / f"{split}-{s}.pkl").open("rb") as f:
+        episodes = {}
+        invalid = Counter()
+        lengths, degrees, steps, counts = [], [], [], []
+        stop = move = covered = earlier = multi = 0
+        for scene in scenes:
+            graph = GeometryGraph.load(c, scene)
+            for edges in graph.links.values():
+                degrees.append(len(edges))
+                lengths.extend(e.length for e in edges.values())
+            with (out / f"{split}-{scene}.pkl").open("rb") as f:
                 rows = pickle.load(f)
             if [(i, t) for i, t, _ in rows] != [
-                (e["id"], e["text"]) for e in jobs[s][split]
+                (e["id"], e["text"]) for e in jobs[scene][split]
             ]:
-                raise ValueError(f"Episode mismatch {s}")
+                raise ValueError("Episode mismatch")
             for eid, _, trace in rows:
-                xs = trace["samples"]
-                if (
-                    not xs[-1]["label"]["stop"]
-                    or sum(x["label"]["stop"] for x in xs) != 1
-                ):
-                    raise ValueError("Missing expert STOP")
-                if trace["endpoint"] is not None:
-                    endpoints.append(trace["endpoint"])
+                nodes = trace["nodes"]
                 episodes[eid] = dict(
-                    scene=s,
-                    states=len(xs),
-                    valid=sum(x["label"]["covered"] for x in xs),
-                    endpoint_m=trace["endpoint"],
-                    alignment=trace["invalid"],
-                    max_replay_error_m=trace["error"],
-                    anchor_steps=trace["hits"],
+                    scene=scene,
+                    reason=trace["invalid"],
+                    start=trace["start"],
+                    node_ids=[graph.ids[n] for n in nodes],
+                    anchor_steps=trace["indices"],
+                    first_stop=trace.get("first_stop"),
+                    early_near=trace.get("earlier_near"),
+                    length_m=trace.get("length"),
                 )
-                for x in xs:
-                    y = x["label"]
-                    ms.append(x["candidate_ms"])
-                    counts.append(len(x["rows"]))
-                    branches[x["branches"]] += 1
-                    mapped += int(
-                        x["status"] != "NO_ATTACHMENT" and not trace["invalid"]
+                if trace["invalid"]:
+                    invalid[trace["invalid"]] += 1
+                    continue
+                first = trace["first_stop"]
+                if (
+                    not (
+                        0
+                        < first
+                        < len(nodes)
+                        == len(trace["events"])
+                        == len(trace["samples"])
                     )
+                    or first < trace["indices"][-2]
+                ):
+                    raise ValueError("Invalid terminal phase")
+                steps.append(len(nodes) - 1)
+                earlier += trace["earlier_near"]
+                multi += int(len(nodes) - first > 1)
+                for i, x in enumerate(trace["samples"]):
+                    y = x["label"]
+                    counts.append(len(x["rows"]))
+                    if x["node"] != nodes[i] or x["rows"] != list(
+                        graph.links[nodes[i]]
+                    ):
+                        raise ValueError("Candidate mismatch")
+                    if i + 1 < len(nodes) and nodes[i + 1] not in x["rows"]:
+                        raise ValueError("Non-adjacent transition")
+                    if y["stop"] != (i >= first):
+                        raise ValueError("Invalid STOP target")
                     if y["stop"]:
-                        stops += 1
-                        valid_stops += int(y["covered"])
+                        stop += 1
+                        if y["positive"]:
+                            raise ValueError("Conflicting supervision")
                     else:
-                        valid += int(y["covered"])
-                    if not y["covered"]:
-                        failed[y["reason"]] += 1
-        n = len(counts)
-        summary = dict(
-            episodes=len(episodes),
+                        move += 1
+                        covered += int(
+                            nodes[i + 1] in [x["rows"][k] for k in y["positive"]]
+                        )
+        if not stop or not move or not multi or covered != move:
+            raise ValueError("Incomplete supervision")
+        report[split] = dict(
             buildings=len(scenes),
-            states=n,
-            mapped=mapped / n,
-            matched_routes=sum(not x["alignment"] for x in episodes.values())
-            / len(episodes),
-            nonstop=n - stops,
-            valid_nonstop=valid,
-            coverage=valid / max(n - stops, 1),
-            stop=stops,
-            valid_stop=valid_stops,
-            failures=dict(failed),
-            excluded=(n - valid_stops - valid) / n,
+            episodes=len(episodes),
+            aligned=len(steps),
+            failures=dict(invalid),
+            route_coverage=len(steps) / len(episodes),
+            steps=percentiles(steps),
+            multi_stop_episodes=multi,
+            move=move,
+            covered=covered,
+            coverage=covered / move,
+            stop=stop,
+            stop_fraction=stop / (stop + move),
+            earlier_near_continue=earlier,
+            degree=percentiles(degrees),
+            edge_length_m=percentiles(lengths),
             candidates=percentiles(counts),
-            max_candidates=max(counts),
-            branches=dict(branches),
-            endpoint_error_m=percentiles(endpoints),
-            missing_endpoints=len(episodes) - len(endpoints),
-            candidate_ms=percentiles(ms),
-            nearest_m=percentiles(spacing),
-            edge_m=percentiles(lengths),
+            single_candidate=counts.count(1),
             static_bytes=sum(
                 (Path(c["data"]["memory_root"]) / (s + ".pt")).stat().st_size
                 for s in scenes
             ),
         )
-        report[split] = summary
         write(out / f"{split}-episodes.json", episodes)
+        if split == "train":
+            write(
+                out / "budget.json",
+                dict(
+                    max_train_edges=max(steps),
+                    recovery_factor=c["navigation"]["recovery_factor"],
+                    max_moves=math.ceil(
+                        max(steps) * c["navigation"]["recovery_factor"]
+                    ),
+                ),
+            )
     write(out / "coverage.json", report)
     return report
 

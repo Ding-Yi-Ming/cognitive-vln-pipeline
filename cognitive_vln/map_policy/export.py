@@ -1,48 +1,42 @@
-"""High-level policy bundle. External data consist of word features and the indexed map."""
-
+from copy import deepcopy
 from pathlib import Path
 
 from ..static_map.common import load, save
-from .config import parser, protocol
+from .config import VERSION, config, directory, parser, protocol, read
 from .policy import Policy
 
 
-def bundle(net, c, epoch, metrics, adapt=None):
+def bundle(net, c, epoch, metrics, closed_loop=None):
+    resolved = deepcopy(c)
+    resolved["policy"]["stop_threshold"] = metrics["threshold"]
+    resolved["navigation"]["max_moves"] = read(directory(c) / "budget.json")[
+        "max_moves"
+    ]
     return dict(
-        format="MapPointPolicy-v1",
-        config=c,
+        format=VERSION,
+        config=resolved,
+        protocol=protocol(c),
         epoch=epoch,
         metrics=metrics,
-        semantic=net.semantic,
+        closed_loop=closed_loop,
         policy=net.state_dict(),
-        map_encoder=adapt.model.state_dict() if adapt else None,
     )
 
 
 def restore(path, c, device):
     state = load(Path(path))
-    if state["format"] != "MapPointPolicy-v1" or protocol(c) != protocol(
-        state["config"]
-    ):
-        raise ValueError("Policy protocol mismatch")
-    net = Policy(c, state["semantic"])
+    if state.get("format") != VERSION or state["protocol"] != protocol(c):
+        raise ValueError("Incompatible graph, history or model protocol")
+    net = Policy(c)
     net.load_state_dict(state["policy"])
-    adapt = None
-    if state["map_encoder"] is not None:
-        from .adaptation import Adaptation
-
-        adapt = Adaptation(c, device, state["map_encoder"])
-    return net.to(device).eval(), adapt
+    return net.to(device).eval(), state["config"]
 
 
 if __name__ == "__main__":
-    from .config import config
-
     p = parser()
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
-    c = config(args.config)
-    net, adapt = restore(args.checkpoint, c, "cpu")
+    net, resolved = restore(args.checkpoint, config(args.config), "cpu")
     state = load(args.checkpoint)
-    save(args.out, bundle(net, c, state["epoch"], state["metrics"], adapt))
+    save(args.out, dict(state, policy=net.state_dict()))

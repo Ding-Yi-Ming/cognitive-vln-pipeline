@@ -1,136 +1,137 @@
+"""Causal state shared by expert replay and ideal graph rollouts."""
+
 import math
 import time
-from dataclasses import dataclass
+from collections import Counter
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+EVENT_DIM = 16
+CANDIDATE_DIM = 12
 
-@dataclass
-class CandidateSet:
-    node_rows: list
-    xyz: np.ndarray
-    geometry: np.ndarray
-    paths: list
-    branches: int
-    status: str
-    ms: float
+
+def heading_from_last_valid_segment(path, old_heading):
+    for a, b in reversed(list(zip(path, path[1:]))):
+        dx, dz = b[0] - a[0], b[2] - a[2]
+        if math.hypot(dx, dz) > 1e-6:
+            yaw = math.atan2(-dx, -dz)
+            return [0.0, math.sin(yaw / 2), 0.0, math.cos(yaw / 2)]
+    return old_heading
 
 
 def unit(v):
     return v / np.linalg.norm(v, axis=-1, keepdims=True).clip(min=1e-6)
 
 
-def build_candidates(graph, state, observed):
-    start = time.perf_counter()
-    p = state["position"]
-    entries = graph.paths(p, observed.attachments)
-    rows = [i for i, _, _ in entries]
-    xyz = graph.xyz[rows]
-    rot = Rotation.from_quat(state["rotation_xyzw"]).as_matrix()
-    rel = (xyz - p) @ rot
-    distance = np.linalg.norm(rel, axis=1)
-    paths = [path for _, _, path in entries]
-    initial = np.array(
-        [next((q for q in path if math.dist(q, p) > 0.10), path[-1]) for path in paths]
-    ).reshape(-1, 3)
-    first = unit((initial - p) @ rot)
-    length = [d for _, d, _ in entries]
-    visited = [math.log1p(observed.visits[i]) for i in rows]
-    features = np.column_stack(
-        [rel, distance, unit(rel), length, first, visited]
-    ).astype("f")
-    # Count separated angular sectors of reachable paths, independent of instruction.
-    sectors = set(
-        (
-            np.rint(np.arctan2(first[:, 0], -first[:, 2]) * 4 / np.pi).astype(int) % 8
-        ).tolist()
-    )
-    status = (
-        "OK" if rows else ("NO_CANDIDATE" if observed.attachments else "NO_ATTACHMENT")
-    )
-    return CandidateSet(
-        rows,
-        xyz,
-        features,
-        paths,
-        len(sectors),
-        status,
-        1000 * (time.perf_counter() - start),
-    )
+def build_neighbors(graph, current_node):
+    return graph.neighbors(current_node)
 
 
-class Observed:
-    """Update once per physical event, including turns between decisions."""
-
-    def __init__(self, graph):
+class RouteState:
+    def __init__(self, graph, start, rotation):
         self.graph = graph
-        self.visits = np.zeros(len(graph.xyz), dtype=int)
-        self.counts = np.zeros(len(graph.base), dtype=np.float32)
-        self.rooms = []
-        self.last = None
-        self.last_move = None
-        self.attachments = []
-        self.events = []
+        self.node = start
+        self.rotation = rotation
+        self.distance = 0.0
+        self.node_visits = Counter({start: 1})
+        self.edge_visits = Counter()
+        self.counts = np.zeros(graph.n_regions, dtype="f")
+        self.previous = None
+        self.crossings = 0
+        self.counts[list(graph.rooms[start])] = 1
+        self.event = (
+            self.features(np.zeros(3), 0.0, 0.0, True, False, 0),
+            start,
+            graph.rooms[start],
+        )
 
-    def observe(self, state):
-        p = state["position"]
-        rot = Rotation.from_quat(state["rotation_xyzw"]).as_matrix()
-        first = self.last is None
-        a = state.get("action", "START")
-        action = ["START", "move_forward", "turn_left", "turn_right"].index(a)
-        diff = np.zeros(3) if first else np.subtract(p, self.last["position"])
-        if first or np.any(diff):
-            self.attachments = self.graph.attach(p)
-        rooms = self.graph.region(self.attachments)
-        for r in set(rooms) - set(self.rooms):
-            self.counts[r] += 1
-        near = self.attachments[0][1] if self.attachments else -1
-        if near >= 0 and (first or np.any(diff)):
-            self.visits[near] += 1
-        turn = 0
-        if not first:
-            prev = Rotation.from_quat(self.last["rotation_xyzw"]).as_matrix()
-            delta = prev.T @ rot
-            turn = math.atan2(delta[0, 2], delta[0, 0])
-        length = math.dist(diff, [0, 0, 0])
-        if length > 0.01:
-            self.last_move = diff
-        event = np.r_[
-            diff @ rot,
-            math.sin(turn),
-            math.cos(turn),
-            np.eye(4)[action],
-            state.get("collided", False),
-            action == 1 and length < 0.01,
-            state.get("reached", False),
-            state.get("failed", False),
-            rooms != self.rooms,
-            np.log1p(self.counts[rooms].sum()),
-            len(self.attachments),
-            len(self.graph.links[near]),
-            self.attachments[0][0] if near >= 0 else 0,
-        ]
-        self.events.append((event.astype("f"), near))
-        self.last = state
-        self.rooms = rooms
-        return length, turn, bool(event[13])
+    @property
+    def position(self):
+        return self.graph.xyz[self.node]
 
-    def snapshot(self, state):
-        cand = build_candidates(self.graph, state, self)
-        rotation = Rotation.from_quat(state["rotation_xyzw"]).as_matrix()
-        move = self.last_move if self.last_move is not None else -rotation[:, 2]
+    def features(self, delta, angle, length, initial, back, changes):
+        rotation = Rotation.from_quat(self.rotation).as_matrix()
+        return np.array(
+            [
+                initial,
+                *delta,
+                math.sin(angle),
+                math.cos(angle),
+                length,
+                math.log1p(self.distance),
+                math.log1p(self.node_visits[self.node]),
+                back,
+                math.log1p(self.edge_visits[self.previous, self.node]),
+                changes,
+                self.crossings,
+                math.log1p(self.counts[list(self.graph.rooms[self.node])].sum()),
+                -rotation[0, 2],
+                -rotation[2, 2],
+            ],
+            dtype="f",
+        )
+
+    def advance(self, v):
+        u = self.node
+        edge = self.graph.edge(u, v)
+        before = Rotation.from_quat(self.rotation).as_matrix()
+        delta = (self.graph.xyz[v] - self.position) @ before
+        self.rotation = heading_from_last_valid_segment(edge.path, self.rotation)
+        change = before.T @ Rotation.from_quat(self.rotation).as_matrix()
+        angle = math.atan2(change[0, 2], change[0, 0])
+        back = v == self.previous
+        self.previous, self.node = u, v
+        self.distance += edge.length
+        self.node_visits[v] += 1
+        self.edge_visits[u, v] += 1
+        for room in edge.regions[1:]:
+            self.counts[room] += 1
+        crossed = max(0, len(edge.regions) - 1)
+        self.crossings += crossed
+        self.event = (
+            self.features(delta, angle, edge.length, False, back, crossed),
+            v,
+            edge.regions,
+        )
+        return self.event
+
+    def snapshot(self, t):
+        start = time.perf_counter()
+        graph = self.graph
+        rows = list(build_neighbors(graph, self.node))
+        edges = [graph.edge(self.node, i) for i in rows]
+        r = Rotation.from_quat(self.rotation).as_matrix()
+        rel = (graph.xyz[rows] - self.position) @ r
+        initial = np.asarray(
+            [
+                next(
+                    (p for p in e.path[1:] if math.dist(p, e.path[0]) > 1e-6),
+                    e.path[-1],
+                )
+                for e in edges
+            ]
+        ).reshape(-1, 3)
+        first = unit((initial - self.position) @ r)
+        geometry = np.column_stack(
+            [
+                rel,
+                np.linalg.norm(rel, axis=1),
+                unit(rel),
+                [e.length for e in edges],
+                first,
+                [math.log1p(self.node_visits[i]) for i in rows],
+            ]
+        ).astype("f")
         return dict(
-            t=len(self.events) - 1,
-            position=state["position"],
-            rotation=state["rotation_xyzw"],
-            rooms=self.rooms,
+            t=t,
+            node=self.node,
+            position=self.position.tolist(),
+            rotation=self.rotation,
+            rooms=list(graph.rooms[self.node]),
             counts=self.counts.copy(),
-            rows=cand.node_rows,
-            geometry=cand.geometry,
-            candidate_ids=[self.graph.ids[i] for i in cand.node_rows],
-            branches=cand.branches,
-            status=cand.status,
-            candidate_ms=cand.ms,
-            continuation=unit(move @ rotation).astype("f"),
-        ), cand
+            rows=rows,
+            geometry=geometry,
+            candidate_ids=[graph.ids[i] for i in rows],
+            candidate_ms=1000 * (time.perf_counter() - start),
+        )

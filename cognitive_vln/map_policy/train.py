@@ -1,4 +1,4 @@
-"""P0 checks, frozen P1 and explicit opt-in differentiable P2."""
+"""One frozen-backbone run, fresh optimizer, validation-only STOP calibration."""
 
 import json
 import math
@@ -25,15 +25,17 @@ def seed_all(seed):
 
 
 def grad(module):
-    grads = [
+    values = [
         p.grad.detach().float().norm()
         for p in module.parameters()
         if p.grad is not None
     ]
-    return torch.stack(grads).norm()
+    if not values:
+        return next(module.parameters()).new_zeros(())
+    return torch.stack(values).norm()
 
 
-def step(net, adapt, m, batch, optimizer, c):
+def step(net, m, batch, optimizer, c):
     optimizer.zero_grad(set_to_none=True)
     device = m.xyz.device
     batch.to(device)
@@ -42,37 +44,38 @@ def step(net, adapt, m, batch, optimizer, c):
         dtype=torch.bfloat16,
         enabled=c["precision"] == "bf16" and device.type == "cuda",
     ):
-        if adapt:
-            m, keep = adapt(m)
         y = net(m, batch.inputs)
-    select, region = losses(y, batch)
-    if select is None:
-        return None
-    loss = select
-    if region is not None:
-        loss = loss + c["loss_region"] * region
-    if adapt:
-        loss = loss + c["loss_keep"] * keep
+    stop, move = losses(y, batch)
+    if stop is None:
+        raise ValueError("No reliable states in training batch")
+    loss = c["stop_loss_weight"] * stop
+    if move is not None:
+        loss = loss + c["move_loss_weight"] * move
     y.map_token.retain_grad()
     loss.backward()
-    norms = [grad(mod) for mod in (net.reader, net.reader.fuse, net.head, net.history)]
+    norms = [
+        grad(mod)
+        for mod in (
+            net.reader,
+            net.reader.fuse,
+            net.history,
+            net.head.stop,
+            net.head.score,
+        )
+    ]
     total = torch.nn.utils.clip_grad_norm_(
-        [p for g in optimizer.param_groups for p in g["params"]],
-        c["clip_grad_norm"],
-        error_if_nonfinite=True,
+        net.parameters(), c["clip_grad_norm"], error_if_nonfinite=True
     )
     optimizer.step()
-    pos = batch.targets["positive"]
     return (
         torch.stack(
             [
-                select.detach(),
-                region.detach() if region is not None else select.new_zeros(()),
+                stop.detach(),
+                move.detach() if move is not None else stop.new_zeros(()),
                 *norms,
                 y.map_token.grad.float().norm(),
                 total,
-                pos.any(1).sum(),
-                batch.targets["region"].any(1).sum(),
+                batch.targets["stop"].sum(),
             ]
         )
         .cpu()
@@ -86,97 +89,84 @@ def fit(c):
     optimizer = torch.optim.AdamW(net.parameters(), lr=3e-4)
     m, batch = next(data.batches())
     rows = []
-    for i in range(301):
+    for i in range(401):
         if i % 25 == 0:
-            metrics, _ = evaluate(net, data)
+            metrics = evaluate(net, data, threshold=0.5)
             rows.append(dict(step=i, **headline(metrics)))
             print("fit", rows[-1], flush=True)
-            if metrics["hit1"] > 0.90 and metrics["stop_f1"] > 0.8:
+            if metrics["move_top1"] > 0.90 and metrics["stop_f1"] > 0.90:
                 break
         net.train()
-        stats = step(net, None, m, batch, optimizer, c["training"])
+        stats = step(net, m, batch, optimizer, c["training"])
         if not i:
-            if not stats or min(stats[2:7]) <= 0 or m.local.requires_grad:
+            if min(stats[2:8]) <= 0 or m.local.requires_grad:
                 raise RuntimeError("Broken policy gradients")
-            rows[0]["gradients"] = stats[2:7]
+            rows[0]["gradients"] = stats[2:8]
     out = Path(c["run"])
     write(out / "fit.json", rows)
-    if metrics["hit1"] <= 0.9 or metrics["stop_f1"] <= 0.8:
+    if metrics["move_top1"] <= 0.9 or metrics["stop_f1"] <= 0.9:
         raise RuntimeError("Small-sample fit failed")
+    net.eval()
     save(out / "fit.pt", bundle(net, c, i, headline(metrics)))
     rebuilt, _ = restore(out / "fit.pt", c, "cuda")
     with torch.inference_mode():
-        torch.testing.assert_close(
-            net(m, batch.inputs).logits, rebuilt(m, batch.inputs).logits
-        )
+        a, b = net(m, batch.inputs), rebuilt(m, batch.inputs)
+        torch.testing.assert_close(a.move_logits, b.move_logits)
+        torch.testing.assert_close(a.stop_logit, b.stop_logit)
 
 
-def train(c, stage, init, semantic):
-    settings = {**c["training"], **c["adaptation"]}
-    out = Path(c["run"]) / (
-        "adapt" if stage == "adapt" else ("" if semantic else "no_semantics")
-    )
-    out.mkdir(exist_ok=True, parents=True)
+def schedule(i, total, warmup):
+    if i < warmup:
+        return (i + 1) / warmup
+    return 0.5 * (1 + math.cos(math.pi * (i - warmup) / max(1, total - warmup)))
+
+
+def train(c):
+    from .rollout import ValidationRollout
+
+    settings = c["training"]
+    out = Path(c["run"])
     cov = read(directory(c) / "coverage.json")["train"]
-    if not cov["valid_nonstop"] or not cov["valid_stop"]:
-        raise ValueError("Missing training supervision")
-    adapt = None
-    if stage == "adapt":
-        from .adaptation import Adaptation
-
-        net, old = restore(init, c, "cuda")
-        if old or not net.semantic:
-            raise ValueError("Expected frozen semantic checkpoint")
-        adapt = Adaptation(c, "cuda")
-    else:
-        net = Policy(c, semantic).cuda()
-    groups = [dict(params=net.parameters(), lr=settings["lr"])]
-    if adapt:
-        groups.append(
-            dict(
-                params=[p for p in adapt.model.parameters() if p.requires_grad],
-                lr=settings["map_lr"],
-            )
-        )
-    optimizer = torch.optim.AdamW(groups, weight_decay=settings["weight_decay"])
-    write(
-        out / "training.json",
-        dict(
-            config=c,
-            stage=stage,
-            semantic=semantic,
-            static_encoder=file_info(
-                Path(c["data"]["memory_root"]).parent / "encoder_only.pt"
-            ),
-            text=read(directory(c) / "words" / "metadata.json"),
-            frozen=["NeoBERT"] + ([] if adapt else ["IndexedMapEncoder"]),
-            trained=[k for k, p in net.named_parameters() if p.requires_grad],
-            map_trainable=[
-                k for k, p in adapt.model.named_parameters() if p.requires_grad
-            ]
-            if adapt
-            else [],
-        ),
+    if cov["move"] != cov["covered"] or not cov["stop"]:
+        raise ValueError("Check supervision")
+    net = Policy(c).cuda()
+    optimizer = torch.optim.AdamW(
+        net.parameters(), lr=settings["lr"], weight_decay=settings["weight_decay"]
     )
-    train_data = Dataset(c, "train", "cuda")
-    valid_data = Dataset(c, "val_unseen", "cuda")
+    training = Dataset(c, "train", "cuda")
+    valid = Dataset(c, "val_unseen", "cuda")
+    monitor = ValidationRollout(c, valid)
     count = sum(
         math.ceil(len(s) / settings["segments_per_batch"])
-        for s in train_data.segments.values()
+        for s in training.segments.values()
     )
     total = count * settings["max_epochs"]
     warmup = max(1, int(total * settings["warmup_fraction"]))
     scheduler = torch.optim.lr_scheduler.LambdaLR(
-        optimizer, lambda i: min(1, (i + 1) / warmup)
+        optimizer, lambda i: schedule(i, total, warmup)
     )
-    best = None
+    write(
+        out / "training.json",
+        dict(
+            config=c,
+            optimizer="AdamW",
+            schedule="linear_warmup_cosine",
+            warmup=warmup,
+            total_steps=total,
+            batches_per_epoch=count,
+            initialization="fresh",
+            static_encoder=file_info(
+                Path(c["data"]["memory_root"]).parent / "encoder_only.pt"
+            ),
+            text=read(directory(c) / "words" / "metadata.json"),
+            frozen=["NeoBERT", "IndexedMapEncoder"],
+            trainable=[k for k, p in net.named_parameters() if p.requires_grad],
+        ),
+    )
+    best = best_closed = None
     stale = updates = 0
     print(
-        "Starting",
-        stage,
-        "semantic",
-        semantic,
-        "batches/epoch",
+        "Starting frozen ideal one-hop training. batches/epoch",
         count,
         "warmup",
         warmup,
@@ -187,102 +177,98 @@ def train(c, stage, init, semantic):
             start = time.monotonic()
             torch.cuda.reset_peak_memory_stats()
             net.train()
-            if adapt:
-                adapt.model.eval()  # frozen blocks stay deterministic, gradients still enabled
-            samples = skipped = 0
             values = []
-            for index, (m, b) in enumerate(train_data.batches(True), 1):
-                samples += len(b.records)
-                stats = step(net, adapt, m, b, optimizer, settings)
-                if stats is None:
-                    skipped += 1
-                    continue
+            for i, (m, b) in enumerate(training.batches(True), 1):
+                stats = step(net, m, b, optimizer, settings)
                 scheduler.step()
                 updates += 1
-                values.append(stats)
-                if index == 1 or index % 200 == 0:
+                values.append(stats + [len(b.records)])
+                if i == 1 or i % 200 == 0:
                     print(
                         "epoch",
                         epoch,
                         "batch",
-                        index,
+                        i,
                         "/",
                         count,
-                        "recent selection",
-                        np.mean(values[-100:], axis=0)[0],
+                        "recent stop/move",
+                        np.mean(values[-100:], axis=0)[:2],
                         "updates",
                         updates,
                         flush=True,
                     )
-            if not values:
-                raise RuntimeError("No valid training batch")
-            metrics, _ = evaluate(net, valid_data, adapt)
-            if not metrics["stop"] or not metrics["nonstop"]:
-                raise ValueError("Selection needs supervised STOP and movement")
-            write(out / f"epoch-{epoch:02d}.json", metrics)
             a = np.asarray(values)
+            n = a[:, -1]
+            positives = a[:, -2]
+            if n.sum() != cov["move"] + cov["stop"] or positives.sum() != cov["stop"]:
+                raise ValueError("Epoch samples differ from preparation")
+            metrics = evaluate(net, valid)
+            if not metrics["stop"] or not metrics["move"]:
+                raise ValueError("Invalid selection split")
+            write(out / f"epoch-{epoch:02d}.json", metrics)
+            val = headline(metrics)
+            rank = val["score"], -val["move_nll"] - val["stop_bce"]
+            if best is None or rank > best:
+                best = rank
+                stale = 0
+                save(out / "best_supervised.pt", bundle(net, c, epoch, val))
+            else:
+                stale += 1
+            finish = epoch == settings["max_epochs"] or (
+                epoch >= settings["min_epochs_before_early_stop"]
+                and stale >= settings["early_stop_patience"]
+            )
+            loop = None
+            if epoch == 1 or epoch % settings["rollout_interval"] == 0 or finish:
+                loop = monitor.run(net, val["threshold"], epoch)
+                rank_loop = tuple(loop[k] for k in ("success", "spl", "ndtw"))
+                if best_closed is None or rank_loop > best_closed:
+                    best_closed = rank_loop
+                    save(out / "best_rollout.pt", bundle(net, c, epoch, val, loop))
             row = dict(
                 epoch=epoch,
                 updates=updates,
-                samples=samples,
-                skipped=skipped,
-                lr=scheduler.get_last_lr(),
-                selection_loss=float(np.average(a[:, 0], weights=a[:, 8])),
-                region_loss=float(a[:, 1] @ a[:, 9] / max(1, a[:, 9].sum())),
-                supervised=float(a[:, 8].sum() / samples),
+                samples=int(n.sum()),
+                stop_positive=int(positives.sum()),
+                stop_negative=int((n - positives).sum()),
+                lr=scheduler.get_last_lr()[0],
+                stop_loss=float(np.average(a[:, 0], weights=n)),
+                move_loss=float(np.average(a[:, 1], weights=n - positives)),
                 gradients=dict(
                     zip(
-                        ("reader", "fusion", "head", "history", "token", "total"),
-                        a[:, 2:8].mean(0).tolist(),
+                        (
+                            "reader",
+                            "fusion",
+                            "history",
+                            "stop_head",
+                            "move_head",
+                            "token",
+                            "total",
+                        ),
+                        a[:, 2:9].mean(0).tolist(),
                     )
                 ),
                 seconds=time.monotonic() - start,
                 peak_bytes=torch.cuda.max_memory_allocated(),
-                val_unseen=headline(metrics),
+                val_unseen=val,
                 groups=metrics["group"],
+                rollout=loop,
             )
             log.write(json.dumps(row, allow_nan=False) + "\n")
             log.flush()
-            print(
-                "epoch",
-                epoch,
-                "selection",
-                row["selection_loss"],
-                "val",
-                row["val_unseen"],
-                flush=True,
-            )
-            rank = metrics["score"], -metrics["nll"]
-            state = bundle(net, c, epoch, headline(metrics), adapt)
-            save(out / "last.pt", state)
-            if best is None or rank > best:
-                best = rank
-                stale = 0
-                save(out / "best_supervised.pt", state)
-            else:
-                stale += 1
-            if (
-                epoch >= settings["min_epochs_before_early_stop"]
-                and stale >= settings["early_stop_patience"]
-            ):
+            print("epoch", epoch, "val", val, "rollout", loop, flush=True)
+            save(out / "last.pt", bundle(net, c, epoch, val, loop))
+            if finish:
                 break
 
 
 if __name__ == "__main__":
     p = parser()
-    p.add_argument("--stage", choices=("fit", "frozen", "adapt"), required=True)
-    p.add_argument("--init", type=Path)
-    p.add_argument("--no-semantics", action="store_true")
+    p.add_argument("--stage", choices=("fit", "frozen"), required=True)
     args = p.parse_args()
-    if (args.stage == "adapt") != (args.init is not None) or (
-        args.no_semantics and args.stage != "frozen"
-    ):
-        p.error(
-            "Only adapt takes and requires --init. The control uses frozen training."
-        )
     c = config(args.config)
     seed_all(c["seed"])
     if args.stage == "fit":
         fit(c)
     else:
-        train(c, args.stage, args.init, not args.no_semantics)
+        train(c)
