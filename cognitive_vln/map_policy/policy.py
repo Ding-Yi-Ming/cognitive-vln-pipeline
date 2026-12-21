@@ -5,6 +5,7 @@ import torch
 from torch import nn
 
 from .candidates import CANDIDATE_DIM
+from .grounding import GroundedActions
 from .history import History
 from .reader import MapAdapters, Reader, mlp
 
@@ -89,6 +90,7 @@ class Policy(nn.Module):
         self.history = History(m, c["history"])
         self.reader = Reader(m)
         self.head = PointHead(m["hidden_dim"])
+        self.grounding = GroundedActions(m)
 
     def groups(self):
         """Disjoint groups used for both gradient and parameter accounting."""
@@ -109,6 +111,7 @@ class Policy(nn.Module):
             **{f"round_{i}": (layer,) for i, layer in enumerate(r.rounds, 1)},
             "fusion": (r.fuse, r.norm),
             "move_head": (self.head.candidate, self.head.score),
+            "grounding": (self.grounding,),
             "stop_head": (self.head.stop,),
         }
 
@@ -139,6 +142,8 @@ class Policy(nn.Module):
         timer.mark("map_read")
         scores, stop = self.head(z, x["geometry"], x["valid"])
         timer.mark("score")
+        scores = self.grounding(m, x, z, task, scores)
+        timer.mark("grounding")
         return PolicyOutput(z, scores, stop, state, diagnostics)
 
 

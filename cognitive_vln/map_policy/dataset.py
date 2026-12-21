@@ -129,6 +129,7 @@ def collate(segments, shuffle=False):
             anchors[i, j] = node
             passages[i, j, : len(rooms)] = rooms
     geometry = np.zeros((n, k, CANDIDATE_DIM), dtype="f")
+    candidates = np.full((n, k), -1, dtype="int64")
     valid = np.zeros((n, k), bool)
     positive = np.zeros((n, k), bool)
     stop = np.zeros(n, bool)
@@ -138,6 +139,7 @@ def collate(segments, shuffle=False):
         m = len(x["rows"])
         perm = np.random.permutation(m) if shuffle else np.arange(m)
         geometry[i, :m] = x["geometry"][perm]
+        candidates[i, :m] = np.asarray(x["rows"], dtype="int64")[perm]
         valid[i, :m] = True
         regions[i, x["rooms"]] = True
         if "label" in x:
@@ -164,6 +166,7 @@ def collate(segments, shuffle=False):
         current=torch.from_numpy(regions),
         visits=torch.from_numpy(np.stack([x["counts"] for x in xs])),
         geometry=torch.from_numpy(geometry),
+        candidates=torch.from_numpy(candidates),
         valid=torch.from_numpy(valid),
     )
     return Batch(

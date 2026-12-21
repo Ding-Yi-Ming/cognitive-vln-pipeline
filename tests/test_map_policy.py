@@ -17,7 +17,7 @@ from cognitive_vln.map_policy.evaluate import calibrate
 from cognitive_vln.map_policy.export import bundle, restore
 from cognitive_vln.map_policy.geometry_graph import Edge, GeometryGraph
 from cognitive_vln.map_policy.losses import losses, selection_loss
-from cognitive_vln.map_policy.memory_adapter import SceneMemory
+from cognitive_vln.map_policy.memory_adapter import SceneMemory, nearby_objects
 from cognitive_vln.map_policy.policy import PointHead, Policy, action
 from cognitive_vln.map_policy.rollout import Start, initialize, navigate, transition
 from cognitive_vln.map_policy.route_alignment import (
@@ -174,6 +174,7 @@ def example(tmp_path):
     cfg = dict(
         model=dict(
             hidden_dim=32,
+            action_dim=16,
             language_ffn_dim=128,
             interaction_rounds=3,
             ffn_dim=128,
@@ -214,13 +215,14 @@ def example(tmp_path):
         torch.randn(2, 32),
         torch.randn(2, 32),
         torch.randn(6, 3),
-        torch.tensor([0, 0, 0, 0, 2, 2]),
+        torch.tensor([0, 1, 0, 0, 2, 2]),
         torch.ones(6, dtype=torch.bool),
         torch.tensor([4, 5]),
         torch.ones(2, 4, dtype=torch.bool),
         torch.tensor([[1.0, 0], [1, 0], [0, 1], [1, 0], [1, 0], [0, 1]]),
         torch.tensor([False, False, False, False, True, False]),
         torch.zeros(6, dtype=torch.bool),
+        torch.tensor([[-1, -1], [-1, -1], [-1, -1], [1, -1], [-1, -1], [-1, -1]]),
     )
     g = graph()
     state = RouteState(g, 0, [0, 0, 0, 1])
@@ -247,7 +249,11 @@ def test_independent_stop_padding_order_and_export(example, tmp_path):
     assert y.move_logits.shape == (2, 2) and y.move_logits[1].isneginf().all()
     assert batch.targets["positive"].tolist() == [[False, True], [False, False]]
     x = batch.inputs.copy()
-    x.update(geometry=x["geometry"].flip(1), valid=x["valid"].flip(1))
+    x.update(
+        geometry=x["geometry"].flip(1),
+        valid=x["valid"].flip(1),
+        candidates=x["candidates"].flip(1),
+    )
     other = net(m, x)
     torch.testing.assert_close(other.move_logits, y.move_logits.flip(1))
     z = net.head(
@@ -458,3 +464,49 @@ def test_large_rounds_are_distinct_and_consume_one_event_prefix(example):
                 for p in module.parameters()
             ), name
             assert any(p.grad.norm() > 0 for p in module.parameters()), name
+
+
+def test_landmark_index_respects_room_distance_validity_and_empty_maps():
+    xyz = torch.tensor(
+        [[0.0, 0, 0], [0.1, 0, 0], [0.5, 0, 0], [0.0, 0, 1], [4.1, 0, 0], [0.2, 0, 0]]
+    )
+    valid = torch.tensor([True, True, True, True, True, False])
+    kind = torch.tensor([0, 1, 1, 1, 1, 1])
+    membership = torch.tensor(
+        [[1, 0], [0, 1], [1, 0], [1, 0], [1, 0], [1, 0]], dtype=torch.bool
+    )
+    result = nearby_objects(xyz, kind, valid, membership, 3, 4.0)
+    assert result[0].tolist() == [2, 3, -1] and (result[1:] == -1).all()
+    assert nearby_objects(xyz, kind, valid, membership, 1, 4.0)[0].tolist() == [2]
+    assert (nearby_objects(xyz, kind * 0, valid, membership, 3, 4.0) == -1).all()
+
+
+def test_candidate_grounding_is_causal_and_stop_independent(example):
+    from dataclasses import replace
+
+    cfg, m, s = example
+    data = collate([s])
+    x = data.inputs
+    net = Policy(cfg).eval()
+    assert x["candidates"].tolist() == [[3, 2], [-1, -1]]
+    before = net(m, x)
+    cleared = replace(m, landmarks=torch.full_like(m.landmarks, -1))
+    after = net(cleared, x)
+    assert not torch.equal(before.move_logits[0], after.move_logits[0])
+    torch.testing.assert_close(before.stop_logit, after.stop_logit)
+    assert after.move_logits[1].isneginf().all()
+    # Equal geometry alone cannot identify an endpoint.
+    twin = dict(x, geometry=x["geometry"][:, :1].expand(-1, 2, -1))
+    assert net(m, twin).move_logits[0].unique().numel() == 2
+    empty = collate([Segment(s.scene, s.eid, s.words, s.events, [s.samples[1]])])
+    out = net(m, empty.inputs)
+    assert out.move_logits.shape == (1, 0) and out.stop_logit.isfinite().all()
+
+
+def test_shuffled_candidate_ids_follow_geometry_and_positives(example, monkeypatch):
+    _, _, s = example
+    monkeypatch.setattr(np.random, "permutation", lambda n: np.arange(n)[::-1])
+    b = collate([s], shuffle=True)
+    assert b.inputs["candidates"].tolist() == [[2, 3], [-1, -1]]
+    assert b.targets["positive"].tolist() == [[True, False], [False, False]]
+    assert b.inputs["geometry"][0, :, 7].tolist() == pytest.approx([2.5, 1.15])

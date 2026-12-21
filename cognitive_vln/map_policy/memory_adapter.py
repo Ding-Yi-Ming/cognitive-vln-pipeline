@@ -8,6 +8,7 @@ import torch
 from torch import Tensor
 
 from ..static_map.data import EDGE_FIELDS, KINDS, RELATIONS
+from ..static_map.map_index import DIRECT
 from ..static_map.memory import load_memory
 from .config import directory, static_source
 
@@ -27,11 +28,36 @@ class SceneMemory:
     membership: Tensor
     passage: Tensor
     approach: Tensor
+    landmarks: Tensor
+
+
+def nearby_objects(xyz, kind, valid, direct, count, radius):
+    """Index local object evidence once, on CPU, independently of any episode."""
+    result = torch.full((len(kind), count), -1, dtype=torch.long)
+    points = (valid & (kind == KINDS.index("geometry"))).nonzero().flatten()
+    objects = (valid & (kind == KINDS.index("object"))).nonzero().flatten()
+    if not len(points) or not len(objects):
+        return result
+    k = min(count, len(objects))
+    for rows in points.split(1024):
+        same_room = direct[rows].float() @ direct[objects].float().T > 0
+        distance = torch.cdist(
+            xyz[rows].float(),
+            xyz[objects].float(),
+            compute_mode="donot_use_mm_for_euclid_dist",
+        )
+        distance.masked_fill_(~same_room, torch.inf)
+        indices = distance.argsort(dim=1, stable=True)[:, :k]
+        result[rows, :k] = objects[indices].masked_fill(
+            distance.gather(1, indices) > radius, -1
+        )
+    return result
 
 
 class MemoryAdapter:
     def __init__(self, c, scene):
         self.scene = scene
+        self.model = c["model"]
         self.path = Path(c["data"]["memory_root"]) / (scene + ".pt")
         self.d = load_memory(self.path, {"scene": scene, **static_source(c)}).data
 
@@ -85,6 +111,18 @@ class MemoryAdapter:
         approach = torch.zeros(n, dtype=torch.bool)
         approach[d["object_approach_index"][1]] = True
         valid = d["coordinate_valid"].all(1)
+        direct = torch.zeros_like(membership, dtype=torch.bool)
+        direct[d["region_member_rows"], owner] = (
+            d["region_member_source"] & DIRECT
+        ) != 0
+        landmarks = nearby_objects(
+            d["coordinates"],
+            d["node_kind"],
+            valid,
+            direct,
+            self.model["landmarks"],
+            self.model["landmark_radius_m"],
+        )
         arrays = (
             d["node_embeddings"],
             d["region_content"],
@@ -97,5 +135,6 @@ class MemoryAdapter:
             membership,
             passage,
             approach,
+            landmarks,
         )
         return SceneMemory(self.scene, d["node_ids"], *(x.to(device) for x in arrays))

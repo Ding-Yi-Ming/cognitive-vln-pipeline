@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 SPLITS = ("train", "val_unseen", "val_seen")
-VERSION = "MapPointPolicy-MultiHop-GRU-v4"
+VERSION = "MapPointPolicy-Grounded-GRU-v5"
 
 
 def parser():
@@ -28,6 +28,9 @@ def config(path):
             text_dim=768,
             near_m=3.0,
             dropout=0.1,
+            action_dim=128,
+            landmarks=6,
+            landmark_radius_m=4.0,
         ),
         "navigation": dict(
             transition="ideal_graph_shortest_path",

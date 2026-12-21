@@ -1,6 +1,6 @@
-name: map_point_policy_multihop
+name: map_point_policy_grounded
 seed: 173
-run: runs/map_point_policy_multihop
+run: runs/map_point_policy_grounded
 data:
   episode_root: data/r2r/R2R_VLNCE_v1-3
   gt_root: data/r2r/R2R_VLNCE_v1-3_preprocessed
@@ -22,6 +22,9 @@ model:
   chunk: 1024
   text_dim: 768
   near_m: 3.0
+  action_dim: 128
+  landmarks: 6
+  landmark_radius_m: 4.0
 navigation:
   transition: ideal_graph_shortest_path
   use_rgb: false
