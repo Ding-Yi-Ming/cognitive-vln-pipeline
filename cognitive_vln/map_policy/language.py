@@ -1,0 +1,110 @@
+"""Offline contextual tokens and trainable online adaptation."""
+
+from pathlib import Path
+
+import torch
+from torch import nn
+
+from ..static_map.common import file_info, save
+from ..static_map.text import CHECKPOINTS
+from .ce_data import corpus
+from .config import config, directory, parser, write
+
+
+class Language(nn.Module):
+    def __init__(self, m):
+        super().__init__()
+        d = m["hidden_dim"]
+        self.adapter = nn.Sequential(
+            nn.LayerNorm(m["text_dim"]),
+            nn.Linear(m["text_dim"], d),
+            nn.GELU(),
+            nn.Dropout(m["dropout"]),
+        )
+        self.attend = nn.MultiheadAttention(d, m["attention_heads"], batch_first=True)
+
+    def forward(self, query, words, mask, episode):
+        u = self.adapter(words.float())[episode]
+        return self.attend(
+            query[:, None], u, u, key_padding_mask=~mask[episode], need_weights=False
+        )[0][:, 0]
+
+
+@torch.inference_mode()
+def cache(c):
+    from transformers import AutoModel, AutoTokenizer
+
+    folder = Path(c["data"]["text_root"])
+    repo, revision = CHECKPOINTS["neobert"]
+    for name in (
+        "config.json",
+        "model.safetensors",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "model.py",
+        "rotary.py",
+    ):
+        meta = folder / ".cache/huggingface/download" / (name + ".metadata")
+        if meta.read_text().splitlines()[0] != revision:
+            raise ValueError(f"NeoBERT revision mismatch: {name}")
+    tok = AutoTokenizer.from_pretrained(folder, local_files_only=True)
+    model, info = AutoModel.from_pretrained(
+        folder, local_files_only=True, trust_remote_code=True, output_loading_info=True
+    )
+    if any(
+        info.get(k) for k in ("missing_keys", "mismatched_keys", "error_msgs")
+    ) or set(info["unexpected_keys"]) - {"decoder.weight", "decoder.bias"}:
+        raise ValueError(info)
+    model.requires_grad_(False).cuda().eval()
+    out = directory(c) / "words"
+    out.mkdir(parents=True, exist_ok=True)
+    total = 0
+    for split, scenes in corpus(c).items():
+        for scene, eps in scenes.items():
+            rows = {}
+            eps.sort(key=lambda x: len(x["text"]))
+            for i in range(0, len(eps), 64):
+                batch = eps[i : i + 64]
+                inputs = tok(
+                    [e["text"] for e in batch],
+                    padding=True,
+                    truncation=False,
+                    return_tensors="pt",
+                    return_special_tokens_mask=True,
+                ).to("cuda")
+                if inputs.input_ids.size(1) > model.config.max_length:
+                    raise ValueError("Overlength instruction")
+                mask = (
+                    inputs.attention_mask.bool() & ~inputs.special_tokens_mask.bool()
+                ).cpu()
+                hidden = (
+                    model(
+                        input_ids=inputs.input_ids, attention_mask=inputs.attention_mask
+                    )
+                    .last_hidden_state.bfloat16()
+                    .cpu()
+                )
+                if (
+                    not torch.isfinite(hidden).all()
+                    or not mask.any(1).all()
+                    or hidden.size(-1) != c["model"]["text_dim"]
+                ):
+                    raise ValueError("Invalid word features")
+                for e, x, keep in zip(batch, hidden, mask):
+                    rows[e["id"]] = (e["text"], x[keep])
+            save(out / f"{split}-{scene}.pt", rows)
+            total += len(rows)
+        print("Word features", split, total, flush=True)
+    write(
+        out / "metadata.json",
+        dict(
+            count=total,
+            repo=repo,
+            revision=revision,
+            weights=file_info(folder / "model.safetensors"),
+        ),
+    )
+
+
+if __name__ == "__main__":
+    cache(config(parser().parse_args().config))

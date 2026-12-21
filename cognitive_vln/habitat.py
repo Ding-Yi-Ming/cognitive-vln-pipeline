@@ -108,6 +108,10 @@ class Habitat:
         agent = hs.agent.AgentConfiguration()
         agent.height = settings.get("agent_height_m", 1.5)
         agent.radius = self.radius
+        self.pose_only = settings.get("pose_only", False)
+        if self.pose_only:
+            sim.create_renderer = False
+            sensor_specs = []
         agent.sensor_specifications = sensor_specs
         agent.action_space = {
             name: hs.agent.ActionSpec(name, hs.agent.ActuationSpec(amount))
@@ -151,7 +155,7 @@ class Habitat:
         state.rotation = self.from_coeffs(np.array(rotation_xyzw))
         self.agent.set_state(state, is_initial=True)
         self.steps = [self.pose()]
-        return self.observe()
+        return self.steps[0] if self.pose_only else self.observe()
 
     def pose(self):
         state = self.agent.get_state()

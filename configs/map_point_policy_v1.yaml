@@ -1,0 +1,57 @@
+name: map_point_policy_v1
+seed: 173
+run: runs/map_point_policy_v1
+data:
+  episode_root: data/r2r/R2R_VLNCE_v1-3
+  gt_root: data/r2r/R2R_VLNCE_v1-3_preprocessed
+  scene_root: data/scene_datasets
+  memory_root: runs/static_map_reconverted/seed_173/neobert/memories
+  prepared_root: prepared_reconverted
+  text_root: models/NeoBERT
+  simulator: .sim/bin/python
+  workers: 5
+model:
+  hidden_dim: 256
+  attention_heads: 8
+  dropout: 0.1
+  chunk: 1024
+  text_dim: 768
+  near_m: 3.0
+candidate:
+  radius_m: 3.0
+  min_move_m: 0.30
+  attach_max_distance_m: 0.85
+  surface_tolerance_m: 0.15
+  shuffle_train_order: true
+labels:
+  lookahead_m: 1.5
+  equivalent_distance_m: 0.55
+  route_corridor_m: 0.60
+  replay_error_m: 0.10
+  anchor_error_m: 0.60
+  sample_m: 0.25
+sampling:
+  movement_interval_m: 0.50
+  orientation_deg: 45
+training:
+  lr: 0.0001
+  weight_decay: 0.01
+  max_epochs: 20
+  warmup_fraction: 0.05
+  min_epochs_before_early_stop: 5
+  early_stop_patience: 5
+  clip_grad_norm: 1.0
+  segment_steps: 16
+  segments_per_batch: 8
+  loss_region: 0.1
+  precision: bf16
+adaptation:
+  map_lr: 0.00001
+  loss_keep: 0.05
+executor:
+  target_reach_m: 0.25
+  low_level_step_limit: 80
+  episode_high_level_limit: 200
+  episode_action_limit: 500
+  stalled_steps: 5
+  success_m: 3.0

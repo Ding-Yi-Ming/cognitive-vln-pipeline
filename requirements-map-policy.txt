@@ -1,0 +1,3 @@
+-r requirements-static-map-text.txt
+PyYAML>=6.0
+matplotlib>=3.8
