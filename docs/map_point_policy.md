@@ -76,6 +76,16 @@ L、C、T 各自经过独立的残差适配器。将 256 维事件表示与 512 
 
 对每个几何落点，按直接归属找同区域、三维直线距离 4 米内最近的至多 6 个物体。只限制用于打分的物体数，移动候选仍全部保留。共享区域不能保证视线可达。准备场景时只缓存行索引。训练和闭环使用相同的坐标、节点和区域表示，不读取诊断头答案、目标或未来。每个候选查询融合几何、L、C、T、通路、接近点、到访次数和当前任务，再对物体向量及相对位移做注意力汇聚，空物体集返回零向量。候选查询对指令逐词交叉注意力，经共享网络打分。门控只从全局向量和有效候选的局部表示均值预测。训练打乱候选时同步打乱地址、几何和标签。
 
+## 训练场景中的纠错采样
+
+R2 在 R1 网络和完整示范数据上增加走偏后的训练样本。参考 [ETPNav 的混合采样](https://github.com/MarSaKi/ETPNav/blob/160e65fe5d23ad83d024d57d710e47be6892fc68/vlnce_baselines/ss_trainer_ETP.py#L886-L902)、[R2R 采样配置](https://github.com/MarSaKi/ETPNav/blob/160e65fe5d23ad83d024d57d710e47be6892fc68/run_r2r/main.bash#L11-L18) 和 [DUET 的路径代价专家](https://github.com/cshizhe/VLN-DUET/blob/93e8b233164bc079a6db48b8a0a78d123ec8de41/map_nav_src/r2r/agent.py#L268-L285)。ETPNav 混合采样学生和教师的动作，R2R 专家使用目标距离。DUET 将到候选及候选到终点的距离相加。这里适配为已知有向几何图上的多正例监督和独立停止判断。
+
+第一个 epoch 只训练原有示范。从第二个 epoch 起，使用上一轮训练结束时的在线网络，在 train 每条已对齐的轨迹上轮换一条指令。以 0.75 的初始概率执行教师动作，每三个采样 epoch 将该概率再乘 0.75。有多个合法正例时均匀抽取。其余步骤及没有合格教师动作的步骤先按模型 STOP 概率抽样，再按有效移动分数的 softmax 抽取落点。采样期间关闭 dropout 和梯度，历史按实际经过的每条边更新。每条最多采样 16 次决策，执行不超训练集确定的图边预算。采到提前停止仍保留该步继续标签，截断不会产生停止标签。
+
+沿精确示范前缀执行时沿用原标签。首次偏离之后，以训练路线接入的最后一个图节点作为纠错目标。反向搜索原有向边，计算到该节点的通行距离。距离小于 1.5 米时给出停止监督。否则只保留能缩短距离的动作，按途经候选至目标的路径总长筛出最优值 0.25 米以内的候选。优先监督步长在 1.5 ± 0.55 米内的落点，无符合者取步长最接近的候选。无路可达或没有进展时不为当前状态生成标签。纠错可以合法回头，也可能跳过原指令的中间锚点，因此同时复核 nDTW 和 SPL。该近似距离只用于训练纠错。正式评测继续用原目标的 NavMesh 距离和严格 3 米条件。
+
+每个 epoch 将本次新采样的完整前缀与所有原始示范按场景混合训练。学习率计划计入新增批次。统计采样状态数、偏离前缀后的移动和停止监督数、教师和学生动作数及提前停止次数。模型输入中没有专家代价、目标、标签或参考进度，验证集不参与采样，部署不保留纠错专家。
+
 ## 训练与部署选轮
 
 AdamW 以新动作序列的实际批次数计算计划步数，线性预热 5% 后余弦衰减。
@@ -89,7 +99,7 @@ AdamW 以新动作序列的实际批次数计算计划步数，线性预热 5% �
 和 epochs.jsonl。全量复测使用已保存阈值和统一预算，不再调参。
 
 ```bash
-D=runs/map_point_policy_grounded
+D=runs/map_point_policy_recovery
 for name in best_supervised best_rollout; do
   for split in val_unseen val_seen; do
     python -m cognitive_vln.map_policy.evaluate --checkpoint "$D/$name.pt" --split "$split"
@@ -111,7 +121,7 @@ python -m cognitive_vln.map_policy.report --zip "$D/results.zip"
 成功要求主动 STOP 且目标表面距离严格小于 3 米。统计实际边路径的中间经过点是否进入范围、
 最终误差、停止误差、原始边长度总和、立即折返和回访。SPL 基于映射起点和实际行进边长。
 nDTW 和 SDTW 对实际边的折线和参考位置分别按 0.25 米重采样后计算，单独反映顺序一致性。
-延迟统计仅使用实际批大小为 1 的决策。独立闭环按阶段记录增量峰值显存，含地图适配、读取和评分。report.json 包含静态各划分保真、运行开销、分模块参数、教师与闭环结果。归档含两组策略、静态编码器、诊断头和导出清单，全部向量与原始地图保留在服务器。模型未接受偏离状态纠错训练，闭环指标受理想到达和
+延迟统计仅使用实际批大小为 1 的决策。独立闭环按阶段记录增量峰值显存，含地图适配、读取和评分。report.json 包含静态各划分保真、运行开销、分模块参数、教师与闭环结果。归档含两组策略、静态编码器、诊断头和导出清单，全部向量与原始地图保留在服务器。闭环指标受理想到达和
 完整已知地图条件影响，不能直接与V1 使用低层执行器的成功率作模型增益比较。
 
 ## 多轮实验的停止条件
@@ -121,5 +131,5 @@ nDTW 和 SDTW 对实际边的折线和参考位置分别按 0.25 米重采样后
 R1 至 R5 只记录提升幅度，忽略 10 个百分点的暂停条件。若任一轮成功数达到 1,472 条（80%），保留达标模型，完成至少 5 轮后结束。若尚未达标，从 R6 结束时首次比较 R6 与 R4，随后逐轮滚动。相对两次改动前净增不足 184 条时暂停。比较使用未舍入的成功数量，下降按负值计入。每次输出写入单独文件，便于回查。
 
 ```bash
-python -m cognitive_vln.map_policy.series runs/map_point_policy_multihop runs/map_point_policy_grounded --out runs/map_point_policy_grounded/series.json
+python -m cognitive_vln.map_policy.series runs/map_point_policy_multihop runs/map_point_policy_grounded runs/map_point_policy_recovery --out runs/map_point_policy_recovery/series.json
 ```

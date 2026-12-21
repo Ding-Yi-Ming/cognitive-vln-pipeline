@@ -1,6 +1,6 @@
-name: map_point_policy_grounded
+name: map_point_policy_recovery
 seed: 173
-run: runs/map_point_policy_grounded
+run: runs/map_point_policy_recovery
 data:
   episode_root: data/r2r/R2R_VLNCE_v1-3
   gt_root: data/r2r/R2R_VLNCE_v1-3_preprocessed
@@ -77,3 +77,12 @@ training:
   precision: bf16
   rollout_interval: 2
   validation_routes_per_scene: 10
+  recovery:
+    batch_size: 32
+    decisions: 16
+    expert_ratio: 0.75
+    decay_epochs: 3
+    stop_m: 1.5
+    step_m: 1.5
+    step_tolerance_m: 0.55
+    detour_m: 0.25

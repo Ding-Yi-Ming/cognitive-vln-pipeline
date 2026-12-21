@@ -87,11 +87,21 @@ class Dataset:
         if not self.segments:
             raise ValueError("Empty dataset")
 
-    def batches(self, training=False):
+    def batches(self, training=False, extra=None):
+        if extra and (
+            self.split != "train"
+            or not training
+            or extra.keys() != self.segments.keys()
+        ):
+            raise ValueError(
+                "Expected additional training segments for the training scenes"
+            )
         groups = []
         size = self.c["training"]["segments_per_batch"]
         for scene, segments in self.segments.items():
             rows = segments.copy()
+            if extra:
+                rows.extend(extra[scene])
             if training:
                 random.shuffle(rows)
             groups.extend(

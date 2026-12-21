@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 SPLITS = ("train", "val_unseen", "val_seen")
-VERSION = "MapPointPolicy-Grounded-GRU-v5"
+VERSION = "MapPointPolicy-Recovery-GRU-v6"
 
 
 def parser():
@@ -77,6 +77,18 @@ def config(path):
         raise ValueError("Invalid STOP thresholds")
     if c["navigation"]["recovery_factor"] <= 1 or c["training"]["rollout_interval"] < 1:
         raise ValueError("Invalid rollout settings")
+    r = c["training"]["recovery"]
+    if (
+        not 0 < r["expert_ratio"] < 1
+        or any(
+            type(r[k]) is not int or r[k] < 1
+            for k in ("batch_size", "decisions", "decay_epochs")
+        )
+        or not 0 < r["stop_m"] <= c["navigation"]["success_m"]
+        or not 0 < r["step_m"] <= c["candidates"]["radius_m"]
+        or min(r["step_tolerance_m"], r["detour_m"]) < 0
+    ):
+        raise ValueError("Invalid recovery settings")
     return c
 
 

@@ -16,6 +16,7 @@ from .evaluate import evaluate, headline
 from .export import bundle, restore
 from .losses import losses
 from .policy import Policy
+from .recovery import Recovery
 
 
 def seed_all(seed):
@@ -133,11 +134,9 @@ def train(c):
     training = Dataset(c, "train", "cuda")
     valid = Dataset(c, "val_unseen", "cuda")
     monitor = ValidationRollout(c, valid)
-    count = sum(
-        math.ceil(len(s) / settings["segments_per_batch"])
-        for s in training.segments.values()
-    )
-    total = count * settings["max_epochs"]
+    recovery = Recovery(training)
+    counts = [recovery.batch_count(e) for e in range(1, settings["max_epochs"] + 1)]
+    total = sum(counts)
     warmup = max(1, int(total * settings["warmup_fraction"]))
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer, lambda i: schedule(i, total, warmup)
@@ -150,7 +149,7 @@ def train(c):
             schedule="linear_warmup_cosine",
             warmup=warmup,
             total_steps=total,
-            batches_per_epoch=count,
+            batches_per_epoch=counts,
             initialization="fresh",
             selection=["success", "spl", "ndtw"],
             early_stop="epochs_since_validation_rollout_improvement",
@@ -169,7 +168,7 @@ def train(c):
     last_improvement = updates = 0
     print(
         "Starting frozen multi-hop waypoint training. batches/epoch",
-        count,
+        counts,
         "warmup",
         warmup,
         flush=True,
@@ -178,9 +177,18 @@ def train(c):
         for epoch in range(1, settings["max_epochs"] + 1):
             start = time.monotonic()
             torch.cuda.reset_peak_memory_stats()
+            count = counts[epoch - 1]
+            if epoch > 1:
+                print(
+                    "epoch", epoch, "sampling mixed training trajectories", flush=True
+                )
+            extra, rollin = recovery.sample(net, epoch)
+            if rollin:
+                rollin["seconds"] = time.monotonic() - start
+                print("epoch", epoch, "recovery", rollin, flush=True)
             net.train()
             values = []
-            for i, (m, b) in enumerate(training.batches(True), 1):
+            for i, (m, b) in enumerate(training.batches(True, extra), 1):
                 stats = step(net, m, b, optimizer, settings)
                 scheduler.step()
                 updates += 1
@@ -199,14 +207,16 @@ def train(c):
                         updates,
                         flush=True,
                     )
+            del extra
             a = np.asarray(values)
             n = a[:, -1]
             covered = a[:, -3]
             positives = a[:, -2]
             if (
-                n.sum() != cov["move"] + cov["stop"]
-                or positives.sum() != cov["stop"]
-                or covered.sum() != cov["covered"]
+                len(values) != count
+                or n.sum() != cov["move"] + cov["stop"] + rollin.get("states", 0)
+                or positives.sum() != cov["stop"] + rollin.get("stop", 0)
+                or covered.sum() != cov["covered"] + rollin.get("covered", 0)
             ):
                 raise ValueError("Epoch samples differ from preparation")
             metrics = evaluate(net, valid)
@@ -238,6 +248,7 @@ def train(c):
                 epoch=epoch,
                 updates=updates,
                 samples=int(n.sum()),
+                recovery=rollin,
                 stop_positive=int(positives.sum()),
                 stop_negative=int((n - positives).sum()),
                 lr=scheduler.get_last_lr()[0],
